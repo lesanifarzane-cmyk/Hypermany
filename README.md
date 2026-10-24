@@ -237,6 +237,10 @@ SIGNAL_SEPARATOR_TEXT="━━━━━━━━━━ 💹 VIVASIGNALS PRO ━�
 
 ### Railway (یک سرویس)
 
+مقصد production این snapshot فقط مخزن `lesanifarzane-cmyk/Zaramonad1`، پروژه و
+سرویس Railway با نام `Zaramonad1` و شاخهٔ `release` است. قرارداد ۸۴ متغیر و
+گارد one-deploy در `ops/railway/VARIABLE_AUDIT_2026-10-24.md` مستند شده است.
+
 Railway معمولاً فقط Process نوع `web` در Procfile را اجرا می‌کند. به همین دلیل:
 
 ```text

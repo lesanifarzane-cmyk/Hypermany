@@ -1,0 +1,110 @@
+name: Railway signup readiness watcher (10m)
+
+on:
+  # Run once on this corrective patch as well as every ten minutes afterward.
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/railway-readiness-watch.yml"
+      - ".github/workflows/railway-bootstrap.yml"
+      - "ops/railway/watch_status.py"
+      - "ops/railway/env_zaramonad1.json.enc"
+      - "ops/railway/env_zaramonad1.manifest.json"
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+# This is a new workflow path so a prior false-positive run that disabled the
+# old watcher cannot leave the corrected oracle dormant.
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: railway-signup-readiness-watch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check core status and active signup notices
+        id: railway
+        run: python3 ops/railway/watch_status.py --github-output "$GITHUB_OUTPUT"
+
+      - name: Dispatch the guarded Zaramonad1 bootstrap
+        if: steps.railway.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          url = (
+              f"https://api.github.com/repos/{os.environ['REPOSITORY']}"
+              "/actions/workflows/railway-bootstrap.yml/dispatches"
+          )
+          payload = {
+              "ref": "main",
+              "inputs": {
+                  "deploy": "yes",
+                  "branch": "release",
+                  "repo": "lesanifarzane-cmyk/Zaramonad1",
+              },
+          }
+          request = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode(),
+              method="POST",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "zaramonad1-railway-readiness/2.0",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              if response.status != 204:
+                  raise RuntimeError(f"unexpected dispatch status {response.status}")
+          print("Guarded Railway bootstrap dispatched for release.")
+          PY
+
+      - name: Notify the exact private Telegram destination once
+        if: steps.railway.outputs.ready == 'true'
+        env:
+          RAILWAY_STATUS_TELEGRAM_TOKEN: ${{ secrets.RAILWAY_STATUS_TELEGRAM_TOKEN }}
+          RAILWAY_STATUS_CHAT_ID: ${{ secrets.RAILWAY_STATUS_CHAT_ID }}
+        run: python3 ops/railway/watch_status.py --notify-ready
+
+      - name: Disable this watcher after dispatch and notification
+        if: steps.railway.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_ID: railway-readiness-watch.yml
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request
+          url = (
+              f"https://api.github.com/repos/{os.environ['REPOSITORY']}"
+              f"/actions/workflows/{os.environ['WORKFLOW_ID']}/disable"
+          )
+          request = urllib.request.Request(
+              url,
+              data=b"{}",
+              method="PUT",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "zaramonad1-railway-readiness/2.0",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              if response.status != 204:
+                  raise RuntimeError(f"unexpected disable status {response.status}")
+          print("Readiness watcher disabled after successful hand-off.")
+          PY

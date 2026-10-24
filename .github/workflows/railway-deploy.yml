@@ -1,30 +1,21 @@
-name: railway-deploy
+name: Railway explicit release deploy
 
-# R99q41 — ONE DEPLOY PER RELEASE (his 10-21 order: «کامیت‌ها رو در قالب یک پچ
-# پوش و دیپلوی کن تا دوباره لیمیت نشه»).
-#
-# Discipline encoded here:
-#   * this workflow never runs on push — only on an explicit dispatch;
-#   * it refuses any ref that is not the squashed `release` branch, so a dev
-#     commit on `main` can never reach the platform;
-#   * it refuses to do anything unless confirm=DEPLOY is typed;
-#   * IDs come from repository VARIABLES (Railway account changed on 10-21) —
-#     nothing is hardcoded to the old, limited workspace any more.
-#
-# Repository variables required:
-#   RAILWAY_PROJECT_ID · RAILWAY_ENVIRONMENT_ID · RAILWAY_SERVICE_ID
-# Repository secret required:
-#   RAILWAY_API_TOKEN   (account token of the NEW Railway account)
+# Future releases only. This workflow never runs on push and never guesses IDs:
+# it resolves the exact Zaramonad1 project/service at dispatch time. The initial
+# migration is owned by railway-bootstrap.yml and uses serviceConnect once.
 on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: "Type DEPLOY to build and deploy (anything else = inspect only)"
+        description: "Type DEPLOY to deploy this exact release SHA"
         required: true
         default: "inspect"
 
+permissions:
+  contents: read
+
 concurrency:
-  group: railway-deploy
+  group: railway-explicit-release-deploy
   cancel-in-progress: false
 
 jobs:
@@ -34,58 +25,79 @@ jobs:
     timeout-minutes: 20
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-      PID: ${{ vars.RAILWAY_PROJECT_ID }}
-      EID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
-      SID: ${{ vars.RAILWAY_SERVICE_ID }}
+      CONFIRM: ${{ inputs.confirm }}
+      COMMIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: guard + deploy
-        env:
-          CONFIRM: ${{ github.event.inputs.confirm }}
+      - name: Resolve Zaramonad1 and deploy this release commit once
         run: |
           python3 - <<'PY'
-          import json, os, sys, urllib.request, urllib.error
+          import json, os, sys, urllib.error, urllib.request
 
           API = "https://backboard.railway.com/graphql/v2"
-          TOKEN = os.environ.get("RAILWAY_API_TOKEN", "")
-          PID, EID, SID = os.environ.get("PID", ""), os.environ.get("EID", ""), os.environ.get("SID", "")
-          MISSING = [n for n, v in (("RAILWAY_PROJECT_ID", PID),
-                                    ("RAILWAY_ENVIRONMENT_ID", EID),
-                                    ("RAILWAY_SERVICE_ID", SID)) if not v]
-          if TOKEN.startswith("$" + "{{") or not TOKEN:
-              sys.exit("RAILWAY_API_TOKEN secret is not set")
-          if MISSING:
-              sys.exit("missing repository variables: " + ", ".join(MISSING))
+          token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
+          if not token:
+              raise SystemExit("RAILWAY_API_TOKEN secret is not set")
 
-          def gql(q, v=None):
-              req = urllib.request.Request(
-                  API, data=json.dumps({"query": q, "variables": v or {}}).encode(),
+          def gql(query, variables=None):
+              request = urllib.request.Request(
+                  API,
+                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
                   method="POST",
-                  headers={"Authorization": "Bearer " + TOKEN,
-                           "Content-Type": "application/json",
-                           "User-Agent": "viva-ops/1.0"})
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Content-Type": "application/json",
+                      "User-Agent": "zaramonad1-ops/2.0",
+                  },
+              )
               try:
-                  with urllib.request.urlopen(req, timeout=90) as r:
-                      return json.loads(r.read().decode())
-              except urllib.error.HTTPError as e:
-                  print("!! HTTP", e.code, e.read().decode(errors="replace")[:600])
-                  raise
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      body = json.loads(response.read())
+              except urllib.error.HTTPError as exc:
+                  raise RuntimeError(f"Railway API HTTP {exc.code}") from None
+              if body.get("errors"):
+                  messages = [str((e or {}).get("message") or "GraphQL error")[:200]
+                              for e in body["errors"][:3]]
+                  raise RuntimeError(" | ".join(messages))
+              return body.get("data") or {}
 
-          inst = gql('query($e:String!,$s:String!){serviceInstance(environmentId:$e,serviceId:$s)'
-                     '{latestDeployment{id status meta}}}', {"e": EID, "s": SID})
-          print("── instance:", json.dumps(inst)[:400])
-          if inst.get("errors"):
-              sys.exit("cannot read the service instance — check the variables")
+          projects = gql("{projects{edges{node{id name environments{edges{node{id name}}}"
+                         "services{edges{node{id name}}}}}}}")["projects"]["edges"]
+          project = next((e["node"] for e in projects if e["node"]["name"] == "Zaramonad1"), None)
+          if not project:
+              raise SystemExit("Railway project Zaramonad1 was not found")
+          environment_id = next(
+              e["node"]["id"] for e in project["environments"]["edges"]
+              if e["node"]["name"] == "production"
+          )
+          service_id = next(
+              e["node"]["id"] for e in project["services"]["edges"]
+              if e["node"]["name"] == "Zaramonad1"
+          )
+
+          instance = gql(
+              "query($environmentId:String!,$serviceId:String!){serviceInstance("
+              "environmentId:$environmentId,serviceId:$serviceId)"
+              "{latestDeployment{id status createdAt}}}",
+              {"environmentId": environment_id, "serviceId": service_id},
+          )["serviceInstance"]
+          latest = instance.get("latestDeployment") or {}
+          print("latest deployment:", latest.get("status", "none"), latest.get("createdAt", ""))
 
           if os.environ.get("CONFIRM") != "DEPLOY":
-              print("inspect-only run; pass confirm=DEPLOY to deploy")
+              print("inspect-only; type DEPLOY to send one explicit deployment mutation")
               raise SystemExit(0)
 
-          out = gql('mutation($e:String!,$s:String!){serviceInstanceDeploy('
-                    'environmentId:$e,serviceId:$s)}', {"e": EID, "s": SID})
-          print("── deploy:", json.dumps(out)[:400])
-          if out.get("errors"):
-              sys.exit("DEPLOY FAILED: " + json.dumps(out["errors"])[:400])
-          print("── deploy accepted ✅")
+          deployment_id = gql(
+              "mutation($serviceId:String!,$environmentId:String!,$commitSha:String!){"
+              "serviceInstanceDeployV2(serviceId:$serviceId,environmentId:$environmentId,"
+              "commitSha:$commitSha)}",
+              {
+                  "serviceId": service_id,
+                  "environmentId": environment_id,
+                  "commitSha": os.environ["COMMIT_SHA"],
+              },
+          )["serviceInstanceDeployV2"]
+          print("one release deployment accepted:", deployment_id)
           PY

@@ -7,17 +7,17 @@ on the new account from the API only — no clicking:
 
     RAILWAY_API_TOKEN=... python ops/railway/migrate_r99q41.py --dry-run
     RAILWAY_API_TOKEN=... python ops/railway/migrate_r99q41.py --apply \
-        --repo vahidlesani/smc-scanner2 --branch release
+        --repo lesanifarzane-cmyk/Zaramonad1 --branch release
 
 What it does (each step skipped if it already exists):
-  1. project  "viva-signals"   (+ environment "production")
-  2. service  "smc-scanner2"   (NO source yet → no accidental first deploy)
+  1. project  "Zaramonad1"   (+ environment "production")
+  2. service  "Zaramonad1"   (NO source yet → no accidental first deploy)
   3. variables from `ops/railway/env_r99q41.json` (git-ignored; secrets live
      only on the operator's machine)
   4. instance policy: ON_FAILURE ×10, 1 replica, healthcheck /health,
      auto-deploy from git OFF (every deploy is an explicit dispatch)
-  5. serviceConnect(repo, branch) → the ONE build, then deploy — only with
-     `--deploy`.
+  5. serviceConnect(repo, branch) → the ONE initial build — only with
+     `--deploy`; no second deploy/redeploy mutation is sent.
 
 Rate-limit discipline (his 10-21 instruction): one deploy per RELEASE, never
 per commit. `release` is a squashed single-commit branch; `main` keeps the
@@ -33,8 +33,8 @@ import urllib.error
 import urllib.request
 
 API = "https://backboard.railway.com/graphql/v2"
-PROJECT_NAME = "viva-signals"
-SERVICE_NAME = "smc-scanner2"
+PROJECT_NAME = "Zaramonad1"
+SERVICE_NAME = "Zaramonad1"
 ENV_NAME = "production"
 STATE_PATH = "/tmp/rail_migration_state.json"
 
@@ -105,16 +105,32 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--deploy", action="store_true", help="connect the repo and build")
-    ap.add_argument("--repo", default="vahidlesani/smc-scanner2")
+    ap.add_argument("--repo", default="lesanifarzane-cmyk/Zaramonad1")
     ap.add_argument("--branch", default="release")
     ap.add_argument("--env-file", default=os.path.join(os.path.dirname(__file__), "env_r99q41.json"))
     ap.add_argument("--allow-no-telegram", action="store_true",
                     help="deploy even when TELEGRAM_TOKEN is empty (service up, bot silent)")
     args = ap.parse_args()
+    if args.branch != "release":
+        raise SystemExit("only the release branch may be deployed")
+    if args.repo != "lesanifarzane-cmyk/Zaramonad1":
+        raise SystemExit("repository must be lesanifarzane-cmyk/Zaramonad1")
     token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
     if not token:
         raise SystemExit("RAILWAY_API_TOKEN is required")
-    print("token:", token[:8] + "…" + token[-4:], "| apply:", args.apply, "| deploy:", args.deploy)
+    print("token: present (redacted)", "| apply:", args.apply, "| deploy:", args.deploy)
+    if args.apply:
+        # The GraphQL core can be stable while new-account provisioning is
+        # explicitly paused on the public status page. Fail closed here too.
+        from ops.railway.watch_status import (
+            fetch_active_incident_text, fetch_status, status_fields,
+        )
+        readiness = status_fields(fetch_status(30), fetch_active_incident_text(30))
+        if readiness["ready"] != "true":
+            raise SystemExit(
+                "Railway provisioning is not ready: "
+                f"stable={readiness['stable']} signup_blocked={readiness['signup_blocked']}"
+            )
 
     state: dict = {}
     if os.path.exists(STATE_PATH):
@@ -129,7 +145,7 @@ def main() -> None:
                        'mutation($i:ProjectCreateInput!){projectCreate(input:$i){'
                        'id name environments{edges{node{id name}}}}}',
                        {"i": {"name": PROJECT_NAME, "defaultEnvironmentName": ENV_NAME,
-                              "description": "Viva Signals Pro (migrated 2026-10-21)"}}),
+                              "description": "VivaSignals Pro — spouse-owned Zaramonad1 release"}}),
                    "projectCreate")
             proj = d["projectCreate"]
         else:
@@ -163,6 +179,10 @@ def main() -> None:
     if os.path.exists(args.env_file):
         variables = json.load(open(args.env_file))
         print("variables:", len(variables), "from", args.env_file)
+        if len(variables) != 84:
+            raise SystemExit(
+                f"refusing variable upsert: authoritative set must have 84 keys, got {len(variables)}"
+            )
         _empty = [k for k, v in variables.items() if v in ("", None)]
         if _empty:
             print("variables WITHOUT a value:", ", ".join(_empty))
@@ -201,18 +221,24 @@ def main() -> None:
         except SystemExit as exc:
             print("auto-deploy update skipped:", str(exc)[:200])
 
-    # 5 ── the single build
+    # 5 ── the single build. Connecting an empty service starts its initial
+    # deployment; deliberately do not send a second deploy/redeploy mutation.
     if args.deploy:
-        print("connecting source:", args.repo, "@", args.branch)
+        before = (((gql(token,
+                        'query($e:String!,$s:String!){serviceInstance(environmentId:$e,'
+                        'serviceId:$s){latestDeployment{id status}}}',
+                        {"e": env_id, "s": svc_id}).get("data") or {})
+                  .get("serviceInstance") or {}).get("latestDeployment"))
+        if before:
+            raise SystemExit(
+                "one-deploy guard: this service already has a deployment; no trigger sent"
+            )
+        print("connecting source (the sole deployment trigger):", args.repo, "@", args.branch)
         ok(gql(token,
                'mutation($id:String!,$i:ServiceConnectInput!){serviceConnect(id:$id,input:$i){id}}',
                {"id": svc_id, "i": {"repo": args.repo, "branch": args.branch}}),
            "serviceConnect")
-        ok(gql(token,
-               'mutation($e:String!,$s:String!){serviceInstanceDeploy(environmentId:$e,serviceId:$s)}',
-               {"e": env_id, "s": svc_id}),
-           "serviceInstanceDeploy")
-        print("deploy: requested")
+        print("initial deploy: requested by serviceConnect")
         _wait_deploy(token, env_id, svc_id)
 
     state.update({"projectId": proj["id"], "environmentId": env_id, "serviceId": svc_id})

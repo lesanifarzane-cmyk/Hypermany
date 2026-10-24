@@ -1,5 +1,5 @@
 {
-  "_comment": "R99q41 — copy to a private path OUTSIDE the repo (or ops/railway/env_r99q41.json, git-ignored) and fill the <...> values. Keys mirror the old service's variable set (read from the Railway API on 10-21).",
+  "_comment": "Illustrative excerpt only. The reviewed Zaramonad1 deployment has exactly 84 keys listed (without values) in env_zaramonad1.manifest.json; keep any plaintext file outside Git.",
   "TELEGRAM_TOKEN": "<PASTE>",
   "CHAT_ID": "227803161",
   "CHAT_ID_SIGNALS": "-1004445510338",

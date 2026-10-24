@@ -1,49 +1,80 @@
-# دسترسی امن به Railway با CLI (R62-ARENA ops)
+# استقرار امن Railway — Zaramonad1
 
-> سندباکس آرنا هیچ مسیر شبکه‌ای به Railway ندارد (اتصال به `backboard.railway.com` و
-> `railway.com` بسته است). برای همین کار با CLI روی **GitHub Actions** اجرا می‌شود. توکن فقط
-> در Secrets گیت‌هاب نگه داشته می‌شود و هیچ‌وقت در چت، ریپو یا لاگ نمی‌آید.
+این پوشه مسیر عملیاتی مخزن قانونی همسر کاربر را نگه می‌دارد:
 
-## ۱) یک‌بار: ساخت توکن و گذاشتن در GitHub (فقط خودتان)
-1. Railway ← پروژهٔ فعلی ← **Settings → Tokens** ← یک **Project Token** برای محیط
-   `production` بسازید (نام: `viva-ops-migration`).
-2. GitHub ← `vahidlesani/smc-scanner2` ← **Settings → Secrets and variables → Actions →
-   New repository secret**:
-   | نام | مقدار | لازم؟ |
-   |---|---|---|
-   | `RAILWAY_TOKEN` | همان Project Token | بله |
-   | `BACKUP_PASSPHRASE` | یک رمز طولانی (≥ ۲۴ کاراکتر) که **فقط خودتان** نگه می‌دارید | برای بک‌آپ |
-   | `RAILWAY_API_TOKEN` | Account Token (Account Settings → Tokens) | اختیاری: مصرف کل اکانت |
-3. بعد از انتقال به اکانت جدید، توکن قدیمی را در Railway **Revoke** کنید.
+- GitHub: `lesanifarzane-cmyk/Zaramonad1`
+- Railway project/service: `Zaramonad1`
+- Environment: `production`
+- تنها شاخهٔ قابل استقرار: `release`
 
-## ۲) اجرا (من از داخل آرنا این کار را انجام می‌دهم)
-فایل `ops/railway/request.json` را ویرایش می‌کنم (`action` + بالا بردن `nonce`) و پوش می‌کنم.
-ورک‌فلو `railway-ops` روی GitHub اجرا می‌شود و من گزارش را از لاگ آن می‌خوانم.
+مخزن اصلی `vahidlesani/vivasignals-pro` صرفاً منبع تاریخی است و این فرایند هیچ تغییری در آن نمی‌دهد.
 
-| action | کار | خروجی |
-|---|---|---|
-| `access` | پروژه، محیط‌ها، سرویس‌ها، آخرین دیپلوی، Volumeها، **نام** متغیرها | لاگ (بدون مقدار) |
-| `usage` | CPU / RAM / شبکه / دیسک هر سرویس در ۷ روز + روند روزانه | لاگ |
-| `backup` | متغیرهای همهٔ سرویس‌ها + `pg_dump` دیتابیس، رمزگذاری‌شده با AES-256 | آرتیفکت ۷روزه `viva-railway-backup-encrypted` |
-| `deploy` | اجرای کل تست‌ها و سپس `railway up --service <name>` | لاگ |
+## شمارش و منبع متغیرها
 
-از UI گیت‌هاب هم می‌شود اجرا کرد: Actions ← railway-ops ← Run workflow (بعد از merge در main).
+فایل مرجع کاربر ۸۰ مقدار غیرمحرمانه دارد. چهار مقدار محافظت‌شدهٔ
+`TELEGRAM_TOKEN`، `DATABASE_URL`، `GEMINI_API_KEY` و `VIVA_APP_PASSWORD` مجموعه را
+به **۸۴ متغیر user-managed** می‌رسانند. Railway متغیرهای سیستمی خودش را جداگانه
+تزریق می‌کند.
 
-## ۳) امنیت بک‌آپ
-- همهٔ مقدارها پیش از هر چاپی با `::add-mask::` پوشانده می‌شوند.
-- آرشیو فقط به شکل `*.tgz.gpg` (AES-256 متقارن) از runner خارج می‌شود. فایل‌های خام با `shred`
-  پاک می‌شوند. آرتیفکت بعد از ۷ روز خودکار حذف می‌شود.
-- دانلود: GitHub ← Actions ← همان اجرا ← Artifacts. بازکردن فقط با رمز خودتان:
-  ```bash
-  gpg -d viva-railway-YYYYMMDD-HHMMSS.tgz.gpg | tar xz
-  pg_restore --no-owner -d "$NEW_DATABASE_URL" db.dump
-  ```
+پنج کنترل cache دقیقاً با default کد اجرا می‌شوند و Variable جدا نمی‌گیرند:
 
-## ۴) اجرای محلی (روی کامپیوتر خودتان، در صورت نیاز)
+- `BOT_KV_CACHE_MAX_ENTRIES=4096`
+- `BOT_KV_CACHE_SECONDS=900`
+- `CANDIDATE_ACTIVE_CACHE_SECONDS=900`
+- `PHANTOM_SWEEP_SECONDS=900`
+- `REALTIME_DB_CACHE_SECONDS=60`
+
+دو کنترل lifecycle نیز به‌جای مصرف slot متغیر، در `railway.json` ثبت شده‌اند:
+`overlapSeconds=0` و `drainingSeconds=10`.
+
+فهرست کلیدها و تصمیم‌ها در `env_zaramonad1.manifest.json` است. مقدارها هرگز در
+Git نیستند؛ `env_zaramonad1.json.enc` فقط ciphertext با AES-256-CBC + PBKDF2 است.
+توکن تلگرام داخل ciphertext هم تکرار نشده و هنگام اجرا از GitHub Actions Secret
+تزریق می‌شود.
+
+## واچر واقعی آمادگی
+
+`watch_status.py` هر دو منبع مستقل را بررسی می‌کند:
+
+1. `platformStatus.isStable` و نبود maintenance؛
+2. نبود اعلان فعالِ توقف signup / registration / project provisioning در
+   `status.railway.com`.
+
+بنابراین Stable بودن API به‌تنهایی دیگر پیام اشتباه تولید نمی‌کند. workflow
+`railway-readiness-watch.yml` هر ۱۰ دقیقه اجرا می‌شود؛ بعد از بازشدن واقعی:
+
+1. bootstrap محافظت‌شده را برای `release` dispatch می‌کند؛
+2. به مقصد خصوصی تلگرام پیام می‌دهد؛
+3. خودش را خاموش می‌کند تا پیام تکراری نیاید.
+
+## قانون یک Upsert / یک Deploy
+
+`railway-bootstrap.yml` این ترتیب را enforce می‌کند:
+
+1. بررسی دوبارهٔ readiness درست پیش از mutation؛
+2. ساخت idempotent پروژه، محیط و سرویس خالی؛
+3. **یک** `variableCollectionUpsert` برای دقیقاً ۸۴ مقدار با
+   `skipDeploys=true`؛
+4. یک replica، healthcheck `/health` و دامنهٔ Railway؛
+5. `serviceConnect` به `lesanifarzane-cmyk/Zaramonad1@release` به‌عنوان تنها
+   trigger ساخت اولیه؛ هیچ mutation دوم deploy/redeploy ارسال نمی‌شود؛
+6. بررسی SUCCESS/ACTIVE و سپس HTTP 200 روی `/health`.
+
+اگر از قبل حتی یک Deployment وجود داشته باشد، guard از trigger دوم جلوگیری
+می‌کند و گزارش خطا را به تلگرام می‌فرستد.
+
+## اجرای محلی اضطراری
+
+فقط با فایل plaintext خصوصی و خارج از Git:
+
 ```bash
-npm i -g @railway/cli
-railway login            # یا: export RAILWAY_TOKEN=<project token>
-git clone https://github.com/vahidlesani/smc-scanner2 && cd smc-scanner2
-bash ops/railway/ops.sh access
-BACKUP_PASSPHRASE='...' bash ops/railway/ops.sh backup
+export RAILWAY_API_TOKEN='<account token>'
+python ops/railway/migrate_r99q41.py \
+  --apply --deploy \
+  --repo lesanifarzane-cmyk/Zaramonad1 \
+  --branch release \
+  --env-file /secure/path/env_zaramonad1.json
 ```
+
+اسکریپت محلی نیز شمارش دقیق ۸۴، repo/branch و one-deploy guard را بررسی می‌کند.
+هیچ‌گاه فایل plaintext یا توکن را commit نکنید.

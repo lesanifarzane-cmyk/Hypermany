@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# R62-ARENA Railway ops — access | usage | backup | deploy
+# R62-ARENA Railway read/backup ops — access | usage | backup
+# Deploys are intentionally excluded; use the release-only guarded workflow.
 # Runs in GitHub Actions (.github/workflows/railway-ops.yml) or locally:
 #   export RAILWAY_TOKEN=<project token>   # never commit it
 #   bash ops/railway/ops.sh access
@@ -77,10 +78,6 @@ PY
     shred -u "$WORK"/* "$WORK/../viva-railway-$STAMP.tgz" 2>/dev/null || rm -rf "$WORK"
     echo "encrypted backup ready: $OUT/viva-railway-$STAMP.tgz.gpg"
     echo "restore: gpg -d FILE.gpg | tar xz ; pg_restore --no-owner -d \"\$NEW_DATABASE_URL\" db.dump"
-    ;;
-  deploy)
-    : "${SERVICE:?service name required (request.json \"service\")}"
-    railway up --service "$SERVICE" --detach 2>&1 | grep -v -i "token" || true
     ;;
   *) echo "unknown action $ACTION"; exit 2;;
 esac

@@ -42,6 +42,8 @@ tokens.env
 backup-out/
 *.tgz.gpg
 
-# R99q41 — Railway env payloads carry secrets; never commit them
+# Railway plaintext env payloads carry secrets; never commit them.  A key-only
+# manifest and an AES-encrypted deployment payload are safe to version.
 ops/railway/env_*.json
 !ops/railway/env_*.example.json
+!ops/railway/env_*.manifest.json

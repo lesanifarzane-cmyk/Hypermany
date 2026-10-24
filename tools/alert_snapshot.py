@@ -24,8 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd  # noqa: E402
 
-DSN = ("postgresql://postgres.nmndchflpeigorkmqcwi:Viva2026%21.%21"
-       "@aws-0-eu-central-1.pooler.supabase.com:5432/postgres")
+DSN = os.getenv("DATABASE_URL", "").strip()
 
 _TF_MIN = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240,
            "6h": 360, "8h": 480, "12h": 720, "1d": 1440}
@@ -46,6 +45,8 @@ def klines(symbol: str, interval: str, limit: int = 500) -> pd.DataFrame:
 def load_candidate(signal_id: str):
     import psycopg2
     from analysis.models import SignalCandidate
+    if not DSN:
+        raise SystemExit("DATABASE_URL is required (never hard-code a production DSN)")
     cn = psycopg2.connect(DSN, connect_timeout=20)
     cn.set_session(readonly=True)
     cur = cn.cursor()

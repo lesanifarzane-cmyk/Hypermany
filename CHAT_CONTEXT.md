@@ -20,9 +20,9 @@
 
 ## 👤 کاربر: Viva (ویوا)
 - کانال تلگرام: vivasignalyst-Chanel
-- ریپو: https://github.com/vahidlesani/smc-scanner2.git
+- ریپو: https://github.com/lesanifarzane-cmyk/Zaramonad1.git
 - دیتابیس: Supabase (PostgreSQL)
-- میزبانی: Render
+- میزبانی: Railway (project/service: Zaramonad1؛ branch: release)
 
 ---
 
@@ -50,7 +50,7 @@
 ## 📁 ساختار فایل‌ها
 
 ```
-smc-scanner2/
+Zaramonad1/
 ├── main.py                    ← اسکنر اصلی
 ├── analysis/
 │   ├── strategies.py          ← ۱۳ استراتژی
@@ -221,7 +221,7 @@ worker: python main.py
 
 ## 📝 نکات مهم برای چت بعدی
 
-1. ریپو: `https://github.com/vahidlesani/smc-scanner2.git`
+1. ریپو: `https://github.com/lesanifarzane-cmyk/Zaramonad1.git`
 2. کانال: `vivasignalyst-Chanel`
 3. همه سیگنال‌ها با `viva-` شروع میشن
 4. Partial TP: 60% + 40%

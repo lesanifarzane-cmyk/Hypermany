@@ -10,8 +10,7 @@ on:
     paths: ["ops/railway/request.json"]
   workflow_dispatch:
     inputs:
-      action: {description: "access | usage | backup | deploy", default: access}
-      service: {description: "service name (deploy)", default: ""}
+      action: {description: "access | usage | backup (deploy is a separate release-only workflow)", default: access}
 permissions:
   contents: read
 concurrency: {group: railway-ops, cancel-in-progress: false}
@@ -32,17 +31,13 @@ jobs:
       - name: resolve request
         id: req
         run: |
-          A="${{ github.event.inputs.action }}"; S="${{ github.event.inputs.service }}"
+          A="${{ github.event.inputs.action }}"; S=""
           if [ -z "$A" ]; then
             A=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('action','access'))")
-            S=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('service',''))")
           fi
-          case "$A" in access|usage|backup|deploy) ;; *) echo "bad action $A"; exit 2;; esac
+          case "$A" in access|usage|backup) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
           echo "action=$A" >> "$GITHUB_OUTPUT"; echo "service=$S" >> "$GITHUB_OUTPUT"
           [ -n "$RAILWAY_TOKEN$RAILWAY_API_TOKEN" ] || { echo "::error::RAILWAY_TOKEN secret is missing"; exit 1; }
-      - name: tests before deploy
-        if: steps.req.outputs.action == 'deploy'
-        run: pip install -q -r requirements.txt pytest && python -m pytest tests/ -q
       - name: install railway cli
         run: npm i -g @railway/cli >/dev/null && railway --version
       - name: run

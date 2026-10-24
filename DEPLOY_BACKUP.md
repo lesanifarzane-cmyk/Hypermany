@@ -45,7 +45,7 @@ GITHUB_TOKEN (فقط برای push ران‌تایم، اگر لازم شد) · 
 
 ## 4) بازدهی روی Railway (اگر اکانت/پروژه از بین رفت)
 
-1. GitHub → repo `vahidlesani/smc-scanner2` → `git checkout railway-final-r41`
+1. GitHub → repo `lesanifarzane-cmyk/Zaramonad1` → `git checkout release`
 2. Railway → New Project → Deploy from GitHub repo
 3. متغیرهای بخش 2 را دستی وارد کن (یا از خروجی `railway variables` قبلی).
 4. اگر Volume داری: همان mount path را به `DB_PATH` بده و dump را بازگردان.
@@ -54,8 +54,8 @@ GITHUB_TOKEN (فقط برای push ران‌تایم، اگر لازم شد) · 
 ## 5) بازدهی روی هر VPS ارزان/کریپتو‌پرداخت (BitLaunch · Cloudzy · Njalla · …)
 
 ```bash
-git clone https://github.com/vahidlesani/smc-scanner2 && cd smc-scanner2
-git checkout railway-final-r41
+git clone https://github.com/lesanifarzane-cmyk/Zaramonad1 && cd Zaramonad1
+git checkout release
 pip install -r requirements.txt
 export TELEGRAM_TOKEN=... CHAT_ID_SIGNALS=... CHAT_ID_APPROACHING=... \
        CHAT_ID_RESULTS=... CHAT_ID=... VIVA_APP_PASSWORD=... \

@@ -1,205 +1,64 @@
-# R99q41 — وضعیت لحظه‌ای مهاجرت به اکانت جدید ریلیوی
+# وضعیت مهاجرت Railway — Zaramonad1
 
-> این فایل نقطهٔ حقیقتِ مهاجرت است. هر بار که وضعیت عوض شد، همین‌جا به‌روز می‌شود.
+> این سند جایگزین یادداشت موقت R99q41 شده است. اعداد ۶۲/۶۷ متغیر و مقصد
+> `viva-signals`/`smc-scanner2` دیگر معتبر نیستند.
 
-## چرا مهاجرت متوقف است (مدرک، نه حدس)
+## مقصد قطعی
 
-توکن اکانت جدید **معتبر است** — API آن را می‌شناسد (خطای احراز هویت نمی‌دهد) و
-`projects` را خالی برمی‌گرداند (ورک‌اسپیس تازه، بدون پروژه). اما هر تلاش برای
-ساخت پروژه این را برمی‌گرداند:
-
-```
-projectCreate → BAD_USER_INPUT
-  "Deploys have been paused temporarily"
-```
-
-این پیام **محدودیت اکانت نیست؛ وقفهٔ پلتفرمیِ ریلیوی در سطح Free/Hobby** است.
-مستند رسمی (`docs.railway.com/deployments/reference#deployments-paused---limited-access`):
-
-- در دوره‌های فشار، ریلیوی ابتدا منابع را به Pro/Enterprise می‌دهد و **ساخت و
-  استقرار Free و به‌ندرت Hobby را موقتاً معلق** می‌کند.
-- در زمان وقفه: نشان «Limited Access» در داشبورد، دیپلوی‌های جدید **صف**
-  می‌شوند، بقیهٔ امکانات کار می‌کند، **هیچ داده یا دیپلوی موجودی آسیب نمی‌بیند**.
-- پس از رفع: صف به‌ترتیب خودکار اجرا می‌شود؛ «هیچ اقدامی لازم نیست».
-- فقط ارتقا به Pro صف را دور می‌زند.
-
-در همین لحظه چند رشتهٔ فعال در `station.railway.com` هم همین را گزارش می‌کنند.
-پس **نه توکن بد است، نه اکانت بن شده، نه کد.**
-
-> تفکیک مهم: اکانت **قدیمی** پیام دیگری داشت — «We limited this workspace after
-> detecting unusual activity» — که آن یکی واقعاً محدودیتِ همان ورک‌اسپیس بود و
-> با مهاجرت حل می‌شود. اکانت **جدید** فقط در صفِ پلتفرمی است.
-
-## چه چیزی آماده است (کامل، منتظر باز شدن صف)
-
-| جزء | وضعیت |
+| مورد | مقدار |
 |---|---|
-| برنچ `release` — یک کامیتِ اسکوش، کل درخت | ✅ پوش شد (`a9c40ed`) |
-| سیاستِ «یک دیپلوی برای هر ریلیز» در ورک‌فلو | ✅ فقط `workflow_dispatch`، فقط برنچ `release`، فقط با `confirm=DEPLOY` |
-| شناسه‌ها از GitHub Variables (نه هاردکد اکانت قدیم) | ✅ |
-| سکرت `RAILWAY_API_TOKEN` = توکن اکانت جدید | ✅ ست شد (HTTP 204) |
-| ابزار مهاجرت `ops/railway/migrate_r99q41.py` | ✅ idempotent |
-| فایل متغیرها (۲۲ کلید) با مقادیر شناخته‌شده | ✅ `/home/user/.viva_secrets/env_r99q41.json` (خارج از گیت) |
-| `TELEGRAM_TOKEN` | ⛔ **نبود** — از سرویس قدیم قابل خواندن نیست (ریلیوی مقدار Secret را از API نمی‌دهد: `variables` → Not Authorized) |
+| Repository | `lesanifarzane-cmyk/Zaramonad1` |
+| Deploy branch | `release` فقط |
+| Railway project | `Zaramonad1` |
+| Railway service | `Zaramonad1` |
+| Environment | `production` |
+| Healthcheck | `/health`، timeout=120s |
+| Replica | 1 |
 
-## وقتی صف باز شد، دقیقاً این اجرا می‌شود
+مخزن اصلی `vahidlesani/vivasignals-pro` دست‌نخورده باقی می‌ماند و مقصد این
+مهاجرت نیست.
 
-```bash
-cd smc-scanner2
-RAILWAY_API_TOKEN=<new> python ops/railway/migrate_r99q41.py \
-    --apply --deploy \
-    --env-file /home/user/.viva_secrets/env_r99q41.json
+## متغیرها
+
+- مرجع پیوست‌شده: ۸۰ مقدار غیرمحرمانه.
+- رمزها: ۴ مقدار (`TELEGRAM_TOKEN`, `DATABASE_URL`, `GEMINI_API_KEY`,
+  `VIVA_APP_PASSWORD`).
+- جمع user-managed: **۸۴**.
+- Railway-provided values جداگانه و خودکار تزریق می‌شوند.
+- payload قابل استقرار در Git فقط به شکل
+  `ops/railway/env_zaramonad1.json.enc` است.
+- فهرست بدون مقدار و تصمیم‌های audit در
+  `ops/railway/env_zaramonad1.manifest.json` ثبت شده است.
+
+چهار calibration جدید نسبت به فایل مرجع:
+
+```text
+EXPERIMENTAL_TLBREAK_ENABLED=false
+P1234_MIN_ADX=20
+PINWALL_QUALITY_ENABLED=true
+PINWALL_QUALITY_MIN_SCORE=60
 ```
 
-می‌سازد: پروژه `viva-signals` → محیط `production` → سرویس `smc-scanner2`
-(بدون سورس) → متغیرها (`skipDeploys=true`) → سیاست `ON_FAILURE×10`، ۱ رپلیکا،
-`/health` → `serviceConnect(repo=release)` → **یک** دیپلوی.
+`VIVA_TLBREAK_ENABLED=true` مستقل است و مسیر معتبر Trendline Break را روشن نگه
+می‌دارد. `EXPERIMENTAL_P1234_ENABLED=false` است؛ ADX=20 فقط guard آمادهٔ مرحلهٔ
+آزمایشی آینده است.
 
-اگر `serviceConnect` به‌خاطر نبودِ GitHub App روی اکانت جدید رد شد، مسیر جانشین:
+## کنترل هزینه بدون افزایش شمارش Variable
 
-```bash
-export PATH=/home/user/.npm-global/bin:$PATH
-RAILWAY_API_TOKEN=<new> railway link --project viva-signals --environment production --service smc-scanner2
-RAILWAY_API_TOKEN=<new> railway up --ci      # آپلود مستقیم سورس، بدون نیاز به GitHub
-```
+پنج cache control از defaultهای همان کد استفاده می‌کنند. Deployment teardown
+در `railway.json` با `overlapSeconds=0` و `drainingSeconds=10` ثبت شده است.
+در نتیجه مجموعهٔ Railway همچنان دقیقاً ۸۴ مقدار user-managed دارد.
 
-`railway up` سورس را از همین ماشین آپلود می‌کند و **به اتصال GitHub اصلاً نیاز
-ندارد** — همان چیزی که وقتی «به ریپو وصل نمی‌شوم» می‌خواهیم.
+## وضعیت آمادگی پلتفرم
 
-## بهینه‌سازی مصرف (درخواست او: «مصرف رو بهینه کن»)
+ملاک آمادگی فقط `platformStatus.isStable` نیست. `watch_status.py` علاوه بر آن،
+متن اعلان‌های **فعال** صفحهٔ رسمی را می‌خواند. تا وقتی عبارتی مانند «new signups
+remain paused» وجود داشته باشد:
 
-| اقدام | اثر |
-|---|---|
-| خودکار‌دیپلویِ GitHub خاموش | ۱۱۰ دیپلویِ چند روز → ۱ دیپلوی برای هر ریلیز |
-| `release` اسکوش | هر ریلیز = یک بیلد، نه N بیلد برای N کامیت |
-| `RAILWAY_DEPLOYMENT_OVERLAP_SECONDS=0` | در زمان دیپلوی دو کانتینر هم‌زمان billed نشوند |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=10` | خاموشیِ سریعِ نسخهٔ قبلی |
-| ۱ رپلیکا، `ON_FAILURE ×10` | بدون رپلیکای اضافه، بدون حلقهٔ ری‌استارت |
-| منطقهٔ `europe-west4` | نزدیک به اروپا (همان قبلی) |
+- `ready=false`؛
+- `projectCreate` اجرا نمی‌شود؛
+- هیچ Variable نوشته و هیچ Deploy آغاز نمی‌شود.
 
-**حساب سرانگشتیِ مصرف:** ریلیوی ~$10 به‌ازای هر GB-ماه حافظه می‌گیرد. یک کانتینر
-همیشه‌روشن با ۰٫۵ GB ≈ **$۵ در ماه**، یعنی کل اعتبار Trial/Hobby را می‌خورد. پس
-اگر بخواهیم در همان $۵ بمانیم، مصرف حافظه باید نزدیک ۰٫۵ GB بماند؛ هر دیپلویِ
-اضافی هم بیلد-دقیقه و هم چرخشِ کانتینر اضافه می‌کند — که با سیاستِ بالا حذف شد.
-
-## آنچه از او لازم است
-
-1. **`TELEGRAM_TOKEN`** — بدون آن ربات بالا می‌آید ولی هیچ پیامی نمی‌فرستد
-   (`main.py:3627` فقط هشدار می‌دهد). هر جای دیگری از سکرت‌ها لازم شد بگو.
-2. اگر می‌خواهد زودتر از صف بیرون بیاید: ارتقا به Pro صف را کامل دور می‌زند؛
-   وگرنه چند ساعت صبر، خودش حل می‌شود.
-3. برای مسیر GitHub (اگر CLI را نمی‌خواهد): در GitHub → Settings → Applications،
-   **Railway GitHub App** را برای اکانت جدید نصب و ریپو `vahidlesani/smc-scanner2`
-   را به آن grant کند — بعد `serviceConnect` کار می‌کند.
-
----
-
-# به‌روزرسانی ۱۰-۲۱ (بعد از فایل متغیرها)
-
-## ۶) «تعداد زیاد متغیرها محدودیت می‌آورد؟» — نه؛ آنچه محدودیت آورد **تعداد دیپلوی‌ها** بود
-
-فایل `variables-production.env.txt` را شمردم:
-
-| دسته | تعداد |
-|---|---|
-| کل کلیدهای فایل | ۷۱ |
-| کلیدهای تزریقیِ خودِ ریلوی (`RAILWAY_*`) که **کپی نمی‌شوند** | ۱۱ |
-| **متغیر واقعی که روی سرویس جدید ست می‌شود** | **۶۲** (۶۰ اپ + ۲ کلید هزینه) |
-| نام‌های دیگری که کد می‌خواند ولی روی سرویس قدیم هم مقدار نداشتند (پیش‌فرض کد) | ۱۱۰ |
-
-- مستند ریلوی **هیچ سقفی برای تعداد متغیر** اعلام نمی‌کند؛ مقدار چندخطی هم مجاز است.
-  سرویس قدیم با همین ۷۱ کلید ماه‌ها کار می‌کرد.
-- چیزی که اکانت را سوزاند، تعداد متغیر نبود؛ **تعداد بیلد** بود: ۱۱۰ دیپلوی، یکی
-  برای هر پوش. ضمناً در ریلوی **هر افزودن/ویرایش متغیر یک تغییرِ استیج‌شده و یک
-  دیپلوی** است — یعنی ۶۲ متغیر را اگر دستی یکی‌یکی در داشبورد بزنی، تا ۶۲ دیپلوی.
-- راه‌حل در ابزار ما: همهٔ ۶۲ متغیر در **یک** فراخوانی `variableCollectionUpsert`
-  با `skipDeploys: true` نوشته می‌شوند، بعد **یک** دیپلوی. یعنی ۶۲ متغیر = ۱ بیلد.
-
-## ۷) «با گیت‌هاب وصل شوم، می‌رود به اکانت اول» — بله، و راهش این است
-
-ریلوی هویتِ ورود را به همان اکانتی می‌بندد که با آن ثبت‌نام شده. پس:
-
-1. **با GitHub لاگین نکن.** اول از حساب جدید **خارج** شو، بعد با
-   `zhiva.mon@atomicmail.io` و رمز (یا Google) وارد شو — نه دکمهٔ «Continue with GitHub».
-2. داخل همان اکانت: **Account Settings → Connect GitHub**. اگر کلیک روی این دکمه
-   دوباره به اکانت قدیم پرتت کرد، یعنی نشستِ مرورگر به اکانتِ گیت‌هابی وصل است؛
-   کاملاً Sign out کن، با ایمیل وارد شو، بعد Connect.
-3. بعد از اتصال، در GitHub → Settings → Applications → **Railway → Configure**،
-   ریپوی `vahidlesani/smc-scanner2` را برای همین نصب (installation) grant کن.
-4. اگر نصبِ اپ هنوز به اکانت قدیم چسبیده: در اکانت قدیم Railway آن را **Uninstall**
-   کن، بعد از اکانت جدید دوباره Connect کن تا installation تازه ساخته شود.
-
-**راه بی‌دردسر (توصیه):** اصلاً GitHub را وصل نکن. `railway up` سورس را از
-همین ماشین آپلود می‌کند و به GitHub App نیاز ندارد؛ بعد از هر ریلیز هم فقط یک
-دیسپچ می‌زنی. دستورش در بخش «وقتی صف باز شد».
-
-## ۸) بک‌آپ کامل
-
-`deliverables/viva-backup-2026-10-21.tar.gz` — شامل:
-`env/variables-production.original.env.txt` (فایل خودت، دست‌نخورده)،
-`env/viva-signals.env` و `.json` (۶۲ کلید آمادهٔ سرویس جدید)،
-`credentials/tokens.txt` (ریلوی جدید/قدیم، گیت‌هاب، شناسهٔ چت‌ها)،
-`README.md` (سه سناریوی بازیابی + چک‌لیست روتیت) و `meta/manifest.sha256`.
-
-دیتابیس روی **Supabase** است، نه ریلوی — پس داده با مرگ سرویس نرفت و با بالا
-آمدن سرویس جدید همان تاریخچه ادامه می‌یابد.
-
-## ۹) دکمهٔ آماده (تست‌شده)
-
-ورک‌فلو `railway-bootstrap` اضافه شد و **همین حالا یک بار اجرا شد**: کامل، بدون
-خطا، و با تشخیص درستِ «صف بسته است» بیرون آمد (نه کرش، نه خطای پیکربندی).
-یعنی هر وقت صف باز شود، کافی است:
-
-> GitHub → Actions → **railway-bootstrap** → Run workflow → `deploy = yes`
-
-همان اجرا: پروژه/محیط/سرویس را می‌سازد، **۶۲ متغیر را در یک فراخوانی** می‌نویسد
-(بدون دیپلوی)، سیاست هزینه را ست می‌کند، سورس را وصل می‌کند و **یک** بیلد می‌زند.
-اجرای دوباره چیزی را دوباره نمی‌سازد (idempotent).
-
-سکرت‌های ست‌شده روی ریپو: `RAILWAY_API_TOKEN` (اکانت جدید) و
-`VIVA_ENV_JSON` (۶۲ متغیر، ۲۳۴۱ بایت).
-
----
-
-# وضعیت ۱۰-۲۱ ۱۸:۰۰ UTC — علت قطعی پیدا شد: قطعیِ سراسریِ ریلوی
-
-`platformStatus` خودِ API:
-
-```json
-{ "isStable": false,
-  "incident": { "id": "QH8L8B3E",
-                "message": "Dashboard and API unavailable, builds paused",
-                "status": "IDENTIFIED",
-                "createdAt": "2026-10-21T07:24:24.727Z" } }
-```
-
-صفحهٔ رسمی: <https://status.railway.com/incident/QH8L8B3E> — **Major Outage**،
-شروع ۰۷:۲۴ UTC، آخرین به‌روزرسانی ۱۷:۴۵ UTC، همچنان باز. متن رسمی:
-«Builds remain paused. Our API is back up, **but some features remain
-unavailable**».
-
-پس سه چیزی که تو دیدی، هر سه یک ریشه دارند:
-
-| نشانه | ریشه |
-|---|---|
-| `projectCreate` → «Deploys have been paused temporarily» | بیلدها در همهٔ ریجن‌ها متوقف‌اند |
-| ساخت/اتصال workspace و GitHub از داشبورد | داشبورد و بخشی از API از کار افتاده |
-| توکن قدیم → `Not Authorized` با کد `INTERNAL_SERVER_ERROR` | همان «some features unavailable» — نه ریووک شدن توکن |
-
-**حساب جدید سالم است** (خوانده شد): ورک‌اسپیس `My Projects`، پلن `HOBBY`،
-`projectCount: 0`، سهمیه: ۵ دلار مصرف، ۲ پروژه، ۳ بیلد هم‌زمان، ۱ GB رم، ۲ رپلیکا.
-توکن هم معتبر است (احراز هویت پاس می‌شود؛ فقط عملیاتِ ساخت بسته است).
-
-## متغیرها: ۸۳ / ۸۴ / ۶۰ / ۱۴۴
-
-| شمارش | منبع | معنا |
-|---|---|---|
-| ۸۳ | خواندن مستقیم API از سرویس قدیم (امروز ۱۵:xx، قبل از قطعی) | مجموعهٔ واقعی اکانت قدیم — فهرست نام‌ها ذخیره شد |
-| ۷۱ | فایل ارسالی او | ۱۱ کلید `RAILWAY_*` تزریقی → **۶۰ متغیر واقعی** |
-| ۲۳ | اختلاف | **در فایل او نبودند** (SPOT_*, TIER_*, VIVA_PREBREAK_*, VIVA_CANDLE_MIN …) |
-| ۱۴۴ | `railway_values_backup.env` | فقط نام + پیش‌فرض کد؛ بک‌آپ مقدار نیست |
-| ۶۲ | `env/viva-signals.env` که ساختم | ۶۰ واقعی + ۲ کلید هزینه — **ناقص تا وقتی ۲۳ مقدار خوانده شود** |
-
-ابزار آماده: `ops/railway/pull_old_vars.py` — با توکن قدیم همهٔ ۸۳ را با مقدار
-می‌خواند، diff می‌گیرد و `*.merged.json` می‌سازد. همین حالا اجرا شد و به‌درستی
-روی قطعی متوقف شد (پیامش هم راهنمای توکن تازه می‌دهد).
+پس از رفع واقعی محدودیت، watcher ده‌دقیقه‌ای bootstrap را فراخوانی می‌کند.
+Bootstrap یک bulk upsert با `skipDeploys=true` و فقط یک deployment trigger روی
+`release` دارد و نتیجه را به مقصد خصوصی تلگرام گزارش می‌کند.
