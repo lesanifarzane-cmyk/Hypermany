@@ -76,11 +76,14 @@ def test_generic_ops_path_cannot_bypass_release_only_deployment():
     assert "serviceInstanceDeployV2" in explicit
 
 
-def test_corrected_watcher_is_new_and_old_false_positive_workflow_is_removed():
+def test_readiness_watcher_is_retired_after_manual_handoff():
     watcher = ROOT / ".github/workflows/railway-readiness-watch.yml"
     assert watcher.exists()
     assert not (ROOT / ".github/workflows/railway-status-watch.yml").exists()
     text = watcher.read_text()
-    assert 'cron: "*/10 * * * *"' in text
-    assert "railway-bootstrap.yml/dispatches" in text
-    assert "lesanifarzane-cmyk/Zaramonad1" in text
+    assert "workflow_dispatch:" in text
+    assert "schedule:" not in text
+    assert "cron:" not in text
+    assert "railway-bootstrap.yml/dispatches" not in text
+    assert "--notify-ready" not in text
+    assert "Report Railway status without mutating or deploying" in text

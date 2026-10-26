@@ -32,20 +32,19 @@ Git نیستند؛ `env_zaramonad1.json.enc` فقط ciphertext با AES-256-CBC 
 توکن تلگرام داخل ciphertext هم تکرار نشده و هنگام اجرا از GitHub Actions Secret
 تزریق می‌شود.
 
-## واچر واقعی آمادگی
+## وضعیت واچر پس از اتصال دستی
 
-`watch_status.py` هر دو منبع مستقل را بررسی می‌کند:
+`watch_status.py` همچنان هر دو منبع مستقل را درست بررسی می‌کند:
 
 1. `platformStatus.isStable` و نبود maintenance؛
 2. نبود اعلان فعالِ توقف signup / registration / project provisioning در
    `status.railway.com`.
 
-بنابراین Stable بودن API به‌تنهایی دیگر پیام اشتباه تولید نمی‌کند. workflow
-`railway-readiness-watch.yml` هر ۱۰ دقیقه اجرا می‌شود؛ بعد از بازشدن واقعی:
-
-1. bootstrap محافظت‌شده را برای `release` dispatch می‌کند؛
-2. به مقصد خصوصی تلگرام پیام می‌دهد؛
-3. خودش را خاموش می‌کند تا پیام تکراری نیاید.
+در ۲۶ اکتبر ۲۰۲۶ مخزن به‌صورت دستی به سرویس موجود Railway متصل شد. از آن لحظه
+واچر ده‌دقیقه‌ای و dispatch خودکار bootstrap بازنشسته شدند تا هیچ build یا
+runtime تکراری ساخته نشود. workflow `railway-readiness-watch.yml` اکنون فقط با
+`workflow_dispatch` یک گزارش read-only می‌گیرد و هیچ mutation، پیام یا deploy
+انجام نمی‌دهد.
 
 ## قانون یک Upsert / یک Deploy
 
