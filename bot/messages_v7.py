@@ -1088,7 +1088,15 @@ def _stage_record(signal_id: str, stage: str) -> dict:
 
 
 def _stage_file_id(signal_id: str, stage: str) -> str:
-    return str(_stage_record(signal_id, stage).get("file_id") or "")
+    record = _stage_record(signal_id, stage)
+    try:
+        from bot.stage_artifacts import is_cross_stage_artifact
+        if is_cross_stage_artifact(record):
+            print(f"Cross-stage artifact blocked {signal_id}/{stage}")
+            return ""
+    except Exception:
+        return ""
+    return str(record.get("file_id") or "")
 
 
 def _stage_delivered(signal_id: str, stage: str, role: str, chat_id: str) -> bool:
@@ -1131,42 +1139,18 @@ def _stage_evidence(candidate, stage: str) -> dict:
     }
 
 
-def _freeze_stage_frame(candidate, stage: str, frame):
-    """Exclude candles that did not exist at an alert/confirmation boundary."""
-    if frame is None or getattr(frame, "empty", True):
-        return frame
-    md = dict(getattr(candidate, "metadata", {}) or {})
-    name = str(stage or "").lower()
-    boundary = ""
-    if name in {"alert", "education", "initial"}:
-        boundary = str(md.get("source_candle_open_utc")
-                       or md.get("signal_candle_ts") or "")
-    elif name in {"confirmation", "confirmed"}:
-        boundary = str(getattr(candidate, "confirmed_at", "")
-                       or md.get("confirm_entry_bar")
-                       or md.get("fast_break_bar")
-                       or md.get("tohom_confirm_bar")
-                       or md.get("confirm_bar") or "")
-    if not boundary:
-        return frame
-    try:
-        target = pd.Timestamp(boundary)
-        target = (target.tz_localize("UTC") if target.tzinfo is None
-                  else target.tz_convert("UTC"))
-        raw = frame["timestamp"] if "timestamp" in frame.columns else frame.index
-        stamps = pd.to_datetime(raw, utc=True)
-        frozen = frame.loc[stamps <= target].copy()
-        return frozen if not frozen.empty else frame.iloc[0:0].copy()
-    except Exception:
-        return frame.iloc[0:0].copy()
-
-
 def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
                  preconfirm_tool: bool = False) -> tuple:
-    """Render once for this lifecycle stage, or return its durable file id."""
+    """Render the live tape once for this stage, then reuse its frozen artifact.
+
+    The caller supplies the market frame available at first publication.  Do
+    not trim it back to the signal/confirmation event clock: publication can
+    be delayed by an outage, and each new lifecycle stage must show the market
+    that actually exists when that stage first goes out.  ``render_once`` owns
+    the retry boundary and freezes that exact frame for all later destinations.
+    """
     try:
         from bot.stage_artifacts import render_once
-        frame = _freeze_stage_frame(candidate, stage, frame)
         _tf = str((candidate.metadata or {}).get("chart_view_tf")
                   or getattr(candidate, "trigger_timeframe", "") or "").lower()
         return render_once(
@@ -1196,21 +1180,6 @@ def _bind_stage_photo(candidate_or_sid, stage: str, photo_mid: int,
     except Exception as exc:
         print(f"Stage artifact file-id bind failed ({stage}): {exc}")
         return ""
-
-
-def _adopt_stage_file_id(candidate_or_sid, stage: str, file_id: str, *,
-                         provenance: str = "legacy", evidence=None) -> str:
-    try:
-        sid = (str(candidate_or_sid.signal_id) if hasattr(candidate_or_sid, "signal_id")
-               else str(candidate_or_sid or ""))
-        if sid and file_id:
-            from bot.stage_artifacts import register_existing_file_id
-            register_existing_file_id(sid, stage, str(file_id),
-                                      provenance=provenance, evidence=evidence)
-            return str(file_id)
-    except Exception as exc:
-        print(f"Legacy stage artifact adoption failed ({stage}): {exc}")
-    return ""
 
 
 def send_photo(
@@ -9355,45 +9324,6 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         return False
 
 
-def _adopt_stranded_confirmation_snapshot(candidate) -> str:
-    """Recover only pre-artifact-era confirmations from their frozen READY image.
-
-    This is intentionally unavailable to normal live confirmations: a fresh
-    confirmation gets an independent image.  It applies only when technical
-    confirmation is old, no confirmation artifact reservation ever existed,
-    and the durable Stage-B Telegram file id is the last honest market image.
-    """
-    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-    if (not md.get("technical_confirmation_complete")
-            or _stage_record(str(candidate.signal_id), "confirmation")
-            or not md.get("stage_b_sent")):
-        return ""
-    stamp = (getattr(candidate, "confirmed_at", "")
-             or md.get("confirmed_at") or md.get("technical_confirmed_at")
-             or md.get("confirmation_detected_at") or "")
-    try:
-        when = pd.Timestamp(stamp)
-        when = (when.tz_localize("UTC") if when.tzinfo is None
-                else when.tz_convert("UTC"))
-        age_s = (pd.Timestamp.now(tz="UTC") - when).total_seconds()
-        if age_s < max(600.0, float(_tf_minutes(candidate.trigger_timeframe)) * 60.0):
-            return ""
-    except Exception:
-        return ""
-    file_id = str(md.get("stage_b_file_id") or "")
-    if not file_id:
-        return ""
-    adopted = _adopt_stage_file_id(
-        candidate, "confirmation", file_id,
-        provenance="STRANDED_PRE_ARTIFACT_READY_SNAPSHOT",
-        evidence=_stage_evidence(candidate, "confirmation"))
-    if adopted:
-        md["confirmation_artifact_source"] = "STRANDED_PRE_ARTIFACT_READY_SNAPSHOT"
-        md["confirmation_artifact_disclosure"] = (
-            "بازیابی پس از قطعی: تصویر فریز‌شدهٔ آماده‌سازی؛ هندسه بازسازی نشده است.")
-    return adopted
-
-
 def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame]) -> bool:
     """Publish one evidence-bound confirmation chart to all required channels.
 
@@ -9404,8 +9334,10 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
     """
     target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
     stage = "confirmation"
-    file_id = (_stage_file_id(candidate.signal_id, stage)
-               or _adopt_stranded_confirmation_snapshot(candidate))
+    # READY and confirmation are separate lifecycle identities.  Even after a
+    # long outage, confirmation must either reuse its own existing artifact or
+    # reserve a fresh live frame; a READY Telegram file is never a fallback.
+    file_id = _stage_file_id(candidate.signal_id, stage)
     chart = None
 
     if not file_id:
@@ -9502,9 +9434,6 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
               or int(chain.get("slot") or 0)
               or int(chain.get("anchor_pro") or chain.get("edu_short") or 0)) or None
     text = _confirmed_chart_caption(candidate)
-    disclosure = str((candidate.metadata or {}).get("confirmation_artifact_disclosure") or "")
-    if disclosure:
-        text += f"\n━━━━━━━━━━━━━━\nℹ️ {html.escape(disclosure)}"
     label = _chart_label(symbol=candidate.symbol, code=_public_code(candidate),
                          title_fa="تأیید سیگنال")
     photo_mid, mid = _post_stage_chart_then_text(

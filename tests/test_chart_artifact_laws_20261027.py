@@ -1,7 +1,7 @@
 """Regression laws for the 2026-10-27 chart/routing repair."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pandas as pd
 import pytest
@@ -80,6 +80,146 @@ def test_stage_artifact_renders_once_and_restart_reuses_exact_file_id():
         sid, "confirmation", changed, render,
         chart_tf="15m", evidence={"owner": "native"}, kv_get=get, kv_set=set_)
     assert png3 is None and fid3 == "TG-FILE-EXACT" and len(renders) == 1
+
+
+def test_cross_stage_legacy_file_identity_is_refused_and_quarantined():
+    from bot import stage_artifacts as A
+
+    store = {}
+    get = lambda key, default=None: store.get(key, default)
+    set_ = lambda key, value: store.__setitem__(key, value)
+    sid = "NO-CROSS-STAGE-ADOPTION"
+
+    with pytest.raises(A.ArtifactConflict, match="cross-stage legacy import"):
+        A.register_existing_file_id(
+            sid, "confirmation", "TG-READY-FILE", source_stage="ready",
+            kv_get=get, kv_set=set_)
+    assert A.artifact_key(sid, "confirmation") not in store
+
+    # Same-stage legacy recovery remains explicit and auditable.
+    record = A.register_existing_file_id(
+        sid, "confirmation", "TG-CONFIRMATION-FILE",
+        source_stage="confirmation", provenance="same-stage migration",
+        kv_get=get, kv_set=set_)
+    assert record["source_stage"] == "confirmation"
+    assert record["file_id"] == "TG-CONFIRMATION-FILE"
+
+    # The one historical bad provenance may remain in storage for audit, but
+    # render_once must fail closed instead of reusing it for another delivery.
+    bad_sid = "QUARANTINE-OLD-READY-AS-CONFIRMATION"
+    store[A.artifact_key(bad_sid, "confirmation")] = {
+        "signal_id": bad_sid,
+        "stage": "confirmation",
+        "file_id": "TG-READY-FILE",
+        "provenance": "STRANDED_PRE_ARTIFACT_READY_SNAPSHOT",
+    }
+    with pytest.raises(A.ArtifactConflict, match="cross-stage artifact refused"):
+        A.render_once(
+            bad_sid, "confirmation", _frame(),
+            lambda frozen: b"must-not-render", chart_tf="15m",
+            evidence={}, kv_get=get, kv_set=set_)
+    with pytest.raises(A.ArtifactConflict, match="cross-stage artifact refused"):
+        A.record_delivery(
+            bad_sid, "confirmation", "new-destination", "-1009",
+            photo_message_id=91, text_message_id=92,
+            kv_get=get, kv_set=set_)
+
+
+def test_each_lifecycle_stage_renders_its_live_tape_once_including_hits():
+    from bot import stage_artifacts as A
+
+    store = {}
+    get = lambda key, default=None: store.get(key, default)
+    set_ = lambda key, value: store.__setitem__(key, value)
+    sid = "SEVEN-HOUR-STAGE-LAW-20261027"
+    geometry = {
+        "entry": 77.7573,
+        "sl": 79.06315714285715,
+        "targets": [76.88672857142856, 76.01615714285714, 75.1455857142857],
+        "pattern": "TLBREAK",
+    }
+    # READY -> confirmation advances by fourteen 30-minute candles (seven
+    # hours).  Every hit then advances again, while setup geometry stays fixed.
+    stages = [
+        ("alert", 8, 0),
+        ("ready", 9, 0),
+        ("confirmation", 23, 0),
+        ("tp1", 24, 1),
+        ("tp2", 25, 2),
+    ]
+    rendered = []
+    pngs = {}
+
+    A.clear_memory_cache()
+    for stage, bars, hit_index in stages:
+        frame = _frame("30min", bars, "2026-10-26T16:00:00Z")
+        expected_last = pd.Timestamp(frame["timestamp"].iloc[-1])
+
+        def renderer(frozen, owner=stage):
+            actual_last = pd.Timestamp(frozen["timestamp"].iloc[-1])
+            rendered.append((owner, actual_last, dict(geometry)))
+            return f"{owner}|{actual_last.isoformat()}".encode()
+
+        png, file_id, record = A.render_once(
+            sid, stage, frame, renderer, chart_tf="30m",
+            evidence={**geometry, "stage": stage, "hit_index": hit_index},
+            kv_get=get, kv_set=set_)
+        assert file_id == ""
+        assert record["frame_last_ts"] == expected_last.isoformat()
+        pngs[stage] = png
+        A.bind_file_id(sid, stage, f"TG-{stage.upper()}",
+                       kv_get=get, kv_set=set_)
+
+    assert [stage for stage, _, _ in rendered] == [s[0] for s in stages]
+    assert [stamp for _, stamp, _ in rendered] == [
+        pd.Timestamp(_frame("30min", bars, "2026-10-26T16:00:00Z")["timestamp"].iloc[-1])
+        for _, bars, _ in stages
+    ]
+    assert all(seen_geometry == geometry for _, _, seen_geometry in rendered)
+    assert len(set(pngs.values())) == len(stages)
+    assert get(A.artifact_key(sid, "ready"))["file_id"] == "TG-READY"
+    assert get(A.artifact_key(sid, "confirmation"))["file_id"] == "TG-CONFIRMATION"
+
+    # A later destination/retry sees newer candles but must reuse that stage's
+    # own Telegram identity and must never invoke a renderer again.
+    newest = _frame("30min", 30, "2026-10-26T16:00:00Z")
+    for stage, _, hit_index in stages:
+        png, file_id, _ = A.render_once(
+            sid, stage, newest,
+            lambda _f: (_ for _ in ()).throw(AssertionError("must not rerender")),
+            chart_tf="30m",
+            evidence={**geometry, "stage": stage, "hit_index": hit_index},
+            kv_get=get, kv_set=set_)
+        assert png is None
+        assert file_id == f"TG-{stage.upper()}"
+    assert len(rendered) == len(stages)
+
+
+def test_initial_alert_first_publication_keeps_full_live_frame(monkeypatch):
+    import bot.messages_v7 as M
+    from bot import stage_artifacts as A
+
+    cand = _candidate("ALERT-LIVE-TAPE", setup="TLBREAK", tf="15m",
+                      status="APPROACHING")
+    cand.metadata.update({
+        "source_candle_open_utc": "2026-10-20T00:30:00Z",
+        "chart_view_tf": "15m",
+    })
+    live_frame = _frame("15min", 10, "2026-10-20T00:00:00Z")
+    captured = []
+
+    def render_once(sid, stage, frame, renderer, **kwargs):
+        captured.append(frame.copy())
+        return renderer(frame), "", {}
+
+    monkeypatch.setattr(A, "render_once", render_once)
+    monkeypatch.setattr(M, "generate_chart", lambda frame, candidate, **kwargs: b"ALERT-LIVE")
+
+    chart, file_id = M._stage_chart(cand, "alert", live_frame)
+    assert chart == b"ALERT-LIVE" and file_id == ""
+    assert len(captured) == 1 and len(captured[0]) == len(live_frame)
+    assert pd.Timestamp(captured[0]["timestamp"].iloc[-1]) == pd.Timestamp(
+        live_frame["timestamp"].iloc[-1])
 
 
 def test_stage_delivery_receipt_is_idempotent_and_conflict_safe():
@@ -286,35 +426,114 @@ def test_transactional_outbox_rolls_back_with_market_transaction(lifecycle_db):
     assert [row["signal_id"] for row in pending()] == ["TX-ROLLBACK"]
 
 
-def test_stranded_preartifact_confirmation_uses_frozen_ready_file(monkeypatch):
+def test_seven_hour_delayed_confirmation_uses_live_tape_not_ready_file(monkeypatch):
     import bot.messages_v7 as M
+    from bot import stage_artifacts as A
 
-    cand = _candidate("HYPE-STYLE", setup="PINVAL", tf="15m")
-    cand.confirmed_at = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    cand = _candidate("HYPE-SEVEN-HOUR", setup="TLBREAK", tf="30m")
+    cand.symbol = "HYPEUSDT"
+    cand.direction = "SHORT"
+    cand.planned_entry = 77.7573
+    cand.sl = 79.06315714285715
+    cand.tp1 = 76.3643857142857
+    cand.tp2 = 75.1455857142857
+    cand.confirmed_at = "2026-10-26T21:15:13+00:00"
+    targets = [76.88672857142856, 76.01615714285714, 75.1455857142857]
     cand.metadata.update({
         "technical_confirmation_complete": True,
         "stage_b_sent": True,
+        "stage_b_at": "2026-10-26T20:45:48+00:00",
         "stage_b_file_id": "READY-FROZEN-FILE",
+        "source_candle_open_utc": "2026-10-26T20:00:00+00:00",
+        "fast_break_bar": "2026-10-26 20:45:00",
+        "chart_view_tf": "30m",
+        "target_ladder": {"targets": targets, "weights": [40, 30, 30],
+                          "hit_index": 0},
+        "confirmed_snapshot": {
+            "entry": cand.planned_entry, "sl": cand.sl,
+            "tp1": cand.tp1, "tp2": cand.tp2,
+            "targets": targets, "weights": [40, 30, 30],
+            "direction": "SHORT", "setup_code": "TLBREAK",
+            "trigger_timeframe": "30m",
+        },
     })
-    adopted = []
-    monkeypatch.setattr(M, "_stage_record", lambda sid, stage: {})
+    geometry_before = (cand.planned_entry, cand.sl, cand.tp1, cand.tp2,
+                       tuple(cand.metadata["target_ladder"]["targets"]))
 
-    def adopt(owner, stage, fid, **kwargs):
-        adopted.append((stage, fid, kwargs.get("provenance"), kwargs.get("evidence")))
-        return fid
+    # 20:45 READY publication -> 03:37 confirmation publication.  The live
+    # 30m tape available to the latter ends at 03:30, fourteen candles later.
+    live_frame = _frame("30min", 20, "2026-10-26T18:00:00Z")
+    assert pd.Timestamp(live_frame["timestamp"].iloc[-1]) == pd.Timestamp(
+        "2026-10-27T03:30:00Z")
+    rendered = []
 
-    monkeypatch.setattr(M, "_adopt_stage_file_id", adopt)
-    assert M._adopt_stranded_confirmation_snapshot(cand) == "READY-FROZEN-FILE"
-    assert adopted[0][0:3] == (
-        "confirmation", "READY-FROZEN-FILE", "STRANDED_PRE_ARTIFACT_READY_SNAPSHOT")
-    assert cand.metadata["confirmation_artifact_source"].startswith("STRANDED")
-    assert "بازسازی نشده" in cand.metadata["confirmation_artifact_disclosure"]
+    def render_once(sid, stage, frame, renderer, **kwargs):
+        rendered.append((sid, stage, frame.copy(), kwargs))
+        return renderer(frame), "", {"frame_last_ts": str(frame["timestamp"].iloc[-1])}
 
-    # Once a confirmation reservation exists, Stage-B may never replace it.
-    adopted.clear()
-    monkeypatch.setattr(M, "_stage_record", lambda sid, stage: {"sha256": "reserved"})
-    assert M._adopt_stranded_confirmation_snapshot(cand) == ""
-    assert adopted == []
+    monkeypatch.setattr(A, "render_once", render_once)
+    monkeypatch.setattr(
+        M, "generate_chart",
+        lambda frame, candidate, **kwargs: b"FRESH-LIVE-CONFIRMATION-PNG")
+
+    # This compatibility monkeypatch makes the old implementation fail the
+    # test by returning READY's identity.  The repaired implementation has no
+    # cross-stage adoption hook and therefore never calls it.
+    monkeypatch.setattr(
+        M, "_adopt_stranded_confirmation_snapshot",
+        lambda candidate: "READY-FROZEN-FILE", raising=False)
+
+    stage_identity = {"file_id": ""}
+    execution = []
+    journal = []
+    announce = []
+
+    def stage_file_id(sid, stage):
+        return stage_identity["file_id"] if stage == "confirmation" else ""
+
+    def post(owner, stage, role, chart, text, chat, **kwargs):
+        execution.append((stage, role, chart, kwargs.get("file_id")))
+        if chart:
+            stage_identity["file_id"] = "TG-LIVE-CONFIRMATION-FILE"
+        return 101, 102
+
+    def mirror(code, kind, text, chart=None, **kwargs):
+        journal.append((kind, chart, kwargs.get("file_id"), kwargs.get("stage")))
+        return 201
+
+    def publish_announce(candidate, chart, *, file_id=""):
+        announce.append((chart, file_id))
+        return 301
+
+    monkeypatch.setattr(M, "CHAT_ID_EXECUTION", "execution")
+    monkeypatch.setattr(M, "CHAT_ID_ADMIN", "admin")
+    monkeypatch.setattr(M, "CHAT_ID_EDUCATION", "education")
+    monkeypatch.setattr(M, "CHAT_ID_VIVA_SIGNALS", "journal")
+    monkeypatch.setattr(M, "_stage_file_id", stage_file_id)
+    monkeypatch.setattr(M, "_post_stage_chart_then_text", post)
+    monkeypatch.setattr(M, "_sig_mirror", mirror)
+    monkeypatch.setattr(M, "_setup_announce_channel", lambda setup: "tlbreak")
+    monkeypatch.setattr(M, "tf_channel_publish_confirmed", publish_announce)
+    monkeypatch.setattr(M, "_confirmed_chart_caption", lambda c: "confirmed")
+    monkeypatch.setattr(M, "_setup_chain_get", lambda c: {})
+    monkeypatch.setattr(M, "_setup_chain_set", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_telegram_message_link", lambda *a, **k: "")
+
+    assert M.send_confirmed(cand, live_frame) is True
+    assert len(rendered) == 1
+    frozen = rendered[0][2]
+    assert len(frozen) == len(live_frame)
+    assert pd.Timestamp(frozen["timestamp"].iloc[-1]) == pd.Timestamp(
+        "2026-10-27T03:30:00Z")
+    assert execution == [
+        ("confirmation", "execution", b"FRESH-LIVE-CONFIRMATION-PNG", "")]
+    assert journal == [
+        ("confirmed", None, "TG-LIVE-CONFIRMATION-FILE", "confirmation")]
+    assert announce == [(None, "TG-LIVE-CONFIRMATION-FILE")]
+    assert "READY-FROZEN-FILE" not in repr((execution, journal, announce))
+    geometry_after = (cand.planned_entry, cand.sl, cand.tp1, cand.tp2,
+                      tuple(cand.metadata["target_ladder"]["targets"]))
+    assert geometry_after == geometry_before
 
 
 def test_confirmed_publication_transaction_survives_candidate_restart(tmp_path, monkeypatch):

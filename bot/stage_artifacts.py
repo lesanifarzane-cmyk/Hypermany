@@ -22,6 +22,12 @@ from typing import Callable, Optional, Tuple
 import pandas as pd
 
 _PREFIX = "lifecycle_artifact:"
+# One historical recovery path copied READY's Telegram file into confirmation.
+# Such a record is evidence of a cross-stage artifact, not a valid reservation;
+# it may remain stored for audit, but no publication path may reuse it again.
+_CROSS_STAGE_PROVENANCE = frozenset({
+    "STRANDED_PRE_ARTIFACT_READY_SNAPSHOT",
+})
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 _BYTES: dict[str, bytes] = {}
@@ -81,6 +87,11 @@ def _set(key: str, value: dict, kv_set=None) -> None:
 
 def get_artifact(signal_id: str, stage: str, kv_get=None) -> dict:
     return _get(artifact_key(signal_id, stage), kv_get=kv_get)
+
+
+def is_cross_stage_artifact(record: dict) -> bool:
+    """True only for an audited record known to originate in another stage."""
+    return str((record or {}).get("provenance") or "") in _CROSS_STAGE_PROVENANCE
 
 
 def _frame_stamp(frame) -> str:
@@ -166,6 +177,9 @@ def render_once(signal_id: str, stage: str, frame,
     key = artifact_key(sid, stage_name)
     with _lock(key):
         record = _get(key, kv_get=kv_get)
+        if is_cross_stage_artifact(record):
+            raise ArtifactConflict(
+                f"cross-stage artifact refused for {sid}/{stage_name}")
         file_id = str(record.get("file_id") or "")
         if file_id:
             return None, file_id, record
@@ -253,6 +267,9 @@ def bind_file_id(signal_id: str, stage: str, file_id: str,
     key = artifact_key(sid, stage)
     with _lock(key):
         record = _get(key, kv_get=kv_get)
+        if is_cross_stage_artifact(record):
+            raise ArtifactConflict(
+                f"cross-stage artifact refused for {sid}/{canonical_stage(stage)}")
         old = str(record.get("file_id") or "")
         if old and old != fid:
             raise ArtifactConflict(
@@ -273,27 +290,38 @@ def bind_file_id(signal_id: str, stage: str, file_id: str,
 
 
 def register_existing_file_id(signal_id: str, stage: str, file_id: str,
-                              *, provenance: str = "legacy",
+                              *, source_stage: str = "",
+                              provenance: str = "legacy",
                               evidence=None, kv_get=None, kv_set=None) -> dict:
-    """Adopt a legacy Telegram artifact with explicit, auditable provenance."""
+    """Import only a legacy artifact proven to belong to this same stage."""
     sid, fid = str(signal_id or ""), str(file_id or "")
     if not sid or not fid:
         return {}
-    key = artifact_key(sid, stage)
+    stage_name = canonical_stage(stage)
+    source_name = canonical_stage(source_stage) if source_stage else ""
+    if not source_name or source_name != stage_name:
+        raise ArtifactConflict(
+            f"cross-stage legacy import refused for {sid}: "
+            f"{source_name or 'unknown'} -> {stage_name}")
+    key = artifact_key(sid, stage_name)
     with _lock(key):
         record = _get(key, kv_get=kv_get)
+        if is_cross_stage_artifact(record):
+            raise ArtifactConflict(
+                f"cross-stage artifact refused for {sid}/{stage_name}")
         old = str(record.get("file_id") or "")
         if old and old != fid:
             raise ArtifactConflict(
-                f"file_id replacement refused for {sid}/{canonical_stage(stage)}")
+                f"file_id replacement refused for {sid}/{stage_name}")
         evidence_sha = _stable_hash(evidence or {})
         old_evidence = str(record.get("evidence_sha256") or "")
         if old_evidence and old_evidence != evidence_sha:
             raise ArtifactConflict(
-                f"legacy evidence mismatch for {sid}/{canonical_stage(stage)}")
+                f"legacy evidence mismatch for {sid}/{stage_name}")
         record.update({
             "signal_id": sid,
-            "stage": canonical_stage(stage),
+            "stage": stage_name,
+            "source_stage": source_name,
             "file_id": fid,
             "evidence_sha256": old_evidence or evidence_sha,
             "status": "UPLOADED",
@@ -333,6 +361,9 @@ def record_delivery(signal_id: str, stage: str, role: str, chat_id: str,
     dkey = _delivery_key(role, chat)
     with _lock(key):
         record = _get(key, kv_get=kv_get)
+        if is_cross_stage_artifact(record):
+            raise ArtifactConflict(
+                f"cross-stage artifact refused for {sid}/{canonical_stage(stage)}")
         deliveries = dict(record.get("deliveries") or {})
         old = dict(deliveries.get(dkey) or {})
         if old:
