@@ -82,6 +82,19 @@ def _reset_active_cache() -> None:
         _ACTIVE_CACHE_ROWS = None
 
 
+def _candidate_needs_publication(candidate: SignalCandidate) -> bool:
+    """Confirmed rows remain active only while their Telegram owner is unresolved."""
+    if str(getattr(candidate, "status", "") or "").upper() != "CONFIRMED":
+        return False
+    md = dict(getattr(candidate, "metadata", {}) or {})
+    if not md.get("technical_confirmation_complete"):
+        return False
+    if not md.get("confirmation_sent"):
+        return True
+    return bool(md.get("confirmation_photo_pending")
+                and not md.get("confirmation_chart_sent"))
+
+
 def _cache_candidate(candidate: SignalCandidate, payload: str) -> None:
     """Write through only when this namespace already has a complete snapshot."""
     global _ACTIVE_CACHE_ROWS
@@ -89,7 +102,8 @@ def _cache_candidate(candidate: SignalCandidate, payload: str) -> None:
     with _ACTIVE_CACHE_LOCK:
         if _ACTIVE_CACHE_ROWS is None or _ACTIVE_CACHE_NAMESPACE != namespace:
             return
-        active = str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+        active = (str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+                  or _candidate_needs_publication(candidate))
         # Keep an expired-but-not-yet-settled row for one monitor tick.  The old
         # expiry filter hid it from monitor_candidates(), making the explicit
         # EXPIRED transition and Telegram cleanup branch unreachable.
@@ -621,6 +635,24 @@ def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -
     _cache_candidate(candidate, payload)
 
 
+def get_candidate(signal_id: str) -> Optional[SignalCandidate]:
+    """Load one exact candidate, including confirmed lifecycle geometry."""
+    sid = str(signal_id or "")
+    if not sid:
+        return None
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT payload FROM signal_candidates WHERE signal_id=? LIMIT 1",
+            (sid,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return SignalCandidate.from_json(row["payload"])
+    except Exception:
+        return None
+
+
 def get_active_candidates() -> List[SignalCandidate]:
     """Return active chains without re-downloading their 30 KB payloads.
 
@@ -640,13 +672,16 @@ def get_active_candidates() -> List[SignalCandidate]:
         )
         if refresh:
             with _connection() as conn:
+                recovery_cutoff = (datetime.now(timezone.utc) - timedelta(
+                    hours=max(24, CONFIRMED_RETENTION_HOURS))).isoformat(timespec="seconds")
                 rows = conn.execute(
                     """
                     SELECT signal_id, created_at, payload FROM signal_candidates
                     WHERE status IN ('EDUCATIONAL', 'APPROACHING')
+                       OR (status='CONFIRMED' AND updated_at>=?)
                     ORDER BY created_at
                     """,
-                    (),
+                    (recovery_cutoff,),
                 ).fetchall()
             _ACTIVE_CACHE_NAMESPACE = namespace
             _ACTIVE_CACHE_LOADED_AT = now_mono
@@ -660,7 +695,8 @@ def get_active_candidates() -> List[SignalCandidate]:
     candidates = [SignalCandidate.from_json(payload) for payload in payloads]
     return [
         candidate for candidate in candidates
-        if str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+        if (str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+            or _candidate_needs_publication(candidate))
     ]
 
 

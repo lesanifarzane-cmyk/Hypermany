@@ -61,7 +61,8 @@ def test_legacy_touches_rank_without_live():
                                    _line(110, 199, 1, 0.01, 1.0)]),
              _pat("TRENDLINE", [_line(97, 199, 6, 0.01, 1.0)])]
     _kept = albrox_select_patterns(_pats, 199)
-    assert [str(p.get("type")) for p in _kept] == ["TRENDLINE", "WEDGE_FALLING"]
+    # A complete recent two-edge shape outranks an older loose trendline.
+    assert [str(p.get("type")) for p in _kept] == ["WEDGE_FALLING", "TRENDLINE"]
 
 
 # ── licence direction lane + dupe hygiene ──────────────────────────────
@@ -558,18 +559,22 @@ def test_r99q9_spot_is_its_own_lane():
     assert "TIER_SPOT_DEEP_MINUTES" in _txt          # spot keeps its own cadence
 
 
-def test_r99q9_both_edges_lines_speak_the_render_contract():
-    """The both-edges guarantee must hand the painter {"ts","price"} points
-    (a raw pivot dict has no "ts" → the painter raised DateParseError 'None'
-    and the whole chart died — the webapp demo's 404)."""
-    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    _mv = open(os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert "_as_render_line" in _mv
-    assert '_d["points"] = _pts' in _mv
-    # the painter itself must never trust a stamp blindly
-    assert 'q.get("ts") or q.get("timestamp")' in _mv
-    _ind = open(os.path.join(_root, "analysis", "indicators.py"), encoding="utf-8").read()
-    assert "def _ts_at(" in _ind and "_ts_at(df, i)" in _ind
+def test_r99q9_detector_anchors_are_canonicalized_without_healing():
+    """Explicit native indices may resolve to timestamps; an anchor with no
+    timestamp and no detector-owned index is rejected, never painter-healed.
+    """
+    import pandas as pd
+    from analysis.render_kit import _canonicalize_pattern_anchors
+    frame = pd.DataFrame({"timestamp": pd.date_range("2026-10-01", periods=8,
+                                                       freq="15min")})
+    good = {"type": "TRENDLINE", "lines": [{"side": "HIGH", "points": [
+        {"index": 1, "price": 10.0}, {"index": 6, "price": 11.0}]}]}
+    out = _canonicalize_pattern_anchors([good], frame)
+    assert len(out) == 1
+    assert all(p.get("ts") for p in out[0]["lines"][0]["points"])
+    bad = {"type": "TRENDLINE", "lines": [{"side": "HIGH", "points": [
+        {"price": 10.0}, {"price": 11.0}]}]}
+    assert _canonicalize_pattern_anchors([bad], frame) == []
 
 
 def test_r99q12_spot_zoom_floor_125():
@@ -1060,12 +1065,12 @@ def test_r99q14_pinval_chains_get_their_validated_edges():
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
     assert 'or (_has_edges9 and not _is_spot)' in _src
     assert "def _covered9" in _src
-    # R99q17: the dedupe now takes the 60-bar witness too (his ETH 15M PINVAL
-    # painted the SAME upper trendline twice, 0.6 % apart — a one-bar
-    # coincidence test could not see it) and the refit shell yields to it.
+    # Dedupe takes the 60-bar witness too.  No renderer-side shell/refit is
+    # allowed to compete with this detector-owned edge.
     assert "_covered9(key, _y_now9, _y_prev9)" in _src
     assert "0.02 * float(frame[\"close\"].iloc[-1])" in _src
-    assert "if _covered9(_ky9, _y61):" in _src
+    assert "_y61" not in _src
+    assert "len(_fits9) < 2" not in _src
 
 
 # ── R99q15 (his 10-16 four questions) ───────────────────────────────────────
@@ -1291,6 +1296,8 @@ def test_r99q17_edge_identity_law_no_duplicated_trendline():
     assert "_tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame[\"close\"].iloc[-1]))" in _src
     assert "if _covered9(key, _y_now9, _y_prev9):" in _src
     assert "_y_prev9 = (10 ** (slope * max(0, count - 60) + intercept))" in _src
-    # and a duplicated REFIT shell is skipped and painted faint when kept
-    assert "if _covered9(_ky9, _y61):" in _src
+    # A headless immutable edge may be demoted to context, but no synthetic
+    # REFIT partner is generated in the renderer.
     assert "_lw9, _al9 = 1.15, 0.5" in _src
+    assert "_y61" not in _src
+    assert "len(_fits9) < 2" not in _src

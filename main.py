@@ -1199,7 +1199,7 @@ def _spot_hit_pass(bundles: dict) -> int:
         # scope — every spot TP-hit that won a journey slot died on a NameError
         # swallowed by the `except Exception` below, so the hit message was
         # silently dropped. Bound here, once, for the whole pass.
-        from bot.messages_v7 import send_spot_hit as _ssh15, generate_chart as _gc15
+        from bot.messages_v7 import send_spot_hit as _ssh15, _stage_chart as _sc15
         from database.bot_kv import get_json as _g15
         import time as _t15
         _open = _spo()
@@ -1223,12 +1223,18 @@ def _spot_hit_pass(bundles: dict) -> int:
                           f"|{str(_pos.get('tf') or '').upper()}")
                 _m15 = dict(_g15(_key15, {}) or {})
                 _slot15 = _js15(_m15, f"h{int(_hit15.get('index') or 1)}", _t15.time())
-                _chart15 = None
-                if _slot15:
-                    _cand15 = _shc(_pos)
-                    if _cand15 is not None:
-                        _chart15 = _gc15(_frame, _cand15, confirmed=True)
-                _mid15 = _ssh15(_pos, _hit15, chart=_chart15, slot=str(_slot15 or ""))
+                _chart15, _file15 = None, ""
+                _cand15 = _shc(_pos)
+                if _cand15 is not None:
+                    _chart15, _file15 = _sc15(
+                        _cand15, str(_hit15.get("kind") or "tp1"),
+                        _frame, confirmed=True)
+                if not _chart15 and not _file15:
+                    print(f"spot hit artifact blocked {_code}/{_hit15.get('kind')}")
+                    continue
+                _mid15 = _ssh15(
+                    _pos, _hit15, chart=_chart15, file_id=_file15,
+                    slot=str(_slot15 or ""))
                 if _mid15:
                     _pos_after = _spc(_code, str(_hit15.get("kind") or ""), int(_mid15))
                     posted += 1
@@ -1368,7 +1374,7 @@ def run_spot_scan() -> Dict[str, int]:
         return stats
     try:
         from analysis.spot_engine import spot_signals_for, SPOT_TRIGGERS
-        from bot.messages_v7 import (CHAT_ID_SPOT, generate_chart,
+        from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
     except Exception as exc:
@@ -1662,11 +1668,12 @@ def run_spot_scan() -> Dict[str, int]:
             _bundle_for_chart = bundles.get(cand.symbol.upper())
             frame = (_bundle_for_chart.get(cand.trigger_timeframe)
                      if _bundle_for_chart is not None else None)
-            chart = generate_chart(frame, cand, confirmed=True) if frame is not None else None
-            if not chart:
+            chart, file_id = (_stage_chart(cand, "confirmation", frame, confirmed=True)
+                              if frame is not None else (None, ""))
+            if not chart and not file_id:
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
-            if chart:
+            if chart or file_id:
                 # r57 (Viva: «آپدیتهای شکست و تایید به اولین هشدار ریپلای
                 # بشه، بعدی با قبلی و همینجوری»): the spot confirm QUOTES its
                 # own first ladder warning; the returned mid becomes the
@@ -1675,7 +1682,8 @@ def run_spot_scan() -> Dict[str, int]:
                     cand.symbol, cand.trigger_timeframe,
                     str((cand.metadata or {}).get("pattern_type") or ""))
                 _pub_mid = tf_channel_publish_confirmed(
-                    cand, chart=chart, chat_override=CHAT_ID_SPOT,
+                    cand, chart=chart, file_id=file_id,
+                    chat_override=CHAT_ID_SPOT,
                     reply_to=int(_alert_kv.get("mid") or 0))
                 if _pub_mid:
                     stats["published"] += 1
@@ -1716,7 +1724,7 @@ def run_spot_scan() -> Dict[str, int]:
                     stats["last_error"] = f"publish returned 0 {cand.symbol} code={str((cand.metadata or {}).get('public_code') or cand.signal_id)[:28]}"
                     # round 16: a SEND FAILURE does not close the ladder for
                     # its shape (only a real publish does, via the stamp)
-            if not chart:
+            if not chart and not file_id:
                 # chart_fail: nothing was sent — keep the alert ladder warm
                 pass
         except Exception as exc:
@@ -1792,25 +1800,34 @@ def run_spot_scan() -> Dict[str, int]:
                         _jm73[f"{_slot73}p"] = _now73
                         _sj73(_ckey73, _jm73)
                         aitem["_journey_slot"] = _slot73
+                        aitem["_artifact_signal_id"] = str(
+                            _jm73.get("code") or getattr(cand, "signal_id", ""))
                 except Exception as _je73:
                     print(f"spot journey claim skipped ({_je73})")
                     _slot73 = None
                 if _slot73 is None:
                     stats["journey_skip"] = stats.get("journey_skip", 0) + 1
                     continue
-                chart = None
+                chart, file_id = None, ""
                 if _slot73 is not None:
                     _bundle_for_alert = bundles.get(cand.symbol.upper())
                     frame = (_bundle_for_alert.get(cand.trigger_timeframe)
                              if _bundle_for_alert is not None else None)
-                    chart = (generate_chart(frame, cand, confirmed=False)
-                             if frame is not None else None)
-                if chart is None:
+                    if frame is not None:
+                        cand.signal_id = str(aitem.get("_artifact_signal_id")
+                                             or cand.signal_id)
+                        chart, file_id = _stage_chart(
+                            cand, f"spot_{str(_slot73).lower()}", frame,
+                            confirmed=False)
+                if chart is None and not file_id:
                     # journey slots are charted — a failed render burns
                     # nothing (the pending claim expires in 10 min).
                     stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                     continue
-                if _send_spot_alert(aitem, chart):
+                if _send_spot_alert(
+                        aitem, chart, file_id=file_id,
+                        signal_id=str(aitem.get("_artifact_signal_id") or cand.signal_id),
+                        artifact_stage=f"spot_{str(_slot73).lower()}"):
                     spot_alert_commit(aitem)      # marker only AFTER the send
                     spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
                     stats["alerts"] = stats.get("alerts", 0) + 1
@@ -2598,7 +2615,15 @@ def monitor_candidates() -> Dict[str, int]:
     # forever.  No market price is required to know a deadline has passed.
     monitorable = []
     for candidate in candidates:
-        if not is_expired(candidate):
+        _md_pub = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        _awaiting_owner = bool(
+            _md_pub.get("technical_confirmation_complete")
+            and not _md_pub.get("confirmation_sent"))
+        # A technically confirmed setup is an unresolved publication
+        # transaction, not an expirable pre-entry watch.  HYPE was stranded
+        # because status=CONFIRMED fell out of the active query and then expiry
+        # could retire it before any owner receipt existed.
+        if _awaiting_owner or not is_expired(candidate):
             monitorable.append(candidate)
             continue
         candidate.status = "EXPIRED"
@@ -2646,10 +2671,7 @@ def monitor_candidates() -> Dict[str, int]:
                         break
         publication_in_progress = bool(
             candidate.metadata.get("technical_confirmation_complete")
-            and (
-                candidate.metadata.get("confirmation_chart_sent")
-                or candidate.metadata.get("confirmation_message_sent")
-            )
+            and not candidate.metadata.get("confirmation_sent")
         )
         # Once one Confirmed component is public, finish the exact same
         # confirmation even if market data is temporarily unavailable.
@@ -2855,7 +2877,8 @@ def monitor_candidates() -> Dict[str, int]:
                                 'TLBREAK_OWN_ENGINE_ENABLED'),
                 }
                 _r99i = _r99i_table.get(_code99)
-                if _r99i and str(os.getenv(_r99i[2], '1') or '1').strip() != '0':
+                if (_r99i and not _retry_pub_1012
+                        and str(os.getenv(_r99i[2], '1') or '1').strip() != '0'):
                     import importlib as _il99
                     _fn99 = getattr(_il99.import_module(_r99i[0]), _r99i[1])
                     try:
@@ -3007,10 +3030,12 @@ def monitor_candidates() -> Dict[str, int]:
                 # points; an (almost) identical re-fire is cancelled silently.
                 try:
                     from database.repository_v7 import recent_geometry_duplicate
-                    if not candidate.metadata.get("persistence_staged") and recent_geometry_duplicate(
-                            candidate.symbol, candidate.direction,
-                            candidate.planned_entry or candidate.entry_zone_bottom,
-                            candidate.sl, candidate.tp1):
+                    if (not _retry_pub_1012
+                            and not candidate.metadata.get("persistence_staged")
+                            and recent_geometry_duplicate(
+                                candidate.symbol, candidate.direction,
+                                candidate.planned_entry or candidate.entry_zone_bottom,
+                                candidate.sl, candidate.tp1)):
                         stats["suppressed_geo_dup"] = stats.get("suppressed_geo_dup", 0) + 1
                         # HOT-2 (audit 09-15): `_t()` only exists inside
                         # run_discovery_scan; the NameError here killed the
@@ -3055,7 +3080,10 @@ def monitor_candidates() -> Dict[str, int]:
                         f"قیمت زنده در لحظهٔ تأیید {float(current_price):.8g} در برابر ورود "
                         f"{float(candidate.planned_entry):.8g} ({_pct3:.2f}٪ فاصله) — "
                         "فاصله فقط گزارش می‌شود؛ تأیید و نردبان سرجای خودشان می‌مانند.")
-                _stale_conf = _confirmation_stale_minutes(candidate, closed)
+                # Publication retries own the already-frozen confirmation
+                # evidence; elapsed wall time must not reclassify or erase it.
+                _stale_conf = (None if _retry_pub_1012
+                               else _confirmation_stale_minutes(candidate, closed))
                 if _stale_conf is not None and candidate.metadata.get("stale_stamp_broken"):
                     # F5 fail-closed: the stamp existed but was unreadable —
                     # say exactly that (never print the 1e9 sentinel as minutes).
@@ -3210,63 +3238,134 @@ _CANDIDATE_MONITOR_LOCK = threading.Lock()
 
 
 def _publish_trade_events(events) -> int:
-    """Serialize lifecycle publication so ticker and candle monitors cannot race."""
-    for event in events:
+    """Publish lifecycle events from a durable, idempotent retry outbox."""
+    incoming = list(events or [])
+    try:
+        from bot.publication_outbox import (acknowledge, enqueue, event_id,
+                                            fail, is_durable_event)
+        pending = enqueue(incoming)
+    except Exception as exc:
+        print(f"Lifecycle outbox degraded: {exc}")
+        pending = [event for event in incoming
+                   if str(event.get("event") or "").startswith("TP")
+                   or str(event.get("event") or "") in {"STOP", "TRAIL_STOP", "CLOSED"}]
+        acknowledge = lambda _event: None
+        fail = lambda _event, _error="": None
+        event_id = lambda event: (str(event.get("signal_id") or ""),
+                                  str(event.get("event") or ""))
+        is_durable_event = lambda event: event in pending
+
+    # Non-durable notes still run once from this cycle; durable events come from
+    # the outbox (which already includes the incoming batch).  Group each signal
+    # in strict lifecycle order so TP/STOP owners always exist before CLOSED.
+    def _lifecycle_rank(event):
         kind = str(event.get("event") or "")
-        try:
-            _release_terminal_spot_event(event)
-        except Exception:
-            pass
         if kind.startswith("TP"):
-            pro_tp_mid = send_ladder_event(event)
-            if pro_tp_mid:
+            try:
+                return int(kind[2:] or 0)
+            except Exception:
+                return 10
+        if kind in {"TRAIL_STOP", "STOP"}:
+            return 80
+        if kind == "CLOSED":
+            return 90
+        return 50
+
+    work = sorted(list(pending), key=lambda event: (
+        str(event.get("signal_id") or ""), _lifecycle_rank(event),
+        str((event.get("_outbox") or {}).get("created_at") or "")))
+    durable_ids = {event_id(event) for event in work}
+    work.extend(event for event in incoming if event_id(event) not in durable_ids)
+    published = 0
+    blocked_signals = {}
+    for event in work:
+        kind = str(event.get("event") or "")
+        sid = str(event.get("signal_id") or "")
+        durable = bool(is_durable_event(event))
+        success = False
+        error = ""
+        if durable and sid in blocked_signals:
+            error = f"predecessor pending: {blocked_signals[sid]}"
+            try:
+                fail(event, error)
+            except Exception:
+                pass
+            continue
+        try:
+            if kind.startswith("TP"):
+                pro_tp_mid = int(send_ladder_event(event) or 0)
+                if not pro_tp_mid:
+                    raise RuntimeError("main TP stage package incomplete")
                 canonical_mid = record_telegram_event(
-                    event["signal_id"], str(event.get("event") or "TP"),
-                    str(CHAT_ID_EXECUTION or ""), int(pro_tp_mid),
+                    event["signal_id"], kind or "TP",
+                    str(CHAT_ID_EXECUTION or ""), pro_tp_mid,
                 )
-                # Use the stored first receipt, not the last same-symbol post.
-                event["pro_event_message_id"] = canonical_mid or int(pro_tp_mid)
-                set_last_tp_message_id(event["signal_id"], event["pro_event_message_id"])
-                if event.get("event") == "TP1":
-                    set_first_tp_message_id(event["signal_id"], event["pro_event_message_id"])
+                event["pro_event_message_id"] = canonical_mid or pro_tp_mid
+                set_last_tp_message_id(event["signal_id"],
+                                       event["pro_event_message_id"])
+                if kind == "TP1":
+                    set_first_tp_message_id(event["signal_id"],
+                                            event["pro_event_message_id"])
                     event["first_tp_message_id"] = event["pro_event_message_id"]
-            res_mid = send_tp1_event(event)  # Win Rate mirror, links to this TP receipt
-            if res_mid and pro_tp_mid:
-                # Viva 2026-09-14: main ↔ win-rate link is TWO-WAY via the
-                # unique code so the chain walks from either channel.
-                attach_results_link(int(pro_tp_mid), int(res_mid))
-        elif kind in {"TRAIL_STOP", "STOP"}:
-            lifecycle_mid = send_ladder_event(event)
-            if lifecycle_mid:
-                # Keep the protected-exit/stop receipt attached to this exact
-                # position too. Final WIN anchors to the last TP reached; the
-                # final result now anchors to the STOP-HIT message itself and
-                # the stop receipt is mirrored into the win-rate channel,
-                # two-way linked (link-chain law).
+                results_mid = int(send_tp1_event(event) or 0)
+                if not results_mid:
+                    raise RuntimeError("results TP stage package incomplete")
+                attach_results_link(pro_tp_mid, results_mid)
+                success = True
+            elif kind in {"TRAIL_STOP", "STOP"}:
+                lifecycle_mid = int(send_ladder_event(event) or 0)
+                if not lifecycle_mid:
+                    raise RuntimeError("main stop stage package incomplete")
                 record_telegram_event(
                     event["signal_id"], kind,
-                    str(CHAT_ID_EXECUTION or ""), int(lifecycle_mid),
+                    str(CHAT_ID_EXECUTION or ""), lifecycle_mid,
                 )
-                res_mid = send_stop_event_to_results(event, int(lifecycle_mid))
-                if res_mid:
-                    attach_results_link(int(lifecycle_mid), int(res_mid))
-        elif kind in {"PROFIT_FLOOR", "EXIT_WARNING"}:
-            # Viva 09-19: short trailing lifecycle notes (main + journal
-            # mirror, no chart) — never spam per-candle micro-moves.
-            send_trailing_note(event)
-        elif kind == "REENTRY_SIGNAL":
-            # Viva 09-20 (round 9): the pullback after a protected exit is a
-            # fresh entry on the same code (banked TP1 stays locked).
-            send_reentry_note(event)
-        elif kind == "NO_FILL":
-            send_no_fill_event(event)
-        elif kind == "CLOSED":
-            close_mid = send_trade_close_event(event)
-            res_mid = send_trade_result(event)
-            if close_mid and res_mid:
-                attach_results_link(int(close_mid), int(res_mid))
-    return len(events)
+                results_mid = int(send_stop_event_to_results(event,
+                                                             lifecycle_mid) or 0)
+                if not results_mid:
+                    raise RuntimeError("results stop stage package incomplete")
+                attach_results_link(lifecycle_mid, results_mid)
+                success = True
+            elif kind in {"PROFIT_FLOOR", "EXIT_WARNING"}:
+                success = bool(send_trailing_note(event))
+            elif kind == "REENTRY_SIGNAL":
+                success = bool(send_reentry_note(event))
+            elif kind == "NO_FILL":
+                success = bool(send_no_fill_event(event))
+            elif kind == "CLOSED":
+                close_mid = int(send_trade_close_event(event) or 0)
+                if not close_mid:
+                    raise RuntimeError("main final stage package incomplete")
+                results_mid = int(send_trade_result(event) or 0)
+                if not results_mid:
+                    raise RuntimeError("results final stage package incomplete")
+                attach_results_link(close_mid, results_mid)
+                success = True
+            else:
+                success = True
+        except Exception as exc:
+            error = str(exc)
+            print(f"Lifecycle publication pending {event_id(event)}: {exc}")
+            success = False
 
+        if durable:
+            try:
+                if success:
+                    acknowledge(event)
+                else:
+                    fail(event, error or "required destination incomplete")
+            except Exception as exc:
+                print(f"Lifecycle outbox receipt warning {event_id(event)}: {exc}")
+                success = False
+        if durable and not success and sid:
+            blocked_signals[sid] = kind or "UNKNOWN"
+        if success:
+            try:
+                _release_terminal_spot_event(event)
+            except Exception:
+                pass
+            published += 1
+    return published
 
 def _release_terminal_spot_event(event: dict) -> None:
     """Retire a Spot chart's exact geometry and free its TF after final TP/stop."""
@@ -3405,7 +3504,7 @@ def _spot_urgent_recheck() -> int:
                                           scan_spot_tohom_confirms, spot_confirm_tf,
                                           spot_tohom_tf, build_spot_candidate,
                                           SPOT_TRIGGERS)
-        from bot.messages_v7 import (CHAT_ID_SPOT, generate_chart,
+        from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
         published = 0
@@ -3476,15 +3575,17 @@ def _spot_urgent_recheck() -> int:
                     if _spot_tf_position_open(_uc58.symbol, _uc58.trigger_timeframe):
                         continue   # 10-11: one position per (symbol, TF)
                     _frame58 = bundle.get(_uc58.trigger_timeframe)
-                    chart = (generate_chart(_frame58, _uc58, confirmed=True)
-                             if _frame58 is not None else None)
-                    if not chart:
+                    chart, file_id = (_stage_chart(
+                        _uc58, "confirmation", _frame58, confirmed=True)
+                        if _frame58 is not None else (None, ""))
+                    if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
                         _uc58.symbol, _uc58.trigger_timeframe,
                         str((_uc58.metadata or {}).get("pattern_type") or ""))
                     mid = tf_channel_publish_confirmed(
-                        _uc58, chart=chart, chat_override=CHAT_ID_SPOT,
+                        _uc58, chart=chart, file_id=file_id,
+                        chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
@@ -3535,15 +3636,17 @@ def _spot_urgent_recheck() -> int:
                     if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe):
                         continue   # 10-11: one position per (symbol, TF)
                     frame = bundle.get(cand.trigger_timeframe)
-                    chart = (generate_chart(frame, cand, confirmed=True)
-                             if frame is not None else None)
-                    if not chart:
+                    chart, file_id = (_stage_chart(
+                        cand, "confirmation", frame, confirmed=True)
+                        if frame is not None else (None, ""))
+                    if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
                         cand.symbol, cand.trigger_timeframe,
                         str((cand.metadata or {}).get("pattern_type") or ""))
                     mid = tf_channel_publish_confirmed(
-                        cand, chart=chart, chat_override=CHAT_ID_SPOT,
+                        cand, chart=chart, file_id=file_id,
+                        chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)

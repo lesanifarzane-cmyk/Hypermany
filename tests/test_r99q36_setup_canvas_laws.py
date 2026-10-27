@@ -272,23 +272,30 @@ def test_same_id_same_geometry_through_every_path(monkeypatch):
     assert seen[0] == seen[1] == seen[2], seen
 
 
-# ── 12) the alert's snapshot freezes what the alert DREW ──────────────────
-# «هشدار ابتدایی پترن درست اسنپ‌شات بشه» — the lock stamps before the painter
-# decides which shapes survive, so a chain could freeze a set the first card
-# never showed and every later card painted something else.
-def test_the_snapshot_is_written_from_the_drawn_set():
+# ── 12) alert-time detector geometry is the immutable snapshot ─────────────
+def test_post_paint_restamp_api_is_retired():
     from analysis.snapshot_lock import restamp_render_geometry
     md = {"render_patterns": [{"type": "CHANNEL_ASCENDING"}], "render_zones": []}
     cand = type("C", (), {"signal_id": "RS1", "metadata": md})()
     store = {}
-    assert restamp_render_geometry(cand, kv_set=lambda k, v: store.__setitem__(k, v))
-    assert store["render_identity:RS1"]["render_patterns"][0]["type"] == "CHANNEL_ASCENDING"
-    assert store["render_identity:RS1"]["drawn_set"] is True
+    assert restamp_render_geometry(cand,
+                                   kv_set=lambda k, v: store.__setitem__(k, v)) is False
+    assert store == {}
 
 
-def test_the_restore_never_drops_a_frozen_pattern():
+def test_the_restore_preserves_the_exact_frozen_pattern():
+    from analysis.snapshot_lock import lock_render_geometry, snapshot_key
+    frozen = [{"type": "CHANNEL_ASCENDING", "lines": [{"points": [
+        {"index": 2, "price": 10.0}, {"index": 8, "price": 11.0}]}]}]
+    store = {snapshot_key("RS2"): {
+        "snapshot_version": 1, "geom_law": "IMMUTABLE-1",
+        "render_patterns": frozen, "render_zones": []}}
+    md = {"render_patterns": [{"type": "WEDGE_FALLING"}]}
+    cand = type("C", (), {"signal_id": "RS2", "metadata": md})()
+    assert lock_render_geometry(cand, kv_get=lambda k: store.get(k),
+                                kv_set=lambda k, v: store.__setitem__(k, v)) == "RESTORED"
+    assert cand.metadata["render_patterns"] == frozen
+    assert cand.metadata["render_patterns"] is not frozen  # detached, same value
     src = open(os.path.join(ROOT, "analysis", "snapshot_lock.py"), encoding="utf-8").read()
-    assert "_pats21 = [x for x in _pats21 if id(x) in _keep_ids21]" not in src
-    assert "stay ON THE CHART (frozen" in src
-    # and the painter hands its final set back on the card that stamped
-    assert 'str(locals().get("_lock_res37") or "") == "STAMPED"' in MSG
+    assert "restamp" in src and "return False" in src
+    assert 'str(locals().get("_lock_res37") or "") == "STAMPED"' not in MSG

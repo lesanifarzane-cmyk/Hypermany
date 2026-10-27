@@ -552,11 +552,16 @@ def _law_stamp(cmd: dict, df, upper, lower, replace_type: bool = False) -> dict:
             slug = str(_cp(_pm(upper, lower, n, df=df), meta) or "")
         except Exception:
             slug = ""
-        if slug and slug != "NONE":
-            if replace_type:
-                cmd["type"] = slug
-            if str(cmd.get("type")) in ("TRENDLINE", "RANGE", "TRIANGLE", "NONE", ""):
-                cmd["law_slug"] = slug
+        _pair_shape = upper is not None and lower is not None
+        _valid_slug = bool(slug and slug != "NONE")
+        # ONE-LAW FINALITY: when the canonical pair law rejects a two-edge
+        # shape, no older label may survive on the command.  Previously
+        # ``replace_type=True`` only replaced on success, so a rejected
+        # TRIANGLE_ASCENDING kept its stale type and was still painted.
+        cmd["law_slug"] = (slug if _valid_slug else ("NONE" if _pair_shape else ""))
+        cmd["law_valid"] = bool(_valid_slug or not _pair_shape)
+        if replace_type:
+            cmd["type"] = slug if _valid_slug else "NONE"
         _up, _lo = upper, lower
         if _up is None and _lo is None:
             _up = _lo = {"slope": 0.0, "intercept": float(df["close"].iloc[-1])}
@@ -579,6 +584,93 @@ def _law_stamp(cmd: dict, df, upper, lower, replace_type: bool = False) -> dict:
     return cmd
 
 
+def _canonical_anchor_ts(value) -> str:
+    """Return one canonical ISO timestamp; reject null-like serialized text."""
+    try:
+        if value is None or str(value).strip().lower() in {"", "none", "null", "nat", "nan"}:
+            return ""
+        stamp = pd.Timestamp(value)
+        if pd.isna(stamp):
+            return ""
+        return stamp.isoformat()
+    except Exception:
+        return ""
+
+
+def _canonicalize_pattern_anchors(patterns: List[Dict], df: pd.DataFrame) -> List[Dict]:
+    """Canonicalize pivot times and reject lines whose anchors are unknowable.
+
+    This is deliberately a validator, not a healer: an explicit pivot index may
+    resolve through the *same native frame*; otherwise a null timestamp kills
+    the line.  No later candle, alternate timeframe or painter fit may replace
+    missing evidence.
+    """
+    out: List[Dict] = []
+    two_edge = {"TRIANGLE", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
+                "TRIANGLE_SYMMETRICAL", "WEDGE", "WEDGE_RISING",
+                "WEDGE_FALLING", "CHANNEL", "CHANNEL_ASCENDING",
+                "CHANNEL_DESCENDING", "CHANNEL_FLAT", "BROADENING",
+                "FLAG_BULL", "FLAG_BEAR", "PENNANT_BULL", "PENNANT_BEAR"}
+    for raw in patterns or []:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        kind = str(item.get("type") or "").upper()
+        if kind == "NONE" or item.get("law_valid") is False:
+            continue
+        if kind == "RANGE":
+            _ts0 = _canonical_anchor_ts(item.get("ts0"))
+            if not _ts0:
+                try:
+                    _ix0 = int(item.get("x0"))
+                    _ts0 = _canonical_anchor_ts(df["timestamp"].iloc[_ix0])
+                except Exception:
+                    _ts0 = ""
+            if not _ts0:
+                continue
+            item["ts0"] = _ts0
+            out.append(item)
+            continue
+        lines = []
+        for raw_line in (item.get("lines") or []):
+            if not isinstance(raw_line, dict):
+                continue
+            line = dict(raw_line)
+            points = []
+            for raw_point in (line.get("points") or []):
+                if not isinstance(raw_point, dict):
+                    continue
+                point = dict(raw_point)
+                stamp = _canonical_anchor_ts(point.get("ts") or point.get("timestamp"))
+                if not stamp and point.get("index") is not None:
+                    try:
+                        stamp = _canonical_anchor_ts(
+                            df["timestamp"].iloc[int(point["index"])])
+                    except Exception:
+                        stamp = ""
+                if not stamp or point.get("price") is None:
+                    points = []
+                    break
+                points.append({**point, "ts": stamp, "price": float(point["price"])})
+            if len(points) < 2:
+                continue
+            line["points"] = points
+            lines.append(line)
+        if not lines:
+            continue
+        if kind in two_edge and len(lines) < 2:
+            # Losing an edge demotes the surviving evidence; it can never be
+            # completed by a renderer-side fit.
+            item["type"] = "TRENDLINE"
+            item["law_slug"] = "NONE"
+            item["law_valid"] = True
+            item["lines"] = lines[:1]
+        else:
+            item["lines"] = lines
+        out.append(item)
+    return out
+
+
 def detect_patterns(df: pd.DataFrame, direction: str = "",
                     log_axis: Optional[bool] = None,
                     include_past_market: bool = False) -> List[Dict]:
@@ -594,6 +686,18 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
     wins the slot; the contradicting twin is dropped instead of drawn."""
     out: List[Dict] = []
     if df is None or len(df) < 45:
+        return out
+    # Every fit window must retain a real candle timestamp before reset_index.
+    # A RangeIndex-only reset is the source of serialized ``"ts": "None"``
+    # anchors seen in the INJ incident.  Timestamp ownership is established
+    # once, on the native source tape, and all local pivot indices resolve
+    # through this column.
+    try:
+        df = df.copy()
+        if "timestamp" not in df.columns:
+            df["timestamp"] = df.index
+        df = df.reset_index(drop=True)
+    except Exception:
         return out
     try:
 
@@ -690,7 +794,9 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                 ln = fit_validated_line(df.tail(w).reset_index(drop=True),
                                         side, cfgx or cfg)
                 if ln is not None:
-                    found.append((_score(ln), _glob(ln, off, side)))
+                    _serialized = _glob(ln, off, side)
+                    if _serialized is not None:
+                        found.append((_score(ln), _serialized))
             found.sort(key=lambda t: -t[0])
             main = found[0][1] if found else None
             sub = None
@@ -705,7 +811,31 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
             return main, sub
 
         def _glob(ln, off, side):
-            """Serialize into GLOBAL x-coordinates (windows are local)."""
+            """Serialize local pivots into native-frame coordinates.
+
+            Pivot timestamps are resolved from ``local index + source-window
+            offset``.  A missing/unparseable anchor invalidates the line; the
+            renderer is never allowed to heal it later from newer candles.
+            """
+            _pts = []
+            _idxs = []
+            for _pp in (ln.points or ()):
+                try:
+                    _gi = int(off) + int(_pp.get("index"))
+                    if _gi < 0 or _gi >= len(df):
+                        return None
+                    _raw_ts = df["timestamp"].iloc[_gi]
+                    _ts = pd.Timestamp(_raw_ts)
+                    if pd.isna(_ts):
+                        return None
+                    _pts.append({"ts": _ts.isoformat(),
+                                 "price": float(_pp.get("price")),
+                                 "index": int(_gi)})
+                    _idxs.append(int(_gi))
+                except Exception:
+                    return None
+            if len(_pts) < 2:
+                return None
             return {
                 "side": side,
                 "slope": float(ln.slope),
@@ -716,10 +846,8 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                                   - float(getattr(ln, "log_slope", 0.0) or 0.0) * off),
                 "break_x": (int(off + ln.break_index)
                             if ln.break_index is not None else None),
-                "x0": int(off + ln.first_index), "x1": int(n),
-                "points": [{"ts": str(pp.get("timestamp")),
-                            "price": float(pp.get("price"))}
-                           for pp in (ln.points or ())],
+                "x0": int(min(_idxs)), "x1": int(n),
+                "points": _pts,
             }
 
         upper, sub_u = _scale("HIGH", _cfg_hi)
@@ -787,44 +915,15 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                     # R62-ARENA (audit G2): honest = TWO TRENDLINES, not an
                     # empty chart (the old code blanked both edges here).
                     _scissor62 = True
-            _trim39 = False
             if gu is not None and gl is not None and not _scissor62:
+                # Canonical rejection is final.  We do not re-measure the same
+                # incompatible pair on a trimmed overlap and we do not invent a
+                # wedge with a second manual slope heuristic after the law says
+                # NONE.  Rejected pairs may still survive below as two honest,
+                # independently validated trendlines.
                 shape = classify_shape(_ns(gu), _ns(gl), n, df=df)
-                # ── R99q39b (his 10-21 evening: «هندسه گند و بیخوده … چرا یک
-                # پترن درست هم نمیده»). When the two sides were not tested over
-                # the same stretch of tape the law refuses the shape. Instead of
-                # dropping the pair into two «ترند لنگ در هوا» lines, the shape
-                # is re-read on the window BOTH sides really covered — the
-                # smaller, honest pattern that the eye can actually close.
-                if str(shape).upper() in ("NONE", ""):
-                    try:
-                        from analysis.pattern_law import common_window as _cw39
-                        _w39 = _cw39(gu, gl, n, df=df)
-                        if int(_w39.get("span") or 0) >= 12:
-                            _s39, _e39 = int(_w39["start"]), int(_w39["end"])
-                            # ONLY the measurement window moves. The two fitted
-                            # lines are passed through UNCHANGED — a re-fit over
-                            # a narrow window would invent a new, steeper edge
-                            # (the exact way «هندسه گند» happens).
-                            _shape39 = classify_shape(
-                                _ns(gu, _fi=_s39, _li=_e39),
-                                _ns(gl, _fi=_s39, _li=_e39), _e39, df=df)
-                            if str(_shape39).upper() not in ("NONE", "", "TRENDLINE"):
-                                shape = _shape39
-                                _trim39 = True
-                    except Exception:
-                        pass
             else:
-                shape = 'NONE'
-            if shape in ("NONE", ""):
-                # converging pair = wedge (global coords! the old check mixed
-                # per-window local x and misfired on CRV)
-                _xs = max(gu["x0"], gl["x0"]) if (gu is not None and gl is not None) else 0
-                _g0 = line_y(gu, _xs) - line_y(gl, _xs)
-                _g1 = line_y(gu, n) - line_y(gl, n)
-                same_dir = (gu["slope"] < 0) == (gl["slope"] < 0) and gu["slope"] != 0
-                if same_dir and 0 < _g1 < _g0:
-                    shape = "WEDGE_FALLING" if gu["slope"] < 0 else "WEDGE_RISING"
+                shape = "NONE"
             if shape not in ("NONE", ""):
                 # R68: A pattern that has FRESHLY BROKEN OUT is the very trade to show
                 # (CryptoCove breakout signature) — do not kill the shape on a fresh break!
@@ -843,14 +942,17 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                 # side and whether the pattern is still actionable (near the
                 # break or freshly broken). Spot and the message layer read
                 # these fields instead of re-guessing from the name.
-                # R99q39b: the pair is painted EXACTLY as fitted — the evidence
-                # window only decided the classification (and is recorded).
                 _cmd20 = _law_stamp({"type": str(shape), "lines": [gu, gl]},
                                       df, _ns(gu), _ns(gl), replace_type=True)
-                if _trim39:
-                    _cmd20["window_trimmed"] = True
-                    _cmd20["window"] = [int(_w39["start"]), int(_w39["end"])]
-                out.append(_cmd20)
+                if _cmd20.get("law_valid") and str(_cmd20.get("type") or "").upper() != "NONE":
+                    out.append(_cmd20)
+                else:
+                    shape = "NONE"
+                    for _ln, _side in ((gu, "HIGH"), (gl, "LOW")):
+                        if _ln is None or _line_contradicts(_ln, _side, direction, df):
+                            continue
+                        out.append(_law_stamp({"type": "TRENDLINE", "lines": [_ln]},
+                                              df, _ns(_ln), None))
             else:
                 # No classified shape: BOTH lines still paint, each as its
                 # own TRENDLINE (CRV ruling 09-17: his two hand-drawn blue
@@ -1213,13 +1315,16 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
         out = _kept22
     except Exception as _e22s:
         print(f"selection stamp warning: {_e22s}")
-    # R99q22 cond.6 — the pattern's own lines must reach the live bar
+    # R99q22 cond.6 — the pattern's own lines must reach the live bar.  This
+    # may extend only the already-selected alert-time equation; anchor pivots
+    # remain unchanged and are validated immediately afterwards.
     try:
         _atr6 = _atr(df)
         for _p6 in out:
             extend_lines_to_live(_p6, df, _atr6)
     except Exception as _e6:
         print(f"line-extension warning: {_e6}")
+    out = _canonicalize_pattern_anchors(out, df)
     return out[:4]
 
 

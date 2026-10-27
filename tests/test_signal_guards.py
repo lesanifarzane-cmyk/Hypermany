@@ -90,6 +90,7 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
                         reply_markup=None, **kwargs):
             counter["mid"] += 1
             photos.append((counter["mid"], caption, reply_to_message_id, chat_id, reply_markup))
+            M._LAST_PHOTO_FILE[counter["mid"]] = f"TC-FILE-{counter['mid']}"
             return counter["mid"]
 
         def _send_message(text, chat_id=None, reply_to_message_id=None, reply_markup=None):
@@ -118,6 +119,14 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
               "reactions": {"touches": 3, "rejects": 3, "breaks": 0, "reject_rate": 1.0},
               "scenarios": {"hold": "پایداریِ کانال", "break": "شکست معتبر",
                             "prob": "هیچ‌کدام ۱۰٪ نیست"},
+              # The preview renderer consumes the detector-owned TC edges; it
+              # must not redetect a channel from its display frame.
+              "upper_points": [
+                  {"timestamp": "2026-01-05T00:00:00", "price": 100.0},
+                  {"timestamp": "2026-01-20T00:00:00", "price": 96.5}],
+              "lower_points": [
+                  {"timestamp": "2026-01-05T04:00:00", "price": 98.0},
+                  {"timestamp": "2026-01-20T04:00:00", "price": 94.5}],
               "ref_ts": "2026-01-24T20:00:00"}
         fade = {"direction": "LONG", "entry": 65.1, "stop": 64.3, "tp_mid": 79.9,
                 "target": 94.6, "rr": 25.0, "reject_rate": 1.0}
@@ -246,6 +255,8 @@ def test_setup_chain_final_doctrine(monkeypatch):
         cand.metadata["public_code"] = "VIVA-TLBREAK-K000001"
         M.CHAT_ID_EDUCATION = "-1004000000001"
         M.CHAT_ID_EXECUTION = "-100TEST"
+        M.CHAT_ID_VIVA_SIGNALS = ""
+        M.CHAT_ID_SWING_MID = "-100MID"
         posts, edits_t, edits_c = [], [], []
         counter = {"mid": 900}
 
@@ -258,10 +269,18 @@ def test_setup_chain_final_doctrine(monkeypatch):
                         reply_markup=None, **kwargs):
             counter["mid"] += 1
             posts.append((counter["mid"], caption, chat_id, reply_to_message_id, reply_markup))
+            M._LAST_PHOTO_FILE[counter["mid"]] = f"FILE-{counter['mid']}"
             return counter["mid"]
 
         monkeypatch.setattr(M, "send_message", _send_message)
         monkeypatch.setattr(M, "send_photo", _send_photo)
+        def _send_file(file_id, chat_id, label="", reply_to_message_id=None,
+                       reply_markup=None):
+            counter["mid"] += 1
+            posts.append((counter["mid"], label, chat_id,
+                          reply_to_message_id, reply_markup))
+            return counter["mid"]
+        monkeypatch.setattr(M, "_send_photo_file_id", _send_file)
         monkeypatch.setattr(M, "edit_text_message", lambda mid, chat_id, text: edits_t.append((mid, text)) or True)
         monkeypatch.setattr(M, "edit_chart_message",
                             lambda mid, chat_id, image, caption, reply_markup=None: edits_c.append((mid, caption, reply_markup)) or True)
@@ -274,14 +293,21 @@ def test_setup_chain_final_doctrine(monkeypatch):
         import database.candidate_store as CS
         monkeypatch.setattr(CS, "update_candidate", lambda *a, **k: None)
         import data.fetcher as F
-        monkeypatch.setattr(F, "get_klines", lambda *a, **k: None)
+        base_frame = pd.DataFrame(
+            {"timestamp": pd.date_range(pd.Timestamp.now(tz="UTC").floor("15min")
+                                            - pd.Timedelta(minutes=15 * 59),
+                                            periods=60, freq="15min"),
+             "open": [99.0] * 60, "high": [100.0] * 60,
+             "low": [98.8] * 60, "close": [99.6] * 60,
+             "volume": [10.0] * 60})
+        monkeypatch.setattr(F, "get_klines", lambda *a, **k: base_frame)
 
         def _aged():
             ch = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {}) or {}
             ch["upd_ts"] = _t.time() - 400
             KV.set_json("setup_chain|VIVA-TLBREAK-K000001", ch)
 
-        assert M.send_educational_setup(cand, None) is True
+        assert M.send_educational_setup(cand, base_frame) is True
         detail = [x for x in posts if x[1] == "DETAILED-MSG"][0]
         edu_mid = detail[0]
         compacts = [x for x in posts if "📚 <b>تحلیل آموزشی" in x[1]]
@@ -1290,16 +1316,23 @@ def test_tp_ladder_reply_chain_2026_09_15():
     (09-14 verbatim); the final result anchors to the exact last receipt."""
     import bot.messages_v7 as M
     from bot.messages_v7 import _ladder_reply_id, _final_lifecycle_anchor
-    # TP1 quotes the Confirmed receipt (no previous TP exists yet)
-    assert _ladder_reply_id({"pro_message_id": 111}, "TP1") == 111
-    # each later TP quotes the PREVIOUS TP receipt
-    assert _ladder_reply_id({"last_tp_message_id": 222, "pro_message_id": 111}, "TP2") == 222
-    assert _ladder_reply_id({"last_tp_message_id": 333, "pro_message_id": 111}, "TP3") == 333
-    assert _ladder_reply_id({"last_tp_message_id": 444, "pro_message_id": 111}, "TP4") == 444
-    assert _ladder_reply_id({"last_tp_message_id": 555, "pro_message_id": 111}, "TP5") == 555
-    # stop / trailing-stop receipts quote Confirmed
-    assert _ladder_reply_id({"last_tp_message_id": 444, "pro_message_id": 111}, "STOP") == 111
-    assert _ladder_reply_id({"last_tp_message_id": 444, "pro_message_id": 111}, "TRAIL_STOP") == 111
+    # Parentage is receipt-keyed, never a generic mutable `last_tp_message_id`.
+    _parents = {"CONFIRMED": 111, "TP1": 222, "TP2": 333,
+                "TP3": 444, "TP4": 555}
+    orig = M._exact_event_message_id
+    M._exact_event_message_id = lambda sid, key, fb=0: int(_parents.get(key, fb) or 0)
+    event = {"signal_id": "viva-chain", "pro_message_id": 111,
+             "last_tp_message_id": 999999}
+    try:
+        assert _ladder_reply_id(event, "TP1") == 111
+        assert _ladder_reply_id(event, "TP2") == 222
+        assert _ladder_reply_id(event, "TP3") == 333
+        assert _ladder_reply_id(event, "TP4") == 444
+        assert _ladder_reply_id(event, "TP5") == 555
+        assert _ladder_reply_id(event, "STOP") == 111
+        assert _ladder_reply_id(event, "TRAIL_STOP") == 111
+    finally:
+        M._exact_event_message_id = orig
     # final result: WIN → the exact last TP receipt (…→ TP5); stop-exit → stop receipt
     _mids = {"TP5": 555, "TP2": 222, "TRAIL_STOP": 999, "STOP": 998, "CONFIRMED": 111}
     orig = M._exact_event_message_id

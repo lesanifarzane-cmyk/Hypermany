@@ -1077,8 +1077,9 @@ def build_spot_candidate(item: dict):
         "mtf_fa": list(item.get("mtf_fa") or []),
     }
     cand = SignalCandidate(
-        signal_id=f"viva-spot-{str(item.get('symbol') or '').upper()}-{tf}-"
-                  f"{str(item.get('break_bar_ts') or '')[:13].replace(' ', 'T')}",
+        # One public identifier owns alert → confirmation → TP artifacts.
+        # The old timestamp id split chart #4 away from the s1…s3/h1…h3 chain.
+        signal_id=str(meta["public_code"]),
         symbol=str(item.get("symbol") or "").upper(),
         style=_SPOT_STYLE_BY_TF.get(tf, "SWING"),
         setup_code=SPOT_SETUP_CODE,

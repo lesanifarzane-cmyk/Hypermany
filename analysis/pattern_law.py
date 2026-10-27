@@ -1195,9 +1195,18 @@ def engine_stamp(md: dict, df=None, setup_code: str = "") -> dict:
         # exactly the mismatch his 10-16 audit killed. The last writer now
         # renames every label key to the shape it actually stamped.
         if slug:
+            _pin_native_only = bool(md.get("pinval_render_contract"))
             for _lk in LABEL_KEYS:
+                # PINVAL may cite its detector-owned native pattern, but the
+                # legacy HTF alias must stay empty: MTF context is prose only
+                # and must never make a native line look higher-timeframe.
+                if _pin_native_only and _lk == "render_htf_pattern":
+                    continue
                 if _lk in md:
                     md[_lk] = slug
+            if _pin_native_only:
+                md["render_htf_pattern"] = None
+                md["render_htf_tf"] = None
             md["pattern_label_fa"] = label_fa(slug)
         lns = [l for l in (dom.get("lines") or []) if isinstance(l, dict)]
         if len(lns) == 1 and df is not None:

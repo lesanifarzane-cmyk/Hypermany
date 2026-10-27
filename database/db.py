@@ -386,6 +386,28 @@ def init_db():
                 )
             """)
 
+        # Transactional lifecycle-publication outbox.  Market-state writers add
+        # TP/stop/final payloads through their existing cursor, so a commit can
+        # never advance a position without also preserving its Telegram work.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS publication_outbox (
+                event_id TEXT PRIMARY KEY,
+                signal_id TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                acknowledged_at TEXT
+            )
+        """)
+        c.execute("""
+            CREATE INDEX IF NOT EXISTS idx_publication_outbox_pending
+            ON publication_outbox(status, created_at)
+        """)
+
     print(f"✅ DB initialized ({'PostgreSQL' if USE_POSTGRES else 'SQLite'})")
 
 

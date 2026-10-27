@@ -47,3 +47,6 @@ backup-out/
 ops/railway/env_*.json
 !ops/railway/env_*.example.json
 !ops/railway/env_*.manifest.json
+
+# Local real-market diagnostic cache (the pinned public fixture lives in ops/diag/fixtures).
+visual_scan.pkl

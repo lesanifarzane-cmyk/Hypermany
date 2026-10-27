@@ -414,14 +414,13 @@ def _analysis_card_text(c, title: str) -> str:
 def _send_candidate_card(chat_id, c, bundle=None, title="🔔 ستاپ فعال"):
     df = None
     if bundle is not None:
-        df = bundle.get(c.metadata.get("tl_context_tf")) if c.setup_code == "TLBREAK" else None
-        if df is None:
-            df = bundle.get(c.trigger_timeframe)
+        # Charts stay on the setup's native trigger timeframe.  MTF context is
+        # prose only; even an admin drill-down may not move TLBREAK geometry.
+        df = bundle.get(c.trigger_timeframe)
     else:
         try:
             from data.fetcher import get_klines
-            tf = (c.metadata.get("tl_context_tf") if c.setup_code == "TLBREAK"
-                  else None) or c.trigger_timeframe
+            tf = c.trigger_timeframe
             df = get_klines(c.symbol, tf, 200)
         except Exception:
             df = None

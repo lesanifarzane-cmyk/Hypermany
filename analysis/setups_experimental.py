@@ -995,36 +995,78 @@ def _context_zone(bundle: MarketBundle, ctx_tf: str, direction: str, atr_c: floa
     return {"kind": "SD_FRESH", "level": lv}
 
 
-def _channel_zone_position(df: pd.DataFrame) -> tuple:
-    """R65 PIN-LOCATION LAW — where the pin sits inside the shape the chart
-    draws: (pos, kind, upper, lower) with pos ∈ [0, 1] (0 = on the lower edge,
-    1 = on the upper edge). ``pos`` is None when no validated pair exists.
+def _channel_zone_geometry(df: pd.DataFrame) -> tuple:
+    """Return the exact native-frame lines used by the PIN location verdict.
 
-    Cost-aware by design: two validated-line fits (≈15 ms) instead of a full
-    pattern scan — the same fitter the chart uses, so the guard agrees with
-    the picture.
+    The fifth element is a setup-owned render command (or ``None``).  Pivot
+    timestamps are resolved from their native indices here, at detection time;
+    the generic renderer is never asked to rediscover a different pattern.
     """
     try:
         import dataclasses as _dc
         from analysis.viva_tlbreak import fit_validated_line, load_config
         from analysis.pattern_engine import classify_shape
+        from analysis.render_kit import _law_stamp
         cfg = _dc.replace(load_config(), pivot_left=3, pivot_right=3, min_touches=2,
                           touch_tolerance_atr=0.20, max_fit_residual_atr=0.45,
                           require_alive=False)
-        d = df.reset_index(drop=True)
+        d = df.copy()
+        if "timestamp" not in d.columns:
+            d["timestamp"] = d.index
+        d = d.reset_index(drop=True)
         n = len(d) - 1
         up = fit_validated_line(d, "HIGH", cfg)
         lo = fit_validated_line(d, "LOW", cfg)
         if up is None or lo is None:
-            return None, "", 0.0, 0.0
+            return None, "", 0.0, 0.0, None
         hi = float(up.price_at(n))
         low = float(lo.price_at(n))
         if hi <= low:
-            return None, "", 0.0, 0.0
-        kind = str(classify_shape(up, lo, n) or "")
-        return (hi - low), kind, hi, low
+            return None, "", 0.0, 0.0, None
+
+        def _line(ln, side):
+            pts = []
+            idxs = []
+            for p in (ln.points or ()):
+                i = int(p.get("index"))
+                if i < 0 or i >= len(d):
+                    return None
+                ts = pd.Timestamp(d["timestamp"].iloc[i])
+                if pd.isna(ts):
+                    return None
+                pts.append({"ts": ts.isoformat(), "price": float(p["price"]),
+                            "index": i})
+                idxs.append(i)
+            if len(pts) < 2:
+                return None
+            return {"side": side, "slope": float(ln.slope),
+                    "intercept": float(ln.intercept),
+                    "log_fit": bool(getattr(ln, "log_fit", False)),
+                    "log_slope": float(getattr(ln, "log_slope", 0.0) or 0.0),
+                    "log_intercept": float(getattr(ln, "log_intercept", 0.0) or 0.0),
+                    "x0": min(idxs), "x1": n, "points": pts}
+
+        upper, lower = _line(up, "HIGH"), _line(lo, "LOW")
+        if upper is None or lower is None:
+            return None, "", 0.0, 0.0, None
+        kind = str(classify_shape(up, lo, n, df=d) or "NONE").upper()
+        command = None
+        if kind not in {"", "NONE", "TRENDLINE"}:
+            stamped = _law_stamp({"type": kind, "lines": [upper, lower]},
+                                 d, up, lo, replace_type=True)
+            if stamped.get("law_valid") and str(stamped.get("type") or "") != "NONE":
+                command = stamped
+                kind = str(stamped["type"])
+        return (hi - low), kind, hi, low, {
+            "shape": command, "upper": upper, "lower": lower,
+        }
     except Exception:
-        return None, "", 0.0, 0.0
+        return None, "", 0.0, 0.0, None
+
+
+def _channel_zone_position(df: pd.DataFrame) -> tuple:
+    """Compatibility view: (height, kind, upper, lower)."""
+    return _channel_zone_geometry(df)[:4]
 
 
 def _pin_channel_top_blocked(df: pd.DataFrame, direction: str, probe: float,
@@ -1136,8 +1178,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
         # 10-09: one validated-line fit per TF — shared by the R65 guard and
         # the line/edge locations below.
         try:
-            _czp1009 = _channel_zone_position(df)
+            _czgeo1009 = _channel_zone_geometry(df)
+            _czp1009 = _czgeo1009[:4]
         except Exception:
+            _czgeo1009 = None
             _czp1009 = None
         _chan_blocked, _chan_note = _pin_channel_top_blocked(df, direction, probe, _czp1009)
         if _chan_blocked and str(os.getenv("PINVAL_CHANNEL_TOP_GATE", "1") or "1").strip() \
@@ -1172,6 +1216,27 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     line_kind = "TL_RESIST"
         except Exception:
             in_line = False
+
+        _pin_render_pattern = None
+        if in_line and isinstance(_czgeo1009, tuple) and len(_czgeo1009) >= 5:
+            try:
+                _owned = _czgeo1009[4] or {}
+                if _owned.get("shape"):
+                    _pin_render_pattern = dict(_owned["shape"])
+                else:
+                    # A canonical pair rejection does not erase the one edge
+                    # the pin actually touched.  Draw that validated native
+                    # line only; never resurrect the rejected shape.
+                    _edge = _owned.get("lower" if direction == "LONG" else "upper")
+                    if _edge:
+                        _pin_render_pattern = {
+                            "type": "TRENDLINE", "lines": [dict(_edge)],
+                            "law_valid": True, "pinval_owned": True,
+                        }
+                if _pin_render_pattern:
+                    _pin_render_pattern["pinval_owned"] = True
+            except Exception:
+                _pin_render_pattern = None
 
         polarity_on = bool(getattr(settings, "pinv_polarity_gate_enabled", False))
         polarity = None
@@ -1456,6 +1521,7 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             "pin_has_doji": bool(has_doji),
             "pin_shape": ("ENGULF" if _is_engulf1009 else "PINBAR"),
             "pin_line_shape": line_shape,
+            "pinval_detected_pattern": _pin_render_pattern,
             "pin_verdict_candles": int(getattr(settings, "alert_verdict_candles", 3)),
             "context_tf": ctx_tf,
             "confirm_tf": confirm_timeframe_for_pattern(ctx_tf, style, tf),
@@ -1471,18 +1537,9 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             # R67 PIN RISK CORRIDOR (Viva 10-03): quality_engine skips the
             # round-14 clamp for corridor stops — his newer 3.5–5% law wins.
             candidate.metadata["stop_corridor"] = _corridor_meta67
-        try:
-            # R67.1 (Viva 10-03 round-7.1: «وج نزولی ماهیتش صعودیه؛ ربات در
-            # جریان هست؟؟» + ENA: «با بریکِ لانگ در اولین کلوز تایید نداده
-            # بود») — the pin family carried NO pattern contract: no
-            # pattern_band, no render_line_watch, so the 09-21 break-side
-            # veto was unarmed on pins (PYTH K245401 confirmed a SHORT while
-            # the falling wedge broke UP → LOSS) and the drawn line's first
-            # close could never confirm (ENA missed). Same laws, every setup.
-            from analysis.render_kit import enrich_render as _er671
-            _er671(candidate, df, htf_df=ctx_df)
-        except Exception as _er671_exc:
-            print(f"pin enrich_render skipped {getattr(bundle, 'symbol', '?')}: {_er671_exc}")
+        # Rendering is enriched once, after the winning pin is selected.  The
+        # old in-loop call plus the final call fitted two potentially different
+        # generic structures for one pin identifier.
         if polarity_on and polarity is not None:
             active = polarity.active_zone
             candidate.metadata.update({
@@ -1558,8 +1615,15 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             from analysis.render_kit import enrich_render
             _pdf = bundle.get(str(best.trigger_timeframe or "").lower())
             if _pdf is not None:
-                enrich_render(best, _pdf,
-                              htf_df=bundle.get("4h") or bundle.get("1h"))
+                _phtf = bundle.get("4h")
+                if _phtf is None or getattr(_phtf, "empty", True):
+                    _phtf = bundle.get("1h")
+                enrich_render(best, _pdf, htf_df=_phtf)
+                # The generic pass supplies base/confirmation context only.
+                # Geometry is reduced to the exact native pivot line/pair that
+                # participated in this pin's own location verdict.
+                from analysis.pinval import pinval_apply_render_contract as _pcontract
+                _pcontract(best, _pdf)
                 # ── R99q23 PINVAL (its own file): the zone lane's pattern is
                 # OPTIONAL — when the law sees one it is named and referenced,
                 # never invented.
