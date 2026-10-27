@@ -24,13 +24,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MSG = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
 
 
-# ── 1) the dead white band behind the ladder ──────────────────────────────
-def test_the_setup_panel_reclaims_the_dead_band():
-    # his 10-20 doctrine: the white band holds the PRICE AXIS only, 3–3.5 %
-    assert "SETUP_PANEL_RIGHT = 0.9650" in MSG
+# ── 1) whole-panel translation for the full price ladder ─────────────────
+def test_the_setup_panel_moves_left_without_shrinking():
+    # 2026-10-27 superseding clarification: ``panel`` means the complete axes
+    # block, ``canvas`` the full image.  Translate the panel left by ~1 cm,
+    # preserving its exact prior width (0.925) and every internal detail.
+    assert "SETUP_PANEL_LEFT = 0.014" in MSG
+    assert "SETUP_PANEL_RIGHT = 0.9390" in MSG
     assert "SETUP_PANEL_W = SETUP_PANEL_RIGHT - SETUP_PANEL_LEFT" in MSG
-    assert "price_position = [0.040, 0.235, SETUP_PANEL_W, 0.665]" in MSG
-    assert "price_position = [0.040, 0.235, 0.845, 0.665]" not in MSG     # the old 11.5 % band
+    assert "price_position = [SETUP_PANEL_LEFT, 0.235, SETUP_PANEL_W, 0.665]" in MSG
+    assert "volume_position = [SETUP_PANEL_LEFT, 0.085, SETUP_PANEL_W, 0.125]" in MSG
 
 
 def test_the_ladder_is_printed_inside_and_measured():
@@ -150,17 +153,21 @@ def _panel_right(a):
     A short fixture tape leaves a lot of the panel blank, so a colour-probe can
     mistake blank panel for dead margin. The geometry is what matters here.
     """
-    return 0.040 + (0.9650 - 0.040)
+    _ = a
+    return 0.014 + 0.925
 
 
-def test_the_rendered_setup_panel_keeps_only_a_narrow_right_band(monkeypatch):
-    """The panels are placed by SETUP_PANEL_W — assert the real geometry."""
+def test_the_rendered_setup_panel_is_a_width_preserving_translation(monkeypatch):
+    """Both axes move as one unit; internal panel width remains byte-for-byte law."""
     import bot.messages_v7 as M
-    assert abs((M.SETUP_PANEL_LEFT + M.SETUP_PANEL_W) - M.SETUP_PANEL_RIGHT) < 1e-9
-    dead = 1.0 - M.SETUP_PANEL_RIGHT
-    # his number: «حاشیه سفید حدود ۳ تا ۳.۵ درصد جای محور قیمت»
-    assert 0.028 <= dead <= 0.037, f"{dead * 100:.1f} % of the width is dead white"
-    assert "SETUP_PANEL_RIGHT = 0.9650" in MSG
+    _ = monkeypatch
+    assert abs(M.SETUP_PANEL_W - 0.925) < 1e-12
+    assert abs((M.SETUP_PANEL_LEFT + M.SETUP_PANEL_W) - M.SETUP_PANEL_RIGHT) < 1e-12
+    assert abs(M.SETUP_PANEL_LEFT - 0.014) < 1e-12
+    assert abs(M.SETUP_PANEL_RIGHT - 0.939) < 1e-12
+    # On a 15-inch-wide figure the 2.6 %-of-canvas translation is 0.99 cm.
+    assert abs((0.040 - M.SETUP_PANEL_LEFT) * 15.0 * 2.54 - 0.9906) < 1e-4
+    assert 0.060 <= 1.0 - M.SETUP_PANEL_RIGHT <= 0.062
 
 
 def test_the_rendered_candles_stay_under_seventy_five_percent(setup_canvas):

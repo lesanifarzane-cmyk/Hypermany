@@ -257,15 +257,29 @@ def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
     try:
         from analysis.techclassic import tc_refine_geometry as _tc99o
         from analysis.albrox import albrox_refine_geometry as _al99o
+        _survivors99o = []
         for _c99o in candidates:
             try:
                 _s99o = str(getattr(_c99o, "setup_code", "") or "").upper()
+                _out99o = _c99o
                 if _s99o == "TECHCLASSIC":
-                    _tc99o(_c99o, bundle)
+                    _out99o = _tc99o(_c99o, bundle)
                 elif _s99o == "ALBROX":
-                    _al99o(_c99o, bundle)
+                    _out99o = _al99o(_c99o, bundle)
+                # Geometry identity failures are terminal candidate vetoes, not
+                # advisory metadata.  The old loop ignored the refiner's None
+                # and returned the rejected row anyway — precisely the path by
+                # which BREAK_SIDE_MISMATCH later reached confirmation.
+                if _out99o is None or bool(
+                        (getattr(_c99o, "metadata", None) or {}).get("geometry_terminal_veto")):
+                    print(f"[R99o] terminal geometry drop "
+                          f"{getattr(_c99o, 'signal_id', '?')}")
+                    continue
+                _survivors99o.append(_out99o)
             except Exception as _e99o:
                 print(f"[R99o] refine fail-open {getattr(_c99o, 'signal_id', '?')}: {_e99o}")
+                _survivors99o.append(_c99o)
+        candidates = _survivors99o
     except Exception as _e99o:
         print(f"[R99o] geometry consult skipped: {_e99o}")
     return candidates
@@ -717,6 +731,20 @@ def evaluate_confirmation(
 
     if closed_df is None or len(closed_df) < 20:
         return reject("NO_DATA", "داده کافی برای تأیید وجود ندارد.")
+
+    # 2026-10-27 TECHCLASSIC identity boundary.  This runs before every market
+    # confirmation gate and stamps a terminal invalidation: a retry, alternate
+    # timeframe or TOHOM call may never turn contradictory geometry into a
+    # confirmed trade (ADA T608483 retained BREAK_SIDE_MISMATCH yet later did
+    # exactly that through the publication-retry lane).
+    if str(getattr(candidate, "setup_code", "") or "").upper() == "TECHCLASSIC":
+        try:
+            from analysis.techclassic import tc_apply_terminal_geometry_veto
+            _tc_ok, _tc_code, _tc_reason = tc_apply_terminal_geometry_veto(candidate)
+            if not _tc_ok:
+                return reject(_tc_code, _tc_reason)
+        except Exception as _tc_contract_exc:
+            return reject("TC_GEOMETRY_CONTRACT_ERROR", str(_tc_contract_exc)[:240])
 
     # R28 execution boundary: scan_bundle candidates carry the R28 execution
     # record. Direct legacy callers/tests without that record keep their existing

@@ -203,13 +203,15 @@ _ZONE_SHADES = {
 _CANDLE_STYLE = (os.getenv("CHART_CANDLE_STYLE", "cryptocove") or "cryptocove").lower()
 
 
-# R99q36g — his exact words (10-20, after I first overshot): «حاشیه سفید حدود
-# ۳ تا ۳.۵ درصد جای محور قیمت، بقیه اضافه به پنل». So the white band holds the
-# PRICE AXIS only (3.5 %) and everything else belongs to the candles. The panel
-# used to stop at 0.885 (11.5 % white); it now runs to 0.965 and the digits are
-# printed in the remaining 3.5 % — never on the tape, never a wide dead band.
-SETUP_PANEL_LEFT = 0.040
-SETUP_PANEL_RIGHT = 0.9650
+# 2026-10-27 PRICE-LADDER SPACE LAW.  The user distinguishes the whole image
+# (canvas/figure) from the candle panel (axes).  Keep the candle panel's exact
+# width and every in-panel detail unchanged, but translate the complete price
+# + volume panel left by 2.6 % of the 15-inch canvas (~0.99 cm).  The released
+# space belongs to the right-hand price ladder, so BTC comma labels and
+# micro-priced symbols such as SHIB never clip.  This is a translation, not a
+# shrink/zoom: RIGHT - LEFT remains the previous 0.925 panel width.
+SETUP_PANEL_LEFT = 0.014
+SETUP_PANEL_RIGHT = 0.9390
 SETUP_PANEL_W = SETUP_PANEL_RIGHT - SETUP_PANEL_LEFT
 
 CHART_THEME = {
@@ -534,10 +536,16 @@ def _axis_price(value: float, _position=None) -> str:
         return f"{value:,.2f}"
     if absolute >= 1:
         return f"{value:.4f}"
-    # r51 PRICE-AXIS LAW: plain decimals only — no scientific notation, and
-    # trailing zeros are stripped so near-equal ticks (0.2338 / 0.2352) can
-    # never print as overlapping walls of digits.
-    _s51 = f"{value:.6f}".rstrip("0").rstrip(".")
+    if absolute == 0:
+        return "0"
+    # 2026-10-27 micro-price law: six fixed decimals collapse every SHIB tick
+    # near 0.0000048 into the same ``0.000005`` label.  Keep four significant
+    # digits in plain decimal notation (never scientific), capped defensively
+    # at 12 decimal places.  Ordinary sub-dollar symbols retain their existing
+    # concise labels after trailing-zero stripping.
+    import math as _math
+    _places = min(12, max(4, 3 - int(_math.floor(_math.log10(absolute)))))
+    _s51 = f"{value:.{_places}f}".rstrip("0").rstrip(".")
     return _s51 if _s51 else "0"
 
 
@@ -1633,7 +1641,12 @@ def _add_author_credit(fig) -> bool:
         # canvas edge (his «حاشیهٔ خالی پشت قیمت باید به چارت اضافه بشه»), so the
         # mark moved with it — still fully inside the frame, still above the
         # ladder, never over a candle.
-        _right36 = 0.9955
+        # 2026-10-27: move the WHOLE author/brand group left by a physical 2 cm;
+        # text/logo spacing and size stay untouched.  Figure-normalized distance
+        # is derived from its real width, so this remains 2 cm on every canvas.
+        _credit_shift_cm = 2.0
+        _credit_shift_x = (_credit_shift_cm / 2.54) / float(fig.get_figwidth())
+        _right36 = 0.9955 - _credit_shift_x
         _lh = 0.058
         if os.path.isfile(CHART_LOGO_PATH):
             _lim = mpimg.imread(CHART_LOGO_PATH)
@@ -3564,8 +3577,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # the canvas edge and the ladder is printed INSIDE it (ENA reference),
         # so the candles get that width back. The ledger and the value pills
         # anchor to the ladder's MEASURED left edge, never to a guessed x.
-        price_position = [0.040, 0.235, SETUP_PANEL_W, 0.665]
-        volume_position = [0.040, 0.085, SETUP_PANEL_W, 0.125]
+        price_position = [SETUP_PANEL_LEFT, 0.235, SETUP_PANEL_W, 0.665]
+        volume_position = [SETUP_PANEL_LEFT, 0.085, SETUP_PANEL_W, 0.125]
         for index, chart_ax in enumerate(axes):
             chart_ax.set_position(price_position if index < 2 else volume_position)
             chart_ax.set_facecolor(CHART_THEME["panel"])
@@ -9204,20 +9217,30 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         chart = None
         if not file_id:
             frame = chart_df
+            base = str(candidate.trigger_timeframe or "").lower()
             try:
-                base = str(candidate.trigger_timeframe or "").lower()
                 seen = (str(_infer_chart_tf(frame, candidate) or "").lower()
-                        if frame is not None else "")
+                        if frame is not None and not getattr(frame, "empty", True) else "")
                 if (frame is None or getattr(frame, "empty", True)
                         or (base and seen and seen != base)):
                     fetched = _bypass_trigger_frame(candidate)
-                    if fetched is not None:
-                        frame = fetched
+                    frame = fetched if fetched is not None else None
             except Exception:
-                pass
+                frame = None
             if frame is None or getattr(frame, "empty", True):
                 print(f"Stage-B without native frame {candidate.signal_id}")
                 return False
+            # A READY artifact may not silently retain ``confirm_tf`` or an old
+            # chart_view_tf.  Fail closed unless the tape itself proves that it
+            # is the originating trigger timeframe, then stamp that native TF
+            # before snapshot/artifact evidence is hashed.
+            seen = str(_infer_chart_tf(frame, candidate) or "").lower()
+            if base and seen != base:
+                print(f"Stage-B wrong frame {candidate.signal_id}: {seen} != {base}")
+                return False
+            candidate.metadata["chart_view_tf"] = base
+            candidate.metadata["chart_tf_scale"] = 1.0
+            candidate.metadata["chart_view_note"] = ""
 
             # Build/freeze once, before reserving the READY artifact.  Retries
             # apply this snapshot instead of rebuilding it from newer candles.

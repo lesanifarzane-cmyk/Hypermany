@@ -2722,6 +2722,28 @@ def monitor_candidates() -> Dict[str, int]:
             except Exception as _bp51_exc:
                 print(f"r51 break-bypass {candidate.symbol}: {_bp51_exc}")
         try:
+            # 2026-10-27 terminal TECHCLASSIC identity law.  Run before Stage
+            # A/B, ordinary confirmation, TOHOM, and — critically — before the
+            # publication-retry shortcut below.  A stored BREAK_SIDE_MISMATCH
+            # must never become CONFIRMED merely because a later loop sees
+            # ``technical_confirmation_complete`` (ADA T608483 did exactly
+            # that).  We preserve the row/evidence and invalidate the chain;
+            # nothing is deleted or silently rewritten.
+            if str(candidate.setup_code or "").upper() == "TECHCLASSIC":
+                from analysis.techclassic import tc_apply_terminal_geometry_veto as _tc_geom_veto
+                _tc_geom_ok, _tc_geom_code, _tc_geom_reason = _tc_geom_veto(candidate)
+                if not _tc_geom_ok:
+                    update_candidate(candidate)
+                    try:
+                        cancel_staged_confirmation(candidate.signal_id)
+                    except Exception:
+                        pass
+                    stats["geometry_terminal_veto"] = int(
+                        stats.get("geometry_terminal_veto", 0)) + 1
+                    print(f"⛔ TC_GEOMETRY_TERMINAL {candidate.signal_id} | "
+                          f"{_tc_geom_code} | {_tc_geom_reason}")
+                    continue
+
             if candidate.setup_code == "PINVAL":
                 # PINVAL now uses the same lower-timeframe confirmation engine
                 # as every executable setup. Its native timeframe only limits

@@ -450,13 +450,116 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
     return (True, "ok", None)
 
 
+def tc_geometry_contract(candidate):
+    """Return ``(ok, code, reason)`` for one immutable TECHCLASSIC event.
+
+    This is not a market-quality veto.  It is an identity invariant: the
+    originating timeframe, detector geometry, breakout side and trade side
+    must describe the *same* event.  A contradiction is terminal because a
+    later retry/TOHOM close cannot turn one object into another.
+    """
+    try:
+        if str(getattr(candidate, "setup_code", "") or "").upper() != "TECHCLASSIC":
+            return True, "", ""
+        md = getattr(candidate, "metadata", None)
+        if not isinstance(md, dict):
+            return True, "", ""
+        tc = md.get("technoclassic")
+        # Old hand-built/unit fixtures predate the detector contract; their
+        # ordinary confirmation laws remain covered by quality_engine.  Real
+        # detector candidates always carry this nested event payload.
+        if not isinstance(tc, dict) and not md.get("geometry_timeframe_contract"):
+            return True, "", ""
+
+        trigger_tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+        origin_tf = str(md.get("pattern_origin_tf") or tc.get("pattern_tf") or "").lower()
+        if not trigger_tf or not origin_tf or origin_tf != trigger_tf:
+            return False, "TC_GEOMETRY_TF_MISMATCH", (
+                f"TECHCLASSIC geometry belongs to {origin_tf or '?'} but the event/chart "
+                f"origin is {trigger_tf or '?'}")
+
+        direction = str(getattr(candidate, "direction", "") or "").upper()
+        break_direction = str(md.get("break_direction") or "").upper()
+        expected = {"UP": "LONG", "DOWN": "SHORT"}.get(break_direction)
+        if expected is None:
+            return False, "TC_NATIVE_BREAK_MISSING", (
+                "detector-owned TECHCLASSIC event has no completed UP/DOWN breakout")
+        if direction != expected:
+            return False, "TC_BREAK_TRADE_MISMATCH", (
+                f"native break {break_direction} requires {expected}, not {direction or '?'}")
+
+        owned = [p for p in (md.get("render_patterns_trade") or [])
+                 if isinstance(p, dict) and p.get("trade_geometry")]
+        if str(md.get("geometry_timeframe_contract") or "").upper() == "TRIGGER_NATIVE_V1" \
+                and not owned:
+            return False, "TC_OWNED_GEOMETRY_MISSING", (
+                "native TECHCLASSIC event has no detector-owned render geometry")
+        for pat in owned:
+            ptf = str(pat.get("tf") or "").lower()
+            if ptf and ptf != trigger_tf:
+                return False, "TC_GEOMETRY_TF_MISMATCH", (
+                    f"owned pattern belongs to {ptf}, expected {trigger_tf}")
+            pdir = str(pat.get("break_direction") or "").upper()
+            if pdir in ("UP", "DOWN") and pdir != break_direction:
+                return False, "TC_RENDER_BREAK_MISMATCH", (
+                    f"drawn geometry breaks {pdir}, traded event breaks {break_direction}")
+            event_pattern = str(tc.get("pattern") or md.get("pattern_type") or "").upper()
+            drawn_pattern = str(pat.get("type") or pat.get("law_slug") or "").upper()
+            if event_pattern and drawn_pattern and event_pattern != drawn_pattern:
+                return False, "TC_PATTERN_OBJECT_MISMATCH", (
+                    f"trade cites {event_pattern}, owned chart object is {drawn_pattern}")
+            event_pid = str(md.get("pattern_id") or md.get("selected_pattern_pid") or "")
+            drawn_pid = str(pat.get("pattern_id") or pat.get("pid") or pat.get("event_id") or "")
+            if event_pid and drawn_pid and event_pid != drawn_pid:
+                return False, "TC_PATTERN_OBJECT_MISMATCH", (
+                    "trade PID and owned chart PID are different objects")
+            pstate = str(pat.get("break_state") or "").upper()
+            if str(tc.get("kind") or "").lower() == "break" \
+                    and pstate not in ("BREAK", "FRESH_BREAK", "RETEST_BE"):
+                return False, "TC_NATIVE_BREAK_MISSING", (
+                    f"owned pattern state is {pstate or '?'}, not a completed break")
+            lines = [ln for ln in (pat.get("lines") or []) if isinstance(ln, dict)]
+            if not lines or not all(len(ln.get("points") or []) >= 2 for ln in lines):
+                return False, "TC_OWNED_GEOMETRY_INVALID", (
+                    "detector-owned TECHCLASSIC geometry has incomplete pivot anchors")
+        return True, "", ""
+    except Exception as exc:
+        # Identity evidence must fail closed for real detector candidates.  A
+        # malformed contract must never be laundered by a later retry path.
+        return False, "TC_GEOMETRY_CONTRACT_ERROR", str(exc)[:240]
+
+
+def tc_apply_terminal_geometry_veto(candidate):
+    """Stamp a non-retryable invalidation when :func:`tc_geometry_contract` fails."""
+    ok, code, reason = tc_geometry_contract(candidate)
+    if ok:
+        return True, "", ""
+    try:
+        md = candidate.metadata
+        md["geometry_terminal_veto"] = True
+        md["geometry_terminal_veto_code"] = code
+        md["geometry_terminal_veto_reason"] = reason
+        md["last_reject_code"] = code
+        md["technical_confirmation_complete"] = False
+        candidate.status = "INVALIDATED"
+    except Exception:
+        pass
+    return False, code, reason
+
+
 def tc_refine_geometry(candidate, bundle=None):
-    """TC v2 mint filter (own file). Fail-open: errors return it untouched."""
+    """Validate detector-owned TC geometry; never invent, refit or recertify it."""
     try:
         md = getattr(candidate, "metadata", None)
         if not isinstance(md, dict):
             return candidate
-        _pats = list(md.get("render_patterns") or [])
+        _owned = [p for p in (md.get("render_patterns_trade") or [])
+                  if isinstance(p, dict) and p.get("trade_geometry")]
+        # Detector output wins absolutely.  The shared render classifier is a
+        # fallback only for historical/non-contracted fixtures; it may never
+        # replace or recertify a detector-owned TECHCLASSIC object.
+        _pats = list(_owned or md.get("render_patterns") or [])
+        _detector_owned = bool(_owned)
         _tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
         # R99q19: the live bar index in the PATTERN's coordinate space (the fit
         # window stamped by render_kit) — never the full frame's length, which
@@ -471,7 +574,13 @@ def tc_refine_geometry(candidate, bundle=None):
         _fam = _label.split("_")[0].upper() if _label else ""
         _kept, _dropped, _spans = [], [], []
         for _p in _pats:
-            _keep, _reason, _newt = tc_validate_pattern(_p, _fam, _live, _tf)
+            if _detector_owned:
+                # Exact object: preserve type, timestamps, prices, edge and
+                # breakout metadata byte-for-byte.  Validity is checked by the
+                # immutable contract below, not by a second classifier.
+                _keep, _reason, _newt = True, "DETECTOR_OWNED", None
+            else:
+                _keep, _reason, _newt = tc_validate_pattern(_p, _fam, _live, _tf)
             if _keep:
                 _q = dict(_p)
                 if _newt:
@@ -479,7 +588,8 @@ def tc_refine_geometry(candidate, bundle=None):
                 _kept.append(_q)
                 try:
                     _lx = [int(L.get("x1") or 0) - int(L.get("x0") or 0)
-                           for L in (_q.get("lines") or []) if isinstance(L, dict)]
+                           for L in (_q.get("lines") or []) if isinstance(L, dict)
+                           and L.get("x0") is not None and L.get("x1") is not None]
                     if _lx:
                         _spans.append(max(_lx))
                 except Exception:
@@ -511,9 +621,16 @@ def tc_refine_geometry(candidate, bundle=None):
         if _kept:
             _drawn = str(_kept[0].get("type") or _kept[0].get("name") or "")
             if _drawn:  # pill↔chart sync (display keys only; confirm untouched)
-                md["render_htf_pattern"] = _drawn
+                # This is trigger-native geometry, never an HTF overlay.  The
+                # old alias is explicitly cleared so a later stage cannot
+                # reinterpret/relabel the same coordinates as 1D/4H geometry.
+                md["render_htf_pattern"] = None
+                md["render_htf_tf"] = None
                 md["tc_label_was"] = _label
                 md["tl_pattern"] = _drawn
+                md["pattern_type"] = _drawn
+                md["viva_pattern"] = _drawn
+                md["pattern_origin_tf"] = _trig99o.lower()
             # R99q21 ONE NAME: the setup engine's own `pattern_type` was minted
             # by a DIFFERENT detector than the drawn geometry — on his LIT id it
             # said CHANNEL_ASCENDING while the chart drew a falling wedge and
@@ -529,33 +646,60 @@ def tc_refine_geometry(candidate, bundle=None):
         # REFERENCE. TC also declares when it is waiting for the edge: a shape
         # deep inside its band is not yet a TC entry (his «پترن رو نمی‌شناسه»).
         try:
-            from analysis.pattern_law import engine_stamp as _es23
             _md23 = getattr(candidate, "metadata", None) or {}
-            _tf23 = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
-            _df23 = None
-            try:
-                _df23 = bundle.get(_tf23) if bundle is not None else None
-            except Exception:
+            if _detector_owned:
+                # Never ask the later/current tape to recertify an immutable
+                # detector event.  Copy only the detector's already-stamped
+                # identity into the display-law keys.
+                _lead23 = _kept[0] if _kept else {}
+                _slug23 = str(_lead23.get("type") or "").upper()
+                _state23 = str(_lead23.get("break_state") or "").upper()
+                _md23["law_slug"] = _slug23
+                _md23["law_state"] = _state23
+                _md23["selected_pattern_pid"] = (
+                    _lead23.get("pattern_id") or _lead23.get("event_id")
+                    or _md23.get("selected_pattern_pid"))
+                _info23 = {"law_slug": _slug23, "law_state": _state23}
+                _md23.pop("tc_awaits_edge", None)
+                _md23.pop("tc_awaits_edge_fa", None)
+            else:
+                from analysis.pattern_law import engine_stamp as _es23
+                _tf23 = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
                 _df23 = None
-            _info23 = _es23(_md23, _df23, "TECHCLASSIC")
-            try:
-                _dist23 = None
-                for _p23 in (_md23.get("render_patterns") or []):
-                    if str(_p23.get("law_slug") or _p23.get("type") or "").upper() \
-                            == str(_info23.get("law_slug") or ""):
-                        _dist23 = _p23.get("dist_atr")
-                        break
-                if str(_info23.get("law_state")) in ("INSIDE",) and _dist23 is not None \
-                        and float(_dist23) > 3.0:
-                    _md23["tc_awaits_edge"] = True
-                    _md23["tc_awaits_edge_fa"] = "داخل پترن است؛ منتظر نزدیک‌شدن به ضلع"
-            except Exception:
-                pass
+                try:
+                    _df23 = bundle.get(_tf23) if bundle is not None else None
+                except Exception:
+                    _df23 = None
+                _info23 = _es23(_md23, _df23, "TECHCLASSIC")
+                try:
+                    _dist23 = None
+                    for _p23 in (_md23.get("render_patterns") or []):
+                        if str(_p23.get("law_slug") or _p23.get("type") or "").upper() \
+                                == str(_info23.get("law_slug") or ""):
+                            _dist23 = _p23.get("dist_atr")
+                            break
+                    if str(_info23.get("law_state")) in ("INSIDE",) and _dist23 is not None \
+                            and float(_dist23) > 3.0:
+                        _md23["tc_awaits_edge"] = True
+                        _md23["tc_awaits_edge_fa"] = "داخل پترن است؛ منتظر نزدیک‌شدن به ضلع"
+                except Exception:
+                    pass
         except Exception as _e23tc:
             print(f"tc engine stamp warning: {_e23tc}")
         md["tc_owned"] = True
         md["tc_refined"] = True
         md["tc_dropped"] = _dropped
+        # ``sync_labels`` is shared with historical HTF overlays and may
+        # repopulate this display alias.  Clear it *after* all shared helpers:
+        # the owned object is trigger-native and MTF remains text-only.
+        if _detector_owned:
+            md["render_htf_pattern"] = None
+            md["render_htf_tf"] = None
+        _ok_contract, _contract_code, _contract_reason = tc_apply_terminal_geometry_veto(candidate)
+        if not _ok_contract:
+            print(f"[TC-GEOMETRY-VETO] {getattr(candidate, 'signal_id', '?')} | "
+                  f"{_contract_code} | {_contract_reason}")
+            return None
         try:
             if __import__("os").getenv("VIVA_TC_DEBUG"):
                 print(f"[tc19] live={_live} label={_label!r} kept="
@@ -566,9 +710,21 @@ def tc_refine_geometry(candidate, bundle=None):
         return candidate
     except Exception as _exc:
         try:
-            print(f"[TC-REFINE] fail-open: {_exc}")
+            print(f"[TC-REFINE] error: {_exc}")
+            _md_exc = getattr(candidate, "metadata", None) or {}
+            if (_md_exc.get("geometry_timeframe_contract")
+                    or isinstance(_md_exc.get("technoclassic"), dict)):
+                _md_exc["geometry_terminal_veto"] = True
+                _md_exc["geometry_terminal_veto_code"] = "TC_GEOMETRY_CONTRACT_ERROR"
+                _md_exc["geometry_terminal_veto_reason"] = str(_exc)[:240]
+                _md_exc["last_reject_code"] = "TC_GEOMETRY_CONTRACT_ERROR"
+                _md_exc["technical_confirmation_complete"] = False
+                candidate.status = "INVALIDATED"
+                return None
         except Exception:
             pass
+        # Historical hand-built fixtures without a detector contract retain
+        # the previous fail-open behavior; production detector objects do not.
         return candidate
 
 
@@ -594,13 +750,102 @@ def _prebreak_atr(df) -> float:
 
 def techclassic_prebreak(df, tf: str, symbol: str = "", bundle=None,
                          live_price: float = None) -> list:
-    """Pre-break events from the TECHCLASSIC engine itself (never a new detector)."""
+    """Pre-break events from the same native object the trade detector owns."""
     try:
         from analysis.pattern_engine import evaluate_prebreak as _pb
     except Exception:
         return []
     if df is None or len(df) < 45:
         return []
+
+    # The selected two-edge shape has priority over any independently fitted
+    # single line.  This keeps watch→break one immutable object (ADA's 2H
+    # falling wedge), while INSIDE/AT_EDGE remains a watch rather than a trade.
+    try:
+        import copy as _copy_pb
+        from analysis.render_kit import detect_patterns as _detect_pb
+        from analysis.pattern_law import select_shape as _select_pb
+        _native_pb = df.copy().reset_index(drop=True)
+        _pats_pb = _detect_pb(_native_pb, direction="") or []
+        _sel_pb = _select_pb({"render_patterns": _copy_pb.deepcopy(_pats_pb)},
+                             _native_pb) or {}
+        _kind_pb = str(_sel_pb.get("law_slug") or _sel_pb.get("type") or "").upper()
+        _lines_pb = [q for q in (_sel_pb.get("lines") or []) if isinstance(q, dict)]
+        _has_shape_pb = bool(_kind_pb not in ("", "NONE", "TRENDLINE", "RANGE")
+                             and len(_lines_pb) >= 2)
+        if _has_shape_pb:
+            _state_pb = str(_sel_pb.get("select_state")
+                            or _sel_pb.get("break_state") or "").upper()
+            _dist_pb = float(_sel_pb.get("dist_atr") or 99.0)
+            # A completed break belongs to the trade detector, not this watch
+            # provider.  A far INSIDE shape emits nothing and, crucially, does
+            # not fall through to unrelated geometry.
+            if _state_pb in ("FRESH_BREAK", "RETEST_BE") or _dist_pb > 1.2:
+                return []
+            _bdir_pb = str(_sel_pb.get("break_direction") or "").upper()
+            _bside_pb = str(_sel_pb.get("break_side") or "").upper()
+            if _bdir_pb not in ("UP", "DOWN"):
+                _bdir_pb = "UP" if _bside_pb in ("UPPER", "HIGH", "UP") else "DOWN"
+            _side_pb = "upper" if _bdir_pb == "UP" else "lower"
+            _dir_pb = "LONG" if _bdir_pb == "UP" else "SHORT"
+            _up_pb = next((q for q in _lines_pb if str(q.get("side") or "").upper()
+                           in ("HIGH", "UPPER")), None)
+            _lo_pb = next((q for q in _lines_pb if str(q.get("side") or "").upper()
+                           in ("LOW", "LOWER")), None)
+            _edge_pb = _up_pb if _side_pb == "upper" else _lo_pb
+            if _edge_pb is None:
+                return []
+            _n_pb = len(_native_pb) - 1
+            def _ly_pb(line, x):
+                if line.get("log_fit") and line.get("log_slope") is not None \
+                        and line.get("log_intercept") is not None:
+                    return 10.0 ** (float(line["log_slope"]) * float(x)
+                                    + float(line["log_intercept"]))
+                return float(line.get("slope") or 0.0) * float(x) \
+                    + float(line.get("intercept") or 0.0)
+            _edge_price_pb = float(_ly_pb(_edge_pb, _n_pb))
+            _atr_pb = _prebreak_atr(_native_pb)
+            _height_pb = abs(float(_ly_pb(_up_pb, max(0, _n_pb - 60)))
+                             - float(_ly_pb(_lo_pb, max(0, _n_pb - 60))))
+            def _pts_pb(line):
+                return [dict(timestamp=str(q.get("timestamp") or q.get("ts")),
+                             price=float(q.get("price")))
+                        for q in (line.get("points") or []) if q.get("price") is not None]
+            def _geo_pb(line):
+                _back = min(20, _n_pb)
+                return {"ts": str(_native_pb["timestamp"].iloc[-1]),
+                        "price": float(_ly_pb(line, _n_pb)),
+                        "price_back": float(_ly_pb(line, _n_pb - _back)),
+                        "back_bars": _back, "tf_min": 0.0,
+                        "log": bool(line.get("log_fit")),
+                        "a_ts": str((line.get("points") or [{}])[0].get("ts") or "")}
+            return [{
+                "setup": "TECHCLASSIC", "setup_name": "TECNOCLASIC", "tf": tf,
+                "pattern_tf": tf, "side": _side_pb, "direction": _dir_pb,
+                "break_direction": _bdir_pb,
+                "pattern": _kind_pb,
+                "pattern_fa": str(_sel_pb.get("name_fa") or _kind_pb),
+                "edge": _edge_price_pb, "distance_atr": _dist_pb,
+                "line_geo": _geo_pb(_edge_pb),
+                "edge_points": _pts_pb(_edge_pb),
+                "pattern_geo": {"upper": _geo_pb(_up_pb), "lower": _geo_pb(_lo_pb)},
+                "upper_points": _pts_pb(_up_pb), "lower_points": _pts_pb(_lo_pb),
+                "measured": {"from": _edge_price_pb,
+                             "to": _edge_price_pb + (_height_pb if _dir_pb == "LONG" else -_height_pb),
+                             "height": _height_pb},
+                "touches": len(_pts_pb(_edge_pb)),
+                "score": max(7, min(10, 6 + len(_pts_pb(_edge_pb)))),
+                "atr": _atr_pb,
+                "state": "BREAK_READY" if _state_pb == "AT_EDGE" else "EDGE_NEAR",
+                "pattern_role": "REVERSAL" if _kind_pb.startswith("WEDGE") else "CONTINUATION",
+                "pattern_id": _sel_pb.get("pid"),
+                "owned_pattern": _copy_pb.deepcopy(_sel_pb),
+                "note_fa": (f"قیمت هنوز در/کنار {_kind_pb} است و به ضلع "
+                            f"{'بالایی' if _side_pb == 'upper' else 'پایینی'} نزدیک شده؛ "
+                            "شکست هنوز تأیید نشده است."),
+            }]
+    except Exception as _native_pb_exc:
+        print(f"TC native prebreak skipped {symbol} {tf}: {_native_pb_exc}")
     _below = _PREBREAK_TF_BELOW.get(str(tf or "").lower())
     trig = None
     if bundle is not None and _below:

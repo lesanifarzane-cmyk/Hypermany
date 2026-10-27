@@ -544,20 +544,27 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
     _brand_y = 0.949
+    # Keep spot and setup canvases consistent: translate the complete logo +
+    # brand/name group a physical 2 cm left, without resizing either element.
+    _brand_shift_cm = 2.0
+    _brand_shift_x = (_brand_shift_cm / 2.54) / float(fig.get_figwidth())
     if os.path.isfile(logo_path):
         try:
-            _lg_ax = fig.add_axes([0.958, 0.916, 0.030, 0.040], zorder=10)
+            _lg_ax = fig.add_axes([0.958 - _brand_shift_x, 0.916, 0.030, 0.040], zorder=10)
             _lg_ax.imshow(mpimg.imread(logo_path), alpha=1.0,
                           interpolation='lanczos', resample=True)
             _lg_ax.axis('off')
             _lg_ax.patch.set_alpha(0)
-            fig.text(0.940, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
+            fig.text(0.940 - _brand_shift_x, _brand_y, BRAND,
+                     fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
         except Exception:
-            fig.text(0.955, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
+            fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
+                     fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
     else:
-        fig.text(0.955, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
+        fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
+                 fontsize=11.0, fontweight='bold',
                  color='#1F2328', ha='right', va='center')
 
     # 11. Unique ID bottom-LEFT, deliberately BELOW the volume pane's tick

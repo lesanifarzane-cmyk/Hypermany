@@ -350,6 +350,20 @@ def _confirm_tf_for(tf: str, setup: str) -> str:
 
 def _render_patterns(ev: Dict[str, Any], edge_ts: str = "") -> list:
     """The chart's geometry, taken from the OWN engine's pivots (never invented)."""
+    if isinstance(ev.get("owned_pattern"), dict):
+        import copy
+        owned = copy.deepcopy(ev["owned_pattern"])
+        owned.update({
+            "tf": str(ev.get("pattern_tf") or ev.get("tf") or "").lower(),
+            "trade_geometry": True,
+            "engine_geometry": True,
+            "geometry_owner": f"{str(ev.get('setup') or 'SETUP').upper()}_DETECTOR",
+            "pattern_id": ev.get("pattern_id") or owned.get("pid"),
+            "break_side": ev.get("side"),
+            "break_direction": ev.get("break_direction"),
+            "break_state": ev.get("state"),
+        })
+        return [owned]
     lns = []
     for key, side in (("upper_points", "upper"), ("lower_points", "lower")):
         pts = []
@@ -464,6 +478,23 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         "render_patterns": _render_patterns(ev, _geom_ts),
         "prebreak_note_fa": str(ev.get("note_fa") or ""),
     })
+    if _setup == "TECHCLASSIC" and isinstance(ev.get("owned_pattern"), dict):
+        import copy as _copy_watch
+        md["geometry_timeframe_contract"] = "TRIGGER_NATIVE_V1"
+        md["pattern_origin_tf"] = _tf
+        md["mtf_context_tf"] = ""
+        md["break_direction"] = str(ev.get("break_direction") or (
+            "UP" if _dir == "LONG" else "DOWN"))
+        md["trade_direction"] = _dir
+        md["technoclassic"] = {
+            "kind": "watch", "pattern": str(ev.get("pattern") or ""),
+            "pattern_tf": _tf, "side": _side,
+        }
+        md["render_patterns_trade"] = _copy_watch.deepcopy(md.get("render_patterns") or [])
+        md["selected_pattern_pid"] = (ev.get("pattern_id")
+                                       or (ev.get("owned_pattern") or {}).get("pid"))
+        md["render_htf_pattern"] = None
+        md["render_htf_tf"] = None
     if ev.get("zones"):
         md["render_zones"] = list(ev.get("zones") or [])
     if ev.get("pin_high") is not None:

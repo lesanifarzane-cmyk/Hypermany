@@ -141,6 +141,48 @@ def test_stage_b_bypass_fetch_when_no_frame(monkeypatch):
     assert any(tf == "15m" and size >= 140 for tf, size in calls["fetch"])
 
 
+def test_stage_b_rejects_confirm_tf_tape_and_renders_native_trigger(monkeypatch):
+    """ADA T608483 regression: READY receives 30m monitor data for a 2h
+    signal, but must fetch/render/stamp 2h — never silently switch the chart."""
+    m7, calls = _mock_b(monkeypatch, None)
+    import data.fetcher as _f
+
+    wrong_30m = _df(n=60)
+    native_2h = _df(n=80)
+    native_2h["timestamp"] = pd.date_range("2026-10-09", periods=80, freq="2h", tz="UTC")
+    seen = {}
+
+    def native_fetch(symbol, tf, size, **kwargs):
+        calls["fetch"].append((tf, size))
+        return native_2h.copy() if tf == "2h" else None
+
+    def capture_stage(cand, stage, frame, confirmed=False, **kwargs):
+        seen["tf"] = m7._infer_chart_tf(frame, cand)
+        seen["frame"] = frame.copy()
+        return b"PNG-B-2H", ""
+
+    monkeypatch.setattr(_f, "get_klines", native_fetch)
+    monkeypatch.setattr(m7, "_stage_chart", capture_stage)
+    c = _cand(trigger_timeframe="2h", metadata={"atr": 1.0, "public_code": "STG-2H",
+                                                "touched": True, "confirm_tf": "30m",
+                                                "chart_view_tf": "30m"})
+    assert m7.send_stage_b_ready(c, wrong_30m, 99.7, 0.2) is True
+    assert seen["tf"] == "2h"
+    assert any(tf == "2h" and size >= 140 for tf, size in calls["fetch"])
+    assert c.metadata["chart_view_tf"] == "2h"
+    assert c.metadata["chart_tf_scale"] == 1.0
+    assert c.metadata["chart_view_note"] == ""
+
+
+def test_stage_b_fails_closed_when_native_fetch_returns_wrong_tape(monkeypatch):
+    m7, _calls = _mock_b(monkeypatch, None)
+    import data.fetcher as _f
+    monkeypatch.setattr(_f, "get_klines", lambda *a, **k: _df(n=60))  # still 15m
+    c = _cand(trigger_timeframe="2h", metadata={"atr": 1.0, "public_code": "BAD-TF"})
+    assert m7.send_stage_b_ready(c, _df(n=60), 99.7, 0.2) is False
+    assert not c.metadata.get("stage_b_sent")
+
+
 # ── stage C: independent confirmation artifact ────────────────────────
 def test_stage_c_independent_chart_replies_to_ready(monkeypatch):
     import bot.messages_v7 as m7

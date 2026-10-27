@@ -1968,8 +1968,8 @@ def _albrox_zone_lane(bundle, style):
 
 ALBROX_DETECTORS = [detect_albrox]
 PINVAL_DETECTORS = [detect_pinbar_zone]
-SETUP_NAMES["TECHCLASSIC"] = "TechnoClassic HTF Pattern Break (4H/1D)"
-SETUP_NAMES_FA["TECHCLASSIC"] = "تکنوکلاسیک | شکست الگوی کلاسیک ۴ساعته/روزانه با پولبک تأییدشده"
+SETUP_NAMES["TECHCLASSIC"] = "TechnoClassic Native Pattern Break"
+SETUP_NAMES_FA["TECHCLASSIC"] = "تکنوکلاسیک | شکست الگوی کلاسیک در تایم‌فریم مبدأ با اولین کلوز معتبر"
 
 def detect_technoclassic(bundle, style: str) -> Optional[SignalCandidate]:
     """Stage-5 wrapper: keeps the module gate (experimental symbol allowlists)

@@ -126,7 +126,12 @@ def test_axis_price_never_scientific():
     assert _axis_price(60_000) == "60,000"
     assert _axis_price(123.456) == "123.46"
     assert _axis_price(0) == "0"
-    for v in (7.1, 0.6, 2.8e-1, 0.09, 1234.5):
+    # 2026-10-27 SHIB law: adjacent micro-price ticks stay distinguishable;
+    # six fixed decimals used to collapse both to the same 0.000005 label.
+    assert _axis_price(0.00000482) == "0.00000482"
+    assert _axis_price(0.00000488) == "0.00000488"
+    assert _axis_price(0.00000482) != _axis_price(0.00000488)
+    for v in (7.1, 0.6, 2.8e-1, 0.00000482, 0.09, 1234.5):
         out = _axis_price(v)
         assert "e" not in out.lower() and "×" not in out, out
 

@@ -1,6 +1,7 @@
-"""TechnoClassic pattern engine — VIVA stage-5, reality build (2026-09-10).
+"""TechnoClassic pattern engine — detector-owned native geometry.
 
-Classical-geometry lifecycle on 1H/4H/1D, in BOTH directions, built on the
+Classical-geometry lifecycle on each signal's originating trigger timeframe,
+in BOTH directions, built on the
 documented rules of the classic authors (Viva's request):
 
   * Edwards & Magee (Technical Analysis of Stock Trends): a trendline needs a
@@ -1279,6 +1280,171 @@ def _brooks_edge_ok(trig: pd.DataFrame, ev: Dict) -> bool:
     return bool(bq.get("ok")) and bool(ft.get("ok"))
 
 
+def _native_classic_shape_events(frame: pd.DataFrame, pattern_tf: str) -> tuple:
+    """Return ``(has_shape, break_events)`` from one trigger-native object.
+
+    ``detect_patterns`` is a pure detector despite its historical module name;
+    calling it here, before candidate construction, makes its selected geometry
+    the setup-owned trade object.  The renderer later consumes the frozen
+    command and is never allowed to call it again for this identifier.
+
+    ``has_shape`` deliberately distinguishes "valid shape, not broken" from
+    "no two-edge shape".  The former blocks fallback to an unrelated single
+    line — ASTER/WLFI were confirmed precisely through that escape hatch.
+    """
+    if frame is None or len(frame) < 45:
+        return False, []
+    try:
+        import copy
+        from analysis.render_kit import detect_patterns
+        from analysis.pattern_law import select_shape
+
+        native = frame.copy().reset_index(drop=True)
+        pats = detect_patterns(native, direction="") or []
+        md = {"render_patterns": copy.deepcopy(pats)}
+        selected = select_shape(md, native) or {}
+        kind = str(selected.get("law_slug") or selected.get("type") or "").upper()
+        lines = [ln for ln in (selected.get("lines") or []) if isinstance(ln, dict)]
+        has_shape = bool(kind not in ("", "NONE", "TRENDLINE", "RANGE") and len(lines) >= 2)
+        if not has_shape:
+            return False, []
+        state = str(selected.get("select_state") or selected.get("break_state") or "").upper()
+        break_direction = str(selected.get("break_direction") or "").upper()
+        break_side = str(selected.get("break_side") or "").upper()
+        # A TC trade is born only on the detector's completed native break.
+        # AT_EDGE / INSIDE remain pre-break analysis and can never fall through
+        # to a different line event.
+        if state not in ("FRESH_BREAK", "RETEST_BE") or break_direction not in ("UP", "DOWN"):
+            return True, []
+        direction = "LONG" if break_direction == "UP" else "SHORT"
+        side = "upper" if break_side in ("UPPER", "HIGH", "UP") else "lower"
+        edge = None
+        upper = None
+        lower = None
+        for ln in lines:
+            ls = str(ln.get("side") or "").upper()
+            if ls in ("HIGH", "UPPER"):
+                upper = ln
+            elif ls in ("LOW", "LOWER"):
+                lower = ln
+        edge = upper if side == "upper" else lower
+        if edge is None:
+            return True, []
+
+        n = len(native) - 1
+        atr_v = _atr(native)
+        if atr_v <= 0:
+            return True, []
+
+        def _line_y(ln, x):
+            if not isinstance(ln, dict):
+                return 0.0
+            if ln.get("log_fit") and ln.get("log_slope") is not None \
+                    and ln.get("log_intercept") is not None:
+                return 10.0 ** (float(ln["log_slope"]) * float(x)
+                                + float(ln["log_intercept"]))
+            return float(ln.get("slope") or 0.0) * float(x) \
+                + float(ln.get("intercept") or 0.0)
+
+        line_now = float(_line_y(edge, n))
+        if line_now <= 0:
+            return True, []
+        live = float(native["close"].iloc[-1])
+        back = min(20, n)
+
+        def _geo(ln):
+            if not isinstance(ln, dict):
+                return {}
+            pts = list(ln.get("points") or [])
+            ats = None
+            if pts:
+                ats = pts[0].get("ts") or pts[0].get("timestamp")
+            return {
+                "ts": str(native["timestamp"].iloc[-1]),
+                "price": float(_line_y(ln, n)),
+                "price_back": float(_line_y(ln, n - back)),
+                "back_bars": int(back),
+                "tf_min": float(tf_minutes_safe(pattern_tf) or 0.0),
+                "log": bool(ln.get("log_fit")),
+                "a_ts": str(ats) if ats is not None else "",
+            }
+
+        upper_now = float(_line_y(upper, n)) if upper else line_now
+        lower_now = float(_line_y(lower, n)) if lower else line_now
+        start_x = max(0, min(int(upper.get("x0") or 0) if upper else 0,
+                             int(lower.get("x0") or 0) if lower else 0))
+        height = abs(float(_line_y(upper, start_x)) - float(_line_y(lower, start_x))) \
+            if upper and lower else 1.5 * atr_v
+        height = min(max(height, 1.5 * atr_v), 45.0 * atr_v)
+        target = max(live + 1.5 * atr_v, line_now + height) if direction == "LONG" \
+            else min(live - 1.5 * atr_v, line_now - height)
+        pct = (target - live) / live * 100.0 if live else 0.0
+        edge_points = [dict(q) for q in (edge.get("points") or [])]
+        touches = len(edge_points)
+        pid = selected.get("pid") or selected.get("pattern_id")
+        # ``line.break_x`` is the fitter's first historical crossing and can
+        # predate the selected lifecycle by dozens of bars.  The selector's
+        # state/why owns the actual fresh event age (ADA: first-cross x implied
+        # 7 bars while the selected wedge correctly said 0 bars ago).
+        bars_since = 0
+        try:
+            import re as _re_native
+            _m_age = _re_native.search(r"(\d+)\s+bars?\s+ago",
+                                       str(selected.get("select_why") or ""))
+            if _m_age:
+                bars_since = int(_m_age.group(1))
+        except Exception:
+            bars_since = 0
+        event = {
+            "pattern": kind,
+            "pattern_fa": PATTERN_FA.get(kind, kind),
+            "side": side,
+            "direction": direction,
+            "state": STATE_BREAK,
+            "break_edge": "UPPER" if side == "upper" else "LOWER",
+            "break_direction": break_direction,
+            "direction_reason": f"{kind}: native {break_side} close-break",
+            "line_price": line_now,
+            "live": live,
+            "distance_atr": round(abs(live - line_now) / atr_v, 3),
+            "touches": touches,
+            "fit_error_atr": 0.0,
+            "edge_points": edge_points,
+            "line_geo": _geo(edge),
+            "pattern_geo": {"upper": _geo(upper), "lower": _geo(lower)},
+            "structure_score": max(7, min(10, 6 + touches)),
+            "reactions": {"touches": touches, "reject_rate": 0.0,
+                          "breaks": 1, "rejects": 0},
+            "measured": {"from": line_now, "to": target, "pct": round(pct, 1),
+                         "height": height, "last_close": live},
+            "compression": compression_metrics(native),
+            "pattern_tf": str(pattern_tf).lower(),
+            "approach_direction": break_direction,
+            "pattern_role": "REVERSAL" if kind.startswith("WEDGE") else "CONTINUATION",
+            "role_confidence": "ENGINE",
+            "counter_doctrine": False,
+            "doctrine_direction": direction,
+            "legality": "LEGAL",
+            "reclaimed_seen": False,
+            "fresh_break_recognition": True,
+            "bars_since_break": bars_since,
+            "event_id": f"native|{kind}|{pid}|{break_direction}",
+            "upper_points": [dict(q) for q in ((upper or {}).get("points") or [])],
+            "lower_points": [dict(q) for q in ((lower or {}).get("points") or [])],
+            "ref_ts": str(native["timestamp"].iloc[-1]),
+            "base_box": [float(native["low"].tail(8).min()),
+                         float(native["high"].tail(8).max())],
+            "pattern_id": pid,
+            "lifecycle": state,
+            # Exact detector command — no later reconstruction/refit.
+            "owned_pattern": copy.deepcopy(selected),
+        }
+        return True, [event]
+    except Exception as exc:
+        print(f"TC native shape detector skipped: {exc}")
+        return False, []
+
+
 def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     """TECHCLASSIC live detector: only this setup issues pattern signals
     (breakouts AND confirmed edge-fades). Other setups untouched.
@@ -1294,14 +1460,26 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     from analysis.viva_tlbreak import fit_validated_line, structure_score
 
     cfg = _fit_cfg()
-    structure_tf, _refine_tf, trigger_tf = timeframe_profile(style)
-    if not _ensure_frames(bundle, (structure_tf, trigger_tf)):
+    context_tf, _refine_tf, trigger_tf = timeframe_profile(style)
+    # HTF is explanatory context only; absence of that optional text layer may
+    # not block or redefine a complete native trigger-frame event.
+    if not _ensure_frames(bundle, (trigger_tf,)):
         return None
-    pat = bundle.get(structure_tf)
     trig = bundle.get(trigger_tf)
-    if pat is None or len(pat) < 60 or trig is None or len(trig) < 6:
+    # Forty closed bars remain sufficient for the standalone native-edge
+    # fallback.  Two-edge classic shapes impose their stricter 45-bar minimum
+    # inside ``_native_classic_shape_events``; do not kill the edge lane first.
+    if trig is None or len(trig) < 40:
         return None
-    pat = pat.tail(_FIT_WINDOW.get(structure_tf, 140)).reset_index(drop=True)
+    # 2026-10-27 NATIVE-OWNER LAW.  TECHCLASSIC used to decide a 1D/4H
+    # trendline event, then let ``enrich_render`` attach an unrelated pattern
+    # detected on the 2H/1H/15M trigger tape.  That produced the exact ADA
+    # T608483 contradiction: a 2H falling-wedge break UP carrying a SHORT
+    # trade from a different 1D lower line.  A setup's trade geometry now comes
+    # from its originating trigger frame.  Higher-timeframe structure remains
+    # explanatory MTF context only; it can never own the chart or direction.
+    structure_tf = str(trigger_tf).lower()
+    pat = trig.tail(_FIT_WINDOW.get(structure_tf, 140)).reset_index(drop=True)
     live = 0.0
     try:
         live = float((getattr(bundle, "ticker", None) or {}).get("last_price") or 0.0)
@@ -1314,9 +1492,19 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     # his AAVE/FET/ETC 09-29 complaint) is DEAD here: rejections belong to
     # TLBREAK's scalp lane and ALBROX's zone-rejection lane, where the TOHOM
     # illusion engine governs them.
-    events = [e for e in scan_edges(pat, trig, structure_tf,
-                                    live_price=(live if live > 0 else None))
-              if e["state"] == STATE_BREAK]
+    _has_native_shape, _native_shape_events = _native_classic_shape_events(
+        pat, structure_tf)
+    if _has_native_shape:
+        # One selected native object owns both the chart and the trade.  When
+        # it is INSIDE/AT_EDGE there is deliberately no candidate; do not fall
+        # through to a different line that happens to be broken.
+        events = list(_native_shape_events)
+    else:
+        # No valid two-edge object exists: a validated standalone detector edge
+        # may own the event.  Its exact pivots are attached below and frozen.
+        events = [e for e in scan_edges(pat, trig, structure_tf,
+                                        live_price=(live if live > 0 else None))
+                  if e["state"] == STATE_BREAK]
     # ── R65 TRADEABLE-BREAK (no-chase) GATE — the TECHCLASSIC «nothing ever
     # happens» root cause, measured on 121 real break events (2026-10-02):
     # 66% arrive with price already 1.5–10 ATR PAST the broken edge (the 4h
@@ -1352,11 +1540,12 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     # against) or climactic breakout bar, or a breakout that already failed
     # (close back inside), never mints — «بریک‌اوت فالوترو میخواد».
     try:
-        events = [e for e in events if _brooks_edge_ok(trig, e)]
+        events = [e for e in events
+                  if e.get("owned_pattern") or _brooks_edge_ok(trig, e)]
     except Exception:
         pass
     # ── R63 P4: the pivot family (double top/bottom, H&S ±, cup & handle)
-    if getattr(settings, "technoclassic_pivot_patterns_enabled", True):
+    if (not _has_native_shape) and getattr(settings, "technoclassic_pivot_patterns_enabled", True):
         try:
             # R99q24 (his 10-17 ruling + the audit's PAT-002/SET-003): the pivot
             # family (double top/bottom, head & shoulders ±, cup & handle) is
@@ -1462,6 +1651,20 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
         candidate = _build_candidate(bundle, style, ev, pat, trig, structure_tf, trigger_tf, cfg,
                                      setup_code=setup_code)
         if candidate is not None:
+            _cmd = getattr(candidate, "metadata", None)
+            if not isinstance(_cmd, dict):
+                _cmd = {}
+                try:
+                    candidate.metadata = _cmd
+                except Exception:
+                    pass
+            _cmd["pattern_origin_tf"] = str(trigger_tf).lower()
+            _cmd["mtf_context_tf"] = str(context_tf).lower()
+            _cmd["geometry_timeframe_contract"] = "TRIGGER_NATIVE_V1"
+            # HTF may be cited in one or two text lines, never painted as if it
+            # were native geometry on this candidate's chart.
+            _cmd["render_htf_pattern"] = None
+            _cmd["render_htf_tf"] = None
             try:
                 from database.bot_kv import set_json as _sj
                 import time as _t60
@@ -1532,8 +1735,30 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     # The ATR-distance gate stays on for trade-edge fits only.
     import dataclasses as _dc1560
     _ctx_cfg = _dc1560.replace(cfg, atr_relevance_gate=False)
-    upper = fit_validated_line(pat, "HIGH", _ctx_cfg)
-    lower = fit_validated_line(pat, "LOW", _ctx_cfg)
+    _owned_cmd = ev.get("owned_pattern") if isinstance(ev.get("owned_pattern"), dict) else None
+    if _owned_cmd:
+        # Risk/stop geometry must use the same detector lines as the event and
+        # chart.  Do not re-fit a second pair (the old ADA split-brain).
+        class _OwnedLine:
+            def __init__(self, raw):
+                self.raw = raw
+                self.slope = float(raw.get("slope") or 0.0)
+                self.points = [dict(q) for q in (raw.get("points") or [])]
+            def price_at(self, x):
+                if self.raw.get("log_fit") and self.raw.get("log_slope") is not None \
+                        and self.raw.get("log_intercept") is not None:
+                    return 10.0 ** (float(self.raw["log_slope"]) * float(x)
+                                    + float(self.raw["log_intercept"]))
+                return self.slope * float(x) + float(self.raw.get("intercept") or 0.0)
+        _up_cmd = next((q for q in (_owned_cmd.get("lines") or [])
+                        if str(q.get("side") or "").upper() in ("HIGH", "UPPER")), None)
+        _lo_cmd = next((q for q in (_owned_cmd.get("lines") or [])
+                        if str(q.get("side") or "").upper() in ("LOW", "LOWER")), None)
+        upper = _OwnedLine(_up_cmd) if _up_cmd else None
+        lower = _OwnedLine(_lo_cmd) if _lo_cmd else None
+    else:
+        upper = fit_validated_line(pat, "HIGH", _ctx_cfg)
+        lower = fit_validated_line(pat, "LOW", _ctx_cfg)
     opp = lower if direction == "LONG" else upper
     # ── r60.6 CHANGE OF CHARACTER (Viva 09-30, verbatim): «وقتی ترند نزولی
     # میشکنه به بالا دیگه اسمش خلاف روند نیست ... احتمال چنج آف کارکتر هست
@@ -1915,15 +2140,22 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     # a real distance beyond it — a setup glued to its door is skipped.
     try:
         from analysis.trade_management import sane_zone_geometry_ok as _szg61
-        if not _szg61(float(candidate.entry_zone_bottom),
-                      float(candidate.entry_zone_top),
-                      float(candidate.planned_entry or (candidate.entry_zone_bottom + candidate.entry_zone_top) / 2.0),
-                      float(candidate.sl or 0), direction, float(atr_t or 0.0),
-                      str(getattr(candidate, "style", "") or ""),
-                      # R64: a break lane — the zone is the line→live
-                      # corridor; floors capped by the trigger-TF ceiling
-                      line_price=float(line_now), trigger_tf=str(trigger_tf or "")):
-            return None
+        _sane61 = _szg61(float(candidate.entry_zone_bottom),
+                         float(candidate.entry_zone_top),
+                         float(candidate.planned_entry or (candidate.entry_zone_bottom + candidate.entry_zone_top) / 2.0),
+                         float(candidate.sl or 0), direction, float(atr_t or 0.0),
+                         str(getattr(candidate, "style", "") or ""),
+                         # R64: a break lane — the zone is the line→live
+                         # corridor; floors capped by the trigger-TF ceiling
+                         line_price=float(line_now), trigger_tf=str(trigger_tf or ""))
+        if not _sane61:
+            if str(setup_code or "").upper() == "TECHCLASSIC" and is_break:
+                # §6.9: once the detector-owned native break is coherent, a
+                # shared zone/risk-quality opinion is advisory only.  Geometry
+                # identity remains the one hard (terminal) invariant.
+                candidate.metadata["tc_sane_zone_warning"] = True
+            else:
+                return None
     except Exception:
         pass
     # ── r63 RISK-LADDER STOP (his 10-01 amendment, law ①, verbatim: «استاپ
@@ -1997,7 +2229,32 @@ def _attach_r63_geometry(candidate, ev: Dict, structure_tf: str) -> None:
         from analysis.models import EvidenceItem
         md = candidate.metadata
         pp = ev.get("pivot_pattern")
-        if pp:
+        _owned_shape = ev.get("owned_pattern")
+        if isinstance(_owned_shape, dict):
+            # Preserve the selected native detector command exactly (slopes,
+            # log calibration, pivot timestamps, PID and break bar).  This is
+            # the immutable object both the trade and renderer consume.
+            import copy as _copy_owned
+            _shape = _copy_owned.deepcopy(_owned_shape)
+            _shape.update({
+                "tf": str(structure_tf).lower(),
+                "trade_geometry": True,
+                "engine_geometry": True,
+                "geometry_owner": "TECHCLASSIC_DETECTOR",
+                "pattern_id": ev.get("pattern_id") or _shape.get("pid"),
+                "break_side": ev.get("side"),
+                "break_direction": ev.get("break_direction"),
+                "break_state": ev.get("lifecycle") or ev.get("state"),
+                "event_id": ev.get("event_id"),
+            })
+            md["render_patterns_trade"] = [_shape]
+            md["selected_pattern_pid"] = (_shape.get("pattern_id")
+                                            or _shape.get("pid")
+                                            or _shape.get("event_id"))
+            b = ev.get("brooks") or {}
+            bq = b.get("breakout_bar") or {}
+            ft = b.get("follow_through") or {}
+        elif pp:
             md["pivot_pattern"] = pp
             md["render_patterns_trade"] = [{
                 "type": pp.get("type"), "trade_geometry": True, "lines": [],
@@ -2017,6 +2274,59 @@ def _attach_r63_geometry(candidate, ev: Dict, structure_tf: str) -> None:
                  f"{float(pp.get('neckline') or 0):.6g}؛ هدف = ارتفاع الگو از خط گردن."),
                 True, 2, level=float(pp.get("neckline") or 0.0), timeframe=str(structure_tf)))
         else:
+            # 2026-10-27 detector-owned line/shape contract.  Previously only
+            # pivot patterns entered ``render_patterns_trade``; ordinary
+            # TECHCLASSIC edge events fell through to a second, independent
+            # classifier.  That is how an HTF SHORT could be painted as a 2H
+            # falling wedge breaking UP.  Hand the renderer the exact pivot
+            # timestamps used by THIS event.  The renderer derives slopes on
+            # the native tape; it is forbidden to refit or substitute them.
+            def _owned_points(values):
+                out = []
+                for q in (values or []):
+                    try:
+                        ts = q.get("timestamp") or q.get("ts") or q.get("bar_ts")
+                        px = float(q.get("price"))
+                        if ts is not None and px > 0:
+                            out.append({"timestamp": str(ts), "price": px,
+                                        "anchor": q.get("anchor") or "wick"})
+                    except Exception:
+                        continue
+                return out
+
+            _ptype = str(ev.get("pattern") or "TRENDLINE").upper()
+            _lines = []
+            if _ptype == "TRENDLINE":
+                _ep = _owned_points(ev.get("edge_points"))
+                if len(_ep) >= 2:
+                    _lines.append({"side": ("upper" if str(ev.get("side")).lower() == "upper"
+                                                     else "lower"),
+                                   "points": _ep, "trade_edge": True})
+            else:
+                _up = _owned_points(ev.get("upper_points"))
+                _lo = _owned_points(ev.get("lower_points"))
+                if len(_up) >= 2:
+                    _lines.append({"side": "upper", "points": _up,
+                                   "trade_edge": str(ev.get("side")).lower() == "upper"})
+                if len(_lo) >= 2:
+                    _lines.append({"side": "lower", "points": _lo,
+                                   "trade_edge": str(ev.get("side")).lower() == "lower"})
+            if _lines:
+                md["render_patterns_trade"] = [{
+                    "type": _ptype,
+                    "tf": str(structure_tf).lower(),
+                    "lines": _lines,
+                    "trade_geometry": True,
+                    "engine_geometry": True,
+                    "geometry_owner": "TECHCLASSIC_DETECTOR",
+                    "pattern_id": ev.get("pattern_id"),
+                    "break_side": ev.get("side"),
+                    "break_direction": ev.get("break_direction"),
+                    "break_state": ev.get("state") or ev.get("lifecycle"),
+                    "event_id": ev.get("event_id"),
+                }]
+                md["selected_pattern_pid"] = (ev.get("pattern_id")
+                                                or ev.get("event_id"))
             b = ev.get("brooks") or {}
             bq = b.get("breakout_bar") or {}
             ft = b.get("follow_through") or {}

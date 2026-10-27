@@ -187,6 +187,18 @@ def evaluate_tohom_confirmation(
         md["tohom_last_reject"] = code
         return False, candidate, msg
 
+    # Geometry identity is upstream of TOHOM.  Lower-TF momentum can confirm
+    # an already coherent native breakout; it cannot repair a cross-timeframe
+    # or opposite-side TECHCLASSIC event.
+    if str(getattr(candidate, "setup_code", "") or "").upper() == "TECHCLASSIC":
+        try:
+            from analysis.techclassic import tc_apply_terminal_geometry_veto
+            _ok_tc, _code_tc, _why_tc = tc_apply_terminal_geometry_veto(candidate)
+            if not _ok_tc:
+                return reject(_code_tc, _why_tc)
+        except Exception as _tc_exc:
+            return reject("TC_GEOMETRY_CONTRACT_ERROR", str(_tc_exc)[:240])
+
     direction = _direction(getattr(candidate, "direction", ""))
     tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
     sub_tf = sub_tf or tohom_frame_tf(candidate)
