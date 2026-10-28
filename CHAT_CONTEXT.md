@@ -1,237 +1,189 @@
-# 📋 Viva Signal Bot - خلاصه کامل پروژه
-# این فایل رو توی چت جدید آپلود کن تا من همه چیز یادم بیاد
+# هندآف جاری پروژهٔ Zaramonad1
 
-## ✅ وضعیت فعلی: v7 Quality-First (2026-08-13)
+> مرجع فعلی برای ادامهٔ کار — به‌روزرسانی: ۲۰۲۶-۱۰-۲۸ (Asia/Tehran)
+>
+> این فایل جایگزین خلاصهٔ بسیار قدیمی ۲۰۲۶-۰۸-۱۳ شد. هیچ توکن، رمز یا مقدار محرمانه‌ای در آن ثبت نشده است.
 
-- اسکن Discovery هر ۱۵ دقیقه، هماهنگ با بسته‌شدن کندل 15M
-- مانیتور Approaching/Confirmation هر ۵ دقیقه
-- Watchlist پویا بر اساس Bybit Turnover، Relative Volume و Spread
-- کانال آموزشی: Setupهای ۶+ با توضیح مفصل و برچسب «تأیید ورود نیست»
-- کانال اجرا: فقط Approaching و سپس Confirmed + چارت + مدیریت سرمایه
-- Supabase و کانال نتایج: فقط معاملات Confirmed
-- Candidateهای تأییدنشده: SQLite محلی موقت، خارج از Supabase
-- Swing و Scalp دارای Engine، تایم‌فریم، انقضا و بک‌تست مستقل
-- Core setups: LSR، BOS First Pullback، Trendline First Retest، Supply/Demand First Retest، Breaker/IFVG
-- RSI Divergence، Engulfing و PinBar فقط Confirmation هستند
-- شناسه‌ها با `viva-` و کد SW/SC ادامه دارند
-- Backtest جدید Walk-forward، بدون Look-ahead و با Fee/Slippage
-- فایل‌های اصلی جدید: `config.py`, `analysis/setups_v7.py`, `analysis/quality_engine.py`, `data/universe.py`, `database/repository_v7.py`, `bot/messages_v7.py`
+## ۱) وضعیت Git و محیط تولید
 
+- ریپوی مرجع: `/home/user/Zaramonad1-work`
+- شاخهٔ فعال: `fix/pattern-geometry-calibration-20261028`
+- HEAD پایه: `6055d8c24b485a1f24e1a9c0d586005d5809e309`
+- همین SHA آخرین نسخهٔ deployشده روی شاخهٔ `release` است.
+- پروژه/سرویس Railway: فقط `Zaramonad1`، یک سرویس و یک replica؛ شاخهٔ انتشار فقط `release`.
+- اصلاحات کالیبراسیون فعلی هنوز **commit، push یا deploy نشده‌اند**.
+- هیچ دادهٔ GitHub، Supabase یا Telegram حذف/بازنشانی نشده است.
 
-## 👤 کاربر: Viva (ویوا)
-- کانال تلگرام: vivasignalyst-Chanel
-- ریپو: https://github.com/lesanifarzane-cmyk/Zaramonad1.git
-- دیتابیس: Supabase (PostgreSQL)
-- میزبانی: Railway (project/service: Zaramonad1؛ branch: release)
+## ۲) درخواست فعال کاربر
 
----
+1. رفع خطوط روند هم‌پوشان TECHCLASSIC: هر هشدار فقط یک الگوی اصلیِ انتخاب‌شده و extension همان را نشان دهد.
+2. هندسهٔ هشدار اولیه تا نتیجهٔ نهایی همان شناسه منجمد بماند.
+3. پیوت معتبر جدید روی همان نماد، هشدار و lineage مستقل بسازد و هندسهٔ هشدار قبلی را تغییر ندهد.
+4. موتور الگو برای ۱۴ الگوی رسمی جداگانه کالیبره شود:
+   - `WEDGE_FALLING`
+   - `WEDGE_RISING`
+   - `TRIANGLE_SYMMETRICAL`
+   - `TRIANGLE_ASCENDING`
+   - `TRIANGLE_DESCENDING`
+   - `CHANNEL_ASCENDING`
+   - `CHANNEL_DESCENDING`
+   - `CHANNEL_FLAT`
+   - `RECTANGLE`
+   - `FLAG_BULL`
+   - `FLAG_BEAR`
+   - `PENNANT_BULL`
+   - `PENNANT_BEAR`
+   - `BROADENING`
+5. شدوی استاندارد پیوت دقیقاً لنگر خط باشد؛ فقط شدوی غیرعادی و بسیار بلند به بدنه تنزل کند.
+6. خطوط ALBROX کمی تیره‌تر و ضخیم‌تر شوند.
+7. خط‌های PINWALL/PINWALLQ برگردند، بدون کاهش کیفیت الگو.
+8. TLBREAK خط ناقص دوپیوتی را وقتی الگوی کامل و قوی‌تر موجود است روی چارت ترجیح ندهد؛ ولی طبق دستور صریح کاربر هیچ موتور fit/detect ستاپ TLBREAK تغییر نکند.
+9. Spot: شکست نزولی و اولین کلوز درست، هدف/باکس قرمز زیر قیمت، زوم پایین، حذف grid، شناسهٔ پایین چپ، کیفیت رندر مناسب و چیدمان تمیز.
+10. پنل اطلاعات معامله روی کندل/ابزار نیفتد، footer پایین‌تر رود و یک نمونهٔ سیاه‌وسفید از چارت ستاپ ساخته شود.
+11. اعتبارسنجی نهایی باید pattern-by-pattern و با دادهٔ واقعی و شواهد تصویری باکیفیت باشد.
 
-## 📅 تاریخچه کار انجام شده
+## ۳) تشخیص‌های اثبات‌شده
 
-### v5 - ۱۳ استراتژی + شناسه viva
-- ✅ ۱۳ استراتژی پرایس اکشن (SMC, RTM, ICT, QM, Engulfing, PinBar, FVG, IFVG, FlipZone, Breakout, OrderBlock, CHoCH, Return Area)
-- ✅ شناسه یکتای سیگنال با پیشوند `viva-`
-- ✅ توضیحات آموزشی فارسی برای هر استراتژی
-- ✅ ذکر کانال `vivasignalyst-Chanel` در همه پیام‌ها
+- هم‌پوشانی TECHCLASSIC از یک detector واحد نبود؛ renderer بعد از انتخاب الگوی اصلی، مسیرهای legacy زیر را نیز اضافه/جایگزین می‌کرد:
+  - جایگزینی q39c؛
+  - افزودن far-major؛
+  - بازترسیم validated-edge؛
+  - overlayهای مستقل `tl_*` و watch.
+- بلاک‌های سیاه تلگرام متن literal جداکنندهٔ `⬛⬛⬛` هستند؛ فاصلهٔ اسکرین‌شات به‌تنهایی مدرک حذف پیام نیست.
+- یکی‌شدن هشدارهای نزدیک قیمتی از quieting/absorption صرفاً بر اساس zone بود؛ lineage هندسی مستقل لحاظ نمی‌شد.
+- PINWALLQهای بررسی‌شده عمدتاً فقط pin metadata داشتند و association پایدار به pattern همان تایم‌فریم نداشتند؛ renderer چیزی برای کشیدن پیدا نمی‌کرد.
+- نمونهٔ TLBREAK ناقص، WATCH دوپیوتی بود؛ می‌توان انتخاب نمایشی را بعد از detection اصلاح کرد، بدون دست‌زدن به موتور TLBREAK.
+- نقص bearish Spot عمدتاً upstream بود: direction/target صعودی باقی می‌ماند، first-close gate نداشت و y-range هدف پایین را جا نمی‌داد.
 
-### v6 - MTF + Partial TP + 3-Phase Alerts
-- ✅ تحلیل چند تایم‌فریمی: 4H→1H→15M (Swing) | 1H→15M→5M (Scalp)
-- ✅ اسکن هر ۵ دقیقه، ۲۴/۷
-- ✅ Partial TP: 60% در TP1 + 40% در TP2
-- ✅ SL به Breakeven بعد از TP1
-- ✅ سیستم ۳ پیامه: Initial → Approaching (80%) → Confirmed
-- ✅ داشبورد وب (Flask)
-- ✅ ماژول بک‌تست
-- ✅ دستورات تلگرام (/help /stats /strategies /backtest /signals /active /status)
-- ✅ ۶۰+ نماد
+## ۴) تغییرات فعلیِ انجام‌شده (هنوز uncommitted)
 
----
+### مالکیت و انجماد یک هندسه
 
-## 📁 ساختار فایل‌ها
+- فایل جدید `analysis/principal_geometry.py`:
+  - انتخاب deterministic قوی‌ترین هندسهٔ کامل؛
+  - رتبه‌بندی canonical/complete/touches/span/score؛
+  - detached deep-copy؛
+  - قفل `owned_pattern` و `principal_geometry_locked`؛
+  - selector نمایشی و غیرتهاجمی TLBREAK.
+- `analysis/pattern_engine.py`، `analysis/prebreak_lane.py` و `analysis/pinval.py` خروجی detector/event خود را پیش از renderer به یک principal geometry قفل می‌کنند.
+- `analysis/snapshot_lock.py` کلیدهای ownership/principal را همراه snapshot ذخیره و restore می‌کند؛ هندسهٔ قفل‌شده دیگر در unify به چند geometry تبدیل نمی‌شود.
+- `bot/messages_v7.py` در ابتدای render از candidate و dataframe کپی عمیق می‌گیرد؛ مسیر principal فقط detached owned geometry را مصرف می‌کند و q39c، far-major، validated-edge، `tl_*` و watch تکراری را برای آن خاموش می‌کند.
 
-```
-Zaramonad1/
-├── main.py                    ← اسکنر اصلی
-├── analysis/
-│   ├── strategies.py          ← ۱۳ استراتژی
-│   ├── mtf.py                 ← Multi-Timeframe
-│   ├── backtest.py            ← بک‌تست
-│   ├── smc.py                 ← SMC (Order Block, Liquidity)
-│   ├── rtm.py                 ← RTM (RBR, DBD, RBD, DBR)
-│   ├── ict.py                 ← ICT (OTE, Killzone, MSS)
-│   ├── structure.py           ← Swing Points, BOS, CHoCH
-│   └── risk.py                ← مدیریت سرمایه
-├── bot/
-│   ├── telegram_bot.py        ← ارسال سیگنال (v7)
-│   └── commands.py            ← دستورات تلگرام
-├── database/
-│   └── db.py                  ← Supabase + SQLite fallback
-├── dashboard/
-│   ├── app.py                 ← داشبورد وب (Flask)
-│   └── __init__.py
-├── data/
-│   └── fetcher.py             ← دریافت داده از Bybit
-├── requirements.txt
-├── Procfile                   ← Render: worker: python main.py
-├── runtime.txt                ← python-3.10.11
-├── README.md
-└── .gitignore
-```
+### قانون دقیق ۱۴ الگو
 
----
+- `analysis/pattern_law.py` registry رسمی را دقیقاً به ۱۴ مورد بالا محدود کرده است.
+- `RANGE` فقط alias نمایشی `RECTANGLE` است؛ `TRIANGLE` generic fallback و خارج از ۱۴ رسمی است.
+- هویت `WEDGE_RISING` فقط از هندسه می‌آید و entry side نام الگو را عوض نمی‌کند.
+- منطق rail برای pennant اصلاح شده است.
 
-## 🔄 فلوی سیگنال (مهم!)
+### lineage مستقل
 
-```
-۱. 🔔 Setup Detected (سیگنال اولیه)
-   → ستاپ شکل گرفته ولی تایید نشده
-   → وارد نشوید!
-   ↓
-۲. ⚡ Approaching Entry (80%)
-   → قیمت ۸۰% مسیر به Entry رو طی کرده
-   → آماده باشید!
-   ↓
-۳. ✅ Signal Confirmed
-   → قیمت از Entry رد شده
-   → میتونید وارد شوید!
-   ↓
-۴. 🥇 TP1 Hit
-   → ۶۰% کلوز + SL به Breakeven
-   ↓
-۵. 🥈 TP2 Hit یا SL Breakeven
-   → نتیجه نهایی → کانال نتایج
-```
+- `database/candidate_store.py` تابع عمومی `same_alert_lineage()` دارد.
+- `main.py` absorption و quieting را فقط برای lineage یکسان مجاز می‌کند؛ دو ساختار جدیدِ نزدیک قیمتی دیگر صرفاً به علت zone نزدیک با هم ادغام نمی‌شوند.
+- رفتار legacy برای فراخوانی‌هایی که candidate ندارند حفظ شده است.
 
----
+### PINVAL / PINWALL
 
-## 📊 Partial TP (مهم!)
+- association بومی same-timeframe افزوده شده است:
+  - الگوی canonical، زنده، دو لبه و کامل؛
+  - wick پین باید واقعاً یکی از railها را لمس کند؛
+  - قوی‌ترین گزینه انتخاب و به همان هشدار قفل می‌شود؛
+  - confirmation edge پین تغییر نمی‌کند.
 
-```
-Entry:     0.6845
-SL:        0.7018
+### TLBREAK بدون تغییر موتور
 
-🥇 TP1:    0.6499  →  60% کلوز → سود محاسبه میشه
-🔒 SL:     0.6845  →  Breakeven (بعد از TP1)
-🥈 TP2:    0.6326  →  40% باقیمانده → سود نهایی
-```
+- هیچ fitter، breakout decision، trade plan یا detector داخلی TLBREAK تغییر نکرده است.
+- در `analysis/tlbreak.py` و فقط پس از خروج detector، adapter نمایشی اضافه شده است:
+  - هندسهٔ کامل validated detector اولویت قطعی دارد؛
+  - WATCH دوپیوتی فقط وقتی در render کنار می‌رود که evidence موجود یک الگوی canonical کامل و قوی‌تر داشته باشد؛
+  - metadata تشخیص و معامله دست‌نخورده می‌ماند.
 
----
+### قانون مشترک شدو
 
-## 🔮 استراتژی‌ها
+- فایل جدید `analysis/wick_doctrine.py` مرجع واحد است.
+- شدو فقط وقتی غیرعادی است که هم‌زمان حداقل `3× median wick` و `1.5× ATR` باشد.
+- `analysis/indicators.py` و `analysis/viva_geometry.py` اکنون همین قانون را استفاده می‌کنند؛ شدوی عادی دقیقاً از نوک wick لنگر می‌شود.
 
-| # | کد | فارسی | توضیح |
-|---|-----|-------|-------|
-| 1 | SMC | اسمارت مانی | Order Block + Liquidity |
-| 2 | RTM | RTM | RBR, DBD, RBD, DBR |
-| 3 | ICT | ICT | OTE + Killzone + MSS |
-| 4 | QM | کوآزیمودو | بازگشتی قوی |
-| 5 | ENGULFING | کندل پوششی | Bullish/Bearish |
-| 6 | PINBAR | پین بار | چکش / ستاره |
-| 7 | FVG | شکاف قیمتی | Fair Value Gap |
-| 8 | IFVG | معکوس شکاف | Inverse FVG |
-| 9 | FLIPZONE | فیلیپ زون | S→R یا R→S |
-| 10 | BREAKOUT | شکست سطح | Static breakout |
-| 11 | ORDERBLOCK | اوردر بلاک | ناحیه سفارشات |
-| 12 | CHOCH | تغییر ساختار | Change of Character |
-| 13 | RETURN_AREA | بازگشت به ناحیه | Supply/Demand |
+### ALBROX
 
----
+- principal pattern برای ALBROX قفل می‌شود.
+- style فقط در renderer و setup-scoped است: رنگ حدود ۱۶٪ تیره‌تر و ضخامت حداقل `2.25`؛ detection/geometry تغییر نمی‌کند.
 
-## 🔄 Multi-Timeframe
+### Spot
 
-```
-Swing: 4H (Bias) → 1H (Confirm) → 15M (Entry)
-Scalp: 1H (Bias) → 15M (Confirm) → 5M (Entry)
-```
+- `analysis/spot_engine.py`:
+  - break فقط اولین close بسته‌شده پشت rail را قبول می‌کند؛
+  - previous edge برای جهت SHORT از rail پایین محاسبه می‌شود؛
+  - `_structural_low_below()` برای هدف نزولی اضافه شده است؛
+  - `box_target` جهت‌دار، `SHORT/BEAR` نمایشی و stop بالای قیمت برای هشدار نزولی ثبت می‌شود.
+- `bot/messages_v7.py` target بالا یا پایین را بر اساس جهت به renderer می‌دهد.
+- `tools/render_spot_cryptocove.py`:
+  - ورودی‌ها را clone می‌کند؛
+  - grid کامل خاموش شده؛
+  - y-range برای هدف پایین باز می‌شود؛
+  - clamp سهم کندل برای جهت نزولی mirror شده؛
+  - footer و UID کمی پایین‌تر رفته‌اند.
 
----
+## ۵) تست و صحت فعلی
 
-## 🤖 دستورات تلگرام
+- baseline تست failing-first: **۲۸ failed / ۱۱ passed**.
+- فایل تست: `tests/test_pattern_geometry_calibration_20261028.py`.
+- آخرین اجرای focused پس از تغییرات بالا: **۴۲ passed در ۲٫۱۵ ثانیه** (سه regression رفع‌شده + کل suite کالیبراسیون).
+- ماتریس synthetic صریح، classifier هر ۱۴ هندسهٔ canonical را جداگانه اثبات می‌کند.
+- full regression نسخهٔ فعلی با تمام dependencyهای production: **۱۶۱۸ passed، ۱ skipped، ۵۶۶۸ warnings در ۱۲۳٫۵۲ ثانیه**؛ warningها عمدتاً deprecationهای pandas/NumPy در fixtureهای قدیمی‌اند و exit code صفر بود.
+- تست‌های متمرکز Railway/هندسه/TECHCLASSIC/Spot پس از افزودن workflow استقرار: **۸۶ passed**.
+- `compileall`، parse فایل YAML استقرار، `git diff --check` و قرارداد static «یک deployment mutation و صفر config/variable mutation» موفق بوده‌اند.
+- برای import سبک در محیط ممیزی فاقد dependency، import `mplfinance` در `messages_v7.py` fail-soft شده؛ production همچنان آن را از `requirements.txt` نصب می‌کند.
 
-| دستور | توضیح |
-|-------|-------|
-| `/help` | راهنما |
-| `/stats` | آمار کلی |
-| `/strategies` | آمار استراتژی‌ها |
-| `/backtest SYMBOL` | بک‌تست |
-| `/signals` | آخرین سیگنال‌ها |
-| `/active` | سیگنال‌های فعال |
-| `/status` | وضعیت ربات |
+## ۶) کارهای ناتمام — قبل از هر push الزامی
 
----
+1. تکمیل چیدمان ledger اطلاعات معامله تا هیچ‌گاه روی کندل/ابزار قرار نگیرد.
+2. بازبینی کیفیت watermark/brand و footer ستاپ‌ها و Spot با خروجی واقعی.
+3. ساخت نمونهٔ سیاه‌وسفید ستاپ برای تأیید کاربر.
+4. رندر واقعی pattern-by-pattern در همهٔ timeframeهای لازم؛ بررسی دستی anchor، extension، تعداد خطوط و bearish box.
+5. تهیهٔ گالری before/after و گزارش فارسی.
+6. طبق تأیید صریح کاربر در ۲۰۲۶-۱۰-۲۸: commit، push، انتقال دقیق به `release` و deploy یک replica.
+7. probe و audit پس از deploy بدون تغییر variables، token، Supabase، resource limit یا auto-deploy.
 
-## ⚙️ تنظیمات Render
+## ۷) پاک‌سازی workspace در ۲۰۲۶-۱۰-۲۸
 
-### Environment Variables:
-```
-TELEGRAM_TOKEN = توکن ربات تلگرام
-CHAT_ID_SIGNALS = آیدی کانال سیگنال‌ها
-CHAT_ID_RESULTS = آیدی کانال نتایج
-CHAT_ID = آیدی چت ادمین
-DATABASE_URL = لینک Supabase (postgresql://...)
-ACCOUNT_SIZE = 1000
-RISK_PERCENT = 1.5
-```
+- کپی قدیمی و مستقل `/home/user/smc-scanner2` (حدود ۱۰۹MB) حذف شد؛ ریپوی فعال `Zaramonad1-work` مستقل و سالم است.
+- `backup_build` موقت که شامل نسخه‌های قدیمی فایل‌های حساس بود حذف شد؛ secrets فعال دست‌نخورده‌اند.
+- cacheهای Python/pytest و artifact قابل‌بازسازی `visual_scan.pkl` حذف شدند.
+- payload تشخیصی loose و گزارش انگلیسی تکراری حذف شدند.
+- mode اجرایی دو script ریلی به حالت Git بازگردانده شد تا diff کاذب پاک شود.
+- رسیدها و گزارش‌های معتبر حذف نشدند؛ در پوشه‌های evidence مربوط مرتب شدند.
+- `/home/user/uploads`، سه پوشهٔ شواهد تصویری، `railway-evidence-20261027`، بستهٔ تحویلی `zhiva` و `.viva_secrets` حفظ شدند.
+- حجم قابل‌مشاهدهٔ workspace حداقل حدود ۱۱۰MB سبک‌تر شد.
 
-### Procfile:
-```
-worker: python main.py
-```
+## ۸) فایل‌های اصلی تغییرکرده
 
----
+- جدید: `analysis/principal_geometry.py`
+- جدید: `analysis/wick_doctrine.py`
+- جدید: `tests/test_pattern_geometry_calibration_20261028.py`
+- جدید: `.github/workflows/railway-approved-deploy-20261028-pattern-geometry.yml` (exact-tag، یک mutation، بدون تغییر config/variables)
+- تغییرکرده: `analysis/indicators.py`
+- تغییرکرده: `analysis/pattern_engine.py`
+- تغییرکرده: `analysis/pattern_law.py`
+- تغییرکرده: `analysis/pinval.py`
+- تغییرکرده: `analysis/prebreak_lane.py`
+- تغییرکرده: `analysis/setups_experimental.py`
+- تغییرکرده: `analysis/snapshot_lock.py`
+- تغییرکرده: `analysis/spot_engine.py`
+- تغییرکرده: `analysis/tlbreak.py`
+- تغییرکرده: `analysis/viva_geometry.py`
+- تغییرکرده: `bot/messages_v7.py`
+- تغییرکرده: `database/candidate_store.py`
+- تغییرکرده: `main.py`
+- تغییرکرده: `tools/render_spot_cryptocove.py`
 
-## 📊 داشبورد وب
+## ۹) خط قرمزهای ادامهٔ کار
 
-فایل: `dashboard/app.py`
-پورت: 8080
-برای اجرا: `python dashboard/app.py`
-
-شامل:
-- آمار کلی (Win Rate, PnL)
-- عملکرد هر استراتژی
-- لیست سیگنال‌های اخیر
-- نتایج بک‌تست
-
----
-
-## 🗄️ دیتابیس Supabase
-
-### جداول:
-1. `signals` - همه سیگنال‌ها
-2. `active_signals` - سیگنال‌های فعال
-3. `market_memory` - حافظه بازار
-4. `strategy_stats` - آمار استراتژی‌ها
-5. `backtest_results` - نتایج بک‌تست
-
-### نکته مهم:
-جداول خودکار ساخته میشن - نیازی به دستی نیست.
-
----
-
-## 🔮 ایده‌های آینده
-
-- [ ] Multi-timeframe confirmation بهتر
-- [ ] Alert levels (هشدار ۸۰% نزدیکی)
-- [ ] Backtest module پیشرفته‌تر
-- [ ] Web dashboard شکیل‌تر
-- [ ] Auto-close partial TP
-- [ ] آمار استراتژی‌ها در تلگرام
-
----
-
-## 📝 نکات مهم برای چت بعدی
-
-1. ریپو: `https://github.com/lesanifarzane-cmyk/Zaramonad1.git`
-2. کانال: `vivasignalyst-Chanel`
-3. همه سیگنال‌ها با `viva-` شروع میشن
-4. Partial TP: 60% + 40%
-5. SL به Breakeven بعد از TP1
-6. ۱۳ استراتژی فعال
-7. ۶۰+ نماد
-8. اسکن هر ۵ دقیقه
-
----
-
-**ساخته شده توسط Arena.ai Agent Mode**
-**تاریخ: 2026-08-13**
-**کاربر: Viva**
+- حدس جای evidence را نمی‌گیرد؛ گزارش و ارتباط با کاربر فارسی باشد.
+- TLBREAK engine دست نخورد؛ فقط downstream presentation adapter مجاز است.
+- هر timeframe فقط pattern/pivot متعلق به خودش را می‌کشد؛ MTF صرفاً متن context است.
+- یک شناسه/مرحله فقط یک artifact immutable دارد و در retry/destination همان artifact reuse می‌شود.
+- TECHCLASSIC فقط به کانال‌های intended خودش برود؛ ترافیک ALBROX/TLBREAK/mid-term نشت نکند.
+- هیچ secret یا token نمایش داده نشود.
+- Railway روی 1GB پایدار و 2GB بیش از کافی است؛ 4GB پیشنهاد نشود.
+- production variables، Supabase، Telegram، replica، limit، serverless و cadence بدون تأیید کاربر تغییر نکنند.

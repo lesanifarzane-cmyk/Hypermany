@@ -2247,7 +2247,14 @@ def _attach_r63_geometry(candidate, ev: Dict, structure_tf: str) -> None:
                 "break_state": ev.get("lifecycle") or ev.get("state"),
                 "event_id": ev.get("event_id"),
             })
-            md["render_patterns_trade"] = [_shape]
+            # Detection owns the only paintable shape. Locking all render slots
+            # here prevents the Telegram painter from replacing it with q39c,
+            # appending far-major context, or independently repainting stored
+            # upper/lower edges.
+            from analysis.principal_geometry import lock_principal_geometry
+            lock_principal_geometry(
+                md, preferred=_shape,
+                owner=f"{str(getattr(candidate, 'setup_code', '') or 'TECHCLASSIC').upper()}_DETECTOR")
             md["selected_pattern_pid"] = (_shape.get("pattern_id")
                                             or _shape.get("pid")
                                             or _shape.get("event_id"))

@@ -39,6 +39,11 @@ SNAPSHOT_KEYS = (
     "render_patterns", "render_zones", "render_htf_pattern", "pattern_band",
     "base_watch", "base_gate", "render_line_watch", "tool_anchor_ts",
     "htf_zones", "render_patterns_trade",
+    # 2026-10-28 one-alert/one-principal owner. These keys must restore as one
+    # atomic identity or the painter's legacy overlays can reappear at a later
+    # lifecycle stage under the same identifier.
+    "owned_pattern", "principal_geometry_locked", "geometry_owner",
+    "selected_pattern_pid", "pattern_pid",
     # R64.1 (his 10-03: «تکنوکلاسیک اسنپ‌شات نمیشه»): the TC/TLBREAK TRADE
     # lines are drawn from these metadata keys on every chart — they were
     # never snapshotted, so every update re-fitted them from the fresh scan
@@ -86,6 +91,12 @@ def unify_trade_geometry(md: Dict[str, Any]) -> bool:
     the legacy behavior (legacy r33 snapshots still clean on restore).
     """
     if not isinstance(md, dict):
+        return False
+    if md.get("principal_geometry_locked"):
+        owned = md.get("owned_pattern")
+        if isinstance(owned, dict):
+            md["render_patterns"] = [_clone(owned)]
+            md["render_patterns_trade"] = [_clone(owned)]
         return False
     if str(md.get("strategy_variant") or "").upper() != "VIVA_TLBREAK":
         return False

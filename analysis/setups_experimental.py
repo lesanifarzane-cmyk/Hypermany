@@ -747,7 +747,16 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
 def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
     settings = get_settings()
     if getattr(settings, "viva_tlbreak_enabled", False):
-        return detect_viva_tlbreak(bundle, style)
+        cand = detect_viva_tlbreak(bundle, style)
+        if cand is not None:
+            # Downstream presentation adapter only; the TLBREAK fitter,
+            # breakout decision and trade plan above remain untouched.
+            try:
+                from analysis.tlbreak import calibrate_tlbreak_render_geometry
+                calibrate_tlbreak_render_geometry(cand)
+            except Exception as _render_cal_exc:
+                print(f"TLBREAK render adapter warning: {_render_cal_exc}")
+        return cand
     override_tf = (getattr(settings, "tlbreak_context_tf", "") or "").strip()
     context_tf, _middle_tf, trigger_tf = timeframe_profile(style)
     context_tf = override_tf or context_tf
@@ -1959,6 +1968,8 @@ def _albrox_zone_lane(bundle, style):
             try:
                 from analysis.pattern_law import engine_stamp as _es23
                 _es23(cand.metadata, tdf, str(cand.setup_code or "ALBROX"))
+                from analysis.principal_geometry import lock_principal_geometry as _lock_albrox
+                _lock_albrox(cand.metadata, owner="ALBROX_DETECTOR")
             except Exception as _e23x:
                 print(f"ALBROX engine stamp warning: {_e23x}")
         except Exception:

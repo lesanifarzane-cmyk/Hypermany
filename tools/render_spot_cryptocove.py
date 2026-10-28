@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import copy
 import io
 import math
 import os
@@ -380,6 +381,14 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     entry / stop / targets / direction. It is DRAWN ONLY — it never changes the
     detected geometry, the stage or the message.
     """
+    # Render-only copies: spike-zoom/style scratch flags never leak back into
+    # the alert's frozen geometry command.
+    a = copy.deepcopy(a or {})
+    try:
+        df = df.copy(deep=True)
+    except Exception:
+        pass
+    trade = copy.deepcopy(trade) if isinstance(trade, dict) else trade
     n = len(df)
     tf = str(a.get("tf") or "4h").lower()
     sym = str(symbol or "").upper() or "SPOT"
@@ -433,7 +442,10 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         _t_span = abs(math.log(max(float(target), 1e-12))
                       - math.log(max(float(level), 1e-12)))
         if _t_span <= 1.5 * d_span:
-            y_hi = max(y_hi, float(target) * math.exp(0.035 * d_span))
+            if up_dir:
+                y_hi = max(y_hi, float(target) * math.exp(0.035 * d_span))
+            else:
+                y_lo = min(y_lo, float(target) * math.exp(-0.035 * d_span))
     # ── R99q18 ENVELOPE GUARD (Viva 10-16 verbatim: «ارتفاع ۷۲ درصد رعایت نشده
     # … زوم خرابه» on spot TFs). A far target box used to stretch the price
     # window until the candles shrank to 34–57 % of the panel — the GEO law
@@ -444,9 +456,13 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     try:
         _block18 = (math.log(d_hi) - math.log(d_lo)) / (math.log(y_hi) - math.log(y_lo))
         if _block18 < 0.60:
-            _y_hi_max = math.exp(math.log(y_lo)
-                                 + (math.log(d_hi) - math.log(d_lo)) / 0.60)
-            y_hi = min(y_hi, _y_hi_max)
+            _need18 = (math.log(d_hi) - math.log(d_lo)) / 0.60
+            if up_dir:
+                _y_hi_max = math.exp(math.log(y_lo) + _need18)
+                y_hi = min(y_hi, _y_hi_max)
+            else:
+                _y_lo_min = math.exp(math.log(y_hi) - _need18)
+                y_lo = max(y_lo, _y_lo_min)
         if os.getenv("VIVA_Q18_DEBUG"):
             _blk_after = (math.log(d_hi) - math.log(d_lo)) / (math.log(y_hi) - math.log(y_lo))
             print(f"[q18] blk={_blk_after*100:.1f}% before={_block18*100:.1f}% "
@@ -489,8 +505,9 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     ax.set_yscale("log")
     ax.set_xlim(x_from - 1, x_to + 1)
     ax.set_ylim(y_lo, y_hi)
-    ax.grid(True, which="major", color="#D8D2C2", alpha=0.45, linewidth=0.6,
-            linestyle="-", zorder=1)
+    # Spot reference law: clean gradient canvas, no background grid. Price/time
+    # ticks remain; only the visual mesh is removed.
+    ax.grid(False, which="both")
 
     # ── R99q35 PRICE LADDER INSIDE THE PANEL (his 10-20: «این قسمت سفید پشت
     # قیمت‌ها باید به فضای نمودار کندل‌ها اضافه بشه»، his ENA reference: the
@@ -835,12 +852,12 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                  color=INK, ha="right", va="center")
 
     # ── 10) فوتر
-    fig.text(0.020, 0.010, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",
+    fig.text(0.020, 0.006, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",
              fontsize=10, color=INK)
     # R99q23: the footer brand word is GONE too — only the mark remains.
     if os.path.isfile(logo_path):
         try:
-            b_ax = fig.add_axes([0.956, 0.010, 0.026, 0.046], zorder=10)
+            b_ax = fig.add_axes([0.956, 0.006, 0.026, 0.046], zorder=10)
             b_ax.imshow(_logo_img(), alpha=0.95, interpolation="lanczos", resample=True)
             b_ax.axis("off")
         except Exception:
@@ -932,7 +949,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # line sits at y=0.024; the ticks render above it at ~0.045.
     if uid:
         try:
-            fig.text(0.020, 0.032, f"ID  {uid}", fontsize=8.6,
+            fig.text(0.020, 0.026, f"ID  {uid}", fontsize=8.6,
                      fontweight="bold", color=INK, ha="left", va="bottom",
                      zorder=14)
         except Exception as _u30e:

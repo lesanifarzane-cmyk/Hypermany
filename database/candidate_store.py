@@ -312,8 +312,8 @@ def _zone_kind(candidate: SignalCandidate) -> str:
     return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
 
 
-def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
-    """Conservative identity test for a *single alert scenario*.
+def same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+    """Conservative shared identity test for a *single alert scenario*.
 
     A same-symbol or same-trigger match is never enough: Viva allows multiple
     paper scenarios there.  Without an explicit detector lineage key, we only
@@ -360,7 +360,7 @@ def _live_candidates_for_symbol_tf(candidate: SignalCandidate) -> List[SignalCan
 def find_similar(candidate: SignalCandidate) -> Optional[SignalCandidate]:
     """Find only an update of the same scenario — never another BTC setup."""
     for previous in _live_candidates_for_symbol_tf(candidate):
-        if _same_alert_lineage(previous, candidate):
+        if same_alert_lineage(previous, candidate):
             return previous
     return None
 
@@ -373,7 +373,7 @@ def supersede_alert_lineage(candidate: SignalCandidate) -> List[SignalCandidate]
     """
     previous = [
         item for item in _live_candidates_for_symbol_tf(candidate)
-        if item.signal_id != candidate.signal_id and _same_alert_lineage(item, candidate)
+        if item.signal_id != candidate.signal_id and same_alert_lineage(item, candidate)
     ]
     for item in previous:
         item.status = "SUPERSEDED"
@@ -534,7 +534,8 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
 
 
 def recent_lineage_zone(symbol: str, setup_code: str, zone_mid: float, tol: float,
-                        hours: int = 24, trigger_tf: str | None = None) -> Optional[SignalCandidate]:
+                        hours: int = 24, trigger_tf: str | None = None,
+                        candidate: SignalCandidate | None = None) -> Optional[SignalCandidate]:
     """Viva 2026-09-11: «واسه یک ارز در یک ناحیه مشخص هی پیام مفصل و مختصر
     نیاد هر روز مگر ناحیه یا ستاپ متفاوت باشه» — if a chain for this
     (symbol, setup) already watched a zone within `tol` in the last 24h,
@@ -560,8 +561,15 @@ def recent_lineage_zone(symbol: str, setup_code: str, zone_mid: float, tol: floa
         except Exception:
             continue
         try:
-            if abs(float(cand.zone_mid) - zone_mid) <= tol:
-                return cand
+            if abs(float(cand.zone_mid) - zone_mid) > tol:
+                continue
+            # A nearby price is not lineage. If either candidate carries an
+            # explicit pivot-derived key, only the shared comparator may call
+            # it the same alert. This prevents a later valid structure in the
+            # same zone from being quieted for 24 hours.
+            if candidate is not None and not same_alert_lineage(cand, candidate):
+                continue
+            return cand
         except Exception:
             continue
     return None

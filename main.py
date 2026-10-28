@@ -59,6 +59,7 @@ from database.candidate_store import (
     chains_last_24h,
     open_chains_for,
     recent_lineage_zone,
+    same_alert_lineage,
     cleanup_candidates,
     get_active_candidates,
     init_candidate_store,
@@ -579,7 +580,12 @@ def run_discovery_scan() -> Dict[str, int]:
                         except Exception:
                             return False
 
-                    _sz_live = [c for c in live_chains if _zone_hit(c)]
+                    # Price proximity alone is not scenario identity. The shared
+                    # lineage comparator gives explicit pivot keys precedence,
+                    # so a later valid structure in the same zone opens its own
+                    # alert instead of mutating/absorbing the old geometry.
+                    _sz_live = [c for c in live_chains
+                                if _zone_hit(c) and same_alert_lineage(c, candidate)]
                     if _sz_live:
                         holder = _sz_live[0]
                         stats["chain_absorbed"] = stats.get("chain_absorbed", 0) + 1
@@ -629,7 +635,8 @@ def run_discovery_scan() -> Dict[str, int]:
                             candidate.symbol, candidate.setup_code,
                             float(candidate.zone_mid),
                             max(_atr * 0.20, abs(float(candidate.zone_mid)) * 1e-4),
-                            trigger_tf=str(candidate.trigger_timeframe or "").lower())
+                            trigger_tf=str(candidate.trigger_timeframe or "").lower(),
+                            candidate=candidate)
                     except Exception:
                         _quiet = None
                     if _quiet is not None and str(_quiet.signal_id) != str(candidate.signal_id):

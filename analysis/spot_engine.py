@@ -302,8 +302,10 @@ def confirm_frame_break(d: pd.DataFrame, cf: Optional[pd.DataFrame], pat: dict,
         edge_prev = edge
         if x_prev is not None:
             try:
+                _wanted = (("HIGH", "UPPER", "") if direction == "LONG"
+                           else ("LOW", "LOWER", ""))
                 vals = [float(_ly(_l, x_prev)) for _l in lines
-                        if str(_l.get("side") or "").upper() in ("HIGH", "UPPER", "")]
+                        if str(_l.get("side") or "").upper() in _wanted]
                 if vals:
                     edge_prev = max(vals) if direction == "LONG" else min(vals)
             except Exception:
@@ -1281,11 +1283,19 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     eps_break = 0.10 * atr
     eps_wick = 0.25 * atr
     near = 0.30 * atr
-    # 1) valid break UP or DOWN — his «هشدار شکست هر دو جهت»
-    if upper is not None and c > upper + eps_break and (c - o) >= 0.20 * atr:
+    # 1) valid break UP or DOWN — strictly the FIRST closed candle beyond the
+    # projected edge. Subsequent closes belong to lifecycle/retest updates and
+    # must not remint another BREAK alert (the old bearish-repeat bug).
+    prev_upper, prev_lower = _edges_at(pat, max(0, n - 1))
+    prev_close = float(d["close"].iloc[-2]) if len(d) >= 2 else c
+    first_up = prev_upper is None or prev_close <= prev_upper + eps_break
+    first_down = prev_lower is None or prev_close >= prev_lower - eps_break
+    if (upper is not None and first_up and c > upper + eps_break
+            and (c - o) >= 0.20 * atr):
         return {"stage": "BREAK_UP", "side": "HIGH", "edge": float(upper),
                 "gap": float(c - upper)}
-    if lower is not None and c < lower - eps_break and (o - c) >= 0.25 * atr:
+    if (lower is not None and first_down and c < lower - eps_break
+            and (o - c) >= 0.25 * atr):
         return {"stage": "BREAK_DOWN", "side": "LOW", "edge": float(lower),
                 "gap": float(lower - c)}
     # 1b) R99q22 RETEST (his conditions 3/4): the pattern's own selection law
@@ -1351,6 +1361,28 @@ def _structural_high_above(d: pd.DataFrame, close: float,
         return None
 
 
+def _structural_low_below(d: pd.DataFrame, close: float,
+                          lookback: int = 90,
+                          floor_idx: int = 0) -> Optional[float]:
+    """Mirror target for a bearish Spot warning: nearest major swing below."""
+    try:
+        lows = d["low"].astype(float).to_numpy()
+        n = len(lows)
+        try:
+            floor = max(0, int(floor_idx or 0))
+        except Exception:
+            floor = 0
+        start = max(3, n - lookback, floor)
+        for i in range(n - 3, start - 1, -1):
+            if (lows[i] <= lows[i - 1] and lows[i] <= lows[i + 1]
+                    and lows[i] <= lows[i - 2] and lows[i] <= lows[i + 2]
+                    and float(lows[i]) < close * 0.99):
+                return float(lows[i])
+        return None
+    except Exception:
+        return None
+
+
 def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]:
     """Pre-confirmation ladder items for one symbol across 4h/8h/12h/1d/3d/1w.
 
@@ -1411,9 +1443,15 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     _px0 = min(int(ln.get("x0", 0)) for ln in _lns)
                 except Exception:
                     _px0 = 0
-                box_top = _structural_high_above(d, close, floor_idx=max(0, _px0 - 14))
-                if box_top:
-                    box_top = box_top * 1.01  # «کمی بالاترش»
+                _floor = max(0, _px0 - 14)
+                if str(hit.get("side") or "").upper() == "LOW":
+                    box_target = _structural_low_below(d, close, floor_idx=_floor)
+                    if box_target:
+                        box_target = box_target * 0.99  # کمی پایین‌تر از کف ساختاری
+                else:
+                    box_target = _structural_high_above(d, close, floor_idx=_floor)
+                    if box_target:
+                        box_target = box_target * 1.01  # «کمی بالاترش»
                 try:
                     _v20 = float(d["volume"].tail(20).mean() or 0.0)
                     vol_ratio = (float(d["volume"].iloc[-1]) / _v20) if _v20 > 0 else 0.0
@@ -1434,7 +1472,10 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     "distance_pct": round((float(hit["edge"]) - close)
                                           / close * 100.0, 3),
                     "atr": float(atr), "vol_ratio": round(vol_ratio, 2),
-                    "box_top": float(box_top) if box_top else 0.0,
+                    "box_target": float(box_target) if box_target else 0.0,
+                    # Compatibility keys for old senders/read-only history.
+                    "box_top": (float(box_target) if box_target and box_target > close else 0.0),
+                    "box_bottom": (float(box_target) if box_target and box_target < close else 0.0),
                     "pattern_commands": [pat], "sig": sig,
                     "spot_pattern_id": _spot_pid,
                     "bar_ts": str(d["timestamp"].iloc[-1]),
@@ -1733,12 +1774,16 @@ def build_spot_alert_candidate(item: dict):
     close = float(item.get("close") or 0.0)
     edge = float(item.get("edge") or 0.0)
     atr = float(item.get("atr") or 0.0)
-    top = float(item.get("box_top") or 0.0)
+    target = float(item.get("box_target") or item.get("box_top")
+                   or item.get("box_bottom") or 0.0)
+    bearish = stage == "BREAK_DOWN" or str(item.get("side") or "").upper() == "LOW"
     kind = str(item.get("pattern") or "")
     meta = {
         "market": "SPOT", "engine": "SPOT", "log_scale": True,
         "spot_measured_box": True,
-        "spot_box_top": top if top > close else 0.0,
+        "spot_box_target": target,
+        "spot_box_top": target if target > close else 0.0,
+        "spot_box_bottom": target if 0 < target < close else 0.0,
         "spot_alert_stage": stage,
         "spot_alert_side": str(item.get("side") or ""),
         "atr": atr, "pattern_type": kind,
@@ -1783,11 +1828,15 @@ def build_spot_alert_candidate(item: dict):
         setup_code=SPOT_SETUP_CODE,
         setup_name=f"Spot {item.get('pattern_fa') or ''}".strip(),
         strategy_fa=str(item.get("rule_fa") or ""),
-        direction="LONG", score=0, status="WATCH",
+        # SHORT is display semantics for a bearish Spot warning (protection /
+        # exit), never permission to open a Spot short trade.
+        direction=("SHORT" if bearish else "LONG"), score=0, status="WATCH",
         entry_zone_bottom=min(close, edge) - 0.25 * atr,
         entry_zone_top=max(close, edge) + 0.25 * atr,
-        planned_entry=close, sl=close * (1.0 - 0.12), tp1=0.0, tp2=0.0,
-        rr_tp1=0.0, rr_tp2=0.0, bias="BULL",
+        planned_entry=close,
+        sl=close * (1.0 + 0.12 if bearish else 1.0 - 0.12),
+        tp1=0.0, tp2=0.0,
+        rr_tp1=0.0, rr_tp2=0.0, bias=("BEAR" if bearish else "BULL"),
         trigger_timeframe=tf, mandatory_gates={},
         created_at=str(item.get("detected_at") or ""), confirmed_at="",
         metadata=meta,

@@ -1,6 +1,7 @@
 """Clean, evidence-driven Telegram messages for Viva Signal Bot v7."""
 from __future__ import annotations
 
+import copy
 import html
 import io
 import json
@@ -18,7 +19,10 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch, Rectangle
 from matplotlib.ticker import FuncFormatter, MaxNLocator, AutoMinorLocator
 import matplotlib.image as mpimg
-import mplfinance as mpf
+try:
+    import mplfinance as mpf
+except ImportError:  # lightweight audit/test environments; production pins it
+    mpf = None
 import math
 import numpy as np
 import pandas as pd
@@ -218,6 +222,27 @@ CHART_THEME = {
     key: os.getenv(f"CHART_{key.upper()}_COLOR", default)
     for key, default in _BASE.items()
 }
+
+
+def _darken_hex(color: str, factor: float = 0.84) -> str:
+    try:
+        raw = str(color or "").lstrip("#")
+        if len(raw) != 6:
+            return color
+        vals = [max(0, min(255, round(int(raw[i:i + 2], 16) * factor)))
+                for i in (0, 2, 4)]
+        return "#" + "".join(f"{v:02X}" for v in vals)
+    except Exception:
+        return color
+
+
+def _setup_pattern_line_style(setup_code: str, side: str, base_color: str,
+                              base_width: float = 2.0) -> tuple[str, float]:
+    """Per-setup paint style only; geometry and detection stay untouched."""
+    _ = side
+    if str(setup_code or "").upper() == "ALBROX":
+        return _darken_hex(base_color, 0.84), max(float(base_width), 2.25)
+    return base_color, float(base_width)
 
 
 def _make_market_colors(mpf, setup_code: str = ""):
@@ -3180,7 +3205,12 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
             _lvl18 = float(_edge_ln.price_at(_n18))
         except Exception:
             _lvl18 = float(getattr(candidate, "planned_entry", 0) or 0.0)
-        _top18 = float(md.get("spot_box_top") or 0.0)
+        _target18 = float(md.get("spot_box_target") or md.get("spot_box_top")
+                          or md.get("spot_box_bottom") or 0.0)
+        _dir_up18 = str(getattr(candidate, "direction", "")).upper() == "LONG"
+        _target_ok18 = bool(_status18 != "INSIDE" and _target18 > 0
+                            and ((_dir_up18 and _target18 > _lvl18)
+                                 or ((not _dir_up18) and _target18 < _lvl18)))
         _x0s = [ln.first_index for ln in (_up, _lo) if ln is not None]
         return {
             "engine": "SPOT", "tf": tf,
@@ -3191,14 +3221,14 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
             "x0": (min(_x0s) if _x0s else 0),
             "x1": _n18,
             "entry_side": edge18,
-            "direction": "UP" if str(getattr(candidate, "direction", "")).upper() == "LONG" else "DOWN",
+            "direction": "UP" if _dir_up18 else "DOWN",
             "breakout": {"edge": edge18, "status": _status18,
                          "quality": "OK", "event_index": None},
             "level": _lvl18,
             # his box law: باکس فقط برای شکست — a TOUCH/INSIDE stage must not
             # pass a target at all, or the renderer's box_drawn would paint a
             # break box under a TOUCH title.
-            "target": (_top18 if (_top18 > _lvl18 and _status18 != "INSIDE") else None),
+            "target": (_target18 if _target_ok18 else None),
             "atr": float(md.get("atr") or 0.0),
             "alert_stage": _stage18,
         }
@@ -3216,6 +3246,19 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     """Render a branded TradingView-inspired 1440×900 chart."""
     if df is None or df.empty:
         return None
+    # Painter purity: every normalization, scratch key and stop-display clamp
+    # happens on a render-only clone. The caller's alert-time geometry/metadata
+    # is immutable and survives retries, destinations and later lifecycle stages
+    # byte-for-byte.
+    try:
+        candidate = copy.deepcopy(candidate)
+    except Exception:
+        candidate = copy.copy(candidate)
+        candidate.metadata = copy.deepcopy(getattr(candidate, "metadata", {}) or {})
+    try:
+        df = df.copy(deep=True)
+    except Exception:
+        pass
     _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
     candidate = _final_stop_guard(candidate)
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
@@ -3223,8 +3266,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # into the metadata mid-render; "the alert's own edges" must mean only what
     # the chain carried when the picture was asked for.
     try:
-        _alert_geo99q19 = list((getattr(candidate, "metadata", None) or {}
-                                ).get("render_patterns") or [])
+        _alert_geo99q19 = copy.deepcopy(
+            (getattr(candidate, "metadata", None) or {}).get("render_patterns") or [])
     except Exception:
         _alert_geo99q19 = []
     # Persian labels (setup notes, spot charts) must shape correctly; the font
@@ -4252,14 +4295,27 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         _spot65 = bool(str(_md65.get("market") or "").upper() == "SPOT"
                        or _md65.get("is_spot"))
         # Immutable for every setup and timeframe: later tape may project the
-        # stored timestamps, never fit replacement pivots.
-        _draw_pats = _native_patterns_for_frame(
-            frame, getattr(candidate, "direction", ""), _chart_tf,
-            candidate.signal_id,
-            (_md65.get("render_patterns") or []),
-            log_axis=bool(use_log),
-            locked=bool(_md65.get("snapshot_locked")),
-            allow_refit=False)
+        # stored timestamps, never fit replacement pivots. A detector-owned
+        # principal command bypasses every replacement/append overlay below.
+        _principal_only65 = bool(_md65.get("principal_geometry_locked")
+                                 or isinstance(_md65.get("owned_pattern"), dict))
+        if _principal_only65:
+            try:
+                from analysis.principal_geometry import detached_principal_patterns
+                _draw_pats = detached_principal_patterns(_md65)
+                if not _draw_pats and isinstance(_md65.get("owned_pattern"), dict):
+                    _draw_pats = [copy.deepcopy(_md65["owned_pattern"])]
+            except Exception:
+                _draw_pats = ([copy.deepcopy(_md65["owned_pattern"])]
+                              if isinstance(_md65.get("owned_pattern"), dict) else [])
+        else:
+            _draw_pats = _native_patterns_for_frame(
+                frame, getattr(candidate, "direction", ""), _chart_tf,
+                candidate.signal_id,
+                copy.deepcopy(_md65.get("render_patterns") or []),
+                log_axis=bool(use_log),
+                locked=bool(_md65.get("snapshot_locked")),
+                allow_refit=False)
         # ── R99q39c (his 10-21 evening, verbatim: «باید بفهمی چرا تکنو کلاسیک
         # کلا توی هندسه گیجه؟؟ چرا یک پترن درست هم نمیده؟»). MEASURED: the break
         # family stores its OWN fitted edges (pattern_geo / break_line_geo) but
@@ -4275,7 +4331,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _ctx39c = str(_md65.get("tl_context_tf") or "").lower()
             _trg39c = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
             _native39c = (not _ctx39c) or (not _trg39c) or (_ctx39c == _trg39c)
-            if (not os.getenv("VIVA_LEGACY_CHART_REFIT")
+            if (not _principal_only65
+                    and not os.getenv("VIVA_LEGACY_CHART_REFIT")
                     and _setup39c in ("TECHCLASSIC", "TLBREAK", "ALBROX")
                     and _native39c            # R99q40c: trigger-TF geometry only
                     and isinstance(_geo39c, dict) and _geo39c):
@@ -4332,7 +4389,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _clM = float(frame["close"].iloc[-1])
             _atrM = float((frame["high"] - frame["low"]).tail(14).mean())
             _nFar59 = 0
-            for _pm in (candidate.metadata or {}).get("render_patterns") or []:
+            for _pm in ([] if _principal_only65 else
+                        ((candidate.metadata or {}).get("render_patterns") or [])):
                 if _nFar59 >= 2 or len(_draw_pats) >= 4:
                     break
                 _tM = str(_pm.get("type") or "").upper()
@@ -4358,7 +4416,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # R68 (CryptoCove Spot Signature): For SPOT charts, use the dedicated
         # spot macro pattern engine (Falling Wedge / Channel) instead of
         # random crossed last resort edges!
-        if _is_spot:
+        if _is_spot and not _principal_only65:
             try:
                 from analysis.spot_pattern_engine import detect_spot_macro_pattern as _dsmp68
                 _smp68 = _dsmp68(frame, symbol=candidate.symbol)
@@ -4842,6 +4900,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _side8 = str(_ln.get("side") or "").upper()
                 _is_upper8 = _side8 in ("HIGH", "UPPER")
                 _col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])
+                _col8, _setup_lw8 = _setup_pattern_line_style(
+                    str(getattr(candidate, "setup_code", "") or ""),
+                    _side8, _col8, 2.0)
                 # Viva 09-18 (his AAVE ruling): a FLAT «trendline» is not a
                 # trend — it is the supply/demand box of the base it came
                 # from, so paint it as a zone band instead of a line.
@@ -4955,7 +5016,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # of the PATTERN: both sides identical, de-emphasis only via
                 # alpha (the far/child hierarchy still exists, per shape).
                 _pat.setdefault("_lw36", 1.3 if _faint_major8 else (
-                    1.2 if _pat.get("child") else (2.45 if _target_pattern_chart else 2.0)))
+                    1.2 if _pat.get("child") else
+                    (2.45 if _target_pattern_chart else _setup_lw8)))
                 _lw8 = float(_pat["_lw36"])
                 _al8 = 0.55 if _faint_major8 else (
                     0.60 if _pat.get("child") else 0.95)
@@ -5168,7 +5230,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # TLBREAK: draw the dynamic channel/trendline + parallel bound with
         # thin solid lines (Viva's chart style) using pivot timestamps.
         md = candidate.metadata or {}
-        if md.get("tl_a_ts") and md.get("tl_b_ts"):
+        if (not _principal_only65 and md.get("tl_a_ts") and md.get("tl_b_ts")):
             try:
                 idx = frame.index
                 xa = float(np.searchsorted(idx, pd.Timestamp(str(md["tl_a_ts"]))))
@@ -5554,8 +5616,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # an edge set — the anti-clutter rule inside keeps it honest (an edge
         # already drawn by the pattern painter is skipped).
         _has_edges9 = bool(md.get("viva_upper_points") or md.get("viva_lower_points"))
-        if (md.get("strategy_variant") in ("VIVA_TLBREAK", "ALBROX_ZONE")
-                or (_has_edges9 and not _is_spot)):
+        if (not _principal_only65 and
+                (md.get("strategy_variant") in ("VIVA_TLBREAK", "ALBROX_ZONE")
+                 or (_has_edges9 and not _is_spot))):
             try:
                 _atr_ov9 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
 
@@ -6040,7 +6103,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         notes.append(("BASE BOX", CHART_THEME["muted"]))
                     except Exception:
                         pass
-                watch_points = md.get("viva_watch_points") or []
+                watch_points = ([] if _principal_only65 else
+                                (md.get("viva_watch_points") or []))
                 if len(watch_points) == 2:
                     # own try/except: a degenerate 2-pivot fit must not kill the
                     # score note below it, and must not spam the overlay warning
