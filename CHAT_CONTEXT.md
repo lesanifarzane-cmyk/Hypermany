@@ -7,11 +7,15 @@
 ## ۱) وضعیت Git و محیط تولید
 
 - ریپوی مرجع: `/home/user/Zaramonad1-work`
-- شاخهٔ فعال: `fix/pattern-geometry-calibration-20261028`
-- HEAD پایه: `6055d8c24b485a1f24e1a9c0d586005d5809e309`
-- همین SHA آخرین نسخهٔ deployشده روی شاخهٔ `release` است.
-- پروژه/سرویس Railway: فقط `Zaramonad1`، یک سرویس و یک replica؛ شاخهٔ انتشار فقط `release`.
-- اصلاحات کالیبراسیون فعلی هنوز **commit، push یا deploy نشده‌اند**.
+- شاخهٔ کاری کد: `fix/pattern-geometry-calibration-20261028`
+- پایهٔ قبل از این دور: `6055d8c24b485a1f24e1a9c0d586005d5809e309`
+- commit کد بازبینی‌شده: `aad306ce139e2903dc2dd08fc634d571ab353745`
+- شاخه‌های feature و `release` روی commit کد بالا push شدند.
+- tag یک‌بارمصرف استقرار: `deploy-zaramonad1-20261028-pattern-geometry`
+- Railway اکنون همان SHA را اجرا می‌کند؛ سه probe مستقل `/health` برابر HTTP 200، `boot_sha=aad306ce139e` و `scanner_alive=true` بودند (`boot_at=2026-10-28T03:15:13Z`).
+- پروژه/سرویس Railway: فقط `Zaramonad1`؛ تنظیم یک replica و شاخهٔ انتشار `release` در این deploy دست‌نخورده ماند.
+- workflow دقیقاً یک `serviceInstanceDeployV2` داشت و هیچ mutation برای variables/config/domain/replica نداشت.
+- رسید محلی: `/home/user/railway-evidence-20261027/pattern-geometry-deploy-result-20261028.json`.
 - هیچ دادهٔ GitHub، Supabase یا Telegram حذف/بازنشانی نشده است.
 
 ## ۲) درخواست فعال کاربر
@@ -55,7 +59,7 @@
 - نمونهٔ TLBREAK ناقص، WATCH دوپیوتی بود؛ می‌توان انتخاب نمایشی را بعد از detection اصلاح کرد، بدون دست‌زدن به موتور TLBREAK.
 - نقص bearish Spot عمدتاً upstream بود: direction/target صعودی باقی می‌ماند، first-close gate نداشت و y-range هدف پایین را جا نمی‌داد.
 
-## ۴) تغییرات فعلیِ انجام‌شده (هنوز uncommitted)
+## ۴) تغییرات کالیبراسیون انجام‌شده و deployشده
 
 ### مالکیت و انجماد یک هندسه
 
@@ -135,15 +139,15 @@
 - `compileall`، parse فایل YAML استقرار، `git diff --check` و قرارداد static «یک deployment mutation و صفر config/variable mutation» موفق بوده‌اند.
 - برای import سبک در محیط ممیزی فاقد dependency، import `mplfinance` در `messages_v7.py` fail-soft شده؛ production همچنان آن را از `requirements.txt` نصب می‌کند.
 
-## ۶) کارهای ناتمام — قبل از هر push الزامی
+## ۶) موارد ممیزی و بررسی فردا
 
-1. تکمیل چیدمان ledger اطلاعات معامله تا هیچ‌گاه روی کندل/ابزار قرار نگیرد.
+کاربر در ۲۰۲۶-۱۰-۲۸ پس از مشاهدهٔ گزارش، صریحاً push و deploy را برای ممیزی فردا تأیید کرد؛ commit/push/deploy و probe نهایی کامل شده‌اند. موارد زیر برای بررسی بصری فردا ثبت‌اند و وضعیت موفق استقرار را نقض نمی‌کنند:
+
+1. کنترل چشمی ledger اطلاعات معامله روی نمونه‌های شلوغ تا روی کندل/ابزار قرار نگیرد.
 2. بازبینی کیفیت watermark/brand و footer ستاپ‌ها و Spot با خروجی واقعی.
-3. ساخت نمونهٔ سیاه‌وسفید ستاپ برای تأیید کاربر.
-4. رندر واقعی pattern-by-pattern در همهٔ timeframeهای لازم؛ بررسی دستی anchor، extension، تعداد خطوط و bearish box.
-5. تهیهٔ گالری before/after و گزارش فارسی.
-6. طبق تأیید صریح کاربر در ۲۰۲۶-۱۰-۲۸: commit، push، انتقال دقیق به `release` و deploy یک replica.
-7. probe و audit پس از deploy بدون تغییر variables، token، Supabase، resource limit یا auto-deploy.
+3. ساخت و ارائهٔ نمونهٔ سیاه‌وسفید ستاپ برای تصمیم طراحی.
+4. رندر واقعی pattern-by-pattern در timeframeهای لازم؛ بررسی anchor، extension، تعداد خطوط و bearish box.
+5. تهیهٔ گالری before/after و گزارش فارسی ممیزی.
 
 ## ۷) پاک‌سازی workspace در ۲۰۲۶-۱۰-۲۸
 
