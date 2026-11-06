@@ -1,0 +1,174 @@
+name: Railway approved one-shot deploy 2026-11-07 pattern selection
+
+# One user-approved release, one exact tag, one Railway deployment mutation.
+# Inert for every branch push and every other tag. It never writes variables,
+# service configuration, replica count, source settings, or domains.
+on:
+  push:
+    tags:
+      - "deploy-zaramonad1-20261107-pattern-selection"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: railway-approved-deploy-20261107-pattern-selection
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      COMMIT_SHA: ${{ github.sha }}
+      RELEASE_TAG: deploy-zaramonad1-20261107-pattern-selection
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prove this tagged commit is the release tip
+        run: |
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          git fetch origin release --depth=1
+          test "$(git rev-parse origin/release)" = "$COMMIT_SHA"
+
+      - name: Deploy exactly once and verify Railway health
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.request
+
+          API = "https://backboard.railway.com/graphql/v2"
+          token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
+          commit_sha = os.environ.get("COMMIT_SHA", "").strip()
+          if not token:
+              raise SystemExit("RAILWAY_API_TOKEN secret is not set")
+          if len(commit_sha) != 40:
+              raise SystemExit("invalid release commit SHA")
+
+          def gql(query, variables=None):
+              req = urllib.request.Request(
+                  API,
+                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+                  method="POST",
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Content-Type": "application/json",
+                      "User-Agent": "zaramonad1-approved-release/2026-11-07",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as response:
+                      body = json.loads(response.read())
+              except urllib.error.HTTPError as exc:
+                  raise RuntimeError(f"Railway API HTTP {exc.code}") from None
+              if body.get("errors"):
+                  messages = [str((e or {}).get("message") or "GraphQL error")[:200]
+                              for e in body["errors"][:3]]
+                  raise RuntimeError(" | ".join(messages))
+              return body.get("data") or {}
+
+          projects = gql(
+              "{projects{edges{node{id name environments{edges{node{id name}}}"
+              "services{edges{node{id name}}}}}}}"
+          )["projects"]["edges"]
+          matches = [edge["node"] for edge in projects
+                     if edge["node"].get("name") == "Zaramonad1"]
+          if len(matches) != 1:
+              raise SystemExit(f"expected one Zaramonad1 project, found {len(matches)}")
+          project = matches[0]
+          environments = [edge["node"] for edge in project["environments"]["edges"]
+                          if edge["node"].get("name") == "production"]
+          services = [edge["node"] for edge in project["services"]["edges"]]
+          if len(environments) != 1:
+              raise SystemExit(f"expected one production environment, found {len(environments)}")
+          if len(services) != 1 or services[0].get("name") != "Zaramonad1":
+              raise SystemExit("expected exactly one service named Zaramonad1")
+          environment_id = environments[0]["id"]
+          service_id = services[0]["id"]
+
+          domains = gql(
+              "query($projectId:String!,$environmentId:String!,$serviceId:String!){"
+              "domains(projectId:$projectId,environmentId:$environmentId,serviceId:$serviceId)"
+              "{serviceDomains{id domain}}}",
+              {"projectId": project["id"], "environmentId": environment_id,
+               "serviceId": service_id},
+          )["domains"]["serviceDomains"]
+          if not domains:
+              raise SystemExit("existing Railway service domain was not found")
+          domain = domains[0]["domain"]
+
+          before = gql(
+              "query($environmentId:String!,$serviceId:String!){serviceInstance("
+              "environmentId:$environmentId,serviceId:$serviceId)"
+              "{latestDeployment{id status createdAt}}}",
+              {"environmentId": environment_id, "serviceId": service_id},
+          )["serviceInstance"].get("latestDeployment") or {}
+          print("previous deployment:", before.get("status", "none"),
+                str(before.get("id") or "")[:8])
+
+          # The sole mutation in this workflow.
+          deployment_id = gql(
+              "mutation($serviceId:String!,$environmentId:String!,$commitSha:String!){"
+              "serviceInstanceDeployV2(serviceId:$serviceId,environmentId:$environmentId,"
+              "commitSha:$commitSha)}",
+              {"serviceId": service_id, "environmentId": environment_id,
+               "commitSha": commit_sha},
+          )["serviceInstanceDeployV2"]
+          print("one deployment accepted:", deployment_id)
+
+          deployment = None
+          last_status = ""
+          for _ in range(96):
+              time.sleep(10)
+              deployment = gql(
+                  "query($environmentId:String!,$serviceId:String!){serviceInstance("
+                  "environmentId:$environmentId,serviceId:$serviceId)"
+                  "{latestDeployment{id status createdAt}}}",
+                  {"environmentId": environment_id, "serviceId": service_id},
+              )["serviceInstance"].get("latestDeployment") or {}
+              if deployment.get("id") != deployment_id:
+                  continue
+              status = str(deployment.get("status") or "")
+              if status and status != last_status:
+                  print("deployment status:", status)
+                  last_status = status
+              if status in {"SUCCESS", "ACTIVE", "FAILED", "CRASHED", "REMOVED", "SKIPPED"}:
+                  break
+          status = str((deployment or {}).get("status") or "UNKNOWN")
+          if deployment.get("id") != deployment_id or status not in {"SUCCESS", "ACTIVE"}:
+              raise RuntimeError(f"deployment did not become healthy: {status}")
+
+          health_url = f"https://{domain}/health"
+          payload = None
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen(health_url, timeout=20) as response:
+                      if response.status == 200:
+                          payload = json.loads(response.read())
+                          boot_sha = str(payload.get("boot_sha") or payload.get("bootSha") or "")
+                          if boot_sha.startswith(commit_sha[:12]):
+                              break
+                          payload = None
+              except Exception:
+                  payload = None
+              time.sleep(5)
+          if payload is None:
+              raise RuntimeError("/health did not expose the deployed release SHA")
+
+          # Three independent 200/SHA probes, without any mutation or retry deploy.
+          for probe in range(1, 4):
+              with urllib.request.urlopen(health_url, timeout=20) as response:
+                  body = json.loads(response.read())
+                  boot_sha = str(body.get("boot_sha") or body.get("bootSha") or "")
+                  if response.status != 200 or not boot_sha.startswith(commit_sha[:12]):
+                      raise RuntimeError(f"health probe {probe} failed")
+                  print(f"health probe {probe}: 200, boot SHA {boot_sha[:12]}")
+              if probe < 3:
+                  time.sleep(3)
+
+          print("verified project/service: Zaramonad1 / Zaramonad1")
+          print("verified deployment:", deployment_id, status)
+          print("verified release SHA:", commit_sha)
+          PY
