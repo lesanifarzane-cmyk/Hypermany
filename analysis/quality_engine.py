@@ -842,8 +842,21 @@ def evaluate_confirmation(
     # slope) in the break direction. A zone edge may NEVER confirm them —
     # «تایید نواحی فقط در آلبروکس و پینوال». INTERNAL TLBREAK (ceiling↔floor
     # range trades) is exempt: it is not a breakout.
-    _pure_break_setup = str(getattr(candidate, "setup_code", "") or "").upper() in {
-        "TECHCLASSIC", "TLBREAK"}
+    # 14-Aban LAW-08 (Gemini-4): ALBROX belongs here too — but ONLY when the
+    # chain actually carries a trend/pattern line; a pure zone-lane ALBROX keeps
+    # its own lane. The line-break close is then never held hostage by a zone.
+    _md08 = candidate.metadata or {}
+    _albrox_line08 = bool(
+        _md08.get("render_patterns")
+        or _md08.get("viva_upper_points")
+        or _md08.get("viva_lower_points")
+        or _md08.get("line_geo")
+        or _md08.get("viva_breakout_line")
+        or _md08.get("break_line")
+    )
+    _setup08 = str(getattr(candidate, "setup_code", "") or "").upper()
+    _pure_break_setup = (_setup08 in {"TECHCLASSIC", "TLBREAK"}
+                         or (_setup08 == "ALBROX" and _albrox_line08))
     _pre_internal = str((candidate.metadata or {}).get("viva_entry_type") or "").upper() == "INTERNAL"
     _zone_edge = float(candidate.entry_zone_top if candidate.direction == "LONG"
                        else candidate.entry_zone_bottom)
@@ -1051,9 +1064,22 @@ def evaluate_confirmation(
                 if _lower_tf and _at_line40:
                     _ok62, _cndl = _r62_vbc(_r, _prev_row, candidate.direction, _edge_t, _f_atr)
                     if not _ok62:
-                        candidate.metadata["last_fakeout_candle"] = f"{str(_bar_ts)[:16]} {_cndl}"
-                        _prev_row = _r
-                        continue
+                        # ── 14-Aban LAW-09 (Gemini-4): the fake-out veto only
+                        # guards bars AT the line. A DECISIVE same-direction
+                        # close (real body >= 0.20 ATR AND >= 0.35 ATR beyond
+                        # the edge) is a confirmation on its own — the
+                        # candle-shape test no longer delays the signal.
+                        _bdy09 = abs(float(_r["close"]) - float(_r["open"])) / max(float(_f_atr), 1e-12)
+                        _sgn09 = (float(_r["close"]) - float(_edge_t)) * (
+                            1.0 if str(candidate.direction).upper() == "LONG" else -1.0)
+                        _dist09 = abs(float(_r["close"]) - float(_edge_t))
+                        if (_bdy09 >= 0.20 and _sgn09 > 0
+                                and _dist09 >= 0.35 * float(_f_atr)):
+                            _ok62 = True
+                        else:
+                            candidate.metadata["last_fakeout_candle"] = f"{str(_bar_ts)[:16]} {_cndl}"
+                            _prev_row = _r
+                            continue
                 _body = abs(float(_r["close"]) - float(_r["open"])) / _f_atr
                 _dist = abs(float(_r["close"]) - _edge_t) / _f_atr
                 fast_lane = (f"اولین کلوزِ معتبر فراتر از خط/لبه ({_tag}، "
@@ -1560,7 +1586,20 @@ def evaluate_confirmation(
         _md20.pop("deep_pullback", None)
     candidate.metadata = _md20
     # Viva Pure Breakout Law: TLBREAK and TECHCLASSIC confirm strictly on trendline close!
-    _is_pure_break_setup = str(getattr(candidate, "setup_code", "") or "").upper() in {"TLBREAK", "TECHCLASSIC"}
+    # 14-Aban LAW-08: ALBROX joins the pure-break family — only when it carries
+    # a real trend/pattern line (a zone-lane-only ALBROX keeps its own contract).
+    _md08b = candidate.metadata or {}
+    _albrox_line08b = bool(
+        _md08b.get("render_patterns")
+        or _md08b.get("viva_upper_points")
+        or _md08b.get("viva_lower_points")
+        or _md08b.get("line_geo")
+        or _md08b.get("viva_breakout_line")
+        or _md08b.get("break_line")
+    )
+    _setup08b = str(getattr(candidate, "setup_code", "") or "").upper()
+    _is_pure_break_setup = (_setup08b in {"TLBREAK", "TECHCLASSIC"}
+                            or (_setup08b == "ALBROX" and _albrox_line08b))
     if _is_pure_break_setup and (fast_lane or (candidate.metadata or {}).get("tl_fast_break")):
         touched = True
 

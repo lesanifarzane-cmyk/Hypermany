@@ -373,14 +373,10 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
-    # If no lines in metadata (fallback to adaptive fit)
-    if not drawn_lines:
-        pk_idx = int(np.argmax(highs[:max(5, n//3)]))
-        lo_idx = int(np.argmin(lows[:max(5, n//3)]))
-        slope_u = (np.log10(highs[-2]) - np.log10(highs[pk_idx])) / max(1, (n - 2 - pk_idx))
-        ic_u = np.log10(highs[pk_idx]) - slope_u * pk_idx
-        xs_u = np.linspace(pk_idx, n + future - 4, 100)
-        ax.plot(xs_u, 10.0 ** (slope_u * xs_u + ic_u), color='#1F2328', linewidth=1.4, zorder=5)
+    # 2026-11-07 (audit F02/R07): the "adaptive fit" line that used to be drawn
+    # here was fabricated geometry — a trendline through an arbitrary argmax
+    # high and the previous close, with no pivot, no touch count and no
+    # validation. It is gone. No validated edge => no edge is drawn.
 
     # 7. Measured Move Box or Breakdown Marker
     # Only draw bullish target box if it is actually a bullish setup or confirmation!

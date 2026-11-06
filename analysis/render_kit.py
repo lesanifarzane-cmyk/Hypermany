@@ -1394,10 +1394,81 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         _rw64 = _cc64(str(getattr(candidate, "trigger_timeframe", "") or ""), 300)
     except Exception:
         _rw64 = 300
+    # ── 2026-11-07 PER-SETUP FIT WINDOW (audit F01/F04) ────────────────────
+    # The fit window was one number per timeframe, so PINVAL/TLBREAK/
+    # TECHCLASSIC/ALBROX regressed the SAME candles and could only ever return
+    # the same shape. Each setup now fits its own window (its profile's
+    # preferred_window, clamped to the user's 90..230 law) — and because the
+    # chart is then drawn on that same window, R64's «chart ≡ trade» still
+    # holds: geometry, zoom and ledger keep speaking about the same candles.
+    _rw_base07 = int(_rw64)
+    _setup_fit07 = None
+    try:
+        from analysis.pattern_selection_v2 import profile_for as _prof07
+        _code_fit07 = str(getattr(candidate, "setup_code", "") or "").upper()
+        if _code_fit07 in ("TECHCLASSIC", "TLBREAK", "ALBROX", "PINVAL"):
+            _pw07 = int(_prof07(_code_fit07).preferred_window)
+            _setup_fit07 = int(max(90, min(230, _pw07, len(trigger_df))))
+            _rw64 = _setup_fit07
+    except Exception:
+        pass
     pats = detect_patterns(trigger_df.tail(_rw64),
                            getattr(candidate, "direction", ""),
                            log_axis=_log_axis,
                            include_past_market=True)
+    # A narrower per-setup window may contain no valid shape at all while the
+    # timeframe's own window does (PINVAL BTC 1h: 140 bars = trend only).
+    # A setup may not be starved by its window, so the detector is re-run on
+    # the timeframe window and the chart keeps its geometry.
+    # Geometric truth for the narrower window: an "upper" edge below the live
+    # close (or a "lower" edge above it) is not a narrower view of the trade —
+    # it is a wrong-side fit. Such a window is discarded and the timeframe's
+    # own window is used instead.
+    if _setup_fit07:
+        try:
+            _live_px07 = float(trigger_df["close"].iloc[-1])
+            _atr_x07 = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean()) or 0.0
+            _tol07 = 0.25 * _atr_x07
+            for _p07b in pats:
+                for _l07b in (_p07b.get("lines") or []):
+                    if not isinstance(_l07b, dict):
+                        continue
+                    _y07b = None
+                    try:
+                        if _l07b.get("log_fit") and _l07b.get("log_slope") is not None:
+                            _y07b = 10.0 ** (float(_l07b["log_slope"]) * (len(trigger_df.tail(_rw64)) - 1)
+                                             + float(_l07b["log_intercept"]))
+                        elif _l07b.get("slope") is not None:
+                            _y07b = (float(_l07b["slope"]) * (len(trigger_df.tail(_rw64)) - 1)
+                                     + float(_l07b["intercept"]))
+                    except Exception:
+                        _y07b = None
+                    if _y07b is None:
+                        continue
+                    _side07b = str(_l07b.get("side") or "").upper()
+                    if ((_side07b in ("HIGH", "UPPER") and _y07b < _live_px07 - _tol07)
+                            or (_side07b in ("LOW", "LOWER") and _y07b > _live_px07 + _tol07)):
+                        raise ValueError("wrong-side fit")
+        except Exception:
+            _rw64 = _rw_base07
+            pats = detect_patterns(trigger_df.tail(_rw64),
+                                   getattr(candidate, "direction", ""),
+                                   log_axis=_log_axis,
+                                   include_past_market=True)
+            try:
+                md["setup_fit_window_fallback"] = _setup_fit07
+            except Exception:
+                pass
+    if _setup_fit07 and not any(p.get("lines") for p in pats):
+        _rw64 = _rw_base07
+        pats = detect_patterns(trigger_df.tail(_rw64),
+                               getattr(candidate, "direction", ""),
+                               log_axis=_log_axis,
+                               include_past_market=True)
+        try:
+            md["setup_fit_window_fallback"] = _setup_fit07
+        except Exception:
+            pass
     # R99q21 NEAR-BREAK GATE (his 10-16: «پترن‌ها در ستاپ‌ها و اسپات هنوز هم
     # گاهی گذشته مارکت هستند»): a pattern the law stamps `near_break=False`
     # (FAR_INSIDE / STALE) is not drawn and not cited — past-market shapes were
@@ -1419,6 +1490,102 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         md["pattern_law_all"] = [dict(p) for p in _pats_ungated21 if isinstance(p, dict)]
     except Exception:
         md["pattern_law_all"] = []
+    # ── 2026-11-05 SELECTOR (metadata only — REVERTED from geometry) ────────
+    # The first wiring replaced the chart's own geometry with the selector's
+    # commands. That broke the setup lane: the selector's x-coordinates live in
+    # the FIT window's index space, not the picture's, so the drawn shape fell
+    # outside the frame on 5 of 6 real charts (ALBROX/PINVAL showed NO pattern
+    # at all) and a two-edge pair collapsed into two full-width horizontal
+    # lines on TECHCLASSIC 1d. Until the selector speaks the chart's own
+    # coordinate space (and a real-data test guarantees ≥1 validated shape per
+    # chart), it is recorded as EVIDENCE ONLY and never as drawing.
+    try:
+        from analysis import pattern_select as _ps05
+        _sel05 = _ps05.select(trigger_df.tail(max(int(_rw64), 120)).reset_index(drop=True),
+                              str(getattr(candidate, "trigger_timeframe", "") or ""))
+        if _sel05 is not None:
+            md["pattern_select"] = {
+                "slug": _sel05.slug, "touches": int(_sel05.touches),
+                "span": int(_sel05.span), "bias": str(_sel05.bias),
+                "proximity_atr": float(_sel05.prox_atr),
+                "score": float(_sel05.score),
+                "applied_to_geometry": False,
+            }
+    except Exception as _ps05e:
+        print(f"pattern select (setup) skipped: {_ps05e}")
+    # ── 2026-11-07 PER-SETUP SELECTION (audit F01) ─────────────────────────
+    # Until today every setup painted the same shared funnel: one
+    # detect_patterns() call, one ranking, so PINVAL/TLBREAK/TECHCLASSIC/
+    # ALBROX produced identical geometry for the same symbol+TF.  Here the
+    # DETECTOR's own candidates are gated and ranked with the setup's own
+    # profile (analysis/pattern_selection_v2).  Rules kept:
+    #   * never re-fit — geometry and coordinates stay the detector's;
+    #   * no candidate surviving => the previous list is kept (a chart is
+    #     never emptied by this law);
+    #   * line-less candidates (RANGE bands) pass through untouched, they are
+    #     structure, not edges;
+    #   * the chosen bars are published in md["setup_sel"] for the zoom step.
+    try:
+        from analysis.pattern_selection_v2 import (
+            rank_candidates as _rank07, choose_window as _win07)
+        _code07 = str(getattr(candidate, "setup_code", "") or "").upper()
+        if _code07 in ("TECHCLASSIC", "TLBREAK", "ALBROX", "PINVAL"):
+            _slice07 = trigger_df.tail(_rw64).reset_index(drop=True)
+            _live07 = len(_slice07) - 1
+            _px07 = float(_slice07["close"].iloc[-1])
+            _atr07 = float((_slice07["high"] - _slice07["low"]).tail(14).mean() or 0.0)
+            _rows07 = _rank07(pats, setup_code=_code07, live_index=_live07,
+                              live_price=_px07, atr=_atr07)
+            if _rows07:
+                # The FIRST candidate is the shape this chart draws bold; the
+                # gate may only prune around it. If the setup's profile rejects
+                # the principal itself the painter has no promoted replacement
+                # (bold/faint is decided upstream), so the chart keeps its own
+                # geometry and the rejection is reported instead — a picture is
+                # never silently emptied by the selection layer.
+                _head07 = pats[0] if pats else None
+                _surv07 = {id(r["candidate"]) for r in _rows07}
+                _head_ok07 = bool(_head07 is None
+                                  or not (_head07.get("lines") or [])
+                                  or id(_head07) in _surv07)
+                if not _head_ok07:
+                    md["setup_sel"] = {"setup": _code07, "patterns": [],
+                                       "bars": int(_rw64), "rejected": len(pats),
+                                       "principal_rejected": True, "mode": "keep"}
+                    md["render_patterns"] = pats
+                if _head_ok07:
+                    _n_before07 = sum(1 for p in pats if (p.get("lines") or []))
+                    _keep07 = [p for p in pats
+                               if not (p.get("lines") or []) or id(p) in _surv07]
+                    pats = _keep07
+                    _n_after07 = sum(1 for p in _keep07 if (p.get("lines") or []))
+                    _winplan07 = _win07(_rows07[0]["candidate"],
+                                        available_bars=len(trigger_df),
+                                        live_index=_live07, setup_code=_code07)
+                    md["setup_sel"] = {
+                        "setup": _code07,
+                        "patterns": [str(r["candidate"].get("type") or "")
+                                     for r in _rows07[:2]],
+                        "scores": [round(float(r["score"]), 4) for r in _rows07[:2]],
+                        "nearest_atr": [round(float(r["nearest_distance_atr"]), 3)
+                                        for r in _rows07[:2]],
+                        "bars": int(_winplan07["bars"]),
+                        "window_profile": [_winplan07["profile_min"],
+                                           _winplan07["profile_max"]],
+                        "geometry_span": int(_winplan07["geometry_span"]),
+                        "pruned": max(0, _n_before07 - _n_after07),
+                        "kept_edges": _n_after07,
+                        "mode": "prune",
+                    }
+            else:
+                # nothing passed the setup's profile: the chart keeps its own
+                # geometry, but the ZOOM still follows the window that geometry
+                # was fitted on (R64: chart ≡ the candles it speaks about).
+                md["setup_sel"] = {"setup": _code07, "patterns": [],
+                                   "bars": int(_rw64), "rejected": len(pats),
+                                   "kept_previous": True, "mode": "keep"}
+    except Exception as _sel07e:
+        print(f"per-setup selection skipped: {_sel07e}")
     md["render_patterns"] = pats
     # R99q21 ONE NAME (his 10-16: the same unique id was announced as one
     # pattern and confirmed as another): every label key is set from the law's

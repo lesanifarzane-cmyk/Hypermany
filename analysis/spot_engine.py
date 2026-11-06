@@ -1452,6 +1452,31 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     box_target = _structural_high_above(d, close, floor_idx=_floor)
                     if box_target:
                         box_target = box_target * 1.01  # «کمی بالاترش»
+                # ── 14-Aban LAW-06 (Gemini-4 audit): no structural ceiling/floor
+                # in THIS timeframe's window → the next HIGHER timeframe's first
+                # valid structural level becomes the box target.
+                if not box_target:
+                    try:
+                        _order06 = list(SPOT_TRIGGERS)
+                        _i06 = _order06.index(tf)
+                        for _htf06 in _order06[_i06 + 1:]:
+                            _hdf06 = frames.get(_htf06)
+                            if _hdf06 is None or len(_hdf06) < 45:
+                                continue
+                            _hd06 = _sane_ohlcv(_hdf06.reset_index(drop=True))
+                            _hd06 = _hd06.tail(_spot_count(_htf06)).reset_index(drop=True)
+                            if str(hit.get("side") or "").upper() == "LOW":
+                                _bt06 = _structural_low_below(
+                                    _hd06, close, lookback=len(_hd06) - 1)
+                                box_target = _bt06 * 0.99 if _bt06 else None
+                            else:
+                                _bt06 = _structural_high_above(
+                                    _hd06, close, lookback=len(_hd06) - 1)
+                                box_target = _bt06 * 1.01 if _bt06 else None
+                            if box_target:
+                                break
+                    except Exception as _htf06e:
+                        print(f"htf box target skipped: {_htf06e}")
                 try:
                     _v20 = float(d["volume"].tail(20).mean() or 0.0)
                     vol_ratio = (float(d["volume"].iloc[-1]) / _v20) if _v20 > 0 else 0.0

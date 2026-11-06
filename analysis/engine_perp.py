@@ -22,6 +22,46 @@ BRANDS = {
 }
 
 
+def _brand_pick(df: pd.DataFrame, allp, brand: str):
+    """Rank the vg candidates with this brand's profile (audit F01)."""
+    try:
+        from analysis.pattern_selection_v2 import rank_candidates as _rank
+        L = vg.log_ohlc(df)
+        atr = float(vg.atr_log(L))
+        live_px = float(df["close"].iloc[-1])
+        live_i = len(df) - 1
+        cands = []
+        for r in allp:
+            lines = []
+            for ln in (r.upper, r.lower):
+                if ln is None:
+                    continue
+                lines.append({
+                    "side": "HIGH" if ln is r.upper else "LOW",
+                    "slope": float(ln.slope), "intercept": float(ln.intercept),
+                    "log_fit": True, "touches": list(ln.touches or ()),
+                    "x0": int(r.x0), "x1": int(r.x1),
+                })
+            st = "INSIDE"
+            try:
+                brk = vg.breakout_lifecycle(df, r, atr)
+                st = "BREAKING" if brk.get("event_index") is not None else "INSIDE"
+            except Exception:
+                pass
+            cands.append({
+                "type": r.slug, "shape": "CONVERGING" if r.kind != "pivot_pattern" else "TRIANGLE",
+                "lines": lines, "state": st, "score": float(r.score),
+                "x0": int(r.x0), "x1": int(r.x1), "_ref": r,
+            })
+        rows = _rank(cands, setup_code=brand, live_index=live_i,
+                     live_price=live_px, atr=atr)
+        if rows:
+            return rows[0]["candidate"].get("_ref")
+    except Exception as exc:  # noqa: BLE001 - selection must never kill a chart
+        print(f"per-brand pick skipped: {exc}")
+    return None
+
+
 def analyze(df: pd.DataFrame, tf: str, brand: str = "PINVAL",
             lookback: Optional[int] = None) -> Optional[Dict]:
     if brand not in BRANDS:
@@ -32,7 +72,12 @@ def analyze(df: pd.DataFrame, tf: str, brand: str = "PINVAL",
     allp = sorted(two + piv, key=lambda r: -r.score)
     if not allp:
         return None
-    res = allp[0]
+    # ── 2026-11-07 PER-BRAND SELECTION (audit F01) ─────────────────────────
+    # `allp[0]` was the highest score of ONE shared detector, so all four
+    # brands traded the same shape on the same frame. The winner is now chosen
+    # with the brand's own profile; if the profile rejects every candidate the
+    # detector's own ranking stands (never an empty/synthetic geometry).
+    res = _brand_pick(df, allp, brand) or allp[0]
     L = vg.log_ohlc(df)
     atr = vg.atr_log(L)
     n = len(df)

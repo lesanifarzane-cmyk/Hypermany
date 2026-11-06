@@ -579,21 +579,32 @@ def test_r99q9_detector_anchors_are_canonicalized_without_healing():
 
 def test_r99q12_spot_zoom_floor_125():
     """His 10-15 ruling on the FIL 8h spot chart: «تعداد کندل ۵۰ تا است ..
-    کمه .. باید از ۱۲۵ باشه به بالا بر اساس پترن .. زیر ۱۰۰ خیلی»."""
-    from tools.render_spot_cryptocove import spot_window_count, SPOT_WINDOW_CAP
-    # a small pattern must still get the 125-candle floor
-    assert spot_window_count("8h", 240, 300) == 125
-    assert spot_window_count("4h", 200, 300) == 125
-    assert spot_window_count("1d", 295, 300) == 125
-    # a bigger pattern earns a wider frame, up to its own cap
+    کمه .. باید از ۱۲۵ باشه به بالا بر اساس پترن .. زیر ۱۰۰ خیلی».
+
+    SUPERSEDED 2026-11-05 (his audit-round law, verbatim: «برای اسپات … تعداد
+    کندل‌ها بین ۱۶۰ تا ۳۵۰ کندل باز باشه»): the floor is 160 and the ceiling
+    350, still pattern-driven between them. The assertions below follow the
+    current band; the old 125 floor is what let a 136-bar frame through.
+    """
+    from tools.render_spot_cryptocove import (spot_window_count, SPOT_WINDOW_CAP,
+                                              SPOT_CANDLE_FLOOR, SPOT_CANDLE_CEIL)
+    # a small pattern must still get the 160-candle floor
+    assert spot_window_count("8h", 240, 300) == 160
+    assert spot_window_count("4h", 200, 300) == 160
+    assert spot_window_count("1d", 295, 300) == 160
+    # a bigger pattern earns a wider frame, up to the 350 ceiling
     assert spot_window_count("8h", 150, 300) == 171
-    assert spot_window_count("8h", 60, 300) == SPOT_WINDOW_CAP["8h"]
-    # the hard floor can never be configured below 100
+    # a huge pattern still stops at its per-TF cap (350 in this band)
+    assert spot_window_count("8h", 60, 300) == 261 == 300 - 60 + 22 - 1
+    assert SPOT_WINDOW_CAP["8h"] == SPOT_CANDLE_CEIL
+    # the hard floor can never be configured below 160 (the 2026-11-05 band)
     import os as _os
     _keep = _os.environ.get("VIVA_SPOT_CANDLE_MIN")
     try:
         _os.environ["VIVA_SPOT_CANDLE_MIN"] = "40"
-        assert spot_window_count("8h", 295, 300) == 100   # the absolute hard floor
+        assert spot_window_count("8h", 295, 300) == SPOT_CANDLE_FLOOR
+        _os.environ["VIVA_SPOT_CANDLE_MIN"] = "900"
+        assert spot_window_count("8h", 295, 300) == SPOT_CANDLE_CEIL
     finally:
         if _keep is None:
             _os.environ.pop("VIVA_SPOT_CANDLE_MIN", None)
@@ -604,7 +615,8 @@ def test_r99q12_spot_zoom_floor_125():
     _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
                encoding="utf-8").read()
     assert "spot_window_count" in _rs and "VIVA_SPOT_CANDLE_MIN" in _rs
-    assert "MAX_BARS = 240" in _rs
+    assert "SPOT_CANDLE_FLOOR = 160" in _rs and "SPOT_CANDLE_CEIL = 350" in _rs
+    assert "MAX_BARS = SPOT_CANDLE_CEIL" in _rs
 
 
 # ─────────────────────────────────────────────────────────────────────────────

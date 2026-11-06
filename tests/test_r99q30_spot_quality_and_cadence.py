@@ -103,7 +103,7 @@ def test_the_trade_strip_exists_and_is_opt_in():
     # فلش زدم قرار بگیره»): the box is COMPACT and lives INSIDE the panel's own
     # bottom-right corner, anchored to the measured price ladder — never in a
     # white gutter and never over a candle.
-    assert "_bx30 = float(_ladder_x0) - 0.008 - _box_w30" in SPOT
+    assert "_bx30 = float(_ladder_x0) - 0.030 - _box_w30" in SPOT
     assert "_box_w30 = max(0.060, min(0.086, _room30))" in SPOT    # one small box
 
 

@@ -76,15 +76,20 @@ _EDGE_RULES = {p: {"upper": "LONG", "lower": "SHORT"} for p in (
     "TRIANGLE_SYMMETRICAL", "TRIANGLE", "CHANNEL_FLAT", "CHANNEL",
     "TRENDLINE", "HORIZONTAL_SR", "BROADENING", "RECTANGLE", "RANGE",
 )}
+# ── 14-Aban LAW-07 (his law 13: «به هر سمتی شکست و کلوز داد، پوزیشن همان سمت
+# تایید میشه»): the NATURE VETO is lifted — every shape trades BOTH edges.
+# A break against the pattern's nature is still minted, but it is flagged as a
+# counter-nature trade (metadata counter_doctrine / counter_trend_trade) and
+# carried by the 2-target, R:R 1:1.5, risk-banner ladder downstream.
 _EDGE_RULES.update({
-    "WEDGE_RISING": {"lower": "SHORT"},
-    "WEDGE_FALLING": {"upper": "LONG"},
-    "TRIANGLE_ASCENDING": {"upper": "LONG"},
-    "TRIANGLE_DESCENDING": {"lower": "SHORT"},
-    "CHANNEL_ASCENDING": {"upper": "LONG"},
-    "CHANNEL_DESCENDING": {"lower": "SHORT"},
-    "FLAG_BULL": {"upper": "LONG"},
-    "FLAG_BEAR": {"lower": "SHORT"},
+    "WEDGE_RISING": {"upper": "LONG", "lower": "SHORT"},
+    "WEDGE_FALLING": {"upper": "LONG", "lower": "SHORT"},
+    "TRIANGLE_ASCENDING": {"upper": "LONG", "lower": "SHORT"},
+    "TRIANGLE_DESCENDING": {"upper": "LONG", "lower": "SHORT"},
+    "CHANNEL_ASCENDING": {"upper": "LONG", "lower": "SHORT"},
+    "CHANNEL_DESCENDING": {"upper": "LONG", "lower": "SHORT"},
+    "FLAG_BULL": {"upper": "LONG", "lower": "SHORT"},
+    "FLAG_BEAR": {"upper": "LONG", "lower": "SHORT"},
 })
 
 _NATURAL_EDGE = {
@@ -860,6 +865,8 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
             "approach_direction": approach_direction,
             "pattern_role": _role9, "role_confidence": _rolec9,
             "counter_doctrine": bool(_counter54),
+            # 14-Aban LAW-07: an explicit alias the message layer reads
+            "counter_trend_trade": bool(_counter54),
             "doctrine_direction": (_DOCTRINE_DIRECTION.get(str(pattern).upper())
                                    if _counter54 else None),
             "legality": "LEGAL",

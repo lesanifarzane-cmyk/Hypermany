@@ -332,15 +332,20 @@ def test_spot_break_down_requires_first_close_and_builds_short_display_candidate
     assert cand.metadata["spot_box_target"] < cand.planned_entry
 
 
-def test_albrox_trend_style_is_slightly_darker_and_thicker_than_default():
+def test_every_setup_draws_its_edges_with_one_stroke_weight():
+    """2026-11-07 law (his 10-16 «یه خط کلفت‌تر یه خط نازک‌تر»).
+
+    The old assertion rewarded the ALBROX-only 0.84 darken + 2.25 width — the
+    exact mismatch the user reported between the two edges of one shape. The
+    law now is uniformity: same colour, same stroke weight, every setup.
+    """
     from bot.messages_v7 import _setup_pattern_line_style
 
-    default = _setup_pattern_line_style("PINVAL", "HIGH", "#F23645")
-    albrox = _setup_pattern_line_style("ALBROX", "HIGH", "#F23645")
-    assert albrox[1] > default[1]
-    # Red-channel luminance proxy: darker means lower sum of RGB channels.
-    rgb = lambda h: sum(int(h[i:i + 2], 16) for i in (1, 3, 5))
-    assert rgb(albrox[0]) < rgb(default[0])
+    for code in ("PINVAL", "ALBROX", "TECHCLASSIC", "TLBREAK"):
+        for side in ("HIGH", "LOW"):
+            color, width = _setup_pattern_line_style(code, side, "#F23645")
+            assert color == "#F23645"
+            assert abs(width - 2.20) < 1e-9
 
 
 def test_chart_renderer_uses_a_detached_candidate_clone(monkeypatch):

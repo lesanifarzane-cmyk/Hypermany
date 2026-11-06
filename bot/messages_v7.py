@@ -239,10 +239,14 @@ def _darken_hex(color: str, factor: float = 0.84) -> str:
 def _setup_pattern_line_style(setup_code: str, side: str, base_color: str,
                               base_width: float = 2.0) -> tuple[str, float]:
     """Per-setup paint style only; geometry and detection stay untouched."""
+    # 2026-11-07 (his 10-16 «یه خط کلفت‌تر یه خط نازک‌تر»): every setup's
+    # pattern edges are drawn with ONE stroke weight and ONE colour rule. The
+    # ALBROX-only 0.84 darken + 2.25 width was the visible mismatch between the
+    # two edges of the same shape.
     _ = side
-    if str(setup_code or "").upper() == "ALBROX":
-        return _darken_hex(base_color, 0.84), max(float(base_width), 2.25)
-    return base_color, float(base_width)
+    _ = setup_code
+    _ = _darken_hex
+    return base_color, 2.20
 
 
 def _make_market_colors(mpf, setup_code: str = ""):
@@ -2296,11 +2300,12 @@ def _encode_png(png_bytes: bytes) -> bytes:
     ذهنت نرسید که مصرف ریلوی پایین‌تر بیاد اما کیفیت بالاتر بره»). Measured on
     the current canvases: LIT 1h 579 KB → 174 KB, ZEC 3d spot 197 KB → 52 KB —
     a ~70 % byte cut with a mean |ΔL| of 0.33/255 (text and lines stay crisp,
-    p99 6/255 only on anti-aliased edges). Same pixels, ~1/3 the upload. Set
-    VIVA_PNG_PALETTE=0 for the old encoder, VIVA_PNG_PALETTE_COLORS to tune.
+    p99 6/255 only on anti-aliased edges). Palette encoding is opt-in so the
+    original PNG quality is retained by default. Set VIVA_PNG_PALETTE=1 to
+    enable it, and VIVA_PNG_PALETTE_COLORS to tune.
     """
     try:
-        if str(os.getenv("VIVA_PNG_PALETTE", "1") or "1").strip().lower() \
+        if str(os.getenv("VIVA_PNG_PALETTE", "0") or "0").strip().lower() \
                 in ("0", "false", "no", "off"):
             return png_bytes
         import io as _io
@@ -2693,7 +2698,13 @@ def _r62_tool_fit_lookback(df: pd.DataFrame, candidate, lookback: int,
 # ── R99q14: which SETUP owns this chart, and how many candles does its own
 # engine ask for? (his law: «بر اساس انتخاب پترن در زوم درست» — the pattern
 # selection decides the zoom, each setup by its own rule, floored at 120.)
-_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 120)
+# ── 2026-11-05 SETUP ZOOM BAND (his law for this audit round: setups «تعداد
+# کندل‌ها بین ۹۰ تا ۲۳۰ کندل … بر اساس پیوت‌های ماژور» and spot 160..350). The
+# window stays pattern-driven inside 90..230; DETECTION keeps its own deeper
+# counts (analysis.candle_counts), so this changes the PICTURE, never the data
+# the pivots are found on.
+_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 90)
+_SETUP_CANDLE_MAX = int(str(os.getenv("VIVA_SETUP_CANDLE_MAX", "") or "").strip() or 230)
 _SETUP_COUNT_FN = {
     "TECHCLASSIC": ("analysis.techclassic", "techclassic_candles_for"),
     "ALBROX": ("analysis.albrox", "albrox_candles_for"),
@@ -2765,7 +2776,10 @@ def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
         pass
     if frame is not None and len(frame):
         _want = min(_want, len(frame))
-    return max(60, min(max(_base, _want), 600))
+    _count = max(_SETUP_CANDLE_MIN, min(max(_base, _want), _SETUP_CANDLE_MAX))
+    if frame is not None and len(frame):
+        _count = min(_count, len(frame))
+    return max(30, _count)
 
 
 def _smart_y_window(c_lo: float, c_hi: float, atr: float,
@@ -3336,6 +3350,32 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _title18 = _spt18(_a2.get("name_slug"))
             elif _tf2 in _es2.SPOT_TFS:
                 _a2 = _es2.analyze(df, _tf2)
+            # ── 2026-11-05 SELECTOR LAW («اول پیوت و پترن، بعد زوم»): the
+            # selector decides ZOOM, CLUSTER SIDE and (only when the alert
+            # carries no target of its own) the structural target. The NAME and
+            # the two edges stay the alert's own geometry — R99q18 is a standing
+            # law («پیام و چارت یک پترن را بگویند»), so naming is unified at the
+            # spot SOURCE (spot_engine), never patched in the painter.
+            try:
+                from analysis import pattern_select as _ps05
+                _sel05 = _ps05.select(df, _tf2, spot=True)
+                if _sel05 is not None:
+                    _win05 = _ps05.window_for(_sel05, len(df), spot=True)
+                    _a2 = dict(_a2 or {})
+                    _a2.update({
+                        "window": _win05,
+                        "cluster_bias": str(_sel05.bias),
+                        "selection": _sel05,
+
+                    })
+                    if not _a2.get("target") and _a2.get("level"):
+                        _dir05 = "UP" if str(_sel05.bias).upper() == "UP" else "DOWN"
+                        _tg05, _src05 = _ps05.structural_target(
+                            df, _dir05, float(_a2["level"]))
+                        _a2["target"] = float(_tg05)
+                        _a2["target_source"] = _src05
+            except Exception as _ps05e:
+                print(f"pattern select (spot) skipped: {_ps05e}")
             if _a2:
                 _stage2 = str((candidate.metadata or {}).get("spot_alert_stage")
                               or candidate.status or "")
@@ -3396,6 +3436,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # the r51 per-TF re-fit, and «نقطهٔ شروع زوم» must always show the
         # CryptoCove density, never a month of needle candles.
         _lookback = _CHART_CANDLE_COUNTS.get(_chart_tf, 300)
+        # 2026-11-05: when render_kit selected the one shape this chart is
+        # about, ITS span is the window (inside the 90..230 band, extendable
+        # for major pivots) — «اول پترن، بعد زوم».
+        try:
+            _selbars05 = int((candidate.metadata or {}).get("chart_window_bars") or 0)
+        except Exception:
+            _selbars05 = 0
         # ── R99q14 SETUP-CHART CANDLE LAW (Viva 10-15, verbatim: «ستاپ‌ها هم از
         # ۱۲۰ به بالا باید باشه بر اساس انتخاب پترن در زوم درست … چارت‌ها اکثرا
         # نه هندسه دارن نه اینکه زوم درستی دارن»): a SETUP chart's window is the
@@ -3408,6 +3455,15 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _lookback = _setup_chart_count(candidate, _chart_tf, _lookback, df)
             except Exception as _lc14:
                 print(f"setup candle count fallback: {_lc14}")
+            # 2026-11-05: the selector's bar count stays OUT of the window until
+            # its geometry speaks the chart's coordinate space (it made the 1d
+            # frame 230 bars of needles). Evidence only.
+            # 14-Aban LAW-01 (Gemini-4 audit LAW-01): the selector's bar count is
+            # no longer dead code — the pattern's own span sets the zoom, clamped
+            # to [90, 230+90]. It never rewrites geometry (that stays evidence).
+            if _selbars05 > 0:
+                _lookback = max(_SETUP_CANDLE_MIN,
+                                min(int(_selbars05), _SETUP_CANDLE_MAX + 90))
         # r37 (Viva 09-26, «ترندهای ماژور و مینور مهم اصلا دیده نمیشن و رسم
         # نمیشن»): the r33 identity pins a chain's geometry forever, but the
         # render window is re-cut per render — when the fetch returns fewer
@@ -3464,16 +3520,29 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             except Exception:
                 _lookback = min(len(df), 320)
         else:
-            # Viva TradingView Focus Law: Frame non-spot charts strictly to the active structure (95-145 bars)
+            # Respect the pattern-driven _lookback (90..230 bars) from _setup_chart_count
             try:
-                from analysis.candle_counts import render_count as _rc65
-                _rc_target = int(_rc65(str(_chart_tf), 110))
                 _lookback = _r65_focus_window(
-                    df, candidate, _rc_target, bool(confirmed),
-                    max_n=_rc_target)
-                _lookback = min(int(_lookback), _rc_target)
+                    df,
+                    candidate,
+                    int(_lookback),
+                    bool(confirmed),
+                    max_n=max(int(_lookback), _SETUP_CANDLE_MAX),
+                )
             except Exception:
-                _lookback = 110
+                pass
+            # 2026-11-07 (audit F04): the zoom follows the SELECTED geometry
+            # instead of a fixed band. analysis/render_kit publishes the bars
+            # its per-setup plan needs in md["setup_sel"]["bars"]; the user's
+            # law (setups 90..230 bars) is the clamp, never the profile's
+            # hard_max.
+            try:
+                _mdsel07 = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+                _bars07 = (_mdsel07.get("setup_sel") or {}).get("bars")
+                if _bars07:
+                    _lookback = max(90, min(int(_bars07), 230, len(df)))
+            except Exception:
+                pass
         frame = _clean_render_frame(df, window=_lookback)
         if getattr(_clean_render_frame, "dropped_dead_rows", False):
             # r58: the frozen zoom was computed over dead data — discard it so
@@ -4494,6 +4563,50 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
 
         _draw_pats = _dedupe_draw_patterns(
             _draw_pats, frame, float((frame["high"] - frame["low"]).tail(14).mean()))
+
+        def _one_line_per_side(pats: list, frame_df) -> list:
+            """14-Aban LAW-11 (calibrated rule
+            `max_overlapping_lines_per_side: 1`): on EACH side only the
+            strongest edge survives — most pivots first, then nearest to the
+            live close. Two fits of one side coming from different pattern
+            objects used to be painted as two near-parallel red lines over the
+            same candles (his «خطوط روی هم»)."""
+            try:
+                _cl11 = float(frame_df["close"].iloc[-1])
+                _cnt11 = len(frame_df) - 1
+            except Exception:
+                return pats
+            _best11: dict = {}
+            for _pi, _p in enumerate(pats):
+                for _li, _l in enumerate(_p.get("lines") or []):
+                    _s11 = str(_l.get("side") or "").upper()
+                    if _s11 not in ("HIGH", "UPPER", "LOW", "LOWER"):
+                        continue
+                    _side11 = "HIGH" if _s11 in ("HIGH", "UPPER") else "LOW"
+                    try:
+                        _dist11 = abs(float(_line_y_cal(_l, _cnt11)) - _cl11)
+                    except Exception:
+                        _dist11 = 1e18
+                    _score11 = (len(_l.get("points") or []), -_dist11)
+                    if _side11 not in _best11 or _score11 > _best11[_side11][0]:
+                        _best11[_side11] = (_score11, (_pi, _li))
+            _keep11 = {v[1] for v in _best11.values()}
+            _out11 = []
+            for _pi, _p in enumerate(pats):
+                _lns11 = [_l for _li, _l in enumerate(_p.get("lines") or [])
+                          if (_pi, _li) in _keep11
+                          or str(_l.get("side") or "").upper()
+                          not in ("HIGH", "UPPER", "LOW", "LOWER")]
+                if not _lns11:
+                    continue
+                _out11.append(_p if _lns11 == (_p.get("lines") or [])
+                              else {**_p, "lines": _lns11})
+            return _out11 or pats
+
+        try:
+            _draw_pats = _one_line_per_side(_draw_pats, frame)
+        except Exception as _o11e:
+            print(f"one-line-per-side skipped: {_o11e}")
         # ── R99q19 EXACT-TWIN DROP (his 10-16 DASH 4H: the SAME triangle was
         # stored three times — identical type, identical line commands — and
         # painted three times). The painter draws a shape once per geometry;
@@ -4686,15 +4799,22 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _ys0 = [float(_p.get("price")) for _p in _pp0]
                         _ok0 = [(x, y) for x, y in zip(_xs0, _ys0)
                                 if math.isfinite(float(x)) and math.isfinite(float(y))]
-                        if len(_ok0) >= 2:
+                        if (
+                            len(_ok0) >= 2
+                            and abs(float(_ok0[-1][0]) - float(_ok0[0][0])) >= 3.0
+                        ):
                             (_xa0, _ya0), (_xb0, _yb0) = _ok0[0], _ok0[-1]
-                            if abs(float(_xb0) - float(_xa0)) > 1e-9:
-                                _sl0 = (float(_yb0) - float(_ya0)) / (float(_xb0) - float(_xa0))
-                            else:
-                                _sl0 = 0.0
+                            _sl0 = (float(_yb0) - float(_ya0)) / (
+                                float(_xb0) - float(_xa0)
+                            )
                             _ln0 = dict(_ln0)
                             _ln0["slope"] = float(_sl0) / float(_pscale8 or 1.0)
-                            _ln0["intercept"] = float(_ya0) - float(_ln0["slope"]) * float(_xa0)
+                            _ln0["intercept"] = float(_ya0) - float(
+                                _ln0["slope"]
+                            ) * float(_xa0)
+                        else:
+                            # NEVER invent a 0.0 horizontal line cutting through candles!
+                            continue
                     except Exception as _drv0:
                         print(f"line-slope derive skipped: {_drv0}")
                 # the stored slope is price per TRIGGER-TF bar; on a stepped-up
@@ -4900,6 +5020,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _side8 = str(_ln.get("side") or "").upper()
                 _is_upper8 = _side8 in ("HIGH", "UPPER")
                 _col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])
+                # 14-Aban LAW-10: upper edge red, lower edge green — and a
+                # STANDALONE trendline takes its hue from its slope (falling =
+                # red, rising = green). The flat black spot line is retired.
+                if _is_spot and len(_lns) <= 1:
+                    _col8 = CHART_THEME["supply"] if float(_sl) < 0 else CHART_THEME["demand"]
+                elif _is_spot:
+                    _col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]
                 _col8, _setup_lw8 = _setup_pattern_line_style(
                     str(getattr(candidate, "setup_code", "") or ""),
                     _side8, _col8, 2.0)
@@ -5050,17 +5177,16 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xsB, _ysB = _line_xy(_ln, _xend8, _xe)
                     ax.plot(_xsB, _ysB,
                             color=_col8,
-                            linewidth=(max(0.75, _lw8 * 0.42) if _target_pattern_chart
-                                       else _lw8 * 0.7),
-                            alpha=(0.38 if _target_pattern_chart else _al8 * 0.75),
+                            linewidth=1.4,
+                            alpha=(0.75 if _target_pattern_chart else max(0.75, _al8 * 0.75)),
                             zorder=6, linestyle=(0, (6, 4)),
                             solid_capstyle="butt")
                 elif _bx8 is not None and _bx8 < _xe - 0.6 and not (_is_mini_flag or _is_too_steep or _is_too_short):
                     _xsC, _ysC = _line_xy(_ln, _xend8, _xe)
                     ax.plot(_xsC, _ysC,
                             color=_col8,
-                            linewidth=(0.80 if _target_pattern_chart else 1.3),
-                            alpha=(0.40 if _target_pattern_chart else 0.85),
+                            linewidth=1.4,
+                            alpha=0.85,
                             zorder=6, linestyle=(0, (5, 3)),
                             solid_capstyle="butt")
                 _px8, _xs8 = [], []
@@ -5071,10 +5197,24 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                             continue
                         _qx = float(np.searchsorted(
                             frame.index, pd.Timestamp(str(_qts8))))
+                        if not (
+                            0 <= _qx < len(frame) and _qx <= _xend8 + 0.5
+                        ):
+                            continue
+                        _qprice = float(q.get("price"))
+                        # Pivot circle MUST belong to this timeframe's candle (no foreign HTF floating dots)
+                        _c_hi = float(frame["high"].iloc[int(_qx)])
+                        _c_lo = float(frame["low"].iloc[int(_qx)])
+                        if not (
+                            _c_lo - 0.5 * _atr9
+                            <= _qprice
+                            <= _c_hi + 0.5 * _atr9
+                        ):
+                            continue
+                        _xs8.append(float(_qx))
+                        _px8.append(_qprice)
                     except Exception:
                         continue
-                    if _qx <= _xend8 + 0.5:
-                        _xs8.append(_qx); _px8.append(float(q.get("price")))
                 if _xs8:
                     ax.scatter(_xs8, _px8, s=30, color=CHART_THEME["panel"],
                                edgecolors=_col8, linewidths=1.4, zorder=9)
@@ -5202,7 +5342,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _tp9 = max(_tp9, _bt9 * 1.004)
                         _h9 = _tp9 - _bt9
                         if _h9 > 0:
-                            _bx0, _bx1 = count + 2, count + 2 + max(8, int(future * 0.55))
+                            # 14-Aban LAW-05: anchored on the LIVE candle, never 2 bars ahead
+                            _bx0 = count - 0.5
+                            _bx1 = _bx0 + max(8, int(future * 0.55))
                             ax.fill_between([_bx0, _bx1], _bt9, _tp9,
                                             color=CHART_THEME["demand"],
                                             alpha=0.30, linewidth=0, zorder=2)
@@ -5380,7 +5522,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # shows where the trade is, so nothing is lost.
             tool_start = int(_anchored_x(_entry_ts, max(0, count)))
             tool_start = max(0, min(tool_start, count))
-            tool_end = count + 4.5
+            # 14-Aban LAW-05: a fresh READY/CONFIRMED card anchors the tool on
+            # the LIVE bar edge (count - 0.5) and runs to count + 6. Only a real,
+            # recent fill timestamp may pull the start back.
+            if (count - tool_start) > 6:
+                tool_start = float(count) - 0.5
+            tool_end = count + 6.0
             # Viva 09-22: «اون فلش سبزِ کوچولو رو روی کندل‌ها و ابزار ننویس» —
             # the entry triangle and LONG/SHORT position label are gone. The
             # chart keeps only clean price lines/fills; direction remains in
@@ -6144,6 +6291,33 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _reset = frame.reset_index()
                 _fdf = _reset[["timestamp", "open", "high", "low", "close", *([c for c in ("volume", "turnover") if c in _reset.columns])]]
                 fit = _fit_channel_line(_fdf, candidate.direction)
+                # 14-Aban LAW-11 (Gemini-4): a second engine may not paint an edge
+                # that the pattern painter already drew — the dynamic fit is
+                # dropped when it lands within 0.6 ATR of a drawn line of the
+                # same side (the two used to run in separate loops and overlap).
+                if fit:
+                    _dup11 = False
+                    try:
+                        _fx11 = float(count)
+                        _fy11 = float(fit["a"]["price"]) + float(fit["slope"]) * (
+                            _fx11 - float(fit["a"]["index"]))
+                        _fside11 = ("HIGH" if str(candidate.direction).upper() == "LONG"
+                                    else "LOW")
+                        _ftol11 = 0.6 * float((frame["high"] - frame["low"]).tail(14).mean())
+                        for _pp11 in (_draw_pats or []):
+                            for _ll11 in (_pp11.get("lines") or []):
+                                if (str(_ll11.get("side") or "").upper() not in
+                                        (_fside11, "UPPER" if _fside11 == "HIGH" else "LOWER")):
+                                    continue
+                                if abs(float(_line_y_cal(_ll11, int(count))) - _fy11) <= _ftol11:
+                                    _dup11 = True
+                                    break
+                            if _dup11:
+                                break
+                    except Exception:
+                        _dup11 = False
+                    if _dup11:
+                        fit = None
                 if fit:
                     x_a = float(fit["a"]["index"])
                     x_end = count + future - 0.5
@@ -6392,6 +6566,47 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     bars=len(_vf),
                     candle_ranges=(_vf["high"].astype(float).to_numpy()
                                    - _vf["low"].astype(float).to_numpy()))
+            # ── 2026-11-05 CLUSTER PLACEMENT for SETUP charts (his law: «اگر
+            # شکست از سمت بالا محتمل است کل خوشه کندلها نزدیک به پایین پنل …
+            # و اگر از پایین، برعکس»). The selector's expected break side buys
+            # the tool/box its room on the opposite half; the axis span itself
+            # is untouched (log-space shift = same zoom, better placement).
+            try:
+                _dir05b = str(getattr(candidate, "direction", "") or "").upper()
+                _bias05 = str(
+                    (candidate.metadata or {}).get("cluster_bias") or ""
+                ).upper()
+                # 14-Aban LAW-04 / Gemini-4 4-2: the BREAK DIRECTION itself owns
+                # the cluster placement — metadata['cluster_bias'] was never set
+                # on setup charts, so the shift never ran. LONG/up break → cluster
+                # to the BOTTOM half (room above for the green box/tool); SHORT →
+                # top half. The zoom span is untouched (log-space shift only).
+                if not _bias05 and _dir05b in ("LONG", "SHORT"):
+                    _bias05 = "UP" if _dir05b == "LONG" else "DOWN"
+                elif _bias05 and _dir05b in ("LONG", "SHORT"):
+                    _bias05 = "UP" if _dir05b == "LONG" else "DOWN"
+                if (
+                    _win28
+                    and _bias05 in ("UP", "DOWN")
+                    and str(ax.get_yscale()) == "log"
+                ):
+                    _lo05, _hi05 = float(_win28[0]), float(_win28[1])
+                    if _lo05 > 0 and _hi05 > _lo05:
+                        _span_log = math.log(_hi05) - math.log(_lo05)
+                        if _bias05 == "UP":
+                            # Long/Up break: push candles toward bottom, open 22% room at top
+                            _win28 = (
+                                _lo05 * math.exp(-0.05 * _span_log),
+                                _hi05 * math.exp(0.22 * _span_log),
+                            )
+                        else:
+                            # Short/Down break: push candles toward top, open 22% room at bottom
+                            _win28 = (
+                                _lo05 * math.exp(-0.22 * _span_log),
+                                _hi05 * math.exp(0.05 * _span_log),
+                            )
+            except Exception as _b05e:
+                print(f"cluster bias skipped: {_b05e}")
             if _win28:
                 ax.set_ylim(*_win28)
                 if not os.getenv("VIVA_NO_FREEZE_WRITE"):   # R99q37c: stamp on the FIRST card of the id
@@ -7142,6 +7357,32 @@ def build_confirmed_message(candidate: SignalCandidate) -> str:
     _lad = (candidate.metadata or {}).get("target_ladder") or {}
     _tgts = [float(t) for t in (_lad.get("targets") or [])] or [candidate.tp1, candidate.tp2]
     _wts = [float(w) for w in (_lad.get("weights") or [])] or [SETTINGS.partial_tp1_percent, SETTINGS.partial_tp2_percent]
+    # ── 14-Aban LAW-07 (his counter-trend law): counter-nature / counter-trend
+    # trades print TWO targets — R:R 1:1.5 split 0.75R (70 %) / 1.50R (30 %) —
+    # with the risk banner at the very top of the card.
+    _is_counter = bool(
+        (candidate.metadata or {}).get("counter_doctrine")
+        or (candidate.metadata or {}).get("viva_counter_trend")
+        or (candidate.metadata or {}).get("counter_trend_trade")
+    )
+    _counter_warn_header = ""
+    if _is_counter:
+        try:
+            _risk_abs = abs(float(candidate.planned_entry) - float(candidate.sl))
+            _sgn_c = (
+                1.0
+                if str(candidate.direction).upper() == "LONG"
+                else -1.0
+            )
+            # R:R 1:1.5 split into 2 equal parts (0.75R and 1.50R), exited 70% at TP1 and 30% at TP2
+            _tgts = [
+                float(candidate.planned_entry) + _sgn_c * 0.75 * _risk_abs,
+                float(candidate.planned_entry) + _sgn_c * 1.50 * _risk_abs,
+            ]
+            _wts = [70.0, 30.0]
+            _counter_warn_header = "⚠️ <b>هشدار: سیگنال پرریسک و خلاف روند (تی‌پی و استاپ کوچک‌تر · R:R 1:1.5)</b>\n"
+        except Exception as _ct5:
+            print(f"counter ladder skipped: {_ct5}")
     # round 14: distances are shown as PERCENT of price — never as R multiples
     _pcts = [abs(float(t) - float(candidate.planned_entry))
              / max(abs(float(candidate.planned_entry)), 1e-12) * 100.0 for t in _tgts]
@@ -7153,6 +7394,7 @@ def build_confirmed_message(candidate: SignalCandidate) -> str:
     _tl47 = _tohom_line(candidate)
     _tl47 = f"{_tl47}\n" if _tl47 else ""
     return (
+        f"{_counter_warn_header}"
         f"✅ <b>ENTRY CONFIRMED</b>\n"
         f"📊 <b>{_e(candidate.style)} • {_e(candidate.symbol)} • {_e(candidate.direction)}</b>\n"
         f"🌐 {_e(_market_label(candidate))}\n"
@@ -8241,6 +8483,30 @@ def _tf_channel_text(candidate: SignalCandidate, result_line: str) -> str:
     weights = list(ladder.get("weights") or [40, 30, 30])[:3]
     if len(weights) < len(targets):
         weights = (weights + [40.0, 30.0, 30.0])[:len(targets)]
+    # ── 14-Aban LAW-07: counter-trend / counter-nature → exactly TWO targets,
+    # 0.75R (70 %) and 1.50R (30 %), plus the risk banner at the card's top.
+    _is_counter = bool(
+        md.get("counter_doctrine")
+        or md.get("viva_counter_trend")
+        or md.get("counter_trend_trade")
+    )
+    _counter_warn_header = ""
+    if _is_counter:
+        try:
+            _risk_abs = abs(float(candidate.planned_entry) - float(candidate.sl))
+            _sgn_c = (
+                1.0
+                if str(candidate.direction).upper() == "LONG"
+                else -1.0
+            )
+            targets = [
+                float(candidate.planned_entry) + _sgn_c * 0.75 * _risk_abs,
+                float(candidate.planned_entry) + _sgn_c * 1.50 * _risk_abs,
+            ]
+            weights = [70.0, 30.0]
+            _counter_warn_header = "⚠️ <b>هشدار: سیگنال پرریسک و خلاف روند (تی‌پی و استاپ کوچک‌تر · R:R 1:1.5)</b>\n"
+        except Exception as _ct6:
+            print(f"counter ladder skipped: {_ct6}")
     direction = str(candidate.direction or "").upper()
     arrow = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
     stops = md.get("stop_clamped") or md.get("stop_reanchored")
@@ -8355,7 +8621,8 @@ def _tf_channel_text(candidate: SignalCandidate, result_line: str) -> str:
                               + "\n".join(f"• {x}" for x in _lines35[:4]) + "\n\n")
         except Exception:
             _onchain35 = ""
-    return head + "\n".join(rows) + "\n\n" + result_line + _onchain35 + "\n📌 <b>VIVAMON-Labs-Pro</b>"
+    return (_counter_warn_header + head + "\n".join(rows) + "\n\n" + result_line + _onchain35
+            + "\n📌 <b>VIVAMON-Labs-Pro</b>")
 
 
 def _spot_event_candidate(event: dict):
@@ -9109,7 +9376,30 @@ def _confirmed_chart_caption(candidate: SignalCandidate) -> str:
                 "GRAND": "SWING"}.get(candidate.style.upper(), candidate.style)
     badge, _ = _setup_badge(candidate)
     advisory = _fa_advisory(str((candidate.metadata or {}).get("gemini_advisory") or "").strip())
+    # ── 14-Aban LAW-07: the caption obeys the same ladder law as the cards.
+    _md_ct = candidate.metadata or {}
+    _ct_tg = list((_md_ct.get("target_ladder") or {}).get("targets")
+                  or [candidate.tp1, candidate.tp2])
+    _ct_wt = list((_md_ct.get("target_ladder") or {}).get("weights") or [50, 30, 20])
+    _is_counter_ct = bool(
+        _md_ct.get("counter_doctrine")
+        or _md_ct.get("viva_counter_trend")
+        or _md_ct.get("counter_trend_trade")
+    )
+    _counter_warn_header = ""
+    if _is_counter_ct:
+        try:
+            _risk_ct = abs(float(candidate.planned_entry) - float(candidate.sl))
+            _sgn_ct = 1.0 if str(candidate.direction).upper() == "LONG" else -1.0
+            _ct_tg = [float(candidate.planned_entry) + _sgn_ct * 0.75 * _risk_ct,
+                      float(candidate.planned_entry) + _sgn_ct * 1.50 * _risk_ct]
+            _ct_wt = [70.0, 30.0]
+            _counter_warn_header = ("⚠️ <b>هشدار: سیگنال پرریسک و خلاف روند "
+                                    "(تی‌پی و استاپ کوچک‌تر · R:R 1:1.5)</b>")
+        except Exception as _ct7:
+            print(f"counter ladder skipped: {_ct7}")
     rows = [
+        *([_counter_warn_header] if _is_counter_ct else []),
         f"🏷 <b>{_e(badge)}</b>",
         f"✅ <b>سیگنال تأییدشده</b> • {_e(candidate.setup_code)}"
         + (" • ⭐ <b>گلدن سیگنال</b>"
@@ -9126,7 +9416,7 @@ def _confirmed_chart_caption(candidate: SignalCandidate) -> str:
         *([f"🎯 PinWall Entry 2: <b>{_price(float((candidate.metadata or {}).get('pinwall_entry2')))}</b>"] if candidate.setup_code in {"PINVAL","PINWALLQ"} and float((candidate.metadata or {}).get("pinwall_entry2") or 0) > 0 else []),
         *([f"↔️ فاصله با بازار در لحظهٔ تأیید: {_e(candidate.metadata.get('confirm_live_drift_fa'))}"] if (candidate.metadata or {}).get("confirm_live_drift_fa") else []),
         f"📈 Live Price: <b>{_price(_live_price_for_message(candidate)) if _live_price_for_message(candidate) > 0 else 'نامعلوم (تیکر در دسترس نبود)'}</b>",
-        *[f"🏁 TP{i+1}: {_price(level)} • {weight:.0f}%" for i, (level, weight) in enumerate(zip((candidate.metadata.get('target_ladder') or {}).get('targets', [candidate.tp1, candidate.tp2]), (candidate.metadata.get('target_ladder') or {}).get('weights', [50, 30, 20])))],
+        *[f"🏁 TP{i+1}: {_price(level)} • {weight:.0f}%" for i, (level, weight) in enumerate(zip(_ct_tg, _ct_wt))],
         # Viva 09-20 (third time, verbatim): «فرمول ریسک به ریوارد ... اصلا
         # اهمیت نداره» → shown as a read-out only, never as a criterion.
         # Viva 09-20 round 10: no R:R row in the trade message at all — the
