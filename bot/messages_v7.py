@@ -3531,18 +3531,6 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 )
             except Exception:
                 pass
-            # 2026-11-07 (audit F04): the zoom follows the SELECTED geometry
-            # instead of a fixed band. analysis/render_kit publishes the bars
-            # its per-setup plan needs in md["setup_sel"]["bars"]; the user's
-            # law (setups 90..230 bars) is the clamp, never the profile's
-            # hard_max.
-            try:
-                _mdsel07 = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-                _bars07 = (_mdsel07.get("setup_sel") or {}).get("bars")
-                if _bars07:
-                    _lookback = max(90, min(int(_bars07), 230, len(df)))
-            except Exception:
-                pass
         frame = _clean_render_frame(df, window=_lookback)
         if getattr(_clean_render_frame, "dropped_dead_rows", False):
             # r58: the frozen zoom was computed over dead data — discard it so
