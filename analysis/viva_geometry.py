@@ -42,6 +42,7 @@ MIN_PATTERN_BARS = 14
 MIN_TOUCHES = {"converging": 4, "diverging": 4, "parallel": 4, "box": 4,
                "flag": 4, "pivot": 3}
 TOUCH_TOL_ATR = 0.45
+_GEO_DEBUG = str(__import__('os').getenv('VIVA_GEO_DEBUG', '') or '') not in ('', '0')
 CLOSE_VIOL_ATR = 0.25
 WICK_VIOL_ATR = 0.9
 WICK_VIOL_MAX = 3
@@ -393,21 +394,83 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 while j > p["index"] + 1 and cs[j - 1] < lv[j - 1] - CLOSE_VIOL_ATR * atr:
                     j -= 1
             tail_cut = j
+            # ── قانون ۱۰-۰۷ خودش: «برای اولین پیوت در کف پایین‌ترین شدوها هم
+            # باید محاسبه بشن به جز شدوهای ویک و خیلی بلند». سایهٔ اسپایک
+            # (همان که spike_mask علامت زده) نباید خط را رد کند؛ وگرنه خط بلندِ
+            # درستِ کف در روند نزولی حذف می‌شد و فقط یک تکه‌خط کوتاه می‌ماند
+            # (شاهد: XRP 1d و BTC 4h).
+            _sl = slice(p["index"], tail_cut)
+            _spk = None
+            try:
+                if spikes is not None:
+                    _spk = spikes[_sl]
+            except Exception:
+                _spk = None
+            _dv = dev[_sl]
+            if _spk is not None:
+                _dv = np.where(_spk, 0.0, _dv)
             if side == "upper":
-                close_out = int(np.sum(L["close"][p["index"]:tail_cut] > lv[p["index"]:tail_cut] + CLOSE_VIOL_ATR * atr))
-                wick_out = int(np.sum(dev[p["index"]:tail_cut] > WICK_VIOL_ATR * atr))
+                close_out = int(np.sum(L["close"][_sl] > lv[_sl] + CLOSE_VIOL_ATR * atr))
+                wick_out = int(np.sum(_dv > WICK_VIOL_ATR * atr))
             else:
-                close_out = int(np.sum(L["close"][p["index"]:tail_cut] < lv[p["index"]:tail_cut] - CLOSE_VIOL_ATR * atr))
-                wick_out = int(np.sum(dev[p["index"]:tail_cut] < -WICK_VIOL_ATR * atr))
-            if close_out > 0 or wick_out > WICK_VIOL_MAX:
+                close_out = int(np.sum(L["close"][_sl] < lv[_sl] - CLOSE_VIOL_ATR * atr))
+                wick_out = int(np.sum(_dv < -WICK_VIOL_ATR * atr))
+            # ── تحملِ متناسب با طول خط (اصلاح ۱۰-۰۷). شرط قبلی «صفر کلوز بیرون»
+            # در بازار واقعی تقریباً هیچ خط کفی را قبول نمی‌کرد؛ نتیجه: فقط
+            # تکه‌خط‌های انتهایی می‌ماندند («ضلع پایین بشدت احمقانه است» — XRP 1d,
+            # BTC 4h). حالا خط به‌اندازهٔ ۳٪ طول خودش کلوز بیرون و ۵٪ wick (روی
+            # سایه‌های غیراسپایک) تحمل دارد؛ خط‌های واقعاً شکسته همچنان رد می‌شوند.
+            _span_ln = max(1, tail_cut - p["index"])
+            _tol_close = max(1, int(round(0.03 * _span_ln)))
+            _tol_wick = max(WICK_VIOL_MAX, int(round(0.05 * _span_ln)))
+            if close_out > _tol_close or wick_out > _tol_wick:
+                if _GEO_DEBUG:
+                    print(f"[geo] {side} reject a={p['index']} b={q['index']} "
+                          f"p={p['price']:.5g} q={q['price']:.5g} "
+                          f"close_out={close_out}/{_tol_close} wick_out={wick_out}/{_tol_wick}", flush=True)
                 continue
             touch = [t["index"] for t in pts
                      if abs(t["price"] - (sl * t["index"] + ic)) <= TOUCH_TOL_ATR * atr]
             if len(touch) < 2 or p["index"] not in touch or q["index"] not in touch:
+                if _GEO_DEBUG:
+                    print(f"[geo] {side} reject-touch a={p['index']} b={q['index']} "
+                          f"touches={len(touch)}", flush=True)
                 continue
             span = q["index"] - p["index"]
-            # پاداش تازگیِ تماس تا انتخابِ خط با برش تاریخچه پایدار بماند
-            scores.append((len(touch) ** 2 * span + 4.0 * max(touch), p, q, sl, ic, touch))
+            # ── قانون ۱۰-۰۷ خودش (verbatim): «وقتی پیوت اول می‌خواهد در سقف
+            # انتخاب بشه باید از بالاترین پیوت سقف در چارت شروع بشه و برای اولین
+            # پیوت در کف پایین‌ترین شدوها هم باید محاسبه بشن به جز شدوهای ویک و
+            # خیلی بلند». خطی که از پیوت اکسترممِ همان سمت شروع می‌شود، وزن
+            # ساختاری می‌گیرد (۱٫۳۵×) — بقیهٔ معیارها (تعداد تماس، اسپن، تازگی)
+            # دست‌نخورده‌اند تا هیچ خط سالمی جابه‌جا نشود.
+            _ext_pts = [t["price"] for t in pts]
+            _ext = (max(_ext_pts) if side == "upper" else min(_ext_pts))
+            _from_extreme = abs(float(p["price"]) - float(_ext)) <= TOUCH_TOL_ATR * atr
+            _score = float(len(touch) ** 2 * span + 4.0 * max(touch))
+            if _from_extreme:
+                _score *= 1.35
+            scores.append((_score, p, q, sl, ic, touch))
+    # ── شرط ساختاری (قانون ۱۰-۰۷): ضلع باید از پیوت اکسترممِ همان سمت شروع
+    # شود، نه از هر پیوتی که امتیاز بیشتری گرفت. اگر کاندیدی با پیوت اکسترمم
+    # وجود داشته باشد، فقط همان‌ها رقابت می‌کنند؛ اگر هیچ‌کدام از فیلترهای
+    # سلامت خط رد نشده باشند (لیست خالی)، به همهٔ کاندیدها برمی‌گردیم تا هیچ
+    # پترنی بی‌دلیل حذف نشود (fail-open).
+    try:
+        if scores:
+            _prices = [t["price"] for t in pts]
+            _ext_i = int(np.argmax(_prices)) if side == "upper" else int(np.argmin(_prices))
+            _ext_idx = int(pts[_ext_i]["index"])
+            # پیوت اکسترمم باید «یکی از تماس‌های» همان خط باشد — نه لزوماً
+            # اولین لنگر. شرط قبلی (اولین لنگر = اکسترمم) در روند نزولی، پایین‌ترین
+            # پیوت را به آخرین کندل می‌چسباند و ضلع پایین را به یک تکه‌خط کوتاه
+            # تبدیل می‌کرد (شاهد خودش: XRP 1d و BTC 4h — «ضلع پایین بشدت احمقانه
+            # است»). خط باید همان خط بلندی باشد که پیوت اکسترمم را هم لمس می‌کند.
+            _only_ext = [s for s in scores
+                         if _ext_idx in [int(t) for t in (s[5] or [])]]
+            if _only_ext:
+                scores = _only_ext
+    except Exception:
+        pass
     scores.sort(key=lambda t: -t[0])
     for _, p, q, sl, ic, touch in scores[:max_cand]:
         out.append(_fit_line(np.array([t["index"] for t in pts if t["index"] in touch]),
@@ -435,8 +498,8 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
     atr = atr_log(L)
     sp = spike_mask(L, atr)
     piv = zigzag_pivots(L, atr, spikes=sp, confirmed_only=True)
-    ups = _side_lines(L, piv, "upper", atr, n, robust=robust)
-    lows = _side_lines(L, piv, "lower", atr, n, robust=robust)
+    ups = _side_lines(L, piv, "upper", atr, n, spikes=sp, robust=robust)
+    lows = _side_lines(L, piv, "lower", atr, n, spikes=sp, robust=robust)
     results: List[PatternResult] = []
     for u_l in ups:
         for lo_l in lows:

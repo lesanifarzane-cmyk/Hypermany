@@ -20,7 +20,7 @@ LOGGER = logging.getLogger("viva-combined-service")
 
 # Visible in the Railway log on every boot, so «چه کدی بالا آمده» is checkable
 # from the log alone (r27b: /health carries boot_sha, the log carries the tag).
-BUILD_TAG = "2026-11-07.baseline+rules2-zoom90"
+BUILD_TAG = "2026-11-07.rules3-batch"
 
 # Loaded lazily by _run_scanner (None until the scanner module is imported).
 # Kept as a module attribute so the Round-12 outage tests can still swap it.

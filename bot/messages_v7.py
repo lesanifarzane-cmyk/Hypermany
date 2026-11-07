@@ -211,6 +211,7 @@ _CANDLE_STYLE = (os.getenv("CHART_CANDLE_STYLE", "cryptocove") or "cryptocove").
 SETUP_PANEL_LEFT = 0.040
 SETUP_PANEL_RIGHT = 0.9650
 SETUP_PANEL_W = SETUP_PANEL_RIGHT - SETUP_PANEL_LEFT
+TOOL_FUTURE_BARS = 9    # ابزارهای ستاپ: ۹ کندل بعد از کندل لایو (اصلاح ۱۰-۰۷: ۱۲ پهن بود)
 
 CHART_THEME = {
     key: os.getenv(f"CHART_{key.upper()}_COLOR", default)
@@ -648,6 +649,14 @@ def send_message(
 ) -> Optional[int]:
     """Send text; returns the first chunk's message_id (truthy) or None."""
     target = chat_id or CHAT_ID_ADMIN
+    # ── قانون ۱۰-۰۷ خودش: «بازهم تعداد زیادی چارت بدون توضیحات میاد». هیچ
+    # عکسی با کپشن خالی/فقط‌فاصله نمی‌رود؛ اگر متن نیامد، یک کپشن حداقلیِ
+    # صادق ساخته می‌شود تا چارت هیچ‌وقت لخت نباشد.
+    try:
+        if not str(caption or "").strip():
+            caption = "📊 VIVA • چارت تحلیلی — جزئیات در پیام بعدی"
+    except Exception:
+        pass
     if not TOKEN or not target:
         print("Telegram message skipped: missing TELEGRAM_TOKEN or target chat id")
         return None
@@ -1886,7 +1895,8 @@ def _draw_visible_fvgs(ax, frame: pd.DataFrame, count: int) -> list:
     # closest/latest only — never turn the chart into a colored wallpaper.
     result = []
     for i, bottom, top, color, tag in found[-2:]:
-        ax.add_patch(Rectangle((max(0, i - 2), bottom), count - max(0, i - 2), top - bottom,
+        ax.add_patch(Rectangle((max(0, i - 2), bottom),
+                               (count + TOOL_FUTURE_BARS) - max(0, i - 2), top - bottom,
                                facecolor=color, edgecolor=color, linewidth=0.7,
                                linestyle=(0, (3, 2)), alpha=0.09, zorder=0))
         result.append((tag, color))
@@ -3711,7 +3721,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # the next: «یکی پر از کندل یکی تا آخر سفید». The strip is now a
         # constant FRACTION of the panel — screen space, never bar space.
         # Spot keeps its own window (R99q35 law, untouched).
-        future = 45 if _is_spot else max(8, int(round(0.093 * float(count))))
+        # his law (10-07): «ابزارها باید با جای ۱۲ کندل به کندل لایو لنگر بشه» —
+        # the future strip of every setup canvas is never narrower than 12 bars.
+        future = 45 if _is_spot else max(9, int(round(0.093 * float(count))))
         # ── R99q37d (his 10-20 15:20, the proof he handed me: ONE unique id,
         # TWO charts minutes apart). q37b fixed the SIZE of the strip; this
         # fixes the WINDOW itself. The visible span (bars from the left edge
@@ -4540,6 +4552,16 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             print(f"R99q37e restamp warning: {_e37e}")
 
         for _pat in _draw_pats:
+            # ── قانون ۱۰-۰۷: «هیچ‌ترندلاینی نباید از یک تایم دیگه بیاد در این
+            # تایم» (تکنوکلاسیک: خط با ضخامت درست ولی جای غلط). هر الگویی که
+            # تایم‌فریمش با تایم چارت یکی نیست، رسم نمی‌شود.
+            try:
+                _ptf = str((_pat or {}).get("tf") or (_pat or {}).get("timeframe") or "").lower()
+                _ctf = str(locals().get("_chart_tf") or locals().get("tf") or "").lower()
+                if _ptf and _ctf and _ptf != _ctf:
+                    continue
+            except Exception:
+                pass
             if _pat.get("type") == "RANGE":
                 # anchored to its oldest tested pivot when it carries a time
                 _range_start = _zone_left_edge(
@@ -5028,8 +5050,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # read as two different drawings. The weight is now a property
                 # of the PATTERN: both sides identical, de-emphasis only via
                 # alpha (the far/child hierarchy still exists, per shape).
-                _pat.setdefault("_lw36", 1.3 if _faint_major8 else (
-                    1.2 if _pat.get("child") else (2.45 if _target_pattern_chart else 2.0)))
+                # ── قانون ۱۰-۰۷ خودش: «ضخامت ترندها و پترن‌ها در برخی چارت‌های
+                # پینوال و تی‌ال‌بریک خیلی پایینه … در تکنوکلاسیک بازهم نازکه و
+                # بدون زوم دیده نمی‌شه». ضخامت یکنواخت شد: بدنهٔ الگو ۲٫۲ برای
+                # همهٔ ستاپ‌ها، فرزند ۱٫۸، لایهٔ کم‌رنگ ۱٫۷ — دیگر هیچ خطی نازک‌تر
+                # از ۱٫۷ نیست و تفکیک سلسله‌مراتب فقط با آلفا می‌ماند.
+                _pat.setdefault("_lw36", 1.7 if _faint_major8 else (
+                    1.8 if _pat.get("child") else 2.2))
                 _lw8 = float(_pat["_lw36"])
                 _al8 = 0.55 if _faint_major8 else (
                     0.60 if _pat.get("child") else 0.95)

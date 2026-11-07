@@ -506,6 +506,29 @@ def run_discovery_scan() -> Dict[str, int]:
                         continue
                 except Exception:
                     pass
+                # ── SETUP GEOMETRY GATE (his 10-07, verbatim: «اگر در این ستاپ
+                # پترن و ترندلاینی نداره خب نیاد … ما نمی‌خواهیم به‌زور دو تا خط
+                # بکشد بگه این یک پترنه»). A setup with no valid geometry is
+                # simply not published — logged, never a forced drawing.
+                try:
+                    from analysis.alert_gate import geometry_gate as _gg_su
+                    _md_su = getattr(candidate, "metadata", None) or {}
+                    _px_su = float(_md_su.get("live_price")
+                                   or _md_su.get("price")
+                                   or getattr(candidate, "price", 0.0) or 0.0)
+                    _ok_su, _why_su = _gg_su(_md_su, [_px_su, _px_su], 0.0,
+                                             require_geometry=True)
+                    if not _ok_su:
+                        stats["gated"] = stats.get("gated", 0) + 1
+                        try:
+                            print(f"SETUP_GATE_REJECT | {candidate.symbol} | "
+                                  f"{getattr(candidate, 'setup_code', '')} | {_why_su}",
+                                  flush=True)
+                        except Exception:
+                            pass
+                        continue
+                except Exception:
+                    pass
                 # Reserve before *any* public alert. A display code is a real
                 # position identity, not a random label that may later change.
                 # r32: publish-time score snapshot — the chart info box of
@@ -1484,6 +1507,41 @@ def run_spot_scan() -> Dict[str, int]:
                 _view15 = bundle
             for cand in spot_signals_for(symbol, _view15):
                 stats["found"] += 1
+                # ── ALERT GEOMETRY GATE (his 10-07, verbatim): «چارت‌های نمادها در
+                # تایم‌فریم‌های مختلف فقط در شرایطی رندر و هشدار بگیره که واقعا یک
+                # پترن خوب و هندسهٔ درست یا یک ترندلاین معتبر داشته باشه … قیمت
+                # درون پترن یا نزدیک بریک یا در حال بریک یا کلوز بعد از بریک».
+                # Fail-open on any missing datum: a healthy alert is never muted
+                # by a bug here; only NO_VALID_GEOMETRY / FAR_FROM_BREAK is dropped.
+                _gate_ok, _gate_why = True, "NO_FRAME"
+                try:
+                    from analysis.alert_gate import geometry_gate as _gg15
+                    _tf15 = str(getattr(cand, "trigger_timeframe", "") or "").lower()
+                    _fr15 = None
+                    for _src15 in (bundle, _view15):
+                        try:
+                            _fr15 = _src15.get(_tf15) if _src15 is not None else None
+                        except Exception:
+                            _fr15 = None
+                        if _fr15 is not None and len(_fr15):
+                            break
+                    if _fr15 is not None and len(_fr15) >= 3 and "close" in _fr15:
+                        _cl15 = _fr15["close"].astype(float).to_numpy()
+                        _atr15 = float((_fr15["high"].astype(float)
+                                        - _fr15["low"].astype(float)).tail(50).mean() or 0.0)
+                        _gate_ok, _gate_why = _gg15(getattr(cand, "metadata", None) or {},
+                                                    _cl15, _atr15)
+                except Exception:
+                    _gate_ok, _gate_why = True, "GATE_FAILOPEN"
+                if not _gate_ok:
+                    stats["gate_reject"] = stats.get("gate_reject", 0) + 1
+                    try:
+                        print(f"ALERT_GATE_REJECT | {symbol} | "
+                              f"{getattr(cand, 'trigger_timeframe', '')} | {_gate_why}",
+                              flush=True)
+                    except Exception:
+                        pass
+                    continue
                 pending.append(cand)
             # ── R99q38c: 3d/1w confirm lane. Their buckets are complete-only,
             # so the same-TF lane can practically never fire on them; their
@@ -1810,8 +1868,38 @@ def run_spot_scan() -> Dict[str, int]:
                     # nothing (the pending claim expires in 10 min).
                     stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                     continue
+                # ── DUPLICATE SPOT GUARD (his 10-07: «پیام‌های تکراری اسپات چه
+                # دلیلی داره؟؟ جلوش رو بگیر»). A second chart for the SAME
+                # (symbol, tf, stage) inside 90 minutes is a dup — the first one
+                # already carried the message. Key-based, fail-open, committed
+                # AFTER a successful send (a failed send burns nothing).
+                _dup_key = (f"spotdup|{str(aitem.get('symbol') or '').upper()}"
+                            f"|{str(aitem.get('tf') or aitem.get('timeframe') or '').upper()}"
+                            f"|{str(aitem.get('stage') or aitem.get('kind') or '')}")
+                try:
+                    from database.bot_kv import get_json as _gdp, set_json as _sdp
+                    import time as _tdp
+                    _seen = _gdp("spot_dup_sent", {}) or {}
+                    _now_dp = _tdp.time()
+                    _last = float(_seen.get(_dup_key) or 0.0)
+                    if _last and (_now_dp - _last) < 90 * 60:
+                        stats["spot_dup_skip"] = stats.get("spot_dup_skip", 0) + 1
+                        try:
+                            print(f"SPOT_DUP_SKIP | {_dup_key}", flush=True)
+                        except Exception:
+                            pass
+                        continue
+                except Exception:
+                    _seen, _now_dp = {}, 0.0
                 if _send_spot_alert(aitem, chart):
                     spot_alert_commit(aitem)      # marker only AFTER the send
+                    try:
+                        _seen[_dup_key] = _now_dp or __import__("time").time()
+                        _seen = {k: v for k, v in _seen.items()
+                                 if (__import__("time").time() - float(v)) < 24 * 3600}
+                        _sdp("spot_dup_sent", _seen)
+                    except Exception:
+                        pass
                     spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
                     stats["alerts"] = stats.get("alerts", 0) + 1
             except Exception as exc:

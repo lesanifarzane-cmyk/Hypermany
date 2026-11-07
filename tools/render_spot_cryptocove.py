@@ -50,6 +50,7 @@ LIVE_PINK = "#E0197D"
 # چپ = پیوت اول الگو منهای این تعداد کندل کانتکست؛ راست = کندلِ آینده.
 PAD_LEFT_BARS = 8
 PAD_RIGHT_BARS = 14
+BOX_FUTURE_BARS = 12        # باکس هدف اسپات: ۱۲ کندل آینده (قانون ۱۰-۰۷ برای اسپات)
 # ── his law (10-07, verbatim): «تعداد کندل از ۹۰ باید باشه تا هر تعداد که برای
 # نشان دادن پترن لازمه … اگر پترن در ۷۰ کندل آخر شکل گرفته باید ۹۰ کندل رو
 # نشون بده یعنی ۲۰ تا قبل از شروع پترن … اگر پترن ۱۰۰ یا ۱۱۰ یا ۱۲۰ کندله ۱۰
@@ -86,7 +87,7 @@ SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
 # (−0.17 / +0.06 of the log span) left the block at 81% of the window.
 # Pads now total 0.39·span → 1/1.39 = 71.9%; the target box may open it further.
 SPOT_PAD_BELOW_FRAC = 0.60
-SPOT_ENVELOPE_TARGET = 0.72
+SPOT_ENVELOPE_TARGET = 0.62
 
 
 def spot_spike_band(low, high, open_, close, sl, lo: float, hi: float,
@@ -144,7 +145,12 @@ def spot_spike_band(low, high, open_, close, sl, lo: float, hi: float,
 
 
 def spot_y_window(d_lo: float, d_hi: float, d_span: float = None) -> tuple:
-    """(y_lo, y_hi) with the candle block ≤72% of the panel. Log-space span."""
+    """(y_lo, y_hi) — بلوک کندل ≤۶۲٪ ارتفاع پنل.
+
+    اصلاح ۱۰-۰۷ خودش (verbatim): «وقتی تعداد کندل شده ۹۰ تا نیازی نیست اینقدر
+    ارتفاع کندل‌ها در ارتفاع پنل زیاد بشه» — قاب ۹۰ کندلی فضای تنفس می‌خواهد،
+    نه کندل‌های کشیده. سقف بلوک از ۷۲٪ به ۶۲٪ آمد (پدها پایین‌سنگین می‌مانند).
+    """
     try:
         _lo, _hi = float(d_lo), float(d_hi)
         _sp = float(d_span) if d_span is not None else (
@@ -346,6 +352,31 @@ def _logo_img():
         return img
     except Exception:
         return mpimg.imread(logo_path_global())
+
+
+_LOGO_FLAT = {}
+
+
+def _logo_flat():
+    """لوگوی بالا-راست، کامپوزیت‌شده روی سفید (حاشیهٔ تیره/بریدگی ندارد).
+
+    matplotlib آلفا را premultiply نمی‌کند؛ پیکسل‌های شفافِ سیاهِ حاشیهٔ PNG با
+    lanczos به لبه کشیده می‌شوند و «خط/بریدگی» دور لوگو می‌سازند (دقیقاً چیزی که
+    خودش دید: «دورش یه خط حاشیه داره، انگار برش خورده»). کانواس بالای چارت در
+    هر دو طرح سفید است، پس مارک یک‌بار روی سفید کامپوزیت و اپک رسم می‌شود.
+    """
+    try:
+        got = _LOGO_FLAT.get("flat")
+        if got is not None:
+            return got
+        img = np.array(_logo_img(), dtype=float)
+        if img.ndim == 3 and img.shape[2] == 4:
+            rgb, a = img[:, :, :3], img[:, :, 3:4]
+            img = rgb * a + (1.0 - a) * 1.0
+        _LOGO_FLAT["flat"] = img
+        return img
+    except Exception:
+        return _logo_img()
 
 
 def logo_path_global() -> str:
@@ -720,8 +751,11 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     #     لانگ = سبز با پیکان بالا؛ شکست نزولی = قرمز با پیکان پایین (قانون
     #     به‌روز ۱۰-۱۵: «برای شکست‌ها در اسپات هم باکس قرمز بذار»).
     if box_drawn:
-        bx0 = (n - 1) + 0.5      # his law: «باکس دقیق به کندل لایو لنگر باشه»
-        bx1 = bx0 + 6.0
+        # ── his law (10-07, verbatim): «پهنای باکس‌ها حداقل ۱۲ کندل آینده باشه و
+        # دقیقا از کندل لایو بریک یا برخورد اولیه به کندل لایو لنگر بشه … دقیقا
+        # روی ضلع پترن یا ترندلاین و در شورت دقیقا برعکس یعنی زیر ضلع».
+        bx0 = float(n - 1)       # the LIVE/break candle itself — no float gap
+        bx1 = bx0 + BOX_FUTURE_BARS
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین
         # پترن یا زیر ترندلاین برای شورت بصورت کالیبره روی و زیر اضلاع پترن‌ها و
@@ -870,7 +904,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # it clipped. The block is now measured INSIDE a safe right margin and sits
     # lower, level with the header's second line instead of over the title.
     _brand30 = "VAHID LESANI — VIVA SIGNALS PRO"
-    _lh30 = 0.062
+    _lh30 = 0.072
     _right30 = 0.9328                 # hard right edge, inside the canvas
     if os.path.isfile(logo_path):
         try:
@@ -879,7 +913,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                 * (float(fig.get_figheight()) / float(fig.get_figwidth()))
             _lx30 = _right30 - _lw30
             _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0, _lw30, _lh30], zorder=12)
-            _lax.imshow(_lim, alpha=1.0, interpolation="lanczos", resample=True)
+            _lax.imshow(_logo_flat(), alpha=1.0, interpolation="lanczos", resample=True)
             _lax.axis("off")
             _lax.patch.set_alpha(0)
             fig.text(_lx30 - 0.008, 0.958, _brand30, fontsize=11.5,
