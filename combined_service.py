@@ -14,10 +14,28 @@ import time
 from waitress import serve
 
 from dashboard.app import app
-from main import main as scanner_main
 
 
 LOGGER = logging.getLogger("viva-combined-service")
+
+# Loaded lazily by _run_scanner (None until the scanner module is imported).
+# Kept as a module attribute so the Round-12 outage tests can still swap it.
+scanner_main = None
+
+
+def _load_scanner():
+    """Import the scanner lazily, inside its own thread.
+
+    2026-11-07 incident: `main` was imported at module import time, and a single
+    missing dependency deep in the chart stack (mplfinance -> six) killed the WEB
+    process too. Railway then only saw «Network > Healthcheck failure» — nothing
+    was alive to answer /health and the real `ModuleNotFoundError` was buried.
+    The web server now starts first and the scanner is loaded here, so a scanner
+    import error is logged verbatim and (as before Round-12) five quick failures
+    in a row still take the container down instead of failing silently.
+    """
+    from main import main as scanner_main
+    return scanner_main
 
 
 def _run_scanner() -> None:
@@ -30,9 +48,13 @@ def _run_scanner() -> None:
     container down for Railway to rebuild.
     """
     failures = 0
+    global scanner_main
     while True:
         started = time.time()
         try:
+            if scanner_main is None:
+                scanner_main = _load_scanner()
+                LOGGER.info("Scanner module loaded.")
             scanner_main()
             return
         except BaseException:
