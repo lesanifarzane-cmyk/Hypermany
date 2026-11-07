@@ -2,6 +2,9 @@ requests[socks]>=2.31.0,<3.0
 pandas>=2.1.0,<3.0
 numpy>=1.24.0,<3.0
 mplfinance>=0.12.10b0,<0.13
+# mplfinance 0.12.10b0 imports `six` (mplfinance/_utils.py: `from six.moves import zip`)
+# but declares only matplotlib+pandas — the Railway container crashed on this (2026-11-07).
+six>=1.16,<2
 # 3.11 changed direct Figure() to FigureCanvasBase without get_renderer(),
 # breaking the production chart axis-pill layout contract.
 matplotlib>=3.7.0,<3.11
