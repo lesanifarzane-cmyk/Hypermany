@@ -489,8 +489,9 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     ax.set_yscale("log")
     ax.set_xlim(x_from - 1, x_to + 1)
     ax.set_ylim(y_lo, y_hi)
-    ax.grid(True, which="major", color="#D8D2C2", alpha=0.45, linewidth=0.6,
-            linestyle="-", zorder=1)
+    # his law (10-07, repeated): «خط‌های افقی و عمودی پشت کندل‌ها دوباره برگشته»
+    # — no grid behind the candles, the gradient panel is the only backdrop.
+    ax.grid(False)
 
     # ── R99q35 PRICE LADDER INSIDE THE PANEL (his 10-20: «این قسمت سفید پشت
     # قیمت‌ها باید به فضای نمودار کندل‌ها اضافه بشه»، his ENA reference: the
@@ -815,7 +816,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # lower, level with the header's second line instead of over the title.
     _brand30 = "VAHID LESANI — VIVA SIGNALS PRO"
     _lh30 = 0.062
-    _right30 = 0.982                 # hard right edge, inside the canvas
+    _right30 = 0.9328                 # hard right edge, inside the canvas
     if os.path.isfile(logo_path):
         try:
             _lim = _logo_img()
@@ -838,13 +839,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     fig.text(0.020, 0.010, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",
              fontsize=10, color=INK)
     # R99q23: the footer brand word is GONE too — only the mark remains.
-    if os.path.isfile(logo_path):
-        try:
-            b_ax = fig.add_axes([0.956, 0.010, 0.026, 0.046], zorder=10)
-            b_ax.imshow(_logo_img(), alpha=0.95, interpolation="lanczos", resample=True)
-            b_ax.axis("off")
-        except Exception:
-            pass
+    # his law: «فقط لوگوی طلایی پایین حذف شود» — the footer mark is gone, the
+    # top-right credit is the only mark on this canvas.
 
     # ── 10b) R99q31b TRADE BOX — one grouped pill column on the RIGHT, beside
     # the volume histogram (his 10-20, verbatim: «در مورد برچسب های ورود و خروج

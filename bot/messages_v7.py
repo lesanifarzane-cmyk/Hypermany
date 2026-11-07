@@ -1596,7 +1596,7 @@ def _add_author_credit(fig) -> bool:
         # canvas edge (his «حاشیهٔ خالی پشت قیمت باید به چارت اضافه بشه»), so the
         # mark moved with it — still fully inside the frame, still above the
         # ladder, never over a candle.
-        _right36 = 0.9955
+        _right36 = 0.9463
         _lh = 0.058
         if os.path.isfile(CHART_LOGO_PATH):
             _lim = mpimg.imread(CHART_LOGO_PATH)
@@ -3538,7 +3538,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         for index, chart_ax in enumerate(axes):
             chart_ax.set_position(price_position if index < 2 else volume_position)
             chart_ax.set_facecolor(CHART_THEME["panel"])
-            chart_ax.grid(True, color=CHART_THEME["grid"], alpha=0.34, linewidth=0.65, linestyle=":")
+            chart_ax.grid(False)   # his law: no grey grid behind the candles
             chart_ax.yaxis.tick_right()
             chart_ax.yaxis.set_label_position("right")
             chart_ax.tick_params(colors=CHART_THEME["muted"], labelsize=7.5)
@@ -3647,7 +3647,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         ax.yaxis.set_major_locator(MaxNLocator(nbins=8, min_n_ticks=6))
         if ax.get_yscale() == "linear":   # AutoMinorLocator is linear-only
             ax.yaxis.set_minor_locator(AutoMinorLocator(2))
-        ax.grid(which="minor", axis="y", color=CHART_THEME["grid"], alpha=0.16, linewidth=0.45)
+        ax.grid(False)
         ax.set_ylabel("")
         for label in ax.get_yticklabels():
             label.set_fontweight("bold")
