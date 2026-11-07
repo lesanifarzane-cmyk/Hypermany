@@ -295,11 +295,6 @@ def monitor_realtime_prices(prices: Dict[str, float]) -> List[Dict]:
                                 "margin_roi_pct":profit/max(float(margin or 0),1e-12)*100,"live_price":price,
                                 "trailing_used": bool(int(ladder.get("hit_index") or 0)>0
                                                        and abs(float(ladder.get("current_sl") or 0)-float(original_sl))>1e-9)})
-            # Same SQL transaction as the ladder/settlement update: a crash may
-            # delay publication but can never commit a lifecycle transition
-            # without preserving its Telegram payload.
-            from bot.publication_outbox import enqueue_with_cursor
-            enqueue_with_cursor(cursor, emitted)
         events.extend(emitted)
     if cache_dirty:
         invalidate_pending_rows()

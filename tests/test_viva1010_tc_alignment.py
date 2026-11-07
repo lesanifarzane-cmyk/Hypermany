@@ -45,9 +45,6 @@ def _run(pe, monkeypatch, bundle, ev):
     import analysis.setups_v7 as _sv7
     from database.bot_kv import set_json as _sj
     monkeypatch.setattr(_sv7, "_ensure_frames", lambda b, tfs: True)
-    # This suite isolates the historical live-price alignment filter on the
-    # fallback edge path; native-shape precedence has its own contract tests.
-    monkeypatch.setattr(pe, "_native_classic_shape_events", lambda *a, **k: (False, []))
     monkeypatch.setattr(pe, "scan_edges", lambda *a, **k: [dict(ev)])
     monkeypatch.setattr(pe, "_brooks_edge_ok", lambda *a, **k: True)
     monkeypatch.setattr(pe, "pivot_pattern_events", lambda *a, **k: [])

@@ -120,14 +120,10 @@ def test_r99q19_candle_ceiling_follows_the_pattern():
     assert tc_candles_for("15m", 4000, "WEDGE_FALLING") == _TC_FRAME_CAP["15m"]
 
 
-def test_r99q19_painter_validates_but_never_fits_or_invents_twins():
+def test_r99q19_wild_line_gate_and_twin_drop_exist_in_the_painter():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert "def _wild_line9(" in src                 # local draw-envelope validator
-    assert src.count("_wild_line9(") >= 2
-    start = src.index("def _native_patterns_for_frame(")
-    end = src.index("\ndef _viva_points_xs", start)
-    body = src[start:end]
-    assert "detect_patterns(" not in body             # renderer-time redetection forbidden
-    assert "return stored if isinstance(stored, list)" in body
-    assert "_painted99q19" not in src                 # retired painter-side fitter/dedupe path
+    assert "def _wild_line9(" in src                 # LOCAL envelope gate
+    assert src.count("_wild_line9(") >= 2           # gated where a fit is faked
+    assert "_painted99q19" in src                   # never invent over drawn edges
+    assert "R99q19 EXACT-TWIN DROP" in src          # DASH 4H painted one triangle 3×

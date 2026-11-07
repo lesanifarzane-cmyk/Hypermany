@@ -327,9 +327,6 @@ def _tc_detect_env(monkeypatch):
     importlib.reload(pe)
     import analysis.setups_experimental as exp
     importlib.reload(exp)
-    # These r60 unit tests isolate legacy edge-event guard/alignment behavior.
-    # Native detector ownership is covered by the 2026-10-27 contract suite.
-    monkeypatch.setattr(pe, "_native_classic_shape_events", lambda *a, **k: (False, []))
     return pe
 
 

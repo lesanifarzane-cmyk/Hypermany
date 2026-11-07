@@ -82,19 +82,6 @@ def _reset_active_cache() -> None:
         _ACTIVE_CACHE_ROWS = None
 
 
-def _candidate_needs_publication(candidate: SignalCandidate) -> bool:
-    """Confirmed rows remain active only while their Telegram owner is unresolved."""
-    if str(getattr(candidate, "status", "") or "").upper() != "CONFIRMED":
-        return False
-    md = dict(getattr(candidate, "metadata", {}) or {})
-    if not md.get("technical_confirmation_complete"):
-        return False
-    if not md.get("confirmation_sent"):
-        return True
-    return bool(md.get("confirmation_photo_pending")
-                and not md.get("confirmation_chart_sent"))
-
-
 def _cache_candidate(candidate: SignalCandidate, payload: str) -> None:
     """Write through only when this namespace already has a complete snapshot."""
     global _ACTIVE_CACHE_ROWS
@@ -102,8 +89,7 @@ def _cache_candidate(candidate: SignalCandidate, payload: str) -> None:
     with _ACTIVE_CACHE_LOCK:
         if _ACTIVE_CACHE_ROWS is None or _ACTIVE_CACHE_NAMESPACE != namespace:
             return
-        active = (str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
-                  or _candidate_needs_publication(candidate))
+        active = str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
         # Keep an expired-but-not-yet-settled row for one monitor tick.  The old
         # expiry filter hid it from monitor_candidates(), making the explicit
         # EXPIRED transition and Telegram cleanup branch unreachable.
@@ -312,8 +298,8 @@ def _zone_kind(candidate: SignalCandidate) -> str:
     return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
 
 
-def same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
-    """Conservative shared identity test for a *single alert scenario*.
+def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+    """Conservative identity test for a *single alert scenario*.
 
     A same-symbol or same-trigger match is never enough: Viva allows multiple
     paper scenarios there.  Without an explicit detector lineage key, we only
@@ -360,7 +346,7 @@ def _live_candidates_for_symbol_tf(candidate: SignalCandidate) -> List[SignalCan
 def find_similar(candidate: SignalCandidate) -> Optional[SignalCandidate]:
     """Find only an update of the same scenario — never another BTC setup."""
     for previous in _live_candidates_for_symbol_tf(candidate):
-        if same_alert_lineage(previous, candidate):
+        if _same_alert_lineage(previous, candidate):
             return previous
     return None
 
@@ -373,7 +359,7 @@ def supersede_alert_lineage(candidate: SignalCandidate) -> List[SignalCandidate]
     """
     previous = [
         item for item in _live_candidates_for_symbol_tf(candidate)
-        if item.signal_id != candidate.signal_id and same_alert_lineage(item, candidate)
+        if item.signal_id != candidate.signal_id and _same_alert_lineage(item, candidate)
     ]
     for item in previous:
         item.status = "SUPERSEDED"
@@ -534,8 +520,7 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
 
 
 def recent_lineage_zone(symbol: str, setup_code: str, zone_mid: float, tol: float,
-                        hours: int = 24, trigger_tf: str | None = None,
-                        candidate: SignalCandidate | None = None) -> Optional[SignalCandidate]:
+                        hours: int = 24, trigger_tf: str | None = None) -> Optional[SignalCandidate]:
     """Viva 2026-09-11: «واسه یک ارز در یک ناحیه مشخص هی پیام مفصل و مختصر
     نیاد هر روز مگر ناحیه یا ستاپ متفاوت باشه» — if a chain for this
     (symbol, setup) already watched a zone within `tol` in the last 24h,
@@ -561,15 +546,8 @@ def recent_lineage_zone(symbol: str, setup_code: str, zone_mid: float, tol: floa
         except Exception:
             continue
         try:
-            if abs(float(cand.zone_mid) - zone_mid) > tol:
-                continue
-            # A nearby price is not lineage. If either candidate carries an
-            # explicit pivot-derived key, only the shared comparator may call
-            # it the same alert. This prevents a later valid structure in the
-            # same zone from being quieted for 24 hours.
-            if candidate is not None and not same_alert_lineage(cand, candidate):
-                continue
-            return cand
+            if abs(float(cand.zone_mid) - zone_mid) <= tol:
+                return cand
         except Exception:
             continue
     return None
@@ -643,24 +621,6 @@ def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -
     _cache_candidate(candidate, payload)
 
 
-def get_candidate(signal_id: str) -> Optional[SignalCandidate]:
-    """Load one exact candidate, including confirmed lifecycle geometry."""
-    sid = str(signal_id or "")
-    if not sid:
-        return None
-    with _connection() as conn:
-        row = conn.execute(
-            "SELECT payload FROM signal_candidates WHERE signal_id=? LIMIT 1",
-            (sid,),
-        ).fetchone()
-    if not row:
-        return None
-    try:
-        return SignalCandidate.from_json(row["payload"])
-    except Exception:
-        return None
-
-
 def get_active_candidates() -> List[SignalCandidate]:
     """Return active chains without re-downloading their 30 KB payloads.
 
@@ -680,16 +640,13 @@ def get_active_candidates() -> List[SignalCandidate]:
         )
         if refresh:
             with _connection() as conn:
-                recovery_cutoff = (datetime.now(timezone.utc) - timedelta(
-                    hours=max(24, CONFIRMED_RETENTION_HOURS))).isoformat(timespec="seconds")
                 rows = conn.execute(
                     """
                     SELECT signal_id, created_at, payload FROM signal_candidates
                     WHERE status IN ('EDUCATIONAL', 'APPROACHING')
-                       OR (status='CONFIRMED' AND updated_at>=?)
                     ORDER BY created_at
                     """,
-                    (recovery_cutoff,),
+                    (),
                 ).fetchall()
             _ACTIVE_CACHE_NAMESPACE = namespace
             _ACTIVE_CACHE_LOADED_AT = now_mono
@@ -703,8 +660,7 @@ def get_active_candidates() -> List[SignalCandidate]:
     candidates = [SignalCandidate.from_json(payload) for payload in payloads]
     return [
         candidate for candidate in candidates
-        if (str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
-            or _candidate_needs_publication(candidate))
+        if str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
     ]
 
 

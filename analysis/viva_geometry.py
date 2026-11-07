@@ -27,10 +27,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from analysis.wick_doctrine import (WICK_OUTLIER_ATR_MULT,
-                                    WICK_OUTLIER_MEDIAN_MULT,
-                                    is_nonstandard_wick)
-
 UP, DOWN, NONE = "UP", "DOWN", "NONE"
 
 # ── آستانه‌های هندسه (همه قابل کالیبراسیون با نمونهٔ برچسب‌خوردهٔ ویوا) ──
@@ -85,13 +81,13 @@ def atr_log(L: Dict[str, np.ndarray], k: int = 14) -> float:
 
 
 def spike_mask(L: Dict[str, np.ndarray], atr: float) -> np.ndarray:
-    """Shared hybrid law: only a 3×median AND 1.5×ATR wick is abnormal."""
+    """r58 hybrid: ویک اکسترم (≥۲×میانهٔ ویک‌ها و ≥۱×ATR) اسپایک است؛ از لنگر حذف
+    می‌شود ولی در رسم دیده می‌شود."""
     wick_up = L["high"] - np.maximum(L["open"], L["close"])
     wick_dn = np.minimum(L["open"], L["close"]) - L["low"]
     wick = np.maximum(wick_up, wick_dn)
     med = float(np.median(wick)) or 1e-9
-    return ((wick >= WICK_OUTLIER_MEDIAN_MULT * med)
-            & (wick >= WICK_OUTLIER_ATR_MULT * atr))
+    return (wick >= 2.0 * med) & (wick >= 1.0 * atr)
 
 
 @dataclass(frozen=True)
@@ -171,8 +167,8 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
                and h[cand] >= h[t0:n].max():
                 piv.append({"index": cand, "price": float(h[cand]), "kind": "H", "confirmed": False})
     # r58 hybrid — نسخهٔ پایدار: ویکِ پیوت فقط وقتی اسپایک است که نسبت به ویکِ
-    # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱٫۵×ATR)؛ در آن
-    # صورت لنگر به بدنه تنزل می‌کند. تماس‌های مشروع الگو دست‌نخورده می‌مانند.
+    # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱×ATR)؛ در آن صورت
+    # لنگر به بدنه تنزل می‌کند. تماس‌های مشروع الگو دست‌نخورده می‌مانند.
     body_hi = np.maximum(L["open"], L["close"])
     body_lo = np.minimum(L["open"], L["close"])
     for kind, body in (("H", body_hi), ("L", body_lo)):
@@ -182,7 +178,7 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
         wicks = np.array([abs(p["price"] - float(body[p["index"]])) for p in ps])
         med = float(np.median(wicks)) or 1e-9
         for p, wk in zip(ps, wicks):
-            if is_nonstandard_wick(float(wk), med, atr):
+            if wk >= 3.0 * med and wk >= 1.0 * atr:
                 p["price"] = float(body[p["index"]])
                 p["spike_adj"] = True
     if confirmed_only:

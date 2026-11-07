@@ -46,7 +46,7 @@ def test_the_ladder_is_measured_and_printed_inside():
 
 
 def test_the_table_and_the_pill_anchor_to_the_ladder():
-    assert "_bx30 = float(_ladder_x0) - 0.030 - _box_w30" in SRC
+    assert "_bx30 = float(_ladder_x0) - 0.008 - _box_w30" in SRC
     assert "_live_x = (_lbl_px - 6.0 - _ab0.x0) / float(_ab0.width)" in SRC
 
 
@@ -214,12 +214,7 @@ def test_the_trade_table_clears_the_price_ladder(canvas):
     assert len(rows) and len(cols), "no trade card found in the corner"
     card_l, card_r = qx0 + int(cols.min()), qx0 + int(cols.max())
     band = a[qy0:qy0 + int(rows.max()), card_r:x1]
-    # Ladder digits are painted in #3A362F. A plain "any dark pixel" mask also
-    # caught the grey #8B9091 trend-line projection crossing the strip (its own
-    # anti-aliased edge is <150), which fired this assertion as soon as the zoom
-    # band widened to 160 bars and the dashed line reached the strip — a false
-    # positive, not an overlap. Match the digit colour instead.
-    dark = np.all(np.abs(band - np.array([58, 54, 47])) < 40, axis=-1)
+    dark = (band.max(axis=-1) < 150)
     digit_cols = np.where(dark.sum(axis=0) > 3)[0]
     assert len(digit_cols), "the price ladder vanished from the panel"
     gap = int(digit_cols.min())          # first digit column, relative to card_r

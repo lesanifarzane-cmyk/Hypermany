@@ -24,16 +24,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MSG = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
 
 
-# ── 1) whole-panel translation for the full price ladder ─────────────────
-def test_the_setup_panel_moves_left_without_shrinking():
-    # 2026-10-27 superseding clarification: ``panel`` means the complete axes
-    # block, ``canvas`` the full image.  Translate the panel left by ~1 cm,
-    # preserving its exact prior width (0.925) and every internal detail.
-    assert "SETUP_PANEL_LEFT = 0.014" in MSG
-    assert "SETUP_PANEL_RIGHT = 0.9390" in MSG
+# ── 1) the dead white band behind the ladder ──────────────────────────────
+def test_the_setup_panel_reclaims_the_dead_band():
+    # his 10-20 doctrine: the white band holds the PRICE AXIS only, 3–3.5 %
+    assert "SETUP_PANEL_RIGHT = 0.9650" in MSG
     assert "SETUP_PANEL_W = SETUP_PANEL_RIGHT - SETUP_PANEL_LEFT" in MSG
-    assert "price_position = [SETUP_PANEL_LEFT, 0.235, SETUP_PANEL_W, 0.665]" in MSG
-    assert "volume_position = [SETUP_PANEL_LEFT, 0.085, SETUP_PANEL_W, 0.125]" in MSG
+    assert "price_position = [0.040, 0.235, SETUP_PANEL_W, 0.665]" in MSG
+    assert "price_position = [0.040, 0.235, 0.845, 0.665]" not in MSG     # the old 11.5 % band
 
 
 def test_the_ladder_is_printed_inside_and_measured():
@@ -153,21 +150,17 @@ def _panel_right(a):
     A short fixture tape leaves a lot of the panel blank, so a colour-probe can
     mistake blank panel for dead margin. The geometry is what matters here.
     """
-    _ = a
-    return 0.014 + 0.925
+    return 0.040 + (0.9650 - 0.040)
 
 
-def test_the_rendered_setup_panel_is_a_width_preserving_translation(monkeypatch):
-    """Both axes move as one unit; internal panel width remains byte-for-byte law."""
+def test_the_rendered_setup_panel_keeps_only_a_narrow_right_band(monkeypatch):
+    """The panels are placed by SETUP_PANEL_W — assert the real geometry."""
     import bot.messages_v7 as M
-    _ = monkeypatch
-    assert abs(M.SETUP_PANEL_W - 0.925) < 1e-12
-    assert abs((M.SETUP_PANEL_LEFT + M.SETUP_PANEL_W) - M.SETUP_PANEL_RIGHT) < 1e-12
-    assert abs(M.SETUP_PANEL_LEFT - 0.014) < 1e-12
-    assert abs(M.SETUP_PANEL_RIGHT - 0.939) < 1e-12
-    # On a 15-inch-wide figure the 2.6 %-of-canvas translation is 0.99 cm.
-    assert abs((0.040 - M.SETUP_PANEL_LEFT) * 15.0 * 2.54 - 0.9906) < 1e-4
-    assert 0.060 <= 1.0 - M.SETUP_PANEL_RIGHT <= 0.062
+    assert abs((M.SETUP_PANEL_LEFT + M.SETUP_PANEL_W) - M.SETUP_PANEL_RIGHT) < 1e-9
+    dead = 1.0 - M.SETUP_PANEL_RIGHT
+    # his number: «حاشیه سفید حدود ۳ تا ۳.۵ درصد جای محور قیمت»
+    assert 0.028 <= dead <= 0.037, f"{dead * 100:.1f} % of the width is dead white"
+    assert "SETUP_PANEL_RIGHT = 0.9650" in MSG
 
 
 def test_the_rendered_candles_stay_under_seventy_five_percent(setup_canvas):
@@ -279,30 +272,23 @@ def test_same_id_same_geometry_through_every_path(monkeypatch):
     assert seen[0] == seen[1] == seen[2], seen
 
 
-# ── 12) alert-time detector geometry is the immutable snapshot ─────────────
-def test_post_paint_restamp_api_is_retired():
+# ── 12) the alert's snapshot freezes what the alert DREW ──────────────────
+# «هشدار ابتدایی پترن درست اسنپ‌شات بشه» — the lock stamps before the painter
+# decides which shapes survive, so a chain could freeze a set the first card
+# never showed and every later card painted something else.
+def test_the_snapshot_is_written_from_the_drawn_set():
     from analysis.snapshot_lock import restamp_render_geometry
     md = {"render_patterns": [{"type": "CHANNEL_ASCENDING"}], "render_zones": []}
     cand = type("C", (), {"signal_id": "RS1", "metadata": md})()
     store = {}
-    assert restamp_render_geometry(cand,
-                                   kv_set=lambda k, v: store.__setitem__(k, v)) is False
-    assert store == {}
+    assert restamp_render_geometry(cand, kv_set=lambda k, v: store.__setitem__(k, v))
+    assert store["render_identity:RS1"]["render_patterns"][0]["type"] == "CHANNEL_ASCENDING"
+    assert store["render_identity:RS1"]["drawn_set"] is True
 
 
-def test_the_restore_preserves_the_exact_frozen_pattern():
-    from analysis.snapshot_lock import lock_render_geometry, snapshot_key
-    frozen = [{"type": "CHANNEL_ASCENDING", "lines": [{"points": [
-        {"index": 2, "price": 10.0}, {"index": 8, "price": 11.0}]}]}]
-    store = {snapshot_key("RS2"): {
-        "snapshot_version": 1, "geom_law": "IMMUTABLE-1",
-        "render_patterns": frozen, "render_zones": []}}
-    md = {"render_patterns": [{"type": "WEDGE_FALLING"}]}
-    cand = type("C", (), {"signal_id": "RS2", "metadata": md})()
-    assert lock_render_geometry(cand, kv_get=lambda k: store.get(k),
-                                kv_set=lambda k, v: store.__setitem__(k, v)) == "RESTORED"
-    assert cand.metadata["render_patterns"] == frozen
-    assert cand.metadata["render_patterns"] is not frozen  # detached, same value
+def test_the_restore_never_drops_a_frozen_pattern():
     src = open(os.path.join(ROOT, "analysis", "snapshot_lock.py"), encoding="utf-8").read()
-    assert "restamp" in src and "return False" in src
-    assert 'str(locals().get("_lock_res37") or "") == "STAMPED"' not in MSG
+    assert "_pats21 = [x for x in _pats21 if id(x) in _keep_ids21]" not in src
+    assert "stay ON THE CHART (frozen" in src
+    # and the painter hands its final set back on the card that stamped
+    assert 'str(locals().get("_lock_res37") or "") == "STAMPED"' in MSG

@@ -21,7 +21,6 @@
 """
 from __future__ import annotations
 
-import copy
 import io
 import math
 import os
@@ -40,12 +39,6 @@ from matplotlib.ticker import FuncFormatter
 from analysis import viva_geometry as vg
 
 GREEN, RED = "#26A69A", "#EF5350"
-# ── 2026-11-05 EDGE COLOUR LAW (his 14-Aban law, verbatim): «رنگهای ترندلاینهای
-# نزولی قرمز و صعودی سبز .. اضلاع بالای پترنها قرمز و پایین سبز». The setup
-# lane already prints supply=red / demand=green (CHART_THEME); the spot lane
-# printed both edges in ink, which is exactly what he flagged.
-EDGE_UP = "#C0392B"        # ضلع بالا / ترند نزولی
-EDGE_DN = "#1E8449"        # ضلع پایین / ترند صعودی
 INK = "#1F2328"
 MUTED = "#6B675F"
 LIVE_PINK = "#E0197D"
@@ -72,18 +65,10 @@ PAD_RIGHT_BARS = 14
 #     so the table can never land on a candle or a volume bar.
 SPOT_PANEL_RIGHT = 0.9955
 SPOT_RIGHT_PAD_FRAC = 0.128
-# ── 2026-11-05 ZOOM BAND (his law for this audit round, verbatim: «تعداد
-# کندل‌ها بین ۹۰ تا ۲۳۰ کندل یا بیشتر بر اساس پیوت‌های ماژور مهم … برای اسپات
-# … بین ۱۶۰ تا ۳۵۰ کندل باز باشه»). The spot frame is pattern-driven inside a
-# HARD band of 160..350 bars: the previous law (10-15, «از ۱۲۵ به بالا») let a
-# narrow 125-136 bar frame through, which is exactly the «کندل‌ها درشت و پترن
-# ناقص» complaint. Detection depth is untouched — this is the PICTURE only.
-SPOT_CANDLE_FLOOR = 160
-SPOT_CANDLE_CEIL = 350
-MAX_BARS = SPOT_CANDLE_CEIL           # سقفِ کلی (بالاترین سقف per-TF)
-SPOT_WINDOW_CAP = {"1m": 350, "3m": 350, "5m": 350, "15m": 350, "30m": 350,
-                   "1h": 350, "2h": 350, "4h": 350, "6h": 350, "8h": 350,
-                   "12h": 350, "1d": 350, "3d": 350, "1w": 350}
+MAX_BARS = 240                      # سقفِ کلی (بالاترین سقف per-TF)
+SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
+                   "1h": 230, "2h": 230, "4h": 220, "6h": 230, "8h": 260,
+                   "12h": 260, "1d": 260, "3d": 300, "1w": 300}
 
 
 
@@ -199,18 +184,17 @@ def spot_window_count(tf, x0p: int, n: int) -> int:
     """چند کندل در قاب اسپات؟ کف ۱۲۵، بر اساس اسپن پترن، سقف per تایم‌فریم."""
     import os as _os
     try:
-        _floor = int(str(_os.getenv("VIVA_SPOT_CANDLE_MIN", "") or "").strip()
-                     or SPOT_CANDLE_FLOOR)
+        _floor = int(str(_os.getenv("VIVA_SPOT_CANDLE_MIN", "") or "").strip() or 125)
     except Exception:
-        _floor = SPOT_CANDLE_FLOOR
-    _floor = max(SPOT_CANDLE_FLOOR, min(_floor, SPOT_CANDLE_CEIL))   # قفل سخت
+        _floor = 125
+    _floor = max(100, _floor)          # زیر ۱۰۰ «خیلی» غلط است — قفل سخت
     try:
         _span = max(0, int(n) - 1 - int(x0p or 0))
         _want = _span + PAD_LEFT_BARS + PAD_RIGHT_BARS
         _cap = SPOT_WINDOW_CAP.get(str(tf or "").lower(), 240)
         return int(max(_floor, min(_want, _cap)))
     except Exception:
-        return SPOT_CANDLE_FLOOR
+        return 125
 
 EN_TITLE = {
     "CHANNEL_FLAT": "Parallel Channel", "CHANNEL": "Parallel Channel",
@@ -396,14 +380,6 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     entry / stop / targets / direction. It is DRAWN ONLY — it never changes the
     detected geometry, the stage or the message.
     """
-    # Render-only copies: spike-zoom/style scratch flags never leak back into
-    # the alert's frozen geometry command.
-    a = copy.deepcopy(a or {})
-    try:
-        df = df.copy(deep=True)
-    except Exception:
-        pass
-    trade = copy.deepcopy(trade) if isinstance(trade, dict) else trade
     n = len(df)
     tf = str(a.get("tf") or "4h").lower()
     sym = str(symbol or "").upper() or "SPOT"
@@ -417,22 +393,13 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # ── 1) قاب: کف ۱۲۵ کندل (قانون ۱۰-۱۵)، پهن‌تر اگر پترن بخواهد
     x0p = int(a.get("x0") or 0)
     x_to = n - 1 + PAD_RIGHT_BARS
-    # ── 2026-11-05 «اول پترن، بعد زوم»: when the selector has already decided
-    # which structure this chart is about, its own first pivot sets the left
-    # edge and its span sets the count — the window is no longer cut before the
-    # shape is known (`a["window"]` comes from analysis.pattern_select).
-    _sel_win = a.get("window") if isinstance(a.get("window"), dict) else None
-    _want_count = int(_sel_win.get("count") or 0) if _sel_win else 0
-    if _want_count <= 0:
-        _want_count = spot_window_count(tf, x0p, n)
-    elif _sel_win and _sel_win.get("x_to"):
-        x_to = int(_sel_win["x_to"])
+    _want_count = spot_window_count(tf, x0p, n)
     _pat_from = max(0, x0p - PAD_LEFT_BARS)
     x_from = min(_pat_from, max(0, x_to - _want_count))
     if x_to - x_from > MAX_BARS:            # سقفِ کلی (when the pattern is huge)
         x_from = max(0, x_to - MAX_BARS)
-    if x_to - x_from < min(SPOT_CANDLE_FLOOR, n):   # قفل سخت: هرگز زیر کفِ قانون
-        x_from = max(0, x_to - min(SPOT_CANDLE_FLOOR, n))
+    if x_to - x_from < min(125, n):         # قفل سخت: هرگز زیر کفِ قانون
+        x_from = max(0, x_to - min(125, n))
     # R99q35: the right strip must stay wide enough for the trade table — it is
     # empty by construction (it is the future), so growing it costs no candle.
     _need_pad35 = int(math.ceil((x_to - x_from) * SPOT_RIGHT_PAD_FRAC / (1.0 - SPOT_RIGHT_PAD_FRAC)))
@@ -466,10 +433,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         _t_span = abs(math.log(max(float(target), 1e-12))
                       - math.log(max(float(level), 1e-12)))
         if _t_span <= 1.5 * d_span:
-            if up_dir:
-                y_hi = max(y_hi, float(target) * math.exp(0.035 * d_span))
-            else:
-                y_lo = min(y_lo, float(target) * math.exp(-0.035 * d_span))
+            y_hi = max(y_hi, float(target) * math.exp(0.035 * d_span))
     # ── R99q18 ENVELOPE GUARD (Viva 10-16 verbatim: «ارتفاع ۷۲ درصد رعایت نشده
     # … زوم خرابه» on spot TFs). A far target box used to stretch the price
     # window until the candles shrank to 34–57 % of the panel — the GEO law
@@ -480,13 +444,9 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     try:
         _block18 = (math.log(d_hi) - math.log(d_lo)) / (math.log(y_hi) - math.log(y_lo))
         if _block18 < 0.60:
-            _need18 = (math.log(d_hi) - math.log(d_lo)) / 0.60
-            if up_dir:
-                _y_hi_max = math.exp(math.log(y_lo) + _need18)
-                y_hi = min(y_hi, _y_hi_max)
-            else:
-                _y_lo_min = math.exp(math.log(y_hi) - _need18)
-                y_lo = max(y_lo, _y_lo_min)
+            _y_hi_max = math.exp(math.log(y_lo)
+                                 + (math.log(d_hi) - math.log(d_lo)) / 0.60)
+            y_hi = min(y_hi, _y_hi_max)
         if os.getenv("VIVA_Q18_DEBUG"):
             _blk_after = (math.log(d_hi) - math.log(d_lo)) / (math.log(y_hi) - math.log(y_lo))
             print(f"[q18] blk={_blk_after*100:.1f}% before={_block18*100:.1f}% "
@@ -494,17 +454,6 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                   f"box={'YES' if box_drawn else 'NO'}")
     except Exception:
         pass
-
-    # ── 2026-11-05 CLUSTER PLACEMENT (his law, verbatim): «اگر شکست از سمت بالا
-    # محتمل هست کل خوشه های کندلها … نزدیک به پایین پنل … و اگر شکست از پایین
-    # محتمل است برعکس … تا جای باکس وجود داشته باشه». The expected break side
-    # decides which half of the panel the candles own; the other half is the
-    # room the box (green above / red below) needs, so neither is squeezed.
-    _bias = str(a.get("cluster_bias") or "").upper()
-    if _bias == "UP":
-        y_hi = float(y_hi) * math.exp(0.16 * d_span)
-    elif _bias == "DOWN":
-        y_lo = float(y_lo) * math.exp(-0.16 * d_span)
 
     # ── R99q30 (his 10-20: «لوگو من … کیفیتش بالا بره»): spot printed at 180 dpi
     # while the setups canvas printed at 240 — same chart, 1.8× fewer pixels,
@@ -540,9 +489,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     ax.set_yscale("log")
     ax.set_xlim(x_from - 1, x_to + 1)
     ax.set_ylim(y_lo, y_hi)
-    # Spot reference law: clean gradient canvas, no background grid. Price/time
-    # ticks remain; only the visual mesh is removed.
-    ax.grid(False, which="both")
+    ax.grid(True, which="major", color="#D8D2C2", alpha=0.45, linewidth=0.6,
+            linestyle="-", zorder=1)
 
     # ── R99q35 PRICE LADDER INSIDE THE PANEL (his 10-20: «این قسمت سفید پشت
     # قیمت‌ها باید به فضای نمودار کندل‌ها اضافه بشه»، his ENA reference: the
@@ -677,31 +625,23 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # that collapses to ONE BAR and matplotlib then joins the projection's
         # first point to it, drawing a visibly tilted segment that no pivot sits
         # on. A solid edge now always spans first pivot → last touch.
-        # colour: two edges → upper red / lower green; a lone trendline → red
-        # when it falls, green when it rises (his colour law)
-        _slope = float(getattr(ln, "slope", 0.0) or 0.0)
-        _has_two = (a.get("upper") is not None and a.get("lower") is not None)
-        if _has_two:
-            _edge_col = EDGE_UP if side == "upper" else EDGE_DN
-        else:
-            _edge_col = EDGE_DN if _slope > 0 else EDGE_UP
         _span_end = min(n - 1, max(_last_t, _first_i + 1))
         if _span_end <= _first_i:
             _span_end = min(n - 1, _first_i + 1)
         xs = np.array([_first_i, _span_end])
-        ax.plot(xs, [ln.price_at(x) for x in xs], color=_edge_col,
-                lw=2.05 if is_entry else 1.85,
+        ax.plot(xs, [ln.price_at(x) for x in xs], color=INK,
+                lw=2.55 if is_entry else 2.0,
                 alpha=1.0 if is_entry else 0.92, zorder=6, solid_capstyle="round")
         if x_to > _span_end:   # faint, thin projection only — not a traded edge
             xs_p = np.array([_span_end, x_to - 1])
-            ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=_edge_col,
-                    lw=0.85 if is_entry else 0.78, ls=(0, (5, 4)), alpha=0.55,
+            ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
+                    lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)
         _tix = [int(t) for t in (getattr(ln, "touches", ()) or ())
                 if x_from <= int(t) <= n - 1]
         if _tix:
             ax.scatter(_tix, [ln.price_at(t) for t in _tix], s=46, zorder=7,
-                       facecolors="#FDF49F", edgecolors=_edge_col, linewidths=1.3)
+                       facecolors="#FDF49F", edgecolors=INK, linewidths=1.3)
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
         nk = a["neckline"]
         xs = np.array([max(int(getattr(nk, "first_index", x_from)), x_from), n - 1])
@@ -724,10 +664,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     #     لانگ = سبز با پیکان بالا؛ شکست نزولی = قرمز با پیکان پایین (قانون
     #     به‌روز ۱۰-۱۵: «برای شکست‌ها در اسپات هم باکس قرمز بذار»).
     if box_drawn:
-        # «باکس سبز و قرمز در اسپات به کندل لایو لنگر بشه» (2026-11-05): the
-        # box starts AT the live candle, not one bar after the frame.
-        bx0 = n - 0.5
-        bx1 = n + 6.5
+        bx0 = n + 1
+        bx1 = n + 7
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین
         # پترن یا زیر ترندلاین برای شورت بصورت کالیبره روی و زیر اضلاع پترن‌ها و
@@ -764,11 +702,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                                     mutation_scale=14), zorder=7)
         delta = abs(_tgt14 - _lvl14)
         pct = (_tgt14 / _lvl14 - 1.0) * 100.0 if _lvl14 else 0.0
-        # «لیبل درصد در باکس سبز روی باکس و در باکس قرمز زیر باکس»: the label
-        # sits ABOVE the top edge of a green box and BELOW the bottom edge of a
-        # red one, and is anchored to the box, never floating mid-height.
-        _ytx = hi_ * math.exp(0.012 * d_span) if up_dir else \
-            lo_ * math.exp(-0.012 * d_span)
+        _ytx = _tgt14 * math.exp(0.05 * d_span) if up_dir else \
+            _tgt14 * math.exp(-0.05 * d_span)
         try:   # R99q18: keep the label inside the frame (a clipped box)
             _ylim_now = ax.get_ylim()
             if _ytx >= _ylim_now[1]:
@@ -900,10 +835,16 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                  color=INK, ha="right", va="center")
 
     # ── 10) فوتر
-    fig.text(0.020, 0.006, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",
+    fig.text(0.020, 0.010, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",
              fontsize=10, color=INK)
-    # R99q23/14-Aban Law: Small bottom-right golden logo is strictly REMOVED.
-    # Only top-right brand mark and center watermark remain.
+    # R99q23: the footer brand word is GONE too — only the mark remains.
+    if os.path.isfile(logo_path):
+        try:
+            b_ax = fig.add_axes([0.956, 0.010, 0.026, 0.046], zorder=10)
+            b_ax.imshow(_logo_img(), alpha=0.95, interpolation="lanczos", resample=True)
+            b_ax.axis("off")
+        except Exception:
+            pass
 
     # ── 10b) R99q31b TRADE BOX — one grouped pill column on the RIGHT, beside
     # the volume histogram (his 10-20, verbatim: «در مورد برچسب های ورود و خروج
@@ -945,28 +886,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                 _room30 = max(0.0, float(_ladder_x0) - _last_frac - 0.012)
                 _box_w30 = max(0.060, min(0.086, _room30))
                 _box_h30 = _row_h30 * len(_rows30) + 0.020
-                # 2026-11-05: the 0.008 gap sat INSIDE the ladder's own label
-                # padding, so on a wider frame the card's right edge landed on
-                # the first price digit (measured: gap 0 px). 0.016 keeps a
-                # visible gutter between the card and the ladder numbers on
-                # every symbol width.
-                _bx30 = float(_ladder_x0) - 0.030 - _box_w30
-                # 2026-11-05 HARD CLEARANCE: the ladder's measured band can sit
-                # a few tens of pixels right of the digits actually painted
-                # (fixed-locator labels re-measure after draw), which let the
-                # card's right edge land on the first digit. Re-measure the
-                # painted labels here and clamp the card left of them.
-                try:
-                    fig.canvas.draw()
-                    _rdg = fig.canvas.get_renderer()
-                    _dgx = [float(_t.get_window_extent(_rdg).x0)
-                            for _t in ax.get_yticklabels()
-                            if (_t.get_text() or "").strip()]
-                    if _dgx:
-                        _dgf = min(_dgx) / float(fig.bbox.width)
-                        _bx30 = min(_bx30, _dgf - 0.006 - _box_w30)
-                except Exception:
-                    pass
+                _bx30 = float(_ladder_x0) - 0.008 - _box_w30
                 _by30 = 0.096           # sits on the panel floor, clear of the axis
                 # the frame: one grouped box, exactly like the setup charts
                 fig.patches.append(Rectangle(
@@ -1012,7 +932,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # line sits at y=0.024; the ticks render above it at ~0.045.
     if uid:
         try:
-            fig.text(0.020, 0.026, f"ID  {uid}", fontsize=8.6,
+            fig.text(0.020, 0.032, f"ID  {uid}", fontsize=8.6,
                      fontweight="bold", color=INK, ha="left", va="bottom",
                      zorder=14)
         except Exception as _u30e:

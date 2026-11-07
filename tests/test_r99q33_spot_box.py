@@ -36,7 +36,7 @@ def test_the_panel_reaches_the_canvas_edge():
 
 def test_the_trade_box_is_compact_and_inside_the_corner():
     assert "_box_w30 = max(0.060, min(0.086, _room30))" in SRC
-    assert "_bx30 = float(_ladder_x0) - 0.030 - _box_w30" in SRC
+    assert "_bx30 = float(_ladder_x0) - 0.008 - _box_w30" in SRC
 
 
 def test_the_live_tag_never_prints_through_the_trade_box():

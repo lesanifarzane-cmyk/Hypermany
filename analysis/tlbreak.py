@@ -71,78 +71,6 @@ def _foreign_gate_hit(gate_name: str) -> bool:
                                   ("techclassic", "pinval", "pinwall", "albrox"))
 
 
-def _render_line_from_points(points, side: str) -> dict | None:
-    clean = []
-    for raw in points or []:
-        if not isinstance(raw, dict):
-            continue
-        ts = raw.get("ts") or raw.get("timestamp") or raw.get("bar_ts")
-        try:
-            price = float(raw.get("price"))
-        except (TypeError, ValueError):
-            continue
-        if ts in (None, "") or price <= 0:
-            continue
-        point = {"ts": str(ts), "price": price}
-        if raw.get("index") is not None:
-            try:
-                point["index"] = int(raw.get("index"))
-            except (TypeError, ValueError):
-                pass
-        clean.append(point)
-    if len(clean) < 2:
-        return None
-    return {"side": side, "points": clean}
-
-
-def calibrate_tlbreak_render_geometry(candidate):
-    """Presentation-only strongest-complete-geometry adapter.
-
-    The TLBREAK fitting/detection engine is deliberately untouched. Its exact
-    validated pair wins when complete. A two-local-pivot WATCH line is replaced
-    on the chart only when the already-generated render evidence contains a
-    stronger, complete canonical shape; otherwise that watch remains intact.
-    """
-    try:
-        from analysis.pattern_law import canonical_pattern_slug
-        from analysis.principal_geometry import (choose_tlbreak_render_pattern,
-                                                  lock_principal_geometry)
-        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-        existing = [p for p in (md.get("render_patterns") or []) if isinstance(p, dict)]
-        up = _render_line_from_points(md.get("viva_upper_points"), "HIGH")
-        lo = _render_line_from_points(md.get("viva_lower_points"), "LOW")
-        slug = canonical_pattern_slug(md.get("viva_pattern") or md.get("tl_pattern")
-                                      or md.get("pattern_type"))
-        detector = None
-        if slug and up and lo:
-            detector = {"type": slug, "law_slug": slug, "lines": [up, lo],
-                        "engine_geometry": True, "trade_geometry": True}
-            chosen = detector
-            owner = "TLBREAK_DETECTOR"
-            reason = "validated_complete_detector_geometry"
-        else:
-            watch = _render_line_from_points(md.get("viva_watch_points"),
-                                             "HIGH" if str(candidate.direction).upper() == "LONG" else "LOW")
-            baseline = ({"type": "TRENDLINE", "law_slug": "NONE",
-                         "lines": [watch], "engine_geometry": True,
-                         "two_pivot_watch": True} if watch else None)
-            chosen = choose_tlbreak_render_pattern(existing, baseline=baseline)
-            if chosen is None:
-                return candidate
-            if len(chosen.get("lines") or []) >= 2:
-                owner = "TLBREAK_RENDER_ADAPTER"
-                reason = "stronger_complete_pattern_over_two_pivot_watch"
-            else:
-                owner = "TLBREAK_DETECTOR"
-                reason = "two_pivot_watch_only"
-        lock_principal_geometry(md, preferred=chosen, owner=owner)
-        md["tlbreak_render_selection"] = reason
-        candidate.metadata = md
-    except Exception as exc:
-        print(f"TLBREAK render calibration warning: {exc}")
-    return candidate
-
-
 def tlbreak_detect(bundle, style="DAYTRADE"):
     from analysis.setups_experimental import detect_viva_tlbreak as _det
     cand = _det(bundle, style)
@@ -151,7 +79,6 @@ def tlbreak_detect(bundle, style="DAYTRADE"):
             if not isinstance(getattr(cand, "metadata", None), dict):
                 cand.metadata = {}
             cand.metadata["tlbreak_owned"] = True
-            calibrate_tlbreak_render_geometry(cand)
         except Exception:
             pass
     return cand

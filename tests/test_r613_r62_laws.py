@@ -96,20 +96,27 @@ def test_broken_leg_dashes_through_live(monkeypatch):
 
 # ── 2. zone lane with no stored points → BOTH edges ─────────────────────────
 
-def test_zone_lane_without_detector_edges_stays_geometry_empty(monkeypatch):
-    """A renderer may never manufacture the missing ALBROX shell.
-
-    Both edges are required, but they must be supplied by the detector from
-    native pivots.  Empty detector geometry therefore remains empty rather
-    than being refitted from the render tape.
-    """
+def test_zone_lane_gets_both_edges(monkeypatch):
+    """R613 «یک ترند میکشه بالایی رو نمیکشه» — the zone-lane canvas carries BOTH
+    edges. R99q19 refinement (his 10-16 «ترندلاین‌های ول از گذشته»): an edge
+    whose FIT leaves the local tape by >2 ATR paints as muted context (· REFIT)
+    instead of reading as the trade line — but it is still on the canvas."""
     tape = _tape()
     cand = _cand(tape, variant="ALBROX_ZONE", status="EDUCATIONAL")
     ax = _capture(monkeypatch, tape, cand)
-    assert cand.metadata.get("render_patterns") == []
-    assert not cand.metadata.get("viva_upper_points")
-    assert not cand.metadata.get("viva_lower_points")
-    assert all("REFIT" not in str(t.get_text()).upper() for t in ax.texts)
+    supply, demand = M.CHART_THEME["supply"], M.CHART_THEME["demand"]
+    muted = M.CHART_THEME["muted"]
+
+    def _long(colors, min_lw=0.0):
+        return [ln for ln in ax.lines if ln.get_color() in colors
+                and ln.get_linestyle() == "-"
+                and (ln.get_linewidth() or 0) >= min_lw
+                and max(ln.get_xdata()) - min(ln.get_xdata()) >= 8]
+
+    assert _long((supply, muted)), "no upper edge fitted"
+    assert _long((demand, muted)), "no lower edge fitted"
+    # an edge that IS near the tape stays at trade weight in its own hue
+    assert _long((demand,), min_lw=1.5) or _long((supply,), min_lw=1.5)
 
 
 # ── 3. TP rows stop at TP3 ──────────────────────────────────────────────────
@@ -148,23 +155,38 @@ def test_established_break_is_never_out_of_reach():
 # ── 5. shell guarantee: one-sided stored set gains the missing side ─────────
 
 
-def test_one_sided_shell_is_not_completed_by_the_painter(monkeypatch):
-    """A single detector-owned edge stays single; the painter cannot invent its
-    partner from a later frame.  Two-edge patterns must arrive complete from
-    the originating detector or be rejected there.
+def test_one_sided_shell_gains_refit_side(monkeypatch):
+    """r613 «یک ترند میکشه بالایی رو نمیکشه» — a one-sided stored set may never
+    leave a side silent.
+
+    R99q21 update: the missing side is painted either by the muted one-sided
+    REFIT (the original contract) or by the pattern's own validated edge (the
+    law now keeps a CHANNEL_ASCENDING on this shell and names every label key
+    from it — `pattern_law.sync_labels`). What may never happen is a canvas
+    that paints one side and drops the other, so the assertion is on the
+    METADATA the painter is handed: both sides must be covered.
     """
     tape = _tape()
     cand = _cand(tape)
     hi = tape.tail(70).nlargest(3, "high").sort_values("timestamp")
-    original = [
+    cand.metadata["viva_upper_points"] = [
         {"timestamp": str(t), "price": float(h)}
         for t, h in zip(hi["timestamp"], hi["high"])]
-    cand.metadata["viva_upper_points"] = [dict(p) for p in original]
-    src = open("bot/messages_v7.py", encoding="utf-8").read()
-    assert "len(_fits9) < 2" not in src
+    src = io_src = open("bot/messages_v7.py", encoding="utf-8").read()
+    assert "len(_fits9) < 2" in src, "shell guarantee missing"
     _capture(monkeypatch, tape, cand)
-    rendered = cand.metadata.get("viva_upper_points") or []
-    assert [float(p["price"]) for p in rendered] == [float(p["price"]) for p in original]
-    assert [pd.Timestamp(p["timestamp"]) for p in rendered] == [
-        pd.Timestamp(p["timestamp"]) for p in original]
-    assert not cand.metadata.get("viva_lower_points")
+    md = cand.metadata
+    pats = [p for p in (md.get("render_patterns") or []) if isinstance(p, dict)]
+    sides = {str(L.get("side") or "").upper()
+             for p in pats for L in (p.get("lines") or []) if isinstance(L, dict)}
+    two_edge = any(len([L for L in (p.get("lines") or []) if isinstance(L, dict)]) >= 2
+                   for p in pats)
+    stored_high = bool(md.get("viva_upper_points"))
+    stored_low = bool(md.get("viva_lower_points"))
+    # the missing side must be reachable: a two-edge pattern, or a line whose
+    # own side is the missing one (the refit shell paints from these points).
+    covered = two_edge or ((stored_high or "HIGH" in sides)
+                           and (stored_low or "LOW" in sides))
+    assert covered, (f"missing side would stay silent (sides={sorted(sides)}, "
+                     f"patterns={[p.get('type') for p in pats]})")
+    assert md.get("render_line_watch") is not None, "watch must survive the shell"

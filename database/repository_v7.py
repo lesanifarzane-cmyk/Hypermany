@@ -1638,8 +1638,6 @@ def monitor_confirmed_trades() -> List[Dict]:
                         "exit_reasons_fa": list(ladder.get("exit_reasons_fa") or []),
                         "direction": direction,
                     })
-                from bot.publication_outbox import enqueue_with_cursor
-                enqueue_with_cursor(cursor, ladder_events)
             events.extend(ladder_events)
             continue
 
@@ -1758,9 +1756,6 @@ def monitor_confirmed_trades() -> List[Dict]:
                     "event_at": str(latest_checked or confirmed_at),
                     "first_tp_message_id": int(first_tp_message_id or 0),
                 })
-            from bot.publication_outbox import enqueue_with_cursor
-            enqueue_with_cursor(cursor, [event for event in (tp1_event, closed_event)
-                                         if event])
         if tp1_event:
             events.append(tp1_event)
         if closed_event:

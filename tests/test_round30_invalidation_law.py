@@ -101,17 +101,14 @@ def test_update_timing_wording_is_now_framed():
     assert "دقیقه بعد از بسته‌شدن کندل منتشر شد" not in src
 
 
-# ── law 6: final result owns one immutable chart under the exact parent ───
-def test_final_result_message_uses_the_final_stage_artifact():
+# ── law 6: final result = text under the TP anchor, NO fresh render ───────
+def test_final_result_message_has_no_fresh_chart():
     src = open(os.path.join(REPO, "bot", "messages_v7.py"), encoding="utf-8").read()
     seg = src[src.index("def send_trade_close_event"):]
     seg = seg[:seg.index("\ndef ", 1)]
-    assert '_stage_file_id(sid, "final")' in seg
-    assert '_stage_chart(candidate, "final"' in seg
-    assert "allow_higher_tf=True" in seg  # sole authorized TF step-up case
-    assert "generate_chart(" not in seg   # stage owner, never ad-hoc rendering
-    assert "_final_lifecycle_anchor" in seg
-    assert "_post_stage_chart_then_text" in seg
+    assert "generate_chart" not in seg and "_lifecycle_chart_frame" not in seg
+    # reply anchor + atomic pair still intact
+    assert "_final_lifecycle_anchor" in seg and "_post_chart_then_text" in seg
 
 
 # ── law 7: chart+text atomic per chat ─────────────────────────────────────

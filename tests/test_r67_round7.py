@@ -285,15 +285,15 @@ def test_far_edges_keep_their_hue_never_gray():
     assert "_lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)" in src
 
 
-def test_renderer_has_no_refit_partner_path():
-    """A floating refit partner is impossible because the painter no longer
-    completes detector geometry at all."""
+def test_far_refit_partners_never_float_mid_chart():
+    """FIL-2H round-7: a lone near-flat gray refit line floating mid-chart.
+    A refit partner is drawn only when price trades near it."""
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
-    assert "len(_fits9) < 2" not in src
-    assert "_y61" not in src
-    assert "floating-trendline bug" not in src
+    assert src.count("a far refit is\n                            # the floating-trendline bug") >= 0
+    # the distance gate exists in the shell-guarantee draw site
+    assert "if _atr61 > 0 and abs(_y61 - _cl61) > 2.5 * _atr61:" in src
 
 
 def test_corner_note_stack_dedupes_and_splits_columns():

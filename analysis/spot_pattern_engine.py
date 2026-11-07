@@ -373,10 +373,14 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
-    # 2026-11-07 (audit F02/R07): the "adaptive fit" line that used to be drawn
-    # here was fabricated geometry — a trendline through an arbitrary argmax
-    # high and the previous close, with no pivot, no touch count and no
-    # validation. It is gone. No validated edge => no edge is drawn.
+    # If no lines in metadata (fallback to adaptive fit)
+    if not drawn_lines:
+        pk_idx = int(np.argmax(highs[:max(5, n//3)]))
+        lo_idx = int(np.argmin(lows[:max(5, n//3)]))
+        slope_u = (np.log10(highs[-2]) - np.log10(highs[pk_idx])) / max(1, (n - 2 - pk_idx))
+        ic_u = np.log10(highs[pk_idx]) - slope_u * pk_idx
+        xs_u = np.linspace(pk_idx, n + future - 4, 100)
+        ax.plot(xs_u, 10.0 ** (slope_u * xs_u + ic_u), color='#1F2328', linewidth=1.4, zorder=5)
 
     # 7. Measured Move Box or Breakdown Marker
     # Only draw bullish target box if it is actually a bullish setup or confirmation!
@@ -540,27 +544,20 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
     _brand_y = 0.949
-    # Keep spot and setup canvases consistent: translate the complete logo +
-    # brand/name group a physical 2 cm left, without resizing either element.
-    _brand_shift_cm = 2.0
-    _brand_shift_x = (_brand_shift_cm / 2.54) / float(fig.get_figwidth())
     if os.path.isfile(logo_path):
         try:
-            _lg_ax = fig.add_axes([0.958 - _brand_shift_x, 0.916, 0.030, 0.040], zorder=10)
+            _lg_ax = fig.add_axes([0.958, 0.916, 0.030, 0.040], zorder=10)
             _lg_ax.imshow(mpimg.imread(logo_path), alpha=1.0,
                           interpolation='lanczos', resample=True)
             _lg_ax.axis('off')
             _lg_ax.patch.set_alpha(0)
-            fig.text(0.940 - _brand_shift_x, _brand_y, BRAND,
-                     fontsize=11.0, fontweight='bold',
+            fig.text(0.940, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
         except Exception:
-            fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
-                     fontsize=11.0, fontweight='bold',
+            fig.text(0.955, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
     else:
-        fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
-                 fontsize=11.0, fontweight='bold',
+        fig.text(0.955, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
                  color='#1F2328', ha='right', va='center')
 
     # 11. Unique ID bottom-LEFT, deliberately BELOW the volume pane's tick

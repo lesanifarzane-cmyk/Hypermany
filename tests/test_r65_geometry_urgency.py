@@ -629,13 +629,10 @@ def test_spot_chart_never_refits_its_snapshot():
     out = M._native_patterns_for_frame(frame, "LONG", "1h", "sid", stored,
                                        log_axis=True, allow_refit=False)
     assert out is stored, "the snapshot must be drawn verbatim"
-    # The old spot-only refit switch is gone: no setup may refit in a painter.
+    # and the call site gives spot chains that flag
     src = io.open(os.path.join(ROOT, "bot", "messages_v7.py"),
                   encoding="utf-8").read()
-    assert 'R65_SPOT_CHART_REFIT' not in src
-    start = src.index("def _native_patterns_for_frame(")
-    end = src.index("\ndef _viva_points_xs", start)
-    assert "detect_patterns(" not in src[start:end]
+    assert 'os.getenv("R65_SPOT_CHART_REFIT", "0")' in src
 
 
 # ── 13. R66 standardized ladders & TOHOM ────────────────────────────────────

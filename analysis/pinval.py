@@ -285,65 +285,9 @@ def _prebreak_atr(df) -> float:
         return 0.0
 
 
-def associate_pin_pattern(df, *, pin_index: int, direction: str,
-                          pin_low: float, pin_high: float,
-                          atr_value: float,
-                          patterns=None):
-    """Attach one strong native-TF shape only when the pin touches its boundary.
-
-    This is association, not a generic decoration scan: both calibrated edges
-    must exist, the shape must be live/valid, and the relevant pin wick must be
-    within 0.60 ATR of one edge while the candle overlaps the bounded pattern.
-    """
-    try:
-        import copy
-        from analysis.pattern_law import canonical_pattern_slug
-        from analysis.principal_geometry import pattern_strength
-        from analysis.render_kit import detect_patterns, line_y
-
-        if df is None or len(df) < 45 or float(atr_value or 0.0) <= 0:
-            return None
-        pats = (detect_patterns(df, str(direction or ""), include_past_market=False)
-                if patterns is None else list(patterns or []))
-        relevant = []
-        idx = int(pin_index)
-        anchor = float(pin_low if str(direction).upper() == "LONG" else pin_high)
-        atr_v = float(atr_value)
-        for raw in pats:
-            if not isinstance(raw, dict) or raw.get("law_valid") is False \
-                    or raw.get("near_break") is False:
-                continue
-            if canonical_pattern_slug(raw.get("law_slug") or raw.get("type")) is None:
-                continue
-            lines = [line for line in (raw.get("lines") or []) if isinstance(line, dict)]
-            if len(lines) < 2 or any(len(line.get("points") or []) < 2 for line in lines[:2]):
-                continue
-            vals = [float(line_y(line, idx)) for line in lines[:2]]
-            lo_edge, hi_edge = min(vals), max(vals)
-            touch = min(abs(anchor - val) for val in vals)
-            if touch > 0.60 * atr_v:
-                continue
-            # The pin candle must interact with the shape, not merely share a
-            # distant extrapolated equation on the same tape.
-            if float(pin_high) < lo_edge - 0.35 * atr_v \
-                    or float(pin_low) > hi_edge + 0.35 * atr_v:
-                continue
-            relevant.append((pattern_strength(raw) - 250.0 * touch / atr_v, raw))
-        if not relevant:
-            return None
-        selected = copy.deepcopy(max(relevant, key=lambda pair: pair[0])[1])
-        selected["geometry_owner"] = "PINVAL_NATIVE_ASSOCIATION"
-        selected["pin_association"] = True
-        selected["pin_index"] = idx
-        return selected
-    except Exception as exc:
-        print(f"PINVAL pattern association skipped: {exc}")
-        return None
-
-
 def pinval_prebreak(df, tf: str, symbol: str = "", bundle=None,
                     live_price: float = None) -> list:
-    """Pre-break events from PINVAL's own pin anatomy + relevant native shape."""
+    """Pre-break events from PINVAL's own pin-bar anatomy (no foreign detector)."""
     if df is None or len(df) < 45:
         return []
     atr_v = _prebreak_atr(df)
@@ -405,7 +349,7 @@ def pinval_prebreak(df, tf: str, symbol: str = "", bundle=None,
             if not (l - 0.25 * atr_v <= live <= h + 0.25 * atr_v):
                 continue
         seen_sides.add(side)
-        _event = {
+        out.append({
             "setup": "PINVAL",
             "setup_name": "PINVAL",
             "tf": tf,
@@ -429,19 +373,7 @@ def pinval_prebreak(df, tf: str, symbol: str = "", bundle=None,
             "state": "EDGE_NEAR",
             "note_fa": ("پین‌بار تازه شکل گرفته و قیمت هنوز خط پین را با کلوز "
                         f"({edge:g}) نشکسته — تأیید فقط با کلوزِ معتبر."),
-        }
-        _associated = associate_pin_pattern(
-            df, pin_index=i, direction=direction, pin_low=l, pin_high=h,
-            atr_value=atr_v)
-        if isinstance(_associated, dict):
-            _event["owned_pattern"] = _associated
-            _event["associated_pattern"] = str(
-                _associated.get("law_slug") or _associated.get("type") or "")
-            _event["pattern_id"] = str(
-                _associated.get("pid") or _associated.get("pattern_id") or "")
-            _event["note_fa"] += (" پترن معتبر همان تایم‌فریم که پین روی ضلع آن "
-                                  "شکل گرفته نیز به‌عنوان هندسهٔ اصلی قفل شد.")
-        out.append(_event)
+        })
     return out
 
 
@@ -453,89 +385,3 @@ def pinwall_prebreak(df, tf: str, symbol: str = "", bundle=None,
         _e["setup"] = "PINWALLQ"
         _e["setup_name"] = "PINWALL QUALITY"
     return _evs
-
-
-def pinval_apply_render_contract(candidate, frame):
-    """Keep only geometry that participated in this PINVAL detection.
-
-    PINVAL is zone-first.  A generic post-selection scan may discover an
-    unrelated wedge/channel on the same tape, but that shape did not mint the
-    pin and may not appear as its explanation.  When the pin was accepted on a
-    validated line edge, the exact timestamped line/pair captured by the
-    detector is retained; otherwise the chart contains no pattern trendline.
-    Higher-timeframe context remains prose only.
-    """
-    try:
-        md = getattr(candidate, "metadata", None)
-        if not isinstance(md, dict):
-            return candidate
-        owned = md.get("pinval_detected_pattern")
-        pats = [dict(owned)] if isinstance(owned, dict) else []
-        md["render_patterns"] = pats
-        md["pattern_law_all"] = list(pats)
-        md["render_zones"] = []
-        md["htf_zones"] = []
-        md["render_htf_pattern"] = None
-        md["render_htf_tf"] = None
-        md["render_line_watch"] = []
-        md.pop("pattern_band", None)
-        if pats:
-            lines = [ln for ln in (pats[0].get("lines") or [])
-                     if isinstance(ln, dict)]
-            md["render_line_watch"] = [
-                {"side": ln.get("side"), "slope": ln.get("slope"),
-                 "intercept": ln.get("intercept"),
-                 "log_fit": bool(ln.get("log_fit")),
-                 "log_slope": float(ln.get("log_slope") or 0.0),
-                 "log_intercept": float(ln.get("log_intercept") or 0.0),
-                 "ts0": ((ln.get("points") or [{}])[0].get("ts")),
-                 "p0": ((ln.get("points") or [{}])[0]),
-                 "p1": ((ln.get("points") or [{}])[-1]),
-                 "break_x": ln.get("break_x")}
-                for ln in lines
-            ]
-            if len(lines) == 2 and frame is not None and len(frame):
-                try:
-                    from analysis.render_kit import line_y, line_tangent
-                    n = len(frame) - 1
-                    y0, y1 = line_y(lines[0], n), line_y(lines[1], n)
-                    lo, hi = ((lines[0], lines[1]) if y0 <= y1 else
-                              (lines[1], lines[0]))
-                    ts = str(frame["timestamp"].iloc[-1]) if "timestamp" in frame.columns else str(frame.index[-1])
-                    md["pattern_band"] = {
-                        "kind": str(pats[0].get("type") or ""),
-                        "lo": float(min(y0, y1)), "hi": float(max(y0, y1)),
-                        "slope_lo": float(line_tangent(lo, n)),
-                        "slope_hi": float(line_tangent(hi, n)),
-                        "ts_last": ts,
-                        "tf_minutes": 0.0,
-                    }
-                except Exception:
-                    pass
-            try:
-                from analysis.pattern_law import sync_labels
-                sync_labels(md, pats)
-            except Exception:
-                pass
-            # ``sync_labels`` maintains legacy display aliases, including the
-            # old HTF slot.  PINVAL geometry is native-only, so clear that slot
-            # again after label synchronization.
-            md["render_htf_pattern"] = None
-            md["render_htf_tf"] = None
-        else:
-            # Remove names written by the discarded generic scan.  The engine
-            # stamp will add PINVAL's own ZONE_REACTION structure name.
-            for key in ("law_slug", "pattern_type", "tl_pattern",
-                        "pattern_label_fa", "selected_pattern_pid"):
-                md.pop(key, None)
-        md["pinval_render_contract"] = "SETUP_OWNED_NATIVE_V1"
-        if pats:
-            try:
-                from analysis.principal_geometry import lock_principal_geometry
-                lock_principal_geometry(md, preferred=pats[0], owner="PINVAL_DETECTOR")
-            except Exception as _lock_exc:
-                print(f"PINVAL principal lock warning: {_lock_exc}")
-        candidate.metadata = md
-        return candidate
-    except Exception:
-        return candidate

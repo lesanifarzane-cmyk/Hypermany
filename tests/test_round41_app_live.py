@@ -161,12 +161,6 @@ def test_every_other_setup_passes_htf_context():
     assert 'enrich_render(candidate, trigger_df,\n                              htf_df=bundle.get("4h") or bundle.get("1h"))' in tl
     # v7 common lane (TECHCLASSIC + core setups)
     assert "enrich_render(_cand, trigger_df, htf_df=context_df)" in v7
-    # PINVAL may inspect HTF context, but its final chart contract explicitly
-    # clears HTF geometry and keeps only detector-owned native pivots.
-    pin = tl.split("def detect_pinbar_zone")[1]
-    assert "enrich_render(best, _pdf, htf_df=_phtf)" in pin
-    assert "pinval_apply_render_contract" in pin
-    pin_contract = open(os.path.join(REPO, "analysis", "pinval.py"),
-                        encoding="utf-8").read()
-    assert 'md["htf_zones"] = []' in pin_contract
-    assert 'md["render_htf_pattern"] = None' in pin_contract
+    # pin family lane (PINVAL — the merged PINWALL LEGACY)
+    pin = tl.split("def detect_pinbar_zone")[1].split("def _pinwall_quality_score")[0]
+    assert "enrich_render" in pin and 'htf_df=bundle.get("4h") or bundle.get("1h")' in pin

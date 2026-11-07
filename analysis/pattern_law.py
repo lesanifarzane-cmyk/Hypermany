@@ -18,9 +18,8 @@ already behind the live bar, «کانال، وج شد», patterns that were TRUE
 PAST-MARKET, and an alert whose pattern changed at confirmation.
 
 This module is the single source of truth:
-  * PATTERN_LAW — exactly 14 canonical live geometries (double top / double
-    bottom / head&shoulders are RETIRED per his instruction) each with the
-    explicit international rule
+  * PATTERN_LAW — 13 live patterns (double top / double bottom / head&shoulders
+    are RETIRED per his instruction) each with the explicit international rule
     (Edwards & Magee, Bulkowski, Brooks) AND its numeric conditions.
   * pair_metrics() — every measurement the law needs, computed in the space the
     chart is drawn in (log when the fit is log).
@@ -173,33 +172,6 @@ PATTERN_LAW: Dict[str, Dict] = {
              "ref": "-", "rule": "هندسهٔ معتبری شناسایی نشد (بی‌ساختار).", "need": {}},
 }
 
-# Canonical calibration registry.  Keep this explicit and ordered: aliases and
-# honest fallbacks live in PATTERN_LAW for display/backward compatibility but
-# are not additional supported geometries.
-CANONICAL_PATTERN_SLUGS: Tuple[str, ...] = (
-    "WEDGE_FALLING", "WEDGE_RISING",
-    "TRIANGLE_SYMMETRICAL", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
-    "CHANNEL_ASCENDING", "CHANNEL_DESCENDING", "CHANNEL_FLAT",
-    "RECTANGLE", "FLAG_BULL", "FLAG_BEAR", "PENNANT_BULL", "PENNANT_BEAR",
-    "BROADENING",
-)
-CANONICAL_PATTERN_SET = frozenset(CANONICAL_PATTERN_SLUGS)
-PATTERN_ALIASES: Dict[str, str] = {"RANGE": "RECTANGLE"}
-PATTERN_FALLBACKS = frozenset({"TRIANGLE", "TRENDLINE", "NONE", ""})
-
-
-def canonical_pattern_slug(slug: str) -> Optional[str]:
-    """Canonical geometry slug, resolving aliases; None for fallbacks/non-patterns.
-
-    RANGE deliberately resolves to RECTANGLE for geometry consumers while it
-    remains non-live as an independently counted pattern.
-    """
-    key = str(slug or "").upper()
-    if key in CANONICAL_PATTERN_SET:
-        return key
-    return PATTERN_ALIASES.get(key)
-
-
 # his 10-16 instruction: «دبل تاپ و دبل باتم و سر و شانه رو از اون ۱۶ پترن کم بکن»
 RETIRED_PATTERNS: Dict[str, str] = {
     "DOUBLE_TOP": "Viva 10-16: pivots-only trio removed from the pattern set (no reliable near-break geometry)",
@@ -215,8 +187,11 @@ _FAMILY_ORDER = ("flag", "box", "converging", "parallel", "diverging")
 
 
 def pattern_is_live(slug: str) -> bool:
-    """True only for one of the exact fourteen calibrated geometries."""
-    return str(slug or "").upper() in CANONICAL_PATTERN_SET
+    """True when a slug may be emitted as a PATTERN (retired trio/family = no)."""
+    k = str(slug or "").upper()
+    if k in RETIRED_PATTERNS:
+        return False
+    return k in PATTERN_LAW and PATTERN_LAW[k].get("family") not in ("single",)
 
 
 # ─────────────────────── measurements (the honest numbers) ───────────────
@@ -504,7 +479,7 @@ def _why(meta: Dict, text: str) -> None:
 
 
 def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
-    """The exact 14-pattern law. Returns the slug; `meta['why']` records every gate.
+    """The 13-pattern law. Returns the slug; `meta['why']` records every gate.
 
     Order matters and is fixed: flags/pennants (pole-gated) → box/rectangle →
     converging (wedges/triangles) → parallel (channels) → broadening → single.
@@ -564,22 +539,14 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
         displaced = pole_atr >= 1.0
         dead_flat = flat_u and flat_l
         if short_enough and displaced:
-            # A pennant is a small converging triangle: after an up-pole its
-            # upper edge may fall while its lower edge rises (and vice versa
-            # after a down-pole). Requiring both rails to lean back renamed
-            # genuine pennants as generic triangles. Parallel flags still must
-            # lean against the pole; converging pennants need the opposing rail.
-            _pennant = conv <= 0.95
-            if pole > 0 and ((not _pennant and rl < 0)
-                             or (_pennant and ru < 0) or dead_flat):
+            if pole > 0 and (rl < 0 or dead_flat):
                 _why(meta, f"flag: pole {pole:+.2%} up (disp {pole_atr:.1f}), "
                            f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BULL" if _pennant else "FLAG_BULL"
-            if pole < 0 and ((not _pennant and ru > 0)
-                             or (_pennant and rl > 0) or dead_flat):
+                return "PENNANT_BULL" if conv <= 0.95 else "FLAG_BULL"
+            if pole < 0 and (ru > 0 or dead_flat):
                 _why(meta, f"flag: pole {pole:+.2%} down (disp {pole_atr:.1f}), "
                            f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BEAR" if _pennant else "FLAG_BEAR"
+                return "PENNANT_BEAR" if conv <= 0.95 else "FLAG_BEAR"
             _why(meta, f"pole {pole:+.2%} but the pause runs WITH the trend "
                        f"(ru {ru:+.2%}, rl {rl:+.2%}) -> channel, not a flag")
         elif not displaced:
@@ -595,8 +562,8 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
 
     # ③ CONVERGING — the wedge/triangle matrix. Evidence order: the TAILS
     # (what the eye reads on the live end, r61 HYPE law) decide the family;
-    # the window drifts are the fallback. ENTRY SIDE is recorded for role and
-    # validation, but never changes the geometry's slug.
+    # the window drifts are the fallback; the ENTRY SIDE vetoes «rising wedge»
+    # on a structure price fell into from above.
     conv_rel = float(m.get("conv_rel") or conv)
     converging = False
     if (conv <= 0.92 or conv_rel <= 0.92) and \
@@ -644,10 +611,16 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             _why(meta, "both tails falling -> falling wedge")
             return "WEDGE_FALLING"
         if su > 0 and sl > 0:
-            # Shape identity is geometry-only. Entry side informs role/bias and
-            # validation elsewhere; it may never rename two rising converging
-            # rails into a triangle or falling wedge.
-            _why(meta, f"both tails rising -> rising wedge (entry {es} affects role only)")
+            if es == "ABOVE":
+                # HYPE law: a converging structure price entered from ABOVE is a
+                # top being carved — never «رایزینگ وج»; name it by the lower tail
+                _why(meta, "rising tails but entered from above -> not a rising wedge")
+                if tl < 0:
+                    return "WEDGE_FALLING"
+                if tl > 0:
+                    return "TRIANGLE_SYMMETRICAL"
+                return "TRIANGLE_DESCENDING"
+            _why(meta, "both tails rising, entered from below -> rising wedge")
             return "WEDGE_RISING"
         if su < 0 and sl > 0:
             _why(meta, "upper tail down + lower tail up -> symmetrical")
@@ -666,7 +639,9 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             _why(meta, "window: both falling")
             return "WEDGE_FALLING"
         if ru >= 0.004 and rl >= 0.004:
-            _why(meta, f"window: both rising -> rising wedge (entry {es} affects role only)")
+            _why(meta, "window: both rising")
+            if es == "ABOVE":
+                return "WEDGE_FALLING"
             return "WEDGE_RISING"
         if flat_u and ru < -0.004:
             return "TRIANGLE_DESCENDING"
@@ -1220,18 +1195,9 @@ def engine_stamp(md: dict, df=None, setup_code: str = "") -> dict:
         # exactly the mismatch his 10-16 audit killed. The last writer now
         # renames every label key to the shape it actually stamped.
         if slug:
-            _pin_native_only = bool(md.get("pinval_render_contract"))
             for _lk in LABEL_KEYS:
-                # PINVAL may cite its detector-owned native pattern, but the
-                # legacy HTF alias must stay empty: MTF context is prose only
-                # and must never make a native line look higher-timeframe.
-                if _pin_native_only and _lk == "render_htf_pattern":
-                    continue
                 if _lk in md:
                     md[_lk] = slug
-            if _pin_native_only:
-                md["render_htf_pattern"] = None
-                md["render_htf_tf"] = None
             md["pattern_label_fa"] = label_fa(slug)
         lns = [l for l in (dom.get("lines") or []) if isinstance(l, dict)]
         if len(lns) == 1 and df is not None:

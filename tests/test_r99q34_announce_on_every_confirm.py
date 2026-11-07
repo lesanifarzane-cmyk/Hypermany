@@ -1,8 +1,10 @@
 """R99q34 — «هنوز در کانال های مجزا هیچ پیام تاییدی نمیاد .. درحالیکه ۶ تایید داشتیم».
 
-Every confirmation now owns an immutable stage chart and reaches its main,
-journal and setup-only destinations by reusing one Telegram file identity.
-Text-only confirmation fallbacks are intentionally forbidden.
+The A/B/C confirm design posts «پوزیشن فعال شد» as a reply in the MAIN channel
+and returns — it never reached the announce-channel card further down
+`send_confirmed`. Every setup that had sent its stage-B chart therefore
+confirmed into the main channel and nowhere else. These tests pin both confirm
+paths and the publisher's text-only retry.
 """
 import matplotlib
 matplotlib.use("Agg")
@@ -25,71 +27,71 @@ def _cand():
     )
 
 
-def test_stage_b_confirmation_still_announces_with_same_artifact(monkeypatch):
+def test_activation_confirm_also_announces(monkeypatch):
     import bot.messages_v7 as M
     calls = []
-    monkeypatch.setattr(M, "CHAT_ID_VIVA_SIGNALS", "")
-    monkeypatch.setattr(M, "CHAT_ID_SWING_SHORT", "-1001")
-    monkeypatch.setattr(M, "_stage_file_id",
-                        lambda sid, stage: "CONFIRM-FILE" if stage == "confirmation" else "")
-    monkeypatch.setattr(M, "_confirmed_chart_caption", lambda c: "confirmed")
-    monkeypatch.setattr(M, "_setup_chain_get", lambda c: {"ready": 77})
-    monkeypatch.setattr(M, "_setup_chain_set", lambda *a, **k: None)
-    monkeypatch.setattr(
-        M, "_post_stage_chart_then_text",
-        lambda owner, stage, role, chart, text, target, **kw: (501, 502))
+    monkeypatch.setattr(M, "_send_activation_reply", lambda c: True)
     monkeypatch.setattr(M, "tf_channel_publish_confirmed",
-                        lambda c, chart=None, **kw:
-                        calls.append((c.signal_id, chart, kw.get("file_id"))) or 4242)
+                        lambda c, chart=None, **kw: calls.append((c.signal_id, chart)) or 4242)
+    monkeypatch.setattr(M, "build_ladder", lambda *a, **k: {"targets": [1197.0, 1220.0]})
     cand = _cand()
     assert M.send_confirmed(cand, None) is True
-    assert calls == [("r99q34", None, "CONFIRM-FILE")]
+    assert calls, "the activation path must publish the announce card"
+    assert calls[0][0] == "r99q34"
 
 
-def test_confirmation_without_immutable_chart_fails_closed(monkeypatch):
+def test_text_first_confirm_also_announces(monkeypatch):
     import bot.messages_v7 as M
     calls = []
-    monkeypatch.setattr(M, "_stage_file_id", lambda *a, **k: "")
-    monkeypatch.setattr(M, "_stage_record", lambda *a, **k: {})
-    monkeypatch.setattr(M, "_bypass_trigger_frame", lambda c: None)
     monkeypatch.setattr(M, "tf_channel_publish_confirmed",
-                        lambda *a, **k: calls.append(1) or 4242)
+                        lambda c, chart=None, **kw: calls.append(chart) or 4242)
+    monkeypatch.setattr(M, "build_ladder", lambda *a, **k: {"targets": [1197.0, 1220.0]})
+    monkeypatch.setattr(M, "generate_chart", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_bypass_trigger_frame", lambda c: None)
+    monkeypatch.setattr(M, "_post_chart_then_text",
+                        lambda *a, **k: (0, 555))
+    monkeypatch.setattr(M, "_sig_mirror", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_setup_chain_get", lambda c: {})
+    monkeypatch.setattr(M, "_setup_chain_set", lambda c, d: None)
+    monkeypatch.setattr(M, "_confirmed_chart_caption", lambda c: "cap")
+    monkeypatch.setattr(M, "_chart_label", lambda **k: "label")
+    monkeypatch.setattr(M, "_public_code", lambda c: "Z1")
     cand = _cand()
     cand.metadata.pop("stage_b_sent", None)
-    assert M.send_confirmed(cand, None) is False
-    assert calls == []
+    cand.metadata["chart_fail_attempts"] = 2       # third failure ⇒ text-first
+    assert M.send_confirmed(cand, None) is True
+    assert calls == [None], "text-first confirm must announce the card (no chart)"
 
 
-def test_announce_publisher_never_retries_text_only(monkeypatch):
+def test_publisher_retries_text_only_when_the_chart_post_fails(monkeypatch):
     import bot.messages_v7 as M
     seen = []
 
-    def _post(owner, stage, role, chart, text, chat, **kw):
-        seen.append((chart, kw.get("file_id")))
-        return 0, 0
+    def _post(chart, text, chat, **kw):
+        seen.append(chart)
+        return (0, 0) if chart is not None else (0, 9002)   # photo failed
 
-    monkeypatch.setattr(M, "_post_stage_chart_then_text", _post)
+    monkeypatch.setattr(M, "_post_chart_then_text", _post)
     monkeypatch.setattr(M, "_tf_channel_text", lambda c, line: "card")
+    monkeypatch.setattr(M, "_chart_label", lambda **k: "label")
     monkeypatch.setattr(M, "_chain_by_code_get", lambda code: {})
     monkeypatch.setattr(M, "_setup_chain_set_by_code", lambda code, d: None)
     monkeypatch.setattr(M, "_telegram_message_link", lambda *a: "")
     monkeypatch.setattr(M, "_public_code", lambda c: "Z1")
     monkeypatch.setattr(M, "CHAT_ID_SWING_SHORT", "-1001")
     mid = M.tf_channel_publish_confirmed(_cand(), chart=b"png")
-    assert mid == 0
-    assert seen == [(b"png", "")]
+    assert mid == 9002
+    assert seen == [b"png", None], "the card must be retried without its chart"
 
 
 def test_routing_still_returns_the_right_board(monkeypatch):
     import bot.messages_v7 as M
     monkeypatch.setattr(M, "CHAT_ID_SWING_SHORT", "-1001")
     monkeypatch.setattr(M, "CHAT_ID_SWING_MID", "-1002")
-    monkeypatch.setattr(M, "CHAT_ID_SWING_LONG", "-1003")
     assert M._setup_announce_channel("PINVAL") == "-1001"
     assert M._setup_announce_channel("PINWALLQ") == "-1001"
-    for code in ("ALBROX", "TLBREAK"):
+    for code in ("ALBROX", "TLBREAK", "TECHCLASSIC"):
         assert M._setup_announce_channel(code) == "-1002"
-    assert M._setup_announce_channel("TECHCLASSIC") == "-1003"
     assert M._setup_announce_channel("SPOTBREAK") == ""
 
 

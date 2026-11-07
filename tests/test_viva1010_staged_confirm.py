@@ -1,9 +1,8 @@
 """10-10 STAGED WATCH (his A/B/C/D design).
 
-A (0.5%): its own immutable analysis-stage chart.
-B (0.3%): a new chart WITH frozen tools (READY-mode) + snapshot freeze.
-C: an independent confirmation-stage chart replying to B; the same artifact is
-reused across every configured destination.
+A (0.5%): text-only final watch — zero fetch, zero render.
+B (0.3%): chart WITH frozen tools (READY-mode render) + snapshot freeze.
+C: activation = zero-fetch/zero-render REPLY to B, levels from snapshot.
 Gap (no B): falls through to the S1/S2 publish path (covered by the
 fallback suite). Absorb-reset clears B state so A/B refire fresh.
 """
@@ -71,25 +70,18 @@ def test_approaching_entry_behavior_kept():
     assert approaching_entry(c, 99.55)[0] is True
 
 
-# ── stage A: required immutable chart ─────────────────────────────────
-def test_stage_a_has_its_own_chart(monkeypatch):
+# ── stage A: text only, zero fetch/render ─────────────────────────────
+def test_stage_a_text_only(monkeypatch):
     import bot.messages_v7 as m7
-    calls = []
-    monkeypatch.setattr(m7, "CHAT_ID_VIVA_SIGNALS", "")
+    import data.fetcher as _f
+    monkeypatch.setattr(_f, "get_klines", lambda *a, **k: (_ for _ in ()).throw(AssertionError("A must not fetch")))
+    monkeypatch.setattr(m7, "generate_chart", lambda *a, **k: (_ for _ in ()).throw(AssertionError("A must not render")))
     monkeypatch.setattr(m7, "_approaching_caption", lambda *a, **k: "CAP-A")
-    monkeypatch.setattr(m7, "_bypass_trigger_frame", lambda c: _df())
-    monkeypatch.setattr(m7, "_stage_chart",
-                        lambda c, stage, frame, **kw: (b"PNG-A", ""))
-    monkeypatch.setattr(
-        m7, "_post_stage_chart_then_text",
-        lambda owner, stage, role, chart, text, target, **kw:
-        calls.append((stage, role, chart, text)) or (701, 702))
-    monkeypatch.setattr(m7, "_setup_chain_get", lambda c: {})
-    monkeypatch.setattr(m7, "_setup_chain_set", lambda *a, **k: None)
-    monkeypatch.setattr(m7, "_store_alert_message_id", lambda *a, **k: None)
+    sent = {}
+    monkeypatch.setattr(m7, "send_message", lambda text, chat=None, **k: sent.setdefault("t", text) and 701 or 701)
     c = _cand()
     assert m7.send_stage_a_watch(c, 99.55, 0.35, 0.0035) is True
-    assert calls == [("approach", "execution", b"PNG-A", "CAP-A")]
+    assert sent["t"] == "CAP-A"
 
 
 # ── stage B: chart + freeze ───────────────────────────────────────────
@@ -101,21 +93,16 @@ def _mock_b(monkeypatch, df):
         calls["fetch"].append((tf, size))
         return _df()
     monkeypatch.setattr(_f, "get_klines", fake_klines)
-    def fake_stage(cand, stage, frame, confirmed=False, **k):
+    def fake_render(frame, cand, confirmed=False, **k):
         calls["render_kw"].append((confirmed, k.get("preconfirm_tool")))
-        return b"PNG-B", ""
-    monkeypatch.setattr(m7, "_stage_chart", fake_stage)
-    monkeypatch.setattr(m7, "_stage_file_id", lambda *a, **k: "")
-    monkeypatch.setattr(m7, "CHAT_ID_VIVA_SIGNALS", "")
+        return b"PNG-B"
+    monkeypatch.setattr(m7, "generate_chart", fake_render)
     monkeypatch.setattr(m7, "_approaching_caption", lambda *a, **k: "CAP-B")
-    def fake_post(owner, stage, role, chart, text, target, **k):
+    def fake_post(chart, text, target, **k):
         calls["post"].append((chart, text, k.get("reply_to")))
         return (111, 222)
-    monkeypatch.setattr(m7, "_post_stage_chart_then_text", fake_post)
-    monkeypatch.setattr(m7, "_setup_chain_get", lambda c: {})
-    monkeypatch.setattr(m7, "_setup_chain_set", lambda *a, **k: None)
-    monkeypatch.setattr(m7, "_store_alert_message_id", lambda *a, **k: None)
-    monkeypatch.setattr(m7, "_sig_mirror", lambda *a, **k: calls["mirror"].append(a[1]) or 333)
+    monkeypatch.setattr(m7, "_post_chart_then_text", fake_post)
+    monkeypatch.setattr(m7, "_sig_mirror", lambda *a, **k: calls["mirror"].append(a[1]))
     return m7, calls
 
 
@@ -141,89 +128,37 @@ def test_stage_b_bypass_fetch_when_no_frame(monkeypatch):
     assert any(tf == "15m" and size >= 140 for tf, size in calls["fetch"])
 
 
-def test_stage_b_rejects_confirm_tf_tape_and_renders_native_trigger(monkeypatch):
-    """ADA T608483 regression: READY receives 30m monitor data for a 2h
-    signal, but must fetch/render/stamp 2h — never silently switch the chart."""
-    m7, calls = _mock_b(monkeypatch, None)
-    import data.fetcher as _f
-
-    wrong_30m = _df(n=60)
-    native_2h = _df(n=80)
-    native_2h["timestamp"] = pd.date_range("2026-10-09", periods=80, freq="2h", tz="UTC")
-    seen = {}
-
-    def native_fetch(symbol, tf, size, **kwargs):
-        calls["fetch"].append((tf, size))
-        return native_2h.copy() if tf == "2h" else None
-
-    def capture_stage(cand, stage, frame, confirmed=False, **kwargs):
-        seen["tf"] = m7._infer_chart_tf(frame, cand)
-        seen["frame"] = frame.copy()
-        return b"PNG-B-2H", ""
-
-    monkeypatch.setattr(_f, "get_klines", native_fetch)
-    monkeypatch.setattr(m7, "_stage_chart", capture_stage)
-    c = _cand(trigger_timeframe="2h", metadata={"atr": 1.0, "public_code": "STG-2H",
-                                                "touched": True, "confirm_tf": "30m",
-                                                "chart_view_tf": "30m"})
-    assert m7.send_stage_b_ready(c, wrong_30m, 99.7, 0.2) is True
-    assert seen["tf"] == "2h"
-    assert any(tf == "2h" and size >= 140 for tf, size in calls["fetch"])
-    assert c.metadata["chart_view_tf"] == "2h"
-    assert c.metadata["chart_tf_scale"] == 1.0
-    assert c.metadata["chart_view_note"] == ""
-
-
-def test_stage_b_fails_closed_when_native_fetch_returns_wrong_tape(monkeypatch):
-    m7, _calls = _mock_b(monkeypatch, None)
-    import data.fetcher as _f
-    monkeypatch.setattr(_f, "get_klines", lambda *a, **k: _df(n=60))  # still 15m
-    c = _cand(trigger_timeframe="2h", metadata={"atr": 1.0, "public_code": "BAD-TF"})
-    assert m7.send_stage_b_ready(c, _df(n=60), 99.7, 0.2) is False
-    assert not c.metadata.get("stage_b_sent")
-
-
-# ── stage C: independent confirmation artifact ────────────────────────
-def test_stage_c_independent_chart_replies_to_ready(monkeypatch):
+# ── stage C: activation reply, zero fetch/render ──────────────────────
+def test_stage_c_activation_reply(monkeypatch):
     import bot.messages_v7 as m7
+    import data.fetcher as _f
     from analysis.quality_engine import freeze_confirmed_snapshot
     from analysis.trade_management import build_ladder as _bl
-
-    posts = []
-    monkeypatch.setattr(m7, "CHAT_ID_VIVA_SIGNALS", "")
-    monkeypatch.setattr(m7, "CHAT_ID_SWING_SHORT", "short")
-    monkeypatch.setattr(m7, "_stage_file_id", lambda *a, **k: "")
-    monkeypatch.setattr(m7, "_stage_chart",
-                        lambda c, stage, frame, **kw: (b"PNG-C", ""))
-    monkeypatch.setattr(m7, "_confirmed_chart_caption", lambda c: "CONFIRMED-C")
-    monkeypatch.setattr(m7, "_tf_channel_text", lambda c, result: "SIGNAL-ONLY-C")
-    monkeypatch.setattr(m7, "_setup_chain_get", lambda c: {"ready": 222})
-    monkeypatch.setattr(m7, "_setup_chain_set", lambda *a, **k: None)
-    monkeypatch.setattr(m7, "_chain_by_code_get", lambda code: {})
-    monkeypatch.setattr(m7, "_setup_chain_set_by_code", lambda *a, **k: None)
-    monkeypatch.setattr(m7, "_telegram_message_link", lambda *a, **k: "")
-
-    def post(owner, stage, role, chart, text, target, **kwargs):
-        posts.append((stage, role, chart, text, kwargs.get("reply_to")))
-        return 331 + len(posts), 441 + len(posts)
-
-    monkeypatch.setattr(m7, "_post_stage_chart_then_text", post)
+    monkeypatch.setattr(_f, "get_klines", lambda *a, **k: (_ for _ in ()).throw(AssertionError("C must not fetch")))
+    monkeypatch.setattr(m7, "generate_chart", lambda *a, **k: (_ for _ in ()).throw(AssertionError("C must not render")))
+    sent = {}
+    def fake_send(text, chat=None, **k):
+        sent["t"] = text
+        sent["reply"] = k.get("reply_to_message_id")
+        return 333
+    monkeypatch.setattr(m7, "send_message", fake_send)
+    monkeypatch.setattr(m7, "_sig_mirror", lambda *a, **k: None)
     c = _cand()
-    c.metadata["target_ladder"] = _bl(
-        c.planned_entry, c.sl, c.direction, c.market, c.tp2,
-        structural_tp1=c.tp1, fee_pct=0.0018)
+    c.metadata["target_ladder"] = _bl(c.planned_entry, c.sl, c.direction, c.market, c.tp2,
+                                      structural_tp1=c.tp1, fee_pct=0.0018)
     freeze_confirmed_snapshot(c)
     c.metadata["stage_b_sent"] = True
     c.metadata["stage_b_text_mid"] = 222
     c.metadata["stage_b_chart_mid"] = 111
     c.metadata["stage_b_at"] = c.created_at
     c.metadata["activation_price"] = 100.2
-
-    assert m7.send_confirmed(c, _df()) is True
-    assert posts[0] == ("confirmation", "execution", b"PNG-C", "CONFIRMED-C", 222)
-    assert posts[1][0:4] == ("confirmation", "announce", b"PNG-C", "SIGNAL-ONLY-C")
+    assert m7.send_confirmed(c, None) is True
+    assert sent["reply"] == 222  # replies to the B chart text
+    assert "فعال شد" in sent["t"]
+    assert "100.2" in sent["t"].replace("100.20", "100.2")
     assert c.metadata.get("confirmation_message_sent") is True
     assert c.metadata.get("confirmation_chart_sent") is True
+    assert c.metadata.get("confirmation_chart_message_id") == 333
 
 
 # ── absorb reset clears B state ───────────────────────────────────────

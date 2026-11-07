@@ -103,7 +103,7 @@ def test_the_trade_strip_exists_and_is_opt_in():
     # فلش زدم قرار بگیره»): the box is COMPACT and lives INSIDE the panel's own
     # bottom-right corner, anchored to the measured price ladder — never in a
     # white gutter and never over a candle.
-    assert "_bx30 = float(_ladder_x0) - 0.030 - _box_w30" in SPOT
+    assert "_bx30 = float(_ladder_x0) - 0.008 - _box_w30" in SPOT
     assert "_box_w30 = max(0.060, min(0.086, _room30))" in SPOT    # one small box
 
 
@@ -179,7 +179,5 @@ def test_the_panel_leaves_a_column_for_the_trade_box():
 
 def test_the_unique_id_is_drawn_and_sits_clear_of_the_time_axis():
     assert 'f"ID  {uid}"' in SPOT
-    # 2026-10-28 user law: footer/UID move slightly lower so they remain
-    # separated from the time-axis labels.
-    assert 'fig.text(0.020, 0.026, f"ID  {uid}"' in SPOT
+    assert 'fig.text(0.020, 0.032, f"ID  {uid}"' in SPOT
     assert 'uid=str((candidate.metadata or {}).get("public_code")' in MSG

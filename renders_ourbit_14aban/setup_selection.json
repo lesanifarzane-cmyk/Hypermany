@@ -1,0 +1,275 @@
+{
+  "PINVAL_BTCUSDT_1h": {
+    "engine_slug": "BROADENING_WEDGE_ASC",
+    "side": null,
+    "setup_sel": {
+      "setup": "PINVAL",
+      "patterns": [],
+      "bars": 205,
+      "rejected": 2,
+      "kept_previous": true,
+      "mode": "keep"
+    },
+    "fit_window": 205,
+    "fit_fallback": 140,
+    "drawn": [
+      {
+        "type": "TRENDLINE",
+        "sides": [
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  },
+  "PINVAL_ETHUSDT_4h": {
+    "engine_slug": "CHANNEL_DESCENDING",
+    "side": null,
+    "setup_sel": {
+      "setup": "PINVAL",
+      "patterns": [
+        "TRENDLINE",
+        "WEDGE_FALLING"
+      ],
+      "scores": [
+        3.7855,
+        3.4548
+      ],
+      "nearest_atr": [
+        0.465,
+        1.292
+      ],
+      "bars": 149,
+      "window_profile": [
+        90,
+        220
+      ],
+      "geometry_span": 115,
+      "pruned": 0,
+      "kept_edges": 2,
+      "mode": "prune"
+    },
+    "fit_window": 140,
+    "fit_fallback": null,
+    "drawn": [
+      {
+        "type": "WEDGE_FALLING",
+        "sides": [
+          "HIGH",
+          "LOW"
+        ]
+      },
+      {
+        "type": "TRENDLINE",
+        "sides": [
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  },
+  "TECHCLASSIC_LINKUSDT_4h": {
+    "engine_slug": "CHANNEL_DESCENDING_BROAD",
+    "side": null,
+    "setup_sel": {
+      "setup": "TECHCLASSIC",
+      "patterns": [],
+      "bars": 160,
+      "rejected": 2,
+      "kept_previous": true,
+      "mode": "keep"
+    },
+    "fit_window": 160,
+    "fit_fallback": null,
+    "drawn": [
+      {
+        "type": "TRIANGLE_SYMMETRICAL",
+        "sides": [
+          "HIGH",
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  },
+  "TECHCLASSIC_BTCUSDT_1d": {
+    "engine_slug": "CHANNEL_DESCENDING",
+    "side": null,
+    "setup_sel": {
+      "setup": "TECHCLASSIC",
+      "patterns": [
+        "TRIANGLE"
+      ],
+      "scores": [
+        3.705
+      ],
+      "nearest_atr": [
+        0.276
+      ],
+      "bars": 90,
+      "window_profile": [
+        90,
+        230
+      ],
+      "geometry_span": 47,
+      "pruned": 1,
+      "kept_edges": 1,
+      "mode": "prune"
+    },
+    "fit_window": 160,
+    "fit_fallback": null,
+    "drawn": [
+      {
+        "type": "TRIANGLE",
+        "sides": [
+          "HIGH",
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  },
+  "ALBROX_ADAUSDT_4h": {
+    "engine_slug": "CHANNEL_DESCENDING",
+    "side": "SHORT",
+    "setup_sel": {
+      "setup": "ALBROX",
+      "patterns": [
+        "WEDGE_FALLING"
+      ],
+      "scores": [
+        3.6706
+      ],
+      "nearest_atr": [
+        1.506
+      ],
+      "bars": 210,
+      "window_profile": [
+        100,
+        250
+      ],
+      "geometry_span": 164,
+      "pruned": 1,
+      "kept_edges": 1,
+      "mode": "prune"
+    },
+    "fit_window": 170,
+    "fit_fallback": null,
+    "drawn": [
+      {
+        "type": "WEDGE_FALLING",
+        "sides": [
+          "HIGH",
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  },
+  "ALBROX_XRPUSDT_1h": {
+    "engine_slug": "BROADENING_WEDGE_DESC",
+    "side": null,
+    "setup_sel": {
+      "setup": "ALBROX",
+      "patterns": [],
+      "bars": 205,
+      "rejected": 2,
+      "kept_previous": true,
+      "mode": "keep"
+    },
+    "fit_window": 205,
+    "fit_fallback": 170,
+    "drawn": [
+      {
+        "type": "TRENDLINE",
+        "sides": [
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  },
+  "TLBREAK_ETHUSDT_1h": {
+    "engine_slug": "BROADENING_WEDGE_DESC",
+    "side": null,
+    "setup_sel": {
+      "setup": "TLBREAK",
+      "patterns": [],
+      "bars": 150,
+      "rejected": 4,
+      "principal_rejected": true,
+      "mode": "keep"
+    },
+    "fit_window": 150,
+    "fit_fallback": null,
+    "drawn": [
+      {
+        "type": "TRENDLINE",
+        "sides": [
+          "HIGH"
+        ]
+      },
+      {
+        "type": "TRENDLINE",
+        "sides": [
+          "HIGH"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      },
+      {
+        "type": "PENNANT_BEAR",
+        "sides": [
+          "HIGH",
+          "LOW"
+        ]
+      }
+    ]
+  },
+  "TLBREAK_BTCUSDT_4h": {
+    "engine_slug": "CHANNEL_DESCENDING",
+    "side": null,
+    "setup_sel": {
+      "setup": "TLBREAK",
+      "patterns": [],
+      "bars": 150,
+      "rejected": 2,
+      "kept_previous": true,
+      "mode": "keep"
+    },
+    "fit_window": 150,
+    "fit_fallback": null,
+    "drawn": [
+      {
+        "type": "TRENDLINE",
+        "sides": [
+          "LOW"
+        ]
+      },
+      {
+        "type": "RANGE",
+        "sides": []
+      }
+    ]
+  }
+}

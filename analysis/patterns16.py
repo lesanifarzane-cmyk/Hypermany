@@ -312,50 +312,10 @@ def detect_flag_pennant(df, atr_v: float, pole_bars: int = 12,
             s_up, ic_up = 0.0, float(mid + width / 2.0)
             s_lo, ic_lo = 0.0, float(mid - width / 2.0)
 
-        # Detector-owned anchors are part of the geometry contract.  The
-        # universal renderer refuses equations whose pivots are unknowable, so
-        # a mini-pattern may not leave here as a naked OLS slope/intercept.
-        # Pick one structural extreme from each half of the consolidation and
-        # define each edge through those two native-frame candles.  This keeps
-        # flags/pennants auditable and prevents a later painter from inventing
-        # or moving their anchors.
-        anchor_width = max(2, min(4, (n - end) // 4))
-        tail0 = max(end + anchor_width, n - anchor_width)
-
-        def _edge_points(values, want_high: bool):
-            # Boundary pivots come from the consolidation's opening and closing
-            # micro-windows.  Using whole halves can put (say) the first LOW
-            # pivot at the midpoint while HIGH starts at the opening, falsely
-            # making two edges look like unrelated structures.
-            left = values[end:min(n, end + anchor_width)]
-            right = values[tail0:n]
-            if len(left) == 0 or len(right) == 0:
-                return None
-            pick = np.argmax if want_high else np.argmin
-            i0 = int(end + pick(left))
-            i1 = int(tail0 + pick(right))
-            if i1 <= i0:
-                return None
-            p0, p1 = float(values[i0]), float(values[i1])
-            slope = (p1 - p0) / float(i1 - i0)
-            intercept = p0 - slope * i0
-            return slope, intercept, [
-                {"index": i0, "price": p0},
-                {"index": i1, "price": p1},
-            ]
-
-        up_edge = _edge_points(high, True)
-        lo_edge = _edge_points(low, False)
-        if up_edge is None or lo_edge is None:
-            return out
-        s_up, ic_up, up_points = up_edge
-        s_lo, ic_lo, lo_points = lo_edge
         lines = [{"side": "HIGH", "slope": float(s_up), "intercept": float(ic_up),
-                  "x0": int(up_points[0]["index"]), "x1": int(n - 1),
-                  "points": up_points},
+                  "x0": int(end), "x1": int(n - 1)},
                  {"side": "LOW", "slope": float(s_lo), "intercept": float(ic_lo),
-                  "x0": int(lo_points[0]["index"]), "x1": int(n - 1),
-                  "points": lo_points}]
+                  "x0": int(end), "x1": int(n - 1)}]
         fa_map = {"FLAG_BULL": "پرچم صعودی", "FLAG_BEAR": "پرچم نزولی",
                   "PENNANT_BULL": "پرچم سه‌گوش صعودی", "PENNANT_BEAR": "پرچم سه‌گوش نزولی"}
         out.append({"type": kind, "name_fa": fa_map.get(kind, kind), "lines": lines, "neckline": neckline,
