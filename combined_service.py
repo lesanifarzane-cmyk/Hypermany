@@ -18,6 +18,10 @@ from dashboard.app import app
 
 LOGGER = logging.getLogger("viva-combined-service")
 
+# Visible in the Railway log on every boot, so «چه کدی بالا آمده» is checkable
+# from the log alone (r27b: /health carries boot_sha, the log carries the tag).
+BUILD_TAG = "2026-11-07.surgery+six+lazy-scanner"
+
 # Loaded lazily by _run_scanner (None until the scanner module is imported).
 # Kept as a module attribute so the Round-12 outage tests can still swap it.
 scanner_main = None
@@ -82,7 +86,8 @@ def main() -> None:
     threads = int(os.getenv("WEB_THREADS", "6"))
     print(
         f"🌐 Viva combined service listening on 0.0.0.0:{port} "
-        f"• scanner thread={scanner.name} • web threads={threads}"
+        f"• scanner thread={scanner.name} • web threads={threads} "
+        f"• build={BUILD_TAG}"
     )
     serve(app, host="0.0.0.0", port=port, threads=threads)
 
