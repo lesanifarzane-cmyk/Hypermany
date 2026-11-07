@@ -10074,6 +10074,20 @@ def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
     if frame is None or getattr(frame, "empty", True):
         return None
     view, escaped, note = _lifecycle_view_plan(candidate, now=now, frame=frame)
+    # ── his law (10-07, verbatim): «هشدار اولیه باید اسنپ‌شات بشه و در زمان
+    # تایید نره روی یک تایم دیگه ابزار بکشه». The chart TF of the FIRST alert is
+    # stamped in the per-code render snapshot; every later chart of the same
+    # unique code renders on THAT frame (its own data, its own geometry), never
+    # on a stepped-up lifecycle view.
+    try:
+        from analysis.snapshot_lock import snapshot_key as _sk_lk
+        from database.bot_kv import get_json as _gj_lk
+        _snap_lk = _gj_lk(_sk_lk(str(getattr(candidate, "signal_id", "") or ""))) or {}
+        _locked_tf = str((_snap_lk or {}).get("chart_view_tf") or "").strip().lower()
+        if _locked_tf and _locked_tf != str(view or "").strip().lower():
+            view, escaped, note = _locked_tf, 0, ""
+    except Exception:
+        pass
     if view != base:
         _stepped = None
         try:

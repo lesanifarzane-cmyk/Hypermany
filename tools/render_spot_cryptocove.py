@@ -50,6 +50,14 @@ LIVE_PINK = "#E0197D"
 # چپ = پیوت اول الگو منهای این تعداد کندل کانتکست؛ راست = کندلِ آینده.
 PAD_LEFT_BARS = 8
 PAD_RIGHT_BARS = 14
+# ── his law (10-07, verbatim): «تعداد کندل از ۹۰ باید باشه تا هر تعداد که برای
+# نشان دادن پترن لازمه … اگر پترن در ۷۰ کندل آخر شکل گرفته باید ۹۰ کندل رو
+# نشون بده یعنی ۲۰ تا قبل از شروع پترن … اگر پترن ۱۰۰ یا ۱۱۰ یا ۱۲۰ کندله ۱۰
+# کندل بیشتر … اگر بلندمدت ۲۵۰ یا ۳۰۰ کندله چند کندل بیشتر … تا شروع پترن
+# مشخص باشه و خارج از پنل شروع نشه». ⇒ کف ۹۰، سقف باز، کانتکست ۲۰/۱۰.
+SPOT_COUNT_FLOOR = 90
+CTX_BARS_SHORT = 20        # span ≤ 90 → 20 bars before the pattern start
+CTX_BARS_LONG = 10         # span > 90 → 10 bars before the pattern start
 # ── R99q35 (his 10-20, verbatim: «حاشیه پشت محور قیمت‌ها باید به چارت نمودار
 # اضافه بشه … پشت محور قیمت‌ها حدود ۱۵ درصد از چارت کندل‌ها کم کردی و فقط به
 # خاطر جدول ورود خروج فضای کندل‌ها رو کوچک کردی … این قسمت سفید پشت قیمت‌ها
@@ -65,7 +73,7 @@ PAD_RIGHT_BARS = 14
 #     so the table can never land on a candle or a volume bar.
 SPOT_PANEL_RIGHT = 0.9955
 SPOT_RIGHT_PAD_FRAC = 0.128
-MAX_BARS = 240                      # سقفِ کلی (بالاترین سقف per-TF)
+MAX_BARS = 420                      # سقفِ ایمنی (قانون: سقف باز است، بر اساس پترن)
 SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
                    "1h": 230, "2h": 230, "4h": 220, "6h": 230, "8h": 260,
                    "12h": 260, "1d": 260, "3d": 300, "1w": 300}
@@ -180,21 +188,36 @@ def enforce_block_share(ax, d_lo: float, d_hi: float,
         return ax.get_ylim()
 
 
+def spot_ctx_bars(span: int) -> int:
+    """چند کندل قبل از شروع پترن نشان داده شود؟ (۲۰ برای کوتاه، ۱۰ برای بلند)."""
+    try:
+        return CTX_BARS_SHORT if int(span) <= SPOT_COUNT_FLOOR else CTX_BARS_LONG
+    except Exception:
+        return CTX_BARS_SHORT
+
+
 def spot_window_count(tf, x0p: int, n: int) -> int:
-    """چند کندل در قاب اسپات؟ کف ۱۲۵، بر اساس اسپن پترن، سقف per تایم‌فریم."""
+    """قانون زوم اسپات: کف ۹۰ کندل، سقف باز، بر اساس اسپن واقعی پترن/ترند.
+
+    span = از پیوت اول الگو تا کندل لایو. قاب = span + کانتکست + پد راست،
+    و هرگز کمتر از ۹۰. الگوی ۷۰ کندلی → ۹۰ کندل (۲۰ کندل قبل از شروع)،
+    الگوی ۱۱۰ کندلی → ۱۲۰، الگوی ۲۶۰ کندلی → ۲۷۰. هیچ سقف مصنوعی per-TF.
+    """
     import os as _os
     try:
-        _floor = int(str(_os.getenv("VIVA_SPOT_CANDLE_MIN", "") or "").strip() or 125)
+        _floor = int(str(_os.getenv("VIVA_SPOT_CANDLE_MIN", "") or "").strip() or SPOT_COUNT_FLOOR)
     except Exception:
-        _floor = 125
-    _floor = max(100, _floor)          # زیر ۱۰۰ «خیلی» غلط است — قفل سخت
+        _floor = SPOT_COUNT_FLOOR
+    _floor = max(SPOT_COUNT_FLOOR, _floor)      # زیر ۹۰ هرگز
     try:
         _span = max(0, int(n) - 1 - int(x0p or 0))
-        _want = _span + PAD_LEFT_BARS + PAD_RIGHT_BARS
-        _cap = SPOT_WINDOW_CAP.get(str(tf or "").lower(), 240)
-        return int(max(_floor, min(_want, _cap)))
+        # کندل‌های *نمایش‌داده‌شده* = اسپن پترن + کانتکست (۲۰/۱۰). پد راست
+        # فقط فضای خالی آینده است (باکس هدف/نردبان) و در شمارش کندل نیست.
+        _want = _span + spot_ctx_bars(_span)
+        return int(max(_floor, _want))
     except Exception:
-        return 125
+        return SPOT_COUNT_FLOOR
+
 
 EN_TITLE = {
     "CHANNEL_FLAT": "Parallel Channel", "CHANNEL": "Parallel Channel",
@@ -308,6 +331,17 @@ def _logo_img():
                           "assets", "vivasignals-logo@4x.png")
         use = hi if os.path.isfile(hi) else key
         img = mpimg.imread(use)
+        # his law (10-07): «لوگو کوچک در اسپات دورش خطوطی هست که کیفیتش رو پایین
+        # آورده، در ستاپ‌ها کامل و بی‌حاشیه است». The @4× asset carries
+        # near-transparent white edge pixels (255,255,255,2) that print as a pale
+        # frame on the yellow spot gradient. Flush alpha<12 to fully transparent.
+        try:
+            _a = np.array(img, copy=True)
+            if _a.ndim == 3 and _a.shape[2] == 4:
+                _a[_a[:, :, 3] < (12.0 / 255.0), 3] = 0.0
+                img = _a
+        except Exception:
+            pass
         _LOGO_CACHE[key] = img
         return img
     except Exception:
@@ -392,14 +426,35 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
 
     # ── 1) قاب: کف ۱۲۵ کندل (قانون ۱۰-۱۵)، پهن‌تر اگر پترن بخواهد
     x0p = int(a.get("x0") or 0)
+    # ── his law (10-07): «شروع پترن باید داخل پنل دیده بشه، خارج از پنل شروع
+    # نشه». a["x0"] is the engine's own start hint; the DRAWN lines can begin
+    # further left (their first touch). The frame is anchored to whichever is
+    # earlier, so no trendline is cut by the left edge.
+    _x0_all = [x0p]
+    for _k in ("upper", "lower"):
+        _ln = a.get(_k)
+        if _ln is None:
+            continue
+        _fi = getattr(_ln, "first_index", None)
+        if isinstance(_fi, (int, float)):
+            _x0_all.append(int(_fi))
+        try:
+            _tt = [int(t) for t in (getattr(_ln, "touches", ()) or ())
+                   if isinstance(t, (int, float))]
+            if _tt:
+                _x0_all.append(min(_tt))
+        except Exception:
+            pass
+    x0p = max(0, min(_x0_all))
     x_to = n - 1 + PAD_RIGHT_BARS
     _want_count = spot_window_count(tf, x0p, n)
-    _pat_from = max(0, x0p - PAD_LEFT_BARS)
+    _span_x = max(0, (n - 1) - x0p)
+    _pat_from = max(0, x0p - spot_ctx_bars(_span_x))
     x_from = min(_pat_from, max(0, x_to - _want_count))
     if x_to - x_from > MAX_BARS:            # سقفِ کلی (when the pattern is huge)
         x_from = max(0, x_to - MAX_BARS)
-    if x_to - x_from < min(125, n):         # قفل سخت: هرگز زیر کفِ قانون
-        x_from = max(0, x_to - min(125, n))
+    if x_to - x_from < min(SPOT_COUNT_FLOOR, n):   # قفل سخت: هرگز زیر کفِ ۹۰
+        x_from = max(0, x_to - min(SPOT_COUNT_FLOOR, n))
     # R99q35: the right strip must stay wide enough for the trade table — it is
     # empty by construction (it is the future), so growing it costs no candle.
     _need_pad35 = int(math.ceil((x_to - x_from) * SPOT_RIGHT_PAD_FRAC / (1.0 - SPOT_RIGHT_PAD_FRAC)))
@@ -665,8 +720,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     #     لانگ = سبز با پیکان بالا؛ شکست نزولی = قرمز با پیکان پایین (قانون
     #     به‌روز ۱۰-۱۵: «برای شکست‌ها در اسپات هم باکس قرمز بذار»).
     if box_drawn:
-        bx0 = n + 1
-        bx1 = n + 7
+        bx0 = (n - 1) + 0.5      # his law: «باکس دقیق به کندل لایو لنگر باشه»
+        bx1 = bx0 + 6.0
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین
         # پترن یا زیر ترندلاین برای شورت بصورت کالیبره روی و زیر اضلاع پترن‌ها و

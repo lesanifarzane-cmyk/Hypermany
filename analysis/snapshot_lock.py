@@ -50,6 +50,9 @@ SNAPSHOT_KEYS = (
     # veto and by the live-edge core) freeze with the render. Before this the
     # chart stayed locked while the confirmation kept re-reading fresh edges.
     "pattern_geo", "break_line_geo",
+    # his law (10-07): the FRAME of the first alert is part of the snapshot —
+    # the confirmation must render on the same TF, never on a stepped view.
+    "chart_view_tf",
 )
 
 _PREFIX = "render_identity:"
