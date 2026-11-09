@@ -18,7 +18,7 @@ def test_spot_chart_gets_the_cryptocave_clean_pass():
     src = open(f"{REPO}/bot/messages_v7.py", encoding="utf-8").read()
     assert '_spot_clean35 = str((candidate.metadata or {}).get("market") or "").upper() == "SPOT"' in src
     assert "if not _clean_zone_view and not _spot_clean35:" in src
-    assert "if _spot_clean35:\n            _rz = []" in src
+    assert "if _spot_clean35 or not _setup_zones_allowed:\n            _rz = []" in src
 
 
 # ── 2. the lane is no longer strangled by the daily budget ────────────────
