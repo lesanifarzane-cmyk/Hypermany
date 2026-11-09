@@ -874,3 +874,17 @@ def test_phase6_techclassic_two_edge_pattern_cannot_hide_an_unanchored_edge():
     keep, reason, _ = TC.tc_validate_pattern(bad, "CHANNEL", 90, "1h")
     assert keep is False
     assert reason == "edge-insufficient-anchors"
+
+
+def test_phase6_setup_chart_count_uses_the_real_techclassic_function_name():
+    from bot import messages_v7 as M
+    assert M._SETUP_COUNT_FN["TECHCLASSIC"] == ("analysis.techclassic", "tc_candles_for")
+    assert M._SETUP_COUNT_FN["TLBREAK"] == ("analysis.tlbreak", "tlbreak_candles_for")
+
+
+def test_phase6_tlbreak_pattern_span_participates_in_own_chart_zoom():
+    from bot import messages_v7 as M
+    cand = _candidate(metadata={"tlbreak_pattern_span": 180},
+                      setup_code="TLBREAK")
+    assert M._setup_pattern_span(cand) == 180
+    assert M._setup_chart_count(cand, "4h", 100, _frame(220)) >= 180
