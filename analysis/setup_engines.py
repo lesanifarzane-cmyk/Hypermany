@@ -18,7 +18,7 @@ SETUP_ENGINES = {
         "detectors": ["analysis.pattern_engine.detect_technoclassic"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "tl_a_ts", "tl_b_ts", "tl_anchor_ts", "tl_stage", "tl_pattern"],
-        "zones": False,  # قانون: زون فقط ALBROX/PINWALL
+        "zones": False,  # قانون فعال: زون فقط ALBROX (PINWALL retired)
         "notes": "shared-funnel-today",
     },
     "TLBREAK": {
@@ -32,16 +32,16 @@ SETUP_ENGINES = {
         "detectors": ["analysis.setups_experimental.PINVAL_DETECTORS"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "pin_high", "pin_low", "pin_tf", "pin_ctx_tf", "pin_has_doji"],
-        # PINVAL is the canonical engine behind the user-facing PINWALL setup.
-        # Preserve PINWALL's zone ownership at the rendering boundary.
-        "zones": True,
-        "notes": "multi-gate-list; single-engine-routing-pending; PINWALL display",
+        # PINWALL is retired as a separate zone-owning setup (R99j/r40).
+        # The canonical PINVAL engine remains zone-free by the existing law.
+        "zones": False,
+        "notes": "multi-gate-list; single-engine-routing-pending",
     },
     "ALBROX": {
         "detectors": ["analysis.setups_experimental.detect_albrox"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "viva_upper_points", "viva_lower_points"],
-        "zones": True,  # قانون: زون فقط ALBROX/PINWALL
+        "zones": True,  # تنها setup فعالِ zone-owning
         "notes": "box-to-same-tf-ceiling; shared-funnel-today",
     },
     # R99j (r40 09-26): PINWALLQ is not emitted -- the surviving setup is
