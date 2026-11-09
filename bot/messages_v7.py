@@ -2662,7 +2662,7 @@ def _r62_tool_fit_lookback(df: pd.DataFrame, candidate, lookback: int,
 # selection decides the zoom, each setup by its own rule, floored at 120.)
 _SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 120)
 _SETUP_COUNT_FN = {
-    "TECHCLASSIC": ("analysis.techclassic", "techclassic_candles_for"),
+    "TECHCLASSIC": ("analysis.techclassic", "tc_candles_for"),
     "ALBROX": ("analysis.albrox", "albrox_candles_for"),
     "PINVAL": ("analysis.pinval", "pinval_candles_for"),
     "PINWALLQ": ("analysis.pinval", "pinval_candles_for"),
@@ -2673,7 +2673,8 @@ _SETUP_COUNT_FN = {
 
 def _setup_pattern_span(candidate) -> int:
     md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-    for k in ("pattern_span", "tc_pattern_span", "viva_pattern_span", "pinval_pattern_span"):
+    for k in ("pattern_span", "tc_pattern_span", "tlbreak_pattern_span",
+              "viva_pattern_span", "pinval_pattern_span"):
         try:
             v = int(md.get(k) or 0)
         except Exception:
