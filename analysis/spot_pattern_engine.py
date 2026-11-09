@@ -343,7 +343,17 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _eng73 = _spot_engine_line_frame(line_info, start_idx)
             if _eng73 is not None:
                 slope_l, ic_l, _x0f73 = _eng73
-                x_start = max(0, min([_x0f73] + x_pts)) if x_pts else max(0, _x0f73)
+                # Never clamp an off-frame engine anchor to x=0: that paints
+                # a trendline as if it originated at the chart border. If the
+                # true origin is outside the visible frame, begin only at the
+                # earliest real pivot that is actually visible; otherwise
+                # reject the line rather than inventing an edge anchor.
+                if 0 <= _x0f73 < n:
+                    x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
+                elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
+                    x_start = min(x_pts)
+                else:
+                    continue
             elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
                 # Legacy metadata without fit keys: fit in log10 space.
                 log_ys = np.log10(np.clip(y_pts, 1e-12, None))
@@ -367,20 +377,47 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
-            # Scatter pivot touch points
+            # Preserve the existing pivot-touch markers. The geometry fix above
+            # changes only the off-frame line origin; it must not restyle the chart.
             for px, py in zip(x_pts, y_pts):
-                ax.scatter(px, py, s=36, facecolor='#FDF49F', edgecolor='#1F2328', linewidth=1.3, zorder=6)
+                ax.scatter(px, py, s=36, facecolor='#FDF49F',
+                           edgecolor='#1F2328', linewidth=1.3, zorder=6)
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
-    # If no lines in metadata (fallback to adaptive fit)
+    # ── F03 (handoff 2026-11-08 §1): the ADAPTIVE-FIT FALLBACK IS REMOVED.
+    # The old code drew an invented line from `argmax(highs)` when the metadata
+    # carried no lines — that line was neither pivot-confirmed nor
+    # pattern-confirmed, so it was a FAKE LINE (his complaint: «یه دونه بکشی
+    # وسط چارت‌ها»). The renderer may ONLY draw geometry that the engine
+    # validated and stored (Honest Geometry, G1).
+    #
+    # There is NO second fit here. When the engine stored nothing valid, the
+    # chart simply has no pattern line — the diagnostic below is the
+    # `NO_VALID_GEOMETRY` the handoff asks for (§6 اختلاف E): diagnostic,
+    # never a trade, and never an invented line.
     if not drawn_lines:
-        pk_idx = int(np.argmax(highs[:max(5, n//3)]))
-        lo_idx = int(np.argmin(lows[:max(5, n//3)]))
-        slope_u = (np.log10(highs[-2]) - np.log10(highs[pk_idx])) / max(1, (n - 2 - pk_idx))
-        ic_u = np.log10(highs[pk_idx]) - slope_u * pk_idx
-        xs_u = np.linspace(pk_idx, n + future - 4, 100)
-        ax.plot(xs_u, 10.0 ** (slope_u * xs_u + ic_u), color='#1F2328', linewidth=1.4, zorder=5)
+        try:
+            from analysis.decision_trace import trace_gate as _dt_gate
+            _dt_gate(
+                "spot_render_geometry", decision="REJECT",
+                reason_code="NO_VALID_GEOMETRY",
+                setup_code="SPOT",
+                symbol=str(getattr(candidate, "symbol", "") or ""),
+                trigger_tf=str(tf or getattr(candidate, "trigger_timeframe", "") or ""),
+                pattern_instance_id=str(
+                    (getattr(candidate, "metadata", None) or {}).get(
+                        "pattern_instance_id")
+                    or (getattr(candidate, "metadata", None) or {}).get(
+                        "pattern_lineage_key") or ""),
+                input_values={"bars": int(n), "has_primary_pattern": bool(primary_pat),
+                              "lines_in_metadata": int(len(
+                                  (primary_pat or {}).get("lines") or []))},
+            )
+        except Exception:
+            pass
+        print("VIVA_TRACE spot_render_geometry: NO_VALID_GEOMETRY "
+              "(fake-line fallback removed; chart has no pattern line)")
 
     # 7. Measured Move Box or Breakdown Marker
     # Only draw bullish target box if it is actually a bullish setup or confirmation!

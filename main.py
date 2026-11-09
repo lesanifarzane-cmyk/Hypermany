@@ -1086,7 +1086,11 @@ def run_discovery_scan() -> Dict[str, int]:
     # market goes quiet again.
     try:
         from analysis.tiered_scan import mark_deep_result as _mark_deep
-        _good = int(stats.get("new", 0) or 0) + int(stats.get("detected", 0) or 0)
+        # Only genuinely NEW published setups justify the expensive
+        # 5-minute burst cadence. Raw detector hits include duplicates,
+        # rejected candidates and already-known patterns; counting them here
+        # kept the scanner in burst mode even when new=0 (e.g. detected=80).
+        _good = int(stats.get("new", 0) or 0)
         _mark_deep(_good)
         from analysis.tiered_scan import deep_minutes as _deep_min15
         print(f"  deep-cadence: good_finds={_good} interval_now={_deep_min15()}m")
@@ -2821,6 +2825,34 @@ def monitor_candidates() -> Dict[str, int]:
                 # cannot ever confirm; expiry/invalidation above will close it.
                 continue
 
+            # ══════════════════════════════════════════════════════════════
+            # PHASE 4 — EVENT MONITOR (handoff 2026-11-08 §3)
+            # «چرا باید ۵۰۰ دقیقه بعد تایید بده؟ وقتی قیمت به نقطهٔ ورود رسید
+            #  باید همان لحظه تایید داده بشه.»
+            #
+            # The TOUCH event is judged HERE, in the same cycle, against the
+            # live bulk-ticker price — NOT later by a veto. The monitor is
+            # idempotent: each (signal_id, event_type, event_key) fires once.
+            # It never touches a message template, an ID or the reply chain.
+            # ══════════════════════════════════════════════════════════════
+            try:
+                from analysis import event_monitor as _evm
+                if _evm.monitor_enabled() \
+                        and not candidate.metadata.get("technical_confirmation_complete"):
+                    _evm.arm(candidate)
+                    _touch_now = _evm.apply_touch(candidate, current_price)
+                    if _touch_now:
+                        stats["event_touch"] = stats.get("event_touch", 0) + 1
+                        _md_ev = candidate.metadata or {}
+                        _md_ev["event_touch_notified_at"] = str(time.time())
+                        candidate.metadata = _md_ev
+                        try:
+                            update_candidate(candidate)
+                        except Exception:
+                            pass
+            except Exception as _evm_exc:
+                print(f"event monitor {candidate.symbol}: {_evm_exc}")
+
             # ── r60.4 THE update law (Viva 09-30, verbatim): «آپدیت فقط برای
             # هشدار نهایی و آماده‌سازی بیاد» — the old live-break chatter
             # (an update + LIVE CHART per bar while price hovered at the edge:
@@ -2926,6 +2958,34 @@ def monitor_candidates() -> Dict[str, int]:
                     except Exception as exc:
                         print(f"TOHOM check skipped {candidate.signal_id}: {exc}")
 
+            # ── PHASE 4 — the confirmation EVENT is recorded here (idempotent),
+            # so the chain `armed → touch → break_close/tohom → confirmed` is
+            # provable from the metadata alone. The bar id is the closed
+            # candle's own timestamp — the same one that becomes the entry.
+            if confirmed:
+                try:
+                    from analysis import event_monitor as _evm2
+                    _bar_id = ""
+                    try:
+                        if closed is not None and len(closed) and "timestamp" in closed.columns:
+                            _bar_id = str(closed["timestamp"].iloc[-1])
+                    except Exception:
+                        _bar_id = ""
+                    _bsb = 0
+                    try:
+                        _bsb = int((candidate.metadata or {}).get("bars_since_break") or 0)
+                    except Exception:
+                        _bsb = 0
+                    _evm2.apply_close(candidate, bar_id=_bar_id, bars_since_break=_bsb,
+                                      reason_code=(_evm2.RC_TOHOM_READY
+                                                  if (candidate.metadata or {}).get("tohom")
+                                                  else _evm2.RC_BREAK_CLOSE))
+                    _md_ec = candidate.metadata or {}
+                    _md_ec["event_state"] = _evm2.ST_CONFIRMED
+                    candidate.metadata = _md_ec
+                except Exception as _evm2_exc:
+                    print(f"event close record {candidate.symbol}: {_evm2_exc}")
+
             # R99i per-setup own-engine consult (generalizes R99g):
             # every chain whose setup owns a discipline home gets its own
             # entry law consulted. Setup-gated, fail-open, kill-switches:
@@ -2976,8 +3036,18 @@ def monitor_candidates() -> Dict[str, int]:
                                  direction=str(getattr(candidate, 'direction', 'LONG')
                                                or 'LONG'),
                                  live=current_price, entry=_ent99,
-                                 tp1=(_md99.get('tp1') or getattr(candidate, 'tp1', None)))
+                                 tp1=(_md99.get('tp1') or getattr(candidate, 'tp1', None)),
+                                 # ── PHASE 4: the own-engine check needs to know
+                                 # whether the EVENT MONITOR already observed the
+                                 # entry in time — otherwise the late veto would
+                                 # refuse a timely confirmation.
+                                 )
+                    # Only TECHCLASSIC and TLBREAK consume the candidate object
+                    # for their event-monitor stale-entry safety net. ALBROX and
+                    # PINVAL have strict keyword-only signatures; passing it to
+                    # them raises TypeError and silently skips their own engine.
                     if _code99 in {'TECHCLASSIC', 'TLBREAK'}:
+                        _kw99['candidate'] = candidate
                         _kw99['break_age_bars'] = _md99.get('fast_break_age_bars')
                     if _code99 == 'PINWALL':
                         _kw99['carried_by'] = (_md99.get('pinwall_carried_by')
@@ -3169,22 +3239,64 @@ def monitor_candidates() -> Dict[str, int]:
                     update_candidate(candidate)
                     continue
                 if _stale_conf is not None:
+                    # ── PHASE 4 (handoff §3): the stale guard is a SAFETY NET,
+                    # never the primary mechanism. If the EVENT MONITOR saw the
+                    # entry in time (TOUCH fired while price was in the band),
+                    # the confirmation is TIMELY and must publish — the user's
+                    # exact complaint was «چرا باید ۵۰۰ دقیقه بعد تایید بده؟»
+                    # i.e. a chain that DID reach its entry but was still vetoed
+                    # afterwards.
+                    _evm_ok = False
                     try:
-                        send_setup_update(
-                            candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1],
-                            note_fa=(f"⏳ تأییدِ فنی روی کندلی ثبت شد که {_stale_conf} دقیقه از آن گذشته است "
-                                     f"(بیش از دو کندلِ {candidate.metadata.get('confirm_tf') or candidate.trigger_timeframe}). "
-                                     "طبق قانون، ورودِ گذشته‌بازار صادر نمی‌شود؛ این مورد به‌جای سیگنال ورود، فقط گزارش تحلیلی است. "
-                                     "زنجیره زیر نظر می‌ماند تا ناحیه یا تأییدِ تازه شکل بگیرد."),
-                            critical=True)
-                    except Exception as exc:
-                        print(f"stale-confirmation note failed {candidate.signal_id}: {exc}")
-                    candidate.metadata["stale_confirmation_minutes"] = int(_stale_conf)
-                    candidate.metadata["stale_note_sent"] = True
-                    _r62_reset_stale(candidate)
-                    stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
-                    update_candidate(candidate)
-                    continue
+                        from analysis import event_monitor as _evm3
+                        _evm_ok = bool(_evm3.touch_already_fired(candidate))
+                    except Exception:
+                        _evm_ok = False
+                    if _evm_ok:
+                        # The event was observed in time — publish it.
+                        candidate.metadata["stale_guard_bypassed"] = "TOUCH_OBSERVED_IN_TIME"
+                        candidate.metadata["stale_confirmation_minutes"] = int(_stale_conf)
+                        try:
+                            from analysis.decision_trace import trace_candidate as _dt_sg
+                            _dt_sg(candidate, "confirmed", decision="ACCEPT",
+                                   reason_code="TIMELY_TOUCH_BYPASSES_STALE_GUARD",
+                                   gate_name="stale_confirmation_guard",
+                                   input_values={"stale_minutes": int(_stale_conf),
+                                                 "touch_at": str((candidate.metadata or {}).get("event_touch_at") or "")})
+                        except Exception:
+                            pass
+                        _stale_conf = None
+                    else:
+                        try:
+                            send_setup_update(
+                                candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1],
+                                note_fa=(f"⏳ تأییدِ فنی روی کندلی ثبت شد که {_stale_conf} دقیقه از آن گذشته است "
+                                         f"(بیش از دو کندلِ {candidate.metadata.get('confirm_tf') or candidate.trigger_timeframe}). "
+                                         "طبق قانون، ورودِ گذشته‌بازار صادر نمی‌شود؛ این مورد به‌جای سیگنال ورود، فقط گزارش تحلیلی است. "
+                                         "زنجیره زیر نظر می‌ماند تا ناحیه یا تأییدِ تازه شکل بگیرد."),
+                                critical=True)
+                        except Exception as exc:
+                            print(f"stale-confirmation note failed {candidate.signal_id}: {exc}")
+                        try:
+                            from analysis import event_monitor as _evm4
+                            _evm4.record_missed(candidate, _evm4.RC_BREAK_CLOSE_MISSED)
+                        except Exception:
+                            pass
+                        candidate.metadata["stale_confirmation_minutes"] = int(_stale_conf)
+                        candidate.metadata["stale_note_sent"] = True
+                        _r62_reset_stale(candidate)
+                        stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
+                        update_candidate(candidate)
+                        continue
+                if _stale_conf is None and candidate.metadata.get("stale_guard_bypassed"):
+                    try:
+                        from analysis.decision_trace import trace_candidate as _dt_sg2
+                        _dt_sg2(candidate, "published", decision="ACCEPT",
+                               reason_code="TIMELY_CONFIRMATION_PUBLISHED",
+                               gate_name="confirmation_publish",
+                               input_values={"stale_guard_bypassed": True})
+                    except Exception:
+                        pass
                 was_staged = bool(candidate.metadata.get("persistence_staged"))
                 try:
                     # Ensure candidate is marked CONFIRMED before persistence

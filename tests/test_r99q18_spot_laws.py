@@ -9,7 +9,7 @@ Verbatim: «در تایم‌فریم‌های اسپات بیشترشون هم �
      (`engine_spot.analyze`) survives only as the no-geometry fallback.
   2. THE BOX FOLLOWS THE STAGE — TOUCH never gets a target box; a BREAK stage
      may take the alert's own `spot_box_top`.
-  3. THE 72 % ENVELOPE — a far target box can never squeeze the candle block
+  3. THE 62 % BASE ENVELOPE — a far target box can never squeeze the candle block
      below 60 % of the price panel.
 """
 import math
@@ -120,7 +120,7 @@ def _visible_block(yml, d_lo, d_hi):
     return (math.log(d_hi) - math.log(d_lo)) / (math.log(b) - math.log(a))
 
 
-def test_r99q18_envelope_guard_keeps_the_candles_at_72pct():
+def test_r99q18_envelope_guard_keeps_the_candles_above_60pct():
     """Law 3: a far target box may not squeeze the candle block below 60 %."""
     from tools import render_spot_cryptocove as RS
 
@@ -147,7 +147,7 @@ def test_r99q18_envelope_guard_keeps_the_candles_at_72pct():
     assert _visible_block(seen, d_lo, d_hi) >= 0.599
 
 
-def test_r99q18_base_spot_envelope_is_72pct():
+def test_r99q18_base_spot_envelope_is_62pct():
     """A TOUCH chart carries no box, so the picture must sit exactly on the law."""
     from tools import render_spot_cryptocove as RS
 
@@ -162,4 +162,4 @@ def test_r99q18_base_spot_envelope_is_72pct():
     finally:
         _Ax.Axes.set_ylim = _orig
     blk = _visible_block(seen, d_lo, d_hi)
-    assert 0.70 <= blk <= 0.76, f"base envelope {blk:.3f} off the 72 % law"
+    assert 0.60 <= blk <= 0.64, f"base envelope {blk:.3f} off the 62 % law"

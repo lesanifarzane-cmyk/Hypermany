@@ -90,7 +90,7 @@ def test_the_guard_opens_a_too_tall_block_to_seventy_two_percent():
 
 # ── 5) one weight per pattern ────────────────────────────────────────────
 def test_a_pattern_owns_one_line_weight_for_both_sides():
-    assert '_pat.setdefault("_lw36", 1.3 if _faint_major8 else (' in MSG
+    assert '_pat.setdefault("_lw36", 1.7 if _faint_major8 else (' in MSG
     assert '_lw8 = float(_pat["_lw36"])' in MSG
 
 
@@ -202,7 +202,7 @@ def test_the_retest_zone_is_drawn_only_for_the_zone_family():
 # rendered through analysis / ready / confirmed must land on the identical
 # x-window, y-window and panel. This is the law the three levers below serve.
 def test_the_future_strip_is_a_fraction_never_a_bar_count():
-    assert ("future = 45 if _is_spot else max(8, int(round(0.093 * float(count))))"
+    assert ("future = 45 if _is_spot else max(9, int(round(0.093 * float(count))))"
             in MSG)
     assert "future = 45 if _is_spot else (18 if _cfm73 else 16)" not in MSG
 

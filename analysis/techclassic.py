@@ -104,7 +104,7 @@ def _late_veto_enabled() -> bool:
 def tc_entry_check(*, broke: bool, closed_after_break: bool,
                    tohom_fired: bool = False, foreign_gates=(),
                    direction: str = "LONG", live=None, entry=None, tp1=None,
-                   break_age_bars=None, day=None):
+                   break_age_bars=None, day=None, candidate=None):
     """TECHCLASSIC's own entry law (§6.9), including a hard late-entry veto.
 
     A true first close (or a live TOHOM trigger) can confirm immediately, but
@@ -125,16 +125,50 @@ def tc_entry_check(*, broke: bool, closed_after_break: bool,
 
     # For the bar-close lane, the first-break stamp is authoritative. A later
     # rebase of the displayed plan must not reset its age to zero.
+    #
+    # ── PHASE 4 (handoff 2026-11-08 §3): the late veto is a SAFETY NET, and
+    # it may NEVER refuse a confirmation whose entry the EVENT MONITOR already
+    # observed in time. The user's complaint was precisely that a chain which
+    # DID reach its entry was vetoed afterwards («چرا باید ۵۰۰ دقیقه بعد تایید
+    # بده؟»). The veto only applies when the event was genuinely missed.
     if closed_after_break and break_age_bars is not None:
         try:
             if int(break_age_bars) > 2:
                 reason = f"STALE: first break close is {int(break_age_bars)} bars old"
-                if _late_veto_enabled():
+                _touch_seen = False
+                try:
+                    from analysis.event_monitor import touch_already_fired as _taf
+                    _touch_seen = bool(_taf(candidate)) if candidate is not None else False
+                except Exception:
+                    _touch_seen = False
+                if _late_veto_enabled() and not _touch_seen:
                     alarms.append(tc_alarm(reason + " — confirm refused"))
                     reasons.append(reason)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v
+                        _dt_v("techclassic_late_entry_veto", decision="REJECT",
+                               reason_code="STALE_BREAK_CLOSE",
+                               setup_code="TECHCLASSIC",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": False})
+                    except Exception:
+                        pass
                     return {"decision": "STALE", "alarms": alarms, "reasons": reasons}
-                alarms.append(tc_alarm(reason + " — annotated, entry proceeds"))
-                reasons.append(reason)
+                if _touch_seen:
+                    alarms.append(tc_alarm(reason + " — annotated (entry observed in time), entry proceeds"))
+                    reasons.append(reason)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v2
+                        _dt_v2("techclassic_late_entry_veto", decision="PASS",
+                               reason_code="TOUCH_OBSERVED_IN_TIME",
+                               setup_code="TECHCLASSIC",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": True})
+                    except Exception:
+                        pass
+                else:
+                    alarms.append(tc_alarm(reason + " — annotated, entry proceeds"))
+                    reasons.append(reason)
         except (TypeError, ValueError):
             pass
 
@@ -407,8 +441,21 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "stale-end", None)  # R4: must reach live
     try:
         _touches = sum(len(L.get("points") or []) for L in _lines)
+        # Preserve the established under-touched reason for shapes that do not
+        # even reach the three-pivot minimum. Once that minimum is met, enforce
+        # the stricter per-edge two-anchor contract (F05).
+        if _tc_fam(_t) in _TC_MULTI_EDGE and len(_lines) >= 2 and _touches < 3:
+            return (False, "under-touched", None)
+        _edge_anchor_counts = [len(L.get("points") or []) for L in _lines]
+        if any(n < 2 for n in _edge_anchor_counts):
+            return (False, "edge-insufficient-anchors", None)
+        for _line in _lines:
+            _x0, _x1 = int(_line.get("x0") or 0), int(_line.get("x1") or 0)
+            if _x0 < 0 or _x1 <= _x0:
+                return (False, "invalid-anchor-span", None)
     except Exception:
         _touches = 0
+        return (False, "invalid-anchor-data", None)
     # R99q19 (his 10-16: «چرا تکنوکلاسیک حتی یک پترن درست نمی‌ده .. ترندلاین‌های
     # ول از گذشته .. زوم اشتباه»): the anchor cap used to be a fixed 72 bars on
     # 1h / 48 on 4h, so a REAL 7-day falling wedge on 4 pivots died as
@@ -427,9 +474,7 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "ancient-anchor", None)  # R2: the long-trash law
     if _touches == 0 and (max(_x1s) - min(_x0s)) < 20:
         return (False, "empty-noise", None)  # R5
-    if _tc_fam(_t) in _TC_MULTI_EDGE and len(_lines) >= 2 and _touches < 3:
-        return (False, "under-touched", None)  # R99q v2: 2 lines, <3 pivots
-        # = a wedge drawn on noise (his ETC/TAO 15M «پترن غلطه»)
+
     if _tc_fam(_t) in _TC_MULTI_EDGE:
         if label_family and _tc_fam(_t) != str(label_family).upper():
             if len(_lines) == 1:
@@ -497,6 +542,13 @@ def tc_refine_geometry(candidate, bundle=None):
             pass
         md["render_patterns"] = _kept
         md["tc_pattern_span"] = max(_spans) if _spans else 0
+        try:
+            from database.repository_v7 import TF_MINUTES as _tf_minutes
+            _tfm = float(_tf_minutes.get(_tf) or 0)
+        except Exception:
+            _tfm = 0.0
+        md["tc_pattern_span_minutes"] = (
+            int(max(_spans) * _tfm) if _spans and _tfm > 0 else 0)
         # R99o context honesty (Viva 10-15, honesty-veto class): surviving
         # lines are TRIGGER-native (x-coords fit the trigger frame, not a 4H
         # one); the 4H was the dropped pattern's HTF story. Leaving it makes

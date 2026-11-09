@@ -1266,6 +1266,21 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
     trigger TF, plus higher-TF zones so a 15m setup knows it stands under a
     4h supply («اینجوری ستاپ اشتباه نمیکنه»)."""
     md = candidate.metadata
+    # Setup ownership is enforced at the rendering boundary, not merely
+    # declared in setup_engines.py. Only the active ALBROX setup owns S/D and
+    # HTF zones; PINWALL is retired and PINVAL/Spot/TC/TLBREAK remain zone-free.
+    try:
+        from analysis.setup_engines import setup_has_zones as _setup_has_zones
+        _zones_allowed = bool(_setup_has_zones(
+            str(getattr(candidate, "setup_code", "") or "").upper()))
+    except Exception as _zone_policy_exc:
+        # Fail closed for rendering: a missing policy must never leak foreign
+        # zones onto a setup chart. Pattern geometry is unaffected.
+        _zones_allowed = False
+        try:
+            print(f"zone ownership policy unavailable: {_zone_policy_exc}")
+        except Exception:
+            pass
     # Viva 09-20 time-axis law: the tool's origin timestamp is stamped ONCE,
     # at the moment the tool is drawn (the same 55-bar window the renderer
     # paints), and never re-stamped later — so every re-render puts the tool
@@ -1277,10 +1292,11 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
                 trigger_df["timestamp"].iloc[max(0, len(trigger_df) - 55)])
     except Exception:
         pass
-    md["render_zones"] = detect_zones(
+    md["render_zones"] = (detect_zones(
         trigger_df, getattr(candidate, "direction", ""),
         float(getattr(candidate, "entry_zone_bottom", 0) or 0),
         float(getattr(candidate, "entry_zone_top", 0) or 0))
+        if _zones_allowed else [])
     _log_axis = _chart_will_be_log(candidate, trigger_df)
     # R64 CANDLE-COUNT LAW: the render patterns are fitted on EXACTLY the
     # candles the chart shows (analysis.candle_counts) — chart ≡ trade window.
@@ -1450,7 +1466,7 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
     except Exception:
         md["render_htf_pattern"] = None
     # FLAG / FLAG-LIMIT: the flag's far edge IS a limit-entry zone
-    for _p in pats:
+    for _p in (pats if _zones_allowed else []):
         if _p.get("type") in ("FLAG_BULL", "FLAG_BEAR") and _p.get("lines"):
             _ln = _p["lines"][0]
             _xe = float(_ln.get("x1", 0))
@@ -1471,9 +1487,13 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         md["base_watch"] = base
         md["base_gate"] = base_gate(getattr(candidate, "direction", ""), base)
         gate_ladder(candidate, base)
-    if htf_df is not None and len(htf_df) > 45:
+    if _zones_allowed and htf_df is not None and len(htf_df) > 45:
         md["htf_zones"] = detect_zones(htf_df, getattr(candidate, "direction", ""),
                                        cap=3)
+    else:
+        # Clear stale boxes if this candidate is re-enriched after a setup
+        # change or a prior render pass.
+        md["htf_zones"] = []
     return candidate
 
 # ── base / continuation doctrine (Viva 09-16 night) ──────────────────────
