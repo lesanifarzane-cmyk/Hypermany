@@ -3037,8 +3037,13 @@ def monitor_candidates() -> Dict[str, int]:
                                  # whether the EVENT MONITOR already observed the
                                  # entry in time — otherwise the late veto would
                                  # refuse a timely confirmation.
-                                 candidate=candidate)
+                                 )
+                    # Only TECHCLASSIC and TLBREAK consume the candidate object
+                    # for their event-monitor stale-entry safety net. ALBROX and
+                    # PINVAL have strict keyword-only signatures; passing it to
+                    # them raises TypeError and silently skips their own engine.
                     if _code99 in {'TECHCLASSIC', 'TLBREAK'}:
+                        _kw99['candidate'] = candidate
                         _kw99['break_age_bars'] = _md99.get('fast_break_age_bars')
                     if _code99 == 'PINWALL':
                         _kw99['carried_by'] = (_md99.get('pinwall_carried_by')
