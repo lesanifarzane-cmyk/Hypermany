@@ -441,8 +441,11 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "stale-end", None)  # R4: must reach live
     try:
         _touches = sum(len(L.get("points") or []) for L in _lines)
-        # F05: every drawn edge must have its own two real anchors. A total
-        # touch count across two edges can hide a one-anchor/empty edge.
+        # Preserve the established under-touched reason for shapes that do not
+        # even reach the three-pivot minimum. Once that minimum is met, enforce
+        # the stricter per-edge two-anchor contract (F05).
+        if _tc_fam(_t) in _TC_MULTI_EDGE and len(_lines) >= 2 and _touches < 3:
+            return (False, "under-touched", None)
         _edge_anchor_counts = [len(L.get("points") or []) for L in _lines]
         if any(n < 2 for n in _edge_anchor_counts):
             return (False, "edge-insufficient-anchors", None)
@@ -471,9 +474,7 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "ancient-anchor", None)  # R2: the long-trash law
     if _touches == 0 and (max(_x1s) - min(_x0s)) < 20:
         return (False, "empty-noise", None)  # R5
-    if _tc_fam(_t) in _TC_MULTI_EDGE and len(_lines) >= 2 and _touches < 3:
-        return (False, "under-touched", None)  # R99q v2: 2 lines, <3 pivots
-        # = a wedge drawn on noise (his ETC/TAO 15M «پترن غلطه»)
+
     if _tc_fam(_t) in _TC_MULTI_EDGE:
         if label_family and _tc_fam(_t) != str(label_family).upper():
             if len(_lines) == 1:
