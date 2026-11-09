@@ -256,12 +256,15 @@ def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
     # Routing only here; fail-open keeps the shared candidate on any error.
     try:
         from analysis.techclassic import tc_refine_geometry as _tc99o
+        from analysis.tlbreak import tlbreak_refine_geometry as _tl99o
         from analysis.albrox import albrox_refine_geometry as _al99o
         for _c99o in candidates:
             try:
                 _s99o = str(getattr(_c99o, "setup_code", "") or "").upper()
                 if _s99o == "TECHCLASSIC":
                     _tc99o(_c99o, bundle)
+                elif _s99o == "TLBREAK":
+                    _tl99o(_c99o, bundle)
                 elif _s99o == "ALBROX":
                     _al99o(_c99o, bundle)
             except Exception as _e99o:
