@@ -1086,7 +1086,11 @@ def run_discovery_scan() -> Dict[str, int]:
     # market goes quiet again.
     try:
         from analysis.tiered_scan import mark_deep_result as _mark_deep
-        _good = int(stats.get("new", 0) or 0) + int(stats.get("detected", 0) or 0)
+        # Only genuinely NEW published setups justify the expensive
+        # 5-minute burst cadence. Raw detector hits include duplicates,
+        # rejected candidates and already-known patterns; counting them here
+        # kept the scanner in burst mode even when new=0 (e.g. detected=80).
+        _good = int(stats.get("new", 0) or 0)
         _mark_deep(_good)
         from analysis.tiered_scan import deep_minutes as _deep_min15
         print(f"  deep-cadence: good_finds={_good} interval_now={_deep_min15()}m")
