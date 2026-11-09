@@ -793,3 +793,57 @@ def test_phase6_own_engine_dispatch_only_passes_candidate_to_tc_and_tlbreak():
     src = inspect.getsource(main)
     assert "if _code99 in {'TECHCLASSIC', 'TLBREAK'}:" in src
     assert "_kw99['candidate'] = candidate" in src
+
+
+def test_phase6_tlbreak_refine_rejects_off_frame_and_unanchored_lines():
+    from analysis import tlbreak as TL
+    cand = _candidate(metadata={
+        "pattern_frame_bars": 100,
+        "render_patterns": [
+            {"type": "TRENDLINE", "lines": [
+                {"x0": -4, "x1": 40, "points": [{"price": 10}, {"price": 12}]}
+            ]},
+            {"type": "CHANNEL_ASCENDING", "lines": [
+                {"x0": 5, "x1": 80, "points": [{"price": 12}, {"price": 14}]},
+                {"x0": 6, "x1": 85, "points": [{"price": 9}]}
+            ]},
+        ],
+    }, setup_code="TLBREAK")
+    TL.tlbreak_refine_geometry(cand)
+    assert cand.metadata["tlbreak_refined"] is True
+    assert cand.metadata["render_patterns"] == []
+    assert len(cand.metadata["tlbreak_dropped_geometry"]) == 2
+
+
+def test_phase6_tlbreak_refine_keeps_valid_two_pivot_single_trendline():
+    from analysis import tlbreak as TL
+    cand = _candidate(metadata={
+        "pattern_frame_bars": 100,
+        "render_patterns": [
+            {"type": "TRENDLINE", "lines": [
+                {"x0": 10, "x1": 80, "points": [
+                    {"ts": "2026-01-01", "price": 10},
+                    {"ts": "2026-01-04", "price": 12},
+                ]}
+            ]}
+        ],
+    }, setup_code="TLBREAK")
+    TL.tlbreak_refine_geometry(cand)
+    assert len(cand.metadata["render_patterns"]) == 1
+    assert cand.metadata["tlbreak_pattern_span"] == 70
+
+
+def test_phase6_tlbreak_two_edge_pattern_requires_two_anchors_on_both_edges():
+    from analysis import tlbreak as TL
+    cand = _candidate(metadata={
+        "pattern_frame_bars": 100,
+        "render_patterns": [
+            {"type": "WEDGE_FALLING", "lines": [
+                {"x0": 10, "x1": 80, "points": [{"price": 10}, {"price": 12}]},
+                {"x0": 12, "x1": 82, "points": [{"price": 9}]},
+            ]}
+        ],
+    }, setup_code="TLBREAK")
+    TL.tlbreak_refine_geometry(cand)
+    assert cand.metadata["render_patterns"] == []
+    assert "EDGE_WITHOUT_TWO_ANCHORS" in cand.metadata["tlbreak_dropped_geometry"][0]
