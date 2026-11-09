@@ -2263,10 +2263,11 @@ def _encode_png(png_bytes: bytes) -> bytes:
     the current canvases: LIT 1h 579 KB → 174 KB, ZEC 3d spot 197 KB → 52 KB —
     a ~70 % byte cut with a mean |ΔL| of 0.33/255 (text and lines stay crisp,
     p99 6/255 only on anti-aliased edges). Same pixels, ~1/3 the upload. Set
-    VIVA_PNG_PALETTE=0 for the old encoder, VIVA_PNG_PALETTE_COLORS to tune.
+    Lossless RGB/RGBA PNG is the default. Palette quantization is opt-in only
+    (VIVA_PNG_PALETTE=1) because it alters anti-aliased chart pixels.
     """
     try:
-        if str(os.getenv("VIVA_PNG_PALETTE", "1") or "1").strip().lower() \
+        if str(os.getenv("VIVA_PNG_PALETTE", "0") or "0").strip().lower() \
                 in ("0", "false", "no", "off"):
             return png_bytes
         import io as _io
