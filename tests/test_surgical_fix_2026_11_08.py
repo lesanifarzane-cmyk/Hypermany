@@ -884,7 +884,8 @@ def test_phase6_setup_chart_count_uses_the_real_techclassic_function_name():
 
 def test_phase6_tlbreak_pattern_span_participates_in_own_chart_zoom():
     from bot import messages_v7 as M
-    cand = _candidate(metadata={"tlbreak_pattern_span": 180},
+    # 180 four-hour bars expressed in minutes (the chart helper's unit).
+    cand = _candidate(metadata={"tlbreak_pattern_span_minutes": 180 * 240},
                       setup_code="TLBREAK")
-    assert M._setup_pattern_span(cand) == 180
+    assert M._setup_pattern_span(cand) == 180 * 240
     assert M._setup_chart_count(cand, "4h", 100, _frame(220)) >= 180
