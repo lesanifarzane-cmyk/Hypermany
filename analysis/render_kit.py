@@ -1267,8 +1267,8 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
     4h supply («اینجوری ستاپ اشتباه نمیکنه»)."""
     md = candidate.metadata
     # Setup ownership is enforced at the rendering boundary, not merely
-    # declared in setup_engines.py. Only ALBROX/PINWALL may paint S/D and HTF
-    # zones; Spot, TLBREAK and TECHCLASSIC must remain zone-free.
+    # declared in setup_engines.py. Only the active ALBROX setup owns S/D and
+    # HTF zones; PINWALL is retired and PINVAL/Spot/TC/TLBREAK remain zone-free.
     try:
         from analysis.setup_engines import setup_has_zones as _setup_has_zones
         _zones_allowed = bool(_setup_has_zones(
