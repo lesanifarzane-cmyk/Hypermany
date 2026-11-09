@@ -441,8 +441,18 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "stale-end", None)  # R4: must reach live
     try:
         _touches = sum(len(L.get("points") or []) for L in _lines)
+        # F05: every drawn edge must have its own two real anchors. A total
+        # touch count across two edges can hide a one-anchor/empty edge.
+        _edge_anchor_counts = [len(L.get("points") or []) for L in _lines]
+        if any(n < 2 for n in _edge_anchor_counts):
+            return (False, "edge-insufficient-anchors", None)
+        for _line in _lines:
+            _x0, _x1 = int(_line.get("x0") or 0), int(_line.get("x1") or 0)
+            if _x0 < 0 or _x1 <= _x0:
+                return (False, "invalid-anchor-span", None)
     except Exception:
         _touches = 0
+        return (False, "invalid-anchor-data", None)
     # R99q19 (his 10-16: «چرا تکنوکلاسیک حتی یک پترن درست نمی‌ده .. ترندلاین‌های
     # ول از گذشته .. زوم اشتباه»): the anchor cap used to be a fixed 72 bars on
     # 1h / 48 on 4h, so a REAL 7-day falling wedge on 4 pivots died as
