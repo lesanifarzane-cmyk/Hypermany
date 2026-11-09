@@ -406,6 +406,13 @@ def tlbreak_refine_geometry(candidate, bundle=None):
              if isinstance(line, dict)] or [0]), reverse=True)
         md["render_patterns"] = kept
         md["tlbreak_pattern_span"] = max(spans) if spans else 0
+        try:
+            from database.repository_v7 import TF_MINUTES as _tf_minutes
+            _tfm = float(_tf_minutes.get(tf) or 0)
+        except Exception:
+            _tfm = 0.0
+        md["tlbreak_pattern_span_minutes"] = (
+            int(max(spans) * _tfm) if spans and _tfm > 0 else 0)
         md["tlbreak_dropped_geometry"] = dropped
         md["tlbreak_refined"] = True
         md["tlbreak_owned"] = True
