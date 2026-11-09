@@ -467,6 +467,8 @@ def test_phase3_setup_registry_declares_zone_policy_per_setup():
     """Zone policy is per setup: ALBROX/PINWALL yes, TECHCLASSIC/TLBREAK no."""
     from analysis.setup_engines import SETUP_ENGINES
     assert SETUP_ENGINES["ALBROX"]["zones"] is True
+    # PINVAL is the canonical engine behind the user-facing PINWALL setup.
+    assert SETUP_ENGINES["PINVAL"]["zones"] is True
     assert SETUP_ENGINES["TECHCLASSIC"]["zones"] is False
     assert SETUP_ENGINES["TLBREAK"]["zones"] is False
 
@@ -778,7 +780,7 @@ def test_phase6_renderer_enforces_registry_zone_ownership_for_all_zone_paths():
     from analysis import render_kit as RK
     assert SE.setup_has_zones("TECHCLASSIC") is False
     assert SE.setup_has_zones("TLBREAK") is False
-    assert SE.setup_has_zones("PINVAL") is False
+    assert SE.setup_has_zones("PINVAL") is True
     assert SE.setup_has_zones("ALBROX") is True
     src = inspect.getsource(RK.enrich_render)
     assert "_zones_allowed" in src
@@ -933,3 +935,14 @@ def test_deep_scan_burst_uses_new_publishes_not_raw_detector_hits():
     burst_call = source[start:end]
     assert '_good = int(stats.get("new", 0) or 0)' in burst_call
     assert 'stats.get("detected"' not in burst_call
+
+
+
+def test_spot_off_frame_anchor_fix_preserves_existing_pivot_markers():
+    """Fix line origins without restyling the previously approved chart."""
+    with open(os.path.join(ROOT, "analysis", "spot_pattern_engine.py"),
+              encoding="utf-8") as handle:
+        source = handle.read()
+    assert "if 0 <= _x0f73 < n:" in source
+    assert "for px, py in zip(x_pts, y_pts):" in source
+    assert "facecolor='#FDF49F'" in source
