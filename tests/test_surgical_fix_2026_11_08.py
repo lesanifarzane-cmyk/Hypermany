@@ -882,6 +882,38 @@ def test_phase6_setup_chart_count_uses_the_real_techclassic_function_name():
     assert M._SETUP_COUNT_FN["TLBREAK"] == ("analysis.tlbreak", "tlbreak_candles_for")
 
 
+
+def test_chart_render_failure_cleanup_closes_the_created_figure(monkeypatch):
+    from bot import messages_v7 as M
+
+    closed = []
+    monkeypatch.setattr(M.plt, "close", lambda fig: closed.append(fig))
+    sentinel = object()
+    M._close_chart_figure(sentinel)
+    M._close_chart_figure(None)
+    assert closed == [sentinel]
+
+
+def test_chart_render_lock_serializes_concurrent_renderers():
+    import threading
+    from bot import messages_v7 as M
+
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def worker():
+        with M._CHART_RENDER_LOCK:
+            entered.set()
+        finished.set()
+
+    with M._CHART_RENDER_LOCK:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert not entered.wait(0.05), "second render entered while first held the lock"
+    assert entered.wait(1.0)
+    assert finished.wait(1.0)
+    thread.join(timeout=1.0)
+
 def test_phase6_tlbreak_pattern_span_participates_in_own_chart_zoom():
     from bot import messages_v7 as M
     # 180 four-hour bars expressed in minutes (the chart helper's unit).
