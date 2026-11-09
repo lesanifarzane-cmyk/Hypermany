@@ -1904,6 +1904,21 @@ def _draw_visible_fvgs(ax, frame: pd.DataFrame, count: int) -> list:
 
 
 _CHART_CACHE: Dict[tuple, bytes] = {}
+# Matplotlib is process-global and not thread-safe. Scanner, bot and recheck
+# lanes can request charts concurrently; serialize the complete render to avoid
+# simultaneous large figures and unbounded transient RSS spikes.
+_CHART_RENDER_LOCK = threading.RLock()
+
+
+def _close_chart_figure(fig) -> None:
+    if fig is None:
+        return
+    try:
+        plt.close(fig)
+    except Exception:
+        pass
+
+
 
 
 # ── Viva 09-21 (round 12, second report): «وقتی حدود ۴۰ دقیقه اختلاف وجود داره …
@@ -3203,7 +3218,7 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
         return None
 
 
-def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False, preconfirm_tool: bool = False) -> Optional[bytes]:
+def _generate_chart_impl(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False, preconfirm_tool: bool = False) -> Optional[bytes]:
     # r61 CHART-DIET LAW (Viva 09-30: «چارت رو از اپلیکیشن فعلا حذف بکن ببینم
     # مصرف ریلوی پایینتر میاد»): one gate for every render in the product.
     # Off = every lane posts text-only; nothing upstream changes.
@@ -3333,6 +3348,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # both paths, identical values.
     ladder = (candidate.metadata or {}).get("target_ladder") or {}
     ladder_targets = list(ladder.get("targets") or [candidate.tp1, candidate.tp2])
+    fig = None
     try:
         # Preserve enough history for real channel / wedge / range geometry;
         # the blank future panel is added separately, never by sacrificing bars.
@@ -6964,11 +6980,22 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         _chart_cache_set(_ck, _png)
         return _png
     except Exception as exc:
+        # If any drawing/layout step fails after mplfinance created the Figure,
+        # release it here too. Previously only the success path closed it.
+        _close_chart_figure(fig)
         print(f"Chart generation error {candidate.signal_id}: {exc}")
         if str(os.getenv("VIVA_CHART_TRACEBACK", "") or "").strip() == "1":
             import traceback as _tb14
             _tb14.print_exc()
         return None
+
+
+def generate_chart(df: pd.DataFrame, candidate: SignalCandidate,
+                   confirmed: bool = False,
+                   preconfirm_tool: bool = False) -> Optional[bytes]:
+    """Serialize chart generation around Matplotlib's process-global state."""
+    with _CHART_RENDER_LOCK:
+        return _generate_chart_impl(df, candidate, confirmed, preconfirm_tool)
 
 
 def _viva_tlbreak_sections(candidate: SignalCandidate) -> str:
