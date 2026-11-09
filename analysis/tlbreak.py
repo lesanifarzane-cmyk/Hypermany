@@ -333,6 +333,98 @@ def tlbreak_trailing_check(*, entry, stop, live, direction="LONG", trail=None,
     return {"state": "HEALTHY", "alarms": alarms, "reasons": reasons}
 
 
+def tlbreak_refine_geometry(candidate, bundle=None):
+    """TLBREAK-owned geometry gate.
+
+    A single trendline is valid only with two real anchors. A named two-edge
+    family (wedge/channel/triangle/flag/pennant) must carry two independently
+    anchored edges. Coordinates must belong to the pattern frame; invalid
+    geometry is removed from the render list, never replaced by a synthetic
+    line. Entry/confirmation rules are deliberately untouched.
+    """
+    try:
+        md = getattr(candidate, "metadata", None)
+        if not isinstance(md, dict):
+            return candidate
+        pats = list(md.get("render_patterns") or [])
+        tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+        try:
+            frame_n = int(md.get("pattern_frame_bars") or 0)
+        except Exception:
+            frame_n = 0
+        if frame_n <= 0 and bundle is not None:
+            try:
+                frame = bundle.get(tf)
+                frame_n = len(frame) if frame is not None else 0
+            except Exception:
+                frame_n = 0
+
+        multi_families = ("WEDGE", "CHANNEL", "TRIANGLE", "FLAG", "PENNANT")
+        kept, dropped, spans = [], [], []
+        for pat in pats:
+            if not isinstance(pat, dict):
+                dropped.append("NOT_A_PATTERN")
+                continue
+            ptype = str(pat.get("type") or pat.get("name") or "").upper()
+            lines = [line for line in (pat.get("lines") or [])
+                     if isinstance(line, dict)]
+            if not lines:
+                dropped.append(f"{ptype or 'UNKNOWN'}:NO_LINES")
+                continue
+            family = ptype.split("_")[0]
+            is_multi = any(family.startswith(x) for x in multi_families)
+            if is_multi and len(lines) < 2:
+                dropped.append(f"{ptype}:MISSING_SECOND_EDGE")
+                continue
+            valid = True
+            local_spans = []
+            for line in lines:
+                try:
+                    x0, x1 = int(line.get("x0")), int(line.get("x1"))
+                    anchors = line.get("points") or []
+                    if (x0 < 0 or x1 <= x0 or len(anchors) < 2
+                            or (frame_n > 0 and x1 >= frame_n)):
+                        valid = False
+                        break
+                    local_spans.append(x1 - x0)
+                except Exception:
+                    valid = False
+                    break
+            if not valid:
+                dropped.append(f"{ptype}:INVALID_OR_OFF_FRAME_EDGE")
+                continue
+            if is_multi and len(lines) >= 2:
+                if any(len(line.get("points") or []) < 2 for line in lines):
+                    dropped.append(f"{ptype}:EDGE_WITHOUT_TWO_ANCHORS")
+                    continue
+            kept.append(dict(pat))
+            spans.extend(local_spans)
+
+        # Keep the freshest in-frame geometry first; never synthesize a line.
+        kept.sort(key=lambda pat: max(
+            [int(line.get("x1") or 0) for line in (pat.get("lines") or [])
+             if isinstance(line, dict)] or [0]), reverse=True)
+        md["render_patterns"] = kept
+        md["tlbreak_pattern_span"] = max(spans) if spans else 0
+        md["tlbreak_dropped_geometry"] = dropped
+        md["tlbreak_refined"] = True
+        md["tlbreak_owned"] = True
+        # The law stamp is descriptive; it does not veto or alter the entry.
+        try:
+            from analysis.pattern_law import engine_stamp
+            frame = bundle.get(tf) if bundle is not None and tf else None
+            engine_stamp(md, frame, "TLBREAK")
+        except Exception as exc:
+            print(f"TLBREAK engine stamp warning: {exc}")
+        return candidate
+    except Exception as exc:
+        try:
+            print(f"[TLBREAK-REFINE] fail-open: {exc}")
+        except Exception:
+            pass
+        return candidate
+
+
 def tlbreak_tohom_fired(candidate, lower_closed_df=None, **kw):
     try:
         from analysis.tohom import evaluate_tohom_confirmation as _ev
