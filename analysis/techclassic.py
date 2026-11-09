@@ -541,6 +541,13 @@ def tc_refine_geometry(candidate, bundle=None):
             pass
         md["render_patterns"] = _kept
         md["tc_pattern_span"] = max(_spans) if _spans else 0
+        try:
+            from database.repository_v7 import TF_MINUTES as _tf_minutes
+            _tfm = float(_tf_minutes.get(_tf) or 0)
+        except Exception:
+            _tfm = 0.0
+        md["tc_pattern_span_minutes"] = (
+            int(max(_spans) * _tfm) if _spans and _tfm > 0 else 0)
         # R99o context honesty (Viva 10-15, honesty-veto class): surviving
         # lines are TRIGGER-native (x-coords fit the trigger frame, not a 4H
         # one); the 4H was the dropped pattern's HTF story. Leaving it makes
