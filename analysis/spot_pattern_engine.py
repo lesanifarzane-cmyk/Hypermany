@@ -343,7 +343,17 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _eng73 = _spot_engine_line_frame(line_info, start_idx)
             if _eng73 is not None:
                 slope_l, ic_l, _x0f73 = _eng73
-                x_start = max(0, min([_x0f73] + x_pts)) if x_pts else max(0, _x0f73)
+                # Never clamp an off-frame engine anchor to x=0: that paints
+                # a trendline as if it originated at the chart border. If the
+                # true origin is outside the visible frame, begin only at the
+                # earliest real pivot that is actually visible; otherwise
+                # reject the line rather than inventing an edge anchor.
+                if 0 <= _x0f73 < n:
+                    x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
+                elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
+                    x_start = min(x_pts)
+                else:
+                    continue
             elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
                 # Legacy metadata without fit keys: fit in log10 space.
                 log_ys = np.log10(np.clip(y_pts, 1e-12, None))
@@ -367,9 +377,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
-            # Scatter pivot touch points
-            for px, py in zip(x_pts, y_pts):
-                ax.scatter(px, py, s=36, facecolor='#FDF49F', edgecolor='#1F2328', linewidth=1.3, zorder=6)
+            # Pivot points are geometry evidence, not chart decoration.
+            # Keep anchors internal; do not paint dots over the user's candles.
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
