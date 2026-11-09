@@ -260,8 +260,43 @@ curl -sS -H "Authorization: Bearer $RAILWAY_TOKEN" \
 | دیپلوی فعلی | `main` @ `bfc5e09` (همان SHA پروداکشن) |
 | **پروداکشن** | ✅ **دست‌نخورده** — deployment `cdf90357`، SHA `bfc5e09`، همان زمان |
 
-### ⚠️ نکتهٔ باقی‌مانده
-سندباکس در حال حاضر `main` را اجرا می‌کند (SHA `bfc5e09`) چون شاخهٔ `test/surgical-fix-2026-11-08` هنوز **push نشده** است. به محض push، تریگر خودکار آن را می‌گیرد. یا با `sb.sh deploy-sandbox <sha>` روی هر commit دلخواه دیپلوی می‌کنید.
+### ⚠️ وضعیت نهایی — هر دو مشکل حل شد
+
+**۱) مشکل «تغییر معلق ۱۸۵ موردی» → حل شد.**
+علت: `environmentCreate` با `sourceEnvironmentId: production` یک **کلون** ساخت که با
+پیام «New environment based on production» روی **شناسهٔ سرویس پروداکشن** (`75094eb7-…`)
+stage شده بود — یعنی ۸۵ تغییر که همه به سرویس Production اشاره می‌کردند.
+
+راه‌حل: پچ را با `environmentStageChanges` با کانفیگ پاک **باز-key** شد
+(روی `dea345cd-…` = سرویس سندباکس) و شاخهٔ منبع به شاخهٔ تست تغییر کرد.
+
+| | قبل | بعد |
+|---|---|---|
+| تغییرات ارجاع‌دهنده به **سرویس Production** | **۸۵** | **۰** ✅ |
+| تغییرات ارجاع‌دهنده به **سرویس Sandbox** | ۰ | ۷۴ ✅ |
+
+**۲) مشکل «شاخه روی GitHub نیست (404)» → حل شد.**
+شاخهٔ `test/surgical-fix-2026-11-08` به GitHub push شد ⇒ **HTTP 200** (کنترل‌شده).
+
+| | مقدار |
+|---|---|
+| کامیت جدید | **`f24d368cc42da35c462c281a9fc63b5631680f98`** |
+| Auto-deploy | ✅ خودکار اجرا شد (BUILDING → SUCCESS) |
+| `boot_sha` روی `/health` | **`f24d368cc42d`** ✅ |
+
+**۳) پروداکشن دست‌نخورده (اثبات):**
+
+| | Production | Sandbox |
+|---|---|---|
+| Deployment | `SUCCESS` | `SUCCESS` |
+| SHA | `bfc5e09` (**تغییری نکرد**) | `f24d368` ✅ کد جدید |
+| Branch | `main` | `test/surgical-fix-2026-11-08` |
+| زمان | `2026-11-07T20:48:21Z` (همان) | `2026-11-09T01:28:00Z` |
+| Pending ops | **۰** | ۱ (۷۴ تغییر ← فقط سندباکس) |
+
+**۴) ایمنی در حال اجرا تأیید شد** (از متغیرهای زندهٔ سندباکس):
+`CHAT_ID*` (۹ کلید) = `0` · `TELEGRAM_ENABLED=false` · `SEND_ENABLED=false` ·
+`DRY_RUN=1` · `VIVA_SANDBOX_READONLY=1` · `VIVA_SANDBOX_NO_TRADES=1`
 
 ---
 
