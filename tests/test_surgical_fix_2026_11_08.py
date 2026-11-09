@@ -921,3 +921,15 @@ def test_phase6_tlbreak_pattern_span_participates_in_own_chart_zoom():
                       setup_code="TLBREAK")
     assert M._setup_pattern_span(cand) == 180 * 240
     assert M._setup_chart_count(cand, "4h", 100, _frame(220)) >= 180
+
+
+
+def test_deep_scan_burst_uses_new_publishes_not_raw_detector_hits():
+    """Raw detections include duplicates/rejections and must not force 5m scans."""
+    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as handle:
+        source = handle.read()
+    start = source.index("from analysis.tiered_scan import mark_deep_result")
+    end = source.index("from analysis.tiered_scan import deep_minutes", start)
+    burst_call = source[start:end]
+    assert '_good = int(stats.get("new", 0) or 0)' in burst_call
+    assert 'stats.get("detected"' not in burst_call
