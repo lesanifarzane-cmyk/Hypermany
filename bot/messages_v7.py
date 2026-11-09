@@ -7,6 +7,7 @@ import json
 import re
 import os
 import threading
+from functools import wraps
 import time
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone
@@ -1919,6 +1920,14 @@ def _close_chart_figure(fig) -> None:
         pass
 
 
+def _serialized_chart_render(fn):
+    """Serialize Matplotlib's process-global state without hiding source."""
+    @wraps(fn)
+    def _wrapped(*args, **kwargs):
+        with _CHART_RENDER_LOCK:
+            return fn(*args, **kwargs)
+    return _wrapped
+
 
 
 # ── Viva 09-21 (round 12, second report): «وقتی حدود ۴۰ دقیقه اختلاف وجود داره …
@@ -3218,7 +3227,8 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
         return None
 
 
-def _generate_chart_impl(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False, preconfirm_tool: bool = False) -> Optional[bytes]:
+@_serialized_chart_render
+def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False, preconfirm_tool: bool = False) -> Optional[bytes]:
     # r61 CHART-DIET LAW (Viva 09-30: «چارت رو از اپلیکیشن فعلا حذف بکن ببینم
     # مصرف ریلوی پایینتر میاد»): one gate for every render in the product.
     # Off = every lane posts text-only; nothing upstream changes.
@@ -6988,14 +6998,6 @@ def _generate_chart_impl(df: pd.DataFrame, candidate: SignalCandidate, confirmed
             import traceback as _tb14
             _tb14.print_exc()
         return None
-
-
-def generate_chart(df: pd.DataFrame, candidate: SignalCandidate,
-                   confirmed: bool = False,
-                   preconfirm_tool: bool = False) -> Optional[bytes]:
-    """Serialize chart generation around Matplotlib's process-global state."""
-    with _CHART_RENDER_LOCK:
-        return _generate_chart_impl(df, candidate, confirmed, preconfirm_tool)
 
 
 def _viva_tlbreak_sections(candidate: SignalCandidate) -> str:
