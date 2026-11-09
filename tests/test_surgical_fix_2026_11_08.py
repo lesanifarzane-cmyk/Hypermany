@@ -727,3 +727,69 @@ def test_phase5_confirmed_snapshot_stays_separate():
     assert isinstance(cand.metadata.get("confirmed_snapshot"), dict)
     assert cand.metadata["confirmed_snapshot"]["entry"] == 100.0
     assert cand.metadata["alert_snapshot"].get("entry") is None
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Phase 6 — TECHCLASSIC / TLBREAK own-law regression coverage
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_phase6_tc_and_tlbreak_keep_their_own_entry_state_machine():
+    from analysis import techclassic as TC, tlbreak as TL
+    for engine in (TC.tc_entry_check, TL.tlbreak_entry_check):
+        assert engine(broke=False, closed_after_break=False)["decision"] == "WAIT"
+        assert engine(broke=True, closed_after_break=False)["decision"] == "WAIT"
+        assert engine(broke=True, closed_after_break=True)["decision"] == "CONFIRM"
+
+
+def test_phase6_tc_and_tlbreak_foreign_setup_vetoes_are_alarm_only():
+    from analysis import techclassic as TC, tlbreak as TL
+    for engine in (TC.tc_entry_check, TL.tlbreak_entry_check):
+        result = engine(broke=True, closed_after_break=True,
+                        foreign_gates=("pinwall_zone_veto",))
+        assert result["decision"] == "CONFIRM"
+        assert result["alarms"], "foreign veto must be reported, not applied"
+
+
+def test_phase6_tc_and_tlbreak_trailing_stop_is_terminal():
+    from analysis import techclassic as TC, tlbreak as TL
+    for engine in (TC.tc_trailing_check, TL.tlbreak_trailing_check):
+        result = engine(entry=100.0, stop=95.0, live=94.0, direction="LONG")
+        assert result["state"] == "STOPPED"
+        assert result["alarms"]
+
+
+def test_phase6_tc_and_tlbreak_keep_setup_specific_candle_floor():
+    from analysis import techclassic as TC, tlbreak as TL
+    assert TC.tc_candles_for("4h", 0, "TRENDLINE") >= 120
+    assert TL.tlbreak_candles_for("4h", 0, "TRENDLINE") >= 120
+
+
+def test_phase6_tlbreak_never_draws_zones_but_tc_can_draw_non_gating_zones():
+    from analysis import tlbreak as TL, techclassic as TC
+    pivots = {"highs": [(10, 110.0), (20, 112.0)],
+              "lows": [(11, 90.0), (21, 92.0)]}
+    assert TL.tlbreak_zones_from_pivots(pivots, "LONG") == []
+    assert len(TC.tc_zones_from_pivots(pivots, "LONG")) == 2
+
+
+def test_phase6_renderer_enforces_registry_zone_ownership_for_all_zone_paths():
+    import inspect
+    from analysis import setup_engines as SE
+    from analysis import render_kit as RK
+    assert SE.setup_has_zones("TECHCLASSIC") is False
+    assert SE.setup_has_zones("TLBREAK") is False
+    assert SE.setup_has_zones("PINVAL") is False
+    assert SE.setup_has_zones("ALBROX") is True
+    src = inspect.getsource(RK.enrich_render)
+    assert "_zones_allowed" in src
+    assert "if _zones_allowed else []" in src
+    assert "pats if _zones_allowed else []" in src
+    assert "if _zones_allowed and htf_df" in src
+
+
+def test_phase6_own_engine_dispatch_only_passes_candidate_to_tc_and_tlbreak():
+    import inspect
+    import main
+    src = inspect.getsource(main)
+    assert "if _code99 in {'TECHCLASSIC', 'TLBREAK'}:" in src
+    assert "_kw99['candidate'] = candidate" in src
