@@ -1772,8 +1772,33 @@ def build_spot_alert_candidate(item: dict):
                 meta["law_slug"] = _slug24
                 meta["pattern_ref"] = _rfa24(_slug24)
                 meta["pattern_label_fa"] = _lfa24(_slug24)
+                # ── F06 (handoff 2026-11-08): candidate-specific pattern
+                # identity. The instance/lineage this alert is ABOUT must be
+                # stamped on the candidate itself — `engine_stamp` must never
+                # resolve a DIFFERENT pattern just because it is nearer the
+                # break. The SPOT alert's lineage is its own pattern id.
+                _pid24 = str(_first24.get("pid") or "")
+                if _pid24:
+                    meta["pattern_instance_id"] = _pid24
+                    meta["pattern_lineage_key"] = _pid24
+                    meta["selected_pattern_slug"] = _slug24
     except Exception as _e24s:
         print(f"spot law stamp warning: {_e24s}")
+    # ── Phase 1 (handoff §9 مرحله ۱): structured decision trace — the SPOT
+    # candidate is CREATED here; its geometry is validated by the caller.
+    try:
+        from analysis.decision_trace import trace_candidate as _dt_c
+        _dt_c(None, "candidate_created", decision="ACCEPT",
+              reason_code="SPOT_ALERT_STAGE:" + stage,
+              gate_name="spot_alert_builder",
+              setup_code=SPOT_SETUP_CODE,
+              symbol=str(item.get("symbol") or ""),
+              trigger_tf=tf,
+              pattern_instance_id=str(meta.get("pattern_instance_id") or ""),
+              input_values={"stage": stage, "pattern": kind,
+                            "has_geometry": bool(item.get("pattern_commands"))})
+    except Exception:
+        pass
     return SignalCandidate(
         signal_id=(f"viva-spotalert-{str(item.get('symbol') or '').upper()}-"
                    f"{tf}-{stage}-{str(item.get('bar_ts') or '')[:13].replace(' ', 'T')}"),

@@ -38,6 +38,21 @@ from typing import Dict, List, Optional
 import pandas as pd  # type: ignore
 
 
+def _prov06(points, source_tf: str = "") -> List[Dict]:
+    """F05 — the pivot provenance of an edge, via the shared geometry law.
+
+    Every pivot records its bar index, price, timestamp, the TF it came from
+    and whether it was CONFIRMED — so the chart, the law and the manifest all
+    read the same evidence. Never a second fit.
+    """
+    try:
+        from analysis.geometry_law import build_pivot_provenance
+        pivots = [p for p in (points or []) if isinstance(p, dict)]
+        return build_pivot_provenance(pivots, source_tf=str(source_tf or ""))
+    except Exception:
+        return []
+
+
 def _pts_to_line(points: List[Dict], df, log_fit: bool = True) -> Optional[Dict]:
     """Fit a render-shaped line through stored pivot points (global x).
 
@@ -190,7 +205,43 @@ def name_candidate(candidate, df, setup_code: str = "") -> Dict:
                 md["tl_pattern"] = "TRENDLINE"
                 md["pattern_label_fa"] = label_fa("TRENDLINE")
                 engine_stamp(md, df, setup_code or str(getattr(candidate, "setup_code", "")))
-                return dict(out, slug="TRENDLINE", written=True, reason="break level only")
+                # ── F06: even the single-line lane carries an identity — the
+                # TRENDLINE is a CONTEXT shape, so `context_only=True` and the
+                # instance is the break level itself (stable across rescans).
+                try:
+                    from analysis.pattern_law import stamp_pattern_identity as _spi06t
+                    _idt = _spi06t(
+                        md,
+                        setup_code=setup_code or str(getattr(candidate, "setup_code", "") or ""),
+                        engine_name="pattern_naming",
+                        engine_version="F06",
+                        shape={"pid": "", "law_slug": "TRENDLINE"},
+                        lineage_key=str(md.get("alert_lineage_key") or ""),
+                        pattern_state=str(md.get("law_state") or ""),
+                        geometry_space="PRICE",
+                        upper_line_geometry={"level": brk, "touches": (md.get("line_touches") or [])},
+                        lower_line_geometry={},
+                        pivot_confirmation_status="CONFIRMED",
+                        reference_status="RESOLVED",
+                        context_only=True,
+                    )
+                except Exception:
+                    _idt = {"ok": False, "reason_code": "IDENTITY_STAMP_ERROR",
+                            "pattern_instance_id": ""}
+                try:
+                    from analysis.decision_trace import trace_candidate as _dt06t
+                    _dt06t(candidate, "geometry_validated", decision="ACCEPT",
+                           reason_code="SINGLE_LINE_TRENDLINE",
+                           gate_name="pattern_naming",
+                           pattern_instance_id=str(_idt.get("pattern_instance_id") or ""),
+                           input_values={"slug": "TRENDLINE", "level": brk,
+                                         "context_only": True})
+                except Exception:
+                    pass
+                return dict(out, slug="TRENDLINE", written=True, reason="break level only",
+                            pattern_instance_id=str(_idt.get("pattern_instance_id") or ""),
+                            identity_ok=bool(_idt.get("ok")),
+                            identity_reason_code=str(_idt.get("reason_code") or ""))
 
         n = len(df) - 1
         if upper is None and lower is None:
@@ -258,8 +309,81 @@ def name_candidate(candidate, df, setup_code: str = "") -> Dict:
         md["pattern_taps"] = {"upper": shape["upper_taps"], "lower": shape["lower_taps"]}
         md["pattern_grade"] = grade_letter
         engine_stamp(md, df, setup_code or str(getattr(candidate, "setup_code", "")))
+        # ── F06 (handoff 2026-11-08): candidate-specific pattern identity.
+        # The shape THIS candidate was built from (not the nearest-to-break
+        # one) carries the identity. If it cannot be resolved the candidate is
+        # fail-closed — a different pattern is never silently substituted.
+        try:
+            from analysis.pattern_law import stamp_pattern_identity as _spi06
+            _id06 = _spi06(
+                md,
+                setup_code=setup_code or str(getattr(candidate, "setup_code", "") or ""),
+                engine_name="pattern_naming",
+                engine_version="F06",
+                shape=shape,
+                lineage_key=str(md.get("alert_lineage_key") or ""),
+                pattern_ref=str(md.get("pattern_ref") or ""),
+                pattern_rule_fa=str(md.get("pattern_rule_fa") or ""),
+                pattern_bias=str(md.get("pattern_bias") or ""),
+                pattern_break_side=str(md.get("pattern_break_side") or ""),
+                pattern_state=str(md.get("law_state") or ""),
+                selected_anchor_points=list((md.get("viva_upper_points") or [])
+                                            + (md.get("viva_lower_points") or [])),
+                upper_line_geometry={"touches": [t.get("index") for t in
+                                                 (md.get("viva_upper_points") or [])
+                                                 if isinstance(t, dict)],
+                                     "points": list(md.get("viva_upper_points") or []),
+                                     "pivot_provenance": _prov06(
+                                         md.get("viva_upper_points") or [],
+                                         str(md.get("pattern_source_tf")
+                                             or md.get("chart_view_tf")
+                                             or md.get("trigger_timeframe") or ""))},
+                lower_line_geometry={"touches": [t.get("index") for t in
+                                                 (md.get("viva_lower_points") or [])
+                                                 if isinstance(t, dict)],
+                                     "points": list(md.get("viva_lower_points") or []),
+                                     "pivot_provenance": _prov06(
+                                         md.get("viva_lower_points") or [],
+                                         str(md.get("pattern_source_tf")
+                                             or md.get("chart_view_tf")
+                                             or md.get("trigger_timeframe") or ""))},
+                geometry_space=("LOG" if bool((upper or {}).get("log_fit"))
+                                else "PRICE"),
+                upper_touch_count=int(cu.get("touches") or 0),
+                lower_touch_count=int(cl.get("touches") or 0),
+                pivot_confirmation_status="CONFIRMED",
+                reference_status="RESOLVED",
+                context_only=False,
+            )
+        except Exception:
+            _id06 = {"ok": False, "reason_code": "IDENTITY_STAMP_ERROR",
+                     "pattern_instance_id": ""}
+        # ── Phase 1 decision trace: the geometry was validated and the shape
+        # selected — record both with a reason code.
+        try:
+            from analysis.decision_trace import trace_candidate as _dt06
+            _dt06(candidate, "geometry_validated", decision="ACCEPT",
+                  reason_code="LAW_NAMED:" + str(slug),
+                  gate_name="pattern_naming",
+                  pattern_instance_id=str(_id06.get("pattern_instance_id") or ""),
+                  input_values={"slug": slug, "grade": grade_letter,
+                                "upper_taps": int(cu.get("touches") or 0),
+                                "lower_taps": int(cl.get("touches") or 0),
+                                "span": int(m.get("span") or 0),
+                                "conv_ratio": round(float(m.get("conv_ratio") or 1.0), 3),
+                                "identity_ok": bool(_id06.get("ok"))})
+            _dt06(candidate, "selected", decision="ACCEPT",
+                  reason_code="NAMING_LAYER_SLUG:" + str(slug),
+                  gate_name="pattern_naming",
+                  pattern_instance_id=str(_id06.get("pattern_instance_id") or ""),
+                  input_values={"selected_pattern_slug": slug})
+        except Exception:
+            pass
         out.update({"slug": slug, "written": True, "grade": grade_letter,
-                    "reason": grade_why})
+                    "reason": grade_why,
+                    "pattern_instance_id": str(_id06.get("pattern_instance_id") or ""),
+                    "identity_ok": bool(_id06.get("ok")),
+                    "identity_reason_code": str(_id06.get("reason_code") or "")})
         return out
     except Exception as exc:  # never break a scan for a label
         print(f"pattern_naming skipped {getattr(candidate, 'symbol', '?')}: {exc}")

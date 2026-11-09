@@ -167,7 +167,8 @@ def tlbreak_zones_from_pivots(pivots, direction="LONG"):
 def tlbreak_entry_check(*, broke: bool, closed_after_break: bool,
                         tohom_fired: bool = False, side: str = None,
                         direction: str = "LONG", live=None, entry=None, tp1=None,
-                        break_age_bars=None, foreign_gates=(), day=None):
+                        break_age_bars=None, foreign_gates=(), day=None,
+                        candidate=None):
     alarms, reasons = [], []
     for _g in (foreign_gates or ()):
         if _foreign_gate_hit(_g):
@@ -181,6 +182,11 @@ def tlbreak_entry_check(*, broke: bool, closed_after_break: bool,
         return {"decision": "WAIT", "alarms": alarms, "reasons": reasons}
     # The fresh close is the entry event; a historical close cannot be
     # re-labeled as a current TLBREAK confirmation after the tape has advanced.
+    #
+    # ── PHASE 4 (handoff 2026-11-08 §3): the late veto is a SAFETY NET and may
+    # NEVER refuse a confirmation whose entry the EVENT MONITOR already observed
+    # in time («چرا باید ۵۰۰ دقیقه بعد تایید بده؟»). It applies only when the
+    # event was genuinely missed.
     if closed_after_break and break_age_bars is not None:
         try:
             if int(break_age_bars) > 2:
@@ -191,11 +197,39 @@ def tlbreak_entry_check(*, broke: bool, closed_after_break: bool,
                         "1", "true", "yes", "on")
                 except Exception:
                     _veto = False
-                if _veto:
+                _touch_seen = False
+                try:
+                    from analysis.event_monitor import touch_already_fired as _taf
+                    _touch_seen = bool(_taf(candidate)) if candidate is not None else False
+                except Exception:
+                    _touch_seen = False
+                if _veto and not _touch_seen:
                     alarms.append(tlbreak_alarm(_stale + " -- confirm REFUSED"))
                     reasons.append(_stale)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v
+                        _dt_v("tlbreak_late_entry_veto", decision="REJECT",
+                               reason_code="STALE_BREAK_CLOSE",
+                               setup_code="TLBREAK",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": False})
+                    except Exception:
+                        pass
                     return {"decision": "STALE", "alarms": alarms, "reasons": reasons}
-                alarms.append(tlbreak_alarm(_stale + " -- annotated, entry proceeds"))
+                if _touch_seen:
+                    alarms.append(tlbreak_alarm(_stale + " -- annotated (entry observed in time), entry proceeds"))
+                    reasons.append(_stale)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v2
+                        _dt_v2("tlbreak_late_entry_veto", decision="PASS",
+                               reason_code="TOUCH_OBSERVED_IN_TIME",
+                               setup_code="TLBREAK",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": True})
+                    except Exception:
+                        pass
+                else:
+                    alarms.append(tlbreak_alarm(_stale + " -- annotated, entry proceeds"))
                 reasons.append(_stale)
         except (TypeError, ValueError):
             pass

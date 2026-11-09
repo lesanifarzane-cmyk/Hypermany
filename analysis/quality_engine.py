@@ -464,6 +464,49 @@ def freeze_confirmed_snapshot(candidate) -> dict:
     return snap
 
 
+def freeze_alert_snapshot(candidate) -> dict:
+    """PHASE 5 (handoff §4) — THE ALERT/ARMED SNAPSHOT.
+
+    دو اسنپ‌شاتِ جدا (قانون کاربر: «هندسه/پترن/زوم نسبی ثابت؛ قیمت و کندل
+    زنده؛ قاب تا آخرین کندل می‌آید»):
+
+      * **Alert/Armed snapshot** (اینجا): از لحظهٔ هشدار، pattern instance،
+        TF، pivot anchors و هندسهٔ انتخابی ثابت می‌مانند. این اسنپ‌شات از
+        لحظهٔ هشدار تا ابد نگه داشته می‌شود و با اسنپ‌شاتِ تأیید فرق دارد.
+      * **Confirmed trade snapshot** (`freeze_confirmed_snapshot`): در لحظهٔ
+        تأیید، entry/SL/TP و نردبان هدف تثبیت می‌شوند.
+
+    این تابع **هیچ رفتاری را عوض نمی‌کند**؛ فقط مدرکِ «هندسهٔ هشدار» را ثبت
+    می‌کند تا render و audit بتوانند ثابت‌بودنِ آن را اثبات کنند.
+    """
+    md = candidate.metadata if getattr(candidate, "metadata", None) is not None else {}
+    if isinstance(md.get("alert_snapshot"), dict):
+        return md["alert_snapshot"]
+    snap: dict = {}
+    try:
+        for key in ("pattern_instance_id", "pattern_lineage_key",
+                    "selected_pattern_slug", "pattern_type", "tl_pattern",
+                    "setup_code", "trigger_timeframe", "chart_view_tf",
+                    "pattern_frame_bars", "pattern_frame_offset",
+                    "selected_anchor_points", "upper_line_geometry",
+                    "lower_line_geometry", "geometry_space",
+                    "upper_touch_count", "lower_touch_count",
+                    "pivot_confirmation_status"):
+            if key in md:
+                snap[key] = md[key]
+        snap["setup_code"] = str(getattr(candidate, "setup_code", "") or
+                                 snap.get("setup_code") or "")
+        snap["trigger_timeframe"] = str(getattr(candidate, "trigger_timeframe", "") or
+                                        snap.get("trigger_timeframe") or "")
+        snap["symbol"] = str(getattr(candidate, "symbol", "") or "")
+        snap["signal_id"] = str(getattr(candidate, "signal_id", "") or "")
+        snap["frozen_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        md["alert_snapshot"] = snap
+    except Exception:
+        pass
+    return snap
+
+
 def apply_confirmed_snapshot(candidate) -> bool:
     """Re-impose the frozen decision after any absorb/update. True when applied."""
     md = candidate.metadata or {}
@@ -504,6 +547,11 @@ def enforce_confirmed_snapshot(candidate) -> str:
     status = str(getattr(candidate, "status", "") or "").upper()
     md = candidate.metadata or {}
     has_snap = isinstance(md.get("confirmed_snapshot"), dict)
+    # ── PHASE 5: the ALERT snapshot is frozen the first time the chain is
+    # seen (whatever its status), so the geometry that produced the alert is
+    # provably the same geometry the chart draws later.
+    if not isinstance(md.get("alert_snapshot"), dict):
+        freeze_alert_snapshot(candidate)
     if status == "CONFIRMED" and not has_snap:
         freeze_confirmed_snapshot(candidate)
         return "frozen"
@@ -688,6 +736,19 @@ def evaluate_confirmation(
     """
     def reject(code: str, message: str) -> Tuple[bool, SignalCandidate, str]:
         candidate.metadata["last_reject_code"] = code
+        # ── Phase 1 (handoff §9 مرحله ۱): «هیچ reject بدون reason code مجاز
+        # نیست». The structured trace makes every rejection observable with the
+        # mandatory fields (gate_name, decision, reason_code, timestamp,
+        # setup_code, symbol, trigger_tf, pattern_instance_id). It is
+        # observation only — it never changes the decision.
+        try:
+            from analysis.decision_trace import trace_candidate as _dt_rej
+            _dt_rej(candidate, "rejected", decision="REJECT",
+                    reason_code=str(code or "UNSPECIFIED_REJECT"),
+                    gate_name="evaluate_confirmation",
+                    input_values={"message": str(message)[:160]})
+        except Exception:
+            pass
         # ── R99q40a: the log must answer «چرا هشدار نمیاد» without a DB autopsy.
         # One compact line carries the numbers every gate judges.
         try:
@@ -2268,6 +2329,20 @@ def evaluate_confirmation(
     except Exception as _gt38:
         candidate.metadata.setdefault("signal_tier", "")
         candidate.metadata["signal_tier_error"] = str(_gt38)[:120]
+    # ── Phase 1 (handoff §9 مرحله ۱): the CONFIRMED step of the lifecycle is
+    # traced with its reason code, so the chain `armed → touch → break_close →
+    # confirmed` is observable end-to-end.
+    try:
+        from analysis.decision_trace import trace_candidate as _dt_cnf
+        _dt_cnf(candidate, "confirmed", decision="ACCEPT",
+                reason_code="CONFIRMED_FIRST_VALID_CLOSE",
+                gate_name="evaluate_confirmation",
+                input_values={"confirmed_at": candidate.confirmed_at,
+                              "signal_tier": str(candidate.metadata.get("signal_tier") or ""),
+                              "direction": str(candidate.direction or ""),
+                              "tf": str(candidate.trigger_timeframe or "")})
+    except Exception:
+        pass
     return True, candidate, "تأیید ورود با کندل بسته‌شده صادر شد."
 
 

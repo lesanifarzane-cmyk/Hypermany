@@ -104,7 +104,7 @@ def _late_veto_enabled() -> bool:
 def tc_entry_check(*, broke: bool, closed_after_break: bool,
                    tohom_fired: bool = False, foreign_gates=(),
                    direction: str = "LONG", live=None, entry=None, tp1=None,
-                   break_age_bars=None, day=None):
+                   break_age_bars=None, day=None, candidate=None):
     """TECHCLASSIC's own entry law (§6.9), including a hard late-entry veto.
 
     A true first close (or a live TOHOM trigger) can confirm immediately, but
@@ -125,16 +125,50 @@ def tc_entry_check(*, broke: bool, closed_after_break: bool,
 
     # For the bar-close lane, the first-break stamp is authoritative. A later
     # rebase of the displayed plan must not reset its age to zero.
+    #
+    # ── PHASE 4 (handoff 2026-11-08 §3): the late veto is a SAFETY NET, and
+    # it may NEVER refuse a confirmation whose entry the EVENT MONITOR already
+    # observed in time. The user's complaint was precisely that a chain which
+    # DID reach its entry was vetoed afterwards («چرا باید ۵۰۰ دقیقه بعد تایید
+    # بده؟»). The veto only applies when the event was genuinely missed.
     if closed_after_break and break_age_bars is not None:
         try:
             if int(break_age_bars) > 2:
                 reason = f"STALE: first break close is {int(break_age_bars)} bars old"
-                if _late_veto_enabled():
+                _touch_seen = False
+                try:
+                    from analysis.event_monitor import touch_already_fired as _taf
+                    _touch_seen = bool(_taf(candidate)) if candidate is not None else False
+                except Exception:
+                    _touch_seen = False
+                if _late_veto_enabled() and not _touch_seen:
                     alarms.append(tc_alarm(reason + " — confirm refused"))
                     reasons.append(reason)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v
+                        _dt_v("techclassic_late_entry_veto", decision="REJECT",
+                               reason_code="STALE_BREAK_CLOSE",
+                               setup_code="TECHCLASSIC",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": False})
+                    except Exception:
+                        pass
                     return {"decision": "STALE", "alarms": alarms, "reasons": reasons}
-                alarms.append(tc_alarm(reason + " — annotated, entry proceeds"))
-                reasons.append(reason)
+                if _touch_seen:
+                    alarms.append(tc_alarm(reason + " — annotated (entry observed in time), entry proceeds"))
+                    reasons.append(reason)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v2
+                        _dt_v2("techclassic_late_entry_veto", decision="PASS",
+                               reason_code="TOUCH_OBSERVED_IN_TIME",
+                               setup_code="TECHCLASSIC",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": True})
+                    except Exception:
+                        pass
+                else:
+                    alarms.append(tc_alarm(reason + " — annotated, entry proceeds"))
+                    reasons.append(reason)
         except (TypeError, ValueError):
             pass
 

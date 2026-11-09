@@ -1616,8 +1616,21 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
     if body<.5*atr_v: anatomy+=8
     if opp_wick/rng>.15: anatomy=max(0,anatomy-6)
     md=base.metadata or {}; location=15.0 if md.get("pin_zone_kind") in {"FVG","FLIP","SD_FRESH","DEMAND","SUPPLY"} else 0.0
-    # Existing detector only emits fresh FVG/context candidates; award first-visit quality.
-    if not md.get("touched", False): location+=12
+    # ── AUDIT REF-001 (handoff §2 PINWALL): the old code read
+    # `md.get("touched", False)` — a MISSING key means "history unknown", NOT
+    # "first touch". Awarding the first-visit bonus on unknown history is
+    # exactly the defect the audit named. The correct state is UNKNOWN:
+    # no bonus, and the state is recorded so the next reader can see why.
+    # A candidate that explicitly says `touched=False` still earns the bonus.
+    _touch_state = md.get("touched", None)
+    if _touch_state is None:
+        location += 0.0
+        details_touch = "UNKNOWN"
+    elif not bool(_touch_state):
+        location += 12
+        details_touch = "FIRST_TOUCH"
+    else:
+        details_touch = "TOUCHED"
     recent=df.iloc[max(0,len(df)-6):len(df)-1]; avg=float((recent["high"]-recent["low"]).mean()) if not recent.empty else 0
     context=12.0 if atr_v>0 and avg<.6*atr_v else 0.0
     if any(abs(float(r["close"])-float(r["open"]))<=.12*max(float(r["high"])-float(r["low"]),1e-12) for _,r in recent.tail(2).iterrows()): context+=8
@@ -1635,7 +1648,17 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
         # only when anatomy+location are already strong, never a free 10.
         bias_score=3.0 if anatomy+location>=45 else 0.0
     total=anatomy+location+context+bias_score
-    return total,{"anatomy":anatomy,"location":location,"context":context,"bias":bias_score,"total":total}
+    # The score-components dict keeps its ORIGINAL four-component shape (a
+    # frozen contract: tests and the message layer read exactly these keys).
+    # The touch state is carried on the CANDIDATE metadata instead, so the
+    # UNKNOWN-vs-FIRST_TOUCH distinction stays observable without changing
+    # the scoring contract.
+    try:
+        base.metadata["pinwall_touch_state"] = details_touch
+    except Exception:
+        pass
+    return total,{"anatomy":anatomy,"location":location,"context":context,"bias":bias_score,
+                  "total":total}
 
 
 def detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
@@ -1707,10 +1730,46 @@ def detect_albrox(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]
         from analysis.pattern_engine import detect_technoclassic as _tc_engine
         cand = _tc_engine(bundle, style, setup_code="ALBROX")
         if cand is not None:
+            # ── ALBROX LANE PROVENANCE (Lane A = the PATTERN lane). The
+            # candidate came from the pattern engine, so its trigger IS a
+            # pattern trigger — recorded explicitly so the message/chart can
+            # never confuse a zone-only candidate with a pattern one.
+            try:
+                md = getattr(cand, "metadata", None)
+                if isinstance(md, dict):
+                    md["albrox_lane"] = "ALBROX_LANEA"
+                    md["albrox_origin"] = "ALBROX_PATTERN_LANE"
+                    md["albrox_trigger"] = "PATTERN_EDGE_BREAK"
+                    md["albrox_pattern_trigger"] = True
+            except Exception:
+                pass
+            try:
+                from analysis.decision_trace import trace_candidate as _dt_al
+                _dt_al(cand, "candidate_created", decision="ACCEPT",
+                       reason_code="ALBROX_LANEA_PATTERN",
+                       gate_name="albrox_detector",
+                       input_values={"lane": "ALBROX_LANEA",
+                                     "origin": "ALBROX_PATTERN_LANE"})
+            except Exception:
+                pass
             return cand
     except Exception as exc:
         print(f"ALBROX pattern lane skipped {getattr(bundle, 'symbol', '?')}: {exc}")
-    return _albrox_zone_lane(bundle, style)
+    try:
+        _zc = _albrox_zone_lane(bundle, style)
+        if _zc is not None:
+            try:
+                from analysis.decision_trace import trace_candidate as _dt_al2
+                _dt_al2(_zc, "candidate_created", decision="ACCEPT",
+                        reason_code="ALBROX_LANEB_OR_C_ZONE",
+                        gate_name="albrox_detector",
+                        input_values={"lane": str((_zc.metadata or {}).get("albrox_lane") or ""),
+                                      "origin": str((_zc.metadata or {}).get("albrox_origin") or "")})
+            except Exception:
+                pass
+        return _zc
+    except Exception:
+        return None
 
 
 def _albrox_zones(sdf, bundle, structure_tf: str, atr_s: float) -> list:
@@ -1870,6 +1929,15 @@ def _albrox_zone_lane(bundle, style):
             "break_direction": "UP" if direction == "LONG" else "DOWN",
             "atr": atr_t, "touched": True, "scalp": bool(scalp),
             "public_code": generate_viva_public_code(_code1009, style),
+            # ── ALBROX LANE PROVENANCE (handoff §2 ALBROX + user law:
+            # «آلبروکس باید lane و origin candidate را مشخص کند»). Lane B is
+            # the zone-break/reclaim lane; Lane C is the zone-rejection scalp.
+            # A zone-only candidate must NEVER be presented as a pattern
+            # trigger — so `albrox_lane` and `albrox_origin` are explicit.
+            "albrox_lane": "ALBROX_LANEC" if scalp else "ALBROX_LANEB",
+            "albrox_origin": "ALBROX_ZONE_LANE",
+            "albrox_trigger": ("ZONE_REJECTION" if scalp else "ZONE_BREAK_RECLAIM"),
+            "albrox_pattern_trigger": False,
         })
         if scalp:
             cand.metadata["rejection_scalp"] = True

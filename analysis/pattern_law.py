@@ -1342,6 +1342,163 @@ def engine_structure(setup_code: str, md: dict = None) -> Dict[str, str]:
 
 LABEL_KEYS = ("pattern_type", "tl_pattern", "render_htf_pattern", "viva_pattern")
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# F06 — CANDIDATE-SPECIFIC PATTERN IDENTITY (handoff 2026-11-08 §1 F06)
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# قانون کاربر: هر candidate باید پیش از انتشار، «هویت» پترنی که واقعاً با
+# آن ساخته شده را حمل کند. `engine_stamp` نباید «اولین پترن نزدیک به شکست»
+# را به candidate وصل کند — باید همان instance/lineage‌ای را resolve کند که
+# candidate با آن ساخته شده. اگر آن instance پیدا نشد، candidate معامله‌پذیر
+# باید fail-closed شود (نه اینکه پترن دیگری بی‌صدا جایگزین شود).
+#
+# این تابع هیچ رفتاری را عوض نمی‌کند؛ فقط کلیدهای identity را می‌نویسد و
+# یک گزارش ساخت‌یافته برمی‌گرداند.
+
+# کلیدهایی که هندوف F06 برای «هویت پترن» نام می‌برد.
+IDENTITY_KEYS = (
+    "setup_code",
+    "engine_name",
+    "engine_version",
+    "pattern_instance_id",
+    "pattern_lineage_key",
+    "selected_pattern_slug",
+    "pattern_ref",
+    "pattern_rule_fa",
+    "pattern_bias",
+    "pattern_break_side",
+    "pattern_state",
+    "pattern_state_timestamp",
+    "break_direction",
+    "bars_since_break",
+    "selected_anchor_points",
+    "upper_line_geometry",
+    "lower_line_geometry",
+    "geometry_space",
+    "fit_residual_atr",
+    "upper_touch_count",
+    "lower_touch_count",
+    "pivot_confirmation_status",
+    "reference_status",
+    "context_only",
+)
+
+
+def stamp_pattern_identity(md: dict, *, setup_code: str = "",
+                           engine_name: str = "", engine_version: str = "",
+                           shape: Optional[dict] = None,
+                           lineage_key: str = "",
+                           pattern_ref: str = "",
+                           pattern_rule_fa: str = "",
+                           pattern_bias: str = "",
+                           pattern_break_side: str = "",
+                           pattern_state: str = "",
+                           pattern_state_timestamp: str = "",
+                           break_direction: str = "",
+                           bars_since_break: Optional[int] = None,
+                           selected_anchor_points: Optional[list] = None,
+                           upper_line_geometry: Optional[dict] = None,
+                           lower_line_geometry: Optional[dict] = None,
+                           geometry_space: str = "",
+                           fit_residual_atr: Optional[float] = None,
+                           upper_touch_count: Optional[int] = None,
+                           lower_touch_count: Optional[int] = None,
+                           pivot_confirmation_status: str = "",
+                           reference_status: str = "",
+                           context_only: bool = False) -> Dict:
+    """کلیدهای هویت F06 را روی metadata می‌نویسد و گزارش برمی‌گرداند.
+
+    خروجی: `{"ok": bool, "reason_code": str, "pattern_instance_id": str}`.
+    `ok=False` یعنی «instance پیدا نشد» → caller باید fail-closed کند.
+    """
+    out: Dict = {"ok": False, "reason_code": "", "pattern_instance_id": ""}
+    try:
+        if not isinstance(md, dict):
+            out["reason_code"] = "METADATA_MISSING"
+            return out
+        sh = shape if isinstance(shape, dict) else {}
+        pid = str(sh.get("pid") or "").strip()
+        if not pid:
+            pid = str(md.get("selected_pattern_pid") or md.get("pattern_pid")
+                      or md.get("pattern_lineage_key") or "").strip()
+        lk = str(lineage_key or md.get("alert_lineage_key")
+                 or md.get("pattern_lineage_key") or "").strip()
+        if not pid and not lk:
+            out["reason_code"] = "PATTERN_INSTANCE_UNRESOLVED"
+            return out
+        instance_id = pid or lk
+        slug = str(sh.get("law_slug") or sh.get("type")
+                   or md.get("selected_pattern_slug") or md.get("pattern_type") or "")
+        if setup_code:
+            md["setup_code"] = str(setup_code).upper()
+        if engine_name:
+            md["engine_name"] = str(engine_name)
+        if engine_version:
+            md["engine_version"] = str(engine_version)
+        md["pattern_instance_id"] = instance_id
+        md["pattern_lineage_key"] = lk or instance_id
+        if slug:
+            md["selected_pattern_slug"] = str(slug).upper()
+        if pattern_ref:
+            md["pattern_ref"] = str(pattern_ref)
+        if pattern_rule_fa:
+            md["pattern_rule_fa"] = str(pattern_rule_fa)
+        if pattern_bias:
+            md["pattern_bias"] = str(pattern_bias).upper()
+        if pattern_break_side:
+            md["pattern_break_side"] = str(pattern_break_side).upper()
+        if pattern_state:
+            md["pattern_state"] = str(pattern_state).upper()
+        if pattern_state_timestamp:
+            md["pattern_state_timestamp"] = str(pattern_state_timestamp)
+        if break_direction:
+            md["break_direction"] = str(break_direction).upper()
+        if bars_since_break is not None:
+            md["bars_since_break"] = int(bars_since_break)
+        if selected_anchor_points is not None:
+            md["selected_anchor_points"] = list(selected_anchor_points or [])
+        if upper_line_geometry is not None:
+            md["upper_line_geometry"] = dict(upper_line_geometry or {})
+        if lower_line_geometry is not None:
+            md["lower_line_geometry"] = dict(lower_line_geometry or {})
+        if geometry_space:
+            md["geometry_space"] = str(geometry_space)
+        if fit_residual_atr is not None:
+            md["fit_residual_atr"] = float(fit_residual_atr)
+        if upper_touch_count is not None:
+            md["upper_touch_count"] = int(upper_touch_count)
+        if lower_touch_count is not None:
+            md["lower_touch_count"] = int(lower_touch_count)
+        # F06: these three are ALWAYS present on a candidate — an absent key
+        # would read as "unknown" downstream, which is exactly the ambiguity
+        # the audit flagged.
+        md["pivot_confirmation_status"] = str(pivot_confirmation_status or "UNKNOWN").upper()
+        md["reference_status"] = str(reference_status or "RESOLVED").upper()
+        md["context_only"] = bool(context_only)
+        out["ok"] = True
+        out["reason_code"] = "OK"
+        out["pattern_instance_id"] = instance_id
+        return out
+    except Exception:
+        out["reason_code"] = "IDENTITY_STAMP_ERROR"
+        return out
+
+
+def identity_snapshot(md: dict) -> Dict:
+    """خواندنِ (بدون نوشتن) هویت F06 یک candidate — برای manifest و audit."""
+    out: Dict = {}
+    try:
+        if not isinstance(md, dict):
+            return out
+        for k in IDENTITY_KEYS:
+            if k in md:
+                out[k] = md[k]
+    except Exception:
+        pass
+    return out
+
+
 # the label the message layer should cite: the TRADEABLE shape first, the
 # context band last (a chart with a wedge AND a range box is a WEDGE chart).
 _LABEL_RANK = ("WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING",

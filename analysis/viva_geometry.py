@@ -68,7 +68,16 @@ def log_ohlc(df: pd.DataFrame) -> Dict[str, np.ndarray]:
     bad = df[["open", "high", "low", "close"]].astype(float)
     if (bad.values <= 0).any() or np.isnan(bad.values).any():
         raise ValueError("OHLC نامعتبر: صفر/منفی/NaN در داده")
-    return {k: np.log(bad[k].to_numpy()) for k in ("open", "high", "low", "close")}
+    out = {k: np.log(bad[k].to_numpy()) for k in ("open", "high", "low", "close")}
+    # ── F05 — the frame's own timestamps travel with the arrays, so every
+    # pivot can say WHICH bar it came from (its provenance). The law and the
+    # renderer read these; no consumer re-derives the timestamp.
+    if "timestamp" in df.columns:
+        try:
+            out["_ts"] = np.asarray([str(t) for t in df["timestamp"].tolist()], dtype=object)
+        except Exception:
+            pass
+    return out
 
 
 def atr_log(L: Dict[str, np.ndarray], k: int = 14) -> float:
@@ -98,12 +107,43 @@ class Line:
     side: str = ""
     touches: Tuple[int, ...] = ()
     first_index: int = 0
+    # ── F05 GEOMETRY LAW — pivot provenance ────────────────────────────────
+    # A line that cannot say WHICH pivots it was fitted on is a guess. The
+    # provenance is carried on the line itself so every consumer (law,
+    # renderer, manifest) reads the SAME evidence — never a re-fit.
+    pivot_timestamps: Tuple[str, ...] = ()
+    pivot_prices: Tuple[float, ...] = ()
+    pivot_indices: Tuple[int, ...] = ()
+    source_tf: str = ""
+    fit_residual_atr: float = 0.0
+    log_fit: bool = False
 
     def at(self, x: float) -> float:
         return self.slope * x + self.intercept
 
     def price_at(self, x: float) -> float:
         return math.exp(self.at(x))
+
+    def pivot_provenance(self) -> List[Dict[str, Any]]:
+        """F05 — the line's own evidence, in one auditable record."""
+        from analysis.geometry_law import build_pivot_provenance
+        pivots = []
+        for ix, ts, px in zip(self.pivot_indices, self.pivot_timestamps,
+                              self.pivot_prices):
+            pivots.append({"index": int(ix), "timestamp": str(ts),
+                           "price": float(px), "side": self.side,
+                           "kind": "H" if str(self.side).upper().startswith("H")
+                           else ("L" if str(self.side).upper().startswith("L") else ""),
+                           "confirmed": True})
+        prov = build_pivot_provenance(pivots, source_tf=self.source_tf)
+        for rec in prov:
+            rec.setdefault("side", self.side)
+            rec["fit_residual_atr"] = self.fit_residual_atr
+            rec["log_fit"] = bool(self.log_fit)
+            # the geometry space the price lives in (LOG for the perp engine's
+            # log-fit lines, PRICE for the linear fits)
+            rec["geometry_space"] = "LOG" if self.log_fit else "PRICE"
+        return prov
 
 
 @dataclass
@@ -139,21 +179,26 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
     نمی‌شوند (از high/low به بدنهٔ معادل تنزل می‌یابند)."""
     h, l = L["high"].copy(), L["low"].copy()
     n = len(h)
+    _ts = L.get("_ts")
     piv: List[Dict] = []
     for i in range(k, n - k):
         win_h, win_l = h[i - k:i + k + 1], l[i - k:i + k + 1]
         if h[i] >= win_h.max() and (h[i] - win_l.min()) >= ZIGZAG_ATR * atr:
             if piv and piv[-1]["kind"] == "H":
                 if h[i] > piv[-1]["price"]:
-                    piv[-1] = {"index": i, "price": float(h[i]), "kind": "H", "confirmed": True}
+                    piv[-1] = {"index": i, "price": float(h[i]), "kind": "H", "confirmed": True,
+                               "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""}
             elif not piv or piv[-1]["index"] < i:
-                piv.append({"index": i, "price": float(h[i]), "kind": "H", "confirmed": True})
+                piv.append({"index": i, "price": float(h[i]), "kind": "H", "confirmed": True,
+                            "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""})
         elif l[i] <= win_l.min() and (win_h.max() - l[i]) >= ZIGZAG_ATR * atr:
             if piv and piv[-1]["kind"] == "L":
                 if l[i] < piv[-1]["price"]:
-                    piv[-1] = {"index": i, "price": float(l[i]), "kind": "L", "confirmed": True}
+                    piv[-1] = {"index": i, "price": float(l[i]), "kind": "L", "confirmed": True,
+                               "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""}
             elif not piv or piv[-1]["index"] < i:
-                piv.append({"index": i, "price": float(l[i]), "kind": "L", "confirmed": True})
+                piv.append({"index": i, "price": float(l[i]), "kind": "L", "confirmed": True,
+                            "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""})
     # پیوت انتهاییِ در حال شکل‌گیری (بدون k تأیید راست) — فقط مشاهده، نه لنگر
     if piv and n - 1 > piv[-1]["index"]:
         t0 = piv[-1]["index"] + 1
@@ -161,12 +206,14 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
             cand = int(np.argmin(l[t0:n])) + t0
             if n - 1 - cand >= 1 and (h[max(t0, cand - k):min(n, cand + k + 1)].max() - l[cand]) >= ZIGZAG_ATR * atr \
                and l[cand] <= l[t0:n].min():
-                piv.append({"index": cand, "price": float(l[cand]), "kind": "L", "confirmed": False})
+                piv.append({"index": cand, "price": float(l[cand]), "kind": "L", "confirmed": False,
+                            "timestamp": str(_ts[cand]) if _ts is not None and cand < len(_ts) else ""})
         else:
             cand = int(np.argmax(h[t0:n])) + t0
             if n - 1 - cand >= 1 and (h[cand] - l[max(t0, cand - k):min(n, cand + k + 1)].min()) >= ZIGZAG_ATR * atr \
                and h[cand] >= h[t0:n].max():
-                piv.append({"index": cand, "price": float(h[cand]), "kind": "H", "confirmed": False})
+                piv.append({"index": cand, "price": float(h[cand]), "kind": "H", "confirmed": False,
+                            "timestamp": str(_ts[cand]) if _ts is not None and cand < len(_ts) else ""})
     # r58 hybrid — نسخهٔ پایدار: ویکِ پیوت فقط وقتی اسپایک است که نسبت به ویکِ
     # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱×ATR)؛ در آن صورت
     # لنگر به بدنه تنزل می‌کند. تماس‌های مشروع الگو دست‌نخورده می‌مانند.
@@ -339,7 +386,10 @@ POLE_MIN_ATR = 3.0
 
 # ═══════════════════════════ فیت دوخطی ═══════════════════════════
 def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
-              first_index: int, robust: bool = False) -> Line:
+              first_index: int, robust: bool = False,
+              pivot_ts: Sequence[str] = (),
+              source_tf: str = "",
+              fit_residual_atr: float = 0.0) -> Line:
     """THEIL–SEN, not least squares.
 
     His 10-21 spot card: «چرا ترند کف رو این‌جوری گرفته؟؟ ... خط آبی که من
@@ -349,6 +399,10 @@ def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
     a 150-bar span). The median of all pairwise slopes is unmoved by any
     minority of outliers, so the edge follows the pivots he sees. The median
     intercept of the residuals then puts the line through the cluster.
+
+    F05 — the line also carries WHICH pivots it was fitted on (timestamps,
+    prices and bar indices), so the geometry law and the renderer read the
+    same evidence instead of re-deriving it.
     """
     if len(xs) >= 2 and robust:
         _slopes = [(float(ys[j] - ys[i]) / float(xs[j] - xs[i]))
@@ -360,7 +414,13 @@ def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
         sl, ic = np.polyfit(xs, ys, 1)
     else:
         sl, ic = 0.0, float(ys[0])
-    return Line(float(sl), float(ic), side, tuple(touches), first_index)
+    return Line(float(sl), float(ic), side, tuple(touches), first_index,
+                pivot_timestamps=tuple(str(t) for t in (pivot_ts or ())),
+                pivot_prices=tuple(float(v) for v in (ys if ys is not None else ())),
+                pivot_indices=tuple(int(i) for i in (touches or ())),
+                source_tf=str(source_tf or ""),
+                fit_residual_atr=float(fit_residual_atr or 0.0),
+                log_fit=True)
 
 
 def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
@@ -473,15 +533,23 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
         pass
     scores.sort(key=lambda t: -t[0])
     for _, p, q, sl, ic, touch in scores[:max_cand]:
-        out.append(_fit_line(np.array([t["index"] for t in pts if t["index"] in touch]),
-                             np.array([t["price"] for t in pts if t["index"] in touch]),
-                             side, touch, p["index"], robust=robust))
+        _tp = [t for t in pts if t["index"] in touch]
+        out.append(_fit_line(np.array([t["index"] for t in _tp]),
+                             np.array([t["price"] for t in _tp]),
+                             side, touch, p["index"], robust=robust,
+                             pivot_ts=[t.get("timestamp", "") for t in _tp]))
     return out
 
 
 def _shift(ln: Line, off: int) -> Line:
     return Line(ln.slope, ln.intercept - ln.slope * off, ln.side,
-                tuple(t + off for t in ln.touches), ln.first_index + off)
+                tuple(t + off for t in ln.touches), ln.first_index + off,
+                pivot_timestamps=ln.pivot_timestamps,
+                pivot_prices=ln.pivot_prices,
+                pivot_indices=tuple(t + off for t in ln.pivot_indices),
+                source_tf=ln.source_tf,
+                fit_residual_atr=ln.fit_residual_atr,
+                log_fit=ln.log_fit)
 
 
 def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = None,
