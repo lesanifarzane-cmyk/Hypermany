@@ -860,8 +860,8 @@ def test_phase6_techclassic_requires_two_anchors_per_drawn_edge():
     off_frame = {"type": "TRENDLINE", "lines": [
         {"x0": -2, "x1": 80, "points": [{"price": 10}, {"price": 12}]}
     ]}
-    assert TC.tc_validate_pattern(valid, "TRENDLINE", 90, "1h")[0] is True
-    assert TC.tc_validate_pattern(one_anchor, "TRENDLINE", 90, "1h")[0] is False
+    assert TC.tc_validate_pattern(valid, "TRENDLINE", 86, "1h")[0] is True
+    assert TC.tc_validate_pattern(one_anchor, "TRENDLINE", 86, "1h")[0] is False
     assert TC.tc_validate_pattern(off_frame, "TRENDLINE", 90, "1h")[0] is False
 
 
@@ -871,7 +871,7 @@ def test_phase6_techclassic_two_edge_pattern_cannot_hide_an_unanchored_edge():
         {"x0": 10, "x1": 80, "points": [{"price": 10}, {"price": 12}]},
         {"x0": 12, "x1": 82, "points": [{"price": 9}]},
     ]}
-    keep, reason, _ = TC.tc_validate_pattern(bad, "CHANNEL", 90, "1h")
+    keep, reason, _ = TC.tc_validate_pattern(bad, "CHANNEL", 86, "1h")
     assert keep is False
     assert reason == "edge-insufficient-anchors"
 
