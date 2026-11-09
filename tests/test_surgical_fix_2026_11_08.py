@@ -847,3 +847,30 @@ def test_phase6_tlbreak_two_edge_pattern_requires_two_anchors_on_both_edges():
     TL.tlbreak_refine_geometry(cand)
     assert cand.metadata["render_patterns"] == []
     assert "EDGE_WITHOUT_TWO_ANCHORS" in cand.metadata["tlbreak_dropped_geometry"][0]
+
+
+def test_phase6_techclassic_requires_two_anchors_per_drawn_edge():
+    from analysis import techclassic as TC
+    valid = {"type": "TRENDLINE", "lines": [
+        {"x0": 10, "x1": 80, "points": [{"price": 10}, {"price": 12}]}
+    ]}
+    one_anchor = {"type": "TRENDLINE", "lines": [
+        {"x0": 10, "x1": 80, "points": [{"price": 10}]}
+    ]}
+    off_frame = {"type": "TRENDLINE", "lines": [
+        {"x0": -2, "x1": 80, "points": [{"price": 10}, {"price": 12}]}
+    ]}
+    assert TC.tc_validate_pattern(valid, "TRENDLINE", 90, "1h")[0] is True
+    assert TC.tc_validate_pattern(one_anchor, "TRENDLINE", 90, "1h")[0] is False
+    assert TC.tc_validate_pattern(off_frame, "TRENDLINE", 90, "1h")[0] is False
+
+
+def test_phase6_techclassic_two_edge_pattern_cannot_hide_an_unanchored_edge():
+    from analysis import techclassic as TC
+    bad = {"type": "CHANNEL_ASCENDING", "lines": [
+        {"x0": 10, "x1": 80, "points": [{"price": 10}, {"price": 12}]},
+        {"x0": 12, "x1": 82, "points": [{"price": 9}]},
+    ]}
+    keep, reason, _ = TC.tc_validate_pattern(bad, "CHANNEL", 90, "1h")
+    assert keep is False
+    assert reason == "edge-insufficient-anchors"
