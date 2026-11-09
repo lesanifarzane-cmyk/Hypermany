@@ -3995,9 +3995,16 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # r35 CryptoCave-clean (defined HERE — the first use site; the FVG
         # gate below reuses it): spot charts draw no POI zone boxes.
         _spot_clean35 = str((candidate.metadata or {}).get("market") or "").upper() == "SPOT"
+        try:
+            from analysis.setup_engines import setup_has_zones as _setup_has_zones_chart
+            _setup_zones_allowed = bool(_setup_has_zones_chart(
+                str(getattr(candidate, "setup_code", "") or "").upper()))
+        except Exception as _zone_policy_chart_exc:
+            _setup_zones_allowed = False
+            print(f"chart zone ownership policy unavailable: {_zone_policy_chart_exc}")
         _rz = (candidate.metadata or {}).get("render_zones")
-        if _spot_clean35:
-            _rz = []                    # CryptoCave-clean: no POI boxes on spot
+        if _spot_clean35 or not _setup_zones_allowed:
+            _rz = []  # Spot-clean + strict per-setup zone ownership
         if _rz is None:
             try:
                 from analysis.render_kit import detect_zones as _dz8
@@ -4014,6 +4021,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # باشن» + his hand-drawn ONDO reference): stored zones came from the
         # DETECTION TF — the chart re-refines on ITS OWN tape, every time.
         _rz_list = list(_rz or [])
+        # Old snapshots and bot_kv cache can predate the current registry.
+        # Re-apply ownership AFTER cache/refinement so forbidden boxes cannot
+        # re-enter through a previously stored render command.
+        if not _setup_zones_allowed:
+            _rz_list = []
         if _rz_list and str(_chart_tf or ""):
             # r59.3 Railway-diet: the per-render refinement is MEMOIZED per
             # (candidate, tf, newest bar) — 28 update-charts per spot pass no
