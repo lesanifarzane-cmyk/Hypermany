@@ -2673,8 +2673,11 @@ _SETUP_COUNT_FN = {
 
 def _setup_pattern_span(candidate) -> int:
     md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-    for k in ("pattern_span", "tc_pattern_span", "tlbreak_pattern_span",
-              "viva_pattern_span", "pinval_pattern_span"):
+    # Span inputs here are minutes. TC/TLBREAK retain bar counts for
+    # diagnostics, but chart zoom math consumes minutes per owning timeframe.
+    for k in ("pattern_span", "tc_pattern_span_minutes",
+              "tlbreak_pattern_span_minutes", "viva_pattern_span",
+              "pinval_pattern_span"):
         try:
             v = int(md.get(k) or 0)
         except Exception:
