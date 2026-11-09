@@ -464,11 +464,11 @@ def test_phase3_spot_is_long_only():
 
 
 def test_phase3_setup_registry_declares_zone_policy_per_setup():
-    """Zone policy is per setup: ALBROX/PINWALL yes, TECHCLASSIC/TLBREAK no."""
+    """Only the active ALBROX setup owns zones; PINWALL is retired."""
     from analysis.setup_engines import SETUP_ENGINES
     assert SETUP_ENGINES["ALBROX"]["zones"] is True
-    # PINVAL is the canonical engine behind the user-facing PINWALL setup.
-    assert SETUP_ENGINES["PINVAL"]["zones"] is True
+    # PINWALL is retired as a separate zone-owning setup (R99j/r40).
+    assert SETUP_ENGINES["PINVAL"]["zones"] is False
     assert SETUP_ENGINES["TECHCLASSIC"]["zones"] is False
     assert SETUP_ENGINES["TLBREAK"]["zones"] is False
 
@@ -780,7 +780,7 @@ def test_phase6_renderer_enforces_registry_zone_ownership_for_all_zone_paths():
     from analysis import render_kit as RK
     assert SE.setup_has_zones("TECHCLASSIC") is False
     assert SE.setup_has_zones("TLBREAK") is False
-    assert SE.setup_has_zones("PINVAL") is True
+    assert SE.setup_has_zones("PINVAL") is False
     assert SE.setup_has_zones("ALBROX") is True
     src = inspect.getsource(RK.enrich_render)
     assert "_zones_allowed" in src
