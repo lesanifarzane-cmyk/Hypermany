@@ -32,8 +32,10 @@ SETUP_ENGINES = {
         "detectors": ["analysis.setups_experimental.PINVAL_DETECTORS"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "pin_high", "pin_low", "pin_tf", "pin_ctx_tf", "pin_has_doji"],
-        "zones": False,
-        "notes": "multi-gate-list; single-engine-routing-pending",
+        # PINVAL is the canonical engine behind the user-facing PINWALL setup.
+        # Preserve PINWALL's zone ownership at the rendering boundary.
+        "zones": True,
+        "notes": "multi-gate-list; single-engine-routing-pending; PINWALL display",
     },
     "ALBROX": {
         "detectors": ["analysis.setups_experimental.detect_albrox"],
