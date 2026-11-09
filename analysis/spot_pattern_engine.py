@@ -377,8 +377,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
-            # Pivot points are geometry evidence, not chart decoration.
-            # Keep anchors internal; do not paint dots over the user's candles.
+            # Preserve the existing pivot-touch markers. The geometry fix above
+            # changes only the off-frame line origin; it must not restyle the chart.
+            for px, py in zip(x_pts, y_pts):
+                ax.scatter(px, py, s=36, facecolor='#FDF49F',
+                           edgecolor='#1F2328', linewidth=1.3, zorder=6)
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
