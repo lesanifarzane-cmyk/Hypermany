@@ -378,11 +378,21 @@ def tlbreak_refine_geometry(candidate, bundle=None):
                 continue
             valid = True
             local_spans = []
+            # Validate the semantic anchor contract before coordinate bounds,
+            # so a one-anchor edge is diagnosed accurately rather than masked
+            # by a secondary frame/coordinate failure.
+            if is_multi and len(lines) >= 2 and any(
+                    len(line.get("points") or []) < 2 for line in lines):
+                dropped.append(f"{ptype}:EDGE_WITHOUT_TWO_ANCHORS")
+                continue
             for line in lines:
                 try:
                     x0, x1 = int(line.get("x0")), int(line.get("x1"))
                     anchors = line.get("points") or []
-                    if (x0 < 0 or x1 <= x0 or len(anchors) < 2
+                    if len(anchors) < 2:
+                        valid = False
+                        break
+                    if (x0 < 0 or x1 <= x0
                             or (frame_n > 0 and x1 >= frame_n)):
                         valid = False
                         break
@@ -393,10 +403,6 @@ def tlbreak_refine_geometry(candidate, bundle=None):
             if not valid:
                 dropped.append(f"{ptype}:INVALID_OR_OFF_FRAME_EDGE")
                 continue
-            if is_multi and len(lines) >= 2:
-                if any(len(line.get("points") or []) < 2 for line in lines):
-                    dropped.append(f"{ptype}:EDGE_WITHOUT_TWO_ANCHORS")
-                    continue
             kept.append(dict(pat))
             spans.extend(local_spans)
 
