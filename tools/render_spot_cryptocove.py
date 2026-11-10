@@ -55,7 +55,7 @@ BOX_FUTURE_BARS = 12        # باکس هدف اسپات: ۱۲ کندل آیند
 # نشون بده یعنی ۲۰ تا قبل از شروع پترن … اگر پترن ۱۰۰ یا ۱۱۰ یا ۱۲۰ کندله ۱۰
 # کندل بیشتر … اگر بلندمدت ۲۵۰ یا ۳۰۰ کندله چند کندل بیشتر … تا شروع پترن
 # مشخص باشه و خارج از پنل شروع نشه». ⇒ کف ۹۰، سقف باز، کانتکست ۲۰/۱۰.
-SPOT_COUNT_FLOOR = 90
+SPOT_COUNT_FLOOR = 160
 CTX_BARS_SHORT = 20        # span ≤ 90 → 20 bars before the pattern start
 CTX_BARS_LONG = 10         # span > 90 → 10 bars before the pattern start
 # ── R99q35 (his 10-20, verbatim: «حاشیه پشت محور قیمت‌ها باید به چارت نمودار
@@ -745,7 +745,24 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # ── his law (10-07, verbatim): «پهنای باکس‌ها حداقل ۱۲ کندل آینده باشه و
         # دقیقا از کندل لایو بریک یا برخورد اولیه به کندل لایو لنگر بشه … دقیقا
         # روی ضلع پترن یا ترندلاین و در شورت دقیقا برعکس یعنی زیر ضلع».
-        bx0 = float(n - 1)       # the LIVE/break candle itself — no float gap
+        # Anchor once to the actual trigger/confirmation candle. The live
+        # right edge may advance on later updates, but the box origin never slides.
+        _anchor_ts14 = (a.get("tool_entry_ts") or a.get("break_bar_ts")
+                        or a.get("confirm_bar_ts") or "")
+        _anchor_i14 = None
+        if _anchor_ts14 and "timestamp" in df.columns:
+            try:
+                _stamps14 = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+                _target14 = pd.to_datetime(str(_anchor_ts14), utc=True, errors="coerce")
+                _matches14 = np.flatnonzero((_stamps14 == _target14).to_numpy())
+                if len(_matches14):
+                    _anchor_i14 = int(_matches14[-1])
+            except Exception:
+                _anchor_i14 = None
+        if _anchor_i14 is None:
+            _anchor_i14 = n - 1
+            a["box_anchor_fallback"] = True
+        bx0 = float(max(x_from, min(n - 1, _anchor_i14)))
         bx1 = bx0 + BOX_FUTURE_BARS
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین
