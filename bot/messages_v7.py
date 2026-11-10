@@ -7705,23 +7705,41 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
                 candidate.metadata["education_separator_message_id"] = int(_sep_mid)
             candidate.metadata["education_separator_attempted"] = True
         chart = generate_chart(chart_df, candidate, confirmed=False) if chart_df is not None else None
-        # r49 (Viva 09-27 05:43, «کپشن چارت پینوال رو برداری مثل بقیه بشه —
-        # همه شبیه هم باشن»): ONE uniform caption for EVERY alert chart; the pin
-        # zone/polarity/rules live in the message text, never on the photo.
+        # r49: preserve the exact existing caption/template.
         caption = (
             f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
             f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
         )
-        if chart:
-            _store_alert_message_id(candidate, "education_chart_message_id",
-                                    send_photo(chart, caption, target))
-        mid = send_message(build_educational_message(candidate), target)
-        if not mid:  # Viva 09-17: the DETAILED alert must never silent-die
-            print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
+        # R70 PACKAGE PAIRING: never send the detailed text without a chart
+        # receipt. If the photo succeeds but text fails, retain the photo ID
+        # and retry ONLY the missing text on the next pass (no duplicate photo).
+        _chart_mid = candidate.metadata.get("education_chart_message_id")
+        if not _chart_mid:
+            if not chart:
+                candidate.metadata["education_package_missing_chart"] = True
+                print(f"EDUCATION package held {candidate.signal_id}: chart render unavailable")
+                return False
+            _chart_mid = send_photo(chart, caption, target)
+            if not _chart_mid:
+                candidate.metadata["education_package_missing_chart"] = True
+                print(f"EDUCATION package held {candidate.signal_id}: chart send failed")
+                return False
+            _store_alert_message_id(candidate, "education_chart_message_id", _chart_mid)
+        mid = candidate.metadata.get("education_message_id")
+        if not mid:
             mid = send_message(build_educational_message(candidate), target)
-            if not mid:
-                print(f"DETAILED alert post FAILED twice {candidate.signal_id}")
-        _store_alert_message_id(candidate, "education_message_id", mid)
+            if not mid:  # detailed alert retry; photo remains the permanent first component
+                print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
+                mid = send_message(build_educational_message(candidate), target)
+                if not mid:
+                    print(f"DETAILED alert post FAILED twice {candidate.signal_id}")
+            if mid:
+                _store_alert_message_id(candidate, "education_message_id", mid)
+        if not mid:
+            candidate.metadata["education_package_missing_text"] = True
+            return False
+        candidate.metadata.pop("education_package_missing_chart", None)
+        candidate.metadata.pop("education_package_missing_text", None)
     # Viva 2026-09-11 (final doctrine, verbatim): the main channel receives
     # ONLY the final alert (and later the Confirmed which replaces it) — the
     # education phase must never put a text-only watch post there («عالمه
@@ -7751,10 +7769,12 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
                     _setup_chain_set(candidate, _c0)
         except Exception:
             pass
-        slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
-                                  chart=chart, markup=markup, kind="compact")
-        if slot_mid:
-            candidate.metadata["alerts_short_message_id"] = int(slot_mid)
+        slot_mid = candidate.metadata.get("alerts_short_message_id")
+        if not slot_mid and chart is not None:
+            slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
+                                      chart=chart, markup=markup, kind="compact")
+            if slot_mid:
+                candidate.metadata["alerts_short_message_id"] = int(slot_mid)
         chain = _setup_chain_get(candidate)
         if mid:
             chain["edu"] = int(mid)
