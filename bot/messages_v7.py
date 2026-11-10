@@ -4686,14 +4686,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _bear63 = str(_pat.get("type") or "").upper() in ("DOUBLE_TOP", "HEAD_SHOULDERS")
                     _c63 = CHART_THEME["supply"] if _bear63 else CHART_THEME["demand"]
                     if len(_xs63) >= 3 and all(math.isfinite(v) for v in _xs63 + _ys63):
-                        ax.plot(_xs63, _ys63, color=_c63, linewidth=1.1, alpha=0.85, zorder=6)
-                        ax.scatter(_xs63, _ys63, s=22, facecolors="none", edgecolors=_c63,
-                                   linewidths=1.0, zorder=7)
+                        ax.plot(_xs63, _ys63, color=_c63, linewidth=1.8, alpha=0.85, zorder=6)
+                        # Pivot anchors are engine evidence, not chart decoration.
+                        # Keep measured geometry; do not leave pivot dots on the final chart.
                         _nk63 = float(_pat.get("neckline") or 0.0)
                         if _nk63 > 0:
                             _xn0 = max(0.0, float(min(_xs63[1:-1] or _xs63)))
                             ax.hlines(_nk63, _xn0, count - 0.5, colors=_c63,
-                                      linestyles="-", linewidth=1.2, alpha=0.9, zorder=6)
+                                      linestyles="-", linewidth=1.8, alpha=0.9, zorder=6)
                             ax.hlines(_nk63, count - 0.5, count + future - 0.5, colors=_c63,
                                       linestyles="--", linewidth=0.9, alpha=0.7, zorder=6)
                         _lab63 = str(_pat.get("type") or "").replace("_", " ")
@@ -5098,7 +5098,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # بدون زوم دیده نمی‌شه». ضخامت یکنواخت شد: بدنهٔ الگو ۲٫۲ برای
                 # همهٔ ستاپ‌ها، فرزند ۱٫۸، لایهٔ کم‌رنگ ۱٫۷ — دیگر هیچ خطی نازک‌تر
                 # از ۱٫۷ نیست و تفکیک سلسله‌مراتب فقط با آلفا می‌ماند.
-                _pat.setdefault("_lw36", 1.7 if _faint_major8 else (
+                _pat.setdefault("_lw36", 1.8 if _faint_major8 else (
                     1.8 if _pat.get("child") else 2.2))
                 _lw8 = float(_pat["_lw36"])
                 _al8 = 0.55 if _faint_major8 else (
@@ -5157,9 +5157,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         continue
                     if _qx <= _xend8 + 0.5:
                         _xs8.append(_qx); _px8.append(float(q.get("price")))
-                if _xs8:
-                    ax.scatter(_xs8, _px8, s=30, color=CHART_THEME["panel"],
-                               edgecolors=_col8, linewidths=1.4, zorder=9)
+                # Pivot markers intentionally omitted after geometry is drawn.
             # Viva 09-20 (his XRP/ASTER/AAVE/RENDER correction charts): on a
             # CONFIRMED chart the pattern's measured-move box was painted
             # straight into the red risk zone of a short tool — two geometries
@@ -5330,7 +5328,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xlv9 = min(float(count), x_end)
                     ax.plot([xa, _xlv9], [pa, pa + slope * (_xlv9 - xa)],
                             color=CHART_THEME["trend"],
-                            linewidth=2.45 if _tl_target else 1.65,
+                            linewidth=2.45 if _tl_target else 1.8,
                             alpha=0.98 if _tl_target else 0.92, zorder=8,
                             solid_capstyle="round", antialiased=True)
                     if count < x_end - 0.6:
@@ -5345,7 +5343,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xla9 = min(float(count), max(xanc, x_end))
                     ax.plot([xanc, _xla9], [p_anc, p_anc + slope * (_xla9 - xanc)],
                             color=CHART_THEME["trend"],
-                            linewidth=2.0 if _tl_target else 1.35,
+                            linewidth=2.0 if _tl_target else 1.8,
                             alpha=0.86 if _tl_target else 0.75, zorder=8,
                             solid_capstyle="round", antialiased=True)
                     if _xla9 < x_end - 0.6:
@@ -6129,7 +6127,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # resolved pair that dash is exactly his «خط بی‌سر و ته» (no head
                     # at the apex, no tail in the future). A converging pair ahead of
                     # LIVE keeps its projection through the branch above.
-                    ax.scatter(xs, ys, s=42, color=CHART_THEME["panel"], edgecolors=_col9, linewidths=1.7, zorder=9)
+                    # Pivot markers intentionally omitted; pattern edges remain visible.
                     _gr29 = str((candidate.metadata or {}).get("pattern_grade") or "")
                     _tp29 = (candidate.metadata or {}).get("pattern_taps") or {}
                     _tp29s = ""
@@ -6277,7 +6275,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         def _fyw(_xw, _s=slope, _b=intercept, _m=_modew):
                             return 10 ** (_s * _xw + _b) if _m == "log" else _s * _xw + _b
                         ax.plot([xs[0], count + future - .5], [_fyw(xs[0]), _fyw(count + future - .5)], color=CHART_THEME["liquidity"], linewidth=1.25, linestyle=(0,(3,3)), alpha=.85, zorder=6)
-                        ax.scatter(xs, ys, s=22, color=CHART_THEME["panel"], edgecolors=CHART_THEME["liquidity"], linewidths=1.0, zorder=9)
+                        # Two-pivot watch anchors are not painted as residual pivot dots.
                         notes.append(("2-PIVOT WATCH · NO ENTRY", CHART_THEME["liquidity"]))
                     except Exception:
                         pass
@@ -6309,16 +6307,15 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     slope = float(fit["slope"])
                     ax.plot([x_a, x_end], [p_a, p_a + slope * (x_end - x_a)],
                             color=CHART_THEME["trend"], linestyle="-",
-                            linewidth=1.45, alpha=0.84, zorder=3,
+                            linewidth=1.8, alpha=0.84, zorder=3,
                             solid_capstyle="round", antialiased=True)
                     a_x = float(fit["anchor"]["index"])
                     a_p = float(fit["anchor"]["price"])
                     ax.plot([a_x, x_end], [a_p, a_p + slope * (x_end - a_x)],
                             color=CHART_THEME["trend"], linestyle="-",
-                            linewidth=1.20, alpha=0.65, zorder=3,
+                            linewidth=1.8, alpha=0.65, zorder=3,
                             solid_capstyle="round", antialiased=True)
-                    ax.scatter([x_a, a_x], [p_a, a_p], s=18, color=CHART_THEME["panel"],
-                               edgecolors=CHART_THEME["trend"], linewidths=0.9, zorder=8)
+                    # Do not leave temporary pivot/anchor dots on the finished chart.
                     line_label = "DYNAMIC RESISTANCE" if candidate.direction == "LONG" else "DYNAMIC SUPPORT"
                     notes.append((f"{line_label} · touch/break alerts", CHART_THEME["trend"]))
             except Exception as exc:
