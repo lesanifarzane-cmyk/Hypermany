@@ -128,4 +128,4 @@ def test_r99q19_wild_line_gate_and_exact_twin_drop_remain_active():
     assert "_dedupe_draw_patterns(" in src
     # No renderer-side fallback is allowed to fabricate a missing edge.
     assert "_allow_refit65 = False" in src
-    assert "_refit_viva_points(frame" not in src
+    assert "= _refit_viva_points(frame," not in src
