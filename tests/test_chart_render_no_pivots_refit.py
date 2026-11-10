@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from analysis.quality_engine import apply_alert_snapshot, freeze_alert_snapshot
+from tools.render_spot_cryptocove import spot_box_anchor_index, spot_window_count
+import pandas as pd
 
 
 SOURCE = Path("bot/messages_v7.py")
@@ -103,3 +105,33 @@ def test_first_detailed_alert_retention_function_never_deletes_original_package(
     calls = [_call_name(call) for call in _calls(funcs[0])]
     assert "delete_message" not in calls
     assert "delete_messages" not in calls
+
+
+def test_spot_window_has_160_bar_floor_and_expands_for_major_structure():
+    assert spot_window_count("4h", 150, 220) >= 160
+    # A long pattern needs more room than the floor; the renderer may expand.
+    assert spot_window_count("1w", 20, 320) > 160
+
+
+def test_spot_target_box_anchors_to_exact_trigger_candle_not_latest_bar():
+    df = pd.DataFrame({
+        "timestamp": pd.to_datetime([
+            "2026-11-09T00:00:00Z",
+            "2026-11-09T04:00:00Z",
+            "2026-11-09T08:00:00Z",
+        ], utc=True)
+    })
+    index, fallback = spot_box_anchor_index(
+        df, {"tool_entry_ts": "2026-11-09T04:00:00Z"}, x_from=0
+    )
+    assert index == 1
+    assert fallback is False
+
+
+def test_spot_target_box_uses_visible_safe_fallback_when_trigger_timestamp_missing():
+    df = pd.DataFrame({"timestamp": pd.to_datetime([
+        "2026-11-09T00:00:00Z", "2026-11-09T04:00:00Z"
+    ], utc=True)})
+    index, fallback = spot_box_anchor_index(df, {"tool_entry_ts": "missing"}, x_from=1)
+    assert index == 1
+    assert fallback is True
