@@ -1,3 +1,19 @@
+## 🟨 R70 — قانون هندسهٔ ثابت + پاک‌سازی Pivot markers (2026-11-10 · branch-only)
+
+- Production read-back: Railway سرویس `Zaramonad1` به `main` متصل است؛ deployment فعلی `SUCCESS` روی SHA `6b31e607921a50673d77c3bc3dd6f0d86737a514`. شاخهٔ `release` وجود دارد اما source فعلی Production نیست.
+- متغیرنام‌های Production شامل `ALBROX_ENABLED`, `PINVAL_ENABLED`, `TECHCLASSIC_ENABLED`, `VIVA_TLBREAK_ENABLED`, `PINWALL_QUALITY_ENABLED` است؛ README setup list با خانوادهٔ فعال چارت‌ها هم‌خوانی کامل ندارد. مقادیر متغیرها خوانده/تغییر داده نشدند.
+- قانون قابل‌ویرایش: `docs/VIVA_CHART_PATTERN_CONFIRMATION_LAWS_2026-11-10.json`.
+- پچ محدود در `bot/messages_v7.py`:
+  1. حذف پنج مسیر `ax.scatter` که pivot/anchor circles را روی خروجی نهایی باقی می‌گذاشتند؛ دادهٔ pivot و خود خطوط حفظ شده‌اند.
+  2. خاموش‌کردن refit رندر per-timeframe برای همهٔ بازارها؛ هندسهٔ ذخیره‌شده فقط با timestamp projection نمایش داده می‌شود.
+  3. حذف fallbackهای renderer که برای ALBROX_ZONE یا shell یک‌طرفه ضلع جدید را refit می‌کردند؛ ضلع مفقود باید در detector مالک تولید شود، نه در رندر جعل شود.
+  4. کف ضخامت 1.8pt برای خطوط ساختاری اصلی در مسیرهای patch‌شده.
+- تست رگرسیون source-level اضافه شد: `tests/test_chart_render_no_pivots_refit.py`؛ هنوز در این محیط اجرا نشده است.
+- **مهم:** این پچ هنوز به main/release نرفته و Deploy نشده؛ چارت/ابعاد بوم/پنل Volume/محورها/لوگو/واترمارک و Telegram untouched هستند.
+- صف فوری: (الف) ممیزی و تثبیت alert snapshot پیش از confirmation؛ (ب) منشأ label mismatch TECHCLASSIC/TLBREAK؛ (ج) anchor دقیق tool به confirm trigger candle در Spot؛ (د) سه TP و ریسک/SL در Setupها در برابر قرارداد قدیمی؛ (هـ) BNB 1D replay با OHLCV دقیق برای اثبات جهت break؛ (و) historical CryptoCove replay برای Spot.
+
+---
+
 ## 🟨 R70 — قوانین ممیزی چارت/پترن/تأیید (2026-11-10 · فقط مستندات، بدون تغییر کد)
 
 - فایل JSON قابل‌ویرایش: `docs/VIVA_CHART_PATTERN_CONFIRMATION_LAWS_2026-11-10.json`.
