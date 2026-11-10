@@ -3239,6 +3239,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         return None
     _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
     candidate = _final_stop_guard(candidate)
+    # R70: the first detailed alert owns the immutable geometry and chart TF.
+    # Restore it before any renderer enrichment or cross-channel re-render.
+    try:
+        from analysis.quality_engine import apply_alert_snapshot as _apply_alert_snapshot70
+        _apply_alert_snapshot70(candidate)
+    except Exception as _snap70:
+        print(f"alert snapshot apply warning {candidate.signal_id}: {_snap70}")
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
     # the later safety net (and the window refit) may write detected patterns
     # into the metadata mid-render; "the alert's own edges" must mean only what
