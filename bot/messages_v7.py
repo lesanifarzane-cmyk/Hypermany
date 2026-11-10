@@ -876,21 +876,21 @@ def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
 
 
 def purge_candidate_alert_posts(candidate: SignalCandidate) -> int:
-    """Delete only this candidate's alert-channel package, never Pro/results."""
-    target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
-    deleted = 0
-    for key in ("education_separator_message_id", "education_chart_message_id",
-                "education_message_id"):
-        mid = candidate.metadata.get(key)
-        if mid and delete_message(target, int(mid)):
-            deleted += 1
-    candidate.metadata["alert_posts_purged"] = True
+    """R70: the first detailed alert package is permanent and must never be deleted.
+
+    Updates belong in the replaceable update slot; the original educational
+    chart + detailed text remain the immutable root of the chain.
+    """
     try:
+        candidate.metadata["alert_posts_retained_permanent"] = True
+        # This legacy flag now means the retention pass was handled; no original
+        # detailed-alert/chart message was deleted.
+        candidate.metadata["alert_posts_purged"] = True
         from database.candidate_store import update_candidate
         update_candidate(candidate)
-    except Exception:
-        pass
-    return deleted
+    except Exception as exc:
+        print(f"permanent alert retention mark warning {getattr(candidate, 'signal_id', '?')}: {exc}")
+    return 0
 
 
 def purge_pro_watch_post(candidate: SignalCandidate) -> bool:
