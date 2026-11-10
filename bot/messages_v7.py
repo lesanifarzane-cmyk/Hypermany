@@ -3215,6 +3215,10 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
             "breakout": {"edge": edge18, "status": _status18,
                          "quality": "OK", "event_index": None},
             "level": _lvl18,
+            # The Spot target box must stay anchored to the exact break/confirm bar.
+            "tool_entry_ts": str(md.get("tool_entry_ts") or md.get("break_bar_ts")
+                                 or md.get("confirm_bar_ts") or ""),
+            "break_bar_ts": str(md.get("break_bar_ts") or ""),
             # his box law: باکس فقط برای شکست — a TOUCH/INSIDE stage must not
             # pass a target at all, or the renderer's box_drawn would paint a
             # break box under a TOUCH title.
