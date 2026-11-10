@@ -723,21 +723,13 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
             ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
                     lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)
-        _tix = [int(t) for t in (getattr(ln, "touches", ()) or ())
-                if x_from <= int(t) <= n - 1]
-        if _tix:
-            ax.scatter(_tix, [ln.price_at(t) for t in _tix], s=46, zorder=7,
-                       facecolors="#FDF49F", edgecolors=INK, linewidths=1.3)
+        # Pivot/touch points are calculation anchors only; never leave dots on the final Spot chart.
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
         nk = a["neckline"]
         xs = np.array([max(int(getattr(nk, "first_index", x_from)), x_from), n - 1])
-        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.6,
+        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.8,
                 ls=(0, (6, 4)), zorder=6)
-        _nix = [int(t) for t in (getattr(nk, "touches", ()) or ())
-                if x_from <= int(t) <= n - 1]
-        if _nix:
-            ax.scatter(_nix, [nk.price_at(t) for t in _nix], s=46, zorder=7,
-                       facecolors="#FDF49F", edgecolors=INK, linewidths=1.3)
+        # Neckline pivots are not displayed as residual markers.
 
     # ── 5b) SPOT RENDERS NO ZONES ─────────────────────────────────────────
     # His 10-21, verbatim: «آقا اسپات نباید نواحی رو رندر بگیره.. نواحی فقط
