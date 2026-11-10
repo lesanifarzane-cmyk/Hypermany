@@ -12,7 +12,12 @@
     "در WORKLOG.md راند R69d هنوز به‌صورت ساخته‌شده ولی پوش‌نشده توصیف شده است؛ بنابراین قبل از پچ کد باید وضعیت main، release و Railway با هم تطبیق داده شود.",
     "نام‌های PINVAL/PINWALL/ALBROX/TECHCLASSIC/TLBREAK در تصاویر با نام‌های فعلی README یکسان نیستند؛ هویت واقعی Setup باید از metadata همان خروجی و branch مستقر استخراج شود.",
     "Railway production service was read back: source repo lesanifarzane-cmyk/Zaramonad1, source branch main, latest deployment SUCCESS at commit 6b31e607921a50673d77c3bc3dd6f0d86737a514. The release branch exists but is not the currently connected production source.",
-    "Railway production variable NAMES include ALBROX_ENABLED, PINVAL_ENABLED, TECHCLASSIC_ENABLED, VIVA_TLBREAK_ENABLED and PINWALL_QUALITY_ENABLED; this is stronger evidence of the active legacy setup family than the stale README setup list. No variable values were read or changed."
+    "Railway production variable NAMES include ALBROX_ENABLED, PINVAL_ENABLED, TECHCLASSIC_ENABLED, VIVA_TLBREAK_ENABLED and PINWALL_QUALITY_ENABLED; this is stronger evidence of the active legacy setup family than the stale README setup list. No variable values were read or changed.",
+    "analysis/setup_engines.py explicitly documents that setup-specific ownership is only a data registry and the current render funnel is shared (analysis/render_kit.py); routing slices are marked pending. Thus fully independent Perpetual render/pattern engines are NOT yet implemented.",
+    "analysis/spot_engine.py::scan_spot_symbol currently imports analysis.render_kit.detect_patterns for its main scan path. A separate analysis/engine_spot.py exists with viva_geometry.fit_patterns and its own breakout lifecycle, but it is currently used mainly as a render fallback, not as the primary scan detector. Spot is therefore not fully wired to its independent engine.",
+    "analysis/pattern_law.py has 13 tradeable canonical pattern labels (wedge 2, triangle 3, channel 2, rectangle, flags 2, pennants 2, broadening 1); TRENDLINE/CHANNEL_FLAT are non-shape geometry and six pivot-only shapes are explicitly retired. PATTERN16_LIBRARY contains additional aliases/variants. Complete 16-pattern active coverage is not yet proven.",
+    "The current perpetual target ladder in analysis/trade_management.py::build_ladder is explicitly three targets with 40/30/30 weights; the README's older TP1/TP2 description is stale. Chart renderer supports all ladder_targets, but the supplied screenshots show only TP1/TP2 in the corner ledger, so the live candidate metadata/ladder must be audited.",
+    "TLBREAK detector in analysis/setups_experimental.py loops LONG on the upper edge and SHORT on the lower edge, and stamps break_direction. Its screenshot BNB 1D direction still needs exact OHLCV replay; the image alone cannot prove whether the grey line is the actual broken edge or an HTF/context line."
   ],
   "non_negotiable_preservation": [
     {
@@ -372,7 +377,7 @@
   ],
   "current_audit_status": {
     "rules_file_added": "COMMITTED_ON_AUDIT_BRANCH",
-    "source_code_audit": "PARTIAL",
+    "source_code_audit": "PARTIAL_WITH_CONFIRMED_ARCHITECTURE_GAPS",
     "source_code_patch": "PARTIAL_RENDERER_AND_ALERT_LIFECYCLE_PATCH_ON_AUDIT_BRANCH",
     "patch_details": [
       "bot/messages_v7.py: removed five pivot/anchor scatter marker paths from final chart rendering.",
@@ -383,13 +388,18 @@
       "main.py: after the first detailed alert package succeeds, freeze and persist the first-alert snapshot when the chart receipt exists; otherwise mark missing geometry.",
       "bot/messages_v7.py: reapply the immutable first-alert snapshot before every later render.",
       "bot/messages_v7.py: purge_candidate_alert_posts no longer deletes the permanent first detailed alert/chart package.",
-      "tools/render_spot_cryptocove.py: remove residual pivot/touch dots; raise Spot neckline to 1.8pt; retain live/break candle box anchor and 12-bar future width."
+      "tools/render_spot_cryptocove.py: remove residual pivot/touch dots; raise Spot neckline to 1.8pt; retain live/break candle box anchor and 12-bar future width.",
+      "Spot target box now receives tool_entry_ts/break_bar_ts from the first-alert metadata and uses exact timestamp lookup for its fixed origin; it no longer blindly starts at the newest candle.",
+      "Spot renderer's default visible-window floor is now 160 bars; the pattern-driven window can expand beyond this when the structure requires it."
     ],
     "regression_test_added": "tests/test_chart_render_no_pivots_refit.py (snapshot, no-refit, no-pivot markers, 1.8pt, permanent-alert guards)",
-    "tests": "NOT_RUN_IN_THIS_SESSION",
+    "tests": "CI_RUNNING_ON_BRANCH_HEAD",
     "live_data_renders": "NOT_GENERATED",
     "telegram": "NOT_TOUCHED",
     "railway_production": "NOT_TOUCHED",
-    "main_or_release": "PRODUCTION_CONFIRMED_MAIN_AT_6b31e607"
+    "main_or_release": "PRODUCTION_CONFIRMED_MAIN_AT_6b31e607",
+    "pattern_coverage": "NOT_COMPLETE: 13 canonical active shapes currently enumerated in pattern_law; 16-library entries/aliases need reconciliation",
+    "per_setup_render_isolation": "NOT_COMPLETE: setup_engines.py declares shared render funnel; routing pending",
+    "spot_engine_wiring": "NOT_COMPLETE: primary spot scanner still calls render_kit.detect_patterns instead of engine_spot.analyze"
   }
 }
