@@ -201,6 +201,25 @@ def spot_ctx_bars(span: int) -> int:
         return CTX_BARS_SHORT
 
 
+def spot_box_anchor_index(df: pd.DataFrame, a: dict, x_from: int = 0) -> tuple:
+    """Return (visible trigger-bar index, used_fallback) for the Spot target box."""
+    n = len(df) if df is not None else 0
+    if n <= 0:
+        return 0, True
+    anchor_ts = ((a or {}).get("tool_entry_ts") or (a or {}).get("break_bar_ts")
+                 or (a or {}).get("confirm_bar_ts") or "")
+    if anchor_ts and "timestamp" in df.columns:
+        try:
+            stamps = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+            target = pd.to_datetime(str(anchor_ts), utc=True, errors="coerce")
+            matches = np.flatnonzero((stamps == target).to_numpy())
+            if len(matches):
+                return max(int(x_from), min(n - 1, int(matches[-1]))), False
+        except Exception:
+            pass
+    return n - 1, True
+
+
 def spot_window_count(tf, x0p: int, n: int) -> int:
     """قانون زوم اسپات: کف ۹۰ کندل، سقف باز، بر اساس اسپن واقعی پترن/ترند.
 
@@ -747,22 +766,10 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # روی ضلع پترن یا ترندلاین و در شورت دقیقا برعکس یعنی زیر ضلع».
         # Anchor once to the actual trigger/confirmation candle. The live
         # right edge may advance on later updates, but the box origin never slides.
-        _anchor_ts14 = (a.get("tool_entry_ts") or a.get("break_bar_ts")
-                        or a.get("confirm_bar_ts") or "")
-        _anchor_i14 = None
-        if _anchor_ts14 and "timestamp" in df.columns:
-            try:
-                _stamps14 = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-                _target14 = pd.to_datetime(str(_anchor_ts14), utc=True, errors="coerce")
-                _matches14 = np.flatnonzero((_stamps14 == _target14).to_numpy())
-                if len(_matches14):
-                    _anchor_i14 = int(_matches14[-1])
-            except Exception:
-                _anchor_i14 = None
-        if _anchor_i14 is None:
-            _anchor_i14 = n - 1
+        _anchor_i14, _anchor_fallback14 = spot_box_anchor_index(df, a, x_from)
+        if _anchor_fallback14:
             a["box_anchor_fallback"] = True
-        bx0 = float(max(x_from, min(n - 1, _anchor_i14)))
+        bx0 = float(_anchor_i14)
         bx1 = bx0 + BOX_FUTURE_BARS
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین
