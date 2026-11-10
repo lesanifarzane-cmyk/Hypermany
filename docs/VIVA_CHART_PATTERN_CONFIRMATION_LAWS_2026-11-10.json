@@ -1,0 +1,381 @@
+{
+  "document": "VIVA Signals Pro — Chart, Pattern, Confirmation & Delivery Requirements",
+  "version": "2026-11-10.1",
+  "status": "REQUIREMENTS_LOCKED_IMPLEMENTATION_AUDIT_PENDING",
+  "base_ref": "main",
+  "base_commit": "6b31e607921a50673d77c3bc3dd6f0d86737a514",
+  "purpose": "قانون اجرایی و معیار پذیرش برای ممیزی و اصلاح جراحی؛ این فایل به‌تنهایی اثبات نمی‌کند که کد فعلی مطابق قانون است.",
+  "source_of_truth_notes": [
+    "در README فعلی معماری v7 پنج خانواده LSR/BOS1/TLR/SDR/IFVG و موتور Spot با SPOTBREAK مستقل توصیف شده است.",
+    "در analysis/spot_engine.py جداسازی Spot و Futures و شش تایم‌فریم 4h/8h/12h/1d/3d/1w ثبت شده است.",
+    "در analysis/patterns16.py واژگان 16 الگوی اصلی به‌علاوه گونه‌های تکمیلی وجود دارد؛ بنابراین ادعای «تمام 14/16 الگو» باید بر اساس همین رجیستری canonical و پوشش واقعی detectorها سنجیده شود، نه تعداد نام‌ها در پیام یا چارت.",
+    "در WORKLOG.md راند R69d هنوز به‌صورت ساخته‌شده ولی پوش‌نشده توصیف شده است؛ بنابراین قبل از پچ کد باید وضعیت main، release و Railway با هم تطبیق داده شود.",
+    "نام‌های PINVAL/PINWALL/ALBROX/TECHCLASSIC/TLBREAK در تصاویر با نام‌های فعلی README یکسان نیستند؛ هویت واقعی Setup باید از metadata همان خروجی و branch مستقر استخراج شود."
+  ],
+  "non_negotiable_preservation": [
+    {
+      "id": "PRES-001",
+      "rule": "هیچ تغییری در اندازه بوم، ابعاد تصویر، نسبت پنل قیمت/حجم، حاشیه‌ها، محل و اندازه محور قیمت/زمان، فونت، رنگ‌بندی اصلی، استایل کندل‌ها یا تراکم بصری مجاز نیست مگر با تأیید جداگانه کاربر.",
+      "acceptance": "Pixel/layout regression روی رندر مرجع؛ فقط لایه‌های هندسه و ابزار معامله تغییر کنند."
+    },
+    {
+      "id": "PRES-002",
+      "rule": "لوگوی بالا، واترمارک مرکزی، وضوح لوگو، هویت برند و محل آن‌ها حفظ شود.",
+      "acceptance": "مقایسهٔ تصویری قبل/بعد و عدم افت کیفیت یا حذف عناصر."
+    },
+    {
+      "id": "PRES-003",
+      "rule": "قالب پیام‌های تلگرام، شناسه یکتا، Reply Chain، لینک‌چین پیام‌ها، message IDs، ترتیب و متن‌های قانونی تغییر نکند.",
+      "acceptance": "Snapshot tests برای متن/metadata/chain و تست dedupe؛ هیچ پیام آزمایشی ارسال نشود."
+    },
+    {
+      "id": "PRES-004",
+      "rule": "کد سالم و مستقل بازنویسی نشود؛ فقط patch محدود در تابع/ماژول مسئول همان ایراد.",
+      "acceptance": "Diff کوچک، تست رگرسیون و گزارش دقیق فایل/تابع تغییرکرده."
+    },
+    {
+      "id": "PRES-005",
+      "rule": "هیچ Production env، Railway variable، تنظیمات deploy، تلگرام یا دیتابیس production برای تست تغییر نکند.",
+      "acceptance": "تست آفلاین/محلی با داده تاریخی API؛ بدون ارسال پیام و بدون deploy."
+    },
+    {
+      "id": "PRES-006",
+      "rule": "هیچ Push به main/release و هیچ Production Deploy پیش از تأیید صریح کاربر پس از مشاهده رندرها انجام نشود.",
+      "acceptance": "Patch branch و artifact فقط؛ production SHA بدون تغییر بماند."
+    }
+  ],
+  "architecture": [
+    {
+      "id": "ARCH-001",
+      "rule": "Spot Pattern/Trendline/Zoom/Render یک موتور مستقل داشته باشد؛ هیچ تابع تنظیم اندازه، تعداد کندل، zone، entry یا TP از موتور Futures به Spot به ارث نرسد.",
+      "audit_targets": [
+        "analysis/spot_engine.py",
+        "spot render path",
+        "metadata/log_scale/zoom"
+      ],
+      "status": "AUDIT_REQUIRED"
+    },
+    {
+      "id": "ARCH-002",
+      "rule": "Perpetual Setupها منطق تشخیص، تأیید، ریسک و zone مالک خود را داشته باشند؛ توابع مشترک صرفاً utility خالص باشند و حق overwrite کردن direction/entry/SL/TP یا snapshot هر Setup را نداشته باشند.",
+      "status": "AUDIT_REQUIRED"
+    },
+    {
+      "id": "ARCH-003",
+      "rule": "برای هر چارت، metadata باید setup_code، pattern_type، pattern_tf، trigger_tf، source_engine، detector_version و geometry_snapshot_id را ثبت کند.",
+      "status": "REQUIREMENT"
+    },
+    {
+      "id": "ARCH-004",
+      "rule": "هر خط/زون باید owner مشخص داشته باشد: Spot، نام Setup، TF و نقش خط؛ خطوط HTF فقط با برچسب و استایل مشخص HTF و در صورت مجاز بودن نمایش داده شوند.",
+      "status": "AUDIT_REQUIRED"
+    }
+  ],
+  "pattern_engine": [
+    {
+      "id": "PAT-001",
+      "rule": "رجیستری canonical الگوها باید یک منبع حقیقت داشته باشد؛ 16 خانوادهٔ اصلی و گونه‌های مکمل با نام انگلیسی و فارسی، تعریف هندسی، جهت طبیعی، اضلاع لازم و شرط invalidation ثبت شوند.",
+      "canonical_source": "analysis/patterns16.py::PATTERN16_LIBRARY",
+      "status": "PARTIAL_CODE_EXISTS_COVERAGE_UNVERIFIED"
+    },
+    {
+      "id": "PAT-002",
+      "rule": "حداقل پوشش هندسی: Rising/Falling Wedge؛ Ascending/Descending/Symmetrical Triangle؛ Ascending/Descending/Flat Channel؛ Bull/Bear Flag؛ Bull/Bear Pennant؛ Bull/Bear Rectangle/Range؛ Double Top/Bottom؛ Head & Shoulders/Inverse H&S؛ Cup & Handle/Inverse Cup & Handle؛ Broadening؛ Trendline و Horizontal S/R در صورت وجود در رجیستری.",
+      "acceptance": "برای هر خانواده synthetic unit test و حداقل یک نمونهٔ OHLCV واقعی historical replay؛ نام خروجی باید با هندسهٔ واقعی یکسان باشد."
+    },
+    {
+      "id": "PAT-003",
+      "rule": "هیچ پترنی با یک ضلع تنها به‌عنوان wedge/triangle/channel/flag معرفی نشود؛ الگوهای دوضلع باید هر دو مرز را با پیوت‌های معتبر رسم کنند. تک‌خط فقط با نام Trendline/Support/Resistance مجاز است.",
+      "acceptance": "shape classifier باید lines_required را کنترل کند؛ incomplete geometry با نام تک‌خطی یا بدون برچسب پترن نمایش داده شود."
+    },
+    {
+      "id": "PAT-004",
+      "rule": "پیوت‌های ماژور با چند مقیاس pivot، prominence، فاصله زمانی، ATR/percent significance و تعداد واکنش انتخاب شوند؛ پیوت‌های خرد نویزی نباید جای پیوت‌های اصلی را بگیرند.",
+      "acceptance": "ذخیرهٔ pivot indices/timestamps/prices/majority score در JSON رندر و تطبیق مستقیم با نقاط چارت."
+    },
+    {
+      "id": "PAT-005",
+      "rule": "حداقل سه برخورد مستقل برای trendline معاملاتی؛ دو برخورد صرفاً راهنمای بصری و با استایل متفاوت، نه خط تأییدشده.",
+      "acceptance": "touches یکتا باشند؛ چند کندل متوالی یک برخورد محسوب نشود."
+    },
+    {
+      "id": "PAT-006",
+      "rule": "ریفیت پس از اولین هشدار/ثبت snapshot ممنوع است. هندسه، نقاط لنگر، ماهیت پترن و زوم از هشدار اولیه تا پایان چرخه ثابت بماند؛ فقط وضعیت برخورد/شکست/تأیید و قیمت زنده آپدیت شود.",
+      "acceptance": "geometry_snapshot_id و hash خطوط در هر مرحله ثابت بماند؛ هر تغییر ساختاری فقط با lifecycle جدید و شناسه جدید."
+    },
+    {
+      "id": "PAT-007",
+      "rule": "خطوط نباید از بیرون فریم قابل مشاهده آغاز شوند؛ اگر پیوت ماژور خارج از window است، window باید گسترش یابد یا خط از پیوت معتبر داخل قاب بازسازی شود؛ extrapolation خارج قاب به‌عنوان خط اصلی ممنوع است.",
+      "acceptance": "x_start داخل chart frame؛ no negative/out-of-frame anchors در رندرهای تأییدشده."
+    },
+    {
+      "id": "PAT-008",
+      "rule": "ترندلاین نباید از وسط بدنه/خوشهٔ کندل‌ها عبور کند؛ crossing باید با wick/body و تلورانس ATR بررسی شود. عبور ساختاری معنادار، خط را رد یا invalidate کند.",
+      "acceptance": "محاسبهٔ penetration/cross count در تمام بازهٔ خط و تست‌های noisy/spike."
+    },
+    {
+      "id": "PAT-009",
+      "rule": "خطوط تکراری، موازی/هم‌پوشان یا نزدیک‌تر از تلورانس تعریف‌شده حذف شوند؛ فقط یک خط غالب برای هر ضلع/نقش باقی بماند.",
+      "acceptance": "dedupe بر اساس فاصله ATR، زاویه، overlap و pivot lineage؛ دو خط نزدیک با owner متفاوت نیز باید توجیه metadata داشته باشند."
+    },
+    {
+      "id": "PAT-010",
+      "rule": "Refit یا امتداد خط نباید با تغییر پنجره/zoom، fit-space یا ارتفاع کندل‌ها هندسه را جابه‌جا کند؛ دادهٔ قیمت و فضای رسم باید هم‌خوان باشد.",
+      "acceptance": "همان pivots و همان log/linear transform → همان line values؛ property tests across zoom windows."
+    },
+    {
+      "id": "PAT-011",
+      "rule": "کندل اسپایک نباید شیب خط و مقیاس عمودی را خراب کند؛ extreme wick بر اساس policy مستند hybrid/body/wick انتخاب شود، بدون حذف واکنش واقعی معتبر.",
+      "acceptance": "spike-injection tests و chart comparison؛ هیچ کندل واقعی از OHLCV حذف یا تغییر داده نشود."
+    },
+    {
+      "id": "PAT-012",
+      "rule": "ضخامت خطوط اصلی trend/pattern حداقل 1.8pt در موتور مربوطه باشد؛ وزن خطوط راهنما/HTF جداگانه و کمتر فقط در صورت قانون فعلی مجاز است.",
+      "acceptance": "تست/بازبینی linewidth در تمام render engines؛ تنظیم سراسری که چارت‌های دیگر را تغییر دهد ممنوع."
+    },
+    {
+      "id": "PAT-013",
+      "rule": "همهٔ اضلاع پترن موجود در داده رسم شوند؛ اگر الگو ناقص، منقضی یا نامعتبر است، از جعل ضلع یا برچسب کامل خودداری شود.",
+      "acceptance": "visual audit per pattern family."
+    }
+  ],
+  "zoom_and_scale": [
+    {
+      "id": "ZOOM-001",
+      "rule": "Perpetual chart window به‌صورت هوشمند معمولاً 90 تا 230 کندل یا بیشتر؛ Spot معمولاً 160 تا 350 کندل یا بیشتر؛ عدد نهایی تابع پیوت‌های ماژور، طول ساختار و خوانایی باشد نه سقف ثابت.",
+      "acceptance": "manifest هر render شامل bars_requested، bars_used، first/last timestamps و علت انتخاب باشد."
+    },
+    {
+      "id": "ZOOM-002",
+      "rule": "Spot باید zoom policy مستقل CryptoCove-style داشته باشد؛ الگو و پیوت‌های اصلی در مرکز/فضای کافی قرار گیرند و باکس سبز measured-move بالای ساختار یا در فضای خالی مناسب قرار گیرد.",
+      "acceptance": "historical reference replay روی همان symbol/timeframe/date."
+    },
+    {
+      "id": "ZOOM-003",
+      "rule": "برای falling wedge در Spot، خوشهٔ کندل‌ها در صورت نیاز پایین‌تر در قاب قرار گیرد تا فضای باکس سبز بالای الگو ایجاد شود؛ کندل‌ها نباید له، بریده یا به‌صورت مصنوعی جابه‌جا شوند.",
+      "acceptance": "فقط y-limits/axes framing تغییر کند؛ OHLCV و geometry ثابت بماند."
+    },
+    {
+      "id": "ZOOM-004",
+      "rule": "اسکیل لگاریتمی برای بازار مثبت از نظر ریاضی قابل استفاده است، اما نباید بدون شرط به دادهٔ صفر/منفی یا قیمت‌های نامعتبر اعمال شود. fit و paint باید در یک فضای واحد باشند.",
+      "acceptance": "log domain guard؛ fit/paint parity؛ تست روی قیمت‌های مختلف و spanهای متفاوت."
+    },
+    {
+      "id": "ZOOM-005",
+      "rule": "تغییر zoom، تعداد کندل یا y-range نباید pivot selection، pattern classification، trendline slope، breakout level یا entry/SL/TP را تغییر دهد.",
+      "acceptance": "invariance tests: same source OHLCV + same snapshot => identical levels."
+    },
+    {
+      "id": "ZOOM-006",
+      "rule": "کندل‌های واقعی از exchange OHLCV استفاده شوند؛ ارتفاع/مکان کندل‌ها با scaling نمایشی دستکاری نشود. تنها محور/حدود پنل تنظیم شوند.",
+      "acceptance": "data checksum and timestamps preserved."
+    }
+  ],
+  "chart_rendering": [
+    {
+      "id": "REN-001",
+      "rule": "پیوت‌های کمکی/دایره‌ای که فقط برای محاسبه بوده‌اند، در چارت نهایی حذف شوند؛ نقاط pivot صرفاً اگر در قانون آن لایه لازم است، با استایل کنترل‌شده نمایش داده شوند.",
+      "acceptance": "هیچ marker محاسباتی پس از رسم الگو باقی نماند."
+    },
+    {
+      "id": "REN-002",
+      "rule": "کادر Long/Short و باکس Spot باید در زمان confirmation به کندل زندهٔ trigger timeframe لنگر شود؛ x_start برابر timestamp/index کندل تریگر/تأیید ثبت‌شده باشد.",
+      "acceptance": "مقایسهٔ anchor timestamp با trigger candle؛ نه index آخر پنجرهٔ دیگری."
+    },
+    {
+      "id": "REN-003",
+      "rule": "در سیگنال LONG خوشهٔ کندل‌ها و پترن طوری قاب‌بندی شوند که ابزار Long و ناحیهٔ بالای ساختار روی کندل‌ها نیفتد؛ برای SHORT فضای معکوس حفظ شود.",
+      "acceptance": "عدم overlap بین candle envelope و position box/labels."
+    },
+    {
+      "id": "REN-004",
+      "rule": "HTF lines در پنل تریگر فقط در صورت ارتباط واقعی، زمان‌نگاشت معتبر و برچسب صریح نمایش داده شوند؛ خطوط سرگردان/خارج از پنجره ممنوع.",
+      "acceptance": "owner_tf و anchor timestamps در render metadata؛ test TECHCLASSIC orphan line."
+    },
+    {
+      "id": "REN-005",
+      "rule": "ناحیه‌های Supply/Demand/POI باید از swing/OB/FVG واقعی و متعلق به Setup استخراج شوند؛ محدودهٔ باکس نباید دلخواه یا با منطق Setup دیگر جایگزین شود.",
+      "acceptance": "zone provenance شامل source pivots, timeframe, zone type, bounds, freshness, invalidation."
+    },
+    {
+      "id": "REN-006",
+      "rule": "در تصاویر نهایی، Entry، Stop، TP1، TP2 و TP3 در قیمت و محور قیمت تگ شوند؛ live price نیز باید روی محور قیمت و زمان مشخص باشد.",
+      "acceptance": "render snapshot و image OCR/manual audit."
+    },
+    {
+      "id": "REN-007",
+      "rule": "باکس Long/Short و pillها باید در قاب قابل‌خواندن و بدون برخورد با کندل‌ها، محور و نوشته‌ها باشند.",
+      "acceptance": "collision/overlap audit."
+    }
+  ],
+  "entry_confirmation_and_risk": [
+    {
+      "id": "ENT-001",
+      "rule": "هر Setup باید قانون اختصاصی trigger و confirmation خود را داشته باشد؛ امتیاز یا الگوی عمومی نمی‌تواند جای رویداد ساختاری مورد نیاز آن Setup را بگیرد.",
+      "acceptance": "جدول truth table per setup: required event, allowed edge, direction, close rule, retest rule, invalidation."
+    },
+    {
+      "id": "ENT-002",
+      "rule": "برای شکست خط/الگو، جهت معامله باید با ضلع شکسته و ماهیت الگو سازگار باشد؛ شکست نزولی خط روند صعودی به‌تنهایی هرگز LONG نمی‌سازد.",
+      "acceptance": "negative tests for wrong-edge/wrong-direction; BNB case replay."
+    },
+    {
+      "id": "ENT-003",
+      "rule": "تأیید عادی پس از اولین کندل بسته‌شدهٔ معتبر در جهت شکست انجام شود؛ close باید بیرون مرز شکست و با شرایط Setup باشد؛ صرف wick کافی نیست.",
+      "acceptance": "bar timestamp, close, boundary value and direction logged."
+    },
+    {
+      "id": "ENT-004",
+      "rule": "TOHOM/early confirmation فقط پیش از close و با مجموعهٔ شواهد از پیش تعریف‌شده (افزایش معنی‌دار volume/turnover، displacement، spread/liquidity sanity، pressure و حفظ قیمت در سمت مجاز مرز) مجاز است؛ اگر قیمت به سمت نامعتبر مرز برگشت یا زیر/بالای مرز خلاف جهت قرار گرفت، رد شود.",
+      "acceptance": "event-time replay; no lookahead; confidence thresholds calibrated; false-positive rate measured."
+    },
+    {
+      "id": "ENT-005",
+      "rule": "TOHOM جایگزین confirmation اصلی یا مجوز chase نیست؛ live price باید نسبت به entry/zone تازه باشد و حرکت از نقطهٔ ورود عبور نکرده باشد.",
+      "acceptance": "live-vs-entry veto and stale-bar tests."
+    },
+    {
+      "id": "ENT-006",
+      "rule": "از اولین هشدار مفصل تا نتیجه، همان trigger timeframe حفظ شود؛ MTF فقط در توضیحات/context بیاید. TF bump تنها در حالت مجاز پس از خروج کندل‌ها از ابزار و برای جلوگیری از کش‌آمدن ابزار روی محور زمان مجاز است.",
+      "acceptance": "lifecycle tests across all states; chart TF immutable by default."
+    },
+    {
+      "id": "ENT-007",
+      "rule": "Entry، invalidation/SL، trailing stop و سه تارگت باید از ساختار واقعی و R/R معتبر محاسبه شوند؛ سه تارگت باید monotonic و متناسب با جهت باشند.",
+      "acceptance": "TP1/TP2/TP3 all present; long: SL<entry<TP1<TP2<TP3; short: TP3<TP2<TP1<entry<SL."
+    },
+    {
+      "id": "ENT-008",
+      "rule": "تغییر تعداد تارگت‌ها، درصد partial close، breakeven و trailing فقط پس از تطبیق قانون تاریخی معتبر و پیکربندی فعلی انجام شود؛ تناقض سند/کد باید گزارش شود، نه اینکه پنهانی یکی انتخاب شود.",
+      "acceptance": "source-law reconciliation before patch."
+    },
+    {
+      "id": "ENT-009",
+      "rule": "هیچ Entry نباید پس از رسیدن قیمت به TP1/SL یا با entry کهنه تأیید شود؛ confirmation دیرهنگام یا chase باطل/annotation شود.",
+      "acceptance": "live-price gate at evaluation and send boundary."
+    },
+    {
+      "id": "ENT-010",
+      "rule": "استاپ نباید با فاصلهٔ غیرمنطقی یا buffer ثابت نامتناسب تعیین شود؛ stop پشت invalidation ساختاری با حد ریسک/ATR و کف/سقف فاصلهٔ مستند باشد.",
+      "acceptance": "stop distance %, ATR multiple, structure anchor and reason logged."
+    }
+  ],
+  "alert_lifecycle_and_delivery": [
+    {
+      "id": "MSG-001",
+      "rule": "اولین هشدار مفصل هرگز حذف یا پاک نشود؛ پیام‌های update می‌توانند به همان هشدار Reply/Link شوند و فقط update قبلی در صورت نیاز جایگزین شود.",
+      "acceptance": "Telegram chain integration tests; first detailed message id immutable."
+    },
+    {
+      "id": "MSG-002",
+      "rule": "Candidate پس از هشدار اولیه مانیتور شود تا touch/break/close/TOHOM/invalid/expiry به نتیجه برسد؛ حذف چند کندل بعدی بدون terminal event ممنوع است.",
+      "acceptance": "persistent lifecycle ledger; every candidate reaches explicit terminal state or remains monitored."
+    },
+    {
+      "id": "MSG-003",
+      "rule": "متن و چارت Confirmed باید atomic باشند؛ chart-only یا text-only failure نباید به‌عنوان انتشار موفق ثبت شود.",
+      "acceptance": "publication gate and retry tests."
+    },
+    {
+      "id": "MSG-004",
+      "rule": "تکرار هشدار برای همان ساختار/edge/setup/timeframe ممنوع؛ dedupe نباید دو لبه، دو جهت مجاز یا TF مستقل را به‌اشتباه یکی کند.",
+      "acceptance": "lineage key based on stable pivot timestamps and setup identity."
+    },
+    {
+      "id": "MSG-005",
+      "rule": "تأخیر ارسال، پیام تکراری، chart missing/text missing و price-past-entry باید metric و failure reason قابل مشاهده داشته باشند.",
+      "acceptance": "structured counters and audit log; no swallowed exceptions."
+    }
+  ],
+  "historical_reference_replay": [
+    {
+      "id": "REF-001",
+      "rule": "برای هر یک از 4 یا 5 رفرنس CryptoCove، دقیقاً همان symbol، exchange، timeframe و بازهٔ زمانی OHLCV واقعی بازیابی شود.",
+      "acceptance": "manifest records provider, symbol, tf, start/end, timezone, fetch timestamp, last candle timestamp and data checksum."
+    },
+    {
+      "id": "REF-002",
+      "rule": "رندر باید از همان دادهٔ خام تاریخی و detector واقعی سیستم ساخته شود؛ PNG تاریخی/fixture/cached output به‌عنوان نتیجهٔ تازه ممنوع است.",
+      "acceptance": "fresh render from pinned commit and pinned OHLCV."
+    },
+    {
+      "id": "REF-003",
+      "rule": "تطبیق با رفرنس در هندسه، تعداد/محدودهٔ کندل‌ها، جایگاه pattern، خطوط، باکس اندازه‌حرکت و محل ابزار انجام شود؛ رنگ کندل/پس‌زمینهٔ سیستم ما حفظ شود.",
+      "acceptance": "overlay comparison + normalized geometry metrics; do not alter OHLCV to force a match."
+    },
+    {
+      "id": "REF-004",
+      "rule": "ابتدا Spot: همهٔ شش TF (4h/8h/12h/1d/3d/1w) و هر خانوادهٔ الگوی قابل مشاهده در رفرنس؛ پس از تأیید کاربر، راند Perpetual اجرا شود.",
+      "acceptance": "render matrix and user visual approval before futures patch/deploy."
+    },
+    {
+      "id": "REF-005",
+      "rule": "برای هر الگو حداقل یک نمونهٔ رندر واقعی در TFهای متفاوت، برای Spot و سپس Futures؛ نبود نمونهٔ طبیعی باید صریح ثبت شود و الگوی مصنوعی جای آن را نگیرد.",
+      "acceptance": "coverage matrix with PASS/FAIL/NO_REAL_OCCURRENCE."
+    }
+  ],
+  "verification_matrix": [
+    {
+      "id": "TEST-001",
+      "area": "Pattern geometry",
+      "required": "Unit/property tests for every canonical pattern family; 3+ real pivot touches where applicable; both boundaries; no crossing/out-of-frame/duplicate lines."
+    },
+    {
+      "id": "TEST-002",
+      "area": "Zoom/log scale",
+      "required": "90-230+ perp bars; 160-350+ spot bars; same geometry and trade levels across zoom variants; log/linear domain guards."
+    },
+    {
+      "id": "TEST-003",
+      "area": "Setup confirmation",
+      "required": "Replay each active setup with correct-side break, wrong-side break, wick-only, first close, retest, TOHOM, stale bar, price already past entry."
+    },
+    {
+      "id": "TEST-004",
+      "area": "Position tools",
+      "required": "Entry anchor on trigger candle; SL and TP1-3 tags and boxes correct; no overlap with candle cluster."
+    },
+    {
+      "id": "TEST-005",
+      "area": "Render fidelity",
+      "required": "Preserve canvas/layout/volume/axes/fonts/brand; pivot helper markers absent; line width >=1.8pt for primary pattern/trend lines."
+    },
+    {
+      "id": "TEST-006",
+      "area": "Telegram lifecycle",
+      "required": "Initial detailed alert immutable; updates linked; atomic text+chart; dedupe; no orphan alerts."
+    },
+    {
+      "id": "TEST-007",
+      "area": "Historical replay",
+      "required": "Live-fetched historical OHLCV at exact reference dates; checksum and fetch provenance; real rendered PNG + JSON for every case."
+    }
+  ],
+  "implementation_order": [
+    "A. Verify deployed branch/SHA, main vs release divergence, and current active setup registry. Do not assume main is production.",
+    "B. Complete source-law reconciliation: WORKLOG, handoff docs if present, existing test laws, current settings and exact historical user laws.",
+    "C. Build the Spot historical-reference replay harness first; do not modify canvas/layout.",
+    "D. Patch only Spot geometry/zoom/anchoring functions; test all six TFs and render actual samples.",
+    "E. After user visual approval, audit and patch each Perpetual setup confirmation/risk lane separately.",
+    "F. Wire immutable geometry snapshot to lifecycle and render; repair pivot marker cleanup and orphan HTF line ownership.",
+    "G. Verify TP1/TP2/TP3, SL/trailing, live-price tags and Telegram lifecycle without sending messages.",
+    "H. Run complete tests and fresh real-data render matrix; present report and artifacts to user.",
+    "I. Push/deploy only after explicit user approval."
+  ],
+  "known_conflicts_to_resolve_before_code_patch": [
+    "README v7 says five setup families (LSR/BOS1/TLR/SDR/IFVG), while user screenshots use PINVAL/ALBROX/TECHCLASSIC/TLBREAK and historical WORKLOG mentions Pinwall/Pinwall-Q. Confirm actual deployed branch/setup registry before editing.",
+    "README describes TP1/TP2 with 60/40 partial close; user now requires three targets. Spot engine currently defines three weights (40/30/30). Do not silently unify these contracts.",
+    "Current code comments contain both strict snapshot/no-refit laws and old cross-timeframe render paths that mention refit; determine the active call path and remove only the violating branch after tests.",
+    "The user asked for all 14/16 patterns; canonical patterns16 registry contains 16 core pattern families plus supplemental labels. The exact expected 16 must be frozen from the user-provided reference sheet before claiming complete coverage."
+  ],
+  "current_audit_status": {
+    "rules_file_added": "PENDING",
+    "source_code_audit": "PARTIAL",
+    "source_code_patch": "NOT_STARTED",
+    "tests": "NOT_RUN_IN_THIS_SESSION",
+    "live_data_renders": "NOT_GENERATED",
+    "telegram": "NOT_TOUCHED",
+    "railway_production": "NOT_TOUCHED",
+    "main_or_release": "NOT_CONFIRMED"
+  }
+}
