@@ -740,7 +740,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         if x_to > _span_end:   # faint, thin projection only — not a traded edge
             xs_p = np.array([_span_end, x_to - 1])
             ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
-                    lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
+                    lw=1.8, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)
         # Pivot/touch points are calculation anchors only; never leave dots on the final Spot chart.
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
