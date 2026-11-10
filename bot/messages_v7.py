@@ -5780,15 +5780,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
 
                 _up0 = md.get("viva_upper_points") or []
                 _lo0 = md.get("viva_lower_points") or []
-                # r51 (Viva 09-27): on a chart TF whose window predates the
-                # stored pivots, the timestamp re-anchor collapses them onto
-                # x≈0 and the channel's LOWER line vanishes into a fan of
-                # steep red lines. Each TF re-fits BOTH edges on its own tape.
-                # r60.3 law: the stored pattern-TF pivots are PROJECTED by
-                # time onto this frame (THE same line everywhere). The old
-                # per-TF refit replaced the 4h/1h pattern with a foreign LTF
-                # line — his «ترندلاین‌ها گاهی بی‌منطق/تاریخ‌گذشته» complaint.
-                # Refit remains ONLY as the fallback when nothing was stored.
+                # R60.3: stored geometry is projected by timestamp only.
+                # Renderer-side refit is forbidden: a missing edge stays missing
+                # and must be repaired in the owning detector, not fabricated here.
                 _proj_up = _proj_lo = False
                 if _up0 and len(_up0) >= 2:
                     _up0 = [{"timestamp": str(p.get("timestamp")),
@@ -5798,14 +5792,6 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _lo0 = [{"timestamp": str(p.get("timestamp")),
                              "price": float(p.get("price") or 0.0)} for p in _lo0]
                     _proj_lo = not _viva_points_native(_lo0, frame)
-                if _up0 and len(_up0) < 2 and not _proj_up:
-                    _up0 = _refit_viva_points(frame, "HIGH")
-                if _lo0 and len(_lo0) < 2 and not _proj_lo:
-                    _lo0 = _refit_viva_points(frame, "LOW")
-                # The VALID UPPER/LOWER draw loop below re-reads the metadata;
-                # it must paint the SAME per-TF refit points — the foreign
-                # originals are what killed the lower line (tz/clamp crash
-                # aborted the whole overlay, WLD 09-27).
                 md["viva_upper_points"] = _up0
                 md["viva_lower_points"] = _lo0
                 if len(_up0) >= 2 and len(_lo0) >= 2:
@@ -5859,94 +5845,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     if _wild_line9(_mode9, slope, intercept, frame, min(xs)):
                         continue
                     _fits9[key] = (xs, ys, _mode9, slope, intercept, color, label)
-                # r613 ZONE-LANE GUARANTEE: a zone-lane chain with NO stored
-                # edges fits BOTH sides on this frame as real family-colored
-                # edges («یک ترند میکشه بالایی رو نمیکشه»).
-                # ── R99q19 NO-INVENTED-EDGE (his 10-16, verbatim: «ترندلاین‌های
-                # ول از گذشته .. زوم اشتباه .. پترن رو نمی‌شناسه»). This fallback
-                # fitted a hull on BOTH sides whenever the chain had no stored
-                # viva points — even when the pattern painter had ALREADY drawn
-                # the alert's own edges — and painted the hull HEAVY (lw 2.3,
-                # solid, family color) as if it were the traded edge. On his
-                # DASH 4H that added a red 73→48 line 36 ATR above the tape; on
-                # NEAR/XLM/AAVE it added pairs that converge at the live bar.
-                # Two locks now: (1) never when this canvas already paints the
-                # alert's own pattern lines; (2) the fitted line must live NEAR
-                # the tape at the live bar (ALBROX's own 2.5-ATR far-single law)
-                # — remotely-placed hulls are context that was never spoken.
-                # (the check reads the ALERT'S OWN stored set — the canvas may
-                # also carry REFITTED shells, and a zone-lane chain whose alert
-                # carried no geometry must still gain its two edges, R613.)
-                _painted99q19 = any(
-                    (L.get("side") or "")
-                    for _p in _alert_geo99q19
-                    if isinstance(_p, dict)
-                    for L in (_p.get("lines") or []) if isinstance(L, dict))
-                if (str(md.get("strategy_variant")) == "ALBROX_ZONE" and not _fits9
-                        and not _painted99q19):
-                    for _sd9, _ky9, _cl9c, _lb9 in (
-                            ("HIGH", "viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"),
-                            ("LOW", "viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                        _pt9 = _refit_viva_points(frame, _sd9)
-                        if len(_pt9) < 2:
-                            continue
-                        _ys9 = [float(p["price"]) for p in _pt9]
-                        _xs9 = _viva_points_xs(_pt9, frame)
-                        if len(_xs9) < 2 or not all(math.isfinite(v) for v in _xs9 + _ys9) \
-                                or max(_xs9) - min(_xs9) < 1e-9:
-                            continue
-                        _m9, _s9, _b9 = _pivot_line_fit(ax, frame, _xs9, _ys9)
-                        # ── R99q19 WILD HULL = CONTEXT (not silence, not a bold
-                        # line). R613 keeps BOTH edges on a zone-lane canvas
-                        # («یک ترند میکشه بالایی رو نمیکشه»); his 10-16 verdict
-                        # forbids a wild fitted line reading as the trade edge.
-                        # A hull leaving the LOCAL tape by >2 ATR paints in the
-                        # muted refit weight (· REFIT): visible context, never a
-                        # trade line. (The earlier far-at-live test is retired —
-                        # a steep channel legitimately ends several ATR under its
-                        # last swing high; the LOCAL envelope is the honest test.)
-                        if _wild_line9(_m9, _s9, _b9, frame, min(_xs9)):
-                            _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9,
-                                            CHART_THEME.get("muted", _cl9c),
-                                            (_lb9 + " · REFIT"))
-                            continue
-                        _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9, _cl9c, _lb9)
-                # r613 SHELL GUARANTEE: a one-sided stored set gains the
-                # missing side as a MUTED refit (DOT/LTC/ETHFI one-sided).
-                if len(_fits9) < 2:
-                    for _sd9, _ky9, _cl9c, _lb9 in (
-                            ("HIGH", "viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"),
-                            ("LOW", "viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                        if _ky9 in _fits9:
-                            continue
-                        _pt9 = _refit_viva_points(frame, _sd9)
-                        if len(_pt9) < 2:
-                            continue
-                        _ys9 = [float(p["price"]) for p in _pt9]
-                        _xs9 = _viva_points_xs(_pt9, frame)
-                        if len(_xs9) < 2 or not all(math.isfinite(v) for v in _xs9 + _ys9) \
-                                or max(_xs9) - min(_xs9) < 1e-9:
-                            continue
-                        _m9, _s9, _b9 = _pivot_line_fit(ax, frame, _xs9, _ys9)
-                        _atr61 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                        _cl61 = float(frame["close"].iloc[-1])
-                        _y61 = (10 ** (_s9 * count + _b9)) if _m9 == "log" \
-                            else (_s9 * count + _b9)
-                        # a far refit is exactly
-                        # the floating-trendline bug (FIL-2H round-7): the
-                        # partner is drawn only when price trades near it.
-                        if _atr61 > 0 and abs(_y61 - _cl61) > 2.5 * _atr61:
-                            continue
-                        # R99q17: a REFIT shell is context, never a second copy of
-                        # an edge the pattern painter already drew (his ETH 15M
-                        # PINVAL carried a heavy grey diagonal duplicating the
-                        # detector's own rising support) — and it is painted
-                        # thin/faint so it can never read as a validated line.
-                        if _covered9(_ky9, _y61):
-                            continue
-                        _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9,
-                                        CHART_THEME.get("muted", _cl9c),
-                                        (_lb9 + " · REFIT"))
+                # No renderer-side ALBROX_ZONE or one-sided-shell refit.
+                # The setup detector must supply every genuine edge; the chart
+                # never invents or re-fits a missing boundary.
                 # r54 (his «ترند بالا و پایین دو تا روی هم افتاده»): a converging
                 # pair must END AT ITS APEX — projecting both dashed edges to
                 # the canvas edge paints collapsed overlapping lines across the
@@ -6061,10 +5962,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # gray hair (INJ/RENDER/FIL round-7 charts). De-emphasis
                     # is alpha + a thinner projection dash, never recoloring.
                     _col9 = color
-                    _refit99q17 = "REFIT" in str(label)
-                    _lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)
-                    if _refit99q17:
-                        _lw9, _al9 = 1.15, 0.5      # context, not a trade line
+                    # Primary validated edges obey the minimum 1.8pt law.
+                    # No renderer-refit labels/lines are permitted.
+                    _lw9, _al9 = 1.8, (0.72 if _far9 else 0.95)
 
                     # ── R99q20 EDGE-HEAD AT THE WINDOW EDGE (his 10-16: «حتی اگر
                     # از بالا وارد می‌شه از گوشهٔ بالای سمت چپ وارد بشه تا اون
