@@ -476,7 +476,9 @@ ALERT_SNAPSHOT_KEYS = (
     "pattern_frame_offset", "selected_anchor_points", "upper_line_geometry",
     "lower_line_geometry", "geometry_space", "upper_touch_count",
     "lower_touch_count", "pivot_confirmation_status", "tool_anchor_ts",
-    "tool_entry_ts", "chart_x_frozen", "chart_y_frozen", "log_scale",
+    # tool_entry_ts is deliberately NOT frozen here: Stage-C must anchor the
+    # trade tool to the actual confirmation trigger candle, not Stage-B READY.
+    "chart_x_frozen", "chart_y_frozen", "log_scale",
 )
 
 
