@@ -86,6 +86,16 @@ def test_first_alert_geometry_snapshot_is_deep_frozen_and_reapplied():
     assert candidate.metadata["chart_view_tf"] == "4h"
 
 
+def test_spot_crypto_cove_renderer_does_not_leave_pivot_dots():
+    spot_source = Path("tools/render_spot_cryptocove.py").read_text(encoding="utf-8")
+    tree = ast.parse(spot_source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    assert not [
+        node for node in calls
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "scatter"
+    ], "Spot pattern touch/pivot markers must not remain on the final chart"
+
+
 def test_first_detailed_alert_retention_function_never_deletes_original_package():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     funcs = _function_nodes(tree, "purge_candidate_alert_posts")
