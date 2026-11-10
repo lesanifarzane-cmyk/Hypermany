@@ -135,3 +135,8 @@ def test_spot_target_box_uses_visible_safe_fallback_when_trigger_timestamp_missi
     index, fallback = spot_box_anchor_index(df, {"tool_entry_ts": "missing"}, x_from=1)
     assert index == 1
     assert fallback is True
+
+def test_techclassic_public_identity_is_not_mislabeled_as_tlbreak():
+    source = Path("analysis/pattern_engine.py").read_text(encoding="utf-8")
+    assert '"public_code": generate_viva_public_code(setup_code, style)' in source
+    assert '"public_code": generate_viva_public_code("TLBREAK", style)' not in source
