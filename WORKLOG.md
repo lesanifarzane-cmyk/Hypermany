@@ -1,3 +1,15 @@
+## 🟨 R70.2 — ممیزی واقعی استقلال موتورها و پوشش پترن‌ها (2026-11-10)
+
+- **استقلال Perpetual هنوز کامل نیست:** `analysis/setup_engines.py` خودش صریحاً می‌گوید Registry فقط data-only است و همهٔ ستاپ‌ها هنوز از shared funnel در `analysis/render_kit.py` می‌آیند؛ routing مستقل pending است.
+- **Spot engine جدا وجود دارد اما مسیر اصلی اسکن از آن استفاده نمی‌کند:** `analysis/engine_spot.py` با `viva_geometry.fit_patterns` و lifecycle خودش وجود دارد، اما `analysis/spot_engine.py::scan_spot_symbol` در مسیر اصلی هنوز `analysis.render_kit.detect_patterns` را صدا می‌زند. این یک نقص سیم‌کشی قطعی است.
+- **پوشش ۱۶ پترن هنوز اثبات نشده:** `analysis/pattern_law.py` فعلاً ۱۳ slug معاملاتی canonical دارد؛ ۶ خانوادهٔ pivot-only (Double Top/Bottom، H&S، Inverse H&S، Cup/Inverse Cup) طبق قانون 10-16 بازنشسته‌اند. TRENDLINE و CHANNEL_FLAT هندسهٔ غیرشکلی‌اند. `PATTERN16_LIBRARY` alias/variantهای بیشتری دارد؛ قبل از ادعای ۱۶/۱۶ باید canonical list و detector coverage یکسان شود.
+- **سه تارگت در منطق Perpetual وجود دارد:** `analysis/trade_management.py::build_ladder` صریحاً TP1/TP2/TP3 با 40/30/30 می‌سازد؛ README قدیمی که TP1/TP2 می‌گوید stale است. رندر هم همهٔ ladder_targets را می‌کشد، اما در PNGهای ارسالی فقط TP1/TP2 دیده می‌شود؛ باید metadata واقعی candidate در replay بررسی شود.
+- **Spot box anchor اصلاح شد:** `_spot_alert_view` اکنون `tool_entry_ts/break_bar_ts` را منتقل می‌کند و `render_spot_cryptocove` آن timestamp را به index دقیق کندل trigger نگاشت می‌کند. اگر timestamp در فریم نباشد، fallback علامت‌گذاری می‌شود.
+- **Spot zoom floor به 160 رسید:** پنجره بر اساس x0 واقعی پترن رشد می‌کند و می‌تواند از 350 هم عبور کند وقتی ساختار ماژور بلندتر است؛ سقف 420 فقط safety cap است.
+- **مورد BNB:** TLBREAK برای LONG خط upper و برای SHORT خط lower را بررسی می‌کند و break_direction ثبت می‌کند؛ بدون replay دقیق OHLCV هنوز نمی‌توان گفت Long اشتباه بوده یا خط خاکستری یک خط context/HTF است.
+
+---
+
 ## 🟨 R70.1 — قفل هندسه از هشدار اولیه + حفظ هشدار ریشه (2026-11-10 · branch-only)
 
 - `analysis/quality_engine.py`: Snapshot هشدار اکنون deep-copy هندسهٔ واقعی رندر، render_patterns/zones، pivot anchors، pattern/trigger TF، تعداد کندل/offset، scale و anchorهای ابزار را ذخیره می‌کند؛ `snapshot_locked=True` می‌شود و `apply_alert_snapshot` آن را در رندرهای بعدی بازمی‌گرداند.
