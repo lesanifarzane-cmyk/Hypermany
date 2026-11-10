@@ -1882,7 +1882,9 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         "viva_retest_zone": [poi["bottom"], poi["top"]],
         "tc_projection": dict(ev["measured"], direction=direction),
         "tc_base": ev.get("base_box") or [],
-        "public_code": generate_viva_public_code("TLBREAK", style),
+        # TECHCLASSIC reuses the VIVA_TLBREAK state machine internally,
+        # but its public identity must remain TECHCLASSIC (never TLBREAK).
+        "public_code": generate_viva_public_code(setup_code, style),
     })
     # R31.7 (why TECHCLASSIC was silent, cause #2): every scan minted a NEW
     # random signal_id for the SAME broken edge; the zone (a sloped line)
