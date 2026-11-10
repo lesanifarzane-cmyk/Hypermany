@@ -373,14 +373,19 @@
   "current_audit_status": {
     "rules_file_added": "COMMITTED_ON_AUDIT_BRANCH",
     "source_code_audit": "PARTIAL",
-    "source_code_patch": "PARTIAL_RENDERER_PATCH_ON_AUDIT_BRANCH",
+    "source_code_patch": "PARTIAL_RENDERER_AND_ALERT_LIFECYCLE_PATCH_ON_AUDIT_BRANCH",
     "patch_details": [
       "bot/messages_v7.py: removed five pivot/anchor scatter marker paths from final chart rendering.",
       "bot/messages_v7.py: disabled renderer-side per-timeframe pattern refit for all markets (allow_refit=False).",
       "bot/messages_v7.py: removed ALBROX_ZONE and one-sided shell fallback refit paths; missing edges must come from owning detector.",
-      "bot/messages_v7.py: raised primary structural line weight floor to 1.8pt in the patched paths."
+      "bot/messages_v7.py: raised primary structural line weight floor to 1.8pt in the patched paths.",
+      "analysis/quality_engine.py: first-alert snapshot now deep-copies render geometry, zones, pivots, TF/window/scale and anchors; sets snapshot_locked and provides apply_alert_snapshot.",
+      "main.py: after the first detailed alert package succeeds, freeze and persist the first-alert snapshot when the chart receipt exists; otherwise mark missing geometry.",
+      "bot/messages_v7.py: reapply the immutable first-alert snapshot before every later render.",
+      "bot/messages_v7.py: purge_candidate_alert_posts no longer deletes the permanent first detailed alert/chart package.",
+      "tools/render_spot_cryptocove.py: remove residual pivot/touch dots; raise Spot neckline to 1.8pt; retain live/break candle box anchor and 12-bar future width."
     ],
-    "regression_test_added": "tests/test_chart_render_no_pivots_refit.py",
+    "regression_test_added": "tests/test_chart_render_no_pivots_refit.py (snapshot, no-refit, no-pivot markers, 1.8pt, permanent-alert guards)",
     "tests": "NOT_RUN_IN_THIS_SESSION",
     "live_data_renders": "NOT_GENERATED",
     "telegram": "NOT_TOUCHED",
