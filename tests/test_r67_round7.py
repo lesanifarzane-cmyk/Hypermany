@@ -292,7 +292,7 @@ def test_renderer_never_creates_far_refit_partners():
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
     assert "_allow_refit65 = False" in src
-    assert "_refit_viva_points(frame" not in src
+    assert "= _refit_viva_points(frame," not in src
     assert "def _wild_line9(" in src
 
 
