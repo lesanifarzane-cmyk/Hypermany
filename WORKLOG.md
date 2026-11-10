@@ -1,3 +1,16 @@
+## 🟨 R70 — قوانین ممیزی چارت/پترن/تأیید (2026-11-10 · فقط مستندات، بدون تغییر کد)
+
+- فایل JSON قابل‌ویرایش: `docs/VIVA_CHART_PATTERN_CONFIRMATION_LAWS_2026-11-10.json`.
+- این راند درخواست‌های تازه را به دسته‌های حفظ‌ناشدنی، معماری مستقل Spot/Perpetual، هندسه و 16 خانواده پترن، پیوت/ترندلاین، zoom/log scale، رندر، ورود/تأیید/TOHOM، سه TP/SL/trailing، چرخه هشدار/تلگرام، replay تاریخی و ماتریس تست تقسیم می‌کند.
+- ممیزی اولیهٔ مخزن: `analysis/patterns16.py` رجیستری canonical دارد؛ `analysis/spot_engine.py` موتور مستقل Spot با SPOTBREAK و شش TF دارد؛ `analysis/pattern_engine.py` و `analysis/render_kit.py` مسیرهای هندسه/رندر را دارند. وجود تابع/رجیستری به‌معنای پوشش کامل یا صحت خروجی نیست.
+- تعارض منبع حقیقت: README فعلی v7 پنج خانواده LSR/BOS1/TLR/SDR/IFVG را توصیف می‌کند؛ تصاویر کاربر نام‌های PINVAL/ALBROX/TECHCLASSIC/TLBREAK دارند؛ WORKLOG قدیمی‌تر هم Pinwall را ذکر می‌کند. branch مستقر باید پیش از patch تعیین شود.
+- تعارض تارگت: README فیوچرز TP1/TP2 با 60/40 را ذکر می‌کند، Spot weights سه‌تایی 40/30/30 دارد و درخواست جدید کاربر سه TP برای همه می‌خواهد. هیچ منطق ریسک تا تطبیق این قوانین تغییر نمی‌کند.
+- تصاویر 2026-11-10: ایرادهای مشهود شامل pivot markers باقی‌مانده، احتمال خط‌های چندگانه/HTF orphan، هویت متناقض TECHCLASSIC/TLBREAK در AAVE، هندسهٔ ناقص قابل مشاهده و نیاز به تأیید anchor ابزارهاست. از روی PNG به‌تنهایی نمی‌توان شکست BNB را قطعی داوری کرد؛ replay دقیق OHLCV لازم است.
+- وضعیت: branch مستندات ساخته شد؛ هیچ source code، تنظیمات Railway، تلگرام، main/release یا Production تغییر نکرد. تست و رندر زنده در این راند اجرا نشده‌اند.
+- صف بعدی: تعیین SHA شاخهٔ release و سرویس مستقر؛ بررسی active setup registry؛ audit توابع pattern/spot/render/confirmation؛ ساخت historical replay از دادهٔ واقعی CryptoCove references؛ سپس patchهای کوچک Spot-first و تحویل PNG/JSON برای تأیید کاربر.
+
+---
+
 # 📌 WORKLOG — پیوستگی کار (Viva ↔ Agent)
 > **قانون «ادامه بده»:** قبل از هر کاری این فایل خوانده می‌شود. کار جدید هرگز از اول شروع نمی‌شود؛
 > فقط از «صف بعدی» ادامه داده می‌شود. کد سالمِ کامیت‌شده بازنویسی نمی‌شود.
