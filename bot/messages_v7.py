@@ -6018,7 +6018,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         # ahead of LIVE (apex > count) — the dash then has a head
                         # at LIVE and a tail AT the apex.
                         ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)],
-                                color=_col9, linewidth=2.0 if not _far9 else 1.0,
+                                color=_col9, linewidth=2.0 if not _far9 else 1.8,
                                 alpha=.95 if not _far9 else 0.5, zorder=6,
                                 linestyle=(0, (5, 3)), solid_capstyle="butt")
                     try:
@@ -6049,7 +6049,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # through _last_resort_edges that floats in mid-air.
                 line = md.get("viva_breakout_line") or md.get("viva_break_line")
                 if line:
-                    ax.hlines(float(line), max(0, count-45), count+future-.5, color=CHART_THEME["structure"], linewidth=1.15, linestyles=(0,(5,3)), zorder=6)
+                    ax.hlines(float(line), max(0, count-45), count+future-.5, color=CHART_THEME["structure"], linewidth=1.8, linestyles=(0,(5,3)), zorder=6)
                     notes.append((f"BREAK LINE  {_price(float(line))}", CHART_THEME["structure"]))
                 zone = md.get("viva_retest_zone")
                 # ── R99q36f (his 10-20, the thousandth time: «من اصلا درک نمی‌کنم
@@ -6180,7 +6180,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _modew, slope, intercept = _pivot_line_fit(ax, frame, xs, ys)
                         def _fyw(_xw, _s=slope, _b=intercept, _m=_modew):
                             return 10 ** (_s * _xw + _b) if _m == "log" else _s * _xw + _b
-                        ax.plot([xs[0], count + future - .5], [_fyw(xs[0]), _fyw(count + future - .5)], color=CHART_THEME["liquidity"], linewidth=1.25, linestyle=(0,(3,3)), alpha=.85, zorder=6)
+                        ax.plot([xs[0], count + future - .5], [_fyw(xs[0]), _fyw(count + future - .5)], color=CHART_THEME["liquidity"], linewidth=1.8, linestyle=(0,(3,3)), alpha=.85, zorder=6)
                         # Two-pivot watch anchors are not painted as residual pivot dots.
                         notes.append(("2-PIVOT WATCH · NO ENTRY", CHART_THEME["liquidity"]))
                     except Exception:
