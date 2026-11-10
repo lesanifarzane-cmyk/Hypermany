@@ -609,9 +609,8 @@ def test_stored_shape_is_judged_instead_of_a_refit(monkeypatch):
 
 
 # ── 12. the chart must NOT re-fit a spot snapshot ────────────────────────────
-def test_spot_chart_never_refits_its_snapshot():
-    """Viva 10-02: «وقتی چارت تغییر میکنه ری‌فیت میکنن» — a spot chain's stored
-    geometry is drawn as-is; only futures keep the legacy per-TF re-fit."""
+def test_all_markets_render_their_stored_snapshot_without_refit():
+    """R70: no setup or Spot chart may re-fit stored geometry on a new TF."""
     import bot.messages_v7 as M
     import pandas as pd
     n = 120
@@ -620,7 +619,6 @@ def test_spot_chart_never_refits_its_snapshot():
     frame = pd.DataFrame({"open": px - 0.2, "high": px + 0.4, "low": px - 0.4,
                           "close": px, "volume": np.full(n, 100.0)},
                          index=ts)
-    # a stored pattern whose pivots are FAR OLDER than the frame (foreign)
     stored = [{"type": "TRENDLINE", "shape": "single", "bias": "BULL",
                "lines": [{"side": "HIGH", "slope": 0.0, "intercept": 90.0,
                           "x0": 5, "x1": 40,
@@ -629,10 +627,10 @@ def test_spot_chart_never_refits_its_snapshot():
     out = M._native_patterns_for_frame(frame, "LONG", "1h", "sid", stored,
                                        log_axis=True, allow_refit=False)
     assert out is stored, "the snapshot must be drawn verbatim"
-    # and the call site gives spot chains that flag
     src = io.open(os.path.join(ROOT, "bot", "messages_v7.py"),
                   encoding="utf-8").read()
-    assert 'os.getenv("R65_SPOT_CHART_REFIT", "0")' in src
+    assert "_allow_refit65 = False" in src
+    assert 'R65_SPOT_CHART_REFIT", "0"' not in src
 
 
 # ── 13. R66 standardized ladders & TOHOM ────────────────────────────────────
