@@ -203,21 +203,24 @@ def test_no_candle_is_under_the_trade_table(canvas):
 
 
 def test_the_trade_table_clears_the_price_ladder(canvas):
-    """BTC-safe: the card's right edge stops before the ladder digits start."""
+    """The measured card border must stop before the first price-axis digits."""
     _, _, _, a = canvas
     x0, x1, y0, y1 = _panel(a)
     qy0, qx0 = int(y0 + 0.55 * (y1 - y0)), int(x0 + 0.55 * (x1 - x0))
     q = a[qy0:y1, qx0:x1]
-    white = np.all(np.abs(q - 255) < 14, axis=-1)
-    rows = np.where(white.sum(axis=1) > 0.15 * white.shape[1])[0]
-    cols = np.where(white.sum(axis=0) > 0.15 * white.shape[0])[0]
-    assert len(rows) and len(cols), "no trade card found in the corner"
+    # Detect the card's own beige border, not the white chart background (which
+    # spans the whole panel and falsely looked like a full-width card).
+    border_rgb = np.array([216, 210, 194])
+    border = np.all(np.abs(q - border_rgb) < 32, axis=-1)
+    cols = np.where(border.sum(axis=0) >= 3)[0]
+    rows = np.where(border.sum(axis=1) >= 3)[0]
+    assert len(rows) and len(cols), "no trade card border found in the corner"
     card_l, card_r = qx0 + int(cols.min()), qx0 + int(cols.max())
     band = a[qy0:qy0 + int(rows.max()), card_r:x1]
     dark = (band.max(axis=-1) < 150)
     digit_cols = np.where(dark.sum(axis=0) > 3)[0]
     assert len(digit_cols), "the price ladder vanished from the panel"
-    gap = int(digit_cols.min())          # first digit column, relative to card_r
+    gap = int(digit_cols.min())
     assert gap >= 4, "the trade table runs into the price digits"
     assert card_r < x1 - 0.02 * (x1 - x0), "the card overhangs the ladder"
     assert card_l > x0 + 0.45 * (x1 - x0), "the card drifted into the tape"
