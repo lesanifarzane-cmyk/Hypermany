@@ -183,14 +183,12 @@ def test_r99q_spot_renderer_design_guards():
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
                encoding="utf-8").read()
-    assert 'ax.scatter(_tix' in _rs          # data-space Circle bug never returns
+    assert "ax.scatter(" not in _rs
     assert "Circle((ti" not in _rs
-    assert "1.5 * d_span" in _rs            # GEO: a far box never squashes candles
-    assert "PAD_RIGHT_BARS" in _rs and "MAX_BARS" in _rs  # tight refs zoom
-    # R99q update (his 10-15 order): red box on SPOT breakdowns too
+    assert "1.5 * d_span" in _rs
+    assert "PAD_RIGHT_BARS" in _rs and "MAX_BARS" in _rs
     assert "قرمز بذار" in _rs and '("#F2B8B0", "#C0392B", "#8E2418")' in _rs
     assert "SPOTBREAK" in _rs and "BINANCE SPOT" in _rs
-
 
 def test_r99q_spot_major_pivot_window():
     """His «به پیوت ماژور داخل اون تایم‌فریم احترام بذار» — the spot analyzer
@@ -572,27 +570,19 @@ def test_r99q9_both_edges_lines_speak_the_render_contract():
     assert "def _ts_at(" in _ind and "_ts_at(df, i)" in _ind
 
 
-def test_spot_zoom_uses_current_90_floor_and_pattern_span():
-    """The active production rule is 90 minimum + real pattern span.
-
-    The older 125-candle request is historical; the deployed bfc5 calibration
-    and current renderer use SPOT_COUNT_FLOOR=90 with 20/10 context bars.
-    """
+def test_spot_zoom_uses_160_floor_and_pattern_span():
     from tools.render_spot_cryptocove import spot_window_count, SPOT_COUNT_FLOOR
-    assert SPOT_COUNT_FLOOR == 90
-    # Short patterns use 20 context bars but never shrink below 90.
-    assert spot_window_count("8h", 240, 300) == 90
-    assert spot_window_count("4h", 200, 300) == 109
-    assert spot_window_count("1d", 295, 300) == 90
-    # Longer patterns earn exactly their own span + 10 context bars.
-    assert spot_window_count("8h", 150, 300) == 159
+    assert SPOT_COUNT_FLOOR == 160
+    assert spot_window_count("8h", 240, 300) == 160
+    assert spot_window_count("4h", 200, 300) == 160
+    assert spot_window_count("1d", 295, 300) == 160
+    assert spot_window_count("8h", 150, 300) == 160
     assert spot_window_count("8h", 60, 300) == 249
-    # The environment override may raise the floor, never lower it below 90.
     import os as _os
     _keep = _os.environ.get("VIVA_SPOT_CANDLE_MIN")
     try:
         _os.environ["VIVA_SPOT_CANDLE_MIN"] = "40"
-        assert spot_window_count("8h", 295, 300) == 90
+        assert spot_window_count("8h", 295, 300) == 160
     finally:
         if _keep is None:
             _os.environ.pop("VIVA_SPOT_CANDLE_MIN", None)
@@ -603,59 +593,6 @@ def test_spot_zoom_uses_current_90_floor_and_pattern_span():
                encoding="utf-8").read()
     assert "spot_window_count" in _rs and "VIVA_SPOT_CANDLE_MIN" in _rs
     assert "MAX_BARS = 420" in _rs
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# R99q13 — CONFIRM-TIMING LAW (Viva 10-15, verbatim: «مگه قرار نبود اولین کلوز
-# بعد از شکست تایید بده .. همه ستاپها این مشکل رو دارن .. راه حل مشکل باید پیدا
-# بشه و سروقت تایید برسه.. نه اینکه یک خط بنویسی وقتی اینجوری بود وتو بشه و گیت
-# ببنده ارسال به تلگرام رو». Live evidence: T698813 UNIUSDT 30m TECHCLASSIC
-# identified 15:05Z, first valid close 15:30Z, PUBLISHED 19:05Z (215 min late);
-# PINVAL K259097/K151415/K759570 + LINKUSDT 1h (270 min) / XRPUSDT 1h (241 min)
-# on the same two rails: ENTRY_AFTER_TARGET on a ladder built from the pre-break
-# entry, and the stale-stamp disarm that threw the verdict away.
-# ─────────────────────────────────────────────────────────────────────────────
-def _confirm_frame(closes, tf_min=15, line=None, start="2026-10-15 12:00"):
-    import pandas as pd
-    ts = pd.date_range(start, periods=len(closes), freq=f"{tf_min}min")
-    line = float(line if line is not None else closes[0] - 1.0)
-    rows = []
-    for i, c in enumerate(closes):
-        rows.append({"timestamp": ts[i], "open": c - 0.05, "high": c + 0.10,
-                     "low": c - 0.10, "close": c, "volume": 1000.0})
-    df = pd.DataFrame(rows).set_index("timestamp")
-    df.index.name = "timestamp"
-    df["timestamp"] = df.index
-    return df, line
-
-
-def _confirm_cand(setup, direction="LONG", entry=100.3, tp1=100.9, tp2=104.0,
-                  sl=98.0, line=100.5, created="2026-10-15 12:00", extra=None):
-    from test_v7 import make_candidate
-    cand = make_candidate(status="NEAR_CONFIRM")
-    cand.setup_code = setup
-    cand.direction = direction
-    cand.trigger_timeframe = "30m"
-    cand.entry_zone_bottom, cand.entry_zone_top = 100.0, 100.6
-    cand.planned_entry, cand.sl, cand.tp1, cand.tp2 = entry, sl, tp1, tp2
-    cand.created_at = created
-    cand.metadata.update({"atr": 0.60, "confirm_tf": "15m", "touched": True,
-                          "viva_break_line": line, "viva_breakout_line": line,
-                          "break_edge": "UPPER", "viva_state": "S2_BREAKOUT_CLOSED"})
-    if extra:
-        cand.metadata.update(extra)
-    return cand
-
-
-def _run(cand, closes, line=None):
-    """Pad to >= 20 in-scan bars (the engine's data floor) with a settled
-    pre-alert base, so the verify frame is realistic."""
-    from analysis.quality_engine import evaluate_confirmation
-    pad = [99.9, 100.0, 100.02, 100.04, 99.98] * 6            # 30 pre-break bars
-    df, _line = _confirm_frame(pad + list(closes), tf_min=15, start="2026-10-15 04:00",
-                               line=(line if line is not None else cand.metadata["viva_break_line"]))
-    return evaluate_confirmation(cand, df, frame_tf_minutes=15.0)
-
 
 def test_r99q13_first_close_after_break_confirms_every_setup():
     """The first valid close beyond the break edge confirms IMMEDIATELY for every
@@ -1052,26 +989,19 @@ def test_r99q14_futures_envelope_law_bounds_the_visible_tape():
     assert _deep[0] > 20.0, _deep                      # r64 still holds
 
 
-def test_r99q14_pinval_chains_get_their_validated_edges():
-    """His 10-16 question: «چرا بعضی چارت‌های پینوال پترن و ترندلاین نمی‌کشه
-    روش؟» — the validated-edge overlay was variant-gated (TLBREAK/ALBROX only),
-    so PINVAL chains carrying their own viva_upper/lower_points never had them
-    painted. It now runs for any futures chain with an edge set, and an edge the
-    pattern painter already drew is skipped (never paint an edge twice)."""
+def test_r99q14_pinval_chains_get_their_validated_edges_without_refit():
+    """Validated edges render for any futures chain; duplicate edges are
+    suppressed, but a missing side is never refitted by the chart painter."""
     import os as _os
-    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    _root = _os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
     assert 'or (_has_edges9 and not _is_spot)' in _src
     assert "def _covered9" in _src
-    # R99q17: the dedupe now takes the 60-bar witness too (his ETH 15M PINVAL
-    # painted the SAME upper trendline twice, 0.6 % apart — a one-bar
-    # coincidence test could not see it) and the refit shell yields to it.
     assert "_covered9(key, _y_now9, _y_prev9)" in _src
     assert "0.02 * float(frame[\"close\"].iloc[-1])" in _src
-    assert "if _covered9(_ky9, _y61):" in _src
+    assert "_allow_refit65 = False" in _src
+    assert "if _up0 and len(_up0) < 2" not in _src
 
-
-# ── R99q15 (his 10-16 four questions) ───────────────────────────────────────
 def test_r99q15_every_setup_watches_every_trigger_frame():
     """«مهم‌ترین قسمت اینه که همه چارت‌ها در تایم‌فریم‌های همه ستاپ‌ها قبل از
     شکست تشخیص داده بشن» — the early lane answers on the FULL trigger grid
@@ -1285,15 +1215,13 @@ def test_r99q15_headless_line_and_resolved_apex_laws_are_in_the_painter():
 
 
 def test_r99q17_edge_identity_law_no_duplicated_trendline():
-    """His ETH 15M PINVAL: the same upper trendline was painted twice, 0.6 %
-    apart (the detector's fit and the validated-pivots fit of ONE edge)."""
+    """The detector fit and validated-pivot fit of one edge are not painted twice."""
     import os as _os
-    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    _root = _os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-    # structural tolerance + the second witness point at count-60
     assert "_tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame[\"close\"].iloc[-1]))" in _src
     assert "if _covered9(key, _y_now9, _y_prev9):" in _src
     assert "_y_prev9 = (10 ** (slope * max(0, count - 60) + intercept))" in _src
-    # and a duplicated REFIT shell is skipped and painted faint when kept
-    assert "if _covered9(_ky9, _y61):" in _src
-    assert "_lw9, _al9 = 1.15, 0.5" in _src
+    assert "_lw9, _al9 = 1.8, (0.72 if _far9 else 0.95)" in _src
+    assert "_allow_refit65 = False" in _src
+
