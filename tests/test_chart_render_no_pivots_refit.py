@@ -140,3 +140,19 @@ def test_techclassic_public_identity_is_not_mislabeled_as_tlbreak():
     source = Path("analysis/pattern_engine.py").read_text(encoding="utf-8")
     assert '"public_code": generate_viva_public_code(setup_code, style)' in source
     assert '"public_code": generate_viva_public_code("TLBREAK", style)' not in source
+
+def test_alert_snapshot_survives_future_candidate_absorbs():
+    source = Path("database/candidate_store.py").read_text(encoding="utf-8")
+    assert '"alert_snapshot"' in source
+    assert '"chart_view_tf"' in source
+    assert '"tool_entry_ts"' in source
+
+
+def test_first_detailed_alert_freezes_snapshot_after_chart_package():
+    source = Path("main.py").read_text(encoding="utf-8")
+    educate = _function_nodes(ast.parse(source), "_educate")
+    assert educate
+    calls = [_call_name(call) for call in _calls(educate[0])]
+    assert "send_educational_setup" in calls
+    assert "freeze_alert_snapshot" in calls
+    assert "education_chart_message_id" in source
