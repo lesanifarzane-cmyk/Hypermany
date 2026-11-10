@@ -1,3 +1,15 @@
+## 🟨 R70.1 — قفل هندسه از هشدار اولیه + حفظ هشدار ریشه (2026-11-10 · branch-only)
+
+- `analysis/quality_engine.py`: Snapshot هشدار اکنون deep-copy هندسهٔ واقعی رندر، render_patterns/zones، pivot anchors، pattern/trigger TF، تعداد کندل/offset، scale و anchorهای ابزار را ذخیره می‌کند؛ `snapshot_locked=True` می‌شود و `apply_alert_snapshot` آن را در رندرهای بعدی بازمی‌گرداند.
+- `main.py::_educate`: پس از انتشار موفق بستهٔ هشدار اولیه، در صورت وجود chart receipt، snapshot ثبت و candidate ذخیره می‌شود؛ اگر عکس منتشر نشده باشد، فقدان geometry صریحاً علامت می‌خورد.
+- `bot/messages_v7.py::generate_chart`: پیش از رندر، snapshot هشدار بازاعمال می‌شود؛ همراه با قفل قبلی no-refit، تایم‌فریم/هندسهٔ اولیه نباید با اسکن بعدی عوض شود.
+- `bot/messages_v7.py::purge_candidate_alert_posts`: دیگر پیام/چارت هشدار مفصل اولیه را حذف نمی‌کند؛ ریشهٔ chain دائمی می‌ماند. Updateهای کانال اجرایی از مسیر جداگانهٔ update slot مدیریت می‌شوند.
+- `tools/render_spot_cryptocove.py`: نقاط لمس/پیوت از رندر Spot هم حذف شدند؛ وزن neckline به 1.8pt رسید. باکس Spot از کندل live/break جاری شروع می‌شود و عرض ۱۲ کندل آینده حفظ شده است.
+- تست‌های regression در `tests/test_chart_render_no_pivots_refit.py` گسترش یافتند (snapshot deep-freeze/apply، no pivot markers در Spot/Perp، no refit، permanent root alert و ضخامت خطوط).
+- این پچ‌ها هنوز تست کامل/رندر واقعی نشده‌اند و به main یا Production نرفته‌اند.
+
+---
+
 ## 🟨 R70 — قانون هندسهٔ ثابت + پاک‌سازی Pivot markers (2026-11-10 · branch-only)
 
 - Production read-back: Railway سرویس `Zaramonad1` به `main` متصل است؛ deployment فعلی `SUCCESS` روی SHA `6b31e607921a50673d77c3bc3dd6f0d86737a514`. شاخهٔ `release` وجود دارد اما source فعلی Production نیست.
