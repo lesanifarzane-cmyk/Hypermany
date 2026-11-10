@@ -10,7 +10,9 @@
     "در analysis/spot_engine.py جداسازی Spot و Futures و شش تایم‌فریم 4h/8h/12h/1d/3d/1w ثبت شده است.",
     "در analysis/patterns16.py واژگان 16 الگوی اصلی به‌علاوه گونه‌های تکمیلی وجود دارد؛ بنابراین ادعای «تمام 14/16 الگو» باید بر اساس همین رجیستری canonical و پوشش واقعی detectorها سنجیده شود، نه تعداد نام‌ها در پیام یا چارت.",
     "در WORKLOG.md راند R69d هنوز به‌صورت ساخته‌شده ولی پوش‌نشده توصیف شده است؛ بنابراین قبل از پچ کد باید وضعیت main، release و Railway با هم تطبیق داده شود.",
-    "نام‌های PINVAL/PINWALL/ALBROX/TECHCLASSIC/TLBREAK در تصاویر با نام‌های فعلی README یکسان نیستند؛ هویت واقعی Setup باید از metadata همان خروجی و branch مستقر استخراج شود."
+    "نام‌های PINVAL/PINWALL/ALBROX/TECHCLASSIC/TLBREAK در تصاویر با نام‌های فعلی README یکسان نیستند؛ هویت واقعی Setup باید از metadata همان خروجی و branch مستقر استخراج شود.",
+    "Railway production service was read back: source repo lesanifarzane-cmyk/Zaramonad1, source branch main, latest deployment SUCCESS at commit 6b31e607921a50673d77c3bc3dd6f0d86737a514. The release branch exists but is not the currently connected production source.",
+    "Railway production variable NAMES include ALBROX_ENABLED, PINVAL_ENABLED, TECHCLASSIC_ENABLED, VIVA_TLBREAK_ENABLED and PINWALL_QUALITY_ENABLED; this is stronger evidence of the active legacy setup family than the stale README setup list. No variable values were read or changed."
   ],
   "non_negotiable_preservation": [
     {
@@ -369,13 +371,20 @@
     "The user asked for all 14/16 patterns; canonical patterns16 registry contains 16 core pattern families plus supplemental labels. The exact expected 16 must be frozen from the user-provided reference sheet before claiming complete coverage."
   ],
   "current_audit_status": {
-    "rules_file_added": "PENDING",
+    "rules_file_added": "COMMITTED_ON_AUDIT_BRANCH",
     "source_code_audit": "PARTIAL",
-    "source_code_patch": "NOT_STARTED",
+    "source_code_patch": "PARTIAL_RENDERER_PATCH_ON_AUDIT_BRANCH",
+    "patch_details": [
+      "bot/messages_v7.py: removed five pivot/anchor scatter marker paths from final chart rendering.",
+      "bot/messages_v7.py: disabled renderer-side per-timeframe pattern refit for all markets (allow_refit=False).",
+      "bot/messages_v7.py: removed ALBROX_ZONE and one-sided shell fallback refit paths; missing edges must come from owning detector.",
+      "bot/messages_v7.py: raised primary structural line weight floor to 1.8pt in the patched paths."
+    ],
+    "regression_test_added": "tests/test_chart_render_no_pivots_refit.py",
     "tests": "NOT_RUN_IN_THIS_SESSION",
     "live_data_renders": "NOT_GENERATED",
     "telegram": "NOT_TOUCHED",
     "railway_production": "NOT_TOUCHED",
-    "main_or_release": "NOT_CONFIRMED"
+    "main_or_release": "PRODUCTION_CONFIRMED_MAIN_AT_6b31e607"
   }
 }
