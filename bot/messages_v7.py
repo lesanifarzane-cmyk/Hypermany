@@ -4287,16 +4287,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             notes.append((f"HTF {_htf_tf} · {str(_htfp)}", CHART_THEME["muted"]))
         # pattern render commands: wedge / triangle / channel / flag / range
         from analysis.render_kit import line_xy as _line_xy, line_y as _line_y_cal
-        # r51 MULTI-TF-TREND LAW: foreign patterns (anchors outside THIS
-        # frame's time span) are re-fitted on the frame's own tape instead of
-        # fanning out of x≈0 — «هر تایمی که میره باید خطوطِ خودش رو نشون بده».
+        # VIVA NO-REFIT LAW: all markets and setups render the immutable
+        # stored geometry snapshot. A foreign-TF pivot is time-projected;
+        # missing geometry is reported by the detector, never re-fitted here.
         _md65 = candidate.metadata or {}
-        _spot65 = bool(str(_md65.get("market") or "").upper() == "SPOT"
-                       or _md65.get("is_spot"))
-        # R65: SPOT chains never re-fit their drawn geometry (kill switch
-        # R65_SPOT_CHART_REFIT=1 restores the r51 behaviour for spot).
-        _allow_refit65 = not (_spot65
-                              and os.getenv("R65_SPOT_CHART_REFIT", "0") != "1")
+        _allow_refit65 = False
         _draw_pats = _native_patterns_for_frame(
             frame, getattr(candidate, "direction", ""), _chart_tf,
             candidate.signal_id,
