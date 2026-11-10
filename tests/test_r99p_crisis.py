@@ -571,12 +571,13 @@ def test_r99q9_both_edges_lines_speak_the_render_contract():
 
 
 def test_spot_zoom_uses_160_floor_and_pattern_span():
+    """R70: Spot uses a 160-bar floor and expands to include major structure."""
     from tools.render_spot_cryptocove import spot_window_count, SPOT_COUNT_FLOOR
     assert SPOT_COUNT_FLOOR == 160
     assert spot_window_count("8h", 240, 300) == 160
     assert spot_window_count("4h", 200, 300) == 160
     assert spot_window_count("1d", 295, 300) == 160
-    assert spot_window_count("8h", 150, 300) == 160
+    assert spot_window_count("8h", 150, 300) == 169
     assert spot_window_count("8h", 60, 300) == 249
     import os as _os
     _keep = _os.environ.get("VIVA_SPOT_CANDLE_MIN")
@@ -593,6 +594,59 @@ def test_spot_zoom_uses_160_floor_and_pattern_span():
                encoding="utf-8").read()
     assert "spot_window_count" in _rs and "VIVA_SPOT_CANDLE_MIN" in _rs
     assert "MAX_BARS = 420" in _rs
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# R99q13 — CONFIRM-TIMING LAW (Viva 10-15, verbatim: «مگه قرار نبود اولین کلوز
+# بعد از شکست تایید بده .. همه ستاپها این مشکل رو دارن .. راه حل مشکل باید پیدا
+# بشه و سروقت تایید برسه.. نه اینکه یک خط بنویسی وقتی اینجوری بود وتو بشه و گیت
+# ببنده ارسال به تلگرام رو». Live evidence: T698813 UNIUSDT 30m TECHCLASSIC
+# identified 15:05Z, first valid close 15:30Z, PUBLISHED 19:05Z (215 min late);
+# PINVAL K259097/K151415/K759570 + LINKUSDT 1h (270 min) / XRPUSDT 1h (241 min)
+# on the same two rails: ENTRY_AFTER_TARGET on a ladder built from the pre-break
+# entry, and the stale-stamp disarm that threw the verdict away.
+# ─────────────────────────────────────────────────────────────────────────────
+def _confirm_frame(closes, tf_min=15, line=None, start="2026-10-15 12:00"):
+    import pandas as pd
+    ts = pd.date_range(start, periods=len(closes), freq=f"{tf_min}min")
+    line = float(line if line is not None else closes[0] - 1.0)
+    rows = []
+    for i, c in enumerate(closes):
+        rows.append({"timestamp": ts[i], "open": c - 0.05, "high": c + 0.10,
+                     "low": c - 0.10, "close": c, "volume": 1000.0})
+    df = pd.DataFrame(rows).set_index("timestamp")
+    df.index.name = "timestamp"
+    df["timestamp"] = df.index
+    return df, line
+
+
+def _confirm_cand(setup, direction="LONG", entry=100.3, tp1=100.9, tp2=104.0,
+                  sl=98.0, line=100.5, created="2026-10-15 12:00", extra=None):
+    from test_v7 import make_candidate
+    cand = make_candidate(status="NEAR_CONFIRM")
+    cand.setup_code = setup
+    cand.direction = direction
+    cand.trigger_timeframe = "30m"
+    cand.entry_zone_bottom, cand.entry_zone_top = 100.0, 100.6
+    cand.planned_entry, cand.sl, cand.tp1, cand.tp2 = entry, sl, tp1, tp2
+    cand.created_at = created
+    cand.metadata.update({"atr": 0.60, "confirm_tf": "15m", "touched": True,
+                          "viva_break_line": line, "viva_breakout_line": line,
+                          "break_edge": "UPPER", "viva_state": "S2_BREAKOUT_CLOSED"})
+    if extra:
+        cand.metadata.update(extra)
+    return cand
+
+
+def _run(cand, closes, line=None):
+    """Pad to >= 20 in-scan bars (the engine's data floor) with a settled
+    pre-alert base, so the verify frame is realistic."""
+    from analysis.quality_engine import evaluate_confirmation
+    pad = [99.9, 100.0, 100.02, 100.04, 99.98] * 6            # 30 pre-break bars
+    df, _line = _confirm_frame(pad + list(closes), tf_min=15, start="2026-10-15 04:00",
+                               line=(line if line is not None else cand.metadata["viva_break_line"]))
+    return evaluate_confirmation(cand, df, frame_tf_minutes=15.0)
+
 
 def test_r99q13_first_close_after_break_confirms_every_setup():
     """The first valid close beyond the break edge confirms IMMEDIATELY for every
