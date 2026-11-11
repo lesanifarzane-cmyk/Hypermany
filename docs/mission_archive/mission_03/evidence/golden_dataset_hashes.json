@@ -1,0 +1,26 @@
+{
+  "R1_input.csv": {
+    "sha256": "dccee2642a7eda907b9aa45d00b0dc06b3da9225dccfc28c360c7a3ecd6ca37d",
+    "size_bytes": 21498
+  },
+  "R2_input.csv": {
+    "sha256": "6a326884ee410308cbc1b2db4aba1cf4b68a1c34292b883aec2a99ec3bf1a231",
+    "size_bytes": 21512
+  },
+  "R3_input.csv": {
+    "sha256": "51eb2ab73d04a4a231c385c59a7355af0a9747d289b2acaebe2417e5293a1202",
+    "size_bytes": 14673
+  },
+  "R4_input.csv": {
+    "sha256": "34f1539053066f7b44fc4434c9ff9a73c7df9c2e9745185478dc0467e07023bf",
+    "size_bytes": 21512
+  },
+  "R5_input.csv": {
+    "sha256": "e88bc0ec06c10d6b168a3ffe1c4eb3b50c3074b91ceabdb4a19651ae73eb83db",
+    "size_bytes": 11987
+  },
+  "R6_ms_us_normalized.csv": {
+    "sha256": "c0255ea8290185a818c5a43a95c99bf0cf1565c0cbe1d5ef2bdab2fd293c2444",
+    "size_bytes": 14288
+  }
+}

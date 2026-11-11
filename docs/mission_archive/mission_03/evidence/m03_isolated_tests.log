@@ -1,0 +1,16 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.16, pytest-8.4.2, pluggy-1.7.0 -- /tmp/viva_mission03_20261111/venv/bin/python
+cachedir: /tmp/viva_mission03_20261111/pytest_cache
+rootdir: /home/user/docs/mission_archive/mission_03/evidence
+collecting ... collected 7 items
+
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_pinwallq_prebreak_provider_is_registered_and_resolves PASSED [ 14%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_pinwallq_break_registry_empty PASSED [ 28%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_pinwallq_wrapper_relabels_controlled_pinval_watch PASSED [ 42%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_count_touches_consecutive_runs PASSED [ 57%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_classifier_falling_wedge_vs_channel_fixture PASSED [ 71%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_new_render_count_spec_examples_only_not_product PASSED [ 85%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_isolated.py::test_log_conversion_consistency_example PASSED [100%]
+
+============================== 7 passed in 0.43s ===============================
+EXIT=0

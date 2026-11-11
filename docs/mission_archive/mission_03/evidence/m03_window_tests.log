@@ -1,0 +1,11 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.16, pytest-8.4.2, pluggy-1.7.0 -- /tmp/viva_mission03_20261111/venv/bin/python
+cachedir: /tmp/viva_mission03_20261111/pytest_cache
+rootdir: /home/user/docs/mission_archive/mission_03/evidence
+collecting ... collected 2 items
+
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_window_current.py::test_4h_map_is_fixed_and_does_not_accept_span PASSED [ 50%]
+../../../home/user/docs/mission_archive/mission_03/evidence/test_m03_window_current.py::test_minimum_50_and_context_formula_is_not_current_api PASSED [100%]
+
+============================== 2 passed in 0.01s ===============================
+EXIT=0

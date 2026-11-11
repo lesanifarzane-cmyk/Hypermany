@@ -1,0 +1,197 @@
+### baseline
+6b31e607921a50673d77c3bc3dd6f0d86737a514
+## HEAD (no branch)
+### PINWALL quality lexical inventory
+analysis/tohom_policy.py:13:  * **Zone lanes** (PINVAL, PINWALL, PINWALLQ, ZONE, RANGE) confirm through
+analysis/tohom_policy.py:35:    "PINWALLQ": "PINVAL_PIN",
+analysis/tohom.py:57:        if setup in {"PINVAL", "PINWALLQ"}:
+analysis/setups_v7.py:1118:            or _var8 in ("VIVA_TLBREAK", "TECHNOCLASSIC", "PINWALL_QUALITY")
+analysis/setups_v7.py:1463:        pinwall_q = bool(getattr(SETTINGS, "pinwall_quality_enabled", False))
+analysis/setups_v7.py:1465:            detectors.extend(exp.PINWALL_QUALITY_DETECTORS)
+analysis/setups_v7.py:1486:    elif detector_name in ("detect_pinbar_zone", "detect_pinwall_quality"):
+analysis/setups_v7.py:1605:    # DROUGHT-3 dedup: PINWALLQ wraps PINVAL — when both fired for the same
+analysis/setups_v7.py:1610:    _q_dirs = {c.direction for c in candidates if c.setup_code == "PINWALLQ"}
+analysis/setups_experimental.py:69:SETUP_NAMES["PINWALLQ"] = "Pinwall Quality v1"
+analysis/setups_experimental.py:70:SETUP_NAMES_FA["PINWALLQ"] = "PINWALL Quality | کیفیت، موقعیت و کامپرشن"
+analysis/setups_experimental.py:937:# PinWall/PINWALLQ primary trigger ladder.
+analysis/setups_experimental.py:1577:        # separate PINWALLQ candidate is no longer emitted (its detector list
+analysis/setups_experimental.py:1578:        # is empty below), legacy PINWALLQ rows keep rendering as history.
+analysis/setups_experimental.py:1582:                _qscore, _qdetails = _pinwall_quality_score(_qdf, best.direction, best)
+analysis/setups_experimental.py:1583:                best.metadata["pinwall_quality"] = _qdetails
+analysis/setups_experimental.py:1598:                if _qscore >= float(getattr(get_settings(), "pinwall_quality_min_score", 78.0)):
+analysis/setups_experimental.py:1605:def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[float, dict]:
+analysis/setups_experimental.py:1664:def detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
+analysis/setups_experimental.py:1669:    score, details=_pinwall_quality_score(df,base.direction,base)
+analysis/setups_experimental.py:1671:    if score<float(getattr(settings,"pinwall_quality_min_score",78.0)):
+analysis/setups_experimental.py:1675:    candidate.setup_code="PINWALLQ"; candidate.setup_name=SETUP_NAMES["PINWALLQ"]; candidate.strategy_fa=SETUP_NAMES_FA["PINWALLQ"]; candidate.score=min(10,max(6,round(score/10)))
+analysis/setups_experimental.py:1676:    candidate.metadata.update({"strategy_variant":"PINWALL_QUALITY","pinwall_quality":details,"public_code":generate_viva_public_code("PINWALLQ",style)})
+analysis/setups_experimental.py:1678:    # own four components — the golden-template shape for PINWALLQ messages.
+analysis/setups_experimental.py:1693:            f"امتیاز کل کیفیت: {score:g} — آستانهٔ پذیرش: {float(getattr(settings,'pinwall_quality_min_score',78.0)):g}.",
+analysis/setups_experimental.py:1696:    # base md already inherited from detect_pinbar_zone; PINWALLQ keeps its
+analysis/setups_experimental.py:1701:# r40 SETUP-CONSOLIDATION (Viva 09-26): PINWALLQ is no longer emitted — its
+analysis/setups_experimental.py:1704:# every legacy display branch stay: old PINWALLQ rows must keep rendering.
+analysis/setups_experimental.py:1705:PINWALL_QUALITY_DETECTORS: list = []
+analysis/setup_engines.py:47:    # R99j (r40 09-26): PINWALLQ is not emitted -- the surviving setup is
+analysis/quality_engine.py:840:        if _setup_pin in {"PINVAL", "PINWALLQ"}:
+analysis/quality_engine.py:923:        if str(getattr(candidate, "setup_code", "") or "").upper() in {"PINVAL", "PINWALLQ"}:
+analysis/quality_engine.py:1214:            if str(getattr(candidate, "setup_code", "") or "").upper() in {"PINVAL", "PINWALLQ"}:
+analysis/quality_engine.py:1350:    # breakout — only the pin family (PINVAL/PINWALLQ legacy) and ALBROX may
+analysis/quality_engine.py:1357:        "ALBROX", "PINVAL", "PINWALLQ", "TLBREAK"}
+analysis/quality_engine.py:1454:    #   • a PINBAR premise (PINVAL/PINWALLQ) is a level, not a pattern, so a
+analysis/quality_engine.py:1802:        "PINVAL", "PINWALLQ", "PINWALL"}
+analysis/quality_engine.py:1827:    _pin_r67 = str(getattr(candidate, "setup_code", "") or "").upper() in {"PINVAL", "PINWALLQ"}
+analysis/quality_engine.py:2042:            "ALBROX", "PINVAL", "PINWALLQ"}
+analysis/prebreak_lane.py:46:    "PINWALLQ": ("analysis.pinval", "pinwall_prebreak"),
+analysis/prebreak_lane.py:211:            "PINWALLQ": getattr(s, "pinwall_quality_enabled", False),
+analysis/prebreak_lane.py:335:             "PINVAL": "PINVAL", "PINWALLQ": "PINWALL QUALITY", "TLBREAK": "VIVA-TLBREAK"}
+analysis/pinval.py:385:        _e["setup"] = "PINWALLQ"
+analysis/pattern_engine.py:33:    PINWALLQ / PINVAL stats stay pristine (no score surgery inside them).
+analysis/models.py:126:        "PINVAL": "PINWALL", "PINWALLQ": "PINWALLQ", "TLBREAK": "TLBREAK",
+analysis/execution_integrity_r29.py:30:KNOWN_CORES = {"ALBROX", "PINVAL", "PINWALLQ", "TLBREAK", "TECHCLASSIC",
+analysis/execution_integrity_r28.py:27:    "PINWALLQ": "REJECTION",
+analysis/confirm_r62.py:182:    if setup in {"PINVAL", "PINWALLQ"}:
+bot/messages_v7.py:1709:    setup's name — his «استیکر PINVAL روی چارت PINWALLQ» complaint.
+bot/messages_v7.py:1714:        "PINWALLQ": "VIVA ✦ PINWALL QUALITY",
+bot/messages_v7.py:1727:        "PINWALLQ": "پین‌وال کیفیت",
+bot/messages_v7.py:2692:    "PINWALLQ": ("analysis.pinval", "pinval_candles_for"),
+bot/messages_v7.py:5391:            if candidate.setup_code in {"PINVAL", "PINWALLQ"} and _pw_e2 > 0:
+bot/messages_v7.py:6162:                    "PINVAL", "PINWALL", "PINWALLQ", "ZONE", "RANGE", "ALBROX"}
+bot/messages_v7.py:7123:           if candidate.setup_code in {"PINVAL","PINWALLQ"} and float((candidate.metadata or {}).get("pinwall_entry2") or 0) > 0 else "")
+bot/messages_v7.py:7152:    the sections VIVA-TLBREAK used to own. PINWALLQ, PINWALL, ALBROX and
+bot/messages_v7.py:7211:    elif candidate.setup_code in ("PINWALLQ", "PINVAL", "PINWALL"):
+bot/messages_v7.py:7215:        _q = md.get("pinwall_quality") or {}
+bot/messages_v7.py:8776:      PINVAL family (PINVAL/PINWALLQ/PINWALL)  → کوتاه‌مدت (Pival)
+bot/messages_v7.py:8781:    if s in ("PINVAL", "PINWALLQ", "PINWALL"):
+bot/messages_v7.py:9133:        *([f"🎯 PinWall Entry 2: <b>{_price(float((candidate.metadata or {}).get('pinwall_entry2')))}</b>"] if candidate.setup_code in {"PINVAL","PINWALLQ"} and float((candidate.metadata or {}).get("pinwall_entry2") or 0) > 0 else []),
+bot/messages_v7.py:9787:        "PINWALLQ": "PINWALL QUALITY · پین‌وال کیفیت",
+bot/messages_v7.py:9788:        "PINWALL_QUALITY": "PINWALL QUALITY · پین‌وال کیفیت",
+bot/commands.py:816:        ("PINWALL-Q", "PINWALLQ", None, None, None),
+bot/commands.py:844:        [{"text": "📊 PINWALL-Q", "callback_data": "res_PINWALLQ"}],
+config.py:88:    pinwall_quality_enabled: bool = True
+config.py:89:    pinwall_quality_min_score: float = 78.0
+config.py:320:            pinwall_quality_enabled=_bool("PINWALL_QUALITY_ENABLED", cls.pinwall_quality_enabled),
+config.py:321:            pinwall_quality_min_score=_float("PINWALL_QUALITY_MIN_SCORE", cls.pinwall_quality_min_score),
+tests/test_surgical_fix_2026_11_08.py:367:    for owner in ("PINVAL", "PINWALLQ", "PINWALL"):
+tests/test_surgical_fix_2026_11_08.py:430:def test_phase3_pinwall_quality_first_touch_is_unknown_not_assumed():
+tests/test_surgical_fix_2026_11_08.py:435:    src = inspect.getsource(SE._pinwall_quality_score)
+tests/test_surgical_fix_2026_11_08.py:450:    s_known, _ = SE._pinwall_quality_score(df, "LONG", base_known)
+tests/test_surgical_fix_2026_11_08.py:451:    s_unknown, _ = SE._pinwall_quality_score(df, "LONG", base_unknown)
+tests/test_stats_dedup.py:25:            (symbol, "PINWALLQ", result, closed, sig_id),
+tests/test_stats_dedup.py:31:        c.execute("SELECT total_signals, wins, losses FROM strategy_stats WHERE strategy='PINWALLQ'")
+tests/test_stats_dedup.py:40:        {"source": "PINWALLQ", "symbol": "AAAUSDT", "signal_id": "S1"}, "WIN", 2.0) is None
+tests/test_stats_dedup.py:48:        {"source": "PINWALLQ", "symbol": "AAAUSDT", "signal_id": "S2"}, "LOSS", -3.0) is False
+tests/test_stats_dedup.py:55:    db.update_strategy_stats({"source": "PINWALLQ", "symbol": "AAAUSDT", "signal_id": "S1"}, "WIN", 1)
+tests/test_stats_dedup.py:57:        {"source": "PINWALLQ", "symbol": "BBBUSDT", "signal_id": "S2"}, "LOSS", -1) is None
+tests/test_stats_dedup.py:65:        {"source": "PINWALLQ", "symbol": "AAAUSDT", "signal_id": "S2"}, "LOSS", -1) is None
+tests/test_stats_dedup.py:74:        {"source": "PINWALLQ", "symbol": "AAAUSDT", "signal_id": "S2"}, "LOSS", -1) is None
+tests/test_signal_guards.py:1105:                 "pinwall_quality_enabled: bool = True"):
+tests/test_signal_guards.py:1219:                        ("PINVAL", "P1"), ("PINWALLQ", "Q1")):
+tests/test_signal_guards.py:1328:    cand.setup_code = "PINWALLQ"
+tests/test_round53_announce_and_phantom.py:31:    assert short == "-1001" and r("PINWALLQ") == short == r("PINWALL")
+tests/test_round48_lanes.py:75:    assert '"PINVAL", "PINWALLQ", "PINWALL"' in part
+tests/test_round47_tohom.py:177:    assert '"PINVAL", "PINWALLQ", "PINWALL"' in part and "CHAT_ID_SWING_SHORT" in part
+tests/test_round41_app_live.py:165:    pin = tl.split("def detect_pinbar_zone")[1].split("def _pinwall_quality_score")[0]
+tests/test_round40_laws.py:11:④ SETUP-CONSOLIDATION: PINWALLQ is no longer emitted; its quality audit
+tests/test_round40_laws.py:81:    assert '"ALBROX", "PINVAL", "PINWALLQ"' in src
+tests/test_round40_laws.py:97:    assert exp.PINWALL_QUALITY_DETECTORS == []
+tests/test_round40_laws.py:100:    assert "_pinwall_quality_score(_qdf, best.direction, best)" in src
+tests/test_round40_laws.py:102:    assert "def detect_pinwall_quality" in src
+tests/test_round40_laws.py:105:def test_pinwall_quality_score_components():
+tests/test_round40_laws.py:107:    from analysis.setups_experimental import _pinwall_quality_score
+tests/test_round40_laws.py:118:    score, details = _pinwall_quality_score(df, "LONG", SimpleNamespace(metadata={}))
+tests/test_round32_tool_ledger_gates.py:101:    assert '"PINVAL", "PINWALLQ", "PINWALL"' in part and "CHAT_ID_SWING_SHORT" in part
+tests/test_round15e_spot_and_channels.py:194:        setup_code="PINWALLQ", setup_name="t", strategy_fa="t",
+tests/test_round15d_snapshot_and_view.py:25:        setup_code="PINWALLQ", setup_name="t", strategy_fa="t",
+tests/test_round15_confirm_and_language.py:139:    for code in ("PINVAL", "PINWALLQ", "TLBREAK", "TECHCLASSIC", "ALBROX"):
+tests/test_round15_confirm_and_language.py:147:    assert "PINWALL QUALITY" in _setup_display("PINWALLQ")
+tests/test_round15_confirm_and_language.py:148:    assert "پین‌وال" in _setup_display("PINWALLQ")
+tests/test_r99q36_setup_canvas_laws.py:196:    assert '"PINVAL", "PINWALL", "PINWALLQ", "ZONE", "RANGE", "ALBROX"}' in MSG
+tests/test_r99q34_announce_on_every_confirm.py:92:    assert M._setup_announce_channel("PINWALLQ") == "-1001"
+tests/test_r99q31_tohom_policy.py:43:    for code in ("PINVAL", "PINWALL", "PINWALLQ", "ZONE", "RANGE"):
+tests/test_r99q31_tohom_policy.py:111:    cand = _cand("PINWALLQ")
+tests/test_r99q26_pattern_names.py:129:    assert '"PINVAL", "PINWALLQ", "PINWALL"' in src
+tests/test_r99p_crisis.py:514:    assert "PINWALL_QUALITY_ENABLED=false" in _txt       # the other pin OFF
+tests/test_r99p_crisis.py:521:    assert _se.PINWALL_QUALITY_DETECTORS == []
+tests/test_r99p_crisis.py:765:    for setup in ("TECHCLASSIC", "ALBROX", "PINVAL", "PINWALLQ", "TLBREAK"):
+tests/test_r99p_crisis.py:827:    _twin = pb.normalize(_pb_event(setup="PINWALLQ", edge=100.52, dist=0.32),
+tests/test_r99p_crisis.py:828:                         symbol="UNIUSDT", setup="PINWALLQ", tf="1h")
+tests/test_r99p_crisis.py:1082:    for _setup in ("TECHCLASSIC", "ALBROX", "PINVAL", "PINWALLQ", "TLBREAK"):
+### dataset routing
+28:    scan_bundle,
+54:from data.fetcher import get_klines, get_market_bundle
+443:            bundle = get_market_bundle(
+455:            candidates = scan_bundle(bundle)
+465:                from analysis.prebreak_lane import prebreak_candidates
+466:                _pb14 = prebreak_candidates(
+1400:        from data.fetcher import get_market_bundle
+1468:            bundle = get_market_bundle(
+1555:                from analysis.spot_engine import (scan_spot_long_frame_confirms
+1571:                from analysis.spot_engine import scan_spot_alerts
+1572:                _items58 = scan_spot_alerts(symbol, _view15)
+3604:        from analysis.spot_engine import (spot_signals_for, scan_spot_urgent_confirms,
+3605:                                          scan_spot_tohom_confirms, spot_confirm_tf,
+3610:        from data.fetcher import get_market_bundle
+3639:                bundle = get_market_bundle(
+3645:                        _urgent58 = scan_spot_urgent_confirms(
+3652:                        _urgent58 = (scan_spot_tohom_confirms(
+3720:                            scan_spot_update_events as _scan57,
+### window references
+analysis/engine_spot.py:99:def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
+analysis/engine_spot.py:112:    two = vg.fit_patterns(df, lookback=lookback, robust=True)
+analysis/engine_spot.py:113:    piv = vg.detect_pivot_patterns(df, lookback=lookback)
+analysis/engine_spot.py:132:def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Optional[Dict]:
+analysis/engine_spot.py:136:    if lookback is None:
+analysis/engine_spot.py:137:        lookback = SPOT_LOOKBACK.get(tf)
+analysis/engine_spot.py:138:    res = best_pattern(df, tf, lookback)
+analysis/engine_perp.py:26:            lookback: Optional[int] = None) -> Optional[Dict]:
+analysis/engine_perp.py:30:    two = vg.fit_patterns(df, lookback=lookback)
+analysis/engine_perp.py:31:    piv = vg.detect_pivot_patterns(df, lookback=lookback)
+analysis/render_kit.py:27:        return float((df["high"] - df["low"]).tail(k).mean()) or 0.0
+analysis/render_kit.py:272:            atr = float((df["high"] - df["low"]).tail(14).mean() or 0.0)
+analysis/render_kit.py:635:                _a = float((df["high"] - df["low"]).tail(14).mean() or 0.0)
+analysis/render_kit.py:645:            """Best-fitting validated line across lookback windows —
+analysis/render_kit.py:652:                ln = fit_validated_line(df.tail(w).reset_index(drop=True), side, cfg)
+analysis/render_kit.py:690:                ln = fit_validated_line(df.tail(w).reset_index(drop=True),
+analysis/render_kit.py:1231:    The render patterns are fitted on a tail window (render_count) and carry
+analysis/render_kit.py:1304:        from analysis.candle_counts import render_count as _cc64
+analysis/render_kit.py:1308:    pats = detect_patterns(trigger_df.tail(_rw64),
+analysis/render_kit.py:1344:    # نمی‌شناسه»). These patterns are FITTED ON tail(_rw64) — their x coords
+analysis/render_kit.py:1352:        md["pattern_frame_bars"] = int(len(trigger_df.tail(_rw64)))
+analysis/render_kit.py:1359:        _slice = trigger_df.tail(_rw64).reset_index(drop=True)
+analysis/render_kit.py:1386:        _win_len = len(trigger_df.tail(_rw64))
+analysis/render_kit.py:1449:        _hp = detect_patterns(htf_df.tail(300),
+analysis/candle_counts.py:13:  * bot.messages_v7._CHART_CANDLE_COUNTS  (render window + monitor fetches)
+analysis/candle_counts.py:20:CANDLE_COUNTS = {
+analysis/candle_counts.py:38:RENDER_COUNTS = dict(CANDLE_COUNTS)
+analysis/candle_counts.py:44:RENDER_COUNTS.update({"5m": 190, "15m": 195, "30m": 200, "1h": 205, "2h": 210})
+analysis/candle_counts.py:64:    return int(CANDLE_COUNTS.get(str(tf or "").strip().lower(), default))
+analysis/candle_counts.py:67:def render_count(tf: str, default: int = 300) -> int:
+analysis/candle_counts.py:69:    return int(RENDER_COUNTS.get(str(tf or "").strip().lower(), default))
+analysis/candle_counts.py:74:    tfs = list(timeframes) if timeframes else list(CANDLE_COUNTS)
+analysis/candle_counts.py:76:            if str(tf).lower() in CANDLE_COUNTS}
+analysis/viva_geometry.py:9:  * مختصات زمانی پایدار: برش lookback ایندکس صفر نمی‌سازد؛ offset جهانی حفظ می‌شود.
+analysis/viva_geometry.py:555:def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = None,
+analysis/viva_geometry.py:557:    """کشف دوخطی پایدار: برش lookback فقط پنجرهٔ تحلیل است؛ offset ایندکس جهانی
+analysis/viva_geometry.py:559:    if lookback is not None and lookback < len(df):
+analysis/viva_geometry.py:560:        offset += len(df) - lookback
+analysis/viva_geometry.py:561:        df = df.tail(lookback).reset_index(drop=True)
+analysis/viva_geometry.py:607:            # (Latent crash found when engine_spot gained its own lookback.)
+analysis/viva_geometry.py:677:                          lookback: Optional[int] = None) -> List[PatternResult]:
+analysis/viva_geometry.py:680:    if lookback is not None and lookback < len(df):
+analysis/viva_geometry.py:681:        offset += len(df) - lookback
+analysis/viva_geometry.py:682:        df = df.tail(lookback).reset_index(drop=True)
+data/fetcher.py:93:        # close every time the lookback changed, which is exactly how a 3d bar
+data/fetcher.py:168:def _venue_tail(symbol: str, interval: str, limit: int, closed_only: bool,
+data/fetcher.py:209:            return new.tail(_TAPE_MAX_BARS).reset_index(drop=True)
+data/fetcher.py:224:                    return new.tail(_TAPE_MAX_BARS).reset_index(drop=True)
+data/fetcher.py:230:        return merged.tail(_TAPE_MAX_BARS).reset_index(drop=True)
+data/fetcher.py:276:        fetched = _venue_tail(sym, iv, _TAPE_SYNC_BARS, False)
+data/fetcher.py:297:                        _bf = _venue_tail(
+data/fetcher.py:312:        fetched = _venue_tail(sym, iv, min(_TAPE_MAX_BARS, max(1, int(n))), True)
+data/fetcher.py:353:        closed_all = tape.tail(want).reset_index(drop=True).copy(deep=True)
+data/fetcher.py:372:    return _venue_tail(symbol, interval, limit, closed_only, end_ms=end_ms)
+data/fetcher.py:514:            _agg = _agg.tail(int(limit)).reset_index(drop=True)
+data/fetcher.py:713:            out[tf] = base_1h.tail(int(limits.get("1h", 340))).reset_index(drop=True) \
+data/fetcher.py:725:            out[tf] = _h2.tail(int(limits.get("2h", 290))).reset_index(drop=True) \
+data/fetcher.py:764:        from analysis.candle_counts import CANDLE_COUNTS as _CC64
+data/fetcher.py:807:    # the same structural lookback that a direct feed would have provided.
