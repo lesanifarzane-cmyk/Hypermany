@@ -1,0 +1,23 @@
+docs/mission_sources/VIVA_AGENT_HANDOFF_RULES_v1.3.0_2026-11-10.md
+docs/mission_sources/VIVA_SIGNAL_RULES_CHECKLIST_v1.2.0_2026-11-09.json
+docs/mission_sources/VIVA_TEST_HANDOFF_v1.2.0_2026-11-09.md
+docs/mission_sources/report (1).md
+docs/mission_sources/دستور عالی GPT برای ۱۶هندسه شماتیک با منبع TMGM.txt
+docs/pattern_reference_library/README.md
+docs/pattern_reference_library/reference_manifest.json
+docs/pattern_reference_library/source_images/43000653209.jpg
+docs/pattern_reference_library/source_images/43000653211.png
+docs/pattern_reference_library/source_images/43000653213.png
+docs/pattern_reference_library/source_images/43000653215.jpg
+docs/pattern_reference_library/source_images/43000653216.jpg
+docs/pattern_reference_library/source_images/43000653217.jpg
+docs/pattern_reference_library/source_images/43000653219.jpg
+docs/pattern_reference_library/source_images/43000690659.png
+docs/pattern_reference_library/source_images/43000690666.png
+docs/pattern_reference_library/source_images/43000697936.jpg
+docs/pattern_reference_library/source_images/43000697937.jpg
+docs/pattern_reference_library/source_images/43000697938.jpg
+docs/PATTERN_ENGINE_AUDIT_FA.md
+docs/LOG_GEOMETRY_SPEC.md
+docs/PATTERN_GOLDEN_TEST_REPORT.md
+docs/REGRESSION_REPORT.md

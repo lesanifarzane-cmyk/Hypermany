@@ -1,0 +1,17 @@
+{
+  "method": "gitleaks 8.30.1; dir max-archive-depth=5 max-decode-depth=2; git reachable --all max-archive-depth=5",
+  "scan_targets": [
+    "two extracted original ZIPs",
+    "full reachable git history of bundled repo",
+    "prior workspace files",
+    "original uploaded files",
+    "final staged archive directory"
+  ],
+  "candidates": 0,
+  "limitations": [
+    "heuristic scanner cannot guarantee absence of secrets",
+    "OCR/steganography/images not inspected",
+    "arbitrary archives deeper than depth 5 and unsupported binary encodings may not be examined"
+  ],
+  "scan_utc": "2026-11-11T21:54:21.590058+00:00"
+}

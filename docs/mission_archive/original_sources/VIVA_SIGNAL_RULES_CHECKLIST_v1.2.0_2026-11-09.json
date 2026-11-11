@@ -1,0 +1,983 @@
+{
+  "document": {
+    "title": "VIVA SIGNALS PRO — قوانین قفل‌شده، خواسته‌ها و چک‌لیست پذیرش",
+    "schema_version": "1.2.0",
+    "language": "fa",
+    "created_at": "2026-11-09",
+    "purpose": "سند مرجع قابل‌به‌روزرسانی برای ثبت قوانین مالک، جلوگیری از تغییرات ناخواسته، ردیابی تعارض‌ها و تیک‌زدن موارد فقط پس از اثبات عملی.",
+    "status_legend": {
+      "LOCKED": "قانون قطعی؛ تغییر فقط با تأیید صریح مالک پروژه",
+      "OPEN": "نیازمند بررسی، اصلاح و تست پذیرش",
+      "PARTIAL": "بخشی انجام شده ولی پذیرش کامل نشده",
+      "CONFLICT": "تعارض بین قانون، سورس، تنظیم Railway یا مستندات؛ تا رفع تعارض هیچ ادعایی قطعی نیست",
+      "UNVERIFIED": "ادعا/کامیت موجود است ولی در اجرای واقعی اثبات نشده",
+      "DONE_VERIFIED": "فقط پس از تست پذیرش و ثبت شواهد قابل انتخاب است"
+    },
+    "project_identity": {
+      "repository": "lesanifarzane-cmyk/Zaramonad1",
+      "production_service": "Zaramonad1",
+      "production_branch_reported": "main",
+      "last_sha_observed_in_prior_Railway_inspection": "bfc5e09440d778021d35792ec1fd4e8a0b713701",
+      "sha_note": "قبل از هر اصلاح باید SHA فعلی Deployment، HEAD شاخه و سرویس Railway دوباره تطبیق داده شوند.",
+      "no_push_or_deploy_without_explicit_approval": true,
+      "current_change_state": "فقط ممیزی مستندات و ساخت این JSON؛ هیچ فایل ریپو، متغیر Railway، دیتابیس، کامیت یا Deployment تغییر نکرده است.",
+      "default_branch": "main",
+      "push_permission_verified_via_github_api": true,
+      "push_permission_note": "دسترسی API push وجود دارد، اما مجوز کاربر برای Push در این مرحله صادر نشده است."
+    },
+    "operating_protocol": [
+      "قبل از هر کار، این JSON، CHAT_CONTEXT.md، WORKLOG.md، CHANGELOG.md، SNAPSHOT-INFO-FA.md و مستندات ممیزی/جراحی مرتبط خوانده شوند.",
+      "مسیر فراخوان و همه مصرف‌کنندگان تابع پیش از پچ بررسی شوند؛ اصلاح موضعی بدون بررسی اثر جانبی ممنوع است.",
+      "قبل از تغییر، baseline شامل تست، داده خام، رندر و SHA ثبت شود؛ بعد از تغییر همان شرایط تکرار شوند.",
+      "پچ‌ها در working branch آماده شوند؛ تا پایان تست کامل و تصویری هیچ Push/Deploy انجام نشود.",
+      "کامنت کد، پیام Commit یا Pass شدن تست واحد به‌تنهایی مدرک حل‌شدن نیست.",
+      "هر تغییری که قانون LOCKED را نقض کند رد می‌شود، حتی اگر تعداد سیگنال یا تست سبز را افزایش دهد.",
+      "اگر قوانین قدیمی تعارض دارند، رفتار حدس زده نشود؛ تعارض ثبت و از مالک سؤال شود.",
+      "هر پچ باید کوچک، قابل برگشت، دارای تست رگرسیون و گزارش فایل‌به‌فایل باشد."
+    ],
+    "locked_global_rules": [
+      {
+        "id": "LOCK-CHART-001",
+        "status": "LOCKED",
+        "title": "عدم تغییر ظاهر چارت",
+        "rule": "قالب، ابعاد، نسبت تصویر، Layout، حاشیه‌ها، Grid، محورها، پنل حجم، رنگ‌بندی، فونت، عنوان، لوگو، واترمارک مرکزی، لوگوی کوچک کنار نام/برند و امضای سازنده ثابت بمانند. اصلاح فقط در تحلیل، مختصات هندسه، انتخاب داده، زوم و جایگاه ابزارها مجاز است.",
+        "acceptance": "مقایسه تصویری قبل/بعد روی OHLCV یکسان؛ هیچ عنصر بصری ممنوعه تغییر نکند.",
+        "change_requires_owner_approval": true
+      },
+      {
+        "id": "LOCK-CHART-002",
+        "status": "LOCKED",
+        "title": "حفظ کیفیت و دارایی‌های برند",
+        "rule": "واترمارک باکیفیت وسط چارت، لوگوی کوچک بالای چارت کنار نام برند و امضای پایین چارت طبق مرجع حفظ شوند. لوگوی کوچک نباید هاله، قاب یا fringe ناخواسته داشته باشد. حذف/جابجایی/تغییر اندازه فقط با تأیید صریح مالک مجاز است.",
+        "acceptance": "تست وجود assetها در build و مقایسه کیفیت رندر Spot و Setups."
+      },
+      {
+        "id": "LOCK-CHART-003",
+        "status": "LOCKED",
+        "title": "عدم بازگشت Grid و خطوط خاکستری ناخواسته",
+        "rule": "خطوط افقی و عمودی طوسی پشت کندل‌ها نباید برگردند. خط طوسی اضافی ALBROX که وسط/کنار ترندهای اصلی دیده می‌شود باید از grid، trendline و annotation تفکیک و منبعش پیدا شود؛ منظور حذف نوشته یا عنوان پس‌زمینه نیست.",
+        "acceptance": "تست تصویری همه rendererها و Setupها."
+      },
+      {
+        "id": "LOCK-CHART-004",
+        "status": "LOCKED",
+        "title": "جایگاه امضای برند",
+        "rule": "گروه نام و برند سازنده باید حدود دو سانتی‌متر به چپ از موقعیت چسبیده به لبه منتقل باشد؛ جابه‌جایی باید روی کل گروه اعمال شود.",
+        "acceptance": "اندازه‌گیری در ابعاد فیزیکی/نسبت شکل و مقایسه با مرجع."
+      },
+      {
+        "id": "LOCK-MSG-001",
+        "status": "LOCKED",
+        "title": "ترتیب عکس و متن",
+        "rule": "برای هر هشدار ابتدا چارت و بلافاصله متن همان هشدار ارسال شود؛ عکس و متن باید به یک signal_id عمومی متصل باشند. عکس بدون کپشن یا متن مستقل به‌عنوان بسته کامل هشدار ممنوع است."
+      },
+      {
+        "id": "LOCK-MSG-002",
+        "status": "LOCKED",
+        "title": "شناسه و زنجیره پیام",
+        "rule": "شناسه عمومی، قالب پیام‌ها، Reply Chain از Approach تا Confirmed و TP/Stop/Result، تعداد اهداف و مدیریت معامله بدون اجازه تغییر نکنند."
+      },
+      {
+        "id": "LOCK-MSG-003",
+        "status": "LOCKED",
+        "title": "رندر یک‌باره",
+        "rule": "هر چارت برای هر مرحله lifecycle فقط یک‌بار رندر شود و همان باینری یا Telegram file_id برای همه کانال‌ها استفاده شود؛ برای هر کانال رندر مجدد ممنوع است."
+      },
+      {
+        "id": "LOCK-SIGNAL-001",
+        "status": "LOCKED",
+        "title": "Spot فقط LONG اجرایی",
+        "rule": "در Spot فقط LONG هشدار معاملاتی اجرایی است؛ سناریوی نزولی صرفاً تحلیل/توضیح است و نباید SHORT اجرایی منتشر شود."
+      },
+      {
+        "id": "LOCK-SETUP-001",
+        "status": "LOCKED",
+        "title": "عدم نشت منطق Setupها",
+        "rule": "قواعد نواحی، هندسه، ورودی و تأیید هر Setup مستقل بمانند؛ گیت عمومی یا zone gate بدون مجوز به Setup دیگر تحمیل نشود."
+      },
+      {
+        "id": "LOCK-SETUP-002",
+        "status": "LOCKED",
+        "title": "PINWALL QUALITY",
+        "rule": "PINWALL QUALITY کیفیت‌دهنده PINWALL باشد، نه موتور موازی برای وتوی بی‌دلیل سیگنال پایه."
+      },
+      {
+        "id": "LOCK-SETUP-003",
+        "status": "LOCKED",
+        "title": "قواعد اختصاصی Setupها",
+        "rule": "PINWALL: نواحی اولویت دارند و شکست معتبر خط/پترن نیز مجاز است. ALBROX: شکست ترند اولویت دارد و تأیید معتبر ناحیه هم مجاز است. TECHCLASSIC: هندسه اختصاصی؛ Zone بدون مجوز شرط ورود نشود. TLBREAK: خط شکست اختصاصی و بدون تحمیل Supply/Demand. هیچ Setup خط TF دیگر را روی چارت TF جاری رسم نکند."
+      },
+      {
+        "id": "LOCK-CODE-001",
+        "status": "LOCKED",
+        "title": "عدم تغییر خارج از دامنه",
+        "rule": "قوانین ورود، مدیریت سرمایه، تعداد TP، SL، کانال‌ها، قالب پیام، شناسه، قرارداد دیتابیس و تنظیمات عملیاتی بدون تأیید صریح تغییر نکنند."
+      }
+    ],
+    "geometry_and_zoom": [
+      {
+        "id": "GEO-001",
+        "status": "OPEN",
+        "title": "هندسه واقعی و بدون جعل",
+        "rule": "هیچ خطی با argmax/argmin تصادفی، adaptive fit، polyfit نقاش چارت یا refit مستقل از موتور ساخته نشود. هندسه تأییدشده موتور به renderer منتقل شود؛ نبود هندسه یعنی عدم رسم خط و ثبت reason_code."
+      },
+      {
+        "id": "GEO-002",
+        "status": "OPEN",
+        "title": "لنگر دقیق به Wick و Pivot",
+        "rule": "هر ضلع به پیوت واقعی وصل شود. سقف از بالاترین pivot معتبر سقف و کف از پایین‌ترین wick معتبر انتخاب شود؛ wickهای اسپایکی/غیرعادی ماسک شوند. خط نباید از وسط کندل رد شود مگر تلورانس اندازه‌گیری‌شده آن را مجاز کند."
+      },
+      {
+        "id": "GEO-003",
+        "status": "OPEN",
+        "title": "Pivot metadata",
+        "rule": "هر pivot شامل index، timestamp، price، timeframe، pivot_type، confirmed/provisional و data source باشد. Wick touch از Body close break جدا محاسبه شود."
+      },
+      {
+        "id": "GEO-004",
+        "status": "OPEN",
+        "title": "اعتبار ترندلاین",
+        "rule": "ترندلاین نهایی حداقل سه برخورد مستقل و معتبر داشته باشد. خط دوپیوتی فقط WATCH/PROVISIONAL است. Pivot تایم دیگر بدون تبدیل زمانی دقیق ممنوع است."
+      },
+      {
+        "id": "GEO-005",
+        "status": "OPEN",
+        "title": "هندسه دو ضلع و Dedup",
+        "rule": "دو ضلع پترن باید شواهد زمانی مشترک، pivot مستقل و رابطه هندسی معتبر داشته باشند. هر ضلع شناسه و نقش داشته باشد؛ خطوط تقریباً هم‌پوشان ادغام شوند."
+      },
+      {
+        "id": "GEO-006",
+        "status": "OPEN",
+        "title": "ارتباط ساختار با Live",
+        "rule": "پترن/ترندی که انتهای آن در سمت چپ چارت است و به قیمت Live ارتباط مؤثر ندارد، ساختار فعال محسوب نشود. نزدیکی و اعتبار بر حسب ATR، زمان و وضعیت شکست سنجیده شود."
+      },
+      {
+        "id": "GEO-007",
+        "status": "OPEN",
+        "title": "ضخامت خطوط",
+        "rule": "ضخامت خطوط اصلی و اضلاع پترن یکنواخت و خوانا باشد؛ projection یا خط فرعی با خط اصلی اشتباه نشود. PINWALL، TLBREAK و TECHCLASSIC باید در زوم عادی قابل مشاهده باشند."
+      },
+      {
+        "id": "GEO-008",
+        "status": "OPEN",
+        "title": "Projection",
+        "rule": "خط واقعی از اولین pivot معتبر تا آخرین نقطه اعتبار هندسی solid باشد؛ projection پس از پایان اعتبار استایل جدا داشته باشد. قانون تعداد کندل solid بعد از live با مستندات قدیمی تعارض دارد و نیازمند تعیین تکلیف است."
+      },
+      {
+        "id": "ZOOM-001",
+        "status": "LOCKED",
+        "title": "قانون تعداد کندل‌ها",
+        "rule": "کف تعداد کندل نمایشی ۹۰ و سقف ثابت/per-timeframe مصنوعی ممنوع است؛ تعداد نهایی از هندسه معتبر و مرتبط با Live انتخاب شود. اگر span ساختار کمتر از ۹۰ باشد حداقل ۹۰ کندل؛ اگر بزرگ‌تر باشد کل ساختار به‌علاوه context قبل از شروع نمایش داده شود. مثال ۷۰→۹۰، ۱۱۰→حدود ۱۲۰، ۲۵۰→حدود ۲۶۰ صرفاً نمونه‌اند نه جدول ثابت.",
+        "acceptance": "تست spanهای ۴۰، ۷۰، ۹۰، ۱۰۰، ۱۱۰، ۱۲۰، ۲۵۰ و ۳۰۰؛ شروع ساختار بریده نشود."
+      },
+      {
+        "id": "ZOOM-002",
+        "status": "OPEN",
+        "title": "Context قبل از شروع",
+        "rule": "شروع پترن داخل پنل دیده شود. برای ساختار کوتاه‌تر از ۹۰، حدود ۲۰ کندل قبل از شروع؛ برای ساختار بلندتر حدود ۱۰ تا ۲۰ کندل قبل اضافه شود؛ مقدار تابعی از طول ساختار باشد."
+      },
+      {
+        "id": "ZOOM-003",
+        "status": "OPEN",
+        "title": "تعامل انجین‌ها",
+        "rule": "Pattern detector، pivot selector، geometry validator، candle-count selector، horizontal zoom و vertical candle-height engine یک زنجیره هماهنگ باشند. ابتدا تاریخچه و ساختار معتبر؛ سپس تعداد کندل و زوم."
+      },
+      {
+        "id": "ZOOM-004",
+        "status": "OPEN",
+        "title": "ارتفاع کندل و فشردگی",
+        "rule": "کف ۹۰ نباید باعث کشیده‌شدن بیش از حد کندل‌ها شود. ارتفاع و چگالی متناسب با عرض پنل و طول ساختار تنظیم شود؛ کندل‌ها له یا غیرطبیعی نشوند."
+      },
+      {
+        "id": "ZOOM-005",
+        "status": "OPEN",
+        "title": "Live frame",
+        "rule": "قاب باید تا کندل Live بیاید و ساختار فعال سمت راست خوانا باشد. فضای آینده برای ابزار/باکس است و در تعداد کندل تاریخی شمرده نشود."
+      },
+      {
+        "id": "ZOOM-006",
+        "status": "OPEN",
+        "title": "تایم‌فریم‌های Spot",
+        "rule": "Spot: 4h و 8h کوتاه‌مدت؛ 12h و 1D میان‌مدت؛ 3D و Weekly بلندمدت. کشف بریک HTF اولویت اصلی است و 1D/3D/1W نباید از scan/render حذف شوند."
+      },
+      {
+        "id": "ZOOM-007",
+        "status": "OPEN",
+        "title": "مرجع CryptoCove",
+        "rule": "تعداد کندل روزانه/سه‌روزه/هفتگی، ارتفاع و فشردگی با رفرنس CryptoCove مقایسه شود؛ تعداد واقعی کندل‌های رندرشده در metadata ثبت شود."
+      }
+    ],
+    "spot_rules": [
+      {
+        "id": "SPOT-001",
+        "status": "OPEN",
+        "title": "یک منبع واحد هندسه Spot",
+        "rule": "تشخیص پترن، نام، هندسه، توضیحات و رندر Spot از یک منبع ساختاری واحد بیایند؛ توضیح نباید با پترن نمایش‌داده‌شده بی‌ربط باشد."
+      },
+      {
+        "id": "SPOT-002",
+        "status": "OPEN",
+        "title": "No fabricated geometry",
+        "rule": "Adaptive Fit یا Polyfit جایگزین هندسه نامعتبر نشود؛ خط تأییدنشده موتور Spot روی چارت رسم نشود."
+      },
+      {
+        "id": "SPOT-003",
+        "status": "LOCKED",
+        "title": "عدم رسم باکس Supply/Demand در Spot",
+        "rule": "هیچ جعبه Supply/Demand روی چارت Spot اضافه نشود؛ باکس هدف/شکست طبق قوانین موجود مجاز است."
+      },
+      {
+        "id": "SPOT-004",
+        "status": "OPEN",
+        "title": "Spot target/break box",
+        "rule": "باکس سبز/قرمز از کندل Live یا کندل بریک/اولین برخورد معتبر دقیقاً لنگر شود؛ عرض حداقل ۱۲ کندل آینده. LONG طبق ضلع معتبر و سناریوی نزولی تحلیلی به‌صورت معکوس؛ SHORT اجرایی ممنوع."
+      },
+      {
+        "id": "SPOT-005",
+        "status": "OPEN",
+        "title": "جلوگیری از پیام تکراری Spot",
+        "rule": "تکرار پیام Spot با idempotency پایدار دیتابیس مهار شود؛ کلید symbol/timeframe به‌تنهایی کافی نیست. سیاست Updateهای متن‌فقط حفظ شود."
+      },
+      {
+        "id": "SPOT-006",
+        "status": "OPEN",
+        "title": "HTF break detection",
+        "rule": "Spot باید بریک ترندلاین/پترن تایم‌های بالاتر را end-to-end در discovery، confirmation، renderer و توضیحات پوشش دهد."
+      }
+    ],
+    "setup_rules": [
+      {
+        "id": "SETUP-001",
+        "status": "OPEN",
+        "title": "شرط انتشار ساختار معتبر",
+        "rule": "چارت/هشدار Setup فقط با پترن معتبر از خانواده مجاز یا ترندلاین معتبر و وضعیت قیمت داخل ساختار، نزدیک بریک، در حال بریک یا اولین کلوز معتبر پس از بریک منتشر شود؛ هندسه ضعیف به زور ساخته نشود."
+      },
+      {
+        "id": "SETUP-002",
+        "status": "OPEN",
+        "title": "TLBREAK",
+        "rule": "اگر در TF جاری هندسه/ترندلاین معتبر ندارد، چارت و هشدار بی‌هندسه منتشر نشود. Detector فقط در TFهایی فعال باشد که pivot و candle quality برای هندسه معتبر کافی است."
+      },
+      {
+        "id": "SETUP-003",
+        "status": "OPEN",
+        "title": "عدم انتقال خط از TF دیگر",
+        "rule": "هیچ ترندلاین یا ضلع پترن از TF دیگر روی چارت Setup جاری منتقل نشود؛ همه anchorها native به chart TF باشند."
+      },
+      {
+        "id": "SETUP-004",
+        "status": "OPEN",
+        "title": "عرض ابزار Setup",
+        "rule": "ابزار Long/Short از کندل Live/Trigger و طبق قانون ورود همان Setup شروع شود؛ عرض پیش‌فرض ۹ کندل آینده است، نه ۱۲. ابزار ممکن است طبق قانون Setup از داخل پترن شروع شود."
+      },
+      {
+        "id": "SETUP-005",
+        "status": "OPEN",
+        "title": "ضخامت خطوط Setup",
+        "rule": "خطوط PINWALL، TLBREAK و TECHCLASSIC خوانا و یکنواخت باشند؛ خط نازک یا خط پررنگ متعلق به TF اشتباه مردود است."
+      },
+      {
+        "id": "SETUP-006",
+        "status": "OPEN",
+        "title": "خط طوسی ALBROX",
+        "rule": "عنصر طوسی اضافی در ALBROX که وسط/کنار ترند اصلی می‌آید از نظر منبع کد شناسایی شود؛ با نوشته/عنوان پس‌زمینه اشتباه نشود."
+      }
+    ],
+    "entry_confirmation_latency": [
+      {
+        "id": "ENTRY-001",
+        "status": "LOCKED",
+        "title": "رفع ریشه‌ای تأخیر ورود",
+        "rule": "هدف روشن‌کردن veto نیست؛ وقتی قیمت به محدوده ورود نزدیک/وارد می‌شود، رویداد همان لحظه باید به موتور تأیید همان signal_id برسد. مانیتورینگ ثانیه‌ای ادعاشده باید end-to-end اثبات شود."
+      },
+      {
+        "id": "ENTRY-002",
+        "status": "OPEN",
+        "title": "زنجیره Touch تا Confirm",
+        "rule": "TOUCH، BREAK، RETEST، TOHOM، READY و CONFIRM با timestamp، bar_id، price، TF و signal_id ثبت شوند. ثبت TOUCH در LINE_WATCH به‌تنهایی اثبات اجرای confirmation engine نیست؛ اتصال صریح لازم است."
+      },
+      {
+        "id": "ENTRY-003",
+        "status": "OPEN",
+        "title": "اندازه‌گیری latency",
+        "rule": "candidate_created، monitor_started، price_entered_zone، touch_detected، event_enqueued، event_consumed، setup_evaluated، confirmation_decided و message_sent با timestamp ثبت شوند."
+      },
+      {
+        "id": "ENTRY-004",
+        "status": "OPEN",
+        "title": "Stale guard فقط Safety Net",
+        "rule": "گیت stale فقط مانع تأیید گمراه‌کننده پس از گذشت قیمت/هدف شود؛ جایگزین رفع تأخیر مانیتورینگ نباشد و سیگنال معتبر را بی‌دلیل وتو نکند. مسیر بازیابی/بازآماده‌سازی طبق منطق Setup بررسی شود."
+      },
+      {
+        "id": "ENTRY-005",
+        "status": "CONFLICT",
+        "title": "Late-entry veto default",
+        "rule": "در بررسی قبلی SHA فعال، default مربوط به VIVA_LATE_ENTRY_VETO در tlbreak.py و techclassic.py صفر گزارش شد؛ ادعای commit کوتاه 97c7bd7 در repo بررسی‌شده تأیید نشده است. branch/commit و Railway env باید تطبیق داده شوند؛ روشن/خاموش‌کردن veto راه‌حل ریشه‌ای نیست."
+      },
+      {
+        "id": "ENTRY-006",
+        "status": "OPEN",
+        "title": "Entry در برابر Live",
+        "rule": "entry، executable_entry و confirmation candle با Live price در لحظه ارسال مقایسه شوند. اگر قیمت از entry عبور کرده یا TP لمس شده، کارت به‌عنوان فرصت تازه با entry گذشته منتشر نشود؛ علت timing هم ثبت شود."
+      },
+      {
+        "id": "ENTRY-007",
+        "status": "OPEN",
+        "title": "ممیزی Funnel تمام گیت‌ها",
+        "rule": "گیت‌های geometry، zone، HTF، RR، dead candidate، symbol lock، capacity، portfolio/tier، cooldown، duplicate، candle age و stale با آخرین gate و reason_code ثبت شوند؛ نرخ رد به تفکیک Setup/TF/market گزارش شود."
+      },
+      {
+        "id": "ENTRY-008",
+        "status": "OPEN",
+        "title": "جلوگیری از Signal starvation",
+        "rule": "سخت‌گیری هندسه با هندسه جعلی جبران نشود؛ اگر از حدود ۱۰۰ نماد و چند TF تقریباً ساختار معتبری نیست، depth داده، pivot selection، TF routing، detector coverage، gateها و cadence بررسی شود. عدد ۱۲۰۰ چارت تخمینی است و باید از scan job واقعی محاسبه شود."
+      }
+    ],
+    "zones": null,
+    "messaging_idempotency": [
+      {
+        "id": "MSG-001",
+        "status": "OPEN",
+        "title": "Idempotency key",
+        "rule": "کلید حداقل (signal_id, channel_id, event_type, stage) باشد و در دیتابیس پایدار ذخیره شود."
+      },
+      {
+        "id": "MSG-002",
+        "status": "OPEN",
+        "title": "Timeout مبهم Telegram",
+        "rule": "پس از timeout مبهم، قبل از retry وضعیت ارسال قبلی بررسی شود؛ retry کور می‌تواند پیام تکراری بسازد. outbox و وضعیت پایدار لازم است."
+      },
+      {
+        "id": "MSG-003",
+        "status": "OPEN",
+        "title": "اتمی بودن عکس/کپشن",
+        "rule": "اگر ارسال عکس شکست خورد، متن مستقل نباید بی‌سروصدا به‌عنوان بسته کامل منتشر شود؛ partial failure ثبت و بازیابی شود."
+      },
+      {
+        "id": "MSG-004",
+        "status": "OPEN",
+        "title": "پیوند عکس/متن",
+        "rule": "photo_id و text_id به signal_id و event/stage متصل باشند؛ Reply Chain حفظ شود."
+      },
+      {
+        "id": "MSG-005",
+        "status": "OPEN",
+        "title": "Spot dedupe",
+        "rule": "تکرار Spot مستقل از Setup dedupe بررسی شود؛ حافظه موقت کافی نیست."
+      }
+    ],
+    "tests_evidence": [
+      {
+        "id": "TEST-001",
+        "status": "OPEN",
+        "title": "Acceptance matrix",
+        "rule": "برای هر Setup و هر دو بازار Spot/Perpetual نمونه valid، invalid، geometry ناقص، خطوط تکراری، zone معتبر/باطل، زوم کوتاه/بلند، touch، break، confirm، reject، duplicate و timeout تست شود."
+      },
+      {
+        "id": "TEST-002",
+        "status": "OPEN",
+        "title": "Visual regression",
+        "rule": "قبل/بعد با OHLCV یکسان رندر و عناصر ممنوعه با pixel/structural diff بررسی شوند؛ رفرنس‌های CryptoCove و تصاویر مالک معیار باشند."
+      },
+      {
+        "id": "TEST-003",
+        "status": "OPEN",
+        "title": "OHLCV evidence bundle",
+        "rule": "برای هر رندر: OHLCV خام، provider، symbol، market، timeframe، candle count، UTC range، data hash، code SHA، pivots، line anchors، geometry metrics، zones و PNG مستقل تحویل شود."
+      },
+      {
+        "id": "TEST-004",
+        "status": "OPEN",
+        "title": "Full lifecycle replay",
+        "rule": "یک candidate واقعی از discovery تا result replay شود؛ زمان هر مرحله، Live/entry/stop/targets، gate decision و پیام‌ها با یک signal_id گزارش شوند."
+      },
+      {
+        "id": "TEST-005",
+        "status": "OPEN",
+        "title": "No claim without proof",
+        "rule": "تعداد تست Pass یا نمونه محدود رندر به‌تنهایی معیار پذیرش نیست؛ تست واقعی برای بازارها، Setupها و TFهای مرتبط لازم است."
+      }
+    ],
+    "railway_configuration_audit": {
+      "status": "OPEN",
+      "rules": [
+        "تمام envهای مؤثر با نام، default، parser، scope، مصرف‌کننده، market/setup/TF و اثر واقعی در کد فهرست شوند.",
+        "Secretها در گزارش چاپ نشوند؛ فقط نام و وضعیت match/mismatch یا مقدار غیرمحرمانه گزارش شود.",
+        "مقدار Railway با default سورس و مقدار نهایی runtime مقایسه شود؛ MATCH/MISMATCH/UNUSED/UNKNOWN ثبت شود.",
+        "اولویت با late veto، monitor/scan cadence، candle floor/max، setup enablement، Spot TF، duplicate cooldown، geometry thresholds و portfolio guards است.",
+        "متغیر ناشناخته یا بدون مصرف حذف/تغییر داده نشود تا مالک تأیید کند."
+      ],
+      "variable_families_to_audit": [
+        "VIVA_LATE_ENTRY_VETO",
+        "VIVA_STALE_CONFIRM_BARS",
+        "VIVA_FRAME_MAX_AGE_MULT",
+        "VIVA_LIVECLOSE_MAX_PCT",
+        "VIVA_CONFIRM_LIVE_TOL_PCT",
+        "VIVA_SPOT_CANDLE_MIN",
+        "VIVA_SETUP_CANDLE_MIN",
+        "VIVA_SETUP_CANDLE_MAX",
+        "VIVA_CANDLE_MIN",
+        "VIVA_PREBREAK_*",
+        "MONITOR_MINUTES",
+        "FULL_SCAN_MINUTES",
+        "MAX_SIGNALS_PER_SYMBOL_TRIGGER",
+        "SKIP_DEAD_GATE_CANDIDATES",
+        "PORTFOLIO_GUARD_ENABLED",
+        "TIER_GUARD_ENABLED",
+        "PINVAL_ENABLED",
+        "ALBROX_ENABLED",
+        "TECHCLASSIC_ENABLED",
+        "TLBREAK_ENABLED"
+      ],
+      "live_source_and_variable_names": {
+        "status": "PARTIAL",
+        "source_repo": "lesanifarzane-cmyk/Zaramonad1",
+        "source_branch": "main",
+        "service_config": {
+          "builder": "RAILPACK",
+          "start_command": "python combined_service.py",
+          "healthcheck_path": "/health",
+          "healthcheck_timeout_seconds": 120,
+          "region": "europe-west4-drams3a",
+          "replicas": 1,
+          "staged_changes": 0
+        },
+        "variable_names_seen": [
+          "ACCOUNT_SIZE",
+          "ALBROX_BASE_MAX_ATR",
+          "ALBROX_ENABLED",
+          "ALBROX_MIN_RECLAIM_FRAC",
+          "ALBROX_MIN_SPIKE_ATR",
+          "APP_VERSION",
+          "CHANNEL_NAME",
+          "CHAT_ID",
+          "CHAT_ID_APPROACHING",
+          "CHAT_ID_RESULTS",
+          "CHAT_ID_SIGNALS",
+          "CHAT_ID_SPOT",
+          "CHAT_ID_TF_15M_1H",
+          "CHAT_ID_TF_1D",
+          "CHAT_ID_TF_2H_4H",
+          "CHAT_ID_VIVA_SIGNALS",
+          "CORE_V7_SETUPS_ENABLED",
+          "EXPERIMENTAL_P1234_ENABLED",
+          "EXPERIMENTAL_TLBREAK_ENABLED",
+          "FREE_ANALYSIS_LIMIT",
+          "FULL_SCAN_MINUTES",
+          "GEMINI_MODEL",
+          "LIVE_STYLES",
+          "MAX_SIGNALS_PER_SYMBOL_TRIGGER",
+          "MONITOR_MINUTES",
+          "MONITOR_OFFSET_MINUTE",
+          "P1234_MIN_ADX",
+          "PINVAL_ENABLED",
+          "PINVAL_POLARITY_BLOCK_ATR",
+          "PINVAL_POLARITY_BREAKOUT_BODY_ATR",
+          "PINVAL_POLARITY_BYPASS_LEGACY_FILTERS",
+          "PINVAL_POLARITY_GATE_ENABLED",
+          "PINVAL_POLARITY_NEAR_ATR",
+          "PINWALL_QUALITY_ENABLED",
+          "PINWALL_QUALITY_MIN_SCORE",
+          "PORTFOLIO_GUARD_ENABLED",
+          "RANGE_FRACTION_SYMBOLS",
+          "RANGE_FRACTION_TARGETS",
+          "RISK_PERCENT",
+          "SKIP_DEAD_GATE_CANDIDATES",
+          "SPOT_SYMBOL_LIMIT",
+          "SPOT_UPDATE_EVENTS_ENABLED",
+          "TECHCLASSIC_ENABLED",
+          "TIER_DEEP_BURST_MINUTES",
+          "TIER_DEEP_BURST_MIN_HITS",
+          "TIER_DEEP_BURST_WINDOW_MINUTES",
+          "TIER_DEEP_MINUTES",
+          "TIER_GUARD_ENABLED",
+          "TIER_GUARD_SECONDS",
+          "TIER_SPOT_DEEP_MINUTES",
+          "VIVA_CANDLE_MIN",
+          "VIVA_MAX_CONCURRENT_POSITIONS",
+          "VIVA_MAX_SIGNALS_PER_DAY",
+          "VIVA_PREBREAK_BAND_ATR",
+          "VIVA_PREBREAK_DAILY_CAP",
+          "VIVA_PREBREAK_ENABLED",
+          "VIVA_PREBREAK_EVERY_MIN",
+          "VIVA_PREBREAK_INSIDE_ATR",
+          "VIVA_PREBREAK_MAX_PER_CYCLE",
+          "VIVA_SETUP_CANDLE_MIN",
+          "VIVA_SPOT_CANDLE_MIN",
+          "VIVA_SPOT_CHAIN_CHARTS",
+          "VIVA_TLBREAK_ENABLED",
+          "VIVA_WATCH_PER_SCAN",
+          "WATCHLIST_ALLOWED_ASSET_CLASSES",
+          "WATCHLIST_MAX_FOREX_SYMBOLS",
+          "WATCHLIST_MAX_SYMBOLS",
+          "WATCHLIST_PREFILTER_SYMBOLS",
+          "WATCHLIST_TOP_TURNOVER",
+          "WEB_THREADS"
+        ],
+        "secrets_policy": "نام TELEGRAM_TOKEN، DATABASE_URL، GEMINI_API_KEY، VIVA_APP_PASSWORD و سایر متغیرهای حساس در Railway دیده شد؛ مقادیرشان عمداً خوانده/ذخیره نشده‌اند.",
+        "next": "برای هر متغیر مؤثر باید source default، parser، مصرف‌کننده و مقدار runtime غیرمحرمانه تطبیق داده شود؛ صرفاً وجود نام کافی نیست."
+      }
+    },
+    "legacy_conflicts_and_do_not_regress": [
+      {
+        "id": "CONFLICT-001",
+        "status": "CONFLICT",
+        "topic": "Spot candle count",
+        "details": "اسناد قدیمی باند ۱۶۰..۳۵۰ را دارند؛ قانون جدید و صریح مالک کف ۹۰ و سقف باز است. قانون جدید حاکم است؛ کپ‌های قدیمی باید پیدا و با تست بی‌اثر شوند. سقف باز به معنی داده نامحدود نیست و فقط محدودیت تاریخچه/provider مجاز است."
+      },
+      {
+        "id": "CONFLICT-002",
+        "status": "CONFLICT",
+        "topic": "Setup candle count",
+        "details": "اسناد قدیمی ۹۰..۲۳۰ دارند؛ قانون جدید کف ۹۰ و سقف تابع هندسه است. سقف ۲۳۰ نباید بی‌صدا باقی بماند."
+      },
+      {
+        "id": "CONFLICT-003",
+        "status": "CONFLICT",
+        "topic": "Solid line after live",
+        "details": "docs/SURGERY_2026-11-07.md قانون ۵ کندل solid پس از live را ثبت کرده؛ سندهای قدیمی‌تر solid تا live و سپس dashed می‌گویند. پیش از تغییر باید مالک تعیین تکلیف کند."
+      },
+      {
+        "id": "CONFLICT-004",
+        "status": "CONFLICT",
+        "topic": "Spot target box width",
+        "details": "پچ قدیمی ۶ کندل آینده را ثبت کرده؛ دستور جدید مالک حداقل ۱۲ کندل آینده است و حاکم است."
+      },
+      {
+        "id": "CONFLICT-005",
+        "status": "CONFLICT",
+        "topic": "Setup tool width",
+        "details": "عرض ابزار Setup برابر ۹ کندل آینده است و نباید با قانون ۱۲ کندل Spot اشتباه شود."
+      },
+      {
+        "id": "CONFLICT-006",
+        "status": "CONFLICT",
+        "topic": "Footer gold mark",
+        "details": "مالک در پیام اخیر گفته حذف نشان طلایی footer حل شده و نیازی به تغییر نیست؛ وضعیت فعلی را دست نزن. commitهای قدیمی صرفاً سابقه‌اند."
+      },
+      {
+        "id": "CONFLICT-007",
+        "status": "CONFLICT",
+        "topic": "Snapshot geometry vs live frame",
+        "details": "Snapshot باید هویت هندسه/پترن/ترند و chart TF هشدار اولیه را ثابت کند؛ قیمت Live و آخرین کندل/قاب Results باید تازه شوند. قفل کل frame/candle count قاب را stale می‌کند؛ refit هندسه در confirmation نیز ممنوع است."
+      },
+      {
+        "id": "CONFLICT-008",
+        "status": "CONFLICT",
+        "topic": "Late entry guard",
+        "details": "Stale guard فقط safety net است؛ event delivery و monitor باید به‌موقع باشند. WORKLOG ریشه تاریخی stale threshold مخلوط ۴۸۰ دقیقه و مسیر فریم 4H را شرح می‌دهد؛ باید روی کد و لاگ فعلی دوباره اثبات شود."
+      },
+      {
+        "id": "CONFLICT-009",
+        "status": "CONFLICT",
+        "topic": "Fallback vs starvation",
+        "details": "هندسه جعلی ممنوع است؛ اما chartهای تحلیلی بدون هندسه باید از هشدار معاملاتی تفکیک شوند. برای رفع starvation هیچ geometry جعلی ساخته نشود."
+      },
+      {
+        "id": "CONFLICT-010",
+        "status": "CONFLICT",
+        "topic": "Missing handoff files",
+        "details": "WORKLOG.md می‌گوید HANDOFF.md و KARTABEL.md باید به‌روز شوند؛ اما handoff/HANDOFF.md و handoff/KARTABEL.md در main و release در بررسی فعلی 404 شدند. SNAPSHOT-INFO-FA.md نیز می‌گوید handoffهای قدیمی از snapshot حذف شده‌اند. نسخه معتبر باید از تاریخچه/branch بازیابی شود؛ نباید از نو به‌عنوان اصل قدیمی جعل شود."
+      }
+    ],
+    "repo_audit_observations_2026_11_09": {
+      "status": "PARTIAL",
+      "observations": [
+        "در main فایل‌های CHAT_CONTEXT.md، WORKLOG.md، CHANGELOG.md، SNAPSHOT-INFO-FA.md و مستندات ممیزی/جراحی مرتبط خوانده شدند.",
+        "مسیر handoff/HANDOFF.md و handoff/KARTABEL.md در main و release پیدا نشد؛ WORKLOG به آن‌ها ارجاع می‌دهد ولی SNAPSHOT-INFO-FA حذف handoffهای قدیمی را ثبت کرده است.",
+        "docs/SURGERY_2026-11-07.md چند موضوع حل‌نشده ثبت می‌کند: fit پرینسیپال، ناسازگاری نام پترن و هندسه، F08 cross-slug dedupe، F06 cadence confirmation، دو مسیر Spot، استقلال واقعی detectorها و چند مشکل Spot.",
+        "docs/AUDIT_2026-11-05_round2.md می‌گوید اتصال یک منبع واحد هندسه به Spot engine، تأخیر confirmation و ابزار Setup به کندل trigger در آن زمان انجام نشده بود.",
+        "docs/AUDIT_2026-11-05_round1.md ورود ۵٫۶ درصد عقب‌تر از بازار را با اعداد واقعی ثبت کرده و تصمیم اصلاحی را به مالک واگذار کرده بود.",
+        "docs/AUDIT_2026-11-06_14aban_patches.md گزارش می‌کند در برخی رندرها ضلع بالا غایب بوده و ریشه را detector دانسته نه renderer.",
+        "WORKLOG ریشه تاریخی تأخیر را به فریم 4H و threshold stale مخلوط ۴۸۰ دقیقه مرتبط می‌کند؛ باید در کد/لاگ فعلی دوباره اثبات شود.",
+        "commit 9c290c3 قانون کف ۹۰، سقف باز، context ۲۰/۱۰ و snapshot TF را معرفی کرده؛ commit 7ed1eca geometry-driven zoom را به علت immutable frame mismatch revert کرده است. این سابقه قبل از پچ جدید snapshot/zoom باید بررسی شود.",
+        "commit 876c144 restore به baseline 39a9ef8 را توصیف می‌کند و می‌گوید تغییرات chart از audit branch ناخواسته وارد release شدند؛ ancestry، branch و deployed SHA باید تطبیق داده شوند.",
+        "commit bfc5e094 به حذف نشان طلایی footer اشاره می‌کند؛ مالک اکنون تأیید کرده این مورد حل شده و نباید دوباره تغییر کند."
+      ],
+      "sources_read": [
+        "CHAT_CONTEXT.md",
+        "WORKLOG.md (بخش‌های R69/R68 و صف‌ها)",
+        "CHANGELOG.md",
+        "SNAPSHOT-INFO-FA.md",
+        "docs/AUDIT_2026-11-05_round1.md",
+        "docs/AUDIT_2026-11-05_round2.md",
+        "docs/AUDIT_2026-11-06_14aban_patches.md",
+        "docs/SURGERY_2026-11-07.md",
+        "docs/RELEASE_CHECK_2026_11_07.md",
+        "docs/RENDER_BACKUP_r58.md",
+        "commit messages: bfc5e094, 9c290c3, 9d31624, 594f6ce, 876c144, 7ed1eca, 532dbd8"
+      ]
+    },
+    "priority_execution_plan": [
+      {
+        "phase": 1,
+        "title": "تثبیت سورس و بازیابی handoff",
+        "status": "PARTIAL",
+        "deliverables": [
+          "تطبیق SHA فعلی Railway، branch و HEAD",
+          "بازیابی HANDOFF/KARTABEL معتبر از تاریخچه یا branch",
+          "فهرست فایل‌های قوانین قدیمی و backupها و تعارض‌ها",
+          "تأیید SHA فعال Railway = HEAD شاخه main: bfc5e09440d778021d35792ec1fd4e8a0b713701",
+          "تأیید وضعیت production SUCCESS، یک replica و بدون staged changes",
+          "بررسی چهار branch موجود؛ handoff files در سه tree بررسی‌شده یافت نشدند و path history خالی بود"
+        ],
+        "exit_gate": "منبع کد فعال و قوانین معتبر مشخص باشند."
+      },
+      {
+        "phase": 2,
+        "title": "Baseline و قفل بصری",
+        "status": "OPEN",
+        "deliverables": [
+          "ثبت رندر baseline Spot و تمام Setupها",
+          "ثبت hash لوگوها و assetها",
+          "تست عدم Grid و pixel diff عناصر بصری",
+          "manifest provider/symbol/TF/candle count/SHA"
+        ],
+        "exit_gate": "baseline و آزمون عدم رگرسیون بصری آماده باشد."
+      },
+      {
+        "phase": 3,
+        "title": "رفع ریشه تأخیر و confirmation",
+        "status": "PARTIAL",
+        "deliverables": [
+          "ردیابی end-to-end یک signal_id",
+          "اتصال TOUCH/BREAK/TOHOM به confirmation engine",
+          "رفع اختلاف TF فریم و confirmation",
+          "ثبت latency هر مرحله",
+          "تطبیق Live/Entry/TP و stale gates",
+          "تأیید monitor candidate loop در کد با cadence پایه 10s هنگام candidate فعال",
+          "تأیید ticker line-watch با حداقل interval برابر 30s",
+          "نمونه runtime نشان می‌دهد برخی دیرکردها همراه reject gateهای ENTRY_TOO_FAR و BREAK_SIDE_MISMATCH رخ می‌دهند؛ علت واحد هنوز اثبات نشده"
+        ],
+        "exit_gate": "replay واقعی نشان دهد touch تا تصمیم در cadence مورد انتظار رخ می‌دهد و تأیید بعد از هدف صادر نمی‌شود."
+      },
+      {
+        "phase": 4,
+        "title": "Pivot و Geometry",
+        "status": "OPEN",
+        "deliverables": [
+          "pivot selection با wick و spike mask",
+          "native TF only",
+          "دو ضلع هم‌زمان",
+          "dedupe و line identity",
+          "anchor accuracy و wick/body rules",
+          "stroke consistency"
+        ],
+        "exit_gate": "همه پترن‌ها با داده خام و مختصات دقیق از نظر تصویری پذیرفته شوند."
+      },
+      {
+        "phase": 5,
+        "title": "Smart zoom و candle count",
+        "status": "OPEN",
+        "deliverables": [
+          "floor 90/open ceiling",
+          "context قبل از شروع",
+          "ارتفاع کندل و density",
+          "Spot 1D/3D/1W",
+          "live frame و box anchor"
+        ],
+        "exit_gate": "تست span و مقایسه با CryptoCove برای TFهای مربوط."
+      },
+      {
+        "phase": 6,
+        "title": "Zone detectors و استقلال Setup",
+        "status": "OPEN",
+        "deliverables": [
+          "ATR True Range",
+          "FVG/IFVG/OB/Breaker/Flip/BOS/Flag Limit",
+          "zone lifecycle/provenance",
+          "setup ownership"
+        ],
+        "exit_gate": "fixture واقعی valid/invalid/mitigated/invalidated برای هر detector."
+      },
+      {
+        "phase": 7,
+        "title": "ارسال و dedupe",
+        "status": "OPEN",
+        "deliverables": [
+          "idempotency DB key",
+          "timeout reconciliation",
+          "photo-caption atomicity",
+          "reuse one render",
+          "reply chain"
+        ],
+        "exit_gate": "آزمون واقعی multi-channel و duplicate/timeout."
+      },
+      {
+        "phase": 8,
+        "title": "Acceptance و release",
+        "status": "OPEN",
+        "deliverables": [
+          "full test suite",
+          "visual regression",
+          "live replay evidence",
+          "final file diff",
+          "rollback plan"
+        ],
+        "exit_gate": "گزارش کامل و تأیید صریح مالک قبل از push/deploy."
+      }
+    ],
+    "completion_ledger": null,
+    "next_actions": [
+      "بازیابی اصل handoff از tags/refs یا backup خارج از repo؛ در غیر این صورت اعلام رسمی unrecoverable در دسترسی فعلی.",
+      "ردیابی کامل یک signal_id دیرتأییدشده از DB/KV تا ticker/closed candle/event queue/Telegram و استخراج timestamps.",
+      "تطبیق متغیرهای Railway با defaults و consumers سورس؛ مقادیر secret نباید در گزارش ظاهر شوند.",
+      "ساخت baseline تصویری از رندر فعلی و بررسی خط ALBROX خاکستری از مسیرهای render_patterns/render_line_watch/annotations.",
+      "بررسی کامل duplicate spot paths و event journal قبل از هر patch.",
+      "پس از تکمیل baseline و تأیید مالک، اصلاحات کوچک روی شاخه کاری جدا؛ بدون push/deploy تا تأیید صریح."
+    ],
+    "updated_at": "2026-11-09",
+    "verified_live_state_2026_11_09": {
+      "status": "DONE_VERIFIED",
+      "repository": "lesanifarzane-cmyk/Zaramonad1",
+      "branch": "main",
+      "head_sha": "bfc5e09440d778021d35792ec1fd4e8a0b713701",
+      "railway": {
+        "project": "Zaramonad1",
+        "environment": "production",
+        "service": "Zaramonad1",
+        "source_repo": "lesanifarzane-cmyk/Zaramonad1",
+        "source_branch": "main",
+        "deployment_id": "cdf90357-93ec-46dc-9707-9b1714bcdda4",
+        "deployed_sha": "bfc5e09440d778021d35792ec1fd4e8a0b713701",
+        "deployment_status": "SUCCESS",
+        "replicas": 1,
+        "staged_changes": null,
+        "domain": "web-production-b6191.up.railway.app",
+        "note": "SHA شاخه main با SHA دیپلوی فعال یکی است. هیچ تنظیم یا دیپلویی تغییر نکرد."
+      },
+      "secret_handling": "فقط نام متغیرها و پیکربندی غیرمحرمانه بررسی شد؛ هیچ مقدار secret در این سند ذخیره نشده است."
+    },
+    "recovered_handoff_status": {
+      "status": "UNVERIFIED",
+      "branches_checked": [
+        "main",
+        "release",
+        "fix/pattern-geometry-calibration-20261028",
+        "railway/fix-deploy-a0a472"
+      ],
+      "findings": [
+        "در treeهای main، release و fix/pattern-geometry-calibration-20261028 هیچ فایل handoff/HANDOFF.md یا handoff/KARTABEL.md وجود ندارد.",
+        "GitHub path history برای هر دو مسیر در repo فعلی خالی برگشت.",
+        "جست‌وجوی commit با HANDOFF فقط commit مربوط به «retire Railway watcher after manual handoff» را یافت و KARTABEL هیچ نتیجه‌ای نداشت.",
+        "نتیجه: این دو فایل از تاریخچه/شاخه‌های بررسی‌شده قابل بازیابی نیستند؛ این به معنی اثبات نبودن در همه backupهای خارج از repo نیست."
+      ],
+      "next_recovery_paths": [
+        "بررسی tagها و refs قدیمی‌تر در دسترسی Git کامل",
+        "بررسی backupهای خارج از repo یا فایل‌های Library/Conversation در صورت وجود",
+        "تا زمان یافتن اصل، هیچ سند تازه‌ای به‌عنوان HANDOFF/KARTABEL اصلی معرفی نشود"
+      ]
+    },
+    "confirmed_code_audit_findings_2026_11_09": [
+      {
+        "id": "AUDIT-CODE-001",
+        "status": "CONFLICT",
+        "severity": "HIGH",
+        "file": "analysis/spot_pattern_engine.py",
+        "function": "render_cryptocove_spot_chart",
+        "evidence": "در کد main، اگر drawn_lines خالی باشد، fallback با argmax(highs[:...]) و high[-2] خط adaptive می‌سازد؛ این با گزارش docs/SURGERY_2026-11-07.md مبنی بر حذف fallback ساختگی مغایر است.",
+        "impact": "ممکن است چارت بدون هندسه معتبر، خط مصنوعی نمایش دهد.",
+        "required_action": "ردیابی فراخوانی‌های renderer و حذف fallback فقط پس از تفکیک chart تحلیلی از alert معاملاتی؛ عدم ساخت هندسه جعلی.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-002",
+        "status": "CONFLICT",
+        "severity": "HIGH",
+        "file": "analysis/spot_pattern_engine.py",
+        "function": "render_cryptocove_spot_chart",
+        "evidence": "پنجره رندر با حداقل 45 کندل و سقف حدود 200/220 در مسیرهای مختلف clamp می‌شود؛ این با قانون جدید کف 90 و سقف ثابت ممنوع تعارض دارد.",
+        "impact": "ساختارهای بلند ممکن است بریده شوند و حداقل 90 تضمین نشده است.",
+        "required_action": "بازطراحی selector بر اساس span هندسه معتبر و context قبل از ساختار؛ حفظ frame identity snapshot و live candle.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-003",
+        "status": "CONFLICT",
+        "severity": "MEDIUM",
+        "file": "analysis/candle_counts.py",
+        "evidence": "CANDLE_COUNTS ثابت per timeframe (از 250 تا 300) و RENDER_COUNTS ثابت low-TF (190 تا 210) است؛ fetch_limits نیز count+pad ثابت می‌سازد.",
+        "impact": "این جدول به‌تنهایی قانون کف 90/سقف باز و انتخاب تاریخچه تابع هندسه را اجرا نمی‌کند.",
+        "required_action": "ردیابی تمام مصرف‌کنندگان map و جایگزینی با selector هندسه‌محور پس از baseline و تست داده واقعی.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-004",
+        "status": "CONFLICT",
+        "severity": "HIGH",
+        "file": "analysis/spot_pattern_engine.py",
+        "evidence": "نقاط pivot با ax.scatter رسم می‌شوند؛ دستور صریح مالک حذف دایره/نقطه pivot از خروجی چارت است.",
+        "impact": "چارت هنوز markerهای دایره‌ای pivot نشان می‌دهد.",
+        "required_action": "حذف markerها بدون تغییر دیگر ظاهر/قالب چارت و اجرای visual regression.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-005",
+        "status": "PARTIAL",
+        "severity": "HIGH",
+        "file": "analysis/setup_engines.py",
+        "evidence": "ماژول خودش را DATA ONLY معرفی می‌کند؛ notes برای TECHCLASSIC/TLBREAK/ALBROX می‌گویند shared-funnel-today و برای PINVAL single-engine-routing-pending.",
+        "impact": "ثبت ownership وجود دارد اما استقلال کامل detector/routing هنوز اثبات نشده.",
+        "required_action": "ردیابی routing واقعی در render_kit و setup evaluation؛ detectorهای مستقل بدون تحمیل gate بین ستاپ‌ها.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-006",
+        "status": "PARTIAL",
+        "severity": "HIGH",
+        "file": "analysis/quality_engine.py",
+        "function": "evaluate_confirmation",
+        "evidence": "تابع production confirmation با OHLCV بسته کار می‌کند؛ logهای runtime شامل ENTRY_TOO_FAR، BREAK_SIDE_MISMATCH، CEILING_AHEAD، INSIDE_PATTERN_NO_BREAK، WAIT_TOHOM_SCALP و TP_HIT_BEFORE_CONFIRM هستند.",
+        "impact": "بخشی از تأخیرهای گزارش‌شده ممکن است در عمل به reject gateها مربوط باشد نه صرفاً cadence. باید برای هر signal_id زنجیره کامل بررسی شود.",
+        "required_action": "ثبت timestamps و metadata هر signal از creation تا watch/touch/break/event/confirm/reject و مقایسه edge/entry/TP در همان زنجیره.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-007",
+        "status": "PARTIAL",
+        "severity": "HIGH",
+        "file": "main.py",
+        "function": "_candidate_monitor_loop",
+        "evidence": "کد loop می‌گوید با candidate فعال cadence روی 10s است (SETTINGS.candidate_monitor_seconds)؛ idle پیش‌فرض 20s. تحلیل ticker در analysis/line_watch.py محدودیت داخلی 30s دارد.",
+        "impact": "دو cadence متفاوت وجود دارد: candidate confirmation و ticker edge watch. نباید این دو را با هم یکی فرض کرد.",
+        "required_action": "تطبیق مقدار runtime cadence با Railway/code defaults و ردیابی اینکه کدام lane برای کدام setup/market واقعاً confirmation تولید می‌کند.",
+        "no_change_made": true
+      },
+      {
+        "id": "AUDIT-CODE-008",
+        "status": "CONFLICT",
+        "severity": "MEDIUM",
+        "file": "analysis/spot_pattern_engine.py",
+        "evidence": "solid line تا 5 کندل بعد از live ادامه دارد و سپس dashed می‌شود؛ docs/SURGERY_2026-11-07.md همین را ثبت کرده اما در اسناد قدیمی‌تر قانون solid تا live ذکر شده.",
+        "impact": "قانون extension هنوز بین اسناد نسخه‌ای تعارض دارد.",
+        "required_action": "بدون تأیید مالک تغییر نکند.",
+        "no_change_made": true
+      }
+    ],
+    "runtime_evidence_2026_11_09": {
+      "status": "PARTIAL",
+      "deployment": "cdf90357-93ec-46dc-9707-9b1714bcdda4",
+      "log_window_observed": "2026-11-08T21:30Z to 2026-11-08T22:06Z",
+      "observations": [
+        "در چند چرخه monitor، candidates بین 4 تا 12 گزارش شدند و confirmed=0 بود.",
+        "Reject reasonهای پرتکرار در نمونه لاگ: ENTRY_TOO_FAR، BREAK_SIDE_MISMATCH، CEILING_AHEAD، TOHOM_VOL، COUNTER_TREND_TOUCH_ONLY، NO_TOUCH و INSIDE_PATTERN_NO_BREAK.",
+        "چند مورد [ALBROX-ALARM] LATE confirm annotated در لاگ ثبت شده و سپس بعضی candidateها با ENTRY_TOO_FAR یا BREAK_SIDE_MISMATCH رد شده‌اند؛ این annotation به معنی confirmation منتشرشده نیست.",
+        "LINE_WATCH با cadence داخلی حداقل 30 ثانیه اجرا می‌شود؛ برخی چرخه‌ها events ثبت کرده‌اند ولی sent=0 یا muted بالا بوده است.",
+        "یک SPOT pass نمونه 40 نماد را در 35.7 ثانیه بررسی کرد و found=0/published=0 داشت؛ این فقط یک پاس است و برای نتیجه‌گیری عملکرد کلی کافی نیست.",
+        "در لاگ‌های نمونه، duplicate/photo failure را نمی‌توان قطعی اثبات یا رد کرد؛ باید event journal و پیام‌های هر signal_id بررسی شوند."
+      ],
+      "important_limit": "لاگ‌های موجود نمونه‌ای از runtime هستند؛ برای اثبات علت تأخیر 500 دقیقه‌ای باید signal_id مشخص و timestamps کامل DB/KV/Telegram بازسازی شود."
+    },
+    "document_conflicts_updated": [
+      {
+        "id": "CONFLICT-LIVE-001",
+        "status": "CONFLICT",
+        "topic": "Railway branch vs old docs",
+        "details": "Railway production service در حال حاضر از main deploy می‌کند و SHA فعال bfc5e094... است؛ CHAT_CONTEXT.md و ops/railway/VARIABLE_AUDIT_2026-10-24.md به release اشاره می‌کنند. اسناد قدیمی باید به‌عنوان تاریخچه تلقی شوند، نه توصیف وضعیت فعلی."
+      },
+      {
+        "id": "CONFLICT-LIVE-002",
+        "status": "CONFLICT",
+        "topic": "Surgery report vs current spot renderer",
+        "details": "docs/SURGERY_2026-11-07.md می‌گوید fallback ساختگی حذف شده؛ اما spot_pattern_engine.py در main هنوز fallback adaptive fit با argmax(highs)/high[-2] دارد."
+      },
+      {
+        "id": "CONFLICT-LIVE-003",
+        "status": "CONFLICT",
+        "topic": "Old handoff recovery",
+        "details": "فایل‌های handoff در شاخه‌های بررسی‌شده و path commit history پیدا نشدند؛ هنوز باید tags/refs و backupهای خارج از repo بررسی شوند."
+      }
+    ],
+    "version_history": [
+      {
+        "version": "1.2.0",
+        "date": "2026-11-09",
+        "change": "افزودن معماری مالکیت تایم‌فریم تریگر، انتخاب تایم‌فریم بهینه از مقایسه MTF، هندسه/پیوت/زون مستقل هر TF، زوم و قاب هوشمند، چرخه سه‌مرحله‌ای هشدار، تأیید سریع پس از تاچ، انطباق توضیح با چارت و برنامه سه کامیت؛ نسخه 1.1.0 بدون حذف حفظ شده است."
+      }
+    ],
+    "release_policy": {
+      "production_mutation": "FORBIDDEN_UNTIL_EXPLICIT_OWNER_APPROVAL",
+      "push_merge_deploy": "FORBIDDEN_UNTIL_EXPLICIT_OWNER_APPROVAL",
+      "test_only_until_approval": true,
+      "max_final_commits": 3,
+      "commit_strategy": [
+        "Commit 1: timeframe ownership, pivots, pattern/trendline geometry, zones, and smart chart framing",
+        "Commit 2: setup-specific entry/exit lifecycle, live touch confirmation, snapshot consistency, and message idempotency",
+        "Commit 3: explanation-to-chart semantic matching, integration hardening, regression fixtures, docs and handoff"
+      ],
+      "patches_per_commit": "Group approximately 10 validated patches per logical commit; do not force a patch into a commit if its tests are not green.",
+      "branch_policy": "Use an isolated test branch/workspace based on the verified production base SHA. Never work directly on main/release or Production.",
+      "required_before_push": [
+        "Owner explicitly authorizes push",
+        "Final diff and file list reviewed",
+        "All mandatory tests pass",
+        "Visual regression review passes",
+        "No chart branding/template/message contract regression",
+        "Commit grouping and base SHA documented"
+      ]
+    },
+    "global_non_regression_locks": null,
+    "timeframe_ownership_architecture": null,
+    "pivots_patterns_trendlines": null,
+    "smart_geometry_and_chart_framing": null,
+    "alert_and_execution_lifecycle": null,
+    "snapshot_and_messaging": null,
+    "explanation_semantic_consistency": null,
+    "test_and_evidence_requirements": null,
+    "work_plan": null,
+    "owner_clarifications_required": null,
+    "owner_additions_2026_11_09": {
+      "chart_stage_contract": [
+        {
+          "id": "STAGE-001",
+          "status": "LOCKED",
+          "rule": "قبل از هشدار نهایی، ابزار Long/Short و پنل اجرایی Entry/Stop/TP اصلاً نمایش داده نشود؛ پنل خالی با اعداد ناموجود هم نمایش داده نشود."
+        },
+        {
+          "id": "STAGE-002",
+          "status": "LOCKED",
+          "rule": "در هشدار نهایی، ابزار کامل، Entry، Stop، TP، تگ‌های محور قیمت و قیمت/تاریخ Live نمایش داده شوند؛ هشدار به معنی pending entry است و برای تنظیم سفارش فرصت می‌دهد."
+        },
+        {
+          "id": "STAGE-003",
+          "status": "LOCKED",
+          "rule": "پس از اولین تاچ معتبر Entry، confirmation بدون تعلل و مطابق قانون اختصاصی همان Setup ارسال شود."
+        }
+      ],
+      "mtf_trigger_selection": "موتور MTF ابتدا پیوت‌ها و ساختارها را در TFهای مستقل می‌سنجد؛ سپس تایم‌فریمی را انتخاب می‌کند که الگو در آن کامل، استاندارد، نزدیک Live و از نظر شیب/تقارن/هندسه معتبرتر است. پس از انتخاب، تمام هندسه و نواحی روی چارت فقط از همان TF ساخته می‌شوند.",
+      "human_chart_framing": "کالیبراسیون باید شبیه تنظیم دستی TradingView باشد: تنظیم مستقل زوم زمان و قیمت، ضخامت/ارتفاع بصری کندل‌ها، جابه‌جایی خوشه کندل‌ها و فضای آزاد کافی برای ابزارهای معاملاتی؛ کندل و ابزار نباید از پنل بیرون بزند یا فشرده شود.",
+      "setup_execution_rule_source": "قوانین دقیق ورود/خروج باید از فایل‌های قوانین هر Setup در repo استخراج شوند. اگر قاعده‌ای وجود ندارد یا تناقض دارد، قبل از کدنویسی از مالک سؤال شود و هیچ قاعده‌ای حدس زده نشود."
+    },
+    "test_workspace_status": {
+      "status": "BLOCKED_LOCAL_CLONE",
+      "repository": "lesanifarzane-cmyk/Zaramonad1",
+      "verified_repo_permission": "GitHub API reports admin/maintain/push permissions; this does not authorize push in this task.",
+      "local_clone_attempt": "Failed: container runtime cannot resolve github.com (DNS/network unavailable).",
+      "railway_sandbox": "Not available: Priority Boarding and CHAT_SANDBOX are disabled; no sandbox VM/exec tool is exposed in this session.",
+      "safe_next_step": "Need an isolated coding workspace with repository checkout. Do not create remote branch or commit until a real test workspace is available; do not modify Production.",
+      "push_authorized": false,
+      "production_deploy_authorized": false,
+      "main_head_sha": "bfc5e09440d778021d35792ec1fd4e8a0b713701",
+      "main_commit_message": "feat(chart rules): batched release — box anchors, gates, weight, captions, geometry",
+      "main_commit_date_utc": "2026-11-07T20:48:17Z",
+      "verified_branches": [
+        "main",
+        "release",
+        "fix/pattern-geometry-calibration-20261028",
+        "railway/fix-deploy-a0a472"
+      ],
+      "railway_production": {
+        "project": "Zaramonad1",
+        "environment": "production",
+        "service": "Zaramonad1",
+        "deployment_id": "cdf90357-93ec-46dc-9707-9b1714bcdda4",
+        "deployed_sha": "bfc5e09440d778021d35792ec1fd4e8a0b713701",
+        "status": "SUCCESS",
+        "replicas": 1,
+        "staged_changes": 0,
+        "pending_work": 0
+      },
+      "important_existing_commit_rule": "The current main commit message says no pattern line from a different timeframe may be painted. New owner rule extends this strict ownership to every pattern, trendline, and zone; MTF discovery is only for comparison/trigger-TF selection, not cross-TF drawing."
+    }
+  }
+}

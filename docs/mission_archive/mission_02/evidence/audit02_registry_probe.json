@@ -1,0 +1,1068 @@
+{
+  "utc": "2026-11-11T20:40:58.517778+00:00",
+  "cases": [
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": []
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": []
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": false,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": false,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": false,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": false,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": false,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_albrox"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": false,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic"
+      ]
+    },
+    {
+      "flags": {
+        "experimental_p1234_enabled": true,
+        "experimental_tlbreak_enabled": true,
+        "pinwall_quality_enabled": true,
+        "pinv_enabled": true,
+        "technoclassic_enabled": true,
+        "albrox_enabled": true,
+        "core_v7_setups_enabled": false,
+        "viva_tlbreak_enabled": false
+      },
+      "registered": [
+        "detect_pattern_1234",
+        "detect_trendline_breakout",
+        "detect_pinbar_zone",
+        "detect_technoclassic",
+        "detect_albrox"
+      ]
+    }
+  ],
+  "registry_lengths": {
+    "EXPERIMENTAL_DETECTORS": 1,
+    "TLBREAK_DETECTORS": 1,
+    "PINVAL_DETECTORS": 1,
+    "PINWALL_QUALITY_DETECTORS": 0,
+    "TECHCLASSIC_DETECTORS": 1,
+    "ALBROX_DETECTORS": 1
+  },
+  "scope": "registry selection only; no runtime market candidates"
+}

@@ -1,0 +1,17 @@
+2026-11-10T23:07:36Z
+agent/viva-pattern-geometry-audit
+6b31e607921a50673d77c3bc3dd6f0d86737a514
+ M analysis/render_kit.py
+ M ops/railway/sb.sh
+ M ops/railway/sb_sync_vars.py
+ M tests/test_r99q33_axis_tags.py
+?? tests/fixtures/
+?? tests/test_geometry_single_edge_regression.py
+
+-- staged files count --
+0
+ analysis/render_kit.py         |  8 ++++++++
+ ops/railway/sb.sh              |  0
+ ops/railway/sb_sync_vars.py    |  0
+ tests/test_r99q33_axis_tags.py | 11 +++++++++++
+ 4 files changed, 19 insertions(+)

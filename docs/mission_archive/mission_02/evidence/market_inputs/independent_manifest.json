@@ -1,0 +1,48 @@
+[
+  {
+    "symbol": "ETH_USDT",
+    "market": "perpetual",
+    "timeframe": "4h",
+    "url": "https://futures.ourbit.com/api/v1/contract/kline/ETH_USDT?interval=Hour4&limit=400",
+    "fetched_utc": "2026-11-10T21:47:45.708652+00:00",
+    "file": "perpetual_ETH_USDT_4h.json",
+    "sha256": "e04f98e8848d24d0843e198713b1f214a3391343693ea38d00847590550150fd",
+    "count": 400
+  },
+  {
+    "symbol": "SOL_USDT",
+    "market": "perpetual",
+    "tf": "1h",
+    "error": "'data'"
+  },
+  {
+    "symbol": "XRP_USDT",
+    "market": "perpetual",
+    "timeframe": "1d",
+    "url": "https://futures.ourbit.com/api/v1/contract/kline/XRP_USDT?interval=Day1&limit=400",
+    "fetched_utc": "2026-11-10T21:47:46.034407+00:00",
+    "file": "perpetual_XRP_USDT_1d.json",
+    "sha256": "a02f68d5769e4622ec08ae6d63631ff424c3bfef651948397d2d0f314ace129c",
+    "count": 400
+  },
+  {
+    "symbol": "BTCUSDT",
+    "market": "spot",
+    "timeframe": "4h",
+    "url": "https://api.mexc.com/api/v3/klines?symbol=BTCUSDT&interval=4h&limit=400",
+    "fetched_utc": "2026-11-10T21:47:46.271903+00:00",
+    "file": "spot_BTCUSDT_4h.json",
+    "sha256": "e1275e325b3fbf2988b68c88d667cd0fc6c5acdd825aad4416d361444e21a1f9",
+    "count": 400
+  },
+  {
+    "symbol": "ETHUSDT",
+    "market": "spot",
+    "timeframe": "1d",
+    "url": "https://api.mexc.com/api/v3/klines?symbol=ETHUSDT&interval=1d&limit=400",
+    "fetched_utc": "2026-11-10T21:47:46.459653+00:00",
+    "file": "spot_ETHUSDT_1d.json",
+    "sha256": "d9c923a4f6fbb3cedf25e74f69b36cb54561eae4a69f0671fa66d692157b806e",
+    "count": 400
+  }
+]

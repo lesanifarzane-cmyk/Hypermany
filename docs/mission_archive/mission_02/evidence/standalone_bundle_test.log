@@ -1,0 +1,23 @@
+bundle list heads:
+99590470c19cc8a81d81118da8b46a02bc799483 refs/heads/agent/handoff-gpt-20261111-181230
+6b31e607921a50673d77c3bc3dd6f0d86737a514 refs/heads/agent/viva-pattern-geometry-audit
+6b31e607921a50673d77c3bc3dd6f0d86737a514 refs/heads/main
+f8d48dd989a4090f0ca5e9990655cb377ea42ef5 refs/tags/deploy-zaramonad1-20261027-native-chart-laws
+4693782e5243472ae929f7b8476f91e6f7d1c7fc refs/tags/deploy-zaramonad1-20261028-pattern-geometry
+6b31e607921a50673d77c3bc3dd6f0d86737a514 HEAD
+verify from unrelated empty repository:
+/home/user/GPT 2/VIVA_FULL_STANDALONE.bundle is okay
+The bundle contains these 6 refs:
+99590470c19cc8a81d81118da8b46a02bc799483 refs/heads/agent/handoff-gpt-20261111-181230
+6b31e607921a50673d77c3bc3dd6f0d86737a514 refs/heads/agent/viva-pattern-geometry-audit
+6b31e607921a50673d77c3bc3dd6f0d86737a514 refs/heads/main
+f8d48dd989a4090f0ca5e9990655cb377ea42ef5 refs/tags/deploy-zaramonad1-20261027-native-chart-laws
+4693782e5243472ae929f7b8476f91e6f7d1c7fc refs/tags/deploy-zaramonad1-20261028-pattern-geometry
+6b31e607921a50673d77c3bc3dd6f0d86737a514 HEAD
+The bundle records a complete history.
+The bundle uses this hash algorithm: sha1
+clone checkout:
+99590470c19cc8a81d81118da8b46a02bc799483
+## agent/handoff-gpt-20261111-181230...origin/agent/handoff-gpt-20261111-181230
+base:
+6b31e607921a50673d77c3bc3dd6f0d86737a514

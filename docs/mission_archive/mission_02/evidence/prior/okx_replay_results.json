@@ -1,0 +1,223 @@
+{
+  "purpose": "closed-candle baseline only: not visual or golden parity, excludes the partially formed publication-week candle",
+  "source": "OKX BTC-USDT spot, 1Wutc, public historical candles",
+  "utc_start": "2022-12-12 00:00:00+00:00",
+  "utc_end": "2026-09-28 00:00:00+00:00",
+  "rows": 199,
+  "raw_files": {
+    "okx_BTCUSDT_1Wutc_candidate.json": "47a52bcbd5b5743f86487d73a2ab53dd9cb41ebeb4e4e877c5cd248b76c56a8d",
+    "okx_BTCUSDT_1Wutc_older.json": "c7627db77700f2f39923e0c78e93f6e148c698cdafb88affcbb62db0d817949d"
+  },
+  "runs": {
+    "100": {
+      "two_edge": [],
+      "pivot": [
+        {
+          "slug": "DOUBLE_TOP",
+          "x0": 110,
+          "x1": 127,
+          "upper_indices": [
+            110,
+            127
+          ],
+          "lower_indices": [
+            121
+          ],
+          "score": 14.736279903443698
+        },
+        {
+          "slug": "DOUBLE_BOTTOM",
+          "x0": 131,
+          "x1": 153,
+          "upper_indices": [
+            131,
+            153
+          ],
+          "lower_indices": [
+            147
+          ],
+          "score": 13.064952370686107
+        },
+        {
+          "slug": "DOUBLE_BOTTOM",
+          "x0": 164,
+          "x1": 171,
+          "upper_indices": [
+            164,
+            171
+          ],
+          "lower_indices": [
+            170
+          ],
+          "score": 12.888662699371846
+        },
+        {
+          "slug": "DOUBLE_BOTTOM",
+          "x0": 109,
+          "x1": 121,
+          "upper_indices": [
+            109,
+            121
+          ],
+          "lower_indices": [
+            110
+          ],
+          "score": 12.549582366525534
+        }
+      ],
+      "best": {
+        "slug": "DOUBLE_TOP",
+        "x0": 110,
+        "x1": 127,
+        "upper_indices": [
+          110,
+          127
+        ],
+        "lower_indices": [
+          121
+        ],
+        "score": 14.736279903443698
+      }
+    },
+    "150": {
+      "two_edge": [],
+      "pivot": [
+        {
+          "slug": "DOUBLE_TOP",
+          "x0": 110,
+          "x1": 127,
+          "upper_indices": [
+            110,
+            127
+          ],
+          "lower_indices": [
+            121
+          ],
+          "score": 14.380602762405779
+        },
+        {
+          "slug": "DOUBLE_TOP",
+          "x0": 77,
+          "x1": 85,
+          "upper_indices": [
+            77,
+            85
+          ],
+          "lower_indices": [
+            81
+          ],
+          "score": 13.402805322839958
+        },
+        {
+          "slug": "DOUBLE_BOTTOM",
+          "x0": 81,
+          "x1": 86,
+          "upper_indices": [
+            81,
+            86
+          ],
+          "lower_indices": [
+            85
+          ],
+          "score": 13.093154358486077
+        },
+        {
+          "slug": "DOUBLE_TOP",
+          "x0": 65,
+          "x1": 77,
+          "upper_indices": [
+            65,
+            77
+          ],
+          "lower_indices": [
+            72
+          ],
+          "score": 13.004100826935069
+        }
+      ],
+      "best": {
+        "slug": "DOUBLE_TOP",
+        "x0": 110,
+        "x1": 127,
+        "upper_indices": [
+          110,
+          127
+        ],
+        "lower_indices": [
+          121
+        ],
+        "score": 14.380602762405779
+      }
+    },
+    "200": {
+      "two_edge": [],
+      "pivot": [
+        {
+          "slug": "INV_CUP_HANDLE",
+          "x0": 12,
+          "x1": 35,
+          "upper_indices": [
+            12,
+            35
+          ],
+          "lower_indices": [
+            30
+          ],
+          "score": 14.580650052748595
+        },
+        {
+          "slug": "DOUBLE_TOP",
+          "x0": 110,
+          "x1": 127,
+          "upper_indices": [
+            110,
+            127
+          ],
+          "lower_indices": [
+            121
+          ],
+          "score": 14.430950211665424
+        },
+        {
+          "slug": "DOUBLE_TOP",
+          "x0": 77,
+          "x1": 85,
+          "upper_indices": [
+            77,
+            85
+          ],
+          "lower_indices": [
+            81
+          ],
+          "score": 13.441914682356055
+        },
+        {
+          "slug": "DOUBLE_BOTTOM",
+          "x0": 81,
+          "x1": 86,
+          "upper_indices": [
+            81,
+            86
+          ],
+          "lower_indices": [
+            85
+          ],
+          "score": 13.128704815937416
+        }
+      ],
+      "best": {
+        "slug": "INV_CUP_HANDLE",
+        "x0": 12,
+        "x1": 35,
+        "upper_indices": [
+          12,
+          35
+        ],
+        "lower_indices": [
+          30
+        ],
+        "score": 14.580650052748595
+      }
+    }
+  }
+}

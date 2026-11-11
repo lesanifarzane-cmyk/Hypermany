@@ -1,0 +1,20 @@
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: is subject to change. To configure the initial branch name to use in all
+hint: of your new repositories, which will suppress this warning, call:
+hint:
+hint: 	git config --global init.defaultBranch <name>
+hint:
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint:
+hint: 	git branch -m <name>
+## agent/viva-pattern-geometry-audit
+ M analysis/render_kit.py
+ M ops/railway/sb.sh
+ M ops/railway/sb_sync_vars.py
+ M tests/test_r99q33_axis_tags.py
+?? tests/fixtures/
+?? tests/test_geometry_single_edge_regression.py
+## agent/handoff-gpt-20261111-181230
+RESTORATION_VERIFY PASS files 2321 errors 0
+NOTE: pattern snapshot initially had missing gitdir; reconstructed files only, no git config or secrets; remote auth needs setup.

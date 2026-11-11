@@ -1,0 +1,36 @@
+UTC:
+2026-11-11T00:25:53Z
+WORKTREES
+worktree /home/user/work/viva-audit/Zaramonad1
+HEAD 6b31e607921a50673d77c3bc3dd6f0d86737a514
+branch refs/heads/agent/viva-pattern-geometry-audit
+
+BRANCHES
+* agent/viva-pattern-geometry-audit                        6b31e60 Merge surgical scanner and geometry fixes
+  main                                                     6b31e60 Merge surgical scanner and geometry fixes
+  remotes/origin/HEAD                                      -> origin/main
+  remotes/origin/audit/2026-11-10-chart-pattern-rules      2bee28e fix(stage-c): re-anchor confirmed trade tool to confirmation candle
+  remotes/origin/fix/pattern-geometry-calibration-20261028 a01f1f1 docs: record verified pattern geometry deployment
+  remotes/origin/main                                      6b31e60 Merge surgical scanner and geometry fixes
+  remotes/origin/railway/fix-deploy-a0a472                 7fd00a6 fix: add six to requirements.txt for mplfinance
+  remotes/origin/release                                   aad306c fix: calibrate principal pattern geometry and spot charts
+  remotes/origin/test/surgical-fix-2026-11-08              c69d621 docs(render): clarify active ALBROX-only zone ownership
+CURRENT
+## agent/viva-pattern-geometry-audit
+ M analysis/render_kit.py
+ M ops/railway/sb.sh
+ M ops/railway/sb_sync_vars.py
+ M tests/test_r99q33_axis_tags.py
+?? tests/fixtures/
+?? tests/test_geometry_single_edge_regression.py
+CACHED
+UNSTAGED
+ analysis/render_kit.py         |  8 ++++++++
+ ops/railway/sb.sh              |  0
+ ops/railway/sb_sync_vars.py    |  0
+ tests/test_r99q33_axis_tags.py | 11 +++++++++++
+ 4 files changed, 19 insertions(+)
+HEAD
+6b31e607921a50673d77c3bc3dd6f0d86737a514
+GIT VERSION
+git version 2.47.3

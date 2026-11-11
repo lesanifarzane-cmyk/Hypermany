@@ -1,0 +1,41 @@
+[
+  {
+    "symbol": "BTC_USDT",
+    "market": "perpetual",
+    "timeframe": "Hour4",
+    "url": "https://futures.ourbit.com/api/v1/contract/kline/BTC_USDT?interval=Hour4&limit=400",
+    "fetched_utc": "2026-11-10T17:30:28.894874+00:00",
+    "file": "BTC_USDT_Hour4.json",
+    "sha256": "92a22442df81f979efdbc50facac76304ab7f707c259000022696a55b6282dff",
+    "count": 400,
+    "first": 1788580800,
+    "last": 1794326400,
+    "success": true
+  },
+  {
+    "symbol": "GRT_USDT",
+    "market": "perpetual",
+    "timeframe": "Hour4",
+    "url": "https://futures.ourbit.com/api/v1/contract/kline/GRT_USDT?interval=Hour4&limit=400",
+    "fetched_utc": "2026-11-10T17:30:29.052862+00:00",
+    "file": "GRT_USDT_Hour4.json",
+    "sha256": "2bbc8958cfc67c49b91ecf5106a8a9087ee0dd20517477ef293dc646b397be85",
+    "count": 400,
+    "first": 1788580800,
+    "last": 1794326400,
+    "success": true
+  },
+  {
+    "symbol": "DASH_USDT",
+    "market": "perpetual",
+    "timeframe": "Day1",
+    "url": "https://futures.ourbit.com/api/v1/contract/kline/DASH_USDT?interval=Day1&limit=400",
+    "fetched_utc": "2026-11-10T17:30:29.220228+00:00",
+    "file": "DASH_USDT_Day1.json",
+    "sha256": "f00911b472990ac0d6baa0d8a162aa076f50f560fdf1fefedafc853e963b27c4",
+    "count": 400,
+    "first": 1759795200,
+    "last": 1794268800,
+    "success": true
+  }
+]

@@ -1,0 +1,939 @@
+"""Transient candidate state.
+
+In production this operational state lives in Supabase so an actively monitored
+setup survives a Railway redeploy; local development uses SQLite.  It is not
+canonical signal history: only genuinely active candidates are retained, while
+resolved candidates are removed by the bounded retention policy.
+
+Viva's locking model (v7.6): a pending scenario must NEVER block the whole
+symbol. Locks are per (symbol, trigger timeframe) — a pending 1h swing still
+allows scalp alerts on the same symbol's 5m/15m triggers.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+from analysis.models import SignalCandidate, iso_now
+
+# Supabase egress guard (2026-10-22): an active payload is ~30 KB and the
+# 10-second confirmation loop used to download every active payload afresh on
+# every pass (plus several more times during discovery).  This process is the
+# sole owner of candidate writes, so keep an immutable JSON write-through cache
+# and reconcile it with Postgres periodically.  Confirmation still runs every
+# 10 seconds; only the redundant network read disappears.
+_ACTIVE_CACHE_LOCK = threading.RLock()
+_ACTIVE_CACHE_NAMESPACE = None
+_ACTIVE_CACHE_LOADED_AT = 0.0
+_ACTIVE_CACHE_ROWS = None  # {signal_id: (created_at, payload_json)} once loaded
+
+def _db_path() -> str:
+    # resolved per call: tests and deploy env may set CANDIDATE_DB_PATH AFTER
+    # this module was imported once — freezing it at import caused order-
+    # dependent writes to the wrong file.
+    return os.getenv("CANDIDATE_DB_PATH", "/tmp/viva_candidates.db")
+
+
+def _use_pg() -> bool:
+    """Durability fix (Viva 2026-09-10): the candidate lifecycle is
+    operational state that MUST survive Railway redeploys — /tmp vanishes
+    with the container. When Supabase DATABASE_URL is configured, the same
+    schema lives in Postgres; local dev/tests keep the SQLite fallback."""
+    if os.getenv("CANDIDATE_DB_BACKEND", "").strip().lower() == "sqlite":
+        return False   # test/escape-hatch: force the local SQLite file
+    try:
+        from database import db as _legacy
+        return bool(getattr(_legacy, "USE_POSTGRES", False))
+    except Exception:
+        return False
+
+
+def _active_cache_namespace():
+    """Separate test SQLite files and production Postgres in one interpreter."""
+    if _use_pg():
+        try:
+            from database.db import DATABASE_URL
+            return ("postgres", DATABASE_URL)
+        except Exception:
+            return ("postgres", "")
+    return ("sqlite", os.path.abspath(_db_path()))
+
+
+def _active_cache_seconds() -> float:
+    try:
+        # One scanner process owns every write and updates the cache instantly;
+        # this 15-minute read is reconciliation for manual SQL only.
+        return max(10.0, float(os.getenv("CANDIDATE_ACTIVE_CACHE_SECONDS", "900") or 900))
+    except (TypeError, ValueError):
+        return 900.0
+
+
+def _reset_active_cache() -> None:
+    """Force the next read to reconcile with durable storage (tests/maintenance)."""
+    global _ACTIVE_CACHE_NAMESPACE, _ACTIVE_CACHE_LOADED_AT, _ACTIVE_CACHE_ROWS
+    with _ACTIVE_CACHE_LOCK:
+        _ACTIVE_CACHE_NAMESPACE = None
+        _ACTIVE_CACHE_LOADED_AT = 0.0
+        _ACTIVE_CACHE_ROWS = None
+
+
+def _cache_candidate(candidate: SignalCandidate, payload: str) -> None:
+    """Write through only when this namespace already has a complete snapshot."""
+    global _ACTIVE_CACHE_ROWS
+    namespace = _active_cache_namespace()
+    with _ACTIVE_CACHE_LOCK:
+        if _ACTIVE_CACHE_ROWS is None or _ACTIVE_CACHE_NAMESPACE != namespace:
+            return
+        active = str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+        # Keep an expired-but-not-yet-settled row for one monitor tick.  The old
+        # expiry filter hid it from monitor_candidates(), making the explicit
+        # EXPIRED transition and Telegram cleanup branch unreachable.
+        if active:
+            _ACTIVE_CACHE_ROWS[str(candidate.signal_id)] = (
+                str(candidate.created_at or ""), payload,
+            )
+        else:
+            _ACTIVE_CACHE_ROWS.pop(str(candidate.signal_id), None)
+
+
+def _pg_sql(sql: str) -> str:
+    return sql.replace("?", "%s")
+
+
+class _PgConn:
+    """sqlite-flavoured adapter: conn.execute(sql, params) -> cursor with
+    fetchone/fetchall/rowcount; keeps every call site single-path.
+    NOTE: psycopg2 exposes execute() on the CURSOR, not the connection."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        from psycopg2.extras import RealDictCursor
+        self._cur = raw.cursor(cursor_factory=RealDictCursor)
+        self.total_changes = 0
+
+    def execute(self, sql, params=()):
+        self._cur.execute(_pg_sql(sql), tuple(params))
+        try:
+            self.total_changes += max(0, self._cur.rowcount)
+        except Exception:
+            pass
+        return self._cur
+
+
+def _pg_connect():
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+    from database.db import DATABASE_URL
+    url = DATABASE_URL
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+    # round-12 incident: an idle-in-transaction session is a lock bomb — the
+    # database closes it instead of letting it block every later migration.
+    options = "-c idle_in_transaction_session_timeout=120000 -c application_name=viva-candidates"
+    return psycopg2.connect(url, sslmode="require", options=options,
+                            cursor_factory=RealDictCursor)
+# Non-confirmed lifecycles are operational, not history.  The normal daily
+# retention pass removes them after seven days *with their auxiliary KV state*.
+# This eight-day fallback gives that coordinated pass a full-day safety margin
+# instead of deleting the only Telegram/message receipts first.  Confirmed
+# candidates are merely publication hand-off state; canonical history lives in
+# ``signals`` and they may disappear after 48 hours.
+RESOLVED_RETENTION_HOURS = int(os.getenv("CANDIDATE_RESOLVED_RETENTION_HOURS", "192"))
+CONFIRMED_RETENTION_HOURS = int(os.getenv("CANDIDATE_CONFIRMED_RETENTION_HOURS", "48"))
+
+
+@contextmanager
+def _connection():
+    if _use_pg():
+        # Reuse the same bounded client pool as repository/web queries.  The
+        # Supabase shared pooler is server-side; without this client pool every
+        # KV/candidate operation still paid a fresh TLS handshake on Railway.
+        from database.db import _borrow_pg_connection, _return_pg_connection
+        raw = _borrow_pg_connection()
+        adapter = None
+        broken = False
+        try:
+            adapter = _PgConn(raw)
+            yield adapter
+            raw.commit()
+        except Exception:
+            try:
+                raw.rollback()
+            except Exception:
+                broken = True
+            raise
+        finally:
+            if adapter is not None:
+                try:
+                    adapter._cur.close()
+                except Exception:
+                    broken = True
+            _return_pg_connection(raw, broken=broken)
+        return
+    conn = sqlite3.connect(_db_path(), timeout=20)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _pg_column_exists(conn, table: str, column: str) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 AS ok FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name=? AND column_name=?",
+            (table, column),
+        ).fetchone()
+        if row is None:
+            return False
+        return bool(row["ok"] if isinstance(row, dict) else row[0])
+    except Exception:
+        return False
+
+
+def _guarded_ddl(conn, sql: str, label: str, attempts: int = 3) -> bool:
+    """Run one migration step; NEVER let it kill the process.
+
+    Round-12 incident: `ALTER TABLE … ADD COLUMN IF NOT EXISTS` still asks for an
+    ACCESS EXCLUSIVE lock, queued behind any leaked idle-in-transaction session,
+    and the database's statement_timeout then cancelled it — the scanner thread
+    died on every boot and the bot went silent. Now: a short lock_timeout (fail
+    in seconds, not in two minutes), retries with backoff, and a loud log line
+    that is not fatal.
+    """
+    import time as _time
+    for attempt in range(1, attempts + 1):
+        try:
+            try:
+                conn.execute("SET LOCAL lock_timeout = '10000'")
+            except Exception:
+                pass
+            conn.execute(sql)
+            return True
+        except Exception as exc:
+            if attempt >= attempts:
+                print(f"⚠️ Migration step failed (non-fatal): {label}: {exc}")
+                return False
+            _time.sleep(2 * attempt)
+    return False
+
+
+def init_candidate_store() -> None:
+    with _connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signal_candidates (
+                signal_id TEXT PRIMARY KEY,
+                dedupe_key TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                style TEXT NOT NULL,
+                setup_code TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                approaching_sent INTEGER DEFAULT 0,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                telegram_purged_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        # Migration (SQLite only): per-timeframe locking needs trigger TF as a column.
+        if not _use_pg():
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(signal_candidates)")}
+            if "trigger_tf" not in columns:
+                conn.execute("ALTER TABLE signal_candidates ADD COLUMN trigger_tf TEXT NOT NULL DEFAULT ''")
+            if "telegram_purged_at" not in columns:
+                conn.execute("ALTER TABLE signal_candidates ADD COLUMN "
+                             "telegram_purged_at TEXT NOT NULL DEFAULT ''")
+        else:
+            # check-first: in steady state the column exists and we never even
+            # ask for the ACCESS EXCLUSIVE lock that used to block the boot.
+            if not _pg_column_exists(conn, "signal_candidates", "trigger_tf"):
+                _guarded_ddl(conn, "ALTER TABLE signal_candidates ADD COLUMN "
+                                   "trigger_tf TEXT NOT NULL DEFAULT ''",
+                             "signal_candidates.trigger_tf")
+            if not _pg_column_exists(conn, "signal_candidates", "telegram_purged_at"):
+                _guarded_ddl(conn, "ALTER TABLE signal_candidates ADD COLUMN "
+                                   "telegram_purged_at TEXT NOT NULL DEFAULT ''",
+                             "signal_candidates.telegram_purged_at")
+        _guarded_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_candidates_active "
+                           "ON signal_candidates(status, expires_at)",
+                     "idx_candidates_active")
+        _guarded_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_candidates_dedupe "
+                           "ON signal_candidates(dedupe_key, status)",
+                     "idx_candidates_dedupe")
+        _guarded_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_candidates_tg_cleanup "
+                           "ON signal_candidates(telegram_purged_at, status, created_at, updated_at)",
+                     "idx_candidates_tg_cleanup")
+    _reset_active_cache()
+
+
+def _trigger_tf(candidate: SignalCandidate) -> str:
+    return str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+
+
+def _dedupe_key(candidate: SignalCandidate) -> str:
+    # Viva 2026-09-13 (license doctrine, verbatim law): capacity is counted
+    # per (symbol, trigger timeframe, SETUP). A pending TLBREAK chain may
+    # NEVER lock PINVAL/ALBROX/TECHCLASSIC on the same symbol+trigger, and a
+    # live 15m license never locks the same setup's 1h/4h/1d licenses.
+    return f"{candidate.symbol.upper()}:{_trigger_tf(candidate)}:{str(candidate.setup_code or '').upper()}"
+
+
+def _zone_kind(candidate: SignalCandidate) -> str:
+    md = candidate.metadata or {}
+    return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
+
+
+def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+    """Conservative identity test for a *single alert scenario*.
+
+    A same-symbol or same-trigger match is never enough: Viva allows multiple
+    paper scenarios there.  Without an explicit detector lineage key, we only
+    consider two alerts one lineage if their setup, direction, zone type and
+    actual zone price are almost identical.  False negatives merely leave an
+    extra alert visible; false positives could delete a valid setup, so they
+    are intentionally avoided.
+    """
+    if (
+        previous.symbol.upper() != candidate.symbol.upper()
+        or _trigger_tf(previous) != _trigger_tf(candidate)
+        or previous.setup_code.upper() != candidate.setup_code.upper()
+        or previous.direction.upper() != candidate.direction.upper()
+        or _zone_kind(previous) != _zone_kind(candidate)
+    ):
+        return False
+    old_key = str((previous.metadata or {}).get("alert_lineage_key") or "")
+    new_key = str((candidate.metadata or {}).get("alert_lineage_key") or "")
+    if old_key or new_key:
+        return bool(old_key and old_key == new_key)
+    old_atr = float((previous.metadata or {}).get("atr", 0) or 0)
+    new_atr = float((candidate.metadata or {}).get("atr", 0) or 0)
+    # 0.08 ATR is deliberately tighter than the 0.20-ATR material-update
+    # threshold. A moved zone is a new scenario, never a deletion candidate.
+    tolerance = max(max(old_atr, new_atr) * 0.08, abs(previous.zone_mid) * 0.0001, 1e-12)
+    return abs(float(previous.zone_mid) - float(candidate.zone_mid)) <= tolerance
+
+
+def _live_candidates_for_symbol_tf(candidate: SignalCandidate) -> List[SignalCandidate]:
+    now = iso_now()
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT payload FROM signal_candidates
+            WHERE symbol=? AND trigger_tf=?
+              AND status IN ('EDUCATIONAL', 'APPROACHING') AND expires_at>?
+            ORDER BY created_at DESC
+            """,
+            (candidate.symbol.upper(), _trigger_tf(candidate), now),
+        ).fetchall()
+    return [SignalCandidate.from_json(row["payload"]) for row in rows]
+
+
+def find_similar(candidate: SignalCandidate) -> Optional[SignalCandidate]:
+    """Find only an update of the same scenario — never another BTC setup."""
+    for previous in _live_candidates_for_symbol_tf(candidate):
+        if _same_alert_lineage(previous, candidate):
+            return previous
+    return None
+
+
+def supersede_alert_lineage(candidate: SignalCandidate) -> List[SignalCandidate]:
+    """Supersede only older posts from this exact alert lineage.
+
+    This is intentionally not a symbol-wide cleanup. Independent alerts on the
+    same symbol/trigger remain visible and keep their own Telegram lifecycle.
+    """
+    previous = [
+        item for item in _live_candidates_for_symbol_tf(candidate)
+        if item.signal_id != candidate.signal_id and _same_alert_lineage(item, candidate)
+    ]
+    for item in previous:
+        item.status = "SUPERSEDED"
+        item.metadata["superseded_by"] = candidate.signal_id
+        update_candidate(item)
+    return previous
+
+
+def supersede_symbol_alerts(symbol: str, replacement_id: str) -> List[SignalCandidate]:
+    """Deprecated safety shim: symbol-only deletion is forbidden.
+
+    Kept only so an accidental old caller cannot erase unrelated alerts.
+    """
+    print(f"Refused unsafe symbol-wide alert supersede for {symbol} -> {replacement_id}")
+    return []
+
+
+def is_material_update(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+    """Avoid reposting identical scans; replace only when the live scenario
+    meaningfully changed (direction/setup/zone/structure)."""
+    if previous.setup_code != candidate.setup_code or previous.direction != candidate.direction:
+        return True
+    # R31.7: a keyed lineage (same broken edge, same pivots) is the SAME
+    # scenario while its sloped line merely drifts with time — only a move of
+    # a full ATR (the break zone genuinely relocated) replaces the alert.
+    # Replacing it on every 0.2-ATR drift restarted the confirmation clock:
+    # TECHCLASSIC/TLBREAK alerts died «superseded» before any confirm close.
+    _ok = str((previous.metadata or {}).get("alert_lineage_key") or "")
+    if _ok and _ok == str((candidate.metadata or {}).get("alert_lineage_key") or ""):
+        _atr = max(float(previous.metadata.get("atr", 0) or 0),
+                   float(candidate.metadata.get("atr", 0) or 0))
+        if _atr > 0:
+            return abs(float(previous.zone_mid) - float(candidate.zone_mid)) > 1.0 * _atr
+    old_atr = float(previous.metadata.get("atr", 0) or 0)
+    threshold = max(old_atr * 0.20, abs(previous.zone_mid) * 0.0005, 1e-12)
+    if abs(previous.zone_mid - candidate.zone_mid) > threshold:
+        return True
+    old_level = float(previous.metadata.get("structure_level", 0) or 0)
+    new_level = float(candidate.metadata.get("structure_level", 0) or 0)
+    return bool(old_level and new_level and abs(old_level - new_level) > threshold)
+
+
+def supersede_similar(candidate: SignalCandidate) -> Optional[SignalCandidate]:
+    """Keep only the freshest live alert for one symbol/trigger timeframe.
+    Confirmed trades are never superseded; only alert-channel clutter is."""
+    previous = find_similar(candidate)
+    if not previous:
+        return None
+    previous.status = "SUPERSEDED"
+    previous.metadata["superseded_by"] = candidate.signal_id
+    update_candidate(previous)
+    return previous
+
+
+def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) -> str:
+    """Viva 2026-09-11 (نقش نوبتی): while a symbol+setup license is still open,
+    a newer detection refreshes THE SAME chain instead of opening a second one.
+
+    The holder keeps its identity (signal id, public code, Telegram message
+    slots); everything market-side is re-anchored to the fresh scan. A zone
+    move bigger than 0.30 ATR re-arms Approaching and returns a Persian note
+    for the update slot («بگو الان در ناحیه جدید، فلان شود تأیید می‌شود»).
+    """
+    # ── Viva 09-21/22: «استاپی که در زمان Confirmed ذخیره شد نباید با absorb
+    # جابه‌جا شود». A confirmed trade keeps its frozen entry/stop/ladder; only
+    # the market-side CONTEXT (zones, evidence, notes) may refresh.
+    from analysis.quality_engine import apply_confirmed_snapshot as _apply_snap
+    _frozen = str(getattr(holder, "status", "") or "").upper() == "CONFIRMED" \
+        and isinstance((holder.metadata or {}).get("confirmed_snapshot"), dict)
+    atr = max(float((fresh.metadata or {}).get("atr", 0) or 0), 1e-9)
+    old_mid = float(getattr(holder, "zone_mid", 0) or 0)
+    new_mid = float(getattr(fresh, "zone_mid", 0) or 0)
+    moved_atr = abs(new_mid - old_mid) / atr if old_mid else 0.0
+    note = ""
+    # A public alert already has a chart identity, even before CONFIRMED. A
+    # later scan for the same symbol must not stretch its tool or overwrite its
+    # entry/SL/TP with another candidate's geometry. A different signal_id has
+    # its own holder and therefore gets its own snapshot naturally.
+    _published = bool(getattr(holder, "approaching_sent", False)) or _frozen or any(
+        k in (holder.metadata or {}) for k in (
+            "education_message_id", "education_chart_message_id",
+            "approaching_message_id", "pro_separator_message_id"))
+    if moved_atr > 0.30:
+        note = (f"ناحیه با اسکنِ تازه جابه‌جا شد: میانهٔ قبلی {old_mid:g} → جدید {new_mid:g} "
+                f"(≈{moved_atr:.2f} ATR)؛ شرط تأیید از این پس روی ناحیهٔ جدید بررسی می‌شود.")
+        if holder.approaching_sent:
+            holder.approaching_sent = False
+            holder.status = "EDUCATIONAL"
+            # 10-10 STAGED WATCH: a moved zone invalidates the frozen B-plan —
+            # drop the B chart state + snapshot so A/B refire fresh.
+            for _k73 in ("stage_a_sent", "stage_b_sent", "stage_b_at",
+                         "stage_b_chart_mid", "stage_b_text_mid", "stage_b_file_id",
+                         "confirmed_snapshot", "activation_price"):
+                try:
+                    (holder.metadata or {}).pop(_k73, None)
+                except Exception:
+                    pass
+    if not _published:
+        holder.entry_zone_bottom = fresh.entry_zone_bottom
+        holder.entry_zone_top = fresh.entry_zone_top
+        holder.planned_entry = fresh.planned_entry
+        holder.sl = fresh.sl
+        holder.tp1 = fresh.tp1
+        holder.tp2 = fresh.tp2
+    holder.score = fresh.score
+    holder.evidence = fresh.evidence
+    holder.confirmations = fresh.confirmations
+    holder.warnings = fresh.warnings
+    if getattr(fresh, "mandatory_gates", None):
+        holder.mandatory_gates = dict(fresh.mandatory_gates)
+    holder.expires_at = max(str(holder.expires_at or ""), str(fresh.expires_at or "")) or fresh.expires_at
+    keep = {
+        "public_code", "created_at", "confirm_tf",
+        "education_message_id", "education_chart_message_id", "alerts_short_message_id",
+        "education_separator_attempted", "approaching_message_id", "pro_separator_message_id",
+        "chain_opened_at",
+    }
+    # ── Viva 09-23/24 (snapshot identity, verbatim): «اسنپ‌شات برای همون
+    # شناسه یکتا باید بمونه». Once a chain is PUBLIC (approaching/alert sent,
+    # message ids exist, or confirmed), its DRAWN structure is its identity —
+    # a later scan may refresh market context but may NOT redraw a longer or
+    # different trendline under the same signal id (the «خط کش اومده باز»
+    # bug: every absorb carried the fresh re-fit's anchor points). Geometry
+    # keys keep their ALERT-TIME values for the chain's whole life.
+    if _published:
+        keep |= {
+            "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price", "tl_anchor_ts",
+            "tl_anchor_price", "tl_slope", "tl_touches", "tl_height",
+            "tl_fit_error_atr", "tl_line", "tl_bound_now", "tl_base_kind",
+            "viva_upper_points", "viva_lower_points", "viva_break_line",
+            "viva_breakout_line", "viva_retest_zone", "viva_touch_count",
+            "viva_fit_error_atr", "viva_pattern", "tl_pattern", "tl_pattern_fa",
+            "tc_base", "tc_projection", "technoclassic", "break_line_geo", "pattern_geo",
+            "viva_major_break_line", "viva_major_break_line_tf",
+            "viva_watch_line", "viva_watch_points",
+        }
+        # R63 SNAPSHOT-LOCK (Viva 10-01): the RENDER geometry (zones, pattern
+        # commands, bands) is part of the same per-code snapshot — a later
+        # scan may not paint new zones or a longer pattern under this code.
+        try:
+            from analysis.snapshot_lock import SNAPSHOT_KEYS as _snap63
+            keep |= set(_snap63) | {"render_geometry_source", "snapshot_locked",
+                                     "pivot_pattern"}
+        except Exception:
+            pass
+    for key, value in (fresh.metadata or {}).items():
+        if key in keep or str(key).startswith("education_"):
+            continue
+        holder.metadata[key] = value
+    if moved_atr > 0.30:
+        holder.metadata["last_absorb_note"] = note
+    holder.metadata["absorbed_scans"] = int(holder.metadata.get("absorbed_scans") or 0) + 1
+    if _frozen:
+        _apply_snap(holder)          # the snapshot wins over the fresh scan
+        note = note or "نقشهٔ تأییدشده دست‌نخورده ماند (اسنپ‌شات تأیید)."
+    update_candidate(holder)
+    return note
+
+
+def recent_lineage_zone(symbol: str, setup_code: str, zone_mid: float, tol: float,
+                        hours: int = 24, trigger_tf: str | None = None) -> Optional[SignalCandidate]:
+    """Viva 2026-09-11: «واسه یک ارز در یک ناحیه مشخص هی پیام مفصل و مختصر
+    نیاد هر روز مگر ناحیه یا ستاپ متفاوت باشه» — if a chain for this
+    (symbol, setup) already watched a zone within `tol` in the last 24h,
+    the pair is silent for that zone regardless of how that chain ended."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    since = (_dt.now(_tz.utc) - _td(hours=hours)).isoformat()
+    try:
+        zone_mid = float(zone_mid)
+    except Exception:
+        return None
+    with _connection() as conn:
+        rows = conn.execute(
+            """SELECT payload FROM signal_candidates
+               WHERE symbol=? AND setup_code=? AND (? = '' OR trigger_tf=?)
+                 AND status<>'DEAD_GATE' AND created_at>=?
+               ORDER BY created_at DESC""",
+            (symbol.upper(), setup_code.upper(), (trigger_tf or "").lower(),
+             (trigger_tf or "").lower(), since),
+        ).fetchall()
+    for row in rows:
+        try:
+            cand = SignalCandidate.from_json(row["payload"])
+        except Exception:
+            continue
+        try:
+            if abs(float(cand.zone_mid) - zone_mid) <= tol:
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def add_candidate(candidate: SignalCandidate) -> bool:
+    if find_similar(candidate):
+        return False
+    now = iso_now()
+    payload = candidate.to_json()
+    with _connection() as conn:
+        insert_sql = """
+            INSERT INTO signal_candidates
+            (signal_id, dedupe_key, symbol, style, setup_code, direction,
+             score, status, approaching_sent, payload, created_at, updated_at, expires_at, trigger_tf)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (signal_id) DO NOTHING
+            """ if _use_pg() else """
+            INSERT OR IGNORE INTO signal_candidates
+            (signal_id, dedupe_key, symbol, style, setup_code, direction,
+             score, status, approaching_sent, payload, created_at, updated_at, expires_at, trigger_tf)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        conn.execute(
+            insert_sql,
+            (
+                candidate.signal_id,
+                _dedupe_key(candidate),
+                candidate.symbol,
+                candidate.style,
+                candidate.setup_code,
+                candidate.direction,
+                candidate.score,
+                candidate.status,
+                int(candidate.approaching_sent),
+                payload,
+                candidate.created_at,
+                now,
+                candidate.expires_at,
+                _trigger_tf(candidate),
+            ),
+        )
+        inserted = conn.total_changes > 0
+    if inserted:
+        _cache_candidate(candidate, payload)
+    return inserted
+
+
+def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -> None:
+    if status:
+        candidate.status = status
+    payload = candidate.to_json()
+    with _connection() as conn:
+        conn.execute(
+            """
+            UPDATE signal_candidates
+            SET score=?, status=?, approaching_sent=?, payload=?, updated_at=?, expires_at=?, trigger_tf=?
+            WHERE signal_id=?
+            """,
+            (
+                candidate.score,
+                candidate.status,
+                int(candidate.approaching_sent),
+                payload,
+                iso_now(),
+                candidate.expires_at,
+                _trigger_tf(candidate),
+                candidate.signal_id,
+            ),
+        )
+    _cache_candidate(candidate, payload)
+
+
+def get_active_candidates() -> List[SignalCandidate]:
+    """Return active chains without re-downloading their 30 KB payloads.
+
+    The cache contains serialized JSON, not mutable candidate objects, so a
+    caller cannot accidentally alter another thread's state.  All writes in
+    this module update it synchronously; the periodic durable reconciliation is
+    only a safety net for manual SQL or a future second process.
+    """
+    global _ACTIVE_CACHE_NAMESPACE, _ACTIVE_CACHE_LOADED_AT, _ACTIVE_CACHE_ROWS
+    namespace = _active_cache_namespace()
+    now_mono = time.monotonic()
+    with _ACTIVE_CACHE_LOCK:
+        refresh = (
+            _ACTIVE_CACHE_ROWS is None
+            or _ACTIVE_CACHE_NAMESPACE != namespace
+            or now_mono - _ACTIVE_CACHE_LOADED_AT >= _active_cache_seconds()
+        )
+        if refresh:
+            with _connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT signal_id, created_at, payload FROM signal_candidates
+                    WHERE status IN ('EDUCATIONAL', 'APPROACHING')
+                    ORDER BY created_at
+                    """,
+                    (),
+                ).fetchall()
+            _ACTIVE_CACHE_NAMESPACE = namespace
+            _ACTIVE_CACHE_LOADED_AT = now_mono
+            _ACTIVE_CACHE_ROWS = {
+                str(row["signal_id"]): (str(row["created_at"] or ""), row["payload"])
+                for row in rows
+            }
+        payloads = [
+            payload for _, payload in sorted(_ACTIVE_CACHE_ROWS.values(), key=lambda item: item[0])
+        ]
+    candidates = [SignalCandidate.from_json(payload) for payload in payloads]
+    return [
+        candidate for candidate in candidates
+        if str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+    ]
+
+
+def open_chains_for(symbol: str, setup_code: str, trigger_tf: str | None = None) -> List[SignalCandidate]:
+    """Live, unresolved alert-chains for one symbol+setup (Viva's slot gate).
+
+    A chain counts as unresolved while its candidate row still lives in
+    EDUCATIONAL/APPROACHING — exactly the state that holds one of the three
+    rotating licenses; confirmed/cancelled/expired rows release the slot.
+    """
+    now = iso_now()
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT payload FROM signal_candidates
+            WHERE symbol=? AND setup_code=?
+              AND (? = '' OR trigger_tf=?)
+              AND status IN ('EDUCATIONAL', 'APPROACHING') AND expires_at>?
+            ORDER BY created_at DESC
+            """,
+            (symbol.upper(), setup_code.upper(), (trigger_tf or "").lower(),
+             (trigger_tf or "").lower(), now),
+        ).fetchall()
+    return [SignalCandidate.from_json(row["payload"]) for row in rows]
+
+
+def candidate_status(signal_id: str) -> str:
+    """r60.5: current status of ONE stored candidate (empty when unknown).
+    The pattern mint-guard uses it to distinguish «a live alert exists» from
+    «the previous alert already resolved» — a resolved pattern may re-alert
+    immediately, without waiting out the TTL backstop."""
+    sid = str(signal_id or "")
+    if not sid:
+        return ""
+    try:
+        with _connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM signal_candidates WHERE signal_id=?",
+                (sid,),
+            ).fetchone()
+        return str(row["status"] or "") if row else ""
+    except Exception:
+        return ""
+
+
+def chains_last_24h(symbol: str, setup_code: str, trigger_tf: str | None = None, direction: str | None = None) -> int:
+    """How many alert-chains this symbol+setup (+trigger, when given) started
+    in the last 24 hours — Viva's rotating-licence capacity is per timeframe.
+    R99p: +direction lane (crash-day: stale LONGs must not veto fresh SHORTs)."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    since = (_dt.now(_tz.utc) - _td(hours=24)).isoformat()
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM signal_candidates WHERE symbol=? AND setup_code=? "
+            "AND (? = '' OR trigger_tf=?) AND (? = '' OR direction=?) "
+            "AND status<>'DEAD_GATE' AND created_at>=?",
+            (symbol.upper(), setup_code.upper(), (trigger_tf or "").lower(),
+             (trigger_tf or "").lower(), (direction or "").upper(), (direction or "").upper(), since),
+        ).fetchone()
+    try:
+        return int(row["n"])
+    except Exception:
+        return int(row[0])
+
+
+def set_status(signal_id: str, status: str) -> None:
+    with _connection() as conn:
+        row = conn.execute("SELECT payload FROM signal_candidates WHERE signal_id=?", (signal_id,)).fetchone()
+        if not row:
+            return
+        candidate = SignalCandidate.from_json(row["payload"])
+        candidate.status = status
+        payload = candidate.to_json()
+        conn.execute(
+            "UPDATE signal_candidates SET status=?, payload=?, updated_at=? WHERE signal_id=?",
+            (status, payload, iso_now(), signal_id),
+        )
+    _cache_candidate(candidate, payload)
+
+
+def cleanup_candidates(retention_days: int = 7) -> int:
+    """Fallback pruning for transient candidate rows.
+
+    The normal daily retention job removes resolved rows after ``retention_days``
+    together with their KV/registry state.  This local fallback waits at least
+    ``RESOLVED_RETENTION_HOURS`` so a scan can never erase the Telegram receipts
+    before that coordinated job sees them.  Expiry itself is performed by the
+    monitor, which also closes the public alert; SQL must not silently change
+    only the relational status while leaving the serialized payload active.
+    """
+    now_dt = datetime.now(timezone.utc)
+    resolved_hours = max(int(RESOLVED_RETENTION_HOURS), int(retention_days) * 24)
+    resolved_cutoff = (now_dt - timedelta(hours=resolved_hours)).isoformat(timespec="seconds")
+    confirmed_cutoff = (now_dt - timedelta(hours=CONFIRMED_RETENTION_HOURS)).isoformat(timespec="seconds")
+    with _connection() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM signal_candidates
+            WHERE (status='CONFIRMED' AND updated_at<?)
+               OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<?)
+            """,
+            (confirmed_cutoff, resolved_cutoff),
+        )
+        removed = cursor.rowcount
+    _reset_active_cache()
+    return removed
+
+
+def get_resolved_candidates(limit: int = 400) -> List[SignalCandidate]:
+    """Transient alert records eligible for an explicit admin cleanup."""
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT payload FROM signal_candidates
+            WHERE status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED')
+            ORDER BY updated_at ASC LIMIT ?
+            """, (int(limit),)
+        ).fetchall()
+    return [SignalCandidate.from_json(row["payload"]) for row in rows]
+
+
+def get_telegram_cleanup_candidates(
+    active_retention_hours: int = 24,
+    resolved_grace_hours: int = 1,
+    limit: int = 100,
+) -> List[SignalCandidate]:
+    """Rows whose *unconfirmed* Telegram package must be retired.
+
+    Telegram's Bot API cannot delete ordinary messages after 48 hours.  Active
+    slow-timeframe candidates therefore remain monitored in the database while
+    their unconfirmed channel package is removed after 24 hours.  Resolved rows
+    receive a short one-hour visible closure grace.  ``telegram_purged_at``
+    makes this query one-shot, so the half-hour scheduler never downloads the
+    same ~30 KB payload repeatedly.
+    """
+    now = datetime.now(timezone.utc)
+    active_cutoff = (now - timedelta(hours=max(1, int(active_retention_hours)))).isoformat(
+        timespec="seconds")
+    resolved_cutoff = (now - timedelta(hours=max(0, int(resolved_grace_hours)))).isoformat(
+        timespec="seconds")
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT payload FROM signal_candidates
+            WHERE COALESCE(telegram_purged_at,'')=''
+              AND status<>'CONFIRMED'
+              AND (
+                    (status IN ('EDUCATIONAL','APPROACHING') AND created_at<=?)
+                 OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<=?)
+              )
+            ORDER BY created_at ASC LIMIT ?
+            """,
+            (active_cutoff, resolved_cutoff, max(1, int(limit))),
+        ).fetchall()
+    out: List[SignalCandidate] = []
+    for row in rows:
+        try:
+            out.append(SignalCandidate.from_json(row["payload"]))
+        except Exception:
+            continue
+    return out
+
+
+def mark_candidate_telegram_purged(signal_id: str, when: str = "") -> bool:
+    """Record one cleanup attempt without rewriting the large payload."""
+    stamp = str(when or iso_now())
+    with _connection() as conn:
+        cursor = conn.execute(
+            """UPDATE signal_candidates SET telegram_purged_at=?
+               WHERE signal_id=? AND status<>'CONFIRMED'
+                 AND COALESCE(telegram_purged_at,'')=''""",
+            (stamp, str(signal_id)),
+        )
+        changed = cursor.rowcount > 0
+    return changed
+
+
+def delete_candidate(signal_id: str) -> bool:
+    """Delete one transient row after coordinated retention cleanup."""
+    with _connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM signal_candidates WHERE signal_id=?",
+            (str(signal_id),),
+        )
+        changed = cursor.rowcount > 0
+    if changed:
+        _reset_active_cache()
+    return changed
+
+
+def _cluster_dupe_rows(rows):
+    """Same (symbol, setup, tf, direction) + zone-overlap (0.2 ATR / 1e-4 rel
+    — the quiet tolerance): keep newest, retire the rest. Pure (testable)."""
+    _retire = set()
+    _groups = {}
+    for _r in rows or []:
+        try:
+            _groups.setdefault((
+                str(_r.get("sym") or "").upper(),
+                str(_r.get("setup") or "").upper(),
+                str(_r.get("tf") or "").lower(),
+                str(_r.get("direction") or "").upper()), []).append(_r)
+        except Exception:
+            continue
+    for _grows in _groups.values():
+        try:
+            _grows.sort(key=lambda r: str(r.get("created") or ""), reverse=True)
+        except Exception:
+            pass
+        _kept = []
+        for _r in _grows:
+            try:
+                _mid = float(_r.get("mid") or 0)
+            except Exception:
+                _kept.append(_r)  # never retire on doubt
+                continue
+            _dup = False
+            for _k in _kept:
+                try:
+                    _kmid = float(_k.get("mid") or 0)
+                    _tol = max(0.2 * float(_k.get("atr") or 0), abs(_kmid) * 1e-4)
+                    if abs(_mid - _kmid) <= _tol:
+                        _dup = True
+                        break
+                except Exception:
+                    continue
+            if _dup and _r.get("sid"):
+                _retire.add(_r.get("sid"))
+            else:
+                _kept.append(_r)
+    return _retire
+
+
+def retire_open_duplicate_chains() -> int:
+    """R99p boot-hygiene (Viva 10-15, the #18 silence): the exempt era minted
+    chain-per-scan duplicates (no absorb!) that now clog the per-tuple quota.
+    Per (symbol, setup, tf, direction): open rows sharing a ZONE keep the
+    NEWEST; the rest retire to EXPIRED. Permanent law: same-tuple+dir+zone+
+    open can never be two scenarios. Returns retired count. Fail-open."""
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        _now = _dt.now(_tz.utc).isoformat()
+        with _connection() as conn:
+            _rows = conn.execute(
+                "SELECT signal_id, symbol, setup_code, trigger_tf, direction,"
+                " created_at, payload FROM signal_candidates "
+                "WHERE status IN ('EDUCATIONAL','APPROACHING') AND expires_at>?",
+                (_now,)).fetchall()
+        _dicts = []
+        for _r in _rows:
+            try:
+                _c = SignalCandidate.from_json(_r["payload"])
+                _md = _c.metadata or {}
+                _mid = (float(_c.entry_zone_bottom or 0)
+                        + float(_c.entry_zone_top or 0)) / 2
+                _dicts.append({"sid": _r["signal_id"], "sym": _r["symbol"],
+                               "setup": _r["setup_code"], "tf": _r["trigger_tf"],
+                               "direction": _r["direction"], "mid": _mid,
+                               "atr": float(_md.get("atr") or 0),
+                               "created": _r["created_at"]})
+            except Exception:
+                continue
+        _retire = _cluster_dupe_rows(_dicts)
+        _n = 0
+        for _sid in _retire:
+            try:
+                set_status(str(_sid), "EXPIRED")
+                _n += 1
+            except Exception:
+                continue
+        if _n:
+            print(f"R99p boot-hygiene: retired {_n} duplicate open chains")
+        return _n
+    except Exception as _exc:
+        print(f"R99p boot-hygiene skipped: {_exc}")
+        return 0

@@ -1,0 +1,198 @@
+[
+  {
+    "dataset": "perpetual_ETH_USDT_4h.json",
+    "sha256": "e04f98e8848d24d0843e198713b1f214a3391343693ea38d00847590550150fd",
+    "patterns": [
+      {
+        "type": "WEDGE_FALLING",
+        "lines": [
+          {
+            "side": "HIGH",
+            "x0": 189,
+            "x1": 299,
+            "slope": -1.785789473684218,
+            "anchor_count": 5,
+            "body_cross_indices": [
+              220,
+              221,
+              222,
+              225,
+              226,
+              256,
+              259,
+              267
+            ]
+          },
+          {
+            "side": "LOW",
+            "x0": 195,
+            "x1": 299,
+            "slope": -2.7239215686274503,
+            "anchor_count": 6,
+            "body_cross_indices": []
+          }
+        ]
+      },
+      {
+        "type": "TRENDLINE",
+        "lines": [
+          {
+            "side": "HIGH",
+            "x0": 261,
+            "x1": 299,
+            "slope": -8.500833333333333,
+            "anchor_count": 2,
+            "body_cross_indices": [
+              267,
+              286,
+              287
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "dataset": "perpetual_XRP_USDT_1d.json",
+    "sha256": "a02f68d5769e4622ec08ae6d63631ff424c3bfef651948397d2d0f314ace129c",
+    "patterns": [
+      {
+        "type": "TRENDLINE",
+        "lines": [
+          {
+            "side": "HIGH",
+            "x0": 251,
+            "x1": 299,
+            "slope": -0.008965714285714282,
+            "anchor_count": 3,
+            "body_cross_indices": [
+              293,
+              294
+            ]
+          }
+        ]
+      },
+      {
+        "type": "TRENDLINE",
+        "lines": [
+          {
+            "side": "LOW",
+            "x0": 142,
+            "x1": 299,
+            "slope": 0.00010270270270270339,
+            "anchor_count": 5,
+            "body_cross_indices": [
+              161,
+              165,
+              166,
+              167,
+              203,
+              216,
+              299
+            ]
+          }
+        ]
+      },
+      {
+        "type": "TRENDLINE",
+        "lines": [
+          {
+            "side": "LOW",
+            "x0": 230,
+            "x1": 299,
+            "slope": -0.001075000000000001,
+            "anchor_count": 4,
+            "body_cross_indices": [
+              243,
+              244,
+              287,
+              288,
+              294
+            ]
+          }
+        ]
+      },
+      {
+        "type": "RANGE",
+        "lines": []
+      }
+    ]
+  },
+  {
+    "dataset": "spot_BTCUSDT_4h.json",
+    "sha256": "e1275e325b3fbf2988b68c88d667cd0fc6c5acdd825aad4416d361444e21a1f9",
+    "patterns": [
+      {
+        "type": "CHANNEL_DESCENDING",
+        "lines": [
+          {
+            "side": "LOW",
+            "x0": 141,
+            "x1": 299,
+            "slope": -36.579166666666644,
+            "anchor_count": 6,
+            "body_cross_indices": [
+              289,
+              297
+            ]
+          }
+        ]
+      },
+      {
+        "type": "RANGE",
+        "lines": []
+      }
+    ]
+  },
+  {
+    "dataset": "spot_ETHUSDT_1d.json",
+    "sha256": "d9c923a4f6fbb3cedf25e74f69b36cb54561eae4a69f0671fa66d692157b806e",
+    "patterns": [
+      {
+        "type": "WEDGE_FALLING",
+        "lines": [
+          {
+            "side": "HIGH",
+            "x0": 249,
+            "x1": 299,
+            "slope": -8.146818181818183,
+            "anchor_count": 2,
+            "body_cross_indices": [
+              262,
+              265
+            ]
+          },
+          {
+            "side": "LOW",
+            "x0": 230,
+            "x1": 299,
+            "slope": -2.3462499999999977,
+            "anchor_count": 5,
+            "body_cross_indices": [
+              297
+            ]
+          }
+        ]
+      },
+      {
+        "type": "TRENDLINE",
+        "lines": [
+          {
+            "side": "LOW",
+            "x0": 174,
+            "x1": 299,
+            "slope": 4.049736842105262,
+            "anchor_count": 4,
+            "body_cross_indices": [
+              297
+            ]
+          }
+        ]
+      },
+      {
+        "type": "RANGE",
+        "lines": []
+      }
+    ]
+  }
+]

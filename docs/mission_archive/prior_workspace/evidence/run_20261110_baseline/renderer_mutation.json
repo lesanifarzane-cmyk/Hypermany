@@ -1,0 +1,124 @@
+{
+  "detector_before_render": [
+    {
+      "type": "TRENDLINE",
+      "lines": [
+        {
+          "side": "LOW",
+          "x0": 185,
+          "x1": 299,
+          "slope": -96.42500000000018,
+          "intercept": 98738.22500000003,
+          "points": 7
+        }
+      ]
+    },
+    {
+      "type": "RANGE",
+      "lines": []
+    },
+    {
+      "type": "FLAG_BULL",
+      "lines": [
+        {
+          "side": "HIGH",
+          "x0": 274,
+          "x1": 299,
+          "slope": -32.28367875647683,
+          "intercept": 85146.47461139901,
+          "points": 6
+        },
+        {
+          "side": "LOW",
+          "x0": 274,
+          "x1": 299,
+          "slope": -151.3244532803176,
+          "intercept": 117806.07057654059,
+          "points": 5
+        }
+      ]
+    }
+  ],
+  "caller_list_after_render": [
+    {
+      "type": "TRENDLINE",
+      "lines": [
+        {
+          "side": "LOW",
+          "x0": 185,
+          "x1": 299,
+          "slope": -96.42500000000018,
+          "intercept": 98738.22500000003,
+          "points": 7
+        }
+      ]
+    },
+    {
+      "type": "RANGE",
+      "lines": []
+    },
+    {
+      "type": "FLAG_BULL",
+      "lines": [
+        {
+          "side": "HIGH",
+          "x0": 274,
+          "x1": 299,
+          "slope": -32.28367875647683,
+          "intercept": 85146.47461139901,
+          "points": 6
+        },
+        {
+          "side": "LOW",
+          "x0": 274,
+          "x1": 299,
+          "slope": -151.3244532803176,
+          "intercept": 117806.07057654059,
+          "points": 5
+        }
+      ]
+    }
+  ],
+  "metadata_after_render": [
+    {
+      "type": "TRENDLINE",
+      "lines": [
+        {
+          "side": "LOW",
+          "x0": 185,
+          "x1": 299,
+          "slope": -96.42500000000018,
+          "intercept": 98738.22500000003,
+          "points": 7
+        }
+      ]
+    },
+    {
+      "type": "RANGE",
+      "lines": []
+    },
+    {
+      "type": "FLAG_BULL",
+      "lines": [
+        {
+          "side": "HIGH",
+          "x0": 274,
+          "x1": 299,
+          "slope": -32.28367875647683,
+          "intercept": 85146.47461139901,
+          "points": 6
+        },
+        {
+          "side": "LOW",
+          "x0": 274,
+          "x1": 299,
+          "slope": -151.3244532803176,
+          "intercept": 117806.07057654059,
+          "points": 5
+        }
+      ]
+    }
+  ],
+  "png_bytes": 427488,
+  "png_sha256": "939e5954211d50d37ff9e32c7273664f4b137d5321fae3cca503a867d927e918"
+}

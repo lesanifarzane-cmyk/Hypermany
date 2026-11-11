@@ -1,0 +1,36 @@
+{
+  "scan_method": "custom regex recursive ZIP and tar; reachable Git object scan; not a guarantee of absence",
+  "zip_summary": {
+    "stats": {
+      "files": 954,
+      "text": 633,
+      "binary": 54
+    },
+    "findings": {},
+    "skipped": [
+      [
+        "GPT2.zip!GPT 2/VIVA_FULL_STANDALONE.bundle",
+        "git bundle objects require separate history scan"
+      ]
+    ]
+  },
+  "git_history_summary": {
+    "objects": {
+      "commit": 111,
+      "tag": 1,
+      "tree": 288,
+      "blob": 1193,
+      "text_blobs": 1012
+    },
+    "findings": {
+      "webapp_viva.py @ ca88eccd461f": [
+        [
+          "credential_assignment_review",
+          70
+        ]
+      ]
+    }
+  },
+  "candidate_triage": "webapp_viva.py blob ca88eccd461f line 70: Python computed hashlib.sha256 expression, not a literal secret; heuristic false positive",
+  "scan_limitations": "binary image data not decoded; semantic secrets, arbitrary formats and unknown patterns may be missed; no dedicated third-party scanner"
+}

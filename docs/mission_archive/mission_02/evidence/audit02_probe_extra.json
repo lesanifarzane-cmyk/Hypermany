@@ -1,0 +1,61 @@
+[
+  {
+    "name": "log_ohlc input 0",
+    "input": "one OHLC bar",
+    "expected": "rejected",
+    "actual": "rejected",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "log_ohlc input -1",
+    "input": "one OHLC bar",
+    "expected": "rejected",
+    "actual": "rejected",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "log_ohlc input nan",
+    "input": "one OHLC bar",
+    "expected": "rejected",
+    "actual": "rejected",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "log_ohlc input inf",
+    "input": "one OHLC bar",
+    "expected": "rejected",
+    "actual": "accepted",
+    "result": "FAIL",
+    "reason": "Expected behavior differs from observed."
+  },
+  {
+    "name": "window shifts with same fitted line",
+    "input": "150 bars vs tail 120; adjusted intercepts",
+    "expected": "WEDGE_FALLING",
+    "actual": "WEDGE_FALLING",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "window shift original",
+    "input": "full 150 bars",
+    "expected": "WEDGE_FALLING",
+    "actual": "WEDGE_FALLING",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "detector re-window empirical",
+    "input": "synthetic oscillating declining tape, n180 vs lookback120",
+    "expected": "inspect same structure/anchors",
+    "actual": {
+      "full": [],
+      "tail": []
+    },
+    "result": "OBSERVED",
+    "reason": "Different analysis window is not a viewport-only change; no automatically equivalent result asserted."
+  }
+]

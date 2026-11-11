@@ -1,0 +1,9 @@
+import json,pathlib
+r=pathlib.Path('/home/user/work/viva-audit/deep_audit_01');out=['# نتایج آزمون‌های مستقل — ورودی کنترل‌شده، نه Golden\n\n','پروب‌ها مستقیم توابع baseline را بدون تغییر محصول صدا می‌زنند؛ socket با `safety/sitecustomize.py` مسدود بود. FAIL یعنی نقض انتظار همین fixture/قرارداد، نه اثبات شکست همه مسیرهای runtime. دو مورد نیازمند تفسیر: `positive out-of-window anchor` نشان می‌دهد `edge_is_valid` اطلاعات window ندارد، نه اینکه ثابت شود کل pipeline هر anchor را می‌پذیرد؛ `frame anchor exclude outside` ممکن است sentinel عمدی برای viewport باشد نه ریشه قطعی رسم غلط. در `zero price` expected=True نماینده عدم fallback بود، اما API دوحالته نمی‌تواند «رد صریح» را نشان دهد؛ فقط نتیجه False=انتخاب مسیر non-log مشاهده است و assertion به تنهایی rejection را اندازه نمی‌گیرد. در `out-of-frame timestamp clamping` PASS به معنی درست بودن clamp نیست، فقط عملکرد فعلی ازپیش انتظاررفته است.\n\n']
+for f in ['probe_results.json','probe_extra_results.json','probe_patterns_results.json']:
+ out+=['## '+f+'\n\n']
+ for x in json.loads((r/f).read_text()):
+  def fmt(v):return json.dumps(v,ensure_ascii=False,default=str)
+  out += [f"### {x['name']} — {x['result']}\n- INPUT: `{fmt(x['input'])}`\n- EXPECTED: `{fmt(x['expected'])}`\n- ACTUAL: `{fmt(x['actual'])}`\n- FAILURE REASON: {x.get('reason') or '—'}\n\n"]
+out+=['## تست‌های موجود repository\n\n`targeted_pytest.log`: با mock دو endpoint و socket block، اجرای گروهی با `--maxfail=1`: **61 passed, 1 failed, 505 warnings**؛ شکست `tests/test_r99q33_axis_tags.py::test_two_near_levels_do_not_stack_on_each_other` در `figs[-1]` به علت ذخیره‌نشدن Figure در آن فراخوانی. علت احتمالی cache/capture از بررسی سابق پشتیبانی می‌شود ولی در همین نوبت با آزمایش مستقل اثبات نشده. پس از شکست، بقیه موارد اجرا نشدند؛ ادعای full suite ممنوع. هیچ assertion یا فایل تست تغییر نکرد.\n']
+(r/'UNIT_TEST_REPORT_FA.md').write_text(''.join(out))

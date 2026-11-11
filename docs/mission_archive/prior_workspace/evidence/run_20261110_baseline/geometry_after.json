@@ -1,0 +1,151 @@
+[
+  {
+    "symbol": "BTC_USDT",
+    "tf": "Hour4",
+    "type": "TRENDLINE",
+    "law_slug": null,
+    "lines": [
+      {
+        "side": "LOW",
+        "start": 185,
+        "end": 299,
+        "body_intersections": 1,
+        "candles": 115,
+        "points": 7
+      }
+    ]
+  },
+  {
+    "symbol": "BTC_USDT",
+    "tf": "Hour4",
+    "type": "RANGE",
+    "law_slug": "CHANNEL_FLAT",
+    "lines": []
+  },
+  {
+    "symbol": "BTC_USDT",
+    "tf": "Hour4",
+    "type": "FLAG_BULL",
+    "law_slug": null,
+    "lines": [
+      {
+        "side": "HIGH",
+        "start": 274,
+        "end": 299,
+        "body_intersections": 1,
+        "candles": 26,
+        "points": 6
+      },
+      {
+        "side": "LOW",
+        "start": 274,
+        "end": 299,
+        "body_intersections": 1,
+        "candles": 26,
+        "points": 5
+      }
+    ]
+  },
+  {
+    "symbol": "GRT_USDT",
+    "tf": "Hour4",
+    "type": "CHANNEL_DESCENDING",
+    "law_slug": null,
+    "lines": [
+      {
+        "side": "HIGH",
+        "start": 173,
+        "end": 299,
+        "body_intersections": 2,
+        "candles": 127,
+        "points": 6
+      },
+      {
+        "side": "LOW",
+        "start": 254,
+        "end": 299,
+        "body_intersections": 0,
+        "candles": 46,
+        "points": 4
+      }
+    ]
+  },
+  {
+    "symbol": "GRT_USDT",
+    "tf": "Hour4",
+    "type": "TRENDLINE",
+    "law_slug": null,
+    "lines": [
+      {
+        "side": "HIGH",
+        "start": 222,
+        "end": 299,
+        "body_intersections": 0,
+        "candles": 78,
+        "points": 4
+      }
+    ]
+  },
+  {
+    "symbol": "GRT_USDT",
+    "tf": "Hour4",
+    "type": "RANGE",
+    "law_slug": "CHANNEL_FLAT",
+    "lines": []
+  },
+  {
+    "symbol": "DASH_USDT",
+    "tf": "Day1",
+    "type": "TRENDLINE",
+    "law_slug": "TRENDLINE",
+    "lines": [
+      {
+        "side": "HIGH",
+        "start": 137,
+        "end": 299,
+        "body_intersections": 3,
+        "candles": 163,
+        "points": 9
+      }
+    ]
+  },
+  {
+    "symbol": "DASH_USDT",
+    "tf": "Day1",
+    "type": "TRENDLINE",
+    "law_slug": "TRENDLINE",
+    "lines": [
+      {
+        "side": "LOW",
+        "start": 243,
+        "end": 299,
+        "body_intersections": 3,
+        "candles": 57,
+        "points": 5
+      }
+    ]
+  },
+  {
+    "symbol": "DASH_USDT",
+    "tf": "Day1",
+    "type": "TRENDLINE",
+    "law_slug": null,
+    "lines": [
+      {
+        "side": "HIGH",
+        "start": 254,
+        "end": 299,
+        "body_intersections": 5,
+        "candles": 46,
+        "points": 4
+      }
+    ]
+  },
+  {
+    "symbol": "DASH_USDT",
+    "tf": "Day1",
+    "type": "RANGE",
+    "law_slug": "CHANNEL_FLAT",
+    "lines": []
+  }
+]

@@ -1,0 +1,215 @@
+[
+  {
+    "name": "log price roundtrip",
+    "input": "ln/exp encoded as base10 renderer; p=0.00001",
+    "expected": 1e-05,
+    "actual": 1e-05,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "line scaling invariance",
+    "input": "same ln slope, p scaled 100x",
+    "expected": 100.0,
+    "actual": 100.0,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "invalid finite slope gate",
+    "input": "edge with NaN slope and two anchors",
+    "expected": false,
+    "actual": true,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "negative index anchor",
+    "input": "edge with index -1 and 2",
+    "expected": false,
+    "actual": false,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "positive out-of-window anchor",
+    "input": "anchors 2 and 200, data length 100; edge_is_valid lacks window input",
+    "expected": false,
+    "actual": true,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "touch clustering",
+    "input": "index 1,2,10 with dedup_bars=3",
+    "expected": 2,
+    "actual": 2,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "adjacent-run touch clustering",
+    "input": "high touches consecutive bars 1..8, tolerance 0.28 ATR",
+    "expected": 1,
+    "actual": 2,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "body normal below resistance",
+    "input": "linear resistance 10, candle body 8.8..9.1 under line",
+    "expected": 0,
+    "actual": 1,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "wick touches resistance",
+    "input": "linear resistance 10, wick [8.8,10.1], body under",
+    "expected": 1,
+    "actual": 0,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "log line body crossing uses correct coefficients",
+    "input": "base10 horizontal log line at 10, body under",
+    "expected": 0,
+    "actual": 1,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "pivot confirmation prefix",
+    "input": "i=2 high, right=2, only bars through i+1",
+    "expected": false,
+    "actual": false,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "pivot confirmation after right bars",
+    "input": "i=2 high, right=2, bars through i+2",
+    "expected": true,
+    "actual": true,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "causal pivot timestamp",
+    "input": "pivot at index 2 with right=2",
+    "expected": "2026-01-01T16:00:00",
+    "actual": "2026-01-01T16:00:00",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "pair dict touch provenance",
+    "input": "serialized dictionary with 3 points per side",
+    "expected": 3,
+    "actual": 0,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "rectangle classification dict anchors",
+    "input": "two horizontal lines each 3 anchor timestamps",
+    "expected": "RECTANGLE",
+    "actual": "CHANNEL_FLAT",
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "non-overlap",
+    "input": "upper pts 5..20 lower 70..90",
+    "expected": false,
+    "actual": false,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "out-of-frame timestamp clamping",
+    "input": "one point 100 days before view",
+    "expected": 0,
+    "actual": 0,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "frame anchor exclude outside",
+    "input": "pattern one off-frame and one at row10",
+    "expected": [
+      10
+    ],
+    "actual": [
+      0,
+      10
+    ],
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  },
+  {
+    "name": "falling wedge",
+    "input": "linear price upper 160-.3x lower 100-.1x",
+    "expected": "WEDGE_FALLING",
+    "actual": "WEDGE_FALLING",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "ascending triangle",
+    "input": "upper 130 lower 90+.2x",
+    "expected": "TRIANGLE_ASCENDING",
+    "actual": "TRIANGLE_ASCENDING",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "symmetric triangle",
+    "input": "upper 130-.1x lower 90+.1x",
+    "expected": "TRIANGLE_SYMMETRICAL",
+    "actual": "TRIANGLE_SYMMETRICAL",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "ascending channel",
+    "input": "parallel price edges upper100+.1x lower90+.1x",
+    "expected": "CHANNEL_ASCENDING",
+    "actual": "CHANNEL_ASCENDING",
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "divergence not wedge",
+    "input": "upper100+.1x lower90-.1x",
+    "expected": true,
+    "actual": true,
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "pivot-only active detector",
+    "input": "calling retired detector on synthetic tape",
+    "expected": [],
+    "actual": [],
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "flag pole absent",
+    "input": "flat synthetic 100 bars, no impulse",
+    "expected": [],
+    "actual": [],
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "zero price must not fallback linear",
+    "input": "OHLC low includes zero",
+    "expected": true,
+    "actual": false,
+    "result": "FAIL",
+    "reason": "Observed result differs from stated contract/expectation."
+  }
+]

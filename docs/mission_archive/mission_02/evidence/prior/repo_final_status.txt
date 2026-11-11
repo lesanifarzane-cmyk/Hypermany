@@ -1,0 +1,7 @@
+## agent/viva-pattern-geometry-audit
+ M analysis/render_kit.py
+ M ops/railway/sb.sh
+ M ops/railway/sb_sync_vars.py
+ M tests/test_r99q33_axis_tags.py
+?? tests/fixtures/
+?? tests/test_geometry_single_edge_regression.py

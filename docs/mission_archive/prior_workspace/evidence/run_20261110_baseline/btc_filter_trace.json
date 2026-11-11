@@ -1,0 +1,152 @@
+[
+  {
+    "line": 885,
+    "type": null,
+    "current_side": null,
+    "current_x0": null,
+    "n_original": 0,
+    "n_good": 0,
+    "seen": 0,
+    "duplicate": null
+  },
+  {
+    "line": 894,
+    "type": "CHANNEL_DESCENDING",
+    "current_side": "HIGH",
+    "current_x0": 179,
+    "n_original": 2,
+    "n_good": 0,
+    "seen": 0,
+    "duplicate": null
+  },
+  {
+    "line": 904,
+    "type": "CHANNEL_DESCENDING",
+    "current_side": "LOW",
+    "current_x0": 142,
+    "n_original": 2,
+    "n_good": 0,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 905,
+    "type": "CHANNEL_DESCENDING",
+    "current_side": "LOW",
+    "current_x0": 142,
+    "n_original": 2,
+    "n_good": 1,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 907,
+    "type": "CHANNEL_DESCENDING",
+    "current_side": "LOW",
+    "current_x0": 142,
+    "n_original": 2,
+    "n_good": 1,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 929,
+    "type": "CHANNEL_DESCENDING",
+    "current_side": "LOW",
+    "current_x0": 142,
+    "n_original": 2,
+    "n_good": 1,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 885,
+    "type": "CHANNEL_DESCENDING",
+    "current_side": "LOW",
+    "current_x0": 142,
+    "n_original": 2,
+    "n_good": 1,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 894,
+    "type": "TRENDLINE",
+    "current_side": "HIGH",
+    "current_x0": 190,
+    "n_original": 1,
+    "n_good": 0,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 905,
+    "type": "TRENDLINE",
+    "current_side": "HIGH",
+    "current_x0": 190,
+    "n_original": 1,
+    "n_good": 0,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 885,
+    "type": "TRENDLINE",
+    "current_side": "HIGH",
+    "current_x0": 190,
+    "n_original": 1,
+    "n_good": 0,
+    "seen": 1,
+    "duplicate": false
+  },
+  {
+    "line": 904,
+    "type": "TRENDLINE",
+    "current_side": "LOW",
+    "current_x0": 185,
+    "n_original": 1,
+    "n_good": 0,
+    "seen": 2,
+    "duplicate": false
+  },
+  {
+    "line": 905,
+    "type": "TRENDLINE",
+    "current_side": "LOW",
+    "current_x0": 185,
+    "n_original": 1,
+    "n_good": 1,
+    "seen": 2,
+    "duplicate": false
+  },
+  {
+    "line": 907,
+    "type": "TRENDLINE",
+    "current_side": "LOW",
+    "current_x0": 185,
+    "n_original": 1,
+    "n_good": 1,
+    "seen": 2,
+    "duplicate": false
+  },
+  {
+    "line": 929,
+    "type": "TRENDLINE",
+    "current_side": "LOW",
+    "current_x0": 185,
+    "n_original": 1,
+    "n_good": 1,
+    "seen": 2,
+    "duplicate": false
+  },
+  {
+    "line": 885,
+    "type": "TRENDLINE",
+    "current_side": "LOW",
+    "current_x0": 185,
+    "n_original": 1,
+    "n_good": 1,
+    "seen": 2,
+    "duplicate": false
+  }
+]

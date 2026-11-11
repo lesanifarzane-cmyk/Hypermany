@@ -1,0 +1,50 @@
+UTC=2026-11-11T20:44:44Z
+BASE
+6b31e607921a50673d77c3bc3dd6f0d86737a514
+BRANCH
+agent/viva-pattern-geometry-audit
+STATUS
+ M analysis/render_kit.py
+ M ops/railway/sb.sh
+ M ops/railway/sb_sync_vars.py
+ M tests/test_r99q33_axis_tags.py
+?? tests/fixtures/
+?? tests/test_geometry_single_edge_regression.py
+STAGED
+UNSTAGED
+ analysis/render_kit.py         |  8 ++++++++
+ ops/railway/sb.sh              |  0
+ ops/railway/sb_sync_vars.py    |  0
+ tests/test_r99q33_axis_tags.py | 11 +++++++++++
+ 4 files changed, 19 insertions(+)
+REJECTED_PATCH
+diff --git a/analysis/render_kit.py b/analysis/render_kit.py
+index 171403b..1539e3b 100644
+--- a/analysis/render_kit.py
++++ b/analysis/render_kit.py
+@@ -885,6 +885,7 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
+         for _item in out:
+             _lns = list(_item.get("lines") or [])
+             _good = []
++            _seen_start = len(_seen)
+             for _ln in _lns:
+                 _sl = float(_ln.get("slope") or 0.0)
+                 _ic = float(_ln.get("intercept") or 0.0)
+@@ -904,6 +905,13 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
+                 _good.append(_ln)
+             if not _good:
+                 continue
++            # A classified pair is not the same pattern after an edge was
++            # rejected.  Do not publish a one-sided channel/wedge/triangle;
++            # also undo its dedup reservations so later genuine trendlines can
++            # still be considered on their own merits.
++            if len(_lns) >= 2 and len(_good) != len(_lns):
++                del _seen[_seen_start:]
++                continue
+             _kind = str(_item.get("type") or "NONE").upper()
+             _bd = ""
+             if len(_good) == 2:
+SHA
+99590470c19cc8a81d81118da8b46a02bc799483
+test_clone_status
+## agent/handoff-gpt-20261111-181230...origin/agent/handoff-gpt-20261111-181230

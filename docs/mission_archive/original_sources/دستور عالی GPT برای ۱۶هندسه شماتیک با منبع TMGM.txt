@@ -1,0 +1,826 @@
+MASTER ENGINEERING MISSION
+
+VIVA PATTERN ENGINE — CRYPTOCAVE GEOMETRY REBUILD & CALIBRATION
+
+نسخه: 1.0
+تاریخ: 2026-11-11
+
+مخاطب: Arena Engineering Agent
+
+Repository: "lesanifarzane-cmyk/Zaramonad1"
+
+Production branch: "main"
+
+Production baseline SHA:
+"6b31e607921a50673d77c3bc3dd6f0d86737a514"
+
+Sandbox branch:
+"test/surgical-fix-2026-11-08"
+
+هدف اصلی:
+ارتقای دقت تشخیص Pattern، Pivot، Trendline، Geometry، Smart Zoom و Chart Rendering تا سطحی نزدیک به نمونه‌های حرفه‌ای CryptoCave که کاربر ارسال کرده است.
+
+این مأموریت شامل دو مرحله است:
+
+1. ممیزی کامل و طراحی فنی
+2. پیاده‌سازی محدود و تست‌شده در محیط ایزوله
+
+هیچ تغییر عملیاتی روی Production یا Sandbox مجاز نیست.
+
+---
+
+0. NON-NEGOTIABLE SAFETY RULES
+
+---
+
+قبل از هر کاری:
+
+1. وضعیت Git، HEAD، Branch، Uncommitted changes و Staged changes را ثبت کن.
+2. محیط فعلی را با 74 تغییر Staged دست‌نخورده باقی بگذار.
+3. از Git worktree مستقل یا محیط کاملاً ایزوله بر اساس SHA مبنا استفاده کن.
+4. هیچ فایل یا تغییری را از Workspace موجود حذف یا Reset نکن.
+5. هیچ Commit، Push، Merge یا Deploy انجام نده.
+6. هیچ Railway variable، service setting، deployment یا database را تغییر نده.
+7. هیچ درخواست Telegram واقعی ارسال نکن.
+
+فایل‌های محافظت‌شده:
+
+- "bot/messages_v7.py"
+- Telegram templates
+- Unique IDs
+- Reply chains
+- Chart branding
+- Logo
+- Central watermark
+- Chart fonts
+- Chart colors
+- Header/Footer
+- Volume Panel
+- Chart dimensions
+- Entry/Stop/TP presentation
+
+ظاهر فعلی چارت‌ها باید حفظ شود.
+
+فقط هندسه و صحت اشیای تحلیلی قابل اصلاح است.
+
+اگر تغییر یک فایل محافظت‌شده برای اصلاح ضروری است، کار را متوقف کن و دلیل و Diff پیشنهادی را گزارش بده.
+
+---
+
+1. RESEARCH — BUILD THE REFERENCE LIBRARY
+
+---
+
+ابتدا شماتیک‌های واقعی و معتبر را از منابع زیر جمع‌آوری و بررسی کن:
+
+TMGM Academy:
+https://www.tmgm.com/academy/trading-academy/
+
+TradingView Chart Patterns:
+https://www.tradingview.com/support/solutions/43000706927-all-chart-patterns/
+
+TradingView Logarithmic Scale:
+https://www.tradingview.com/support/solutions/43000748166-how-to-configure-your-supercharts/
+
+CMC Markets:
+https://www.cmcmarkets.com/en-gb/technical-analysis/trading-chart-patterns-explained
+
+CME Group:
+https://www.cmegroup.com/education/courses/technical-analysis/trend-and-continuation-patterns
+
+برای هر الگو:
+
+- شماتیک مرجع واقعی جمع‌آوری شود.
+- شکل و هندسه دقیق خطوط مشخص شود.
+- تعداد و ترتیب Pivotها ثبت شود.
+- نقاط شروع و پایان ساختار مشخص شوند.
+- نوع تماس Wick و Body تفکیک شود.
+- جهت و شرایط Breakout ثبت شود.
+- شرایط Invalidation ثبت شود.
+- قواعد Measured Move و Target استخراج شوند.
+- تفاوت آن با الگوهای مشابه نوشته شود.
+
+از تصویر تولیدشده توسط هوش مصنوعی به‌عنوان Ground Truth استفاده نکن.
+
+شماتیک مرجع باید از منبع آموزشی معتبر باشد. اگر منبع درباره یک قانون صراحت ندارد، آن قانون را به‌عنوان فرض مهندسی معرفی کن، نه قانون قطعی منبع.
+
+یک Reference Library مستقل بساز:
+
+"docs/pattern_reference_library/"
+
+ساختار پیشنهادی:
+
+- "01_wedges.md"
+- "02_triangles.md"
+- "03_rectangles.md"
+- "04_channels.md"
+- "05_flags_pennants.md"
+- "06_reversal_patterns.md"
+- "07_log_geometry.md"
+- "reference_manifest.json"
+
+در Manifest برای هر شماتیک:
+source URL، نام الگو، نوع، جهت، توضیح هندسه، وضعیت تأیید و attribution ذخیره شود.
+
+---
+
+2. SIX CRYPTOCAVE GOLDEN REFERENCES
+
+---
+
+شش تصویر ارسالی کاربر مرجع اصلی مقایسه خروجی هستند.
+
+R1:
+BTCUSDT 4H — Bullish Rectangle
+
+دو مرز افقی، Touchهای مستقل در بالا و پایین، شکست سقف و هدف بر اساس ارتفاع مستطیل.
+
+R2:
+BTCUSDT 4H — Ascending Triangle
+
+مقاومت افقی و کف‌های صعودی. شکست مقاومت و Projection.
+
+R3:
+BTC/USD 1W — Falling Wedge
+
+دو ضلع نزولی و همگرا؛ ضلع بالایی نزول تندتری دارد.
+
+R4:
+BTCUSDT 4H — Failed Ascending Structure
+
+ساختار صعودی با شکست حمایت صعودی و Invalidation. پس از شکست معتبر نباید همچنان Bullish Confirmed باقی بماند.
+
+R5:
+ETHUSDT 1D — Horizontal Support Zone + Rising Trendline
+
+این مورد الزاماً Triangle نیست. حمایت افقی و Trendline صعودی باید به‌عنوان دو شاهد مستقل شناخته شوند.
+
+R6:
+PEPEUSDT 1W — Falling Wedge
+
+آزمون هندسه در دارایی با قیمت بسیار کوچک و بازه زمانی بلندمدت.
+
+داده OHLCV تاریخی دقیق هر تصویر را در صورت امکان با Exchange و Symbol درست بازیابی کن.
+
+اگر داده دقیق در دسترس نیست:
+
+- Approximate ثبت کن.
+- تفاوت زمان و قیمت را مشخص کن.
+- آن را Golden PASS قطعی اعلام نکن.
+
+---
+
+3. MANDATORY LOGARITHMIC ARCHITECTURE
+
+---
+
+تمام چارت‌های خروجی باید Logarithmic باشند؛ بدون Auto-switch به Linear.
+
+این الزام هم برای TF کوتاه و هم بلند برقرار است.
+
+تمام محاسبات زیر باید با قرارداد Log یکسان انجام شوند:
+
+- Pivot detection
+- Trendline fitting
+- Touch validation
+- Pattern geometry
+- Pattern classification
+- Breakout detection
+- Convergence
+- Channel parallelism
+- Pattern height
+- Price targets
+- Smart Zoom
+- Rendering coordinates
+
+تعریف:
+
+"y = ln(price)"
+
+خط هندسی:
+
+"y(x) = a*x + b"
+
+قیمت واقعی:
+
+"price(x) = exp(a*x + b)"
+
+توجه مهم:
+
+در Log chart، خط مستقیم روی صفحه معادل رابطه نمایی در فضای قیمت واقعی است.
+
+هیچ‌وقت:
+
+- یک خط Linear را به‌اشتباه با Log مقایسه نکن.
+- تبدیل exp را دوبار اجرا نکن.
+- x global را دوباره local نکن.
+- Log chart را با Linear geometry مخلوط نکن.
+- در صورت قیمت صفر یا منفی، بی‌صدا به Linear fallback نکن.
+
+تمام توابع هندسه باید قرارداد واحدی داشته باشند.
+
+برای تست، نمودارهای Linear و Log را با یک داده یکسان مقایسه کن؛ ولی خروجی Production همیشه Log است.
+
+---
+
+4. SIXTEEN PATTERN FAMILIES
+
+---
+
+۱۶ خانواده زیر باید به‌صورت مستقل تشخیص داده شوند:
+
+1. RISING_WEDGE
+2. FALLING_WEDGE
+3. ASCENDING_TRIANGLE
+4. DESCENDING_TRIANGLE
+5. SYMMETRICAL_TRIANGLE
+6. BULLISH_RECTANGLE
+7. BEARISH_RECTANGLE
+8. ASCENDING_CHANNEL
+9. DESCENDING_CHANNEL
+10. BULL_FLAG
+11. BEAR_FLAG
+12. BULL_PENNANT
+13. BEAR_PENNANT
+14. HEAD_AND_SHOULDERS
+15. INVERSE_HEAD_AND_SHOULDERS
+16. DOUBLE_TOP / DOUBLE_BOTTOM
+
+DOUBLE_TOP و DOUBLE_BOTTOM شناسه‌های مستقل باشند.
+
+الگوهای بعدی:
+
+- Triple Top
+- Triple Bottom
+- Cup and Handle
+- Inverted Cup and Handle
+
+در این مرحله اولویت دوم دارند و نباید باعث تضعیف تست‌های ۱۶ خانواده اصلی شوند.
+
+---
+
+5. EXACT GEOMETRY RULES
+
+---
+
+A. RISING WEDGE
+
+- Upper slope مثبت
+- Lower slope مثبت
+- Lower slope از Upper slope بیشتر
+- عرض Log ساختار کاهش یابد
+- حداقل سه Touch مستقل برای هر ضلع در تأیید نهایی
+- شکست نزولی ضلع پایین، Invalidation یا Breakout متناسب با Lifecycle
+
+B. FALLING WEDGE
+
+- Upper slope منفی
+- Lower slope منفی
+- Upper slope از Lower slope منفی‌تر و نزول آن تندتر
+- عرض Log ساختار کاهش یابد
+- حداقل سه Touch مستقل برای هر ضلع در تأیید نهایی
+
+C. ASCENDING TRIANGLE
+
+- Upper resistance تقریباً افقی
+- Lower support صعودی
+- Higher lows
+- Resistance touches مستقل
+- شکست Close بالای مقاومت برای تأیید صعودی
+
+D. DESCENDING TRIANGLE
+
+- Lower support تقریباً افقی
+- Upper resistance نزولی
+- Lower highs
+- شکست Close زیر حمایت برای تأیید نزولی
+
+E. SYMMETRICAL TRIANGLE
+
+- Upper resistance نزولی
+- Lower support صعودی
+- عرض ساختار کاهش یابد
+- شکست می‌تواند در هر دو جهت باشد
+- جهت را پیشاپیش قطعی نکن
+
+F. RECTANGLE
+
+- دو مرز تقریباً افقی
+- چند برخورد مستقل در بالا و پایین
+- عرض Log تقریباً ثابت
+- Bullish یا Bearish بودن از Context و Breakout تعیین شود، نه صرفاً هندسه
+
+G. CHANNEL
+
+- دو خط هم‌جهت
+- شیب‌های نزدیک
+- فاصله Log تقریباً ثابت
+- افزایش یا کاهش عرض ساختار به‌تنهایی مجوز Wedge classification نیست
+
+H. FLAG
+
+- Pole معتبر و قوی
+- Consolidation کوتاه
+- Bull Flag: کانال اصلاحی نزولی پس از حرکت صعودی
+- Bear Flag: کانال اصلاحی صعودی پس از حرکت نزولی
+- بدون Pole معتبر، Flag نام‌گذاری نشود
+
+I. PENNANT
+
+- Pole قوی
+- Consolidation مثلثی فشرده
+- شکست هم‌جهت Pole فقط پس از Confirmation
+- بدون Pole، Triangle محسوب شود
+
+J. HEAD & SHOULDERS
+
+- سه قله ساختاری
+- قله مرکزی بلندتر
+- دو Shoulder با تناسب هندسی قابل قبول
+- Neckline از دو Swing Low
+- شکست Close زیر Neckline برای Confirmation
+
+K. INVERSE HEAD & SHOULDERS
+
+- سه دره
+- دره مرکزی پایین‌تر
+- Neckline از دو Swing High
+- شکست Close بالای Neckline برای Confirmation
+
+L. DOUBLE TOP
+
+- دو قله مستقل در ناحیه مقاومتی نسبی
+- Valley میان دو قله
+- شکست Close زیر Valley برای Confirmation
+
+M. DOUBLE BOTTOM
+
+- دو کف مستقل
+- Peak میان دو کف
+- شکست Close بالای Peak برای Confirmation
+
+---
+
+6. PIVOT ENGINE REBUILD
+
+---
+
+Pivotها باید دقیق و قابل ردیابی باشند.
+
+هر Pivot شامل:
+
+- index
+- global_index
+- timestamp
+- price
+- log_price
+- kind: HIGH / LOW
+- prominence
+- source_tf
+- confirmation_status
+- source_candle_id
+
+الزامات:
+
+- Pivotهای مجاور و متعلق به یک Swing خوشه‌بندی شوند.
+- Spikeهای غیرعادی بدون بررسی prominence Anchor نشوند.
+- Pivot تأییدنشده با Pivot قطعی مخلوط نشود.
+- انتخاب Pivot در تغییر Zoom پایدار باشد.
+- از future leakage استفاده نشود.
+- داده آینده برای تأیید Pivot گذشته استفاده نشود، مگر در حالت Historical Analysis با برچسب مشخص.
+
+Touch rules:
+
+- دو Touch مستقل: PROVISIONAL
+- سه Touch مستقل در هر ضلع: شرط تأیید نهایی Trendline
+- تماس چند کندل مجاور یک Touch است، نه چند Touch
+- Wick touch و Body breakout متفاوت‌اند
+- عبور بدنه از خط باید جهت‌دار سنجیده شود
+
+---
+
+7. LOG GEOMETRY MATHEMATICS
+
+---
+
+توابع موجود را ابتدا بررسی کن. منطق تکراری نساز.
+
+توابع پیشنهادی:
+
+- to_log_price(price)
+- from_log_price(log_price)
+- fit_log_trendline(pivots)
+- evaluate_log_line(line, x)
+- log_touch_error(observed_price, projected_price)
+- count_independent_touches(...)
+- count_directional_body_crossings(...)
+- measure_log_convergence(...)
+- classify_parallel_lines(...)
+- classify_wedge(...)
+- classify_triangle(...)
+- classify_rectangle(...)
+- classify_channel(...)
+- validate_flagpole(...)
+- validate_pennant_pole(...)
+- project_log_price_target(...)
+
+برای هر تابع:
+
+- Input schema
+- Output schema
+- Units
+- Error handling
+- Boundary conditions
+- Unit tests
+
+تعریف Touch error:
+
+"E = abs(ln(observed_price) - ln(projected_price))"
+
+تلورانس باید متناسب با نوسان نسبی همان دارایی و TF باشد.
+
+تلورانس ثابت دلاری برای تمام Symbolها ممنوع.
+
+هدف Measured Move در فضای Log:
+
+"H = ln(P_top) - ln(P_bottom)"
+
+هدف صعودی:
+
+"TP = P_break * exp(H)"
+
+هدف نزولی:
+
+"TP = P_break * exp(-H)"
+
+تبدیل Target فقط یک بار انجام شود.
+
+---
+
+8. TRENDLINE FITTING AND VALIDATION
+
+---
+
+برای هر ضلع:
+
+- Candidate pivot combinations
+- Robust fitting
+- Outlier rejection
+- Touch clustering
+- Residual error
+- Body crossing penalty
+- Wick touch reward
+- Slope validation
+- Convergence validation
+- Stability across zoom
+
+مقایسه روش‌های:
+
+- Least Squares
+- Robust regression
+- RANSAC در صورت توجیه
+- Pivot-constrained fitting
+
+بهترین خط فقط کمترین خطای عددی نیست.
+
+Score باید چند معیار داشته باشد:
+
+1. Touch quality
+2. Independent touch count
+3. Log residual
+4. Body crossing penalty
+5. Correct slope
+6. Correct pattern topology
+7. Convergence/parallelism
+8. Pivot prominence
+9. Zoom stability
+10. Data-window validity
+
+هر Pattern باید Evidence قابل بررسی داشته باشد.
+
+---
+
+9. SMART ZOOM AND CANDLE WINDOW
+
+---
+
+تست روی:
+
+40 / 70 / 90 / 100 / 110 / 120 / 250 / 300 candles
+
+حداقل 90 کندل برای ساختارهای عادی حفظ شود.
+
+ساختارهای بلندمدت نباید به‌علت سقف ثابت truncate شوند.
+
+Smart Zoom باید:
+
+- کل ساختار را نمایش دهد.
+- Pivotهای اصلی را حذف نکند.
+- خطوط را از خارج فریم وارد نکند.
+- Anchorها را با تغییر Zoom جابه‌جا نکند.
+- نام Pattern را با تغییر Zoom عوض نکند.
+- فضای کافی برای Projection و Target داشته باشد.
+
+تغییر Zoom فقط Viewport است؛ نباید منطق تاریخی Pattern را تغییر دهد.
+
+---
+
+10. RENDERER CONTRACT
+
+---
+
+فایل‌های Renderer را با Detector و Geometry Law یکپارچه کن.
+
+الزامات:
+
+- owner_tf برای تمام Geometry Objects
+- Renderer فقط اشیای متعلق به chart_tf را رسم کند.
+- global x و local x کاملاً تفکیک شوند.
+- خطوط خارج از داده رسم نشوند.
+- Projection فقط در محدوده مجاز باشد.
+- دو ضلع یک Pattern باید پنجره داده مشترک داشته باشند.
+- Pattern name با هندسه واقعی یکسان باشد.
+- خطوط از Anchorهای معتبر شروع شوند.
+- هیچ خطی از خارج فریم وارد چارت نشود.
+- Body crossing غیرمجاز گزارش شود.
+- Log transformation دوباره اعمال نشود.
+
+ظاهر چارت نباید تغییر کند.
+
+---
+
+11. ACTIVE FILE AUDIT
+
+---
+
+این فایل‌ها را بررسی کن و مسیر واقعی فراخوانی هرکدام را پیدا کن:
+
+- analysis/geometry_law.py
+- analysis/geometry_v2.py
+- analysis/pattern_engine.py
+- analysis/pattern_law.py
+- analysis/pattern_naming.py
+- analysis/render_kit.py
+- analysis/viva_tlbreak.py
+- سایر فایل‌های مرتبط با Pattern، Pivot، Trendline، Zoom و Chart Renderer
+
+همچنین:
+
+- "combined_service.py"
+- مسیر اجرای Scanner
+- مسیرهای Spot و Perpetual
+
+برای هر تابع مشخص کن:
+
+- آیا در Runtime فعال است؟
+- چه کسی آن را فراخوانی می‌کند؟
+- چه داده‌ای دریافت می‌کند؟
+- خروجی آن کجا استفاده می‌شود؟
+- آیا نتیجه‌اش در تصمیم نهایی مؤثر است؟
+
+فقط تابعی را اصلاح کن که مسیر واقعی آن مشخص شده باشد.
+
+---
+
+12. FIVE SETUPS AND SPOT/PERPETUAL
+
+---
+
+پنج Setup مستقل باید حفظ شوند:
+
+1. PINWALL
+2. PINWALL QUALITY
+3. ALBROX
+4. TLBREAK
+5. TECHCLASSIC
+
+هیچ ادغام، حذف یا بازنشستگی خودسرانه مجاز نیست.
+
+Pattern Engine باید سرویس مشترک تشخیص هندسه باشد؛ اما قوانین اختصاصی Setupها نباید در هم ادغام شوند.
+
+Spot و Perpetual کاملاً مستقل بمانند.
+
+Spot:
+
+- فقط LONG اجرایی
+- Bearish patterns فقط هشدار و توضیح
+- هیچ Short اجرایی برای Spot تولید نشود
+
+Perpetual:
+
+- منطق Long/Short موجود حفظ شود.
+- تغییر Entry، Stop، TP یا Leverage خارج از این مأموریت ممنوع است.
+
+Pattern score می‌تواند به Setupها Evidence بدهد، ولی نباید منطق اختصاصی Setup را حذف یا جایگزین کند.
+
+---
+
+13. REGRESSION TESTS
+
+---
+
+تست‌های اجباری:
+
+- تمام 16 خانواده
+- Rising Wedge vs Ascending Channel
+- Falling Wedge vs Descending Channel
+- Triangle vs Pennant
+- Rectangle vs Channel
+- Flag vs Channel
+- H&S vs Triple Top
+- Double Top vs random two peaks
+- Double Bottom vs random two lows
+- 2-touch vs 3-touch
+- Wick touch vs Body crossing
+- Linear vs Log geometry
+- Global x vs Local x
+- Wrong TF geometry
+- Out-of-frame anchor
+- Out-of-data trendline
+- Zoom stability
+- Target calculation
+- Failed breakout
+- Retest
+- Invalidated structure
+- Future leakage
+- Detector vs Renderer consistency
+
+Golden Tests باید با OHLCV واقعی یا Synthetic controlled fixtures اجرا شوند.
+
+تست‌ها را برای سبزشدن مصنوعی ضعیف نکن.
+
+هیچ Assertion را حذف یا Skip نکن، مگر دلیل فنی و تأیید جداگانه وجود داشته باشد.
+
+Cache behavior باید حفظ شود و تست‌های وابسته به Cache نباید با غیرفعال‌کردن Cache حل شوند.
+
+---
+
+14. CRASH AND RAILWAY AUDIT — READ ONLY
+
+---
+
+این بخش نباید اولویت اصلی Pattern Engine را متوقف کند.
+
+صرفاً Read-only:
+
+- بررسی Supervisor
+- بررسی os._exit
+- بررسی BaseException handling
+- بررسی Waitress lifecycle
+- بررسی Scanner thread health
+- بررسی Health endpoint
+- بررسی retry counters
+- بررسی startup sequence
+- بررسی Railway configuration
+- بررسی احتمالات OOM
+- بررسی مصرف CPU/RAM
+
+هیچ تغییر کد، Env، Restart یا Redeploy در این بخش بدون مجوز جداگانه انجام نشود.
+
+هدف تشخیص علت Crash است، نه تغییرات عملیاتی.
+
+---
+
+15. RAILWAY COST AND PERFORMANCE
+
+---
+
+هدف هزینه تقریبی:
+15 cents per 24 hours
+
+هیچ رندر تکراری برای مقصدهای متعدد انجام نشود.
+
+Chart rendering باید در صورت امکان یک بار انجام و خروجی آن برای Telegram و App reuse شود.
+
+Benchmark:
+
+- CPU
+- RAM
+- Rendering count
+- Cache hit/miss
+- Scan duration
+- API calls
+- Data-fetch frequency
+
+هیچ سرویس پولی جدیدی بدون تأیید اضافه نشود.
+
+---
+
+16. EXECUTION PHASES
+
+---
+
+Phase 1 — Repository Reconnaissance
+
+- ثبت baseline
+- شناسایی مسیرهای فعال
+- بررسی تمام توابع مرتبط
+- گزارش Root Cause
+
+Phase 2 — Reference Library
+
+- استخراج شماتیک 16 خانواده
+- ثبت هندسه و قوانین
+- ثبت منابع و تفاوت‌ها
+
+Phase 3 — Mathematical Specification
+
+- Log geometry
+- Pivot rules
+- Touch rules
+- Line fitting
+- Classification
+- Target calculations
+
+Phase 4 — Isolated Implementation
+
+- ماژول‌های مستقل
+- تغییر محدود
+- تست‌های واحد
+- بدون دست‌کاری محیط عملیاتی
+
+Phase 5 — Historical and Synthetic Testing
+
+- شش Golden Reference
+- 16 Pattern Families
+- تمام Regressionها
+
+Phase 6 — Renderer Validation
+
+- Before/After
+- Zoom stability
+- Log scale
+- Frame boundaries
+
+Phase 7 — Setup Integration Review
+
+- پنج Setup
+- Spot/Perpetual
+- Telegram/Chart consistency
+
+Phase 8 — Final Report
+
+- Diff کامل
+- تست‌ها
+- تصاویر
+- عملکرد
+- ریسک‌ها
+- فایل‌های تغییرکرده
+
+در پایان هر Phase گزارش جداگانه تحویل بده.
+
+منتظر درخواست بعدی کاربر برای شروع Phase بعدی نمان؛ تا پایان مراحل مجاز مأموریت ادامه بده.
+
+اما اگر:
+
+- نیاز به تغییر فایل محافظت‌شده وجود داشت،
+- نیاز به تغییر محیط عملیاتی بود،
+- داده واقعی قابل دسترسی نبود،
+- یا یک تست حیاتی شکست خورد،
+
+کار مرتبط را متوقف کن و دقیقاً گزارش بده؛ به‌جای حدس‌زدن یا دورزدن مشکل.
+
+---
+
+17. FINAL ACCEPTANCE CRITERIA
+
+---
+
+این مأموریت فقط وقتی قابل تحویل است که:
+
+- 16 خانواده هندسی تعریف و مستند شده باشند.
+- Log scale در تمام چارت‌ها و محاسبات رعایت شود.
+- Pivotها معتبر و قابل ردیابی باشند.
+- Trendlineها از خارج فریم وارد نشوند.
+- حداقل 3 Touch مستقل برای تأیید نهایی هر ضلع رعایت شود.
+- نام Pattern با هندسه واقعی تطبیق داشته باشد.
+- Zoom باعث تغییر هندسه یا نام‌گذاری نشود.
+- Golden Tests قابل بازتولید باشند.
+- پنج Setup مستقل باقی بمانند.
+- Spot فقط LONG اجرایی داشته باشد.
+- Telegram، IDs و Reply Chains تغییر نکرده باشند.
+- ظاهر و هویت چارت حفظ شده باشد.
+- Regressionهای قبلی خراب نشده باشند.
+- هزینه و کارایی اندازه‌گیری شده باشند.
+
+خروجی نهایی:
+
+1. "PATTERN_ENGINE_AUDIT_FA.md"
+2. "PATTERN_REFERENCE_LIBRARY/"
+3. "LOG_GEOMETRY_SPEC.md"
+4. "PATTERN_GOLDEN_TEST_REPORT.md"
+5. "RENDER_BEFORE_AFTER/"
+6. "REGRESSION_REPORT.md"
+7. "FINAL_DIFF.patch"
+8. "CHANGED_FILES.txt"
+
+مهم‌ترین محدودیت:
+
+NO COMMIT
+NO PUSH
+NO MERGE
+NO DEPLOY
+NO PRODUCTION CHANGE
+NO RAILWAY CONFIG CHANGE
+
+تا زمانی که کاربر Diff و گزارش نهایی را بررسی و مجوز جداگانه صادر نکرده است.

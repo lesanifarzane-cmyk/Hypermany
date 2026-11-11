@@ -1,0 +1,125 @@
+....s................................................................... [ 60%]
+.......................................FFFFFFFFF                         [100%]
+=================================== FAILURES ===================================
+____________ test_cold_once_then_every_limit_slices_without_refetch ____________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19ac265e80>
+
+    def test_cold_once_then_every_limit_slices_without_refetch(venue):
+        before = fetcher.cost_counters()["kline_calls"]
+        a = fetcher.get_klines("AAAUSDT", "15m", 300, closed_only=True)
+>       assert a is not None and len(a) == 300
+E       assert (None is not None)
+
+tests/test_round68_tape_cache.py:64: AssertionError
+_________________ test_sync_appends_new_close_and_caps_at_1000 _________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19a7129950>
+
+    def test_sync_appends_new_close_and_caps_at_1000(venue):
+        fetcher.get_klines("BBBUSDT", "15m", 300, closed_only=True, use_cache=False)
+        venue.roll(2)
+        out = fetcher.get_klines("BBBUSDT", "15m", 300, closed_only=True, use_cache=False)
+>       assert pd.Timestamp(out["timestamp"].iloc[-1]) == pd.Timestamp(
+                            ^^^^^^^^^^^^^^^^
+            venue.frame["timestamp"].iloc[-2])   # newest CLOSED bar arrived
+E       TypeError: 'NoneType' object is not subscriptable
+
+tests/test_round68_tape_cache.py:80: TypeError
+___________________ test_live_row_anchors_the_forming_candle ___________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19a712a0d0>
+
+    def test_live_row_anchors_the_forming_candle(venue):
+        out = fetcher.get_klines("DDDUSDT", "15m", 140, closed_only=False, use_cache=False)
+>       assert len(out) == 140
+               ^^^^^^^^
+E       TypeError: object of type 'NoneType' has no len()
+
+tests/test_round68_tape_cache.py:94: TypeError
+_____________ test_use_cache_false_always_syncs_but_true_throttles _____________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19ac25f230>
+
+    def test_use_cache_false_always_syncs_but_true_throttles(venue):
+        fetcher.get_klines("EEEUSDT", "15m", 300, closed_only=True, use_cache=False)
+        n1 = len(venue.calls)
+        fetcher.get_klines("EEEUSDT", "15m", 300, closed_only=True, use_cache=False)
+>       assert len(venue.calls) == n1 + 1        # monitor lanes: always fresh
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert 0 == (0 + 1)
+E        +  where 0 = len([])
+E        +    where [] = <test_round68_tape_cache.FakeVenue object at 0x7f19ac25f230>.calls
+
+tests/test_round68_tape_cache.py:104: AssertionError
+____________________ test_gap_backfills_instead_of_gapping _____________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19ac25f6f0>
+
+    def test_gap_backfills_instead_of_gapping(venue):
+        fetcher.get_klines("FFFUSDT", "15m", 300, closed_only=True, use_cache=False)
+        venue.roll(10)   # nobody called for 10 bars — the 3-bar sync can't span it
+        out = fetcher.get_klines("FFFUSDT", "15m", 300, closed_only=True, use_cache=False)
+>       assert len(out) == 300
+               ^^^^^^^^
+E       TypeError: object of type 'NoneType' has no len()
+
+tests/test_round68_tape_cache.py:120: TypeError
+____________________ test_first_write_wins_on_venue_rewrite ____________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19a71a57f0>
+
+    def test_first_write_wins_on_venue_rewrite(venue):
+        a = fetcher.get_klines("GGGUSDT", "15m", 300, closed_only=True, use_cache=False)
+>       orig_close = float(a["close"].iloc[-1])
+                           ^^^^^^^^^^
+E       TypeError: 'NoneType' object is not subscriptable
+
+tests/test_round68_tape_cache.py:129: TypeError
+___________________ test_venue_failure_serves_last_good_tape ___________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19a7195260>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f19a71c8910>
+
+    def test_venue_failure_serves_last_good_tape(venue, monkeypatch):
+        good = fetcher.get_klines("HHHUSDT", "15m", 300, closed_only=True, use_cache=False)
+        monkeypatch.setattr(fetcher, "_get_klines_bybit",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("venue down")))
+        stale = fetcher.get_klines("HHHUSDT", "15m", 300, closed_only=True, use_cache=False)
+>       assert stale is not None and len(stale) == len(good)
+E       assert (None is not None)
+
+tests/test_round68_tape_cache.py:142: AssertionError
+________________________ test_end_ms_bypasses_the_tape _________________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19a7195ae0>
+
+    def test_end_ms_bypasses_the_tape(venue):
+        cut = int(pd.Timestamp(venue.frame["timestamp"].iloc[100]).timestamp() * 1000)
+        out = fetcher.get_klines("IIIUSDT", "15m", 50, closed_only=True, end_ms=cut)
+>       assert out is not None and len(out) == 50
+E       assert (None is not None)
+
+tests/test_round68_tape_cache.py:149: AssertionError
+__________________ test_clear_resets_tapes_and_counters_exist __________________
+
+venue = <test_round68_tape_cache.FakeVenue object at 0x7f19ac3ff950>
+
+    def test_clear_resets_tapes_and_counters_exist(venue):
+        fetcher.get_klines("JJJUSDT", "15m", 300, closed_only=True)
+>       assert any(k[1] == "JJJUSDT" for k in fetcher._TAPE)
+E       assert False
+E        +  where False = any(<generator object test_clear_resets_tapes_and_counters_exist.<locals>.<genexpr> at 0x7f19ac398ba0>)
+
+tests/test_round68_tape_cache.py:156: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_round68_tape_cache.py::test_cold_once_then_every_limit_slices_without_refetch
+FAILED tests/test_round68_tape_cache.py::test_sync_appends_new_close_and_caps_at_1000
+FAILED tests/test_round68_tape_cache.py::test_live_row_anchors_the_forming_candle
+FAILED tests/test_round68_tape_cache.py::test_use_cache_false_always_syncs_but_true_throttles
+FAILED tests/test_round68_tape_cache.py::test_gap_backfills_instead_of_gapping
+FAILED tests/test_round68_tape_cache.py::test_first_write_wins_on_venue_rewrite
+FAILED tests/test_round68_tape_cache.py::test_venue_failure_serves_last_good_tape
+FAILED tests/test_round68_tape_cache.py::test_end_ms_bypasses_the_tape - asse...
+FAILED tests/test_round68_tape_cache.py::test_clear_resets_tapes_and_counters_exist
+9 failed, 110 passed, 1 skipped, 530 warnings in 9.55s

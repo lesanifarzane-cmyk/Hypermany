@@ -1,0 +1,76 @@
+[
+  {
+    "name": "double top / spot",
+    "input": "42 deterministic bars",
+    "expected": "DOUBLE_TOP",
+    "actual": [
+      "DOUBLE_TOP",
+      "DOUBLE_BOTTOM"
+    ],
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "double top / common render",
+    "input": "42 deterministic bars",
+    "expected": "DOUBLE_TOP",
+    "actual": [],
+    "result": "FAIL",
+    "reason": "No matching candidate in this controlled example; not proof detector fails universally."
+  },
+  {
+    "name": "double bottom / spot",
+    "input": "48 deterministic bars",
+    "expected": "DOUBLE_BOTTOM",
+    "actual": [
+      "DOUBLE_BOTTOM",
+      "DOUBLE_TOP"
+    ],
+    "result": "PASS",
+    "reason": ""
+  },
+  {
+    "name": "double bottom / common render",
+    "input": "48 deterministic bars",
+    "expected": "DOUBLE_BOTTOM",
+    "actual": [],
+    "result": "FAIL",
+    "reason": "No matching candidate in this controlled example; not proof detector fails universally."
+  },
+  {
+    "name": "FLAG_BULL",
+    "input": "30 pole + 30 consolidation bars, atr=1",
+    "expected": "FLAG_BULL",
+    "actual": [],
+    "result": "FAIL",
+    "reason": "No matching candidate in this controlled example; not proof detector fails universally."
+  },
+  {
+    "name": "PENNANT_BULL",
+    "input": "30 pole + 30 consolidation bars, atr=1",
+    "expected": "PENNANT_BULL",
+    "actual": [
+      "FLAG_BEAR"
+    ],
+    "result": "FAIL",
+    "reason": "No matching candidate in this controlled example; not proof detector fails universally."
+  },
+  {
+    "name": "FLAG_BEAR",
+    "input": "30 pole + 30 consolidation bars, atr=1",
+    "expected": "FLAG_BEAR",
+    "actual": [],
+    "result": "FAIL",
+    "reason": "No matching candidate in this controlled example; not proof detector fails universally."
+  },
+  {
+    "name": "PENNANT_BEAR",
+    "input": "30 pole + 30 consolidation bars, atr=1",
+    "expected": "PENNANT_BEAR",
+    "actual": [
+      "PENNANT_BULL"
+    ],
+    "result": "FAIL",
+    "reason": "No matching candidate in this controlled example; not proof detector fails universally."
+  }
+]

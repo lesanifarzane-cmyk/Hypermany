@@ -1,0 +1,1422 @@
+{
+  "run": "DEEP_AUDIT_02_REAL_REPLAY",
+  "utc": "2026-11-11T20:40:06.065735+00:00",
+  "results": [
+    {
+      "case": "R1",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 100,
+      "rows": 100,
+      "input_sha256": "dccee2642a7eda907b9aa45d00b0dc06b3da9225dccfc28c360c7a3ecd6ca37d",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-05 16:00:00+00:00",
+                "price": 80200.0
+              },
+              {
+                "ts": "2026-09-06 20:00:00+00:00",
+                "price": 80559.99
+              },
+              {
+                "ts": "2026-09-19 12:00:00+00:00",
+                "price": 81951.0
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-16 16:00:00+00:00",
+                "price": 75064.82
+              },
+              {
+                "ts": "2026-09-20 00:00:00+00:00",
+                "price": 80126.04
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-11 12:00:00+00:00",
+                "price": 77732.25
+              },
+              {
+                "ts": "2026-09-14 20:00:00+00:00",
+                "price": 79600.0
+              },
+              {
+                "ts": "2026-09-19 12:00:00+00:00",
+                "price": 81951.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "BROADENING",
+        "x0": 41,
+        "x1": 99,
+        "upper_touches": [
+          41,
+          61,
+          89
+        ],
+        "lower_touches": [
+          23,
+          37,
+          66
+        ]
+      }
+    },
+    {
+      "case": "R1",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 150,
+      "rows": 150,
+      "input_sha256": "dccee2642a7eda907b9aa45d00b0dc06b3da9225dccfc28c360c7a3ecd6ca37d",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_DESCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-03 20:00:00+00:00",
+                "price": 82300.0
+              },
+              {
+                "ts": "2026-09-19 12:00:00+00:00",
+                "price": 81951.0
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-01 16:00:00+00:00",
+                "price": 76420.0
+              },
+              {
+                "ts": "2026-09-02 08:00:00+00:00",
+                "price": 76264.0
+              },
+              {
+                "ts": "2026-09-10 20:00:00+00:00",
+                "price": 76464.0
+              },
+              {
+                "ts": "2026-09-13 08:00:00+00:00",
+                "price": 76500.0
+              },
+              {
+                "ts": "2026-09-14 00:00:00+00:00",
+                "price": 76388.72
+              },
+              {
+                "ts": "2026-09-15 16:00:00+00:00",
+                "price": 76186.48
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-11 12:00:00+00:00",
+                "price": 77732.25
+              },
+              {
+                "ts": "2026-09-14 20:00:00+00:00",
+                "price": 79600.0
+              },
+              {
+                "ts": "2026-09-19 12:00:00+00:00",
+                "price": 81951.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "CHANNEL_DESCENDING",
+        "x0": 45,
+        "x1": 116,
+        "upper_touches": [
+          45,
+          139
+        ],
+        "lower_touches": [
+          8,
+          36,
+          116
+        ]
+      }
+    },
+    {
+      "case": "R1",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 200,
+      "rows": 200,
+      "input_sha256": "dccee2642a7eda907b9aa45d00b0dc06b3da9225dccfc28c360c7a3ecd6ca37d",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-03 20:00:00+00:00",
+                "price": 82300.0
+              },
+              {
+                "ts": "2026-09-19 12:00:00+00:00",
+                "price": 81951.0
+              }
+            ],
+            [
+              {
+                "ts": "2026-08-23 04:00:00+00:00",
+                "price": 75545.67
+              },
+              {
+                "ts": "2026-09-10 20:00:00+00:00",
+                "price": 76464.0
+              },
+              {
+                "ts": "2026-09-11 12:00:00+00:00",
+                "price": 76046.58
+              },
+              {
+                "ts": "2026-09-13 08:00:00+00:00",
+                "price": 76500.0
+              },
+              {
+                "ts": "2026-09-14 00:00:00+00:00",
+                "price": 76388.72
+              },
+              {
+                "ts": "2026-09-15 16:00:00+00:00",
+                "price": 76186.48
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-03 20:00:00+00:00",
+                "price": 82300.0
+              },
+              {
+                "ts": "2026-09-06 20:00:00+00:00",
+                "price": 80559.99
+              },
+              {
+                "ts": "2026-09-12 12:00:00+00:00",
+                "price": 77505.67
+              },
+              {
+                "ts": "2026-09-19 12:00:00+00:00",
+                "price": 81951.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "CHANNEL_DESCENDING",
+        "x0": 95,
+        "x1": 166,
+        "upper_touches": [
+          95,
+          189
+        ],
+        "lower_touches": [
+          58,
+          86,
+          166
+        ]
+      }
+    },
+    {
+      "case": "R2",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 100,
+      "rows": 100,
+      "input_sha256": "6a326884ee410308cbc1b2db4aba1cf4b68a1c34292b883aec2a99ec3bf1a231",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 20:00:00+00:00",
+                "price": 87395.67
+              },
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-10-02 12:00:00+00:00",
+                "price": 87220.0
+              },
+              {
+                "ts": "2026-10-05 00:00:00+00:00",
+                "price": 86999.11
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-28 12:00:00+00:00",
+                "price": 82563.0
+              },
+              {
+                "ts": "2026-09-29 16:00:00+00:00",
+                "price": 82900.0
+              },
+              {
+                "ts": "2026-10-02 16:00:00+00:00",
+                "price": 83888.0
+              },
+              {
+                "ts": "2026-10-05 16:00:00+00:00",
+                "price": 84972.01
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-09-27 12:00:00+00:00",
+                "price": 85159.03
+              },
+              {
+                "ts": "2026-09-29 12:00:00+00:00",
+                "price": 84563.99
+              },
+              {
+                "ts": "2026-09-30 12:00:00+00:00",
+                "price": 84134.43
+              },
+              {
+                "ts": "2026-10-05 12:00:00+00:00",
+                "price": 86725.12
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "TRIANGLE_ASCENDING",
+        "x0": 52,
+        "x1": 91,
+        "upper_touches": [
+          12,
+          20,
+          76,
+          91
+        ],
+        "lower_touches": [
+          52,
+          59,
+          69,
+          77,
+          95
+        ]
+      }
+    },
+    {
+      "case": "R2",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 150,
+      "rows": 150,
+      "input_sha256": "6a326884ee410308cbc1b2db4aba1cf4b68a1c34292b883aec2a99ec3bf1a231",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 20:00:00+00:00",
+                "price": 87395.67
+              },
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-10-02 12:00:00+00:00",
+                "price": 87220.0
+              },
+              {
+                "ts": "2026-10-05 00:00:00+00:00",
+                "price": 86999.11
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-20 00:00:00+00:00",
+                "price": 80126.04
+              },
+              {
+                "ts": "2026-09-28 12:00:00+00:00",
+                "price": 82563.0
+              },
+              {
+                "ts": "2026-09-29 16:00:00+00:00",
+                "price": 82900.0
+              },
+              {
+                "ts": "2026-10-01 08:00:00+00:00",
+                "price": 83186.0
+              },
+              {
+                "ts": "2026-10-02 16:00:00+00:00",
+                "price": 83888.0
+              },
+              {
+                "ts": "2026-10-05 16:00:00+00:00",
+                "price": 84972.01
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-09-27 12:00:00+00:00",
+                "price": 85159.03
+              },
+              {
+                "ts": "2026-09-29 12:00:00+00:00",
+                "price": 84563.99
+              },
+              {
+                "ts": "2026-09-30 12:00:00+00:00",
+                "price": 84134.43
+              },
+              {
+                "ts": "2026-10-05 12:00:00+00:00",
+                "price": 86725.12
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "RECTANGLE_BULL",
+        "x0": 62,
+        "x1": 149,
+        "upper_touches": [
+          62,
+          70,
+          126,
+          141
+        ],
+        "lower_touches": [
+          15,
+          25
+        ]
+      }
+    },
+    {
+      "case": "R2",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 200,
+      "rows": 200,
+      "input_sha256": "6a326884ee410308cbc1b2db4aba1cf4b68a1c34292b883aec2a99ec3bf1a231",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 20:00:00+00:00",
+                "price": 87395.67
+              },
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-10-02 12:00:00+00:00",
+                "price": 87220.0
+              },
+              {
+                "ts": "2026-10-05 00:00:00+00:00",
+                "price": 86999.11
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-20 00:00:00+00:00",
+                "price": 80126.04
+              },
+              {
+                "ts": "2026-09-28 12:00:00+00:00",
+                "price": 82563.0
+              },
+              {
+                "ts": "2026-09-29 16:00:00+00:00",
+                "price": 82900.0
+              },
+              {
+                "ts": "2026-10-01 08:00:00+00:00",
+                "price": 83186.0
+              },
+              {
+                "ts": "2026-10-02 16:00:00+00:00",
+                "price": 83888.0
+              },
+              {
+                "ts": "2026-10-05 16:00:00+00:00",
+                "price": 84972.01
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-09-27 12:00:00+00:00",
+                "price": 85159.03
+              },
+              {
+                "ts": "2026-09-29 12:00:00+00:00",
+                "price": 84563.99
+              },
+              {
+                "ts": "2026-09-30 12:00:00+00:00",
+                "price": 84134.43
+              },
+              {
+                "ts": "2026-10-05 12:00:00+00:00",
+                "price": 86725.12
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "CHANNEL_DESCENDING",
+        "x0": 120,
+        "x1": 199,
+        "upper_touches": [
+          112,
+          120,
+          176,
+          191
+        ],
+        "lower_touches": [
+          8,
+          32,
+          46,
+          75
+        ]
+      }
+    },
+    {
+      "case": "R4",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 100,
+      "rows": 100,
+      "input_sha256": "34f1539053066f7b44fc4434c9ff9a73c7df9c2e9745185478dc0467e07023bf",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 20:00:00+00:00",
+                "price": 87395.67
+              },
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-10-02 12:00:00+00:00",
+                "price": 87220.0
+              },
+              {
+                "ts": "2026-10-05 00:00:00+00:00",
+                "price": 86999.11
+              },
+              {
+                "ts": "2026-10-06 12:00:00+00:00",
+                "price": 86698.99
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-28 12:00:00+00:00",
+                "price": 82563.0
+              },
+              {
+                "ts": "2026-09-29 16:00:00+00:00",
+                "price": 82900.0
+              },
+              {
+                "ts": "2026-10-02 16:00:00+00:00",
+                "price": 83888.0
+              },
+              {
+                "ts": "2026-10-05 16:00:00+00:00",
+                "price": 84972.01
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-09-27 12:00:00+00:00",
+                "price": 85159.03
+              },
+              {
+                "ts": "2026-09-29 12:00:00+00:00",
+                "price": 84563.99
+              },
+              {
+                "ts": "2026-09-30 12:00:00+00:00",
+                "price": 84134.43
+              },
+              {
+                "ts": "2026-10-06 12:00:00+00:00",
+                "price": 86698.99
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "RECTANGLE_BEAR",
+        "x0": 21,
+        "x1": 63,
+        "upper_touches": [
+          6,
+          14,
+          70,
+          85,
+          94
+        ],
+        "lower_touches": [
+          21,
+          28,
+          46,
+          53,
+          63
+        ]
+      }
+    },
+    {
+      "case": "R4",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 150,
+      "rows": 150,
+      "input_sha256": "34f1539053066f7b44fc4434c9ff9a73c7df9c2e9745185478dc0467e07023bf",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 20:00:00+00:00",
+                "price": 87395.67
+              },
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-10-02 12:00:00+00:00",
+                "price": 87220.0
+              },
+              {
+                "ts": "2026-10-05 00:00:00+00:00",
+                "price": 86999.11
+              },
+              {
+                "ts": "2026-10-06 12:00:00+00:00",
+                "price": 86698.99
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-20 00:00:00+00:00",
+                "price": 80126.04
+              },
+              {
+                "ts": "2026-09-28 12:00:00+00:00",
+                "price": 82563.0
+              },
+              {
+                "ts": "2026-09-29 16:00:00+00:00",
+                "price": 82900.0
+              },
+              {
+                "ts": "2026-10-01 08:00:00+00:00",
+                "price": 83186.0
+              },
+              {
+                "ts": "2026-10-02 16:00:00+00:00",
+                "price": 83888.0
+              },
+              {
+                "ts": "2026-10-05 16:00:00+00:00",
+                "price": 84972.01
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "CHANNEL_DESCENDING",
+        "x0": 56,
+        "x1": 149,
+        "upper_touches": [
+          56,
+          64,
+          120,
+          135,
+          144
+        ],
+        "lower_touches": [
+          9,
+          19
+        ]
+      }
+    },
+    {
+      "case": "R4",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "4h",
+      "window": 200,
+      "rows": 200,
+      "input_sha256": "34f1539053066f7b44fc4434c9ff9a73c7df9c2e9745185478dc0467e07023bf",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_ASCENDING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 20:00:00+00:00",
+                "price": 87395.67
+              },
+              {
+                "ts": "2026-09-23 04:00:00+00:00",
+                "price": 87278.54
+              },
+              {
+                "ts": "2026-10-02 12:00:00+00:00",
+                "price": 87220.0
+              },
+              {
+                "ts": "2026-10-05 00:00:00+00:00",
+                "price": 86999.11
+              },
+              {
+                "ts": "2026-10-06 12:00:00+00:00",
+                "price": 86698.99
+              }
+            ],
+            [
+              {
+                "ts": "2026-09-20 00:00:00+00:00",
+                "price": 80126.04
+              },
+              {
+                "ts": "2026-09-28 12:00:00+00:00",
+                "price": 82563.0
+              },
+              {
+                "ts": "2026-09-29 16:00:00+00:00",
+                "price": 82900.0
+              },
+              {
+                "ts": "2026-10-01 08:00:00+00:00",
+                "price": 83186.0
+              },
+              {
+                "ts": "2026-10-02 16:00:00+00:00",
+                "price": 83888.0
+              },
+              {
+                "ts": "2026-10-05 16:00:00+00:00",
+                "price": 84972.01
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "CHANNEL_DESCENDING",
+        "x0": 106,
+        "x1": 199,
+        "upper_touches": [
+          106,
+          114,
+          170,
+          185,
+          194
+        ],
+        "lower_touches": [
+          26,
+          59,
+          69
+        ]
+      }
+    },
+    {
+      "case": "R5",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "1d",
+      "window": 100,
+      "rows": 100,
+      "input_sha256": "e88bc0ec06c10d6b168a3ffe1c4eb3b50c3074b91ceabdb4a19651ae73eb83db",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE",
+          "law_slug": "TRIANGLE",
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-02 00:00:00+00:00",
+                "price": 2356.41
+              },
+              {
+                "ts": "2026-09-15 00:00:00+00:00",
+                "price": 2358.88
+              },
+              {
+                "ts": "2026-10-08 00:00:00+00:00",
+                "price": 2406.11
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-08-01 00:00:00+00:00",
+                "price": 1822.06
+              },
+              {
+                "ts": "2026-10-15 00:00:00+00:00",
+                "price": 2318.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "BROADENING_WEDGE_ASC",
+        "x0": 51,
+        "x1": 99,
+        "upper_touches": [
+          45,
+          70
+        ],
+        "lower_touches": [
+          51,
+          64,
+          94
+        ]
+      }
+    },
+    {
+      "case": "R5",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "1d",
+      "window": 150,
+      "rows": 150,
+      "input_sha256": "e88bc0ec06c10d6b168a3ffe1c4eb3b50c3074b91ceabdb4a19651ae73eb83db",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRIANGLE_SYMMETRICAL",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-06-26 00:00:00+00:00",
+                "price": 1512.0
+              },
+              {
+                "ts": "2026-08-11 00:00:00+00:00",
+                "price": 1853.62
+              },
+              {
+                "ts": "2026-10-08 00:00:00+00:00",
+                "price": 2406.11
+              },
+              {
+                "ts": "2026-10-18 00:00:00+00:00",
+                "price": 2329.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-02 00:00:00+00:00",
+                "price": 2356.41
+              },
+              {
+                "ts": "2026-09-15 00:00:00+00:00",
+                "price": 2358.88
+              },
+              {
+                "ts": "2026-10-08 00:00:00+00:00",
+                "price": 2406.11
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "INV_HEAD_SHOULDERS",
+        "x0": 109,
+        "x1": 137,
+        "upper_touches": [
+          114
+        ],
+        "lower_touches": [
+          110
+        ]
+      }
+    },
+    {
+      "case": "R5",
+      "source": "Binance public spot monthly archive; prior run extracted closed OHLCV",
+      "timeframe": "1d",
+      "window": 200,
+      "rows": 173,
+      "input_sha256": "e88bc0ec06c10d6b168a3ffe1c4eb3b50c3074b91ceabdb4a19651ae73eb83db",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "WEDGE_RISING",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-05-21 00:00:00+00:00",
+                "price": 2157.5
+              },
+              {
+                "ts": "2026-08-21 00:00:00+00:00",
+                "price": 2546.78
+              },
+              {
+                "ts": "2026-08-27 00:00:00+00:00",
+                "price": 2566.53
+              },
+              {
+                "ts": "2026-09-11 00:00:00+00:00",
+                "price": 2665.99
+              },
+              {
+                "ts": "2026-10-02 00:00:00+00:00",
+                "price": 2777.33
+              }
+            ],
+            [
+              {
+                "ts": "2026-06-26 00:00:00+00:00",
+                "price": 1512.0
+              },
+              {
+                "ts": "2026-08-11 00:00:00+00:00",
+                "price": 1853.62
+              },
+              {
+                "ts": "2026-10-08 00:00:00+00:00",
+                "price": 2406.11
+              },
+              {
+                "ts": "2026-10-18 00:00:00+00:00",
+                "price": 2329.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "TRENDLINE",
+          "law_slug": null,
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-02 00:00:00+00:00",
+                "price": 2356.41
+              },
+              {
+                "ts": "2026-09-15 00:00:00+00:00",
+                "price": 2358.88
+              },
+              {
+                "ts": "2026-10-08 00:00:00+00:00",
+                "price": 2406.11
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        }
+      ],
+      "spot_best": {
+        "slug": "CHANNEL_ASCENDING",
+        "x0": 36,
+        "x1": 172,
+        "upper_touches": [
+          5,
+          143
+        ],
+        "lower_touches": [
+          36,
+          56
+        ]
+      }
+    },
+    {
+      "case": "R6",
+      "error": "ValueError('time data \"1970-01-20 11:38:24+00:00\" doesn\\'t match format \"%Y-%m-%d %H:%M:%S.%f%z\", at position 1. You might want to try:\\n    - passing `format` if your strings have a consistent format;\\n    - passing `format=\\'ISO8601\\'` if your strings are all ISO8601 but not necessarily in exactly the same format;\\n    - passing `format=\\'mixed\\'`, and the format will be inferred for each element individually. You might want to use `dayfirst` alongside this.')",
+      "traceback": "Traceback (most recent call last):\n  File \"/home/user/GPT 2/evidence/audit02_real_replay.py\", line 17, in <module>\n    for col in ['open','high','low','close','volume']:df[col]=pd.to_numeric(df[col]);df['timestamp']=pd.to_datetime(df['timestamp'],utc=True)\n                                                                                                     ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.13/site-packages/pandas/core/tools/datetimes.py\", line 1067, in to_datetime\n    values = convert_listlike(arg._values, format)\n  File \"/usr/local/lib/python3.13/site-packages/pandas/core/tools/datetimes.py\", line 433, in _convert_listlike_datetimes\n    return _array_strptime_with_fallback(arg, name, utc, format, exact, errors)\n  File \"/usr/local/lib/python3.13/site-packages/pandas/core/tools/datetimes.py\", line 467, in _array_strptime_with_fallback\n    result, tz_out = array_strptime(arg, fmt, exact=exact, errors=errors, utc=utc)\n                     ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"strptime.pyx\", line 501, in pandas._libs.tslibs.strptime.array_strptime\n  File \"strptime.pyx\", line 451, in pandas._libs.tslibs.strptime.array_strptime\n  File \"strptime.pyx\", line 583, in pandas._libs.tslibs.strptime._parse_with_format\nValueError: time data \"1970-01-20 11:38:24+00:00\" doesn't match format \"%Y-%m-%d %H:%M:%S.%f%z\", at position 1. You might want to try:\n    - passing `format` if your strings have a consistent format;\n    - passing `format='ISO8601'` if your strings are all ISO8601 but not necessarily in exactly the same format;\n    - passing `format='mixed'`, and the format will be inferred for each element individually. You might want to use `dayfirst` alongside this.\n"
+    },
+    {
+      "case": "R3",
+      "source": "OKX public BTC-USDT spot 1Wutc; excludes forming candle",
+      "timeframe": "1w",
+      "window": 100,
+      "rows": 100,
+      "input_sha256": "51eb2ab73d04a4a231c385c59a7355af0a9747d289b2acaebe2417e5293a1202",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRENDLINE",
+          "law_slug": "TRENDLINE",
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2025-10-06 00:00:00+00:00",
+                "price": 126200.0
+              },
+              {
+                "ts": "2026-05-04 00:00:00+00:00",
+                "price": 82842.0
+              },
+              {
+                "ts": "2026-07-20 00:00:00+00:00",
+                "price": 66955.0
+              },
+              {
+                "ts": "2026-08-31 00:00:00+00:00",
+                "price": 82285.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        },
+        {
+          "type": "FLAG_BEAR",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 00:00:00+00:00",
+                "price": 87399.0,
+                "index": 98
+              },
+              {
+                "ts": "2026-09-28 00:00:00+00:00",
+                "price": 87238.3,
+                "index": 99
+              }
+            ],
+            [
+              {
+                "ts": "2026-08-31 00:00:00+00:00",
+                "price": 76261.0,
+                "index": 95
+              },
+              {
+                "ts": "2026-09-07 00:00:00+00:00",
+                "price": 76001.0,
+                "index": 96
+              },
+              {
+                "ts": "2026-09-14 00:00:00+00:00",
+                "price": 74955.5,
+                "index": 97
+              }
+            ]
+          ]
+        }
+      ],
+      "spot_best": {
+        "slug": "DOUBLE_TOP",
+        "x0": 11,
+        "x1": 28,
+        "upper_touches": [
+          11,
+          28
+        ],
+        "lower_touches": [
+          22
+        ]
+      }
+    },
+    {
+      "case": "R3",
+      "source": "OKX public BTC-USDT spot 1Wutc; excludes forming candle",
+      "timeframe": "1w",
+      "window": 150,
+      "rows": 150,
+      "input_sha256": "51eb2ab73d04a4a231c385c59a7355af0a9747d289b2acaebe2417e5293a1202",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRENDLINE",
+          "law_slug": "TRENDLINE",
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2025-10-06 00:00:00+00:00",
+                "price": 126200.0
+              },
+              {
+                "ts": "2026-05-04 00:00:00+00:00",
+                "price": 82842.0
+              },
+              {
+                "ts": "2026-07-20 00:00:00+00:00",
+                "price": 66955.0
+              },
+              {
+                "ts": "2026-08-31 00:00:00+00:00",
+                "price": 82285.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        },
+        {
+          "type": "FLAG_BEAR",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 00:00:00+00:00",
+                "price": 87399.0,
+                "index": 148
+              },
+              {
+                "ts": "2026-09-28 00:00:00+00:00",
+                "price": 87238.3,
+                "index": 149
+              }
+            ],
+            [
+              {
+                "ts": "2026-08-31 00:00:00+00:00",
+                "price": 76261.0,
+                "index": 145
+              },
+              {
+                "ts": "2026-09-07 00:00:00+00:00",
+                "price": 76001.0,
+                "index": 146
+              },
+              {
+                "ts": "2026-09-14 00:00:00+00:00",
+                "price": 74955.5,
+                "index": 147
+              }
+            ]
+          ]
+        }
+      ],
+      "spot_best": {
+        "slug": "DOUBLE_TOP",
+        "x0": 61,
+        "x1": 78,
+        "upper_touches": [
+          61,
+          78
+        ],
+        "lower_touches": [
+          72
+        ]
+      }
+    },
+    {
+      "case": "R3",
+      "source": "OKX public BTC-USDT spot 1Wutc; excludes forming candle",
+      "timeframe": "1w",
+      "window": 200,
+      "rows": 199,
+      "input_sha256": "51eb2ab73d04a4a231c385c59a7355af0a9747d289b2acaebe2417e5293a1202",
+      "golden_status": "NOT VERIFIED: partial intrabar, viewport, market type and anchors unresolved",
+      "render_detector": [
+        {
+          "type": "TRENDLINE",
+          "law_slug": "TRENDLINE",
+          "lines": 1,
+          "anchors": [
+            [
+              {
+                "ts": "2025-10-06 00:00:00+00:00",
+                "price": 126200.0
+              },
+              {
+                "ts": "2026-05-04 00:00:00+00:00",
+                "price": 82842.0
+              },
+              {
+                "ts": "2026-07-20 00:00:00+00:00",
+                "price": 66955.0
+              },
+              {
+                "ts": "2026-08-31 00:00:00+00:00",
+                "price": 82285.0
+              }
+            ]
+          ]
+        },
+        {
+          "type": "RANGE",
+          "law_slug": "CHANNEL_FLAT",
+          "lines": 0,
+          "anchors": []
+        },
+        {
+          "type": "FLAG_BEAR",
+          "law_slug": null,
+          "lines": 2,
+          "anchors": [
+            [
+              {
+                "ts": "2026-09-21 00:00:00+00:00",
+                "price": 87399.0,
+                "index": 197
+              },
+              {
+                "ts": "2026-09-28 00:00:00+00:00",
+                "price": 87238.3,
+                "index": 198
+              }
+            ],
+            [
+              {
+                "ts": "2026-08-31 00:00:00+00:00",
+                "price": 76261.0,
+                "index": 194
+              },
+              {
+                "ts": "2026-09-07 00:00:00+00:00",
+                "price": 76001.0,
+                "index": 195
+              },
+              {
+                "ts": "2026-09-14 00:00:00+00:00",
+                "price": 74955.5,
+                "index": 196
+              }
+            ]
+          ]
+        }
+      ],
+      "spot_best": {
+        "slug": "INV_CUP_HANDLE",
+        "x0": 12,
+        "x1": 35,
+        "upper_touches": [
+          12,
+          35
+        ],
+        "lower_touches": [
+          30
+        ]
+      }
+    }
+  ]
+}

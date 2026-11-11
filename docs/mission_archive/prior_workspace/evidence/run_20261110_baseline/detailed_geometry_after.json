@@ -1,0 +1,630 @@
+[
+  {
+    "dataset": "BTC_USDT_Hour4.json",
+    "source_sha256": "92a22442df81f979efdbc50facac76304ab7f707c259000022696a55b6282dff",
+    "type": "TRENDLINE",
+    "atr": 1051.3714285714284,
+    "lines": [
+      {
+        "side": "LOW",
+        "x0": 185,
+        "x1": 299,
+        "last_pivot": 288,
+        "break_x": null,
+        "slope": -96.42500000000018,
+        "points": [
+          {
+            "index": 185,
+            "timestamp": "2026-10-22 16:00:00+00:00",
+            "price": 80899.6,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 205,
+            "timestamp": "2026-10-26 00:00:00+00:00",
+            "price": 79336.9,
+            "matches_wick": true,
+            "line_delta_atr": 0.34793,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 259,
+            "timestamp": "2026-11-04 00:00:00+00:00",
+            "price": 75694.5,
+            "matches_wick": true,
+            "line_delta_atr": 1.83603,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 270,
+            "timestamp": "2026-11-05 20:00:00+00:00",
+            "price": 75171.1,
+            "matches_wick": true,
+            "line_delta_atr": 2.34705,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 274,
+            "timestamp": "2026-11-06 12:00:00+00:00",
+            "price": 74846.0,
+            "matches_wick": true,
+            "line_delta_atr": 2.40469,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 288,
+            "timestamp": "2026-11-08 20:00:00+00:00",
+            "price": 73642.1,
+            "matches_wick": true,
+            "line_delta_atr": 2.54361,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 233,
+            "timestamp": "2026-10-30 16:00:00+00:00",
+            "price": 76271.2,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 2,
+        "body_crossings_to_last_anchor": [
+          196
+        ],
+        "body_crossings_after_last_anchor": []
+      }
+    ]
+  },
+  {
+    "dataset": "BTC_USDT_Hour4.json",
+    "source_sha256": "92a22442df81f979efdbc50facac76304ab7f707c259000022696a55b6282dff",
+    "type": "RANGE",
+    "atr": 1051.3714285714284,
+    "lines": []
+  },
+  {
+    "dataset": "BTC_USDT_Hour4.json",
+    "source_sha256": "92a22442df81f979efdbc50facac76304ab7f707c259000022696a55b6282dff",
+    "type": "FLAG_BULL",
+    "atr": 1051.3714285714284,
+    "lines": [
+      {
+        "side": "HIGH",
+        "x0": 274,
+        "x1": 299,
+        "last_pivot": 292,
+        "break_x": null,
+        "slope": -32.28367875647683,
+        "points": [
+          {
+            "index": 274,
+            "timestamp": "2026-11-06 12:00:00+00:00",
+            "price": 76350.9,
+            "matches_wick": true,
+            "line_delta_atr": 0.0477,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 275,
+            "timestamp": "2026-11-06 16:00:00+00:00",
+            "price": 76124.2,
+            "matches_wick": true,
+            "line_delta_atr": 0.13721,
+            "confirmed_fractal_2_2": false
+          },
+          {
+            "index": 276,
+            "timestamp": "2026-11-06 20:00:00+00:00",
+            "price": 76181.5,
+            "matches_wick": true,
+            "line_delta_atr": 0.05201,
+            "confirmed_fractal_2_2": false
+          },
+          {
+            "index": 279,
+            "timestamp": "2026-11-07 08:00:00+00:00",
+            "price": 76208.3,
+            "matches_wick": true,
+            "line_delta_atr": 0.0656,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 286,
+            "timestamp": "2026-11-08 12:00:00+00:00",
+            "price": 76168.0,
+            "matches_wick": true,
+            "line_delta_atr": 0.24221,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 292,
+            "timestamp": "2026-11-09 12:00:00+00:00",
+            "price": 75544.8,
+            "matches_wick": true,
+            "line_delta_atr": 0.1663,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 3,
+        "body_crossings_to_last_anchor": [
+          288
+        ],
+        "body_crossings_after_last_anchor": []
+      },
+      {
+        "side": "LOW",
+        "x0": 274,
+        "x1": 299,
+        "last_pivot": 299,
+        "break_x": null,
+        "slope": -151.3244532803176,
+        "points": [
+          {
+            "index": 282,
+            "timestamp": "2026-11-07 20:00:00+00:00",
+            "price": 75528.2,
+            "matches_wick": true,
+            "line_delta_atr": 0.37629,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 288,
+            "timestamp": "2026-11-08 20:00:00+00:00",
+            "price": 73642.1,
+            "matches_wick": true,
+            "line_delta_atr": 0.55406,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 291,
+            "timestamp": "2026-11-09 08:00:00+00:00",
+            "price": 73718.0,
+            "matches_wick": true,
+            "line_delta_atr": 0.05008,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 298,
+            "timestamp": "2026-11-10 12:00:00+00:00",
+            "price": 72814.8,
+            "matches_wick": true,
+            "line_delta_atr": 0.09836,
+            "confirmed_fractal_2_2": false
+          },
+          {
+            "index": 299,
+            "timestamp": "2026-11-10 16:00:00+00:00",
+            "price": 72696.2,
+            "matches_wick": true,
+            "line_delta_atr": 0.12949,
+            "confirmed_fractal_2_2": false
+          }
+        ],
+        "touches_within_0_1_atr": 2,
+        "body_crossings_to_last_anchor": [
+          290
+        ],
+        "body_crossings_after_last_anchor": []
+      }
+    ],
+    "law_classification": "NONE",
+    "pair_metrics": {}
+  },
+  {
+    "dataset": "GRT_USDT_Hour4.json",
+    "source_sha256": "2bbc8958cfc67c49b91ecf5106a8a9087ee0dd20517477ef293dc646b397be85",
+    "type": "CHANNEL_DESCENDING",
+    "atr": 0.0005278571428571432,
+    "lines": [
+      {
+        "side": "HIGH",
+        "x0": 173,
+        "x1": 299,
+        "last_pivot": 267,
+        "break_x": null,
+        "slope": -4.6382978723404246e-05,
+        "points": [
+          {
+            "index": 173,
+            "timestamp": "2026-10-20 16:00:00+00:00",
+            "price": 0.02516,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 180,
+            "timestamp": "2026-10-21 20:00:00+00:00",
+            "price": 0.02496,
+            "matches_wick": false,
+            "line_delta_atr": 0.2362,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 187,
+            "timestamp": "2026-10-23 00:00:00+00:00",
+            "price": 0.02458,
+            "matches_wick": true,
+            "line_delta_atr": 0.1314,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 227,
+            "timestamp": "2026-10-29 16:00:00+00:00",
+            "price": 0.02272,
+            "matches_wick": true,
+            "line_delta_atr": 0.12253,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 262,
+            "timestamp": "2026-11-04 12:00:00+00:00",
+            "price": 0.02105,
+            "matches_wick": true,
+            "line_delta_atr": 0.03426,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 267,
+            "timestamp": "2026-11-05 08:00:00+00:00",
+            "price": 0.0208,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 3,
+        "body_crossings_to_last_anchor": [
+          178,
+          181
+        ],
+        "body_crossings_after_last_anchor": []
+      },
+      {
+        "side": "LOW",
+        "x0": 254,
+        "x1": 299,
+        "last_pivot": 288,
+        "break_x": null,
+        "slope": -4.1724137931034455e-05,
+        "points": [
+          {
+            "index": 254,
+            "timestamp": "2026-11-03 04:00:00+00:00",
+            "price": 0.01916,
+            "matches_wick": true,
+            "line_delta_atr": 0.05945,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 259,
+            "timestamp": "2026-11-04 00:00:00+00:00",
+            "price": 0.01892,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 270,
+            "timestamp": "2026-11-05 20:00:00+00:00",
+            "price": 0.01864,
+            "matches_wick": true,
+            "line_delta_atr": 0.33904,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 288,
+            "timestamp": "2026-11-08 20:00:00+00:00",
+            "price": 0.01771,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 3,
+        "body_crossings_to_last_anchor": [],
+        "body_crossings_after_last_anchor": []
+      }
+    ],
+    "law_classification": "NONE",
+    "pair_metrics": {
+      "conv_rel": 1.001677182060615,
+      "rel_u": -0.09752072688231916,
+      "rel_l": -0.09815585960737638
+    }
+  },
+  {
+    "dataset": "GRT_USDT_Hour4.json",
+    "source_sha256": "2bbc8958cfc67c49b91ecf5106a8a9087ee0dd20517477ef293dc646b397be85",
+    "type": "TRENDLINE",
+    "atr": 0.0005278571428571432,
+    "lines": [
+      {
+        "side": "HIGH",
+        "x0": 222,
+        "x1": 299,
+        "last_pivot": 267,
+        "break_x": null,
+        "slope": -5.1333333333333325e-05,
+        "points": [
+          {
+            "index": 222,
+            "timestamp": "2026-10-28 20:00:00+00:00",
+            "price": 0.02311,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 227,
+            "timestamp": "2026-10-29 16:00:00+00:00",
+            "price": 0.02272,
+            "matches_wick": true,
+            "line_delta_atr": 0.25259,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 262,
+            "timestamp": "2026-11-04 12:00:00+00:00",
+            "price": 0.02105,
+            "matches_wick": true,
+            "line_delta_atr": 0.01263,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 267,
+            "timestamp": "2026-11-05 08:00:00+00:00",
+            "price": 0.0208,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 3,
+        "body_crossings_to_last_anchor": [],
+        "body_crossings_after_last_anchor": []
+      }
+    ]
+  },
+  {
+    "dataset": "GRT_USDT_Hour4.json",
+    "source_sha256": "2bbc8958cfc67c49b91ecf5106a8a9087ee0dd20517477ef293dc646b397be85",
+    "type": "RANGE",
+    "atr": 0.0005278571428571432,
+    "lines": []
+  },
+  {
+    "dataset": "DASH_USDT_Day1.json",
+    "source_sha256": "f00911b472990ac0d6baa0d8a162aa076f50f560fdf1fefedafc853e963b27c4",
+    "type": "TRENDLINE",
+    "atr": 3.865714285714286,
+    "lines": [
+      {
+        "side": "HIGH",
+        "x0": 137,
+        "x1": 299,
+        "last_pivot": 205,
+        "break_x": 217,
+        "slope": -0.13470588235294123,
+        "points": [
+          {
+            "index": 137,
+            "timestamp": "2026-06-01 00:00:00+00:00",
+            "price": 41.46,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 151,
+            "timestamp": "2026-06-15 00:00:00+00:00",
+            "price": 40.2,
+            "matches_wick": true,
+            "line_delta_atr": 0.16191,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 156,
+            "timestamp": "2026-06-20 00:00:00+00:00",
+            "price": 38.18,
+            "matches_wick": true,
+            "line_delta_atr": 0.1864,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 169,
+            "timestamp": "2026-07-03 00:00:00+00:00",
+            "price": 36.61,
+            "matches_wick": true,
+            "line_delta_atr": 0.13954,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 173,
+            "timestamp": "2026-07-07 00:00:00+00:00",
+            "price": 37.36,
+            "matches_wick": true,
+            "line_delta_atr": 0.19386,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 181,
+            "timestamp": "2026-07-15 00:00:00+00:00",
+            "price": 35.58,
+            "matches_wick": true,
+            "line_delta_atr": 0.01217,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 187,
+            "timestamp": "2026-07-21 00:00:00+00:00",
+            "price": 35.18,
+            "matches_wick": true,
+            "line_delta_atr": 0.11778,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 198,
+            "timestamp": "2026-08-01 00:00:00+00:00",
+            "price": 32.19,
+            "matches_wick": true,
+            "line_delta_atr": 0.27238,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 205,
+            "timestamp": "2026-08-08 00:00:00+00:00",
+            "price": 32.3,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 3,
+        "body_crossings_to_last_anchor": [
+          187,
+          188
+        ],
+        "body_crossings_after_last_anchor": [
+          216
+        ]
+      }
+    ]
+  },
+  {
+    "dataset": "DASH_USDT_Day1.json",
+    "source_sha256": "f00911b472990ac0d6baa0d8a162aa076f50f560fdf1fefedafc853e963b27c4",
+    "type": "TRENDLINE",
+    "atr": 3.865714285714286,
+    "lines": [
+      {
+        "side": "LOW",
+        "x0": 243,
+        "x1": 299,
+        "last_pivot": 294,
+        "break_x": null,
+        "slope": -0.09688888888888887,
+        "points": [
+          {
+            "index": 243,
+            "timestamp": "2026-09-15 00:00:00+00:00",
+            "price": 49.62,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 266,
+            "timestamp": "2026-10-08 00:00:00+00:00",
+            "price": 48.62,
+            "matches_wick": true,
+            "line_delta_atr": 0.31778,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 273,
+            "timestamp": "2026-10-15 00:00:00+00:00",
+            "price": 45.82,
+            "matches_wick": true,
+            "line_delta_atr": 0.23109,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 288,
+            "timestamp": "2026-10-30 00:00:00+00:00",
+            "price": 45.26,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 294,
+            "timestamp": "2026-11-05 00:00:00+00:00",
+            "price": 43.39,
+            "matches_wick": true,
+            "line_delta_atr": 0.33336,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 2,
+        "body_crossings_to_last_anchor": [
+          294
+        ],
+        "body_crossings_after_last_anchor": [
+          295,
+          299
+        ]
+      }
+    ]
+  },
+  {
+    "dataset": "DASH_USDT_Day1.json",
+    "source_sha256": "f00911b472990ac0d6baa0d8a162aa076f50f560fdf1fefedafc853e963b27c4",
+    "type": "TRENDLINE",
+    "atr": 3.865714285714286,
+    "lines": [
+      {
+        "side": "HIGH",
+        "x0": 254,
+        "x1": 299,
+        "last_pivot": 293,
+        "break_x": null,
+        "slope": -0.6071794871794872,
+        "points": [
+          {
+            "index": 254,
+            "timestamp": "2026-09-26 00:00:00+00:00",
+            "price": 73.64,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 281,
+            "timestamp": "2026-10-23 00:00:00+00:00",
+            "price": 55.93,
+            "matches_wick": true,
+            "line_delta_atr": 0.34047,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 285,
+            "timestamp": "2026-10-27 00:00:00+00:00",
+            "price": 55.87,
+            "matches_wick": true,
+            "line_delta_atr": 0.27228,
+            "confirmed_fractal_2_2": true
+          },
+          {
+            "index": 293,
+            "timestamp": "2026-11-04 00:00:00+00:00",
+            "price": 49.96,
+            "matches_wick": true,
+            "line_delta_atr": 0.0,
+            "confirmed_fractal_2_2": true
+          }
+        ],
+        "touches_within_0_1_atr": 2,
+        "body_crossings_to_last_anchor": [
+          285,
+          286,
+          287
+        ],
+        "body_crossings_after_last_anchor": [
+          298,
+          299
+        ]
+      }
+    ]
+  },
+  {
+    "dataset": "DASH_USDT_Day1.json",
+    "source_sha256": "f00911b472990ac0d6baa0d8a162aa076f50f560fdf1fefedafc853e963b27c4",
+    "type": "RANGE",
+    "atr": 3.865714285714286,
+    "lines": []
+  }
+]

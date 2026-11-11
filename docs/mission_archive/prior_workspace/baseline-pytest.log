@@ -1,0 +1,96 @@
+.........................................s.............................. [  4%]
+........................................................................ [  8%]
+........................................................................ [ 13%]
+........................................................................ [ 17%]
+........................................................................ [ 22%]
+........................................................................ [ 26%]
+........................................................................ [ 31%]
+......................F................................................. [ 35%]
+........................................................................ [ 40%]
+........................................................................ [ 44%]
+........................................................................ [ 49%]
+........................................................................ [ 53%]
+........................................................................ [ 57%]
+........................................................................ [ 62%]
+........................................................................ [ 66%]
+........................................................................ [ 71%]
+................
+=================================== FAILURES ===================================
+_______________ test_two_near_levels_do_not_stack_on_each_other ________________
+
+    def test_two_near_levels_do_not_stack_on_each_other():
+>       fig = _render()
+              ^^^^^^^^^
+
+tests/test_r99q33_axis_tags.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+confirmed = True
+
+    def _render(confirmed=True):
+        from analysis.models import SignalCandidate
+        from bot import messages_v7 as V
+        df = _frame()
+        ts = list(df["timestamp"])
+        m = lambda i: 1280.0 - 1.209 * i
+        line = {"side": "HIGH", "slope": -1.209, "intercept": 1280.0, "x0": 20, "x1": 96,
+                "points": [{"ts": str(ts[20]), "price": m(20)},
+                           {"ts": str(ts[96]), "price": m(96)}]}
+        cand = SignalCandidate(
+            signal_id="r99q33", symbol="ZECUSDT", style="x", setup_code="PINVAL",
+            setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
+            status="CONFIRMED" if confirmed else "WATCH",
+            entry_zone_bottom=1148.0, entry_zone_top=1152.0, planned_entry=1150.0,
+            sl=1099.0, tp1=1197.0, tp2=1220.0, rr_tp1=1.0, rr_tp2=2.0, bias="LONG",
+            trigger_timeframe="4h", market={"asset_class": "CRYPTO", "venue": "BYBIT"},
+            metadata={"market": "FUTURES", "engine": "SWING", "log_scale": True,
+                      "render_patterns": [{"type": "CHANNEL_DESCENDING",
+                                           "name_fa": "کانال نزولی", "lines": [line]}],
+                      "target_ladder": {"targets": [1151.65, 1174.68, 1197.72, 1220.75]},
+                      "public_code": "Z"})
+        figs = []
+        orig = Figure.savefig
+    
+        def _cap(self, *a, **k):
+            figs.append(self)
+            return orig(self, *a, **k)
+    
+        Figure.savefig = _cap
+        try:
+            png = V.generate_chart(df, cand, confirmed=confirmed)
+        finally:
+            Figure.savefig = orig
+        assert png and len(png) > 1000
+>       return figs[-1]
+               ^^^^^^^^
+E       IndexError: list index out of range
+
+tests/test_r99q33_axis_tags.py:68: IndexError
+------------------------------ Captured log call -------------------------------
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bybit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=301
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bybit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=301
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bybit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=301
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bytick.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=301
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bytick.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=301
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bytick.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=301
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='futures.ourbit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /api/v1/contract/detail
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bybit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=3
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bybit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=3
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bybit.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=3
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=2, connect=2, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bytick.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=3
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=1, connect=1, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bytick.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=3
+WARNING  urllib3.connectionpool:connectionpool.py:874 Retrying (Retry(total=0, connect=0, read=3, redirect=None, status=None)) after connection broken by 'NewConnectionError("HTTPSConnection(host='api.bytick.com', port=443): Failed to establish a new connection: network disabled for isolated baseline tests")': /v5/market/kline?category=linear&symbol=ZECUSDT&interval=240&limit=3
+=========================== short test summary info ============================
+FAILED tests/test_r99q33_axis_tags.py::test_two_near_levels_do_not_stack_on_each_other
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! KeyboardInterrupt !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+/home/user/work/viva-audit/venv/lib/python3.13/site-packages/urllib3/util/retry.py:383: KeyboardInterrupt
+(to show a full traceback on KeyboardInterrupt use --full-trace)
+1 failed, 1166 passed, 1 skipped, 2224 warnings in 620.52s (0:10:20)

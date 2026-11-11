@@ -1,0 +1,110 @@
+ docs/GPT_20261111T181230Z/HANDOFF_GPT_FA.md        |    38 +
+ docs/GPT_20261111T181230Z/SHA256SUMS.txt           |   109 +
+ .../archives/DEEP_AUDIT_01_EVIDENCE.zip            |   Bin 0 -> 225151 bytes
+ .../archives/crash_archive_20261110.zip            |   Bin 0 -> 21222 bytes
+ .../archives/pattern_mission_evidence.zip          |   Bin 0 -> 2351196 bytes
+ .../patches/MISSION_FINAL_DIFF.patch               | 24710 ++++++++++++
+ .../patches/complete_changes.diff                  |    95 +
+ .../file_0000000050448243892cf6d4eca6db95.jpg      |   Bin 0 -> 98918 bytes
+ .../file_000000007e408210849b9b3d6c6034e3.jpg      |   Bin 0 -> 93064 bytes
+ .../file_00000000901c8210bf2fedc6f0b971bd.png      |   Bin 0 -> 766723 bytes
+ .../file_00000000993082468cf4343d713461a6.jpg      |   Bin 0 -> 86691 bytes
+ .../file_00000000b6cc81f490997cbb7857839f.jpg      |   Bin 0 -> 98832 bytes
+ .../file_00000000b7a881f480b48fb0c5e748c9.jpg      |   Bin 0 -> 88290 bytes
+ .../file_00000000e64082109761ad708154caa6.jpg      |   Bin 0 -> 92219 bytes
+ .../reports/ACCEPTANCE_REPORT_20261110_FA.md       |    88 +
+ .../reports/CRASH_FORENSICS_20261110_FA.md         |    26 +
+ .../reports/DEEP_AUDIT_REPORT_FA.md                |   156 +
+ .../reports/ENGINEERING_STATUS_FA.md               |    69 +
+ .../reports/GOLDEN_REAL_DATA_ADDENDUM_FA.md        |    25 +
+ .../reports/PATTERN_17_CARDS_FA.md                 |   193 +
+ .../reports/R1_binance_closed.csv                  |   301 +
+ .../reports/R2_binance_closed.csv                  |   301 +
+ .../reports/R4_binance_closed.csv                  |   301 +
+ .../reports/R5_binance_closed.csv                  |   174 +
+ .../reports/R6_binance_closed.csv                  |   180 +
+ .../reports/RAILWAY_SUPPORT_DRAFT.md               |    23 +
+ .../reports/SANDBOX_RECOVERY_PLAN_FA.md            |    58 +
+ .../reports/STARTUP_TIMELINE_FORENSICS_FA.md       |    84 +
+ .../reports/UNIT_TEST_REPORT_FA.md                 |   259 +
+ .../reports/binance_archive_fetch.py               |    15 +
+ .../reports/binance_public/BTCUSDT-4h-2026-08.zip  |   Bin 0 -> 11659 bytes
+ .../reports/binance_public/BTCUSDT-4h-2026-09.zip  |   Bin 0 -> 11358 bytes
+ .../reports/binance_public/BTCUSDT-4h-2026-10.zip  |   Bin 0 -> 11730 bytes
+ .../reports/binance_public/ETHUSDT-1d-2026-05.zip  |   Bin 0 -> 2124 bytes
+ .../reports/binance_public/ETHUSDT-1d-2026-06.zip  |   Bin 0 -> 2065 bytes
+ .../reports/binance_public/ETHUSDT-1d-2026-07.zip  |   Bin 0 -> 2109 bytes
+ .../reports/binance_public/ETHUSDT-1d-2026-08.zip  |   Bin 0 -> 2121 bytes
+ .../reports/binance_public/ETHUSDT-1d-2026-09.zip  |   Bin 0 -> 2074 bytes
+ .../reports/binance_public/ETHUSDT-1d-2026-10.zip  |   Bin 0 -> 2148 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-05.zip |   Bin 0 -> 481 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-06.zip |   Bin 0 -> 418 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-07.zip |   Bin 0 -> 470 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-08.zip |   Bin 0 -> 411 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-09.zip |   Bin 0 -> 398 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-10.zip |   Bin 0 -> 464 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-11.zip |   Bin 0 -> 408 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2023-12.zip |   Bin 0 -> 408 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-01.zip |   Bin 0 -> 470 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-02.zip |   Bin 0 -> 414 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-03.zip |   Bin 0 -> 424 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-04.zip |   Bin 0 -> 484 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-05.zip |   Bin 0 -> 427 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-06.zip |   Bin 0 -> 425 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-07.zip |   Bin 0 -> 490 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-08.zip |   Bin 0 -> 420 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-09.zip |   Bin 0 -> 484 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-10.zip |   Bin 0 -> 423 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-11.zip |   Bin 0 -> 430 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2024-12.zip |   Bin 0 -> 491 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-01.zip |   Bin 0 -> 359 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-02.zip |   Bin 0 -> 361 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-03.zip |   Bin 0 -> 482 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-04.zip |   Bin 0 -> 422 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-05.zip |   Bin 0 -> 426 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-06.zip |   Bin 0 -> 488 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-07.zip |   Bin 0 -> 427 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-08.zip |   Bin 0 -> 420 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-09.zip |   Bin 0 -> 483 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-10.zip |   Bin 0 -> 419 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-11.zip |   Bin 0 -> 411 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2025-12.zip |   Bin 0 -> 471 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-01.zip |   Bin 0 -> 416 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-02.zip |   Bin 0 -> 416 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-03.zip |   Bin 0 -> 468 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-04.zip |   Bin 0 -> 412 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-05.zip |   Bin 0 -> 413 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-06.zip |   Bin 0 -> 472 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-07.zip |   Bin 0 -> 408 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-08.zip |   Bin 0 -> 471 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-09.zip |   Bin 0 -> 410 bytes
+ .../reports/binance_public/PEPEUSDT-1w-2026-10.zip |   Bin 0 -> 415 bytes
+ .../reports/binance_public/manifest.json           |   563 +
+ .../GPT_20261111T181230Z/reports/binance_replay.py |    28 +
+ .../reports/binance_replay_results_raw.txt         |   573 +
+ .../reports/binance_replay_stderr.txt              |     0
+ docs/GPT_20261111T181230Z/reports/build_cards.py   |    29 +
+ docs/GPT_20261111T181230Z/reports/build_index.py   |    18 +
+ .../reports/evidence_sha256.txt                    |    12 +
+ docs/GPT_20261111T181230Z/reports/image_sha256.txt |     7 +
+ .../reports/isolated_baseline.txt                  |     4 +
+ .../reports/make_test_report.py                    |     9 +
+ .../reports/okx_BTCUSDT_1Wutc_candidate.json       |     1 +
+ .../reports/okx_BTCUSDT_1Wutc_older.json           |     1 +
+ docs/GPT_20261111T181230Z/reports/okx_replay.py    |    18 +
+ .../reports/okx_replay_results.json                |   223 +
+ docs/GPT_20261111T181230Z/reports/probe_extra.py   |    25 +
+ .../reports/probe_extra_results.json               |    61 +
+ docs/GPT_20261111T181230Z/reports/probe_math.py    |    43 +
+ .../GPT_20261111T181230Z/reports/probe_patterns.py |    19 +
+ .../reports/probe_patterns_results.json            |    76 +
+ .../reports/probe_results.json                     |   215 +
+ .../GPT_20261111T181230Z/reports/repo_baseline.txt |    36 +
+ .../reports/repo_final_status.txt                  |     7 +
+ .../reports/static_call_inventory.json             | 38284 +++++++++++++++++++
+ .../VIVA_AGENT_HANDOFF_RULES_v1.3.0_2026-11-10.md  |   510 +
+ ...A_SIGNAL_RULES_CHECKLIST_v1.2.0_2026-11-09.json |   983 +
+ .../rules/VIVA_TEST_HANDOFF_v1.2.0_2026-11-09.md   |    72 +
+ docs/GPT_20261111T181230Z/rules/report (1).md      |   758 +
+ ...\247 \331\205\331\206\330\250\330\271 TMGM.txt" |   826 +
+ 109 files changed, 70606 insertions(+)
