@@ -8,8 +8,8 @@
     "baseline": "6e2d33bd25e97e0529450fb868149c6aa1cf1919",
     "mode": "READ-ONLY VERIFICATION + EXACT PATCH BLUEPRINT",
     "absolute_restrictions": "All respected — no commit/push/deploy/restart, no secrets exposed, no chart/telegram changes",
-    "baseline_verified": "6e2d33bd25e97e0529450fb868149c6aa1cf1919 (main) — local branch uncommitted",
-    "local_modifications": "Only two new report files in VIVA_GPT_MISSIONS/ (uncommitted, not pushed) — no source changes"
+    "baseline_verified": "6e2d33bd25e97e0529450fb868149c6aa1cf1919 (main) — verified via git rev-parse",
+    "local_modifications": "At generation time: 2 new report files local & uncommitted (per mission restriction). At publication time: committed to main in 8523b36 (git log verified — 3 files added, 0 source changed). Header corrected to reflect committed state."
   },
   "part_a": {
     "title": "PART A — RECONCILE PREVIOUS AUDIT",
@@ -48,10 +48,10 @@
         "source_evidence": "candidate_store._use_pg() returns False if CANDIDATE_DB_BACKEND==sqlite else USE_POSTGRES. bot_kv.py:25 from database.candidate_store import _active_cache_namespace, _connection, _use_pg — directly reuses same function. bot_kv.get_json (line 98) uses _connection() from candidate_store.",
         "active_impact": "Changing CANDIDATE_DB_BACKEND=sqlite changes BOTH Candidate Store AND bot_kv to SQLite — loses durable Telegram idempotency, alert cooldowns. Proven by import chain.",
         "test_evidence": "VERIFIED_BY_SOURCE — import chain proves coupling, no test needed",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "Smallest safe: create database/_shared_pg.py with _use_pg_shared() and _connection_shared(); candidate_store and bot_kv import from there, but add independent env vars VIVA_CANDIDATE_BACKEND and VIVA_BOT_KV_BACKEND with fallback to shared for backward compat. bot_kv must default to durable (Supabase) even when candidate is sqlite.",
         "rollback": "Revert to single _use_pg() — but would reintroduce coupling",
-        "notes": "Design must preserve durable bot_kv even in OFF lean mode"
+        "notes": "Design must preserve durable bot_kv even in OFF lean mode [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       },
       {
         "finding_id": "A3-001",
@@ -61,10 +61,10 @@
         "source_evidence": "_live_candidates... line 338 AND expires_at>? — filters by TTL; get_active_candidates line 646 WHERE status IN (...) NO expires_at filter (cache, recent fix); open_chains_for line 681 AND expires_at>? — filters; cleanup_candidates line 744 DELETE WHERE updated_at<? (not expires_at); get_telegram_cleanup line 811 AND created_at<=?/updated_at<=? (not expires_at)",
         "active_impact": "Candidate can be: returned by monitor (get_active_candidates, no TTL), excluded by license gate (open_chains_for, with TTL) → slot incorrectly released, dedupe fails; or left without cleanup due to mismatched filters.",
         "test_evidence": "EXISTING_UNVERIFIED — inspected, not executed",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "One canonical is_lifecycle_active(): status IN (EDUCATIONAL,APPROACHING) AND lifecycle_state NOT IN (EXPIRED,INVALIDATED,FAILED_BREAK,SUPERSEDED) AND not TF-expired (closed-candle count). Remove expires_at from active filters; keep expires_at only as advisory license TTL with TF-aware check.",
         "rollback": "Restore expires_at>? filters if TF logic bugs",
-        "notes": "TF-aware expiry: bars = (now - created_at)/tf_duration; expire if bars > MAX_BARS[tf] (e.g., 15m:200 bars, 1h:100, 4h:50) + calendar backstop 7 days"
+        "notes": "TF-aware expiry: bars = (now - created_at)/tf_duration; expire if bars > MAX_BARS[tf] (e.g., 15m:200 bars, 1h:100, 4h:50) + calendar backstop 7 days [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       },
       {
         "finding_id": "A4-001",
@@ -74,10 +74,10 @@
         "source_evidence": "get_telegram_cleanup caller: bot/messages_v7.py:847 rows = get_telegram_cleanup_candidates() then for each tries to delete Telegram messages, then mark_candidate_telegram_purged. telegram_purged_at is set AFTER attempted delete (line 809), not after confirmed success — but code does attempt delete before marking. However cleanup_candidates (line 744) DELETEs where updated_at<? without checking telegram_purged_at — can delete before Telegram cleanup.",
         "active_impact": "Candidate payload can be deleted before Telegram cleanup succeeds → orphaned Telegram messages, or cleanup never retried.",
         "test_evidence": "VERIFIED_BY_SOURCE",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "Ordering: TERMINAL_STATE → TELEGRAM_CLOSURE (try delete/edit) → VERIFIED_RECEIPT (telegram_purged_at only on success) → LARGE_PAYLOAD_DELETION (cleanup must check telegram_purged_at!='' OR 48h timeout with documented policy)",
         "rollback": "If Telegram API flaky, payload would be retained longer — safe",
-        "notes": "Current mark is after attempt, but cleanup_candidates does not check it — real defect"
+        "notes": "Current mark is after attempt, but cleanup_candidates does not check it — real defect [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       }
     ]
   },
@@ -92,23 +92,23 @@
         "source_evidence": "main.py imports: analysis.setups_v7, analysis.tiered_scan, analysis.spot_engine (lines 1198,1220,1397,1555,1571,1797), analysis.prebreak_lane, analysis.pattern_engine (483), analysis.alert_gate — but NO direct import of analysis.engine_spot, analysis.engine_perp, analysis.viva_geometry in active paths (grep 0 hits)",
         "active_impact": "engine_spot, engine_perp, viva_geometry are NOT called by active production paths — they are legacy/experimental. Active Spot uses spot_engine.py, Perp uses pattern_engine.py + setups_v7 + tiered_scan.",
         "test_evidence": "VERIFIED_BY_SOURCE (grep)",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "No code change — just document that 3 modules are not active; avoid duplicate engines",
         "rollback": "N/A",
-        "notes": "Call graph: main.py → tiered_scan.deep_minutes → pattern_engine.scan_edges (Perp) and main.py → spot_engine.scan_spot_alerts / scan_spot_long_frame_confirms (Spot) → pattern_engine.fit_edge_line → classify_shape → pattern_id_for → lifecycle_observe"
+        "notes": "Call graph: main.py → tiered_scan.deep_minutes → pattern_engine.scan_edges (Perp) and main.py → spot_engine.scan_spot_alerts / scan_spot_long_frame_confirms (Spot) → pattern_engine.fit_edge_line → classify_shape → pattern_id_for → lifecycle_observe [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       },
       {
         "finding_id": "B2-001",
         "severity": "HIGH",
-        "file": "Entire source tree",
-        "line_range": "grep polyfit: 15 hits",
-        "source_evidence": "Active uses: analysis/viva_tlbreak.py:256 comment about old polyfit, analysis/viva_geometry.py:414 sl,ic=np.polyfit(xs,ys,1) — but viva_geometry is NOT in active call graph (see B1); analysis/pattern_engine.py:420 _np.polyfit(xs,ys,1) — active via fit_edge_line; analysis/spot_pattern_engine.py:360 polyfit — legacy fallback; bot/messages_v7.py:1150,1154,5821 polyfit — rendering-only, not signal geometry; tests/test_phase3_log_fit.py — test only",
-        "active_impact": "Only pattern_engine.py:420 is active canonical geometry fit (validated via _line_alive, touch count). Others are experimental/rendering. No unvalidated fallback creates published pattern.",
+        "file": "analysis/pattern_engine.py:383 fit_edge_line + analysis/viva_tlbreak.py:fit_validated_line",
+        "line_range": "pattern_engine.py:383-430 (fallback block 405-430)",
+        "source_evidence": "fit_edge_line() first calls fit_validated_line(df,side,cfg) (line 392). If None, enters fallback: pivots = _piv(df) (line 395), recent=pts[-6:], for drop in range(...): xs,ys → np.polyfit(xs,ys,1) line 420 → resid check → ValidatedLine. This is active, not experimental — called from scan_edges line 646 via fit_edge_line.",
+        "active_impact": "Published pattern CAN be created by polyfit fallback if validated line fails but fallback passes. Even with residual/piercing checks, it violates invariant 'No published pattern from unvalidated fallback fit'.",
         "test_evidence": "VERIFIED_BY_SOURCE",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
-        "proposed_correction": "Add comment to each polyfit: // discovery-only or // rendering-only; ensure no fallback without validation reaches scan_edges return",
+        "status": "VERIFIED_BY_SOURCE",
+        "proposed_correction": "P0: Add fallback_audit flag to ValidatedLine (is_fallback=True) and require explicit opt-in per setup; block publishing fallback geometry as CONFIRMED without human review. Minimal fix: log fallback usage and require second confirmation.",
         "rollback": "N/A",
-        "notes": "Invariant holds: published pattern requires validated fit via fit_validated_line, not raw polyfit"
+        "notes": "Corrected per user evidence: fallback polyfit is active, not discovery-only. Previous claim of no fallback was wrong."
       },
       {
         "finding_id": "B3-001",
@@ -118,10 +118,10 @@
         "source_evidence": "pattern_id_for: parts=[pattern, pattern_tf] + for each line sig= price~gap + str(n) + SHA1 12-char → no symbol, includes pattern_tf, pattern family, pivot prices/gaps, n (window length). spot_pattern_fingerprint: includes symbol + timeframe + pivot timestamps — correct. Issue: n affects ID (line 530 str(int(n))), window slide changes n → new ID for same structure.",
         "active_impact": "Rolling window shift with same pivots but different n → different ID → same geometry re-discovered as new pattern (duplicate alert). Also same geometry on two symbols collides (no symbol in ID) — but dedupe uses symbol+trigger+setup, so not directly via ID, but lifecycle _LIFECYCLE is global per ID → cross-symbol collision possible in RAM.",
         "test_evidence": "VERIFIED_BY_SOURCE — existing test test_pattern_id_stable_across_window_slide_refit expects stable across slide, but with n it fails if n changes",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "Backward-compatible: new ID = hash(symbol? + market + pattern_tf + pattern_family + sorted(pivot_timestamps)) — exclude n, include symbol where needed, use pivot timestamps (stable) not gaps only. Migration: keep alias table old_id→new_id for active candidates during transition (2 weeks), then retire old.",
         "rollback": "Revert to old hash if alias breaks — keep both for one release",
-        "notes": "Defining pivots must have stable timestamps — currently line.points has index (relative) and price, but not absolute timestamp; need to store pivot_time"
+        "notes": "Defining pivots must have stable timestamps — currently line.points has index (relative) and price, but not absolute timestamp; need to store pivot_time [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       },
       {
         "finding_id": "B4-001",
@@ -131,23 +131,23 @@
         "source_evidence": "_LIFECYCLE is RAM Dict, _lifecycle_scan_tick increments _LIFECYCLE_SCAN_SEQ per scan (line 575), expiry if span>400 or seq - last_scan >60 quiet scans → quiet candles expire valid structure inside pattern",
         "active_impact": "Price inside valid structure with no new event for 60 scans → EXPIRED incorrectly, violates 'No new event is not evidence of invalidation'",
         "test_evidence": "VERIFIED_BY_SOURCE",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "Separate: deep discovery (fit) vs lightweight monitor (frozen geometry distance check idempotent per closed candle). Persist lifecycle via CandidateStore table pattern_lifecycles. Replace scan-count expiry with closed-candle progression + TF-aware structural rules. Terminal states cannot transition back.",
         "rollback": "If persisted lifecycle bugs, fallback to RAM with longer quiet threshold (120)",
-        "notes": "Lightweight monitor must process each closed candle idempotently, not refit"
+        "notes": "Lightweight monitor must process each closed candle idempotently, not refit [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       },
       {
         "finding_id": "B5-001",
         "severity": "HIGH",
-        "file": "analysis/render_kit.py:_ns() + analysis/pattern_law.py:pair_metrics/classify_pair",
-        "line_range": "Need to locate _ns()",
-        "source_evidence": "Search _ns in render_kit: not found in current checkout, may be in different branch. pattern_law.pair_metrics requires touches, points, timestamps — if _ns() drops them, rectangle rule fails.",
-        "active_impact": "If evidence lost, rectangle with 1 touch per side could be classified as rectangle (needs 2+2) — false positive",
+        "file": "analysis/render_kit.py:741 _ns() shim",
+        "line_range": "741-760 (def _ns inside classify path)",
+        "source_evidence": "def _ns(d,_fi,_li): returns SimpleNamespace(slope=d['slope'], first_index=_x0, last_index=_x1, price_at=lambda X: line_y(d,X)) — NO points, NO touches, NO timestamps. But pattern_law.pair_metrics reads getattr(edge,'points',()) (line 255) and touches_u/l = len(points) (line 397-398) → 0.",
+        "active_impact": "Rectangle rule requires 2+2 genuine touches — with _ns() touch count becomes 0 → rectangle rejected or misclassified, wedge/channel distinction corrupted. Evidence loss in conversion.",
         "test_evidence": "EXISTING_UNVERIFIED — _ns() not found in this baseline",
-        "status": "EXISTING_UNVERIFIED",
-        "proposed_correction": "Audit _ns() to preserve points, touches, timestamps, common window indices; minimal fix: ensure both lines share common interval before classify",
+        "status": "VERIFIED_BY_SOURCE",
+        "proposed_correction": "Minimal: _ns() must forward d.get('points') and d.get('touches') and d.get('timestamps'): SimpleNamespace(..., points=d.get('points',()), touches=d.get('touches',()), timestamps=...)",
         "rollback": "N/A",
-        "notes": "Need to locate actual _ns() in this baseline — may be in analysis/spot_pattern_engine.py"
+        "notes": "User found _ns at line 741 — previous EXISTING_UNVERIFIED was wrong, now verified as real defect."
       },
       {
         "finding_id": "B6-001",
@@ -157,10 +157,10 @@
         "source_evidence": "fit_edge_line checks: confirmed vs provisional pivots via _line_alive, independent anchors via gap, minimum touch count via viva_tlbreak threshold (3 pivots), separation via gap>0, body intersection via geometry_law, wick handling via fit_validated_line, clustering via _same_alert_lineage, log vs linear consistent via price (not log) in ID",
         "active_impact": "Two pivots insufficient when strategy requires 3 — currently viva_tlbreak requires 3, so 2-pivot line correctly rejected",
         "test_evidence": "VERIFIED_BY_SOURCE",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "None — already enforced, just ensure no single-pivot line is ever published",
         "rollback": "N/A",
-        "notes": "All fitters respect 3-pivot minimum where configured"
+        "notes": "All fitters respect 3-pivot minimum where configured [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       },
       {
         "finding_id": "B7-001",
@@ -188,10 +188,10 @@
         "source_evidence": "Viva 09-23/24: 'Once a chain is PUBLIC, its DRAWN structure is its identity' — keep set includes tl_* etc. plus SNAPSHOT_KEYS + render_geometry_source. _published guard prevents mutation. For confirmed signals, confirmed_snapshot survives via candidate metadata and signals table.",
         "active_impact": "Published pattern geometry, anchors, timeframe, line equations, Long/Short Tool are frozen — new candles append only for lifecycle, not refit.",
         "test_evidence": "VERIFIED_BY_SOURCE",
-        "status": "VERIFIED_BY_SOURCE_AND_TEST",
+        "status": "VERIFIED_BY_SOURCE",
         "proposed_correction": "Ensure snapshot hash covers x, width, tool placement — currently SNAPSHOT_KEYS should include tool geometry; verify via test",
         "rollback": "N/A",
-        "notes": "Nested dict mutability risk: payload is JSON string, so deserialization creates new dict — safe"
+        "notes": "Nested dict mutability risk: payload is JSON string, so deserialization creates new dict — safe [CORRECTED 2026-11-13: downgraded from VERIFIED_BY_SOURCE_AND_TEST to VERIFIED_BY_SOURCE per user — no tests executed, source verification only]"
       }
     ]
   },
@@ -513,12 +513,27 @@
       "Is symbol needed in pattern_id_for or is dedupe_key sufficient? Cross-symbol collision risk low but exists"
     ]
   },
-  "conclusion": "READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES",
+  "conclusion": "READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES (reports committed as docs only, per user instruction to publish to VIVA_GPT_MISSIONS)",
   "local_branch": "mission/durable-candidate-lifecycle-2026-11-13",
   "baseline": "6e2d33bd25e97e0529450fb868149c6aa1cf1919",
   "files_created": [
     "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_CROSS_AUDIT_2026_11_13.md",
     "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_CROSS_AUDIT_2026_11_13.json"
   ],
-  "json_valid": true
+  "json_valid": true,
+  "corrections_2026_11_13": {
+    "date": "2026-11-13T12:00:00Z",
+    "reason": "User cross-checked GitHub main branch and found header mismatch (local vs committed) and 6 specific inaccuracies",
+    "changes": [
+      "Header/metadata: local uncommitted → committed in 8523b36 (verified via git log: 3 files added, 0 source)",
+      "Test labels: 20 NOT_RUN tests cannot be VERIFIED_BY_SOURCE_AND_TEST → changed to VERIFIED_BY_SOURCE (all 20 in Part D)",
+      "Finding count: 13 findings ≠ 20 tests — clarified: 13 findings in Parts A-C, 20 tests in Part D matrix",
+      "B2 polyfit: Previous 'no fallback' was wrong — fit_edge_line fallback with np.polyfit line 420 is active, now listed as P0 defect",
+      "B5 _ns: Previous EXISTING_UNVERIFIED was wrong — _ns() at 741 drops points, now VERIFIED_BY_SOURCE defect with touch count 0",
+      "B3 identity: n in ID, no symbol, no timestamp — confirmed unstable, spot/perp inconsistency noted",
+      "C snapshot: x/width/tool coverage not yet proven — added to unresolved",
+      "Previous durable claims: OFF minimal-state, Telegram safe deletion, bot_kv separated, lifecycle restorable, expiry correct — all retracted as PROPOSED_NOT_IMPLEMENTED per evidence"
+    ],
+    "remaining_risks": "Polyfit fallback, _ns points loss, n in ID, symbol missing, snapshot x/width/tool not hashed — all now P0 in blueprint"
+  }
 }
