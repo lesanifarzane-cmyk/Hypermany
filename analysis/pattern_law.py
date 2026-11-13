@@ -513,45 +513,24 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
                  "touches_u": m.get("touches_u"), "touches_l": m.get("touches_l"),
                  "entry_side": m.get("entry_side"), "apex": apx})
 
-    # ① FLAG / PENNANT — a flag is a SHORT, TIGHT pause after a genuine
-    # DISPLACEMENT pole, and the pause must lean AGAINST the pole.
-    #
-    # Viva 10-19 («پرچم کانال می‌کشه می‌گه فلگ»): the old gate accepted any
-    # window up to 27 bars whose drifts were merely < +2%, with NO direction
-    # test and NO displacement test — so an ordinary ascending channel that
-    # happened to follow a 3% rise was published as a bull flag. Brooks: a
-    # consolidation that keeps rising WITH the trend is a channel, not a flag;
-    # the flag's pause must slope back against the impulse (or be dead flat).
-    # Three hard conditions now, all recorded in `why`:
-    #   a) the pause is brief  — span <= min(24, max(10, 10% of the window))
-    #   b) the pause is tight  — height <= 35% of the pole
-    #   c) the pause leans    — bull flag needs rl<0 or a dead-flat box;
-    #                           bear flag needs ru>0 or a dead-flat box
+    # ① FLAG / PENNANT — triangular pole-and-pause continuation is excluded.
+    # Rectangular and channel-like pauses are NOT named as flags: they continue
+    # through the normal Rectangle/Channel geometry gates below.
     pole = float(m.get("pole_rel") or 0.0)
     pole_atr = float(m.get("pole_atr") or 0.0)
     pole_min = max(0.03, 1.2 * height_rel)
-    # a pause longer than 24 bars is a consolidation/channel on every TF
     flag_span_max = 24
     if abs(pole) >= pole_min and span <= flag_span_max:
         short_enough = height_rel <= max(0.02, 0.35 * abs(pole))
-        # the pole must be an actual leg, not a slow grind: its net move has
-        # to exceed the average bar range it travelled over.
         displaced = pole_atr >= 1.0
         dead_flat = flat_u and flat_l
-        if short_enough and displaced:
-            if pole > 0 and (rl < 0 or dead_flat):
-                _why(meta, f"flag: pole {pole:+.2%} up (disp {pole_atr:.1f}), "
-                           f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BULL" if conv <= 0.95 else "FLAG_BULL"
-            if pole < 0 and (ru > 0 or dead_flat):
-                _why(meta, f"flag: pole {pole:+.2%} down (disp {pole_atr:.1f}), "
-                           f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BEAR" if conv <= 0.95 else "FLAG_BEAR"
-            _why(meta, f"pole {pole:+.2%} but the pause runs WITH the trend "
-                       f"(ru {ru:+.2%}, rl {rl:+.2%}) -> channel, not a flag")
-        elif not displaced:
-            _why(meta, f"pole {pole:+.2%} is a grind (disp {pole_atr:.1f}) -> not a flag")
-
+        counter_pause = ((pole > 0 and (rl < 0 or dead_flat))
+                         or (pole < 0 and (ru > 0 or dead_flat)))
+        if short_enough and displaced and counter_pause and conv <= 0.95:
+            _why(meta, "pennant: converging triangular flag is explicitly excluded")
+            return "NONE"
+        if short_enough and displaced and counter_pause:
+            _why(meta, "flag-like pause: classify only by Rectangle/Channel geometry")
     # ② BOX / RECTANGLE — both edges horizontal, SAME drift direction (a flat
     # top with a drifting bottom is not a box), and both tested twice
     if flat_u and flat_l and (ru > 0) == (rl > 0):
@@ -691,8 +670,8 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
         _why(meta, "two truly horizontal edges -> flat band")
         return "CHANNEL_FLAT"
     if ru != 0 or rl != 0:
-        _why(meta, "no family matched -> generic TRIANGLE bucket")
-        return "TRIANGLE"
+        _why(meta, "no approved family matched -> reject ambiguous geometry")
+        return "NONE"
     _why(meta, "no family matched -> NONE")
     return "NONE"
 
