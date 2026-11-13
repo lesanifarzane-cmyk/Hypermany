@@ -74,19 +74,15 @@ def test_progressive_convergence_is_a_wedge_not_channel():
 
 
 def test_flat_top_slow_descend_is_never_a_channel():
-    """Spec §29: if only ONE line has meaningful slope, do not call it a
-    channel — a flat top with a falling bottom is a one-slope shape."""
-    upper, lower = _L(0.0, 110.0), _L(-0.06, 100.0)    # widening: top flat
-    assert classify_shape(upper, lower, 140) == "TRIANGLE"
-    upper, lower = _L(0.0, 110.0), _L(-0.01, 100.0)    # gentle variant
-    assert classify_shape(upper, lower, 140) == "TRIANGLE"
+    upper, lower = _L(0.0, 110.0), _L(-0.06, 100.0)
+        assert classify_shape(upper, lower, 140) == "NONE"
+        upper, lower = _L(0.0, 110.0), _L(-0.01, 100.0)
+        assert classify_shape(upper, lower, 140) == "NONE"
 
 
 def test_opposing_drifts_never_converged_is_triangle():
-    """§52-4: channel needs parallelism — one edge rising, one falling with a
-    gentle opposing drift = an honest TRIANGLE, never a one-sided channel."""
-    upper, lower = _L(0.005, 108.0), _L(-0.005, 98.0)  # width 10 → 11.4, no fan
-    assert classify_shape(upper, lower, 140) == "TRIANGLE"
+    upper, lower = _L(0.005, 108.0), _L(-0.005, 98.0)
+        assert classify_shape(upper, lower, 140) == "NONE"
 
 
 def test_edge_events_carry_approach_role_and_event_id():

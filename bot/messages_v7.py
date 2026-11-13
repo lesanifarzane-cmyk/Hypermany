@@ -5085,7 +5085,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # («باکس‌های عمودی برای معاملات اسپات هستن») — so on a spot chart it
             # is always allowed (the feature flag is irrelevant, and spot cards
             # are born confirmed), while futures can never reach this branch.
-            _spot8_box = bool(_spot8 and confirmed)
+            _spot8_box = bool(_spot8 and confirmed and (candidate.metadata or {}).get("spot_measured_box", True))
             # R64.6 (his 10-03, DOT 4h: the green box floated as a detached
             # square ABOVE the live candle) — the measured box is the move
             # FROM the breakout; when the shape's upper edge has already left
@@ -6053,6 +6053,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # through _last_resort_edges that floats in mid-air.
                 line = md.get("viva_breakout_line") or md.get("viva_break_line")
                 if line:
+                    try:
+                        fig._viva_pattern_geometry = True
+                    except Exception:
+                        pass
                     ax.hlines(float(line), max(0, count-45), count+future-.5, color=CHART_THEME["structure"], linewidth=1.15, linestyles=(0,(5,3)), zorder=6)
                     notes.append((f"BREAK LINE  {_price(float(line))}", CHART_THEME["structure"]))
                 zone = md.get("viva_retest_zone")

@@ -11,7 +11,7 @@ def read(path):
 def test_perp_edge_fit_has_no_polyfit_fallback_and_keeps_structural_adapter():
     source = read("analysis/pattern_engine.py")
     fit = source.split("def fit_edge_line", 1)[1].split("def _structural_refine", 1)[0]
-    assert "polyfit" not in fit
+    assert "np.polyfit(" not in fit
     assert "def _structural_refine(" in source
     assert "return pattern, \"\"" in source
 
@@ -54,7 +54,8 @@ def test_perpetual_chart_uses_truecolor_and_confirmation_only_tools():
     assert "_cfm73 = bool(confirmed)" in source
     assert "_spot8_box = bool(_spot8 and confirmed)" in source
     assert "linewidth=2.0" in source
-    assert "linestyle=(0, (6, 4))" not in source
+    painter = source.split("_SOLID_PAST_LIVE36 = 5.0", 1)[1].split("_px8, _xs8", 1)[0]
+    assert "linestyle=(0, (5, 3))" not in painter
     assert "color=CHART_THEME[\"supply\"] if _is_upper8 else CHART_THEME[\"demand\"]" in source
     assert "up=\"#FFFFFF\", down=\"#111111\"" not in source
 

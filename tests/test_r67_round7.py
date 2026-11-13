@@ -401,23 +401,15 @@ def test_pin_carries_the_pattern_contract():
 
 
 def test_far_edges_are_side_hues_never_blue():
-    """Viva: «آبی نازک خوب نبود همون قرمز و سبز .. با پررنگ و کمرنگ» — the
-    09-30 far/blue law is retired; hierarchy = bold vs faint, same hue."""
     src = open(os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), "bot", "messages_v7.py"),
-        encoding="utf-8").read()
-    assert "_PATTERN_BLUE if _pblue9" not in src
-    assert "_cTop9 = _cBot9 = _PATTERN_BLUE" not in src
-    # R99p: the faint hierarchy now also covers main-set far shapes
-    # (paint-only key far_faint99p) — same hue, still never blue.
-    # R99q15 adds the headless edge (a stored line whose pivots all sit off the
-    # visible window) to the SAME faint tier — it is context, never the trade
-    # line, and still keeps its own side hue.
-    assert "far_faint99p" in src and "_head99q15" in src
-    assert '_col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])' in src
+            os.path.abspath(__file__))), "bot", "messages_v7.py"),
+            encoding="utf-8").read()
+        assert "_PATTERN_BLUE if _pblue9" not in src
+        assert "_cTop9 = _cBot9 = _PATTERN_BLUE" not in src
+        assert "far_faint99p" in src and "_head99q15" in src
+        assert '_col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]' in src
 
 
-# ── ⑧ R67.2 — Railway cost gates (Viva 10-04) ──────────────────────────────
 def test_realtime_lane_skips_tickers_with_zero_live_positions(monkeypatch):
     """The 5s exit lane exists for LIVE positions only: with zero filled
     PENDING positions the bulk venue-ticker fetch must be skipped — yet the

@@ -825,8 +825,10 @@ def get_telegram_cleanup_candidates(
     return out
 
 
-def mark_candidate_telegram_purged(signal_id: str, when: str = "") -> bool:
-    """Record one cleanup attempt without rewriting the large payload."""
+def mark_candidate_telegram_purged(signal_id: str, when: str = "", *, verified: bool = False) -> bool:
+    """Record a successful Telegram cleanup receipt, never an attempted purge."""
+    if not verified:
+        return False
     stamp = str(when or iso_now())
     with _connection() as conn:
         cursor = conn.execute(
@@ -843,7 +845,8 @@ def delete_candidate(signal_id: str) -> bool:
     """Delete one transient row after coordinated retention cleanup."""
     with _connection() as conn:
         cursor = conn.execute(
-            "DELETE FROM signal_candidates WHERE signal_id=?",
+            """DELETE FROM signal_candidates WHERE signal_id=?
+               AND (status='CONFIRMED' OR COALESCE(telegram_purged_at,'')<>'')""",
             (str(signal_id),),
         )
         changed = cursor.rowcount > 0

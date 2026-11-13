@@ -71,23 +71,21 @@ def test_rising_channel_after_a_pole_is_not_a_flag():
 
 # ── ② a genuine bull flag still classifies ──────────────────────────────────
 def test_true_bull_flag_still_classifies():
-    """Strong pole up, then a brief TIGHT pause that leans back down."""
     n = 60
-    rows = []
-    v = 9.0
-    for i in range(n):
-        v *= 1.006 if i < 40 else 0.9993
-        rows.append(v)
-    df = _frame(rows, bar_frac=0.002)
-    up = _L(-0.0012, 11.55, 40, 59)
-    low = _L(-0.0012, 11.35, 40, 59)
-    m = pair_metrics(up, low, n, df=df)
-    meta: dict = {}
-    assert classify_pair(m, meta) == "FLAG_BULL", meta.get("why")
-    assert "leaning back" in " ".join(meta.get("why") or [])
+        rows = []
+        v = 9.0
+        for i in range(n):
+            v *= 1.006 if i < 40 else 0.9993
+            rows.append(v)
+        df = _frame(rows, bar_frac=0.002)
+        up = _L(-0.0012, 11.55, 40, 59)
+        low = _L(-0.0012, 11.35, 40, 59)
+        meta: dict = {}
+        assert classify_pair(pair_metrics(up, low, n, df=df), meta) == "RECTANGLE"
+        assert not any("flag" in str(x).lower() or "pennant" in str(x).lower()
+                       for x in meta.get("why", []))
 
 
-# ── ③ a pole that is too small is never a flag ─────────────────────────────
 def test_a_small_pole_is_never_a_flag():
     """`pole_min = max(3%, 1.2 × height)` — a move smaller than the pattern's
     own height cannot be the impulse a flag pauses on."""

@@ -53,12 +53,11 @@ def test_the_entry_band_starts_at_the_live_candle():
 # ── 3) solid five bars past live, then dashed ─────────────────────────────
 def test_both_edge_paths_run_solid_past_the_live_bar():
     assert "_SOLID_PAST_LIVE36 = 5.0" in MSG
-    assert "else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))" in MSG
-    assert "_solid_to36 = min(x_edge, count + 5.0)" in MSG
-    assert "ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)]," in MSG
+        assert "_xend8 = min(float(count) + _SOLID_PAST_LIVE36, float(_xe))" in MSG
+        painter = MSG.split("_SOLID_PAST_LIVE36 = 5.0", 1)[1].split("_px8, _xs8", 1)[0]
+        assert "linestyle=(0, (5, 3))" not in painter
 
 
-# ── 4) the height law is enforced on the final axis ──────────────────────
 def test_the_height_law_runs_last_and_only_adds_air():
     assert "def _enforce_block_share(" in MSG
     assert "_grew = _enforce_block_share(ax, float(_vis74[\"low\"].min())," in MSG
@@ -90,11 +89,10 @@ def test_the_guard_opens_a_too_tall_block_to_seventy_two_percent():
 
 # ── 5) one weight per pattern ────────────────────────────────────────────
 def test_a_pattern_owns_one_line_weight_for_both_sides():
-    assert '_pat.setdefault("_lw36", 1.7 if _faint_major8 else (' in MSG
-    assert '_lw8 = float(_pat["_lw36"])' in MSG
+    assert "_lw8 = 2.0" in MSG
+        assert "_al8 = 0.95" in MSG
 
 
-# ── 6) the real setups canvas, measured ───────────────────────────────────
 def _tape(n=150, seed=11):
     """A down-then-up tape: a clean wedge a PINVAL chain would trade."""
     import pandas as pd

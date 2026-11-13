@@ -146,17 +146,17 @@ def _w_shape():
 
 
 def test_double_top_detected():
-    """RETIRED (Viva 10-16: «دبل تاپ و دبل باتم و سر و شانه رو از اون ۱۶ پترن کم
-    بکن») — the pivots-only family is gone from the engines; the 13 live patterns
-    in analysis.pattern_law are the vocabulary now."""
     from analysis.patterns16 import detect_pivot_patterns
-    from analysis.pattern_law import PATTERN_LAW, pattern_is_live
-    assert detect_pivot_patterns(_frame([100] * 80), 1.0) == []
-    assert not pattern_is_live("DOUBLE_TOP")
-    assert not pattern_is_live("DOUBLE_BOTTOM")
-    assert not pattern_is_live("HEAD_SHOULDERS")
-    live = [k for k in PATTERN_LAW if pattern_is_live(k)]
-    assert len(live) >= 13, live
+        from analysis.pattern_law import PATTERN_LAW, pattern_is_live
+        assert detect_pivot_patterns(_frame([100] * 80), 1.0) == []
+        for key in ("DOUBLE_TOP", "DOUBLE_BOTTOM", "HEAD_SHOULDERS",
+                    "INV_HEAD_SHOULDERS", "FLAG_BULL", "FLAG_BEAR",
+                    "PENNANT_BULL", "PENNANT_BEAR"):
+            assert not pattern_is_live(key)
+        live = [k for k in PATTERN_LAW if pattern_is_live(k)]
+        assert len(live) >= 11, live
+
+
 def test_double_bottom_detected():
     """RETIRED — see test_double_top_detected."""
     from analysis.pattern_law import RETIRED_PATTERNS

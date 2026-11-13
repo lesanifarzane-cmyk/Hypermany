@@ -448,35 +448,44 @@ _LIFECYCLE_MAX_SPAN = 400        # expiration reason: excessive age (bars)
 _LIFECYCLE_QUIET_SCANS = 60      # expiration reason: no recent touch/scans
 
 
-def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
-    """§28 stable id: deterministic hash of kind + both fitted lines + span.
-    Same geometry → same id across rescans; a materially refitted line is a
-    DIFFERENT pattern (structural replacement), never a silent mutation."""
-    # r60 bug-D: identity now lives in the DEFINING PIVOTS, not the fit.
-    # The old slope/intercept hash re-minted the same visual pattern on every
-    # refit — each new candle slid the polyfit slightly, the id changed, and
-    # the engine «discovered» the identical pattern again (his ARB 09-29 case:
-    # T138451 FINAL WATCH → T490695 CONFIRMED ten minutes apart). Pivot prices
-    # (3 significant digits) + relative pivot spacings are invariant to window
-    # slide and micro-refits; a genuinely new/lost pivot is still a different
-    # pattern (structural replacement), never a silent mutation.
+def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int = 0,
+                  frame: Optional[pd.DataFrame] = None) -> str:
+    """Stable identity from family, timeframe and defining pivot timestamps.
+
+    Window length is deliberately excluded: sliding the analysis frame must
+    not mint a new ID for the same structural snapshot.
+    """
     parts = [str(pattern), str(pattern_tf)]
-    for line in (upper, lower):
+    for side, line in (("HIGH", upper), ("LOW", lower)):
         if line is None:
-            parts.append("none")
+            parts.append(side + ":none")
             continue
-        pts = tuple(line.points or ())
-        if len(pts) < 2:
-            parts.append("%.8g|%.8g|%d" % (float(line.slope), float(line.intercept),
-                                           int(line.first_index)))
-            continue
-        sig, prev_idx = [], None
-        for p in pts:
-            idx = int(float(p.get("index", 0)))
-            gap = 0 if prev_idx is None else idx - prev_idx
-            prev_idx = idx
-            sig.append("%.3g~%d" % (float(p.get("price", 0.0)), gap))
-        parts.append("+".join(sig))
+        side_parts = [side]
+        previous_index = None
+        for point in tuple(line.points or ()):
+            price = float(point.get("price", 0.0))
+            stamp = point.get("timestamp") or point.get("ts")
+            if stamp is None and frame is not None:
+                try:
+                    idx = int(float(point.get("index", -1)))
+                    if 0 <= idx < len(frame) and "timestamp" in frame.columns:
+                        stamp = frame["timestamp"].iloc[idx]
+                except Exception:
+                    stamp = None
+            if stamp is not None:
+                try:
+                    stamp = pd.Timestamp(stamp).isoformat()
+                except Exception:
+                    stamp = str(stamp)
+                side_parts.append(f"{stamp}:{price:.12g}")
+            else:
+                idx = int(float(point.get("index", 0)))
+                gap = 0 if previous_index is None else idx - previous_index
+                previous_index = idx
+                side_parts.append(f"legacy:{price:.12g}:{gap}")
+        if len(side_parts) == 1:
+            side_parts.append("insufficient-pivot-evidence")
+        parts.append("+".join(side_parts))
     digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
     return "%s-%s" % (str(pattern).lower(), digest)
 
@@ -576,7 +585,7 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     if not rules:
         return events
     # V3 §27/§28: stable identity for this pattern + expiration sweep tick
-    pid = pattern_id_for(pattern, pattern_tf, upper, lower, n)
+    pid = pattern_id_for(pattern, pattern_tf, upper, lower, n, frame=pattern_df)
     _lifecycle_scan_tick()
     atr_p = _atr(pattern_df)
     atr_t = _atr(trigger_df) or atr_p

@@ -23,14 +23,15 @@ import pytest
 # ─────────────────────────── the law itself ───────────────────────────
 def test_thirteen_patterns_have_names_refs_and_persian_rules():
     from analysis import pattern_law as L
-    live = {k: v for k, v in L.PATTERN_LAW.items() if L.pattern_is_live(k)}
-    assert len(live) >= 14, f"his floor is 13-14 coded patterns, got {len(live)}"
-    for slug, d in live.items():
-        assert d.get("fa"), f"{slug} has no Persian name"
-        assert d.get("ref"), f"{slug} carries no ENGINE REFERENCE (his ask)"
-        assert d.get("rule"), f"{slug} has no coded rule"
-        assert str(d.get("bias")) in ("BULL", "BEAR", "NEUTRAL")
-        assert str(d.get("break")) in ("UPPER", "LOWER", "ANY")
+        live = {k: v for k, v in L.PATTERN_LAW.items() if L.pattern_is_live(k)}
+        assert len(live) >= 11, f"approved inventory requires 11 structures, got {len(live)}"
+        for slug, d in live.items():
+            assert d.get("fa"), f"{slug} has no Persian name"
+            assert d.get("ref"), f"{slug} carries no ENGINE REFERENCE"
+            assert d.get("rule"), f"{slug} has no coded rule"
+            assert str(d.get("bias")) in ("BULL", "BEAR", "NEUTRAL")
+            assert str(d.get("break")) in ("UPPER", "LOWER", "ANY")
+        assert not any("PENNANT" in k or k.startswith("FLAG_") for k in live)
 
 
 def test_the_three_retired_families_are_really_retired():

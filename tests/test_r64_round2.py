@@ -321,14 +321,9 @@ def test_leading_gap_clip_drops_the_sparse_island():
 
 
 def test_pattern_flat_edge_draws_as_line_not_band():
-    """R64.6 (his ARB 4h: the descending triangle's flat lower edge turned
-    into a full-width green band and the channel look died) — the flat→band
-    law is for a STANDALONE single-line trendline only; a shape's edge stays
-    a LINE."""
     src = open("bot/messages_v7.py", encoding="utf-8").read()
-    marker = src.index("STANDALONE flat")
-    window = src[marker:marker + 600]      # the condition sits inside the if
-    assert "len(_lns) == 1" in window
+        assert "Flat structural edges remain lines, never substitute zone bands." in src
+        assert "if (len(_lns) == 1 and not _pat.get(\"far_major\")" not in src
 
 
 def test_range_midline_hidden_on_spot():
