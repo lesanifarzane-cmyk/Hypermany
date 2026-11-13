@@ -338,11 +338,21 @@ def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -
         or _zone_kind(previous) != _zone_kind(candidate)
     ):
         return False
-    old_key = str((previous.metadata or {}).get("alert_lineage_key") or "")
-    new_key = str((candidate.metadata or {}).get("alert_lineage_key") or "")
-    if old_key or new_key:
-        return bool(old_key and old_key == new_key)
-    old_atr = float((previous.metadata or {}).get("atr", 0) or 0)
+    old_md = previous.metadata or {}
+    new_md = candidate.metadata or {}
+    old_key = str(old_md.get("alert_lineage_key") or "")
+    new_key = str(new_md.get("alert_lineage_key") or "")
+    old_pid = str(old_md.get("pattern_id") or old_md.get("pattern_instance_id")
+                  or old_md.get("spot_pattern_id") or "")
+    new_pid = str(new_md.get("pattern_id") or new_md.get("pattern_instance_id")
+                  or new_md.get("spot_pattern_id") or "")
+    if old_key and new_key:
+        return old_key == new_key
+    if old_pid and new_pid:
+        return old_pid == new_pid
+    if old_key or new_key or old_pid or new_pid:
+        return False
+    old_atr = float(old_md.get("atr", 0) or 0)
     new_atr = float((candidate.metadata or {}).get("atr", 0) or 0)
     # 0.08 ATR is deliberately tighter than the 0.20-ATR material-update
     # threshold. A moved zone is a new scenario, never a deletion candidate.

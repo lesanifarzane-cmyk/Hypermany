@@ -505,14 +505,9 @@ def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
     """§28 stable id: deterministic hash of kind + both fitted lines + span.
     Same geometry → same id across rescans; a materially refitted line is a
     DIFFERENT pattern (structural replacement), never a silent mutation."""
-    # r60 bug-D: identity now lives in the DEFINING PIVOTS, not the fit.
-    # The old slope/intercept hash re-minted the same visual pattern on every
-    # refit — each new candle slid the polyfit slightly, the id changed, and
-    # the engine «discovered» the identical pattern again (his ARB 09-29 case:
-    # T138451 FINAL WATCH → T490695 CONFIRMED ten minutes apart). Pivot prices
-    # (3 significant digits) + relative pivot spacings are invariant to window
-    # slide and micro-refits; a genuinely new/lost pivot is still a different
-    # pattern (structural replacement), never a silent mutation.
+    # Identity is based on defining pivot anchors only. Window length and
+    # current bar count are observation details, not pattern identity: adding
+    # candles must not mint a new ID for the same frozen structure.
     parts = [str(pattern), str(pattern_tf)]
     for line in (upper, lower):
         if line is None:
@@ -528,9 +523,13 @@ def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
             idx = int(float(p.get("index", 0)))
             gap = 0 if prev_idx is None else idx - prev_idx
             prev_idx = idx
-            sig.append("%.3g~%d" % (float(p.get("price", 0.0)), gap))
+            ts = str(p.get("timestamp") or p.get("ts") or "")[:19]
+            price = float(p.get("price", 0.0))
+            if ts:
+                sig.append(f"{ts}@{price:.6g}")
+            else:
+                sig.append(f"{price:.3g}~{gap}")
         parts.append("+".join(sig))
-    parts.append(str(int(n)))
     digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
     return "%s-%s" % (str(pattern).lower(), digest)
 
