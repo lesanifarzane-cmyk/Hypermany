@@ -63,7 +63,7 @@ def test_text_first_confirm_also_announces(monkeypatch):
     assert calls == [None], "text-first confirm must announce the card (no chart)"
 
 
-def test_publisher_retries_text_only_when_the_chart_post_fails(monkeypatch):
+def test_publisher_holds_the_card_when_the_required_chart_post_fails(monkeypatch):
     import bot.messages_v7 as M
     seen = []
 
@@ -80,8 +80,8 @@ def test_publisher_retries_text_only_when_the_chart_post_fails(monkeypatch):
     monkeypatch.setattr(M, "_public_code", lambda c: "Z1")
     monkeypatch.setattr(M, "CHAT_ID_SWING_SHORT", "-1001")
     mid = M.tf_channel_publish_confirmed(_cand(), chart=b"png")
-    assert mid == 9002
-    assert seen == [b"png", None], "the card must be retried without its chart"
+    assert mid == 0
+    assert seen == [b"png"], "a signal-only board must never receive a text-only substitute"
 
 
 def test_routing_still_returns_the_right_board(monkeypatch):

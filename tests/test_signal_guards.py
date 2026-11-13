@@ -106,6 +106,7 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
             edits_t.append((mid, text))
             return True
 
+        monkeypatch.setattr(M, "generate_chart", lambda *a, **k: b"png")
         monkeypatch.setattr(M, "send_photo", _send_photo)
         monkeypatch.setattr(M, "send_message", _send_message)
         monkeypatch.setattr(M, "edit_chart_message", _edit_photo)
