@@ -9664,9 +9664,12 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
         # anchored to the LIVE candle at the confirmation moment (the forming
         # candle appended by the renderer makes it at most two bars inside).
         # A real fill stamp from the ladder events always outranks this.
-        if not candidate.metadata.get("tool_entry_ts") \
-                and "timestamp" in chart_df.columns:
-            candidate.metadata["tool_entry_ts"] = str(chart_df["timestamp"].iloc[-1])
+        if "timestamp" in chart_df.columns and not candidate.metadata.get("target_event"):
+            # No real fill receipt exists yet: anchor both the tool and its
+            # left/start point to the live candle at confirmation time.
+            _live_anchor_ts = str(chart_df["timestamp"].iloc[-1])
+            candidate.metadata["tool_entry_ts"] = _live_anchor_ts
+            candidate.metadata["tool_anchor_ts"] = _live_anchor_ts
     if not candidate.metadata.get("confirmation_chart_sent"):
         # 10-10 PUBLISH-BYPASS: the monitor's frames dict is window-gated (a 4h
         # frame exists ~20min/4h; a TOHOM early-confirm may arrive with NO
