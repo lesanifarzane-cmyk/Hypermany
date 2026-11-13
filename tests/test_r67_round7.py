@@ -255,45 +255,34 @@ def test_cluster_bounds_survive_post_breakout_micro_pivots():
     assert "_cluster_bound" in src and "touches >= 2" in src
 
 
-def test_flag_pennant_vocabulary_exists():
-    """Viva: «۱۶ تا الگو داریم چرا فقط چند مورد وج پیدا میکنه فقط؟؟» —
-    pole+flag and pole+pennant detectors render the two missing families."""
-    import numpy as np
+def test_pennants_are_excluded_and_flags_use_rectangle_or_channel_geometry():
+    """Pennants are excluded; no separate Flag family or polyfit renderer remains."""
     from analysis.patterns16 import detect_flag_pennant
-    close = np.concatenate([np.full(40, 100.0), 100 + np.linspace(0, 7, 12),
-                            np.linspace(107, 105.4, 30), np.full(8, 105.4)])
-    n = len(close)
-    df = pd.DataFrame({"close": close, "open": close, "high": close + 0.4,
-                       "low": close - 0.4, "volume": [100.0] * n,
-                       "timestamp": pd.date_range("2026-10-01", periods=n, freq="15min")})
-    out = detect_flag_pennant(df.reset_index(drop=True), 1.0)
-    assert out and out[0]["type"] == "FLAG_BULL"
-    from analysis.render_kit import detect_patterns
-    pats = detect_patterns(df.reset_index(drop=True), "LONG")
-    assert any(p["type"] in ("FLAG_BULL", "FLAG_BEAR", "PENNANT_BULL", "PENNANT_BEAR")
-               for p in pats), [p["type"] for p in pats]
+    df = pd.DataFrame({"close": [100.0] * 80, "open": [100.0] * 80,
+                       "high": [101.0] * 80, "low": [99.0] * 80,
+                       "volume": [100.0] * 80,
+                       "timestamp": pd.date_range("2026-10-01", periods=80, freq="15min")})
+    assert detect_flag_pennant(df, 1.0) == []
+    src = open("analysis/pattern_law.py", encoding="utf-8").read()
+    assert 'return "PENNANT_BULL"' not in src and 'return "PENNANT_BEAR"' not in src
+    assert 'return "FLAG_BULL"' not in src and 'return "FLAG_BEAR"' not in src
 
 
 # ── ⑥ TECHCLASSIC render parity ─────────────────────────────────────────────
-def test_far_edges_keep_their_hue_never_gray():
-    """Viva: «چرا نازک و خاکستری و ادامه خط چین سبز؟» — a FAR edge keeps its
-    own color at a readable weight; de-emphasis is alpha, never recoloring."""
+def test_canonical_edge_colors_are_upper_red_lower_green():
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
-    assert 'CHART_THEME.get("muted", color) if _far9' not in src, "FAR still grays the edge"
-    assert "_lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)" in src
+    assert '_col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]' in src
+    assert "_lw8 = 1.5" in src
 
 
-def test_far_refit_partners_never_float_mid_chart():
-    """FIL-2H round-7: a lone near-flat gray refit line floating mid-chart.
-    A refit partner is drawn only when price trades near it."""
+def test_point_only_refit_partners_are_retired():
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
-    assert src.count("a far refit is\n                            # the floating-trendline bug") >= 0
-    # the distance gate exists in the shell-guarantee draw site
-    assert "if _atr61 > 0 and abs(_y61 - _cl61) > 2.5 * _atr61:" in src
+    assert "_refit_viva_points(frame, _sd9)" not in src
+    assert "np.polyfit(xs_, ys_, 1)" not in src
 
 
 def test_corner_note_stack_dedupes_and_splits_columns():
@@ -400,21 +389,12 @@ def test_pin_carries_the_pattern_contract():
     assert "pattern_band" in c.metadata
 
 
-def test_far_edges_are_side_hues_never_blue():
-    """Viva: «آبی نازک خوب نبود همون قرمز و سبز .. با پررنگ و کمرنگ» — the
-    09-30 far/blue law is retired; hierarchy = bold vs faint, same hue."""
+def test_far_edges_use_canonical_side_hues():
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
-    assert "_PATTERN_BLUE if _pblue9" not in src
-    assert "_cTop9 = _cBot9 = _PATTERN_BLUE" not in src
-    # R99p: the faint hierarchy now also covers main-set far shapes
-    # (paint-only key far_faint99p) — same hue, still never blue.
-    # R99q15 adds the headless edge (a stored line whose pivots all sit off the
-    # visible window) to the SAME faint tier — it is context, never the trade
-    # line, and still keeps its own side hue.
-    assert "far_faint99p" in src and "_head99q15" in src
-    assert '_col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])' in src
+    assert '_col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]' in src
+    assert "far_faint99p" in src
 
 
 # ── ⑧ R67.2 — Railway cost gates (Viva 10-04) ──────────────────────────────

@@ -321,14 +321,11 @@ def test_leading_gap_clip_drops_the_sparse_island():
 
 
 def test_pattern_flat_edge_draws_as_line_not_band():
-    """R64.6 (his ARB 4h: the descending triangle's flat lower edge turned
-    into a full-width green band and the channel look died) — the flat→band
-    law is for a STANDALONE single-line trendline only; a shape's edge stays
-    a LINE."""
+    """Horizontal/static edges are canonical lines, never zone bands."""
     src = open("bot/messages_v7.py", encoding="utf-8").read()
-    marker = src.index("STANDALONE flat")
-    window = src[marker:marker + 600]      # the condition sits inside the if
-    assert "len(_lns) == 1" in window
+    assert '_col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]' in src
+    assert 'color=_col8, linewidth=_lw8' in src
+    assert 'ax.fill_between([_xa, _xe]' not in src
 
 
 def test_range_midline_hidden_on_spot():
@@ -349,17 +346,10 @@ def test_measured_box_skips_when_detached_from_live():
     assert "_upB8 - _lcB8 > 1.2 * _atrB8" in src
 
 
-def test_both_edges_fallback_is_pattern_context_permissive():
-    """R64.6 (his NEAR 8h: the red broken TL drew while the rally's rising
-    support stayed missing) — the both-edges fallback draws pattern CONTEXT:
-    the R64.3 ATR gate is OFF there and the touch/residual budget is
-    permissive enough for a real noisy support to pass."""
+def test_missing_pattern_edge_is_rejected_not_refitted():
     src = open("bot/messages_v7.py", encoding="utf-8").read()
-    marker = src.index("def _last_resort_edges")
-    body = src[marker:marker + 2600]
-    assert "atr_relevance_gate=False" in body
-    assert "touch_tolerance_atr=0.45" in body
-    assert "max_fit_residual_atr=0.90" in body
+    assert "_refit_viva_points(frame, _sd9)" not in src
+    assert "np.polyfit(xs_, ys_, 1)" not in src
 
 
 def test_spot_chain_code_format():
