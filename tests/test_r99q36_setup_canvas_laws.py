@@ -51,11 +51,12 @@ def test_the_entry_band_starts_at_the_live_candle():
 
 
 # ── 3) solid five bars past live, then dashed ─────────────────────────────
-def test_both_edge_paths_run_solid_past_the_live_bar():
+def test_structural_edges_are_solid_to_five_bars_after_live():
     assert "_SOLID_PAST_LIVE36 = 5.0" in MSG
-    assert "else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))" in MSG
-    assert "_solid_to36 = min(x_edge, count + 5.0)" in MSG
-    assert "ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)]," in MSG
+    assert "_xend8 = min(float(count) + _SOLID_PAST_LIVE36, float(_xe))" in MSG
+    tl = MSG.split('if md.get("tl_a_ts")')[1].split("line_start = max(0, count - 34)")[0]
+    assert "x_end = min(float(count) + 5.0" in tl
+    assert "linestyle=" not in tl
 
 
 # ── 4) the height law is enforced on the final axis ──────────────────────
@@ -89,9 +90,11 @@ def test_the_guard_opens_a_too_tall_block_to_seventy_two_percent():
 
 
 # ── 5) one weight per pattern ────────────────────────────────────────────
-def test_a_pattern_owns_one_line_weight_for_both_sides():
-    assert '_pat.setdefault("_lw36", 1.7 if _faint_major8 else (' in MSG
-    assert '_lw8 = float(_pat["_lw36"])' in MSG
+def test_every_structural_edge_uses_one_line_weight():
+    assert "_lw8 = 1.5" in MSG
+    tl = MSG.split('if md.get("tl_a_ts")')[1].split("line_start = max(0, count - 34)")[0]
+    assert tl.count("linewidth=1.5") >= 2
+    assert "_lw36" not in MSG
 
 
 # ── 6) the real setups canvas, measured ───────────────────────────────────
@@ -208,7 +211,8 @@ def test_the_future_strip_is_a_fraction_never_a_bar_count():
 
 
 def test_the_price_window_is_frozen_per_id_not_per_message_kind():
-    assert "_cfm73 = bool(confirmed or preconfirm_tool)" in MSG     # still the tool flag
+    assert "_cfm73 = bool(confirmed)" in MSG
+    assert "_cfm73 = bool(confirmed or preconfirm_tool)" not in MSG
     # the freeze is READ with no message-kind gate any more
     assert "if True:\n            try:\n                _fz = (candidate.metadata or {}).get(\"chart_zoom_frozen\")" in MSG
     # and the ladder joins the zoom subject on every path

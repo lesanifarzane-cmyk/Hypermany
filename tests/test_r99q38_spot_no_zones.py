@@ -22,8 +22,9 @@ def test_setup_zones_are_at_most_one_centimetre_wide():
     assert M.ZONE_MAX_WIDTH_FRAC <= 0.14
     # the clamp applies to the POI box, every render_zones box and the tool
     src = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert src.count("_zone_left_edge(") >= 4
-    assert "tool_start = int(_zone_left_edge(tool_end, tool_start, span=count))" in src
+    assert src.count("_zone_left_edge(") >= 3
+    assert "tool_start = max(0, min(int(tool_start), int(count)))" in src
+    assert "tool_start = int(_zone_left_edge(tool_end, tool_start, span=count))" not in src
 
 
 def test_spot_still_draws_its_shape_and_trade_box():

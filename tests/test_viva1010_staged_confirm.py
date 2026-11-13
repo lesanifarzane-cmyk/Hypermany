@@ -195,4 +195,5 @@ def test_ready_mode_render_smoke(monkeypatch):
     b = m7.generate_chart(frame, c, confirmed=True)
     r = m7.generate_chart(frame, c, confirmed=False, preconfirm_tool=True)
     assert all(isinstance(x, bytes) and len(x) > 1000 for x in (a, b, r))
-    assert len(r) != len(a)  # READY draws tools the ANALYSIS chart lacks
+    assert len(r) == len(a)  # READY no longer draws confirm-grade tools
+    assert len(b) != len(a)  # confirmed chart alone draws the tool
