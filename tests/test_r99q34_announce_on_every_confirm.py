@@ -30,7 +30,9 @@ def _cand():
 def test_activation_confirm_also_announces(monkeypatch):
     import bot.messages_v7 as M
     calls = []
-    monkeypatch.setattr(M, "_send_activation_reply", lambda c: True)
+    monkeypatch.setattr(M, "_bypass_trigger_frame", lambda c: __import__("pandas").DataFrame({"timestamp": [1], "close": [100.0]}))
+    monkeypatch.setattr(M, "generate_chart", lambda *a, **k: b"confirm-png")
+    monkeypatch.setattr(M, "_send_activation_reply", lambda c, chart: calls.append((c.signal_id, chart)) or True)
     monkeypatch.setattr(M, "tf_channel_publish_confirmed",
                         lambda c, chart=None, **kw: calls.append((c.signal_id, chart)) or 4242)
     monkeypatch.setattr(M, "build_ladder", lambda *a, **k: {"targets": [1197.0, 1220.0]})
@@ -38,6 +40,7 @@ def test_activation_confirm_also_announces(monkeypatch):
     assert M.send_confirmed(cand, None) is True
     assert calls, "the activation path must publish the announce card"
     assert calls[0][0] == "r99q34"
+    assert calls[0][1] == b"confirm-png"
 
 
 def test_confirm_chart_failure_holds_announcement_until_chart_is_available(monkeypatch):

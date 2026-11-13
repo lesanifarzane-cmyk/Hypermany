@@ -75,8 +75,8 @@ def test_pattern_id_is_deterministic_geometry_hash():
     a = pattern_id_for("WEDGE_FALLING", "4h", u, lo, n)
     b = pattern_id_for("WEDGE_FALLING", "4h", u, lo, n)
     assert a == b and len(a) < 40
-    assert pattern_id_for("WEDGE_FALLING", "4h", u, lo, n + 1) != a, \
-        "different span = different pattern (structural replacement)"
+    assert pattern_id_for("WEDGE_FALLING", "4h", u, lo, n + 1) == a, \
+        "scan-window growth must not change immutable pattern identity"
 
 
 def test_dedupe_drops_exact_duplicates_only():

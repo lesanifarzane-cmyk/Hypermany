@@ -137,7 +137,7 @@ def test_spot_confirm_replies_to_first_warning():
     assert "_spot_alert_mid_kv(" in src
     src2 = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
     assert "spot_alert_mid|" in src2                      # the warning stores its mid
-    assert 'reply_to=int(item.get("_reply_to") or _reply64)' in src2
+    assert '_rt64 = int(item.get("_reply_to") or _reply64)' in src2
     assert '**_kw64' in src2  # reply target is passed to both chart and text
     assert '_sc57.get("last") or _sc57.get("confirm")' in src2  # updates → newest
 

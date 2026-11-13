@@ -119,11 +119,12 @@ def test_failed_telegram_lane_retains_receipts_for_retry(monkeypatch):
     monkeypatch.setattr(store, "candidate_status", lambda _sid: "EDUCATIONAL")
     monkeypatch.setattr(messages, "_candidate_message_package",
                         lambda _c: {"chat-a": [101], "chat-b": [201]})
-    monkeypatch.setattr(messages, "delete_messages",
-                        lambda chat, _ids: 1 if chat == "chat-a" else 0)
+    monkeypatch.setattr(messages, "delete_messages_detailed",
+                        lambda chat, ids: ([ids[0]], []) if chat == "chat-a" else ([], ids))
     outcome = messages.purge_unconfirmed_candidate_package(candidate, return_details=True)
     assert outcome == {"attempted": 2, "deleted": 1, "failed": 1}
-    assert candidate.metadata["education_message_id"] == 101
+    assert "education_message_id" not in candidate.metadata
+    assert candidate.metadata["alert_posts_purged"] is False
 
 
 def test_source_guards_cover_publication_and_polling_costs():
