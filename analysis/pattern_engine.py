@@ -381,109 +381,15 @@ def touch_reactions(df: pd.DataFrame, line, side: str, n: int, atr: float) -> Di
 
 
 def fit_edge_line(df: pd.DataFrame, side: str, cfg, n: int):
-    """Validated edge line with ONE-outlier tolerance (Edwards & Magee / Brooks):
-    a spike that pierced the line and came back (failed break, H&S head, wick
-    noise) must NOT invalidate an otherwise 3-touch line — it is REACTION data.
-    Strict guard: the dropped pivot must lie at least 0.5 ATR OUTSIDE the fitted
-    line, and the newest pivot must remain a touch (recency). Falls back to the
-    plain validator; never loosens it for the other setups."""
+    """Return only the canonical pivot-pair validated line.
+
+    A secondary least-squares/polyfit fit is forbidden: if the validated
+    independent-pivot geometry fails, the edge is rejected rather than
+    replaced by a visually plausible but unverified line.
+    """
     side = "HIGH" if str(side).upper() in ("HIGH", "UPPER") else "LOW"
     from analysis.viva_tlbreak import fit_validated_line
-    line = fit_validated_line(df, side, cfg)
-    if line is not None:
-        return line
-    try:
-        import numpy as _np
-        from analysis.viva_tlbreak import pivots as _piv, ValidatedLine
-        highs, lows = _piv(df, cfg.pivot_left, cfg.pivot_right)
-        pts = highs if side == "HIGH" else lows
-        if len(pts) < cfg.min_touches + 1:
-            return None
-        atr = float((df["high"] - df["low"]).tail(14).mean())
-        if atr <= 0:
-            return None
-        recent = pts[-6:]
-        if int(recent[-1]["index"]) > n or n - int(recent[-1]["index"]) > max(40, int(0.75 * n)):
-            return None  # newest pivot must be recent — no archaeology
-        # r40: the «recent» bound above is 0.75·n (min 40) now — the old
-        # 0.30·n (~50 candles on a 164-bar window) killed valid ranges whose
-        # newest test was older than 50 bars (Viva 09-26 law ②).
-        best = None
-        for drop in range(len(recent) - 1):
-            chosen = tuple(p for i, p in enumerate(recent) if i != drop)
-            if len(chosen) < cfg.min_touches:
-                continue
-            xs = _np.asarray([float(p["index"]) for p in chosen])
-            ys = _np.asarray([float(p["price"]) for p in chosen])
-            if xs[-1] - xs[0] < cfg.pivot_left * 3:
-                continue
-            slope, intercept = _np.polyfit(xs, ys, 1)
-            resid = float(_np.max(_np.abs(ys - (slope * xs + intercept))) / atr)
-            if resid > cfg.max_fit_residual_atr:
-                continue
-            out = recent[drop]
-            lvl = slope * float(out["index"]) + intercept
-            pierced = (float(out["price"]) > lvl + 0.5 * atr) if side == "HIGH" \
-                else (float(out["price"]) < lvl - 0.5 * atr)
-            if not pierced:
-                continue
-            cand = ValidatedLine(side=side, slope=float(slope), intercept=float(intercept),
-                                 touch_count=len(chosen), fit_residual_atr=resid,
-                                 first_index=int(xs[0]), last_index=int(xs[-1]), points=chosen)
-            if best is None or cand.touch_count > best.touch_count:
-                best = cand
-        return best
-    except Exception:
-        return None
-
-
-def _structural_refine(df: pd.DataFrame, line, side: str, n: int,
-                       height: float, pattern: str, direction: str = ""):
-    """R99q21 — RETIRED (Viva 10-16: «دبل تاپ و دبل باتم و سر و شانه رو از اون ۱۶
-    پترن کم بکن»).
-
-    This hook used to relabel a validated flat edge as HEAD_SHOULDERS /
-    INVERSE_HEAD_SHOULDERS / TRIPLE_TOP / TRIPLE_BOTTOM from pivot shape alone.
-    Those names then travelled into events, messages and charts while the
-    geometry underneath stayed a flat line — one of the ways a chart could show
-    «یه چیز دیگه» at confirmation. The event now keeps the GEOMETRIC name the
-    fitter validated (RECTANGLE / CHANNEL_* / TRENDLINE …), the same name the
-    render draws.
-
-    Kept (call sites unchanged) and returns the pattern as-is.
-    """
-    return pattern, ""
-
-
-def _structural_refine_retired(df: pd.DataFrame, line, side: str, n: int,
-                               height: float, pattern: str, direction: str = ""):
-    """The old pivot-shape relabel hook, kept for reference only."""
-    return pattern, ""
-
-
-def _flagpole_strength(df: pd.DataFrame, line, side: str, n: int,
-                       atr_p: float, height: float):
-    """E&M/Brooks flag-pennant: a big directional move immediately BEFORE the
-    first edge touch, then a small sideways/counter channel. Returns signed
-    pole strength in ATRs when the geometry qualifies (continuation only —
-    counter-trend poles are exhaustion, not flags), else None."""
-    try:
-        if atr_p <= 0 or height <= 0:
-            return None
-        pts = [int(p.get("index", -1)) for p in (line.points or ())
-               if int(p.get("index", -1)) >= 0]
-        if not pts or pts[0] < 10:
-            return None
-        c = df["close"].astype(float).to_numpy()
-        i0 = pts[0]
-        pole = float((c[i0] - c[max(0, i0 - 8)]) / atr_p)
-        if abs(pole) < 2.2 or height > 0.9 * abs(pole) * atr_p:
-            return None
-        if (pole > 0) != (side == "upper"):
-            return None
-        return round(pole, 1)
-    except Exception:
-        return None
+    return fit_validated_line(df, side, cfg)
 
 
 # ── edge scan ──────────────────────────────────────────────────────────────
@@ -501,36 +407,35 @@ _LIFECYCLE_MAX_SPAN = 400        # expiration reason: excessive age (bars)
 _LIFECYCLE_QUIET_SCANS = 60      # expiration reason: no recent touch/scans
 
 
-def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
-    """§28 stable id: deterministic hash of kind + both fitted lines + span.
-    Same geometry → same id across rescans; a materially refitted line is a
-    DIFFERENT pattern (structural replacement), never a silent mutation."""
-    # r60 bug-D: identity now lives in the DEFINING PIVOTS, not the fit.
-    # The old slope/intercept hash re-minted the same visual pattern on every
-    # refit — each new candle slid the polyfit slightly, the id changed, and
-    # the engine «discovered» the identical pattern again (his ARB 09-29 case:
-    # T138451 FINAL WATCH → T490695 CONFIRMED ten minutes apart). Pivot prices
-    # (3 significant digits) + relative pivot spacings are invariant to window
-    # slide and micro-refits; a genuinely new/lost pivot is still a different
-    # pattern (structural replacement), never a silent mutation.
+def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int = 0) -> str:
+    """Stable identity from defining pivot timestamps/prices, not window length."""
     parts = [str(pattern), str(pattern_tf)]
-    for line in (upper, lower):
+    for side, line in (("HIGH", upper), ("LOW", lower)):
         if line is None:
-            parts.append("none")
+            parts.append(side + ":none")
             continue
         pts = tuple(line.points or ())
         if len(pts) < 2:
-            parts.append("%.8g|%.8g|%d" % (float(line.slope), float(line.intercept),
-                                           int(line.first_index)))
+            parts.append(side + ":insufficient-pivots")
             continue
-        sig, prev_idx = [], None
-        for p in pts:
-            idx = int(float(p.get("index", 0)))
-            gap = 0 if prev_idx is None else idx - prev_idx
-            prev_idx = idx
-            sig.append("%.3g~%d" % (float(p.get("price", 0.0)), gap))
-        parts.append("+".join(sig))
-    parts.append(str(int(n)))
+        side_parts = [side]
+        previous_index = None
+        for point in pts:
+            timestamp = point.get("timestamp") or point.get("ts")
+            price = float(point.get("price", 0.0))
+            anchor = str(point.get("anchor") or "wick")
+            if timestamp is not None:
+                try:
+                    stamp = pd.Timestamp(timestamp).isoformat()
+                except Exception:
+                    stamp = str(timestamp)
+                side_parts.append(f"{stamp}:{price:.12g}:{anchor}")
+            else:
+                index = int(float(point.get("index", 0)))
+                gap = 0 if previous_index is None else index - previous_index
+                previous_index = index
+                side_parts.append(f"legacy:{price:.12g}:{gap}:{anchor}")
+        parts.append("+".join(side_parts))
     digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
     return "%s-%s" % (str(pattern).lower(), digest)
 
@@ -569,22 +474,13 @@ def lifecycle_reset() -> None:
 
 
 def _lifecycle_scan_tick() -> None:
-    """§28 expiration sweep — excessive age / no recent touch. Expiration is
-    EMITTED (state EXPIRED + reason); the record is never deleted."""
+    """Advance scan sequence without expiring valid structures by silence.
+
+    Quiet scans and absolute bar age are not invalidation evidence. A structure
+    becomes terminal only through explicit break/reclaim/invalidation logic.
+    """
     with _LIFECYCLE_LOCK:
         _LIFECYCLE_SCAN_SEQ["n"] += 1
-        seq = _LIFECYCLE_SCAN_SEQ["n"]
-        for _pid, rec in list(_LIFECYCLE.items()):
-            if rec.get("state") in ("EXPIRED", "INVALIDATED", "FAILED"):
-                continue
-            meta = rec.get("meta") or {}
-            reason = None
-            if int(meta.get("span") or 0) > _LIFECYCLE_MAX_SPAN:
-                reason = "excessive_age"
-            elif seq - int(rec.get("last_scan") or seq) > _LIFECYCLE_QUIET_SCANS:
-                reason = "no_recent_touch"
-            if reason:
-                rec.update({"state": "EXPIRED", "reason": reason, "last_scan": seq})
 
 
 def dedupe_events(events: List[Dict]) -> List[Dict]:
@@ -680,14 +576,13 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     # V3 §7 PATTERN ROLE: contextual evidence, never a trade instruction.
     _ROLE9 = {
         "WEDGE_FALLING": ("REVERSAL", 70), "WEDGE_RISING": ("REVERSAL", 70),
-        "TRIANGLE_ASCENDING": ("CONTINUATION", 60), "TRIANGLE_DESCENDING": ("CONTINUATION", 60),
-        "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60), "TRIANGLE": ("CONTINUATION", 50),
-        "CHANNEL_ASCENDING": ("CONTINUATION", 55), "CHANNEL_DESCENDING": ("CONTINUATION", 55),
-        "CHANNEL_FLAT": ("CONSOLIDATION", 60), "CHANNEL": ("CONTINUATION", 55),
-        "FLAG_BULL": ("CONTINUATION", 80), "FLAG_BEAR": ("CONTINUATION", 80),
+        "TRIANGLE_ASCENDING": ("CONTINUATION", 60),
+        "TRIANGLE_DESCENDING": ("CONTINUATION", 60),
+        "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60),
+        "CHANNEL_ASCENDING": ("CONTINUATION", 55),
+        "CHANNEL_DESCENDING": ("CONTINUATION", 55),
+        "CHANNEL_FLAT": ("CONSOLIDATION", 60),
         "BROADENING": ("UNKNOWN", 25), "TRENDLINE": ("UNKNOWN", 30),
-        "HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_TOP": ("REVERSAL", 70),
-        "INV_HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_BOTTOM": ("REVERSAL", 70),
     }
     _role9, _rolec9 = _ROLE9.get(str(pattern).upper(), ("UNKNOWN", 30))
     ev_ref9 = str(trigger_df["timestamp"].iloc[-1])

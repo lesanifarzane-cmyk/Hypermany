@@ -71,7 +71,7 @@ def _capture(monkeypatch, tape, cand):
 
 # ── 1. broken leg → dashed through LIVE ─────────────────────────────────────
 
-def test_broken_leg_dashes_through_live(monkeypatch):
+def test_broken_leg_has_no_dashed_projection(monkeypatch):
     tape = _tape()
     cand = _cand(tape, variant="ALBROX_ZONE", status="EDUCATIONAL")
     ibk = len(tape) - 45
@@ -86,37 +86,17 @@ def test_broken_leg_dashes_through_live(monkeypatch):
     demand = M.CHART_THEME["demand"]
     dashes = [ln for ln in ax.lines
               if ln.get_color() == demand and ln.get_linestyle() != "-"]
-    assert dashes, "no dashed continuation for the broken lower edge"
-    # R65 focus zoom: the frame may be SHORTER than the fetched tape (his
-    # 190–210 density) — the law is «dashed through the picture's LIVE bar»,
-    # so the reference is the rendered right edge, not the raw tape length.
-    _right = float(ax.get_xlim()[1])
-    assert max(max(ln.get_xdata()) for ln in dashes) >= min(len(tape), _right) - 3
+    assert not dashes, "structural trendlines must never use dashed projections"
 
 
 # ── 2. zone lane with no stored points → BOTH edges ─────────────────────────
 
-def test_zone_lane_gets_both_edges(monkeypatch):
-    """R613 «یک ترند میکشه بالایی رو نمیکشه» — the zone-lane canvas carries BOTH
-    edges. R99q19 refinement (his 10-16 «ترندلاین‌های ول از گذشته»): an edge
-    whose FIT leaves the local tape by >2 ATR paints as muted context (· REFIT)
-    instead of reading as the trade line — but it is still on the canvas."""
-    tape = _tape()
-    cand = _cand(tape, variant="ALBROX_ZONE", status="EDUCATIONAL")
-    ax = _capture(monkeypatch, tape, cand)
-    supply, demand = M.CHART_THEME["supply"], M.CHART_THEME["demand"]
-    muted = M.CHART_THEME["muted"]
-
-    def _long(colors, min_lw=0.0):
-        return [ln for ln in ax.lines if ln.get_color() in colors
-                and ln.get_linestyle() == "-"
-                and (ln.get_linewidth() or 0) >= min_lw
-                and max(ln.get_xdata()) - min(ln.get_xdata()) >= 8]
-
-    assert _long((supply, muted)), "no upper edge fitted"
-    assert _long((demand, muted)), "no lower edge fitted"
-    # an edge that IS near the tape stays at trade weight in its own hue
-    assert _long((demand,), min_lw=1.5) or _long((supply,), min_lw=1.5)
+def test_zone_lane_does_not_synthesize_unvalidated_edges(monkeypatch):
+    """A missing stored edge is a geometry rejection, not permission to fit a hull."""
+    src = open("bot/messages_v7.py", encoding="utf-8").read()
+    assert "_refit_viva_points(frame, _sd9)" not in src
+    assert "np.polyfit(xs_, ys_, 1)" not in src
+    assert "RENDER CONTRACT: no point-only/polyfit/refit fallback is allowed." in src
 
 
 # ── 3. TP rows stop at TP3 ──────────────────────────────────────────────────
@@ -155,38 +135,7 @@ def test_established_break_is_never_out_of_reach():
 # ── 5. shell guarantee: one-sided stored set gains the missing side ─────────
 
 
-def test_one_sided_shell_gains_refit_side(monkeypatch):
-    """r613 «یک ترند میکشه بالایی رو نمیکشه» — a one-sided stored set may never
-    leave a side silent.
-
-    R99q21 update: the missing side is painted either by the muted one-sided
-    REFIT (the original contract) or by the pattern's own validated edge (the
-    law now keeps a CHANNEL_ASCENDING on this shell and names every label key
-    from it — `pattern_law.sync_labels`). What may never happen is a canvas
-    that paints one side and drops the other, so the assertion is on the
-    METADATA the painter is handed: both sides must be covered.
-    """
-    tape = _tape()
-    cand = _cand(tape)
-    hi = tape.tail(70).nlargest(3, "high").sort_values("timestamp")
-    cand.metadata["viva_upper_points"] = [
-        {"timestamp": str(t), "price": float(h)}
-        for t, h in zip(hi["timestamp"], hi["high"])]
-    src = io_src = open("bot/messages_v7.py", encoding="utf-8").read()
-    assert "len(_fits9) < 2" in src, "shell guarantee missing"
-    _capture(monkeypatch, tape, cand)
-    md = cand.metadata
-    pats = [p for p in (md.get("render_patterns") or []) if isinstance(p, dict)]
-    sides = {str(L.get("side") or "").upper()
-             for p in pats for L in (p.get("lines") or []) if isinstance(L, dict)}
-    two_edge = any(len([L for L in (p.get("lines") or []) if isinstance(L, dict)]) >= 2
-                   for p in pats)
-    stored_high = bool(md.get("viva_upper_points"))
-    stored_low = bool(md.get("viva_lower_points"))
-    # the missing side must be reachable: a two-edge pattern, or a line whose
-    # own side is the missing one (the refit shell paints from these points).
-    covered = two_edge or ((stored_high or "HIGH" in sides)
-                           and (stored_low or "LOW" in sides))
-    assert covered, (f"missing side would stay silent (sides={sorted(sides)}, "
-                     f"patterns={[p.get('type') for p in pats]})")
-    assert md.get("render_line_watch") is not None, "watch must survive the shell"
+def test_one_sided_shell_is_not_completed_by_a_synthetic_refit(monkeypatch):
+    src = open("bot/messages_v7.py", encoding="utf-8").read()
+    assert "len(_fits9) < 2" not in src
+    assert "_refit_viva_points(frame, _sd9)" not in src

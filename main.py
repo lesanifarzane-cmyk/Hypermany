@@ -3075,6 +3075,23 @@ def monitor_candidates() -> Dict[str, int]:
             except Exception as _tc99e:
                 print(f'own-engine consult skipped: {_tc99e}')
             if confirmed:
+                # Freeze the tool's left edge to the live candle at first
+                # confirmation. Future renders resolve this timestamp and do
+                # not slide the tool to a later candle or the actual fill candle.
+                try:
+                    _anchor_md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+                    if not _anchor_md.get("tool_anchor_ts"):
+                        _anchor_df = live if live is not None and len(live) else closed
+                        if _anchor_df is not None and len(_anchor_df):
+                            _anchor_row = _anchor_df.iloc[-1]
+                            _anchor_ts = (_anchor_row.get("timestamp")
+                                          if hasattr(_anchor_row, "get") else None)
+                            if _anchor_ts is None:
+                                _anchor_ts = _anchor_df.index[-1]
+                            _anchor_md["tool_anchor_ts"] = str(_anchor_ts)
+                    candidate.metadata = _anchor_md
+                except Exception as _anchor_exc:
+                    print(f"confirmation tool-anchor snapshot skipped {candidate.signal_id}: {_anchor_exc}")
                 # ── Viva 09-21/22: the confirmation moment FROZENS the plan
                 # (entry/stop/ladder/lines) so no later update or absorb can
                 # slide the tool he photographed as «کش اومده».

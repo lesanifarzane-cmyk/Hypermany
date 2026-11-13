@@ -262,17 +262,17 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 # Prepend 10-15 bars for context around pattern origin
                 start_idx = max(0, first_pt_idx - 14)
 
-    # If start_idx leaves too few bars, ensure at least 45 bars; if too many, clamp to 180 max
+    # Smart zoom preserves the earliest validated in-frame pivot. No fixed
+    # candle-count clamp may amputate the defining anchor of a live pattern.
     n_total = len(df_clean)
-    if (n_total - start_idx) < 45:
-        start_idx = max(0, n_total - 65)
-    elif (n_total - start_idx) > 220:
-        start_idx = max(0, n_total - 200)
-
+    if not all_points or earliest_pts is None:
+        start_idx = max(0, n_total - min(n_total, 60))
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
     if n < 20:
-        frame = df_clean.tail(min(n_total, 60)).copy().reset_index(drop=True)
+        frame = df_clean.copy().reset_index(drop=True)
+        start_idx = 0
+        n = len(frame)
         n = len(frame)
 
     highs = frame['high'].astype(float).values
@@ -330,7 +330,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # 6. Draw EXACT pattern lines from candidate (Honest Geometry)
     # 10-11 (G1): the ENGINE's calibrated line (log_fit keys, global x) is
     # drawn re-expressed in frame coords — the renderer never refits what
-    # the engine validated. Legacy lines without fit keys keep the polyfit.
+    # the engine validated. Legacy lines without canonical fit keys are rejected.
     future = _spot_future_bars(n)
     drawn_lines = []
     if primary_pat and 'lines' in primary_pat:
@@ -350,38 +350,30 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 # reject the line rather than inventing an edge anchor.
                 if 0 <= _x0f73 < n:
                     x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
-                elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                    x_start = min(x_pts)
-                else:
-                    continue
-            elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                # Legacy metadata without fit keys: fit in log10 space.
-                log_ys = np.log10(np.clip(y_pts, 1e-12, None))
-                slope_l, ic_l = np.polyfit(x_pts, log_ys, 1)
-                slope_l, ic_l = float(slope_l), float(ic_l)
-                x_start = max(0, min(x_pts))
+                # No legacy polyfit fallback: only engine-validated geometry
+            # with canonical fit keys may be rendered.
+            else:
+                continue
             if slope_l is None or x_start is None:
                 continue
-            # R99q28 (his 10-19: «ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا
-            # ادامه به اندازه ۵ کندل بعد از کندل لایو خط کامل باشه اگر نیاز بود
-            # بعدش خط چین بشه»): thinner stroke, and the line stays SOLID for
-            # five bars past the live candle — only then does it break up.
+            side = str(line_info.get("side") or "").upper()
+            if side in ("HIGH", "UPPER"):
+                line_color = "#F23645"
+            elif side in ("LOW", "LOWER"):
+                line_color = "#089981"
+            else:
+                continue
+            # One solid stroke, same width, ending exactly five candles after live.
             _hold = 5
             xs_solid = np.linspace(x_start, n - 1 + _hold, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
-            ax.plot(xs_solid, ys_solid, color='#1F2328', linewidth=1.5, zorder=5)
-
-            if (n - 1 + _hold) < (n + future - 4):
-                xs_proj = np.linspace(n - 1 + _hold, n + future - 4, 40)
-                ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
-                ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
-                        linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
+            ax.plot(xs_solid, ys_solid, color=line_color, linewidth=1.5, zorder=5)
 
             # Preserve the existing pivot-touch markers. The geometry fix above
             # changes only the off-frame line origin; it must not restyle the chart.
             for px, py in zip(x_pts, y_pts):
                 ax.scatter(px, py, s=36, facecolor='#FDF49F',
-                           edgecolor='#1F2328', linewidth=1.3, zorder=6)
+                           edgecolor=line_color, linewidth=1.3, zorder=6)
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
@@ -426,7 +418,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     y_min_data = float(np.min(lows))
     y_max_data = float(np.max(highs))
     
-    if not is_breakdown and (confirmed or 'BREAK_UP' in stage or 'TOUCH' in stage or 'NEAR_BREAK' in stage):
+    if not is_breakdown and confirmed:
         # Calculate target from upper line or pattern height
         upper_level = live_price * 1.05
         if drawn_lines:
@@ -478,8 +470,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 va='top' if _clip73b else 'bottom', zorder=8)
         y_max = _cap73b if _clip73b else max(y_max_data, target_price) * 1.07
         y_min = y_min_data * 0.96
-    elif is_breakdown and (confirmed or 'BREAK_DOWN' in stage or 'TOUCH' in stage
-                           or 'NEAR_BREAK' in stage):
+    elif is_breakdown and confirmed:
         # R99q28 (his 10-19: «باکس رو طبق چارت ارسالی باید طراحی بکنی و
         # برعکسش قرمز برای شورتها»): the mirror image of the long box — the
         # floor line, the breakdown candle as the left edge, and the measured

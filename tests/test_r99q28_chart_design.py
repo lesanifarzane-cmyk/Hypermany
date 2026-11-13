@@ -31,10 +31,13 @@ def test_spot_candles_are_green_and_red():
     assert "c_dn = '#DC2626'" in SPOT
 
 
-def test_the_trendline_is_thinner_and_solid_for_five_bars_past_live():
+def test_spot_trendlines_are_side_colored_uniform_solid_and_extended():
     assert "_hold = 5" in SPOT
-    assert "linewidth=1.5" in SPOT          # pattern line
-    assert "linewidth=2.0" not in SPOT      # the old fat stroke is gone
+    assert "linewidth=1.5" in SPOT
+    assert 'line_color = "#F23645"' in SPOT
+    assert 'line_color = "#089981"' in SPOT
+    assert "linestyle=(0, (5, 3))" not in SPOT
+    assert "np.polyfit" not in SPOT
 
 
 def test_the_logo_is_resampled_high_quality():

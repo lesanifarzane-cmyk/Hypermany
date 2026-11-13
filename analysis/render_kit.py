@@ -766,8 +766,11 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                 except Exception:
                     pass
             import types as _t8
+            _points = tuple(d.get("points") or ())
             return _t8.SimpleNamespace(
                 slope=d["slope"], first_index=_x0, last_index=_x1,
+                points=_points, touch_count=int(d.get("touch_count") or len(_points)),
+                side=d.get("side"),
                 price_at=lambda X, _d=d: line_y(_d, X))
 
         _scissor62 = False

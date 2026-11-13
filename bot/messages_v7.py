@@ -221,15 +221,7 @@ CHART_THEME = {
 
 
 def _make_market_colors(mpf, setup_code: str = ""):
-    """Mplfinance palette; TECHCLASSIC alone uses the approved monochrome."""
-    if str(setup_code or "").upper() == "TECHCLASSIC":
-        _edge = "#202124" if _STYLE_NAME != "dark" else "#FFFFFF"
-        return mpf.make_marketcolors(
-            up="#FFFFFF", down="#111111",
-            edge={"up": _edge, "down": _edge},
-            wick={"up": _edge, "down": _edge},
-            volume={"up": "#AEB4BC", "down": "#50565E"},
-        )
+    """One consistent green/red candle palette for every Perpetual setup."""
     if _CANDLE_STYLE == "cryptocove":
         return mpf.make_marketcolors(
             up="#089981", down="#F23645",
@@ -2282,29 +2274,8 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
-    """R99q20 RAILWAY LEVER — 8-bit palette encode (his 10-16 ask: «روشی به
-    ذهنت نرسید که مصرف ریلوی پایین‌تر بیاد اما کیفیت بالاتر بره»). Measured on
-    the current canvases: LIT 1h 579 KB → 174 KB, ZEC 3d spot 197 KB → 52 KB —
-    a ~70 % byte cut with a mean |ΔL| of 0.33/255 (text and lines stay crisp,
-    p99 6/255 only on anti-aliased edges). Same pixels, ~1/3 the upload. Set
-    Lossless RGB/RGBA PNG is the default. Palette quantization is opt-in only
-    (VIVA_PNG_PALETTE=1) because it alters anti-aliased chart pixels.
-    """
-    try:
-        if str(os.getenv("VIVA_PNG_PALETTE", "0") or "0").strip().lower() \
-                in ("0", "false", "no", "off"):
-            return png_bytes
-        import io as _io
-        from PIL import Image as _Im
-        _im = _Im.open(_io.BytesIO(png_bytes)).convert("RGB")
-        _cols = int(os.getenv("VIVA_PNG_PALETTE_COLORS", "256") or 256)
-        _out = _io.BytesIO()
-        _im.convert("P", palette=_Im.ADAPTIVE, colors=_cols).save(
-            _out, "PNG", optimize=True)
-        _new = _out.getvalue()
-        return _new if len(_new) < len(png_bytes) else png_bytes
-    except Exception:
-        return png_bytes
+    """Keep chart PNGs lossless RGB/RGBA; palette quantization is forbidden."""
+    return bytes(png_bytes)
 
 
 def _chart_cache_get(key: tuple):
@@ -3237,7 +3208,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     """Render a branded TradingView-inspired 1440×900 chart."""
     if df is None or df.empty:
         return None
-    _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
+    _cfm73 = bool(confirmed)  # Confirm-grade tools are confirmation-only.
     candidate = _final_stop_guard(candidate)
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
     # the later safety net (and the window refit) may write detected patterns
@@ -3287,7 +3258,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # Viva 09-17 cost ruling: one render per (alert, frame, state) — retries,
     # mirrors and cross-channel posts reuse the bytes from this cache. Round 13:
     # the state now includes the live price (see _chart_cache_key).
-    _ck = _chart_cache_key(df, candidate, confirmed, "READY" if preconfirm_tool else "")
+    _ck = _chart_cache_key(df, candidate, confirmed, "")
     _hit = _chart_cache_get(_ck)
     if _hit is not None:
         return _hit
@@ -4980,39 +4951,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # violation: the short edge painted green).
                 _side8 = str(_ln.get("side") or "").upper()
                 _is_upper8 = _side8 in ("HIGH", "UPPER")
-                _col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])
-                # Viva 09-18 (his AAVE ruling): a FLAT «trendline» is not a
-                # trend — it is the supply/demand box of the base it came
-                # from, so paint it as a zone band instead of a line.
-                # r59: a FAR-MAJOR edge is exempt — it is a LINE of the big
-                # pattern, never a zone band.
-                # R64.6 (his 10-03, ARB 4h: the descending triangle's FLAT
-                # lower edge turned into a full-width green band — the channel
-                # look died): the flat→band law is for a STANDALONE flat
-                # trendline (AAVE, single line). A line that belongs to a
-                # SHAPE (2+ edges) is the pattern's boundary — it stays a LINE
-                # so the shape reads as a shape, CryptoCove-style.
-                if (len(_lns) == 1 and not _pat.get("far_major") and _atr9 > 0
-                        and abs(_sl) * max(1.0, count - _xa) < 0.5 * _atr9):
-                    _y8 = _line_y_cal(_ln, count)
-                    ax.fill_between([_xa, _xe], _y8 - 0.12 * _atr9,
-                                    _y8 + 0.12 * _atr9, color=_col8,
-                                    alpha=0.10, linewidth=0, zorder=1)
-                    ax.text(_xe - 1.0, _y8,
-                            "SUPPLY" if _is_upper8 else "DEMAND",
-                            color=_col8, fontsize=6.5, va="center", ha="right",
-                            fontweight="bold", zorder=12)
-                    # R99q14: an HONEST flat edge is painted as a band, so the
-                    # honesty veto must know geometry WAS drawn (a horizontal
-                    # TRENDLINE is a level, not a missing line — ETH 4h TLBREAK
-                    # was vetoed for exactly this).
-                    try:
-                        fig._viva_pattern_geometry = True
-                    except Exception:
-                        pass
-                    _flat8.append(True)
-                    _brk8.append(False)
-                    continue
+                _col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]
+                # Horizontal/static trendlines remain explicit red/green lines;
+                # flatness alone must not convert an approved trendline into a band.
                 _flat8.append(False)
                 # a BROKEN leg-trend paints only UP TO its break bar (his
                 # AAVE blue ends where price crossed it); a live trend runs
@@ -5054,30 +4995,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # (where the break happens) were drawn as a guess. The solid run
                 # now continues five bars PAST live and only then goes dashed.
                 _SOLID_PAST_LIVE36 = 5.0
-                _xend8 = (min(float(count), float(_bx8))
-                          if _bx8 is not None
-                          else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))
-                # ── R99q39b (his 10-21 evening, verbatim: «هندسه گند و بیخوده
-                # … طبق هندسه درست اصلاحش کن»). A bold solid edge is a CLAIM
-                # that the trend is still testing price. The painter used to
-                # run it solid from its first pivot to the live bar no matter
-                # how long ago the last test was — on the WLD 4h spot card the
-                # upper edge's last touch was 105 bars back and the line kept
-                # climbing at ~2.4 %/bar, i.e. +10× by the right edge: a
-                # diagonal through empty space that made the whole picture
-                # unreadable. The solid run now ends where the EVIDENCE ends —
-                # one pivot-span of grace past the last test — and the rest is
-                # the faint dashed context it always was. A genuinely live
-                # edge (last pivot within a few bars of the live candle) is
-                # untouched, so his «ممتد تا بعد از کندل لایو» law still holds.
-                try:
-                    if _pts_x and float(count) > 0:
-                        _ev_span39 = max(_pts_x) - min(_pts_x)
-                        _solid_lim39 = max(_pts_x) + max(6.0, _ev_span39)
-                        if _xend8 > _solid_lim39:
-                            _xend8 = float(max(_solid_lim39, min(_pts_x) + 4.0))
-                except Exception:
-                    pass
+                _xend8 = min(float(count) + _SOLID_PAST_LIVE36, float(_xe))
+                if _bx8 is not None:
+                    _xend8 = min(_xend8, float(_bx8))
                 # spec §13: parent patterns thick & solid, children thin;
                 # r59 far-majors sit between (a thin BLUE background major)
                 # R67.1: faint far / thin child / bold parent — same hue
@@ -5098,9 +5018,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # بدون زوم دیده نمی‌شه». ضخامت یکنواخت شد: بدنهٔ الگو ۲٫۲ برای
                 # همهٔ ستاپ‌ها، فرزند ۱٫۸، لایهٔ کم‌رنگ ۱٫۷ — دیگر هیچ خطی نازک‌تر
                 # از ۱٫۷ نیست و تفکیک سلسله‌مراتب فقط با آلفا می‌ماند.
-                _pat.setdefault("_lw36", 1.7 if _faint_major8 else (
-                    1.8 if _pat.get("child") else 2.2))
-                _lw8 = float(_pat["_lw36"])
+                _lw8 = 1.5
                 _al8 = 0.55 if _faint_major8 else (
                     0.60 if _pat.get("child") else 0.95)
                 # R16 phase 3: draw the CALIBRATED geometry. A log-fitted line
@@ -5128,23 +5046,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         color=_col8, linewidth=_lw8, alpha=_al8, zorder=7,
                         solid_capstyle="round")
 
-                if _bx8 is None and _xend8 < _xe - 0.6:
-                    _xsB, _ysB = _line_xy(_ln, _xend8, _xe)
-                    ax.plot(_xsB, _ysB,
-                            color=_col8,
-                            linewidth=(max(0.75, _lw8 * 0.42) if _target_pattern_chart
-                                       else _lw8 * 0.7),
-                            alpha=(0.38 if _target_pattern_chart else _al8 * 0.75),
-                            zorder=6, linestyle=(0, (6, 4)),
-                            solid_capstyle="butt")
-                elif _bx8 is not None and _bx8 < _xe - 0.6 and not (_is_mini_flag or _is_too_steep or _is_too_short):
-                    _xsC, _ysC = _line_xy(_ln, _xend8, _xe)
-                    ax.plot(_xsC, _ysC,
-                            color=_col8,
-                            linewidth=(0.80 if _target_pattern_chart else 1.3),
-                            alpha=(0.40 if _target_pattern_chart else 0.85),
-                            zorder=6, linestyle=(0, (5, 3)),
-                            solid_capstyle="butt")
+                # Structural trendlines have no dashed/dotted projection.
                 _px8, _xs8 = [], []
                 for q in (_ln.get("points") or []):
                     try:
@@ -5317,54 +5219,39 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 idx = frame.index
                 xa = float(np.searchsorted(idx, pd.Timestamp(str(md["tl_a_ts"]))))
                 xb = float(np.searchsorted(idx, pd.Timestamp(str(md["tl_b_ts"]))))
-                xanc = float(np.searchsorted(idx, pd.Timestamp(str(md.get("tl_anchor_ts") or md["tl_b_ts"]))))
+                xanc = float(np.searchsorted(
+                    idx, pd.Timestamp(str(md.get("tl_anchor_ts") or md["tl_b_ts"]))))
                 pa, pb = float(md["tl_a_price"]), float(md["tl_b_price"])
+                p_anc = float(md["tl_anchor_price"])
                 if xb > xa:
                     slope = (pb - pa) / (xb - xa)
-                    x_end = count + future - 0.5
-                    # Solid structural edges stay visually dominant; the
-                    # projected/dashed tails remain deliberately light and
-                    # thin (especially on TLBREAK) so they read as extensions.
-                    _tl_target = str(getattr(candidate, "setup_code", "") or "").upper() \
-                        in {"TLBREAK", "TECHCLASSIC"}
-                    _xlv9 = min(float(count), x_end)
-                    ax.plot([xa, _xlv9], [pa, pa + slope * (_xlv9 - xa)],
-                            color=CHART_THEME["trend"],
-                            linewidth=2.45 if _tl_target else 1.65,
-                            alpha=0.98 if _tl_target else 0.92, zorder=8,
-                            solid_capstyle="round", antialiased=True)
-                    if count < x_end - 0.6:
-                        ax.plot([_xlv9, x_end],
-                                [pa + slope * (_xlv9 - xa), pa + slope * (x_end - xa)],
-                                color=CHART_THEME["trend"],
-                                linewidth=0.82 if _tl_target else 1.15,
-                                alpha=0.38 if _tl_target else 0.7,
-                                zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
-                                antialiased=True)
-                    p_anc = float(md["tl_anchor_price"])
-                    _xla9 = min(float(count), max(xanc, x_end))
-                    ax.plot([xanc, _xla9], [p_anc, p_anc + slope * (_xla9 - xanc)],
-                            color=CHART_THEME["trend"],
-                            linewidth=2.0 if _tl_target else 1.35,
-                            alpha=0.86 if _tl_target else 0.75, zorder=8,
-                            solid_capstyle="round", antialiased=True)
-                    if _xla9 < x_end - 0.6:
-                        ax.plot([_xla9, x_end],
-                                [p_anc + slope * (_xla9 - xanc), p_anc + slope * (x_end - xanc)],
-                                color=CHART_THEME["trend"],
-                                linewidth=0.72 if _tl_target else 1.0,
-                                alpha=0.32 if _tl_target else 0.55,
-                                zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
-                                antialiased=True)
+                    x_end = min(float(count) + 5.0, float(count + future - 0.5))
+                    xanc_draw = max(0.0, min(float(xanc), float(count)))
+                    p_anc_draw = p_anc + slope * (xanc_draw - float(xanc))
+                    main_live = pa + slope * (float(count) - xa)
+                    anchor_live = p_anc + slope * (float(count) - float(xanc))
+                    if main_live >= anchor_live:
+                        main_color, anchor_color = CHART_THEME["supply"], CHART_THEME["demand"]
+                    else:
+                        main_color, anchor_color = CHART_THEME["demand"], CHART_THEME["supply"]
+                    ax.plot([xa, x_end], [pa, pa + slope * (x_end - xa)],
+                            color=main_color, linewidth=1.5, alpha=0.95,
+                            zorder=8, solid_capstyle="round", antialiased=True)
+                    try:
+                        fig._viva_pattern_geometry = True
+                    except Exception:
+                        pass
+                    ax.plot([xanc_draw, x_end],
+                            [p_anc_draw, p_anc_draw + slope * (x_end - xanc_draw)],
+                            color=anchor_color, linewidth=1.5, alpha=0.90,
+                            zorder=8, solid_capstyle="round", antialiased=True)
                     stage = md.get("tl_stage", "")
                     pattern_en = (md.get("tl_pattern") or "CHANNEL").upper()
                     if "TECHCLASSIC" in pattern_en:
-                        # Viva 2026-09-13 «چرا دوتا تکنوکلاسیک داریم؟» — the badge
-                        # chip brands the chart; the corner note must not repeat it.
                         pattern_en = str(md.get("tc_pattern") or "EDGE").upper()
                     lbl = {"JUST_BROKE": f"{pattern_en} BREAK • {md.get('tl_context_tf','').upper()}",
                            "PRE_BREAK": f"{pattern_en} WATCH • {md.get('tl_context_tf','').upper()}"}.get(stage, pattern_en)
-                    notes.append((lbl, CHART_THEME["trend"]))
+                    notes.append((lbl, main_color))
             except Exception as exc:
                 print(f"TLB chart line warning: {exc}")
 
@@ -5451,9 +5338,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # the REAL fill candle (fallback: the confirmation candle) and
             # extends to the live edge. It is never re-anchored to «the last
             # candle» on every render — that was the sliding he rejected.
-            _entry_ts = ((candidate.metadata or {}).get("tool_entry_ts")
-                         or getattr(candidate, "confirmed_at", "")
-                         or (candidate.metadata or {}).get("tool_anchor_ts"))
+            _entry_ts = ((candidate.metadata or {}).get("tool_anchor_ts")
+                         or getattr(candidate, "confirmed_at", ""))
             # ── R99q38j (his 10-21, twice: «ابزار لانگ و شورت در ابتدای تایید
             # باید به کندل لایو لنگر بشه» + «حدود ۳ دهم درصد مانده به اینتری به
             # کندل لایو لنگر میشه»). No fill timestamp → the tool starts ON the
@@ -5472,7 +5358,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # the tape with two giant translucent rectangles. They are compact
             # chips at the live edge now (≤14 % of the panel); the entry /
             # stop / TP LINES and the ledger still describe the whole trade.
-            tool_start = int(_zone_left_edge(tool_end, tool_start, span=count))
+            # Keep the left edge on the frozen confirmation/live candle.
+            tool_start = max(0, min(int(tool_start), int(count)))
             ax.fill_between(
                 [tool_start, tool_end],
                 candidate.planned_entry,
@@ -5780,369 +5667,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         return False
                     return False
 
-                _up0 = md.get("viva_upper_points") or []
-                _lo0 = md.get("viva_lower_points") or []
-                # r51 (Viva 09-27): on a chart TF whose window predates the
-                # stored pivots, the timestamp re-anchor collapses them onto
-                # x≈0 and the channel's LOWER line vanishes into a fan of
-                # steep red lines. Each TF re-fits BOTH edges on its own tape.
-                # r60.3 law: the stored pattern-TF pivots are PROJECTED by
-                # time onto this frame (THE same line everywhere). The old
-                # per-TF refit replaced the 4h/1h pattern with a foreign LTF
-                # line — his «ترندلاین‌ها گاهی بی‌منطق/تاریخ‌گذشته» complaint.
-                # Refit remains ONLY as the fallback when nothing was stored.
-                _proj_up = _proj_lo = False
-                if _up0 and len(_up0) >= 2:
-                    _up0 = [{"timestamp": str(p.get("timestamp")),
-                             "price": float(p.get("price") or 0.0)} for p in _up0]
-                    _proj_up = not _viva_points_native(_up0, frame)
-                if _lo0 and len(_lo0) >= 2:
-                    _lo0 = [{"timestamp": str(p.get("timestamp")),
-                             "price": float(p.get("price") or 0.0)} for p in _lo0]
-                    _proj_lo = not _viva_points_native(_lo0, frame)
-                if _up0 and len(_up0) < 2 and not _proj_up:
-                    _up0 = _refit_viva_points(frame, "HIGH")
-                if _lo0 and len(_lo0) < 2 and not _proj_lo:
-                    _lo0 = _refit_viva_points(frame, "LOW")
-                # The VALID UPPER/LOWER draw loop below re-reads the metadata;
-                # it must paint the SAME per-TF refit points — the foreign
-                # originals are what killed the lower line (tz/clamp crash
-                # aborted the whole overlay, WLD 09-27).
-                md["viva_upper_points"] = _up0
-                md["viva_lower_points"] = _lo0
-                if len(_up0) >= 2 and len(_lo0) >= 2:
-                    try:
-                        def _fitpts(pts):
-                            xs_ = [float(np.searchsorted(frame.index, pd.Timestamp(str(p.get("timestamp"))))) for p in pts]
-                            ys_ = [float(p["price"]) for p in pts]
-                            if not all(math.isfinite(v) for v in xs_ + ys_) \
-                                    or max(xs_) - min(xs_) < 1e-9:
-                                raise ValueError("degenerate fit span")
-                            s_, b_ = np.polyfit(xs_, ys_, 1)
-                            return s_, b_
-                        # Viva 09-18: the grey-blue band between the two
-                        # valid lines («سایه آبی پشتش») is GONE — lines only.
-                    except Exception:
-                        pass
-                _fits9 = {}
-                for key, color, label in (("viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"), ("viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                    points = md.get(key) or []
-                    if len(points) < 2:
-                        continue
-                    # r60.3: xs come from TIME PROJECTION of the pattern's own
-                    # pivots (outside-window pivots extrapolate, never clamp)
-                    # — searchsorted here used to pin pre-window pivots to x=0
-                    # and bend the line into a fan.
-                    ys = [float(p["price"]) for p in points]
-                    xs = _viva_points_xs(points, frame)
-                    if len(xs) < 2 or not all(math.isfinite(v) for v in xs + ys) \
-                            or max(xs) - min(xs) < 1e-9:
-                        continue
-                    # Phase-3: log-space fit when the log axis is live & span>3%
-                    _mode9, slope, intercept = _pivot_line_fit(ax, frame, xs, ys)
-                    # Viva Steep-Slope Guard: A trendline cannot be vertical!
-                    _atr_chk = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                    if _atr_chk > 0 and _mode9 != "log" and abs(slope) > 1.25 * _atr_chk:
-                        continue  # skip vertical artifact lines
-                    if _mode9 == "log" and abs(slope) > 0.025:
-                        continue  # skip vertical artifact in log space
-                    # R99q14 anti-clutter: the pattern painter may already have
-                    # drawn this very edge — then the validated line adds noise.
-                    _y_now9 = (10 ** (slope * count + intercept)) if _mode9 == "log" \
-                        else (slope * count + intercept)
-                    _y_prev9 = None
-                    try:
-                        _y_prev9 = (10 ** (slope * max(0, count - 60) + intercept)) \
-                            if _mode9 == "log" else (slope * max(0, count - 60) + intercept)
-                    except Exception:
-                        _y_prev9 = None
-                    if _covered9(key, _y_now9, _y_prev9):
-                        continue
-                    if _wild_line9(_mode9, slope, intercept, frame, min(xs)):
-                        continue
-                    _fits9[key] = (xs, ys, _mode9, slope, intercept, color, label)
-                # r613 ZONE-LANE GUARANTEE: a zone-lane chain with NO stored
-                # edges fits BOTH sides on this frame as real family-colored
-                # edges («یک ترند میکشه بالایی رو نمیکشه»).
-                # ── R99q19 NO-INVENTED-EDGE (his 10-16, verbatim: «ترندلاین‌های
-                # ول از گذشته .. زوم اشتباه .. پترن رو نمی‌شناسه»). This fallback
-                # fitted a hull on BOTH sides whenever the chain had no stored
-                # viva points — even when the pattern painter had ALREADY drawn
-                # the alert's own edges — and painted the hull HEAVY (lw 2.3,
-                # solid, family color) as if it were the traded edge. On his
-                # DASH 4H that added a red 73→48 line 36 ATR above the tape; on
-                # NEAR/XLM/AAVE it added pairs that converge at the live bar.
-                # Two locks now: (1) never when this canvas already paints the
-                # alert's own pattern lines; (2) the fitted line must live NEAR
-                # the tape at the live bar (ALBROX's own 2.5-ATR far-single law)
-                # — remotely-placed hulls are context that was never spoken.
-                # (the check reads the ALERT'S OWN stored set — the canvas may
-                # also carry REFITTED shells, and a zone-lane chain whose alert
-                # carried no geometry must still gain its two edges, R613.)
-                _painted99q19 = any(
-                    (L.get("side") or "")
-                    for _p in _alert_geo99q19
-                    if isinstance(_p, dict)
-                    for L in (_p.get("lines") or []) if isinstance(L, dict))
-                if (str(md.get("strategy_variant")) == "ALBROX_ZONE" and not _fits9
-                        and not _painted99q19):
-                    for _sd9, _ky9, _cl9c, _lb9 in (
-                            ("HIGH", "viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"),
-                            ("LOW", "viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                        _pt9 = _refit_viva_points(frame, _sd9)
-                        if len(_pt9) < 2:
-                            continue
-                        _ys9 = [float(p["price"]) for p in _pt9]
-                        _xs9 = _viva_points_xs(_pt9, frame)
-                        if len(_xs9) < 2 or not all(math.isfinite(v) for v in _xs9 + _ys9) \
-                                or max(_xs9) - min(_xs9) < 1e-9:
-                            continue
-                        _m9, _s9, _b9 = _pivot_line_fit(ax, frame, _xs9, _ys9)
-                        # ── R99q19 WILD HULL = CONTEXT (not silence, not a bold
-                        # line). R613 keeps BOTH edges on a zone-lane canvas
-                        # («یک ترند میکشه بالایی رو نمیکشه»); his 10-16 verdict
-                        # forbids a wild fitted line reading as the trade edge.
-                        # A hull leaving the LOCAL tape by >2 ATR paints in the
-                        # muted refit weight (· REFIT): visible context, never a
-                        # trade line. (The earlier far-at-live test is retired —
-                        # a steep channel legitimately ends several ATR under its
-                        # last swing high; the LOCAL envelope is the honest test.)
-                        if _wild_line9(_m9, _s9, _b9, frame, min(_xs9)):
-                            _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9,
-                                            CHART_THEME.get("muted", _cl9c),
-                                            (_lb9 + " · REFIT"))
-                            continue
-                        _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9, _cl9c, _lb9)
-                # r613 SHELL GUARANTEE: a one-sided stored set gains the
-                # missing side as a MUTED refit (DOT/LTC/ETHFI one-sided).
-                if len(_fits9) < 2:
-                    for _sd9, _ky9, _cl9c, _lb9 in (
-                            ("HIGH", "viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"),
-                            ("LOW", "viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                        if _ky9 in _fits9:
-                            continue
-                        _pt9 = _refit_viva_points(frame, _sd9)
-                        if len(_pt9) < 2:
-                            continue
-                        _ys9 = [float(p["price"]) for p in _pt9]
-                        _xs9 = _viva_points_xs(_pt9, frame)
-                        if len(_xs9) < 2 or not all(math.isfinite(v) for v in _xs9 + _ys9) \
-                                or max(_xs9) - min(_xs9) < 1e-9:
-                            continue
-                        _m9, _s9, _b9 = _pivot_line_fit(ax, frame, _xs9, _ys9)
-                        _atr61 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                        _cl61 = float(frame["close"].iloc[-1])
-                        _y61 = (10 ** (_s9 * count + _b9)) if _m9 == "log" \
-                            else (_s9 * count + _b9)
-                        # a far refit is exactly
-                        # the floating-trendline bug (FIL-2H round-7): the
-                        # partner is drawn only when price trades near it.
-                        if _atr61 > 0 and abs(_y61 - _cl61) > 2.5 * _atr61:
-                            continue
-                        # R99q17: a REFIT shell is context, never a second copy of
-                        # an edge the pattern painter already drew (his ETH 15M
-                        # PINVAL carried a heavy grey diagonal duplicating the
-                        # detector's own rising support) — and it is painted
-                        # thin/faint so it can never read as a validated line.
-                        if _covered9(_ky9, _y61):
-                            continue
-                        _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9,
-                                        CHART_THEME.get("muted", _cl9c),
-                                        (_lb9 + " · REFIT"))
-                # r54 (his «ترند بالا و پایین دو تا روی هم افتاده»): a converging
-                # pair must END AT ITS APEX — projecting both dashed edges to
-                # the canvas edge paints collapsed overlapping lines across the
-                # live candles (LIT 09-28). Converging lines stop where they
-                # meet; diverging pairs keep the full canvas.
-                _apex9 = None
-                if "viva_upper_points" in _fits9 and "viva_lower_points" in _fits9:
-                    _u9, _l9 = _fits9["viva_upper_points"], _fits9["viva_lower_points"]
-                    if _u9[2] == _l9[2] and abs(_u9[3] - _l9[3]) > 1e-12:
-                        try:
-                            _ax9 = (_l9[4] - _u9[4]) / (_u9[3] - _l9[3])
-                            _canvas9 = count + future - .5
-                            if max(0.0, min(_u9[0][0], _l9[0][0])) < _ax9 < _canvas9:
-                                _apex9 = _ax9
-                        except Exception:
-                            _apex9 = None
-                # R99q15: the algebra above needs BOTH edges in the SAME fit mode
-                # (log/log or lin/lin). On his UNI 30M the pair was mixed, so the
-                # apex was None and the projection ran to the canvas edge as two
-                # headless dashes. The meeting point is now solved by bisection on
-                # the painter's own y-function — mode-agnostic.
-                if _apex9 is None and len(_fits9) >= 2:
-                    try:
-                        _ks9 = sorted(_fits9)
-                        _u9b = _fits9["viva_upper_points"] if "viva_upper_points" in _fits9 else _fits9[_ks9[-1]]
-                        _l9b = _fits9["viva_lower_points"] if "viva_lower_points" in _fits9 else _fits9[_ks9[0]]
-                        _fu9 = (lambda _x: 10 ** (_u9b[3] * _x + _u9b[4])) if _u9b[2] == "log" \
-                            else (lambda _x: _u9b[3] * _x + _u9b[4])
-                        _fl9 = (lambda _x: 10 ** (_l9b[3] * _x + _l9b[4])) if _l9b[2] == "log" \
-                            else (lambda _x: _l9b[3] * _x + _l9b[4])
-                        _lo9b, _hi9b = float(max(0.0, min(_u9b[0][0], _l9b[0][0]))), \
-                            float(count + future)
-                        _ga9 = _fu9(_lo9b) - _fl9(_lo9b)
-                        _gb9 = _fu9(_hi9b) - _fl9(_hi9b)
-                        if _ga9 == 0.0:
-                            _apex9 = _lo9b
-                        elif _ga9 * _gb9 < 0:
-                            for _ in range(48):
-                                _md9b = 0.5 * (_lo9b + _hi9b)
-                                if (_fu9(_md9b) - _fl9(_md9b)) * _ga9 > 0:
-                                    _lo9b = _md9b
-                                else:
-                                    _hi9b = _md9b
-                            _apex9 = 0.5 * (_lo9b + _hi9b)
-                    except Exception:
-                        _apex9 = None
-                # ── R64.1f CHANNEL GUIDE (his 10-03 ADA 4h: «کانال این چارت
-                # چرا رسم نشده؟») ── only ONE structural edge validated, yet a
-                # true parallel through the strongest OPPOSITE extreme makes
-                # it a channel. Synthesize the far edge ONCE as a faint guide
-                # line (same family styling), never as a trade line: 1.2–9×ATR
-                # wide only, and it is skipped entirely when a converging
-                # pair would fight the apex law.
-                # Law G1: Never fabricate artificial parallel lines (CHANNEL GUIDE) out of thin air.
-                # Only genuine validated pivot-backed lines are drawn.
-                for key, (xs, ys, _mode9, slope, intercept, color, label) in _fits9.items():
-                    def _fy9(_x9, _s=slope, _b=intercept, _m=_mode9):
-                        return 10 ** (_s * _x9 + _b) if _m == "log" else _s * _x9 + _b
-                    def _fx9(_p9, _s=slope, _b=intercept, _m=_mode9):
-                        return (math.log10(_p9) - _b) / _s if _m == "log" else (_p9 - _b) / _s
-                    # Viva 2026-09-11 (v2, the «هرچی میگم انجام نمیشه» fix): the
-                    # edge spans the WHOLE frame — from the first bar where it
-                    # is inside the visible price range (major-pivot start),
-                    # solid through LIVE, dashed past it to the canvas edge
-                    # (r54: or to the APEX of the converging pair).
-                    x_edge = count + future - .5
-                    if _apex9 is not None:
-                        x_edge = min(x_edge, max(0.0, _apex9))
-                    _pmin = float(frame["low"].min())
-                    _pmax = float(frame["high"].max())
-                    # Viva Trendline Clean Drawing Law: A trendline / pattern edge MUST strictly
-                    # start from its own first defining pivot (min(xs)), NEVER extrapolated to chart floor/ceiling!
-                    # R99l: AT the first pivot (the 3% air contradicted
-                    # the law above it).
-                    # ── R99q15 HEADLESS-LINE LAW (his 10-16, verbatim: «تکنوکلاسیک
-                    # هنوز … یک خط بی‌سرو ته میکشه»): a stored edge whose oldest
-                    # pivots sit BEFORE the visible window used to be clamped to
-                    # x=0 — a bold line entering the frame from nowhere, with no
-                    # pivot anywhere near its head (UNI 30M TECHCLASSIC). The
-                    # solid line now starts at the first pivot INSIDE the frame;
-                    # an edge with NO in-frame pivot at all is context, not the
-                    # trade line, so it paints faint (far style).
-                    _in_xs9 = [float(_x) for _x in xs if -1.5 <= float(_x) <= count + 0.5]
-                    if _in_xs9:
-                        x0 = max(0.0, min(_in_xs9) - 1.0)
-                    else:
-                        x0 = max(0.0, min(xs))
-                    # R99q36c: solid through LIVE + 5 bars, dashed after.
-                    _solid_to36 = min(x_edge, count + 5.0)
-                    x1 = min(max(xs) + 0.15 * max(1.0, max(xs) - min(xs)), x_edge, _solid_to36)
-                    _xr = max(x1, min(x_edge, _solid_to36))
-                    # r61.3-R62 FAR-FLOAT LAW (Viva 09-30, STX 15M/30M: the
-                    # «trendline» floated FAR BELOW the whole window — a bold
-                    # red main line nobody touched in days): a stored edge
-                    # whose value at LIVE is >2.5×ATR away from the close AND
-                    # whose newest pivot is ≥40 bars old is CONTEXT, not the
-                    # trade line — it paints thin/faint (far-major style).
-                    _far9 = False
-                    try:
-                        _atr9v = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                        _cl9v = float(frame["close"].iloc[-1])
-                        _y9v = _fy9(min(_xr, count))
-                        _far9 = bool(_atr9v > 0 and max(xs) < count - 40
-                                     and abs(_y9v - _cl9v) > 2.5 * _atr9v)
-                        if not _in_xs9:
-                            _far9 = True       # headless (R99q15): context only
-                    except Exception:
-                        _far9 = False
-                    # R67 (Viva 10-03: «چرا نازک و خاکستری و ادامه خط چین
-                    # سبز؟»): a FAR edge keeps its OWN hue at a readable
-                    # weight — the trade's own pattern may never fade into a
-                    # gray hair (INJ/RENDER/FIL round-7 charts). De-emphasis
-                    # is alpha + a thinner projection dash, never recoloring.
-                    _col9 = color
-                    _refit99q17 = "REFIT" in str(label)
-                    _lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)
-                    if _refit99q17:
-                        _lw9, _al9 = 1.15, 0.5      # context, not a trade line
-
-                    # ── R99q20 EDGE-HEAD AT THE WINDOW EDGE (his 10-16: «حتی اگر
-                    # از بالا وارد می‌شه از گوشهٔ بالای سمت چپ وارد بشه تا اون
-                    # پترن بهترین نما رو داشته باشه»). The r-99q15 head law stops
-                    # a line at its oldest pivot — right for a HEADLESS line, but
-                    # it also leaves a live edge entering the picture 30 % across
-                    # the top border. When the head IS inside the window and the
-                    # line's value at the window's left edge stays within the ATR
-                    # envelope, the edge is drawn from that left edge: it enters
-                    # at the top-left corner, TradingView-style. Off by default
-                    # until he approves the test render (VIVA_PATTERN_EXTEND_LEFT).
-                    try:
-                        if str(os.getenv("VIVA_PATTERN_EXTEND_LEFT", "0") or "0").strip() \
-                                in ("1", "true", "True") and _in_xs9:
-                            _xw9 = float(ax.get_xlim()[0])
-                            if x0 > _xw9 + 1.0:
-                                _yw9 = float(_fy9(_xw9))
-                                _atr9w = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                                _cap9w = _atr9w * float(os.getenv("VIVA_PATTERN_TOP_ATR", "8.0") or 8.0)
-                                if (math.isfinite(_yw9) and _yw9 > 0
-                                        and (not _atr9w or _yw9 <= _pmax + _cap9w)
-                                        and (not _atr9w or _yw9 >= _pmin - _cap9w)):
-                                    x0 = _xw9
-                    except Exception:
-                        pass
-                    ax.plot([x0, _xr], [_fy9(x0), _fy9(_xr)],
-                            color=_col9, linewidth=_lw9, alpha=_al9, zorder=7, solid_capstyle="round")
-                    _resolved99 = bool(_apex9 is not None and _apex9 <= count + 0.6)
-                    if _resolved99:
-                        # ── R99q15 RESOLVED-PATTERN NO-TAIL LAW (his 10-16,
-                        # verbatim: «هنوز یک خط بی‌سر و ته می‌کشه»). Once the two
-                        # edges have MET (apex at/before LIVE) the pattern is
-                        # finished: the old code fanned BOTH edges from the apex
-                        # to LIVE and, on a mixed fit mode, on to the canvas
-                        # edge — two headless dashes crossing the live candles
-                        # (UNI 30M TECHCLASSIC: a red dash descending under a
-                        # LONG signal). The trade tool owns the forward story;
-                        # the pattern now STOPS at its apex.
-                        pass
-                    elif _xr < x_edge - 0.6:
-                        # r60.6 (his ONDO note): the projection past LIVE is
-                        # the actionable half of a broken line — draw it BOLD
-                        # so the break + projection read at a glance.
-                        # R99q15: reached only when the pair is STILL converging
-                        # ahead of LIVE (apex > count) — the dash then has a head
-                        # at LIVE and a tail AT the apex.
-                        ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)],
-                                color=_col9, linewidth=2.0 if not _far9 else 1.0,
-                                alpha=.95 if not _far9 else 0.5, zorder=6,
-                                linestyle=(0, (5, 3)), solid_capstyle="butt")
-                    try:
-                        if os.getenv("VIVA_Q15_DEBUG"):
-                            print(f"[q15ov] {label} x0={x0:.1f} xr={_xr:.1f} count={count} "
-                                  f"x_edge={x_edge:.1f} apex={_apex9} far={_far9} "
-                                  f"fits={sorted(_fits9)}")
-                    except Exception:
-                        pass
-                    # r61.3-R62 legacy: «the structure must still REACH LIVE» drew a
-                    # dash from the apex to the live bar. R99q15 RETIRES it — on a
-                    # resolved pair that dash is exactly his «خط بی‌سر و ته» (no head
-                    # at the apex, no tail in the future). A converging pair ahead of
-                    # LIVE keeps its projection through the branch above.
-                    ax.scatter(xs, ys, s=42, color=CHART_THEME["panel"], edgecolors=_col9, linewidths=1.7, zorder=9)
-                    _gr29 = str((candidate.metadata or {}).get("pattern_grade") or "")
-                    _tp29 = (candidate.metadata or {}).get("pattern_taps") or {}
-                    _tp29s = ""
-                    if _tp29:
-                        _tp29s = " · %s/%s" % (_tp29.get("upper", "?"), _tp29.get("lower", "?"))
-                    notes.append((f"{label} · {len(xs)} PIVOTS" + (" · FAR" if _far9 else "")
-                                  + (f" · GRADE {_gr29}" if _gr29 else "") + _tp29s, _col9))
-                # ── r61.3-R62 SHELL GUARANTEE: a stored set may still paint
-                # fewer than TWO edges (a one-sided range break, a side lost
-                # to a degenerate fit — DOT 15M / ETHFI 1H / STX 1H). The
-                # missing side is fitted on THIS frame and drawn here.
-                # Law G1: Single-line breakouts are legitimate; do not synthesize a fake second edge
-                # through _last_resort_edges that floats in mid-air.
+                # RENDER CONTRACT: no point-only/polyfit/refit fallback is allowed.
+                # Pattern and trendline overlays are painted only from the exact
+                # validated geometry snapshot above. If that geometry is absent,
+                # this chart intentionally shows no invented replacement line.
                 line = md.get("viva_breakout_line") or md.get("viva_break_line")
                 if line:
                     ax.hlines(float(line), max(0, count-45), count+future-.5, color=CHART_THEME["structure"], linewidth=1.15, linestyles=(0,(5,3)), zorder=6)

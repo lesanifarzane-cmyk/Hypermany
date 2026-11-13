@@ -125,10 +125,10 @@ def test_far_box_clips_without_squash_near_box_fits():
     line = {"side": "HIGH", "slope": -0.03, "intercept": 11.0, "x0": 5,
             "x1": 89, "points": [{"ts": str(ts[5]), "price": 10.9}]}
     dtop = float(fr["high"].max())
-    fig = _render_capture(fr, _cand(box_top=dtop * 2.0, lines=[line]))
+    fig = _render_capture(fr, _cand(box_top=dtop * 2.0, lines=[line]), confirmed=True)
     assert fig.axes[0].get_ylim()[1] < dtop * 1.5     # candles fill
     assert any("%" in (t.get_text() or "") for t in fig.axes[0].texts)
-    fig2 = _render_capture(fr, _cand(box_top=dtop * 1.1, lines=[line]))
+    fig2 = _render_capture(fr, _cand(box_top=dtop * 1.1, lines=[line]), confirmed=True)
     assert fig2.axes[0].get_ylim()[1] >= dtop * 1.1   # whole box fits
 
 
