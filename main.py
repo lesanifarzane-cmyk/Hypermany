@@ -2422,6 +2422,21 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
                     candidate.metadata["entry_source"] = "TOHOM_SUB_CLOSE"
                     candidate.metadata["fast_break_bar"] = candidate.metadata.get("tohom_confirm_bar")
                     candidate.metadata["fast_break_tf_min"] = _mins
+                else:
+                    # TOHOM must never label a market-of-the-past entry as a
+                    # technical confirmation. The old branch returned True
+                    # even when the sub-close was beyond TP1 or through SL;
+                    # the later chase gate then rejected it and the chain could
+                    # eventually confirm on a subsequent pullback.
+                    candidate.metadata.pop("technical_confirmation_complete", None)
+                    candidate.metadata["tohom_entry_missed"] = True
+                    candidate.metadata["tohom_entry_missed_close"] = _c
+                    candidate.status = "APPROACHING"
+                    candidate.confirmed_at = ""
+                    candidate.metadata = candidate.metadata
+                    return False, candidate, (
+                        "TOHOM close already outside the original SL/TP1 ladder; "
+                        "late entry is invalid and must not be re-confirmed.")
             except Exception:
                 pass
             stats["tohom_confirms"] = stats.get("tohom_confirms", 0) + 1
@@ -2986,6 +3001,24 @@ def monitor_candidates() -> Dict[str, int]:
                             candidate, current_price, stats, confirmed, reason)
                     except Exception as exc:
                         print(f"TOHOM check skipped {candidate.signal_id}: {exc}")
+
+            # A TOHOM close beyond the original target or stop is a MISSED
+            # entry, not a pending setup that may confirm after a later pullback.
+            if not confirmed and candidate.metadata.get("tohom_entry_missed"):
+                candidate.status = "CANCELLED"
+                candidate.metadata["cancel_reason"] = "TOHOM_ENTRY_MISSED"
+                update_candidate(candidate)
+                try:
+                    cancel_staged_confirmation(candidate.signal_id)
+                    release_symbol_lock(candidate.symbol, candidate.signal_id)
+                except Exception:
+                    pass
+                send_candidate_cancelled(
+                    candidate,
+                    "کلوز تأیید زودهنگام توهم از TP1 عبور کرده یا از محدودهٔ معتبر SL خارج شده بود؛ "
+                    "ورودِ گذشته‌بازار صادر نمی‌شود و ستاپ برای جلوگیری از تأیید دیرهنگام بسته شد.")
+                stats["cancelled"] = int(stats.get("cancelled", 0)) + 1
+                continue
 
             # ── PHASE 4 — the confirmation EVENT is recorded here (idempotent),
             # so the chain `armed → touch → break_close/tohom → confirmed` is
