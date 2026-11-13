@@ -282,7 +282,7 @@ def test_setup_chain_final_doctrine(monkeypatch):
             ch["upd_ts"] = _t.time() - 400
             KV.set_json("setup_chain|VIVA-TLBREAK-K000001", ch)
 
-        assert M.send_educational_setup(cand, None) is True
+        assert M.send_educational_setup(cand, pd.DataFrame({"close": [99.0]})) is True
         detail = [x for x in posts if x[1] == "DETAILED-MSG"][0]
         edu_mid = detail[0]
         compacts = [x for x in posts if "📚 <b>تحلیل آموزشی" in x[1]]
