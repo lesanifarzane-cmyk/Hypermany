@@ -637,8 +637,8 @@ def test_f05_pivots_carry_their_own_timestamp():
         assert str(p["timestamp"]) == str(df["timestamp"].iloc[int(p["index"])])
 
 
-def test_f05_flag_pennant_lines_carry_anchors():
-    """The FLAG/PENNANT edges must carry the pivots they were fitted on."""
+def test_f05_flag_pennant_detector_is_retired_by_authoritative_inventory():
+    """Pennants are excluded; Rectangle/Channel own non-triangular flags."""
     import numpy as np
     import pandas as pd
     from analysis.patterns16 import detect_flag_pennant
@@ -647,17 +647,8 @@ def test_f05_flag_pennant_lines_carry_anchors():
     n = len(close)
     df = pd.DataFrame({"close": close, "open": close, "high": close + 0.4,
                        "low": close - 0.4, "volume": [100.0] * n,
-                       "timestamp": pd.date_range("2026-10-01", periods=n,
-                                                 freq="15min")})
-    out = detect_flag_pennant(df.reset_index(drop=True), 1.0)
-    assert out, "F05: the flag/pennant vocabulary produced nothing"
-    for ln in (out[0].get("lines") or []):
-        pts = ln.get("points") or []
-        assert len(pts) >= 2, "F05: a flag/pennant edge carries no anchors"
-        for pt in pts:
-            assert pt.get("ts"), "F05: an anchor without a timestamp"
-            assert pt.get("price") is not None
-            assert pt.get("index") is not None
+                       "timestamp": pd.date_range("2026-10-01", periods=n, freq="15min")})
+    assert detect_flag_pennant(df.reset_index(drop=True), 1.0) == []
 
 
 def test_f05_flag_pennant_without_geometry_is_refused():
