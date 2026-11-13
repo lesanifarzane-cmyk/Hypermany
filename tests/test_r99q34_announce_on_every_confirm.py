@@ -40,7 +40,7 @@ def test_activation_confirm_also_announces(monkeypatch):
     assert calls[0][0] == "r99q34"
 
 
-def test_text_first_confirm_also_announces(monkeypatch):
+def test_confirm_chart_failure_holds_announcement_until_chart_is_available(monkeypatch):
     import bot.messages_v7 as M
     calls = []
     monkeypatch.setattr(M, "tf_channel_publish_confirmed",
@@ -59,8 +59,9 @@ def test_text_first_confirm_also_announces(monkeypatch):
     cand = _cand()
     cand.metadata.pop("stage_b_sent", None)
     cand.metadata["chart_fail_attempts"] = 2       # third failure ⇒ text-first
-    assert M.send_confirmed(cand, None) is True
-    assert calls == [None], "text-first confirm must announce the card (no chart)"
+    assert M.send_confirmed(cand, None) is False
+    assert calls == [], "announce card must wait for its required confirmation chart"
+    assert cand.metadata.get("confirmation_chart_retry_after", 0) > 0
 
 
 def test_publisher_holds_the_card_when_the_required_chart_post_fails(monkeypatch):
