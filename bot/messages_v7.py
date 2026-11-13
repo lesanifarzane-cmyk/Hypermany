@@ -693,12 +693,12 @@ def delete_message(chat_id: str, message_id: int) -> bool:
     return bool(result and result.get("ok"))
 
 
-def delete_messages(chat_id: str, message_ids) -> int:
-    """Delete a small package with one Bot API call (individual fallback).
+def delete_messages_detailed(chat_id: str, message_ids) -> tuple:
+    """Delete a package and return exact success/failure message-id receipts.
 
-    Telegram permits up to 100 IDs in ``deleteMessages``.  Ordinary messages
-    remain deletable for less than 48 hours, so this is an operational cleanup,
-    not a way to erase old channel history.
+    A successful batch is one Bot API call. Only when that batch fails do we
+    fall back to individual deletes, recording which IDs actually disappeared
+    so successful IDs are not retried on every later cleanup pass.
     """
     ids = []
     for value in message_ids or ():
@@ -708,10 +708,12 @@ def delete_messages(chat_id: str, message_ids) -> int:
             continue
         if mid > 0 and mid not in ids:
             ids.append(mid)
-    if not TOKEN or not chat_id or not ids:
-        return 0
+    if not ids:
+        return [], []
+    if not TOKEN or not chat_id:
+        return [], ids
     if len(ids) == 1:
-        return int(delete_message(str(chat_id), ids[0]))
+        return ([ids[0]], []) if delete_message(str(chat_id), ids[0]) else ([], ids)
     try:
         result = _tg_post(
             f"https://api.telegram.org/bot{TOKEN}/deleteMessages",
@@ -719,11 +721,19 @@ def delete_messages(chat_id: str, message_ids) -> int:
             timeout=15,
         )
         if result and result.get("ok"):
-            return len(ids)
+            return ids, []
     except Exception:
         pass
-    # A single stale/missing id must not strand the rest of the package.
-    return sum(1 for mid in ids if delete_message(str(chat_id), mid))
+    succeeded, failed = [], []
+    for mid in ids:
+        (succeeded if delete_message(str(chat_id), mid) else failed).append(mid)
+    return succeeded, failed
+
+
+def delete_messages(chat_id: str, message_ids) -> int:
+    """Backward-compatible count wrapper around receipt-aware deletion."""
+    succeeded, _failed = delete_messages_detailed(chat_id, message_ids)
+    return len(succeeded)
 
 
 def _candidate_message_package(candidate: SignalCandidate) -> dict:
@@ -788,6 +798,7 @@ def purge_unconfirmed_candidate_package(
         return blocked if return_details else 0  # fail closed on lifecycle doubt
 
     attempted = deleted = failed = 0
+    deleted_ids = set()
     for chat, values in _candidate_message_package(candidate).items():
         ids = []
         for value in values or ():
@@ -800,39 +811,72 @@ def purge_unconfirmed_candidate_package(
         if not ids:
             continue
         attempted += len(ids)
-        done = delete_messages(chat, ids) if chat else 0
-        deleted += done
-        failed += max(0, len(ids) - done)
+        succeeded, failed_ids = delete_messages_detailed(chat, ids) if chat else ([], ids)
+        deleted += len(succeeded)
+        failed += len(failed_ids)
+        deleted_ids.update(succeeded)
 
-    # Keep receipts intact on a network/API failure so the next half-hour pass
-    # can retry.  A clean package with no IDs is also a successful no-op.
-    if failed == 0:
-        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-        for key in (
-            "education_separator_message_id", "education_chart_message_id",
-            "education_message_id", "alerts_short_message_id",
-            "approaching_message_id", "pro_separator_message_id",
-        ):
-            md.pop(key, None)
-        md["alert_posts_purged"] = True
-        candidate.metadata = md
+    # Remove only IDs Telegram confirmed deleted. Keep failed receipts for the
+    # next bounded retry; a partial batch must not re-delete successful IDs.
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    metadata_receipts = (
+        "education_separator_message_id", "education_chart_message_id",
+        "education_message_id", "alerts_short_message_id",
+        "approaching_message_id", "pro_separator_message_id",
+    )
+    for key in metadata_receipts:
         try:
-            from database.candidate_store import update_candidate
-            update_candidate(candidate)
+            if int(md.get(key) or 0) in deleted_ids:
+                md.pop(key, None)
+        except (TypeError, ValueError):
+            pass
+
+    # Chain receipts live in KV as well as candidate metadata. Merge the
+    # purged timestamp; never replace the chain object or erase its reply anchors.
+    chain_receipt_keys = (
+        "edu", "anchor_pro", "anchor_photo", "edu_short", "slot", "slot_photo",
+        "upd", "approach", "approach_photo", "watch_a", "pro",
+        "sig_approach", "sig_approach_photo",
+    )
+    if deleted_ids:
+        try:
+            chain = _setup_chain_get(candidate)
+            changed = False
+            for key in chain_receipt_keys:
+                try:
+                    if int(chain.get(key) or 0) in deleted_ids:
+                        chain[key] = 0
+                        changed = True
+                except (TypeError, ValueError):
+                    continue
+            if changed:
+                _setup_chain_set(candidate, chain)
         except Exception:
             pass
 
+    md["alert_posts_purged"] = failed == 0
+    if failed == 0:
+        md["telegram_cleanup_status"] = "PURGED"
+        md["telegram_cleanup_completed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    candidate.metadata = md
+    try:
+        from database.candidate_store import update_candidate
+        update_candidate(candidate)
+    except Exception:
+        pass
+
+    if failed == 0:
         # Drop exact app mirrors now; an active candidate keeps its geometry
         # snapshots for a possible later confirmation, but stale HTML/file ids
         # do not belong in the web feed after their Telegram package vanished.
         try:
-            from database.bot_kv import delete_keys, set_json
+            from database.bot_kv import delete_keys
             sid = str(candidate.signal_id)
             delete_keys([
                 f"app_chart|{sid}", f"app_msg|{sid}|compact",
                 f"app_msg|{sid}|update", f"app_msg|{sid}|approach",
             ])
-            set_json(f"setup_chain|{_public_code(candidate)}", {
+            _setup_chain_set(candidate, {
                 "telegram_purged_at": datetime.now(timezone.utc).isoformat(timespec="seconds")
             })
         except Exception:
