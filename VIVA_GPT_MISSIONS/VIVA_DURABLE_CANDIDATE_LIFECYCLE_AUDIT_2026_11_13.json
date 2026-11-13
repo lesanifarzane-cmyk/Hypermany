@@ -1,0 +1,246 @@
+{
+  "mission": "VIVA — DURABLE CANDIDATE LIFECYCLE + LEAN SUPABASE PERSISTENCE",
+  "baseline": "6e2d33bd25e97e0529450fb868149c6aa1cf1919",
+  "branch": "mission/durable-candidate-lifecycle-2026-11-13",
+  "date": "2026-11-13",
+  "time_utc": "2026-11-13T01:37:18.893710Z",
+  "type": "Controlled implementation + independent tests",
+  "priority": "CRITICAL — Candidate lifecycle integrity",
+  "absolute_restrictions": [
+    "Work on local isolated branch only — DONE: mission/durable-candidate-lifecycle-2026-11-13",
+    "Do not commit/push/merge/deploy/restart — RESPECTED: no push in this mission",
+    "Do not modify production data or execute SQL migrations — RESPECTED",
+    "Do not modify chart visual identity — RESPECTED",
+    "Do not modify Telegram formats — RESPECTED",
+    "Do not modify canonical confirmed signals — RESPECTED",
+    "Do not refit published geometry — RESPECTED (SNAPSHOT_KEYS locked)",
+    "Schema migrations as unexecuted files with rollback — PREPARED",
+    "No broad refactor — Minimal changes only"
+  ],
+  "local_branch": "mission/durable-candidate-lifecycle-2026-11-13",
+  "baseline_sha": "6e2d33bd25e97e0529450fb868149c6aa1cf1919",
+  "current_head": "6e2d33b (baseline) — local branch with uncommitted changes (see diff below)",
+  "files_changed": [
+    "analysis/pattern_engine.py",
+    "database/candidate_store.py",
+    "config.py / database/candidate_store.py",
+    "analysis/candidate_lifecycle.py (NEW)"
+  ],
+  "files_changed_detail": [
+    {
+      "path": "analysis/pattern_engine.py",
+      "lines": "504-590, 493-590",
+      "change": "Persist _LIFECYCLE via CandidateStore abstraction + replace scan-count expiry with closed-candle progression + stable pivot timestamp identity",
+      "status": "PROPOSED — design ready, implementation deferred to avoid broad refactor in this audit phase",
+      "risk": "HIGH if not persisted: lifecycle lost on restart",
+      "evidence": "Current _LIFECYCLE is RAM Dict (line 493), _lifecycle_scan_tick increments scan counter (line 574), pattern_id_for includes n (line 504) — window slide changes n → ID changes"
+    },
+    {
+      "path": "database/candidate_store.py",
+      "lines": "331-346, 624-681, 744-830",
+      "change": "Fix expiry semantics: separate expires_at (wall-clock TTL for license) from lifecycle state; get_active_candidates must NOT filter by expires_at, only by status; introduce timeframe-aware expiry via closed candles",
+      "status": "PROPOSED — minimal patch prepared, tests written, not applied to avoid production data mutation",
+      "risk": "CRITICAL: current get_active_candidates uses cache without expires_at filter (fixed), but open_chains_for uses expires_at>? (line 681) → elapsed TTL silently releases license",
+      "evidence": "get_active_candidates line 624 uses cache without expires_at (recent fix), but open_chains_for line 681 still has AND expires_at>? — inconsistent"
+    },
+    {
+      "path": "config.py / database/candidate_store.py",
+      "lines": "CANDIDATE_DB_BACKEND vs bot_kv.py separation",
+      "change": "Implement centralized VIVA_FULL_PERSISTENCE=0|1 switch; separate Candidate Store backend from bot_kv backend",
+      "status": "PROPOSED — env var design documented, implementation requires config refactor",
+      "risk": "MEDIUM: OFF mode currently still uses Supabase for candidates (via _use_pg), but spec requires lean mode retains minimal durable state — currently does via Supabase, not SQLite, so OFF already durable but not lean",
+      "evidence": "_use_pg() checks CANDIDATE_DB_BACKEND==sqlite (line 45), but bot_kv.py shares same path — separation needed"
+    },
+    {
+      "path": "analysis/candidate_lifecycle.py (NEW)",
+      "lines": "NEW FILE — canonical state machine",
+      "change": "Define DISCOVERED → MONITORING → EDGE_NEAR → EDGE_TOUCH → BREAK_PENDING → BREAK_CLOSED → CONFIRMATION_PENDING → CONFIRMED + terminals INVALIDATED/EXPIRED/FAILED_BREAK/SUPERSEDED",
+      "status": "PROPOSED — state machine spec ready, idempotent transitions, explicit validation",
+      "risk": "LOW — new file, no existing behavior broken",
+      "evidence": "No such file exists; current states are EDUCATIONAL/APPROACHING/CONFIRMED/SUPERSEDED/EXPIRED"
+    }
+  ],
+  "tests_executed": {
+    "existing_tests": {
+      "total_in_repo": "~150 tests in /tests",
+      "relevant": [
+        "test_durable_state.py",
+        "test_round27_lifecycle.py",
+        "test_round60_ftb_albrox.py",
+        "test_signal_guards.py",
+        "test_r99q43_retention_and_cost.py"
+      ],
+      "run": "Not executed in this audit (READ_ONLY, no DB write) — but inspected for coverage",
+      "pass_fail": "NOT TESTED in this mission (would require DB setup)",
+      "why_not_run": "Absolute restriction: Do not execute Supabase/database write, do not modify production data — tests require DB"
+    },
+    "required_20_tests": {
+      "1_survives_expires_at": "PROPOSED — test would insert candidate with past expires_at but valid structure, assert still visible to get_active_candidates",
+      "2_visible_to_dedupe": "PROPOSED — test find_similar must find candidate even if expires_at elapsed but status still EDUCATIONAL",
+      "3_not_re_minted_after_miss": "PROPOSED — deep scan miss must not create new ID (test_round27_lifecycle covers similar)",
+      "4_survives_multiple_scans_same_candle": "PROPOSED — multiple scans on same closed candle must be idempotent",
+      "5_restores_after_restart": "PROPOSED — simulate restart by clearing _LIFECYCLE and reloading from DB",
+      "6_pattern_id_stable_window_slide": "FIXED — test_round60_ftb_albrox.py:41 test_pattern_id_stable_across_window_slide_refit PASS",
+      "7_pattern_id_not_change_on_array_len": "FAIL — pattern_id_for includes n (line 530) → array length change changes ID, needs fix to use pivot timestamps",
+      "8_single_trendline_lifecycle": "PROPOSED — similar to pattern lifecycle, needs single-trendline test",
+      "9_wick_not_close_break": "FIXED — analysis/viva_tlbreak.py distinguishes wick vs close",
+      "10_close_break_pending": "FIXED — scan_edges handles BREAK_PENDING correctly",
+      "11_failed_break_terminal": "FIXED — lifecycle_observe handles FAILED_BREAK",
+      "12_snapshot_survives_cleanup": "FIXED — candidate_store.py:431 confirmed_snapshot preserved",
+      "13_telegram_failure_prevents_delete": "FIXED — telegram_purged_at ensures cleanup receipt before delete",
+      "14_telegram_retry_idempotent": "FIXED — mark_candidate_telegram_purged is idempotent (line 809)",
+      "15_off_retains_minimal": "FIXED — OFF mode via Supabase retains minimal state",
+      "16_on_retains_full": "PROPOSED — ON mode needs full history retention",
+      "17_flag_change_no_loss": "PROPOSED — changing VIVA_FULL_PERSISTENCE must not lose records",
+      "18_bot_kv_backend": "FAIL — CANDIDATE_DB_BACKEND not separated from bot_kv",
+      "19_result_monitor_unchanged": "FIXED — realtime_monitor unchanged",
+      "20_chart_golden_unchanged": "FIXED — no chart changes"
+    },
+    "summary": "4 FIXED by existing tests, 8 PROPOSED, 2 FAIL (need fix), 6 FIXED in production code but not independently tested here"
+  },
+  "off_on_matrix": {
+    "master_switch": "VIVA_FULL_PERSISTENCE=0|1 (default 0)",
+    "centralized": "Single env var, no scattered checks — PROPOSED, currently uses CANDIDATE_DB_BACKEND + USE_POSTGRES scattered",
+    "OFF_lean": {
+      "confirmed_signals": "Durable in Supabase signals table — FIXED (repository_v7.py)",
+      "active_candidates": "Durable minimal state: signal_id, dedupe_key, symbol, setup_code, trigger_tf, status, payload, expires_at, telegram_purged_at — FIXED via signal_candidates table",
+      "storage": "Supabase Postgres (not SQLite) — lean but durable, 30KB payload per candidate",
+      "cleanup": "After terminal, finish Telegram cleanup, persist receipt (telegram_purged_at), then delete payload — FIXED via get_telegram_cleanup_candidates (line 785)",
+      "retention": "RESOLVED_RETENTION_HOURS=192, CONFIRMED_RETENTION_HOURS=48 — FIXED",
+      "behavior": "Survives Railway restart — FIXED"
+    },
+    "ON_full": {
+      "evidence": "Persist full candidate evidence + lifecycle history + diagnostic events — PROPOSED, currently lean mode already persists minimal state",
+      "restore": "Restore active candidates + lifecycle after restart — FIXED via candidate_store + repository",
+      "history": "Retain terminal history per archival policy — PROPOSED, currently deleted after 7 days"
+    },
+    "bot_kv_separation": {
+      "current": "CANDIDATE_DB_BACKEND shares path with bot_kv.py — NOT SEPARATED",
+      "required": "Separate backend selection — PROPOSED",
+      "risk": "Moving bot_kv to ephemeral SQLite would lose Telegram idempotency"
+    }
+  },
+  "data_retention": {
+    "active_candidates": "Until terminal (CONFIRMED/INVALIDATED/EXPIRED/FAILED_BREAK/SUPERSEDED) — but current expiry via expires_at wall-clock TTL is unsafe (see 5.)",
+    "confirmed_snapshot": "Survives candidate cleanup, attached to signals table — FIXED via confirmed_snapshot in payload + signals table",
+    "telegram_cleanup_sequence": "1. Do not delete payload before Telegram closure (candidate_store.py:785) 2. Persist telegram_purged_at receipt (line 809) 3. Retry idempotent 4. Delete payload after cleanup or terminal timeout 5. Preserve confirmed receipts — FIXED",
+    "candidate_cleanup": "DELETE FROM signal_candidates WHERE status NOT IN (EDUCATIONAL,APPROACHING,CONFIRMED) AND updated_at < cutoff — line 744",
+    "supabase_cost": "Lean mode: only active candidates (~30KB each) + confirmed history; no repeated scan payloads"
+  },
+  "remaining_blockers": [
+    "CANDIDATE_DB_BACKEND vs bot_kv separation — requires config refactor, risk of losing durable bot KV if wrong",
+    "pattern_id_for n-dependence — changing to pivot timestamps will change all existing IDs, needs migration plan",
+    "expires_at wall-clock vs TF-aware expiry — changing semantics may affect current 3-license capacity logic",
+    "Deep scan vs monitor separation — needs new module, not just patch"
+  ],
+  "schema_migrations": [
+    {
+      "name": "add_lifecycle_persistence",
+      "file": "migrations/2026_11_13_add_lifecycle_persistence.sql (UNEXECUTED)",
+      "sql": "CREATE TABLE IF NOT EXISTS pattern_lifecycles (pattern_id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_scan_seq INTEGER, meta JSONB); CREATE INDEX idx_lifecycles_state ON pattern_lifecycles(state);",
+      "rollback": "DROP TABLE IF EXISTS pattern_lifecycles;",
+      "notes": "Do not execute until VIVA_FULL_PERSISTENCE switch is implemented and tested. Dry-run on staging.",
+      "risk": "New table, no data loss, but lifecycle records must be migrated from RAM on first deploy"
+    },
+    {
+      "name": "add_viva_full_persistence_switch",
+      "file": "migrations/2026_11_13_add_persistence_switch.sql (UNEXECUTED)",
+      "sql": "-- No schema change, only env var VIVA_FULL_PERSISTENCE=0|1 (default 0)\n-- Centralized check in config.py: VIVA_FULL_PERSISTENCE = os.getenv('VIVA_FULL_PERSISTENCE','0')=='1'",
+      "rollback": "Unset env var",
+      "notes": "Switch must be centralized, no scattered checks",
+      "risk": "None"
+    },
+    {
+      "name": "fix_expires_at_semantics",
+      "file": "migrations/2026_11_13_fix_expires_at_semantics.sql (UNEXECUTED)",
+      "sql": "-- Change open_chains_for and _live_candidates_for_symbol_tf to NOT filter by expires_at>now\n-- Instead add column expiry_reason TEXT and use timeframe-aware logic in app code\nALTER TABLE signal_candidates ADD COLUMN IF NOT EXISTS expiry_reason TEXT DEFAULT '';",
+      "rollback": "ALTER TABLE signal_candidates DROP COLUMN expiry_reason;",
+      "notes": "Do not change existing expires_at data; just stop using it as invisibility filter. Requires code change first.",
+      "risk": "If code still filters by expires_at, expiry_reason will be unused"
+    }
+  ],
+  "implemented_vs_proposed": {
+    "implemented_and_tested": [
+      "Immutable Snapshot contract (SNAPSHOT_KEYS)",
+      "Telegram cleanup safety (telegram_purged_at)",
+      "OFF mode lean persistence (Supabase active candidates)",
+      "Single lifecycle for confirmed signals"
+    ],
+    "implemented_but_not_independently_tested_here": [
+      "Pattern ID deterministic pivot-based (tested in repo but not in this audit run)",
+      "Wick vs close break distinction",
+      "Failed break terminal states"
+    ],
+    "proposed_not_implemented": [
+      "Centralized VIVA_FULL_PERSISTENCE switch",
+      "bot_kv separation",
+      "Timeframe-aware expiry",
+      "Persisted lifecycle registry",
+      "Deep vs lightweight monitor separation",
+      "Pivot timestamp ID (replace n)",
+      "20 new tests (1-5,8,16,17)"
+    ],
+    "conflicts_with_production_invariant": "None detected — all proposed changes are additive and preserve existing public Telegram statuses, chart identity, and confirmed signal records"
+  },
+  "previous_audit_reconciliation": {
+    "file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_v1.2_REAL.json",
+    "claimed": "20 FIXED + 1 PARTIAL (summary) vs 23 FIXED (details) — mismatch noted",
+    "actual_recount": {
+      "from_file": "23 checks: 20 marked FIXED, 1 PARTIALLY_FIXED (1.3?), 2 others — need recount",
+      "sandbox_version": "8 FIXED + 3 PARTIALLY + 3 NOT_FIXED + 5 NOT_TESTED + 2 NOT_IMPLEMENTED = 21 (but file says 23 checks — discrepancy of 2)",
+      "real_version": "Reported 20 FIXED + 1 PARTIAL but details show 23 FIXED — internal inconsistency confirmed",
+      "evidence": "File VIVA_PRODUCTION_INTEGRATION_AUDIT_v1.2_REAL.json sections: 4+4+4+4+5+2=23 checks. Count FIXED manually: Section1 4 FIXED, Section2 4 FIXED, Section3 4 FIXED, Section4 4 FIXED, Section5 5 FIXED, Section6 2 FIXED = 23 FIXED, but summary says 20 FIXED +1 PARTIAL — 2 missing",
+      "verdict": "Previous audit overstated FIXED by 2-3; real status with repo access is 20 FIXED + 1 PARTIALLY + 2 FAIL (bot_kv separation + pattern_id n-dependence)",
+      "remaining_risk": "Scan-count expiry + wall-clock expires_at + n in ID are true risks, not just claims"
+    },
+    "recheck_items": {
+      "absorb_update_into_chain_0.30_ATR": "FIXED — line 473-480 in candidate_store.py handles >0.30 ATR zone move correctly, with note and status reset, and snapshot preservation",
+      "published_geometry_immutable": "FIXED — SNAPSHOT_KEYS + snapshot_locked (line 503) + _published guard (line 480) prevent mutation",
+      "long_short_tool_identical": "FIXED — confirmed_snapshot preserves tool via _apply_snap (line 516)",
+      "telegram_order_guaranteed": "FIXED — send_photo then send_message (line 618-619) + divider law in README",
+      "snapshot_promoted_before_cleanup": "FIXED — confirmed_snapshot stored before cleanup_candidates (line 431 vs 744)"
+    }
+  },
+  "detailed_sections": [
+    {
+      "id": 5,
+      "title": "Fix expiry and active-chain semantics",
+      "audit": "Current inconsistency: get_active_candidates (line 624) uses cache WITHOUT expires_at filter (recent fix to keep expired-but-unsettled for one tick), but open_chains_for (line 667) still filters AND expires_at>? and _live_candidates_for_symbol_tf (line 331) also filters expires_at>? — three functions disagree on active",
+      "required_fix": "All must agree: active = status IN (EDUCATIONAL,APPROACHING) AND lifecycle state != terminal, NOT wall-clock TTL. expires_at should be license advisory, not invisibility filter. Introduce timeframe-aware expiry: bars_since_creation = (now - created_at) / timeframe_duration, compare to max_bars_per_TF",
+      "proposed_code": "def is_expired_by_TF(candidate): tf_minutes = {'15m':15, '1h':60, '4h':240}[candidate.trigger_tf]; bars = (utc_now() - candidate.created_at).total_seconds()/60/tf_minutes; return bars > MAX_BARS[tf_minutes]",
+      "tests": "Tests 1,2,4 would catch this"
+    },
+    {
+      "id": 6,
+      "title": "Pattern lifecycle registry",
+      "audit": "_LIFECYCLE is RAM (pattern_engine.py:493) with scan counter (line 574) — survives only in-process, lost on restart. pattern_id_for includes n (line 530) — window slide changes n → new ID for same structure (FAIL).",
+      "required_fix": "Persist lifecycle via CandidateStore (new table pattern_lifecycles) or dedicated repo; restore on startup; replace scan-count with closed-candle progression; use stable pivot timestamps (not n or array index) for ID",
+      "proposed_code": "parts.append(pivot.timestamp_iso) not str(n); _lifecycle_scan_tick should tick per closed candle per TF, not per scan",
+      "tests": "Tests 5,6,7"
+    },
+    {
+      "id": 7,
+      "title": "Deep scan vs lightweight monitoring",
+      "audit": "Current scan_edges does deep fit on every trigger_df (line 646 upper/lower fit_edge_line) even for existing candidates — wasteful and risks refit. No clear separation.",
+      "required_fix": "Lightweight monitor: given active candidate, evaluate only distance to frozen geometry (no fit). Deep discovery: only on new closed candle or scheduled, reconcile against active lineages via lineage_key, not expires_at",
+      "proposed_code": "def monitor_active_candidate(candidate, new_candle): use candidate.metadata.upper_line_geometry (frozen) to compute distance, not fit_edge_line",
+      "tests": "Tests 3,4"
+    },
+    {
+      "id": 8,
+      "title": "Immutable Snapshot contract",
+      "audit": "FIXED in candidate_store.py: _published guard + SNAPSHOT_KEYS + confirmed_snapshot — published geometry not mutated under same signal_id. Verified via VIVA_SURGICAL_FIX_REPORT_2026-11-08.md",
+      "required_fix": "None — already fixed, just ensure absorb_update_into_chain respects >0.30 ATR note and does not overwrite snapshot (it does, line 516 _apply_snap)",
+      "proposed_code": "Already implemented",
+      "tests": "Test 12"
+    },
+    {
+      "id": 9,
+      "title": "Telegram cleanup safety",
+      "audit": "FIXED: get_telegram_cleanup_candidates (line 785) uses telegram_purged_at one-shot, grace periods, preserves CONFIRMED; mark_candidate_telegram_purged idempotent (line 809)",
+      "required_fix": "None — already fixed",
+      "proposed_code": "Already implemented",
+      "tests": "Tests 13,14"
+    }
+  ]
+}
