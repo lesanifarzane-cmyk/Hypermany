@@ -911,7 +911,24 @@ def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
             ).total_seconds() >= 46 * 3600
         except Exception:
             terminal_attempt = False
-        if int(result.get("failed") or 0) == 0 or terminal_attempt:
+        if int(result.get("failed") or 0) == 0:
+            if mark_candidate_telegram_purged(str(candidate.signal_id)):
+                out["candidates"] += 1
+        elif terminal_attempt:
+            # Telegram's deletion window has elapsed. Stop retrying to avoid
+            # endless 400s, but do NOT mislabel the messages as deleted: keep
+            # failed IDs and expose the terminal, partially-cleaned state.
+            md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+            md["alert_posts_purged"] = False
+            md["telegram_cleanup_status"] = "EXPIRED_UNDELETABLE"
+            md["telegram_cleanup_terminal_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            md["telegram_cleanup_failed_count"] = int(result.get("failed") or 0)
+            candidate.metadata = md
+            try:
+                from database.candidate_store import update_candidate
+                update_candidate(candidate)
+            except Exception:
+                pass
             if mark_candidate_telegram_purged(str(candidate.signal_id)):
                 out["candidates"] += 1
         else:
