@@ -225,3 +225,52 @@ def test_same_pattern_id_absorbs_zone_drift_but_not_a_new_pattern():
                                candidate("channel-abc", 11.0)) is True
     assert _same_alert_lineage(candidate("channel-abc", 10.0),
                                candidate("channel-def", 10.0)) is False
+
+
+def test_stage_b_has_no_trade_tool_and_defers_live_anchor():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "bot" / "messages_v7.py").read_text(encoding="utf-8")
+    assert "generate_chart(_df73, candidate, confirmed=False)" in source
+    assert "preconfirm_tool=True" not in source
+    assert 'candidate.metadata.pop("tool_entry_ts", None)' in source
+    assert 'candidate.metadata.pop("tool_anchor_ts", None)' in source
+
+
+def test_stage_c_activation_posts_confirmation_chart_before_text(monkeypatch):
+    from types import SimpleNamespace
+    import bot.messages_v7 as M
+
+    candidate = SimpleNamespace(
+        signal_id="stage-c-pair", symbol="BTCUSDT", setup_code="PINVAL",
+        direction="LONG", planned_entry=100.0,
+        metadata={"stage_b_text_mid": 77, "confirmed_snapshot": {}},
+    )
+    posted = {}
+    chain = {}
+    monkeypatch.setattr(M, "_live_price_for_message", lambda c: 101.0)
+    monkeypatch.setattr(M, "_confirmed_chart_caption", lambda c: "confirmed text")
+    monkeypatch.setattr(M, "_public_code", lambda c: "VIVA-TEST")
+    monkeypatch.setattr(M, "_chart_label", lambda **k: "chart label")
+    monkeypatch.setattr(M, "_telegram_message_link", lambda *a: "https://t.me/x/99")
+    monkeypatch.setattr(M, "_setup_chain_get", lambda c: dict(chain))
+    monkeypatch.setattr(M, "_setup_chain_set", lambda c, value: chain.update(value))
+    monkeypatch.setattr(M, "_sig_mirror", lambda *a, **k: 0)
+    monkeypatch.setattr(M, "CHAT_ID_EXECUTION", "-100exec")
+    monkeypatch.setattr(M, "_LAST_PHOTO_FILE", {88: "telegram-file-id"})
+
+    def post(chart, text, target, **kwargs):
+        posted.update({"chart": chart, "text": text, "target": target, **kwargs})
+        return 88, 99
+    monkeypatch.setattr(M, "_post_chart_then_text", post)
+
+    assert M._send_activation_reply(candidate, b"confirmation-png") is True
+    assert posted["chart"] == b"confirmation-png"
+    assert posted["text"] == "confirmed text"
+    assert posted["target"] == "-100exec"
+    assert posted["reply_to"] == 77
+    assert posted["require_chart"] is True
+    assert candidate.metadata["confirmation_photo_message_id"] == 88
+    assert candidate.metadata["confirmation_chart_message_id"] == 99
+    assert candidate.metadata["confirmation_chart_sent"] is True
+    assert candidate.metadata["confirmation_message_sent"] is True
