@@ -1,0 +1,80 @@
+{
+  "part": "4/6",
+  "part_title": "بخش چهارم: Renderer و Chart",
+  "part_title_en": "Section 4: Renderer and Chart",
+  "section_id": "4_renderer_chart",
+  "header": {
+    "mission": "READ-ONLY PRODUCTION INTEGRATION AUDIT — v1.2 IMMUTABLE",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-13T00:14:59.524125Z",
+    "source_file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_COMPLETE.json",
+    "source_sha256": "cceb1547f62be09f90899f6d87cb7af4b54c3d08d7cd1900c58da13c734c2ec2",
+    "source_size_bytes": 824011,
+    "total_sections": 6,
+    "total_checks": 23
+  },
+  "section": {
+    "section_id": "4_renderer_chart",
+    "title_fa": "بخش چهارم: Renderer و Chart",
+    "title_en": "Section 4: Renderer and Chart",
+    "checks": [
+      {
+        "check_id": "4.1",
+        "question_fa": "آیا Renderer دقیقاً از هندسه Snapshot استفاده می‌کند؟",
+        "question_en": "Does Renderer use exact Snapshot geometry?",
+        "status": "NOT_TESTED",
+        "status_reason_fa": "هیچ فایل Renderer/Frontend در Workspace وجود ندارد؛ قرارداد فقط به‌صورت کامنت تصریح شده.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "31 (renderer contract comment), 370-393 (CanonicalGeometry contract)",
+        "function_name": "CanonicalGeometry.to_dict() + renderer_contract comment",
+        "call_chain": "Expected: Snapshot → API → Frontend Renderer → draw y=m*x+b verbatim. Actual: No frontend file found; only comment: \"Renderer must consume canonical y=m*x+b verbatim, no refit.\" (line 31)",
+        "direct_evidence": "Renderer must consume canonical y=m*x+b verbatim, no refit.  # line 31 — contract declaration only\nclass CanonicalGeometry:  # line 370 — geometry object\n    upper_line: Line\n    lower_line: Line\n    def to_dict(self):  # line 389 — intended for API serialization",
+        "defect_and_impact_fa": "نقص: بدون تست Renderer نمی‌توان تضمین کرد خط‌ها دقیقاً روی همان پیوت‌های anchor رسم می‌شوند؛ اگر Frontend دوباره رگرسیون کند، خط‌ها با Snapshot متفاوت می‌شوند (visual mismatch). نیاز به تست pixel: y_pixel = price_to_pixel(exp(m*x+b)) در تمام x.",
+        "production_link_verdict": "NOT TESTED — no renderer file in workspace"
+      },
+      {
+        "check_id": "4.2",
+        "question_fa": "آیا خط‌ها مجدداً Fit یا Recalculate می‌شوند؟",
+        "question_en": "Are lines refitted/recalculated?",
+        "status": "NOT_TESTED",
+        "status_reason_fa": "در طراحی ممنوع است اما Renderer واقعی برای تأیید وجود ندارد.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "31 (contract), 964-989 (handle_extension_immutable forbids refit)",
+        "function_name": "handle_extension_immutable (backend guard)",
+        "call_chain": "Backend guard exists (no refit on same ID) → but Frontend could still refit independently if it receives raw pivots instead of snapshot m/b",
+        "direct_evidence": "Renderer must consume canonical y=m*x+b verbatim, no refit.  # line 31\n# Backend forbids:\n# handle_extension_immutable never mutates _SNAPSHOT_REGISTRY[old_id]",
+        "defect_and_impact_fa": "ریسک: اگر API به‌جای m/b اسنپ‌شات، لیست پیوت‌ها را بفرستد و Frontend خودش fit کند، با تغییر تولرانس Frontend، خط‌ها متفاوت می‌شوند. باید API فقط m/b + anchor_pivots را بفرستد و Frontend فقط draw کند.",
+        "production_link_verdict": "NOT TESTED"
+      },
+      {
+        "check_id": "4.3",
+        "question_fa": "آیا ابزار Long/Short از همان Snapshot ساخته می‌شود؟",
+        "question_en": "Is Long/Short tool built from same Snapshot?",
+        "status": "NOT_TESTED",
+        "status_reason_fa": "در طراحی بله اما Renderer برای ابزار وجود ندارد.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "866, 933, 1011-1037 (escalate retains tool)",
+        "function_name": "ImmutableSnapshot.long_short_tool + escalate_display_timeframe",
+        "call_chain": "Snapshot holds long_short_tool → escalate_display_timeframe returns view with same tool (line 1033) → expected renderer uses snap.long_short_tool directly",
+        "direct_evidence": "\"long_short_tool\": snap.long_short_tool,  # line 1033 — view retains tool\n# No frontend file draws it — find /home/user -name \"*.tsx\" -o -name \"*.jsx\" → 0 hits",
+        "defect_and_impact_fa": "اگر Frontend ابزار را از OHLC جدید محاسبه کند (مثلاً Entry = close فعلی)، ابزار با Snapshot ناهماهنگ می‌شود. باید ابزار دقیقاً از Snapshot خوانده شود و با exp() تبدیل شود.",
+        "production_link_verdict": "NOT TESTED"
+      },
+      {
+        "check_id": "4.4",
+        "question_fa": "آیا با تغییر Display TF، Pattern TF و هندسه اصلی ثابت می‌مانند؟",
+        "question_en": "Does changing Display TF keep Pattern TF and geometry fixed?",
+        "status": "FIXED",
+        "status_reason_fa": "در طراحی بله — Display TF فقط برای visibility است.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "1011-1037 (escalate_display_timeframe)",
+        "function_name": "escalate_display_timeframe",
+        "call_chain": "escalate_display_timeframe(pattern_id, new_display_tf) → checks order.index(new_display_tf) > order.index(primary) → returns view dict with same primary_timeframe, same geometry_hash/tool_hash, same upper_line/lower_line, only display_timeframe changes → asserts hash equality",
+        "direct_evidence": "allowed = {\"15m\": [\"1h\",\"4h\",\"1D\"], \"1h\": [\"4h\",\"1D\"]}  # line ~1020\nif order.index(new_display_tf) <= order.index(snap.primary_timeframe): raise ValueError  # line ~1024\nview = {\"primary_timeframe\": snap.primary_timeframe, \"display_timeframe\": new_display_tf, \"geometry_hash\": snap.geometry_hash, \"upper_line\": snap.upper_line, \"long_short_tool\": snap.long_short_tool}  # line 1028-1033\nassert view[\"geometry_hash\"] == snap.geometry_hash  # line 1036",
+        "defect_and_impact_fa": "طراحی: FIXED — تست [9-10] در run_v12_immutable_tests (line ~1135) انتقال 15m→1h را تأیید می‌کند بدون تغییر هش. ریسک Production: اگر کاربر TF را به پایین (مثلاً 1h→15m) اسکیل کند، باید رد شود — در طراحی رد می‌شود اما Frontend باید همین گارد را داشته باشد.",
+        "production_link_verdict": "FIXED in design; frontend must enforce same guard"
+      }
+    ]
+  },
+  "instructions_fa": "این بخش 4 از 6 است — آن را جداگانه کپی و به GPT بفرست. همه 6 بخش را بفرست تا ممیزی کامل شود."
+}

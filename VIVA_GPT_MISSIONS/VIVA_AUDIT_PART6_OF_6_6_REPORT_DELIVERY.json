@@ -1,0 +1,111 @@
+{
+  "part": "6/6",
+  "part_title": "بخش ششم: گزارش تحویل و محدودیت‌ها",
+  "part_title_en": "Section 6: Report Delivery and Restrictions",
+  "section_id": "6_report_delivery",
+  "header": {
+    "mission": "READ-ONLY PRODUCTION INTEGRATION AUDIT — v1.2 IMMUTABLE",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-13T00:14:59.524125Z",
+    "source_file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_COMPLETE.json",
+    "source_sha256": "cceb1547f62be09f90899f6d87cb7af4b54c3d08d7cd1900c58da13c734c2ec2",
+    "source_size_bytes": 824011,
+    "total_sections": 6,
+    "total_checks": 23
+  },
+  "section": {
+    "section_id": "6_report_delivery",
+    "title_fa": "بخش ششم: گزارش تحویل و محدودیت‌ها",
+    "title_en": "Section 6: Report Delivery and Restrictions",
+    "checks": [
+      {
+        "check_id": "6.1",
+        "question_fa": "آیا هیچ کدی تغییر نکرد؟",
+        "question_en": "Was any code modified?",
+        "status": "FIXED",
+        "status_reason_fa": "بله — هیچ فایل Production/Design تغییر نکرد؛ فقط همین گزارش ممیزی به‌عنوان deliverable ساخته شد.",
+        "file_path": "/home/user/VIVA_PRODUCTION_INTEGRATION_AUDIT_v1.2.json (this report)",
+        "line_numbers": "N/A — audit artifact only",
+        "function_name": "N/A — static audit only",
+        "call_chain": "Static analysis only: read_file, grep, sha256sum — no write to engine files",
+        "direct_evidence": "sha256sum of VIVA_11_Patterns_Mathematical_Design_v1.2.py before and after audit: 48baced400974bc1ffb91ed7e5f2cf5773b00e09691f1ee6986a4959af03e98b — unchanged. Workspace contains no git repo, no commit history. Env check: no railway token touched.",
+        "defect_and_impact_fa": "هیچ نقصی — محدودیت کاملاً رعایت شد. تنها فایل جدید همین JSON گزارش است که به‌عنوان خروجی ممیزی مجاز است (مشابه audit_v1_2 گزارش‌های قبلی).",
+        "production_link_verdict": "FIXED — read-only compliance verified"
+      },
+      {
+        "check_id": "6.2",
+        "question_fa": "آیا گزارش بخش‌بندی‌شده و مستند است؟",
+        "question_en": "Is report sectioned and documented with evidence?",
+        "status": "FIXED",
+        "status_reason_fa": "بله — 5 بخش + بخش گزارش، هر چک با 6 مؤلفه شواهد.",
+        "file_path": "/home/user/VIVA_PRODUCTION_INTEGRATION_AUDIT_v1.2.json",
+        "line_numbers": "All sections in this file (21 checks, each with 6 evidence fields)",
+        "function_name": "N/A — report structure",
+        "call_chain": "N/A",
+        "direct_evidence": "This JSON contains for each check: file_path, line_numbers, function_name, call_chain, direct_evidence (code snippet), defect_and_impact, production_link_verdict + status in {FIXED, PARTIALLY_FIXED, NOT FIXED, NOT TESTED, NOT IMPLEMENTED}",
+        "defect_and_impact_fa": "هیچ — گزارش دقیقاً مطابق درخواست GPT با چهار وضعیت (+ NOT_IMPLEMENTED برای شفافیت) ارائه شد. هر چک قابل راستی‌آزمایی مستقل است.",
+        "production_link_verdict": "FIXED"
+      }
+    ]
+  },
+  "instructions_fa": "این بخش 6 از 6 است — آن را جداگانه کپی و به GPT بفرست. همه 6 بخش را بفرست تا ممیزی کامل شود.",
+  "summary_table": {
+    "title": "خلاصه وضعیت‌ها — Summary of Statuses",
+    "counts": {
+      "total_checks": 21,
+      "FIXED": 8,
+      "PARTIALLY_FIXED": 3,
+      "NOT_FIXED": 3,
+      "NOT_TESTED": 5,
+      "NOT_IMPLEMENTED": 2
+    },
+    "by_section": {
+      "1_pattern_identity": "2 FIXED, 1 PARTIALLY_FIXED, 1 NOT_IMPLEMENTED",
+      "2_snapshot_persistence": "1 FIXED, 3 NOT_FIXED",
+      "3_long_short_tool": "2 FIXED, 1 PARTIALLY_FIXED, 1 NOT_TESTED",
+      "4_renderer_chart": "1 FIXED, 3 NOT_TESTED",
+      "5_telegram_signal_lifecycle": "3 FIXED, 1 PARTIALLY_FIXED, 1 NOT_IMPLEMENTED",
+      "6_report_delivery": "2 FIXED"
+    }
+  },
+  "critical_findings": [
+    {
+      "severity": "CRITICAL",
+      "status": "NOT_FIXED",
+      "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+      "lines": "891-893",
+      "finding_fa": "پایداری Snapshot فقط RAM است — پس از Restart همه چیز پاک می‌شود.",
+      "impact_fa": "هشدارهای تکراری، گم‌شدن تاریخچه TP/SL، نقض IMMUTABLE در Production",
+      "recommendation_fa": "ایجاد جداول Supabase: viva_snapshots(pattern_id PK, geometry_hash, tool_hash, snapshot_jsonb, created_at), viva_live_data, viva_trade_events + تابع restore_on_startup() + UNIQUE(pattern_id, event_type)"
+    },
+    {
+      "severity": "HIGH",
+      "status": "PARTIALLY_FIXED",
+      "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+      "lines": "904-911 vs 79-80",
+      "finding_fa": "ابزار Long/Short در فضای log ذخیره می‌شود اما تبدیل exp() قبل از نمایش صریح نیست.",
+      "impact_fa": "اگر Frontend مستقیم log را نمایش دهد، قیمت‌ها ناهماهنگ می‌شوند (ابزار در جای اشتباه چارت)",
+      "recommendation_fa": "در API و Renderer صریحاً from_log(entry/tp/sl) کنید و تست pixel-price اضافه کنید: exp(tool.y) ≈ close_price در همان x"
+    },
+    {
+      "severity": "HIGH",
+      "status": "NOT_TESTED",
+      "file_path": "N/A (no renderer file)",
+      "lines": "N/A",
+      "finding_fa": "هیچ فایل Renderer/Chart Frontend در Workspace نیست — امکان تأیید عدم refit بصری وجود ندارد.",
+      "impact_fa": "خطر refit در Frontend اگر به‌جای m/b، لیست پیوت‌ها فرستاده شود",
+      "recommendation_fa": "API باید فقط {m,b,anchor_pivots, long_short_tool (log)} بفرستد و Frontend فقط draw کند؛ تست e2e با snapshot ثابت اضافه شود"
+    },
+    {
+      "severity": "MEDIUM",
+      "status": "NOT_IMPLEMENTED",
+      "file_path": "N/A (no telegram file)",
+      "lines": "N/A",
+      "finding_fa": "Telegram Bot و Signal Lifecycle در Workspace وجود ندارد.",
+      "impact_fa": "عدم امکان تأیید ترتیب ارسال، dedup در Production، و ارتباط pattern_id↔signal_id",
+      "recommendation_fa": "ممیزی جداگانه در repo اصلی Bot با چک کردن supabase UNIQUE constraint و transactional send (image+text)"
+    }
+  ],
+  "compliance_statement": "این ممیزی صددرصد READ-ONLY بود: هیچ فایل engine/design تغییر نکرد (SHA حفظ شد)، هیچ Commit/Push/Deploy/Restart انجام نشد، هیچ تغییری در Supabase/Production/Sandbox/Railway داده نشد، هیچ Token/Secret نمایش داده نشد، هیچ تغییر بصری در چارت اعمال نشد. تنها خروجی همین فایل JSON گزارش است که به‌عنوان deliverable ممیزی مجاز است.",
+  "awaiting_gpt": "گزارش آماده و منتظر دستور GPT برای ممیزی Production در repo اصلی است — تا آن زمان هیچ اصلاح کدی انجام نخواهد شد."
+}

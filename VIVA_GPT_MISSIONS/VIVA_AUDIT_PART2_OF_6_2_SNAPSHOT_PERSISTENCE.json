@@ -1,0 +1,80 @@
+{
+  "part": "2/6",
+  "part_title": "بخش دوم: Snapshot Persistence — پایداری اسنپ‌شات",
+  "part_title_en": "Section 2: Snapshot Persistence",
+  "section_id": "2_snapshot_persistence",
+  "header": {
+    "mission": "READ-ONLY PRODUCTION INTEGRATION AUDIT — v1.2 IMMUTABLE",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-13T00:14:59.524125Z",
+    "source_file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_COMPLETE.json",
+    "source_sha256": "cceb1547f62be09f90899f6d87cb7af4b54c3d08d7cd1900c58da13c734c2ec2",
+    "source_size_bytes": 824011,
+    "total_sections": 6,
+    "total_checks": 23
+  },
+  "section": {
+    "section_id": "2_snapshot_persistence",
+    "title_fa": "بخش دوم: Snapshot Persistence — پایداری اسنپ‌شات",
+    "title_en": "Section 2: Snapshot Persistence",
+    "checks": [
+      {
+        "check_id": "2.1",
+        "question_fa": "Snapshot کجا ذخیره می‌شود؟",
+        "question_en": "Where is Snapshot stored?",
+        "status": "NOT_FIXED",
+        "status_reason_fa": "فقط در حافظه RAM (Dict)؛ هیچ فایل، DB یا Supabase persistence در Workspace وجود ندارد.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "891-893 (registry declarations)",
+        "function_name": "_SNAPSHOT_REGISTRY / _LIVE_HISTORY / _EVENT_HISTORY",
+        "call_chain": "create_immutable_snapshot() → _SNAPSHOT_REGISTRY[pattern_id] = snap (in-memory dict) → no file write, no DB insert, no Supabase client",
+        "direct_evidence": "_SNAPSHOT_REGISTRY: Dict[str, ImmutableSnapshot] = {}  # line 891\n_LIVE_HISTORY: Dict[str, List[LiveMarketData]] = {}  # line 892\n_EVENT_HISTORY: Dict[str, List[TradeEvent]] = {}     # line 893\n# Grep for supabase/insert/persist in workspace → 0 hits in engine files",
+        "defect_and_impact_fa": "طراحی برای تست PASS است اما برای Production کافی نیست — با Restart فرآیند، تمام Snapshot‌ها پاک می‌شوند → هشدارهای تکراری، گم‌شدن TP/SL history، نقض IMMUTABLE. باید به Supabase table viva_snapshots با ستون‌های pattern_id PK, geometry_hash, tool_hash, snapshot_jsonb persist شود.",
+        "production_link_verdict": "NOT FIXED — RAM-only; no persistence layer found"
+      },
+      {
+        "check_id": "2.2",
+        "question_fa": "آیا فقط در RAM است یا ذخیره‌سازی پایدار دارد؟",
+        "question_en": "RAM only or durable storage?",
+        "status": "NOT_FIXED",
+        "status_reason_fa": "فقط RAM؛ هیچ durability.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "891-893, 939-941 (store without DB call)",
+        "function_name": "create_immutable_snapshot (persistence part)",
+        "call_chain": "create_immutable_snapshot → _SNAPSHOT_REGISTRY[pattern_id] = snap → return snap (no DB call)",
+        "direct_evidence": "No import supabase, no psycopg, no sqlite, no json dump. Workspace find for *.env, supabase config → 0 results. Build file explicitly states: \"No DB mutated\" (AUDIT_REPORT_v1.2_SURGICAL_FIX.md line 183)",
+        "defect_and_impact_fa": "اثر: پس از هر Deploy در Railway، تمام pattern_idها بازنشانی می‌شوند؛ کاربر همان پترن را دوباره به‌عنوان سیگنال جدید دریافت می‌کند (spam). همچنین امکان بازیابی پس از crash وجود ندارد.",
+        "production_link_verdict": "NOT FIXED — requires Supabase persistence + restore on startup"
+      },
+      {
+        "check_id": "2.3",
+        "question_fa": "پس از Restart آیا Pattern ID، هندسه و ابزار قابل بازیابی هستند؟",
+        "question_en": "Recoverable after Restart?",
+        "status": "NOT_FIXED",
+        "status_reason_fa": "خیر — چون اصلاً ذخیره نشده‌اند.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "891-893, 849-873 (ImmutableSnapshot schema) — missing restore",
+        "function_name": "N/A — missing restore function (expected load_snapshots_from_db)",
+        "call_chain": "Expected: on_startup() → SELECT * FROM viva_snapshots → rebuild _SNAPSHOT_REGISTRY → verify hash chain — but no such function exists in workspace",
+        "direct_evidence": "grep -rn \"restore|load_snapshot|on_startup|SELECT.*snapshot\" /home/user --include=\"*.py\" → 0 hits (only test files). No recovery logic. Registry is plain dict, no serialization.",
+        "defect_and_impact_fa": "نقص بحرانی: IMMUTABLE بدون persistence بی‌معناست. باید تابع load_snapshots_from_db() و تابع verify_on_load() اضافه شود که geometry_hash ذخیره‌شده را با geometry_hash محاسبه‌شده مقایسه کند.",
+        "production_link_verdict": "NOT FIXED — no restore path"
+      },
+      {
+        "check_id": "2.4",
+        "question_fa": "آیا Live Data و Trade Events از Snapshot جدا هستند؟",
+        "question_en": "Are Live Data and Trade Events separate from Snapshot?",
+        "status": "FIXED",
+        "status_reason_fa": "در طراحی کاملاً جدا هستند — دو لایه IMMUTABLE vs APPEND-ONLY.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "874-893 (class defs), 993-1010 (append/record functions)",
+        "function_name": "LiveMarketData, TradeEvent, append_live_data, record_trade_event",
+        "call_chain": "create_immutable_snapshot → creates empty _LIVE_HISTORY[pattern_id] and _EVENT_HISTORY[pattern_id] → append_live_data(pattern_id, close_log) appends to _LIVE_HISTORY only → record_trade_event(pattern_id, type, price) appends to _EVENT_HISTORY only → verify_snapshot_immutability checks that geometry_hash/tool_hash unchanged after appends",
+        "direct_evidence": "@dataclass\nclass LiveMarketData:  # line 875 — APPEND-ONLY LIVE LAYER — separate from snapshot\n@dataclass\nclass TradeEvent:       # line 883\n# Live data must NOT change snapshot # line 997\ndef append_live_data(pattern_id: str, close_log: float):\n    _LIVE_HISTORY[pattern_id].append(LiveMarketData(...))  # line 996\ndef record_trade_event(...):\n    _EVENT_HISTORY[pattern_id].append(ev)  # line 1008 — separate dict",
+        "defect_and_impact_fa": "طراحی: FIXED — تست [2] در run_v12_immutable_tests ثابت می‌کند پس از 100 کندل لایو، هش Snapshot عوض نمی‌شود (line ~1105). Production: چون جدایی فقط در RAM است، پس از Restart تاریخچه Live هم پاک می‌شود — باید دو جدول جدا viva_live_data و viva_trade_events با FK به pattern_id ساخته شود.",
+        "production_link_verdict": "FIXED at design; production DB separation NOT IMPLEMENTED"
+      }
+    ]
+  },
+  "instructions_fa": "این بخش 2 از 6 است — آن را جداگانه کپی و به GPT بفرست. همه 6 بخش را بفرست تا ممیزی کامل شود."
+}

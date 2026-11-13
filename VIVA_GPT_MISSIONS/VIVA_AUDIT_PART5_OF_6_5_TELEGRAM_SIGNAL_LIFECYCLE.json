@@ -1,0 +1,94 @@
+{
+  "part": "5/6",
+  "part_title": "بخش پنجم: Telegram و Signal Lifecycle",
+  "part_title_en": "Section 5: Telegram and Signal Lifecycle",
+  "section_id": "5_telegram_signal_lifecycle",
+  "header": {
+    "mission": "READ-ONLY PRODUCTION INTEGRATION AUDIT — v1.2 IMMUTABLE",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-13T00:14:59.524125Z",
+    "source_file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_COMPLETE.json",
+    "source_sha256": "cceb1547f62be09f90899f6d87cb7af4b54c3d08d7cd1900c58da13c734c2ec2",
+    "source_size_bytes": 824011,
+    "total_sections": 6,
+    "total_checks": 23
+  },
+  "section": {
+    "section_id": "5_telegram_signal_lifecycle",
+    "title_fa": "بخش پنجم: Telegram و Signal Lifecycle",
+    "title_en": "Section 5: Telegram and Signal Lifecycle",
+    "checks": [
+      {
+        "check_id": "5.1",
+        "question_fa": "ترتیب ارسال تصویر و متن برای یک signal_id",
+        "question_en": "Order of image and text for a signal_id",
+        "status": "NOT_IMPLEMENTED",
+        "status_reason_fa": "هیچ ماژول Telegram/Bot در Workspace وجود ندارد.",
+        "file_path": "N/A — No telegram file in /home/user",
+        "line_numbers": "N/A",
+        "function_name": "N/A (expected send_signal(pattern_id) → send_photo() → send_message())",
+        "call_chain": "Expected: create_immutable_snapshot → generate chart image from snapshot → send image + caption with pattern_id/signal_id atomically → record initial_alert_timestamp",
+        "direct_evidence": "find /home/user -name \"*telegram*\" -o -name \"*bot*\" -o -name \"*signal*\" → 0 hits (excluding audit files). No telegram token, no send function, no chat_id.",
+        "defect_and_impact_fa": "نمی‌توان ترتیب را تأیید کرد. ریسک: اگر متن قبل از تصویر ارسال شود و تصویر fail شود، سیگنال ناقص می‌ماند. باید transactional باشد: image first, then text with same signal_id, or both in one message.",
+        "production_link_verdict": "NOT IMPLEMENTED in workspace — must audit real bot repo"
+      },
+      {
+        "check_id": "5.2",
+        "question_fa": "جلوگیری از هشدار تکراری",
+        "question_en": "Duplicate alert prevention",
+        "status": "FIXED",
+        "status_reason_fa": "در طراحی مکانیزم dedup وجود دارد.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "1000-1010 (record_trade_event dedup)",
+        "function_name": "record_trade_event",
+        "call_chain": "record_trade_event(pattern_id, event_type) → if any(e.type == event_type for e in _EVENT_HISTORY[pattern_id]): return DUPLICATE_SUPPRESSED → else append and return RECORDED",
+        "direct_evidence": "if any(e.type == event_type for e in _EVENT_HISTORY[pattern_id]):\n        return {\"status\": \"DUPLICATE_SUPPRESSED\", \"existing\": event_type}  # line 1004-1005\n# Test [15] in run_v12_immutable_tests asserts duplicate suppressed (line 1140)",
+        "defect_and_impact_fa": "طراحی: FIXED — از spam جلوگیری می‌کند. اما فقط در RAM؛ پس از Restart تاریخچه پاک می‌شود و دوباره همان هشدار ارسال می‌شود. Production باید dedup را با جدول Supabase viva_trade_events با UNIQUE(pattern_id, event_type) تضمین کند.",
+        "production_link_verdict": "FIXED in design; production persistence needed"
+      },
+      {
+        "check_id": "5.3",
+        "question_fa": "ارتباط Pattern ID با signal_id",
+        "question_en": "Pattern ID to signal_id linkage",
+        "status": "PARTIALLY_FIXED",
+        "status_reason_fa": "Pattern ID به‌عنوان کلید اصلی استفاده می‌شود اما نگاشت صریح signal_id در طراحی نیست.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "852-859 (pattern_id field), 891 (registry key), 1000-1010 (event key)",
+        "function_name": "ImmutableSnapshot.pattern_id as signal_id",
+        "call_chain": "pattern_id used as key in _SNAPSHOT_REGISTRY, _LIVE_HISTORY, _EVENT_HISTORY → record_trade_event and append_live_data keyed by pattern_id → implies signal_id == pattern_id",
+        "direct_evidence": "_SNAPSHOT_REGISTRY: Dict[str, ImmutableSnapshot] = {}  # line 891 — keyed by pattern_id\n_EVENT_HISTORY[pattern_id].append(ev)  # line 1008 — same key\n# No separate signal_id field; snapshot ID is the signal identity",
+        "defect_and_impact_fa": "طراحی: pattern_id عملاً signal_id است — ساده و بدون ابهام. اما اگر Production بخواهد چند سیگنال (ورود، TP1, TP2) را با signal_idهای جدا داشته باشد، باید نگاشت 1-N ایجاد کند: pattern_id → [signal_id_entry, signal_id_tp1, ...] با FK. در غیر این صورت TP1 ممکن است به‌عنوان سیگنال جدید شناخته شود.",
+        "production_link_verdict": "PARTIALLY_FIXED — design uses pattern_id as signal_id; explicit mapping not defined"
+      },
+      {
+        "check_id": "5.4",
+        "question_fa": "ثبت TP/SL و Breakout Events",
+        "question_en": "TP/SL and Breakout Events logging",
+        "status": "FIXED",
+        "status_reason_fa": "در طراحی کامل پیاده شده و از Snapshot جدا است.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "882-893 (TradeEvent class), 1000-1010 (record), 1041-1042 (V12_TRADE_STATES), 1044-1082 (breakout eval)",
+        "function_name": "TradeEvent + record_trade_event + evaluate_breakout_immutable",
+        "call_chain": "evaluate_breakout_immutable(pattern_id) → detect breakout via buffer+confirmation → record_trade_event(pattern_id, \"BREAKOUT_CONFIRMED\"/\"BREAKOUT_PENDING\"/\"FALSE_BREAK\") → TradeEvent(type, timestamp, price, timeframe) → stored in _EVENT_HISTORY → TP/SL via record_trade_event(\"TP1_HIT\" etc.)",
+        "direct_evidence": "V12_TRADE_STATES = [\"ENTRY_REACHED\",\"TP1_HIT\",\"TP2_HIT\",\"TP3_HIT\",\"SL_HIT\",\"TRADE_CLOSED\"]  # line 1042\ndef record_trade_event(...): _EVENT_HISTORY[pattern_id].append(ev)  # line 1008\ndef evaluate_breakout_immutable(...): record_trade_event(pattern_id, \"BREAKOUT_CONFIRMED\", c_log[idx], ...)  # line ~1070",
+        "defect_and_impact_fa": "طراحی: FIXED — تاریخچه معاملات از هندسه جدا و append-only است. Production: باید به Supabase persist شود و با Telegram message_id لینک شود تا کاربر بتواند TP/SL را رهگیری کند.",
+        "production_link_verdict": "FIXED in design; production persistence missing"
+      },
+      {
+        "check_id": "5.5",
+        "question_fa": "جلوگیری از ساخت هشدار جدید برای همان Snapshot",
+        "question_en": "Prevent new alert for same Snapshot",
+        "status": "FIXED",
+        "status_reason_fa": "مکانیزم dedup + immutability مانع ساخت هشدار جدید می‌شود.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "992 (NO_CHANGE), 1000-1010 (dedup), 944-962 (hash verify)",
+        "function_name": "record_trade_event + verify_snapshot_immutability",
+        "call_chain": "New candle would trigger classify → handle_extension_immutable checks hash → if no violation → NO_CHANGE (no new alert) → if violation → NEW_PATTERN_CREATED with new ID (new alert allowed only for new structure) + record_trade_event dedup prevents same event_type repeat",
+        "direct_evidence": "return {\"status\": \"NO_CHANGE\", \"violation\": False}  # line 992 — same snapshot yields no new alert\n# Dedup:\nif any(e.type == event_type for e in _EVENT_HISTORY[pattern_id]): return DUPLICATE_SUPPRESSED  # line 1004",
+        "defect_and_impact_fa": "طراحی: FIXED. ریسک Production: اگر کرون‌جاب هر دقیقه Snapshot جدید بسازد بدون چک کردن hash، اسپم می‌شود. باید قبل از create_immutable_snapshot، چک کند آیا Snapshot فعال با همان hash وجود دارد → اگر بله، skip.",
+        "production_link_verdict": "FIXED in design"
+      }
+    ]
+  },
+  "instructions_fa": "این بخش 5 از 6 است — آن را جداگانه کپی و به GPT بفرست. همه 6 بخش را بفرست تا ممیزی کامل شود."
+}

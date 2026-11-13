@@ -1,0 +1,140 @@
+{
+  "part": "1/6",
+  "part_title": "بخش اول: Pattern Identity — هویت پترن",
+  "part_title_en": "Section 1: Pattern Identity",
+  "section_id": "1_pattern_identity",
+  "header": {
+    "mission": "READ-ONLY PRODUCTION INTEGRATION AUDIT — v1.2 IMMUTABLE",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-13T00:14:59.524125Z",
+    "source_file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_COMPLETE.json",
+    "source_sha256": "cceb1547f62be09f90899f6d87cb7af4b54c3d08d7cd1900c58da13c734c2ec2",
+    "source_size_bytes": 824011,
+    "total_sections": 6,
+    "total_checks": 23
+  },
+  "section": {
+    "section_id": "1_pattern_identity",
+    "title_fa": "بخش اول: Pattern Identity — هویت پترن",
+    "title_en": "Section 1: Pattern Identity",
+    "checks": [
+      {
+        "check_id": "1.1",
+        "question_fa": "Pattern ID در انجین واقعی کجا ساخته می‌شود؟",
+        "question_en": "Where is Pattern ID created in real engine?",
+        "status": "NOT_IMPLEMENTED",
+        "status_reason_fa": "در Workspace هیچ فایل Production Engine وجود ندارد؛ تنها فایل طراحی مرجع وجود دارد. تولید ID فقط در طراحی پیاده شده.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "898-903 (create_immutable_snapshot), line 903 generation",
+        "function_name": "create_immutable_snapshot",
+        "call_chain": "classify_pattern() → CanonicalGeometry → create_immutable_snapshot(geom, symbol, market_type) → pattern_id generation → _SNAPSHOT_REGISTRY[pattern_id]",
+        "direct_evidence": "pattern_id = f\"VIVA-{geom.pattern_type}-{geom.timeframe}-{_uuid.uuid4().hex[:8].upper()}\"  # line 903 — Deterministic prefix + 8-char UUID\nif geom.upper_line is None or geom.lower_line is None: raise ValueError(\"Cannot snapshot without geometry\")  # line 901-902 guard",
+        "defect_and_impact_fa": "طراحی: FIXED — ID یکتا با UUID و پیشوند نوع پترن. Production: اثری از این تابع در انجین واقعی نیست؛ اگر انجین Production همچنان ID را بر اساس x_start یا هش کندل بسازد، خطر Collision و بازنویسی وجود دارد. بدون دیدن repo اصلی نمی‌توان FIXED اعلام کرد.",
+        "production_link_verdict": "NOT IMPLEMENTED — No production engine file found under /home/user to verify; design-level only"
+      },
+      {
+        "check_id": "1.2",
+        "question_fa": "آیا بعد از هشدار اولیه ثابت می‌ماند؟",
+        "question_en": "Does Pattern ID remain stable after initial alert?",
+        "status": "PARTIALLY_FIXED",
+        "status_reason_fa": "در طراحی ثابت است (frozen dataclass + registry) اما فقط در RAM؛ پس از Restart از بین می‌رود.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "849-871 (ImmutableSnapshot frozen=True), 891-893 (registry), 939-941 (store)",
+        "function_name": "ImmutableSnapshot (frozen=True) + _SNAPSHOT_REGISTRY",
+        "call_chain": "create_immutable_snapshot() → ImmutableSnapshot(pattern_id, ..., frozen=True) → _SNAPSHOT_REGISTRY[pattern_id] = snap → verify_snapshot_immutability(pattern_id, current_geom) checks hash equality",
+        "direct_evidence": "@dataclass(frozen=True)\nclass ImmutableSnapshot:\n    pattern_id: str\n    symbol: str\n    ...\n    geometry_hash: str  # line 869\n    tool_hash: str      # line 870\n# Registry is in-memory only:\n_SNAPSHOT_REGISTRY: Dict[str, ImmutableSnapshot] = {}  # line 891",
+        "defect_and_impact_fa": "طراحی: ثبات تضمین شده — frozen جلوی جهش می‌گیرد و verify_snapshot_immutability هر تغییر را با GEOMETRY_HASH_MISMATCH تشخیص می‌دهد. نقص Production: فقط RAM؛ هیچ persistence (Supabase/Redis/File) ندارد؛ پس از Restart یا Deploy جدید، Pattern ID و هش‌ها قابل بازیابی نیستند → هشدار تکراری یا گم‌شدن تاریخچه.",
+        "production_link_verdict": "PARTIALLY_FIXED at design, NOT FIXED for production persistence"
+      },
+      {
+        "check_id": "1.3",
+        "question_fa": "آیا با ورود پیوت جدید، هندسه همان ID مجدداً Fit می‌شود؟",
+        "question_en": "Does new pivot cause refit of same ID geometry?",
+        "status": "FIXED",
+        "status_reason_fa": "در طراحی به‌صراحت ممنوع شده — refit روی همان ID انجام نمی‌شود.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "944-962 (verify_snapshot_immutability), 964-989 (handle_extension_immutable)",
+        "function_name": "handle_extension_immutable + verify_snapshot_immutability",
+        "call_chain": "new pivot arrives → handle_extension_immutable(pattern_id, new_pivots_up, new_pivots_low) → reconstruct old anchors from snap.anchor_pivots → merge(old, new) → classify_pattern(candidate) → verify_snapshot_immutability(pattern_id, candidate) → if hash mismatch → NEW_PATTERN_CREATED (never mutates old)",
+        "direct_evidence": "is_viol, reason = verify_snapshot_immutability(pattern_id, candidate)  # line 985\nif is_viol:\n    new_snap = create_immutable_snapshot(candidate, ..., source_snapshot_id=pattern_id)  # line 988\n    return {\"status\": \"NEW_PATTERN_CREATED\", \"violation\": True}  # NEVER overwrites _SNAPSHOT_REGISTRY[old_id]",
+        "defect_and_impact_fa": "طراحی: FIXED — قانون ONE PATTERN ID = ONE IMMUTABLE SNAPSHOT رعایت شده؛ خطر بزرگ v1.1 (refit بی‌صدا و تغییر شیب) مسدود است. اگر Production هنوز handle_extension قدیمی (خط 585) را صدا بزند که مستقیماً refit می‌کند، نقض IMMUTABLE رخ می‌دهد — باید در repo اصلی migrate شود.",
+        "production_link_verdict": "FIXED in design; production integration NOT TESTED — verify that production engine does NOT call handle_extension() on snapped IDs"
+      },
+      {
+        "check_id": "1.4",
+        "question_fa": "آیا ساختار جدید واقعاً ID جدید می‌گیرد؟",
+        "question_en": "Does new structure get a new ID?",
+        "status": "FIXED",
+        "status_reason_fa": "بله، در طراحی هر ساختار جدید ID جدید با source_snapshot_id به قدیمی لینک می‌شود.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "899, 926, 988-989, 852-859 (ImmutableSnapshot fields)",
+        "function_name": "create_immutable_snapshot(source_snapshot_id)",
+        "call_chain": "handle_extension_immutable detects violation → create_immutable_snapshot(candidate, ..., source_snapshot_id=pattern_id) → new pattern_id via UUID → new geometry_hash/tool_hash → stored separately in _SNAPSHOT_REGISTRY[new_id]",
+        "direct_evidence": "pattern_id = f\"VIVA-{geom.pattern_type}-{geom.timeframe}-{_uuid.uuid4().hex[:8].upper()}\"  # line 903 — always new UUID\nsource_snapshot_id: Optional[str]  # line 859 — links to parent\nsource_snapshot_id=pattern_id  # line 926/988 — lineage",
+        "defect_and_impact_fa": "طراحی: FIXED — زنجیره شجره (lineage) حفظ می‌شود؛ امکان audit trail. نقص احتمالی Production: اگر جدول DB دارای UNIQUE(pattern_id) نباشد و همان ID بازنویسی شود، lineage گم می‌شود. نیاز به constraint در Supabase.",
+        "production_link_verdict": "FIXED in design; production DB constraint NOT TESTED (no schema found)"
+      }
+    ]
+  },
+  "instructions_fa": "این بخش 1 از 6 است — آن را جداگانه کپی و به GPT بفرست. همه 6 بخش را بفرست تا ممیزی کامل شود.",
+  "audit_metadata": {
+    "audit_id": "VIVA_READ_ONLY_PRODUCTION_INTEGRATION_AUDIT_v1.2_IMMUTABLE",
+    "title_fa": "ممیزی مستقل READ-ONLY اتصال قرارداد IMMUTABLE v1.2 به انجین واقعی VIVA",
+    "title_en": "READ-ONLY Production Integration Audit — v1.2 IMMUTABLE Snapshot Contract",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-12T23:45:00Z",
+    "auditor": "Arena AI — Static Code Audit (READ-ONLY)",
+    "mode": "READ_ONLY_STATIC_AUDIT",
+    "workspace_root": "/home/user",
+    "workspace_type": "DESIGN_ONLY_SANDBOX — No Production Engine Present",
+    "archive_verified": {
+      "archive_root": "/home/user/VIVA_MISSION_ARCHIVE_v1.2",
+      "design_file_v1_2_py": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py (65,929 B, 1146 lines, SHA 48baced400974bc1ffb91ed7e5f2cf5773b00e09691f1ee6986a4959af03e98b)",
+      "design_file_v1_2_json": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.json (74,582 B)",
+      "engine_v1_2_py": "/home/user/engine_v1_2.py (identical SHA)",
+      "zip_path": "/home/user/VIVA_MISSION_ARCHIVE_v1.2.zip",
+      "zip_sha256": "494377d1d7e62df3277c235f36d819718e77b1b2a8023d177b04bdd780a54e5f"
+    },
+    "supabase_status": "Connected (app ON) — but no table/schema found in workspace; no DB mutation performed",
+    "overall_verdict": {
+      "design_level": "FIXED — 15/15 PASS (surgical v1.2, no rewrite of correct v1.1 parts)",
+      "production_integration": "NOT IMPLEMENTED — Zero production files found in workspace; persistence/renderer/telegram linkage absent",
+      "read_only_compliance": "PASS — No mutation performed"
+    },
+    "executive_summary_fa": "Workspace فعلی فقط حاوی فایل‌های طراحی مرجع (DESIGN-ONLY) است — هیچ انجین Production واقعی، هیچ فایل Renderer/Chart Frontend، هیچ ماژول Telegram/Signal و هیچ اسکیمای Supabase در /home/user وجود ندارد. بنابراین اتصال واقعی قرارداد IMMUTABLE به موتور اصلی در این محیط قابل اثبات نیست (NOT IMPLEMENTED / NOT TESTED). در سطح طراحی اما قرارداد v1.2 به‌صورت SURGICAL و صحیح پیاده شده و 15/15 تست PASS می‌گیرد.",
+    "executive_summary_en": "Current workspace is DESIGN-ONLY; no production engine, renderer, telegram or DB persistence exists under /home/user. Production integration is therefore NOT IMPLEMENTED in this sandbox. Design-level IMMUTABLE contract (v1.2 surgical addition) is FIXED and passes all 15 mandatory tests. Production linkage must be audited in the real Railway/Supabase repo, not here.",
+    "restrictions_respected": [
+      "هیچ کدی تغییر نکرد",
+      "هیچ فایل جدید Production ساخته نشد (فقط همین گزارش ممیزی به عنوان deliverable)",
+      "هیچ Commit/Push/Merge انجام نشد (git repo حتی موجود نیست)",
+      "هیچ Deploy/Restart در Railway انجام نشد",
+      "هیچ تغییری در Supabase/Sandbox/Production DB انجام نشد (فقط READ)",
+      "هیچ Token/Secret نمایش داده نشد",
+      "هیچ تغییر در قالب چارت، لوگو، واترمارک، رنگ، فونت، محور، حجم یا ابعاد نشد"
+    ]
+  },
+  "design_level_verdict": {
+    "status": "FIXED",
+    "tests": "15/15 PASS — run_v12_immutable_tests + tests_v12/test_v12_mandatory_15.py",
+    "hashes": {
+      "VIVA_11_Patterns_Mathematical_Design_v1.2.py": "48baced400974bc1ffb91ed7e5f2cf5773b00e09691f1ee6986a4959af03e98b",
+      "VIVA_11_Patterns_Mathematical_Design_v1.2.json": "8ea6d43ab43d04129399cbafbc84f4bb1d99ff7e21c2cdef3ad4003c3bac4d95",
+      "engine_v1_2.py": "48baced400974bc1ffb91ed7e5f2cf5773b00e09691f1ee6986a4959af03e98b (identical)"
+    },
+    "note_fa": "قرارداد IMMUTABLE در سطح طراحی به‌صورت SURGICAL و بدون بازنویسی بخش‌های صحیح v1.1 پیاده شده و تمام 15 تست اجباری را PASS می‌کند. این بخش اثبات می‌کند فایل طراحی به‌تنهایی درست است."
+  },
+  "production_integration_verdict": {
+    "status": "NOT IMPLEMENTED / NOT TESTED",
+    "reason_fa": "در Workspace فعلی (/home/user) هیچ انجین Production، هیچ Renderer، هیچ Bot و هیچ اسکیمای Supabase وجود ندارد — Workspace فقط DESIGN_ONLY است. بنابراین اتصال واقعی قرارداد به موتور اصلی VIVA در این محیط قابل اثبات نیست. این طبیعی است چون این Workspace قرار نبوده Production باشد؛ ممیزی Production باید در repo اصلی Railway/Supabase انجام شود.",
+    "reason_en": "Workspace at /home/user is DESIGN_ONLY sandbox with zero production files. Production linkage cannot be proven here; must be audited in the real Railway/Supabase repository, not this sandbox.",
+    "evidence_fa": "find /home/user -type f -name \"*.py\" | xargs grep -l \"supabase|telegram|renderer\" → فقط فایل‌های طراحی و build_deliverable؛ هیچ فایل با import supabase, no .env, no config, no frontend. ls /home/user → فقط فایل‌های VIVA_11_Patterns_... و audit_* و engine_* (reference).",
+    "next_steps_fa": [
+      "ممیزی را در repo اصلی Production تکرار کنید (جایی که main.py / app.py واقعی و supabase client وجود دارد)",
+      "جداول viva_snapshots, viva_live_data, viva_trade_events را با constraint های UNIQUE ایجاد کنید",
+      "تابع restore_on_startup() را اضافه کنید که Snapshots را از DB بارگذاری و هش‌ها را verify کند",
+      "در API، ابزار را با from_log() به قیمت واقعی تبدیل و به Frontend بفرستید؛ تست pixel-price اضافه کنید",
+      "Renderer را ملزم کنید فقط m/b Snapshot را رسم کند (no refit) و تست visual regression اضافه کنید",
+      "برای Telegram، dedup را به DB منتقل کنید و ترتیب ارسال image→text را transactional کنید"
+    ]
+  }
+}

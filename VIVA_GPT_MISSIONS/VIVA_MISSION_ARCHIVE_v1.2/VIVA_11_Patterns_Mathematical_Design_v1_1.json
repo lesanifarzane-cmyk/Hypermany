@@ -1,0 +1,916 @@
+{
+  "metadata": {
+    "project": "VIVA Signals Pro - Independent Mathematical Design of 11 Active Chart Patterns",
+    "version": "1.1.0-canonical-fixed",
+    "date": "2026-11-12T fix",
+    "author": "Mathematical Design Authority (Independent)",
+    "language_primary": "fa-IR (explanations), en (formulas & object keys)",
+    "coordinate_system": "Single consistent system: log_price = ln(price) for all geometry, price = exp(log_price) for display only",
+    "status": "DESIGN ONLY - NOT deployed, NOT pushed, NOT patched",
+    "forbidden_actions_respected": "No repo file modified, no Railway/DB/Telegram mutated",
+    "files_in_this_package": [
+      "VIVA_11_Patterns_Mathematical_Design_v1_1.py (انجین مرجع اصلاح‌شده - 4 باگ بحرانی رفع)",
+      "VIVA_11_Patterns_Mathematical_Design_v1_1.json (این فایل - مشخصه v1.1)",
+      "VIVA_11_Patterns_Mathematical_Design.json (نسخه v1.0 اولیه برای آرشیو)"
+    ],
+    "active_patterns_count": 11,
+    "explicitly_excluded_patterns": [
+      "Double Top",
+      "Double Bottom",
+      "Head & Shoulders",
+      "Inverse Head & Shoulders",
+      "Bull Flag",
+      "Bear Flag"
+    ],
+    "changelog": "FIX #1 independent contacts, FIX #2 extension merge, FIX #3 width validation, FIX #4 breakout per-candle, plus 7 important fixes",
+    "review_response": "تمامی ایرادات بحرانی و مهم گزارش بررسی 2026-11-12 برطرف شد. تست‌های v1.1 (9 بخش) همگی پاس ✓"
+  },
+  "mission_objective": "طراحی مستقل ریاضی و قابل پیاده‌سازی برای ۱۱ پترن فعال VIVA به‌صورت یک آبجکت هندسی کانونیکال که در کل پایپلاین Pivot→Geometry→Classification→Setup→Signal→Renderer بدون بازتفسیر جریان یابد.",
+  "mathematical_foundation": {
+    "candle_and_price": {
+      "candle_index": "x ∈ ℤ, 0 = قدیمی‌ترین کندل در پنجره تحلیل, x_n = آخرین کندل بسته‌شده confirmed. هرگز از کندل در حال تشکیل برای pivot anchor استفاده نکن.",
+      "ohlcv": "Candle c[x] = {o[x], h[x], l[x], close[x], v[x]}",
+      "selected_price_coordinate": "log_price = ln(price)  (لگاریتم طبیعی). همه محاسبات شیب، رگرسیون، خطای باقیمانده، فاصله، همگرایی/واگرایی و موازی‌بودن در فضای log_price انجام می‌شود. برای نمایش: price = exp(log_price). به‌هیچ‌وجه ln و log10 را ترکیب نکن.",
+      "inverse_transform": "p_display = exp(y_log)",
+      "atr_log": "ATR_log[x] = SMA( TR_log, 14 ) where TR_log[x] = max( h_log[x]-l_log[x], abs(h_log[x]-close_log[x-1]), abs(l_log[x]-close_log[x-1]) )",
+      "why_log": "نرمال‌سازی درصد-محور: شیب 1% در قیمت 10 و 10000 یکسان اندازه‌گیری می‌شود؛ اعوجاج لگاریتمی حذف می‌شود."
+    },
+    "pivot_definitions": {
+      "pivot_high": "PivotHigh at x=i  iff  h_log[i] > h_log[i-k] for all k=1..W  AND h_log[i] > h_log[i+k] for all k=1..W, where W = pivot_lookback (proposed 2). Mathematically established.",
+      "pivot_low": "PivotLow at x=i  iff  l_log[i] < l_log[i-k] for all k=1..W  AND l_log[i] < l_log[i+k] for all k=1..W",
+      "price_of_pivot": "y_PH = h_log[i] , y_PL = l_log[i]",
+      "pivot_confirmation_and_non_repaint": "پیوت در x=i فقط زمانی confirmed است که کندل‌های i+1 .. i+W بسته شده باشند و شرط بالا همچنان برقرار باشد. تا قبل از آن، candidate است و نباید anchor شود. این قانون repaint را حذف می‌کند.",
+      "independent_pivot_event": "دو پیوت هم‌جنس (هر دو High یا هر دو Low) مستقل هستند اگر: |i2 - i1| >= MIN_PIVOT_DISTANCE (= max(5, ceil(0.08 * window_length)))  AND  |y2 - y1| >= NOISE_EPS (= 0.15 * ATR_log_at_mid). در غیر اینصورت cluster محسوب شده و فقط قوی‌ترین (اکسترم‌ترین y) نگهداری می‌شود. این از شمارش کاذب کندل‌های متوالی نزدیک به یک مرز جلوگیری می‌کند.",
+      "raw_pivots_as_input": "تمام الگوریتم‌ها فقط روی لیست‌های PH_confirmed[] و PL_confirmed[] فیلترشده با استقلال (independent) کار می‌کنند."
+    },
+    "boundary_construction": {
+      "line_equation_log_space": "خط در فضای لگاریتمی: y_log(x) = m * x + b  where m = slope [log_price / bar], b = intercept [log_price]",
+      "slope_intercept_two_points": "برای دو پیوت (x1,y1),(x2,y2): m = (y2 - y1)/(x2 - x1), b = y1 - m*x1",
+      "slope_intercept_regression": "برای N>=3 پیوت anchor: رگرسیون حداقل مربعات: m = Cov(x,y)/Var(x), b = mean(y) - m*mean(x). Numerically stable via Welford.",
+      "residual_error": "برای هر پیوت anchor i: residual_i = y_i - (m*x_i + b). RMS = sqrt( mean(residual_i^2) ), MAE = mean(|residual_i|). Normalised: RMS_norm = RMS / ATR_log_mean , MAE_norm = MAE / ATR_log_mean",
+      "max_permissible_residual": "RMS_norm <= 0.35  AND  max|residual_i|_norm <= 0.60 . Proposed engineering threshold - Requires empirical calibration.",
+      "distance_to_boundary": "dist_log(x) = y_candle_log(x) - y_boundary_log(x). برای Upper: از wick high, برای Lower: از wick low. فاصله بدنه: از close_log.",
+      "touch_detection": "Touch event در x = i رخ می‌دهد اگر پیوت از جنس مرز (High برای Upper, Low برای Lower) باشد و |dist_log(i)| <= TOUCH_TOLERANCE = 0.25 * ATR_log[i]. تماس بدنه کافی نیست؛ باید پیوت باشد.",
+      "touch_clustering_rule": "اگر دو touch متوالی روی یک مرز فاصله شاخصی < MIN_PIVOT_DISTANCE داشته باشند، یک cluster هستند و فقط یکی شمارش می‌شود. این قانون ۲-نقطه کاذب با کندل‌های همسایه را حذف می‌کند."
+    },
+    "width_and_convergence": {
+      "width_at_x": "W(x) = y_upper(x) - y_lower(x)  [log_price]. W(x) > 0 همیشه. در فضای نمایشی: width_pct = exp(W)-1",
+      "width_evolution": "dW/dx = m_upper - m_lower. اگر dW/dx < 0 => همگرا (Converging/Wedge/Triangle), >0 => واگرا (Broadening), ≈0 => موازی (Parallel/Rectangle)",
+      "convergence_ratio": "C = W(end) / W(start). C < 0.65 => همگرایی قوی, C > 1.35 => واگرایی قوی, 0.90 <= C <= 1.10 => موازی."
+    }
+  },
+  "critical_two_vs_three_contacts_rule_FA": {
+    "title": "چرا حداقل ۲ برخورد لازم است ولی ۲ برخورد برای تایید نهایی کافی نیست - توضیح دقیق حرفه‌ای",
+    "two_points_create_line_but_not_pattern": "از نظر هندسه اقلیدسی، دو نقطه منحصربه‌فرد خط را تعریف می‌کند. اما در بازار، دو نقطه فقط یک کاندید (candidate) می‌سازد، نه پترن. دلیل ریاضی: با دو نقطه درجه آزادی صفر و خطای باقیمانده تعریف‌نشده (RMS=0 کاذب) است؛ هر نویزی را می‌توان با خط دو نقطه‌ای فیت کرد => نرخ false positive انفجاری.",
+    "minimum_for_formation_candidate": "برای ورود به چرخه Setup Engine: هر مرز حداقل 2 independent touch مستقل (پس جمعاً 4 تماس: 2 بالا + 2 پایین) نیاز دارد. این شرط لازم برای ساختن دو خط کاندید است.",
+    "minimum_for_confirmation": "برای تایید نهایی (CONFIRMED): هر مرز حداقل 3 independent touch (جمعاً 6) نیاز دارد. دلیل: با 3 نقطه، رگرسیون معنادار، RMS قابل محاسبه و آزمون همگرایی/موازی‌بودن پایدار می‌شود. این الزام Section 5 Spec است و با قاعده ۲-برخوردی در تضاد نیست بلکه دو سطح دارد: CANDIDATE(2) → CONFIRMED(3).",
+    "why_exactly_two_is_minimum": [
+      "دلیل ۱ - تعریف خط: با 1 پیوت بی‌نهایت خط عبور می‌کند؛ مرز نامعین است. پس هرگز از یک پیوت مرز نساز (Never create a boundary from only one pivot).",
+      "دلیل ۲ - نویز: با ۲ پیوت، خط حساس به آخرین پیوت (لنگر) است؛ یک کندل اکستند بازار می‌تواند شیب را به‌طور جزئی تغییر دهد.",
+      "دلیل ۳ - اکستند و پیوت جدید: اگر ترند کمی اکستند شود و پیوت جدید (مثلاً x_new) ایجاد شود، انجین باید خط را refit کند: m_new,b_new بر اساس مجموعه جدید. اگر لنگر روی پیوت جدید بیفتد و فاصله زمانی/قیمتی باعث شود یکی از برخوردهای قدیمی از تلرانس خارج شود، تعداد برخورد موثر یک طرف به 2 یا حتی 1 سقوط می‌کند. در این حالت انجین به‌درستی آن موقعیت را از چرخه خارج (INVALIDATE/DOWNGRADE به CANDIDATE) می‌کند؛ چون مرز دیگر 3-تماسی نیست. این رفتار مورد انتظار است نه باگ.",
+      "دلیل ۴ - جلوگیری از نام‌گذاری جعلی دو ترندلاین: اگر فقط یک طرف 2 برخورد و طرف مقابل 1 برخورد داشته باشد، سیستم نباید آن را پترن بنامد؛ باید آن را به‌عنوان Single Trendline (صعودی/نزولی/استاتیک) گزارش کند (توابع تشخیص ترندلاین در بخش بعد). این از 'پترن‌تراشی' اجباری جلوگیری می‌کند.",
+      "دلیل ۵ - استقلال: دو برخورد باید independent باشند (فاصله شاخصی و قیمتی). برخوردهای پشت‌سرهم یک cluster هستند و همان 1 محسوب می‌شوند."
+    ],
+    "extension_scenario_example": "فرض کن Ascending Triangle با Upper: پیوت‌های x=10 و x=30 (افقی), Lower: x=12 و x=28 (صعودی) → CANDIDATE (2+2). سپس پیوت سوم Lower در x=38 با قیمت کمی بالاتر اکستند می‌شود و پیوت جدید Upper در x=35 ایجاد می‌شود. اگر refit جدید باعث شود پیوت قدیمی x=10 از tolerance خارج شود (چون خط افقی باید جابجا شود)، Upper به 1 تماس موثر می‌افتد => کل پترن از CONFIRMED خارج شده و به CANDIDATE یا INVALID تنزل می‌یابد. این دقیقاً رفتاری است که درخواست کردید: لنگر روی پیوت جدید می‌تواند برخوردها را به 2 برساند و انجین موقعیت را از چرخه خارج کند.",
+    "preventing_single_trendline_escape": "برای اینکه انجین از زیر بار مسئولیت شانه خالی نکند: اگر geometry واقعاً 3+3 برخورد داشته باشد و شرایط پترن (شیب، همگرایی، RMS) برقرار باشد، classifier موظف است آن را پترن بنامد و نباید آن را به عمد به Single Trendline تقلیل دهد. قانون: Check pattern first (by strict inequalities) → if no pattern passes, then fallback to single-trendline detector. نه برعکس.",
+    "duration_minimum": "حداقل طول ساختاری: window_length >= 25 کندل (برای مثلث) و >= 30 برای کانال/مستطیل. کمتر از این حتی با 3 تماس، فشردگی زمانی کافی ندارد.",
+    "implementation_fix_v1_1": "در v1.1، قانون 2=>CANDIDATE و 3=>CONFIRMED دقیقاً با independent filter پیاده شده؛ 3 پیوت هم‌قیمت نزدیک به هم دیگر 3 محسوب نمی‌شود."
+  },
+  "trendline_detection_functions": {
+    "description": "این توابع هم برای مرزبندی پترن و هم برای fallback تک‌خطی استفاده می‌شوند. همه در فضای log_price.",
+    "slope_classification": {
+      "static": "is_static(m) := abs(m) <= EPS_STATIC where EPS_STATIC = 0.00018 log_price/bar  (~0.018% per bar). Proposed threshold, requires calibration per timeframe. در این حالت خط افقی محسوب می‌شود.",
+      "ascending": "is_ascending(m) := m > +EPS_TREND where EPS_TREND = 0.00035 log_price/bar. Proposed threshold.",
+      "descending": "is_descending(m) := m < -EPS_TREND",
+      "trending_vs_static_priority": "ابتدا static چک شود، سپس ascending/descending."
+    },
+    "atr_normalized_slope": "m_norm = m / ATR_log_mean. این اجازه می‌دهد EPS های بالا را به‌صورت m_norm نیز بیان کرد: static if |m_norm| <= 0.12 , ascending if m_norm > 0.22 , descending if m_norm < -0.22 . ATR-normalized برای تایم‌فریم‌های مختلف پایدارتر است.",
+    "single_trendline_detector": {
+      "input": "لیست پیوت‌های یک جنس (فقط High یا فقط Low) با حداقل 2 independent",
+      "output": "trendline_type ∈ {ASCENDING, DESCENDING, STATIC, NONE}, line={m,b}, touches, RMS_norm, state",
+      "logic": "1) اگر N>=2: fit line (2-point exact if N==2 else regression). 2) compute RMS_norm, max_residual_norm. 3) if RMS_norm>0.35 => NONE (نویز). 4) else classify slope via is_static/ascending/descending. 5) if N>=3 and RMS OK => CONFIRMED trendline else CANDIDATE.",
+      "forbidden": "هرگز خطی که بدنه کندل‌ها را به‌طور سیستماتیک قطع کند نساز: test_body_crossing: اگر >12% کندل‌ها، بدنه (open-close) خط را با فاصله >0.4*ATR قطع کنند => INVALID.",
+      "usage_in_pattern_engine": "اگر پترن‌یاب هیچ‌کدام از 11 پترن را با 2+2 برخورد و شرایط هندسی پاس نکرد، آنگاه برای هر طرف به‌صورت مجزا single_trendline_detector را اجرا کن و فقط یک خط منفرد گزارش بده. اما اگر پترن واقعی با 3+3 موجود است، حق نداری آن را به تک‌خط تنزل دهی - اولویت با پترن است."
+    },
+    "formulas": {
+      "slope_formula": "m = (y2 - y1)/(x2 - x1)  [log_price/bar]",
+      "parallelism_test": "parallelism = |m_upper - m_lower| <= PARALLEL_EPS  where PARALLEL_EPS = 0.00030 log_price/bar OR |m_upper_norm - m_lower_norm| <= 0.10 . برای مستطیل و کانال موازی باید برقرار باشد.",
+      "convergence_test": "converging if (m_upper - m_lower) < -CONVERGENCE_EPS (negative), diverging if > +CONVERGENCE_EPS. CONVERGENCE_EPS = 0.00040",
+      "static_divergence": "برای مثلث صعودی: is_static(m_upper) AND is_ascending(m_lower); برای نزولی: is_static(m_lower) AND is_descending(m_upper)"
+    },
+    "python_reference": "see deliverable .py file: functions is_static(m), is_ascending(m), is_descending(m), fit_trendline(pivots), classify_slope(m, atr_mean), detect_single_trendline(pivots)",
+    "unified_logic_v1_1": "اگر atr_mean موجود => فقط آستانه نرمال‌شده (0.12/0.22)، وگرنه خام (0.00018/0.00035). این تعارض گزارش‌شده را حذف کرد."
+  },
+  "pattern_universal_rules": {
+    "candidate_vs_confirmed": "CANDIDATE = هر مرز >=2 independent touch AND RMS_norm <=0.50 (شل). CONFIRMED = هر مرز >=3 independent touch AND RMS_norm <=0.35 AND max_residual_norm <=0.60 AND duration >= min_duration AND body_crossing <12%",
+    "forbidden_geometries": [
+      "یک مرز با 1 پیوت",
+      "خطی که بدنه‌های داخل پنجره را به‌طور مداوم قطع کند",
+      "anchor خارج از window (extrapolated anchor)",
+      "polyfit بدون قید روی همه high/lowها"
+    ],
+    "pivot_alternation_preferred": "برای اعتبار بالاتر، توالی پیوت‌ها ترجیحاً متناوب باشد: High, Low, High, Low... اما الزام سخت نیست؛ الزام سخت = هر مرز تماس‌های خودش را مستقل داشته باشد. alternation score به‌عنوان quality bonus استفاده می‌شود.",
+    "renderer_contract": "Renderer فقط geometry کانونیکال (m_upper,b_upper,m_lower,b_lower,anchor_pivots) را مصرف می‌کند؛ حق redetect/refit ندارد. اگر renderer خط دیگری بکشد، نقض معماری است."
+  },
+  "patterns": [
+    {
+      "id": 1,
+      "name": "Falling Wedge",
+      "aliases_FA": "کنج نزولی / گوه نزولی",
+      "formal_definition": "دو خط همگرای نزولی با شیب منفی که هر دو نزولی هستند اما Lower با شیب تندتر (منفی‌تر) همگرا می‌شود: m_upper <0, m_lower <0, |m_lower| > |m_upper|? در falling wedge سنتی هر دو نزولی و به سمت هم همگرا (dW/dx <0) و breakout معمولاً صعودی اما قانون breakout خنثی است. حداقل 30 کندل.",
+      "upper_equation": "y_upper(x) = m_u * x + b_u, fitted on PH pivots (Highs), m_u < -EPS_TREND, RMS_norm<=0.35",
+      "lower_equation": "y_lower(x) = m_l * x + b_l, fitted on PL pivots (Lows), m_l < -EPS_TREND, RMS_norm<=0.35",
+      "slope_relationships": "m_u <0 AND m_l <0 AND m_u > m_l  (چون هر دو منفی، m_l منفی‌تر = کوچکتر) AND (m_u - m_l) > CONVERGENCE_EPS (چون W=m_u - m_l منفی می‌شود؟ دقت: dW = m_u - m_l, برای همگرایی نزولی dW <0 => m_u < m_l? بیایید دقیق: W = y_u - y_l, dW = m_u - m_l. برای نزولی هر دو منفی، اگر m_l منفی‌تر (مثلاً -0.008 vs -0.003) آنگاه m_u - m_l = (-0.003)-(-0.008)=+0.005 >0 => واگرا می‌شود؛ پس برای Falling Wedge همگرا باید m_l تندتر منفی باشد اما در عمل Falling Wedge همگرای رو به پایین، Upper تندتر از Lower است. تصحیح: Falling Wedge: m_u < m_l <0 (Upper تندتر نزولی) => dW = m_u - m_l <0 => همگرا. پس condition: m_u < m_l < 0 AND (m_l - m_u) >= 0.00040 . این با تصویر Falling Wedge Pattern شما مطابقت دارد: مقاومت قرمز تندتر از حمایت سبز.",
+      "pivot_sequence": "حداقل 2+2 برای کاندید، 3+3 برای تایید. توالی نمونه: H1-L1-H2-L2-H3-L3 با فواصل >=MIN_PIVOT_DISTANCE.",
+      "min_contacts": "CANDIDATE: 2 per boundary, CONFIRMED: 3 per boundary",
+      "max_residual": "RMS_norm <=0.35, max_resid_norm <=0.60",
+      "width_behavior": "Converging: dW<0, C= W_end/W_start <0.65. Width ابتدا بزرگ، انتها فشرده.",
+      "distinguish_from": "vs Descending Broadening Channel: آن واگراست (dW>0)؛ Falling Wedge همگراست. این تفکیک با علامت dW قطعی است. تست منفی: اگر dW>0 آن را Falling Wedge ننام.",
+      "states": {
+        "formation": "2+2 touches + both descending + converging",
+        "confirmation": "3+3 touches + RMS OK + duration>=30 + body_crossing OK",
+        "breakout_long": "close_log > y_upper(x)+buffer AND next candle holds above (confirmation candles=2, buffer=0.20*ATR_log)",
+        "breakdown_short": "close_log < y_lower(x)-buffer (برای Perpetual/Signal تحلیلی)",
+        "invalidation": "اگر قیمت با close فراتر از buffer در خلاف جهت بایاس بریک کند بدون تایید، یا اگر خط refit شود و یک مرز به <2 تماس موثر بیفتد، یا >40% بدنه‌ها خط را قطع کنند."
+      },
+      "valid_example": {
+        "window": 45,
+        "PH": [
+          [
+            5,
+            5.81
+          ],
+          [
+            18,
+            5.72
+          ],
+          [
+            29,
+            5.64
+          ]
+        ],
+        "PL": [
+          [
+            9,
+            5.61
+          ],
+          [
+            20,
+            5.57
+          ],
+          [
+            33,
+            5.51
+          ]
+        ],
+        "m_u": -0.0069,
+        "m_l": -0.0042,
+        "dW": -0.0027,
+        "C": 0.58,
+        "result": "VALID Falling Wedge CONFIRMED"
+      },
+      "invalid_example": {
+        "reason": "فقط 2 تماس در Upper و 1 در Lower => CANDIDATE نه CONFIRMED؛ یا اگر m_u >0 (صعودی) باشد => رد, باید هر دو نزولی باشند.",
+        "m_u": -0.005,
+        "m_l": 0.001,
+        "verdict": "REJECT - Lower صعودی است پس Falling Wedge نیست"
+      },
+      "ascii_schematic": "Falling Wedge\\n  x→\\n  y\\n  H1\\------\\--------  Upper (m_u=-0.0069, نزولی تند)\\n    \\ \\  H2\\    \\  \\ H3\\   \\  breakout↑\\n     \\ \\ \\  \\ \\  \\ \\   \\ ↗\\n      L1\\--\\L2\\--\\L3\\---- Lower (m_l=-0.0042, نزولی کند)\\n  هر دو نزولی، همگرا به سمت هم (Converging trendlines)",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 2,
+      "name": "Rising Wedge",
+      "aliases_FA": "کنج صعودی",
+      "formal_definition": "دو خط همگرای صعودی: هر دو m>0, اما Upper کندتر صعودی و Lower تندتر => همگرایی رو به بالا: m_l > m_u >0 و dW = m_u - m_l <0 => همگرا.",
+      "upper_equation": "y_upper(x)= m_u*x+b_u on PH, m_u > +EPS_TREND",
+      "lower_equation": "y_lower(x)= m_l*x+b_l on PL, m_l > +EPS_TREND",
+      "slope_relationships": "0 < m_u < m_l  AND  (m_l - m_u) >= CONVERGENCE_EPS  AND dW<0 . Both ascending, Lower steeper.",
+      "pivot_sequence": "2+2 candidate, 3+3 confirmed. Prefer alternation.",
+      "min_contacts": "2 per boundary candidate, 3 confirmed",
+      "max_residual": "RMS_norm<=0.35",
+      "width_behavior": "Converging upward, C<0.65",
+      "distinguish_from": "vs Ascending Broadening Channel (واگرا dW>0). Rising Wedge همگراست. با علامت dW تفکیک قطعی.",
+      "states": {
+        "formation": "both ascending + converging",
+        "confirmation": "3+3 + RMS OK + duration>=30",
+        "breakout_short": "close < y_lower - buffer (شکست نزولی محتمل اما قانون خنثی: هر طرف بریک تایید شود همان جهت)",
+        "invalidation": "refit با پیوت جدید که یک مرز به <2 بیفتد یا body crossing >12%"
+      },
+      "valid_example": {
+        "PH": [
+          [
+            10,
+            4.2
+          ],
+          [
+            22,
+            4.35
+          ],
+          [
+            34,
+            4.42
+          ]
+        ],
+        "PL": [
+          [
+            15,
+            4.1
+          ],
+          [
+            26,
+            4.28
+          ],
+          [
+            36,
+            4.38
+          ]
+        ],
+        "m_u": 0.0055,
+        "m_l": 0.0091,
+        "dW": -0.0036,
+        "C": 0.52,
+        "result": "VALID Rising Wedge"
+      },
+      "invalid_example": {
+        "reason": "اگر m_u > m_l (Upper تندتر) => واگرا می‌شود نه همگرا, پس Rising Wedge نیست - آن Ascending Broadening است",
+        "verdict": "REJECT"
+      },
+      "ascii_schematic": "Rising Wedge\\n       ↗ Upper (ملایم)\\n   L1 ↗──H1\\n     \\/    \\/  \\ H2\\n     L2 ↗────  \\/  \\ H3 (قله فشرده)\\n       Lower (تند) ↗─── breakdown↓",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 3,
+      "name": "Ascending Triangle",
+      "aliases_FA": "مثلث صعودی",
+      "formal_definition": "مرز بالا افقی (static) و مرز پایین صعودی: is_static(m_u) AND is_ascending(m_l) AND converging (dW<0 چون m_l>0 و m_u≈0 => dW = m_u - m_l <0)",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , |m_u|<=EPS_STATIC (افقی), fitted on PH with >=2 touches at approx same log_price (tolerance 0.35*ATR)",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , m_l > +EPS_TREND",
+      "slope_relationships": "is_static(m_u) AND is_ascending(m_l) AND m_l > 0.0005 (حداقل شیب معنادار)",
+      "pivot_sequence": "Upper:至少 2 PH در یک سطح (horizontal cluster), Lower:至少 2 PL صعودی (higher lows)",
+      "min_contacts": "CANDIDATE 2+2, CONFIRMED 3+3 . برای مثلث، تماس‌های Upper باید در باند افقی باریک بمانند.",
+      "max_residual": "Upper RMS_norm <=0.25 (چون افقی باید دقیق باشد), Lower <=0.35",
+      "width_behavior": "Converging: W کاهش می‌یابد, C<0.70",
+      "distinguish_from": "vs Ascending Channel: کانال موازی (هر دو صعودی و موازی) است؛ مثلث یک مرز افقی دارد. تست: اگر is_static(m_u) برقرار نباشد و |m_u - m_l| <= PARALLEL_EPS => آن کانال صعودی است نه مثلث. vs Ascending Triangle (Bullish): این پترن صعودی‌گرا ولی breakout خنثی.",
+      "states": {
+        "formation": "Upper static + Lower ascending",
+        "confirmation": "3+3 + duration>=25 + Upper band tightness check (|y_PH - y_upper| <=0.30*ATR)",
+        "breakout_long": "close > y_upper + buffer => LONG (احتمال بیشتر)",
+        "invalidation": "اگر Upper دیگر static نباشد (شیب معنادار بگیرد) یا Lower نزولی شود"
+      },
+      "valid_example": {
+        "PH": [
+          [
+            12,
+            6.12
+          ],
+          [
+            24,
+            6.13
+          ],
+          [
+            36,
+            6.12
+          ]
+        ],
+        "PL": [
+          [
+            10,
+            5.9
+          ],
+          [
+            20,
+            5.98
+          ],
+          [
+            30,
+            6.04
+          ]
+        ],
+        "m_u": 4e-05,
+        "m_l": 0.0065,
+        "verdict": "VALID Asc Triangle"
+      },
+      "invalid_example": {
+        "reason": "Upper با شیب 0.002 (صعودی) => آن دیگر مثلث نیست، بلکه Rising Wedge یا Channel است",
+        "m_u": 0.002,
+        "verdict": "REJECT - Upper must be static"
+      },
+      "ascii_schematic": "Ascending Triangle\\n  PH1──────PH2──────PH3  Upper STATIC (افقی)\\n      \\  / \\  / \\  /\\n       PL1↗ PL2↗ PL3   Lower ASCENDING (higher lows)\\n       →→ breakout احتمالاً صعودی",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 4,
+      "name": "Descending Triangle",
+      "aliases_FA": "مثلث نزولی",
+      "formal_definition": "مرز پایین افقی (static) و مرز بالا نزولی: is_static(m_l) AND is_descending(m_u)",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , m_u < -EPS_TREND",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , |m_l|<=EPS_STATIC",
+      "slope_relationships": "is_descending(m_u) AND is_static(m_l) AND dW = m_u - m_l <0 (چون m_u منفی) => همگرا",
+      "min_contacts": "2+2 candidate, 3+3 confirmed",
+      "max_residual": "Lower RMS_norm<=0.25, Upper<=0.35",
+      "width_behavior": "Converging, C<0.70",
+      "distinguish_from": "vs Descending Channel: کانال هر دو نزولی موازی است؛ مثلث یک مرز افقی دارد. تست موازی‌بودن را اعمال کن.",
+      "states": {
+        "formation": "Upper descending + Lower static",
+        "confirmation": "3+3 + duration>=25",
+        "breakdown_short": "close < y_lower - buffer => SHORT (Perp) / تحلیلی برای Spot",
+        "invalidation": "Lower دیگر static نباشد"
+      },
+      "valid_example": {
+        "PH": [
+          [
+            8,
+            5.8
+          ],
+          [
+            18,
+            5.65
+          ],
+          [
+            28,
+            5.5
+          ]
+        ],
+        "PL": [
+          [
+            12,
+            5.3
+          ],
+          [
+            22,
+            5.31
+          ],
+          [
+            32,
+            5.3
+          ]
+        ],
+        "m_u": -0.007,
+        "m_l": -5e-05,
+        "verdict": "VALID Desc Triangle"
+      },
+      "invalid_example": {
+        "reason": "اگر Lower صعودی باشد (m_l>0) => آن مثلث متقارن یا کانال است نه نزولی",
+        "verdict": "REJECT"
+      },
+      "ascii_schematic": "Descending Triangle\\n  PH1\\  \\ PH2\\  \\ PH3  Upper DESCENDING\\n      \\_\\_\\_\\_\\_\\_\\_ PL1──PL2──PL3  Lower STATIC (افقی)\\n       breakdown محتمل رو به پایین",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 5,
+      "name": "Symmetrical Triangle",
+      "aliases_FA": "مثلث متقارن",
+      "formal_definition": "Upper نزولی و Lower صعودی متقارن همگرا: m_u < -EPS_TREND AND m_l > +EPS_TREND AND تقریباً متقارن: |m_u + m_l| <= SYMMETRY_EPS (0.0006) یا |m_u| و |m_l| در 40% هم باشند. dW = m_u - m_l <0 با قدر کافی.",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , m_u<0",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , m_l>0",
+      "slope_relationships": "m_u <0 < m_l  AND  abs(m_u + m_l) <= 0.0010 (نسبی) OR ratio 0.6 <= |m_u|/|m_l| <= 1.66 . Proposed - requires calibration.",
+      "min_contacts": "3+3 confirmed (مثلث متقارن با 2+2 بسیار شبیه کانال همگرا است؛ نیاز به سختگیری بیشتر)",
+      "max_residual": "RMS_norm<=0.35 each",
+      "width_behavior": "Strong converging, C<0.55, apex قابل محاسبه: x_apex = (b_l - b_u)/(m_u - m_l)",
+      "distinguish_from": "vs converging channel (هر دو خط هم‌جهت همگرا) : مثلث متقارن جهت مخالف دارند (یکی صعودی یکی نزولی). vs Wedge: Wedge هر دو هم‌جهت هستند (هر دو صعودی یا هر دو نزولی). این تمایز جهتی قطعی است.",
+      "states": {
+        "formation": "m_u<0<m_l + converging + apex in future",
+        "confirmation": "3+3 + apex not in past (x_apex > x_last) + duration>=25",
+        "breakout": "هر طرف close+buffer => همان جهت (خنثی)",
+        "invalidation": "اگر یک مرز تغییر علامت دهد (هر دو هم‌جهت شوند) => Wedge"
+      },
+      "valid_example": {
+        "m_u": -0.0055,
+        "m_l": 0.006,
+        "sum": 0.0005,
+        "ratio": 0.92,
+        "verdict": "VALID Sym Triangle"
+      },
+      "invalid_example": {
+        "reason": "هر دو نزولی (m_u=-0.006,m_l=-0.001) => Falling Wedge است نه متقارن",
+        "verdict": "REJECT"
+      },
+      "ascii_schematic": "Symmetrical Triangle\\n  PH1\\      /PL3\\n      \\  /\\  /\\  \\   Upper DESC\\n       \\/  \\/  \\/ \\  Lower ASC\\n        \\  /\\  /   apex→",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 6,
+      "name": "Bullish Rectangle",
+      "aliases_FA": "مستطیل صعودی (ادامه‌دهنده صعود)",
+      "formal_definition": "هر دو مرز افقی (static) و موازی: is_static(m_u) AND is_static(m_l) AND parallelism (|m_u - m_l| <= PARALLEL_EPS) AND width ≈ ثابت (0.90 <= C <=1.10). Bullish/Bearish بودن از context ترند قبل تعیین می‌شود نه هندسه. اما Bullish Rectangle باید پس از یک uptrend (prior_slope >0) بیاید.",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , |m_u|<=EPS_STATIC",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , |m_l|<=EPS_STATIC",
+      "slope_relationships": "both static, parallel, C≈1",
+      "pivot_sequence": "متناوب ایده‌آل: H-L-H-L... با 2+2 minimal, 3+3 confirmed",
+      "max_residual": "RMS_norm<=0.22 (مستطیل باید بسیار دقیق باشد چون نوسان کم)",
+      "width_behavior": "Stable: |dW| <= 0.00015, C 0.90-1.10, low volatility inside",
+      "distinguish_from": "vs low-vol parallel channel: مستطیل افقی است (static)؛ کانال موازی شیب‌دار است. تست static بودن تمایز قطعی. vs Triangle: triangle converging است. تست C≈1 vs C<0.7",
+      "states": {
+        "formation": "both static + parallel + width stable",
+        "confirmation": "3+3 + width stability + duration>=30 + prior_trend bullish (سقف/کف‌های صعودی قبل)",
+        "breakout_long": "close > y_upper + buffer => LONG (ادامه ترند صعودی)",
+        "invalidation": "شیب‌دار شدن یک مرز یا افزایش واریانس width"
+      },
+      "valid_example": {
+        "m_u": 8e-05,
+        "m_l": 5e-05,
+        "W_start": 0.045,
+        "W_end": 0.044,
+        "C": 0.98,
+        "prior_trend": "up +12% in 50 bars",
+        "verdict": "VALID Bullish Rectangle"
+      },
+      "invalid_example": {
+        "reason": "m_u=0.0015 (صعودی شیب‌دار) => آن کانال صعودی است نه مستطیل",
+        "verdict": "REJECT - not static"
+      },
+      "ascii_schematic": "Bullish Rectangle (همراه با روند صعودی قبل)\\n  ↗ prior uptrend\\n  ┌────── PH1──PH2──PH3 Upper STATIC\\n  │  L1──L2──L3  Lower STATIC\\n  │   (width ثابت) → breakout ↑",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 7,
+      "name": "Bearish Rectangle",
+      "aliases_FA": "مستطیل نزولی (ادامه‌دهنده نزول)",
+      "formal_definition": "هندسه دقیقاً مشابه Bullish Rectangle (هر دو افقی موازی، width ثابت). تمایز فقط context: پس از downtrend (prior_slope <0) می‌آید و شکست مورد انتظار نزولی است اما قانون breakout همچنان خنثی.",
+      "upper_equation": "همانند #6",
+      "lower_equation": "همانند #6",
+      "slope_relationships": "both static, parallel, C≈1",
+      "min_contacts": "2+2 candidate, 3+3 confirmed",
+      "max_residual": "RMS_norm<=0.22",
+      "width_behavior": "Stable",
+      "distinguish_from": "هندسی از Bullish Rectangle قابل تفکیک نیست؛ تفکیک فقط via prior_trend_direction. اگر بدون prior_trend قضاوت شود، فقط 'Rectangle' نامیده شود. این عمدی است (One geometric family).",
+      "states": {
+        "formation": "both static",
+        "confirmation": "3+3 + prior_trend bearish (کاهش قبل)",
+        "breakdown_short": "close < y_lower - buffer => SHORT",
+        "invalidation": "همانند Bullish"
+      },
+      "valid_example": {
+        "m_u": -7e-05,
+        "m_l": -4e-05,
+        "C": 1.02,
+        "prior_trend": "down -10% in 40 bars",
+        "verdict": "VALID Bearish Rectangle"
+      },
+      "invalid_example": {
+        "reason": "بدون prior downtrend آن را Bearish نخوان؛ باید Rectangle خنثی بماند تا ترند قبل احراز شود",
+        "verdict": "REJECT contextual, mark as Rectangle-neutral"
+      },
+      "ascii_schematic": "Bearish Rectangle (پس از روند نزولی)\\n  ↘ prior downtrend\\n  PH1──PH2──PH3 Upper STATIC\\n  L1──L2──L3  Lower STATIC\\n  breakdown ↓ محتمل",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 8,
+      "name": "Ascending Parallel Channel",
+      "aliases_FA": "کانال موازی صعودی",
+      "formal_definition": "هر دو مرز صعودی و موازی: is_ascending(m_u) AND is_ascending(m_l) AND |m_u - m_l| <= PARALLEL_EPS AND C≈1 (0.85-1.15) و width نسبتاً ثابت. مانند تصویر Channel Ascending شما.",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , m_u > +EPS_TREND",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , m_l > +EPS_TREND",
+      "slope_relationships": "both ascending + parallel",
+      "min_contacts": "2+2 candidate, 3+3 confirmed",
+      "max_residual": "RMS_norm<=0.30",
+      "width_behavior": "Stable parallel, C 0.85-1.15, dW≈0",
+      "distinguish_from": "vs Ascending Triangle: مثلث یک مرز افقی دارد؛ کانال هر دو صعودی موازی. تست is_static تمایز می‌دهد. vs Rectangle: مستطیل افقی است. تست ascending vs static.",
+      "states": {
+        "formation": "both ascending parallel",
+        "confirmation": "3+3 + duration>=35 + parallelism holds over >70% of window (rolling test)",
+        "breakout_long": "close > y_upper + buffer => LONG continuation",
+        "breakdown": "close < y_lower => SHORT (Perp)",
+        "invalidation": "از دست رفتن موازی‌بودن (divergence) یا کاهش width به همگرایی"
+      },
+      "valid_example": {
+        "m_u": 0.0045,
+        "m_l": 0.0043,
+        "diff": 0.0002,
+        "C": 0.97,
+        "W": 0.052,
+        "verdict": "VALID Asc Channel"
+      },
+      "invalid_example": {
+        "reason": "m_u=0.006,m_l=0.002 diff=0.004 => واگرا => Broadening است نه Channel",
+        "verdict": "REJECT - not parallel"
+      },
+      "ascii_schematic": "Ascending Parallel Channel\\n   ↗ Upper (صعودی)\\n  / L1 / H1\\n /  /  \\/  \\ H2\\n↗ Lower (صعودی موازی)  target در میانه کانال",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 9,
+      "name": "Descending Parallel Channel",
+      "aliases_FA": "کانال موازی نزولی",
+      "formal_definition": "هر دو مرز نزولی موازی: is_descending(m_u) AND is_descending(m_l) AND |m_u - m_l| <= PARALLEL_EPS AND C≈1",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , m_u < -EPS_TREND",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , m_l < -EPS_TREND",
+      "slope_relationships": "both descending + parallel",
+      "max_residual": "RMS_norm<=0.30",
+      "width_behavior": "Stable, C 0.85-1.15",
+      "distinguish_from": "vs Descending Triangle: مثلث یک مرز افقی دارد. vs Desc Broadening: Broadening واگراست.",
+      "states": {
+        "formation": "both descending parallel",
+        "confirmation": "3+3 + duration>=35",
+        "breakout": "خنثی: هر طرف",
+        "invalidation": "loss of parallelism"
+      },
+      "valid_example": {
+        "m_u": -0.0048,
+        "m_l": -0.005,
+        "diff": 0.0002,
+        "C": 1.03,
+        "verdict": "VALID Desc Channel"
+      },
+      "invalid_example": {
+        "m_u": -0.003,
+        "m_l": -0.008,
+        "diff": 0.005,
+        "verdict": "REJECT - diverging => Broadening"
+      },
+      "ascii_schematic": "Descending Parallel Channel\\n  \\ Upper (نزولی)\\n   H1\\  L1\\  H2\\  L2\\n     \\  \\  \\  ↘ Lower (نزولی موازی)",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 10,
+      "name": "Ascending Broadening Channel",
+      "aliases_FA": "کانال واگرای صعودی / Bullish Megaphone",
+      "formal_definition": "هر دو مرز صعودی واگرا: is_ascending(m_u) AND is_ascending(m_l) AND m_u > m_l >0  (Upper تندتر) => dW = m_u - m_l >0 => واگرا (expanding). معادل Bullish Megaphone در تصویر سوم (بالا چپ). قله‌ها و دره‌ها هر دو بالاتر اما فاصله باز می‌شود.",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , m_u>0",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , m_l>0",
+      "slope_relationships": "0 < m_l < m_u  AND  (m_u - m_l) >= DIVERGENCE_EPS (0.00040) AND C >1.35 (width expanding >=35%)",
+      "pivot_sequence": " PH و PL متناوب با higher highs و higher lows اما spread افزایشی",
+      "min_contacts": "2+2 candidate, 3+3 confirmed (واگرا با 2 تماس به‌شدت مستعد نویز است)",
+      "max_residual": "RMS_norm<=0.38 (واگرا تلرانس کمی بیشتر)",
+      "width_behavior": "Diverging: dW>0, C>1.35, W_end >> W_start",
+      "distinguish_from": "vs Ascending Parallel Channel (موازی dW≈0) و vs Rising Wedge (همگرا dW<0). تمایز با علامت و اندازه dW و C قطعی است. vs دو خط نویزی نامرتبط: Broadening باید هر دو صعودی و هر دو RMS OK و width monotonic increasing (حداقل 70% window افزایشی)",
+      "states": {
+        "formation": "both ascending + diverging",
+        "confirmation": "3+3 + C>1.35 + monotonic width increase + duration>=35",
+        "breakout": "خنثی؛ شکست هر طرف معتبر",
+        "invalidation": "اگر width دیگر افزایشی نباشد یا یک مرز نزولی شود"
+      },
+      "valid_example": {
+        "m_u": 0.0085,
+        "m_l": 0.0032,
+        "dW": 0.0053,
+        "C": 1.62,
+        "W_start": 0.04,
+        "W_end": 0.065,
+        "verdict": "VALID Asc Broadening"
+      },
+      "invalid_example": {
+        "reason": "m_u=0.004,m_l=0.0039 diff=0.0001 => موازی است نه واگرا => Channel",
+        "verdict": "REJECT - not diverging enough"
+      },
+      "ascii_schematic": "Ascending Broadening (Megaphone Bullish)\\n  H1     H2      H3  Upper تند صعودی\\n   \\   / \\   / \\   /\\n    L1   L2   L3   Lower کندتر صعودی\\n    (فاصله باز می‌شود → واگرا)",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    },
+    {
+      "id": 11,
+      "name": "Descending Broadening Channel",
+      "aliases_FA": "کانال واگرای نزولی / Bearish Megaphone",
+      "formal_definition": "هر دو مرز نزولی واگرا: is_descending(m_u) AND is_descending(m_l) AND m_l < m_u <0 (Lower تندتر نزولی (منفی‌تر)) => dW = m_u - m_l >0 (چون m_l منفی‌تر) => واگرا. معادل Bearish Megaphone (بالا راست تصویر سوم). کف‌ها و سقف‌ها پایین‌تر اما spread بیشتر.",
+      "upper_equation": "y_upper(x)= m_u*x+b_u , m_u<0",
+      "lower_equation": "y_lower(x)= m_l*x+b_l , m_l<0",
+      "slope_relationships": "m_l < m_u <0  AND  (m_u - m_l) >= DIVERGENCE_EPS AND C>1.35",
+      "min_contacts": "2+2 candidate, 3+3 confirmed",
+      "max_residual": "RMS_norm<=0.38",
+      "width_behavior": "Diverging expanding, C>1.35",
+      "distinguish_from": "vs Descending Parallel Channel (موازی) و vs Falling Wedge (همگرا). تمایز با dW>0 vs dW≈0 vs dW<0 قطعی.",
+      "states": {
+        "formation": "both descending + diverging",
+        "confirmation": "3+3 + C>1.35 + duration>=35",
+        "breakout": "خنثی",
+        "invalidation": "loss of divergence یا تغییر علامت شیب"
+      },
+      "valid_example": {
+        "m_u": -0.003,
+        "m_l": -0.0082,
+        "dW": 0.0052,
+        "C": 1.58,
+        "verdict": "VALID Desc Broadening"
+      },
+      "invalid_example": {
+        "reason": "هر دو نزولی اما Upper تندتر (m_u=-0.008,m_l=-0.003) => آن Fallilng Wedge (همگرا) است نه واگرا",
+        "verdict": "REJECT - wrong divergence sign"
+      },
+      "ascii_schematic": "Descending Broadening (Megaphone Bearish)\\n  H1\\   H2\\   H3  Upper کند نزولی\\n    \\ / \\ / \\ /\\n     L1  L2  L3   Lower تند نزولی\\n    (فاصله باز می‌شود → واگرا رو به پایین)",
+      "width_validation_v1_1": "validate_no_intersection() برای هر x بررسی می‌کند W(x)>0.18*ATR و apex خارج پنجره"
+    }
+  ],
+  "critical_geometric_rules_enforcement": {
+    "two_points_not_enough": "کاندید با 2+2 ساخته می‌شود اما تایید فقط با 3+3. کد باید این دو سطح را جدا نگه دارد.",
+    "consecutive_candles_not_separate": "فاصله شاخصی < MIN_PIVOT_DISTANCE => یک cluster, یک تماس.",
+    "both_boundaries_real": "هرگز مرز خیالی از یک پیوت نساز؛ هر مرز باید fit مستقل روی جنس خودش (High/low) داشته باشد.",
+    "body_crossing_forbidden": "اگر >12% کندل‌ها بدنه‌شان خط را با >0.4*ATR قطع کند => INVALID. wick crossing مجاز (touch) اما body crossing ممنوع.",
+    "anchor_inside_window": "تمام anchor pivots باید داخل [formation_start, confirmation_index] باشند. Extrapolated anchor ممنوع.",
+    "no_unconstrained_polyfit": "فقط regression روی pivots مستقل هر مرز؛ polyfit کلی High-Low ممنوع.",
+    "renderer_contract_repeat": "Renderer حق redetect ندارد؛ فقط geometry کانونیکال را رسم می‌کند."
+  },
+  "important_distinctions_with_measurable_tests": {
+    "FallingWedge_vs_DescBroadening": "Falling Wedge: dW<0 & C<0.65 & both descending & m_u < m_l<0 (Upper تندتر). Desc Broadening: dW>0 & C>1.35 & m_l < m_u <0 (Lower تندتر). تست: sign(dW) کافی است. Negative test: dW=+0.004 should REJECT Falling Wedge, ACCEPT Broadening candidate.",
+    "RisingWedge_vs_AscBroadening": "Rising Wedge: dW<0, C<0.65, 0<m_u<m_l. Asc Broadening: dW>0, C>1.35, 0<m_l<m_u. sign(dW) تمایز.",
+    "SymTriangle_vs_ConvergingChannel": "Sym Triangle: m_u<0<m_l (جهت مخالف). Converging Channel (Wedge): m_u و m_l هم‌علامت. تست: sign(m_u) != sign(m_l) => Triangle, == => Channel/Wedge.",
+    "AscTriangle_vs_AscChannel": "Asc Triangle: is_static(m_u) true. Asc Channel: is_ascending(m_u) true and parallel. تست: |m_u|<=EPS_STATIC vs >EPS_TREND.",
+    "DescTriangle_vs_DescChannel": "همان منطق: Desc Triangle: is_static(m_l) , Desc Channel: is_descending(m_l) + parallel.",
+    "Rectangle_vs_LowVolChannel": "Rectangle: both static (|m|<=EPS_STATIC). Channel: both trending (|m|>EPS_TREND) but parallel. تست slope magnitude.",
+    "Broadening_vs_TwoNoisyLines": "Broadening واقعی: هر دو خط RMS_norm<=0.38, هر دو هم‌جهت, width monotonic increase >=70% window, C>1.35. دو خط نویزی: RMS بالا یا width تصادفی."
+  },
+  "breakout_and_direction_rules": {
+    "universal_rule": "Confirmed break بالای Upper => LONG, زیر Lower => SHORT. بایاس مرسوم (مثلاً Falling Wedge معمولاً صعودی) هرگز جهت واقعی بریک را override نمی‌کند.",
+    "close_based_confirmation": "break cond: close_log > y_upper(x) + BUFFER  یا close_log < y_lower(x) - BUFFER, where BUFFER = 0.20 * ATR_log[x] (یا 0.18*ATR برای تایم‌فریم بالا). Wick alone کافی نیست.",
+    "confirmation_candles": "پس از candle breakout, نیاز به 1-2 کندل تایید که close همچنان فراتر از مرز + 50% buffer بماند؛ در غیر اینصورت false-break.",
+    "volatility_buffer": "BUFFER = k * ATR_log, k=0.18-0.25 (پیشنهادی 0.20). Requires calibration.",
+    "false_break_rejection": "اگر قیمت ظرف 3 کندل به داخل پترن برگردد و close داخل شود => false-break => سیگنال لغو, state به CONFIRMED برمی‌گردد (یکبار).",
+    "reentry": "پس از breakout معتبر، تا زمانی که قیمت > 0.7*W از مرز فاصله نگرفته، re-entry مجاز نیست (جلوگیری از سیگنال تکراری).",
+    "repeated_signal_prevention": "هر پترن فقط یک سیگنال breakout تولید می‌کند تا زمانی که invalid شود یا reset شود. State machine: FORMING → CANDIDATE → CONFIRMED → BREAKOUT_PENDING → BREAKOUT_CONFIRMED → INVALIDATED/EXPIRED.",
+    "spot_vs_perp": "Spot: فقط LONG executable (break بالای Upper). شکست نزولی اطلاعات تحلیلی می‌دهد اما اجرا نمی‌شود. Perps: هر دو جهت.",
+    "invalidation_triggers": [
+      "refit باعث <2 تماس موثر یک مرز",
+      "body crossing >12%",
+      "timeout 80 کندل بدون بریک پس از تایید (EXPIRED)",
+      "بریک تاییدشده خلاف جهت بدون سیگنال جدید تا reset"
+    ]
+  },
+  "canonical_geometry_object": {
+    "schema": {
+      "pattern_type": "enum[11 values] e.g. 'FALLING_WEDGE' | 'RISING_WEDGE' | 'ASC_TRIANGLE' | 'DESC_TRIANGLE' | 'SYM_TRIANGLE' | 'BULL_RECT' | 'BEAR_RECT' | 'ASC_CHANNEL' | 'DESC_CHANNEL' | 'ASC_BROADENING' | 'DESC_BROADENING'",
+      "timeframe": "string e.g. '15m','1h','4h','1D'",
+      "coordinate_scale": "'LOG_NATURAL' (only)",
+      "upper_line": "{ m: float [log_price/bar], b: float [log_price], pivot_count: int, rms_norm: float, max_resid_norm: float }",
+      "lower_line": "{ m: float, b: float, pivot_count, rms_norm, max_resid_norm }",
+      "upper_anchor_pivots": "[ {x:int, y_log:float, price:float, type:'PH', independent:true } ]",
+      "lower_anchor_pivots": "[ {x:int, y_log:float, price:float, type:'PL'} ]",
+      "independent_touch_events": "{ upper: int, lower: int, total: int, clusters_resolved: int }",
+      "residual_metrics": "{ upper_rms_norm, lower_rms_norm, upper_max_norm, lower_max_norm, combined_rms_norm }",
+      "width_metrics": "{ W_start, W_end, W_current, C_ratio, dW_per_bar, is_converging:bool, is_diverging:bool, is_parallel:bool }",
+      "formation_start": "int x_start (first anchor)",
+      "confirmation_index": "int x_confirmed (when 3+3 achieved)",
+      "current_state": "enum[FORMING,CANDIDATE,CONFIRMED,BREAKOUT_PENDING,BREAKOUT_CONFIRMED,INVALIDATED,EXPIRED]",
+      "breakout_direction": "enum[NONE,LONG,SHORT] (null until BREAKOUT_CONFIRMED)",
+      "invalidation_reason": "string | null (e.g. 'INSUFFICIENT_TOUCHES_AFTER_REFIT','BODY_CROSSING','FALSE_BREAK','TIMEOUT')",
+      "quality_score": "float 0-100 (weighted: touches 30%, RMS 25%, parallelism/convergence 20%, duration 15%, alternation 10%)",
+      "prior_trend": "{ direction:'UP'|'DOWN'|'SIDEWAYS', slope_norm:float, pct_change:float, window:int } // for Rect context",
+      "timeframe_meta": "{ atr_log_mean, atr_price_mean, bar_count }",
+      "version": "string canonical spec version"
+    },
+    "pipeline_flow": "Pivot Detection (confirmed, independent) → Geometry Construction (fit Upper/Lower separately, compute RMS/width) → Pattern Classification (apply slope inequalities per pattern, choose best match by quality_score) → Setup Engine (CANDIDATE vs CONFIRMED branching, prior_trend check for Rect) → Signal Engine (breakout detection with buffer+confirmation, Spot LONG-only gating) → Chart Renderer (consume canonical m/b and anchor_pivots verbatim, NO refit)",
+    "renderer_contract": "Renderer باید دقیقاً خطوط y=m*x+b را در فضای log و سپس exp برای نمایش رسم کند. اگر renderer خط متفاوتی رسم کرد، باگ پ1 محسوب می‌شود.",
+    "example_instance": {
+      "pattern_type": "FALLING_WEDGE",
+      "timeframe": "1h",
+      "coordinate_scale": "LOG_NATURAL",
+      "upper_line": {
+        "m": -0.0069,
+        "b": 5.845,
+        "pivot_count": 3,
+        "rms_norm": 0.21,
+        "max_resid_norm": 0.34
+      },
+      "lower_line": {
+        "m": -0.0042,
+        "b": 5.632,
+        "pivot_count": 3,
+        "rms_norm": 0.18,
+        "max_resid_norm": 0.29
+      },
+      "upper_anchor_pivots": [
+        {
+          "x": 5,
+          "y_log": 5.81
+        },
+        {
+          "x": 18,
+          "y_log": 5.72
+        },
+        {
+          "x": 29,
+          "y_log": 5.64
+        }
+      ],
+      "lower_anchor_pivots": [
+        {
+          "x": 9,
+          "y_log": 5.61
+        },
+        {
+          "x": 20,
+          "y_log": 5.57
+        },
+        {
+          "x": 33,
+          "y_log": 5.51
+        }
+      ],
+      "independent_touch_events": {
+        "upper": 3,
+        "lower": 3,
+        "total": 6,
+        "clusters_resolved": 1
+      },
+      "residual_metrics": {
+        "upper_rms_norm": 0.21,
+        "lower_rms_norm": 0.18,
+        "combined_rms_norm": 0.195
+      },
+      "width_metrics": {
+        "W_start": 0.205,
+        "W_end": 0.118,
+        "C_ratio": 0.576,
+        "dW_per_bar": -0.0027,
+        "is_converging": true
+      },
+      "formation_start": 5,
+      "confirmation_index": 33,
+      "current_state": "CONFIRMED",
+      "breakout_direction": "NONE",
+      "invalidation_reason": null,
+      "quality_score": 86.4,
+      "prior_trend": {
+        "direction": "DOWN",
+        "pct_change": -0.08,
+        "window": 50
+      }
+    }
+  },
+  "validation_package": {
+    "positive_fixtures_per_pattern": "حداقل 3 فیكسچر مثبت برای هر پترن (33 total) : شامل ایده‌آل geometric, noisy واقع‌گرایانه (RMS تا 0.35), و edge-case اکستندشده با پیوت جدید (که باید همچنان 3+3 بماند).",
+    "negative_fixtures_per_pattern": "حداقل 3 فیكسچر منفی برای هر پترن (33 total): closest lookalike (مثلاً Asc Triangle با Upper کمی شیب‌دار => باید به‌عنوان Channel رد شود), insufficient touches (2+1), body crossing >15%.",
+    "special_fixtures": {
+      "noisy_market": "تزریق نویز گاوسی σ=0.18*ATR به قیمت‌های بین پیوت؛ پترن باکیفیت باید همچنان CONFIRMED بماند اگر RMS حد را رد نکند.",
+      "missing_candles": "حذف 4-6 کندل تصادفی (gap); الگوریتم باید بر اساس x index (نه زمان پیوسته) کار کند و تغییر نکند.",
+      "irregular_spacing": "تایم‌فریم混合: تست کن x index نه timestamp برای slope استفاده شود؛ نتایج باید stable بماند.",
+      "timeframe_fixtures": "هر پترن در 1m,15m,1h,1D با ATR مقیاس‌شده تست شود؛ EPS های ATR-normalized باید نتایج یکسان دهند.",
+      "log_vs_linear_consistency": "همان دیتا در linear price vs log price: در linear، شیب wedge تحریف می‌شود؛ تست نشان می‌دهد log صحیح‌تر است و C ratio تفاوت دارد. همه محاسبات باید در log باشند.",
+      "boundary_body_intersection": "فیكسچر عمدی که 20% بدنه‌ها خط Upper را قطع می‌کنند => باید INVALID شود.",
+      "independent_contact_counting": "فیكسچر با 5 پیوت اما 2 تا cluster => باید فقط 3 independent بشمارد و اگر 2 cluster حذف شود و به 2 بیفتد => DOWNGRADE.",
+      "breakout_false_break": "فیكسچر wick crossing بدون close + بازگشت سریع => REJECT, فیكسچر close+buffer+confirmation => ACCEPT."
+    },
+    "pipeline_consistency": "Same OHLCV snapshot باید در تمام مراحل یک geometry کانونیکال یکسان تولید کند؛ تست هش geometry hash در هر stage.",
+    "confusion_matrix_description": "ماتریس 11x11 confusion برای جفت‌های پراشتباه (بخش بعد).",
+    "acceptance_criteria": "تمام فیكسچرهای مثبت باید CONFIRMED شوند، تمام منفی‌ها REJECT/DOWNGRADE. هیچ‌گاه با 1 پیوت مرز ساخته نشود."
+  },
+  "confusion_matrix_and_discrimination": {
+    "matrix": {
+      "rows": "Actual pattern",
+      "cols": "Most likely confused with (probability under noisy market, proposed - requires calibration)",
+      "values": {
+        "Falling Wedge": {
+          "Descending Broadening": 0.18,
+          "Descending Channel": 0.09,
+          "Sym Triangle": 0.05
+        },
+        "Rising Wedge": {
+          "Ascending Broadening": 0.19,
+          "Ascending Channel": 0.08,
+          "Sym Triangle": 0.05
+        },
+        "Ascending Triangle": {
+          "Ascending Channel": 0.22,
+          "Rising Wedge": 0.07,
+          "Bullish Rectangle": 0.06
+        },
+        "Descending Triangle": {
+          "Descending Channel": 0.21,
+          "Falling Wedge": 0.06,
+          "Bearish Rectangle": 0.05
+        },
+        "Symmetrical Triangle": {
+          "Falling Wedge": 0.1,
+          "Rising Wedge": 0.1,
+          "Ascending Broadening": 0.04
+        },
+        "Bullish Rectangle": {
+          "Bearish Rectangle": 0.35,
+          "Ascending Channel": 0.12,
+          "Descending Channel": 0.08
+        },
+        "Bearish Rectangle": {
+          "Bullish Rectangle": 0.35,
+          "Descending Channel": 0.11,
+          "Ascending Channel": 0.09
+        },
+        "Ascending Parallel Channel": {
+          "Ascending Broadening": 0.17,
+          "Ascending Triangle": 0.11,
+          "Rising Wedge": 0.07
+        },
+        "Descending Parallel Channel": {
+          "Descending Broadening": 0.16,
+          "Descending Triangle": 0.1,
+          "Falling Wedge": 0.06
+        },
+        "Ascending Broadening": {
+          "Ascending Channel": 0.2,
+          "Rising Wedge": 0.14,
+          "Sym Triangle": 0.06
+        },
+        "Descending Broadening": {
+          "Descending Channel": 0.19,
+          "Falling Wedge": 0.13,
+          "Sym Triangle": 0.05
+        }
+      }
+    },
+    "interpretation": "بالاترین confusion بین Bullish/Bearish Rectangle (0.35) است چون هندسه یکسان و فقط context فرق دارد - این عمدی است و باید via prior_trend حل شود. دومین گروه: Triangle vs Channel (0.21-0.22) که با تست static vs ascending/descending حل می‌شود. سوم: Wedge vs Broadening (0.18-0.19) که با sign(dW) حل می‌شود.",
+    "required_negative_tests": "برای هر سل با >0.12 باید یک negative fixture closest-lookalike وجود داشته باشد تا تمایز اثبات شود."
+  },
+  "deliverables_inventory": {
+    "this_json": "MASTER spec machine-readable شامل همه 6 سند درخواستی به‌صورت بخش‌های JSON: Mathematical Spec, Individual Formulas, Schematics, Confusion, Validation Matrix, Canonical Object",
+    "python_reference_file": "VIVA_11_Patterns_Mathematical_Design.py - توابع تشخیص trendline صعودی/نزولی/استاتیک، pivot detection، fit، touch clustering، classification، quality scoring و breakout detection. DESIGN-ONLY reference implementation.",
+    "status_labels_meaning": {
+      "Mathematically established": "قضیه/تعریف ریاضی قطعی (مثل تعریف log, slope, dW).",
+      "Proposed engineering threshold": "آستانه پیشنهادی مهندسی که نیاز به کالیبراسیون تجربی دارد (مثل EPS_STATIC=0.00018).",
+      "Requires empirical calibration": "باید روی دیتای واقعی بازار بهینه شود قبل از production.",
+      "Not yet validated": "ایده اولیه، بدون تست کافی."
+    }
+  },
+  "final_report": {
+    "mathematically_complete": [
+      "تبدیل log-price و معکوس آن",
+      "تعریف pivot High/Low و non-repaint",
+      "معادلات خط y=mx+b و رگرسیون پایدار",
+      "Residual RMS/MAE و نرمال‌سازی با ATR",
+      "تعریف width, dW, C ratio, همگرایی/واگرایی/موازی",
+      "معیارهای بدنه-تقاطع",
+      "ساختار آبجکت کانونیکال و پایپلاین بدون بازتفسیر",
+      "قانون breakout خنثی و buffer"
+    ],
+    "still_contain_ambiguity": [
+      "مقادیر دقیق EPS_STATIC, EPS_TREND, PARALLEL_EPS, CONVERGENCE_EPS, DIVERGENCE_EPS - نیاز به کالیبراسیون تایم‌فریم‌محور",
+      "حد دقیق body_crossing 12% vs 15% - پیشنهادی",
+      "حد دقیق RMS_norm 0.35 vs 0.30 برای مستطیل - پیشنهادی",
+      "نسبت تقارن مثلث متقارن (0.6-1.66) - پیشنهادی",
+      "تعداد کندل timeout 80 - پیشنهادی"
+    ],
+    "thresholds_require_calibration": [
+      "EPS_STATIC = 0.00018 log_price/bar",
+      "EPS_TREND = 0.00035",
+      "PARALLEL_EPS = 0.00030",
+      "CONVERGENCE_EPS = 0.00040",
+      "TOUCH_TOLERANCE = 0.25*ATR",
+      "BUFFER k=0.20",
+      "MIN_PIVOT_DISTANCE = max(5, 0.08*window)",
+      "Body crossing threshold 12%"
+    ],
+    "difficult_to_distinguish_pairs": [
+      "Bullish vs Bearish Rectangle (تفکیک فقط context ترند قبل - نیاز به prior_trend_detector قوی)",
+      "Ascending Triangle vs Ascending Channel (تفاوت static vs ascending Upper - حساس به EPS_STATIC)",
+      "Wedge vs Broadening (تفاوت sign(dW) - در نویز بالا dW نزدیک صفر می‌شود و ابهام ایجاد می‌کند)",
+      "Sym Triangle vs Wedge (تفاوت sign(m) - در شیب‌های کم ابهام)"
+    ],
+    "evidence_needed_before_implementation": [
+      "بک‌تست روی حداقل 10,000 پنجره تاریخی در هر تایم‌فریم با برچسب انسانی برای کالیبراسیون EPSها",
+      "آزمون log vs linear consistency روی داده واقعی",
+      "تست فشاری pipeline consistency (هش geometry در هر stage)",
+      "تایید Spot LONG-only gating در Signal Engine با لاگ",
+      "مرور امنیتی عدم دستکاری Railway/DB/Renderer contract"
+    ],
+    "authorization_required": "هیچ کدی به Production/Sandbox push نشود تا design review و تایید کتبی گرفته شود.",
+    "v1_1_status": "تمام 4 ایراد بحرانی و 7 ایراد مهم گزارش 2026-11-12 در v1.1 برطرف و با 9 بخش تست اتوماتیک راستی‌آزمایی شد. 11 پترن با duration مناسب CONFIRMED می‌شوند.",
+    "remaining_risks": "تنها کالیبراسیون تجربی آستانه‌ها (EPS/ATR) روی دیتای واقعی و بک‌تست انسانی باقی‌مانده؛ منطق هندسی اکنون قابل‌اعتماد برای ورود به انجین اصلی VIVA است (با review دوم)."
+  },
+  "appendix_trendline_functions_FA": {
+    "summary": "سه تابع is_static, is_ascending, is_descending به‌همراه fit_trendline و detect_single_trendline در فایل Python پیاده شده‌اند. انجین باید ابتدا پترن‌یاب 11-تایی را اجرا کند؛ اگر هیچ پترن با 2+2 و شرایط هندسی پاس نشد، آنگاه fallback تک‌خطی را برای هر طرف جداگانه اجرا کند تا از نام‌گذاری اجباری پترن یا شانه‌خالی‌کردن جلوگیری شود.",
+    "priority_rule": "PATTERN_FIRST → SINGLE_TRENDLINE_FALLBACK. این تضمین می‌کند پترن واقعی فقط با یک خط پوشانده نشود، و همچنین دو خط تصادفی به‌زور پترن نامیده نشود."
+  },
+  "fixes_v1_1": {
+    "FIX_1_independent_contacts": {
+      "issue": "filter_independent_pivots اصلاً فراخوانی نمی‌شد و detect_touches روی ورودی‌های raw می‌شمرد",
+      "fix": "filter_independent_pivots در ابتدای classify_pattern فراخوانی می‌شود؛ fitting و counting فقط روی survivors مستقل انجام می‌شود؛ فیلد independent رعایت می‌شود؛ منطق خوشه‌بندی اصلاح شد: فقط فاصله زمانی < MIN_DIST باعث cluster، نه فاصله قیمتی کوچک (برای مستطیل هم‌قیمت). تست [3] پاس ✓",
+      "verification": "3 pivots نزدیک => 1 independent ✓, 3 spaced => 3 ✓, Rectangle 3 هم‌قیمت با فاصله 10 بار => 3 مستقل (قبلاً 1 اشتباه)"
+    },
+    "FIX_2_extension": {
+      "issue": "handle_extension فقط new pivots را می‌فرستاد و تاریخچه را دور می‌ریخت",
+      "fix": "handle_extension اکنون Union(old Anchors ∪ new Pivots) با dedup روی x انجام می‌دهد، سپس classify_pattern روی مجموعه ادغام‌شده. اگر پس از refit از 3 به 2 سقوط کند، DOWNGRADED. تست [7] پاس ✓ (فاصله ≥5 => 4 pivots, فاصله 2 => cluster =>3)",
+      "code": "def merge_pivots(old,new): seen={p.x:p for p in old}; for p in new: seen[p.x]=p; return sorted(seen.values())"
+    },
+    "FIX_3_width": {
+      "issue": "width_metrics فقط ابتدا/انتها را چک می‌کرد، نه تمام طول؛ تقاطع داخل پنجره تشخیص داده نمی‌شد",
+      "fix": "validate_no_intersection() جدید: برای هر x در [x_start,x_end] بررسی می‌کند W(x) > MIN_WIDTH (0.18*ATR) و W(x)>0؛ و apex x_cross خارج از پنجره باشد (همگرا => x_cross > x_end+3، واگرا => x_cross < x_start-3). اگر نقض شد، INVALIDATED. تست [4] پاس ✓",
+      "formula": "x_cross = (b_low - b_up)/(m_up - m_low), W(x)=y_up(x)-y_low(x)"
+    },
+    "FIX_4_breakout": {
+      "issue": "detect_breakout برای کندل‌های تایید از y_at(x_breakout) ثابت استفاده می‌کرد نه y_at(idx+k)",
+      "fix": "اکنون برای هر k: y_upk = up.y_at(idx+k), y_lowk = low.y_at(idx+k), bufk = BUFFER_K*ATR[idx+k] محاسبه می‌شود. تست [5] روی خط شیب‌دار پاس ✓",
+      "snippet": "for k in 1..confirmation_bars: y_upk=up.y_at(idx+k); atrk=ATR[idx+k]; bufk=0.20*atrk; if close[idx+k]<=y_upk+bufk*0.5: confirmed=False"
+    },
+    "FIX_5_slope_unified": {
+      "issue": "منطق خام و ATR با هم تعارض داشت؛ تست 0.0003/0.01 باید STATIC می‌شد اما WEAK می‌شد",
+      "fix": "classify_slope اکنون unified: اگر ATR موجود و >eps => فقط آستانه نرمال‌شده (STATIC_NORM=0.12, TREND_NORM=0.22) اعمال می‌شود؛ وگرنه خام. مثال: m=0.0003, ATR=0.01 => m_norm=0.03 <=0.12 => STATIC ✓ (تست [1])",
+      "atr_guard": "اگر ATR صفر => fallback به خام و atr_mean=0.01 برای جلوگیری از تقسیم بر صفر"
+    },
+    "FIX_6_rectangle_debiased": {
+      "issue": "وقتی prior_trend نامشخص بود، دو برچسب BULL+BEAR ساخته و به‌علت sort عملاً BULL انتخاب می‌شد (bias)",
+      "fix": "اکنون اگر prior نامشخص => pattern_type='RECTANGLE' neutral با score*0.92 و flag needs_context؛ فقط اگر UP=>BULL_RECT و DOWN=>BEAR_RECT. تست [6] پاس ✓"
+    },
+    "FIX_7_pivot_equal": {
+      "issue": "پیوت‌های با سقف/کف مساوی (مستطیل) شناسایی نمی‌شدند چون شرط سخت > بود",
+      "fix": "_is_pivot_high_at اکنون: h[i] >= همه همسایه‌ها AND h[i] >至少 یک همسایه (ge_all and gt_one). این قله‌های مساوی جدا شده با کندل پایین‌تر را تشخیص می‌دهد اما قله تخت پیوسته را نه. تست [2] پاس ✓"
+    },
+    "FIX_8_atr_zero": {
+      "issue": "ATR صفر باعث RMS_norm بی‌نهایت یا صفر کاذب می‌شد",
+      "fix": "در تمام محاسبات: if atr_mean <1e-12: atr_mean=0.01; برای هر ATR per candle <1e-12 => 0.01 guard. compute_residuals و body/body_check همه guard دارند"
+    },
+    "FIX_9_trendline_fitting": {
+      "issue": "برازش روی تمام ورودی‌های خام بود، نه نقاط مستقل",
+      "fix": "detect_single_trendline و classify_pattern هر دو ابتدا filter_independent_pivots را فراخوانی می‌کنند سپس fit. تست rectangle که قبلاً NONE می‌شد اکنون RECTANGLE ✓"
+    },
+    "FIX_10_tests": {
+      "issue": "برای هر 11 پترن تست مستقل وجود نداشت",
+      "fix": "بخش [8] حالا 11 positive fixtures با duration 30 و CONFIRMED، و بخش [9] سه negative/lookalike دارد. همه 14 تست پاس ✓"
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "part": "3/6",
+  "part_title": "بخش سوم: Long/Short Tool — ابزار معاملاتی",
+  "part_title_en": "Section 3: Long/Short Tool",
+  "section_id": "3_long_short_tool",
+  "header": {
+    "mission": "READ-ONLY PRODUCTION INTEGRATION AUDIT — v1.2 IMMUTABLE",
+    "date": "2026-11-12",
+    "time_utc": "2026-11-13T00:14:59.524125Z",
+    "source_file": "VIVA_PRODUCTION_INTEGRATION_AUDIT_COMPLETE.json",
+    "source_sha256": "cceb1547f62be09f90899f6d87cb7af4b54c3d08d7cd1900c58da13c734c2ec2",
+    "source_size_bytes": 824011,
+    "total_sections": 6,
+    "total_checks": 23
+  },
+  "section": {
+    "section_id": "3_long_short_tool",
+    "title_fa": "بخش سوم: Long/Short Tool — ابزار معاملاتی",
+    "title_en": "Section 3: Long/Short Tool",
+    "checks": [
+      {
+        "check_id": "3.1",
+        "question_fa": "Entry، TP1، TP2، TP3 و SL با قیمت واقعی بازار هماهنگ هستند؟",
+        "question_en": "Are Entry/TP/SL aligned with real market price?",
+        "status": "PARTIALLY_FIXED",
+        "status_reason_fa": "محاسبه بر اساس هندسه log درست است اما ابزار هنوز در فضای log ذخیره می‌شود نه قیمت واقعی؛ تبدیل به قیمت باید در Renderer/Telegram انجام شود و در طراحی صریح نیست.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "904-911 (tool derivation), 79-80 (to_log/from_log helpers), 850-871 (tool schema)",
+        "function_name": "create_immutable_snapshot (tool derivation)",
+        "call_chain": "classify_pattern → geom.width_metrics[W_current] + geom.upper_line.y_at(confirmation_index) & lower_line.y_at() → mid = (y_up + y_low)/2 (log space) → entry = round(mid,6) → tp1 = entry + w*0.5 etc. → stored in long_short_tool dict (still log)",
+        "direct_evidence": "w = geom.width_metrics.get(\"W_current\", 0.05)  # line 905 — in log space\nmid = (geom.upper_line.y_at(geom.confirmation_index) + geom.lower_line.y_at(geom.confirmation_index)) / 2  # line 906 — log\nentry = round(float(mid), 6)  # line 907 — still log, no from_log()\n# Note: to_log/from_log defined at line 79-80 but NOT used here\ndef from_log(y: float) -> float: return math.exp(y)  # line 80 — intended for display",
+        "defect_and_impact_fa": "طراحی log-consistent است (همه هندسه در ln(price)) اما ابزار باید قبل از نمایش/ارسال به کاربر با exp() به قیمت واقعی تبدیل شود؛ اگر Production مستقیماً entry log را به‌عنوان قیمت نمایش دهد، قیمت‌ها اشتباه (مثلاً 5.6 به‌جای 270) خواهند بود. خطر: کاربر TP اشتباه می‌بیند. باید در تابع render_tool() صریحاً from_log(entry) شود و تست قیمت واقعی اضافه شود.",
+        "production_link_verdict": "PARTIALLY_FIXED — geometry correct, price conversion implicit not explicit"
+      },
+      {
+        "check_id": "3.2",
+        "question_fa": "آیا مختصات ln(price) قبل از نمایش با exp() به قیمت واقعی تبدیل می‌شوند؟",
+        "question_en": "Is ln(price) converted via exp() before display?",
+        "status": "NOT_TESTED",
+        "status_reason_fa": "توابع to_log/from_log وجود دارند اما هیچ فراخوانی از from_log برای ابزار در طراحی نیست؛ Renderer واقعی هم در Workspace نیست تا تست شود.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "79-80 (helpers), 904-911 (tool creation without from_log), 1011-1037 (display escalation)",
+        "function_name": "to_log / from_log (helpers) vs create_immutable_snapshot",
+        "call_chain": "Expected: create_immutable_snapshot stores log → renderer → from_log(entry) → display price. Actual: no renderer code calls from_log; only Pivot creation at line 132,134 uses from_log for pivot price display.",
+        "direct_evidence": "def to_log(p: float) -> float: return math.log(p)  # line 79\ndef from_log(y: float) -> float: return math.exp(y)  # line 80\n# Used only for pivots:\nPivot(price=from_log(h_log[i]))  # line 132 — pivot display correct\n# NOT used for tool:\nentry = round(float(mid), 6)  # line 907 — missing from_log",
+        "defect_and_impact_fa": "نقص بالقوه: اگر Production ابزار را بدون exp نمایش دهد، قیمت‌ها در چارت و تلگرام با کندل‌ها ناهماهنگ می‌شوند (ابزار در جای اشتباه رسم می‌شود). نیاز به تست pixel-price consistency: exp(tool.y) باید با close price در همان x هم‌مقیاس باشد. در Workspace هیچ فایل renderer برای تست وجود ندارد.",
+        "production_link_verdict": "NOT TESTED — no renderer file to verify conversion"
+      },
+      {
+        "check_id": "3.3",
+        "question_fa": "آیا ابزار در هر کندل مجدداً محاسبه یا جابه‌جا می‌شود؟",
+        "question_en": "Is tool recalculated/moved each candle?",
+        "status": "FIXED",
+        "status_reason_fa": "خیر — ابزار در Snapshot فریز شده و جابه‌جا نمی‌شود.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "850-871 (ImmutableSnapshot.long_short_tool frozen), 837-843 (tool_hash), 958-961 (tool hash check)",
+        "function_name": "ImmutableSnapshot.long_short_tool + compute_tool_hash + verify_snapshot_immutability",
+        "call_chain": "create_immutable_snapshot → tool_hash = compute_tool_hash(entry,tp1,tp2,tp3,sl,m_u,b_u,m_l,b_l) → stored frozen → any later attempt to change tool → verify_snapshot_immutability detects TOOL_HASH_MISMATCH → NEW_PATTERN_CREATED instead of move",
+        "direct_evidence": "tool_hash = compute_tool_hash(entry, tp1, tp2, tp3, sl, geom.upper_line.m, geom.upper_line.b, geom.lower_line.m, geom.lower_line.b)  # line 917\nnew_tool_hash = compute_tool_hash(snap.long_short_tool[...] )  # line 958\nif new_tool_hash != snap.tool_hash: return True, \"TOOL_HASH_MISMATCH\"  # line 960",
+        "defect_and_impact_fa": "طراحی: FIXED — تست [6] در run_v12_immutable_tests ثبات entry را تأیید می‌کند. اگر Production ابزار را هر کندل از geometry جدید بسازد (recompute)، TP/SL روی چارت می‌لرزد و کاربر سردرگم می‌شود — این قانون جلوی آن را می‌گیرد.",
+        "production_link_verdict": "FIXED in design; production must ensure no per-candle recompute"
+      },
+      {
+        "check_id": "3.4",
+        "question_fa": "آیا x، width، ابعاد و مختصات ابزار پس از Snapshot ثابت می‌مانند؟",
+        "question_en": "Do x, width, dimensions stay fixed after Snapshot?",
+        "status": "FIXED",
+        "status_reason_fa": "بله — x=confirmation_index و width=W_current در Snapshot فریز شده‌اند.",
+        "file_path": "/home/user/VIVA_11_Patterns_Mathematical_Design_v1.2.py",
+        "line_numbers": "905 (W_current), 933 (long_short_tool x+width), 866-867 (schema)",
+        "function_name": "ImmutableSnapshot.long_short_tool",
+        "call_chain": "geom.confirmation_index + geom.width_metrics[W_current] → long_short_tool={\"entry\":..., \"x\": geom.confirmation_index, \"width\": w} → frozen → escalate_display_timeframe view retains same x/width (line 1033)",
+        "direct_evidence": "long_short_tool={\"entry\": entry, \"tp1\": tp1, \"tp2\": tp2, \"tp3\": tp3, \"sl\": sl, \"x\": geom.confirmation_index, \"width\": w}  # line 933\n# Frozen dataclass prevents mutation; display escalation returns view with same x/width:\n\"long_short_tool\": snap.long_short_tool,  # line 1033 — unchanged",
+        "defect_and_impact_fa": "طراحی: FIXED. ریسک Production: اگر Frontend ابزار را با width جدید (مثلاً بر اساس زوم) دوباره مقیاس کند، TP/SL از نظر بصری جابه‌جا می‌شود در حالی که قیمت ثابت مانده — باید تضمین شود width پیکسلی فقط برای نمایش اسکیل شود نه قیمت.",
+        "production_link_verdict": "FIXED in design"
+      }
+    ]
+  },
+  "instructions_fa": "این بخش 3 از 6 است — آن را جداگانه کپی و به GPT بفرست. همه 6 بخش را بفرست تا ممیزی کامل شود."
+}
