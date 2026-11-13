@@ -9431,10 +9431,10 @@ def send_stage_a_watch(candidate: SignalCandidate, current_price: float,
 
 def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: float,
                        distance_atr: float) -> bool:
-    """10-10 STAGE-B (his 0.3% law): the pre-confirm chart WITH frozen tools.
-    Own trigger frame (bypass when the window dict has none), ladder build,
-    snapshot FREEZE, READY-mode render, photo+text into the approach chain
-    slots. One-shot per chain (metadata flag)."""
+    """STAGE-B: pre-confirmation analysis chart without Long/Short tools.
+    Freeze the structural snapshot now; reveal the tool only on confirmation,
+    anchored to the live candle at that moment. One-shot per chain."""
+
     try:
         _df73 = chart_df
         try:
@@ -9477,6 +9477,10 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
                 # anchored to the live candle only when confirmation is sent.
         except Exception:
             pass
+        # Clear any legacy pre-confirm tool anchor before freezing. The
+        # confirmation stage will stamp the live candle as the true start.
+        candidate.metadata.pop("tool_entry_ts", None)
+        candidate.metadata.pop("tool_anchor_ts", None)
         try:
             from analysis.quality_engine import freeze_confirmed_snapshot as _frz73
             _frz73(candidate)
@@ -9602,6 +9606,9 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
                 candidate, _ch84,
                 file_id=_LAST_PHOTO_FILE.get(int(candidate.metadata.get("confirmation_photo_message_id") or 0), ""))
             if not _tfc84 and _setup_announce_channel(candidate.setup_code):
+                candidate.metadata["tf_channel_pending"] = True
+                candidate.metadata["tf_channel_retry_attempts"] = int(candidate.metadata.get("tf_channel_retry_attempts") or 0) + 1
+                candidate.metadata["tf_channel_retry_after"] = time.time() + 60
                 print(f"TF-channel announce pending after main confirm {candidate.signal_id}")
         except Exception as _tf84:
             print(f"TF-channel mirror skipped {candidate.signal_id}: {_tf84}")
@@ -9757,9 +9764,17 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
     # ── Round 15: the confirmed-only mirror of this signal into its
     # timeframe family's channel (no-op while those channel ids are unset).
     try:
-        tf_channel_publish_confirmed(candidate, chart if candidate.metadata.get("confirmation_chart_sent") else None,
-                                     file_id=_LAST_PHOTO_FILE.get(int(_ph or 0), ""))
+        _tfc_mid = tf_channel_publish_confirmed(
+            candidate, chart if candidate.metadata.get("confirmation_chart_sent") else None,
+            file_id=_LAST_PHOTO_FILE.get(int(_ph or 0), ""))
+        if not _tfc_mid and _setup_announce_channel(candidate.setup_code):
+            candidate.metadata["tf_channel_pending"] = True
+            candidate.metadata["tf_channel_retry_attempts"] = int(candidate.metadata.get("tf_channel_retry_attempts") or 0) + 1
+            candidate.metadata["tf_channel_retry_after"] = time.time() + 60
     except Exception as exc:
+        if _setup_announce_channel(candidate.setup_code):
+            candidate.metadata["tf_channel_pending"] = True
+            candidate.metadata["tf_channel_retry_after"] = time.time() + 60
         print(f"TF-channel mirror skipped {candidate.signal_id}: {exc}")
     # Deliberately no second verbose message in VivaMon Labs Pro.
     candidate.metadata["confirmation_message_sent"] = True
