@@ -7686,6 +7686,11 @@ def _post_chart_then_text(chart, text: str, target, reply_to=None,
         text_mid = int(send_message(text, target,
                                     reply_to_message_id=int(reply_to or 0) or None,
                                     reply_markup=reply_markup) or 0)
+        if require_chart and not text_mid:
+            if photo_mid:
+                delete_message(target, photo_mid)
+            print(f"chart-required package rolled back: text failed for {target}")
+            return 0, 0
     return photo_mid, text_mid
 
 
@@ -8945,6 +8950,9 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         except Exception:
             pass
         return 0
+    _existing_tfc = _chain_by_code_get(code)
+    if str(_existing_tfc.get("tfc_chat") or "") == chat and int(_existing_tfc.get("tfc_mid") or 0):
+        return int(_existing_tfc["tfc_mid"])
     result_line = "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>"
     text = _tf_channel_text(candidate, result_line)
     # r53 link law: «لینک بشه به سیگنالهای تایید همون شناسه در کانال اصلی» —
@@ -9311,10 +9319,13 @@ def _live_price_for_message(candidate, chart_df=None) -> float:
     return 0.0
 
 
-def _send_activation_reply(candidate: SignalCandidate) -> bool:
-    """10-10 STAGE-C (his A/B/C design): the stage-B chart (frozen tools) is
-    ALREADY in the channel — activation is a zero-fetch, zero-render REPLY to
-    it, reading levels from the frozen snapshot. Returns True once posted."""
+def _send_activation_reply(candidate: SignalCandidate, chart) -> bool:
+    """Stage C publishes the confirmation chart first, then its activation text.
+
+    Stage B is a pre-confirmation chart and must not show the Long/Short tool.
+    Stage C renders the frozen snapshot with confirmation tools and posts it as
+    a new chart+text package replying to the Stage-B message.
+    """
     try:
         _md73 = candidate.metadata or {}
         _snap73 = dict(_md73.get("confirmed_snapshot") or {})
@@ -9330,8 +9341,6 @@ def _send_activation_reply(candidate: SignalCandidate) -> bool:
         except Exception:
             _b_age73 = ""
         _fill73 = _md73.get("activation_price") or _md73.get("live_price") or candidate.planned_entry
-        # ── 10-15: the activation stamp is NOT the live market. Read the live
-        # price at send time; never fall back to the entry.
         try:
             _live73 = _live_price_for_message(candidate)
             if _live73 > 0:
@@ -9341,7 +9350,7 @@ def _send_activation_reply(candidate: SignalCandidate) -> bool:
         if _snap73:
             try:
                 from analysis.quality_engine import apply_confirmed_snapshot as _apply73
-                _apply73(candidate)  # belt-and-braces: levels EXACTLY as frozen
+                _apply73(candidate)
             except Exception:
                 pass
         _cap73 = (f"✅ <b>پوزیشن فعال شد</b>\n"
@@ -9351,31 +9360,41 @@ def _send_activation_reply(candidate: SignalCandidate) -> bool:
                      if float(_live73 or 0) > 0 else
                      "📈 Live Price (همین حالا): <b>نامعلوم (تیکر در دسترس نبود)</b>\n")
                   + _confirmed_chart_caption(candidate))
-        _target73 = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
-        _mid73 = send_message(_cap73, _target73, reply_to_message_id=_b_txt73)
-        if not _mid73:
-            print(f"Activation reply post failed {candidate.signal_id}")
+        if not chart:
             return False
+        _target73 = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
         _chain73 = _setup_chain_get(candidate)
+        _ph73, _mid73 = _post_chart_then_text(
+            chart, _cap73, _target73, reply_to=_b_txt73,
+            label=_chart_label(symbol=candidate.symbol, code=_public_code(candidate),
+                               title_fa="تأیید سیگنال"),
+            require_chart=True)
+        if not _ph73 or not _mid73:
+            if _ph73:
+                delete_message(_target73, int(_ph73))
+            print(f"Activation chart+text package failed {candidate.signal_id}")
+            return False
         _chain73["confirmed"] = int(_mid73)
-        _b_ph73 = int(_md73.get("stage_b_chart_mid") or _chain73.get("approach_photo") or 0)
-        if _b_ph73:
-            _chain73["confirmed_photo"] = _b_ph73
+        _chain73["confirmed_photo"] = int(_ph73)
         _setup_chain_set(candidate, _chain73)
         candidate.metadata["confirmation_chart_message_id"] = int(_mid73)
+        candidate.metadata["confirmation_photo_message_id"] = int(_ph73)
         candidate.metadata["confirmation_chart_sent"] = True
         candidate.metadata["confirmation_message_sent"] = True
+        candidate.metadata.pop("confirmation_chart_retry_after", None)
+        candidate.metadata.pop("chart_fail_attempts", None)
         try:
             _lnk73 = _telegram_message_link(_target73, int(_mid73))
-            _sig_mirror(_public_code(candidate), "confirmed", _cap73, None,
+            _sig_mirror(_public_code(candidate), "confirmed", _cap73, chart,
                         reply_kind="approach", link=_lnk73,
-                        link_text="🔗 پیام فعال‌سازی در کانال اصلی")
+                        link_text="🔗 پیام فعال‌سازی در کانال اصلی",
+                        file_id=_LAST_PHOTO_FILE.get(int(_ph73), ""))
         except Exception:
             pass
-        print(f"Activation reply posted {candidate.signal_id} (B-age {_b_age73 or 'n/a'})")
+        print(f"Activation chart+text package posted {candidate.signal_id} (B-age {_b_age73 or 'n/a'})")
         return True
     except Exception as _exc73:
-        print(f"Activation reply skipped {getattr(candidate, 'signal_id', '?')}: {_exc73}")
+        print(f"Activation chart package skipped {getattr(candidate, 'signal_id', '?')}: {_exc73}")
         return False
 
 
@@ -9454,8 +9473,8 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         try:
             if "close" in _df73.columns:
                 candidate.metadata["live_price"] = float(_df73["close"].iloc[-1])
-                if not candidate.metadata.get("tool_entry_ts") and "timestamp" in _df73.columns:
-                    candidate.metadata["tool_entry_ts"] = str(_df73["timestamp"].iloc[-1])
+                # Tool anchor is deliberately NOT stamped on Stage B. It is
+                # anchored to the live candle only when confirmation is sent.
         except Exception:
             pass
         try:
@@ -9463,7 +9482,7 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
             _frz73(candidate)
         except Exception as _frz73_exc:
             print(f"Stage-B freeze skipped {candidate.signal_id}: {_frz73_exc}")
-        _png73 = generate_chart(_df73, candidate, confirmed=False, preconfirm_tool=True)
+        _png73 = generate_chart(_df73, candidate, confirmed=False)
         if not _png73:
             print(f"Stage-B render failed {candidate.signal_id}")
             return False
@@ -9483,7 +9502,8 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         _ph73, _mid73 = _post_chart_then_text(
             _png73, _cap73b, _target73, reply_to=_parent73, reply_markup=_kb73,
             label=_chart_label(symbol=candidate.symbol, code=_public_code(candidate),
-                               title_fa="آماده ورود"))
+                               title_fa="آماده ورود"),
+            require_chart=True)
         if not _mid73:
             print(f"Stage-B post failed {candidate.signal_id}")
             return False
@@ -9524,29 +9544,68 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
     """Execution channel is intentionally chart-first: confirmed trade numbers
     plus a one-click link back to its educational alert/chart."""
     target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
+    try:
+        if time.time() < float(candidate.metadata.get("confirmation_chart_retry_after") or 0):
+            return False
+    except Exception:
+        pass
     # ── 10-10 STAGE-C ACTIVATION (his A/B/C design): the stage-B chart (with
     # frozen tools) is ALREADY in the channel — activation is a zero-fetch,
     # zero-render REPLY to it, reading levels from the frozen snapshot.
     if (candidate.metadata or {}).get("stage_b_sent") and not candidate.metadata.get("confirmation_message_sent"):
-        # ── R99q34 (his 10-20, verbatim: «هنوز در کانال های مجزا هیچ پیام
-        # تاییدی نمیاد .. درحالیکه ۶ تایید داشتیم»). Stage-C activation posts
-        # the «پوزیشن فعال شد» reply in the MAIN channel and returns — it never
-        # reached the announce-channel card at the bottom of this function. So
-        # every confirmation that rode the A/B/C design (i.e. every SETUP that
-        # had sent stage B) landed in the main channel and NOWHERE else.
-        # The announce card is now published on BOTH confirm paths; the chart
-        # is rendered here when the caller handed a frame, otherwise the card
-        # goes text-only (its own text IS the card) — never silence.
-        _ok84 = _send_activation_reply(candidate)
-        if _ok84:
-            try:
-                _ch84 = None
-                if chart_df is not None and not getattr(chart_df, "empty", True):
-                    _ch84 = generate_chart(chart_df, candidate, confirmed=True)
-                tf_channel_publish_confirmed(candidate, _ch84)
-            except Exception as _tf84:
-                print(f"TF-channel mirror skipped {candidate.signal_id}: {_tf84}")
-        return _ok84
+        # Stage B is analysis/ready only. At confirmation, render the frozen
+        # geometry with Long/Short tools and boxes anchored to the live trigger
+        # candle, then publish the chart before the activation text.
+        _df84 = chart_df
+        try:
+            _base84 = str(candidate.trigger_timeframe or "").lower()
+            _seen84 = str(_infer_chart_tf(_df84, candidate) or "").lower() if _df84 is not None else ""
+            if _df84 is None or getattr(_df84, "empty", True) or (_base84 and _seen84 and _seen84 != _base84):
+                _df84 = _bypass_trigger_frame(candidate)
+        except Exception:
+            _df84 = None
+        if _df84 is None or getattr(_df84, "empty", True):
+            _att84 = int(candidate.metadata.get("chart_fail_attempts") or 0) + 1
+            candidate.metadata["chart_fail_attempts"] = _att84
+            candidate.metadata["confirmation_chart_retry_after"] = time.time() + min(300, 30 * (2 ** min(_att84 - 1, 3)))
+            print(f"Stage-C chart held: trigger frame unavailable for {candidate.signal_id}")
+            return False
+        try:
+            from analysis.quality_engine import apply_confirmed_snapshot as _apply84
+            _apply84(candidate)
+        except Exception:
+            pass
+        try:
+            if "close" in _df84.columns:
+                candidate.metadata["live_price"] = float(_df84["close"].iloc[-1])
+            if "timestamp" in _df84.columns:
+                _live_ts84 = str(_df84["timestamp"].iloc[-1])
+                candidate.metadata["tool_entry_ts"] = _live_ts84
+                candidate.metadata["tool_anchor_ts"] = _live_ts84
+        except Exception:
+            pass
+        _ch84 = generate_chart(_df84, candidate, confirmed=True)
+        if not _ch84:
+            _att84 = int(candidate.metadata.get("chart_fail_attempts") or 0) + 1
+            candidate.metadata["chart_fail_attempts"] = _att84
+            candidate.metadata["confirmation_chart_retry_after"] = time.time() + min(300, 30 * (2 ** min(_att84 - 1, 3)))
+            print(f"Stage-C render held for {candidate.signal_id}")
+            return False
+        _ok84 = _send_activation_reply(candidate, _ch84)
+        if not _ok84:
+            _att84 = int(candidate.metadata.get("chart_fail_attempts") or 0) + 1
+            candidate.metadata["chart_fail_attempts"] = _att84
+            candidate.metadata["confirmation_chart_retry_after"] = time.time() + min(300, 30 * (2 ** min(_att84 - 1, 3)))
+            return False
+        try:
+            _tfc84 = tf_channel_publish_confirmed(
+                candidate, _ch84,
+                file_id=_LAST_PHOTO_FILE.get(int(candidate.metadata.get("confirmation_photo_message_id") or 0), ""))
+            if not _tfc84 and _setup_announce_channel(candidate.setup_code):
+                print(f"TF-channel announce pending after main confirm {candidate.signal_id}")
+        except Exception as _tf84:
+            print(f"TF-channel mirror skipped {candidate.signal_id}: {_tf84}")
+        return True
     # ── Viva 09-23 (round 20): the confirmed ladder's FIRST pill also obeys
     # the lower-TF law — snap it to the nearest LTF swing (the touch a member
     # actually watches) instead of a pure 20%-of-path step. Fail-open.
@@ -9642,47 +9701,16 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
                 _att72 = 1
             candidate.metadata["chart_fail_attempts"] = _att72
             print(f"Confirmed publication blocked: {_chart_why72} for {candidate.signal_id} (attempt {_att72})")
-            if _att72 < 3:
-                return False
-            # 10-10 TEXT-FIRST LAW (his «حل کن، پاک نکن»): a decided confirm is
-            # NEVER erased by a chart failure. After 3 failed attempts the TEXT
-            # publishes NOW (results arm on it); the photo follows as a reply
-            # as soon as a render succeeds (send_confirmed_photo_followup).
-            if candidate.metadata.get("confirmation_message_sent"):
-                return False  # text is out; photo still pending
-            _cap72 = _confirmed_chart_caption(candidate)
-            _chain72 = _setup_chain_get(candidate)
-            _parent72 = (int(_chain72.get("approach") or candidate.metadata.get("approaching_message_id") or 0)
-                         or int(_chain72.get("slot") or 0)
-                         or int(_chain72.get("anchor_pro") or _chain72.get("edu_short") or 0)) or None
-            _src72 = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
-            _smid72 = candidate.metadata.get("education_chart_message_id") or candidate.metadata.get("education_message_id")
-            _lnk72 = _telegram_message_link(_src72, int(_smid72)) if _smid72 else ""
-            _kb72 = {"inline_keyboard": [[{"text": "📚 چارت و توضیحات هشدار اولیه", "url": _lnk72}]]} if _lnk72 else None
-            _ph72, _mid72 = _post_chart_then_text(
-                None, _cap72, target, reply_to=_parent72, reply_markup=_kb72,
-                label=_chart_label(symbol=candidate.symbol, code=_public_code(candidate),
-                                   title_fa="تأیید سیگنال"))
-            if not _mid72:
-                print(f"Confirmed text-fallback post failed {candidate.signal_id}")
-                return False
-            _chain72["confirmed"] = int(_mid72)
-            _setup_chain_set(candidate, _chain72)
-            candidate.metadata["confirmation_chart_message_id"] = int(_mid72)
-            candidate.metadata["confirmation_photo_pending"] = True
-            candidate.metadata["confirmation_message_sent"] = True
-            try:
-                _sig_mirror(_public_code(candidate), "confirmed", _cap72, None,
-                            reply_kind="approach", link="", link_text="")
-            except Exception:
-                pass
-            # R99q34: a chart-less confirm is still a CONFIRM — the announce
-            # channel gets its card (text-only) instead of nothing at all.
-            try:
-                tf_channel_publish_confirmed(candidate, None)
-            except Exception as _tf72:
-                print(f"TF-channel mirror skipped {candidate.signal_id}: {_tf72}")
-            return True
+            # No text-first escape hatch: a confirmation card is one atomic
+            # chart+message package. Back off retries to protect Railway/API
+            # usage while preserving the confirmed candidate for a later render.
+            _delay72 = min(300, 30 * (2 ** min(max(_att72 - 1, 0), 3)))
+            candidate.metadata["confirmation_chart_retry_after"] = time.time() + _delay72
+            candidate.metadata["confirmation_chart_last_error"] = _chart_why72
+            return False
+        candidate.metadata.pop("confirmation_chart_retry_after", None)
+        candidate.metadata.pop("confirmation_chart_last_error", None)
+        candidate.metadata.pop("chart_fail_attempts", None)
         source_chat = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
         source_mid = candidate.metadata.get("education_chart_message_id") or candidate.metadata.get("education_message_id")
         link = _telegram_message_link(source_chat, int(source_mid)) if source_mid else ""
@@ -9699,7 +9727,8 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
             chart, _confirmed_chart_caption(candidate), target, reply_to=parent,
             reply_markup=keyboard,
             label=_chart_label(symbol=candidate.symbol, code=_public_code(candidate),
-                               title_fa="تأیید سیگنال"))
+                               title_fa="تأیید سیگنال"),
+            require_chart=True)
         if mid:
             chain["confirmed"] = int(mid)
             chain["confirmed_photo"] = int(_ph or 0)
