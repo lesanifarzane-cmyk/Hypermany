@@ -7734,7 +7734,8 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
         chart, caption, target, reply_to=int(reply_to or 0) or None,
         reply_markup=markup,
         label=_chart_label(symbol=getattr(candidate, "symbol", ""),
-                           code=_public_code(candidate), title_fa=_kind_title))
+                           code=_public_code(candidate), title_fa=_kind_title),
+        require_chart=(kind == "compact"))
     if not mid:
         return 0
     try:
@@ -7812,28 +7813,39 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
     # too: a render that finishes after a foreign message would otherwise be
     # exactly the reported detachment.
     with _package(target):
+        # The initial setup alert is a chart+message package. Never publish a
+        # text-only substitute when the required render or photo upload fails.
+        chart = generate_chart(chart_df, candidate, confirmed=False) if chart_df is not None else None
+        if not chart:
+            print(f"INITIAL_PACKAGE_HELD | {candidate.signal_id} | chart render unavailable")
+            return False
+        # r49: one uniform caption for every alert chart; setup-specific evidence
+        # remains in the detailed message, not on the photo.
+        caption = (
+            f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
+            f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
+        )
         if not candidate.metadata.get("education_separator_attempted"):
             _sep_mid = send_signal_separator(target)
             if _sep_mid:
                 candidate.metadata["education_separator_message_id"] = int(_sep_mid)
             candidate.metadata["education_separator_attempted"] = True
-        chart = generate_chart(chart_df, candidate, confirmed=False) if chart_df is not None else None
-        # r49 (Viva 09-27 05:43, «کپشن چارت پینوال رو برداری مثل بقیه بشه —
-        # همه شبیه هم باشن»): ONE uniform caption for EVERY alert chart; the pin
-        # zone/polarity/rules live in the message text, never on the photo.
-        caption = (
-            f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
-            f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
-        )
-        if chart:
-            _store_alert_message_id(candidate, "education_chart_message_id",
-                                    send_photo(chart, caption, target))
+        _photo_mid = send_photo(chart, caption, target)
+        if not _photo_mid:
+            print(f"INITIAL_PACKAGE_HELD | {candidate.signal_id} | chart upload failed")
+            return False
+        _store_alert_message_id(candidate, "education_chart_message_id", _photo_mid)
         mid = send_message(build_educational_message(candidate), target)
-        if not mid:  # Viva 09-17: the DETAILED alert must never silent-die
+        if not mid:
             print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
             mid = send_message(build_educational_message(candidate), target)
-            if not mid:
-                print(f"DETAILED alert post FAILED twice {candidate.signal_id}")
+        if not mid:
+            # Do not leave an orphan chart when its matching text could not be
+            # delivered. Keep the chain retryable and preserve cleanup receipts.
+            delete_message(target, int(_photo_mid))
+            candidate.metadata.pop("education_chart_message_id", None)
+            print(f"INITIAL_PACKAGE_HELD | {candidate.signal_id} | text failed; orphan chart removed")
+            return False
         _store_alert_message_id(candidate, "education_message_id", mid)
     # Viva 2026-09-11 (final doctrine, verbatim): the main channel receives
     # ONLY the final alert (and later the Confirmed which replaces it) — the
