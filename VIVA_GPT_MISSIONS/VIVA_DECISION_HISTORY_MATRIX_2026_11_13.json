@@ -3,14 +3,14 @@
   "branch": "main",
   "baseline": "4d63590",
   "date": "2026-11-13",
-  "time_utc": "2026-11-13T15:27:04.705144Z",
-  "total_requirements": 12,
+  "time_utc": "2026-11-13T15:36:03.537971Z",
+  "total_requirements": 17,
   "verified_by_source": 4,
   "verified_by_executed_test": 0,
-  "existing_unverified": 1,
-  "proposed_not_implemented": 5,
+  "existing_unverified": 2,
+  "proposed_not_implemented": 7,
   "conflicting_or_retracted": 4,
-  "user_approved_requirement": 12,
+  "user_approved_requirement": 17,
   "matrix": [
     {
       "id": "REQ-001",
@@ -124,12 +124,12 @@
     },
     {
       "id": "REQ-011",
-      "original_user_requirement": "Active pattern families: 8 families + 3 trendlines = 11 total, excluding H&S, Double Top/Bottom, Flags/Pennants",
-      "source_ref": "Correction 2026-11-13 + Mission §9",
-      "current_implementation_status": "EXISTING_UNVERIFIED — 13-pattern (pattern_law) and 16-pattern (patterns16) exist, not all active per inventory",
-      "audit_finding": "B7-001 MEDIUM — duplicate authorities",
+      "original_user_requirement": "Active inventory: 8 families + 3 trendlines =11. Pennants (triangle converging) EXCLUDED. Rectangular Flags NOT EXCLUDED — must be recognized as Rectangle geometry. Channels (asc/desc/horizontal) + Rectangles ACTIVE. Do not confuse/merge.",
+      "source_ref": "Correction AUTHORITATIVE PATTERN INVENTORY & CHANNEL/RECTANGLE GEOMETRY CORRECTION 2026-11-13 + Mission §9",
+      "current_implementation_status": "EXISTING_UNVERIFIED — 13-pattern and 16-pattern authorities contain excluded Pennants; no blanket flag exclusion fix yet; rectangular flag not yet mapped via rectangle rules",
+      "audit_finding": "B7-001 MEDIUM — duplicate authorities; blanket flag exclusion would be CONFLICTING_OR_RETRACTED — corrected to pennant-only exclusion",
       "conflicts_with": "Previous 14-16 assumption",
-      "proposed_resolution": "Regenerate docs with corrected 8+3 inventory, consolidate classifiers — P2-2",
+      "proposed_resolution": "P2-2: Keep 8+3, exclude pennants only, map rectangular flags via rectangle rules 2+2, remap Broadening→Expanding Wedges — merged in place into same 4 docs",
       "priority": "P2",
       "required_test": "20"
     },
@@ -143,6 +143,61 @@
       "proposed_resolution": "No change",
       "priority": "P3",
       "required_test": "19"
+    },
+    {
+      "id": "REQ-013",
+      "original_user_requirement": "Channel geometry strict: two independently validated boundaries (swing-high upper, swing-low lower), 3 touches/boundary, common interval, same-direction slopes + parallelism tolerance, positive stable width, reject converging/diverging as channel, distinguish asc/desc/horizontal, consistent penetration, no one-pivot/polyfit fallback",
+      "source_ref": "Correction §B CHANNEL GEOMETRY — 10 requirements",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED — polyfit fallback (420) violates rule 10; parallelism/width-stability not mathematically defined — EXISTING_UNVERIFIED",
+      "audit_finding": "B2-001 P0 + new strict 10-rule audit — parallelism tolerance, width CV not proven",
+      "conflicts_with": "Discovery robustness via fallback",
+      "proposed_resolution": "P0-4 + P2-1 channel strict rules + define PARALLEL_EPS, WIDTH_CV_MAX with mathematical justification",
+      "priority": "P0",
+      "required_test": "New geometry: asc/desc/horizontal channels valid; converging/diverging as channel rejected; unstable width/insufficient pivots rejected"
+    },
+    {
+      "id": "REQ-014",
+      "original_user_requirement": "Rectangle geometry strict: separately validated upper/lower ~horizontal, independent pivots, positive stable range, shared interval, 2+2 touches (3+ preferred), reject sideways appearance/triangle/wedge/sloped channel as rectangle, rectangular flag via same rectangle rules no new family",
+      "source_ref": "Correction §C RECTANGLE GEOMETRY",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED — _ns() drops points → pair_metrics 0 → rectangle 2+2 fails (render_kit.py:741)",
+      "audit_finding": "B5-001 P0 — evidence handoff broken",
+      "conflicts_with": null,
+      "proposed_resolution": "P0-5 forward evidence + P2-1 rectangle strict rules + 2+2 baseline; rectangular flag positive case",
+      "priority": "P0",
+      "required_test": "Valid rectangles + rectangular flag as rectangle; sloped channel/triangle/wedge as rectangle rejected"
+    },
+    {
+      "id": "REQ-015",
+      "original_user_requirement": "Pivot identity: absolute timestamp + exact high/low price + type + confirmation + TF + stable ref per pivot; no index-only identity; min separation; ATR-normalized touch tolerance; explicit thresholds for confirmation/separation/tolerance/residual/penetration/parallelism/horizontal/width — all mathematically justified and tested vs +/- examples",
+      "source_ref": "Correction §D PIVOT IDENTITY",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED for Perp (index+gap, no timestamp via pattern_id_for); VERIFIED_BY_SOURCE for Spot (ts/price); all thresholds UNRESOLVED",
+      "audit_finding": "B3-001 CRITICAL + D full audit — thresholds not defined, must not invent and label user-approved",
+      "conflicts_with": "Existing published IDs",
+      "proposed_resolution": "P1-1 new ID via sorted pivot timestamps + P2-1 pivot strict + document all thresholds as UNRESOLVED until justified/tested",
+      "priority": "P1",
+      "required_test": "Pivot timestamp/TF validation; min separation; touch tolerance normalized; invalid timestamps rejected; geometry unchanged after candles"
+    },
+    {
+      "id": "REQ-016",
+      "original_user_requirement": "Smart chart zoom: mandatory order pivots→boundaries→timestamps→price range→window→bounds/margins→render; zoom derived from pivots/boundaries/candles/context not fixed count; all anchors/boundaries visible, no clip, same geometry/price scale as engine; preserve visual identity (no template/dims/logo/colors/fonts/axes changes)",
+      "source_ref": "Correction §E SMART CHART ZOOM",
+      "current_implementation_status": "EXISTING_UNVERIFIED — render_kit.py uses fixed window, not structural framing — PROPOSED_NOT_IMPLEMENTED for smart framing",
+      "audit_finding": "Chart renderer fixed-window vs structural framing — EXISTING_UNVERIFIED",
+      "conflicts_with": null,
+      "proposed_resolution": "P2-3 smart framing — implement order, ensure visibility, no visual identity change",
+      "priority": "P2",
+      "required_test": "Zoom/framing includes all pivots+boundaries; no clip; breakout visible; neither compressed nor magnified; engine==image geometry"
+    },
+    {
+      "id": "REQ-017",
+      "original_user_requirement": "Final acceptance tests: explicit +/- geometry cases for asc/desc/horizontal channels, valid rectangles, rectangular flag as rectangle, pennant rejected, converging/diverging/sloped/insufficient pivots/unstable width/invalid timestamps/timeframe rejected, geometry invariant after candles, zoom includes pivots/boundaries; documents distinguish 6 labels, no false PASS",
+      "source_ref": "Correction §F FINAL ACCEPTANCE TESTS",
+      "current_implementation_status": "PROPOSED_NOT_IMPLEMENTED — 0 tests executed per restriction, all 20 prior NOT_RUN",
+      "audit_finding": "Test standard — no PASS without execution",
+      "conflicts_with": null,
+      "proposed_resolution": "Add 12+ geometry cases (positive/negative/invariance/framing) as PROPOSED_NOT_IMPLEMENTED, clearly labeled NOT_RUN until executed",
+      "priority": "P2",
+      "required_test": "All F cases — must be executed to become VERIFIED_BY_EXECUTED_TEST"
     }
   ],
   "test_summary": {
@@ -150,5 +205,6 @@
     "executed": 0,
     "not_run": 20,
     "reason": "No Supabase write per restriction — all 20 NOT_RUN, honest labeling"
-  }
+  },
+  "correction_applied": "AUTHORITATIVE PATTERN INVENTORY & CHANNEL/RECTANGLE GEOMETRY CORRECTION 2026-11-13 — in-place, no 5th version"
 }

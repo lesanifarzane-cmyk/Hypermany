@@ -104,20 +104,32 @@ P0 (blockers, data-loss) ──► must be first, no dependency
 
 ## P2 — Geometry & Classification
 
-### P2-1 — Preserve Evidence
-- **File:** `analysis/render_kit.py:741 _ns` (above) + `pattern_law.pair_metrics`
-- **Defect:** Common window not guaranteed.
-- **Change:** Ensure both lines cover common interval before `classify_pair`; preserve original evidence.
-- **Risk:** Low. Rollback: revert.
-- **Tests:** 12
-- **Affects:** Spot
+### P2-1 — Preserve Evidence + Channel/Rectangle Strict Geometry (CORRECTION 2026-11-13)
+- **File:** `analysis/render_kit.py:741 _ns` + `pattern_law.pair_metrics` + `pattern_engine.py:383,420` + `viva_tlbreak.py`
+- **Defect:** Common window not guaranteed; parallelism/width-stability/horizontal-slope tolerances not mathematically defined; _ns drops evidence; polyfit fallback violates channel rule 10.
+- **Change:**
+  - **Channel:** Enforce 10 strict requirements (independent pivots, 3 touches/boundary, common interval, same-direction slopes + parallelism tolerance, positive stable width, reject converging/diverging as channel, distinguish asc/desc/horizontal, consistent penetration, no one-pivot/polyfit). Define `PARALLEL_EPS` (e.g., ATR-normalized slope diff), `WIDTH_CV_MAX`, `HORIZONTAL_SLOPE_MAX`.
+  - **Rectangle:** Enforce upper/lower separately validated, ~horizontal, 2+2 touches, positive stable range, shared interval. Reject sideways appearance, triangles/wedges/sloped channels as rectangles. Rectangular Flag → via rectangle rules, no new family.
+  - **Pivot:** Require absolute timestamp + exact high/low + type + confirmation + TF + stable ref; no index-only identity; min separation; ATR-normalized touch tolerance; residual/penetration limits. Document all thresholds — do not label invented as user-approved.
+  - Preserve _ns points/touches/timestamps forward (P0-5) and common-interval check before classify.
+- **Risk:** Classification changes (correctly) — ensure thresholds justified. Rollback: revert _ns / keep old tolerances.
+- **Tests:** 12 + new geometry cases (asc/desc/horizontal channels, valid rectangle, rectangular flag as rectangle, pennant/converging/diverging/sloped rejected, insufficient pivots, unstable width — all PROPOSED_NOT_IMPLEMENTED until executed)
+- **Affects:** Both
 
-### P2-2 — Consolidate Classifiers
-- **File:** `pattern_law.py`, `viva_geometry.py`, `patterns16.py`, `pattern_engine.py`, `render_kit.py`
-- **Defect:** Duplicate authorities (13 vs 16 patterns).
-- **Change:** One canonical per market: `pattern_law.classify_pair` for Spot, `pattern_engine.classify_shape` for Perp; deprecate `viva_geometry`/`patterns16` from active imports.
-- **Risk:** Medium — ensure not called. Rollback: keep duplicates.
-- **Tests:** 20
+### P2-2 — Consolidate Classifiers + Exclude Pennant / Keep Rectangular Flag via Rectangle (CORRECTION 2026-11-13)
+- **File:** `pattern_law.py`, `viva_geometry.py`, `patterns16.py`, `pattern_engine.py`, `render_kit.py`, `VIVA_11_*` ref library
+- **Defect:** Duplicate authorities (13 vs 16 patterns); previous blanket Flags/Pennants exclusion would incorrectly exclude rectangular flag consolidations.
+- **Change:** One canonical per market: `pattern_law.classify_pair` for Spot, `pattern_engine.classify_shape` for Perp; deprecate `viva_geometry`/`patterns16`. **Authoritative inventory:** 8 families + 3 trendlines =11; **Pennants EXCLUDED** (converging triangular); **Rectangular Flags NOT EXCLUDED** — recognized as Rectangle via P2-1 rectangle rules, not new family. Remap Broadening Channels → Expanding Wedges.
+- **Risk:** Medium — ensure not called; ensure no new family created. Rollback: keep duplicates.
+- **Tests:** 20 + rectangular-flag-as-rectangle positive, pennant rejected negative
+- **Affects:** Both
+
+### P2-3 — Smart Chart Zoom and Framing (CORRECTION 2026-11-13 — USER_APPROVED)
+- **File:** `analysis/render_kit.py`, `tools/render_*.py`, `candidate_store.snapshot` + new framing logic
+- **Defect:** Fixed candle-count window, not structural.
+- **Change:** Mandatory order: pivots → boundaries → start/end timestamps → full price range → historical window → price-axis bounds/margins → render exact validated geometry. Zoom derived from pivots/boundaries/candles/context, not arbitrary fixed window. Ensure all anchors/boundaries visible, no clipping, same geometry/price scale as engine. Preserve visual identity absolutely.
+- **Risk:** Low — new framing logic, must not change template/colors/fonts/axes. Rollback: restore fixed window.
+- **Tests:** Geometry framing cases (all pivots+boundaries visible, no clip, breakout visible)
 - **Affects:** Both
 
 ---
@@ -166,10 +178,11 @@ P0 (blockers, data-loss) ──► must be first, no dependency
 
 ## Tests Required
 
-- **Pure unit:** 1,2,3,6,7,8,10,11,12,13,16
+- **Pure unit:** 1,2,3,6,7,8,10,11,12,13,16 + geometry unit (channels/rectangles + thresholds)
 - **Integration:** 4,5,9,15,17,18
 - **Restart/recovery:** 9
 - **Golden chart/telegram:** 20 — must remain byte-for-byte protected
+- **Geometry acceptance (new, PROPOSED_NOT_IMPLEMENTED until executed):** Asc/desc/horizontal channels valid; valid rectangles 2+2/3+3; rectangular flag as rectangle; pennant rejected; converging triangle as channel rejected; diverging wedge as normal channel rejected; sloped channel as rectangle rejected; insufficient pivots rejected; unstable width rejected; invalid timestamps rejected; geometry unchanged after candles; zoom includes all pivots/boundaries
 
 **This audit executed 0 tests** (per No Supabase write) — all 20 are `NOT_RUN` with reason in Decision Matrix.
 
@@ -177,12 +190,15 @@ P0 (blockers, data-loss) ──► must be first, no dependency
 
 ## Unresolved Questions (6)
 
-1. Pivot timestamps for Perp — where stored? spot_engine has ts, pattern_engine has index only.
+1. Pivot timestamps for Perp — where stored? spot_engine has ts, pattern_engine has index only — must add absolute timestamp per pivot (USER_APPROVED requirement, threshold values UNRESOLVED).
 2. _ns() in other branches — same issue?
 3. TF-aware expiry thresholds per TF — needs product decision (proposed: 15m:200, 1h:100, 4h:50, 1d:30 bars)
 4. Single trendlines — same lifecycle as patterns or separate?
 5. ON mode archival policy — how long to retain terminal history?
 6. Symbol in ID — needed or dedupe_key sufficient?
+7. Channel parallelism tolerance (PARALLEL_EPS) — what ATR-normalized value? UNRESOLVED — must be mathematically justified, not invented as user-approved.
+8. Rectangle horizontal-slope tolerance + width stability (WIDTH_CV_MAX) — thresholds UNRESOLVED.
+9. Pivot confirmation / min separation / touch tolerance — values UNRESOLVED.
 
 ---
 

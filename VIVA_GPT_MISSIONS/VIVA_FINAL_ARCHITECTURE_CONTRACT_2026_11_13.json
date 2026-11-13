@@ -3,15 +3,15 @@
   "branch": "main",
   "baseline": "4d63590",
   "date": "2026-11-13",
-  "time_utc": "2026-11-13T15:26:48.348027Z",
+  "time_utc": "2026-11-13T15:35:54.290107Z",
   "status": "READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES",
   "authoritative_inventory": {
     "pattern_families": [
-      "Channels (asc/desc/horizontal)",
+      "Channels (asc/desc/horizontal — ACTIVE all 3)",
       "Falling Wedges",
       "Rising Wedges",
       "Expanding Wedges (asc/desc)",
-      "Rectangles",
+      "Rectangles (ACTIVE — includes rectangular flag consolidation)",
       "Ascending Triangles",
       "Descending Triangles",
       "Symmetrical Triangles"
@@ -23,10 +23,14 @@
     ],
     "total": 11,
     "excluded": [
-      "Head & Shoulders",
-      "Double Top/Bottom",
-      "Flags/Pennants"
-    ]
+      "Pennants (triangle-shaped continuation)"
+    ],
+    "not_excluded_clarification": "Rectangular Flags / Rectangular consolidations: NOT EXCLUDED — must be recognized as rectangular consolidation via approved Rectangle geometry, not as new family. Blanket Flag exclusion forbidden.",
+    "distinction": {
+      "Pennant": "converging triangular consolidation — EXCLUDED",
+      "Rectangle": "bounded horizontal consolidation — ACTIVE",
+      "Channel": "two approximately parallel boundaries — ACTIVE"
+    }
   },
   "supabase": {
     "env_vars": [
@@ -96,5 +100,110 @@
   "test_standard": "No PASS without execution — this audit executed 0 tests",
   "requirements_reconciled": 42,
   "verified_defects": 7,
-  "unresolved_decisions": 6
+  "unresolved_decisions": 6,
+  "correction_applied": "AUTHORITATIVE PATTERN INVENTORY & CHANNEL/RECTANGLE GEOMETRY CORRECTION 2026-11-13 — in-place update, no 5th version",
+  "channel_geometry": {
+    "status": "USER_APPROVED_REQUIREMENT",
+    "boundaries": "Two independently validated: upper from swing-high pivots, lower from swing-low pivots",
+    "requirements": [
+      "Independent pivot evidence per boundary",
+      "Standard 3 touches per boundary (approved touch rules)",
+      "Common time interval",
+      "Same slope direction + mathematically defined parallelism tolerance",
+      "Positive and stable width over common interval",
+      "Converging pair must not be classified as parallel channel",
+      "Diverging pair must not be classified as normal channel",
+      "Asc/desc/horizontal distinguished via slope/width/tolerance",
+      "Wick/body penetration evaluated consistently, not hidden by fitting",
+      "No one-pivot / arbitrary High-Low / adaptive-fit / polyfit fallback as canonical"
+    ],
+    "current_source": "EXISTING_UNVERIFIED — tolerance/width tests not proven mathematically defined; polyfit fallback at pattern_engine.py:420 violates rule 10 — P0"
+  },
+  "rectangle_geometry": {
+    "status": "USER_APPROVED_REQUIREMENT",
+    "requirements": [
+      "Separately validated upper resistance and lower support",
+      "Both approximately horizontal",
+      "Independent pivot evidence both boundaries",
+      "Positive reasonably stable vertical range",
+      "Shared evaluation interval",
+      "Valid touch counts + penetration checks",
+      "Baseline 2+2 touches, 3+ preferred"
+    ],
+    "forbidden": [
+      "Classify as rectangle merely because sideways appearance",
+      "Mistake symmetrical triangle / converging wedge / sloped channel for rectangle",
+      "Create separate family for rectangular flag — use rectangle rules"
+    ],
+    "current_source": "pattern_law.classify_pair implements 2+2 but _ns() drops points → 0 — P0 CONFLICTING_OR_RETRACTED"
+  },
+  "pivot_identity": {
+    "status": "USER_APPROVED_REQUIREMENT",
+    "must_retain": [
+      "absolute candle timestamp",
+      "exact high/low price",
+      "pivot type high/low",
+      "confirmation status",
+      "source timeframe",
+      "stable reference to original candle"
+    ],
+    "forbidden": "Temporary array index as sole identity; counting adjacent candles as multiple touches",
+    "thresholds_to_define": [
+      "pivot confirmation rules",
+      "minimum pivot separation",
+      "touch tolerance (ATR-normalized)",
+      "boundary residual/error tolerance",
+      "max penetration",
+      "parallelism tolerance",
+      "horizontal-slope tolerance",
+      "width stability + convergence/divergence tests"
+    ],
+    "threshold_status": "PROPOSED_NOT_IMPLEMENTED — must be explicit, mathematically justified, timeframe-aware, tested vs +/– examples — do not label invented thresholds as user-approved",
+    "current_source": "Spot stores ts/price correct; Perp uses index+gap — CONFLICTING_OR_RETRACTED — all thresholds UNRESOLVED"
+  },
+  "smart_chart_zoom": {
+    "status": "USER_APPROVED_REQUIREMENT",
+    "mandatory_order": [
+      "Identify/validate pivots",
+      "Construct/validate both boundaries",
+      "Determine structural start/end timestamps",
+      "Determine full price range of validated geometry",
+      "Select historical candle window",
+      "Calculate price-axis bounds + margins",
+      "Render exact validated geometry"
+    ],
+    "zoom_derivation": "Pattern's actual pivots, boundaries, relevant candles, required context — not arbitrary fixed candle-count",
+    "ensure": [
+      "All pivot anchors visible",
+      "Both boundaries visible over common interval",
+      "Neither compressed nor magnified",
+      "Breakout/confirmation candles visible",
+      "No boundary/anchor clipped",
+      "Renderer uses exact same geometry/price scale as engine"
+    ],
+    "protected": "Template/dimensions/logo/watermark/colors/fonts/axes/volume/margins/layout — no change authorized — VERIFIED_BY_SOURCE",
+    "current_source": "render_kit.py fixed window — EXISTING_UNVERIFIED vs new smart framing — PROPOSED_NOT_IMPLEMENTED"
+  },
+  "final_acceptance_tests": {
+    "positive": [
+      "Ascending/descending/horizontal channels valid",
+      "Valid rectangles 2+2 and 3+3",
+      "Rectangular flag recognized as rectangle"
+    ],
+    "negative": [
+      "Pennant rejected",
+      "Converging triangle rejected as channel",
+      "Diverging wedge rejected as normal channel",
+      "Sloped channel rejected as rectangle",
+      "Insufficient pivots rejected",
+      "Incorrect/unstable width rejected",
+      "Invalid pivot timestamps/timeframe rejected"
+    ],
+    "invariance": [
+      "Geometry unchanged after additional candles",
+      "Zoom/framing includes all pivots + both boundaries"
+    ],
+    "labeling_rule": "Must distinguish USER_APPROVED / VERIFIED_BY_SOURCE / VERIFIED_BY_EXECUTED_TEST / EXISTING_UNVERIFIED / PROPOSED_NOT_IMPLEMENTED / UNRESOLVED — do not claim pass without execution",
+    "authorization": "Documentation/spec only — no source/DB/migration/Supabase/Railway/restart/deploy/commit/push authorized"
+  }
 }

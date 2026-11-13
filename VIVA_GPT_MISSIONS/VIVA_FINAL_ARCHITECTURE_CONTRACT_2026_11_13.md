@@ -4,6 +4,7 @@
 **Branch:** main (published docs) — Source baseline `4d63590` inspected READ-ONLY  
 **Date:** 2026-11-13 — **Authoritative Contract — Supersedes all prior mission summaries**  
 **Status:** `READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES`  
+**Correction applied:** `AUTHORITATIVE PATTERN INVENTORY & CHANNEL/RECTANGLE GEOMETRY CORRECTION` — 2026-11-13 (in-place update of same 4 files, no 5th version)  
 **Previous audit:** `4d63590` (CORRECTED CROSS-AUDIT) + `VIVA_DURABLE_CANDIDATE_LIFECYCLE_AUDIT`
 
 > **Purpose:** Give GPT one complete, internally consistent technical contract so the subsequent surgical implementation misses no decision from project history. This is **NOT** an implementation — all P0-P3 patches remain in the blueprint, unexecuted.
@@ -49,9 +50,22 @@ Historical decisions are preserved even when source violates them — violation 
 **Explicitly EXCLUDED (do NOT implement):**
 - Head & Shoulders / Inverse H&S
 - Double Top / Double Bottom
-- Flags / Pennants
+- Pennants (triangle-shaped continuation patterns) — **EXCLUDED**
+
+**Clarification — NOT EXCLUDED (must be recognized via Rectangle geometry):**
+- Rectangular Flags / Rectangular consolidations — **NOT EXCLUDED**. Their valid geometry must be recognized as a **rectangular consolidation / range structure** via the approved `RECTANGLE` geometry rules, not as a new pattern family. A blanket exclusion of Flags is forbidden.
 
 **Reconciliation:** Previous ref library claimed 11 patterns with slightly different names (e.g., Broadening Channels vs Expanding Wedges) — now mapped to this list. 13-pattern (`pattern_law.PATTERN_LAW`) and 16-pattern (`patterns16.py`) are **EXISTING_UNVERIFIED** — only the 8+3 above are `USER_APPROVED`. All docs classified with 14-16 must be regenerated with this inventory.
+
+> **Authoritative distinction (USER_APPROVED 2026-11-13 — CHANNEL/RECTANGLE CORRECTION):**
+> - A **Pennant** is a converging triangular consolidation and is **excluded**.
+> - A **Rectangle** is a bounded horizontal consolidation and **remains active**.
+> - A **Channel** consists of two approximately parallel boundaries and **remains active**.
+> - Do not confuse or merge these structures.
+> - Keep 8 active pattern families + 3 standalone trendlines = 11 total. Pennants explicitly excluded. Flags must not be excluded as blanket: rectangular flag structures must be represented through approved Rectangle geometry, not as new family.
+> - **All four existing mission documents are updated in place with this correction — no fifth version created — single authoritative reference.**
+
+
 
 ---
 
@@ -223,13 +237,118 @@ Long/Short Tool: analysis/trade_management.py structural_buffer
 
 ---
 
-## 8. PATTERN CLASSIFICATION & USER REQUIREMENTS (Corrected Inventory)
+
+---
+
+## 8. CHANNEL GEOMETRY — STRICT REQUIREMENTS (USER_APPROVED — AUTHORITATIVE CORRECTION 2026-11-13)
+
+**A channel must be constructed from two independently validated boundaries.**
+
+- **Upper boundary:** Derived from genuine swing-high pivots.
+- **Lower boundary:** Derived from genuine swing-low pivots.
+
+**Requirements (all USER_APPROVED_REQUIREMENT):**
+1. Each boundary must have independent pivot evidence.
+2. Standard acceptance target: at least three valid touches per boundary, subject to approved touch-validation rules.
+3. Both boundaries must cover a common time interval.
+4. Their slopes must have the same direction and satisfy a mathematically defined parallelism tolerance.
+5. Channel width must be positive and sufficiently stable over the common interval.
+6. A converging pair must not be classified as a parallel channel merely because both slopes have same sign.
+7. A diverging pair must not be classified as a normal channel.
+8. Ascending, descending, horizontal channels must be distinguished using slope, width stability, tolerance rules.
+9. Wick/body penetration must be evaluated consistently and must not be hidden by arbitrary fitting.
+10. No one-pivot edge, arbitrary High-Low connector, adaptive-fit substitute, or polyfit fallback may be accepted as canonical published geometry.
+
+**Current source status:** `pattern_engine.classify_shape` + `viva_tlbreak.fit_validated_line` exist but parallelism tolerance, width-stability test, and common-interval check are **EXISTING_UNVERIFIED** — not proven mathematically defined. `fit_edge_line` fallback (420 polyfit) violates rule 10 — **CONFLICTING_OR_RETRACTED / P0**. Proposed resolution in blueprint P0-4, P2.
+
+---
+
+## 9. RECTANGLE GEOMETRY — STRICT REQUIREMENTS (USER_APPROVED — AUTHORITATIVE CORRECTION 2026-11-13)
+
+**A rectangle requires:**
+- Separately validated upper resistance boundary.
+- Separately validated lower support boundary.
+- Both boundaries approximately horizontal.
+- Independent pivot evidence on both boundaries.
+- Positive and reasonably stable vertical range.
+- Shared evaluation interval.
+- Valid touch counts and penetration checks.
+
+**Baseline touch rule:** At least two valid independent touches on each boundary (2+2), with three or more preferred for stronger confidence — **USER_APPROVED_REQUIREMENT**.
+
+**Forbidden misclassifications:**
+- Do not classify rectangle merely because price appears visually sideways.
+- Do not mistake symmetrical triangle, converging wedge, or channel with material slope for rectangle.
+- Rectangular Flag geometry must be recognized through these same rectangle rules; do not create separate unsupported family.
+
+**Current source status:** `pattern_law.classify_pair` implements 2+2 check but `_ns()` (render_kit.py:741) drops `points` → pair_metrics touches 0 → fails — **P0 defect, CONFLICTING_OR_RETRACTED**. Proposed P0-5.
+
+---
+
+## 10. PIVOT IDENTITY AND MATHEMATICAL VALIDATION (USER_APPROVED — AUTHORITATIVE CORRECTION 2026-11-13)
+
+**Every accepted pivot must retain (USER_APPROVED_REQUIREMENT):**
+- Absolute candle timestamp
+- Exact source candle high or low price
+- Pivot type (high/low)
+- Confirmation status
+- Source timeframe
+- Stable reference to original candle
+
+**Rules:**
+- Do not use temporary array index as sole pivot identity.
+- Use independently confirmed pivots. Prevent repeated/adjacent candles counted as multiple independent touches when they represent one swing.
+
+**Required thresholds to define/document (all PROPOSED_NOT_IMPLEMENTED — must be explicit, mathematically justified, timeframe-aware, tested vs positive/negative examples — do not invent and label user-approved):**
+- Pivot confirmation rules
+- Minimum pivot separation
+- Touch tolerance (preferably ATR-normalized or justified volatility measure)
+- Boundary residual/error tolerance
+- Maximum permitted penetration
+- Parallelism tolerance for channels
+- Horizontal-slope tolerance for rectangles
+- Width stability and convergence/divergence tests
+
+**Current source status:** Spot `spot_engine` stores `ts`/`price` correctly; Perp `pattern_engine.fit_edge_line` uses array index + gap — **CONFLICTING_OR_RETRACTED** (P1-1). All thresholds above are **UNRESOLVED** — no authoritative values in source.
+
+---
+
+## 11. SMART CHART ZOOM AND FRAMING (USER_APPROVED — AUTHORITATIVE CORRECTION 2026-11-13)
+
+**Mandatory order of operations:**
+1. Identify and validate structural pivots
+2. Construct and validate both boundaries
+3. Determine actual structural start/end timestamps
+4. Determine full price range of validated geometry
+5. Select appropriate historical candle window
+6. Calculate price-axis bounds and visual margins
+7. Render exact validated geometry
+
+**Zoom must be derived from:** pattern's actual pivots, boundaries, relevant candles, required visual context.
+
+**Forbidden:** Arbitrary fixed candle-count windows or fixed zoom limits as substitute for structural framing.
+
+**Ensure (USER_APPROVED_REQUIREMENT):**
+- All required pivot anchors visible
+- Both boundaries visible over common interval
+- Pattern neither excessively compressed nor unnecessarily magnified
+- Relevant breakout/confirmation candles remain visible
+- No boundary/anchor clipped by chart frame
+- Chart renderer uses exact same geometry and price scale as detection engine
+
+**Preserved:** Entire chart visual identity — **no change authorized** to template, dimensions, logo, watermark, colors, fonts, axes, volume panel, margins, layout — **VERIFIED_BY_SOURCE**.
+
+**Current source status:** `render_kit.py` + `tools/render_*.py` use fixed window logic — **EXISTING_UNVERIFIED** vs new smart framing — **PROPOSED_NOT_IMPLEMENTED**.
+
+---
+
+## 12. PATTERN CLASSIFICATION & USER REQUIREMENTS (Corrected Inventory)
 
 **Active 8 families + 3 trendlines = 11 structures (see §2).** Historical 11-pattern ref library (VIVA_11_*) is **VERIFIED_BY_SOURCE** for 8/11 but Broadening Channels must be remapped to Expanding Wedges, and Flags/Pennants removed. Golden reference and test inventory must be regenerated with corrected inventory.
 
 ---
 
-## 9. SPOT / PERP INDEPENDENCE
+## 13. SPOT / PERP INDEPENDENCE
 
 - **Spot:** LONG only, bearish for analysis only, TFs 4h/8h, 12h/1D, 3D/weekly, log mandatory, no Spot S/D boxes, Pinwall/PINVAL + Quality as score not veto — **VERIFIED_BY_SOURCE** (spot_engine.py, setups_v7.py).
 - **Perp:** Daily cycle, LONG/SHORT independent, lifecycle separate, Long/Short Tool correct — **VERIFIED_BY_SOURCE**.
@@ -237,7 +356,7 @@ Long/Short Tool: analysis/trade_management.py structural_buffer
 
 ---
 
-## 10. IMMUTABLE SNAPSHOT & LONG/SHORT TOOL
+## 14. IMMUTABLE SNAPSHOT & LONG/SHORT TOOL
 
 **Invariant:** After first publication for one pattern ID, freeze: pattern identity, family, symbol/timeframe, anchors, line equations, geometry, chart coords, Tool placement/dimensions, Entry/SL/TP, snapshot hash.
 
@@ -248,7 +367,7 @@ Long/Short Tool: analysis/trade_management.py structural_buffer
 
 ---
 
-## 11. CHART & TELEGRAM PROTECTED SURFACES
+## 15. CHART & TELEGRAM PROTECTED SURFACES
 
 **Absolutely no change** to: template, dimensions, logo, watermark, colors, fonts, volume, axes, margins, grid, layout, Telegram format, warning text, links, reply chain, signal IDs — **respected, no proposal violates**.
 
@@ -258,7 +377,7 @@ One image reused — **VERIFIED** via `chart_bytes` reused.
 
 ---
 
-## 12. RAILWAY COST & RESTRICTIONS
+## 16. RAILWAY COST & RESTRICTIONS
 
 Historical target ~15c/24h. Investigate CPU, repeated scanning, DB writes, rendering, API calls, restart loops.
 
@@ -269,7 +388,7 @@ Historical target ~15c/24h. Investigate CPU, repeated scanning, DB writes, rende
 
 ---
 
-## 13. HISTORICAL RECONCILIATION SUMMARY
+## 17. HISTORICAL RECONCILIATION SUMMARY
 
 - **Preserved:** All user-approved requirements from VIVA v1.2 IMMUTABLE (2-vs-3 touches, no refit, Spot LONG-only, etc.) — in contract.
 - **Conflicting/Retracted:** Previous durable claims (OFF minimal, Telegram safe, bot_kv separated, lifecycle restorable, expiry correct) — now `CONFLICTING_OR_RETRACTED`, corrected to `PROPOSED_NOT_IMPLEMENTED` with evidence.
@@ -277,22 +396,45 @@ Historical target ~15c/24h. Investigate CPU, repeated scanning, DB writes, rende
 
 ---
 
-## 14. TEST EVIDENCE STANDARD
+## 18. TEST EVIDENCE STANDARD
 
 - **No test claimed passed unless executed** — this audit executed **0 tests** (per No Supabase write restriction) — all 20 in matrix are `NOT_RUN` with reason.
 - Previous audit's `VERIFIED_BY_SOURCE_AND_TEST` for NOT_RUN tests corrected to `VERIFIED_BY_SOURCE`.
 
 ---
 
-## 15. COMPLETION RULE
+## 19. COMPLETION RULE
 
 This contract + patch blueprint + decision matrix are complete, consistent, and cross-referenced. No source patch, migration, test with DB write, commit, or push.
 
-**Status:** `READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES`
+### Final Acceptance Tests — Geometry Cases (USER_APPROVED — must be added explicitly)
+**Positive (must pass):**
+- Ascending, descending, horizontal channels — valid
+- Valid rectangles — 2+2 and 3+3
+- Rectangular Flag consolidation recognized as rectangle geometry
+
+**Negative (must reject):**
+- Pennant rejected (triangular convergence — excluded)
+- Converging triangle rejected as channel
+- Diverging wedge rejected as normal channel
+- Sloped channel rejected as rectangle
+- Insufficient independent pivots rejected
+- Incorrect/unstable width rejected
+- Invalid pivot timestamps/timeframe rejected
+
+**Invariance & Framing:**
+- Correct geometry remains unchanged after additional candles
+- Zoom and chart framing include all validated pivots and both boundaries
+
+**Labeling rule:** Documents must clearly distinguish USER_APPROVED_REQUIREMENT / VERIFIED_BY_SOURCE / VERIFIED_BY_EXECUTED_TEST / EXISTING_UNVERIFIED / PROPOSED_NOT_IMPLEMENTED / UNRESOLVED. Do not claim test passed unless actually executed. This correction changes documentation/spec only — authorizes no source-code, DB, migration, Supabase, Railway, restart, deployment, commit, or push.
+
+
+**Status:** `READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES`  
+**Correction applied:** `AUTHORITATIVE PATTERN INVENTORY & CHANNEL/RECTANGLE GEOMETRY CORRECTION` — 2026-11-13 (in-place update of same 4 files, no 5th version)
 
 ---
 
-## Appendix: Source Evidence Index
+## 20. Appendix: Source Evidence Index
 
 - Supabase: `database/db.py:12`, `candidate_store.py:42`, `bot_kv.py:25`
 - Lifecycle: `pattern_engine.py:493`, `candidate_store.py:331,624,667,744,785`
@@ -300,4 +442,5 @@ This contract + patch blueprint + decision matrix are complete, consistent, and 
 - Geometry: `pattern_engine.py:383,420`, `render_kit.py:741`
 - Snapshot: `candidate_store.py:503`, `snapshot_lock.py`
 - Telegram: `bot/telegram_bot.py:618`, `candidate_store.py:809`
+- Channel/Rectangle correction: `pattern_engine.py:383,420` + `render_kit.py:741` + `pattern_law.py` — pivot/geometry thresholds UNRESOLVED
 
