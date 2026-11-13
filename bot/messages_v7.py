@@ -9736,7 +9736,11 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
             candidate.metadata["confirmation_chart_message_id"] = int(mid)
             candidate.metadata["confirmation_chart_sent"] = True
         else:
-            print(f"Confirmed execution-channel post failed {candidate.signal_id}")
+            print(f"Confirmed execution-channel chart+text package failed {candidate.signal_id}")
+            _att72 = int(candidate.metadata.get("chart_fail_attempts") or 0) + 1
+            candidate.metadata["chart_fail_attempts"] = _att72
+            candidate.metadata["confirmation_chart_retry_after"] = time.time() + min(300, 30 * (2 ** min(_att72 - 1, 3)))
+            return False
         # PROP-1 mirror: Confirmed quotes the final alert inside the journal
         # and buttons back to the main channel's compact anchor.  Viva 09-17:
         # the journal receives Confirmed EVEN IF the execution post failed —
