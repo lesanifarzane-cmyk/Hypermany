@@ -5237,6 +5237,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     ax.plot([xa, x_end], [pa, pa + slope * (x_end - xa)],
                             color=main_color, linewidth=1.5, alpha=0.95,
                             zorder=8, solid_capstyle="round", antialiased=True)
+                    try:
+                        fig._viva_pattern_geometry = True
+                    except Exception:
+                        pass
                     ax.plot([xanc_draw, x_end],
                             [p_anc_draw, p_anc_draw + slope * (x_end - xanc_draw)],
                             color=anchor_color, linewidth=1.5, alpha=0.90,
