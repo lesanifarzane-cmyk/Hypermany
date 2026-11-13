@@ -70,17 +70,16 @@ def test_bypass_fetch_cures_none_chart_df(monkeypatch):
     assert c.metadata.get("confirmation_chart_sent") is True
 
 
-def test_text_fallback_after_3_attempts(monkeypatch):
+def test_chart_failure_uses_backoff_and_never_posts_text_only(monkeypatch):
     m7, calls = _mock_env(monkeypatch, None, None)
     c = _cand()
     assert m7.send_confirmed(c, None) is False
+    assert c.metadata.get("confirmation_chart_retry_after", 0) > 0
+    assert len(calls["post"]) == 0
     assert m7.send_confirmed(c, None) is False
-    assert len(calls["post"]) == 0  # no premature text
-    assert m7.send_confirmed(c, None) is True  # 3rd: TEXT now
-    assert calls["post"][0][0] is None  # text-only
-    assert "تأخیر ارسال" in (calls["post"][0][1] or "")
-    assert c.metadata.get("confirmation_message_sent") is True
-    assert c.metadata.get("confirmation_photo_pending") is True
+    assert len(calls["post"]) == 0
+    assert not c.metadata.get("confirmation_message_sent")
+    assert not c.metadata.get("confirmation_photo_pending")
     assert not c.metadata.get("confirmation_chart_sent")
 
 

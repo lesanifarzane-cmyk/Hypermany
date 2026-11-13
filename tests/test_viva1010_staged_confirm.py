@@ -1,10 +1,9 @@
-"""10-10 STAGED WATCH (his A/B/C/D design).
+"""Staged watch with pre-confirmation analysis and confirmation-time tools.
 
 A (0.5%): text-only final watch — zero fetch, zero render.
-B (0.3%): chart WITH frozen tools (READY-mode render) + snapshot freeze.
-C: activation = zero-fetch/zero-render REPLY to B, levels from snapshot.
-Gap (no B): falls through to the S1/S2 publish path (covered by the
-fallback suite). Absorb-reset clears B state so A/B refire fresh.
+B (0.3%): analysis chart without trade tools + immutable snapshot freeze.
+C: confirmed chart with Long/Short tools, then activation reply to B.
+Gap (no B): falls through to the S1/S2 publish path. Absorb-reset clears B.
 """
 
 import pandas as pd
@@ -110,7 +109,7 @@ def test_stage_b_posts_chart_and_freezes(monkeypatch):
     m7, calls = _mock_b(monkeypatch, _df())
     c = _cand()
     assert m7.send_stage_b_ready(c, _df(), 99.7, 0.2) is True
-    assert calls["render_kw"] == [(False, True)]  # READY-mode render
+    assert calls["render_kw"] == [(False, None)]  # no tools before confirmation
     assert calls["post"][0][0] == b"PNG-B"
     assert "فریز شد" in calls["post"][0][1]
     assert c.metadata.get("stage_b_sent") is True
@@ -128,21 +127,30 @@ def test_stage_b_bypass_fetch_when_no_frame(monkeypatch):
     assert any(tf == "15m" and size >= 140 for tf, size in calls["fetch"])
 
 
-# ── stage C: activation reply, zero fetch/render ──────────────────────
-def test_stage_c_activation_reply(monkeypatch):
+# ── stage C: confirmed chart first, then activation reply ────────────
+def test_stage_c_activation_chart_first(monkeypatch):
     import bot.messages_v7 as m7
-    import data.fetcher as _f
     from analysis.quality_engine import freeze_confirmed_snapshot
     from analysis.trade_management import build_ladder as _bl
-    monkeypatch.setattr(_f, "get_klines", lambda *a, **k: (_ for _ in ()).throw(AssertionError("C must not fetch")))
-    monkeypatch.setattr(m7, "generate_chart", lambda *a, **k: (_ for _ in ()).throw(AssertionError("C must not render")))
-    sent = {}
-    def fake_send(text, chat=None, **k):
-        sent["t"] = text
-        sent["reply"] = k.get("reply_to_message_id")
-        return 333
-    monkeypatch.setattr(m7, "send_message", fake_send)
+    posted = {}
+    monkeypatch.setattr(m7, "_bypass_trigger_frame", lambda c: _df())
+    monkeypatch.setattr(m7, "_infer_chart_tf", lambda frame, c: c.trigger_timeframe)
+    monkeypatch.setattr(m7, "generate_chart", lambda *a, **k: b"PNG-C")
+    def fake_post(chart, text, target, **kwargs):
+        posted.update({"chart": chart, "text": text, "target": target, **kwargs})
+        return 333, 444
+    monkeypatch.setattr(m7, "_post_chart_then_text", fake_post)
+    monkeypatch.setattr(m7, "_setup_chain_get", lambda c: {})
+    monkeypatch.setattr(m7, "_setup_chain_set", lambda c, d: None)
+    monkeypatch.setattr(m7, "_live_price_for_message", lambda c: 100.2)
+    monkeypatch.setattr(m7, "_confirmed_chart_caption", lambda c: "CAP")
+    monkeypatch.setattr(m7, "_chart_label", lambda **k: "label")
+    monkeypatch.setattr(m7, "_public_code", lambda c: "STG-1")
+    monkeypatch.setattr(m7, "_telegram_message_link", lambda *a: "https://t.me/x/444")
     monkeypatch.setattr(m7, "_sig_mirror", lambda *a, **k: None)
+    monkeypatch.setattr(m7, "tf_channel_publish_confirmed", lambda c, chart=None, **kw: 555)
+    monkeypatch.setattr(m7, "_setup_announce_channel", lambda code: "")
+    monkeypatch.setattr(m7, "CHAT_ID_EXECUTION", "-100exec")
     c = _cand()
     c.metadata["target_ladder"] = _bl(c.planned_entry, c.sl, c.direction, c.market, c.tp2,
                                       structural_tp1=c.tp1, fee_pct=0.0018)
@@ -153,12 +161,14 @@ def test_stage_c_activation_reply(monkeypatch):
     c.metadata["stage_b_at"] = c.created_at
     c.metadata["activation_price"] = 100.2
     assert m7.send_confirmed(c, None) is True
-    assert sent["reply"] == 222  # replies to the B chart text
-    assert "فعال شد" in sent["t"]
-    assert "100.2" in sent["t"].replace("100.20", "100.2")
+    assert posted["chart"] == b"PNG-C"
+    assert "فعال شد" in posted["text"]
+    assert posted["reply_to"] == 222
+    assert posted["require_chart"] is True
     assert c.metadata.get("confirmation_message_sent") is True
     assert c.metadata.get("confirmation_chart_sent") is True
-    assert c.metadata.get("confirmation_chart_message_id") == 333
+    assert c.metadata.get("confirmation_chart_message_id") == 444
+    assert c.metadata.get("confirmation_photo_message_id") == 333
 
 
 # ── absorb reset clears B state ───────────────────────────────────────
