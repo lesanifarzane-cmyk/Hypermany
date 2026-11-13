@@ -72,7 +72,7 @@ STATE_FADE = "REJECTION_FADE"
 # The 10-06 «Universal Breakout Direction» override that made every shape
 # two-sided is RETIRED — it re-created the ADA/LIT counter-nature signals.
 _EDGE_RULES = {p: {"upper": "LONG", "lower": "SHORT"} for p in (
-    "TRIANGLE_SYMMETRICAL", "TRIANGLE", "CHANNEL_FLAT", "CHANNEL",
+    "TRIANGLE_SYMMETRICAL", "CHANNEL_FLAT", "CHANNEL",
     "TRENDLINE", "HORIZONTAL_SR", "BROADENING", "RECTANGLE", "RANGE",
 )}
 _EDGE_RULES.update({
@@ -82,15 +82,11 @@ _EDGE_RULES.update({
     "TRIANGLE_DESCENDING": {"lower": "SHORT"},
     "CHANNEL_ASCENDING": {"upper": "LONG"},
     "CHANNEL_DESCENDING": {"lower": "SHORT"},
-    "FLAG_BULL": {"upper": "LONG"},
-    "FLAG_BEAR": {"lower": "SHORT"},
 })
 
 _NATURAL_EDGE = {
     "WEDGE_RISING": "lower",
     "WEDGE_FALLING": "upper",
-    "FLAG_BULL": "upper",
-    "FLAG_BEAR": "lower",
     "TRIANGLE_ASCENDING": "upper",
     "TRIANGLE_DESCENDING": "lower",
 }
@@ -105,8 +101,6 @@ _NATURAL_EDGE = {
 _DOCTRINE_DIRECTION = {
     "WEDGE_RISING": "SHORT",
     "WEDGE_FALLING": "LONG",
-    "FLAG_BULL": "LONG",
-    "FLAG_BEAR": "SHORT",
     "TRIANGLE_ASCENDING": "LONG",
     "TRIANGLE_DESCENDING": "SHORT",
     "CHANNEL_ASCENDING": "LONG",
@@ -190,8 +184,7 @@ def _legacy317() -> bool:
 
 _ONE_NATURE = frozenset((
     "WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
-    "FLAG_BULL", "FLAG_BEAR", "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
-    "HEAD_SHOULDERS", "INV_HEAD_SHOULDERS", "DOUBLE_TOP", "DOUBLE_BOTTOM",
+    "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
 ))
 
 from analysis.patterns16 import PATTERN16_LIBRARY as _P16_LIB
@@ -381,60 +374,14 @@ def touch_reactions(df: pd.DataFrame, line, side: str, n: int, atr: float) -> Di
 
 
 def fit_edge_line(df: pd.DataFrame, side: str, cfg, n: int):
-    """Validated edge line with ONE-outlier tolerance (Edwards & Magee / Brooks):
-    a spike that pierced the line and came back (failed break, H&S head, wick
-    noise) must NOT invalidate an otherwise 3-touch line — it is REACTION data.
-    Strict guard: the dropped pivot must lie at least 0.5 ATR OUTSIDE the fitted
-    line, and the newest pivot must remain a touch (recency). Falls back to the
-    plain validator; never loosens it for the other setups."""
+    """Return only the canonical independently pivot-validated boundary.
+
+    No least-squares/polyfit fallback is allowed to mint publishable geometry.
+    If the canonical validator cannot prove the line, this edge is rejected.
+    """
     side = "HIGH" if str(side).upper() in ("HIGH", "UPPER") else "LOW"
     from analysis.viva_tlbreak import fit_validated_line
-    line = fit_validated_line(df, side, cfg)
-    if line is not None:
-        return line
-    try:
-        import numpy as _np
-        from analysis.viva_tlbreak import pivots as _piv, ValidatedLine
-        highs, lows = _piv(df, cfg.pivot_left, cfg.pivot_right)
-        pts = highs if side == "HIGH" else lows
-        if len(pts) < cfg.min_touches + 1:
-            return None
-        atr = float((df["high"] - df["low"]).tail(14).mean())
-        if atr <= 0:
-            return None
-        recent = pts[-6:]
-        if int(recent[-1]["index"]) > n or n - int(recent[-1]["index"]) > max(40, int(0.75 * n)):
-            return None  # newest pivot must be recent — no archaeology
-        # r40: the «recent» bound above is 0.75·n (min 40) now — the old
-        # 0.30·n (~50 candles on a 164-bar window) killed valid ranges whose
-        # newest test was older than 50 bars (Viva 09-26 law ②).
-        best = None
-        for drop in range(len(recent) - 1):
-            chosen = tuple(p for i, p in enumerate(recent) if i != drop)
-            if len(chosen) < cfg.min_touches:
-                continue
-            xs = _np.asarray([float(p["index"]) for p in chosen])
-            ys = _np.asarray([float(p["price"]) for p in chosen])
-            if xs[-1] - xs[0] < cfg.pivot_left * 3:
-                continue
-            slope, intercept = _np.polyfit(xs, ys, 1)
-            resid = float(_np.max(_np.abs(ys - (slope * xs + intercept))) / atr)
-            if resid > cfg.max_fit_residual_atr:
-                continue
-            out = recent[drop]
-            lvl = slope * float(out["index"]) + intercept
-            pierced = (float(out["price"]) > lvl + 0.5 * atr) if side == "HIGH" \
-                else (float(out["price"]) < lvl - 0.5 * atr)
-            if not pierced:
-                continue
-            cand = ValidatedLine(side=side, slope=float(slope), intercept=float(intercept),
-                                 touch_count=len(chosen), fit_residual_atr=resid,
-                                 first_index=int(xs[0]), last_index=int(xs[-1]), points=chosen)
-            if best is None or cand.touch_count > best.touch_count:
-                best = cand
-        return best
-    except Exception:
-        return None
+    return fit_validated_line(df, side, cfg)
 
 
 def _structural_refine(df: pd.DataFrame, line, side: str, n: int,
@@ -530,7 +477,6 @@ def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
             prev_idx = idx
             sig.append("%.3g~%d" % (float(p.get("price", 0.0)), gap))
         parts.append("+".join(sig))
-    parts.append(str(int(n)))
     digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
     return "%s-%s" % (str(pattern).lower(), digest)
 
@@ -569,22 +515,9 @@ def lifecycle_reset() -> None:
 
 
 def _lifecycle_scan_tick() -> None:
-    """§28 expiration sweep — excessive age / no recent touch. Expiration is
-    EMITTED (state EXPIRED + reason); the record is never deleted."""
+    """Advance scan sequence only; silence is not structural invalidation."""
     with _LIFECYCLE_LOCK:
         _LIFECYCLE_SCAN_SEQ["n"] += 1
-        seq = _LIFECYCLE_SCAN_SEQ["n"]
-        for _pid, rec in list(_LIFECYCLE.items()):
-            if rec.get("state") in ("EXPIRED", "INVALIDATED", "FAILED"):
-                continue
-            meta = rec.get("meta") or {}
-            reason = None
-            if int(meta.get("span") or 0) > _LIFECYCLE_MAX_SPAN:
-                reason = "excessive_age"
-            elif seq - int(rec.get("last_scan") or seq) > _LIFECYCLE_QUIET_SCANS:
-                reason = "no_recent_touch"
-            if reason:
-                rec.update({"state": "EXPIRED", "reason": reason, "last_scan": seq})
 
 
 def dedupe_events(events: List[Dict]) -> List[Dict]:
@@ -681,13 +614,10 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     _ROLE9 = {
         "WEDGE_FALLING": ("REVERSAL", 70), "WEDGE_RISING": ("REVERSAL", 70),
         "TRIANGLE_ASCENDING": ("CONTINUATION", 60), "TRIANGLE_DESCENDING": ("CONTINUATION", 60),
-        "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60), "TRIANGLE": ("CONTINUATION", 50),
+        "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60),
         "CHANNEL_ASCENDING": ("CONTINUATION", 55), "CHANNEL_DESCENDING": ("CONTINUATION", 55),
         "CHANNEL_FLAT": ("CONSOLIDATION", 60), "CHANNEL": ("CONTINUATION", 55),
-        "FLAG_BULL": ("CONTINUATION", 80), "FLAG_BEAR": ("CONTINUATION", 80),
         "BROADENING": ("UNKNOWN", 25), "TRENDLINE": ("UNKNOWN", 30),
-        "HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_TOP": ("REVERSAL", 70),
-        "INV_HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_BOTTOM": ("REVERSAL", 70),
     }
     _role9, _rolec9 = _ROLE9.get(str(pattern).upper(), ("UNKNOWN", 30))
     ev_ref9 = str(trigger_df["timestamp"].iloc[-1])
@@ -793,11 +723,7 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         # ── E&M special formations & flag-pennant overlay (labels only) ─────
         pattern, struct_note = _structural_refine(pattern_df, line, side, n, height, pattern,
                                                   direction=str(direction or ""))
-        _fp = _flagpole_strength(pattern_df, line, side, n, atr_p, height)
-        if _fp is not None:
-            pattern = "FLAG_BULL" if _fp > 0 else "FLAG_BEAR"
-            struct_note = (f"میله‌ی پرچم: حرکتِ {abs(_fp)}×ATRِ بلافاصله قبل از "
-                           "فشردگی — شکست در جهتِ میله ادامه‌دهنده است (ادواردز/مجی)")
+        # Pole context never relabels validated channel/rectangle geometry.
         # A relabelled shape owns its own edge rule; never retain direction
         # calculated before the structural/flag overlay.
         _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)

@@ -262,13 +262,10 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 # Prepend 10-15 bars for context around pattern origin
                 start_idx = max(0, first_pt_idx - 14)
 
-    # If start_idx leaves too few bars, ensure at least 45 bars; if too many, clamp to 180 max
+    # Keep the full anchor-led structural window; only enforce minimum context.
     n_total = len(df_clean)
     if (n_total - start_idx) < 45:
         start_idx = max(0, n_total - 65)
-    elif (n_total - start_idx) > 220:
-        start_idx = max(0, n_total - 200)
-
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
     if n < 20:
@@ -354,12 +351,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                     x_start = min(x_pts)
                 else:
                     continue
-            elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                # Legacy metadata without fit keys: fit in log10 space.
-                log_ys = np.log10(np.clip(y_pts, 1e-12, None))
-                slope_l, ic_l = np.polyfit(x_pts, log_ys, 1)
-                slope_l, ic_l = float(slope_l), float(ic_l)
-                x_start = max(0, min(x_pts))
+            # No renderer-side refit: missing canonical line metadata means no line.
             if slope_l is None or x_start is None:
                 continue
             # R99q28 (his 10-19: «ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا
@@ -369,13 +361,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _hold = 5
             xs_solid = np.linspace(x_start, n - 1 + _hold, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
-            ax.plot(xs_solid, ys_solid, color='#1F2328', linewidth=1.5, zorder=5)
-
-            if (n - 1 + _hold) < (n + future - 4):
-                xs_proj = np.linspace(n - 1 + _hold, n + future - 4, 40)
-                ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
-                ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
-                        linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
+            _side_color = '#F23645' if str(line_info.get('side') or '').upper() in ('HIGH', 'UPPER') else '#089981'
+            ax.plot(xs_solid, ys_solid, color=_side_color, linewidth=2.0, zorder=5)
 
             # Preserve the existing pivot-touch markers. The geometry fix above
             # changes only the off-frame line origin; it must not restyle the chart.
