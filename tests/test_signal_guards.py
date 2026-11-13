@@ -318,8 +318,9 @@ def test_setup_chain_final_doctrine(monkeypatch):
 
         # confirmed: a NEW message replying to the final alert
         frame = pd.DataFrame({"open": [99.0], "high": [100.0], "low": [98.8],
-                              "close": [99.6], "volume": [10.0]},
-                             index=pd.date_range("2026-09-11", periods=1, freq="15min"))
+                              "close": [99.6], "volume": [10.0],
+                              "timestamp": pd.date_range("2026-09-11", periods=1, freq="15min")})
+        monkeypatch.setattr(M, "_bypass_trigger_frame", lambda c: frame)
         cand.metadata.pop("confirmation_chart_sent", None)
         cand.metadata.pop("confirmation_chart_message_id", None)
         cand.metadata["target_ladder"] = {"targets": [102.0, 105.0], "weights": [35, 35]}
