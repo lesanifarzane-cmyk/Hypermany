@@ -274,3 +274,51 @@ def test_stage_c_activation_posts_confirmation_chart_before_text(monkeypatch):
     assert candidate.metadata["confirmation_chart_message_id"] == 99
     assert candidate.metadata["confirmation_chart_sent"] is True
     assert candidate.metadata["confirmation_message_sent"] is True
+
+
+def test_standard_confirmation_uses_live_frame_for_tool_anchor(monkeypatch):
+    import pandas as pd
+    import bot.messages_v7 as M
+    import data.fetcher as Fetch
+
+    candidate = __import__("tests.test_viva1010_publish_fallback", fromlist=["_cand"])._cand()
+    closed = pd.DataFrame({
+        "timestamp": pd.date_range("2026-11-14 11:00:00", periods=3, freq="15min"),
+        "open": [100.0] * 3, "high": [101.0] * 3, "low": [99.0] * 3,
+        "close": [100.0] * 3, "volume": [1000.0] * 3,
+    })
+    live = pd.DataFrame({
+        "timestamp": pd.date_range("2026-11-14 11:00:00", periods=4, freq="15min"),
+        "open": [100.0] * 4, "high": [101.0] * 4, "low": [99.0] * 4,
+        "close": [100.0, 100.1, 100.2, 100.3], "volume": [1000.0] * 4,
+    })
+    candidate.metadata["tool_entry_ts"] = "2026-11-14 10:00:00"
+    candidate.metadata["tool_anchor_ts"] = "2026-11-14 10:00:00"
+    monkeypatch.setattr(Fetch, "get_klines", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_bypass_trigger_frame", lambda c: live)
+    rendered = {}
+    def render(frame, cand, confirmed=False, **kwargs):
+        rendered.update({"last_ts": str(frame["timestamp"].iloc[-1]),
+                         "confirmed": confirmed,
+                         "entry_ts": cand.metadata.get("tool_entry_ts"),
+                         "anchor_ts": cand.metadata.get("tool_anchor_ts")})
+        return b"PNG-LIVE"
+    monkeypatch.setattr(M, "generate_chart", render)
+    monkeypatch.setattr(M, "build_ladder", lambda *a, **k: {"targets": [102.0, 104.0]})
+    monkeypatch.setattr(M, "_post_chart_then_text", lambda *a, **k: (101, 202))
+    monkeypatch.setattr(M, "_setup_chain_get", lambda c: {})
+    monkeypatch.setattr(M, "_setup_chain_set", lambda c, d: None)
+    monkeypatch.setattr(M, "_public_code", lambda c: "LIVE-1")
+    monkeypatch.setattr(M, "_chart_label", lambda **k: "label")
+    monkeypatch.setattr(M, "_telegram_message_link", lambda *a: "")
+    monkeypatch.setattr(M, "_sig_mirror", lambda *a, **k: None)
+    monkeypatch.setattr(M, "tf_channel_publish_confirmed", lambda *a, **k: 0)
+    monkeypatch.setattr(M, "_setup_announce_channel", lambda code: "")
+    monkeypatch.setattr(M, "CHAT_ID_EXECUTION", "-100exec")
+
+    assert M.send_confirmed(candidate, closed) is True
+    expected = str(live["timestamp"].iloc[-1])
+    assert rendered["last_ts"] == expected
+    assert rendered["confirmed"] is True
+    assert rendered["entry_ts"] == expected
+    assert rendered["anchor_ts"] == expected
