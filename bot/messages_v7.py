@@ -9553,21 +9553,16 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
             return False
     except Exception:
         pass
-    # ── 10-10 STAGE-C ACTIVATION (his A/B/C design): the stage-B chart (with
-    # frozen tools) is ALREADY in the channel — activation is a zero-fetch,
-    # zero-render REPLY to it, reading levels from the frozen snapshot.
+    # Stage B is analysis-only. Stage C renders a fresh live trigger-TF chart
+    # from the frozen snapshot; the trade tool is anchored to the current live
+    # candle, not the previous closed confirmation candle.
     if (candidate.metadata or {}).get("stage_b_sent") and not candidate.metadata.get("confirmation_message_sent"):
         # Stage B is analysis/ready only. At confirmation, render the frozen
         # geometry with Long/Short tools and boxes anchored to the live trigger
         # candle, then publish the chart before the activation text.
-        _df84 = chart_df
-        try:
-            _base84 = str(candidate.trigger_timeframe or "").lower()
-            _seen84 = str(_infer_chart_tf(_df84, candidate) or "").lower() if _df84 is not None else ""
-            if _df84 is None or getattr(_df84, "empty", True) or (_base84 and _seen84 and _seen84 != _base84):
-                _df84 = _bypass_trigger_frame(candidate)
-        except Exception:
-            _df84 = None
+        # Monitor frames carry the last CLOSED candle for confirmation math.
+        # The chart tool anchor must instead use the forming/live trigger bar.
+        _df84 = _bypass_trigger_frame(candidate)
         if _df84 is None or getattr(_df84, "empty", True):
             _att84 = int(candidate.metadata.get("chart_fail_attempts") or 0) + 1
             candidate.metadata["chart_fail_attempts"] = _att84
@@ -9635,24 +9630,10 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
         ltf_cap_pct=float(TP1_CAP_BY_TF.get(str(candidate.trigger_timeframe or "15m"), 2.0))
         if _ltf_df_conf is not None else 0.0,
     )
-    # ── r61.1 ONE-CHART-ONE-TF (Viva 09-30, verbatim): «پیام سوم هر موقعیت
-    # پیام تایید آن پوزیشن است در همان تایم تریگر و با همان ترند یا الگوهای
-    # رسم شده … هر شناسه پوزیشن فقط چارت تایم همون تریگر». A caller that
-    # passed the LTF confirm frame (r60.3 early-confirm) must not leak it:
-    # the frame is audited and re-fetched on the TRIGGER TF, never another.
-    try:
-        _base61 = str(candidate.trigger_timeframe or "").lower()
-        if chart_df is not None and _base61:
-            _seen61 = str(_infer_chart_tf(chart_df, candidate) or "").lower()
-            if _seen61 and _seen61 != _base61:
-                from data.fetcher import get_klines as _gk61
-                _trig61 = _gk61(str(candidate.symbol), _base61,
-                                _chart_fetch_size(_base61),
-                                closed_only=False, use_cache=True)
-                if _trig61 is not None and not getattr(_trig61, "empty", True):
-                    chart_df = _trig61
-    except Exception:
-        pass
+    # Confirmation calculations use CLOSED candles, but the published
+    # confirmation chart/tool must start at the current LIVE trigger candle.
+    # Fetch once per confirmation attempt; the retry gate above bounds cost.
+    chart_df = _bypass_trigger_frame(candidate)
     if chart_df is not None and not chart_df.empty and "close" in chart_df.columns:
         candidate.metadata["live_price"] = float(chart_df["close"].iloc[-1])
         # ── 10-12 STALE-BAR PACK (F4, VVV·T124937): the final wire. Entry is
