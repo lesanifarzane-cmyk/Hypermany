@@ -101,3 +101,79 @@ def test_tohom_close_inside_entry_ladder_can_confirm(monkeypatch):
     assert ok is True
     assert result.planned_entry == 105.0
     assert result.metadata["fast_break_bar"] == "2026-11-14 12:00:00"
+
+
+def test_partial_telegram_cleanup_keeps_only_failed_receipts(monkeypatch):
+    import bot.messages_v7 as M
+    from types import SimpleNamespace
+
+    candidate = SimpleNamespace(
+        signal_id="cleanup-partial", created_at="2026-11-14T00:00:00+00:00",
+        metadata={
+            "education_chart_message_id": 11,
+            "education_message_id": 12,
+            "alert_posts_purged": False,
+        },
+    )
+    chain = {"edu": 11, "anchor_pro": 13, "upd": 99, "approach": 13}
+    monkeypatch.setattr(M, "_candidate_message_package",
+                        lambda c: {"-100edu": [11, 12, 13]})
+    monkeypatch.setattr(M, "delete_messages_detailed",
+                        lambda chat, ids: ([11, 13], [12]))
+    monkeypatch.setattr(M, "_setup_chain_get", lambda c: dict(chain))
+    monkeypatch.setattr(M, "_setup_chain_set",
+                        lambda c, value: chain.update(value))
+    monkeypatch.setattr("database.candidate_store.candidate_status",
+                        lambda sid: "APPROACHING")
+    monkeypatch.setattr("database.candidate_store.update_candidate",
+                        lambda c: None)
+
+    result = M.purge_unconfirmed_candidate_package(candidate, return_details=True)
+    assert result == {"attempted": 3, "deleted": 2, "failed": 1}
+    assert "education_chart_message_id" not in candidate.metadata
+    assert candidate.metadata["education_message_id"] == 12
+    assert candidate.metadata["alert_posts_purged"] is False
+    assert chain["edu"] == 0 and chain["anchor_pro"] == 0
+    assert chain["upd"] == 99
+
+
+def test_full_cleanup_merges_purged_timestamp_without_erasing_chain(monkeypatch):
+    import bot.messages_v7 as M
+    from types import SimpleNamespace
+
+    candidate = SimpleNamespace(
+        signal_id="cleanup-full", created_at="2026-11-14T00:00:00+00:00",
+        metadata={"education_message_id": 21},
+    )
+    chain = {"edu": 21, "anchor_pro": 22, "upd": 23, "confirmed": 24}
+    monkeypatch.setattr(M, "_candidate_message_package",
+                        lambda c: {"-100edu": [21]})
+    monkeypatch.setattr(M, "delete_messages_detailed",
+                        lambda chat, ids: ([21], []))
+    monkeypatch.setattr(M, "_setup_chain_get", lambda c: dict(chain))
+    monkeypatch.setattr(M, "_setup_chain_set",
+                        lambda c, value: chain.update(value))
+    monkeypatch.setattr("database.candidate_store.candidate_status",
+                        lambda sid: "APPROACHING")
+    monkeypatch.setattr("database.candidate_store.update_candidate",
+                        lambda c: None)
+    monkeypatch.setattr("database.bot_kv.delete_keys", lambda keys: None)
+
+    result = M.purge_unconfirmed_candidate_package(candidate, return_details=True)
+    assert result == {"attempted": 1, "deleted": 1, "failed": 0}
+    assert candidate.metadata["alert_posts_purged"] is True
+    assert candidate.metadata["telegram_cleanup_status"] == "PURGED"
+    assert chain["edu"] == 0
+    assert chain["anchor_pro"] == 22 and chain["upd"] == 23
+    assert chain["confirmed"] == 24
+    assert chain["telegram_purged_at"]
+
+
+def test_delete_messages_detailed_reports_exact_partial_success(monkeypatch):
+    import bot.messages_v7 as M
+    monkeypatch.setattr(M, "TOKEN", "test-token")
+    monkeypatch.setattr(M, "_tg_post", lambda *a, **k: {"ok": False})
+    monkeypatch.setattr(M, "delete_message", lambda chat, mid: int(mid) != 32)
+    succeeded, failed = M.delete_messages_detailed("-100edu", [31, 32, 33])
+    assert succeeded == [31, 33]
+    assert failed == [32]
