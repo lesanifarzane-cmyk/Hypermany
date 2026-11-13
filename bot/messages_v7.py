@@ -5002,10 +5002,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # edge used to stop exactly ON the live candle and switch to a
                 # dash there — so the actionable five bars ahead of the live bar
                 # (where the break happens) were drawn as a guess. The solid run
-                # now continues five bars PAST live and only then goes dashed.
+                # now continues five full bars PAST live as a solid structural edge.
                 _SOLID_PAST_LIVE36 = 5.0
-                _SOLID_PAST_LIVE36 = 5.0
-                _xend8 = min(float(count) + _SOLID_PAST_LIVE36, float(_xe))
+                _xend8 = min(float(count) + _SOLID_PAST_LIVE36,
+                              float(count) + float(future) - 0.5)
                 # spec §13: parent patterns thick & solid, children thin;
                 # r59 far-majors sit between (a thin BLUE background major)
                 # R67.1: faint far / thin child / bold parent — same hue
