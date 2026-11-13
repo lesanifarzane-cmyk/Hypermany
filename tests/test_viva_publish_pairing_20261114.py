@@ -281,7 +281,21 @@ def test_standard_confirmation_uses_live_frame_for_tool_anchor(monkeypatch):
     import bot.messages_v7 as M
     import data.fetcher as Fetch
 
-    candidate = __import__("tests.test_viva1010_publish_fallback", fromlist=["_cand"])._cand()
+    from datetime import datetime, timezone
+    from analysis.models import SignalCandidate, EvidenceItem
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat(timespec="seconds")
+    candidate = SignalCandidate(
+        signal_id="live-confirm", symbol="TSTUSDT", style="DAYTRADE",
+        setup_code="PINVAL", setup_name="VIVA-PINVAL", strategy_fa="x",
+        direction="LONG", score=8, status="CONFIRMED",
+        entry_zone_bottom=99.9, entry_zone_top=100.0, planned_entry=99.95,
+        sl=98.5, tp1=102.0, tp2=104.0, rr_tp1=2.0, rr_tp2=4.0,
+        bias="BULLISH", trigger_timeframe="15m",
+        evidence=[EvidenceItem("pin", "t", "d", True, 2)],
+        confirmations=[], warnings=[], mandatory_gates={"rr": True},
+        market={"turnover24h": 1e9, "spread_pct": 0.02, "tick_size": 0.01},
+        metadata={"atr": 1.0, "public_code": "LIVE-1", "touched": True},
+        created_at=now, confirmed_at=now)
     closed = pd.DataFrame({
         "timestamp": pd.date_range("2026-11-14 11:00:00", periods=3, freq="15min"),
         "open": [100.0] * 3, "high": [101.0] * 3, "low": [99.0] * 3,
