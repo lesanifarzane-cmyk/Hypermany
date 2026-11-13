@@ -876,15 +876,27 @@ def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
 
 
 def purge_candidate_alert_posts(candidate: SignalCandidate) -> int:
-    """Delete only this candidate's alert-channel package, never Pro/results."""
+    """Delete only this candidate's alert-channel package, never Pro/results.
+
+    A purge receipt is true only when every known message was deleted. Failed
+    IDs remain attached to the candidate for a later retry.
+    """
     target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
     deleted = 0
+    failed = False
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
     for key in ("education_separator_message_id", "education_chart_message_id",
                 "education_message_id"):
-        mid = candidate.metadata.get(key)
-        if mid and delete_message(target, int(mid)):
+        mid = md.get(key)
+        if not mid:
+            continue
+        if delete_message(target, int(mid)):
             deleted += 1
-    candidate.metadata["alert_posts_purged"] = True
+            md.pop(key, None)
+        else:
+            failed = True
+    md["alert_posts_purged"] = not failed
+    candidate.metadata = md
     try:
         from database.candidate_store import update_candidate
         update_candidate(candidate)
@@ -7585,7 +7597,8 @@ class _package:
 
 
 def _post_chart_then_text(chart, text: str, target, reply_to=None,
-                          reply_markup=None, label: str = "", file_id: str = "") -> tuple:
+                          reply_markup=None, label: str = "", file_id: str = "",
+                          require_chart: bool = False) -> tuple:
     """Viva 2026-09-16 (verbatim ruling): «پیام مختصر رو بصورت کپشن نذار؛ اول
     عکس چارت، بلافاصله پیام مختصر، تا پیام چندپاره و نصفه نشه» — the chart goes
     up as its own photo bubble carrying ONLY a one-line Persian label, then
@@ -7606,6 +7619,9 @@ def _post_chart_then_text(chart, text: str, target, reply_to=None,
         elif chart:
             photo_mid = int(send_photo(chart, label or "📊 چارت", target,
                                        caption_limit=1024) or 0)
+        if require_chart and not photo_mid:
+            print(f"chart-required package held: photo failed for {target}")
+            return 0, 0
         text_mid = int(send_message(text, target,
                                     reply_to_message_id=int(reply_to or 0) or None,
                                     reply_markup=reply_markup) or 0)
@@ -8882,20 +8898,11 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
             # r57 (Viva: «آپدیتهای شکست و تایید به اولین هشدار ریپلای بشه،
             # بعدی با قبلی و همینجوری»): the SPOT confirm quotes its own
             # first warning; futures keep their existing chains.
-            reply_to=int(reply_to or 0) or None)
-        if not mid and chart is not None:
-            # R99q34: a photo/render failure used to drop the whole card. The
-            # card's text is self-contained — retry it alone before giving up.
-            print(f"TF-channel chart post failed {code} → {chat}; retrying text-only")
-            try:
-                _ph, mid = _post_chart_then_text(
-                    None, text, chat,
-                    label=_chart_label(symbol=candidate.symbol, code=code,
-                                       title_fa="تأیید سیگنال"),
-                    reply_to=int(reply_to or 0) or None)
-            except Exception as _tf84b:
-                print(f"TF-channel text retry error {code}: {_tf84b}")
-                mid = 0
+            reply_to=int(reply_to or 0) or None,
+            require_chart=True)
+        if not mid:
+            print(f"TF-channel chart/card held until a chart can be delivered: {code} → {chat}")
+            return 0
         if not mid:
             print(f"TF-channel publish failed {code} → {chat}")
             return 0

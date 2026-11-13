@@ -250,6 +250,12 @@ _QUIET_RUN = 0
 # R99o (Viva 10-15, his order): exemption REMOVED — one licence law for
 # all 4 setups (exception clause: common anti-spam infra, not entry logic).
 _STRUCTURAL_QUALITY_LANES = frozenset()
+# Independent from licence/open-zone exemptions: these setups require a prompt
+# confirmation-frame fetch when live price crosses their frozen structural edge.
+_BREAK_BYPASS_LANES = frozenset({
+    "PINVAL", "PINWALL", "PINWALLQ", "PINWALL_QUALITY",
+    "ALBROX", "TLBREAK", "TECHCLASSIC",
+})
 
 
 # ── Round-15 cost guard (Viva 09-21: «ببین استفاده الکی نداشته باشیم»).
@@ -2763,7 +2769,7 @@ def monitor_candidates() -> Dict[str, int]:
         # is fetched NOW (throttled to one forced fetch / 10 min / chain) —
         # the cost window never gates a real break.
         if (not have_frames and not publication_in_progress
-                and candidate.setup_code in _STRUCTURAL_QUALITY_LANES
+                and str(candidate.setup_code or "").upper() in _BREAK_BYPASS_LANES
                 and current_price):
             try:
                 _md51 = candidate.metadata if isinstance(candidate.metadata, dict) else {}

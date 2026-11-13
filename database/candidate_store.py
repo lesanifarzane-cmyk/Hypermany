@@ -298,6 +298,27 @@ def _zone_kind(candidate: SignalCandidate) -> str:
     return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
 
 
+def _market_lane(candidate: SignalCandidate) -> str:
+    """Canonical market boundary used by candidate identity and deduplication."""
+    md = getattr(candidate, "metadata", None) or {}
+    market = getattr(candidate, "market", None) or {}
+    values = (
+        md.get("market"), md.get("market_type"), md.get("market_mode"),
+        market.get("market") if isinstance(market, dict) else market,
+        market.get("market_type") if isinstance(market, dict) else "",
+        market.get("type") if isinstance(market, dict) else "",
+    )
+    if md.get("is_spot") or (isinstance(market, dict) and market.get("is_spot")):
+        return "SPOT"
+    for value in values:
+        lane = str(value or "").strip().upper()
+        if lane in {"SPOT", "CASH"}:
+            return "SPOT"
+        if lane in {"PERP", "PERPETUAL", "FUTURES", "FUTURE"}:
+            return "PERPETUAL"
+    return "UNKNOWN"
+
+
 def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
     """Conservative identity test for a *single alert scenario*.
 
@@ -309,7 +330,8 @@ def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -
     are intentionally avoided.
     """
     if (
-        previous.symbol.upper() != candidate.symbol.upper()
+        _market_lane(previous) != _market_lane(candidate)
+        or previous.symbol.upper() != candidate.symbol.upper()
         or _trigger_tf(previous) != _trigger_tf(candidate)
         or previous.setup_code.upper() != candidate.setup_code.upper()
         or previous.direction.upper() != candidate.direction.upper()
