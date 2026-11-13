@@ -177,3 +177,51 @@ def test_delete_messages_detailed_reports_exact_partial_success(monkeypatch):
     succeeded, failed = M.delete_messages_detailed("-100edu", [31, 32, 33])
     assert succeeded == [31, 33]
     assert failed == [32]
+
+
+def test_pattern_id_ignores_scan_window_length_and_uses_pivot_anchors():
+    from types import SimpleNamespace
+    from analysis.pattern_engine import pattern_id_for
+
+    upper = SimpleNamespace(
+        points=[
+            {"index": 10, "price": 110.0, "timestamp": "2026-11-01 00:00:00"},
+            {"index": 25, "price": 108.0, "timestamp": "2026-11-03 12:00:00"},
+            {"index": 41, "price": 106.0, "timestamp": "2026-11-06 04:00:00"},
+        ],
+        slope=-0.1, intercept=111.0, first_index=10,
+    )
+    lower = SimpleNamespace(
+        points=[
+            {"index": 12, "price": 100.0, "timestamp": "2026-11-01 08:00:00"},
+            {"index": 28, "price": 102.0, "timestamp": "2026-11-04 00:00:00"},
+            {"index": 44, "price": 104.0, "timestamp": "2026-11-06 16:00:00"},
+        ],
+        slope=0.1, intercept=99.0, first_index=12,
+    )
+    first = pattern_id_for("CHANNEL", "4h", upper, lower, 120)
+    later_window = pattern_id_for("CHANNEL", "4h", upper, lower, 180)
+    changed_anchor = SimpleNamespace(
+        points=[*upper.points[:-1],
+                {"index": 41, "price": 106.0, "timestamp": "2026-11-06 08:00:00"}],
+        slope=-0.1, intercept=111.0, first_index=10,
+    )
+    changed = pattern_id_for("CHANNEL", "4h", changed_anchor, lower, 180)
+    assert first == later_window
+    assert first != changed
+
+
+def test_same_pattern_id_absorbs_zone_drift_but_not_a_new_pattern():
+    from database.candidate_store import _same_alert_lineage
+
+    def candidate(pid, zone):
+        return SimpleNamespace(
+            symbol="LINKUSDT", trigger_timeframe="2h", setup_code="ALBROX",
+            direction="LONG", zone_mid=zone,
+            metadata={"pattern_id": pid, "atr": 1.0},
+        )
+
+    assert _same_alert_lineage(candidate("channel-abc", 10.0),
+                               candidate("channel-abc", 11.0)) is True
+    assert _same_alert_lineage(candidate("channel-abc", 10.0),
+                               candidate("channel-def", 10.0)) is False
