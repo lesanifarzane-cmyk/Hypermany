@@ -3404,6 +3404,42 @@ def monitor_candidates() -> Dict[str, int]:
                                     update_candidate(candidate)
                             except Exception as _ph72_exc:
                                 print(f"Confirmed photo followup hook skipped {candidate.signal_id}: {_ph72_exc}")
+                        if candidate.metadata.get("tf_channel_pending"):
+                            try:
+                                _tf_now = time.time()
+                                _tf_after = float(candidate.metadata.get("tf_channel_retry_after") or 0)
+                                if _tf_now >= _tf_after:
+                                    _tf_frame_entry = frames.get((candidate.symbol, candidate.trigger_timeframe))
+                                    _tf_frame = (_tf_frame_entry[1] if isinstance(_tf_frame_entry, tuple)
+                                                 and len(_tf_frame_entry) > 1 else _tf_frame_entry)
+                                    if _tf_frame is None or getattr(_tf_frame, "empty", True):
+                                        from data.fetcher import get_klines as _tf_get_klines
+                                        _tf_frame = _tf_get_klines(
+                                            candidate.symbol, candidate.trigger_timeframe, 360,
+                                            closed_only=False, use_cache=True)
+                                    if _tf_frame is not None and not getattr(_tf_frame, "empty", True):
+                                        from bot.messages_v7 import generate_chart as _tf_render, tf_channel_publish_confirmed as _tf_publish
+                                        _tf_chart = _tf_render(_tf_frame, candidate, confirmed=True)
+                                        _tf_mid = _tf_publish(candidate, _tf_chart) if _tf_chart else 0
+                                    else:
+                                        _tf_mid = 0
+                                    if _tf_mid:
+                                        candidate.metadata.pop("tf_channel_pending", None)
+                                        candidate.metadata.pop("tf_channel_retry_after", None)
+                                        candidate.metadata.pop("tf_channel_retry_attempts", None)
+                                        update_candidate(candidate)
+                                    else:
+                                        _tf_n = int(candidate.metadata.get("tf_channel_retry_attempts") or 0) + 1
+                                        candidate.metadata["tf_channel_retry_attempts"] = _tf_n
+                                        candidate.metadata["tf_channel_retry_after"] = _tf_now + min(300, 60 * (2 ** min(_tf_n - 1, 3)))
+                                        update_candidate(candidate)
+                            except Exception as _tf_retry_exc:
+                                print(f"TF-channel pending retry skipped {candidate.signal_id}: {_tf_retry_exc}")
+                                candidate.metadata["tf_channel_retry_after"] = time.time() + 120
+                                try:
+                                    update_candidate(candidate)
+                                except Exception:
+                                    pass
                     elif not gate_lookup_ok:
                         pass  # Fail closed; never republish while DB state is unknown.
                     elif send_confirmed(candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1]):
