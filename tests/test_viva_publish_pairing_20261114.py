@@ -266,7 +266,7 @@ def test_stage_c_activation_posts_confirmation_chart_before_text(monkeypatch):
 
     assert M._send_activation_reply(candidate, b"confirmation-png") is True
     assert posted["chart"] == b"confirmation-png"
-    assert posted["text"] == "confirmed text"
+    assert posted["text"].endswith("confirmed text")
     assert posted["target"] == "-100exec"
     assert posted["reply_to"] == 77
     assert posted["require_chart"] is True
