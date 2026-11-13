@@ -244,6 +244,22 @@ def _suppressed_edu_throttled(candidate) -> bool:
 
 _QUIET_RUN = 0
 
+# Per-signal serialization for chart+message publication. The read/check/send/
+# receipt sequence must not race when the discovery and pinned lanes overlap.
+_EDUCATION_PUBLISH_LOCKS: Dict[str, threading.Lock] = {}
+_EDUCATION_PUBLISH_LOCKS_GUARD = threading.Lock()
+
+
+def _education_publish_lock(signal_id: str) -> threading.Lock:
+    key = str(signal_id or "")
+    with _EDUCATION_PUBLISH_LOCKS_GUARD:
+        lock = _EDUCATION_PUBLISH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _EDUCATION_PUBLISH_LOCKS[key] = lock
+        return lock
+
+
 # Structural quality lanes are exempt from the generic PinWall-oriented
 # unresolved-chain / same-zone / 24h licence suppression. Their own detector
 # geometry, score, sanity and duplicate checks remain active.
@@ -359,7 +375,7 @@ def run_discovery_scan() -> Dict[str, int]:
             return True
         return _sc in _BREAK_LANES63 and _break_reserve["left"] > 0
 
-    def _educate(cand, frame, relaxed: bool = False):
+    def _educate_impl(cand, frame, relaxed: bool = False):
         _md9 = getattr(cand, "metadata", None) or {}
         _is_watch = str(_md9.get("viva_state") or "").upper().startswith("S0_WATCH")
         _sc9 = str(getattr(cand, "setup_code", "") or "").upper()
@@ -407,6 +423,13 @@ def run_discovery_scan() -> Dict[str, int]:
             except Exception as _ozm:
                 print(f"open-zone mark warning {getattr(cand, 'symbol', '?')}: {_ozm}")
         return _sent
+
+    def _educate(cand, frame, relaxed: bool = False):
+        # Serialize the complete idempotency check + Telegram package + receipt
+        # write for this exact signal. Different signals remain concurrent.
+        with _education_publish_lock(getattr(cand, "signal_id", "")):
+            return _educate_impl(cand, frame, relaxed)
+
     # Observability only (no behaviour change): tally where each raw detector
     # candidate goes, per setup, so "0 confirmed" is diagnosable from logs.
     tally = {}
