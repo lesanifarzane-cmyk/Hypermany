@@ -3391,7 +3391,10 @@ def monitor_candidates() -> Dict[str, int]:
                         print(f"Confirmation gate lookup failed {candidate.signal_id}: {exc}")
 
                     if already_published:
-                        candidate.status = "CONFIRMED"
+                        # Keep a pending setup-board chart in the monitorable
+                        # state until its chart+card package is actually sent.
+                        candidate.status = ("APPROACHING" if candidate.metadata.get("tf_channel_pending")
+                                            else "CONFIRMED")
                         candidate.metadata["confirmation_sent"] = True
                         candidate.metadata.pop("publication_pending", None)
                         # 10-10 PHOTO-FOLLOWUP: text-first fallback published the
@@ -3427,15 +3430,18 @@ def monitor_candidates() -> Dict[str, int]:
                                         candidate.metadata.pop("tf_channel_pending", None)
                                         candidate.metadata.pop("tf_channel_retry_after", None)
                                         candidate.metadata.pop("tf_channel_retry_attempts", None)
+                                        candidate.status = "CONFIRMED"
                                         update_candidate(candidate)
                                     else:
                                         _tf_n = int(candidate.metadata.get("tf_channel_retry_attempts") or 0) + 1
                                         candidate.metadata["tf_channel_retry_attempts"] = _tf_n
                                         candidate.metadata["tf_channel_retry_after"] = _tf_now + min(300, 60 * (2 ** min(_tf_n - 1, 3)))
+                                        candidate.status = "APPROACHING"
                                         update_candidate(candidate)
                             except Exception as _tf_retry_exc:
                                 print(f"TF-channel pending retry skipped {candidate.signal_id}: {_tf_retry_exc}")
                                 candidate.metadata["tf_channel_retry_after"] = time.time() + 120
+                                candidate.status = "APPROACHING"
                                 try:
                                     update_candidate(candidate)
                                 except Exception:
