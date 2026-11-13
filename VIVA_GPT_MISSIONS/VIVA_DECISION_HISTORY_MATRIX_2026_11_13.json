@@ -1,0 +1,154 @@
+{
+  "matrix_id": "VIVA_DECISION_HISTORY_MATRIX_2026_11_13",
+  "branch": "main",
+  "baseline": "4d63590",
+  "date": "2026-11-13",
+  "time_utc": "2026-11-13T15:27:04.705144Z",
+  "total_requirements": 12,
+  "verified_by_source": 4,
+  "verified_by_executed_test": 0,
+  "existing_unverified": 1,
+  "proposed_not_implemented": 5,
+  "conflicting_or_retracted": 4,
+  "user_approved_requirement": 12,
+  "matrix": [
+    {
+      "id": "REQ-001",
+      "original_user_requirement": "Candidate must remain alive until breakout confirmed, invalidation, genuine expiry, or explicit admin action — not merely expires_at elapsed",
+      "source_ref": "Mission §2 Core business rule + candidate_store.py:331,667,744",
+      "current_implementation_status": "PROPOSED_NOT_IMPLEMENTED — get_active_candidates no longer filters by TTL (fixed), but open_chains_for still does (line 681) — inconsistency",
+      "audit_finding": "A3-001 CRITICAL — 3 functions disagree on active",
+      "conflicts_with": "3-license capacity counting (needs active definition)",
+      "proposed_resolution": "Canonical is_lifecycle_active() + TF-aware expiry (bars) — P0-1",
+      "priority": "P0",
+      "required_test": "1,2,13"
+    },
+    {
+      "id": "REQ-002",
+      "original_user_requirement": "No duplicate candidate for same structure after deep scan miss",
+      "source_ref": "Mission §2, §7",
+      "current_implementation_status": "PROPOSED_NOT_IMPLEMENTED — deep scan reconciliation via alert_lineage_key exists but not enforced for missing detection",
+      "audit_finding": "A3, B4 — missing detection currently could be seen as invalidation",
+      "conflicts_with": null,
+      "proposed_resolution": "Lightweight monitor keeps active until terminal; deep discovery reconciles, no second ID — P3-1",
+      "priority": "P1",
+      "required_test": "3"
+    },
+    {
+      "id": "REQ-003",
+      "original_user_requirement": "VIVA_FULL_PERSISTENCE=0|1 central switch, default 0, no scattered checks",
+      "source_ref": "Mission §4, previous audit A1",
+      "current_implementation_status": "PROPOSED_NOT_IMPLEMENTED — 0 hits for VIVA_FULL_PERSISTENCE in source",
+      "audit_finding": "A1-001 HIGH",
+      "conflicts_with": "CANDIDATE_DB_BACKEND scattered use",
+      "proposed_resolution": "config.py central switch — P1-3",
+      "priority": "P1",
+      "required_test": "17,18"
+    },
+    {
+      "id": "REQ-004",
+      "original_user_requirement": "OFF must retain minimal restart-critical state, not just RAM",
+      "source_ref": "Mission §4 OFF, §5",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED — previous claim minimal-state was false; actually full candidate.to_json() (30KB) stored via Supabase — durable but not lean",
+      "audit_finding": "Supabase §4.2 — verified full payload, not minimal",
+      "conflicts_with": "Free-tier cost target",
+      "proposed_resolution": "Define 18/25 field matrix, implement lean payload in OFF — P3",
+      "priority": "P1",
+      "required_test": "17"
+    },
+    {
+      "id": "REQ-005",
+      "original_user_requirement": "Do not move bot_kv to ephemeral SQLite when candidate backend is sqlite",
+      "source_ref": "Mission §4 Backend separation, bot_kv.py:25",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED — currently shares _use_pg/_connection, moving candidate to sqlite also moves bot_kv — CRITICAL",
+      "audit_finding": "A2-001 CRITICAL",
+      "conflicts_with": "Test escape-hatch for sqlite",
+      "proposed_resolution": "Separate via _shared_pg.py with independent env vars — P0-3",
+      "priority": "P0",
+      "required_test": "16,18"
+    },
+    {
+      "id": "REQ-006",
+      "original_user_requirement": "Pattern identity stable across window slide and array length change, using pivot timestamps, includes symbol/market/TF/family",
+      "source_ref": "Mission B3, pattern_engine.py:504, spot_engine.py:371",
+      "current_implementation_status": "PROPOSED_NOT_IMPLEMENTED — Perp includes n and gap, no symbol, no timestamp; Spot uses ts/price (stable) — inconsistency",
+      "audit_finding": "B3-001 CRITICAL",
+      "conflicts_with": "Existing published signal IDs",
+      "proposed_resolution": "New hash: symbol+market+TF+family+sorted(timestamps) + alias table — P1-1",
+      "priority": "P1",
+      "required_test": "1,2,3,6,7"
+    },
+    {
+      "id": "REQ-007",
+      "original_user_requirement": "No polyfit fallback as published canonical geometry",
+      "source_ref": "Mission B2, pattern_engine.py:420",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED — fallback with np.polyfit is active and can be published (line 420 in fit_edge_line)",
+      "audit_finding": "B2-001 HIGH",
+      "conflicts_with": "Discovery robustness",
+      "proposed_resolution": "Flag fallback, require second confirmation — P0-4",
+      "priority": "P0",
+      "required_test": "8,10,11"
+    },
+    {
+      "id": "REQ-008",
+      "original_user_requirement": "Geometry evidence handoff preserves points/touches/timestamps for rectangle 2+2 rule",
+      "source_ref": "Mission B5, render_kit.py:741, pattern_law.py:255",
+      "current_implementation_status": "CONFLICTING_OR_RETRACTED — _ns() drops points, pair_metrics reads points → 0",
+      "audit_finding": "B5-001 HIGH (previously EXISTING_UNVERIFIED, now verified)",
+      "conflicts_with": null,
+      "proposed_resolution": "Forward points/touches/timestamps in _ns() SimpleNamespace — P0-5",
+      "priority": "P0",
+      "required_test": "12"
+    },
+    {
+      "id": "REQ-009",
+      "original_user_requirement": "Immutable snapshot: freeze identity, TF, anchors, line equations, tool placement/dimensions, Entry/SL/TP after publication",
+      "source_ref": "Mission §8, candidate_store.py:503 SNAPSHOT_KEYS",
+      "current_implementation_status": "VERIFIED_BY_SOURCE — SNAPSHOT_KEYS + snapshot_locked + _published guard + confirmed_snapshot",
+      "audit_finding": "C1-001 HIGH — but x/width/tool hash not proven",
+      "conflicts_with": null,
+      "proposed_resolution": "Verify hash covers x/width/tool — EXISTING_UNVERIFIED → add test",
+      "priority": "P1",
+      "required_test": "8"
+    },
+    {
+      "id": "REQ-010",
+      "original_user_requirement": "Telegram: TERMINAL → CLOSURE → RECEIPT → DELETION, preserve confirmed history",
+      "source_ref": "Mission §9, candidate_store.py:785,744,809",
+      "current_implementation_status": "PROPOSED_NOT_IMPLEMENTED for ordering — cleanup_candidates can delete before receipt (744 without telegram_purged_at check)",
+      "audit_finding": "A4-001 HIGH",
+      "conflicts_with": "Retention cost",
+      "proposed_resolution": "Add receipt check to DELETE + 48h timeout — P0-2",
+      "priority": "P0",
+      "required_test": "14,15"
+    },
+    {
+      "id": "REQ-011",
+      "original_user_requirement": "Active pattern families: 8 families + 3 trendlines = 11 total, excluding H&S, Double Top/Bottom, Flags/Pennants",
+      "source_ref": "Correction 2026-11-13 + Mission §9",
+      "current_implementation_status": "EXISTING_UNVERIFIED — 13-pattern (pattern_law) and 16-pattern (patterns16) exist, not all active per inventory",
+      "audit_finding": "B7-001 MEDIUM — duplicate authorities",
+      "conflicts_with": "Previous 14-16 assumption",
+      "proposed_resolution": "Regenerate docs with corrected 8+3 inventory, consolidate classifiers — P2-2",
+      "priority": "P2",
+      "required_test": "20"
+    },
+    {
+      "id": "REQ-012",
+      "original_user_requirement": "Spot/Perp independence — Spot LONG only, log mandatory, TFs 4h/8h/12h/1D/3D/weekly",
+      "source_ref": "Mission §10",
+      "current_implementation_status": "VERIFIED_BY_SOURCE — separate engines, no cross-rule",
+      "audit_finding": "Spot/Perp independence verified",
+      "conflicts_with": null,
+      "proposed_resolution": "No change",
+      "priority": "P3",
+      "required_test": "19"
+    }
+  ],
+  "test_summary": {
+    "total_required": 20,
+    "executed": 0,
+    "not_run": 20,
+    "reason": "No Supabase write per restriction — all 20 NOT_RUN, honest labeling"
+  }
+}

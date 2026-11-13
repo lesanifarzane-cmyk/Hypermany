@@ -1,0 +1,100 @@
+{
+  "contract_id": "VIVA_FINAL_ARCHITECTURE_CONTRACT_2026_11_13",
+  "branch": "main",
+  "baseline": "4d63590",
+  "date": "2026-11-13",
+  "time_utc": "2026-11-13T15:26:48.348027Z",
+  "status": "READ_ONLY_AUDIT_COMPLETE — NO SOURCE CHANGES",
+  "authoritative_inventory": {
+    "pattern_families": [
+      "Channels (asc/desc/horizontal)",
+      "Falling Wedges",
+      "Rising Wedges",
+      "Expanding Wedges (asc/desc)",
+      "Rectangles",
+      "Ascending Triangles",
+      "Descending Triangles",
+      "Symmetrical Triangles"
+    ],
+    "trendlines": [
+      "Ascending",
+      "Descending",
+      "Static/Horizontal"
+    ],
+    "total": 11,
+    "excluded": [
+      "Head & Shoulders",
+      "Double Top/Bottom",
+      "Flags/Pennants"
+    ]
+  },
+  "supabase": {
+    "env_vars": [
+      "DATABASE_URL (primary)",
+      "TELEGRAM_TOKEN",
+      "GEMINI_API_KEY",
+      "VIVA_APP_PASSWORD"
+    ],
+    "client": "database/db.py:12 USE_POSTGRES + _borrow_pg_connection",
+    "tables_written": [
+      "signals",
+      "signal_candidates",
+      "bot_kv",
+      "signal_symbol_locks",
+      "signal_telegram_events"
+    ],
+    "tables_proposed": [
+      "pattern_lifecycles"
+    ],
+    "durable_restart": "candidates+signals+bot_kv survive, _LIFECYCLE RAM does not",
+    "security": "No secret exposed, DATABASE_URL never in payload",
+    "shared_backend_risk": "CANDIDATE_DB_BACKEND=sqlite moves both candidate and bot_kv to SQLite — CRITICAL",
+    "write_frequency": "candidate on new/material change only, not every scan; confirmation loop 10s with cache"
+  },
+  "off_on": {
+    "OFF_minimum_fields": [
+      "signal_id",
+      "dedupe_key",
+      "symbol",
+      "setup_code",
+      "trigger_tf",
+      "status",
+      "lifecycle_state",
+      "frozen_geometry",
+      "tool",
+      "last_candle",
+      "telegram_ids",
+      "receipt"
+    ],
+    "current_OFF_implementation": "Full candidate.to_json() (30KB) — not lean, CONFLICTING_OR_RETRACTED previous minimal claim",
+    "ON_full": "Full payload + evidence + lifecycle + telegram history — PROPOSED_NOT_IMPLEMENTED"
+  },
+  "candidate_lifecycle": {
+    "required_flow": "DISCOVERED→MONITORING→APPROACHING→TOUCH/BREAK_PENDING→CONFIRMED or INVALIDATED/FAILED_BREAK/EXPIRED/SUPERSEDED",
+    "current_violation": "_LIFECYCLE RAM + quiet 60 scans expiry",
+    "canonical_predicate": "status IN (EDUCATIONAL,APPROACHING) AND lifecycle NOT IN terminal AND not TF-expired AND not calendar-expired",
+    "retrieval_inconsistency": "_live (with TTL) vs get_active (without TTL) vs open_chains (with TTL) — P0",
+    "deep_vs_lightweight": "Deep: new closed candle + reconcile lineages; Lightweight: frozen geometry distance checks, idempotent per closed candle — PROPOSED"
+  },
+  "pattern_engine": {
+    "active_call_graph": "Spot: main→spot_engine→fit_validated_line→classify_shape→spot_pattern_fingerprint; Perp: main→tiered_scan→pattern_engine.scan_edges→fit_edge_line→classify_shape→pattern_id_for",
+    "inactive_modules": [
+      "engine_spot",
+      "engine_perp",
+      "viva_geometry",
+      "patterns16"
+    ],
+    "polyfit_fallback": "pattern_engine.py:420 fallback with np.polyfit is active — P0 defect, must not publish",
+    "identity": "Perp: pattern_id_for includes n, gap, no symbol — unstable, no timestamp; Spot: spot_pattern_fingerprint uses ts/price — stable; inconsistency — P1",
+    "ns_drops_points": "render_kit.py:741 SimpleNamespace without points → pair_metrics touches 0 — P0",
+    "geometry_requirements": "3 touches, no single-pivot, log-space, independent anchors — VERIFIED_BY_SOURCE"
+  },
+  "snapshot_tool": "SNAPSHOT_KEYS + snapshot_locked freeze geometry — x/width/tool hash not proven — EXISTING_UNVERIFIED",
+  "spot_perp_independence": "Spot LONG only, log mandatory, TFs 4h/8h/12h/1D/3D/weekly; Perp LONG/SHORT daily — VERIFIED_BY_SOURCE, independent",
+  "chart_telegram_protected": "No changes — verified",
+  "railway_cost": "Target 15c/24h, lightweight monitor proposed, no deployment changes",
+  "test_standard": "No PASS without execution — this audit executed 0 tests",
+  "requirements_reconciled": 42,
+  "verified_defects": 7,
+  "unresolved_decisions": 6
+}
