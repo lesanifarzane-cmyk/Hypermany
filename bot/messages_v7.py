@@ -221,15 +221,7 @@ CHART_THEME = {
 
 
 def _make_market_colors(mpf, setup_code: str = ""):
-    """Mplfinance palette; TECHCLASSIC alone uses the approved monochrome."""
-    if str(setup_code or "").upper() == "TECHCLASSIC":
-        _edge = "#202124" if _STYLE_NAME != "dark" else "#FFFFFF"
-        return mpf.make_marketcolors(
-            up="#FFFFFF", down="#111111",
-            edge={"up": _edge, "down": _edge},
-            wick={"up": _edge, "down": _edge},
-            volume={"up": "#AEB4BC", "down": "#50565E"},
-        )
+    """One consistent green/red candle palette for every Perpetual setup."""
     if _CANDLE_STYLE == "cryptocove":
         return mpf.make_marketcolors(
             up="#089981", down="#F23645",
@@ -2282,29 +2274,8 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
-    """R99q20 RAILWAY LEVER — 8-bit palette encode (his 10-16 ask: «روشی به
-    ذهنت نرسید که مصرف ریلوی پایین‌تر بیاد اما کیفیت بالاتر بره»). Measured on
-    the current canvases: LIT 1h 579 KB → 174 KB, ZEC 3d spot 197 KB → 52 KB —
-    a ~70 % byte cut with a mean |ΔL| of 0.33/255 (text and lines stay crisp,
-    p99 6/255 only on anti-aliased edges). Same pixels, ~1/3 the upload. Set
-    Lossless RGB/RGBA PNG is the default. Palette quantization is opt-in only
-    (VIVA_PNG_PALETTE=1) because it alters anti-aliased chart pixels.
-    """
-    try:
-        if str(os.getenv("VIVA_PNG_PALETTE", "0") or "0").strip().lower() \
-                in ("0", "false", "no", "off"):
-            return png_bytes
-        import io as _io
-        from PIL import Image as _Im
-        _im = _Im.open(_io.BytesIO(png_bytes)).convert("RGB")
-        _cols = int(os.getenv("VIVA_PNG_PALETTE_COLORS", "256") or 256)
-        _out = _io.BytesIO()
-        _im.convert("P", palette=_Im.ADAPTIVE, colors=_cols).save(
-            _out, "PNG", optimize=True)
-        _new = _out.getvalue()
-        return _new if len(_new) < len(png_bytes) else png_bytes
-    except Exception:
-        return png_bytes
+    """Keep chart PNGs lossless RGB/RGBA; palette quantization is forbidden."""
+    return bytes(png_bytes)
 
 
 def _chart_cache_get(key: tuple):
@@ -3237,7 +3208,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     """Render a branded TradingView-inspired 1440×900 chart."""
     if df is None or df.empty:
         return None
-    _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
+    _cfm73 = bool(confirmed)  # Confirm-grade tools are confirmation-only.
     candidate = _final_stop_guard(candidate)
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
     # the later safety net (and the window refit) may write detected patterns
@@ -3287,7 +3258,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # Viva 09-17 cost ruling: one render per (alert, frame, state) — retries,
     # mirrors and cross-channel posts reuse the bytes from this cache. Round 13:
     # the state now includes the live price (see _chart_cache_key).
-    _ck = _chart_cache_key(df, candidate, confirmed, "READY" if preconfirm_tool else "")
+    _ck = _chart_cache_key(df, candidate, confirmed, "")
     _hit = _chart_cache_get(_ck)
     if _hit is not None:
         return _hit
@@ -4980,39 +4951,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # violation: the short edge painted green).
                 _side8 = str(_ln.get("side") or "").upper()
                 _is_upper8 = _side8 in ("HIGH", "UPPER")
-                _col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])
-                # Viva 09-18 (his AAVE ruling): a FLAT «trendline» is not a
-                # trend — it is the supply/demand box of the base it came
-                # from, so paint it as a zone band instead of a line.
-                # r59: a FAR-MAJOR edge is exempt — it is a LINE of the big
-                # pattern, never a zone band.
-                # R64.6 (his 10-03, ARB 4h: the descending triangle's FLAT
-                # lower edge turned into a full-width green band — the channel
-                # look died): the flat→band law is for a STANDALONE flat
-                # trendline (AAVE, single line). A line that belongs to a
-                # SHAPE (2+ edges) is the pattern's boundary — it stays a LINE
-                # so the shape reads as a shape, CryptoCove-style.
-                if (len(_lns) == 1 and not _pat.get("far_major") and _atr9 > 0
-                        and abs(_sl) * max(1.0, count - _xa) < 0.5 * _atr9):
-                    _y8 = _line_y_cal(_ln, count)
-                    ax.fill_between([_xa, _xe], _y8 - 0.12 * _atr9,
-                                    _y8 + 0.12 * _atr9, color=_col8,
-                                    alpha=0.10, linewidth=0, zorder=1)
-                    ax.text(_xe - 1.0, _y8,
-                            "SUPPLY" if _is_upper8 else "DEMAND",
-                            color=_col8, fontsize=6.5, va="center", ha="right",
-                            fontweight="bold", zorder=12)
-                    # R99q14: an HONEST flat edge is painted as a band, so the
-                    # honesty veto must know geometry WAS drawn (a horizontal
-                    # TRENDLINE is a level, not a missing line — ETH 4h TLBREAK
-                    # was vetoed for exactly this).
-                    try:
-                        fig._viva_pattern_geometry = True
-                    except Exception:
-                        pass
-                    _flat8.append(True)
-                    _brk8.append(False)
-                    continue
+                _col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]
+                # Horizontal/static trendlines remain explicit red/green lines;
+                # flatness alone must not convert an approved trendline into a band.
                 _flat8.append(False)
                 # a BROKEN leg-trend paints only UP TO its break bar (his
                 # AAVE blue ends where price crossed it); a live trend runs
@@ -5054,30 +4995,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # (where the break happens) were drawn as a guess. The solid run
                 # now continues five bars PAST live and only then goes dashed.
                 _SOLID_PAST_LIVE36 = 5.0
-                _xend8 = (min(float(count), float(_bx8))
-                          if _bx8 is not None
-                          else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))
-                # ── R99q39b (his 10-21 evening, verbatim: «هندسه گند و بیخوده
-                # … طبق هندسه درست اصلاحش کن»). A bold solid edge is a CLAIM
-                # that the trend is still testing price. The painter used to
-                # run it solid from its first pivot to the live bar no matter
-                # how long ago the last test was — on the WLD 4h spot card the
-                # upper edge's last touch was 105 bars back and the line kept
-                # climbing at ~2.4 %/bar, i.e. +10× by the right edge: a
-                # diagonal through empty space that made the whole picture
-                # unreadable. The solid run now ends where the EVIDENCE ends —
-                # one pivot-span of grace past the last test — and the rest is
-                # the faint dashed context it always was. A genuinely live
-                # edge (last pivot within a few bars of the live candle) is
-                # untouched, so his «ممتد تا بعد از کندل لایو» law still holds.
-                try:
-                    if _pts_x and float(count) > 0:
-                        _ev_span39 = max(_pts_x) - min(_pts_x)
-                        _solid_lim39 = max(_pts_x) + max(6.0, _ev_span39)
-                        if _xend8 > _solid_lim39:
-                            _xend8 = float(max(_solid_lim39, min(_pts_x) + 4.0))
-                except Exception:
-                    pass
+                _xend8 = min(float(count) + _SOLID_PAST_LIVE36, float(_xe))
+                if _bx8 is not None:
+                    _xend8 = min(_xend8, float(_bx8))
                 # spec §13: parent patterns thick & solid, children thin;
                 # r59 far-majors sit between (a thin BLUE background major)
                 # R67.1: faint far / thin child / bold parent — same hue
@@ -5098,9 +5018,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # بدون زوم دیده نمی‌شه». ضخامت یکنواخت شد: بدنهٔ الگو ۲٫۲ برای
                 # همهٔ ستاپ‌ها، فرزند ۱٫۸، لایهٔ کم‌رنگ ۱٫۷ — دیگر هیچ خطی نازک‌تر
                 # از ۱٫۷ نیست و تفکیک سلسله‌مراتب فقط با آلفا می‌ماند.
-                _pat.setdefault("_lw36", 1.7 if _faint_major8 else (
-                    1.8 if _pat.get("child") else 2.2))
-                _lw8 = float(_pat["_lw36"])
+                _lw8 = 1.5
                 _al8 = 0.55 if _faint_major8 else (
                     0.60 if _pat.get("child") else 0.95)
                 # R16 phase 3: draw the CALIBRATED geometry. A log-fitted line
@@ -5128,23 +5046,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         color=_col8, linewidth=_lw8, alpha=_al8, zorder=7,
                         solid_capstyle="round")
 
-                if _bx8 is None and _xend8 < _xe - 0.6:
-                    _xsB, _ysB = _line_xy(_ln, _xend8, _xe)
-                    ax.plot(_xsB, _ysB,
-                            color=_col8,
-                            linewidth=(max(0.75, _lw8 * 0.42) if _target_pattern_chart
-                                       else _lw8 * 0.7),
-                            alpha=(0.38 if _target_pattern_chart else _al8 * 0.75),
-                            zorder=6, linestyle=(0, (6, 4)),
-                            solid_capstyle="butt")
-                elif _bx8 is not None and _bx8 < _xe - 0.6 and not (_is_mini_flag or _is_too_steep or _is_too_short):
-                    _xsC, _ysC = _line_xy(_ln, _xend8, _xe)
-                    ax.plot(_xsC, _ysC,
-                            color=_col8,
-                            linewidth=(0.80 if _target_pattern_chart else 1.3),
-                            alpha=(0.40 if _target_pattern_chart else 0.85),
-                            zorder=6, linestyle=(0, (5, 3)),
-                            solid_capstyle="butt")
+                # Structural trendlines have no dashed/dotted projection.
                 _px8, _xs8 = [], []
                 for q in (_ln.get("points") or []):
                     try:
@@ -5317,54 +5219,35 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 idx = frame.index
                 xa = float(np.searchsorted(idx, pd.Timestamp(str(md["tl_a_ts"]))))
                 xb = float(np.searchsorted(idx, pd.Timestamp(str(md["tl_b_ts"]))))
-                xanc = float(np.searchsorted(idx, pd.Timestamp(str(md.get("tl_anchor_ts") or md["tl_b_ts"]))))
+                xanc = float(np.searchsorted(
+                    idx, pd.Timestamp(str(md.get("tl_anchor_ts") or md["tl_b_ts"]))))
                 pa, pb = float(md["tl_a_price"]), float(md["tl_b_price"])
+                p_anc = float(md["tl_anchor_price"])
                 if xb > xa:
                     slope = (pb - pa) / (xb - xa)
-                    x_end = count + future - 0.5
-                    # Solid structural edges stay visually dominant; the
-                    # projected/dashed tails remain deliberately light and
-                    # thin (especially on TLBREAK) so they read as extensions.
-                    _tl_target = str(getattr(candidate, "setup_code", "") or "").upper() \
-                        in {"TLBREAK", "TECHCLASSIC"}
-                    _xlv9 = min(float(count), x_end)
-                    ax.plot([xa, _xlv9], [pa, pa + slope * (_xlv9 - xa)],
-                            color=CHART_THEME["trend"],
-                            linewidth=2.45 if _tl_target else 1.65,
-                            alpha=0.98 if _tl_target else 0.92, zorder=8,
-                            solid_capstyle="round", antialiased=True)
-                    if count < x_end - 0.6:
-                        ax.plot([_xlv9, x_end],
-                                [pa + slope * (_xlv9 - xa), pa + slope * (x_end - xa)],
-                                color=CHART_THEME["trend"],
-                                linewidth=0.82 if _tl_target else 1.15,
-                                alpha=0.38 if _tl_target else 0.7,
-                                zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
-                                antialiased=True)
-                    p_anc = float(md["tl_anchor_price"])
-                    _xla9 = min(float(count), max(xanc, x_end))
-                    ax.plot([xanc, _xla9], [p_anc, p_anc + slope * (_xla9 - xanc)],
-                            color=CHART_THEME["trend"],
-                            linewidth=2.0 if _tl_target else 1.35,
-                            alpha=0.86 if _tl_target else 0.75, zorder=8,
-                            solid_capstyle="round", antialiased=True)
-                    if _xla9 < x_end - 0.6:
-                        ax.plot([_xla9, x_end],
-                                [p_anc + slope * (_xla9 - xanc), p_anc + slope * (x_end - xanc)],
-                                color=CHART_THEME["trend"],
-                                linewidth=0.72 if _tl_target else 1.0,
-                                alpha=0.32 if _tl_target else 0.55,
-                                zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
-                                antialiased=True)
+                    x_end = min(float(count) + 5.0, float(count + future - 0.5))
+                    xanc_draw = max(0.0, min(float(xanc), float(count)))
+                    p_anc_draw = p_anc + slope * (xanc_draw - float(xanc))
+                    main_live = pa + slope * (float(count) - xa)
+                    anchor_live = p_anc + slope * (float(count) - float(xanc))
+                    if main_live >= anchor_live:
+                        main_color, anchor_color = CHART_THEME["supply"], CHART_THEME["demand"]
+                    else:
+                        main_color, anchor_color = CHART_THEME["demand"], CHART_THEME["supply"]
+                    ax.plot([xa, x_end], [pa, pa + slope * (x_end - xa)],
+                            color=main_color, linewidth=1.5, alpha=0.95,
+                            zorder=8, solid_capstyle="round", antialiased=True)
+                    ax.plot([xanc_draw, x_end],
+                            [p_anc_draw, p_anc_draw + slope * (x_end - xanc_draw)],
+                            color=anchor_color, linewidth=1.5, alpha=0.90,
+                            zorder=8, solid_capstyle="round", antialiased=True)
                     stage = md.get("tl_stage", "")
                     pattern_en = (md.get("tl_pattern") or "CHANNEL").upper()
                     if "TECHCLASSIC" in pattern_en:
-                        # Viva 2026-09-13 «چرا دوتا تکنوکلاسیک داریم؟» — the badge
-                        # chip brands the chart; the corner note must not repeat it.
                         pattern_en = str(md.get("tc_pattern") or "EDGE").upper()
                     lbl = {"JUST_BROKE": f"{pattern_en} BREAK • {md.get('tl_context_tf','').upper()}",
                            "PRE_BREAK": f"{pattern_en} WATCH • {md.get('tl_context_tf','').upper()}"}.get(stage, pattern_en)
-                    notes.append((lbl, CHART_THEME["trend"]))
+                    notes.append((lbl, main_color))
             except Exception as exc:
                 print(f"TLB chart line warning: {exc}")
 
@@ -5451,9 +5334,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # the REAL fill candle (fallback: the confirmation candle) and
             # extends to the live edge. It is never re-anchored to «the last
             # candle» on every render — that was the sliding he rejected.
-            _entry_ts = ((candidate.metadata or {}).get("tool_entry_ts")
-                         or getattr(candidate, "confirmed_at", "")
-                         or (candidate.metadata or {}).get("tool_anchor_ts"))
+            _entry_ts = ((candidate.metadata or {}).get("tool_anchor_ts")
+                         or getattr(candidate, "confirmed_at", ""))
             # ── R99q38j (his 10-21, twice: «ابزار لانگ و شورت در ابتدای تایید
             # باید به کندل لایو لنگر بشه» + «حدود ۳ دهم درصد مانده به اینتری به
             # کندل لایو لنگر میشه»). No fill timestamp → the tool starts ON the
@@ -5472,7 +5354,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # the tape with two giant translucent rectangles. They are compact
             # chips at the live edge now (≤14 % of the panel); the entry /
             # stop / TP LINES and the ledger still describe the whole trade.
-            tool_start = int(_zone_left_edge(tool_end, tool_start, span=count))
+            # Keep the left edge on the frozen confirmation/live candle.
+            tool_start = max(0, min(int(tool_start), int(count)))
             ax.fill_between(
                 [tool_start, tool_end],
                 candidate.planned_entry,

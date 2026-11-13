@@ -54,11 +54,13 @@ def test_range_near_red_green_far_blue():
     assert 'CHART_THEME["supply"]' in seg and 'CHART_THEME["demand"]' in seg
 
 
-def test_solid_to_live_dashed_after_everywhere():
+def test_trendlines_are_uniform_solid_and_extend_five_bars():
     src = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-    # the TLBREAK legacy block no longer runs solid into the margin
-    assert "[xa, _xlv9]" in src and "[_xlv9, x_end]" in src
-    assert "linestyle=(0, (6, 4))" in src   # dashed projection
+    assert "_SOLID_PAST_LIVE36 = 5.0" in src
+    assert "_lw8 = 1.5" in src
+    tl = src.split('if md.get("tl_a_ts")')[1].split("line_start = max(0, count - 34)")[0]
+    assert "linewidth=1.5" in tl
+    assert "linestyle=" not in tl
 
 
 def test_zone_far_uses_side_margin_label_no_border():
