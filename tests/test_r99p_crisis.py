@@ -1001,11 +1001,11 @@ def alb_find_pivots_probe(_arr):
 
 def test_r99q14_honesty_veto_accepts_an_honest_flat_edge():
     import os as _os
-        _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-        src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-        assert "_viva_pattern_geometry" in src
-        assert "if _nsl74 == 0 and not _drew74:" in src
-        assert src.count("fig._viva_pattern_geometry = True") >= 2
+    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
+    assert "_viva_pattern_geometry" in src
+    assert "if _nsl74 == 0 and not _drew74:" in src
+    assert src.count("fig._viva_pattern_geometry = True") >= 2
 
 
 def test_r99q14_render_contract_points_are_read_by_the_slope_derive():

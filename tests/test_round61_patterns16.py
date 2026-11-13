@@ -147,14 +147,14 @@ def _w_shape():
 
 def test_double_top_detected():
     from analysis.patterns16 import detect_pivot_patterns
-        from analysis.pattern_law import PATTERN_LAW, pattern_is_live
-        assert detect_pivot_patterns(_frame([100] * 80), 1.0) == []
-        for key in ("DOUBLE_TOP", "DOUBLE_BOTTOM", "HEAD_SHOULDERS",
-                    "INV_HEAD_SHOULDERS", "FLAG_BULL", "FLAG_BEAR",
-                    "PENNANT_BULL", "PENNANT_BEAR"):
-            assert not pattern_is_live(key)
-        live = [k for k in PATTERN_LAW if pattern_is_live(k)]
-        assert len(live) >= 11, live
+    from analysis.pattern_law import PATTERN_LAW, pattern_is_live
+    assert detect_pivot_patterns(_frame([100] * 80), 1.0) == []
+    for key in ("DOUBLE_TOP", "DOUBLE_BOTTOM", "HEAD_SHOULDERS",
+                "INV_HEAD_SHOULDERS", "FLAG_BULL", "FLAG_BEAR",
+                "PENNANT_BULL", "PENNANT_BEAR"):
+        assert not pattern_is_live(key)
+    live = [k for k in PATTERN_LAW if pattern_is_live(k)]
+    assert len(live) >= 11, live
 
 
 def test_double_bottom_detected():

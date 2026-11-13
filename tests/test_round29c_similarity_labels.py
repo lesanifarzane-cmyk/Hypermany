@@ -36,9 +36,9 @@ def _mod():
 
 def test_dominant_edge_pair_is_triangle_not_channel():
     m = _mod()
-        shape = m.classify_shape(_L(slope=0.0021, intercept=100.0),
-                                 _L(slope=0.021, intercept=60.0), 140)
-        assert shape not in {"CHANNEL", "TRIANGLE"}
+    shape = m.classify_shape(_L(slope=0.0021, intercept=100.0),
+                             _L(slope=0.021, intercept=60.0), 140)
+    assert shape not in {"CHANNEL", "TRIANGLE"}
 
 
 def test_similar_slopes_stay_a_channel():

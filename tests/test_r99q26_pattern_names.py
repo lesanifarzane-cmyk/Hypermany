@@ -72,18 +72,18 @@ def test_rising_channel_after_a_pole_is_not_a_flag():
 # ── ② a genuine bull flag still classifies ──────────────────────────────────
 def test_true_bull_flag_still_classifies():
     n = 60
-        rows = []
-        v = 9.0
-        for i in range(n):
-            v *= 1.006 if i < 40 else 0.9993
-            rows.append(v)
-        df = _frame(rows, bar_frac=0.002)
-        up = _L(-0.0012, 11.55, 40, 59)
-        low = _L(-0.0012, 11.35, 40, 59)
-        meta: dict = {}
-        assert classify_pair(pair_metrics(up, low, n, df=df), meta) == "RECTANGLE"
-        assert not any("flag" in str(x).lower() or "pennant" in str(x).lower()
-                       for x in meta.get("why", []))
+    rows = []
+    v = 9.0
+    for i in range(n):
+        v *= 1.006 if i < 40 else 0.9993
+        rows.append(v)
+    df = _frame(rows, bar_frac=0.002)
+    up = _L(-0.0012, 11.55, 40, 59)
+    low = _L(-0.0012, 11.35, 40, 59)
+    meta: dict = {}
+    assert classify_pair(pair_metrics(up, low, n, df=df), meta) == "RECTANGLE"
+    assert not any("flag" in str(x).lower() or "pennant" in str(x).lower()
+                   for x in meta.get("why", []))
 
 
 def test_a_small_pole_is_never_a_flag():

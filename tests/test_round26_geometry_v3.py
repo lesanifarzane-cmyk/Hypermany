@@ -75,14 +75,14 @@ def test_progressive_convergence_is_a_wedge_not_channel():
 
 def test_flat_top_slow_descend_is_never_a_channel():
     upper, lower = _L(0.0, 110.0), _L(-0.06, 100.0)
-        assert classify_shape(upper, lower, 140) == "NONE"
-        upper, lower = _L(0.0, 110.0), _L(-0.01, 100.0)
-        assert classify_shape(upper, lower, 140) == "NONE"
+    assert classify_shape(upper, lower, 140) == "NONE"
+    upper, lower = _L(0.0, 110.0), _L(-0.01, 100.0)
+    assert classify_shape(upper, lower, 140) == "NONE"
 
 
 def test_opposing_drifts_never_converged_is_triangle():
     upper, lower = _L(0.005, 108.0), _L(-0.005, 98.0)
-        assert classify_shape(upper, lower, 140) == "NONE"
+    assert classify_shape(upper, lower, 140) == "NONE"
 
 
 def test_edge_events_carry_approach_role_and_event_id():

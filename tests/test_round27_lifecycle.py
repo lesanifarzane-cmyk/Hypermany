@@ -66,15 +66,15 @@ def test_pattern_id_stable_across_rescans_and_on_every_event():
 
 def test_pattern_id_is_deterministic_geometry_hash():
     m = _mod(); m.lifecycle_reset()
-        from analysis.pattern_engine import fit_edge_line, pattern_id_for
-        from analysis.viva_tlbreak import load_config
-        pattern, _ = _wedge_frames()
-        cfg = load_config(); n = len(pattern) - 1
-        u = fit_edge_line(pattern, "HIGH", cfg, n)
-        lo = fit_edge_line(pattern, "LOW", cfg, n)
-        a = pattern_id_for("WEDGE_FALLING", "4h", u, lo, n, frame=pattern)
-        b = pattern_id_for("WEDGE_FALLING", "4h", u, lo, n + 1, frame=pattern)
-        assert a == b and len(a) < 40
+    from analysis.pattern_engine import fit_edge_line, pattern_id_for
+    from analysis.viva_tlbreak import load_config
+    pattern, _ = _wedge_frames()
+    cfg = load_config(); n = len(pattern) - 1
+    u = fit_edge_line(pattern, "HIGH", cfg, n)
+    lo = fit_edge_line(pattern, "LOW", cfg, n)
+    a = pattern_id_for("WEDGE_FALLING", "4h", u, lo, n, frame=pattern)
+    b = pattern_id_for("WEDGE_FALLING", "4h", u, lo, n + 1, frame=pattern)
+    assert a == b and len(a) < 40
 
 
 def test_dedupe_drops_exact_duplicates_only():
@@ -107,10 +107,10 @@ def test_violation_marks_invalidated_with_reason_and_persists():
 
 def test_expiration_emits_reason_record_survives():
     m = _mod(); m.lifecycle_reset()
-        m.lifecycle_observe("p-age", "EDGE_NEAR", meta={"span": 500})
-        m._lifecycle_scan_tick()
-        assert m.lifecycle_get("p-age")["state"] == "EDGE_NEAR"
-        m.lifecycle_observe("p-quiet", "EDGE_NEAR", meta={"span": 10})
-        m._lifecycle_scan_tick()
-        assert m.lifecycle_get("p-quiet")["state"] == "EDGE_NEAR"
+    m.lifecycle_observe("p-age", "EDGE_NEAR", meta={"span": 500})
+    m._lifecycle_scan_tick()
+    assert m.lifecycle_get("p-age")["state"] == "EDGE_NEAR"
+    m.lifecycle_observe("p-quiet", "EDGE_NEAR", meta={"span": 10})
+    m._lifecycle_scan_tick()
+    assert m.lifecycle_get("p-quiet")["state"] == "EDGE_NEAR"
 

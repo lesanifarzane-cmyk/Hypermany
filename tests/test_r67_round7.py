@@ -402,12 +402,12 @@ def test_pin_carries_the_pattern_contract():
 
 def test_far_edges_are_side_hues_never_blue():
     src = open(os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), "bot", "messages_v7.py"),
-            encoding="utf-8").read()
-        assert "_PATTERN_BLUE if _pblue9" not in src
-        assert "_cTop9 = _cBot9 = _PATTERN_BLUE" not in src
-        assert "far_faint99p" in src and "_head99q15" in src
-        assert '_col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]' in src
+        os.path.abspath(__file__))), "bot", "messages_v7.py"),
+        encoding="utf-8").read()
+    assert "_PATTERN_BLUE if _pblue9" not in src
+    assert "_cTop9 = _cBot9 = _PATTERN_BLUE" not in src
+    assert "far_faint99p" in src and "_head99q15" in src
+    assert '_col8 = CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"]' in src
 
 
 def test_realtime_lane_skips_tickers_with_zero_live_positions(monkeypatch):

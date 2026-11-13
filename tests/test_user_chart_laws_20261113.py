@@ -29,6 +29,10 @@ def test_candidate_cleanup_requires_verified_telegram_receipt_for_resolved_rows(
     source = read("database/candidate_store.py")
     cleanup = source.split("def cleanup_candidates", 1)[1].split("def get_resolved_candidates", 1)[0]
     assert "COALESCE(telegram_purged_at,'')<>''" in cleanup
+    mark = source.split("def mark_candidate_telegram_purged", 1)[1].split("def delete_candidate", 1)[0]
+    delete = source.split("def delete_candidate", 1)[1].split("def _cluster_dupe_rows", 1)[0]
+    assert "if not verified" in mark
+    assert "COALESCE(telegram_purged_at,'')<>''" in delete
     assert "expires_at>?" not in source.split("def _live_candidates_for_symbol_tf", 1)[1].split("def find_similar", 1)[0]
     assert "expires_at>?" not in source.split("def open_chains_for", 1)[1].split("def candidate_status", 1)[0]
 

@@ -33,8 +33,8 @@ def test_spot_candles_are_green_and_red():
 
 def test_the_trendline_is_thinner_and_solid_for_five_bars_past_live():
     assert "_hold = 5" in SPOT
-        assert "linewidth=2.0" in SPOT
-        assert "linestyle=(0, (5, 3))" not in SPOT
+    assert "linewidth=2.0" in SPOT
+    assert "linestyle=(0, (5, 3))" not in SPOT
 
 
 def test_the_logo_is_resampled_high_quality():

@@ -322,8 +322,8 @@ def test_leading_gap_clip_drops_the_sparse_island():
 
 def test_pattern_flat_edge_draws_as_line_not_band():
     src = open("bot/messages_v7.py", encoding="utf-8").read()
-        assert "Flat structural edges remain lines, never substitute zone bands." in src
-        assert "if (len(_lns) == 1 and not _pat.get(\"far_major\")" not in src
+    assert "Flat structural edges remain lines, never substitute zone bands." in src
+    assert "if (len(_lns) == 1 and not _pat.get(\"far_major\")" not in src
 
 
 def test_range_midline_hidden_on_spot():

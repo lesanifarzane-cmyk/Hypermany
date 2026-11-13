@@ -19,10 +19,10 @@ def test_the_spot_canvas_draws_no_zone_boxes():
 
 def test_setup_zones_are_at_most_one_centimetre_wide():
     import bot.messages_v7 as M
-        assert M.ZONE_MAX_WIDTH_FRAC <= 0.14
-        src = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-        assert src.count("_zone_left_edge(") >= 3
-        assert "tool_start = (max(0, int(count) - 1) if _is_spot" in src
+    assert M.ZONE_MAX_WIDTH_FRAC <= 0.14
+    src = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
+    assert src.count("_zone_left_edge(") >= 3
+    assert "tool_start = (max(0, int(count) - 1) if _is_spot" in src
 
 
 def test_spot_still_draws_its_shape_and_trade_box():

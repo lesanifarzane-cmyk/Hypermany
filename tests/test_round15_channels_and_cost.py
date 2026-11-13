@@ -280,9 +280,9 @@ def test_setting_a_link_twice_for_the_same_result_does_not_edit_again():
 
 def test_measure_box_defaults_to_off_for_futures():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                "bot", "messages_v7.py"), encoding="utf-8").read()
-        assert 'os.getenv("CHART_MEASURE_BOX", "off")' in src
-        assert "len(_lns) == 2 and not any(_flat8)" in src
-        assert "_spot8_box = bool(_spot8 and confirmed" in src
-        assert "spot_measured_box" in src
+                            "bot", "messages_v7.py"), encoding="utf-8").read()
+    assert 'os.getenv("CHART_MEASURE_BOX", "off")' in src
+    assert "len(_lns) == 2 and not any(_flat8)" in src
+    assert "_spot8_box = bool(_spot8 and confirmed" in src
+    assert "spot_measured_box" in src
 

@@ -73,23 +73,23 @@ def _capture(monkeypatch, tape, cand):
 
 def test_broken_leg_dashes_through_live(monkeypatch):
     tape = _tape()
-        cand = _cand(tape, variant="ALBROX_ZONE", status="EDUCATIONAL")
-        ibk = len(tape) - 45
-        cand.metadata["render_patterns"] = [{
-            "type": "TRENDLINE",
-            "lines": [{"side": "LOW", "slope": 0.10,
-                       "intercept": float(tape["low"].iloc[20]) - 0.10 * 20,
-                       "log_fit": False, "log_slope": 0.0, "log_intercept": 0.0,
-                       "break_x": ibk, "x0": 20, "x1": len(tape) - 1,
-                       "points": [], "break_ts": str(tape["timestamp"].iloc[ibk])}]}]
-        ax = _capture(monkeypatch, tape, cand)
-        demand = M.CHART_THEME["demand"]
-        solids = [ln for ln in ax.lines if ln.get_color() == demand
-                  and ln.get_linestyle() == "-"
-                  and max(ln.get_xdata()) - min(ln.get_xdata()) > 8]
-        assert solids, "broken structural edge must remain a solid line"
-        right = float(ax.get_xlim()[1])
-        assert max(max(ln.get_xdata()) for ln in solids) >= min(len(tape), right) - 3
+    cand = _cand(tape, variant="ALBROX_ZONE", status="EDUCATIONAL")
+    ibk = len(tape) - 45
+    cand.metadata["render_patterns"] = [{
+        "type": "TRENDLINE",
+        "lines": [{"side": "LOW", "slope": 0.10,
+                   "intercept": float(tape["low"].iloc[20]) - 0.10 * 20,
+                   "log_fit": False, "log_slope": 0.0, "log_intercept": 0.0,
+                   "break_x": ibk, "x0": 20, "x1": len(tape) - 1,
+                   "points": [], "break_ts": str(tape["timestamp"].iloc[ibk])}]}]
+    ax = _capture(monkeypatch, tape, cand)
+    demand = M.CHART_THEME["demand"]
+    solids = [ln for ln in ax.lines if ln.get_color() == demand
+              and ln.get_linestyle() == "-"
+              and max(ln.get_xdata()) - min(ln.get_xdata()) > 8]
+    assert solids, "broken structural edge must remain a solid line"
+    right = float(ax.get_xlim()[1])
+    assert max(max(ln.get_xdata()) for ln in solids) >= min(len(tape), right) - 3
 
 
 def test_zone_lane_gets_both_edges(monkeypatch):
