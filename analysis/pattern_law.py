@@ -102,35 +102,6 @@ PATTERN_LAW: Dict[str, Dict] = {
         "need": {"rel_u": (-0.004, 0.004), "rel_l": (-0.004, 0.004),
                  "parallel": 1.0, "flatband": 0.40},
     },
-    "FLAG_BULL": {
-        "fa": "پرچم صعودی", "family": "flag", "bias": "BULL", "break": "UPPER",
-        "ref": "Bulkowski §Flags (rise then small downward drift)",
-        "rule": "پایهٔ صعودیِ تند (pole) و سپس کانال کوچکِ نزولی/افقی؛ شکست = کلوز "
-                "بالای پرچم. طول پرچم ≤ ۴۰٪ طول پایه.",
-        "need": {"rel_u": (-0.30, 0.02), "rel_l": (-0.30, 0.02),
-                 "parallel": 0.6, "pole": 0.03, "pole_dir": 1, "short": 0.45},
-    },
-    "FLAG_BEAR": {
-        "fa": "پرچم نزولی", "family": "flag", "bias": "BEAR", "break": "LOWER",
-        "ref": "Bulkowski §Flags (decline then small upward drift)",
-        "rule": "پایهٔ نزولیِ تند و سپس کانال کوچکِ صعودی/افقی؛ شکست = کلوز زیر پرچم.",
-        "need": {"rel_u": (-0.02, 0.30), "rel_l": (-0.02, 0.30),
-                 "parallel": 0.6, "pole": 0.03, "pole_dir": -1, "short": 0.45},
-    },
-    "PENNANT_BULL": {
-        "fa": "پرچم سه‌گوش صعودی", "family": "flag", "bias": "BULL", "break": "UPPER",
-        "ref": "Bulkowski §Pennants (flag with converging edges)",
-        "rule": "پایهٔ صعودیِ تند + مثلث کوچکِ همگرا؛ شکست = کلوز بالای رأسِ کوچک.",
-        "need": {"rel_u": (-0.30, 0.30), "rel_l": (-0.30, 0.30),
-                 "conv": (0.20, 0.95), "pole": 0.03, "pole_dir": 1, "short": 0.45},
-    },
-    "PENNANT_BEAR": {
-        "fa": "پرچم سه‌گوش نزولی", "family": "flag", "bias": "BEAR", "break": "LOWER",
-        "ref": "Bulkowski §Pennants",
-        "rule": "پایهٔ نزولیِ تند + مثلث کوچکِ همگرا؛ شکست = کلوز زیر رأسِ کوچک.",
-        "need": {"rel_u": (-0.30, 0.30), "rel_l": (-0.30, 0.30),
-                 "conv": (0.20, 0.95), "pole": 0.03, "pole_dir": -1, "short": 0.45},
-    },
     "BROADENING": {
         "fa": "مگافون گشونده", "family": "diverging", "bias": "NEUTRAL", "break": "ANY",
         "ref": "E&M Ch.7 (broadening formations); Bulkowski §Broadening",
@@ -513,44 +484,23 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
                  "touches_u": m.get("touches_u"), "touches_l": m.get("touches_l"),
                  "entry_side": m.get("entry_side"), "apex": apx})
 
-    # ① FLAG / PENNANT — a flag is a SHORT, TIGHT pause after a genuine
-    # DISPLACEMENT pole, and the pause must lean AGAINST the pole.
-    #
-    # Viva 10-19 («پرچم کانال می‌کشه می‌گه فلگ»): the old gate accepted any
-    # window up to 27 bars whose drifts were merely < +2%, with NO direction
-    # test and NO displacement test — so an ordinary ascending channel that
-    # happened to follow a 3% rise was published as a bull flag. Brooks: a
-    # consolidation that keeps rising WITH the trend is a channel, not a flag;
-    # the flag's pause must slope back against the impulse (or be dead flat).
-    # Three hard conditions now, all recorded in `why`:
-    #   a) the pause is brief  — span <= min(24, max(10, 10% of the window))
-    #   b) the pause is tight  — height <= 35% of the pole
-    #   c) the pause leans    — bull flag needs rl<0 or a dead-flat box;
-    #                           bear flag needs ru>0 or a dead-flat box
+    # A flagpole is context for a Flag-Limit zone only. The consolidation
+    # itself is classified by its actual edges below: Rectangle, Channel,
+    # Triangle or Wedge. It is never a standalone pattern family.
     pole = float(m.get("pole_rel") or 0.0)
     pole_atr = float(m.get("pole_atr") or 0.0)
     pole_min = max(0.03, 1.2 * height_rel)
-    # a pause longer than 24 bars is a consolidation/channel on every TF
-    flag_span_max = 24
-    if abs(pole) >= pole_min and span <= flag_span_max:
+    if abs(pole) >= pole_min and span <= 24:
         short_enough = height_rel <= max(0.02, 0.35 * abs(pole))
-        # the pole must be an actual leg, not a slow grind: its net move has
-        # to exceed the average bar range it travelled over.
         displaced = pole_atr >= 1.0
-        dead_flat = flat_u and flat_l
         if short_enough and displaced:
-            if pole > 0 and (rl < 0 or dead_flat):
-                _why(meta, f"flag: pole {pole:+.2%} up (disp {pole_atr:.1f}), "
-                           f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BULL" if conv <= 0.95 else "FLAG_BULL"
-            if pole < 0 and (ru > 0 or dead_flat):
-                _why(meta, f"flag: pole {pole:+.2%} down (disp {pole_atr:.1f}), "
-                           f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BEAR" if conv <= 0.95 else "FLAG_BEAR"
-            _why(meta, f"pole {pole:+.2%} but the pause runs WITH the trend "
-                       f"(ru {ru:+.2%}, rl {rl:+.2%}) -> channel, not a flag")
-        elif not displaced:
-            _why(meta, f"pole {pole:+.2%} is a grind (disp {pole_atr:.1f}) -> not a flag")
+            meta.update({
+                "flag_limit_candidate": True,
+                "flagpole_bias": "DEMAND" if pole > 0 else "SUPPLY",
+                "flagpole_rel": round(pole, 6),
+                "flagpole_atr": round(pole_atr, 3),
+            })
+            _why(meta, "flagpole retained as Flag-Limit context; shape classified by edges")
 
     # ② BOX / RECTANGLE — both edges horizontal, SAME drift direction (a flat
     # top with a drifting bottom is not a box), and both tested twice
@@ -1503,8 +1453,7 @@ def identity_snapshot(md: dict) -> Dict:
 # context band last (a chart with a wedge AND a range box is a WEDGE chart).
 _LABEL_RANK = ("WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING",
                "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL", "CHANNEL_ASCENDING",
-               "CHANNEL_DESCENDING", "FLAG_BULL", "FLAG_BEAR", "PENNANT_BULL",
-               "PENNANT_BEAR", "BROADENING", "RECTANGLE", "CHANNEL_FLAT",
+               "CHANNEL_DESCENDING", "BROADENING", "RECTANGLE", "CHANNEL_FLAT",
                "TRIANGLE", "TRENDLINE", "RANGE")
 
 
