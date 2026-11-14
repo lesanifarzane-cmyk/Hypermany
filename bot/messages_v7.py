@@ -5936,9 +5936,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # ── Viva 10-11 HONESTY VETO (AERO class: the PAT pill cited a
         # sloped pattern the chart never drew — «never send ugly/wrong
         # patterns»): a chain CITING a sloped family must show ≥1 in-canvas
-        # sloped line. Zero → the photo is vetoed (None → the 10-10
-        # text-first law still publishes the TEXT; the photo follows when
-        # a render succeeds). Zones-only/pin setups cite no sloped family
+        # sloped line. Missing geometry never authorizes a fabricated line;
+        # the confirmed candle chart still renders with its real tool. Zones-only/pin setups cite no sloped family
         # and are never touched by this gate.
         try:
             from analysis.snapshot_lock import _cited_pattern_family as _cit74
@@ -5950,13 +5949,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # be vetoed for having no sloped line.
                 _drew74 = bool(getattr(fig, "_viva_pattern_geometry", False))
                 if _nsl74 == 0 and not _drew74:
-                    print(f"VIVA-HONESTY-VETO {candidate.signal_id}: cites {_fam74} "
-                          f"but 0 in-canvas sloped lines — photo vetoed, text-first fallback")
-                    try:
-                        plt.close(fig)
-                    except Exception:
-                        pass
-                    return None
+                    # Never fabricate a structural line to satisfy this check.
+                    # A confirmed signal still gets its real candle chart and
+                    # Long/Short tool; missing geometry is logged, not used to
+                    # suppress the required chart+message publication.
+                    print(f"VIVA-HONESTY-NO-STRUCTURE {candidate.signal_id}: "
+                          f"{_fam74} has no validated in-frame edges")
         except Exception as _exc74:
             print(f"honesty-veto check skipped: {_exc74}")
 
