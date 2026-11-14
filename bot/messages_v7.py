@@ -4293,13 +4293,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         try:
             _geo39c = (_md65.get("pattern_geo") or {})
             _setup39c = str(getattr(candidate, "setup_code", "") or "").upper()
-            _ctx39c = str(_md65.get("tl_context_tf") or "").lower()
-            _trg39c = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
-            _native39c = (not _ctx39c) or (not _trg39c) or (_ctx39c == _trg39c)
             if (_setup39c in ("TECHCLASSIC", "TLBREAK", "ALBROX")
                     and isinstance(_geo39c, dict) and _geo39c):
                 from analysis.confirm_r62 import project_line_geo as _plg39c
                 _eng39c = []
+                _ts_frame39c = pd.to_datetime(frame["timestamp"]).to_numpy()
                 for _side39c, _key in (("HIGH", "upper"), ("LOW", "lower")):
                     _g39c = _geo39c.get(_key) or {}
                     if not isinstance(_g39c, dict) or not _g39c.get("ts"):
@@ -4309,46 +4307,57 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _pa39c = float(_plg39c(_g39c, _a39c) or 0.0)
                     if not (_p139c > 0 and _pa39c > 0):
                         continue
-                    _eng39c.append({"side": _side39c,
-                                    "log_fit": bool(_g39c.get("log")),
-                                    "points": [{"ts": _a39c, "price": _pa39c},
-                                               {"ts": _ts39c, "price": _p139c}]})
+                    _x039c = float(np.searchsorted(
+                        _ts_frame39c, pd.Timestamp(_a39c).to_datetime64(), side="left"))
+                    _x139c = float(np.searchsorted(
+                        _ts_frame39c, pd.Timestamp(_ts39c).to_datetime64(), side="left"))
+                    if _x139c <= _x039c or _x039c < 0 or _x139c > float(count):
+                        continue
+                    _log39c = bool(_g39c.get("log"))
+                    if _log39c:
+                        _y039c, _y139c = math.log10(_pa39c), math.log10(_p139c)
+                    else:
+                        _y039c, _y139c = _pa39c, _p139c
+                    _slope39c = (_y139c - _y039c) / (_x139c - _x039c)
+                    _intercept39c = _y039c - _slope39c * _x039c
+                    _eng39c.append({
+                        "side": _side39c, "slope": _slope39c,
+                        "intercept": _intercept39c, "log_fit": _log39c,
+                        "log_slope": _slope39c if _log39c else None,
+                        "log_intercept": _intercept39c if _log39c else None,
+                        "x0": _x039c, "x1": _x139c,
+                        "points": [{"ts": _a39c, "price": _pa39c},
+                                   {"ts": _ts39c, "price": _p139c}],
+                    })
                 if _eng39c:
-                    # the engine's OWN label first: `pattern_type` is rewritten
-                    # by the naming layer, and a renamed FLAG would make the
-                    # painter treat a validated channel as a mini-flag (skipped).
-                    # NEVER `pattern_type`: the chart refit rewrites it, so it
-                    # carries the shape the refit guessed, not the one the
-                    # engine validated.
-                    # The LABEL is the law's verdict on the ENGINE'S OWN two
-                    # lines (never a stale name the refit left in metadata):
-                    # the same two lines the engine traded, named by the same
-                    # classifier every other lane uses.
-                    _ptype39c = "TRENDLINE"
-                    try:
-                        if len(_eng39c) >= 2:
-                            import types as _t39
-                            def _shim39(_ln):
-                                _p0, _p1 = _ln["points"][0], _ln["points"][-1]
-                                _x0 = float(np.searchsorted(
-                                    pd.to_datetime(frame["timestamp"]).to_numpy(),
-                                    pd.Timestamp(str(_p0["ts"])).to_datetime64(), side="left"))
-                                _x1 = float(np.searchsorted(
-                                    pd.to_datetime(frame["timestamp"]).to_numpy(),
-                                    pd.Timestamp(str(_p1["ts"])).to_datetime64(), side="left"))
-                                _sl = ((float(_p1["price"]) - float(_p0["price"])) /
-                                       (_x1 - _x0)) if abs(_x1 - _x0) > 1e-9 else 0.0
-                                return _t39.SimpleNamespace(
-                                    slope=_sl, first_index=_x0, last_index=_x1,
-                                    price_at=lambda X, _a=_p0, _s=_sl, _x=_x0:
-                                        float(_a["price"]) + _s * (float(X) - _x))
-                            from analysis.pattern_engine import classify_shape as _cs39
-                            _slug39 = str(_cs39(_shim39(_eng39c[0]), _shim39(_eng39c[1]),
-                                                len(frame) - 1, df=frame) or "")
-                            if _slug39 and _slug39.upper() not in ("NONE", "TRENDLINE"):
-                                _ptype39c = _slug39
-                    except Exception as _n39:
-                        _ptype39c = "TRENDLINE"
+                    # Pattern family comes from the immutable engine snapshot;
+                    # renderer-side shape classification is forbidden.
+                    _ptype39c = str(_md65.get("pattern_type") or
+                                    _md65.get("pattern_family") or "TRENDLINE").upper()
+                    _slopes39c = [float(_line.get("slope") or 0.0) for _line in _eng39c]
+                    _center39c = sum(_slopes39c) / max(1, len(_slopes39c))
+                    if _ptype39c in ("RANGE", "RECTANGLE_BULL", "RECTANGLE_BEAR"):
+                        _ptype39c = "RECTANGLE"
+                    elif _ptype39c == "CHANNEL_FLAT":
+                        _ptype39c = "CHANNEL_HORIZONTAL"
+                    elif _ptype39c in ("CHANNEL",):
+                        _ptype39c = ("CHANNEL_ASCENDING" if _center39c > 0.004 else
+                                     "CHANNEL_DESCENDING" if _center39c < -0.004 else
+                                     "CHANNEL_HORIZONTAL")
+                    elif _ptype39c in ("TRENDLINE", "HORIZONTAL_SR"):
+                        _ptype39c = ("TRENDLINE_ASCENDING" if _center39c > 0.004 else
+                                     "TRENDLINE_DESCENDING" if _center39c < -0.004 else
+                                     "TRENDLINE_HORIZONTAL")
+                    elif _ptype39c == "BROADENING":
+                        _ptype39c = ("WEDGE_EXPANDING_ASC" if _center39c >= 0 else
+                                     "WEDGE_EXPANDING_DESC")
+                    elif _ptype39c == "TRIANGLE":
+                        _ptype39c = "TRIANGLE_SYMMETRICAL" if len(_eng39c) >= 2 else "NONE"
+                    if len(_eng39c) == 1 and _ptype39c not in {
+                            "TRENDLINE_ASCENDING", "TRENDLINE_DESCENDING", "TRENDLINE_HORIZONTAL"}:
+                        _ptype39c = ("TRENDLINE_ASCENDING" if _center39c > 0.004 else
+                                     "TRENDLINE_DESCENDING" if _center39c < -0.004 else
+                                     "TRENDLINE_HORIZONTAL")
                     _draw_pats = ([{"type": _ptype39c, "lines": _eng39c,
                                     "engine_geometry": True}]
                                   if len(_eng39c) >= 2 else
