@@ -4644,62 +4644,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _atr9 = float((frame["high"] - frame["low"]).tail(14).mean())
             # All structural sides keep their semantic red/green hue. Distance
             # from live price never changes line color, opacity or thickness.
-            # ── R99q15 APEX-CLIP LAW (his 10-16, verbatim: «هنوز یک خط بی‌سر و
-            # ته می‌کشه»). His UNI 30M TECHCLASSIC: both falling-wedge edges ran
-            # PAST their own intersection into the empty margin as two dashes
-            # that crossed in mid-air — a line with no head and no tail, and a
-            # red dash pointing DOWN under a LONG signal. A pattern ENDS where
-            # its two edges meet: every converging pair is solved for its apex
-            # (bisection on the y-gap) and each edge is clipped there; when the
-            # apex is at/before the live bar no dashed tail is painted at all.
-            _apex99q15 = None
-            try:
-                if len(_lns) >= 2:
-                    def _yy99(q, xx):
-                        try:
-                            return float(_line_y_cal(q, xx))
-                        except Exception:
-                            return float(q["slope"]) * xx + float(q["intercept"])
-                    _best99 = None
-                    for _i9 in range(len(_lns)):
-                        for _j9 in range(_i9 + 1, len(_lns)):
-                            _a99, _b99 = _lns[_i9], _lns[_j9]
-                            if abs(float(_a99["slope"]) - float(_b99["slope"])) <= 1e-12:
-                                continue
-                            # R99q15: the search starts at the canvas head, not
-                            # at the live bar — his UNI chart's apex sat LEFT of
-                            # the live candle (the pair had already converged),
-                            # so a [count-2 …] window found no crossing at all.
-                            _lo99, _hi99 = 0.0, float(count + future)
-                            _glo99 = _yy99(_a99, _lo99) - _yy99(_b99, _lo99)
-                            _ghi99 = _yy99(_a99, _hi99) - _yy99(_b99, _hi99)
-                            if _glo99 == 0.0:
-                                _xr99 = _lo99
-                            elif _glo99 * _ghi99 > 0:
-                                continue           # never meet inside the span
-                            else:
-                                for _k9 in range(48):
-                                    _md99 = 0.5 * (_lo99 + _hi99)
-                                    _gm99 = _yy99(_a99, _md99) - _yy99(_b99, _md99)
-                                    if _gm99 * _glo99 > 0:
-                                        _lo99 = _md99
-                                    else:
-                                        _hi99 = _md99
-                                _xr99 = 0.5 * (_lo99 + _hi99)
-                            if _best99 is None or _xr99 < _best99:
-                                _best99 = _xr99
-                    _apex99q15 = _best99
-            except Exception:
-                _apex99q15 = None
-            try:
-                if os.getenv("VIVA_Q15_DEBUG"):
-                    print(f"[q15] nlns={len(_lns)} apex={_apex99q15} "
-                          f"count={count} future={future} "
-                          f"slopes={[round(float(q['slope']), 6) for q in _lns]}")
-            except Exception:
-                pass
+            # Active pattern geometry is expected to have its apex beyond
+            # the five-candle projection window; the engine rejects near-apex
+            # candidates. The renderer therefore does not solve/refit apexes.
             _flat8 = []
-            _brk8 = []
             for _ln in _lns:
                 _sl, _ic = float(_ln["slope"]), float(_ln["intercept"])
                 # Steep-slope guard: allow rescaled multi-TF trendlines up to 2.5 ATR/bar
@@ -4729,7 +4677,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # so the shape reads as a shape, CryptoCove-style.
                 if (len(_lns) == 1 and not _pat.get("far_major") and _atr9 > 0
                         and abs(_sl) * max(1.0, count - _xa) < 0.5 * _atr9):
-                    _flat_end8 = min(float(count) + 5.0, float(_xe))
+                    _flat_end8 = float(count) + 5.0
                     _flat_y0 = _line_y_cal(_ln, _xa)
                     _flat_y1 = _line_y_cal(_ln, _flat_end8)
                     ax.plot([_xa, _flat_end8], [_flat_y0, _flat_y1],
@@ -4740,51 +4688,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     except Exception:
                         pass
                     _flat8.append(True)
-                    _brk8.append(False)
                     continue
                 _flat8.append(False)
-                # a BROKEN leg-trend paints only UP TO its break bar (his
-                # AAVE blue ends where price crossed it); a live trend runs
-                # solid to LIVE and dashed to the canvas edge.
-                # the break bar is anchored by TIME when known (a bare index
-                # would land on the wrong candle after a TF step-up)
-                if _ln.get("break_ts"):
-                    _bx8 = _anchored_x(_ln.get("break_ts"), 0.0) or None
-                elif _ln.get("break_x") is not None and _tfscale != 1.0:
-                    _bx8 = float(_ln.get("break_x")) * _tfscale
-                else:
-                    _bx8 = _ln.get("break_x")
-                # r59.2 SMART-BREAK FALLBACK: if no stored break but the tape
-                # has CLOSED beyond this line for ≥3 bars by ≥0.8×ATR, the
-                # break is a FACT — end the solid leg at the crossing bar and
-                # continue faint-dotted («بعضی ترندها نباید اکستند بشه»).
-                if _bx8 is None and _atr9 > 0:
-                    try:
-                        _ys = np.array([_line_y_cal(_ln, int(k))
-                                        for k in range(max(0, count - 8), count + 1)])
-                        _cl = frame["close"].iloc[max(0, count - 8):count + 1].to_numpy(float)
-                        _op = frame["open"].iloc[max(0, count - 8):count + 1].to_numpy(float)
-                        _beyond = (_cl > _ys + 0.8 * _atr9) | (_cl < _ys - 0.8 * _atr9)
-                        if _beyond.size >= 4 and _beyond[-3:].all():
-                            _k = int(np.argmax(_beyond))
-                            _bx8 = max(0.0, count - 8.0 + _k)
-                            _ln["_xbreak_est"] = True
-                    except Exception:
-                        pass
-                _brk8.append(_bx8 is not None)
-                # r59.2 (PENGU 15m: the green trend ended MID-AIR — stored x1
-                # is a detection-window artifact). A line price hasn't broken
-                # runs to the LIVE bar, never to a stale stored end.
-                # ── R99q36c (his 10-20, verbatim: «ترندهای پترن‌ها هم بالا هم
-                # پایین و ترندلاین‌ها رو گفتم تا اندازه ۵ کندل بعد از کندل لایو
-                # بصورت خط ممتد و کامل رسم بکن و بعدش نقطه چین بشه»). The solid
-                # edge used to stop exactly ON the live candle and switch to a
-                # dash there — so the actionable five bars ahead of the live bar
-                # (where the break happens) were drawn as a guess. The solid run
-                # now continues five bars PAST live and only then goes dashed.
-                # Every validated structural edge remains continuous through
-                # five candles beyond the current live candle. No evidence-age
-                # clamp, dashed tail, or break-point truncation may alter it.
+                # Break state is evaluated by the lifecycle engine; it never
+                # changes the immutable structural line geometry on the chart.
                 _xend8 = float(count) + 5.0
                 # Structural line identity has one uniform visual weight
                 # across every family and setup; no child/far per-line thinning.
