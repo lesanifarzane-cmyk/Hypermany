@@ -354,28 +354,24 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                     x_start = min(x_pts)
                 else:
                     continue
-            elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                # Legacy metadata without fit keys: fit in log10 space.
-                log_ys = np.log10(np.clip(y_pts, 1e-12, None))
-                slope_l, ic_l = np.polyfit(x_pts, log_ys, 1)
-                slope_l, ic_l = float(slope_l), float(ic_l)
-                x_start = max(0, min(x_pts))
+            else:
+                # No validated engine fit means no structural line. Do not
+                # invent a replacement from rendered pivots.
+                continue
             if slope_l is None or x_start is None:
                 continue
-            # R99q28 (his 10-19: «ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا
-            # ادامه به اندازه ۵ کندل بعد از کندل لایو خط کامل باشه اگر نیاز بود
-            # بعدش خط چین بشه»): thinner stroke, and the line stays SOLID for
-            # five bars past the live candle — only then does it break up.
+            # All structural edges use the same solid stroke, semantic side
+            # colors, and stop exactly five candles beyond the live candle.
             _hold = 5
+            _side = str(line_info.get("side") or "").upper()
+            _line_color = "#E53935" if _side in ("HIGH", "UPPER") else (
+                "#2EAD62" if _side in ("LOW", "LOWER") else None)
+            if _line_color is None:
+                continue
             xs_solid = np.linspace(x_start, n - 1 + _hold, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
-            ax.plot(xs_solid, ys_solid, color='#1F2328', linewidth=1.5, zorder=5)
-
-            if (n - 1 + _hold) < (n + future - 4):
-                xs_proj = np.linspace(n - 1 + _hold, n + future - 4, 40)
-                ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
-                ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
-                        linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
+            ax.plot(xs_solid, ys_solid, color=_line_color, linewidth=1.5,
+                    linestyle="-", alpha=0.95, zorder=5)
 
             # Preserve the existing pivot-touch markers. The geometry fix above
             # changes only the off-frame line origin; it must not restyle the chart.

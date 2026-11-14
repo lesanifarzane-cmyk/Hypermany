@@ -2355,30 +2355,18 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
-    """R99q20 RAILWAY LEVER — 8-bit palette encode (his 10-16 ask: «روشی به
-    ذهنت نرسید که مصرف ریلوی پایین‌تر بیاد اما کیفیت بالاتر بره»). Measured on
-    the current canvases: LIT 1h 579 KB → 174 KB, ZEC 3d spot 197 KB → 52 KB —
-    a ~70 % byte cut with a mean |ΔL| of 0.33/255 (text and lines stay crisp,
-    p99 6/255 only on anti-aliased edges). Same pixels, ~1/3 the upload. Set
-    Lossless RGB/RGBA PNG is the default. Palette quantization is opt-in only
-    (VIVA_PNG_PALETTE=1) because it alters anti-aliased chart pixels.
-    """
+    """Preserve full RGB/RGBA chart fidelity; palette quantization is forbidden."""
     try:
-        if str(os.getenv("VIVA_PNG_PALETTE", "0") or "0").strip().lower() \
-                in ("0", "false", "no", "off"):
-            return png_bytes
         import io as _io
         from PIL import Image as _Im
-        _im = _Im.open(_io.BytesIO(png_bytes)).convert("RGB")
-        _cols = int(os.getenv("VIVA_PNG_PALETTE_COLORS", "256") or 256)
+        _im = _Im.open(_io.BytesIO(png_bytes))
+        if _im.mode not in ("RGB", "RGBA"):
+            _im = _im.convert("RGBA" if "A" in _im.getbands() else "RGB")
         _out = _io.BytesIO()
-        _im.convert("P", palette=_Im.ADAPTIVE, colors=_cols).save(
-            _out, "PNG", optimize=True)
-        _new = _out.getvalue()
-        return _new if len(_new) < len(png_bytes) else png_bytes
+        _im.save(_out, "PNG", optimize=False)
+        return _out.getvalue()
     except Exception:
         return png_bytes
-
 
 def _chart_cache_get(key: tuple):
     return _CHART_CACHE.get(key)

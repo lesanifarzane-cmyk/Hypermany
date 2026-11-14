@@ -381,61 +381,10 @@ def touch_reactions(df: pd.DataFrame, line, side: str, n: int, atr: float) -> Di
 
 
 def fit_edge_line(df: pd.DataFrame, side: str, cfg, n: int):
-    """Validated edge line with ONE-outlier tolerance (Edwards & Magee / Brooks):
-    a spike that pierced the line and came back (failed break, H&S head, wick
-    noise) must NOT invalidate an otherwise 3-touch line — it is REACTION data.
-    Strict guard: the dropped pivot must lie at least 0.5 ATR OUTSIDE the fitted
-    line, and the newest pivot must remain a touch (recency). Falls back to the
-    plain validator; never loosens it for the other setups."""
+    """Return only the primary validated pivot fit; never synthesize a fallback."""
     side = "HIGH" if str(side).upper() in ("HIGH", "UPPER") else "LOW"
     from analysis.viva_tlbreak import fit_validated_line
-    line = fit_validated_line(df, side, cfg)
-    if line is not None:
-        return line
-    try:
-        import numpy as _np
-        from analysis.viva_tlbreak import pivots as _piv, ValidatedLine
-        highs, lows = _piv(df, cfg.pivot_left, cfg.pivot_right)
-        pts = highs if side == "HIGH" else lows
-        if len(pts) < cfg.min_touches + 1:
-            return None
-        atr = float((df["high"] - df["low"]).tail(14).mean())
-        if atr <= 0:
-            return None
-        recent = pts[-6:]
-        if int(recent[-1]["index"]) > n or n - int(recent[-1]["index"]) > max(40, int(0.75 * n)):
-            return None  # newest pivot must be recent — no archaeology
-        # r40: the «recent» bound above is 0.75·n (min 40) now — the old
-        # 0.30·n (~50 candles on a 164-bar window) killed valid ranges whose
-        # newest test was older than 50 bars (Viva 09-26 law ②).
-        best = None
-        for drop in range(len(recent) - 1):
-            chosen = tuple(p for i, p in enumerate(recent) if i != drop)
-            if len(chosen) < cfg.min_touches:
-                continue
-            xs = _np.asarray([float(p["index"]) for p in chosen])
-            ys = _np.asarray([float(p["price"]) for p in chosen])
-            if xs[-1] - xs[0] < cfg.pivot_left * 3:
-                continue
-            slope, intercept = _np.polyfit(xs, ys, 1)
-            resid = float(_np.max(_np.abs(ys - (slope * xs + intercept))) / atr)
-            if resid > cfg.max_fit_residual_atr:
-                continue
-            out = recent[drop]
-            lvl = slope * float(out["index"]) + intercept
-            pierced = (float(out["price"]) > lvl + 0.5 * atr) if side == "HIGH" \
-                else (float(out["price"]) < lvl - 0.5 * atr)
-            if not pierced:
-                continue
-            cand = ValidatedLine(side=side, slope=float(slope), intercept=float(intercept),
-                                 touch_count=len(chosen), fit_residual_atr=resid,
-                                 first_index=int(xs[0]), last_index=int(xs[-1]), points=chosen)
-            if best is None or cand.touch_count > best.touch_count:
-                best = cand
-        return best
-    except Exception:
-        return None
-
+    return fit_validated_line(df, side, cfg)
 
 def _structural_refine(df: pd.DataFrame, line, side: str, n: int,
                        height: float, pattern: str, direction: str = ""):
