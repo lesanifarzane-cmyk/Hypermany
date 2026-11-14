@@ -401,6 +401,20 @@ def _structural_refine_retired(df: pd.DataFrame, line, side: str, n: int,
     return pattern, ""
 
 
+# ── V3 §27/§28: stable pattern identity + lifecycle registry ──────────────
+# §28: every pattern has a stable pattern_id and an explicit lifecycle;
+# terminal states are NEVER deleted — they stay queryable with their reason.
+_LIFECYCLE: Dict[str, Dict] = {}
+_LIFECYCLE_LOCK = threading.Lock()
+_LIFECYCLE_SCAN_SEQ = {"n": 0}
+_LIFECYCLE_STATE_OF_EVENT = {
+    "EDGE_NEAR": "EDGE_NEAR", "BREAK_READY": "BREAK_READY",
+    "BREAK_CLOSED": "BREAK_CLOSED", "REJECTION_FADE": "RETEST",
+}
+_LIFECYCLE_MAX_SPAN = 400        # expiration reason: excessive age (bars)
+_LIFECYCLE_QUIET_SCANS = 60      # expiration reason: no recent touch/scans
+
+
 def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
     """§28 stable id: deterministic hash of kind + both fitted lines + span.
     Same geometry → same id across rescans; a materially refitted line is a

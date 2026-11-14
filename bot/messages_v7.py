@@ -1209,6 +1209,17 @@ def send_photo(
     return mid
 
 
+_TF_PATTERN_CACHE: Dict[Tuple[str, str, str], list] = {}
+
+# User-approved candle-count source shared by chart rendering and monitor fetches.
+from analysis.candle_counts import CANDLE_COUNTS as _R64_CANDLE_COUNTS
+try:
+    from analysis.candle_counts import RENDER_COUNTS as _R65_RENDER_COUNTS
+except Exception:  # pragma: no cover - defensive
+    _R65_RENDER_COUNTS = dict(_R64_CANDLE_COUNTS)
+_CHART_CANDLE_COUNTS = dict(_R65_RENDER_COUNTS)
+
+
 def _chart_fetch_size(tf: str) -> int:
     """Bars to FETCH so a chart of `tf` can actually render its dictated
     count (monitor/update paths used a blind 180 — 1w/3d spot chains then
