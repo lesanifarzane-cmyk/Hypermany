@@ -2828,7 +2828,8 @@ def monitor_candidates() -> Dict[str, int]:
             try:
                 _md51 = candidate.metadata if isinstance(candidate.metadata, dict) else {}
                 _now51 = time.time()
-                if _now51 - float(_md51.get("break_bypass_at") or 0) > 600:
+                if (_now51 - float(_md51.get("break_bypass_at") or 0) > 600
+                        and _now51 >= float(_md51.get("break_bypass_retry_after") or 0)):
                     _edge51 = _structural_break_edge(candidate)
                     _px51 = float(current_price)
                     _atr51 = float(_md51.get("atr") or 0) or abs(_px51) * 0.01
@@ -2839,17 +2840,31 @@ def monitor_candidates() -> Dict[str, int]:
                         if _beyond51:
                             _tf51 = str(_md51.get("confirm_tf")
                                         or candidate.trigger_timeframe or "15m")
-                            _live51 = get_klines(candidate.symbol, _tf51, 140,
-                                                 closed_only=False, use_cache=False)
+                            try:
+                                _live51 = get_klines(candidate.symbol, _tf51, 140,
+                                                     closed_only=False, use_cache=False)
+                            except Exception as _break_fetch_exc:
+                                _live51 = None
+                                print(f"r51 break-bypass fetch {candidate.symbol}: {_break_fetch_exc}")
                             if _live51 is not None and len(_live51) >= 20:
                                 market_data = (_live51, _live51.iloc[:-1].reset_index(drop=True),
                                                float(_live51["close"].iloc[-1]))
                                 live, closed, current_price = market_data
                                 have_frames = True
                                 _md51["break_bypass_at"] = _now51
+                                _md51.pop("break_bypass_retry_after", None)
                                 candidate.metadata = _md51
                                 stats["break_bypass"] = stats.get("break_bypass", 0) + 1
+                            else:
+                                _md51["break_bypass_retry_after"] = _now51 + 30
+                                candidate.metadata = _md51
+                                update_candidate(candidate)
             except Exception as _bp51_exc:
+                try:
+                    candidate.metadata["break_bypass_retry_after"] = time.time() + 30
+                    update_candidate(candidate)
+                except Exception:
+                    pass
                 print(f"r51 break-bypass {candidate.symbol}: {_bp51_exc}")
         try:
             if candidate.setup_code == "PINVAL":
