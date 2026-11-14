@@ -5304,8 +5304,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # The geometry itself (lines + pivots) still draws; the words live
             # in the Telegram text, not over the chart.
 
-        # TLBREAK: draw the dynamic channel/trendline + parallel bound with
-        # thin solid lines (Viva's chart style) using pivot timestamps.
+        # TLBREAK uses the two frozen, pivot-backed edges supplied by its
+        # engine. Draw both as uniform solid red/green structures through +5
+        # live candles; never add a dashed projection or refit the anchors.
         md = candidate.metadata or {}
         if md.get("tl_a_ts") and md.get("tl_b_ts"):
             try:
@@ -5314,43 +5315,20 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 xb = float(np.searchsorted(idx, pd.Timestamp(str(md["tl_b_ts"]))))
                 xanc = float(np.searchsorted(idx, pd.Timestamp(str(md.get("tl_anchor_ts") or md["tl_b_ts"]))))
                 pa, pb = float(md["tl_a_price"]), float(md["tl_b_price"])
-                if xb > xa:
+                p_anc = float(md.get("tl_anchor_price") or 0.0)
+                if xb > xa and p_anc > 0:
                     slope = (pb - pa) / (xb - xa)
-                    x_end = count + future - 0.5
-                    # Solid structural edges stay visually dominant; the
-                    # projected/dashed tails remain deliberately light and
-                    # thin (especially on TLBREAK) so they read as extensions.
-                    _tl_target = str(getattr(candidate, "setup_code", "") or "").upper() \
-                        in {"TLBREAK", "TECHCLASSIC"}
-                    _xlv9 = min(float(count), x_end)
-                    ax.plot([xa, _xlv9], [pa, pa + slope * (_xlv9 - xa)],
-                            color=CHART_THEME["trend"],
-                            linewidth=2.45 if _tl_target else 1.65,
-                            alpha=0.98 if _tl_target else 0.92, zorder=8,
-                            solid_capstyle="round", antialiased=True)
-                    if count < x_end - 0.6:
-                        ax.plot([_xlv9, x_end],
-                                [pa + slope * (_xlv9 - xa), pa + slope * (x_end - xa)],
-                                color=CHART_THEME["trend"],
-                                linewidth=0.82 if _tl_target else 1.15,
-                                alpha=0.38 if _tl_target else 0.7,
-                                zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
-                                antialiased=True)
-                    p_anc = float(md["tl_anchor_price"])
-                    _xla9 = min(float(count), max(xanc, x_end))
-                    ax.plot([xanc, _xla9], [p_anc, p_anc + slope * (_xla9 - xanc)],
-                            color=CHART_THEME["trend"],
-                            linewidth=2.0 if _tl_target else 1.35,
-                            alpha=0.86 if _tl_target else 0.75, zorder=8,
-                            solid_capstyle="round", antialiased=True)
-                    if _xla9 < x_end - 0.6:
-                        ax.plot([_xla9, x_end],
-                                [p_anc + slope * (_xla9 - xanc), p_anc + slope * (x_end - xanc)],
-                                color=CHART_THEME["trend"],
-                                linewidth=0.72 if _tl_target else 1.0,
-                                alpha=0.32 if _tl_target else 0.55,
-                                zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
-                                antialiased=True)
+                    x_end = min(float(count) + 5.0, float(count + future - 0.5))
+                    y_a_live = pa + slope * (float(count) - xa)
+                    y_b_live = p_anc + slope * (float(count) - xanc)
+                    col_a, col_b = (("#E53935", "#2EAD62") if y_a_live >= y_b_live
+                                    else ("#2EAD62", "#E53935"))
+                    ax.plot([xa, x_end], [pa, pa + slope * (x_end - xa)],
+                            color=col_a, linewidth=1.5, alpha=0.95, zorder=8,
+                            linestyle="-", solid_capstyle="round", antialiased=True)
+                    ax.plot([xanc, x_end], [p_anc, p_anc + slope * (x_end - xanc)],
+                            color=col_b, linewidth=1.5, alpha=0.95, zorder=8,
+                            linestyle="-", solid_capstyle="round", antialiased=True)
                     stage = md.get("tl_stage", "")
                     pattern_en = (md.get("tl_pattern") or "CHANNEL").upper()
                     if "TECHCLASSIC" in pattern_en:
