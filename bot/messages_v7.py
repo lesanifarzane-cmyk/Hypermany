@@ -3020,16 +3020,8 @@ def _last_resort_edges(frame, use_log: bool,
                     "points": _pts,
                     }
 
-        if need_upper:
-            up = _fvl61(f, "HIGH", cfg)
-            if up is not None:
-                out.append({"type": "TRENDLINE", "lines": [_g(up, "HIGH")],
-                            "fallback61": True})
-        if need_lower:
-            lo = _fvl61(f, "LOW", cfg)
-            if lo is not None:
-                out.append({"type": "TRENDLINE", "lines": [_g(lo, "LOW")],
-                            "fallback61": True})
+        # Missing engine geometry is not repaired by fitting the chart frame.
+        # The immutable engine snapshot is the sole source of structural lines.
     except Exception as exc:
         print(f"r61.3-R62 both-edges fallback warning: {exc}")
     return out
@@ -4432,67 +4424,28 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             except Exception as _e_smp:
                 print(f"spot macro pattern engine warning: {_e_smp}")
 
-        if not _draw_pats:
-            try:
-                from analysis.render_kit import detect_patterns as _dp_live
-                _draw_pats = _dp_live(frame, direction=getattr(candidate, "direction", ""))
-            except Exception as _e_live:
-                pass
+        # A two-edge pattern is valid only when BOTH engine-supplied sides
+        # exist. Never fit a missing side from the chart frame.
+        _two_line_types = {
+            "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL",
+            "WEDGE_RISING", "WEDGE_FALLING", "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC",
+            "CHANNEL_ASCENDING", "CHANNEL_DESCENDING", "CHANNEL_HORIZONTAL", "RECTANGLE",
+        }
+        _validated_draw_pats = []
+        for _pat_item in _draw_pats or []:
+            _ptype = str(_pat_item.get("type") or "").upper()
+            if _ptype in _two_line_types:
+                _existing_lines = _pat_item.get("lines") or []
+                _sides = {("HIGH" if str(line.get("side") or "").upper() in ("HIGH", "UPPER")
+                           else "LOW" if str(line.get("side") or "").upper() in ("LOW", "LOWER")
+                           else str(line.get("side") or "").upper())
+                          for line in _existing_lines}
+                if "HIGH" not in _sides or "LOW" not in _sides:
+                    continue
+            _validated_draw_pats.append(_pat_item)
+        _draw_pats = _validated_draw_pats
 
-        # Viva Both-Edges Integrity Law: Patterns (Triangles, Wedges, Channels) MUST paint BOTH upper and lower trendlines!
-        try:
-            _two_line_types = {"TRIANGLE", "TRIANGLE_SYMMETRICAL", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
-                               "WEDGE_RISING", "WEDGE_FALLING", "CHANNEL", "CHANNEL_ASCENDING", "CHANNEL_DESCENDING"}
-            for _pat_item in _draw_pats or []:
-                _ptype = str(_pat_item.get("type") or "").upper()
-                if any(t in _ptype for t in _two_line_types):
-                    _existing_lines = _pat_item.get("lines") or []
-                    _sides = {("HIGH" if str(l.get("side") or "").upper() in ("HIGH", "UPPER")
-                               else ("LOW" if str(l.get("side") or "").upper() in ("LOW", "LOWER")
-                                     else str(l.get("side") or "").upper()))
-                              for l in _existing_lines}
-                    if "HIGH" not in _sides or "LOW" not in _sides:
-                        # Missing one of the edges: fit the complementary edge from frame pivots
-                        from analysis.viva_tlbreak import fit_validated_line, load_config
-                        _mcfg = load_config()
-                        def _as_render_line(_ln, _frame):
-                            # R99q9: the RENDER contract speaks {"ts","price"}
-                            # in points (pivots speak {"timestamp"}); a line
-                            # appended raw used to reach the painter with
-                            # ts=None → «Unknown datetime string format: None»
-                            # → the whole chart died (webapp demo 404).
-                            _d = (_ln.to_dict() if hasattr(_ln, "to_dict")
-                                  else dict(vars(_ln)))
-                            _pts = []
-                            for _p in (_d.get("points") or []):
-                                if not isinstance(_p, dict):
-                                    continue
-                                _ts = _p.get("ts") or _p.get("timestamp")
-                                _pr = _p.get("price")
-                                if _ts is None and _p.get("index") is not None:
-                                    _ix = int(_p.get("index") or 0)
-                                    if 0 <= _ix < len(_frame.index):
-                                        _ts = _frame.index[_ix]
-                                if _ts is not None and _pr is not None:
-                                    _pts.append({"ts": str(_ts), "price": float(_pr)})
-                            if _pts:
-                                _d["points"] = _pts
-                            _d["slope"] = float(_ln.slope)
-                            _d["intercept"] = float(_ln.intercept)
-                            return _d
-                        if "HIGH" not in _sides:
-                            _up_line = fit_validated_line(frame, "HIGH", _mcfg)
-                            if _up_line is not None:
-                                _existing_lines.append(_as_render_line(_up_line, frame))
-                        if "LOW" not in _sides:
-                            _lo_line = fit_validated_line(frame, "LOW", _mcfg)
-                            if _lo_line is not None:
-                                _existing_lines.append(_as_render_line(_lo_line, frame))
-                        _pat_item["lines"] = _existing_lines
-        except Exception as _e_both:
-            print(f"Both edges guarantee error: {_e_both}")
-
-        # R66 DEDUPLICATION OF OVERLAPPING TRENDLINES (Viva 10-03: «حذف ترندلاین‌های
+        # R66 DEDUPLICATION OF OVERLAPPING TRENDLINES        # R66 DEDUPLICATION OF OVERLAPPING TRENDLINES (Viva 10-03: «حذف ترندلاین‌های
         # همپوشان تکراری»): if two trendlines on the same side (HIGH/LOW) are nearly
         # identical across the visible window (|y1 - y2| <= 0.40 * ATR everywhere),
         # keep only the primary one and drop the overlapping duplicate.
@@ -4588,75 +4541,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     continue
             except Exception:
                 pass
-            if _pat.get("type") == "RANGE":
-                # anchored to its oldest tested pivot when it carries a time
-                _range_start = _zone_left_edge(
-                    zone_end, int(_anchored_x(_pat.get("ts0"), zone_start)))
-                _atrR9 = float((frame["high"] - frame["low"]).tail(14).mean())
-                _clR9 = float(frame["close"].iloc[-1])
-                _r_height = float(_pat["hi"]) - float(_pat["lo"])
-                # Viva Law: Do NOT draw massive HTF/weekly range boxes that drown the trigger timeframe!
-                if _atrR9 > 0 and _r_height > 2.5 * _atrR9:
-                    continue
-                if _atrR9 > 0 and (_clR9 > float(_pat["hi"]) + 1.2 * _atrR9 or _clR9 < float(_pat["lo"]) - 1.2 * _atrR9):
-                    continue  # Retired range: price has completely moved past this structure
-                # r59: NEAR-price range = «بالا قرمز، پایین سبز» (top edge
-                # red, bottom edge green); a FAR range box paints BLUE as
-                # every classic pattern does.
-                _atrR9 = float((frame["high"] - frame["low"]).tail(14).mean())
-                _clR9 = float(frame["close"].iloc[-1])
-                _rgfar9 = bool(_atrR9 > 0 and min(
-                    abs(_clR9 - float(_pat["lo"])),
-                    abs(_clR9 - float(_pat["hi"]))) > 2.0 * _atrR9)
-                # R67.1: a far range box also keeps the side hues (faint),
-                # never blue — «همون قرمز و سبز با کمرنگ»
-                _cTop9, _cBot9 = CHART_THEME["supply"], CHART_THEME["demand"]
-                ax.fill_between([_range_start, zone_end], float(_pat["lo"]),
-                                float(_pat["hi"]), color=_cTop9,
-                                alpha=0.05, linewidth=0, zorder=1)
-                ax.plot([_range_start, zone_end], [float(_pat["hi"])] * 2,
-                        color=_cTop9, linewidth=1.3 if _rgfar9 else 0.9,
-                        alpha=0.55 if _rgfar9 else 0.8, zorder=2)
-                ax.plot([_range_start, zone_end], [float(_pat["lo"])] * 2,
-                        color=_cBot9, linewidth=1.3 if _rgfar9 else 0.9,
-                        alpha=0.55 if _rgfar9 else 0.8, zorder=2)
-                _mid8 = (float(_pat["lo"]) + float(_pat["hi"])) / 2
-                # R64.6 (his 10-03 AVAX/NEAR: a lone dashed line floating
-                # mid-chart read as a broken trendline) — the range MIDLINE
-                # is noise on the CryptoCove-clean spot canvas: edges carry
-                # the range, the mid says nothing.
-                if not _spot_clean35:
-                    ax.hlines(_mid8, _range_start, zone_end,
-                              colors=_cTop9, linestyles="--",
-                              linewidth=0.7, alpha=0.55, zorder=2)
-                # R67 (Viva 10-03: «یک الگوی مستطیل داریم چرا رسم نشده؟؟») —
-                # a range the setup just BROKE out of is named RECTANGLE with
-                # its continuation bias; an intact range stays RANGE.
-                _rng_txt67 = "RANGE"
-                if _pat.get("broken"):
-                    _rng_txt67 = "RECTANGLE " + ("BULL" if _pat.get("broken") == "UP" else "BEAR")
-                _rg = _place_in_box({"x0": float(_range_start),
-                                     "x1": float(zone_end),
-                                     "bottom": float(_pat["lo"]),
-                                     "top": float(_pat["hi"]),
-                                     "text": _rng_txt67})
-                if _rg:
-                    ax.text(_rg[0], _rg[1], _rng_txt67, color=CHART_THEME["muted"],
-                            fontsize=7, va=_rg[2], ha="left", fontweight="bold",
-                            zorder=12,
-                            bbox={"boxstyle": "round,pad=0.26",
-                                  "facecolor": CHART_THEME["panel"],
-                                  "edgecolor": "none", "alpha": 0.78})
-                else:
-                    ax.text(zone_start + 0.6, float(_pat["hi"]), _rng_txt67,
-                            color=CHART_THEME["muted"], fontsize=7,
-                            va="bottom", ha="left", fontweight="bold",
-                            zorder=12,
-                            bbox={"boxstyle": "round,pad=0.26",
-                                  "facecolor": CHART_THEME["panel"],
-                                  "edgecolor": "none", "alpha": 0.78})
-                continue
-            # ── R63 P4: a TRADED pivot pattern (double top/bottom, H&S ±,
+            if str(_pat.get("type") or "").upper() in ("RANGE", "RECTANGLE"):            # ── R63 P4: a TRADED pivot pattern (double top/bottom, H&S ±,
             # cup & handle) is painted from the SAME pivots the trade was
             # built on: the M/W/H&S polyline + its neckline, time-projected
             # (identical on every chart of the code — snapshot lock).
