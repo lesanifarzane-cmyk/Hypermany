@@ -82,15 +82,11 @@ _EDGE_RULES.update({
     "TRIANGLE_DESCENDING": {"lower": "SHORT"},
     "CHANNEL_ASCENDING": {"upper": "LONG"},
     "CHANNEL_DESCENDING": {"lower": "SHORT"},
-    "FLAG_BULL": {"upper": "LONG"},
-    "FLAG_BEAR": {"lower": "SHORT"},
 })
 
 _NATURAL_EDGE = {
     "WEDGE_RISING": "lower",
     "WEDGE_FALLING": "upper",
-    "FLAG_BULL": "upper",
-    "FLAG_BEAR": "lower",
     "TRIANGLE_ASCENDING": "upper",
     "TRIANGLE_DESCENDING": "lower",
 }
@@ -105,8 +101,6 @@ _NATURAL_EDGE = {
 _DOCTRINE_DIRECTION = {
     "WEDGE_RISING": "SHORT",
     "WEDGE_FALLING": "LONG",
-    "FLAG_BULL": "LONG",
-    "FLAG_BEAR": "SHORT",
     "TRIANGLE_ASCENDING": "LONG",
     "TRIANGLE_DESCENDING": "SHORT",
     "CHANNEL_ASCENDING": "LONG",
@@ -190,7 +184,7 @@ def _legacy317() -> bool:
 
 _ONE_NATURE = frozenset((
     "WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
-    "FLAG_BULL", "FLAG_BEAR", "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
+    "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
     "HEAD_SHOULDERS", "INV_HEAD_SHOULDERS", "DOUBLE_TOP", "DOUBLE_BOTTOM",
 ))
 
@@ -201,8 +195,6 @@ PATTERN_FA.update({
     "INVERSE_HEAD_SHOULDERS": "سر و شانه معکوس",
     "TRIPLE_TOP": "سقف سه‌برخوردی",
     "TRIPLE_BOTTOM": "کف سه‌برخوردی",
-    "FLAG_BULL": "پرچم صعودی",
-    "FLAG_BEAR": "پرچم نزولی",
     "DOUBLE_BOTTOM": "کف دوقلو",
     "CUP_HANDLE": "کاپ و دسته",
 })
@@ -632,7 +624,6 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60), "TRIANGLE": ("CONTINUATION", 50),
         "CHANNEL_ASCENDING": ("CONTINUATION", 55), "CHANNEL_DESCENDING": ("CONTINUATION", 55),
         "CHANNEL_FLAT": ("CONSOLIDATION", 60), "CHANNEL": ("CONTINUATION", 55),
-        "FLAG_BULL": ("CONTINUATION", 80), "FLAG_BEAR": ("CONTINUATION", 80),
         "BROADENING": ("UNKNOWN", 25), "TRENDLINE": ("UNKNOWN", 30),
         "HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_TOP": ("REVERSAL", 70),
         "INV_HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_BOTTOM": ("REVERSAL", 70),
@@ -741,13 +732,8 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         # ── E&M special formations & flag-pennant overlay (labels only) ─────
         pattern, struct_note = _structural_refine(pattern_df, line, side, n, height, pattern,
                                                   direction=str(direction or ""))
-        _fp = _flagpole_strength(pattern_df, line, side, n, atr_p, height)
-        if _fp is not None:
-            pattern = "FLAG_BULL" if _fp > 0 else "FLAG_BEAR"
-            struct_note = (f"میله‌ی پرچم: حرکتِ {abs(_fp)}×ATRِ بلافاصله قبل از "
-                           "فشردگی — شکست در جهتِ میله ادامه‌دهنده است (ادواردز/مجی)")
-        # A relabelled shape owns its own edge rule; never retain direction
-        # calculated before the structural/flag overlay.
+        # Flagpole is contextual evidence only; the actual edge geometry
+        # remains the canonical pattern family and is never relabelled.
         _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)
         if pattern in {"FLAG_BULL", "FLAG_BEAR"} and not _canonical_direction:
             continue
