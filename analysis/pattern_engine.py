@@ -72,9 +72,9 @@ STATE_FADE = "REJECTION_FADE"
 # The 10-06 «Universal Breakout Direction» override that made every shape
 # two-sided is RETIRED — it re-created the ADA/LIT counter-nature signals.
 _EDGE_RULES = {p: {"upper": "LONG", "lower": "SHORT"} for p in (
-    "TRIANGLE_SYMMETRICAL", "TRIANGLE", "CHANNEL_FLAT", "CHANNEL",
-    "TRENDLINE", "HORIZONTAL_SR", "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC",
-    "RECTANGLE", "RANGE",
+    "TRIANGLE_SYMMETRICAL", "CHANNEL_HORIZONTAL",
+    "TRENDLINE_ASCENDING", "TRENDLINE_DESCENDING", "TRENDLINE_HORIZONTAL",
+    "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC", "RECTANGLE",
 )}
 _EDGE_RULES.update({
     "WEDGE_RISING": {"lower": "SHORT"},
@@ -505,6 +505,46 @@ def dedupe_events(events: List[Dict]) -> List[Dict]:
     return out
 
 
+def _line_slope_rel(line, n: int) -> float:
+    if line is None:
+        return 0.0
+    try:
+        price = float(line.price_at(n))
+        span = max(1.0, float(n - int(getattr(line, "first_index", n))))
+        return (float(getattr(line, "slope", 0.0) or 0.0) / max(abs(price), 1e-12)) * span
+    except Exception:
+        return 0.0
+
+
+def _canonical_pattern_slug(pattern: str, upper, lower, n: int) -> str:
+    """Collapse legacy buckets to the approved geometry-only inventory."""
+    slug = str(pattern or "NONE").upper()
+    su, sl = _line_slope_rel(upper, n), _line_slope_rel(lower, n)
+    center = (su + sl) / 2.0
+    if slug in {"RANGE", "RECTANGLE_BULL", "RECTANGLE_BEAR"}:
+        return "RECTANGLE"
+    if slug in {"CHANNEL_FLAT", "CHANNEL_HORIZONTAL"}:
+        return "CHANNEL_HORIZONTAL"
+    if slug == "CHANNEL":
+        return ("CHANNEL_ASCENDING" if center > 0.004 else
+                "CHANNEL_DESCENDING" if center < -0.004 else "CHANNEL_HORIZONTAL")
+    if slug in {"TRENDLINE", "HORIZONTAL_SR"}:
+        slope = su if upper is not None else sl
+        return ("TRENDLINE_ASCENDING" if slope > 0.004 else
+                "TRENDLINE_DESCENDING" if slope < -0.004 else "TRENDLINE_HORIZONTAL")
+    if slug == "BROADENING":
+        return "WEDGE_EXPANDING_ASC" if center >= 0 else "WEDGE_EXPANDING_DESC"
+    if slug == "TRIANGLE":
+        if su < -0.004 and sl > 0.004:
+            return "TRIANGLE_SYMMETRICAL"
+        if abs(su) <= 0.004 and sl > 0.004:
+            return "TRIANGLE_ASCENDING"
+        if su < -0.004 and abs(sl) <= 0.004:
+            return "TRIANGLE_DESCENDING"
+        return "NONE"
+    return slug
+
+
 def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
                pattern_tf: str, live_price: Optional[float] = None) -> List[Dict]:
     """Per-edge lifecycle events on a fitted pattern frame. All distances use
@@ -528,6 +568,7 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         return events
     n = len(pattern_df) - 1
     pattern = classify_shape(upper, lower, n, df=pattern_df)   # R62 (P2): entry-side audit live
+    pattern = _canonical_pattern_slug(pattern, upper, lower, n)
     # R62-ARENA (audit P7): a scissored pair (the two independently fitted
     # edges cross before the live bar) used to classify NONE → no rules →
     # total silence on that TF. Two honest trendlines remain: each edge is
@@ -535,7 +576,7 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     # law picks the freshest when both fired).
     _scissored62 = False
     if pattern == "NONE" and upper is not None and lower is not None:
-        pattern = "TRENDLINE"
+        pattern = _canonical_pattern_slug("TRENDLINE", upper, lower, n)
         _scissored62 = True
     # Viva 2026-09-10 (doctrine): edge BOUNCE trades only inside PARALLEL
     # channels (dynamic or static). Wedges/triangles get warnings + breaks.
@@ -586,9 +627,10 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         "CHANNEL_ASCENDING": ("CONTINUATION", 55), "CHANNEL_DESCENDING": ("CONTINUATION", 55),
         "CHANNEL_FLAT": ("CONSOLIDATION", 60), "CHANNEL": ("CONTINUATION", 55),
         "WEDGE_EXPANDING_ASC": ("REVERSAL", 55), "WEDGE_EXPANDING_DESC": ("REVERSAL", 55),
-        "TRENDLINE": ("UNKNOWN", 30),
-        "HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_TOP": ("REVERSAL", 70),
-        "INV_HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_BOTTOM": ("REVERSAL", 70),
+        "CHANNEL_HORIZONTAL": ("CONSOLIDATION", 60),
+        "TRENDLINE_ASCENDING": ("UNKNOWN", 30),
+        "TRENDLINE_DESCENDING": ("UNKNOWN", 30),
+        "TRENDLINE_HORIZONTAL": ("UNKNOWN", 30),
     }
     _role9, _rolec9 = _ROLE9.get(str(pattern).upper(), ("UNKNOWN", 30))
     ev_ref9 = str(trigger_df["timestamp"].iloc[-1])
@@ -694,11 +736,7 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         # ── E&M special formations & flag-pennant overlay (labels only) ─────
         pattern, struct_note = _structural_refine(pattern_df, line, side, n, height, pattern,
                                                   direction=str(direction or ""))
-        # Legacy BROADENING is canonicalized by the slope of its centerline.
-        if str(pattern).upper() == "BROADENING":
-            _center_slope = (float(getattr(upper, "slope", 0.0) or 0.0)
-                             + float(getattr(lower, "slope", 0.0) or 0.0))
-            pattern = "WEDGE_EXPANDING_ASC" if _center_slope >= 0 else "WEDGE_EXPANDING_DESC"
+        pattern = _canonical_pattern_slug(pattern, upper, lower, n)
         _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)
         direction = (_canonical_direction or direction).upper()
         target = line_now + height if direction == "LONG" else line_now - height
