@@ -102,11 +102,17 @@ PATTERN_LAW: Dict[str, Dict] = {
         "need": {"rel_u": (-0.004, 0.004), "rel_l": (-0.004, 0.004),
                  "parallel": 1.0, "flatband": 0.40},
     },
-    "BROADENING": {
-        "fa": "مگافون گشونده", "family": "diverging", "bias": "NEUTRAL", "break": "ANY",
-        "ref": "E&M Ch.7 (broadening formations); Bulkowski §Broadening",
-        "rule": "دو ضلع واگرا با شیب‌های مخالف؛ معامله فقط از لبه‌ها با کلوز بیرون.",
-        "need": {"rel_u": (0.003, 1.0), "rel_l": (-1.0, -0.003), "expand": 1.15},
+    "WEDGE_EXPANDING_ASC": {
+        "fa": "وج گسترشی صعودی", "family": "expanding_wedge", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "E&M Ch.7 expanding formations",
+        "rule": "دو ضلع واگرا با شیب میانی صعودی؛ شکست معتبر از هر ضلع.",
+        "need": {"rel_u": (0.003, 1.0), "rel_l": (-1.0, -0.003), "expand": 1.15, "center": "UP"},
+    },
+    "WEDGE_EXPANDING_DESC": {
+        "fa": "وج گسترشی نزولی", "family": "expanding_wedge", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "E&M Ch.7 expanding formations",
+        "rule": "دو ضلع واگرا با شیب میانی نزولی؛ شکست معتبر از هر ضلع.",
+        "need": {"rel_u": (0.003, 1.0), "rel_l": (-1.0, -0.003), "expand": 1.15, "center": "DOWN"},
     },
     # ── non-pattern geometry (still drawn, never traded as a shape) ──
     # R99q24 (the audit's PAT-001): SPOT prints «RANGE» 351 times but the
@@ -627,10 +633,11 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             meta["speed_ratio"] = round(speed, 3)
             _why(meta, f"same sign but speed ratio {speed:.2f} / band {band_ok}")
 
-    # ⑤ BROADENING — the megaphone (opposite drifts, band widening)
+    # ⑤ EXPANDING WEDGE — canonical ascending/descending family, not a
+    # separate generic Broadening label.
     if exp >= 1.15 and ru > 0.003 and rl < -0.003:
         _why(meta, f"expanding {exp:.2f} with opposite drifts")
-        return "BROADENING"
+        return "WEDGE_EXPANDING_ASC" if (ru + rl) >= 0 else "WEDGE_EXPANDING_DESC"
 
     # ⑥ honest fallback — §29: a one-slope pair is NOT a channel and not a
     # named shape; the legacy generic bucket is TRIANGLE (renderer + messages
@@ -1453,7 +1460,8 @@ def identity_snapshot(md: dict) -> Dict:
 # context band last (a chart with a wedge AND a range box is a WEDGE chart).
 _LABEL_RANK = ("WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING",
                "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL", "CHANNEL_ASCENDING",
-               "CHANNEL_DESCENDING", "BROADENING", "RECTANGLE", "CHANNEL_FLAT",
+               "CHANNEL_DESCENDING", "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC",
+               "RECTANGLE", "CHANNEL_FLAT",
                "TRIANGLE", "TRENDLINE", "RANGE")
 
 

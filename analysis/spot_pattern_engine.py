@@ -46,6 +46,8 @@ def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
         "CHANNEL_ASCENDING": "Ascending Channel",
         "CHANNEL_DESCENDING": "Descending Channel",
         "CHANNEL": "Parallel Channel",
+        "WEDGE_EXPANDING_ASC": "Ascending Expanding Wedge",
+        "WEDGE_EXPANDING_DESC": "Descending Expanding Wedge",
         "TRENDLINE": "Major Trendline",
         "HEAD_AND_SHOULDERS": "Head & Shoulders",
         "INVERSE_H_AND_S": "Inverse H&S",

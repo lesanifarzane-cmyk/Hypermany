@@ -73,7 +73,8 @@ STATE_FADE = "REJECTION_FADE"
 # two-sided is RETIRED — it re-created the ADA/LIT counter-nature signals.
 _EDGE_RULES = {p: {"upper": "LONG", "lower": "SHORT"} for p in (
     "TRIANGLE_SYMMETRICAL", "TRIANGLE", "CHANNEL_FLAT", "CHANNEL",
-    "TRENDLINE", "HORIZONTAL_SR", "BROADENING", "RECTANGLE", "RANGE",
+    "TRENDLINE", "HORIZONTAL_SR", "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC",
+    "RECTANGLE", "RANGE",
 )}
 _EDGE_RULES.update({
     "WEDGE_RISING": {"lower": "SHORT"},
@@ -584,7 +585,8 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60), "TRIANGLE": ("CONTINUATION", 50),
         "CHANNEL_ASCENDING": ("CONTINUATION", 55), "CHANNEL_DESCENDING": ("CONTINUATION", 55),
         "CHANNEL_FLAT": ("CONSOLIDATION", 60), "CHANNEL": ("CONTINUATION", 55),
-        "BROADENING": ("UNKNOWN", 25), "TRENDLINE": ("UNKNOWN", 30),
+        "WEDGE_EXPANDING_ASC": ("REVERSAL", 55), "WEDGE_EXPANDING_DESC": ("REVERSAL", 55),
+        "TRENDLINE": ("UNKNOWN", 30),
         "HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_TOP": ("REVERSAL", 70),
         "INV_HEAD_SHOULDERS": ("REVERSAL", 70), "DOUBLE_BOTTOM": ("REVERSAL", 70),
     }
@@ -692,8 +694,11 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         # ── E&M special formations & flag-pennant overlay (labels only) ─────
         pattern, struct_note = _structural_refine(pattern_df, line, side, n, height, pattern,
                                                   direction=str(direction or ""))
-        # Flagpole is contextual evidence only; the actual edge geometry
-        # remains the canonical pattern family and is never relabelled.
+        # Legacy BROADENING is canonicalized by the slope of its centerline.
+        if str(pattern).upper() == "BROADENING":
+            _center_slope = (float(getattr(upper, "slope", 0.0) or 0.0)
+                             + float(getattr(lower, "slope", 0.0) or 0.0))
+            pattern = "WEDGE_EXPANDING_ASC" if _center_slope >= 0 else "WEDGE_EXPANDING_DESC"
         _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)
         direction = (_canonical_direction or direction).upper()
         target = line_now + height if direction == "LONG" else line_now - height
