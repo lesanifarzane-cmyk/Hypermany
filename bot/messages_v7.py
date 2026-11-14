@@ -5698,110 +5698,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             try:
                 _atr_ov9 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
 
-                def _covered9(_key, _y_now, _y_prev=None):
-                    """True when a DRAWN pattern line of the same side already sits
-                    on this level (his «دید رو کور می‌کنه»): never paint an edge
-                    twice. 0.45 ATR at the live bar — plus, since R99q17, a
-                    RELATIVE tolerance (0.35 % of price): on a 15m frame the ATR
-                    is a fraction of a percent, so the detector's own fit of an
-                    edge and the validated-pivots fit of the SAME edge sat a
-                    whole trendline apart and both were painted (his ETH 15M
-                    PINVAL showed one trendline twice)."""
-                    try:
-                        if _atr_ov9 <= 0:
-                            return False
-                        # R99q17 (his ETH 15M PINVAL: the SAME upper trendline
-                        # painted twice, 0.6 % apart): two fits of one edge
-                        # (the detector's and the validated-pivots fit) never
-                        # agree to the cent, so a cents-tight tolerance could
-                        # not see them. The test is now a STRUCTURAL one — same
-                        # side within 2 % of price — and the 60-bar witness
-                        # below keeps genuinely different edges alive.
-                        _tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame["close"].iloc[-1]))
-                        _want = (("HIGH", "UPPER") if _key == "viva_upper_points"
-                                 else ("LOW", "LOWER"))
-                        for _pp9 in (_draw_pats or []):
-                            for _ll9 in (_pp9.get("lines") or []):
-                                if str(_ll9.get("side") or "").upper() not in _want:
-                                    continue
-                                if abs(float(_line_y_cal(_ll9, int(count))) - float(_y_now)) > _tol9:
-                                    continue
-                                # R99q17: a coincidence at ONE bar is not enough —
-                                # the two fits of the same edge stay close along
-                                # the tape, a genuinely different edge diverges.
-                                if _y_prev is not None:
-                                    try:
-                                        if abs(float(_line_y_cal(_ll9, int(count) - 60))
-                                               - float(_y_prev)) > _tol9:
-                                            continue
-                                    except Exception:
-                                        pass
-                                return True
-                    except Exception:
-                        return False
-                    return False
-                def _wild_line9(_mode, _sl, _ic, _fr, _sides):
-                    """R99q19 WILD-LINE GATE (his 10-16: «ترندلاین‌های ول از گذشته»).
-
-                    A fitted edge must live near the tape WHERE IT IS DRAWN. The
-                    test is LOCAL: at each end of the drawn segment, the line's
-                    value is compared with the candle envelope of that stretch
-                    (±20 bars) plus 2 ATR. The global envelope was not enough —
-                    his DASH 4H carried a hull that started 25 points (18 ATR)
-                    above the local highs while still passing the whole-window
-                    check, because an older peak sat inside the frame.
-                    The alert's OWN pattern lines never come through here: this
-                    gate guards the fitted fallbacks only.
-                    """
-                    try:
-                        _n9 = int(count)
-                        _a9 = float((_fr["high"] - _fr["low"]).tail(14).mean() or 0.0)
-                        if _a9 <= 0:
-                            return False
-                        _hi = _fr["high"].to_numpy(dtype=float)
-                        _lo = _fr["low"].to_numpy(dtype=float)
-                        for _x9 in (int(max(0, _sides)), _n9):
-                            _i0 = max(0, _x9 - 20)
-                            _i1 = min(len(_hi), _x9 + 21)
-                            if _i1 <= _i0:
-                                continue
-                            _lv = float(_hi[_i0:_i1].max())
-                            _ll = float(_lo[_i0:_i1].min())
-                            _y9 = (10 ** (_sl * _x9 + _ic)) if _mode == "log" \
-                                else (_sl * _x9 + _ic)
-                            if _y9 > _lv + 2.0 * _a9 or _y9 < _ll - 2.0 * _a9:
-                                return True
-                    except Exception:
-                        return False
-                    return False
-
-                _up0 = md.get("viva_upper_points") or []
-                _lo0 = md.get("viva_lower_points") or []
-                # r51 (Viva 09-27): on a chart TF whose window predates the
-                # stored pivots, the timestamp re-anchor collapses them onto
-                # x≈0 and the channel's LOWER line vanishes into a fan of
-                # steep red lines. Each TF re-fits BOTH edges on its own tape.
-                # r60.3 law: the stored pattern-TF pivots are PROJECTED by
-                # time onto this frame (THE same line everywhere). The old
-                # per-TF refit replaced the 4h/1h pattern with a foreign LTF
-                # line — his «ترندلاین‌ها گاهی بی‌منطق/تاریخ‌گذشته» complaint.
-                # Refit remains ONLY as the fallback when nothing was stored.
-                _proj_up = _proj_lo = False
-                if _up0 and len(_up0) >= 2:
-                    _up0 = [{"timestamp": str(p.get("timestamp")),
-                             "price": float(p.get("price") or 0.0)} for p in _up0]
-                    _proj_up = not _viva_points_native(_up0, frame)
-                if _lo0 and len(_lo0) >= 2:
-                    _lo0 = [{"timestamp": str(p.get("timestamp")),
-                             "price": float(p.get("price") or 0.0)} for p in _lo0]
-                    _proj_lo = not _viva_points_native(_lo0, frame)
-                if _up0 and len(_up0) < 2 and not _proj_up:
-                    _up0 = _refit_viva_points(frame, "HIGH")
-                if _lo0 and len(_lo0) < 2 and not _proj_lo:
-                    _lo0 = _refit_viva_points(frame, "LOW")
-                # Structural geometry is rendered only by the canonical engine-geometry
-        # painter above. No frame-local refit, fallback hull, synthetic channel
-        # shell, or duplicate pivot-marker overlay is allowed here.
+                # Legacy frame-local fitting and synthetic edge overlays are
+                # retired. The canonical renderer above is the sole source of
+                # pattern geometry; absent geometry means no line is drawn.
         # ── R99q36f (his 10-20, the thousandth time: «من اصلا درک نمی‌کنم
                 # کدوم گیتی وجود داره که جلوی تایید های تکنوکلاسیک و تی ال بریک
                 # و آلبروکس رو بعد از بریک ها میگیره؟؟ نواحی مختص پینوال هستن»).
@@ -5916,25 +5815,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         notes.append(("BASE BOX", CHART_THEME["muted"]))
                     except Exception:
                         pass
-                watch_points = md.get("viva_watch_points") or []
-                if len(watch_points) == 2:
-                    # own try/except: a degenerate 2-pivot fit must not kill the
-                    # score note below it, and must not spam the overlay warning
-                    try:
-                        xs, ys = [], []
-                        for point in watch_points:
-                            xs.append(float(np.searchsorted(frame.index, pd.Timestamp(str(point.get("timestamp"))))))
-                            ys.append(float(point["price"]))
-                        if not all(math.isfinite(v) for v in xs + ys) or max(xs) - min(xs) < 1e-9:
-                            raise ValueError("degenerate watch fit")
-                        _modew, slope, intercept = _pivot_line_fit(ax, frame, xs, ys)
-                        def _fyw(_xw, _s=slope, _b=intercept, _m=_modew):
-                            return 10 ** (_s * _xw + _b) if _m == "log" else _s * _xw + _b
-                        ax.plot([xs[0], count + future - .5], [_fyw(xs[0]), _fyw(count + future - .5)], color=CHART_THEME["liquidity"], linewidth=1.25, linestyle=(0,(3,3)), alpha=.85, zorder=6)
-                        ax.scatter(xs, ys, s=22, color=CHART_THEME["panel"], edgecolors=CHART_THEME["liquidity"], linewidths=1.0, zorder=9)
-                        notes.append(("2-PIVOT WATCH · NO ENTRY", CHART_THEME["liquidity"]))
-                    except Exception:
-                        pass
+                # Two-pivot watch overlays are not validated structural
+                # patterns and are not drawn on the chart.
                 score = md.get("viva_final_score")
                 if score is not None:
                     notes.append((f"VIVA SCORE  {float(score):.1f}/10", CHART_THEME["text"]))

@@ -328,9 +328,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         ax.add_patch(rect)
 
     # 6. Draw EXACT pattern lines from candidate (Honest Geometry)
-    # 10-11 (G1): the ENGINE's calibrated line (log_fit keys, global x) is
-    # drawn re-expressed in frame coords — the renderer never refits what
-    # the engine validated. Legacy lines without fit keys keep the polyfit.
+    # Only the ENGINE's calibrated line (log_fit keys, global x) is drawn
+    # re-expressed in frame coords — the renderer never refits missing geometry.
     future = _spot_future_bars(n)
     drawn_lines = []
     if primary_pat and 'lines' in primary_pat:
@@ -373,12 +372,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             ax.plot(xs_solid, ys_solid, color=_line_color, linewidth=1.5,
                     linestyle="-", alpha=0.95, zorder=5)
 
-            # Preserve the existing pivot-touch markers. The geometry fix above
-            # changes only the off-frame line origin; it must not restyle the chart.
-            for px, py in zip(x_pts, y_pts):
-                ax.scatter(px, py, s=36, facecolor='#FDF49F',
-                           edgecolor='#1F2328', linewidth=1.3, zorder=6)
-
+            # Pivot-touch markers are intentionally omitted from the chart.
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
     # ── F03 (handoff 2026-11-08 §1): the ADAPTIVE-FIT FALLBACK IS REMOVED.
