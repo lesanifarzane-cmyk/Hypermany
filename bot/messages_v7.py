@@ -4356,8 +4356,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                        or _md65.get("is_spot"))
         # R65: SPOT chains never re-fit their drawn geometry (kill switch
         # R65_SPOT_CHART_REFIT=1 restores the r51 behaviour for spot).
-        _allow_refit65 = not (_spot65
-                              and os.getenv("R65_SPOT_CHART_REFIT", "0") != "1")
+        _allow_refit65 = False
         _draw_pats = _native_patterns_for_frame(
             frame, getattr(candidate, "direction", ""), _chart_tf,
             candidate.signal_id,
@@ -4380,9 +4379,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _ctx39c = str(_md65.get("tl_context_tf") or "").lower()
             _trg39c = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
             _native39c = (not _ctx39c) or (not _trg39c) or (_ctx39c == _trg39c)
-            if (not os.getenv("VIVA_LEGACY_CHART_REFIT")
-                    and _setup39c in ("TECHCLASSIC", "TLBREAK", "ALBROX")
-                    and _native39c            # R99q40c: trigger-TF geometry only
+            if (_setup39c in ("TECHCLASSIC", "TLBREAK", "ALBROX")
                     and isinstance(_geo39c, dict) and _geo39c):
                 from analysis.confirm_r62 import project_line_geo as _plg39c
                 _eng39c = []
@@ -5041,7 +5038,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # violation: the short edge painted green).
                 _side8 = str(_ln.get("side") or "").upper()
                 _is_upper8 = _side8 in ("HIGH", "UPPER")
-                _col8 = "#1F2328" if _is_spot else (CHART_THEME["supply"] if _is_upper8 else CHART_THEME["demand"])
+                _col8 = "#E53935" if _is_upper8 else (
+                    "#2EAD62" if _side8 in ("LOW", "LOWER") else None)
+                if _col8 is None:
+                    continue
                 # Viva 09-18 (his AAVE ruling): a FLAT «trendline» is not a
                 # trend — it is the supply/demand box of the base it came
                 # from, so paint it as a zone band instead of a line.
@@ -5055,18 +5055,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # so the shape reads as a shape, CryptoCove-style.
                 if (len(_lns) == 1 and not _pat.get("far_major") and _atr9 > 0
                         and abs(_sl) * max(1.0, count - _xa) < 0.5 * _atr9):
-                    _y8 = _line_y_cal(_ln, count)
-                    ax.fill_between([_xa, _xe], _y8 - 0.12 * _atr9,
-                                    _y8 + 0.12 * _atr9, color=_col8,
-                                    alpha=0.10, linewidth=0, zorder=1)
-                    ax.text(_xe - 1.0, _y8,
-                            "SUPPLY" if _is_upper8 else "DEMAND",
-                            color=_col8, fontsize=6.5, va="center", ha="right",
-                            fontweight="bold", zorder=12)
-                    # R99q14: an HONEST flat edge is painted as a band, so the
-                    # honesty veto must know geometry WAS drawn (a horizontal
-                    # TRENDLINE is a level, not a missing line — ETH 4h TLBREAK
-                    # was vetoed for exactly this).
+                    _flat_end8 = min(float(count) + 5.0, float(_xe))
+                    _flat_y0 = _line_y_cal(_ln, _xa)
+                    _flat_y1 = _line_y_cal(_ln, _flat_end8)
+                    ax.plot([_xa, _flat_end8], [_flat_y0, _flat_y1],
+                            color=_col8, linewidth=1.5, linestyle="-",
+                            alpha=0.95, zorder=7, solid_capstyle="round")
                     try:
                         fig._viva_pattern_geometry = True
                     except Exception:
@@ -5114,56 +5108,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # dash there — so the actionable five bars ahead of the live bar
                 # (where the break happens) were drawn as a guess. The solid run
                 # now continues five bars PAST live and only then goes dashed.
-                _SOLID_PAST_LIVE36 = 5.0
-                _xend8 = (min(float(count), float(_bx8))
-                          if _bx8 is not None
-                          else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))
-                # ── R99q39b (his 10-21 evening, verbatim: «هندسه گند و بیخوده
-                # … طبق هندسه درست اصلاحش کن»). A bold solid edge is a CLAIM
-                # that the trend is still testing price. The painter used to
-                # run it solid from its first pivot to the live bar no matter
-                # how long ago the last test was — on the WLD 4h spot card the
-                # upper edge's last touch was 105 bars back and the line kept
-                # climbing at ~2.4 %/bar, i.e. +10× by the right edge: a
-                # diagonal through empty space that made the whole picture
-                # unreadable. The solid run now ends where the EVIDENCE ends —
-                # one pivot-span of grace past the last test — and the rest is
-                # the faint dashed context it always was. A genuinely live
-                # edge (last pivot within a few bars of the live candle) is
-                # untouched, so his «ممتد تا بعد از کندل لایو» law still holds.
-                try:
-                    if _pts_x and float(count) > 0:
-                        _ev_span39 = max(_pts_x) - min(_pts_x)
-                        _solid_lim39 = max(_pts_x) + max(6.0, _ev_span39)
-                        if _xend8 > _solid_lim39:
-                            _xend8 = float(max(_solid_lim39, min(_pts_x) + 4.0))
-                except Exception:
-                    pass
-                # spec §13: parent patterns thick & solid, children thin;
-                # r59 far-majors sit between (a thin BLUE background major)
-                # R67.1: faint far / thin child / bold parent — same hue
-                _head99q15 = bool(_ln.get("_headless99q15"))
-                _target_pattern_chart = str(getattr(candidate, "setup_code", "") or "").upper() \
-                    in {"TLBREAK", "TECHCLASSIC"}
-                # far_faint99p is kept in this weight/alpha path as a faint guide.
-                _faint_major8 = bool(_pat.get("far_major") or _pat.get("far_faint99p")
-                                     or _head99q15)
-                # ── R99q36e (his 10-20, verbatim: «خط یکی کلفته یکی نازکه»). The
-                # weight used to be decided PER LINE, so one side of a shape
-                # could be bold while its twin was a hair — the same pattern
-                # read as two different drawings. The weight is now a property
-                # of the PATTERN: both sides identical, de-emphasis only via
-                # alpha (the far/child hierarchy still exists, per shape).
-                # ── قانون ۱۰-۰۷ خودش: «ضخامت ترندها و پترن‌ها در برخی چارت‌های
-                # پینوال و تی‌ال‌بریک خیلی پایینه … در تکنوکلاسیک بازهم نازکه و
-                # بدون زوم دیده نمی‌شه». ضخامت یکنواخت شد: بدنهٔ الگو ۲٫۲ برای
-                # همهٔ ستاپ‌ها، فرزند ۱٫۸، لایهٔ کم‌رنگ ۱٫۷ — دیگر هیچ خطی نازک‌تر
-                # از ۱٫۷ نیست و تفکیک سلسله‌مراتب فقط با آلفا می‌ماند.
-                _pat.setdefault("_lw36", 1.7 if _faint_major8 else (
-                    1.8 if _pat.get("child") else 2.2))
-                _lw8 = float(_pat["_lw36"])
-                _al8 = 0.55 if _faint_major8 else (
-                    0.60 if _pat.get("child") else 0.95)
+                # Every validated structural edge remains continuous through
+                # five candles beyond the current live candle. No evidence-age
+                # clamp, dashed tail, or break-point truncation may alter it.
+                _xend8 = min(float(count) + 5.0, float(_xe))
+                # Structural line identity has one uniform visual weight
+                # across every family and setup; no child/far per-line thinning.
+                _lw8 = 1.5
+                _al8 = 0.95
                 # R16 phase 3: draw the CALIBRATED geometry. A log-fitted line
                 # is a curve on a log axis, so it is painted as a polyline
                 # through its own fit — that is what makes it touch the pivots
@@ -5189,23 +5141,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         color=_col8, linewidth=_lw8, alpha=_al8, zorder=7,
                         solid_capstyle="round")
 
-                if _bx8 is None and _xend8 < _xe - 0.6:
-                    _xsB, _ysB = _line_xy(_ln, _xend8, _xe)
-                    ax.plot(_xsB, _ysB,
-                            color=_col8,
-                            linewidth=(max(0.75, _lw8 * 0.42) if _target_pattern_chart
-                                       else _lw8 * 0.7),
-                            alpha=(0.38 if _target_pattern_chart else _al8 * 0.75),
-                            zorder=6, linestyle=(0, (6, 4)),
-                            solid_capstyle="butt")
-                elif _bx8 is not None and _bx8 < _xe - 0.6 and not (_is_mini_flag or _is_too_steep or _is_too_short):
-                    _xsC, _ysC = _line_xy(_ln, _xend8, _xe)
-                    ax.plot(_xsC, _ysC,
-                            color=_col8,
-                            linewidth=(0.80 if _target_pattern_chart else 1.3),
-                            alpha=(0.40 if _target_pattern_chart else 0.85),
-                            zorder=6, linestyle=(0, (5, 3)),
-                            solid_capstyle="butt")
+
                 _px8, _xs8 = [], []
                 for q in (_ln.get("points") or []):
                     try:
@@ -5218,9 +5154,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         continue
                     if _qx <= _xend8 + 0.5:
                         _xs8.append(_qx); _px8.append(float(q.get("price")))
-                if _xs8:
-                    ax.scatter(_xs8, _px8, s=30, color=CHART_THEME["panel"],
-                               edgecolors=_col8, linewidths=1.4, zorder=9)
+
             # Viva 09-20 (his XRP/ASTER/AAVE/RENDER correction charts): on a
             # CONFIRMED chart the pattern's measured-move box was painted
             # straight into the red risk zone of a short tool — two geometries
