@@ -4361,7 +4361,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _draw_pats = ([{"type": _ptype39c, "lines": _eng39c,
                                     "engine_geometry": True}]
                                   if len(_eng39c) >= 2 else
-                                  [{"type": "TRENDLINE", "child": True,
+                                  [{"type": _ptype39c, "child": True,
                                     "lines": _eng39c, "engine_geometry": True}])
         except Exception as _e39c:
             print(f"[q39c] engine geometry skipped: {_e39c}")
@@ -4398,59 +4398,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             pass
         # r61.3-R62: the engine must supply both edges for two-edge families.
         # The renderer never invents or refits a missing side.
-        # R68 (CryptoCove Spot Signature): For SPOT charts, use the dedicated
-        # spot macro pattern engine (Falling Wedge / Channel) instead of
-        # random crossed last resort edges!
-        if _is_spot:
-            try:
-                from analysis.spot_pattern_engine import detect_spot_macro_pattern as _dsmp68
-                _smp68 = _dsmp68(frame, symbol=candidate.symbol)
-                if _smp68 and _smp68.get("upper") and _smp68.get("lower"):
-                    _up68 = _smp68["upper"]
-                    _lo68 = _smp68["lower"]
-                    _kind68 = _smp68.get("pattern", "WEDGE_FALLING")
-                    fa_names = {
-                        "WEDGE_FALLING": "وج نزولی",
-                        "CHANNEL": "کانال نزولی",
-                        "TRIANGLE_DESCENDING": "مثلث نزولی",
-                        "TRIANGLE_SYMMETRICAL": "مثلث متقارن",
-                    }
-                    _draw_pats = [{
-                        "type": _kind68,
-                        "lines": [_up68, _lo68],
-                        "name": _kind68,
-                        "name_fa": fa_names.get(_kind68, "وج نزولی"),
-                        "shape": "converging" if _kind68 != "CHANNEL" else "parallel",
-                        "target_price": _smp68.get("target_price"),
-                    }]
-                    if candidate.metadata is None:
-                        candidate.metadata = {}
-                    if _smp68.get("target_price"):
-                        candidate.metadata["spot_box_top"] = float(_smp68["target_price"])
-            except Exception as _e_smp:
-                print(f"spot macro pattern engine warning: {_e_smp}")
-
-        # A two-edge pattern is valid only when BOTH engine-supplied sides
-        # exist. Never fit a missing side from the chart frame.
-        _two_line_types = {
-            "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL",
-            "WEDGE_RISING", "WEDGE_FALLING", "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC",
-            "CHANNEL_ASCENDING", "CHANNEL_DESCENDING", "CHANNEL_HORIZONTAL", "RECTANGLE",
-        }
-        _validated_draw_pats = []
-        for _pat_item in _draw_pats or []:
-            _ptype = str(_pat_item.get("type") or "").upper()
-            if _ptype in _two_line_types:
-                _existing_lines = _pat_item.get("lines") or []
-                _sides = {("HIGH" if str(line.get("side") or "").upper() in ("HIGH", "UPPER")
-                           else "LOW" if str(line.get("side") or "").upper() in ("LOW", "LOWER")
-                           else str(line.get("side") or "").upper())
-                          for line in _existing_lines}
-                if "HIGH" not in _sides or "LOW" not in _sides:
-                    continue
-            _validated_draw_pats.append(_pat_item)
-        _draw_pats = _validated_draw_pats
-
+        # Spot structure must be supplied by the immutable candidate snapshot;
+        # the renderer never redetects a macro pattern from the current chart.
         # R66 DEDUPLICATION OF OVERLAPPING TRENDLINES        # R66 DEDUPLICATION OF OVERLAPPING TRENDLINES (Viva 10-03: «حذف ترندلاین‌های
         # همپوشان تکراری»): if two trendlines on the same side (HIGH/LOW) are nearly
         # identical across the visible window (|y1 - y2| <= 0.40 * ATR everywhere),
