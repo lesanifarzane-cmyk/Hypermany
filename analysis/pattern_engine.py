@@ -402,46 +402,6 @@ def _structural_refine_retired(df: pd.DataFrame, line, side: str, n: int,
     return pattern, ""
 
 
-def _flagpole_strength(df: pd.DataFrame, line, side: str, n: int,
-                       atr_p: float, height: float):
-    """E&M/Brooks flag-pennant: a big directional move immediately BEFORE the
-    first edge touch, then a small sideways/counter channel. Returns signed
-    pole strength in ATRs when the geometry qualifies (continuation only —
-    counter-trend poles are exhaustion, not flags), else None."""
-    try:
-        if atr_p <= 0 or height <= 0:
-            return None
-        pts = [int(p.get("index", -1)) for p in (line.points or ())
-               if int(p.get("index", -1)) >= 0]
-        if not pts or pts[0] < 10:
-            return None
-        c = df["close"].astype(float).to_numpy()
-        i0 = pts[0]
-        pole = float((c[i0] - c[max(0, i0 - 8)]) / atr_p)
-        if abs(pole) < 2.2 or height > 0.9 * abs(pole) * atr_p:
-            return None
-        if (pole > 0) != (side == "upper"):
-            return None
-        return round(pole, 1)
-    except Exception:
-        return None
-
-
-# ── edge scan ──────────────────────────────────────────────────────────────
-# ── V3 §27/§28: stable pattern identity + lifecycle registry ──────────────
-# §28: every pattern has a stable pattern_id and an explicit lifecycle;
-# terminal states are NEVER deleted — they stay queryable with their reason.
-_LIFECYCLE: Dict[str, Dict] = {}
-_LIFECYCLE_LOCK = threading.Lock()
-_LIFECYCLE_SCAN_SEQ = {"n": 0}
-_LIFECYCLE_STATE_OF_EVENT = {
-    "EDGE_NEAR": "EDGE_NEAR", "BREAK_READY": "BREAK_READY",
-    "BREAK_CLOSED": "BREAK_CLOSED", "REJECTION_FADE": "RETEST",
-}
-_LIFECYCLE_MAX_SPAN = 400        # expiration reason: excessive age (bars)
-_LIFECYCLE_QUIET_SCANS = 60      # expiration reason: no recent touch/scans
-
-
 def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
     """§28 stable id: deterministic hash of kind + both fitted lines + span.
     Same geometry → same id across rescans; a materially refitted line is a

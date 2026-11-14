@@ -3,7 +3,7 @@ Dedicated Pattern & Trendline Engine for SPOT and Macro Charts.
 Calibrated 100% to Authentic VIVA SIGNALS PRO Standards:
 1. Strict G1 Law (Chart = Trade):
    Renders the EXACT geometry, pattern type, and pivot anchors detected by the trading engine
-   (TRIANGLE_ASCENDING, TRIANGLE_SYMMETRICAL, FLAG_BULL, FLAG_BEAR, WEDGE, TRENDLINE, etc.).
+   (TRIANGLE_ASCENDING, TRIANGLE_SYMMETRICAL, WEDGE, TRENDLINE, etc.).
    Zero disconnected OLS hallucinations.
 2. Live Market Centric Zoom:
    Frames from the actual pattern origin (first anchor point), eliminating stale months-old candles.
@@ -114,7 +114,7 @@ def _spot_engine_line_frame(line_info: dict, start_idx: int):
     coordinates. Detection fits live in GLOBAL x (the full df); the chart
     draws a TRIMMED frame starting at start_idx, so y(xf) = f(xf + start_idx).
     Returns (log_slope, log_intercept_frame, x0_frame) or None when the line
-    carries no usable fit (caller falls back to the legacy pivot polyfit).
+    carries no usable fit (caller rejects the line rather than refitting pivots).
     Pure (unit-tested)."""
     try:
         li = line_info or {}
