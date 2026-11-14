@@ -2619,6 +2619,9 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
             key = (candidate.symbol, tf)
             if key in frames:
                 continue
+            _retry_at = float(_FRAME_RETRY_AT.get(key, 0) or 0)
+            if time.time() < _retry_at:
+                continue
             # R63 RAILWAY DIET (audit W5 + «مصرف Railway خیلی بالا رفته»): the
             # window spans several monitor cycles; once THIS chain has already
             # been evaluated on the newest CLOSED bar of this TF, re-fetching
@@ -2627,14 +2630,20 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
             _exp63 = _expected_closed_bar(tf)
             if _exp63 and _SEEN_CLOSED.get((str(candidate.signal_id), str(tf))) == _exp63:
                 continue
-            live = get_klines(
-                candidate.symbol,
-                tf,
-                140,
-                closed_only=False,
-                use_cache=False,
-            )
+            try:
+                live = get_klines(
+                    candidate.symbol,
+                    tf,
+                    140,
+                    closed_only=False,
+                    use_cache=False,
+                )
+            except Exception as _fetch_exc:
+                _FRAME_RETRY_AT[key] = time.time() + 30
+                print(f"FRAME_FETCH_RETRY | {candidate.symbol} | {tf} | {_fetch_exc}")
+                continue
             if live is None or len(live) < 20:
+                _FRAME_RETRY_AT[key] = time.time() + 30
                 continue
             # Bybit's newest row is forming; only prior rows may confirm.
             closed = live.iloc[:-1].reset_index(drop=True)
@@ -2652,9 +2661,13 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
                 _newest2 = closed["timestamp"].iloc[-1] if "timestamp" in closed.columns and len(closed) else None
                 if not _fr2(_newest2, _tfm2, getattr(SETTINGS, "frame_max_age_mult", 2.0)):
                     print(f"FRAME_STALE | {candidate.symbol} | {tf} | newest={_newest2}")
+                    _FRAME_RETRY_AT[key] = time.time() + 30
                     continue
-            except Exception:
-                pass
+            except Exception as _fresh_exc:
+                _FRAME_RETRY_AT[key] = time.time() + 30
+                print(f"FRAME_FRESHNESS_CHECK_FAILED | {candidate.symbol} | {tf} | {_fresh_exc}")
+                continue
+            _FRAME_RETRY_AT.pop(key, None)
             frames[key] = (live, closed, current_price)
             try:
                 _last63 = _bar_key63(closed["timestamp"].iloc[-1])
@@ -2670,6 +2683,9 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
 
 # R63 (W5): (signal_id, tf) → newest CLOSED bar already evaluated.
 _SEEN_CLOSED: Dict[Tuple[str, str], str] = {}
+# Back off transient/stale frame failures; otherwise every monitor tick refetches
+# the same symbol/TF and multiplies venue egress without new candle information.
+_FRAME_RETRY_AT: Dict[Tuple[str, str], float] = {}
 
 
 def _bar_key63(ts) -> str:
