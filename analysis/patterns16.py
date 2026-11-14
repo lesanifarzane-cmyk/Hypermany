@@ -34,103 +34,21 @@ import numpy as np
 # bias = the pattern's MAJORITY breakout direction (E&M/Bulkowski stats);
 # the actual break always decides (his doctrine: the close decides).
 PATTERN16_LIBRARY: Dict[str, Dict] = {
-    # — دو مدل وج (poster: کوه صعودی / کوه نزولی) —
-    "WEDGE_RISING": {
-        "fa": "گوه صعودی (رایزینگ‌وج)", "bias": "BEAR", "shape": "converging",
-        "entry": "BELOW",
-        "rule_fa": "دو ضلع همگرا که هر دو شیب صعودی دارند و قیمت از پایین وارد الگو شده؛ کلوز زیر ضلع پایین = برگشت نزولی، کلوز بالای ضلع بالا = ادامهٔ صعودی.",
-    },
-    "WEDGE_FALLING": {
-        "fa": "گوه نزولی (فالینگ‌وج)", "bias": "BULL", "shape": "converging",
-        "entry": "ABOVE",
-        "rule_fa": "دو ضلع همگرا که هر دو شیب نزولی دارند و قیمت از بالا وارد الگو شده؛ کلوز بالای ضلع بالا = برگشت صعودی، کلوز زیر ضلع پایین = ادامهٔ نزولی.",
-    },
-    # — سه مدل مثلث —
-    "TRIANGLE_ASCENDING": {
-        "fa": "مثلث صعودی", "bias": "BULL", "shape": "converging",
-        "entry": "BELOW",
-        "rule_fa": "ضلع بالا افقی (مقاومت) و ضلع پایین صعودی؛ کلوز بالای ضلع افقی = تأیید صعودی.",
-    },
-    "TRIANGLE_DESCENDING": {
-        "fa": "مثلث نزولی", "bias": "BEAR", "shape": "converging",
-        "entry": "ABOVE",
-        "rule_fa": "ضلع پایین افقی (حمایت) و ضلع بالا نزولی؛ کلوز زیر ضلع افقی = تأیید نزولی.",
-    },
-    "TRIANGLE_SYMMETRICAL": {
-        "fa": "مثلث متقارن", "bias": "NEUTRAL", "shape": "converging",
-        "entry": "ANY",
-        "rule_fa": "ضلع بالا نزولی و ضلع پایین صعودی؛ جهت با کلوزِ همان ضلعی که می‌شکند تعیین می‌شود — ورود قیمت معمولاً جهتِ شکست را پیش‌بینی می‌کند.",
-    },
-    # — دو مدل کانال —
-    "CHANNEL_ASCENDING": {
-        "fa": "کانال صعودی", "bias": "BULL", "shape": "parallel",
-        "entry": "ANY",
-        "rule_fa": "دو ضلع موازی صعودی؛ کلوز بالای سقف کانال = ادامهٔ صعودی، کلوز زیر کف = شکست کانال.",
-    },
-    "CHANNEL_DESCENDING": {
-        "fa": "کانال نزولی", "bias": "BEAR", "shape": "parallel",
-        "entry": "ANY",
-        "rule_fa": "دو ضلع موازی نزولی؛ کلوز زیر کف کانال = ادامهٔ نزولی، کلوز بالای سقف = شکست کانال.",
-    },
-    # — دو مدل مستطیل —
-    "RECTANGLE_BULL": {
-        "fa": "مستطیل صعودی", "bias": "BULL", "shape": "box",
-        "entry": "BELOW",
-        "rule_fa": "پرچمِ افقی پس از موج صعودی (استراحتِ روند)؛ کلوز بالای سقف مستطیل = ادامهٔ صعودی.",
-    },
-    "RECTANGLE_BEAR": {
-        "fa": "مستطیل نزولی", "bias": "BEAR", "shape": "box",
-        "entry": "ABOVE",
-        "rule_fa": "پرچمِ افقی پس از موج نزولی؛ کلوز زیر کف مستطیل = ادامهٔ نزولی.",
-    },
-    # — سقف/کف دوقلو و سر و شانه و کاپ —
-    "DOUBLE_TOP": {
-        "fa": "سقف دوقلو", "bias": "BEAR", "shape": "pivots",
-        "entry": "ABOVE",
-        "rule_fa": "دو سقفِ هم‌سطح با درهٔ میانی (خط گردن)؛ کلوز زیر خط گردن = تأیید نزولی، هدف = ارتفاع الگو از خط گردن.",
-    },
-    "DOUBLE_BOTTOM": {
-        "fa": "کف دوبل", "bias": "BULL", "shape": "pivots",
-        "entry": "BELOW",
-        "rule_fa": "دو کفِ هم‌سطح با قلهٔ میانی (خط گردن)؛ کلوز بالای خط گردن = تأیید صعودی، هدف = ارتفاع الگو از خط گردن.",
-    },
-    "HEAD_SHOULDERS": {
-        "fa": "سر و شانه", "bias": "BEAR", "shape": "pivots",
-        "entry": "ABOVE",
-        "rule_fa": "سه سقف با سرِ میانیِ بلندتر و شانه‌های هم‌سطح؛ کلوز زیر خط گردن = تأیید نزولی.",
-    },
-    "INV_HEAD_SHOULDERS": {
-        "fa": "سر و شانه معکوس", "bias": "BULL", "shape": "pivots",
-        "entry": "BELOW",
-        "rule_fa": "سه کف با سرِ میانیِ عمیق‌تر؛ کلوز بالای خط گردن = تأیید صعودی.",
-    },
-    "CUP_HANDLE": {
-        "fa": "کاپ و دسته", "bias": "BULL", "shape": "pivots",
-        "entry": "BELOW",
-        "rule_fa": "کفِ گردِ U شکل با دستهٔ کم‌عمق در سمت راست؛ کلوز بالای سقفِ دسته = تأیید صعودی.",
-    },
-    "INV_CUP_HANDLE": {
-        "fa": "کاپ و دستهٔ معکوس", "bias": "BEAR", "shape": "pivots",
-        "entry": "ABOVE",
-        "rule_fa": "سقفِ گردِ وارونه با دستهٔ کوچک؛ کلوز زیر کفِ دسته = تأیید نزولی.",
-    },
-    # — legacy slugs kept so old keys keep rendering —
-    "TRIANGLE": {"fa": "مثلث", "bias": "NEUTRAL", "shape": "converging", "entry": "ANY",
-                 "rule_fa": "هندسهٔ همگرا؛ جهت = جهتِ ضلعِ شکسته‌شده با کلوز."},
-    "BROADENING": {"fa": "مگافون گشونده", "bias": "NEUTRAL", "shape": "converging", "entry": "ANY",
-                   "rule_fa": "دو ضلع واگرا؛ هر سمت با کلوز بیرونِ همان ضلع معتبر است."},
-    "CHANNEL_FLAT": {"fa": "کانال افقی", "bias": "NEUTRAL", "shape": "parallel", "entry": "ANY",
-                     "rule_fa": "کانال افقی: معامله فقط از لبه‌ها با کلوز بیرونِ لبه."},
-    "CHANNEL": {"fa": "کانال", "bias": "NEUTRAL", "shape": "parallel", "entry": "ANY",
-                "rule_fa": "دو ضلع موازی؛ جهت = جهت ضلع شکسته‌شده با کلوز."},
-    "RECTANGLE": {"fa": "مستطیل / رنج", "bias": "NEUTRAL", "shape": "box", "entry": "ANY",
-                  "rule_fa": "سقف و کف افقیِ چندبرخوردی؛ کلوز بیرون هر کدام = تأیید همان سمت."},
-    "TRENDLINE": {"fa": "خط روند اصلی", "bias": "NEUTRAL", "shape": "single", "entry": "ANY",
-                  "rule_fa": "یک خط روند معتبر (≥۲ برخورد)؛ کلوز آن‌طرفِ خط = تأیید."},
-    "HORIZONTAL_SR": {"fa": "سطح افقی مهم", "bias": "NEUTRAL", "shape": "single", "entry": "ANY",
-                      "rule_fa": "سطح افقیِ چندبرخوردی؛ کلوز بیرون سطح = تأیید."},
-    "NONE": {"fa": "—", "bias": "NEUTRAL", "shape": "single", "entry": "ANY",
-             "rule_fa": "هندسهٔ معتبری شناسایی نشد."},
+    "WEDGE_FALLING": {"fa": "وج نزولی", "bias": "BULL", "shape": "converging", "entry": "ANY"},
+    "WEDGE_RISING": {"fa": "وج صعودی", "bias": "BEAR", "shape": "converging", "entry": "ANY"},
+    "WEDGE_EXPANDING_ASC": {"fa": "وج گسترشی صعودی", "bias": "NEUTRAL", "shape": "diverging", "entry": "ANY"},
+    "WEDGE_EXPANDING_DESC": {"fa": "وج گسترشی نزولی", "bias": "NEUTRAL", "shape": "diverging", "entry": "ANY"},
+    "TRIANGLE_ASCENDING": {"fa": "مثلث صعودی", "bias": "BULL", "shape": "converging", "entry": "ANY"},
+    "TRIANGLE_DESCENDING": {"fa": "مثلث نزولی", "bias": "BEAR", "shape": "converging", "entry": "ANY"},
+    "TRIANGLE_SYMMETRICAL": {"fa": "مثلث متقارن", "bias": "NEUTRAL", "shape": "converging", "entry": "ANY"},
+    "CHANNEL_ASCENDING": {"fa": "کانال صعودی", "bias": "BULL", "shape": "parallel", "entry": "ANY"},
+    "CHANNEL_DESCENDING": {"fa": "کانال نزولی", "bias": "BEAR", "shape": "parallel", "entry": "ANY"},
+    "CHANNEL_HORIZONTAL": {"fa": "کانال افقی", "bias": "NEUTRAL", "shape": "parallel", "entry": "ANY"},
+    "RECTANGLE": {"fa": "مستطیل", "bias": "NEUTRAL", "shape": "box", "entry": "ANY"},
+    "TRENDLINE_ASCENDING": {"fa": "ترندلاین صعودی", "bias": "NEUTRAL", "shape": "single", "entry": "ANY"},
+    "TRENDLINE_DESCENDING": {"fa": "ترندلاین نزولی", "bias": "NEUTRAL", "shape": "single", "entry": "ANY"},
+    "TRENDLINE_HORIZONTAL": {"fa": "ترندلاین افقی", "bias": "NEUTRAL", "shape": "single", "entry": "ANY"},
+    "NONE": {"fa": "—", "bias": "NEUTRAL", "shape": "single", "entry": "ANY"},
 }
 
 
