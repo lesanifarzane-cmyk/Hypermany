@@ -2402,12 +2402,24 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
         _mins = float(_TF_MINUTES_LIVE.get(sub, 5) or 5)
         _bar = pd.Timestamp.utcnow().tz_localize(None).floor(pd.Timedelta(minutes=_mins))
         _bar_key = str(_bar)[:16]
-        if md.get("tohom_fetch_bar") == _bar_key:
+        if md.get("tohom_fetch_bar") == _bar_key and not md.get("tohom_fetch_failed"):
+            return confirmed, candidate, reason
+        if time.time() < float(md.get("tohom_fetch_retry_after") or 0):
+            return confirmed, candidate, reason
+        try:
+            live = get_klines(candidate.symbol, sub, 80, closed_only=False, use_cache=False)
+        except Exception as _tohom_fetch_exc:
+            live = None
+            print(f"TOHOM_FETCH_RETRY | {candidate.signal_id} | {_tohom_fetch_exc}")
+        if live is None or len(live) < 26:
+            md["tohom_fetch_failed"] = True
+            md["tohom_fetch_retry_after"] = time.time() + 30
+            candidate.metadata = md
             return confirmed, candidate, reason
         md["tohom_fetch_bar"] = _bar_key
-        live = get_klines(candidate.symbol, sub, 80, closed_only=False, use_cache=False)
-        if live is None or len(live) < 26:
-            return confirmed, candidate, reason
+        md.pop("tohom_fetch_failed", None)
+        md.pop("tohom_fetch_retry_after", None)
+        candidate.metadata = md
         closed_sub = live.iloc[:-1].reset_index(drop=True)   # forming row dropped (TH3)
         ok, candidate, why = evaluate_tohom_confirmation(candidate, closed_sub, sub_tf=sub)
         if ok:
