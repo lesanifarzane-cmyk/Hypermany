@@ -659,11 +659,18 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             and (ru > 0) == (rl > 0):
         _why(meta, "two truly horizontal edges -> flat band")
         return "CHANNEL_HORIZONTAL"
-    if ru != 0 or rl != 0:
-        _why(meta, "no family matched -> generic TRIANGLE bucket")
-        _why(meta, "generic triangle slug retired; no approved exact family match")
-        return "NONE"
-    _why(meta, "no family matched -> NONE")
+    # Canonical triangle families are selected from the actual edge slopes;
+    # there is no generic TRIANGLE bucket.
+    if ru < -0.003 and rl > 0.003:
+        _why(meta, "converging upper-down/lower-up edges -> symmetrical triangle")
+        return "TRIANGLE_SYMMETRICAL"
+    if abs(ru) <= 0.004 and rl > 0.004:
+        _why(meta, "flat upper edge + rising lower edge -> ascending triangle")
+        return "TRIANGLE_ASCENDING"
+    if ru < -0.004 and abs(rl) <= 0.004:
+        _why(meta, "falling upper edge + flat lower edge -> descending triangle")
+        return "TRIANGLE_DESCENDING"
+    _why(meta, "no approved family matched the supplied edge geometry")
     return "NONE"
 
 
