@@ -4576,41 +4576,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             except Exception:
                 _pscale8 = _tfscale
             for _ln0 in (_pat.get("lines") or []):
-                # ── R99q14: a line that arrives as its PIVOT POINTS (the
-                # pre-break early-alert lane hands the engine's own geometry,
-                # never a fitted number) has no slope yet. Derive it on THIS
-                # frame — the true angle of the rendered tape — instead of
-                # exploding the whole chart with a KeyError (UNI pre-break
-                # watch: «Chart generation error: 'slope'», no picture at all).
-                if "slope" not in _ln0 or _ln0.get("intercept") is None:
-                    try:
-                        _pp0 = list(_ln0.get("points") or [])
-                        # R99q14: the RENDER contract speaks {"ts","price"} (r59)
-                        # while _viva_points_xs reads {"timestamp"} — feeding it
-                        # the raw "ts" points returned NaN for BOTH ends, the
-                        # slope then collapsed to 0.0 (the `except` below) and
-                        # the edge was painted as a FLAT supply/demand band. The
-                        # honesty veto then killed the whole photo («cites
-                        # TRENDLINE but 0 in-canvas sloped lines») — the exact
-                        # «هندسه نداره» class. Normalise the key, never trust it.
-                        _pp0x = [{"timestamp": (_p.get("timestamp") or _p.get("ts")
-                                                or _p.get("bar_ts")),
-                                  "price": _p.get("price")} for _p in _pp0]
-                        _xs0 = _viva_points_xs(_pp0x, frame)
-                        _ys0 = [float(_p.get("price")) for _p in _pp0]
-                        _ok0 = [(x, y) for x, y in zip(_xs0, _ys0)
-                                if math.isfinite(float(x)) and math.isfinite(float(y))]
-                        if len(_ok0) >= 2:
-                            (_xa0, _ya0), (_xb0, _yb0) = _ok0[0], _ok0[-1]
-                            if abs(float(_xb0) - float(_xa0)) > 1e-9:
-                                _sl0 = (float(_yb0) - float(_ya0)) / (float(_xb0) - float(_xa0))
-                            else:
-                                _sl0 = 0.0
-                            _ln0 = dict(_ln0)
-                            _ln0["slope"] = float(_sl0) / float(_pscale8 or 1.0)
-                            _ln0["intercept"] = float(_ya0) - float(_ln0["slope"]) * float(_xa0)
-                    except Exception as _drv0:
-                        print(f"line-slope derive skipped: {_drv0}")
+                # Structural render data must include the engine's calibrated
+                # slope/intercept. Missing fit parameters are rejected; the
+                # renderer never derives a replacement line from chart pivots.
+                if _ln0.get("slope") is None or _ln0.get("intercept") is None:
+                    continue
                 # the stored slope is price per TRIGGER-TF bar; on a stepped-up
                 # display TF a bar spans more time, so the slope rescales by
                 # 1/scale (15m→1h: ×4) — the line keeps its true angle.
@@ -4631,37 +4601,24 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 except Exception:
                     _ts8 = None
                 if _pt8 and _ts8 is not None:
-                    # R63: TIME projection (a pre-window pivot extrapolates to
-                    # a negative x instead of clamping to 0 — the clamp is what
-                    # bent stored lines and forced the r51 per-TF re-fit).
                     try:
-                        _x0f = float(_viva_points_xs(
-                            [{"timestamp": _ts8}], frame)[0])
-                        if not math.isfinite(_x0f):
-                            raise ValueError("nan x")
+                        _x0f = float(_viva_points_xs([{"timestamp": _ts8}], frame)[0])
                     except Exception:
-                        try:
-                            _x0f = float(np.searchsorted(
-                                frame.index, pd.Timestamp(str(_ts8))))
-                        except Exception:
-                            _x0f = 0.0
+                        continue
+                    if not math.isfinite(_x0f) or _x0f < 0.0 or _x0f > float(count):
+                        continue
                     _ic8 = float(_pt8[0].get("price")) - _sl8 * _x0f
                 elif _pt8:
-                    # R99q9: a points list that carries NO usable stamp used to
-                    # crash the whole chart here (pd.Timestamp('None')) — the
-                    # webapp demo 404. Anchor on the line's own x0 instead.
-                    if _is_spot:
-                        _x0f = max(0.0, float(_ln0.get("x0", 0)))
-                    else:
-                        _x0f = max(0.0, (float(_ln0.get("x0", 0))
-                                         - max(0, len(df) - len(frame))) * _pscale8)
-                    _ic8 = float(_ln0.get("intercept") or 0.0)
+                    # A point list without a usable original timestamp is not
+                    # enough to relocate immutable geometry on this chart.
+                    continue
                 else:
-                    if _is_spot:
-                        _x0f = max(0.0, float(_ln0.get("x0", 0)))
-                    else:
-                        _x0f = max(0.0, (float(_ln0.get("x0", 0))
-                                         - max(0, len(df) - len(frame))) * _pscale8)
+                    try:
+                        _x0f = float(_ln0.get("x0"))
+                    except Exception:
+                        continue
+                    if not math.isfinite(_x0f) or _x0f < 0.0 or _x0f > float(count):
+                        continue
                     _ic8 = float(_ln0["intercept"])
                 _ln8 = {**_ln0, "slope": _sl8, "intercept": _ic8, "x0": _x0f}
                 # R16 phase 3: a log-calibrated line rescales in LOG space
@@ -4685,28 +4642,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _ln8["log_fit"] = False
                 _lns.append(_ln8)
             _atr9 = float((frame["high"] - frame["low"]).tail(14).mean())
-            # r59 (Viva: «همه الگوها مثل کانالها .. وج . مستطیل . مثلث .
-            # تریدینگ رنج با رنگ آبی رسم بشه و ترندها و الگوهای نزدیکِ قیمت با
-            # همین روش فعلی بالا قرمز و پایین سبز») — a classic shape whose
-            # edges both sit FAR from the live price (>2×ATR) is BLUE; the
-            # near-price reference structure stays red-above/green-below.
-            _pblue9 = bool(_pat.get("far_major"))
-            if not _pblue9 and str(_pat.get("type") or "").upper() not in (
-                    "TRENDLINE", "NONE", "RANGE"):
-                try:
-                    _cl9 = float(frame["close"].iloc[-1])
-                    _d9 = [abs(_cl9 - _line_y_cal(_ln, int(count))) for _ln in _lns]
-                    _pblue9 = bool(_atr9 > 0 and _d9 and min(_d9) > 2.0 * _atr9)
-                except Exception:
-                    _pblue9 = False
-            # R99p (his R67.1 «پررنگ/کمرنگ», completed for the main set): a
-            # far SHAPE (>2 ATR, the _pblue9 test — singles excluded) paints
-            # faint, same hue. Paint-only key: ylim-framing (4523) untouched.
-            if _pblue9 and not _pat.get("far_major"):
-                try:
-                    _pat["far_faint99p"] = True
-                except Exception:
-                    pass
+            # All structural sides keep their semantic red/green hue. Distance
+            # from live price never changes line color, opacity or thickness.
             # ── R99q15 APEX-CLIP LAW (his 10-16, verbatim: «هنوز یک خط بی‌سر و
             # ته می‌کشه»). His UNI 30M TECHCLASSIC: both falling-wedge edges ran
             # PAST their own intersection into the empty margin as two dashes
@@ -4768,49 +4705,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # Steep-slope guard: allow rescaled multi-TF trendlines up to 2.5 ATR/bar
                 if _atr9 > 0 and abs(_sl) > 2.50 * _atr9:
                     continue
-                _pts_x = []
-                for q in (_ln.get("points") or []):
-                    try:
-                        _qx = float(np.searchsorted(frame.index, pd.Timestamp(str(q.get("ts") or q.get("timestamp")))))
-                        if 0 <= _qx < len(frame):
-                            _pts_x.append(_qx)
-                    except Exception:
-                        pass
-                if _pts_x:
-                    _xa = max(0.0, min(_pts_x) - 1.0)
-                else:
-                    # R99q15 HEADLESS-LINE LAW: a stored line whose pivots are all
-                    # off-frame must not enter the canvas as a bold line from
-                    # x=0 — head it at its own time-projected first pivot (clamped)
-                    # and let the far-faint path carry it as context.
-                    try:
-                        _hx = [float(_x) for _x in _viva_points_xs(
-                            [{"timestamp": (q.get("ts") or q.get("timestamp"))}
-                             for q in (_ln.get("points") or [])], frame)
-                               if math.isfinite(float(_x))]
-                    except Exception:
-                        _hx = []
-                    _xa = max(0.0, (min(_hx) - 1.0) if _hx else float(_ln.get("x0", 0) or 0.0))
-                    if not _hx or (min(_hx) < -1.5 if _hx else False):
-                        # (a) NO in-frame pivot at all, or (b) its head is off
-                        # the left edge — both read as «خط بی‌سروته» when bold.
-                        _ln["_headless99q15"] = True
-                _xe = count + future - 0.5
-                if _apex99q15 is not None and _apex99q15 > _xa - 1.0:
-                    # R99q15: an edge may not run past the pattern's own apex —
-                    # that is where the pattern ends (and where the old chart
-                    # grew its two headless dashes). Guarded: an apex BEHIND the
-                    # head describes another pair, never this edge's tail.
-                    _xe = min(_xe, _apex99q15 + 0.5)
-                # R67.1 (Viva 10-03: «آبی نازک خوب نبود همون قرمز و سبز ..
-                # با پررنگ و کمرنگ اگر چند ترند بود تغییرش مشخص باشه») — the
-                # far/blue law is RETIRED: every edge keeps its own side hue
-                # and the near/far hierarchy is BOLD vs FAINT weight.
-                # CryptoCove Signature: spot channel and wedge lines are crisp dark mono (#1F2328)
-                # R99q14: the render contract speaks {upper, lower} while the
-                # detectors speak {HIGH, LOW} — an "upper" edge used to fall
-                # through to the DEMAND hue (a red-above/green-below law
-                # violation: the short edge painted green).
+                _xa = float(_ln.get("x0", float("nan")))
+                if not math.isfinite(_xa) or _xa < 0.0 or _xa > float(count):
+                    continue
+                # Structural edges always use the same semantic upper/lower
+                # colors and a single solid five-live-candle extension.
                 _side8 = str(_ln.get("side") or "").upper()
                 _is_upper8 = _side8 in ("HIGH", "UPPER")
                 _col8 = "#E53935" if _is_upper8 else (
@@ -4886,7 +4785,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # Every validated structural edge remains continuous through
                 # five candles beyond the current live candle. No evidence-age
                 # clamp, dashed tail, or break-point truncation may alter it.
-                _xend8 = min(float(count) + 5.0, float(_xe))
+                _xend8 = float(count) + 5.0
                 # Structural line identity has one uniform visual weight
                 # across every family and setup; no child/far per-line thinning.
                 _lw8 = 1.5
@@ -4896,15 +4795,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # through its own fit — that is what makes it touch the pivots
                 # instead of hanging in the air. Linear lines keep the exact
                 # two-point segment they always had.
-                _ln["x1"] = float(count)      # r59.2: paint THROUGH live
-                # Viva Anti-Vertical & Mini-Pattern Guard:
-                _is_mini_flag = (str(_pat.get("type") or "").upper().startswith(("FLAG", "PENNANT"))
-                                 and not _pat.get("engine_geometry"))
-                # Relax slope limit to 2.2 ATR per bar to allow authentic momentum breakout lines
+                _ln["x1"] = float(count) + 5.0
+                # Anti-vertical / insufficient-span guard.
                 _is_too_steep = (_atr9 > 0 and abs(_sl) > 2.2 * _atr9)
                 _is_too_short = (_xend8 - _xa < 12 and not _ln.get("points"))
 
-                if _is_mini_flag or _is_too_steep or _is_too_short:
+                if _is_too_steep or _is_too_short:
                     continue  # Do not paint vertical or mini-flag artifact lines!
 
                 _xsA, _ysA = _line_xy(_ln, _xa, _xend8)
@@ -4917,19 +4813,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         solid_capstyle="round")
 
 
-                _px8, _xs8 = [], []
-                for q in (_ln.get("points") or []):
-                    try:
-                        _qts8 = q.get("ts") or q.get("timestamp")
-                        if _qts8 is None:
-                            continue
-                        _qx = float(np.searchsorted(
-                            frame.index, pd.Timestamp(str(_qts8))))
-                    except Exception:
-                        continue
-                    if _qx <= _xend8 + 0.5:
-                        _xs8.append(_qx); _px8.append(float(q.get("price")))
-
+                # Engine pivot markers are intentionally not rendered.
             # Viva 09-20 (his XRP/ASTER/AAVE/RENDER correction charts): on a
             # CONFIRMED chart the pattern's measured-move box was painted
             # straight into the red risk zone of a short tool — two geometries
