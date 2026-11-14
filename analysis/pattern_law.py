@@ -126,24 +126,29 @@ PATTERN_LAW: Dict[str, Dict] = {
         "canonical_slug": "RECTANGLE", "display_slug": "RANGE",
         "need": {"rel_u": [-0.004, 0.004], "rel_l": [-0.004, 0.004]},
     },
-    "TRENDLINE": {
-        "fa": "خط روند", "family": "single", "bias": "NEUTRAL", "break": "ANY",
-        "ref": "E&M Ch.3 (trendline: ≥2 touches, same side)",
-        "rule": "یک خط معتبر با ≥۲ برخورد؛ کلوز آن‌طرف = تأیید.",
-        "need": {},
-    },
-    "CHANNEL_FLAT": {
+    "CHANNEL_HORIZONTAL": {
         "fa": "کانال افقی", "family": "parallel", "bias": "NEUTRAL", "break": "ANY",
         "ref": "E&M Ch.7 (horizontal channel / range edges)",
-        "rule": "دو لبهٔ افقیِ کم‌برخورد؛ معامله فقط با کلوز بیرون هر لبه.",
+        "rule": "دو لبهٔ افقی و موازی؛ معامله فقط با کلوز بیرون هر لبه.",
         "need": {"rel_u": (-0.004, 0.004), "rel_l": (-0.004, 0.004)},
     },
-    "TRIANGLE": {
-        "fa": "مثلث (هندسهٔ نامشخص)", "family": "converging", "bias": "NEUTRAL",
-        "break": "ANY",
-        "ref": "legacy bucket: two edges with no family evidence — never traded as a shape",
-        "rule": "دو ضلع با جهت نامشخص؛ فقط پس از کلوز بیرون یک لبه معنا دارد.",
-        "need": {},
+    "TRENDLINE_ASCENDING": {
+        "fa": "ترندلاین صعودی", "family": "single", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "VIVA approved standalone trendline structures",
+        "rule": "یک خط ساختاری معتبر با شیب صعودی و پیوت‌های مستقل.",
+        "need": {"touches": 3, "slope": "UP"},
+    },
+    "TRENDLINE_DESCENDING": {
+        "fa": "ترندلاین نزولی", "family": "single", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "VIVA approved standalone trendline structures",
+        "rule": "یک خط ساختاری معتبر با شیب نزولی و پیوت‌های مستقل.",
+        "need": {"touches": 3, "slope": "DOWN"},
+    },
+    "TRENDLINE_HORIZONTAL": {
+        "fa": "ترندلاین افقی", "family": "single", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "VIVA approved standalone trendline structures",
+        "rule": "یک خط ساختاری معتبر افقی با پیوت‌های مستقل.",
+        "need": {"touches": 3, "slope": "FLAT"},
     },
     "NONE": {"fa": "—", "family": "single", "bias": "NEUTRAL", "break": "ANY",
              "ref": "-", "rule": "هندسهٔ معتبری شناسایی نشد (بی‌ساختار).", "need": {}},
@@ -466,7 +471,14 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
     """
     meta = meta if meta is not None else {}
     if not m.get("ok"):
-        return "TRENDLINE" if m.get("single") else "NONE"
+        if m.get("single"):
+            _single_slope = float(m.get("rel_u") or m.get("rel_l") or m.get("slope") or 0.0)
+            if _single_slope > 0.004:
+                return "TRENDLINE_ASCENDING"
+            if _single_slope < -0.004:
+                return "TRENDLINE_DESCENDING"
+            return "TRENDLINE_HORIZONTAL"
+        return "NONE"
     # ── R99q39b: two edges that were never tested over the same stretch of tape
     # are not a shape. Publishing one was exactly «یک پترن درست هم نمیده» read
     # backwards: a name with no bounded geometry under it.
@@ -646,10 +658,11 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
     if flat_u and flat_l and abs(ru) <= 0.004 and abs(rl) <= 0.004 \
             and (ru > 0) == (rl > 0):
         _why(meta, "two truly horizontal edges -> flat band")
-        return "CHANNEL_FLAT"
+        return "CHANNEL_HORIZONTAL"
     if ru != 0 or rl != 0:
         _why(meta, "no family matched -> generic TRIANGLE bucket")
-        return "TRIANGLE"
+        _why(meta, "generic triangle slug retired; no approved exact family match")
+        return "NONE"
     _why(meta, "no family matched -> NONE")
     return "NONE"
 
@@ -1458,11 +1471,11 @@ def identity_snapshot(md: dict) -> Dict:
 
 # the label the message layer should cite: the TRADEABLE shape first, the
 # context band last (a chart with a wedge AND a range box is a WEDGE chart).
-_LABEL_RANK = ("WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING",
-               "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL", "CHANNEL_ASCENDING",
-               "CHANNEL_DESCENDING", "WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC",
-               "RECTANGLE", "CHANNEL_FLAT",
-               "TRIANGLE", "TRENDLINE", "RANGE")
+_LABEL_RANK = ("WEDGE_FALLING", "WEDGE_RISING", "WEDGE_EXPANDING_ASC",
+               "WEDGE_EXPANDING_DESC", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
+               "TRIANGLE_SYMMETRICAL", "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
+               "CHANNEL_HORIZONTAL", "RECTANGLE", "TRENDLINE_ASCENDING",
+               "TRENDLINE_DESCENDING", "TRENDLINE_HORIZONTAL", "RANGE")
 
 
 def label_sync_on() -> bool:
@@ -1477,6 +1490,8 @@ def dominant_slug(pats) -> str:
         if not isinstance(p, dict):
             continue
         slug = str(p.get("law_slug") or p.get("type") or "").upper()
+        if slug == "RANGE":
+            slug = "RECTANGLE"
         if not slug:
             continue
         if slug in RETIRED_PATTERNS:
@@ -1528,12 +1543,11 @@ def setup_gate_on() -> bool:
         not in ("0", "false", "off", "no")
 
 
-_CONTEXT_ONLY = ("RANGE", "TRENDLINE", "NONE", "")
+_CONTEXT_ONLY = ("RANGE", "NONE", "")
 
 
 def real_shapes(pats) -> list:
-    """The patterns a chart can be ABOUT — the context band and a lone
-    trendline are geometry, not a pattern."""
+    """The approved pattern families and three standalone trendline structures."""
     out = []
     for p in (pats or []):
         if not isinstance(p, dict):
