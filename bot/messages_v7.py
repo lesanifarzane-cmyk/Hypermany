@@ -1209,46 +1209,6 @@ def send_photo(
     return mid
 
 
-def _pivot_line_fit(ax, frame, xs, ys):
-    """Phase-3 (Viva 09-23 final ruling): on a LOG price axis whose visible
-    span exceeds ~3%, pivot lines are fitted in LOG10 space — percentage-honest
-    and visually straight ON the log chart (a linear fit drawn on log floats
-    off the pivots on long horizons). Short-span/linear charts keep the classic
-    linear fit (there log ≡ linear — the renderer's own scale guard)."""
-    try:
-        _pmin = float(frame["low"].min())
-        _pmax = float(frame["high"].max())
-        _span = _pmax / max(_pmin, 1e-12) - 1.0
-        if str(getattr(ax, "get_yscale", lambda: "linear")()) == "log" and _span > 0.03:
-            a, b = np.polyfit(np.asarray(xs, float), np.log10(np.asarray(ys, float)), 1)
-            return "log", float(a), float(b)
-    except Exception:
-        pass
-    a, b = np.polyfit(np.asarray(xs), np.asarray(ys), 1)
-    return "lin", float(a), float(b)
-
-
-_TF_PATTERN_CACHE: Dict[Tuple[str, str, str], list] = {}
-
-
-# r52/r53 — HIS dictated CryptoCove candle counts, the single source of
-# truth for the render window AND every monitor/update chart fetch:
-# 4h/8h→140-200 (170), 12h/1d→170-250 (210), 3d→250-350 (300), 1w→170-250 (210).
-# R64 (his 10-02 dictation «۲۵۰ تا ۳۵۰ کندل بسته به تایم‌فریم … هم اسپات هم
-# پرپچوال، حتی روزانه»): the map now lives in analysis.candle_counts — the
-# SAME numbers the engine fits on, so the chart shows exactly the candles the
-# trade geometry was built from.
-from analysis.candle_counts import CANDLE_COUNTS as _R64_CANDLE_COUNTS
-try:      # R65 picture density (render-only map)
-    from analysis.candle_counts import RENDER_COUNTS as _R65_RENDER_COUNTS
-except Exception:  # pragma: no cover - defensive
-    _R65_RENDER_COUNTS = dict(_R64_CANDLE_COUNTS)
-# R65 PICTURE DENSITY: the chart window is the render map (190–210 on the
-# intraday frames, dictated counts above), while detection keeps hunting
-# on the deeper tape (analysis.candle_counts.candle_count).
-_CHART_CANDLE_COUNTS = dict(_R65_RENDER_COUNTS)
-
-
 def _chart_fetch_size(tf: str) -> int:
     """Bars to FETCH so a chart of `tf` can actually render its dictated
     count (monitor/update paths used a blind 180 — 1w/3d spot chains then
@@ -1464,41 +1424,6 @@ def _viva_points_native(points: list, frame) -> bool:
         if _ts < _a or _ts > _b:
             return False
     return True
-
-
-def _refit_viva_points(frame, side: str) -> list:
-    """Re-fit ONE valid edge (HIGH=upper / LOW=lower) on the RENDER frame's
-    own tape with the render-only 2-touch fitter and return its pivots as
-    {"timestamp", "price"} dicts — the same shape the detector stored."""
-    try:
-        import dataclasses as _dc51
-        from analysis.viva_tlbreak import fit_validated_line as _fvl, load_config as _lc51
-        _cfg51 = _dc51.replace(_lc51(), pivot_left=3, pivot_right=3,
-                               min_touches=2, touch_tolerance_atr=0.20,
-                               max_fit_residual_atr=0.45, require_alive=True)
-        _reset = frame.reset_index()
-        if "timestamp" not in _reset.columns and len(_reset.columns):
-            _reset = _reset.rename(columns={_reset.columns[0]: "timestamp"})
-        _cols = [c for c in ("timestamp", "open", "high", "low", "close",
-                             "volume", "turnover") if c in _reset.columns]
-        _ln51 = _fvl(_reset[_cols].tail(350).reset_index(drop=True), side, _cfg51)
-        if _ln51 is None:
-            return []
-        # The draw path searchsorts point timestamps against frame.index —
-        # the refit stamps must carry the SAME tz-ness as that index.
-        _idx_tz51 = getattr(frame.index, "tz", None)
-        _pts51 = []
-        for _p in (_ln51.points or ()):
-            _ts51 = pd.Timestamp(str(_p.get("timestamp")))
-            if _idx_tz51 is None and _ts51.tzinfo is not None:
-                _ts51 = _ts51.tz_convert("UTC").tz_localize(None)
-            elif _idx_tz51 is not None and _ts51.tzinfo is None:
-                _ts51 = _ts51.tz_localize(_idx_tz51)
-            _pts51.append({"timestamp": str(_ts51), "price": float(_p.get("price"))})
-        return _pts51
-    except Exception as exc:
-        print(f"r51 viva refit warning: {exc}")
-        return []
 
 
 def _level_tag(ax, x: float, y: float, label: str, color: str):
@@ -5318,7 +5243,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 p_anc = float(md.get("tl_anchor_price") or 0.0)
                 if xb > xa and p_anc > 0:
                     slope = (pb - pa) / (xb - xa)
-                    x_end = min(float(count) + 5.0, float(count + future - 0.5))
+                    x_end = float(count) + 5.0
                     y_a_live = pa + slope * (float(count) - xa)
                     y_b_live = p_anc + slope * (float(count) - xanc)
                     col_a, col_b = (("#E53935", "#2EAD62") if y_a_live >= y_b_live
