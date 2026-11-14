@@ -186,18 +186,16 @@ def _legacy317() -> bool:
 _ONE_NATURE = frozenset((
     "WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
     "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
-    "HEAD_SHOULDERS", "INV_HEAD_SHOULDERS", "DOUBLE_TOP", "DOUBLE_BOTTOM",
 ))
 
 from analysis.patterns16 import PATTERN16_LIBRARY as _P16_LIB
 
 PATTERN_FA = {k: v.get("fa", k) for k, v in _P16_LIB.items()}
 PATTERN_FA.update({
-    "INVERSE_HEAD_SHOULDERS": "سر و شانه معکوس",
-    "TRIPLE_TOP": "سقف سه‌برخوردی",
-    "TRIPLE_BOTTOM": "کف سه‌برخوردی",
-    "DOUBLE_BOTTOM": "کف دوقلو",
-    "CUP_HANDLE": "کاپ و دسته",
+    "CHANNEL_HORIZONTAL": "کانال افقی",
+    "TRENDLINE_ASCENDING": "ترندلاین صعودی",
+    "TRENDLINE_DESCENDING": "ترندلاین نزولی",
+    "TRENDLINE_HORIZONTAL": "ترندلاین افقی",
 })
 
 # fit windows per timeframe — pattern must be RECENT history, not the whole archive
@@ -622,12 +620,14 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     # V3 §7 PATTERN ROLE: contextual evidence, never a trade instruction.
     _ROLE9 = {
         "WEDGE_FALLING": ("REVERSAL", 70), "WEDGE_RISING": ("REVERSAL", 70),
-        "TRIANGLE_ASCENDING": ("CONTINUATION", 60), "TRIANGLE_DESCENDING": ("CONTINUATION", 60),
-        "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60), "TRIANGLE": ("CONTINUATION", 50),
-        "CHANNEL_ASCENDING": ("CONTINUATION", 55), "CHANNEL_DESCENDING": ("CONTINUATION", 55),
-        "CHANNEL_FLAT": ("CONSOLIDATION", 60), "CHANNEL": ("CONTINUATION", 55),
-        "WEDGE_EXPANDING_ASC": ("REVERSAL", 55), "WEDGE_EXPANDING_DESC": ("REVERSAL", 55),
+        "TRIANGLE_ASCENDING": ("CONTINUATION", 60),
+        "TRIANGLE_DESCENDING": ("CONTINUATION", 60),
+        "TRIANGLE_SYMMETRICAL": ("CONTINUATION", 60),
+        "CHANNEL_ASCENDING": ("CONTINUATION", 55),
+        "CHANNEL_DESCENDING": ("CONTINUATION", 55),
         "CHANNEL_HORIZONTAL": ("CONSOLIDATION", 60),
+        "WEDGE_EXPANDING_ASC": ("REVERSAL", 55),
+        "WEDGE_EXPANDING_DESC": ("REVERSAL", 55),
         "TRENDLINE_ASCENDING": ("UNKNOWN", 30),
         "TRENDLINE_DESCENDING": ("UNKNOWN", 30),
         "TRENDLINE_HORIZONTAL": ("UNKNOWN", 30),

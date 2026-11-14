@@ -48,11 +48,10 @@ def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
         "CHANNEL": "Parallel Channel",
         "WEDGE_EXPANDING_ASC": "Ascending Expanding Wedge",
         "WEDGE_EXPANDING_DESC": "Descending Expanding Wedge",
-        "TRENDLINE": "Major Trendline",
-        "HEAD_AND_SHOULDERS": "Head & Shoulders",
-        "INVERSE_H_AND_S": "Inverse H&S",
-        "DOUBLE_TOP": "Double Top",
-        "DOUBLE_BOTTOM": "Double Bottom"
+        "CHANNEL_HORIZONTAL": "Horizontal Channel",
+        "TRENDLINE_ASCENDING": "Ascending Trendline",
+        "TRENDLINE_DESCENDING": "Descending Trendline",
+        "TRENDLINE_HORIZONTAL": "Horizontal Trendline"
     }
     for k, v in mapping.items():
         if k in pat_upper:
