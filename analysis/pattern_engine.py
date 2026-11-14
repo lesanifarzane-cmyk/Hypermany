@@ -695,8 +695,6 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         # Flagpole is contextual evidence only; the actual edge geometry
         # remains the canonical pattern family and is never relabelled.
         _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)
-        if pattern in {"FLAG_BULL", "FLAG_BEAR"} and not _canonical_direction:
-            continue
         direction = (_canonical_direction or direction).upper()
         target = line_now + height if direction == "LONG" else line_now - height
         # r32 (Viva 09-26; r28 leftover LTC-15m TC TARGET 70.824 < LIVE

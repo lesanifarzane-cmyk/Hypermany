@@ -41,8 +41,6 @@ def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
         "TRIANGLE_ASCENDING": "Ascending Triangle",
         "TRIANGLE_DESCENDING": "Descending Triangle",
         "TRIANGLE_SYMMETRICAL": "Symmetrical Triangle",
-        "FLAG_BULL": "Bull Flag",
-        "FLAG_BEAR": "Bear Flag",
         "WEDGE_FALLING": "Falling Wedge",
         "WEDGE_RISING": "Rising Wedge",
         "CHANNEL_ASCENDING": "Ascending Channel",

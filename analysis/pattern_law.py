@@ -1543,7 +1543,7 @@ def setup_gate(md: dict, setup_code: str = "") -> tuple:
     هشدارهای همه ستاپ‌ها خشک شد». The gate had learnt to veto on NAMING
     disagreements too (CITED-NOT-DRAWN / TC-NO-PATTERN) and that silenced about
     half of the TECHCLASSIC lane — the engine names the shape it traded
-    (FLAG_BULL) while the renderer draws its geometry as RANGE/TRENDLINE.
+    (legacy flag slug) while the renderer draws its geometry as Rectangle/Channel.
 
     The law is now exactly the sentence he gave: «پترنی که گذشته مارکت است
     فایده‌ای ندارد».
