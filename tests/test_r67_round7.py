@@ -275,25 +275,25 @@ def test_flag_pennant_vocabulary_exists():
 
 
 # ── ⑥ TECHCLASSIC render parity ─────────────────────────────────────────────
-def test_far_edges_keep_their_hue_never_gray():
-    """Viva: «چرا نازک و خاکستری و ادامه خط چین سبز؟» — a FAR edge keeps its
-    own color at a readable weight; de-emphasis is alpha, never recoloring."""
+def test_far_edges_keep_their_hue_and_meet_the_1_8pt_floor():
+    """R70: validated far edges keep their own hue; alpha may de-emphasize,
+    but every structural edge remains at least 1.8pt."""
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
-    assert 'CHART_THEME.get("muted", color) if _far9' not in src, "FAR still grays the edge"
-    assert "_lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)" in src
+    assert 'CHART_THEME.get("muted", color) if _far9' not in src
+    assert "_lw9, _al9 = 1.8, (0.72 if _far9 else 0.95)" in src
+    assert "linewidth=2.0 if not _far9 else 1.8" in src
 
 
-def test_far_refit_partners_never_float_mid_chart():
-    """FIL-2H round-7: a lone near-flat gray refit line floating mid-chart.
-    A refit partner is drawn only when price trades near it."""
+def test_renderer_never_creates_far_refit_partners():
+    """R70: missing edges are detector failures, never renderer-side refits."""
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
-    assert src.count("a far refit is\n                            # the floating-trendline bug") >= 0
-    # the distance gate exists in the shell-guarantee draw site
-    assert "if _atr61 > 0 and abs(_y61 - _cl61) > 2.5 * _atr61:" in src
+    assert "_allow_refit65 = False" in src
+    assert "= _refit_viva_points(frame," not in src
+    assert "def _wild_line9(" in src
 
 
 def test_corner_note_stack_dedupes_and_splits_columns():

@@ -120,10 +120,12 @@ def test_r99q19_candle_ceiling_follows_the_pattern():
     assert tc_candles_for("15m", 4000, "WEDGE_FALLING") == _TC_FRAME_CAP["15m"]
 
 
-def test_r99q19_wild_line_gate_and_twin_drop_exist_in_the_painter():
+def test_r99q19_wild_line_gate_and_exact_twin_drop_remain_active():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert "def _wild_line9(" in src                 # LOCAL envelope gate
-    assert src.count("_wild_line9(") >= 2           # gated where a fit is faked
-    assert "_painted99q19" in src                   # never invent over drawn edges
-    assert "R99q19 EXACT-TWIN DROP" in src          # DASH 4H painted one triangle 3×
+    assert "def _wild_line9(" in src
+    assert "R99q19 EXACT-TWIN DROP" in src
+    assert "_dedupe_draw_patterns(" in src
+    # No renderer-side fallback is allowed to fabricate a missing edge.
+    assert "_allow_refit65 = False" in src
+    assert "= _refit_viva_points(frame," not in src

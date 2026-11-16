@@ -876,21 +876,21 @@ def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
 
 
 def purge_candidate_alert_posts(candidate: SignalCandidate) -> int:
-    """Delete only this candidate's alert-channel package, never Pro/results."""
-    target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
-    deleted = 0
-    for key in ("education_separator_message_id", "education_chart_message_id",
-                "education_message_id"):
-        mid = candidate.metadata.get(key)
-        if mid and delete_message(target, int(mid)):
-            deleted += 1
-    candidate.metadata["alert_posts_purged"] = True
+    """R70: the first detailed alert package is permanent and must never be deleted.
+
+    Updates belong in the replaceable update slot; the original educational
+    chart + detailed text remain the immutable root of the chain.
+    """
     try:
+        candidate.metadata["alert_posts_retained_permanent"] = True
+        # This legacy flag now means the retention pass was handled; no original
+        # detailed-alert/chart message was deleted.
+        candidate.metadata["alert_posts_purged"] = True
         from database.candidate_store import update_candidate
         update_candidate(candidate)
-    except Exception:
-        pass
-    return deleted
+    except Exception as exc:
+        print(f"permanent alert retention mark warning {getattr(candidate, 'signal_id', '?')}: {exc}")
+    return 0
 
 
 def purge_pro_watch_post(candidate: SignalCandidate) -> bool:
@@ -3215,6 +3215,10 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
             "breakout": {"edge": edge18, "status": _status18,
                          "quality": "OK", "event_index": None},
             "level": _lvl18,
+            # The Spot target box must stay anchored to the exact break/confirm bar.
+            "tool_entry_ts": str(md.get("tool_entry_ts") or md.get("break_bar_ts")
+                                 or md.get("confirm_bar_ts") or ""),
+            "break_bar_ts": str(md.get("break_bar_ts") or ""),
             # his box law: باکس فقط برای شکست — a TOUCH/INSIDE stage must not
             # pass a target at all, or the renderer's box_drawn would paint a
             # break box under a TOUCH title.
@@ -3239,6 +3243,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         return None
     _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
     candidate = _final_stop_guard(candidate)
+    # R70: the first detailed alert owns the immutable geometry and chart TF.
+    # Restore it before any renderer enrichment or cross-channel re-render.
+    try:
+        from analysis.quality_engine import apply_alert_snapshot as _apply_alert_snapshot70
+        _apply_alert_snapshot70(candidate)
+    except Exception as _snap70:
+        print(f"alert snapshot apply warning {candidate.signal_id}: {_snap70}")
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
     # the later safety net (and the window refit) may write detected patterns
     # into the metadata mid-render; "the alert's own edges" must mean only what
@@ -4287,16 +4298,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             notes.append((f"HTF {_htf_tf} · {str(_htfp)}", CHART_THEME["muted"]))
         # pattern render commands: wedge / triangle / channel / flag / range
         from analysis.render_kit import line_xy as _line_xy, line_y as _line_y_cal
-        # r51 MULTI-TF-TREND LAW: foreign patterns (anchors outside THIS
-        # frame's time span) are re-fitted on the frame's own tape instead of
-        # fanning out of x≈0 — «هر تایمی که میره باید خطوطِ خودش رو نشون بده».
+        # VIVA NO-REFIT LAW: all markets and setups render the immutable
+        # stored geometry snapshot. A foreign-TF pivot is time-projected;
+        # missing geometry is reported by the detector, never re-fitted here.
         _md65 = candidate.metadata or {}
-        _spot65 = bool(str(_md65.get("market") or "").upper() == "SPOT"
-                       or _md65.get("is_spot"))
-        # R65: SPOT chains never re-fit their drawn geometry (kill switch
-        # R65_SPOT_CHART_REFIT=1 restores the r51 behaviour for spot).
-        _allow_refit65 = not (_spot65
-                              and os.getenv("R65_SPOT_CHART_REFIT", "0") != "1")
+        _allow_refit65 = False
         _draw_pats = _native_patterns_for_frame(
             frame, getattr(candidate, "direction", ""), _chart_tf,
             candidate.signal_id,
@@ -4686,14 +4692,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _bear63 = str(_pat.get("type") or "").upper() in ("DOUBLE_TOP", "HEAD_SHOULDERS")
                     _c63 = CHART_THEME["supply"] if _bear63 else CHART_THEME["demand"]
                     if len(_xs63) >= 3 and all(math.isfinite(v) for v in _xs63 + _ys63):
-                        ax.plot(_xs63, _ys63, color=_c63, linewidth=1.1, alpha=0.85, zorder=6)
-                        ax.scatter(_xs63, _ys63, s=22, facecolors="none", edgecolors=_c63,
-                                   linewidths=1.0, zorder=7)
+                        ax.plot(_xs63, _ys63, color=_c63, linewidth=1.8, alpha=0.85, zorder=6)
+                        # Pivot anchors are engine evidence, not chart decoration.
+                        # Keep measured geometry; do not leave pivot dots on the final chart.
                         _nk63 = float(_pat.get("neckline") or 0.0)
                         if _nk63 > 0:
                             _xn0 = max(0.0, float(min(_xs63[1:-1] or _xs63)))
                             ax.hlines(_nk63, _xn0, count - 0.5, colors=_c63,
-                                      linestyles="-", linewidth=1.2, alpha=0.9, zorder=6)
+                                      linestyles="-", linewidth=1.8, alpha=0.9, zorder=6)
                             ax.hlines(_nk63, count - 0.5, count + future - 0.5, colors=_c63,
                                       linestyles="--", linewidth=0.9, alpha=0.7, zorder=6)
                         _lab63 = str(_pat.get("type") or "").replace("_", " ")
@@ -5098,7 +5104,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # بدون زوم دیده نمی‌شه». ضخامت یکنواخت شد: بدنهٔ الگو ۲٫۲ برای
                 # همهٔ ستاپ‌ها، فرزند ۱٫۸، لایهٔ کم‌رنگ ۱٫۷ — دیگر هیچ خطی نازک‌تر
                 # از ۱٫۷ نیست و تفکیک سلسله‌مراتب فقط با آلفا می‌ماند.
-                _pat.setdefault("_lw36", 1.7 if _faint_major8 else (
+                _pat.setdefault("_lw36", 1.8 if _faint_major8 else (
                     1.8 if _pat.get("child") else 2.2))
                 _lw8 = float(_pat["_lw36"])
                 _al8 = 0.55 if _faint_major8 else (
@@ -5157,9 +5163,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         continue
                     if _qx <= _xend8 + 0.5:
                         _xs8.append(_qx); _px8.append(float(q.get("price")))
-                if _xs8:
-                    ax.scatter(_xs8, _px8, s=30, color=CHART_THEME["panel"],
-                               edgecolors=_col8, linewidths=1.4, zorder=9)
+                # Pivot markers intentionally omitted after geometry is drawn.
             # Viva 09-20 (his XRP/ASTER/AAVE/RENDER correction charts): on a
             # CONFIRMED chart the pattern's measured-move box was painted
             # straight into the red risk zone of a short tool — two geometries
@@ -5330,7 +5334,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xlv9 = min(float(count), x_end)
                     ax.plot([xa, _xlv9], [pa, pa + slope * (_xlv9 - xa)],
                             color=CHART_THEME["trend"],
-                            linewidth=2.45 if _tl_target else 1.65,
+                            linewidth=2.45 if _tl_target else 1.8,
                             alpha=0.98 if _tl_target else 0.92, zorder=8,
                             solid_capstyle="round", antialiased=True)
                     if count < x_end - 0.6:
@@ -5345,7 +5349,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xla9 = min(float(count), max(xanc, x_end))
                     ax.plot([xanc, _xla9], [p_anc, p_anc + slope * (_xla9 - xanc)],
                             color=CHART_THEME["trend"],
-                            linewidth=2.0 if _tl_target else 1.35,
+                            linewidth=2.0 if _tl_target else 1.8,
                             alpha=0.86 if _tl_target else 0.75, zorder=8,
                             solid_capstyle="round", antialiased=True)
                     if _xla9 < x_end - 0.6:
@@ -5782,15 +5786,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
 
                 _up0 = md.get("viva_upper_points") or []
                 _lo0 = md.get("viva_lower_points") or []
-                # r51 (Viva 09-27): on a chart TF whose window predates the
-                # stored pivots, the timestamp re-anchor collapses them onto
-                # x≈0 and the channel's LOWER line vanishes into a fan of
-                # steep red lines. Each TF re-fits BOTH edges on its own tape.
-                # r60.3 law: the stored pattern-TF pivots are PROJECTED by
-                # time onto this frame (THE same line everywhere). The old
-                # per-TF refit replaced the 4h/1h pattern with a foreign LTF
-                # line — his «ترندلاین‌ها گاهی بی‌منطق/تاریخ‌گذشته» complaint.
-                # Refit remains ONLY as the fallback when nothing was stored.
+                # R60.3: stored geometry is projected by timestamp only.
+                # Renderer-side refit is forbidden: a missing edge stays missing
+                # and must be repaired in the owning detector, not fabricated here.
                 _proj_up = _proj_lo = False
                 if _up0 and len(_up0) >= 2:
                     _up0 = [{"timestamp": str(p.get("timestamp")),
@@ -5800,14 +5798,6 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _lo0 = [{"timestamp": str(p.get("timestamp")),
                              "price": float(p.get("price") or 0.0)} for p in _lo0]
                     _proj_lo = not _viva_points_native(_lo0, frame)
-                if _up0 and len(_up0) < 2 and not _proj_up:
-                    _up0 = _refit_viva_points(frame, "HIGH")
-                if _lo0 and len(_lo0) < 2 and not _proj_lo:
-                    _lo0 = _refit_viva_points(frame, "LOW")
-                # The VALID UPPER/LOWER draw loop below re-reads the metadata;
-                # it must paint the SAME per-TF refit points — the foreign
-                # originals are what killed the lower line (tz/clamp crash
-                # aborted the whole overlay, WLD 09-27).
                 md["viva_upper_points"] = _up0
                 md["viva_lower_points"] = _lo0
                 if len(_up0) >= 2 and len(_lo0) >= 2:
@@ -5861,94 +5851,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     if _wild_line9(_mode9, slope, intercept, frame, min(xs)):
                         continue
                     _fits9[key] = (xs, ys, _mode9, slope, intercept, color, label)
-                # r613 ZONE-LANE GUARANTEE: a zone-lane chain with NO stored
-                # edges fits BOTH sides on this frame as real family-colored
-                # edges («یک ترند میکشه بالایی رو نمیکشه»).
-                # ── R99q19 NO-INVENTED-EDGE (his 10-16, verbatim: «ترندلاین‌های
-                # ول از گذشته .. زوم اشتباه .. پترن رو نمی‌شناسه»). This fallback
-                # fitted a hull on BOTH sides whenever the chain had no stored
-                # viva points — even when the pattern painter had ALREADY drawn
-                # the alert's own edges — and painted the hull HEAVY (lw 2.3,
-                # solid, family color) as if it were the traded edge. On his
-                # DASH 4H that added a red 73→48 line 36 ATR above the tape; on
-                # NEAR/XLM/AAVE it added pairs that converge at the live bar.
-                # Two locks now: (1) never when this canvas already paints the
-                # alert's own pattern lines; (2) the fitted line must live NEAR
-                # the tape at the live bar (ALBROX's own 2.5-ATR far-single law)
-                # — remotely-placed hulls are context that was never spoken.
-                # (the check reads the ALERT'S OWN stored set — the canvas may
-                # also carry REFITTED shells, and a zone-lane chain whose alert
-                # carried no geometry must still gain its two edges, R613.)
-                _painted99q19 = any(
-                    (L.get("side") or "")
-                    for _p in _alert_geo99q19
-                    if isinstance(_p, dict)
-                    for L in (_p.get("lines") or []) if isinstance(L, dict))
-                if (str(md.get("strategy_variant")) == "ALBROX_ZONE" and not _fits9
-                        and not _painted99q19):
-                    for _sd9, _ky9, _cl9c, _lb9 in (
-                            ("HIGH", "viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"),
-                            ("LOW", "viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                        _pt9 = _refit_viva_points(frame, _sd9)
-                        if len(_pt9) < 2:
-                            continue
-                        _ys9 = [float(p["price"]) for p in _pt9]
-                        _xs9 = _viva_points_xs(_pt9, frame)
-                        if len(_xs9) < 2 or not all(math.isfinite(v) for v in _xs9 + _ys9) \
-                                or max(_xs9) - min(_xs9) < 1e-9:
-                            continue
-                        _m9, _s9, _b9 = _pivot_line_fit(ax, frame, _xs9, _ys9)
-                        # ── R99q19 WILD HULL = CONTEXT (not silence, not a bold
-                        # line). R613 keeps BOTH edges on a zone-lane canvas
-                        # («یک ترند میکشه بالایی رو نمیکشه»); his 10-16 verdict
-                        # forbids a wild fitted line reading as the trade edge.
-                        # A hull leaving the LOCAL tape by >2 ATR paints in the
-                        # muted refit weight (· REFIT): visible context, never a
-                        # trade line. (The earlier far-at-live test is retired —
-                        # a steep channel legitimately ends several ATR under its
-                        # last swing high; the LOCAL envelope is the honest test.)
-                        if _wild_line9(_m9, _s9, _b9, frame, min(_xs9)):
-                            _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9,
-                                            CHART_THEME.get("muted", _cl9c),
-                                            (_lb9 + " · REFIT"))
-                            continue
-                        _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9, _cl9c, _lb9)
-                # r613 SHELL GUARANTEE: a one-sided stored set gains the
-                # missing side as a MUTED refit (DOT/LTC/ETHFI one-sided).
-                if len(_fits9) < 2:
-                    for _sd9, _ky9, _cl9c, _lb9 in (
-                            ("HIGH", "viva_upper_points", CHART_THEME["supply"], "VALID UPPER LINE"),
-                            ("LOW", "viva_lower_points", CHART_THEME["demand"], "VALID LOWER LINE")):
-                        if _ky9 in _fits9:
-                            continue
-                        _pt9 = _refit_viva_points(frame, _sd9)
-                        if len(_pt9) < 2:
-                            continue
-                        _ys9 = [float(p["price"]) for p in _pt9]
-                        _xs9 = _viva_points_xs(_pt9, frame)
-                        if len(_xs9) < 2 or not all(math.isfinite(v) for v in _xs9 + _ys9) \
-                                or max(_xs9) - min(_xs9) < 1e-9:
-                            continue
-                        _m9, _s9, _b9 = _pivot_line_fit(ax, frame, _xs9, _ys9)
-                        _atr61 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                        _cl61 = float(frame["close"].iloc[-1])
-                        _y61 = (10 ** (_s9 * count + _b9)) if _m9 == "log" \
-                            else (_s9 * count + _b9)
-                        # a far refit is exactly
-                        # the floating-trendline bug (FIL-2H round-7): the
-                        # partner is drawn only when price trades near it.
-                        if _atr61 > 0 and abs(_y61 - _cl61) > 2.5 * _atr61:
-                            continue
-                        # R99q17: a REFIT shell is context, never a second copy of
-                        # an edge the pattern painter already drew (his ETH 15M
-                        # PINVAL carried a heavy grey diagonal duplicating the
-                        # detector's own rising support) — and it is painted
-                        # thin/faint so it can never read as a validated line.
-                        if _covered9(_ky9, _y61):
-                            continue
-                        _fits9[_ky9] = (_xs9, _ys9, _m9, _s9, _b9,
-                                        CHART_THEME.get("muted", _cl9c),
-                                        (_lb9 + " · REFIT"))
+                # No renderer-side ALBROX_ZONE or one-sided-shell refit.
+                # The setup detector must supply every genuine edge; the chart
+                # never invents or re-fits a missing boundary.
                 # r54 (his «ترند بالا و پایین دو تا روی هم افتاده»): a converging
                 # pair must END AT ITS APEX — projecting both dashed edges to
                 # the canvas edge paints collapsed overlapping lines across the
@@ -6063,10 +5968,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # gray hair (INJ/RENDER/FIL round-7 charts). De-emphasis
                     # is alpha + a thinner projection dash, never recoloring.
                     _col9 = color
-                    _refit99q17 = "REFIT" in str(label)
-                    _lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)
-                    if _refit99q17:
-                        _lw9, _al9 = 1.15, 0.5      # context, not a trade line
+                    # Primary validated edges obey the minimum 1.8pt law.
+                    # No renderer-refit labels/lines are permitted.
+                    _lw9, _al9 = 1.8, (0.72 if _far9 else 0.95)
 
                     # ── R99q20 EDGE-HEAD AT THE WINDOW EDGE (his 10-16: «حتی اگر
                     # از بالا وارد می‌شه از گوشهٔ بالای سمت چپ وارد بشه تا اون
@@ -6114,7 +6018,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         # ahead of LIVE (apex > count) — the dash then has a head
                         # at LIVE and a tail AT the apex.
                         ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)],
-                                color=_col9, linewidth=2.0 if not _far9 else 1.0,
+                                color=_col9, linewidth=2.0 if not _far9 else 1.8,
                                 alpha=.95 if not _far9 else 0.5, zorder=6,
                                 linestyle=(0, (5, 3)), solid_capstyle="butt")
                     try:
@@ -6129,7 +6033,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # resolved pair that dash is exactly his «خط بی‌سر و ته» (no head
                     # at the apex, no tail in the future). A converging pair ahead of
                     # LIVE keeps its projection through the branch above.
-                    ax.scatter(xs, ys, s=42, color=CHART_THEME["panel"], edgecolors=_col9, linewidths=1.7, zorder=9)
+                    # Pivot markers intentionally omitted; pattern edges remain visible.
                     _gr29 = str((candidate.metadata or {}).get("pattern_grade") or "")
                     _tp29 = (candidate.metadata or {}).get("pattern_taps") or {}
                     _tp29s = ""
@@ -6145,7 +6049,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # through _last_resort_edges that floats in mid-air.
                 line = md.get("viva_breakout_line") or md.get("viva_break_line")
                 if line:
-                    ax.hlines(float(line), max(0, count-45), count+future-.5, color=CHART_THEME["structure"], linewidth=1.15, linestyles=(0,(5,3)), zorder=6)
+                    ax.hlines(float(line), max(0, count-45), count+future-.5, color=CHART_THEME["structure"], linewidth=1.8, linestyles=(0,(5,3)), zorder=6)
                     notes.append((f"BREAK LINE  {_price(float(line))}", CHART_THEME["structure"]))
                 zone = md.get("viva_retest_zone")
                 # ── R99q36f (his 10-20, the thousandth time: «من اصلا درک نمی‌کنم
@@ -6276,8 +6180,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _modew, slope, intercept = _pivot_line_fit(ax, frame, xs, ys)
                         def _fyw(_xw, _s=slope, _b=intercept, _m=_modew):
                             return 10 ** (_s * _xw + _b) if _m == "log" else _s * _xw + _b
-                        ax.plot([xs[0], count + future - .5], [_fyw(xs[0]), _fyw(count + future - .5)], color=CHART_THEME["liquidity"], linewidth=1.25, linestyle=(0,(3,3)), alpha=.85, zorder=6)
-                        ax.scatter(xs, ys, s=22, color=CHART_THEME["panel"], edgecolors=CHART_THEME["liquidity"], linewidths=1.0, zorder=9)
+                        ax.plot([xs[0], count + future - .5], [_fyw(xs[0]), _fyw(count + future - .5)], color=CHART_THEME["liquidity"], linewidth=1.8, linestyle=(0,(3,3)), alpha=.85, zorder=6)
+                        # Two-pivot watch anchors are not painted as residual pivot dots.
                         notes.append(("2-PIVOT WATCH · NO ENTRY", CHART_THEME["liquidity"]))
                     except Exception:
                         pass
@@ -6309,16 +6213,15 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     slope = float(fit["slope"])
                     ax.plot([x_a, x_end], [p_a, p_a + slope * (x_end - x_a)],
                             color=CHART_THEME["trend"], linestyle="-",
-                            linewidth=1.45, alpha=0.84, zorder=3,
+                            linewidth=1.8, alpha=0.84, zorder=3,
                             solid_capstyle="round", antialiased=True)
                     a_x = float(fit["anchor"]["index"])
                     a_p = float(fit["anchor"]["price"])
                     ax.plot([a_x, x_end], [a_p, a_p + slope * (x_end - a_x)],
                             color=CHART_THEME["trend"], linestyle="-",
-                            linewidth=1.20, alpha=0.65, zorder=3,
+                            linewidth=1.8, alpha=0.65, zorder=3,
                             solid_capstyle="round", antialiased=True)
-                    ax.scatter([x_a, a_x], [p_a, a_p], s=18, color=CHART_THEME["panel"],
-                               edgecolors=CHART_THEME["trend"], linewidths=0.9, zorder=8)
+                    # Do not leave temporary pivot/anchor dots on the finished chart.
                     line_label = "DYNAMIC RESISTANCE" if candidate.direction == "LONG" else "DYNAMIC SUPPORT"
                     notes.append((f"{line_label} · touch/break alerts", CHART_THEME["trend"]))
             except Exception as exc:
@@ -7802,23 +7705,41 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
                 candidate.metadata["education_separator_message_id"] = int(_sep_mid)
             candidate.metadata["education_separator_attempted"] = True
         chart = generate_chart(chart_df, candidate, confirmed=False) if chart_df is not None else None
-        # r49 (Viva 09-27 05:43, «کپشن چارت پینوال رو برداری مثل بقیه بشه —
-        # همه شبیه هم باشن»): ONE uniform caption for EVERY alert chart; the pin
-        # zone/polarity/rules live in the message text, never on the photo.
+        # r49: preserve the exact existing caption/template.
         caption = (
             f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
             f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
         )
-        if chart:
-            _store_alert_message_id(candidate, "education_chart_message_id",
-                                    send_photo(chart, caption, target))
-        mid = send_message(build_educational_message(candidate), target)
-        if not mid:  # Viva 09-17: the DETAILED alert must never silent-die
-            print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
+        # R70 PACKAGE PAIRING: never send the detailed text without a chart
+        # receipt. If the photo succeeds but text fails, retain the photo ID
+        # and retry ONLY the missing text on the next pass (no duplicate photo).
+        _chart_mid = candidate.metadata.get("education_chart_message_id")
+        if not _chart_mid:
+            if not chart:
+                candidate.metadata["education_package_missing_chart"] = True
+                print(f"EDUCATION package held {candidate.signal_id}: chart render unavailable")
+                return False
+            _chart_mid = send_photo(chart, caption, target)
+            if not _chart_mid:
+                candidate.metadata["education_package_missing_chart"] = True
+                print(f"EDUCATION package held {candidate.signal_id}: chart send failed")
+                return False
+            _store_alert_message_id(candidate, "education_chart_message_id", _chart_mid)
+        mid = candidate.metadata.get("education_message_id")
+        if not mid:
             mid = send_message(build_educational_message(candidate), target)
-            if not mid:
-                print(f"DETAILED alert post FAILED twice {candidate.signal_id}")
-        _store_alert_message_id(candidate, "education_message_id", mid)
+            if not mid:  # detailed alert retry; photo remains the permanent first component
+                print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
+                mid = send_message(build_educational_message(candidate), target)
+                if not mid:
+                    print(f"DETAILED alert post FAILED twice {candidate.signal_id}")
+            if mid:
+                _store_alert_message_id(candidate, "education_message_id", mid)
+        if not mid:
+            candidate.metadata["education_package_missing_text"] = True
+            return False
+        candidate.metadata.pop("education_package_missing_chart", None)
+        candidate.metadata.pop("education_package_missing_text", None)
     # Viva 2026-09-11 (final doctrine, verbatim): the main channel receives
     # ONLY the final alert (and later the Confirmed which replaces it) — the
     # education phase must never put a text-only watch post there («عالمه
@@ -7848,10 +7769,12 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
                     _setup_chain_set(candidate, _c0)
         except Exception:
             pass
-        slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
-                                  chart=chart, markup=markup, kind="compact")
-        if slot_mid:
-            candidate.metadata["alerts_short_message_id"] = int(slot_mid)
+        slot_mid = candidate.metadata.get("alerts_short_message_id")
+        if not slot_mid and chart is not None:
+            slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
+                                      chart=chart, markup=markup, kind="compact")
+            if slot_mid:
+                candidate.metadata["alerts_short_message_id"] = int(slot_mid)
         chain = _setup_chain_get(candidate)
         if mid:
             chain["edu"] = int(mid)
@@ -9231,14 +9154,81 @@ def _live_price_for_message(candidate, chart_df=None) -> float:
     return 0.0
 
 
-def _send_activation_reply(candidate: SignalCandidate) -> bool:
-    """10-10 STAGE-C (his A/B/C design): the stage-B chart (frozen tools) is
-    ALREADY in the channel — activation is a zero-fetch, zero-render REPLY to
-    it, reading levels from the frozen snapshot. Returns True once posted."""
+def _send_activation_reply(candidate: SignalCandidate,
+                           chart_df: Optional[pd.DataFrame] = None) -> bool:
+    """Stage-C: render the frozen setup geometry again, but anchor the trade
+    tool to the actual confirmation trigger candle. The first-alert pattern
+    snapshot remains immutable; only the execution-tool origin advances."""
     try:
         _md73 = candidate.metadata or {}
-        _snap73 = dict(_md73.get("confirmed_snapshot") or {})
         _b_txt73 = int(_md73.get("stage_b_text_mid") or 0) or None
+        _target73 = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
+        _photo73 = int(_md73.get("confirmation_chart_photo_id") or 0) or None
+        _png73 = None
+
+        # Only the first successful Stage-C photo chooses the tool anchor.
+        # A retry after photo success sends the missing text only; it never
+        # moves the already-published tool or duplicates the chart.
+        if not _photo73:
+            _df73 = chart_df
+            _base73 = str(candidate.trigger_timeframe or "").lower()
+            try:
+                _seen73 = str(_infer_chart_tf(_df73, candidate) or "").lower() \
+                    if _df73 is not None and not getattr(_df73, "empty", True) else ""
+            except Exception:
+                _seen73 = ""
+            if (_df73 is None or getattr(_df73, "empty", True)
+                    or (_base73 and _seen73 and _seen73 != _base73)):
+                _df73 = _bypass_trigger_frame(candidate)
+            if _df73 is None or getattr(_df73, "empty", True):
+                print(f"Stage-C chart held {candidate.signal_id}: trigger frame unavailable")
+                return False
+            try:
+                _seen73 = str(_infer_chart_tf(_df73, candidate) or "").lower()
+                if _base73 and _seen73 and _seen73 != _base73:
+                    print(f"Stage-C chart held {candidate.signal_id}: wrong TF {_seen73} != {_base73}")
+                    return False
+            except Exception:
+                pass
+
+            _snap73 = dict(_md73.get("confirmed_snapshot") or {})
+            if _snap73:
+                try:
+                    from analysis.quality_engine import apply_confirmed_snapshot as _apply73
+                    _apply73(candidate)
+                except Exception as _apply_exc73:
+                    print(f"Stage-C confirmed snapshot warning {candidate.signal_id}: {_apply_exc73}")
+
+            # The Stage-B READY candle is NOT the confirmation candle.
+            # Anchor the Long/Short tool to the last trigger candle now.
+            if "timestamp" in _df73.columns:
+                candidate.metadata["tool_entry_ts"] = str(_df73["timestamp"].iloc[-1])
+            if "close" in _df73.columns:
+                candidate.metadata["live_price"] = float(_df73["close"].iloc[-1])
+            _png73 = generate_chart(_df73, candidate, confirmed=True)
+            if not _png73:
+                print(f"Stage-C chart render failed {candidate.signal_id}; text held")
+                return False
+            _label73 = _chart_label(symbol=candidate.symbol, code=_public_code(candidate),
+                                    title_fa="تأیید سیگنال")
+            _photo73 = send_photo(_png73, _label73, _target73,
+                                  reply_to_message_id=_b_txt73,
+                                  caption_limit=1024)
+            if not _photo73:
+                print(f"Stage-C photo send failed {candidate.signal_id}; text held")
+                return False
+            _photo73 = int(_photo73)
+            candidate.metadata["confirmation_chart_photo_id"] = _photo73
+            try:
+                _fid73 = _LAST_PHOTO_FILE.get(_photo73) or ""
+                if _fid73:
+                    candidate.metadata["confirmation_chart_file_id"] = _fid73
+            except Exception:
+                pass
+            _store_alert_message_id(candidate, "confirmation_chart_photo_id", _photo73)
+
+        # Use the exact existing activation wording; the text is a reply to
+        # the confirmation chart photo, which itself replies to Stage-B.
         _b_age73 = ""
         try:
             from datetime import datetime as _dt73, timezone as _tz73
@@ -9250,20 +9240,12 @@ def _send_activation_reply(candidate: SignalCandidate) -> bool:
         except Exception:
             _b_age73 = ""
         _fill73 = _md73.get("activation_price") or _md73.get("live_price") or candidate.planned_entry
-        # ── 10-15: the activation stamp is NOT the live market. Read the live
-        # price at send time; never fall back to the entry.
         try:
             _live73 = _live_price_for_message(candidate)
             if _live73 > 0:
                 candidate.metadata["live_price"] = float(_live73)
         except Exception:
             _live73 = 0.0
-        if _snap73:
-            try:
-                from analysis.quality_engine import apply_confirmed_snapshot as _apply73
-                _apply73(candidate)  # belt-and-braces: levels EXACTLY as frozen
-            except Exception:
-                pass
         _cap73 = (f"✅ <b>پوزیشن فعال شد</b>\n"
                   f"💰 قیمت فعال‌سازی (لحظهٔ تأیید): <b>{_price(float(_fill73 or 0))}</b>"
                   + (f" • 🕓 سن چارت: {_b_age73}" if _b_age73 else "") + "\n"
@@ -9271,28 +9253,43 @@ def _send_activation_reply(candidate: SignalCandidate) -> bool:
                      if float(_live73 or 0) > 0 else
                      "📈 Live Price (همین حالا): <b>نامعلوم (تیکر در دسترس نبود)</b>\n")
                   + _confirmed_chart_caption(candidate))
-        _target73 = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
-        _mid73 = send_message(_cap73, _target73, reply_to_message_id=_b_txt73)
+
+        _mid73 = int(_md73.get("confirmation_chart_message_id") or 0) or None
         if not _mid73:
-            print(f"Activation reply post failed {candidate.signal_id}")
-            return False
+            _mid73 = send_message(_cap73, _target73,
+                                  reply_to_message_id=int(_photo73))
+            if not _mid73:
+                print(f"Activation text post failed {candidate.signal_id}; retrying once")
+                _mid73 = send_message(_cap73, _target73,
+                                      reply_to_message_id=int(_photo73))
+            if not _mid73:
+                print(f"Activation text still pending {candidate.signal_id}; chart retained for retry")
+                return False
+            _mid73 = int(_mid73)
+            _store_alert_message_id(candidate, "confirmation_chart_message_id", _mid73)
+
         _chain73 = _setup_chain_get(candidate)
         _chain73["confirmed"] = int(_mid73)
-        _b_ph73 = int(_md73.get("stage_b_chart_mid") or _chain73.get("approach_photo") or 0)
-        if _b_ph73:
-            _chain73["confirmed_photo"] = _b_ph73
+        _chain73["confirmed_photo"] = int(_photo73)
         _setup_chain_set(candidate, _chain73)
         candidate.metadata["confirmation_chart_message_id"] = int(_mid73)
-        candidate.metadata["confirmation_chart_sent"] = True
+        candidate.metadata["confirmation_chart_photo_id"] = int(_photo73)
         candidate.metadata["confirmation_message_sent"] = True
         try:
-            _lnk73 = _telegram_message_link(_target73, int(_mid73))
-            _sig_mirror(_public_code(candidate), "confirmed", _cap73, None,
-                        reply_kind="approach", link=_lnk73,
-                        link_text="🔗 پیام فعال‌سازی در کانال اصلی")
+            from database.candidate_store import update_candidate as _update73
+            _update73(candidate)
         except Exception:
             pass
-        print(f"Activation reply posted {candidate.signal_id} (B-age {_b_age73 or 'n/a'})")
+        try:
+            _lnk73 = _telegram_message_link(_target73, int(_mid73))
+            _fid73 = (candidate.metadata or {}).get("confirmation_chart_file_id") or ""
+            _sig_mirror(_public_code(candidate), "confirmed", _cap73, _png73,
+                        reply_kind="approach", link=_lnk73,
+                        link_text="🔗 پیام فعال‌سازی در کانال اصلی",
+                        file_id=_fid73)
+        except Exception:
+            pass
+        print(f"Activation chart+text posted {candidate.signal_id} (B-age {_b_age73 or 'n/a'})")
         return True
     except Exception as _exc73:
         print(f"Activation reply skipped {getattr(candidate, 'signal_id', '?')}: {_exc73}")
@@ -9457,7 +9454,7 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
         # The announce card is now published on BOTH confirm paths; the chart
         # is rendered here when the caller handed a frame, otherwise the card
         # goes text-only (its own text IS the card) — never silence.
-        _ok84 = _send_activation_reply(candidate)
+        _ok84 = _send_activation_reply(candidate, chart_df)
         if _ok84:
             try:
                 _ch84 = None

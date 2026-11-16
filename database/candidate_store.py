@@ -501,8 +501,13 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
         # scan may not paint new zones or a longer pattern under this code.
         try:
             from analysis.snapshot_lock import SNAPSHOT_KEYS as _snap63
-            keep |= set(_snap63) | {"render_geometry_source", "snapshot_locked",
-                                     "pivot_pattern"}
+            keep |= set(_snap63) | {
+                "render_geometry_source", "snapshot_locked", "pivot_pattern",
+                "alert_snapshot", "alert_snapshot_geometry_present",
+                "chart_view_tf", "trigger_timeframe", "pattern_frame_bars",
+                "pattern_frame_offset", "tool_anchor_ts", "tool_entry_ts",
+                "chart_x_frozen", "chart_y_frozen", "log_scale",
+            }
         except Exception:
             pass
     for key, value in (fresh.metadata or {}).items():

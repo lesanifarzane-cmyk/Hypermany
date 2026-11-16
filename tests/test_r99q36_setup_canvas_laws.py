@@ -89,8 +89,8 @@ def test_the_guard_opens_a_too_tall_block_to_seventy_two_percent():
 
 
 # ── 5) one weight per pattern ────────────────────────────────────────────
-def test_a_pattern_owns_one_line_weight_for_both_sides():
-    assert '_pat.setdefault("_lw36", 1.7 if _faint_major8 else (' in MSG
+def test_a_pattern_owns_one_line_weight_with_1_8pt_floor():
+    assert '_pat.setdefault("_lw36", 1.8 if _faint_major8 else (' in MSG
     assert '_lw8 = float(_pat["_lw36"])' in MSG
 
 

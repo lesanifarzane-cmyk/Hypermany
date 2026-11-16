@@ -183,14 +183,12 @@ def test_r99q_spot_renderer_design_guards():
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
                encoding="utf-8").read()
-    assert 'ax.scatter(_tix' in _rs          # data-space Circle bug never returns
+    assert "ax.scatter(" not in _rs
     assert "Circle((ti" not in _rs
-    assert "1.5 * d_span" in _rs            # GEO: a far box never squashes candles
-    assert "PAD_RIGHT_BARS" in _rs and "MAX_BARS" in _rs  # tight refs zoom
-    # R99q update (his 10-15 order): red box on SPOT breakdowns too
+    assert "1.5 * d_span" in _rs
+    assert "PAD_RIGHT_BARS" in _rs and "MAX_BARS" in _rs
     assert "قرمز بذار" in _rs and '("#F2B8B0", "#C0392B", "#8E2418")' in _rs
     assert "SPOTBREAK" in _rs and "BINANCE SPOT" in _rs
-
 
 def test_r99q_spot_major_pivot_window():
     """His «به پیوت ماژور داخل اون تایم‌فریم احترام بذار» — the spot analyzer
@@ -572,27 +570,20 @@ def test_r99q9_both_edges_lines_speak_the_render_contract():
     assert "def _ts_at(" in _ind and "_ts_at(df, i)" in _ind
 
 
-def test_spot_zoom_uses_current_90_floor_and_pattern_span():
-    """The active production rule is 90 minimum + real pattern span.
-
-    The older 125-candle request is historical; the deployed bfc5 calibration
-    and current renderer use SPOT_COUNT_FLOOR=90 with 20/10 context bars.
-    """
+def test_spot_zoom_uses_160_floor_and_pattern_span():
+    """R70: Spot uses a 160-bar floor and expands to include major structure."""
     from tools.render_spot_cryptocove import spot_window_count, SPOT_COUNT_FLOOR
-    assert SPOT_COUNT_FLOOR == 90
-    # Short patterns use 20 context bars but never shrink below 90.
-    assert spot_window_count("8h", 240, 300) == 90
-    assert spot_window_count("4h", 200, 300) == 109
-    assert spot_window_count("1d", 295, 300) == 90
-    # Longer patterns earn exactly their own span + 10 context bars.
-    assert spot_window_count("8h", 150, 300) == 159
+    assert SPOT_COUNT_FLOOR == 160
+    assert spot_window_count("8h", 240, 300) == 160
+    assert spot_window_count("4h", 200, 300) == 160
+    assert spot_window_count("1d", 295, 300) == 160
+    assert spot_window_count("8h", 150, 300) == 169
     assert spot_window_count("8h", 60, 300) == 249
-    # The environment override may raise the floor, never lower it below 90.
     import os as _os
     _keep = _os.environ.get("VIVA_SPOT_CANDLE_MIN")
     try:
         _os.environ["VIVA_SPOT_CANDLE_MIN"] = "40"
-        assert spot_window_count("8h", 295, 300) == 90
+        assert spot_window_count("8h", 295, 300) == 160
     finally:
         if _keep is None:
             _os.environ.pop("VIVA_SPOT_CANDLE_MIN", None)
@@ -1052,26 +1043,19 @@ def test_r99q14_futures_envelope_law_bounds_the_visible_tape():
     assert _deep[0] > 20.0, _deep                      # r64 still holds
 
 
-def test_r99q14_pinval_chains_get_their_validated_edges():
-    """His 10-16 question: «چرا بعضی چارت‌های پینوال پترن و ترندلاین نمی‌کشه
-    روش؟» — the validated-edge overlay was variant-gated (TLBREAK/ALBROX only),
-    so PINVAL chains carrying their own viva_upper/lower_points never had them
-    painted. It now runs for any futures chain with an edge set, and an edge the
-    pattern painter already drew is skipped (never paint an edge twice)."""
+def test_r99q14_pinval_chains_get_their_validated_edges_without_refit():
+    """Validated edges render for any futures chain; duplicate edges are
+    suppressed, but a missing side is never refitted by the chart painter."""
     import os as _os
-    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    _root = _os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
     assert 'or (_has_edges9 and not _is_spot)' in _src
     assert "def _covered9" in _src
-    # R99q17: the dedupe now takes the 60-bar witness too (his ETH 15M PINVAL
-    # painted the SAME upper trendline twice, 0.6 % apart — a one-bar
-    # coincidence test could not see it) and the refit shell yields to it.
     assert "_covered9(key, _y_now9, _y_prev9)" in _src
     assert "0.02 * float(frame[\"close\"].iloc[-1])" in _src
-    assert "if _covered9(_ky9, _y61):" in _src
+    assert "_allow_refit65 = False" in _src
+    assert "if _up0 and len(_up0) < 2" not in _src
 
-
-# ── R99q15 (his 10-16 four questions) ───────────────────────────────────────
 def test_r99q15_every_setup_watches_every_trigger_frame():
     """«مهم‌ترین قسمت اینه که همه چارت‌ها در تایم‌فریم‌های همه ستاپ‌ها قبل از
     شکست تشخیص داده بشن» — the early lane answers on the FULL trigger grid
@@ -1285,15 +1269,13 @@ def test_r99q15_headless_line_and_resolved_apex_laws_are_in_the_painter():
 
 
 def test_r99q17_edge_identity_law_no_duplicated_trendline():
-    """His ETH 15M PINVAL: the same upper trendline was painted twice, 0.6 %
-    apart (the detector's fit and the validated-pivots fit of ONE edge)."""
+    """The detector fit and validated-pivot fit of one edge are not painted twice."""
     import os as _os
-    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    _root = _os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-    # structural tolerance + the second witness point at count-60
     assert "_tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame[\"close\"].iloc[-1]))" in _src
     assert "if _covered9(key, _y_now9, _y_prev9):" in _src
     assert "_y_prev9 = (10 ** (slope * max(0, count - 60) + intercept))" in _src
-    # and a duplicated REFIT shell is skipped and painted faint when kept
-    assert "if _covered9(_ky9, _y61):" in _src
-    assert "_lw9, _al9 = 1.15, 0.5" in _src
+    assert "_lw9, _al9 = 1.8, (0.72 if _far9 else 0.95)" in _src
+    assert "_allow_refit65 = False" in _src
+

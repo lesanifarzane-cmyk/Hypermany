@@ -55,7 +55,7 @@ BOX_FUTURE_BARS = 12        # باکس هدف اسپات: ۱۲ کندل آیند
 # نشون بده یعنی ۲۰ تا قبل از شروع پترن … اگر پترن ۱۰۰ یا ۱۱۰ یا ۱۲۰ کندله ۱۰
 # کندل بیشتر … اگر بلندمدت ۲۵۰ یا ۳۰۰ کندله چند کندل بیشتر … تا شروع پترن
 # مشخص باشه و خارج از پنل شروع نشه». ⇒ کف ۹۰، سقف باز، کانتکست ۲۰/۱۰.
-SPOT_COUNT_FLOOR = 90
+SPOT_COUNT_FLOOR = 160
 CTX_BARS_SHORT = 20        # span ≤ 90 → 20 bars before the pattern start
 CTX_BARS_LONG = 10         # span > 90 → 10 bars before the pattern start
 # ── R99q35 (his 10-20, verbatim: «حاشیه پشت محور قیمت‌ها باید به چارت نمودار
@@ -199,6 +199,25 @@ def spot_ctx_bars(span: int) -> int:
         return CTX_BARS_SHORT if int(span) <= SPOT_COUNT_FLOOR else CTX_BARS_LONG
     except Exception:
         return CTX_BARS_SHORT
+
+
+def spot_box_anchor_index(df: pd.DataFrame, a: dict, x_from: int = 0) -> tuple:
+    """Return (visible trigger-bar index, used_fallback) for the Spot target box."""
+    n = len(df) if df is not None else 0
+    if n <= 0:
+        return 0, True
+    anchor_ts = ((a or {}).get("tool_entry_ts") or (a or {}).get("break_bar_ts")
+                 or (a or {}).get("confirm_bar_ts") or "")
+    if anchor_ts and "timestamp" in df.columns:
+        try:
+            stamps = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+            target = pd.to_datetime(str(anchor_ts), utc=True, errors="coerce")
+            matches = np.flatnonzero((stamps == target).to_numpy())
+            if len(matches):
+                return max(int(x_from), min(n - 1, int(matches[-1]))), False
+        except Exception:
+            pass
+    return n - 1, True
 
 
 def spot_window_count(tf, x0p: int, n: int) -> int:
@@ -721,23 +740,15 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         if x_to > _span_end:   # faint, thin projection only — not a traded edge
             xs_p = np.array([_span_end, x_to - 1])
             ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
-                    lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
+                    lw=1.8, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)
-        _tix = [int(t) for t in (getattr(ln, "touches", ()) or ())
-                if x_from <= int(t) <= n - 1]
-        if _tix:
-            ax.scatter(_tix, [ln.price_at(t) for t in _tix], s=46, zorder=7,
-                       facecolors="#FDF49F", edgecolors=INK, linewidths=1.3)
+        # Pivot/touch points are calculation anchors only; never leave dots on the final Spot chart.
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
         nk = a["neckline"]
         xs = np.array([max(int(getattr(nk, "first_index", x_from)), x_from), n - 1])
-        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.6,
+        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.8,
                 ls=(0, (6, 4)), zorder=6)
-        _nix = [int(t) for t in (getattr(nk, "touches", ()) or ())
-                if x_from <= int(t) <= n - 1]
-        if _nix:
-            ax.scatter(_nix, [nk.price_at(t) for t in _nix], s=46, zorder=7,
-                       facecolors="#FDF49F", edgecolors=INK, linewidths=1.3)
+        # Neckline pivots are not displayed as residual markers.
 
     # ── 5b) SPOT RENDERS NO ZONES ─────────────────────────────────────────
     # His 10-21, verbatim: «آقا اسپات نباید نواحی رو رندر بگیره.. نواحی فقط
@@ -753,7 +764,12 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # ── his law (10-07, verbatim): «پهنای باکس‌ها حداقل ۱۲ کندل آینده باشه و
         # دقیقا از کندل لایو بریک یا برخورد اولیه به کندل لایو لنگر بشه … دقیقا
         # روی ضلع پترن یا ترندلاین و در شورت دقیقا برعکس یعنی زیر ضلع».
-        bx0 = float(n - 1)       # the LIVE/break candle itself — no float gap
+        # Anchor once to the actual trigger/confirmation candle. The live
+        # right edge may advance on later updates, but the box origin never slides.
+        _anchor_i14, _anchor_fallback14 = spot_box_anchor_index(df, a, x_from)
+        if _anchor_fallback14:
+            a["box_anchor_fallback"] = True
+        bx0 = float(_anchor_i14)
         bx1 = bx0 + BOX_FUTURE_BARS
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین

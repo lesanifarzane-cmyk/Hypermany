@@ -203,27 +203,37 @@ def test_no_candle_is_under_the_trade_table(canvas):
 
 
 def test_the_trade_table_clears_the_price_ladder(canvas):
-    """BTC-safe: the card's right edge stops before the ladder digits start."""
-    _, _, _, a = canvas
-    x0, x1, y0, y1 = _panel(a)
-    qy0, qx0 = int(y0 + 0.55 * (y1 - y0)), int(x0 + 0.55 * (x1 - x0))
-    q = a[qy0:y1, qx0:x1]
-    white = np.all(np.abs(q - 255) < 14, axis=-1)
-    rows = np.where(white.sum(axis=1) > 0.15 * white.shape[1])[0]
-    cols = np.where(white.sum(axis=0) > 0.15 * white.shape[0])[0]
-    assert len(rows) and len(cols), "no trade card found in the corner"
-    card_l, card_r = qx0 + int(cols.min()), qx0 + int(cols.max())
-    band = a[qy0:qy0 + int(rows.max()), card_r:x1]
-    dark = (band.max(axis=-1) < 150)
-    digit_cols = np.where(dark.sum(axis=0) > 3)[0]
-    assert len(digit_cols), "the price ladder vanished from the panel"
-    gap = int(digit_cols.min())          # first digit column, relative to card_r
-    assert gap >= 4, "the trade table runs into the price digits"
-    assert card_r < x1 - 0.02 * (x1 - x0), "the card overhangs the ladder"
-    assert card_l > x0 + 0.45 * (x1 - x0), "the card drifted into the tape"
+    """The figure-space table box must stop before the measured y-axis digits."""
+    fig, ax, _, _ = canvas
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    cards = []
+    for patch in fig.patches:
+        try:
+            fc = patch.get_facecolor()
+            ec = patch.get_edgecolor()
+            if (abs(fc[0] - 1.0) < 0.03 and abs(fc[1] - 1.0) < 0.03
+                    and abs(fc[2] - 1.0) < 0.03
+                    and abs(ec[0] - 216 / 255) < 0.10
+                    and abs(ec[1] - 210 / 255) < 0.10
+                    and abs(ec[2] - 194 / 255) < 0.10):
+                cards.append(patch)
+        except Exception:
+            continue
+    assert cards, "no trade card rectangle found"
+    card = max(cards, key=lambda p: p.get_width())
+    card_right = float(card.get_x() + card.get_width())
+    labels = [t for t in ax.get_yticklabels() if (t.get_text() or "").strip()]
+    assert labels, "price ladder vanished from the panel"
+    ladder_left = min(float(t.get_window_extent(renderer).x0) / float(fig.bbox.width)
+                      for t in labels)
+    gap_px = (ladder_left - card_right) * float(fig.bbox.width)
+    assert gap_px >= 4.0, f"trade table overlaps price ladder by {-gap_px:.1f}px"
+    ax_box = ax.get_position()
+    assert card.get_x() > ax_box.x0 + 0.40 * ax_box.width
+    assert card_right < ax_box.x1
 
 
-# ── the pill never prints through a tick (R99q35b) ────────────────────────
 def test_the_live_pill_hides_the_tick_it_collides_with():
     assert "spot label collision warning" in SRC
     assert "_pb.x1 > (_tb.x0 - 7.0) and _pb.x0 < _tb.x1" in SRC

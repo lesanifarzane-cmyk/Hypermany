@@ -467,47 +467,67 @@ def freeze_confirmed_snapshot(candidate) -> dict:
     return snap
 
 
+ALERT_SNAPSHOT_KEYS = (
+    "render_patterns", "render_zones", "render_line_watch",
+    "viva_upper_points", "viva_lower_points", "pattern_geo", "break_line_geo",
+    "break_edge", "break_direction", "pattern_instance_id",
+    "pattern_lineage_key", "selected_pattern_slug", "pattern_type", "tl_pattern",
+    "chart_view_tf", "trigger_timeframe", "pattern_frame_bars",
+    "pattern_frame_offset", "selected_anchor_points", "upper_line_geometry",
+    "lower_line_geometry", "geometry_space", "upper_touch_count",
+    "lower_touch_count", "pivot_confirmation_status", "tool_anchor_ts",
+    # tool_entry_ts is deliberately NOT frozen here: Stage-C must anchor the
+    # trade tool to the actual confirmation trigger candle, not Stage-B READY.
+    "chart_x_frozen", "chart_y_frozen", "log_scale",
+)
+
+
 def freeze_alert_snapshot(candidate) -> dict:
-    """PHASE 5 (handoff §4) — THE ALERT/ARMED SNAPSHOT.
-
-    دو اسنپ‌شاتِ جدا (قانون کاربر: «هندسه/پترن/زوم نسبی ثابت؛ قیمت و کندل
-    زنده؛ قاب تا آخرین کندل می‌آید»):
-
-      * **Alert/Armed snapshot** (اینجا): از لحظهٔ هشدار، pattern instance،
-        TF، pivot anchors و هندسهٔ انتخابی ثابت می‌مانند. این اسنپ‌شات از
-        لحظهٔ هشدار تا ابد نگه داشته می‌شود و با اسنپ‌شاتِ تأیید فرق دارد.
-      * **Confirmed trade snapshot** (`freeze_confirmed_snapshot`): در لحظهٔ
-        تأیید، entry/SL/TP و نردبان هدف تثبیت می‌شوند.
-
-    این تابع **هیچ رفتاری را عوض نمی‌کند**؛ فقط مدرکِ «هندسهٔ هشدار» را ثبت
-    می‌کند تا render و audit بتوانند ثابت‌بودنِ آن را اثبات کنند.
-    """
+    """Freeze the exact geometry and chart frame used by the first detailed alert."""
+    import copy
     md = candidate.metadata if getattr(candidate, "metadata", None) is not None else {}
-    if isinstance(md.get("alert_snapshot"), dict):
-        return md["alert_snapshot"]
-    snap: dict = {}
-    try:
-        for key in ("pattern_instance_id", "pattern_lineage_key",
-                    "selected_pattern_slug", "pattern_type", "tl_pattern",
-                    "setup_code", "trigger_timeframe", "chart_view_tf",
-                    "pattern_frame_bars", "pattern_frame_offset",
-                    "selected_anchor_points", "upper_line_geometry",
-                    "lower_line_geometry", "geometry_space",
-                    "upper_touch_count", "lower_touch_count",
-                    "pivot_confirmation_status"):
-            if key in md:
+    existing = md.get("alert_snapshot")
+    if isinstance(existing, dict):
+        md["snapshot_locked"] = True
+        return existing
+    snap = {}
+    for key in ALERT_SNAPSHOT_KEYS:
+        if key in md:
+            try:
+                snap[key] = copy.deepcopy(md[key])
+            except Exception:
                 snap[key] = md[key]
-        snap["setup_code"] = str(getattr(candidate, "setup_code", "") or
-                                 snap.get("setup_code") or "")
-        snap["trigger_timeframe"] = str(getattr(candidate, "trigger_timeframe", "") or
-                                        snap.get("trigger_timeframe") or "")
-        snap["symbol"] = str(getattr(candidate, "symbol", "") or "")
-        snap["signal_id"] = str(getattr(candidate, "signal_id", "") or "")
-        snap["frozen_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        md["alert_snapshot"] = snap
-    except Exception:
-        pass
+    snap["setup_code"] = str(getattr(candidate, "setup_code", "") or "")
+    snap["trigger_timeframe"] = str(getattr(candidate, "trigger_timeframe", "") or "")
+    snap["symbol"] = str(getattr(candidate, "symbol", "") or "")
+    snap["signal_id"] = str(getattr(candidate, "signal_id", "") or "")
+    snap["frozen_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    snap["snapshot_version"] = 2
+    md["alert_snapshot"] = snap
+    md["snapshot_locked"] = True
+    md["alert_snapshot_geometry_present"] = bool(
+        snap.get("render_patterns") or snap.get("pattern_geo")
+        or snap.get("upper_line_geometry") or snap.get("lower_line_geometry")
+        or snap.get("viva_upper_points") or snap.get("viva_lower_points"))
     return snap
+
+
+def apply_alert_snapshot(candidate) -> bool:
+    """Reapply the first-alert geometry/frame; never refresh pivots on later updates."""
+    import copy
+    md = candidate.metadata if getattr(candidate, "metadata", None) is not None else {}
+    snap = md.get("alert_snapshot")
+    if not isinstance(snap, dict):
+        return False
+    try:
+        for key in ALERT_SNAPSHOT_KEYS:
+            if key in snap:
+                md[key] = copy.deepcopy(snap[key])
+        md["snapshot_locked"] = True
+        md["alert_snapshot_reapplied"] = True
+        return True
+    except Exception:
+        return False
 
 
 def apply_confirmed_snapshot(candidate) -> bool:

@@ -1,3 +1,56 @@
+## 🟨 R70.2 — ممیزی واقعی استقلال موتورها و پوشش پترن‌ها (2026-11-10)
+
+- **استقلال Perpetual هنوز کامل نیست:** `analysis/setup_engines.py` خودش صریحاً می‌گوید Registry فقط data-only است و همهٔ ستاپ‌ها هنوز از shared funnel در `analysis/render_kit.py` می‌آیند؛ routing مستقل pending است.
+- **Spot engine جدا وجود دارد اما مسیر اصلی اسکن از آن استفاده نمی‌کند:** `analysis/engine_spot.py` با `viva_geometry.fit_patterns` و lifecycle خودش وجود دارد، اما `analysis/spot_engine.py::scan_spot_symbol` در مسیر اصلی هنوز `analysis.render_kit.detect_patterns` را صدا می‌زند. این یک نقص سیم‌کشی قطعی است.
+- **پوشش ۱۶ پترن هنوز اثبات نشده:** `analysis/pattern_law.py` فعلاً ۱۳ slug معاملاتی canonical دارد؛ ۶ خانوادهٔ pivot-only (Double Top/Bottom، H&S، Inverse H&S، Cup/Inverse Cup) طبق قانون 10-16 بازنشسته‌اند. TRENDLINE و CHANNEL_FLAT هندسهٔ غیرشکلی‌اند. `PATTERN16_LIBRARY` alias/variantهای بیشتری دارد؛ قبل از ادعای ۱۶/۱۶ باید canonical list و detector coverage یکسان شود.
+- **سه تارگت در منطق Perpetual وجود دارد:** `analysis/trade_management.py::build_ladder` صریحاً TP1/TP2/TP3 با 40/30/30 می‌سازد؛ README قدیمی که TP1/TP2 می‌گوید stale است. رندر هم همهٔ ladder_targets را می‌کشد، اما در PNGهای ارسالی فقط TP1/TP2 دیده می‌شود؛ باید metadata واقعی candidate در replay بررسی شود.
+- **Spot box anchor اصلاح شد:** `_spot_alert_view` اکنون `tool_entry_ts/break_bar_ts` را منتقل می‌کند و `render_spot_cryptocove` آن timestamp را به index دقیق کندل trigger نگاشت می‌کند. اگر timestamp در فریم نباشد، fallback علامت‌گذاری می‌شود.
+- **Spot zoom floor به 160 رسید:** پنجره بر اساس x0 واقعی پترن رشد می‌کند و می‌تواند از 350 هم عبور کند وقتی ساختار ماژور بلندتر است؛ سقف 420 فقط safety cap است.
+- **مورد BNB:** TLBREAK برای LONG خط upper و برای SHORT خط lower را بررسی می‌کند و break_direction ثبت می‌کند؛ بدون replay دقیق OHLCV هنوز نمی‌توان گفت Long اشتباه بوده یا خط خاکستری یک خط context/HTF است.
+
+---
+
+## 🟨 R70.1 — قفل هندسه از هشدار اولیه + حفظ هشدار ریشه (2026-11-10 · branch-only)
+
+- `analysis/quality_engine.py`: Snapshot هشدار اکنون deep-copy هندسهٔ واقعی رندر، render_patterns/zones، pivot anchors، pattern/trigger TF، تعداد کندل/offset، scale و anchorهای ابزار را ذخیره می‌کند؛ `snapshot_locked=True` می‌شود و `apply_alert_snapshot` آن را در رندرهای بعدی بازمی‌گرداند.
+- `main.py::_educate`: پس از انتشار موفق بستهٔ هشدار اولیه، در صورت وجود chart receipt، snapshot ثبت و candidate ذخیره می‌شود؛ اگر عکس منتشر نشده باشد، فقدان geometry صریحاً علامت می‌خورد.
+- `bot/messages_v7.py::generate_chart`: پیش از رندر، snapshot هشدار بازاعمال می‌شود؛ همراه با قفل قبلی no-refit، تایم‌فریم/هندسهٔ اولیه نباید با اسکن بعدی عوض شود.
+- `bot/messages_v7.py::purge_candidate_alert_posts`: دیگر پیام/چارت هشدار مفصل اولیه را حذف نمی‌کند؛ ریشهٔ chain دائمی می‌ماند. Updateهای کانال اجرایی از مسیر جداگانهٔ update slot مدیریت می‌شوند.
+- `tools/render_spot_cryptocove.py`: نقاط لمس/پیوت از رندر Spot هم حذف شدند؛ وزن neckline به 1.8pt رسید. باکس Spot از کندل live/break جاری شروع می‌شود و عرض ۱۲ کندل آینده حفظ شده است.
+- تست‌های regression در `tests/test_chart_render_no_pivots_refit.py` گسترش یافتند (snapshot deep-freeze/apply، no pivot markers در Spot/Perp، no refit، permanent root alert و ضخامت خطوط).
+- این پچ‌ها هنوز تست کامل/رندر واقعی نشده‌اند و به main یا Production نرفته‌اند.
+
+---
+
+## 🟨 R70 — قانون هندسهٔ ثابت + پاک‌سازی Pivot markers (2026-11-10 · branch-only)
+
+- Production read-back: Railway سرویس `Zaramonad1` به `main` متصل است؛ deployment فعلی `SUCCESS` روی SHA `6b31e607921a50673d77c3bc3dd6f0d86737a514`. شاخهٔ `release` وجود دارد اما source فعلی Production نیست.
+- متغیرنام‌های Production شامل `ALBROX_ENABLED`, `PINVAL_ENABLED`, `TECHCLASSIC_ENABLED`, `VIVA_TLBREAK_ENABLED`, `PINWALL_QUALITY_ENABLED` است؛ README setup list با خانوادهٔ فعال چارت‌ها هم‌خوانی کامل ندارد. مقادیر متغیرها خوانده/تغییر داده نشدند.
+- قانون قابل‌ویرایش: `docs/VIVA_CHART_PATTERN_CONFIRMATION_LAWS_2026-11-10.json`.
+- پچ محدود در `bot/messages_v7.py`:
+  1. حذف پنج مسیر `ax.scatter` که pivot/anchor circles را روی خروجی نهایی باقی می‌گذاشتند؛ دادهٔ pivot و خود خطوط حفظ شده‌اند.
+  2. خاموش‌کردن refit رندر per-timeframe برای همهٔ بازارها؛ هندسهٔ ذخیره‌شده فقط با timestamp projection نمایش داده می‌شود.
+  3. حذف fallbackهای renderer که برای ALBROX_ZONE یا shell یک‌طرفه ضلع جدید را refit می‌کردند؛ ضلع مفقود باید در detector مالک تولید شود، نه در رندر جعل شود.
+  4. کف ضخامت 1.8pt برای خطوط ساختاری اصلی در مسیرهای patch‌شده.
+- تست رگرسیون source-level اضافه شد: `tests/test_chart_render_no_pivots_refit.py`؛ هنوز در این محیط اجرا نشده است.
+- **مهم:** این پچ هنوز به main/release نرفته و Deploy نشده؛ چارت/ابعاد بوم/پنل Volume/محورها/لوگو/واترمارک و Telegram untouched هستند.
+- صف فوری: (الف) ممیزی و تثبیت alert snapshot پیش از confirmation؛ (ب) منشأ label mismatch TECHCLASSIC/TLBREAK؛ (ج) anchor دقیق tool به confirm trigger candle در Spot؛ (د) سه TP و ریسک/SL در Setupها در برابر قرارداد قدیمی؛ (هـ) BNB 1D replay با OHLCV دقیق برای اثبات جهت break؛ (و) historical CryptoCove replay برای Spot.
+
+---
+
+## 🟨 R70 — قوانین ممیزی چارت/پترن/تأیید (2026-11-10 · فقط مستندات، بدون تغییر کد)
+
+- فایل JSON قابل‌ویرایش: `docs/VIVA_CHART_PATTERN_CONFIRMATION_LAWS_2026-11-10.json`.
+- این راند درخواست‌های تازه را به دسته‌های حفظ‌ناشدنی، معماری مستقل Spot/Perpetual، هندسه و 16 خانواده پترن، پیوت/ترندلاین، zoom/log scale، رندر، ورود/تأیید/TOHOM، سه TP/SL/trailing، چرخه هشدار/تلگرام، replay تاریخی و ماتریس تست تقسیم می‌کند.
+- ممیزی اولیهٔ مخزن: `analysis/patterns16.py` رجیستری canonical دارد؛ `analysis/spot_engine.py` موتور مستقل Spot با SPOTBREAK و شش TF دارد؛ `analysis/pattern_engine.py` و `analysis/render_kit.py` مسیرهای هندسه/رندر را دارند. وجود تابع/رجیستری به‌معنای پوشش کامل یا صحت خروجی نیست.
+- تعارض منبع حقیقت: README فعلی v7 پنج خانواده LSR/BOS1/TLR/SDR/IFVG را توصیف می‌کند؛ تصاویر کاربر نام‌های PINVAL/ALBROX/TECHCLASSIC/TLBREAK دارند؛ WORKLOG قدیمی‌تر هم Pinwall را ذکر می‌کند. branch مستقر باید پیش از patch تعیین شود.
+- تعارض تارگت: README فیوچرز TP1/TP2 با 60/40 را ذکر می‌کند، Spot weights سه‌تایی 40/30/30 دارد و درخواست جدید کاربر سه TP برای همه می‌خواهد. هیچ منطق ریسک تا تطبیق این قوانین تغییر نمی‌کند.
+- تصاویر 2026-11-10: ایرادهای مشهود شامل pivot markers باقی‌مانده، احتمال خط‌های چندگانه/HTF orphan، هویت متناقض TECHCLASSIC/TLBREAK در AAVE، هندسهٔ ناقص قابل مشاهده و نیاز به تأیید anchor ابزارهاست. از روی PNG به‌تنهایی نمی‌توان شکست BNB را قطعی داوری کرد؛ replay دقیق OHLCV لازم است.
+- وضعیت: branch مستندات ساخته شد؛ هیچ source code، تنظیمات Railway، تلگرام، main/release یا Production تغییر نکرد. تست و رندر زنده در این راند اجرا نشده‌اند.
+- صف بعدی: تعیین SHA شاخهٔ release و سرویس مستقر؛ بررسی active setup registry؛ audit توابع pattern/spot/render/confirmation؛ ساخت historical replay از دادهٔ واقعی CryptoCove references؛ سپس patchهای کوچک Spot-first و تحویل PNG/JSON برای تأیید کاربر.
+
+---
+
 # 📌 WORKLOG — پیوستگی کار (Viva ↔ Agent)
 > **قانون «ادامه بده»:** قبل از هر کاری این فایل خوانده می‌شود. کار جدید هرگز از اول شروع نمی‌شود؛
 > فقط از «صف بعدی» ادامه داده می‌شود. کد سالمِ کامیت‌شده بازنویسی نمی‌شود.

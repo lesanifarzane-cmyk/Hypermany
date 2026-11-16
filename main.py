@@ -387,6 +387,19 @@ def run_discovery_scan() -> Dict[str, int]:
         except Exception:
             _post_key = ""
         _sent = send_educational_setup(cand, frame)
+        if _sent:
+            # R70: freeze the exact render geometry only AFTER the first detailed
+            # alert/chart package has been generated. Later scans must reuse it.
+            try:
+                if (cand.metadata or {}).get("education_chart_message_id"):
+                    from analysis.quality_engine import freeze_alert_snapshot
+                    freeze_alert_snapshot(cand)
+                    update_candidate(cand)
+                else:
+                    cand.metadata["alert_snapshot_geometry_missing"] = True
+                    update_candidate(cand)
+            except Exception as _snap70:
+                print(f"first-alert snapshot freeze warning {getattr(cand, 'signal_id', '?')}: {_snap70}")
         if _sent and _post_key:
             try:
                 from database.bot_kv import set_json as _sj60
