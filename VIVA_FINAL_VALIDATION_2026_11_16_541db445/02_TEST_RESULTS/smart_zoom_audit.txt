@@ -1,0 +1,16 @@
+84:    ceiling; only in virgin ATH air (no ceiling) does the TF-sized fallback
+175:def _spot_earliest_inframe(point_tses, frame_start, frame_end, bar_sec: float):
+176:    """10-11 (G6): earliest pivot ts inside the frame (+-2 bars tolerance);
+254:            earliest_pts = _spot_earliest_inframe(all_points, _t0s, _t1s, _bar73)
+256:            earliest_pts = None
+257:        if earliest_pts is not None:
+258:            matches = df_clean.index[df_clean['ts_dt'] <= earliest_pts]
+264:    # Smart zoom preserves the earliest validated in-frame pivot. No fixed
+266:    # Requirements: start from earliest valid in-frame anchor, preserve all
+270:    if not all_points or earliest_pts is None:
+271:        start_idx = max(0, n_total - min(n_total, 60))
+349:                # earliest real pivot that is actually visible; otherwise
+411:              "(fake-line fallback removed; chart has no pattern line)")
+452:                                     linewidth=1.2, alpha=0.60, zorder=5)
+501:                                     linewidth=1.2, alpha=0.60, zorder=5)
+545:    ax.axhline(live_price, color='#1F2328', linestyle=':', linewidth=1.1, alpha=0.60, zorder=6)

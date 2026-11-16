@@ -1,0 +1,14 @@
+21:  * PATTERN_LAW — 11 active pattern definitions (double top / double bottom / head&shoulders
+44:PATTERN_LAW: Dict[str, Dict] = {
+199:def pattern_is_live(slug: str) -> bool:
+212:    canonical = normalize_pattern_slug(key)
+219:    return canonical in active and PATTERN_LAW.get(canonical, {}).get("family") != "single"
+222:def normalize_pattern_slug(slug: str) -> str:
+244:    if key in PATTERN_LAW and PATTERN_LAW[key].get("canonical_slug"):
+245:        return str(PATTERN_LAW[key]["canonical_slug"]).upper()
+252:        return normalize_pattern_slug(slug)
+1143:    d = PATTERN_LAW.get(str(slug or "").upper()) or {}
+1246:        d = PATTERN_LAW.get(slug) or {}
+1367:    d = PATTERN_LAW.get(k)
+1745:    d = PATTERN_LAW.get(str(slug or "").upper()) or {}
+1750:    d = PATTERN_LAW.get(str(slug or "").upper()) or {}

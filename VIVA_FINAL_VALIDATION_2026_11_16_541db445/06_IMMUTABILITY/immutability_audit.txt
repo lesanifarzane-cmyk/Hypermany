@@ -1,0 +1,25 @@
+2452:    # r58: WHEN dead rows are dropped, any frozen zoom of this signal is
+3035:        # The immutable engine snapshot is the sole source of structural lines.
+3448:            # r58: the frozen zoom was computed over dead data — discard it so
+3451:                (candidate.metadata or {}).pop("chart_zoom_frozen", None)
+3740:        # r65 focus window, a frozen zoom). So the SAME unique id came out
+3760:                _fx37 = _mdx37.get("chart_x_frozen")
+3874:            # same id -> same window: the newest candle keeps its frozen pad
+3882:                    # a frozen window may never cut a drawn shape
+4345:                    # Pattern family comes from the immutable engine snapshot;
+4413:        # Spot structure must be supplied by the immutable candidate snapshot;
+4583:                    # enough to relocate immutable geometry on this chart.
+4664:                # changes the immutable structural line geometry on the chart.
+4843:        # TLBREAK uses the two frozen, pivot-backed edges supplied by its
+4963:            _entry_ts = ((candidate.metadata or {}).get("tool_entry_ts")
+5341:        # immutable geometry supplied by the setup engine is eligible to draw.
+5366:        # frozen box (the tool-exit path — which itself bumps the view TF and
+5367:        # notes it), the window is recomputed and re-frozen.
+5375:        # frozen. The window belongs to the ID, not to the message kind.
+5378:                _fz = (candidate.metadata or {}).get("chart_zoom_frozen")
+5390:        # R62-ARENA: a frozen window is reused only while it still holds the
+301:def _alert_is_pinwall(candidate: SignalCandidate) -> bool:
+327:def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+344:        or _alert_is_pinwall(previous) != _alert_is_pinwall(candidate)
+387:        if _same_alert_lineage(previous, candidate):
+400:        if item.signal_id != candidate.signal_id and _same_alert_lineage(item, candidate)

@@ -1,0 +1,25 @@
+6600:def _post_chart_then_text(chart, text: str, target, reply_to=None,
+6602:                          require_chart: bool = False) -> tuple:
+6623:        if require_chart and not photo_mid:
+6629:        if require_chart and not text_mid:
+6658:        _ph, mid = _post_chart_then_text(
+6661:            file_id=file_id, require_chart=bool(chart or file_id))
+6666:            _ph, mid = _post_chart_then_text(
+6669:                file_id=file_id, require_chart=bool(chart or file_id))
+6739:    _photo_mid, mid = _post_chart_then_text(
+6744:        require_chart=(kind == "compact"))
+7243:        _ph, mid = _post_chart_then_text(chart, caption, target, reply_to=parent,
+7245:                                         require_chart=True)
+7916:        _ph, mid = _post_chart_then_text(
+7924:            require_chart=True)
+8308:        _ph73, _mid73 = _post_chart_then_text(
+8312:            require_chart=True)
+8447:        _ph73, _mid73 = _post_chart_then_text(
+8451:            require_chart=True)
+8660:        _ph, mid = _post_chart_then_text(
+8665:            require_chart=True)
+9324:    _ph, _tm = _post_chart_then_text(
+9644:    _ph, _tm = _post_chart_then_text(
+9732:    _ph, mid = _post_chart_then_text(
+9779:    _ph, mid = _post_chart_then_text(
+10050:        _ph, mid = _post_chart_then_text(

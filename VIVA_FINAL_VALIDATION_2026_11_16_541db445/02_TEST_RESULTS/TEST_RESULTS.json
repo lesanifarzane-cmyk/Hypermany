@@ -1,0 +1,5 @@
+{
+  "focused_tests": {"command": "python -m pytest -q tests/test_single_trendline.py VIVA_GPT_MISSIONS/.../tests/test_single_trendline_copy.py .../test_mission_01_pattern_law.py .../test_mission_02_smart_zoom.py .../test_mission_03_telegram.py .../test_mission_04_integration.py", "result": "40 passed", "status": "PASS"},
+  "full_suite": {"result": "41 collection errors (missing mplfinance, flask, etc)", "status": "BLOCKED", "reason": "Environment lacks dependencies - not a code failure"},
+  "compile_check": {"files": ["analysis/pattern_law.py OK", "analysis/spot_pattern_engine.py OK", "analysis/single_trendline.py OK", "bot/messages_v7.py OK", "database/candidate_store.py OK"], "status": "PASS"}
+}

@@ -1,0 +1,2 @@
+exchange,symbol,market,timeframe,utc_time,candle_range,setup,pattern,signal_id,data_source,status
+BLOCKED,*,SPOT,*,2026-11-16,*,Pinwall/Albrox/TLBREAK etc,*,*,ccxt-missing,BLOCKED

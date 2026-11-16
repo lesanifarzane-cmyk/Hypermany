@@ -1,0 +1,100 @@
+    from test_v7 import make_candidate  # noqa: E402
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_v7.py:12: in <module>
+    from bot.messages_v7 import build_confirmed_message, build_educational_message
+bot/messages_v7.py:22: in <module>
+    import mplfinance as mpf
+E   ModuleNotFoundError: No module named 'mplfinance'
+_____________ ERROR collecting tests/test_round60_tc_calibrate.py ______________
+ImportError while importing test module '/tmp/Zaramonad1/tests/test_round60_tc_calibrate.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.13/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_round60_tc_calibrate.py:27: in <module>
+    from test_v7 import make_candidate  # noqa: E402
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_v7.py:12: in <module>
+    from bot.messages_v7 import build_confirmed_message, build_educational_message
+bot/messages_v7.py:22: in <module>
+    import mplfinance as mpf
+E   ModuleNotFoundError: No module named 'mplfinance'
+___________________ ERROR collecting tests/test_time_axis.py ___________________
+ImportError while importing test module '/tmp/Zaramonad1/tests/test_time_axis.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.13/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_time_axis.py:17: in <module>
+    from bot.messages_v7 import (_event_chart_candidate, _lifecycle_view_plan,
+bot/messages_v7.py:22: in <module>
+    import mplfinance as mpf
+E   ModuleNotFoundError: No module named 'mplfinance'
+______________________ ERROR collecting tests/test_v7.py _______________________
+ImportError while importing test module '/tmp/Zaramonad1/tests/test_v7.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.13/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_v7.py:12: in <module>
+    from bot.messages_v7 import build_confirmed_message, build_educational_message
+bot/messages_v7.py:22: in <module>
+    import mplfinance as mpf
+E   ModuleNotFoundError: No module named 'mplfinance'
+__________________ ERROR collecting tests/test_webapp_viva.py __________________
+ImportError while importing test module '/tmp/Zaramonad1/tests/test_webapp_viva.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.13/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_webapp_viva.py:14: in <module>
+    from flask import Flask
+E   ModuleNotFoundError: No module named 'flask'
+=========================== short test summary info ============================
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_11_patterns_fixtures.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_breakout_state_machine.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_fix_1_independent_contacts.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_fix_2_extension.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_fix_3_width.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_fix_4_breakout.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_fix_5_6_7_8_9.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_geometry_extension_stability.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_json_vs_python.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_1/tests/test_pivot_lookahead_bias.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_01_snapshot_creation.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_02_hash_100_candles.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_03_new_pivot_not_change_old.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_04_new_id_for_new_structure.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_05_refit_rejected.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_06_tool_immutability.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests/test_07_15_mandatory.py
+ERROR VIVA_GPT_MISSIONS/audit_v1_2/tests_v12/test_v12_mandatory_15.py
+ERROR tests/test_chart_design_v2.py
+ERROR tests/test_formats_audit.py
+ERROR tests/test_lifecycle_linking.py
+ERROR tests/test_r613_r62_laws.py
+ERROR tests/test_r62_arena_confirm.py
+ERROR tests/test_r99q18_spot_laws.py
+ERROR tests/test_r99q31_session_one_line.py
+ERROR tests/test_r99q31_tap_count_text.py
+ERROR tests/test_r99q32_channel_ticks.py
+ERROR tests/test_r99q32_live_row.py
+ERROR tests/test_r99q32_rtl_lines.py
+ERROR tests/test_r99q42_app_message_egress.py
+ERROR tests/test_r99q42_noop_candidate_writes.py
+ERROR tests/test_round12_clock_and_live.py
+ERROR tests/test_round12_outage_guard.py
+ERROR tests/test_round13_live_candle.py
+ERROR tests/test_round23_law_guard.py
+ERROR tests/test_round29e_lineage.py
+ERROR tests/test_round60_ftb_albrox.py
+ERROR tests/test_round60_tc_calibrate.py
+ERROR tests/test_time_axis.py
+ERROR tests/test_v7.py
+ERROR tests/test_webapp_viva.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 41 errors during collection !!!!!!!!!!!!!!!!!!!
+41 errors in 8.33s
