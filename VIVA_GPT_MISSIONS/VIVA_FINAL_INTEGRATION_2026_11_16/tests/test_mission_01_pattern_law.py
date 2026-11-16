@@ -32,3 +32,17 @@ def test_broadening_rejects_opposite_sign():
     m = {"ok":True,"touches_u":2,"touches_l":2,"flat_u":False,"flat_l":False,"ru":0.005,"rl":-0.005,"conv_rel":0,"expand":1.5,"rel_u":0.005,"rel_l":-0.005,"span":20,"conv_ratio":-1.0,"expand_ratio":1.5,"height_rel":0.01,"common":True,"window":{"span":20,"ratio":0.9}}
     res = classify_pair(m)
     assert res != "ASC_BROADENING" and res != "DESC_BROADENING"
+
+def test_legacy_aliases_resolve_to_live_canonical_patterns():
+    aliases = {
+        "FALLING_WEDGE": "WEDGE_FALLING",
+        "RISING_WEDGE": "WEDGE_RISING",
+        "ASC_TRIANGLE": "TRIANGLE_ASCENDING",
+        "DESC_TRIANGLE": "TRIANGLE_DESCENDING",
+        "SYM_TRIANGLE": "TRIANGLE_SYMMETRICAL",
+        "ASC_CHANNEL": "CHANNEL_ASCENDING",
+        "DESC_CHANNEL": "CHANNEL_DESCENDING",
+    }
+    for alias, canonical in aliases.items():
+        assert normalize_pattern_slug(alias) == canonical
+        assert pattern_is_live(alias) is True

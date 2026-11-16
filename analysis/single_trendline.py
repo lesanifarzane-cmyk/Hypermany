@@ -1,22 +1,36 @@
 """
-VIVA Single Trendline — independent structural primitive (MANDATORY ADDENDUM)
+VIVA Single Trendline — independent structural primitive.
 
 This module is NOT one of the 11 Pattern Families. It is a standalone
 technical structure with its own identity, geometry, lifecycle and tests.
 It must never be merged with Channel/Wedge/Triangle/Rectangle nor create
 a Pattern ID or Long/Short Tool.
 
-Reference: VIVA v1.2 § trendline_detection_functions + SINGLE TRENDLINE LAW addendum
-Coordinate: ln(price) for all geometry per v1.2 — never mix ln/log10 without conversion.
+Geometry is linear in ln(price): price(x) = exp(m*x + b).
 """
 from __future__ import annotations
-import math
+
 import hashlib
-from dataclasses import dataclass, field
-from typing import List, Optional, Literal, Dict, Tuple
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from statistics import median
+from typing import Dict, List, Literal, Optional, Tuple
 
 TrendlineDirection = Literal["ASCENDING", "DESCENDING", "STATIC"]
 TrendlineState = Literal["PROVISIONAL", "CONFIRMED", "BROKEN", "INVALIDATED"]
+
+MIN_PIVOT_DISTANCE = 5
+MIN_INDEPENDENT_TOUCHES = 2
+CONFIRMED_TOUCHES = 3
+MAX_RMS_NORM = 0.35
+TOUCH_TOL_ATR = 0.25
+BREAK_BUFFER_ATR = 0.20
+BODY_CROSS_PCT_MAX = 0.12
+BODY_CROSS_TOL_ATR = 0.40
+STATIC_SLOPE_NORM = 0.12
+DIRECTION_SLOPE_NORM = 0.22
+
 
 @dataclass(frozen=True)
 class TrendlinePivot:
@@ -24,23 +38,23 @@ class TrendlinePivot:
     y_log: float
     price: float
     kind: Literal["PH", "PL"]
-    timestamp: Optional[str] = None  # ISO, stable identity
+    timestamp: Optional[str] = None
     atr_log: Optional[float] = None
+
 
 @dataclass(frozen=True)
 class TrendlineSnapshot:
     trendline_id: str
     direction: TrendlineDirection
-    market: str  # SPOT or PERP
+    market: str
     timeframe: str
-    anchors: Tuple[TrendlinePivot, ...]  # immutable pivot identities
-    m: float  # slope in ln(price)/bar
-    b: float  # intercept ln(price)
+    anchors: Tuple[TrendlinePivot, ...]
+    m: float
+    b: float
     touches: int
     rms_norm: float
     state: TrendlineState
     created_at: str
-    # Engine and renderer must share exactly this geometry — no refit
     engine_hash: str
 
     def price_at(self, x: float) -> float:
@@ -49,108 +63,164 @@ class TrendlineSnapshot:
     def y_log_at(self, x: float) -> float:
         return self.m * float(x) + self.b
 
-# Thresholds per v1.2
-MIN_PIVOT_DISTANCE = 5
-MIN_INDEPENDENT_TOUCHES = 2
-CONFIRMED_TOUCHES = 3
-MAX_RMS_NORM = 0.35
-TOUCH_TOL_K = 0.25
-BODY_CROSS_PCT_MAX = 0.12
-BODY_CROSS_TOL_K = 0.40
 
-def _is_independent(p1: TrendlinePivot, p2: TrendlinePivot, atr_log: float) -> bool:
-    """Two pivots of same kind are independent only if sufficiently separated in x."""
-    # Per addendum: independent in time and price — adjacent candles are one touch
-    if abs(p1.x - p2.x) < MIN_PIVOT_DISTANCE:
+def _finite_positive(value) -> bool:
+    try:
+        value = float(value)
+        return math.isfinite(value) and value > 0
+    except (TypeError, ValueError):
         return False
-    # Price separation is secondary for horizontal trendlines — time is primary
-    return True
+
+
+def _valid_pivot(pivot: TrendlinePivot) -> bool:
+    try:
+        return (
+            pivot.kind in ("PH", "PL")
+            and math.isfinite(float(pivot.x))
+            and math.isfinite(float(pivot.y_log))
+            and _finite_positive(pivot.price)
+            and math.isclose(math.log(float(pivot.price)), float(pivot.y_log),
+                             rel_tol=1e-7, abs_tol=1e-7)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _pivot_atr_log(pivots: List[TrendlinePivot]) -> float:
+    values = []
+    for pivot in pivots:
+        try:
+            value = float(pivot.atr_log or 0)
+            if math.isfinite(value) and value > 0:
+                values.append(value)
+        except (TypeError, ValueError):
+            continue
+    return median(values) if values else 0.0
+
+
+def _is_independent(p1: TrendlinePivot, p2: TrendlinePivot) -> bool:
+    return p1.kind == p2.kind and abs(int(p1.x) - int(p2.x)) >= MIN_PIVOT_DISTANCE
+
 
 def _filter_independent(pivots: List[TrendlinePivot]) -> List[TrendlinePivot]:
-    if not pivots:
+    valid = [p for p in (pivots or []) if _valid_pivot(p)]
+    if not valid:
         return []
-    pivots = sorted(pivots, key=lambda p: p.x)
-    out = [pivots[0]]
-    for p in pivots[1:]:
-        if _is_independent(out[-1], p, p.atr_log or 0.01):
-            out.append(p)
-        else:
-            # cluster — keep more extreme (higher PH or lower PL)
-            prev = out[-1]
-            if p.kind == "PH" and p.y_log > prev.y_log:
-                out[-1] = p
-            elif p.kind == "PL" and p.y_log < prev.y_log:
-                out[-1] = p
+    kinds = {p.kind for p in valid}
+    if len(kinds) != 1:
+        return []
+    ordered = sorted(valid, key=lambda p: int(p.x))
+    out = [ordered[0]]
+    for pivot in ordered[1:]:
+        if _is_independent(out[-1], pivot):
+            out.append(pivot)
+            continue
+        previous = out[-1]
+        if pivot.kind == "PH" and pivot.y_log > previous.y_log:
+            out[-1] = pivot
+        elif pivot.kind == "PL" and pivot.y_log < previous.y_log:
+            out[-1] = pivot
     return out
 
+
 def _fit_line(pivots: List[TrendlinePivot]) -> Tuple[float, float, float]:
-    """Linear regression in log space. Returns m,b,rms_norm."""
+    """Fit in ln(price); return slope, intercept and ATR-normalized RMS."""
     if len(pivots) < 2:
-        raise ValueError("Need >=2 pivots")
-    xs = [p.x for p in pivots]
-    ys = [p.y_log for p in pivots]
+        raise ValueError("Need at least two independent pivots")
+    xs = [float(p.x) for p in pivots]
+    ys = [float(p.y_log) for p in pivots]
     n = len(xs)
-    if n == 2:
-        m = (ys[1] - ys[0]) / (xs[1] - xs[0]) if xs[1] != xs[0] else 0.0
-        b = ys[0] - m * xs[0]
-        rms = 0.0
-    else:
-        mx = sum(xs)/n
-        my = sum(ys)/n
-        var = sum((x-mx)**2 for x in xs)
-        cov = sum((x-mx)*(y-my) for x,y in zip(xs, ys))
-        m = cov / var if var else 0.0
-        b = my - m * mx
-        residuals = [y - (m*x + b) for x,y in zip(xs, ys)]
-        rms = math.sqrt(sum(r*r for r in residuals)/n) if residuals else 0.0
-    atr = pivots[0].atr_log or 0.01
-    rms_norm = rms / atr if atr else rms
-    return m, b, rms_norm
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    variance_x = sum((x - mean_x) ** 2 for x in xs)
+    if variance_x <= 0:
+        raise ValueError("Pivot x coordinates must be distinct")
+    slope = sum((x - mean_x) * (y - mean_y)
+                for x, y in zip(xs, ys)) / variance_x
+    intercept = mean_y - slope * mean_x
+    residuals = [y - (slope * x + intercept) for x, y in zip(xs, ys)]
+    rms = math.sqrt(sum(r * r for r in residuals) / n)
+    atr_log = _pivot_atr_log(pivots)
+    rms_norm = rms / atr_log if atr_log > 0 else (0.0 if rms <= 1e-12 else math.inf)
+    return slope, intercept, rms_norm
 
-def classify_direction(m: float, atr_log: float) -> TrendlineDirection:
-    # ATR-normalized thresholds per v1.2: static if |m_norm| <=0.12, ascending >0.22, descending <-0.22
-    m_norm = m / atr_log if atr_log else m
-    if abs(m_norm) <= 0.12:
+
+def classify_direction(m: float, atr_log: float) -> Optional[TrendlineDirection]:
+    """Return None in the intentional dead-band; never mislabel weak rise as fall."""
+    try:
+        slope = float(m)
+        atr_value = float(atr_log)
+        if not math.isfinite(slope) or not math.isfinite(atr_value) or atr_value <= 0:
+            return None
+        slope_norm = slope / atr_value
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not math.isfinite(slope_norm):
+        return None
+    if abs(slope_norm) <= STATIC_SLOPE_NORM:
         return "STATIC"
-    return "ASCENDING" if m_norm > 0.22 else "DESCENDING"
+    if slope_norm >= DIRECTION_SLOPE_NORM:
+        return "ASCENDING"
+    if slope_norm <= -DIRECTION_SLOPE_NORM:
+        return "DESCENDING"
+    return None
 
-def stable_trendline_id(direction: TrendlineDirection, market: str, timeframe: str, anchors: List[TrendlinePivot]) -> str:
-    """ONE PATTERN ID = ONE IMMUTABLE SNAPSHOT — but for trendline, ID is trendline_id.
-    Uses pivot timestamps when available, else price+gap, never scan-relative index alone."""
-    parts = [direction, market.upper(), timeframe.lower()]
-    sigs = []
-    for p in sorted(anchors, key=lambda p: p.x):
-        if p.timestamp:
-            sigs.append(f"{p.timestamp[:19]}@{p.price:.6g}")
+
+def stable_trendline_id(
+    direction: TrendlineDirection,
+    market: str,
+    timeframe: str,
+    anchors: List[TrendlinePivot],
+) -> str:
+    """Stable identity from market, TF and immutable pivot provenance."""
+    parts = [str(direction), str(market).upper(), str(timeframe).lower()]
+    signatures = []
+    for pivot in sorted(anchors, key=lambda p: p.x):
+        if pivot.timestamp:
+            signatures.append(f"{pivot.timestamp[:19]}@{pivot.price:.10g}")
         else:
-            # fallback safe behavior when timestamp unavailable: use price and gap, document it
-            sigs.append(f"{p.x}:{p.price:.4g}")
-    parts.append("+".join(sigs))
-    digest = hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
-    prefix = {"ASCENDING":"tl-asc", "DESCENDING":"tl-desc", "STATIC":"tl-flat"}[direction]
-    return f"{prefix}-{timeframe.lower()}-{digest}"
+            signatures.append(f"{pivot.x}:{pivot.price:.10g}:{pivot.kind}")
+    parts.append("+".join(signatures))
+    digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
+    prefix = {"ASCENDING": "tl-asc", "DESCENDING": "tl-desc", "STATIC": "tl-flat"}[direction]
+    return f"{prefix}-{str(timeframe).lower()}-{digest}"
 
-def validate_no_body_cross(pivots: List[TrendlinePivot], m: float, b: float, candles: List[Dict], atr_log: float) -> bool:
-    """A valid trendline must not systematically cut through candle bodies."""
+
+def validate_no_body_cross(
+    pivots: List[TrendlinePivot],
+    m: float,
+    b: float,
+    candles: List[Dict],
+    atr_log: float,
+) -> bool:
+    """Reject lines that run through candle bodies across too much of the sample."""
     if not candles:
         return True
-    cross = 0
-    for c in candles:
-        x = c.get("x")
-        o = math.log(c["open"]) if c.get("open") else None
-        cl = math.log(c["close"]) if c.get("close") else None
-        if x is None or o is None or cl is None:
+    valid_rows = 0
+    crossed_rows = 0
+    pivot_xs = {int(p.x) for p in (pivots or []) if _valid_pivot(p)}
+    tolerance = max(0.0, float(atr_log or 0.0)) * BODY_CROSS_TOL_ATR
+    for candle in candles:
+        try:
+            x = int(candle["x"])
+            open_price = float(candle["open"])
+            close_price = float(candle["close"])
+            if not (_finite_positive(open_price) and _finite_positive(close_price)):
+                continue
+            valid_rows += 1
+            if x in pivot_xs:
+                continue
+            line_y = float(m) * x + float(b)
+            body_low = min(math.log(open_price), math.log(close_price))
+            body_high = max(math.log(open_price), math.log(close_price))
+            if body_low - tolerance <= line_y <= body_high + tolerance:
+                crossed_rows += 1
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        y_line = m*x + b
-        body_low = min(o, cl)
-        body_high = max(o, cl)
-        # line inside body with tolerance 0.4*ATR
-        if body_low - 0.4*atr_log < y_line < body_high + 0.4*atr_log:
-            # check if pivot touch is at this x — then it's touch, not cross
-            is_pivot_x = any(p.x == x for p in pivots)
-            if not is_pivot_x:
-                cross += 1
-    return (cross / len(candles)) <= BODY_CROSS_PCT_MAX
+    if valid_rows == 0:
+        return False
+    return (crossed_rows / valid_rows) <= BODY_CROSS_PCT_MAX
+
 
 def detect_single_trendline(
     pivots: List[TrendlinePivot],
@@ -158,90 +228,118 @@ def detect_single_trendline(
     timeframe: str,
     candles: Optional[List[Dict]] = None,
 ) -> Optional[TrendlineSnapshot]:
-    """Main detection — returns snapshot or None (rejected)."""
-    if len(pivots) < MIN_INDEPENDENT_TOUCHES:
+    """Create an immutable provisional (2-touch) or confirmed (3-touch) snapshot."""
+    market_key = str(market or "").upper()
+    timeframe_key = str(timeframe or "").strip().lower()
+    if market_key not in {"SPOT", "PERP"} or not timeframe_key:
         return None
-    # Filter to independent pivots
     independent = _filter_independent(pivots)
     if len(independent) < MIN_INDEPENDENT_TOUCHES:
         return None
-    # Fit
     try:
         m, b, rms_norm = _fit_line(independent)
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return None
-    if rms_norm > MAX_RMS_NORM:
+    if not math.isfinite(rms_norm) or rms_norm > MAX_RMS_NORM:
         return None
-    # Body cross check
-    atr = independent[0].atr_log or 0.01
-    if candles and not validate_no_body_cross(independent, m, b, candles, atr):
+    atr_log = _pivot_atr_log(independent)
+    # Slope and residual thresholds are ATR-normalized; without a real ATR
+    # the engine cannot classify direction or quality in comparable units.
+    if not math.isfinite(atr_log) or atr_log <= 0:
         return None
-    # Direction must match pivot kind: ascending trendline from PLs, descending from PHs
-    # Per addendum: ascending uses PL structure, descending uses PH structure
-    kinds = {p.kind for p in independent}
-    if len(kinds) != 1:
-        return None  # mixed kinds not a single trendline
-    if kinds == {"PL"} and classify_direction(m, atr) == "DESCENDING":
-        # PLs forming descending is okay as static? But addendum says ascending PL-based — we allow but direction must be consistent
-        pass
-    if kinds == {"PH"} and classify_direction(m, atr) == "ASCENDING":
-        pass
-    direction = classify_direction(m, atr)
-    # Build immutable snapshot
-    tid = stable_trendline_id(direction, market, timeframe, independent)
-    # State: provisional if 2 touches, confirmed if >=3
-    state: TrendlineState = "CONFIRMED" if len(independent) >= CONFIRMED_TOUCHES else "PROVISIONAL"
-    # Engine hash for renderer parity
-    engine_hash = hashlib.sha1(f"{m:.10f}|{b:.10f}|{tid}".encode()).hexdigest()[:10]
-    import datetime
+    direction = classify_direction(m, atr_log)
+    if direction is None:
+        return None
+    pivot_kind = independent[0].kind
+    if (pivot_kind == "PL" and direction == "DESCENDING") or (
+        pivot_kind == "PH" and direction == "ASCENDING"
+    ):
+        return None
+    if candles and not validate_no_body_cross(independent, m, b, candles, atr_log):
+        return None
+
+    trendline_id = stable_trendline_id(direction, market_key, timeframe_key, independent)
+    state: TrendlineState = (
+        "CONFIRMED" if len(independent) >= CONFIRMED_TOUCHES else "PROVISIONAL"
+    )
+    engine_hash = hashlib.sha1(
+        f"{m:.12f}|{b:.12f}|{trendline_id}".encode("utf-8")
+    ).hexdigest()[:12]
+    created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     return TrendlineSnapshot(
-        trendline_id=tid,
+        trendline_id=trendline_id,
         direction=direction,
-        market=market.upper(),
-        timeframe=timeframe.lower(),
+        market=market_key,
+        timeframe=timeframe_key,
         anchors=tuple(independent),
-        m=m, b=b,
+        m=m,
+        b=b,
         touches=len(independent),
         rms_norm=rms_norm,
         state=state,
-        created_at=datetime.datetime.utcnow().isoformat()+"Z",
+        created_at=created_at,
         engine_hash=engine_hash,
     )
 
-def evaluate_event(snapshot: TrendlineSnapshot, candle: Dict) -> str:
-    """Touch vs Break vs Retest as distinct events. Shadow wick alone is not confirmed break."""
-    x = candle.get("x")
-    close = candle.get("close")
-    high = candle.get("high")
-    low = candle.get("low")
-    if x is None or close is None:
-        return "NONE"
-    y_line = snapshot.price_at(x)
-    atr = 10  # placeholder, should be passed
-    # Touch: pivot near line within tolerance
-    if abs(math.log(close) - math.log(y_line)) <= TOUCH_TOL_K * 0.01:  # simplified
-        return "TOUCH"
-    # Break requires close beyond line + buffer, not just wick
-    if snapshot.direction == "ASCENDING":
-        # ascending trendline is support — break is close below
-        if close < y_line - 0.2*atr:
-            return "BREAK"
-    elif snapshot.direction == "DESCENDING":
-        if close > y_line + 0.2*atr:
-            return "BREAK"
-    else:  # STATIC
-        if abs(close - y_line) > 0.3*atr:
-            return "BREAK"
-    return "NONE"
 
-def is_same_structure_new_id(old: TrendlineSnapshot, new_pivots: List[TrendlinePivot]) -> bool:
-    """New candles must not refit same ID — new structure gets new ID."""
-    # If new pivots include old anchors plus new independent pivot, it's new structure
-    old_xs = {p.x for p in old.anchors}
+def _event_atr_price(snapshot: TrendlineSnapshot, candle: Dict, line_price: float,
+                     atr: Optional[float]) -> float:
+    """Resolve ATR in price units; no hard-coded price-unit placeholder."""
+    candidates = [atr, candle.get("atr"), candle.get("atr_price")]
+    for candidate in candidates:
+        if _finite_positive(candidate):
+            return float(candidate)
+    try:
+        atr_log = float(candle.get("atr_log") or 0)
+        if math.isfinite(atr_log) and atr_log > 0:
+            return line_price * math.expm1(atr_log)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    anchor_atr_log = _pivot_atr_log(list(snapshot.anchors))
+    return line_price * math.expm1(anchor_atr_log) if anchor_atr_log > 0 else 0.0
+
+
+def evaluate_event(
+    snapshot: TrendlineSnapshot,
+    candle: Dict,
+    atr: Optional[float] = None,
+) -> str:
+    """Close-confirmed touch/break. Wick-only excursions never trigger BREAK.
+
+    ATR may be supplied in price units, read from candle['atr'/'atr_price'], or
+    derived from the snapshot's ln-price ATR. If no valid ATR exists, fail closed.
+    """
+    try:
+        x = candle.get("x")
+        close = float(candle.get("close") or 0)
+        if x is None or not _finite_positive(close):
+            return "NONE"
+        line_price = snapshot.price_at(float(x))
+        if not _finite_positive(line_price):
+            return "NONE"
+        atr_price = _event_atr_price(snapshot, candle, line_price, atr)
+        if not _finite_positive(atr_price):
+            return "NONE"
+        distance = close - line_price
+        if abs(distance) <= TOUCH_TOL_ATR * atr_price:
+            return "TOUCH"
+        if snapshot.direction == "ASCENDING" and distance < -BREAK_BUFFER_ATR * atr_price:
+            return "BREAK"
+        if snapshot.direction == "DESCENDING" and distance > BREAK_BUFFER_ATR * atr_price:
+            return "BREAK"
+        if snapshot.direction == "STATIC" and abs(distance) > 0.30 * atr_price:
+            return "BREAK"
+        return "NONE"
+    except (TypeError, ValueError, OverflowError):
+        return "NONE"
+
+
+def is_same_structure_new_id(
+    old: TrendlineSnapshot,
+    new_pivots: List[TrendlinePivot],
+) -> bool:
+    """An appended independent anchor denotes a new structure, never a refit."""
+    old_keys = {(p.timestamp, p.x, p.price, p.kind) for p in old.anchors}
     new_independent = _filter_independent(new_pivots)
-    new_xs = {p.x for p in new_independent}
-    if new_xs == old_xs:
-        return False
-    if new_xs.issuperset(old_xs) and len(new_xs) > len(old_xs):
-        return True
-    return False
+    new_keys = {(p.timestamp, p.x, p.price, p.kind) for p in new_independent}
+    return bool(old_keys and new_keys.issuperset(old_keys) and len(new_keys) > len(old_keys))

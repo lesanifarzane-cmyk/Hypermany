@@ -1,24 +1,41 @@
-
-"""Mission 03 — Telegram pipeline guards. Run: PYTHONPATH=/tmp/Zaramonad1 pytest VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/tests/test_mission_03_telegram.py -v"""
+"""Mission 03 — Telegram pipeline guards; paths are repository-relative."""
 import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+
+def read(relative):
+    return (ROOT / relative).read_text(encoding="utf-8")
+
+
 def test_tool_cfm_guard():
-    t = pathlib.Path("/tmp/Zaramonad1/bot/messages_v7.py").read_text()
-    assert "_tool_cfm = bool(confirmed)" in t
-    assert "if _tool_cfm and not _is_spot" in t
-    assert 'if not candidate.metadata.get("tool_entry_ts")' in t
+    text = read("bot/messages_v7.py")
+    assert "_tool_cfm = bool(confirmed)" in text
+    assert "if _tool_cfm and not _is_spot" in text
+    assert 'if not candidate.metadata.get("tool_entry_ts")' in text
+
 
 def test_pinwall_isolation():
-    t = pathlib.Path("/tmp/Zaramonad1/database/candidate_store.py").read_text()
-    assert "_alert_is_pinwall" in t
-    assert "_alert_is_pinwall(previous) != _alert_is_pinwall(candidate)" in t
+    text = read("database/candidate_store.py")
+    assert "_alert_is_pinwall" in text
+    assert "_alert_is_pinwall(previous) != _alert_is_pinwall(candidate)" in text
 
-def test_chart_before_message():
-    t = pathlib.Path("/tmp/Zaramonad1/bot/messages_v7.py").read_text()
-    assert "require_chart=True" in t
-    assert "require_chart and not photo_mid" in t
-    assert "if photo_mid:" in t and "delete_message" in t
+
+def test_chart_before_message_and_required_alert_packages():
+    text = read("bot/messages_v7.py")
+    helper = text[text.index("def _post_chart_then_text"):text.index("def _sig_mirror")]
+    photo_gate = helper.index("if require_chart and not photo_mid")
+    text_send = helper.index("send_message(text")
+    text_gate = helper.index("if require_chart and not text_mid")
+    rollback = helper.index("delete_message(target, photo_mid)")
+    assert photo_gate < text_send
+    assert text_gate < rollback
+    assert "require_chart=bool(chart or file_id)" in text
+    approach_call = text.index("_post_chart_then_text(chart, caption, target, reply_to=parent")
+    assert "require_chart=True" in text[approach_call:approach_call + 350]
+
 
 def test_cache_key_ready():
-    t = pathlib.Path("/tmp/Zaramonad1/bot/messages_v7.py").read_text()
-    assert '_chart_cache_key' in t
-    assert '"READY" if preconfirm_tool' in t
+    text = read("bot/messages_v7.py")
+    assert "_chart_cache_key" in text
+    assert '"READY" if preconfirm_tool' in text

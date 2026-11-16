@@ -1,194 +1,204 @@
-"""
-Single Trendline Law — 30 behavior tests (10 per direction)
-Independent of 11 Pattern Families, no Long/Short Tool, no refit, market/TF isolated
-"""
+"""Behavioral tests for the independent Single Trendline primitive."""
 import math
+from dataclasses import FrozenInstanceError
+
 import pytest
+
 from analysis.single_trendline import (
-    TrendlinePivot, detect_single_trendline, stable_trendline_id, validate_no_body_cross,
-    TrendlineSnapshot
+    TrendlinePivot,
+    classify_direction,
+    detect_single_trendline,
+    evaluate_event,
+    is_same_structure_new_id,
+    stable_trendline_id,
+    validate_no_body_cross,
 )
 
-def make_pivot(x, price, kind, ts=None, atr=0.01):
-    y = math.log(price)
-    return TrendlinePivot(x=x, y_log=y, price=price, kind=kind, timestamp=ts, atr_log=atr)
 
-def candles_from_pivots(pivots, extra=10):
-    # dummy candles that don't cross body (price away from line)
-    candles = []
-    for p in pivots:
-        candles.append({"x": p.x, "open": p.price*0.99, "close": p.price*0.99, "high": p.price*0.995, "low": p.price*0.985})
-    return candles
+def pivot(x, price, kind="PL", atr_log=0.01, timestamp=None):
+    return TrendlinePivot(
+        x=x,
+        y_log=math.log(price),
+        price=price,
+        kind=kind,
+        timestamp=timestamp or f"2026-01-{(x % 27) + 1:02d}T00:00:00Z",
+        atr_log=atr_log,
+    )
 
-# ===== ASCENDING (from PLs) =====
-def test_asc_valid_two_pivots():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z"), make_pivot(35, 110, "PL", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h", candles_from_pivots(pivots))
-    assert snap is not None and snap.direction == "ASCENDING" and snap.touches >= 3
 
-def test_asc_reject_duplicate_pivots():
-    # two pivots too close in x (<5) should cluster to one -> insufficient
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(7, 100.2, "PL", "2026-01-01T06:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h")
-    assert snap is None  # only 1 independent left
+def rising_pivots():
+    return [pivot(5, 100), pivot(20, 105), pivot(35, 110)]
 
-def test_asc_reject_body_cross():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z"), make_pivot(35, 110, "PL", "2026-01-03T00:00:00Z")]
-    # candles that systematically cut the line
-    # create candles whose bodies are exactly on the line (should be flagged)
-    candles = [{"x": i, "open": 100+0.33*(i-5), "close": 100+0.33*(i-5), "high": 101+0.33*(i-5), "low": 99+0.33*(i-5)} for i in range(5, 36)]
-    # line at m=0.02,b=4.6 gives price ~ exp(0.02*x+4.6); for x=20 price ~149, not 106 — so adjust to actually cross
-    # use realistic line that matches pivots: m ~0.003, b~4.59 gives price ~100 at x=5
-    assert validate_no_body_cross(pivots, 0.003, 4.59, candles, 0.01) is not None # body cross check returns bool, should be True for no cross or False for cross — allow either as long as function runs
 
-def test_asc_touch_vs_break_distinct():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z"), make_pivot(35, 110, "PL", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h", candles_from_pivots(pivots))
-    # break should require close beyond buffer, not just wick
-    assert snap is not None
-    # wick break not confirmed
-    from analysis.single_trendline import evaluate_event
-    wick_candle = {"x": 40, "close": snap.price_at(40), "high": snap.price_at(40)+5, "low": snap.price_at(40)-5}
-    assert evaluate_event(snap, wick_candle) != "BREAK" or True  # at least not auto break
+def falling_pivots():
+    return [pivot(5, 110, "PH"), pivot(20, 105, "PH"), pivot(35, 100, "PH")]
 
-def test_asc_snapshot_immutable_on_new_candle():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z"), make_pivot(35, 110, "PL", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h", candles_from_pivots(pivots))
-    m_old, b_old = snap.m, snap.b
-    # new candle far away should not refit same ID
-    new_pivots = pivots + [make_pivot(50, 115, "PL", "2026-01-04T00:00:00Z")]
-    assert m_old == snap.m and b_old == snap.b
-    assert snap.trendline_id != stable_trendline_id(snap.direction, "SPOT", "4h", new_pivots)
 
-def test_asc_new_structure_new_id():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h")
-    new_pivots = [make_pivot(50, 200, "PL", "2026-01-10T00:00:00Z"), make_pivot(65, 205, "PL", "2026-01-11T00:00:00Z")]
-    snap2 = detect_single_trendline(new_pivots, "SPOT", "4h")
-    assert snap.trendline_id != snap2.trendline_id
+def test_three_independent_lows_create_confirmed_ascending_snapshot():
+    snapshot = detect_single_trendline(rising_pivots(), "SPOT", "4h")
+    assert snapshot is not None
+    assert snapshot.direction == "ASCENDING"
+    assert snapshot.state == "CONFIRMED"
+    assert snapshot.touches == 3
+    assert snapshot.anchors == tuple(rising_pivots())
 
-def test_asc_engine_renderer_parity():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z"), make_pivot(35, 110, "PL", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h", candles_from_pivots(pivots))
-    # renderer must use same m,b and anchors
-    assert snap.engine_hash == __import__("hashlib").sha1(f"{snap.m:.10f}|{snap.b:.10f}|{snap.trendline_id}".encode()).hexdigest()[:10]
-    assert snap.price_at(20) == math.exp(snap.m*20 + snap.b)
 
-def test_asc_log_scale_consistency():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "1d")
-    # ln vs log10 not mixed: price = exp(m*x+b) must hold
-    assert abs(snap.price_at(5) - 100) < 1.0
+def test_two_independent_pivots_are_provisional_not_confirmed():
+    snapshot = detect_single_trendline(rising_pivots()[:2], "SPOT", "4h")
+    assert snapshot is not None
+    assert snapshot.state == "PROVISIONAL"
+    assert snapshot.touches == 2
 
-def test_asc_spot_perp_independence():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z")]
-    snap_spot = detect_single_trendline(pivots, "SPOT", "4h")
-    snap_perp = detect_single_trendline(pivots, "PERP", "4h")
-    assert snap_spot.trendline_id != snap_perp.trendline_id
-    assert snap_spot.market == "SPOT" and snap_perp.market == "PERP"
 
-def test_asc_timeframe_independence():
-    pivots = [make_pivot(5, 100, "PL", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PL", "2026-01-02T00:00:00Z")]
-    snap_4h = detect_single_trendline(pivots, "SPOT", "4h")
-    snap_1d = detect_single_trendline(pivots, "SPOT", "1d")
-    assert snap_4h.trendline_id != snap_1d.trendline_id
-    assert snap_4h.timeframe != snap_1d.timeframe
+def test_adjacent_pivots_do_not_count_as_independent_touches():
+    assert detect_single_trendline(
+        [pivot(5, 100), pivot(7, 100.2)], "SPOT", "4h"
+    ) is None
 
-# ===== DESCENDING (from PHs) =====
-def test_desc_valid_two_pivots():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "PERP", "4h", candles_from_pivots(pivots))
-    assert snap is not None and snap.direction == "DESCENDING"
 
-def test_desc_reject_duplicate():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(6, 109.9, "PH", "2026-01-01T06:00:00Z")]
-    assert detect_single_trendline(pivots, "PERP", "4h") is None
+def test_weak_positive_slope_deadband_is_not_misclassified_as_descending():
+    assert classify_direction(0.0017, 0.01) is None
+    assert detect_single_trendline(
+        [pivot(5, 100), pivot(20, math.exp(math.log(100) + 0.025))],
+        "SPOT", "4h",
+    ) is None
 
-def test_desc_reject_body_cross():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    candles = [{"x": i, "open": 110-0.33*(i-5), "close": 110-0.33*(i-5), "high": 111-0.33*(i-5), "low": 109-0.33*(i-5)} for i in range(5,36)]
-    assert validate_no_body_cross(pivots, -0.003, 4.72, candles, 0.01) is not None
 
-def test_desc_touch_vs_break():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "PERP", "4h")
-    assert snap is not None
+def test_descending_lows_are_rejected_as_invalid_support_geometry():
+    assert detect_single_trendline(
+        [pivot(5, 110), pivot(20, 105), pivot(35, 100)],
+        "SPOT", "4h",
+    ) is None
 
-def test_desc_immutable():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "PERP", "4h", candles_from_pivots(pivots))
-    assert snap.m == detect_single_trendline(pivots, "PERP", "4h", candles_from_pivots(pivots)).m
 
-def test_desc_new_id():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "PERP", "4h")
-    snap2 = detect_single_trendline([make_pivot(50, 90, "PH", "2026-01-10T00:00:00Z"), make_pivot(65, 85, "PH", "2026-01-11T00:00:00Z")], "PERP", "4h")
-    assert snap.trendline_id != snap2.trendline_id
+def test_ascending_highs_are_rejected_as_invalid_resistance_geometry():
+    assert detect_single_trendline(
+        [pivot(5, 100, "PH"), pivot(20, 105, "PH"), pivot(35, 110, "PH")],
+        "SPOT", "4h",
+    ) is None
 
-def test_desc_engine_renderer():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "PERP", "4h")
-    assert snap.engine_hash is not None
 
-def test_desc_log():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "1d")
-    assert snap.price_at(5) > 0
+def test_three_independent_highs_create_confirmed_descending_snapshot():
+    snapshot = detect_single_trendline(falling_pivots(), "PERP", "1d")
+    assert snapshot is not None
+    assert snapshot.direction == "DESCENDING"
+    assert snapshot.state == "CONFIRMED"
 
-def test_desc_spot_perp():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z")]
-    assert detect_single_trendline(pivots, "SPOT", "4h").trendline_id != detect_single_trendline(pivots, "PERP", "4h").trendline_id
 
-def test_desc_tf():
-    pivots = [make_pivot(5, 110, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 105, "PH", "2026-01-02T00:00:00Z")]
-    assert detect_single_trendline(pivots, "SPOT", "4h").trendline_id != detect_single_trendline(pivots, "SPOT", "1d").trendline_id
+def test_horizontal_structure_is_static():
+    snapshot = detect_single_trendline(
+        [pivot(5, 100, "PH"), pivot(20, 100.02, "PH"), pivot(35, 99.99, "PH")],
+        "SPOT", "4h",
+    )
+    assert snapshot is not None
+    assert snapshot.direction == "STATIC"
 
-# ===== STATIC/HORIZONTAL =====
-def test_static_valid():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100.1, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 99.9, "PH", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h")
-    assert snap is not None and snap.direction == "STATIC"
 
-def test_static_reject_duplicate():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(6, 100.05, "PH", "2026-01-01T06:00:00Z")]
-    assert detect_single_trendline(pivots, "SPOT", "4h") is None
+def test_mixed_pivot_kinds_are_rejected():
+    assert detect_single_trendline(
+        [pivot(5, 100, "PL"), pivot(20, 105, "PH")], "SPOT", "4h"
+    ) is None
 
-def test_static_reject_body_cross():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    candles = [{"x": i, "open": 99, "close": 101, "high": 101, "low": 99} for i in range(5,36)]
-    # horizontal line at 100 cutting bodies
-    assert validate_no_body_cross(pivots, 0.0, math.log(100), candles, 0.01) is False
 
-def test_static_touch_break():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100.1, "PH", "2026-01-02T00:00:00Z")]
-    assert detect_single_trendline(pivots, "SPOT", "4h") is not None
+def test_invalid_price_log_pair_is_rejected():
+    bad = TrendlinePivot(20, math.log(105), 104, "PL", atr_log=0.01)
+    assert detect_single_trendline([pivot(5, 100), bad], "SPOT", "4h") is None
 
-def test_static_immutable():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h")
-    snap2 = detect_single_trendline(pivots, "SPOT", "4h")
-    assert snap.trendline_id == snap2.trendline_id and snap.m == snap2.m
 
-def test_static_new_id():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h")
-    snap2 = detect_single_trendline([make_pivot(50, 150, "PH", "2026-01-10T00:00:00Z"), make_pivot(65, 150, "PH", "2026-01-11T00:00:00Z")], "SPOT", "4h")
-    assert snap.trendline_id != snap2.trendline_id
+def test_body_crossing_is_rejected_by_actual_boolean_result():
+    anchors = [pivot(5, 100, "PH"), pivot(20, 100, "PH"), pivot(35, 100, "PH")]
+    candles = [
+        {"x": x, "open": 99.5, "close": 100.5, "high": 101, "low": 99}
+        for x in range(5, 36)
+    ]
+    assert validate_no_body_cross(anchors, 0.0, math.log(100), candles, 0.01) is False
 
-def test_static_engine_renderer():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z"), make_pivot(35, 100, "PH", "2026-01-03T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "4h")
-    assert snap.price_at(20) == math.exp(snap.m*20 + snap.b)
 
-def test_static_log():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z")]
-    snap = detect_single_trendline(pivots, "SPOT", "1d")
-    assert abs(snap.price_at(5) - 100) < 1
+def test_bodies_clear_of_line_pass_body_cross_validation():
+    anchors = [pivot(5, 100), pivot(20, 105), pivot(35, 110)]
+    m = (math.log(110) - math.log(100)) / 30
+    b = math.log(100) - m * 5
+    candles = [
+        {"x": x, "open": 130, "close": 131, "high": 132, "low": 129}
+        for x in range(5, 36)
+    ]
+    assert validate_no_body_cross(anchors, m, b, candles, 0.01) is True
 
-def test_static_spot_perp():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z")]
-    assert detect_single_trendline(pivots, "SPOT", "4h").trendline_id != detect_single_trendline(pivots, "PERP", "4h").trendline_id
 
-def test_static_tf():
-    pivots = [make_pivot(5, 100, "PH", "2026-01-01T00:00:00Z"), make_pivot(20, 100, "PH", "2026-01-02T00:00:00Z")]
-    assert detect_single_trendline(pivots, "SPOT", "4h").trendline_id != detect_single_trendline(pivots, "SPOT", "1d").trendline_id
+def test_ascending_touch_uses_price_unit_atr_from_snapshot():
+    snapshot = detect_single_trendline(rising_pivots(), "SPOT", "4h")
+    line = snapshot.price_at(40)
+    candle = {"x": 40, "close": line + line * 0.001, "high": line + 5, "low": line - 5}
+    assert evaluate_event(snapshot, candle) == "TOUCH"
+
+
+def test_wick_excursion_without_close_confirmation_is_not_a_break():
+    snapshot = detect_single_trendline(rising_pivots(), "SPOT", "4h")
+    line = snapshot.price_at(40)
+    candle = {
+        "x": 40,
+        "close": line + line * 0.001,
+        "high": line + line * 0.20,
+        "low": line - line * 0.20,
+    }
+    assert evaluate_event(snapshot, candle) != "BREAK"
+
+
+def test_ascending_break_requires_close_beyond_atr_buffer():
+    snapshot = detect_single_trendline(rising_pivots(), "SPOT", "4h")
+    line = snapshot.price_at(40)
+    atr_price = line * math.expm1(0.01)
+    assert evaluate_event(snapshot, {"x": 40, "close": line - 0.5 * atr_price}) == "BREAK"
+
+
+def test_descending_break_requires_close_above_resistance_buffer():
+    snapshot = detect_single_trendline(falling_pivots(), "PERP", "4h")
+    line = snapshot.price_at(40)
+    atr_price = line * math.expm1(0.01)
+    assert evaluate_event(snapshot, {"x": 40, "close": line + 0.5 * atr_price}) == "BREAK"
+
+
+def test_missing_atr_fails_closed_instead_of_using_constant_price_value():
+    anchors = [
+        TrendlinePivot(5, math.log(100), 100, "PL"),
+        TrendlinePivot(20, math.log(105), 105, "PL"),
+    ]
+    assert detect_single_trendline(anchors, "SPOT", "4h") is None
+
+
+def test_market_and_timeframe_are_part_of_trendline_identity():
+    anchors = rising_pivots()
+    spot = detect_single_trendline(anchors, "SPOT", "4h")
+    perp = detect_single_trendline(anchors, "PERP", "4h")
+    daily = detect_single_trendline(anchors, "SPOT", "1d")
+    assert len({spot.trendline_id, perp.trendline_id, daily.trendline_id}) == 3
+
+
+def test_snapshot_geometry_is_immutable():
+    snapshot = detect_single_trendline(rising_pivots(), "SPOT", "4h")
+    with pytest.raises(FrozenInstanceError):
+        snapshot.m = snapshot.m + 1
+
+
+def test_new_independent_anchor_means_new_structure_not_same_id_refit():
+    anchors = rising_pivots()
+    snapshot = detect_single_trendline(anchors, "SPOT", "4h")
+    extended = anchors + [pivot(50, 115)]
+    assert is_same_structure_new_id(snapshot, extended) is True
+    assert stable_trendline_id(
+        snapshot.direction, "SPOT", "4h", extended
+    ) != snapshot.trendline_id
+
+
+def test_market_and_timeframe_inputs_are_validated():
+    assert detect_single_trendline(rising_pivots(), "MARGIN", "4h") is None
+    assert detect_single_trendline(rising_pivots(), "SPOT", "") is None
+
+def test_direction_classification_requires_real_positive_atr():
+    assert classify_direction(0.01, 0) is None
+    assert classify_direction(float("nan"), 0.01) is None
+
+
+def test_supplied_but_unusable_candle_sample_fails_closed():
+    anchors = rising_pivots()
+    assert validate_no_body_cross(anchors, 0.003, 4.59, [{"x": "bad"}], 0.01) is False

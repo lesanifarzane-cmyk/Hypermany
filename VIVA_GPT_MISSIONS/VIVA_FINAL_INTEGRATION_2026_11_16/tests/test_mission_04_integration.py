@@ -1,23 +1,44 @@
+"""Mission 04 — deterministic integration and source-contract checks."""
+import pathlib
 
-"""Mission 04 — Integration audit. Run: PYTHONPATH=/tmp/Zaramonad1 pytest VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/tests/test_mission_04_integration.py -v"""
-import subprocess, pathlib
-def test_compile_all():
-    import py_compile, sys
-    for f in ["analysis/pattern_law.py","analysis/spot_pattern_engine.py","analysis/single_trendline.py","bot/messages_v7.py","database/candidate_store.py"]:
-        py_compile.compile(f"/tmp/Zaramonad1/{f}", doraise=True)
+ROOT = pathlib.Path(__file__).resolve().parents[3]
 
-def test_diff_is_surgical():
-    out = subprocess.check_output(["git","diff","--stat","HEAD"], cwd="/tmp/Zaramonad1", text=True)
-    assert "analysis/pattern_law.py" in out
-    assert "analysis/spot_pattern_engine.py" in out
-    assert "bot/messages_v7.py" in out
 
-def test_no_template_change():
-    out = subprocess.check_output(["git","diff","HEAD","--","bot/messages_v7.py"], cwd="/tmp/Zaramonad1", text=True)
-    # templates like SIGNAL_SEPARATOR should not be in diff as changed wording
-    assert "SIGNAL_SEPARATOR" not in out or out.count("SIGNAL_SEPARATOR") < 5
+def test_compile_changed_python_modules():
+    modules = [
+        "analysis/pattern_law.py",
+        "analysis/spot_pattern_engine.py",
+        "analysis/single_trendline.py",
+        "bot/messages_v7.py",
+        "database/candidate_store.py",
+        "ops/railway_migration_backup.py",
+    ]
+    for relative in modules:
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        compile(source, str(ROOT / relative), "exec")
 
-def test_single_trendline_exists():
-    assert pathlib.Path("/tmp/Zaramonad1/analysis/single_trendline.py").exists()
-    assert pathlib.Path("/tmp/Zaramonad1/tests/test_single_trendline.py").exists()
-    assert pathlib.Path("/tmp/Zaramonad1/ops/railway_migration_backup.py").exists()
+
+def test_mission_artifacts_exist_in_repository():
+    required = [
+        "analysis/single_trendline.py",
+        "tests/test_single_trendline.py",
+        "ops/railway_migration_backup.py",
+        "VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/INDEX.md",
+    ]
+    for relative in required:
+        assert (ROOT / relative).is_file(), relative
+
+
+def test_single_trendline_tests_are_behavioral_not_vacuous():
+    test_source = (ROOT / "tests" / "test_single_trendline.py").read_text(encoding="utf-8")
+    assert "or True" not in test_source
+    assert "evaluate_event" in test_source
+    assert "validate_no_body_cross" in test_source
+    assert "FrozenInstanceError" in test_source
+
+
+def test_railway_encrypt_flag_has_real_fail_closed_implementation():
+    source = (ROOT / "ops" / "railway_migration_backup.py").read_text(encoding="utf-8")
+    assert "from cryptography.fernet import Fernet" in source
+    assert "no file written" in source
+    assert "backboard.railway.com/graphql/v2" in source

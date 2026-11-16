@@ -18,7 +18,7 @@ already behind the live bar, «کانال، وج شد», patterns that were TRUE
 PAST-MARKET, and an alert whose pattern changed at confirmation.
 
 This module is the single source of truth:
-  * PATTERN_LAW — 13 live patterns (double top / double bottom / head&shoulders
+  * PATTERN_LAW — 11 active pattern definitions (double top / double bottom / head&shoulders
     are RETIRED per his instruction) each with the explicit international rule
     (Edwards & Magee, Bulkowski, Brooks) AND its numeric conditions.
   * pair_metrics() — every measurement the law needs, computed in the space the
@@ -197,55 +197,53 @@ _FAMILY_ORDER = ("flag", "box", "converging", "parallel", "diverging")
 
 
 def pattern_is_live(slug: str) -> bool:
-    """True when a slug may be emitted as a PATTERN (retired trio/family = no)."""
-    k = str(slug or "").upper()
-    if k in RETIRED_PATTERNS:
+    """Whether a slug belongs to one of the 11 active pattern definitions."""
+    key = str(slug or "").upper().strip()
+    if key in RETIRED_PATTERNS:
         return False
-    # Exact 11 active families per v1.2 and Mission 01 — no inflation by aliases or primitives
-    _ACTIVE_11 = {
+    if key in ("WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC", "RANGE",
+               "CHANNEL_HORIZONTAL", "RECTANGLE",
+               "TRENDLINE_ASCENDING", "TRENDLINE_DESCENDING", "TRENDLINE_HORIZONTAL"):
+        return False
+    # Bull/Bear rectangles are the two directional forms of the rectangle
+    # family and remain live before their geometry ID is canonicalized.
+    if key in ("BULL_RECT", "BEAR_RECT"):
+        return True
+    canonical = normalize_pattern_slug(key)
+    active = {
         "WEDGE_FALLING", "WEDGE_RISING",
         "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL",
-        "BULL_RECT", "BEAR_RECT",
         "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
         "ASC_BROADENING", "DESC_BROADENING",
-        # canonical aliases that are part of 11 (legacy keys)
-        "FALLING_WEDGE", "RISING_WEDGE", "ASC_TRIANGLE", "DESC_TRIANGLE", "SYM_TRIANGLE",
-        "ASC_CHANNEL", "DESC_CHANNEL",
     }
-    # Deprecated broadening aliases must never be live — they normalize to ASC/DESC_BROADENING
-    if k in ("WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC"):
-        return False
-    # RANGE is display alias for RECTANGLE, not independent live pattern
-    if k == "RANGE":
-        return False
-    # Horizontal channel and trendlines are structural primitives, not pattern families
-    if k in ("CHANNEL_HORIZONTAL", "TRENDLINE_ASCENDING", "TRENDLINE_DESCENDING", "TRENDLINE_HORIZONTAL"):
-        return False
-    # RECTANGLE neutral is allowed as fallback but not counted as extra beyond BULL/BEAR — treat as live only for neutral case
-    # To keep exact 11, we consider BULL_RECT/BEAR_RECT live, RECTANGLE live as neutral representation (total rectangle family = 1 neutral + 2 directional = still 2 counted as 2 of 11)
-    # For strict 11 enforcement, allow RECTANGLE as live but ensure BULL/BEAR count as part of same family — we keep all three live and document that active count is 11 families where rectangle counts as 1 (bullish/bearish are contextual states)
-    if k in ("BULL_RECT", "BEAR_RECT"):
-        return True
-    if k == "RECTANGLE":
-        return False  # neutral fallback — not counted as live family, display alias only
-    return k in _ACTIVE_11 and k in PATTERN_LAW and PATTERN_LAW[k].get("family") not in ("single",)
+    return canonical in active and PATTERN_LAW.get(canonical, {}).get("family") != "single"
+
 
 def normalize_pattern_slug(slug: str) -> str:
-    """Normalize obsolete aliases to canonical 11 without creating duplicate IDs."""
-    k = str(slug or "").upper().strip()
-    _alias = {
+    """Normalize legacy names to the canonical 11-pattern vocabulary."""
+    key = str(slug or "").upper().strip()
+    aliases = {
+        "FALLING_WEDGE": "WEDGE_FALLING",
+        "RISING_WEDGE": "WEDGE_RISING",
+        "ASC_TRIANGLE": "TRIANGLE_ASCENDING",
+        "DESC_TRIANGLE": "TRIANGLE_DESCENDING",
+        "SYM_TRIANGLE": "TRIANGLE_SYMMETRICAL",
+        "ASC_CHANNEL": "CHANNEL_ASCENDING",
+        "DESC_CHANNEL": "CHANNEL_DESCENDING",
         "WEDGE_EXPANDING_ASC": "ASC_BROADENING",
         "WEDGE_EXPANDING_DESC": "DESC_BROADENING",
         "RANGE": "RECTANGLE",
-        "CHANNEL_HORIZONTAL": "RECTANGLE",  # horizontal consolidation is rectangle geometry
+        "CHANNEL_HORIZONTAL": "RECTANGLE",
         "TRENDLINE_ASCENDING": "TRENDLINE_ASCENDING",
         "TRENDLINE_DESCENDING": "TRENDLINE_DESCENDING",
         "TRENDLINE_HORIZONTAL": "TRENDLINE_HORIZONTAL",
     }
-    # canonical_slug from PATTERN_LAW
-    if k in PATTERN_LAW and PATTERN_LAW[k].get("canonical_slug"):
-        return str(PATTERN_LAW[k]["canonical_slug"]).upper()
-    return _alias.get(k, k)
+    if key in aliases:
+        return aliases[key]
+    # Keep the registry's explicit canonical slug where it exists.
+    if key in PATTERN_LAW and PATTERN_LAW[key].get("canonical_slug"):
+        return str(PATTERN_LAW[key]["canonical_slug"]).upper()
+    return key
 
 def canonical_pattern_id_for_geometry(geometry) -> str:
     """Stable canonical ID must be derived from normalized slug, not alias."""

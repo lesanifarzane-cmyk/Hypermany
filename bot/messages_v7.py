@@ -6658,7 +6658,7 @@ def _sig_mirror(code: str, kind: str, text: str, chart=None, reply_kind: str = "
         _ph, mid = _post_chart_then_text(
             chart, text, CHAT_ID_VIVA_SIGNALS, reply_to=reply,
             reply_markup=markup, label=_chart_label(code=code, title_fa=_ttl),
-            file_id=file_id)
+            file_id=file_id, require_chart=bool(chart or file_id))
         if not mid and reply:
             # Viva 09-17: a journal entry must NEVER die because its parent
             # (a replaced/deleted update) is gone — retry as a plain post.
@@ -6666,7 +6666,7 @@ def _sig_mirror(code: str, kind: str, text: str, chart=None, reply_kind: str = "
             _ph, mid = _post_chart_then_text(
                 chart, text, CHAT_ID_VIVA_SIGNALS, reply_to=None,
                 reply_markup=markup, label=_chart_label(code=code, title_fa=_ttl),
-                file_id=file_id)
+                file_id=file_id, require_chart=bool(chart or file_id))
         if not mid:
             print(f"viva-signals mirror FAILED {code}/{kind}: no message id")
         if mid:
@@ -7241,7 +7241,8 @@ def send_approaching(candidate: SignalCandidate, current_price: float, distance_
         mid = own
     else:
         _ph, mid = _post_chart_then_text(chart, caption, target, reply_to=parent,
-                                         reply_markup=markup, label=_lbl)
+                                         reply_markup=markup, label=_lbl,
+                                         require_chart=True)
         if mid:
             chain["approach"] = int(mid)
             chain["approach_photo"] = int(_ph or 0)

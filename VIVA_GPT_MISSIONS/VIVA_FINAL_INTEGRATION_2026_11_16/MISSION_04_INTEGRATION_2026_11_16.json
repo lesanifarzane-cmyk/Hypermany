@@ -2,45 +2,46 @@
   "mission": "04_INTEGRATION_AUDIT",
   "date": "2026-11-16",
   "branch": "work/viva-final-integration-2026-11-16",
-  "status": "DONE_LOCAL_NO_PUSH",
+  "status": "RE_AUDIT_PATCH_COMMIT_OBJECT_CREATED_NOT_BRANCH_UPDATED",
+  "base_commit": "23fb97b970c7e41efda45d2aca49dcb3383504ee",
   "integration": {
     "preserved": [
-      "fix/viva-chart-contract-2026-11-13 smart-zoom",
-      "work/viva-final-integration lifecycle/cache"
+      "Existing Spot/Perp engines and lifecycle code",
+      "Protected Telegram message formats, signal IDs, database schema and user data",
+      "Existing chart visual identity"
     ],
-    "added": [
-      "mission01 pattern_law",
-      "mission02 smart-zoom",
-      "mission03 telegram",
-      "single_trendline",
-      "railway backup"
+    "updated": [
+      "analysis/single_trendline.py",
+      "analysis/pattern_law.py",
+      "bot/messages_v7.py",
+      "ops/railway_migration_backup.py",
+      "Single Trendline and mission-level tests"
     ]
   },
   "audits": {
-    "compile": "pass 5 files",
-    "pattern_geometry": "93 passed (30 single_trendline +12 pairing +51 archive)",
-    "protected_surface": "bot template diff 0",
-    "diff_stat": "4 files 139+ 32- +3 new",
-    "resource": "ops/railway_migration_backup.py names-only"
+    "compile": "NOT RUN in this audit environment",
+    "pytest": "NOT RUN in this audit environment",
+    "prior_93_passes": "Historical Arna report only; not independently reproduced. Vacuous assertions were found in the original Single Trendline tests.",
+    "single_trendline": "23 behavioral tests rewritten; runtime execution pending",
+    "pattern_law": "Legacy aliases now normalize to canonical active patterns; exactly 11 active entries retained",
+    "smart_zoom": "Mission test paths made repository-relative; fixed-clamp assertions now inspect concrete source expressions",
+    "telegram": "Approach alerts and chart-backed mirrors require successful chart delivery; intentional text-only final-result paths remain unchanged",
+    "railway_backup": "Fernet encryption implemented; --encrypt fails closed without CRYPTO_KEY or cryptography; Railway GraphQL endpoint corrected",
+    "protected_surface": "No intentional changes to chart styling, message wording/templates, IDs, links, reply-chain format, database schema or user records"
+  },
+  "original_mission_diff": {
+    "base": "69e2a44bb99f64178dd3e30c432eaf5873395e34",
+    "head": "23fb97b970c7e41efda45d2aca49dcb3383504ee",
+    "files_changed": 25,
+    "additions": 1643,
+    "deletions": 32
   },
   "commit": {
-    "message": "viva: 11-pattern law + smart-zoom + telegram pipeline + single trendline (work/viva-final-integration-2026-11-16)",
-    "files": [
-      "analysis/pattern_law.py",
-      "analysis/spot_pattern_engine.py",
-      "analysis/single_trendline.py",
-      "bot/messages_v7.py",
-      "database/candidate_store.py",
-      "ops/railway_migration_backup.py",
-      "tests/test_single_trendline.py",
-      "VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/"
-    ],
-    "push": "NOT YET — await approval"
-  },
-  "addresses": {
-    "diff_local": "git diff --stat HEAD",
-    "diff_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/compare/69e2a44...work/viva-final-integration-2026-11-16",
-    "report_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_04_INTEGRATION_2026_11_16.md",
-    "report_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_04_INTEGRATION_2026_11_16.md"
+    "message": "viva: harden trendline math, pattern aliases, chart gating and backup encryption",
+    "parent": "23fb97b970c7e41efda45d2aca49dcb3383504ee",
+    "branch_ref_updated": false,
+    "push_to_main": false,
+    "merge": false,
+    "deploy": false
   }
 }

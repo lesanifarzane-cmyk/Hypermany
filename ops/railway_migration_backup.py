@@ -15,7 +15,7 @@ import json
 import argparse
 from datetime import datetime, timezone
 
-API = "https://backboard.railway.app/graphql/v2"
+API = "https://backboard.railway.com/graphql/v2"
 
 def gql(token: str, query: str, variables=None):
     import requests
@@ -64,7 +64,14 @@ def audit_crash_causes():
     try:
         import matplotlib
         ver = matplotlib.__version__
-        if ver >= "3.11":
+        # Compare numeric major/minor components, not strings ("3.9" sorts
+        # after "3.11" lexicographically even though it is older).
+        parts = []
+        for component in str(ver).split(".")[:2]:
+            digits = "".join(ch for ch in component if ch.isdigit())
+            parts.append(int(digits or 0))
+        version_key = tuple((parts + [0, 0])[:2])
+        if version_key >= (3, 11):
             causes.append(f"WARNING: matplotlib {ver} >=3.11 breaks FigureCanvasBase.get_renderer() — causes crash loops")
         else:
             causes.append(f"OK: matplotlib {ver} compatible")
@@ -101,10 +108,27 @@ def main():
         except Exception as e:
             backup["projects_error"] = str(e)[:500]
             print(f"Fetch failed: {e}", file=sys.stderr)
-    # Write
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(backup, f, ensure_ascii=False, indent=2)
-    print(f"Wrote backup audit to {args.out} — no secrets exposed")
+    # Serialize once. --encrypt is fail-closed: it must never silently write
+    # plaintext when the caller explicitly requested encryption.
+    payload = json.dumps(backup, ensure_ascii=False, indent=2).encode("utf-8")
+    if args.encrypt:
+        key = os.getenv("CRYPTO_KEY", "").strip()
+        if not key:
+            ap.error("--encrypt requires CRYPTO_KEY (a Fernet URL-safe base64 key); no file written")
+        try:
+            from cryptography.fernet import Fernet
+            encrypted = Fernet(key.encode("ascii")).encrypt(payload)
+        except ImportError:
+            ap.error("--encrypt requires the 'cryptography' package; no file written")
+        except Exception:
+            ap.error("CRYPTO_KEY is not a valid Fernet key; no file written")
+        with open(args.out, "wb") as f:
+            f.write(encrypted)
+        print(f"Wrote encrypted metadata backup to {args.out} — key was not logged")
+    else:
+        with open(args.out, "wb") as f:
+            f.write(payload)
+        print(f"Wrote plaintext metadata-only audit to {args.out} — no secret values are included")
     # Print audit
     for line in backup["railway_audit"]:
         print(line)
