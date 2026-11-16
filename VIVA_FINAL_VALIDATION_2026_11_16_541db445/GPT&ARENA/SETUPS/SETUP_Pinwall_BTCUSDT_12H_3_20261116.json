@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "BTC-USDT",
+  "market": "SPOT",
+  "timeframe": "12H",
+  "utc_capture_time": "2026-11-16T14:21:36.271533+00:00",
+  "candle_range": "2026-09-28 00:00:00 to 2026-11-16 12:00:00",
+  "setup": "Pinwall",
+  "pattern": "WEDGE_FALLING",
+  "signal_id": "VIVA-TEST-BTCUSDT-12H-8894-552",
+  "data_source": "KuCoin public API",
+  "status": "PASS",
+  "file": "SETUP_Pinwall_BTCUSDT_12H_3_20261116.png",
+  "price_range": "61987.90 - 87220.00",
+  "live_price": 64413.0
+}

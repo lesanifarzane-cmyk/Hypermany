@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "ETH-USDT",
+  "market": "SPOT",
+  "timeframe": "12H",
+  "utc_capture_time": "2026-11-16T14:21:44.314411+00:00",
+  "candle_range": "2026-09-28 00:00:00 to 2026-11-16 12:00:00",
+  "setup": "Pinwall_Quality",
+  "pattern": "TRIANGLE_ASCENDING",
+  "signal_id": "VIVA-TEST-ETHUSDT-12H-8902-550",
+  "data_source": "KuCoin public API",
+  "status": "PASS",
+  "file": "SETUP_Pinwall_Quality_ETHUSDT_12H_3_20261116.png",
+  "price_range": "1711.00 - 2776.30",
+  "live_price": 1818.53
+}

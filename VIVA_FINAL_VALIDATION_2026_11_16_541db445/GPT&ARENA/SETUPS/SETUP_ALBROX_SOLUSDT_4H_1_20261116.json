@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "SOL-USDT",
+  "market": "SPOT",
+  "timeframe": "4H",
+  "utc_capture_time": "2026-11-16T14:21:48.416425+00:00",
+  "candle_range": "2026-11-03 08:00:00 to 2026-11-16 12:00:00",
+  "setup": "ALBROX",
+  "pattern": "CHANNEL_ASCENDING",
+  "signal_id": "VIVA-TEST-SOLUSDT-4H-8907-871",
+  "data_source": "KuCoin public API",
+  "status": "PASS",
+  "file": "SETUP_ALBROX_SOLUSDT_4H_1_20261116.png",
+  "price_range": "67.42 - 98.15",
+  "live_price": 71.19
+}

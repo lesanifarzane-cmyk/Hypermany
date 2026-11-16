@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "AVAX-USDT",
+  "market": "SPOT",
+  "timeframe": "12H",
+  "utc_capture_time": "2026-11-16T14:22:01.196782+00:00",
+  "candle_range": "2026-09-28 00:00:00 to 2026-11-16 12:00:00",
+  "setup": "TL_Break",
+  "pattern": "TRENDLINE_ASCENDING",
+  "signal_id": "VIVA-TEST-AVAXUSDT-12H-8919-785",
+  "data_source": "KuCoin public API",
+  "status": "PASS",
+  "file": "SETUP_TL_Break_AVAXUSDT_12H_3_20261116.png",
+  "price_range": "6.74 - 12.00",
+  "live_price": 7.144
+}

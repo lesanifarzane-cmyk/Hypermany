@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "BTC-USDT",
+  "market": "SPOT",
+  "timeframe": "4H",
+  "utc_capture_time": "2026-11-16T14:21:19.630852+00:00",
+  "candle_range": "2026-10-31 00:00:00 to 2026-11-16 12:00:00 (100 candles)",
+  "setup": "Spot_4H",
+  "pattern": "TRIANGLE_SYMMETRICAL",
+  "signal_id": "VIVA-TEST-BTCUSDT-4H-8877-122",
+  "data_source": "KuCoin public API /market/candles",
+  "status": "PASS",
+  "file": "SPOT_4H_BTCUSDT_20261116_1200.png",
+  "price_range": "61987.90 - 81199.20",
+  "live_price": 64419.5
+}

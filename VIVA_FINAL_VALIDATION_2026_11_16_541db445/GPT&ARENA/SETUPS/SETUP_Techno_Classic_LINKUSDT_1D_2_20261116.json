@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "LINK-USDT",
+  "market": "SPOT",
+  "timeframe": "1D",
+  "utc_capture_time": "2026-11-16T14:22:07.207005+00:00",
+  "candle_range": "2026-08-09 00:00:00 to 2026-11-16 00:00:00",
+  "setup": "Techno_Classic",
+  "pattern": "TRIANGLE_SYMMETRICAL",
+  "signal_id": "VIVA-TEST-LINKUSDT-1D-8925-737",
+  "data_source": "KuCoin public API",
+  "status": "PASS",
+  "file": "SETUP_Techno_Classic_LINKUSDT_1D_2_20261116.png",
+  "price_range": "8.17 - 15.78",
+  "live_price": 9.1761
+}

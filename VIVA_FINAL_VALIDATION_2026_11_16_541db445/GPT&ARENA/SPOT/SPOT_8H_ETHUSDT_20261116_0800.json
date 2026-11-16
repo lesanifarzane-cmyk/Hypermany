@@ -1,0 +1,16 @@
+{
+  "exchange": "KuCoin",
+  "symbol": "ETH-USDT",
+  "market": "SPOT",
+  "timeframe": "8H",
+  "utc_capture_time": "2026-11-16T14:21:21.729825+00:00",
+  "candle_range": "2026-10-14 08:00:00 to 2026-11-16 08:00:00 (100 candles)",
+  "setup": "Spot_8H",
+  "pattern": "TRIANGLE_SYMMETRICAL",
+  "signal_id": "VIVA-TEST-ETHUSDT-8H-8880-347",
+  "data_source": "KuCoin public API /market/candles",
+  "status": "PASS",
+  "file": "SPOT_8H_ETHUSDT_20261116_0800.png",
+  "price_range": "61987.90 - 84897.10",
+  "live_price": 64419.5
+}
