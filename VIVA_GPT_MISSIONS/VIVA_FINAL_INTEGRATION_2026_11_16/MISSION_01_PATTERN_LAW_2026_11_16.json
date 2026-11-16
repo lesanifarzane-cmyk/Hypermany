@@ -1,0 +1,46 @@
+{
+  "mission": "01_PATTERN_LAW_RECONCILIATION",
+  "date": "2026-11-16",
+  "branch": "work/viva-final-integration-2026-11-16",
+  "base_sha": "69e2a44bb99f64178dd3e30c432eaf5873395e34",
+  "status": "DONE_LOCAL_NO_PUSH",
+  "files_changed": [
+    "analysis/pattern_law.py"
+  ],
+  "lines_changed": {
+    "insertions": 138,
+    "context": "L100-260 PATTERN_LAW, L199 pattern_is_live, L231 normalize_pattern_slug, L600 classify_pair"
+  },
+  "fixes": [
+    {
+      "bug": "WEDGE_EXPANDING_ASC/DESC opposite-sign",
+      "before": "rel_u 0.003 rel_l -0.003",
+      "after": "DEPRECATED alias -> ASC_BROADENING/DESC_BROADENING same-direction diverging C>1.35",
+      "ref": "VIVA_11_Patterns_Mathematical_Design_v1.2.json active_patterns_count 11"
+    },
+    {
+      "bug": "Bull/Bear Rectangle guessed",
+      "after": "prior_trend UP->BULL_RECT DOWN->BEAR_RECT else neutral RECTANGLE (not live)"
+    },
+    {
+      "bug": "11 count violated",
+      "after": "pattern_is_live enforces exact 11, RANGE/CHANNEL_HORIZONTAL/TRENDLINE_* not live"
+    }
+  ],
+  "math": {
+    "asc_broadening": "rel_u>0.004 rel_l>0.004 rel_u>rel_l C>1.35 DIVERGENCE_EPS 0.00040",
+    "desc_broadening": "rel_u<-0.004 rel_l<-0.004 |rel_l|>|rel_u| C>1.35"
+  },
+  "tests": {
+    "compile": "pass",
+    "fixtures": "VIVA_MISSION_ARCHIVE_v1.2/audit_v1_1/tests/test_11_patterns_fixtures.py 8 passed",
+    "new": "tests/test_mission_01_pattern_law.py 12 passed"
+  },
+  "addresses": {
+    "local": "/tmp/Zaramonad1/analysis/pattern_law.py",
+    "github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/analysis/pattern_law.py",
+    "spec_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_11_Patterns_Mathematical_Design_v1.2.json",
+    "report_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_01_PATTERN_LAW_2026_11_16.md",
+    "report_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_01_PATTERN_LAW_2026_11_16.md"
+  }
+}

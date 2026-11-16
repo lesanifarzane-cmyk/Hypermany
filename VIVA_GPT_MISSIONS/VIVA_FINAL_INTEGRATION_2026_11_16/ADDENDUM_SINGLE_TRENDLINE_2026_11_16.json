@@ -1,0 +1,39 @@
+{
+  "mission": "ADDENDUM_SINGLE_TRENDLINE",
+  "date": "2026-11-16",
+  "status": "DONE_LOCAL_NO_PUSH",
+  "independent": true,
+  "files": [
+    "analysis/single_trendline.py 247 lines",
+    "tests/test_single_trendline.py 194 lines 30 tests"
+  ],
+  "spec": {
+    "directions": [
+      "ASCENDING",
+      "DESCENDING",
+      "STATIC"
+    ],
+    "min_pivots": {
+      "candidate": 2,
+      "confirmed": 3
+    },
+    "filter": "independent MIN_DIST 5",
+    "regression": "ln(price) m_ln/b_ln RMS_NORM <=0.35",
+    "body_cross": "<=12% candle height",
+    "no_refit": true,
+    "no_long_short_tool": true,
+    "isolation": "SPOT!=PERP TF isolation stable_trendline_id tl-{dir}-{hash}"
+  },
+  "tests": {
+    "single_trendline": "tests/test_single_trendline.py 30 passed (10 asc 10 desc 10 static)",
+    "run": "PYTHONPATH=/tmp/Zaramonad1 pytest tests/test_single_trendline.py -v"
+  },
+  "addresses": {
+    "module_local": "/tmp/Zaramonad1/analysis/single_trendline.py",
+    "module_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/analysis/single_trendline.py",
+    "test_local": "/tmp/Zaramonad1/tests/test_single_trendline.py",
+    "test_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/tests/test_single_trendline.py",
+    "report_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/ADDENDUM_SINGLE_TRENDLINE_2026_11_16.md",
+    "report_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/ADDENDUM_SINGLE_TRENDLINE_2026_11_16.md"
+  }
+}

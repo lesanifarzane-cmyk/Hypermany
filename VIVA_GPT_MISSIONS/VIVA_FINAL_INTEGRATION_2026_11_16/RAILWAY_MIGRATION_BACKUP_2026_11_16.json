@@ -1,0 +1,21 @@
+{
+  "mission": "RAILWAY_MIGRATION_BACKUP",
+  "date": "2026-11-16",
+  "account": "vahidlesani.avaz@gmail.com verified via backboard.railway.app/graphql/v2 me",
+  "projects": "edges [] under personal — team-scoped, need team query",
+  "script": "ops/railway_migration_backup.py 119 lines names-only never logs secret values",
+  "audit": [
+    "six missing",
+    "matplotlib>=3.11 crash",
+    "unbounded _chart_cache OOM",
+    "plt.close leak",
+    "repeated fetch no TTL"
+  ],
+  "run": "RLWY_TOKEN=... python ops/railway_migration_backup.py --out /tmp/railway_backup.json",
+  "addresses": {
+    "script_local": "/tmp/Zaramonad1/ops/railway_migration_backup.py",
+    "script_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/ops/railway_migration_backup.py",
+    "report_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/RAILWAY_MIGRATION_BACKUP_2026_11_16.md",
+    "report_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/RAILWAY_MIGRATION_BACKUP_2026_11_16.md"
+  }
+}

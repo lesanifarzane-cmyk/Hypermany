@@ -1,0 +1,31 @@
+{
+  "mission": "02_SMART_ZOOM",
+  "date": "2026-11-16",
+  "branch": "work/viva-final-integration-2026-11-16",
+  "status": "DONE_LOCAL_NO_PUSH",
+  "files_changed": [
+    "analysis/spot_pattern_engine.py"
+  ],
+  "fixes": [
+    {
+      "before": "fixed clamps 45/65/220/200 amputate anchors",
+      "after": "pivot-aware smart-zoom earliest in-frame anchor, 60-candle fallback only when no points",
+      "port_from": "fix/viva-chart-contract-2026-11-13"
+    }
+  ],
+  "math": {
+    "log": "ln(price) single coordinate, renderer no polyfit/refit",
+    "order": "pivots->boundaries->timestamps->range->window->bounds->render"
+  },
+  "tests": {
+    "compile": "pass",
+    "zoom_laws": "tests/test_r99q20_zoom_log_laws.py 5 passed",
+    "new": "tests/test_mission_02_smart_zoom.py 10 passed"
+  },
+  "addresses": {
+    "local": "/tmp/Zaramonad1/analysis/spot_pattern_engine.py L265 _frame_window L346 guard",
+    "github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/analysis/spot_pattern_engine.py",
+    "report_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_02_SMART_ZOOM_2026_11_16.md",
+    "report_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_02_SMART_ZOOM_2026_11_16.md"
+  }
+}

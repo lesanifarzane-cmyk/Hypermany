@@ -3226,7 +3226,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     """Render a branded TradingView-inspired 1440×900 chart."""
     if df is None or df.empty:
         return None
-    _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
+    _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode visual (cache key distinguishes READY vs ANALYSIS)
+    _tool_cfm = bool(confirmed)  # confirmation-grade Long/Short Tool eligibility: READY must not display confirmed tool per lifecycle contract
     candidate = _final_stop_guard(candidate)
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
     # the later safety net (and the window refit) may write detected patterns
@@ -4954,7 +4955,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # a TP line is a rumor painted over someone's plan. (This also removes
         # the TP1-vs-entry-label collision he flagged on ATOM/XLM/BCH.)
 
-        if _cfm73 and not _is_spot:
+        if _tool_cfm and not _is_spot:
             # Viva 09-20 time-axis law: the LONG/SHORT position tool starts at
             # the REAL fill candle (fallback: the confirmation candle) and
             # extends to the live edge. It is never re-anchored to «the last
@@ -8518,8 +8519,10 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
                 candidate.metadata["live_price"] = float(_df84["close"].iloc[-1])
             if "timestamp" in _df84.columns:
                 _live_ts84 = str(_df84["timestamp"].iloc[-1])
-                candidate.metadata["tool_entry_ts"] = _live_ts84
-                candidate.metadata["tool_anchor_ts"] = _live_ts84
+                if not candidate.metadata.get("tool_entry_ts"):
+                    candidate.metadata["tool_entry_ts"] = _live_ts84
+                if not candidate.metadata.get("tool_anchor_ts"):
+                    candidate.metadata["tool_anchor_ts"] = _live_ts84
         except Exception:
             pass
         _ch84 = generate_chart(_df84, candidate, confirmed=True)

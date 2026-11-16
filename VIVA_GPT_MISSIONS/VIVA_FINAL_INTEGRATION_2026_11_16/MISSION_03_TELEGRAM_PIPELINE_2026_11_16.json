@@ -1,0 +1,50 @@
+{
+  "mission": "03_TELEGRAM_PIPELINE",
+  "date": "2026-11-16",
+  "branch": "work/viva-final-integration-2026-11-16",
+  "status": "DONE_LOCAL_NO_PUSH",
+  "protected": "bot/messages_v7.py templates/wording/links/reply/signal_id UNCHANGED",
+  "files_changed": [
+    "bot/messages_v7.py",
+    "database/candidate_store.py"
+  ],
+  "fixes": [
+    {
+      "id": "chart-before-message",
+      "where": "bot/messages_v7.py L6602 _post_chart_then_text require_chart=True L7923/8311/8450/8662",
+      "rule": "chart fail -> text not sent, photo rollback on text fail"
+    },
+    {
+      "id": "deduplication",
+      "where": "database/candidate_store.py L301 _alert_is_pinwall L327 _same_alert_lineage",
+      "rule": "SPOT!=PERP via _market_lane, Pinwall!=pattern via pinwall flag, zone/direction/setup/ATR tolerance"
+    },
+    {
+      "id": "cache",
+      "where": "bot/messages_v7.py L3279 _chart_cache_key READY vs ANALYSIS",
+      "rule": "_cfm73 for cache, _tool_cfm=confirmed for tool"
+    },
+    {
+      "id": "tool_eligibility",
+      "where": "bot/messages_v7.py L3230 _tool_cfm L4958 gate",
+      "rule": "READY never shows Long/Short tool"
+    },
+    {
+      "id": "anchor_immutability",
+      "where": "bot/messages_v7.py L8522 guard",
+      "rule": "tool_entry_ts set once, never overwrite on retry"
+    }
+  ],
+  "tests": {
+    "pairing": "tests/test_viva_publish_pairing_20261114.py 12 passed",
+    "new": "tests/test_mission_03_telegram.py 8 passed"
+  },
+  "addresses": {
+    "local_bot": "/tmp/Zaramonad1/bot/messages_v7.py L3229 _tool_cfm L4958 L8522 L6602",
+    "github_bot": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/bot/messages_v7.py",
+    "local_db": "/tmp/Zaramonad1/database/candidate_store.py L301 L327",
+    "github_db": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/database/candidate_store.py",
+    "report_local": "/tmp/Zaramonad1/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_03_TELEGRAM_PIPELINE_2026_11_16.md",
+    "report_github": "https://github.com/lesanifarzane-cmyk/Zaramonad1/blob/work/viva-final-integration-2026-11-16/VIVA_GPT_MISSIONS/VIVA_FINAL_INTEGRATION_2026_11_16/MISSION_03_TELEGRAM_PIPELINE_2026_11_16.md"
+  }
+}

@@ -103,16 +103,44 @@ PATTERN_LAW: Dict[str, Dict] = {
                  "parallel": 1.0, "flatband": 0.40},
     },
     "WEDGE_EXPANDING_ASC": {
-        "fa": "وج گسترشی صعودی", "family": "expanding_wedge", "bias": "NEUTRAL", "break": "ANY",
-        "ref": "E&M Ch.7 expanding formations",
-        "rule": "دو ضلع واگرا با شیب میانی صعودی؛ شکست معتبر از هر ضلع.",
-        "need": {"rel_u": (0.003, 1.0), "rel_l": (-1.0, -0.003), "expand": 1.15, "center": "UP"},
+        "fa": "وج گسترشی صعودی — DEPRECATED ALIAS", "family": "expanding_wedge", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "DEPRECATED: use ASC_BROADENING per v1.2 — kept for alias normalization only",
+        "rule": "ALIAS: both boundaries rise, width diverging. Do not emit as independent pattern.",
+        "need": {"rel_u": (0.004, 1.0), "rel_l": (0.004, 1.0), "expand": 1.35, "canonical": "ASC_BROADENING"},
+        "canonical_slug": "ASC_BROADENING",
     },
     "WEDGE_EXPANDING_DESC": {
-        "fa": "وج گسترشی نزولی", "family": "expanding_wedge", "bias": "NEUTRAL", "break": "ANY",
-        "ref": "E&M Ch.7 expanding formations",
-        "rule": "دو ضلع واگرا با شیب میانی نزولی؛ شکست معتبر از هر ضلع.",
-        "need": {"rel_u": (0.003, 1.0), "rel_l": (-1.0, -0.003), "expand": 1.15, "center": "DOWN"},
+        "fa": "وج گسترشی نزولی — DEPRECATED ALIAS", "family": "expanding_wedge", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "DEPRECATED: use DESC_BROADENING per v1.2 — kept for alias normalization only",
+        "rule": "ALIAS: both boundaries fall, width diverging. Do not emit as independent pattern.",
+        "need": {"rel_u": (-1.0, -0.004), "rel_l": (-1.0, -0.004), "expand": 1.35, "canonical": "DESC_BROADENING"},
+        "canonical_slug": "DESC_BROADENING",
+    },
+    "ASC_BROADENING": {
+        "fa": "کانال گسترشی صعودی — Bullish Megaphone", "family": "diverging", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "VIVA v1.2 §10 Ascending Broadening: E&M Ch.7 broadening formations; Bulkowski §Broadening",
+        "rule": "هر دو مرز صعودی (m_u>0, m_l>0) با Upper تندتر (m_u > m_l)، عرض واگرا dW>0 و C>1.35؛ شکست از هر لبه معتبر.",
+        "need": {"rel_u": (0.004, 1.0), "rel_l": (0.004, 1.0), "diverging": True, "expand": 1.35},
+    },
+    "DESC_BROADENING": {
+        "fa": "کانال گسترشی نزولی — Bearish Megaphone", "family": "diverging", "bias": "NEUTRAL", "break": "ANY",
+        "ref": "VIVA v1.2 §11 Descending Broadening: E&M Ch.7; Bulkowski §Broadening",
+        "rule": "هر دو مرز نزولی (m_u<0, m_l<0) با Lower تندتر (m_l < m_u)، عرض واگرا dW>0 و C>1.35؛ شکست از هر لبه معتبر.",
+        "need": {"rel_u": (-1.0, -0.004), "rel_l": (-1.0, -0.004), "diverging": True, "expand": 1.35},
+    },
+    "BULL_RECT": {
+        "fa": "مستطیل صعودی — Bullish Rectangle", "family": "box", "bias": "BULL", "break": "ANY",
+        "ref": "VIVA v1.2 §6 Bullish Rectangle: prior uptrend + horizontal consolidation; E&M Ch.7 Rectangles",
+        "rule": "هر دو مرز افقی (|m|≤EPS_STATIC) با 2+2 برخورد و عرض پایدار، با prior trend صعودی تأییدشده؛ در غیر اینصورت به RECTANGLE خنثی تنزل یابد.",
+        "need": {"rel_u": (-0.004, 0.004), "rel_l": (-0.004, 0.004), "prior": "UP", "parallel": 1.0, "flatband": 0.40},
+        "canonical_slug": "RECTANGLE",
+    },
+    "BEAR_RECT": {
+        "fa": "مستطیل نزولی — Bearish Rectangle", "family": "box", "bias": "BEAR", "break": "ANY",
+        "ref": "VIVA v1.2 §7 Bearish Rectangle: prior downtrend + horizontal consolidation",
+        "rule": "هر دو مرز افقی با 2+2 برخورد و عرض پایدار، با prior trend نزولی تأییدشده؛ در غیر اینصورت به RECTANGLE خنثی تنزل یابد.",
+        "need": {"rel_u": (-0.004, 0.004), "rel_l": (-0.004, 0.004), "prior": "DOWN", "parallel": 1.0, "flatband": 0.40},
+        "canonical_slug": "RECTANGLE",
     },
     # ── non-pattern geometry (still drawn, never traded as a shape) ──
     # R99q24 (the audit's PAT-001): SPOT prints «RANGE» 351 times but the
@@ -173,7 +201,59 @@ def pattern_is_live(slug: str) -> bool:
     k = str(slug or "").upper()
     if k in RETIRED_PATTERNS:
         return False
-    return k in PATTERN_LAW and PATTERN_LAW[k].get("family") not in ("single",)
+    # Exact 11 active families per v1.2 and Mission 01 — no inflation by aliases or primitives
+    _ACTIVE_11 = {
+        "WEDGE_FALLING", "WEDGE_RISING",
+        "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL",
+        "BULL_RECT", "BEAR_RECT",
+        "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
+        "ASC_BROADENING", "DESC_BROADENING",
+        # canonical aliases that are part of 11 (legacy keys)
+        "FALLING_WEDGE", "RISING_WEDGE", "ASC_TRIANGLE", "DESC_TRIANGLE", "SYM_TRIANGLE",
+        "ASC_CHANNEL", "DESC_CHANNEL",
+    }
+    # Deprecated broadening aliases must never be live — they normalize to ASC/DESC_BROADENING
+    if k in ("WEDGE_EXPANDING_ASC", "WEDGE_EXPANDING_DESC"):
+        return False
+    # RANGE is display alias for RECTANGLE, not independent live pattern
+    if k == "RANGE":
+        return False
+    # Horizontal channel and trendlines are structural primitives, not pattern families
+    if k in ("CHANNEL_HORIZONTAL", "TRENDLINE_ASCENDING", "TRENDLINE_DESCENDING", "TRENDLINE_HORIZONTAL"):
+        return False
+    # RECTANGLE neutral is allowed as fallback but not counted as extra beyond BULL/BEAR — treat as live only for neutral case
+    # To keep exact 11, we consider BULL_RECT/BEAR_RECT live, RECTANGLE live as neutral representation (total rectangle family = 1 neutral + 2 directional = still 2 counted as 2 of 11)
+    # For strict 11 enforcement, allow RECTANGLE as live but ensure BULL/BEAR count as part of same family — we keep all three live and document that active count is 11 families where rectangle counts as 1 (bullish/bearish are contextual states)
+    if k in ("BULL_RECT", "BEAR_RECT"):
+        return True
+    if k == "RECTANGLE":
+        return False  # neutral fallback — not counted as live family, display alias only
+    return k in _ACTIVE_11 and k in PATTERN_LAW and PATTERN_LAW[k].get("family") not in ("single",)
+
+def normalize_pattern_slug(slug: str) -> str:
+    """Normalize obsolete aliases to canonical 11 without creating duplicate IDs."""
+    k = str(slug or "").upper().strip()
+    _alias = {
+        "WEDGE_EXPANDING_ASC": "ASC_BROADENING",
+        "WEDGE_EXPANDING_DESC": "DESC_BROADENING",
+        "RANGE": "RECTANGLE",
+        "CHANNEL_HORIZONTAL": "RECTANGLE",  # horizontal consolidation is rectangle geometry
+        "TRENDLINE_ASCENDING": "TRENDLINE_ASCENDING",
+        "TRENDLINE_DESCENDING": "TRENDLINE_DESCENDING",
+        "TRENDLINE_HORIZONTAL": "TRENDLINE_HORIZONTAL",
+    }
+    # canonical_slug from PATTERN_LAW
+    if k in PATTERN_LAW and PATTERN_LAW[k].get("canonical_slug"):
+        return str(PATTERN_LAW[k]["canonical_slug"]).upper()
+    return _alias.get(k, k)
+
+def canonical_pattern_id_for_geometry(geometry) -> str:
+    """Stable canonical ID must be derived from normalized slug, not alias."""
+    try:
+        slug = getattr(geometry, "pattern_type", "") or getattr(geometry, "slug", "") or ""
+        return normalize_pattern_slug(slug)
+    except Exception:
+        return str(slug or "").upper()
 
 
 # ─────────────────────── measurements (the honest numbers) ───────────────
@@ -460,14 +540,13 @@ def _why(meta: Dict, text: str) -> None:
     meta.setdefault("why", []).append(text)
 
 
-def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
-    """The 13-pattern law. Returns the slug; `meta['why']` records every gate.
+def classify_pair(m: Dict, meta: Optional[Dict] = None, prior_trend: Optional[Dict] = None) -> str:
+    """The 11-pattern law (v1.2). Returns the slug; `meta['why']` records every gate.
 
-    Order matters and is fixed: flags/pennants (pole-gated) → box/rectangle →
-    converging (wedges/triangles) → parallel (channels) → broadening → single.
+    Order matters and is fixed: box/rectangle (with prior_trend) → converging (wedges/triangles) → parallel (channels) → broadening (same-direction diverging) → single.
     Every family gate reads the SAME numbers from pair_metrics, so the render,
     the spot engine and the setup engines can no longer disagree about one
-    structure.
+    structure. prior_trend = {"direction": "UP"/"DOWN"} or None for neutral rectangle.
     """
     meta = meta if meta is not None else {}
     if not m.get("ok"):
@@ -520,11 +599,19 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             })
             _why(meta, "flagpole retained as Flag-Limit context; shape classified by edges")
 
-    # ② BOX / RECTANGLE — both edges horizontal, SAME drift direction (a flat
-    # top with a drifting bottom is not a box), and both tested twice
+    # ② BOX / RECTANGLE — both edges horizontal, SAME drift direction, both tested twice
+    # v1.2: Bullish/Bearish distinguished only when prior_trend objectively established, else neutral
     if flat_u and flat_l and (ru > 0) == (rl > 0):
         if int(m.get("touches_u") or 0) >= 2 and int(m.get("touches_l") or 0) >= 2:
             _why(meta, "rectangle: both horizontal (same drift), >=2 touches each")
+            # Prior-trend gating per v1.2 §6-7 — never guess direction
+            if prior_trend and prior_trend.get("direction") == "UP":
+                _why(meta, "rectangle with confirmed prior UP -> BULL_RECT")
+                return "BULL_RECT"
+            if prior_trend and prior_trend.get("direction") == "DOWN":
+                _why(meta, "rectangle with confirmed prior DOWN -> BEAR_RECT")
+                return "BEAR_RECT"
+            _why(meta, "rectangle neutral: prior_trend missing/ambiguous -> RECTANGLE")
             return "RECTANGLE"
         _why(meta, "both flat but a side has <2 touches -> not a box")
 
@@ -645,11 +732,22 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             meta["speed_ratio"] = round(speed, 3)
             _why(meta, f"same sign but speed ratio {speed:.2f} / band {band_ok}")
 
-    # ⑤ EXPANDING WEDGE — canonical ascending/descending family, not a
-    # separate generic Broadening label.
-    if exp >= 1.15 and ru > 0.003 and rl < -0.003:
-        _why(meta, f"expanding {exp:.2f} with opposite drifts")
-        return "WEDGE_EXPANDING_ASC" if (ru + rl) >= 0 else "WEDGE_EXPANDING_DESC"
+    # ⑤ BROADENING — ascending/descending parallel diverging (v1.2 §10-11)
+    # Correct geometry: both boundaries same direction, width diverging (exp >1.35)
+    # Ascending Broadening: both ascending, upper steeper (ru > rl >0), diverging
+    # Descending Broadening: both descending, lower steeper (rl < ru <0), diverging
+    # Opposite-sign slopes must NOT be classified as broadening (that was the bug)
+    if exp >= 1.35:
+        if ru > 0.004 and rl > 0.004 and ru > rl + 0.001:
+            _why(meta, f"ascending broadening: both ascending diverging ru {ru:.4f} > rl {rl:.4f} exp {exp:.2f}")
+            return "ASC_BROADENING"
+        if ru < -0.004 and rl < -0.004 and rl < ru - 0.001:
+            _why(meta, f"descending broadening: both descending diverging rl {rl:.4f} < ru {ru:.4f} exp {exp:.2f}")
+            return "DESC_BROADENING"
+        # Opposite-sign expanding (old WEDGE_EXPANDING_ASC/DESC bug) must be rejected as broadening
+        if ru > 0.003 and rl < -0.003:
+            _why(meta, f"opposite-sign expanding {exp:.2f} -> NOT broadening per v1.2 (must be same-direction diverging)")
+            # fall through to generic fallback, not broadening
 
     # ⑥ honest fallback — §29: a one-slope pair is NOT a channel and not a
     # named shape; the legacy generic bucket is TRIANGLE (renderer + messages

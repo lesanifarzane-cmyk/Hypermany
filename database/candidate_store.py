@@ -298,6 +298,11 @@ def _zone_kind(candidate: SignalCandidate) -> str:
     return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
 
 
+def _alert_is_pinwall(candidate: SignalCandidate) -> bool:
+    """Pinwall is a distinct lineage from generic VIVA patterns — prevents cross-contamination in deduplication."""
+    md = getattr(candidate, "metadata", None) or {}
+    return bool(md.get("pinwall") or md.get("is_pinwall") or md.get("pin_bar") or md.get("pin_shape") == "PINBAR")
+
 def _market_lane(candidate: SignalCandidate) -> str:
     """Canonical market boundary used by candidate identity and deduplication."""
     md = getattr(candidate, "metadata", None) or {}
@@ -336,6 +341,7 @@ def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -
         or previous.setup_code.upper() != candidate.setup_code.upper()
         or previous.direction.upper() != candidate.direction.upper()
         or _zone_kind(previous) != _zone_kind(candidate)
+        or _alert_is_pinwall(previous) != _alert_is_pinwall(candidate)
     ):
         return False
     old_md = previous.metadata or {}

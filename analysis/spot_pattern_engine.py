@@ -261,17 +261,19 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 # Prepend 10-15 bars for context around pattern origin
                 start_idx = max(0, first_pt_idx - 14)
 
-    # If start_idx leaves too few bars, ensure at least 45 bars; if too many, clamp to 180 max
+    # Smart zoom preserves the earliest validated in-frame pivot. No fixed
+    # candle-count clamp may amputate the defining anchor of a live pattern.
+    # Requirements: start from earliest valid in-frame anchor, preserve all
+    # relevant validated pivots and line anchors, include enough recent candles
+    # to show current price and breakout/confirmation context. No arbitrary cap.
     n_total = len(df_clean)
-    if (n_total - start_idx) < 45:
-        start_idx = max(0, n_total - 65)
-    elif (n_total - start_idx) > 220:
-        start_idx = max(0, n_total - 200)
-
+    if not all_points or earliest_pts is None:
+        start_idx = max(0, n_total - min(n_total, 60))
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
     if n < 20:
-        frame = df_clean.tail(min(n_total, 60)).copy().reset_index(drop=True)
+        frame = df_clean.copy().reset_index(drop=True)
+        start_idx = 0
         n = len(frame)
 
     highs = frame['high'].astype(float).values
