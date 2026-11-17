@@ -442,20 +442,11 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
             "education_message_id", "education_chart_message_id",
             "approaching_message_id", "pro_separator_message_id"))
     if moved_atr > 0.30:
+        # Once a public signal_id exists, geometry and the execution plan are
+        # immutable. A later scan may report displacement as context, but it
+        # must never reopen the chain, clear its snapshots, or re-arm Stage A/B.
         note = (f"ناحیه با اسکنِ تازه جابه‌جا شد: میانهٔ قبلی {old_mid:g} → جدید {new_mid:g} "
-                f"(≈{moved_atr:.2f} ATR)؛ شرط تأیید از این پس روی ناحیهٔ جدید بررسی می‌شود.")
-        if holder.approaching_sent:
-            holder.approaching_sent = False
-            holder.status = "EDUCATIONAL"
-            # 10-10 STAGED WATCH: a moved zone invalidates the frozen B-plan —
-            # drop the B chart state + snapshot so A/B refire fresh.
-            for _k73 in ("stage_a_sent", "stage_b_sent", "stage_b_at",
-                         "stage_b_chart_mid", "stage_b_text_mid", "stage_b_file_id",
-                         "confirmed_snapshot", "activation_price"):
-                try:
-                    (holder.metadata or {}).pop(_k73, None)
-                except Exception:
-                    pass
+                f"(≈{moved_atr:.2f} ATR)؛ هندسه و ابزار همان اسنپ‌شات اولیه باقی می‌ماند.")
     if not _published:
         holder.entry_zone_bottom = fresh.entry_zone_bottom
         holder.entry_zone_top = fresh.entry_zone_top

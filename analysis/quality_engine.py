@@ -423,7 +423,7 @@ def pattern_bias_of(kind: str) -> str:
 
 CONFIRMED_SNAPSHOT_KEYS = (
     "pattern_band", "render_patterns", "render_zones", "tl_a_ts", "tl_a_price",
-    "tl_b_ts", "tl_b_price", "tool_entry_ts", "tool_anchor_ts", "pattern_type",
+    "tl_b_ts", "tl_b_price", "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
 )
