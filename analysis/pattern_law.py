@@ -18,9 +18,10 @@ already behind the live bar, «کانال، وج شد», patterns that were TRUE
 PAST-MARKET, and an alert whose pattern changed at confirmation.
 
 This module is the single source of truth:
-  * PATTERN_LAW — 13 live patterns (double top / double bottom / head&shoulders
-    are RETIRED per his instruction) each with the explicit international rule
-    (Edwards & Magee, Bulkowski, Brooks) AND its numeric conditions.
+  * PATTERN_LAW — reference metadata for the approved eight geometric families
+    plus three standalone trendlines. Legacy slugs remain readable for stored
+    snapshots, but the classifier does not emit flags, pennants or generic
+    unnamed triangles.
   * pair_metrics() — every measurement the law needs, computed in the space the
     chart is drawn in (log when the fit is log).
   * classify_pair() — the law as CODE: families are tried in a fixed order and
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import math
 import os
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 # ────────────────────────────── the law ──────────────────────────────────
@@ -314,6 +316,82 @@ def common_window(upper, lower, n: int, df=None) -> Dict:
             "win_u": (f_u, l_u), "win_l": (f_l, l_l), "union": int(union)}
 
 
+def _timestamp_key(value):
+    try:
+        if hasattr(value, "timestamp"):
+            return int(float(value.timestamp()) * 1_000_000)
+        raw = str(value).strip().replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1_000_000)
+    except Exception:
+        return None
+
+
+def _edge_slope_statistics(line, df=None) -> Optional[Dict]:
+    """95% slope uncertainty from independent pivot residuals in log-price space.
+
+    This is a statistical parallelism/horizontal test, not an empirical
+    tolerance chosen from chart appearance. Three or more independent points
+    are required to estimate residual variance.
+    """
+    points = tuple(getattr(line, "points", ()) or ())
+    if len(points) < 3:
+        return None
+    ts_map = {}
+    if df is not None:
+        try:
+            ts_col = next((c for c in ("timestamp", "ts", "open_time", "time")
+                           if c in df.columns), None)
+            if ts_col:
+                for i, stamp in enumerate(df[ts_col].tolist()):
+                    key = _timestamp_key(stamp)
+                    if key is not None:
+                        ts_map[key] = i
+            else:
+                for i, stamp in enumerate(list(df.index)):
+                    key = _timestamp_key(stamp)
+                    if key is not None:
+                        ts_map[key] = i
+        except Exception:
+            ts_map = {}
+    xs, residuals = [], []
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        x = point.get("index")
+        if x is None:
+            key = _timestamp_key(point.get("ts") or point.get("timestamp") or point.get("time"))
+            x = ts_map.get(key) if key is not None else None
+        price = point.get("price")
+        try:
+            x = float(x)
+            price = float(price)
+            predicted = float(_price_at(line, x))
+            if price <= 0 or predicted <= 0 or not math.isfinite(predicted):
+                continue
+            xs.append(x)
+            residuals.append(math.log(price) - math.log(predicted))
+        except Exception:
+            continue
+    if len(xs) < 3 or len(set(xs)) < 3:
+        return None
+    slope = float(getattr(line, "slope", 0.0) or 0.0)
+    mean_x = sum(xs) / len(xs)
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    if sxx <= 0:
+        return None
+    sse = sum(r * r for r in residuals)
+    se = math.sqrt(max(0.0, sse / (len(xs) - 2) / sxx))
+    if se <= 1e-12:
+        horizontal_z = 0.0 if abs(slope) <= 1e-12 else float("inf")
+    else:
+        horizontal_z = abs(slope) / se
+    return {"slope": slope, "slope_se": se, "horizontal_z": horizontal_z,
+            "n": len(xs)}
+
+
 def pair_metrics(upper, lower, n: int, df=None, pole_bars: int = 24) -> Dict:
     """Everything the law reads, measured once, in one place."""
     m: Dict = {"ok": False}
@@ -382,6 +460,26 @@ def pair_metrics(upper, lower, n: int, df=None, pole_bars: int = 24) -> Dict:
         _mid_now = (float(u0) + float(l0)) / 2.0
     _rel_then = (w_then / _mid_then) if _mid_then else 0.0
     _rel_now = (w_now / _mid_now) if _mid_now else 0.0
+    _stats_u = _edge_slope_statistics(upper, df)
+    _stats_l = _edge_slope_statistics(lower, df)
+    if _stats_u and _stats_l:
+        _se_diff = math.sqrt(_stats_u["slope_se"] ** 2 + _stats_l["slope_se"] ** 2)
+        _slope_diff = abs(_stats_u["slope"] - _stats_l["slope"])
+        _parallel_z = (_slope_diff / _se_diff) if _se_diff > 1e-12 else (
+            0.0 if _slope_diff <= 1e-12 else float("inf"))
+        _width_drift = abs(math.log(_rel_now / _rel_then)) if _rel_now > 0 and _rel_then > 0 else float("inf")
+        _drift_sigma = _se_diff * max(1, span)
+        _width_drift_z = (_width_drift / _drift_sigma) if _drift_sigma > 1e-12 else (
+            0.0 if _width_drift <= 1e-12 else float("inf"))
+        m.update({
+            "slope_se_u": _stats_u["slope_se"],
+            "slope_se_l": _stats_l["slope_se"],
+            "horizontal_z_u": _stats_u["horizontal_z"],
+            "horizontal_z_l": _stats_l["horizontal_z"],
+            "parallel_z": _parallel_z,
+            "width_drift_z": _width_drift_z,
+            "statistical_geometry": "95PCT_PIVOT_RESIDUAL",
+        })
     m.update({
         "ok": True, "start": start, "span": span, "n": int(n),
         "width_then": w_then, "width_mid": w_mid, "width_now": w_now,
@@ -538,10 +636,23 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
     # ② BOX / RECTANGLE — both edges horizontal, SAME drift direction (a flat
     # top with a drifting bottom is not a box), and both tested twice
     if flat_u and flat_l and (ru > 0) == (rl > 0):
-        if int(m.get("touches_u") or 0) >= 2 and int(m.get("touches_l") or 0) >= 2:
-            _why(meta, "rectangle: both horizontal (same drift), >=2 touches each")
+        _tu = int(m.get("touches_u") or 0)
+        _tl = int(m.get("touches_l") or 0)
+        if _tu >= 3 and _tl >= 3 and "horizontal_z_u" in m and "horizontal_z_l" in m:
+            if (float(m.get("horizontal_z_u") or 0.0) <= 1.96
+                    and float(m.get("horizontal_z_l") or 0.0) <= 1.96):
+                _why(meta, "rectangle: both slopes statistically horizontal at 95%, 3+ touches each")
+                return "RECTANGLE"
+            _why(meta, "rectangle rejected: one or both slopes are statistically non-horizontal")
+        elif _tu >= 2 and _tl >= 2:
+            # The user-approved 2+2 baseline is retained. With only two points
+            # per edge there are no residual degrees of freedom for a 95% test;
+            # the existing explicit relative-drift horizontal gate remains
+            # provisional until a touch-error tolerance is approved.
+            _why(meta, "rectangle: provisional 2+2 baseline with both edges inside horizontal drift gate")
             return "RECTANGLE"
-        _why(meta, "both flat but a side has <2 touches -> not a box")
+        else:
+            _why(meta, "both flat but a side has <2 touches -> not a box")
 
     # ③ CONVERGING — the wedge/triangle matrix. Evidence order: the TAILS
     # (what the eye reads on the live end, r61 HYPE law) decide the family;
@@ -654,12 +765,23 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
                     band_ok = 0.55 <= (w1 / w0) <= 1.45
             except Exception:
                 pass
-            if speed >= 0.62 and band_ok:
+            _stats_available = ("parallel_z" in m and "width_drift_z" in m)
+            _statistically_parallel = (
+                _stats_available
+                and float(m.get("parallel_z") or 0.0) <= 1.96
+                and float(m.get("width_drift_z") or 0.0) <= 1.96
+            )
+            if speed >= 0.62 and band_ok and _statistically_parallel:
                 if int(m.get("touches_u") or 0) < 3 or int(m.get("touches_l") or 0) < 3:
                     _why(meta, "channel rejected: each independent boundary requires at least 3 confirmed touches")
                     return "NONE"
-                _why(meta, f"parallel: speed ratio {speed:.2f}, band steady, 3+ touches each")
+                _why(meta, f"parallel: 95% pivot-residual test passed (z={float(m['parallel_z']):.2f}), width stable, 3+ touches each")
                 return "CHANNEL_ASCENDING" if ru > 0 else "CHANNEL_DESCENDING"
+            meta["speed_ratio"] = round(speed, 3)
+            if _stats_available:
+                _why(meta, f"channel rejected: parallel z={float(m.get('parallel_z') or 0.0):.2f}, width-drift z={float(m.get('width_drift_z') or 0.0):.2f} (limit 1.96)")
+            else:
+                _why(meta, "channel rejected: missing 3+ timestamped pivots per edge for statistical parallelism")
             meta["speed_ratio"] = round(speed, 3)
             _why(meta, f"same sign but speed ratio {speed:.2f} / band {band_ok}")
 
@@ -668,14 +790,15 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
         _why(meta, f"expanding {exp:.2f} with opposite drifts")
         return "BROADENING"
 
-    # ⑥ honest fallback — §29: a one-slope pair is NOT a channel and not a
-    # named shape; the legacy generic bucket is TRIANGLE (renderer + messages
-    # already treat it as «دو خط روند با هندسهٔ نامشخص»), never a guessed
-    # channel direction.
+    # ⑥ no-family fallback: an unmatched pair is not promoted to a generic
+    # TRIANGLE. The caller may retain the two validated edges as TRENDLINEs.
     if flat_u and flat_l and abs(ru) <= 0.004 and abs(rl) <= 0.004 \
             and (ru > 0) == (rl > 0):
-        if int(m.get("touches_u") or 0) >= 3 and int(m.get("touches_l") or 0) >= 3:
-            _why(meta, "flat channel: 3+ independent touches on each boundary")
+        if (int(m.get("touches_u") or 0) >= 3 and int(m.get("touches_l") or 0) >= 3
+                and "horizontal_z_u" in m and "horizontal_z_l" in m
+                and float(m.get("horizontal_z_u") or 0.0) <= 1.96
+                and float(m.get("horizontal_z_l") or 0.0) <= 1.96):
+            _why(meta, "flat channel: both slopes statistically horizontal at 95%, 3+ touches each")
             return "CHANNEL_FLAT"
         _why(meta, "flat channel rejected: each boundary needs 3 confirmed touches")
         return "NONE"

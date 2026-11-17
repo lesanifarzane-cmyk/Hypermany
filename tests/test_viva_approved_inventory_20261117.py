@@ -11,6 +11,8 @@ def _metrics(**overrides):
         "band_rel_then": 0.01, "band_rel_now": 0.01,
         "touches_u": 3, "touches_l": 3, "entry_side": "ANY",
         "tail_u": 0.0, "tail_l": 0.0, "pole_rel": 0.0, "pole_atr": 0.0,
+        "parallel_z": 0.0, "width_drift_z": 0.0,
+        "horizontal_z_u": 0.0, "horizontal_z_l": 0.0,
     }
     base.update(overrides)
     return base
