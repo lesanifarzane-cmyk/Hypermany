@@ -11,6 +11,7 @@ allows scalp alerts on the same symbol's 5m/15m triggers.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -20,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from analysis.models import SignalCandidate, iso_now
+from database.persistence_policy import serialize_candidate
 
 # Supabase egress guard (2026-10-22): an active payload is ~30 KB and the
 # 10-second confirmation loop used to download every active payload afresh on
@@ -549,7 +551,7 @@ def add_candidate(candidate: SignalCandidate) -> bool:
     if find_similar(candidate):
         return False
     now = iso_now()
-    payload = candidate.to_json()
+    payload = serialize_candidate(candidate)
     with _connection() as conn:
         insert_sql = """
             INSERT INTO signal_candidates
@@ -591,7 +593,7 @@ def add_candidate(candidate: SignalCandidate) -> bool:
 def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -> None:
     if status:
         candidate.status = status
-    payload = candidate.to_json()
+    payload = serialize_candidate(candidate)
     with _connection() as conn:
         conn.execute(
             """
@@ -724,7 +726,7 @@ def set_status(signal_id: str, status: str) -> None:
             return
         candidate = SignalCandidate.from_json(row["payload"])
         candidate.status = status
-        payload = candidate.to_json()
+        payload = serialize_candidate(candidate)
         conn.execute(
             "UPDATE signal_candidates SET status=?, payload=?, updated_at=? WHERE signal_id=?",
             (status, payload, iso_now(), signal_id),
