@@ -40,6 +40,11 @@ SNAPSHOT_KEYS = (
     "base_watch", "base_gate", "render_line_watch", "tool_anchor_ts",
     "tool_entry_ts", "tool_right_ts", "tool_width_bars", "tool_geometry_hash",
     "htf_zones", "render_patterns_trade",
+    "pattern_type", "viva_pattern", "tl_pattern", "pattern_bias",
+    "pattern_direction", "pattern_id", "pattern_instance_id",
+    "pattern_law_verdict", "pattern_law_reason",
+    "pattern_frame_bars", "pattern_frame_offset", "render_geometry_source",
+    "chart_view_tf",
     # R64.1 (his 10-03: «تکنوکلاسیک اسنپ‌شات نمیشه»): the TC/TLBREAK TRADE
     # lines are drawn from these metadata keys on every chart — they were
     # never snapshotted, so every update re-fitted them from the fresh scan
@@ -55,6 +60,18 @@ SNAPSHOT_KEYS = (
     # the confirmation must render on the same TF, never on a stepped view.
     "chart_view_tf",
 )
+
+_RENDER_GEOMETRY_KEYS = (
+    "render_patterns", "render_zones", "render_htf_pattern", "pattern_band",
+    "base_watch", "base_gate", "render_line_watch", "htf_zones",
+    "render_patterns_trade", "viva_upper_points", "viva_lower_points",
+    "viva_retest_zone", "tc_projection", "tc_base", "tl_line", "tl_touches",
+    "pattern_geo", "break_line_geo", "pattern_type", "viva_pattern",
+    "tl_pattern", "pattern_bias", "pattern_direction", "pattern_id",
+    "pattern_instance_id", "pattern_law_verdict", "pattern_law_reason",
+    "pattern_frame_bars", "pattern_frame_offset", "render_geometry_source",
+)
+
 
 _PREFIX = "render_identity:"
 
@@ -133,11 +150,8 @@ def unify_trade_geometry(md: Dict[str, Any]) -> bool:
     return removed
 
 
-# Geometry-law generation tag. Bump it (or set VIVA_GEOM_LAW) whenever the
-# fitter laws change: every snapshot stamped under an older tag is healed ONCE
-# with the current fitter on its chart's own frame, then re-frozen —
-# immutability holds WITHIN a generation, his «ترندلاین روی پیوت‌های جدید
-# امتداد پیدا نکنه» stays true, and pre-law chains stop painting dead pivots.
+# Informational geometry-law generation. A mismatch never triggers a refit:
+# existing signal IDs remain immutable; new geometry laws apply to new IDs only.
 GEOM_LAW = os.getenv("VIVA_GEOM_LAW", "R64.3")
 
 
@@ -160,104 +174,23 @@ def lock_render_geometry(candidate, kv_get=None, kv_set=None, frame=None) -> str
         stored = kv_get(snapshot_key(sid)) or None
     except Exception:
         stored = None
-    if isinstance(stored, dict) and (stored.get("render_patterns") is not None
-                                     or stored.get("render_zones") is not None):
+    if isinstance(stored, dict) and any(k in stored for k in _RENDER_GEOMETRY_KEYS):
+        # Immutable restore: apply exactly the first-chart snapshot. Missing
+        # geometry keys are cleared, never filled from a later detector fit.
         for k in SNAPSHOT_KEYS:
             if k in stored:
                 md[k] = stored[k]
-        # R64.1b (his 10-03, HYPE T318773 class): snapshots taken BEFORE the
-        # trade-line keys existed carry no viva_upper/lower_points — the
-        # restore then left the FRESH re-fit in place and every update
-        # drifted again. A snapshot missing a key that the CURRENT chart
-        # just fitted is upgraded ONCE: the fresh fit is frozen into the
-        # stored snapshot (from this update on the chain is immutable).
-        # ── R99q21 LAW RE-STAMP ON RESTORE (his 10-16, verbatim: «در برخی
-        # شناسه‌های یکتا دقت کن هشدار ابتدایی بصورت صحیح پترن رسم شده بوده
-        # الان در زمان تایید یه چیز دیگه میده یا اصلا پترنی وجود نداره»).
-        # A snapshot frozen BEFORE the pattern law carries bare labels
-        # (RANGE / TRENDLINE / old engine slugs) and NO verdict. On restore
-        # every stored pattern is re-judged by the SAME law the live lane
-        # uses — geometry untouched, only the verdict added — so the locked
-        # chart speaks the law's language (slug · bias · break side ·
-        # near-break) and can never contradict its own first alert.
-        try:
-            from analysis.render_kit import _law_stamp as _stamp21
-            _fr21 = frame if frame is not None else None
-            if _fr21 is not None and len(_fr21):
-                _pats21 = []
-                for _p21 in (md.get("render_patterns") or []):
-                    if not isinstance(_p21, dict):
-                        continue
-                    try:
-                        _ln21 = [x for x in (_p21.get("lines") or []) if isinstance(x, dict)]
-                        if len(_ln21) >= 2:
-                            _p21 = _stamp21(dict(_p21), _fr21, _ln21[0], _ln21[1])
-                        elif len(_ln21) == 1:
-                            _p21 = _stamp21(dict(_p21), _fr21, _ln21[0], None)
-                        elif _p21.get("hi") and _p21.get("lo"):
-                            _p21 = _stamp21(dict(_p21), _fr21,
-                                            {"slope": 0.0, "intercept": float(_p21["hi"])},
-                                            {"slope": 0.0, "intercept": float(_p21["lo"])})
-                    except Exception:
-                        pass
-                    _pats21.append(_p21)
-                if _pats21:
-                    # ── R99q37e (his 10-20: «یک آیدی یکتا، دو هندسه») ──────
-                    # The gate DROPS past-market patterns — correct at
-                    # DETECTION time, fatal on RESTORE: the first card of the
-                    # chain had already drawn them, so card #2 came out
-                    # without the channel card #1 showed (and, through the
-                    # zoom subject, with a different price window). The
-                    # snapshot is immutable by law: on restore the patterns
-                    # are re-JUDGED (verdict/near_break stamped) but never
-                    # removed — the chain keeps the geometry it froze.
-                    try:
-                        from analysis.pattern_law import gate_patterns as _g21
-                        _kept21 = _g21(list(_pats21), tag=f"{sid} restore")
-                        if len(_kept21) < len(_pats21):
-                            print(f"R99q37e snapshot {sid}: "
-                                  f"{len(_pats21) - len(_kept21)} past-market "
-                                  f"pattern(s) stay ON THE CHART (frozen "
-                                  f"geometry is immutable)")
-                    except Exception:
-                        pass
-                    md["render_patterns"] = _pats21
-                    try:
-                        from analysis.pattern_law import sync_labels as _s21
-                        _s21(md, _pats21)
-                    except Exception:
-                        pass
-        except Exception as _e21:
-            print(f"R99q21 law re-stamp warning: {_e21}")
-        for _k64 in ("viva_upper_points", "viva_lower_points",
-                     "viva_retest_zone", "tc_projection", "tc_base",
-                     "pattern_geo", "break_line_geo"):
-            if _k64 not in stored and md.get(_k64):
-                stored[_k64] = md[_k64]
-        # R63.1 (Viva 10-01: «یه چیزایی قدیمی»): chains opened BEFORE the R63
-        # deploy carry a legacy r33 snapshot (render-fitter lines, no marker)
-        # — restoring it verbatim kept painting the OLD second geometry. The
-        # one-geometry filter runs on every restore (it only REMOVES
-        # non-traded lines, never adds new ones, so the lock law holds) and
-        # a legacy snapshot is migrated once to the marked format.
-        # IMMUTABLE SNAPSHOT LAW: later scans/candles may update lifecycle
-        # evidence only. Never refit, replace, drop, or extend frozen anchors
-        # during restore, even when the geometry-law generation changes.
-        _healed = False
-        _changed = unify_trade_geometry(md)
-        if _changed or "render_geometry_source" not in stored:
-            try:
-                snap = {k: md.get(k) for k in SNAPSHOT_KEYS if k in md}
-                snap.setdefault("render_patterns", md.get("render_patterns") or [])
-                snap.setdefault("render_zones", md.get("render_zones") or [])
-                snap["render_geometry_source"] = md.get("render_geometry_source") or "RENDER"
-                snap["geom_law"] = GEOM_LAW
-                kv_set(snapshot_key(sid), snap)
-            except Exception:
-                pass
+        for k in _RENDER_GEOMETRY_KEYS:
+            if k not in stored:
+                md.pop(k, None)
         md["snapshot_locked"] = True
+        md["snapshot_drawn_set"] = bool(stored.get("drawn_set"))
         return "RESTORED"
-    if not (md.get("render_patterns") or md.get("render_zones")):
+    if not any(md.get(k) for k in (
+            "render_patterns", "render_zones", "viva_upper_points",
+            "viva_lower_points", "pattern_geo", "break_line_geo",
+            "tl_line", "render_patterns_trade",
+    )):
         return ""
     unify_trade_geometry(md)
     snap = {k: md.get(k) for k in SNAPSHOT_KEYS if k in md}
@@ -271,7 +204,7 @@ def lock_render_geometry(candidate, kv_get=None, kv_set=None, frame=None) -> str
     md["snapshot_locked"] = True
     return "STAMPED"
 
-def restamp_render_geometry(candidate, kv_set=None) -> bool:
+def restamp_render_geometry(candidate, kv_set=None, kv_get=None) -> bool:
     """R99q37e — freeze what the FIRST card actually DREW.
 
     The lock stamps at the top of the render, before the painter has decided
@@ -286,13 +219,17 @@ def restamp_render_geometry(candidate, kv_set=None) -> bool:
     md = getattr(candidate, "metadata", None)
     if not sid or not isinstance(md, dict):
         return False
-    if kv_set is None:
+    if kv_set is None or kv_get is None:
         try:
-            from database.bot_kv import set_json as _s
-            kv_set = _s
+            from database.bot_kv import get_json as _g, set_json as _s
+            kv_get = kv_get or _g
+            kv_set = kv_set or _s
         except Exception:
             return False
     try:
+        stored = kv_get(snapshot_key(sid)) or None
+        if isinstance(stored, dict) and stored.get("drawn_set"):
+            return False
         snap = {k: md.get(k) for k in SNAPSHOT_KEYS if k in md}
         snap.setdefault("render_patterns", md.get("render_patterns") or [])
         snap.setdefault("render_zones", md.get("render_zones") or [])
@@ -300,6 +237,7 @@ def restamp_render_geometry(candidate, kv_set=None) -> bool:
         snap["geom_law"] = GEOM_LAW
         snap["drawn_set"] = True
         kv_set(snapshot_key(sid), snap)
+        md["snapshot_drawn_set"] = True
         return True
     except Exception:
         return False
