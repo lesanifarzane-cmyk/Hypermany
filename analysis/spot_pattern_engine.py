@@ -262,18 +262,12 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 # Prepend 10-15 bars for context around pattern origin
                 start_idx = max(0, first_pt_idx - 14)
 
-    # If start_idx leaves too few bars, ensure at least 45 bars; if too many, clamp to 180 max
+    # Open-ceiling structural framing: retain the full interval from the
+    # earliest in-frame defining pivot (plus its context) to the live candle.
+    # Never replace that interval with a fixed 45/65/200/220-candle window.
     n_total = len(df_clean)
-    if (n_total - start_idx) < 45:
-        start_idx = max(0, n_total - 65)
-    elif (n_total - start_idx) > 220:
-        start_idx = max(0, n_total - 200)
-
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
-    if n < 20:
-        frame = df_clean.tail(min(n_total, 60)).copy().reset_index(drop=True)
-        n = len(frame)
 
     highs = frame['high'].astype(float).values
     lows = frame['low'].astype(float).values

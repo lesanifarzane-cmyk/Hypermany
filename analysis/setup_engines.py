@@ -41,8 +41,8 @@ SETUP_ENGINES = {
         "detectors": ["analysis.setups_experimental.detect_albrox"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "viva_upper_points", "viva_lower_points"],
-        "zones": False,  # VIVA law 2026-11-17: ONE precise pattern per chart, no extra zones (was True, caused clutter)
-        "notes": "single-pattern-only; no-clutter 2026-11-17",
+        "zones": True,  # Preserve ALBROX's own zone layer; it is setup-owned evidence, not a second pattern.
+        "notes": "single-pattern geometry + ALBROX-owned zones",
     },
     # R99j (r40 09-26): PINWALLQ is not emitted -- the surviving setup is
     # PINWALL LEGACY, which IS the PINVAL lane above (display name PINWALL).
