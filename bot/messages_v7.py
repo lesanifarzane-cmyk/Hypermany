@@ -2684,7 +2684,7 @@ def _r62_tool_fit_lookback(df: pd.DataFrame, candidate, lookback: int,
 # ── R99q14: which SETUP owns this chart, and how many candles does its own
 # engine ask for? (his law: «بر اساس انتخاب پترن در زوم درست» — the pattern
 # selection decides the zoom, each setup by its own rule, floored at 120.)
-_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 120)
+_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 90)  # floor 90
 _SETUP_COUNT_FN = {
     "TECHCLASSIC": ("analysis.techclassic", "tc_candles_for"),
     "ALBROX": ("analysis.albrox", "albrox_candles_for"),
@@ -2727,7 +2727,7 @@ def _setup_pattern_span(candidate) -> int:
 
 def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
     """The chart window (bars) for a SETUP chart: the owning engine's own count
-    for this TF and pattern span, floored at VIVA_SETUP_CANDLE_MIN (120), and
+    for this TF and pattern span, floored at VIVA_SETUP_CANDLE_MIN (90), and
     never thinner than the pattern's own origin needs (his «هندسه باید دیده
     بشه» law). SPOT is not routed here (own R99q12 law)."""
     _base = int(base or 300)
@@ -2760,7 +2760,11 @@ def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
         pass
     if frame is not None and len(frame):
         _want = min(_want, len(frame))
-    return max(60, min(max(_base, _want), 600))
+    _floor = 90
+    _want_open = max(_floor, _want, _base)
+    if frame is not None and len(frame) and _want_open > len(frame):
+        _want_open = len(frame)
+    return max(_floor, _want_open)  # open ceiling: no 600 cap
 
 
 def _smart_y_window(c_lo: float, c_hi: float, atr: float,

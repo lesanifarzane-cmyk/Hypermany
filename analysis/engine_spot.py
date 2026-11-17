@@ -20,7 +20,9 @@ SPOT_TFS = ["4h", "8h", "12h", "1d", "3d", "1w"]
 # فقط از داخل همین پنجره (که همان چیزی است که روی چارت دیده می‌شود) می‌آیند.
 # offset داخلی fit_patterns ایندکس جهانی را حفظ می‌کند؛ چارت و انجین هم‌تراز
 # می‌مانند و مولتی‌تایم‌فریم فقط «تحلیلی» می‌شود، نه یک خط از ماه‌ها قبل.
-SPOT_LOOKBACK = {"4h": 150, "8h": 120, "12h": 100, "1d": 80, "3d": 60, "1w": 50}
+# OPEN CEILING LAW (2026-11-17, Viva: کف ۹۰، سقف آزاد بر مبنای بهترین پترن نزدیک به قیمت):
+# هیچ سقف ثابت per-timeframe مجاز نیست. SPOT_LOOKBACK حذف شد — lookback از طول ساختار + ۹۰ کف + context 20/10 محاسبه می‌شود.
+SPOT_LOOKBACK = None  # retired — use structure-driven window
 
 _FA = {"CHANNEL_FLAT": "کانال افقی", "BROADENING": "گوهٔ پهن‌شونده",
        "BROADENING_WEDGE_ASC": "کانال پهن‌شوندهٔ صعودی",
@@ -134,7 +136,7 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
     if tf not in SPOT_TFS:
         raise ValueError(f"TF اسپات نامعتبر: {tf} — مجاز: {SPOT_TFS}")
     if lookback is None:
-        lookback = SPOT_LOOKBACK.get(tf)
+        lookback = None  # open ceiling: full frame to viva_geometry
     res = best_pattern(df, tf, lookback)
     if res is None:
         return None

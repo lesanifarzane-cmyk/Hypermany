@@ -73,10 +73,11 @@ CTX_BARS_LONG = 10         # span > 90 → 10 bars before the pattern start
 #     so the table can never land on a candle or a volume bar.
 SPOT_PANEL_RIGHT = 0.9955
 SPOT_RIGHT_PAD_FRAC = 0.128
-MAX_BARS = 420                      # سقفِ ایمنی (قانون: سقف باز است، بر اساس پترن)
-SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
-                   "1h": 230, "2h": 230, "4h": 220, "6h": 230, "8h": 260,
-                   "12h": 260, "1d": 260, "3d": 300, "1w": 300}
+MAX_BARS = None  # OPEN CEILING: سقف ثابت ۴۲۰ حذف شد — سقف واقعی = طول ساختار + context
+# SPOT_WINDOW_CAP retired 2026-11-17 — OPEN CEILING: no per-TF cap
+# SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
+#                    "1h": 230, "2h": 230, "4h": 220, "6h": 230, "8h": 260,
+#                    "12h": 260, "1d": 260, "3d": 300, "1w": 300}
 
 
 
@@ -481,7 +482,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     _span_x = max(0, (n - 1) - x0p)
     _pat_from = max(0, x0p - spot_ctx_bars(_span_x))
     x_from = min(_pat_from, max(0, x_to - _want_count))
-    if x_to - x_from > MAX_BARS:            # سقفِ کلی (when the pattern is huge)
+    if MAX_BARS is not None and x_to - x_from > MAX_BARS:
         x_from = max(0, x_to - MAX_BARS)
     if x_to - x_from < min(SPOT_COUNT_FLOOR, n):   # قفل سخت: هرگز زیر کفِ ۹۰
         x_from = max(0, x_to - min(SPOT_COUNT_FLOOR, n))
