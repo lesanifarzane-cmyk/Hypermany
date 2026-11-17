@@ -2133,7 +2133,7 @@ def _live_candle(candidate: SignalCandidate, chart_df) -> Optional[Dict[str, flo
     try:
         from data.fetcher import get_klines
         _md = getattr(candidate, "metadata", None) or {}
-        tf = str(_md.get("chart_view_tf_override") or _md.get("chart_view_tf_override") or md.get("chart_view_tf") or getattr(candidate, "trigger_timeframe", "15m") or "15m")
+        tf = str(_md.get("chart_view_tf") or getattr(candidate, "trigger_timeframe", "15m") or "15m")
         # r31 (Viva 09-26, «کندل‌ها هر ۱۵ دقیقه است؟ لایو واقعی نیست»): the
         # forming-candle probe bypasses the klines cache — a 3-bar request is
         # negligible and the live candle must carry the freshest intrabar
@@ -2265,7 +2265,7 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
         _last_px = 0.0
     return (str(getattr(candidate, "signal_id", "")), (str(mode) or bool(confirmed)),
             str(df["timestamp"].iloc[-1]), len(df),
-            str((candidate.metadata or {}).get("chart_view_tf_override") or (candidate.metadata or {}).get("chart_view_tf") or ""), _last_px)
+            str((candidate.metadata or {}).get("chart_view_tf") or ""), _last_px)
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
@@ -2950,7 +2950,7 @@ def _chart_tf_token(candidate, frame) -> str:
     # outranked the picture): the TAPE decides first — metadata is only a
     # fallback when the frame's own spacing can't be read.
     drawn = str(_infer_chart_tf(frame, candidate)
-                or md.get("chart_view_tf_override") or md.get("chart_view_tf") or trig).upper()
+                or md.get("chart_view_tf") or trig).upper()
     if not trig or drawn == trig:
         return drawn or trig
     return f"{drawn} (TRIG {trig})"
@@ -3289,7 +3289,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             from analysis import engine_spot as _es2
             from tools.render_spot_cryptocove import (render as _rs2,
                                                       pattern_title as _spt18)
-            _tf2 = str((candidate.metadata or {}).get("chart_view_tf_override") or (candidate.metadata or {}).get("chart_view_tf")
+            _tf2 = str((candidate.metadata or {}).get("chart_view_tf")
                        or getattr(candidate, "trigger_timeframe", "4h")).lower()
             # R99q18: the ALERT's own geometry owns the picture (same engine that
             # judged the stage), so title, lines, stage and zoom all agree with
@@ -3352,7 +3352,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # Macro timeframes need LESS zoom: fewer, larger candles expose the
         # same structural swings traders see on daily/3D/weekly CryptoCove-style
         # charts. Lower TFs keep the denser view used for entries.
-        _chart_tf = str((candidate.metadata or {}).get("chart_view_tf_override") or (candidate.metadata or {}).get("chart_view_tf")
+        _chart_tf = str((candidate.metadata or {}).get("chart_view_tf")
                         or getattr(candidate, "trigger_timeframe", "15m") or "15m").lower()
         # Historical render-count maps are fetch-depth hints only. The
         # visible frame is selected from the pattern's absolute anchors with
@@ -3806,7 +3806,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                             _span99o = max(_sp99p) if _sp99p else 0
                         except Exception:
                             _span99o = 0
-                _tf99o = str(((candidate.metadata or {}).get("chart_view_tf_override") or (candidate.metadata or {}).get("chart_view_tf")
+                _tf99o = str(((candidate.metadata or {}).get("chart_view_tf")
                                or getattr(candidate, "trigger_timeframe", "")
                                or "15m")).lower()
                 # R99q9: the pattern family rides along — a trendline/channel
@@ -7789,8 +7789,7 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
             # Recovery path: the chart was delivered but Telegram rejected
             # both text attempts. Reply to that exact photo; never upload a
             # duplicate chart or leave the text detached from its image.
-            mid = send_message(build_educational_message(candidate), target,
-                               reply_to_message_id=_existing_photo)
+            mid = send_message(build_educational_message(candidate), target)
             if not mid:
                 print(f"DETAILED alert retry pending {candidate.signal_id}: photo={_existing_photo}")
                 return False
@@ -10130,15 +10129,24 @@ def _lifecycle_view_plan(candidate: SignalCandidate,
 
 def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
                            now: Optional[pd.Timestamp] = None) -> Optional[pd.DataFrame]:
-    """Keep the trigger frame until the tool escapes, then step upward only.
+    """Chart frame for every render that carries a LIVE chart.
 
-    The first-chart TF remains frozen as the geometry's origin. A separate
-    monotonic override changes only the display timeframe; entry/SL/TP prices,
-    tool timestamps and pattern anchors remain the original snapshot.
+    ALERT and CONFIRMATION charts keep the 09-14 pin (trigger TF). TP hits,
+    stop receipts, live updates and final results obey the 09-20 law: while
+    the price is still inside the drawn long/short tool they, too, stay on the
+    trigger TF — the moment ANY candle has left the tool, the SAME anchored
+    tool is re-rendered ONE TF higher with the ordered short note (never a
+    slide on the time axis). A venue that cannot serve the higher frame falls
+    back to the trigger TF WITHOUT a note — honest degradation, no stall.
     """
     from data.fetcher import get_klines
+    from database.repository_v7 import TF_MINUTES
     base = str(candidate.trigger_timeframe or "15m").lower()
+    # the trigger tape is ALWAYS fetched: it is what tells us whether price
+    # is still inside the tool (the venue cache makes the second fetch cheap)
     try:
+        # r53: fetch the DICTATED count — spot monitors on 12h/3d/1w must get
+        # CryptoCove-depth update charts, not a blind 180-bar span.
         frame = get_klines(candidate.symbol, base, _chart_fetch_size(base),
                            closed_only=False, use_cache=True)
     except Exception:
@@ -10146,64 +10154,41 @@ def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
     if frame is None or getattr(frame, "empty", True):
         return None
     view, escaped, note = _lifecycle_view_plan(candidate, now=now, frame=frame)
-    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-    ladder = list(LIFECYCLE_VIEW_LADDER.get(base) or [])
-    current = str(md.get("chart_view_tf_override") or "").strip().lower()
-    if current in ladder:
-        current_rank = ladder.index(current)
-        if view == base or (view in ladder and ladder.index(view) < current_rank):
-            view = current
-            escaped = max(escaped, 1)
-            note = _escape_note(base, view, escaped)
-    if view != base:
-        try:
-            stepped = get_klines(candidate.symbol, view, _chart_fetch_size(view),
-                                 closed_only=False, use_cache=True)
-        except Exception:
-            stepped = None
-        if stepped is None or getattr(stepped, "empty", True):
-            # Never downgrade an already-stepped position to its trigger TF.
-            if current and current != base and current != view:
-                try:
-                    stepped = get_klines(candidate.symbol, current, _chart_fetch_size(current),
-                                         closed_only=False, use_cache=True)
-                except Exception:
-                    stepped = None
-                if stepped is not None and not getattr(stepped, "empty", True):
-                    view = current
-                    note = _escape_note(base, view, max(escaped, 1))
-            if stepped is None or getattr(stepped, "empty", True):
-                if current and current != base:
-                    print(f"Lifecycle view unavailable for {candidate.signal_id}: {view}/{current}")
-                    return None
-                view, escaped, note = base, 0, ""
-                frame = get_klines(candidate.symbol, base, _chart_fetch_size(base),
-                                   closed_only=False, use_cache=True)
-                if frame is None or getattr(frame, "empty", True):
-                    return None
-            else:
-                frame = stepped
-        else:
-            frame = stepped
-    if view != base:
-        md["chart_view_tf_override"] = view
-    else:
-        md.pop("chart_view_tf_override", None)
-    md["chart_view_escaped"] = int(escaped)
-    md["chart_view_note"] = note
+    # ── his law (10-07, verbatim): «هشدار اولیه باید اسنپ‌شات بشه و در زمان
+    # تایید نره روی یک تایم دیگه ابزار بکشه». The chart TF of the FIRST alert is
+    # stamped in the per-code render snapshot; every later chart of the same
+    # unique code renders on THAT frame (its own data, its own geometry), never
+    # on a stepped-up lifecycle view.
     try:
-        from database.candidate_store import update_candidate as _persist_view
-        _persist_view(candidate)
+        from analysis.snapshot_lock import snapshot_key as _sk_lk
+        from database.bot_kv import get_json as _gj_lk
+        _snap_lk = _gj_lk(_sk_lk(str(getattr(candidate, "signal_id", "") or ""))) or {}
+        _locked_tf = str((_snap_lk or {}).get("chart_view_tf") or "").strip().lower()
+        if _locked_tf and _locked_tf != str(view or "").strip().lower():
+            view, escaped, note = _locked_tf, 0, ""
     except Exception:
         pass
-    try:
-        from database.repository_v7 import TF_MINUTES
-        m_base = float(TF_MINUTES.get(base, 15) or 15)
-        m_view = float(TF_MINUTES.get(view, m_base) or m_base)
-        md["chart_tf_scale"] = (m_base / m_view) if m_view else 1.0
-    except Exception:
-        md["chart_tf_scale"] = 1.0
+    if view != base:
+        _stepped = None
+        try:
+            _stepped = get_klines(candidate.symbol, view, _chart_fetch_size(view),
+                                  closed_only=False, use_cache=True)
+        except Exception:
+            _stepped = None
+        if _stepped is not None and not getattr(_stepped, "empty", True):
+            frame = _stepped
+        else:
+            # venue cannot serve that frame (or it has no tape yet): stay on
+            # the trigger TF WITHOUT the note — honest degradation, never a stall
+            view, escaped, note = base, 0, ""
+    candidate.metadata["chart_view_tf"] = view
+    candidate.metadata["chart_view_escaped"] = int(escaped)
+    candidate.metadata["chart_view_note"] = note
+    m_base = float(TF_MINUTES.get(base, 15) or 15)
+    m_view = float(TF_MINUTES.get(view, m_base) or m_base)
+    candidate.metadata["chart_tf_scale"] = (m_base / m_view) if m_view else 1.0
     return frame
+
 
 def _is_ladder_exit_sent(signal_id: str) -> bool:
     if not signal_id:

@@ -13,7 +13,7 @@ def test_education_lane_never_sends_text_when_chart_is_missing():
     assert 'if not _photo_mid:' in body
     assert 'return False' in body
     assert 'education_text_pending' in body
-    assert 'reply_to_message_id=_existing_photo' in body
+    assert 'reply_to_message_id=_existing_photo' not in body
 
 
 def test_education_text_failure_does_not_upload_a_second_chart():
