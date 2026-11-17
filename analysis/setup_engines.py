@@ -19,7 +19,7 @@ SETUP_ENGINES = {
         "line_keys": ["pattern_geo", "render_patterns",
                       "tl_a_ts", "tl_b_ts", "tl_anchor_ts", "tl_stage", "tl_pattern"],
         "zones": False,  # قانون فعال: زون فقط ALBROX (PINWALL retired)
-        "notes": "shared-funnel-today",
+        "notes": "single-pattern-only",
     },
     "TLBREAK": {
         "detectors": ["analysis.setups_experimental.detect_viva_tlbreak"],
@@ -41,8 +41,8 @@ SETUP_ENGINES = {
         "detectors": ["analysis.setups_experimental.detect_albrox"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "viva_upper_points", "viva_lower_points"],
-        "zones": True,  # تنها setup فعالِ zone-owning
-        "notes": "box-to-same-tf-ceiling; shared-funnel-today",
+        "zones": False,  # VIVA law 2026-11-17: ONE precise pattern per chart, no extra zones (was True, caused clutter)
+        "notes": "single-pattern-only; no-clutter 2026-11-17",
     },
     # R99j (r40 09-26): PINWALLQ is not emitted -- the surviving setup is
     # PINWALL LEGACY, which IS the PINVAL lane above (display name PINWALL).
