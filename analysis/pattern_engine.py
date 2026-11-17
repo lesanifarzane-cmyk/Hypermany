@@ -1323,7 +1323,7 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     trig = bundle.get(trigger_tf)
     if pat is None or len(pat) < 60 or trig is None or len(trig) < 6:
         return None
-    pat = pat.tail(_FIT_WINDOW.get(structure_tf, 140)).reset_index(drop=True)
+    pat = pat.reset_index(drop=True)
     live = 0.0
     try:
         live = float((getattr(bundle, "ticker", None) or {}).get("last_price") or 0.0)
@@ -2075,7 +2075,7 @@ def _htf_lines(symbol: str) -> List[Dict]:
             df = get_klines(symbol, tf, _FIT_WINDOW.get(tf, 140) + 40)
             if df is None or len(df) < 60:
                 continue
-            df = df.tail(_FIT_WINDOW.get(tf, 140)).reset_index(drop=True)
+            df = df.reset_index(drop=True)
             n = len(df) - 1
             atr = _atr(df)
             if atr <= 0:
@@ -2191,7 +2191,7 @@ def send_prebreak_alerts(bundle) -> Dict[str, int]:
             continue
         if pdf is None or len(pdf) < 60:
             continue
-        pdf = pdf.tail(_FIT_WINDOW.get(pattern_tf, 140)).reset_index(drop=True)
+        pdf = pdf.reset_index(drop=True)
         for ev in evaluate_prebreak(str(bundle.symbol), pdf, trig, pattern_tf,
                                     live_price=(live if live > 0 else None)):
             if ev.get("warn_only"):

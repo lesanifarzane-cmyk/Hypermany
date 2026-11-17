@@ -434,13 +434,16 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
         return out
     for tf in SPOT_TRIGGERS:
         df = frames.get(tf)
-        if df is None or len(df) < 45:
+        if df is None or len(df) < 90:
             continue
         try:
             d = _sane_ohlcv(df.reset_index(drop=True))
             # R64 CANDLE-COUNT LAW: detect on EXACTLY the candles the chart
             # shows (1d used to scan ~1,480 bars under a 210-bar picture).
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)
+            # Open-ceiling scan: use the complete market-bundle tape. The
+            # validated structure's defining pivots determine its start;
+            # candle-count maps may bound fetching, but never clip this fit.
+            d = d.reset_index(drop=True)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -1366,11 +1369,14 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
     # تحلیل بشه». Multi-TF lives in the TEXT bias lines only.
     for tf in SPOT_TRIGGERS:
         df = frames.get(tf)
-        if df is None or len(df) < 45:
+        if df is None or len(df) < 90:
             continue
         try:
             d = _sane_ohlcv(df.reset_index(drop=True))
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)   # R64: chart ≡ scan window
+            # Open-ceiling scan: use the complete market-bundle tape. The
+            # validated structure's defining pivots determine its start;
+            # candle-count maps may bound fetching, but never clip this fit.
+            d = d.reset_index(drop=True)   # R64: chart ≡ scan window
             atr = _atr(d)
             if atr <= 0 or not _fresh(d, tf):
                 continue
@@ -1488,7 +1494,7 @@ def scan_spot_update_events(symbol: str, frames: Dict[str, pd.DataFrame],
     out: List[dict] = []
     for tf in SPOT_TRIGGERS:
         df = frames.get(tf)
-        if df is None or len(df) < 45:
+        if df is None or len(df) < 90:
             continue
         try:
             d = _sane_ohlcv(df.reset_index(drop=True))

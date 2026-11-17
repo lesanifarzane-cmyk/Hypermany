@@ -593,7 +593,7 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
     left long ago. When a slope-consistent line exists on the same side it
     wins the slot; the contradicting twin is dropped instead of drawn."""
     out: List[Dict] = []
-    if df is None or len(df) < 45:
+    if df is None or len(df) < 90:
         return out
     try:
 
@@ -641,14 +641,29 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                 prox = 1.0
             return (touch ** 2) * fit * (span ** 0.5) * prox  # r57: majors win
 
-        def _best(side: str):
-            """Best-fitting validated line across lookback windows —
-            returns (line, x-offset) WITHOUT mutating the frozen dataclass."""
-            cands = []
-            for w in (90, 130, 200, len(df)):
-                if w < 45:
+        def _structure_windows(side: str):
+            """Windows from confirmed pivots: 90-bar floor, no fixed ceiling."""
+            pivots = _hi8 if str(side).upper() == "HIGH" else _lo8
+            windows = {len(df)}
+            if len(df) >= 90:
+                windows.add(90)
+            for count in (3, 4, 5, 6, 8, 10, 12, 16, 20):
+                if len(pivots) < count:
                     continue
-                off = max(0, len(df) - w)
+                try:
+                    start = int(pivots[-count]["index"])
+                    width = len(df) - start
+                    if 90 <= width <= len(df):
+                        windows.add(width)
+                except Exception:
+                    continue
+            return sorted(windows)
+
+        def _best(side: str):
+            """Best-fitting validated line over pivot-derived windows."""
+            cands = []
+            for w in _structure_windows(side):
+                off = len(df) - w
                 ln = fit_validated_line(df.tail(w).reset_index(drop=True), side, cfg)
                 if ln is not None:
                     cands.append((ln, off))
@@ -679,14 +694,10 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
             (different anchor OR clearly different slope) so both the old
             leg trend AND the fresh small pattern paint together."""
             found = []
-            # R64 smart zoom: the 300-candle chart is fitted at five «zoom
-            # levels» — the score (touches²·fit·√span·proximity) keeps the
-            # most valid line near price; a spike that only fits a small
-            # window cannot outrank a major that holds across the big one.
-            for w in (60, 90, 120, min(180, len(df))):
-                if w < 45:
-                    continue
-                off = max(0, len(df) - w)
+            # Open ceiling: fit the complete tape and pivot-derived spans.
+            # No fixed 180/200/300-bar cap may clip a major structure.
+            for w in _structure_windows(side):
+                off = len(df) - w
                 ln = fit_validated_line(df.tail(w).reset_index(drop=True),
                                         side, cfgx or cfg)
                 if ln is not None:
