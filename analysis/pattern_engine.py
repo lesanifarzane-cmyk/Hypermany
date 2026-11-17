@@ -464,20 +464,21 @@ _LIFECYCLE_TERMINAL = {"EXPIRED", "INVALIDATED", "FAILED"}
 def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int,
                   symbol: str = "UNKNOWN", market: str = "PERP",
                   frame: Optional[pd.DataFrame] = None) -> str:
-    """Stable structure identity from symbol/market/TF/family and absolute pivots.
+    """Stable structure identity from scope and side-owned absolute pivot times.
 
-    Sliding dataframe offsets and the current window length are deliberately
-    excluded. A pivot's absolute candle timestamp is its identity; if the
-    source frame cannot provide timestamps, refuse to mint a misleading ID.
+    Sliding dataframe offsets and current window length are deliberately
+    excluded. Upper/lower pivot timestamp sets stay separate so two structures
+    with the same combined timestamps but different edge ownership cannot
+    collide.
     """
     import pandas as _pd
-    stamps = []
     ts_col = next((c for c in ("timestamp", "ts", "open_time", "time")
                    if frame is not None and c in frame.columns), None)
-    for line in (upper, lower):
+    edge_groups = []
+    for side, line in (("UPPER", upper), ("LOWER", lower)):
+        line_stamps = []
         if line is None:
             continue
-        line_stamps = []
         for point in tuple(getattr(line, "points", ()) or ()):
             if not isinstance(point, dict):
                 continue
@@ -492,7 +493,7 @@ def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int,
                 try:
                     idx = int(point.get("index"))
                     label = frame.index[idx]
-                    if isinstance(label, (_pd.Timestamp,)):
+                    if isinstance(label, _pd.Timestamp):
                         stamp = label
                 except Exception:
                     stamp = None
@@ -507,19 +508,17 @@ def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int,
                 line_stamps.append(stamp.isoformat())
             except Exception:
                 continue
-        # Preserve edge ownership: upper and lower pivots are independently
-        # represented, then the complete timestamp set is canonicalized.
+        line_stamps = sorted(set(line_stamps))
         if line_stamps:
-            stamps.extend(line_stamps)
-    stamps = sorted(set(stamps))
-    if len(stamps) < 2:
+            edge_groups.append(side + ":" + ",".join(line_stamps))
+    if sum(len(x.split(",")) - 1 for x in edge_groups) + len(edge_groups) < 2:
         return ""
     parts = [
         str(symbol or "UNKNOWN").strip().upper(),
         str(market or "PERP").strip().upper(),
         str(pattern_tf or "").strip().lower(),
         str(pattern or "").strip().upper(),
-        *stamps,
+        *edge_groups,
     ]
     digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
     return "%s-%s" % (str(pattern).lower(), digest)
