@@ -766,8 +766,15 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                 except Exception:
                     pass
             import types as _t8
+            # Keep source evidence available to pattern_law classification.
+            _points = tuple(dict(_p) for _p in (d.get("points") or [])
+                            if isinstance(_p, dict))
+            _touches = tuple(d.get("touches") or ())
+            _timestamps = tuple(d.get("timestamps") or
+                                [p.get("ts") or p.get("timestamp") for p in _points])
             return _t8.SimpleNamespace(
                 slope=d["slope"], first_index=_x0, last_index=_x1,
+                points=_points, touches=_touches, timestamps=_timestamps,
                 price_at=lambda X, _d=d: line_y(_d, X))
 
         _scissor62 = False

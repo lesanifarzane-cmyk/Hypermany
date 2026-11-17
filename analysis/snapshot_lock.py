@@ -239,36 +239,12 @@ def lock_render_geometry(candidate, kv_get=None, kv_set=None, frame=None) -> str
         # one-geometry filter runs on every restore (it only REMOVES
         # non-traded lines, never adds new ones, so the lock law holds) and
         # a legacy snapshot is migrated once to the marked format.
-        # ── R64.3 HEAL-ONCE (his 10-03: «چارت‌ها رو فکر کنم برگردوندی به زمان
-        # ایرادات قبلی») — a snapshot stamped before the current geometry laws
-        # re-paints its dead pivots FOREVER (the lock forbids re-fits). Once
-        # per law generation: re-run the CURRENT fitter on this chart's own
-        # frame; a side that no longer validates is DROPPED, a side that does
-        # is re-frozen. The tag then locks it again until the next law bump.
+        # IMMUTABLE SNAPSHOT LAW: later scans/candles may update lifecycle
+        # evidence only. Never refit, replace, drop, or extend frozen anchors
+        # during restore, even when the geometry-law generation changes.
         _healed = False
-        if stored.get("geom_law") != GEOM_LAW and frame is not None:
-            try:
-                from analysis.viva_tlbreak import fit_validated_line as _fvl64, load_config as _lc64
-                _f2 = frame
-                if "timestamp" not in _f2.columns:
-                    _f2 = _f2.copy()
-                    _f2["timestamp"] = _f2.index
-                _f2 = _f2.reset_index(drop=True)
-                _cfg64 = _lc64()
-                for _side64, _key64 in (("HIGH", "viva_upper_points"),
-                                        ("LOW", "viva_lower_points")):
-                    _ln64 = _fvl64(_f2, _side64, _cfg64)
-                    if _ln64 is not None and getattr(_ln64, "points", None):
-                        md[_key64] = [dict(_p64) for _p64 in _ln64.points]
-                    else:
-                        md.pop(_key64, None)
-                md.pop("viva_retest_zone", None)   # derived from the old edges
-                _healed = True
-            except Exception as _heal:
-                print(f"R64.3 heal warning: {_heal}")
         _changed = unify_trade_geometry(md)
-        if _changed or _healed or stored.get("geom_law") != GEOM_LAW \
-                or "render_geometry_source" not in stored:
+        if _changed or "render_geometry_source" not in stored:
             try:
                 snap = {k: md.get(k) for k in SNAPSHOT_KEYS if k in md}
                 snap.setdefault("render_patterns", md.get("render_patterns") or [])

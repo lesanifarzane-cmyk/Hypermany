@@ -17,12 +17,72 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from collections import OrderedDict
 from typing import Any
 
-from database.candidate_store import _active_cache_namespace, _connection, _use_pg
+from database.candidate_store import _db_path, _PgConn
+
+def _use_pg() -> bool:
+    """Keep durable alert KV on Postgres even when candidate rows use SQLite."""
+    if os.getenv("BOT_KV_DB_BACKEND", "").strip().lower() == "sqlite":
+        return False
+    try:
+        from database import db as _legacy
+        return bool(getattr(_legacy, "USE_POSTGRES", False))
+    except Exception:
+        return False
+
+
+def _cache_namespace():
+    if _use_pg():
+        try:
+            from database.db import DATABASE_URL
+            return ("postgres", DATABASE_URL)
+        except Exception:
+            return ("postgres", "")
+    return ("sqlite", os.path.abspath(_db_path()))
+
+
+@contextmanager
+def _connection():
+    if _use_pg():
+        from database.db import _borrow_pg_connection, _return_pg_connection
+        raw = _borrow_pg_connection()
+        adapter = None
+        broken = False
+        try:
+            adapter = _PgConn(raw)
+            yield adapter
+            raw.commit()
+        except Exception:
+            try:
+                raw.rollback()
+            except Exception:
+                broken = True
+            raise
+        finally:
+            if adapter is not None:
+                try:
+                    adapter._cur.close()
+                except Exception:
+                    broken = True
+            _return_pg_connection(raw, broken=broken)
+        return
+    conn = sqlite3.connect(_db_path(), timeout=20)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 
 _TABLE_READY = {"done": False}
 _KV_CACHE_LOCK = threading.RLock()
@@ -47,7 +107,7 @@ def _cache_max_entries() -> int:
 def _cache_namespace_locked():
     """Reset automatically when tests switch SQLite files/backends."""
     global _KV_CACHE_NAMESPACE, _KV_CACHE
-    namespace = _active_cache_namespace()
+    namespace = _cache_namespace()
     if namespace != _KV_CACHE_NAMESPACE:
         _KV_CACHE_NAMESPACE = namespace
         _KV_CACHE = OrderedDict()

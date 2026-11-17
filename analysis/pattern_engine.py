@@ -459,51 +459,84 @@ _LIFECYCLE_STATE_OF_EVENT = {
     "BREAK_CLOSED": "BREAK_CLOSED", "REJECTION_FADE": "RETEST",
 }
 _LIFECYCLE_MAX_SPAN = 400        # expiration reason: excessive age (bars)
-_LIFECYCLE_QUIET_SCANS = 60      # expiration reason: no recent touch/scans
+_LIFECYCLE_TERMINAL = {"EXPIRED", "INVALIDATED", "FAILED"}
 
 
-def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int) -> str:
-    """§28 stable id: deterministic hash of kind + both fitted lines + span.
-    Same geometry → same id across rescans; a materially refitted line is a
-    DIFFERENT pattern (structural replacement), never a silent mutation."""
-    # r60 bug-D: identity now lives in the DEFINING PIVOTS, not the fit.
-    # The old slope/intercept hash re-minted the same visual pattern on every
-    # refit — each new candle slid the polyfit slightly, the id changed, and
-    # the engine «discovered» the identical pattern again (his ARB 09-29 case:
-    # T138451 FINAL WATCH → T490695 CONFIRMED ten minutes apart). Pivot prices
-    # (3 significant digits) + relative pivot spacings are invariant to window
-    # slide and micro-refits; a genuinely new/lost pivot is still a different
-    # pattern (structural replacement), never a silent mutation.
-    parts = [str(pattern), str(pattern_tf)]
+def pattern_id_for(pattern, pattern_tf: str, upper, lower, n: int,
+                  symbol: str = "UNKNOWN", market: str = "PERP",
+                  frame: Optional[pd.DataFrame] = None) -> str:
+    """Stable structure identity from symbol/market/TF/family and absolute pivots.
+
+    Sliding dataframe offsets and the current window length are deliberately
+    excluded. A pivot's absolute candle timestamp is its identity; if the
+    source frame cannot provide timestamps, refuse to mint a misleading ID.
+    """
+    import pandas as _pd
+    stamps = []
+    ts_col = next((c for c in ("timestamp", "ts", "open_time", "time")
+                   if frame is not None and c in frame.columns), None)
     for line in (upper, lower):
         if line is None:
-            parts.append("none")
             continue
-        pts = tuple(line.points or ())
-        if len(pts) < 2:
-            parts.append("%.8g|%.8g|%d" % (float(line.slope), float(line.intercept),
-                                           int(line.first_index)))
-            continue
-        sig, prev_idx = [], None
-        for p in pts:
-            idx = int(float(p.get("index", 0)))
-            gap = 0 if prev_idx is None else idx - prev_idx
-            prev_idx = idx
-            sig.append("%.3g~%d" % (float(p.get("price", 0.0)), gap))
-        parts.append("+".join(sig))
-    parts.append(str(int(n)))
-    digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
+        line_stamps = []
+        for point in tuple(getattr(line, "points", ()) or ()):
+            if not isinstance(point, dict):
+                continue
+            stamp = point.get("ts") or point.get("timestamp") or point.get("time")
+            if stamp is None and frame is not None and ts_col:
+                try:
+                    idx = int(point.get("index"))
+                    stamp = frame[ts_col].iloc[idx]
+                except Exception:
+                    stamp = None
+            if stamp is None and frame is not None:
+                try:
+                    idx = int(point.get("index"))
+                    label = frame.index[idx]
+                    if isinstance(label, (_pd.Timestamp,)):
+                        stamp = label
+                except Exception:
+                    stamp = None
+            if stamp is None:
+                continue
+            try:
+                stamp = _pd.Timestamp(stamp)
+                if stamp.tzinfo is None:
+                    stamp = stamp.tz_localize("UTC")
+                else:
+                    stamp = stamp.tz_convert("UTC")
+                line_stamps.append(stamp.isoformat())
+            except Exception:
+                continue
+        # Preserve edge ownership: upper and lower pivots are independently
+        # represented, then the complete timestamp set is canonicalized.
+        if line_stamps:
+            stamps.extend(line_stamps)
+    stamps = sorted(set(stamps))
+    if len(stamps) < 2:
+        return ""
+    parts = [
+        str(symbol or "UNKNOWN").strip().upper(),
+        str(market or "PERP").strip().upper(),
+        str(pattern_tf or "").strip().lower(),
+        str(pattern or "").strip().upper(),
+        *stamps,
+    ]
+    digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
     return "%s-%s" % (str(pattern).lower(), digest)
-
 
 def lifecycle_observe(pattern_id: str, state: str, reason: Optional[str] = None,
                       meta: Optional[Dict] = None) -> Dict:
     """Record a lifecycle transition (§28). Terminal records persist."""
+    changed = False
     with _LIFECYCLE_LOCK:
         rec = dict(_LIFECYCLE.get(pattern_id) or {})
         if not rec:
             rec = {"pattern_id": pattern_id, "state": "DETECTED",
                    "created_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        if str(rec.get("state") or "").upper() in _LIFECYCLE_TERMINAL:
+            return dict(rec)
+        changed = str(rec.get("state") or "") != str(state or "")
         rec.update({"state": state,
                     "last_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "last_scan": _LIFECYCLE_SCAN_SEQ["n"]})
@@ -514,13 +547,31 @@ def lifecycle_observe(pattern_id: str, state: str, reason: Optional[str] = None,
             m.update(meta)
             rec["meta"] = m
         _LIFECYCLE[pattern_id] = rec
-        return dict(rec)
+        result = dict(rec)
+    if changed:
+        try:
+            from database.bot_kv import set_json
+            set_json("pattern_lifecycle:" + str(pattern_id), result)
+        except Exception as exc:
+            print(f"pattern lifecycle persistence degraded: {exc}")
+    return result
 
 
 def lifecycle_get(pattern_id: str) -> Optional[Dict]:
     with _LIFECYCLE_LOCK:
         rec = _LIFECYCLE.get(pattern_id)
-        return dict(rec) if rec else None
+        if rec:
+            return dict(rec)
+    try:
+        from database.bot_kv import get_json
+        stored = get_json("pattern_lifecycle:" + str(pattern_id), None)
+        if isinstance(stored, dict):
+            with _LIFECYCLE_LOCK:
+                _LIFECYCLE.setdefault(pattern_id, dict(stored))
+            return dict(stored)
+    except Exception:
+        pass
+    return None
 
 
 def lifecycle_reset() -> None:
@@ -542,10 +593,13 @@ def _lifecycle_scan_tick() -> None:
             reason = None
             if int(meta.get("span") or 0) > _LIFECYCLE_MAX_SPAN:
                 reason = "excessive_age"
-            elif seq - int(rec.get("last_scan") or seq) > _LIFECYCLE_QUIET_SCANS:
-                reason = "no_recent_touch"
             if reason:
                 rec.update({"state": "EXPIRED", "reason": reason, "last_scan": seq})
+                try:
+                    from database.bot_kv import set_json
+                    set_json("pattern_lifecycle:" + str(_pid), dict(rec))
+                except Exception as exc:
+                    print(f"pattern lifecycle expiry persistence degraded: {exc}")
 
 
 def dedupe_events(events: List[Dict]) -> List[Dict]:
@@ -566,7 +620,8 @@ def dedupe_events(events: List[Dict]) -> List[Dict]:
 
 
 def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
-               pattern_tf: str, live_price: Optional[float] = None) -> List[Dict]:
+               pattern_tf: str, live_price: Optional[float] = None,
+               symbol: str = "UNKNOWN") -> List[Dict]:
     """Per-edge lifecycle events on a fitted pattern frame. All distances use
     the LIVE price; stale feeds are suppressed, never 'predicted'."""
     from analysis.viva_tlbreak import fit_validated_line, load_config, structure_score
@@ -604,7 +659,12 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     if not rules:
         return events
     # V3 §27/§28: stable identity for this pattern + expiration sweep tick
-    pid = pattern_id_for(pattern, pattern_tf, upper, lower, n)
+    pid = pattern_id_for(pattern, pattern_tf, upper, lower, n,
+                         symbol=symbol, market="PERP", frame=pattern_df)
+    if not pid:
+        # Absolute timestamps are mandatory for identity. A frame without them
+        # cannot safely mint a lifecycle key that might collide after a slide.
+        return events
     _lifecycle_scan_tick()
     atr_p = _atr(pattern_df)
     atr_t = _atr(trigger_df) or atr_p
@@ -1001,7 +1061,8 @@ def evaluate_prebreak(symbol: str, pattern_df: pd.DataFrame, trigger_df: pd.Data
     READY, or a re-approach after leaving the band, always speaks in time.
     """
     out: List[Dict] = []
-    for ev in choose_primary(scan_edges(pattern_df, trigger_df, pattern_tf, live_price=live_price)):
+    for ev in choose_primary(scan_edges(pattern_df, trigger_df, pattern_tf,
+                                        live_price=live_price, symbol=symbol)):
         if ev["state"] == STATE_BREAK:
             continue  # real breaks become candidates via the detector, not previews
         key = f"{symbol}|{pattern_tf}|{ev['pattern']}|{ev['state']}|{ev['side']}"
@@ -1275,8 +1336,11 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     # his AAVE/FET/ETC 09-29 complaint) is DEAD here: rejections belong to
     # TLBREAK's scalp lane and ALBROX's zone-rejection lane, where the TOHOM
     # illusion engine governs them.
+    _symbol = str(getattr(bundle, "symbol", "") or
+                  (getattr(bundle, "ticker", None) or {}).get("symbol") or "UNKNOWN")
     events = [e for e in scan_edges(pat, trig, structure_tf,
-                                    live_price=(live if live > 0 else None))
+                                    live_price=(live if live > 0 else None),
+                                    symbol=_symbol)
               if e["state"] == STATE_BREAK]
     # ── R65 TRADEABLE-BREAK (no-chase) GATE — the TECHCLASSIC «nothing ever
     # happens» root cause, measured on 121 real break events (2026-10-02):

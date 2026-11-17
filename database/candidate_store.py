@@ -329,16 +329,15 @@ def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -
 
 
 def _live_candidates_for_symbol_tf(candidate: SignalCandidate) -> List[SignalCandidate]:
-    now = iso_now()
     with _connection() as conn:
         rows = conn.execute(
             """
             SELECT payload FROM signal_candidates
             WHERE symbol=? AND trigger_tf=?
-              AND status IN ('EDUCATIONAL', 'APPROACHING') AND expires_at>?
+              AND status IN ('EDUCATIONAL', 'APPROACHING')
             ORDER BY created_at DESC
             """,
-            (candidate.symbol.upper(), _trigger_tf(candidate), now),
+            (candidate.symbol.upper(), _trigger_tf(candidate)),
         ).fetchall()
     return [SignalCandidate.from_json(row["payload"]) for row in rows]
 
@@ -671,18 +670,17 @@ def open_chains_for(symbol: str, setup_code: str, trigger_tf: str | None = None)
     EDUCATIONAL/APPROACHING — exactly the state that holds one of the three
     rotating licenses; confirmed/cancelled/expired rows release the slot.
     """
-    now = iso_now()
     with _connection() as conn:
         rows = conn.execute(
             """
             SELECT payload FROM signal_candidates
             WHERE symbol=? AND setup_code=?
               AND (? = '' OR trigger_tf=?)
-              AND status IN ('EDUCATIONAL', 'APPROACHING') AND expires_at>?
+              AND status IN ('EDUCATIONAL', 'APPROACHING')
             ORDER BY created_at DESC
             """,
             (symbol.upper(), setup_code.upper(), (trigger_tf or "").lower(),
-             (trigger_tf or "").lower(), now),
+             (trigger_tf or "").lower()),
         ).fetchall()
     return [SignalCandidate.from_json(row["payload"]) for row in rows]
 
@@ -760,7 +758,11 @@ def cleanup_candidates(retention_days: int = 7) -> int:
             """
             DELETE FROM signal_candidates
             WHERE (status='CONFIRMED' AND updated_at<?)
-               OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<?)
+               OR (
+                    status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED')
+                    AND updated_at<?
+                    AND COALESCE(telegram_purged_at,'')<>''
+               )
             """,
             (confirmed_cutoff, resolved_cutoff),
         )
