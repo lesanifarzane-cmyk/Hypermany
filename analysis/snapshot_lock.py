@@ -43,7 +43,7 @@ SNAPSHOT_KEYS = (
     "pattern_type", "viva_pattern", "tl_pattern", "pattern_bias",
     "pattern_direction", "pattern_id", "pattern_instance_id",
     "pattern_law_verdict", "pattern_law_reason",
-    "pattern_frame_bars", "pattern_frame_offset", "render_geometry_source",
+    "render_geometry_source",
     # R64.1 (his 10-03: «تکنوکلاسیک اسنپ‌شات نمیشه»): the TC/TLBREAK TRADE
     # lines are drawn from these metadata keys on every chart — they were
     # never snapshotted, so every update re-fitted them from the fresh scan
@@ -55,8 +55,9 @@ SNAPSHOT_KEYS = (
     # veto and by the live-edge core) freeze with the render. Before this the
     # chart stayed locked while the confirmation kept re-reading fresh edges.
     "pattern_geo", "break_line_geo",
-    # his law (10-07): the FRAME of the first alert is part of the snapshot —
-    # the confirmation must render on the same TF, never on a stepped view.
+    # The first-alert TF remains the immutable origin. A separate monotonic
+    # chart_view_tf_override may step upward only after the frozen tool escapes;
+    # it never changes the stored pattern or execution geometry.
     "chart_view_tf",
 )
 
@@ -68,7 +69,7 @@ _RENDER_GEOMETRY_KEYS = (
     "pattern_geo", "break_line_geo", "pattern_type", "viva_pattern",
     "tl_pattern", "pattern_bias", "pattern_direction", "pattern_id",
     "pattern_instance_id", "pattern_law_verdict", "pattern_law_reason",
-    "pattern_frame_bars", "pattern_frame_offset", "render_geometry_source",
+    "render_geometry_source",
     "chart_view_tf",
 )
 

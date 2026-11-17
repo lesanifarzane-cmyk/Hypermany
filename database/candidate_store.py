@@ -496,6 +496,7 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
             keep |= set(_snap63) | {
                 "render_geometry_source", "snapshot_locked", "pivot_pattern",
                 "alert_snapshot", "confirmed_snapshot", "tool_geometry_hash",
+                "chart_view_tf_override",
             }
         except Exception:
             pass
