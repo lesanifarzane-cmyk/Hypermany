@@ -530,6 +530,18 @@ def lifecycle_observe(pattern_id: str, state: str, reason: Optional[str] = None,
     changed = False
     with _LIFECYCLE_LOCK:
         rec = dict(_LIFECYCLE.get(pattern_id) or {})
+    if not rec:
+        try:
+            from database.bot_kv import get_json
+            persisted = get_json("pattern_lifecycle:" + str(pattern_id), None)
+            if isinstance(persisted, dict):
+                rec = dict(persisted)
+                with _LIFECYCLE_LOCK:
+                    _LIFECYCLE.setdefault(pattern_id, dict(rec))
+        except Exception:
+            rec = {}
+    with _LIFECYCLE_LOCK:
+        rec = dict(_LIFECYCLE.get(pattern_id) or rec or {})
         if not rec:
             rec = {"pattern_id": pattern_id, "state": "DETECTED",
                    "created_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

@@ -368,12 +368,12 @@ def _mtf_bias_fa(frames: Dict[str, pd.DataFrame]) -> List[str]:
     return out
 
 
-def spot_pattern_fingerprint(pattern: dict) -> str:
-    """Stable identity for one drawn Spot shape (not merely its family name).
+def spot_pattern_fingerprint(pattern: dict, symbol: str = "",
+                             market: str = "SPOT", pattern_tf: str = "") -> str:
+    """Stable, market/symbol/TF-scoped identity with a legacy suffix.
 
-    Pivot timestamps/prices survive sliding scan windows, so a genuinely new
-    structure of the same type can start a fresh chain without reusing the old
-    pattern's identity.
+    The final 16-character suffix is the prior timestamp/price fingerprint,
+    allowing old retired-position IDs to remain recognizable during rollout.
     """
     try:
         p = pattern if isinstance(pattern, dict) else {}
@@ -404,7 +404,13 @@ def spot_pattern_fingerprint(pattern: dict) -> str:
                               "shape": str(p.get("shape") or "single").lower(),
                               "lines": sorted(lines, key=lambda x: x[0])},
                              sort_keys=True, separators=(",", ":"), default=str)
-        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+        legacy = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+        _symbol = str(symbol or "").strip().upper()
+        _market = str(market or "SPOT").strip().upper()
+        _tf = str(pattern_tf or "").strip().lower()
+        if _symbol and _tf:
+            return f"{_symbol}-{_market}-{_tf}-{legacy}"
+        return legacy
     except Exception:
         return ""
 
@@ -415,7 +421,11 @@ def spot_pattern_is_retired(symbol: str, tf: str, fingerprint: str) -> bool:
         from database.bot_kv import get_json as _g
         key = f"{str(symbol or '').upper()}|{str(tf or '').upper()}"
         state = (_g("spot_retired_patterns", {}) or {}).get(key) or {}
-        return bool(fingerprint and fingerprint in (state.get("fingerprints") or []))
+        retired = [str(x) for x in (state.get("fingerprints") or [])]
+        return bool(fingerprint and (
+            fingerprint in retired
+            or any(fingerprint.endswith("-" + old) for old in retired if old)
+        ))
     except Exception:
         return False
 
@@ -564,7 +574,7 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                     "break_close": close,
                     "bars_since_break": _bsb,
                     "pattern_commands": [pat],
-                    "spot_pattern_id": spot_pattern_fingerprint(pat),
+                    "spot_pattern_id": spot_pattern_fingerprint(pat, symbol=symbol, pattern_tf=tf),
                     "atr": float(atr),
                     "mtf_fa": _mtf_bias_fa(frames),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1059,7 +1069,8 @@ def build_spot_candidate(item: dict):
         "atr": float(item.get("atr") or 0.0),
         "pattern_type": str(item.get("pattern") or ""),
         "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
-            (item.get("pattern_commands") or [{}])[0])),
+            (item.get("pattern_commands") or [{}])[0],
+            symbol=str(item.get("symbol") or ""), pattern_tf=tf)),
         "spot_horizon": str(item.get("horizon") or ""),
         "pattern_state_label": str(item.get("label") or ""),
         "pattern_rule_fa": str(item.get("rule_fa") or ""),
@@ -1204,7 +1215,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
                     "confirm_bar_ts": str(_hit["bar_ts"]),
                     "long_frame_confirm": True,
                     "pattern_commands": [pat],
-                    "spot_pattern_id": spot_pattern_fingerprint(pat),
+                    "spot_pattern_id": spot_pattern_fingerprint(pat, symbol=symbol, pattern_tf=tf),
                     "atr": float(atr),
                     "mtf_fa": _mtf_bias_fa(frames),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1424,7 +1435,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     vol_ratio = (float(d["volume"].iloc[-1]) / _v20) if _v20 > 0 else 0.0
                 except Exception:
                     vol_ratio = 0.0
-                _spot_pid = spot_pattern_fingerprint(pat)
+                _spot_pid = spot_pattern_fingerprint(pat, symbol=symbol, pattern_tf=tf)
                 if spot_pattern_is_retired(symbol, tf, _spot_pid):
                     continue
                 sig = (_spot_sig(symbol, tf, kind, hit.get("side"),
@@ -1748,7 +1759,8 @@ def build_spot_alert_candidate(item: dict):
         "spot_alert_side": str(item.get("side") or ""),
         "atr": atr, "pattern_type": kind,
         "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
-            (item.get("pattern_commands") or [{}])[0])),
+            (item.get("pattern_commands") or [{}])[0],
+            symbol=str(item.get("symbol") or ""), pattern_tf=tf)),
         "pattern_state_label": str(item.get("pattern_fa") or ""),
         "pattern_rule_fa": str(item.get("rule_fa") or ""),
         "render_patterns": list(item.get("pattern_commands") or []),
