@@ -842,7 +842,7 @@ def purge_unconfirmed_candidate_package(
 
 
 def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
-    """One bounded retention batch; each candidate payload is fetched once."""
+    """One bounded retention batch; receipt is recorded only after success."""
     from database.candidate_store import (
         get_telegram_cleanup_candidates, mark_candidate_telegram_purged,
     )
@@ -853,27 +853,14 @@ def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
     for candidate in rows:
         result = purge_unconfirmed_candidate_package(candidate, return_details=True)
         out["messages"] += int(result.get("deleted") or 0)
-        terminal_attempt = False
-        try:
-            made = datetime.fromisoformat(
-                str(candidate.created_at or "").replace("Z", "+00:00"))
-            if made.tzinfo is None:
-                made = made.replace(tzinfo=timezone.utc)
-            # Stop retrying just before Telegram's 48-hour hard wall.  This
-            # allows up to ~44 half-hour retries for transient failures while
-            # bounding egress when permissions make deletion impossible.
-            terminal_attempt = (
-                datetime.now(timezone.utc) - made.astimezone(timezone.utc)
-            ).total_seconds() >= 46 * 3600
-        except Exception:
-            terminal_attempt = False
-        if int(result.get("failed") or 0) == 0 or terminal_attempt:
+        # Failed deletes are never converted into a receipt by elapsed time.
+        # Keep the row eligible for retry; DB cleanup requires verified receipt.
+        if int(result.get("failed") or 0) == 0:
             if mark_candidate_telegram_purged(str(candidate.signal_id)):
                 out["candidates"] += 1
         else:
             out["retry"] += 1
     return out
-
 
 def purge_candidate_alert_posts(candidate: SignalCandidate) -> int:
     """Delete only this candidate's alert-channel package, never Pro/results."""
@@ -3243,6 +3230,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         return None
     _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
     candidate = _final_stop_guard(candidate)
+    try:
+        if isinstance((candidate.metadata or {}).get("confirmed_snapshot"), dict):
+            from analysis.quality_engine import apply_confirmed_snapshot as _apply_tool_snapshot
+            _apply_tool_snapshot(candidate)
+    except Exception as _tool_snapshot_exc:
+        print(f"Long/Short tool snapshot restore skipped: {_tool_snapshot_exc}")
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
     # the later safety net (and the window refit) may write detected patterns
     # into the metadata mid-render; "the alert's own edges" must mean only what
@@ -10011,6 +10004,7 @@ def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
         or _event_ts(getattr(candidate, "created_at", ""))
     if entry is None:
         return 0
+    width_bars = max(1, int(md.get("tool_width_bars") or TOOL_FORWARD_BARS))
     right = _event_ts(md.get("tool_right_ts"))
     if right is None:
         try:
@@ -10019,14 +10013,14 @@ def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
                                       TF_MINUTES.get("15m")) or 15)
         except Exception:
             _m = 15.0
-        right = entry + pd.Timedelta(minutes=_m * TOOL_FORWARD_BARS)
+        right = entry + pd.Timedelta(minutes=_m * width_bars)
     if frame is None or getattr(frame, "empty", True):
         # no tape to measure: fall back to the clock alone (never stalls)
         if now is None:
             return 0
-        _m = max((right - entry).total_seconds() / 60.0 / TOOL_FORWARD_BARS, 1e-9)
+        _m = max((right - entry).total_seconds() / 60.0 / width_bars, 1e-9)
         bars = int(((now - entry).total_seconds() / 60.0) // _m)
-        return max(0, bars - TOOL_FORWARD_BARS)
+        return max(0, bars - width_bars)
     _tol = 0.0005 * max(abs(band_hi), abs(band_lo), 1e-9)
     out = 0
     for _, row in frame.iterrows():
@@ -10053,8 +10047,9 @@ def _pick_view_tf(candidate: SignalCandidate, now: Optional[pd.Timestamp] = None
     if not ladder:
         return base
     md = candidate.metadata or {}
-    created = _event_ts(md.get("tool_anchor_ts")) \
+    created = _event_ts(md.get("tool_entry_ts")) \
         or _event_ts(getattr(candidate, "confirmed_at", "")) \
+        or _event_ts(md.get("tool_anchor_ts")) \
         or _event_ts(getattr(candidate, "created_at", ""))
     if created is None:
         return ladder[0]

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 from typing import List, Optional, Tuple
 
 import pandas as pd
@@ -423,10 +425,37 @@ def pattern_bias_of(kind: str) -> str:
 
 CONFIRMED_SNAPSHOT_KEYS = (
     "pattern_band", "render_patterns", "render_zones", "tl_a_ts", "tl_a_price",
-    "tl_b_ts", "tl_b_price", "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "pattern_type",
+    "tl_b_ts", "tl_b_price", "tool_entry_ts", "tool_anchor_ts", "tool_right_ts",
+    "tool_width_bars", "chart_view_tf", "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
 )
+
+
+def _tool_geometry_payload(candidate) -> dict:
+    """Canonical immutable Long/Short tool geometry, in price + time space."""
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    ladder = md.get("target_ladder") or {}
+    return {
+        "entry": float(getattr(candidate, "planned_entry", 0) or 0.0),
+        "sl": float(getattr(candidate, "sl", 0) or 0.0),
+        "tp1": float(getattr(candidate, "tp1", 0) or 0.0),
+        "tp2": float(getattr(candidate, "tp2", 0) or 0.0),
+        "targets": [float(x) for x in (ladder.get("targets") or [])],
+        "weights": [float(x) for x in (ladder.get("weights") or [])],
+        "direction": str(getattr(candidate, "direction", "") or ""),
+        "trigger_timeframe": str(getattr(candidate, "trigger_timeframe", "") or ""),
+        "chart_view_tf": str(md.get("chart_view_tf") or getattr(candidate, "trigger_timeframe", "") or ""),
+        "tool_entry_ts": str(md.get("tool_entry_ts") or ""),
+        "tool_anchor_ts": str(md.get("tool_anchor_ts") or ""),
+        "tool_right_ts": str(md.get("tool_right_ts") or ""),
+        "tool_width_bars": int(md.get("tool_width_bars") or 42),
+    }
+
+
+def _tool_geometry_digest(payload: dict) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def freeze_confirmed_snapshot(candidate) -> dict:
@@ -443,6 +472,24 @@ def freeze_confirmed_snapshot(candidate) -> dict:
     if isinstance(md.get("confirmed_snapshot"), dict):
         return md["confirmed_snapshot"]
     ladder = dict(md.get("target_ladder") or {})
+    try:
+        md["tool_width_bars"] = int(md.get("tool_width_bars") or 42)
+        _entry_ts = (md.get("tool_entry_ts") or getattr(candidate, "confirmed_at", "")
+                     or md.get("tool_anchor_ts") or "")
+        if _entry_ts and not md.get("tool_entry_ts"):
+            md["tool_entry_ts"] = str(_entry_ts)
+        if _entry_ts and not md.get("tool_anchor_ts"):
+            md["tool_anchor_ts"] = str(_entry_ts)
+        if _entry_ts and not md.get("tool_right_ts"):
+            from analysis.candle_counts import tf_seconds as _tf_seconds
+            _tf = str(getattr(candidate, "trigger_timeframe", "") or "15m").lower()
+            _right = pd.Timestamp(_entry_ts) + pd.Timedelta(
+                seconds=_tf_seconds(_tf) * int(md["tool_width_bars"]))
+            md["tool_right_ts"] = _right.isoformat()
+        if not md.get("chart_view_tf"):
+            md["chart_view_tf"] = str(getattr(candidate, "trigger_timeframe", "") or "")
+    except Exception:
+        pass
     snap = {
         "entry": float(getattr(candidate, "planned_entry", 0) or 0.0),
         "sl": float(getattr(candidate, "sl", 0) or 0.0),
@@ -459,6 +506,9 @@ def freeze_confirmed_snapshot(candidate) -> dict:
     for key in CONFIRMED_SNAPSHOT_KEYS:
         if key in md:
             snap[key] = md[key]
+    snap["tool_geometry"] = _tool_geometry_payload(candidate)
+    snap["tool_geometry_hash"] = _tool_geometry_digest(snap["tool_geometry"])
+    md["tool_geometry_hash"] = snap["tool_geometry_hash"]
     md["confirmed_snapshot"] = snap
     md["confirmed_snapshot_fa"] = (
         "اسنپ‌شات تأیید قفل شد: ورود، استاپ، نردبان هدف و خطوط همان لحظهٔ تأیید "
@@ -535,6 +585,11 @@ def apply_confirmed_snapshot(candidate) -> bool:
         for key in CONFIRMED_SNAPSHOT_KEYS:
             if key in snap:
                 md[key] = snap[key]
+        if isinstance(snap.get("tool_geometry"), dict):
+            md["tool_geometry_hash"] = str(snap.get("tool_geometry_hash") or "")
+            _actual_hash = _tool_geometry_digest(_tool_geometry_payload(candidate))
+            if md["tool_geometry_hash"] and _actual_hash != md["tool_geometry_hash"]:
+                print(f"Long/Short tool hash mismatch for {getattr(candidate, 'signal_id', '?')}; frozen values reapplied")
         md["snapshot_reapplied_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         return True
     except Exception:

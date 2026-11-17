@@ -38,7 +38,7 @@ from typing import Any, Dict
 SNAPSHOT_KEYS = (
     "render_patterns", "render_zones", "render_htf_pattern", "pattern_band",
     "base_watch", "base_gate", "render_line_watch", "tool_anchor_ts",
-    "tool_entry_ts", "tool_right_ts",
+    "tool_entry_ts", "tool_right_ts", "tool_width_bars", "tool_geometry_hash",
     "htf_zones", "render_patterns_trade",
     # R64.1 (his 10-03: «تکنوکلاسیک اسنپ‌شات نمیشه»): the TC/TLBREAK TRADE
     # lines are drawn from these metadata keys on every chart — they were
