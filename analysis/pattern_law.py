@@ -479,13 +479,11 @@ def _why(meta: Dict, text: str) -> None:
 
 
 def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
-    """The 13-pattern law. Returns the slug; `meta['why']` records every gate.
+    """The approved 8-family geometry law plus standalone trendlines.
 
-    Order matters and is fixed: flags/pennants (pole-gated) → box/rectangle →
-    converging (wedges/triangles) → parallel (channels) → broadening → single.
-    Every family gate reads the SAME numbers from pair_metrics, so the render,
-    the spot engine and the setup engines can no longer disagree about one
-    structure.
+    Rectangular flags resolve through RECTANGLE; pennants and generic unnamed
+    triangles are excluded. Geometry and evidence are shared by the render and
+    Spot lane, so no downstream caller invents a new family.
     """
     meta = meta if meta is not None else {}
     if not m.get("ok"):
@@ -513,44 +511,29 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
                  "touches_u": m.get("touches_u"), "touches_l": m.get("touches_l"),
                  "entry_side": m.get("entry_side"), "apex": apx})
 
-    # ① FLAG / PENNANT — a flag is a SHORT, TIGHT pause after a genuine
-    # DISPLACEMENT pole, and the pause must lean AGAINST the pole.
-    #
-    # Viva 10-19 («پرچم کانال می‌کشه می‌گه فلگ»): the old gate accepted any
-    # window up to 27 bars whose drifts were merely < +2%, with NO direction
-    # test and NO displacement test — so an ordinary ascending channel that
-    # happened to follow a 3% rise was published as a bull flag. Brooks: a
-    # consolidation that keeps rising WITH the trend is a channel, not a flag;
-    # the flag's pause must slope back against the impulse (or be dead flat).
-    # Three hard conditions now, all recorded in `why`:
-    #   a) the pause is brief  — span <= min(24, max(10, 10% of the window))
-    #   b) the pause is tight  — height <= 35% of the pole
-    #   c) the pause leans    — bull flag needs rl<0 or a dead-flat box;
-    #                           bear flag needs ru>0 or a dead-flat box
+    # ① FLAGS / PENNANTS ARE NOT ACTIVE FAMILIES (authoritative 8+3 inventory).
+    # Rectangular flag consolidations remain eligible ONLY through the same
+    # independently-tested RECTANGLE rule as every other horizontal range.
+    # A converging continuation pennant is excluded; other flag-like pauses
+    # must be classified by their actual channel/triangle geometry below.
     pole = float(m.get("pole_rel") or 0.0)
     pole_atr = float(m.get("pole_atr") or 0.0)
     pole_min = max(0.03, 1.2 * height_rel)
-    # a pause longer than 24 bars is a consolidation/channel on every TF
-    flag_span_max = 24
-    if abs(pole) >= pole_min and span <= flag_span_max:
+    if abs(pole) >= pole_min and span <= 24:
         short_enough = height_rel <= max(0.02, 0.35 * abs(pole))
-        # the pole must be an actual leg, not a slow grind: its net move has
-        # to exceed the average bar range it travelled over.
         displaced = pole_atr >= 1.0
         dead_flat = flat_u and flat_l
+        if short_enough and displaced and dead_flat:
+            if int(m.get("touches_u") or 0) >= 2 and int(m.get("touches_l") or 0) >= 2:
+                _why(meta, "rectangular flag: impulse context, but valid 2+2 horizontal rectangle geometry")
+                return "RECTANGLE"
+            _why(meta, "rectangular flag lacks independent 2+2 boundary contacts")
+            return "NONE"
+        if short_enough and displaced and float(m.get("conv_rel") or conv) <= 0.95:
+            _why(meta, "converging pennant excluded from the approved pattern inventory")
+            return "NONE"
         if short_enough and displaced:
-            if pole > 0 and (rl < 0 or dead_flat):
-                _why(meta, f"flag: pole {pole:+.2%} up (disp {pole_atr:.1f}), "
-                           f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BULL" if conv <= 0.95 else "FLAG_BULL"
-            if pole < 0 and (ru > 0 or dead_flat):
-                _why(meta, f"flag: pole {pole:+.2%} down (disp {pole_atr:.1f}), "
-                           f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BEAR" if conv <= 0.95 else "FLAG_BEAR"
-            _why(meta, f"pole {pole:+.2%} but the pause runs WITH the trend "
-                       f"(ru {ru:+.2%}, rl {rl:+.2%}) -> channel, not a flag")
-        elif not displaced:
-            _why(meta, f"pole {pole:+.2%} is a grind (disp {pole_atr:.1f}) -> not a flag")
+            _why(meta, "flag-like impulse pause is classified only by its underlying channel/triangle geometry")
 
     # ② BOX / RECTANGLE — both edges horizontal, SAME drift direction (a flat
     # top with a drifting bottom is not a box), and both tested twice
@@ -672,7 +655,10 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             except Exception:
                 pass
             if speed >= 0.62 and band_ok:
-                _why(meta, f"parallel: speed ratio {speed:.2f}, band steady")
+                if int(m.get("touches_u") or 0) < 3 or int(m.get("touches_l") or 0) < 3:
+                    _why(meta, "channel rejected: each independent boundary requires at least 3 confirmed touches")
+                    return "NONE"
+                _why(meta, f"parallel: speed ratio {speed:.2f}, band steady, 3+ touches each")
                 return "CHANNEL_ASCENDING" if ru > 0 else "CHANNEL_DESCENDING"
             meta["speed_ratio"] = round(speed, 3)
             _why(meta, f"same sign but speed ratio {speed:.2f} / band {band_ok}")
@@ -688,11 +674,14 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
     # channel direction.
     if flat_u and flat_l and abs(ru) <= 0.004 and abs(rl) <= 0.004 \
             and (ru > 0) == (rl > 0):
-        _why(meta, "two truly horizontal edges -> flat band")
-        return "CHANNEL_FLAT"
+        if int(m.get("touches_u") or 0) >= 3 and int(m.get("touches_l") or 0) >= 3:
+            _why(meta, "flat channel: 3+ independent touches on each boundary")
+            return "CHANNEL_FLAT"
+        _why(meta, "flat channel rejected: each boundary needs 3 confirmed touches")
+        return "NONE"
     if ru != 0 or rl != 0:
-        _why(meta, "no family matched -> generic TRIANGLE bucket")
-        return "TRIANGLE"
+        _why(meta, "no approved family matched the validated boundary geometry")
+        return "NONE"
     _why(meta, "no family matched -> NONE")
     return "NONE"
 
