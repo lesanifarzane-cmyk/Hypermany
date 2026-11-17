@@ -458,7 +458,6 @@ _LIFECYCLE_STATE_OF_EVENT = {
     "EDGE_NEAR": "EDGE_NEAR", "BREAK_READY": "BREAK_READY",
     "BREAK_CLOSED": "BREAK_CLOSED", "REJECTION_FADE": "RETEST",
 }
-_LIFECYCLE_MAX_SPAN = 400        # expiration reason: excessive age (bars)
 _LIFECYCLE_TERMINAL = {"EXPIRED", "INVALIDATED", "FAILED"}
 
 
@@ -581,25 +580,10 @@ def lifecycle_reset() -> None:
 
 
 def _lifecycle_scan_tick() -> None:
-    """§28 expiration sweep — excessive age / no recent touch. Expiration is
-    EMITTED (state EXPIRED + reason); the record is never deleted."""
+    """Advance the scanner sequence only. Age or scan silence never expires
+    a valid structure; terminal transitions require explicit market evidence."""
     with _LIFECYCLE_LOCK:
         _LIFECYCLE_SCAN_SEQ["n"] += 1
-        seq = _LIFECYCLE_SCAN_SEQ["n"]
-        for _pid, rec in list(_LIFECYCLE.items()):
-            if rec.get("state") in ("EXPIRED", "INVALIDATED", "FAILED"):
-                continue
-            meta = rec.get("meta") or {}
-            reason = None
-            if int(meta.get("span") or 0) > _LIFECYCLE_MAX_SPAN:
-                reason = "excessive_age"
-            if reason:
-                rec.update({"state": "EXPIRED", "reason": reason, "last_scan": seq})
-                try:
-                    from database.bot_kv import set_json
-                    set_json("pattern_lifecycle:" + str(_pid), dict(rec))
-                except Exception as exc:
-                    print(f"pattern lifecycle expiry persistence degraded: {exc}")
 
 
 def dedupe_events(events: List[Dict]) -> List[Dict]:
