@@ -7783,24 +7783,48 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
             if _sep_mid:
                 candidate.metadata["education_separator_message_id"] = int(_sep_mid)
             candidate.metadata["education_separator_attempted"] = True
-        chart = generate_chart(chart_df, candidate, confirmed=False) if chart_df is not None else None
-        # r49 (Viva 09-27 05:43, «کپشن چارت پینوال رو برداری مثل بقیه بشه —
-        # همه شبیه هم باشن»): ONE uniform caption for EVERY alert chart; the pin
-        # zone/polarity/rules live in the message text, never on the photo.
-        caption = (
-            f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
-            f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
-        )
-        if chart:
-            _store_alert_message_id(candidate, "education_chart_message_id",
-                                    send_photo(chart, caption, target))
-        mid = send_message(build_educational_message(candidate), target)
-        if not mid:  # Viva 09-17: the DETAILED alert must never silent-die
-            print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
+        _existing_photo = int(candidate.metadata.get("education_chart_message_id") or 0)
+        _text_pending = bool(candidate.metadata.get("education_text_pending"))
+        if _existing_photo and _text_pending:
+            # Recovery path: the chart was delivered but Telegram rejected
+            # both text attempts. Reply to that exact photo; never upload a
+            # duplicate chart or leave the text detached from its image.
+            mid = send_message(build_educational_message(candidate), target,
+                               reply_to_message_id=_existing_photo)
+            if not mid:
+                print(f"DETAILED alert retry pending {candidate.signal_id}: photo={_existing_photo}")
+                return False
+            candidate.metadata.pop("education_text_pending", None)
+            _store_alert_message_id(candidate, "education_message_id", mid)
+        else:
+            chart = generate_chart(chart_df, candidate, confirmed=False) if chart_df is not None else None
+            if not chart:
+                print(f"DETAILED alert held: chart unavailable for {candidate.signal_id}")
+                return False
+            # r49 (Viva 09-27 05:43): preserve the approved uniform chart caption.
+            caption = (
+                f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
+                f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
+            )
+            _photo_mid = int(send_photo(chart, caption, target) or 0)
+            if not _photo_mid:
+                print(f"DETAILED alert held: Telegram chart upload failed for {candidate.signal_id}")
+                return False
+            _store_alert_message_id(candidate, "education_chart_message_id", _photo_mid)
             mid = send_message(build_educational_message(candidate), target)
             if not mid:
-                print(f"DETAILED alert post FAILED twice {candidate.signal_id}")
-        _store_alert_message_id(candidate, "education_message_id", mid)
+                print(f"DETAILED alert post failed {candidate.signal_id}; retrying once")
+                mid = send_message(build_educational_message(candidate), target)
+            if not mid:
+                candidate.metadata["education_text_pending"] = True
+                try:
+                    from database.candidate_store import update_candidate as _persist_pending
+                    _persist_pending(candidate)
+                except Exception as _persist_exc:
+                    print(f"DETAILED alert pending-state persist warning {candidate.signal_id}: {_persist_exc}")
+                print(f"DETAILED alert text pending for delivered photo {candidate.signal_id}/{_photo_mid}")
+                return False
+            _store_alert_message_id(candidate, "education_message_id", mid)
     # Viva 2026-09-11 (final doctrine, verbatim): the main channel receives
     # ONLY the final alert (and later the Confirmed which replaces it) — the
     # education phase must never put a text-only watch post there («عالمه
