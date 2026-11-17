@@ -3354,14 +3354,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # charts. Lower TFs keep the denser view used for entries.
         _chart_tf = str((candidate.metadata or {}).get("chart_view_tf")
                         or getattr(candidate, "trigger_timeframe", "15m") or "15m").lower()
-        # r52 (Viva 09-28, his EXACT CryptoCove candle dictation — «خودم بهت
-        # میگم چند تا کندل»): 4h/8h → 140–200, 12h/1d → 170–250, 3d → 250–350,
-        # 1w → 170–250 (mid-points below; frames with less history render
-        # whatever exists). The window is a HARD CAP now: the r37 widen is
-        # RETIRED — deep stored anchors older than the window are handled by
-        # the r51 per-TF re-fit, and «نقطهٔ شروع زوم» must always show the
-        # CryptoCove density, never a month of needle candles.
-        _lookback = _CHART_CANDLE_COUNTS.get(_chart_tf, 300)
+        # Historical render-count maps are fetch-depth hints only. The
+        # visible frame is selected from the pattern's absolute anchors with
+        # a 90-bar floor and no fixed candle-count ceiling.
+        # Structural window floor only; the setup's own anchors widen it.
+        _lookback = 90
         # ── R99q14 SETUP-CHART CANDLE LAW (Viva 10-15, verbatim: «ستاپ‌ها هم از
         # ۱۲۰ به بالا باید باشه بر اساس انتخاب پترن در زوم درست … چارت‌ها اکثرا
         # نه هندسه دارن نه اینکه زوم درستی دارن»): a SETUP chart's window is the

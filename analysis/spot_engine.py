@@ -770,12 +770,11 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         return out
     pat_df = frames.get(want_tf)
     sub_df = frames.get(sub_tf)
-    if pat_df is None or sub_df is None or len(pat_df) < 45 or len(sub_df) < 25:
+    if pat_df is None or sub_df is None or len(pat_df) < 90 or len(sub_df) < 25:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(
-        _spot_count(want_tf)).reset_index(drop=True)
+    d = _sane_ohlcv(pat_df.reset_index(drop=True)).reset_index(drop=True)
     atr = _atr(d)
-    if atr <= 0 or len(d) < 45:
+    if atr <= 0 or len(d) < 90:
         return out
     sub, bar_min = _spot_sub_frame(sub_df)
     # the last closed sub candle must belong to NOW (≤2.5 of its own bars)
@@ -895,15 +894,15 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         return out
     pat_df = frames.get(want_tf)
     sub_df = frames.get(sub_tf)
-    if pat_df is None or sub_df is None or len(pat_df) < 45 or len(sub_df) < 20:
+    if pat_df is None or sub_df is None or len(pat_df) < 90 or len(sub_df) < 20:
         return out
     try:
         from analysis.confirm_r62 import valid_break_candle, frame_minutes
     except Exception:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(_spot_count(want_tf)).reset_index(drop=True)
+    d = _sane_ohlcv(pat_df.reset_index(drop=True)).reset_index(drop=True)
     atr = _atr(d)
-    if atr <= 0 or len(d) < 45:
+    if atr <= 0 or len(d) < 90:
         return out
     sub = _sane_ohlcv(sub_df.reset_index(drop=True)).reset_index(drop=True)
     # the sub-candle must be FRESH (closed within ~2 of its own bars) — a
@@ -1154,12 +1153,12 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
     for tf in SPOT_LONG_TFS:
         d = _get(tf)
         cf = _get(SPOT_CONFIRM_TF.get(tf, "1d"))
-        if d is None or cf is None or len(d) < 45 or len(cf) < 20:
+        if d is None or cf is None or len(d) < 90 or len(cf) < 20:
             continue
         if not _confirm_fresh(cf):
             continue
         try:
-            d = _sane_ohlcv(d.reset_index(drop=True)).tail(_spot_count(tf)).reset_index(drop=True)
+            d = _sane_ohlcv(d.reset_index(drop=True)).reset_index(drop=True)
             atr = _atr(d)
             if atr <= 0:
                 continue
