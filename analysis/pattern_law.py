@@ -356,7 +356,7 @@ def _edge_slope_statistics(line, df=None) -> Optional[Dict]:
                         ts_map[key] = i
         except Exception:
             ts_map = {}
-    xs, residuals = [], []
+    xs, ys = [], []
     for point in points:
         if not isinstance(point, dict):
             continue
@@ -368,20 +368,22 @@ def _edge_slope_statistics(line, df=None) -> Optional[Dict]:
         try:
             x = float(x)
             price = float(price)
-            predicted = float(_price_at(line, x))
-            if price <= 0 or predicted <= 0 or not math.isfinite(predicted):
+            if price <= 0:
                 continue
             xs.append(x)
-            residuals.append(math.log(price) - math.log(predicted))
+            ys.append(math.log(price))
         except Exception:
             continue
     if len(xs) < 3 or len(set(xs)) < 3:
         return None
-    slope = float(getattr(line, "slope", 0.0) or 0.0)
     mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
     sxx = sum((x - mean_x) ** 2 for x in xs)
     if sxx <= 0:
         return None
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / sxx
+    intercept = mean_y - slope * mean_x
+    residuals = [y - (slope * x + intercept) for x, y in zip(xs, ys)]
     sse = sum(r * r for r in residuals)
     se = math.sqrt(max(0.0, sse / (len(xs) - 2) / sxx))
     if se <= 1e-12:
