@@ -610,7 +610,7 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
         # wick (liquidation spike) anchors on the body, reasonable wicks stay
         # wicks; the winner is scored by touches² (majors win).
         cfg = _dc.replace(load_config(), pivot_left=3, pivot_right=3,
-                          min_touches=3  # Viva law: >=3 independent touches (was 2), touch_tolerance_atr=0.20,
+                          min_touches=3,  # Viva law: >=3 independent touches (was 2), touch_tolerance_atr=0.20,
                           max_fit_residual_atr=0.45, require_alive=True,
                           wick_policy="hybrid")
         # R16 phase 3: fit in the space the chart is drawn in. A linear chart
