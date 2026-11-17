@@ -622,8 +622,18 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
         displaced = pole_atr >= 1.0
         dead_flat = flat_u and flat_l
         if short_enough and displaced and dead_flat:
-            if int(m.get("touches_u") or 0) >= 2 and int(m.get("touches_l") or 0) >= 2:
-                _why(meta, "rectangular flag: impulse context, but valid 2+2 horizontal rectangle geometry")
+            _tu_flag = int(m.get("touches_u") or 0)
+            _tl_flag = int(m.get("touches_l") or 0)
+            if (_tu_flag >= 3 and _tl_flag >= 3
+                    and "horizontal_z_u" in m and "horizontal_z_l" in m):
+                if (float(m.get("horizontal_z_u") or 0.0) <= 1.96
+                        and float(m.get("horizontal_z_l") or 0.0) <= 1.96):
+                    _why(meta, "rectangular flag: 95% horizontal test passed, 3+ touches each -> RECTANGLE")
+                    return "RECTANGLE"
+                _why(meta, "rectangular flag rejected: one or both boundaries are statistically sloped")
+                return "NONE"
+            if _tu_flag >= 2 and _tl_flag >= 2:
+                _why(meta, "rectangular flag: provisional 2+2 horizontal rectangle baseline")
                 return "RECTANGLE"
             _why(meta, "rectangular flag lacks independent 2+2 boundary contacts")
             return "NONE"

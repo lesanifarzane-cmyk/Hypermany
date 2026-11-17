@@ -38,3 +38,9 @@ def test_channel_requires_three_independent_touches_on_each_edge():
 def test_valid_parallel_channel_with_three_touches_each_survives():
     m = _metrics(rel_u=0.02, rel_l=0.018, touches_u=3, touches_l=3)
     assert classify_pair(m, {}) == "CHANNEL_ASCENDING"
+
+
+def test_three_touch_rectangular_flag_rejects_statistically_sloped_edge():
+    m = _metrics(touches_u=3, touches_l=3, pole_rel=0.10, pole_atr=2.0,
+                 horizontal_z_u=3.0, horizontal_z_l=0.5)
+    assert classify_pair(m, {}) == "NONE"
