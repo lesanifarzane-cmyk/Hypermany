@@ -1,0 +1,173 @@
+diff --git a/analysis/engine_spot.py b/analysis/engine_spot.py
+index cbe49a3..3c7ab97 100644
+--- a/analysis/engine_spot.py
++++ b/analysis/engine_spot.py
+@@ -20,7 +20,9 @@ SPOT_TFS = ["4h", "8h", "12h", "1d", "3d", "1w"]
+ # فقط از داخل همین پنجره (که همان چیزی است که روی چارت دیده می‌شود) می‌آیند.
+ # offset داخلی fit_patterns ایندکس جهانی را حفظ می‌کند؛ چارت و انجین هم‌تراز
+ # می‌مانند و مولتی‌تایم‌فریم فقط «تحلیلی» می‌شود، نه یک خط از ماه‌ها قبل.
+-SPOT_LOOKBACK = {"4h": 150, "8h": 120, "12h": 100, "1d": 80, "3d": 60, "1w": 50}
++# OPEN CEILING LAW (2026-11-17, Viva: کف ۹۰، سقف آزاد بر مبنای بهترین پترن نزدیک به قیمت):
++# هیچ سقف ثابت per-timeframe مجاز نیست. SPOT_LOOKBACK حذف شد — lookback از طول ساختار + ۹۰ کف + context 20/10 محاسبه می‌شود.
++SPOT_LOOKBACK = None  # retired — use structure-driven window
+ 
+ _FA = {"CHANNEL_FLAT": "کانال افقی", "BROADENING": "گوهٔ پهن‌شونده",
+        "BROADENING_WEDGE_ASC": "کانال پهن‌شوندهٔ صعودی",
+@@ -134,7 +136,7 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
+     if tf not in SPOT_TFS:
+         raise ValueError(f"TF اسپات نامعتبر: {tf} — مجاز: {SPOT_TFS}")
+     if lookback is None:
+-        lookback = SPOT_LOOKBACK.get(tf)
++        lookback = None  # open ceiling: full frame to viva_geometry
+     res = best_pattern(df, tf, lookback)
+     if res is None:
+         return None
+diff --git a/analysis/render_kit.py b/analysis/render_kit.py
+index 171403b..e1b8abc 100644
+--- a/analysis/render_kit.py
++++ b/analysis/render_kit.py
+@@ -610,7 +610,7 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
+         # wick (liquidation spike) anchors on the body, reasonable wicks stay
+         # wicks; the winner is scored by touches² (majors win).
+         cfg = _dc.replace(load_config(), pivot_left=3, pivot_right=3,
+-                          min_touches=2, touch_tolerance_atr=0.20,
++                          min_touches=3  # Viva law: >=3 independent touches (was 2), touch_tolerance_atr=0.20,
+                           max_fit_residual_atr=0.45, require_alive=True,
+                           wick_policy="hybrid")
+         # R16 phase 3: fit in the space the chart is drawn in. A linear chart
+@@ -1330,7 +1330,8 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
+         md["pattern_law_all"] = [dict(p) for p in _pats_ungated21 if isinstance(p, dict)]
+     except Exception:
+         md["pattern_law_all"] = []
+-    md["render_patterns"] = pats
++    # VIVA law: ONE precise pattern per chart — never draw 6 overlapping patterns
++    md["render_patterns"] = pats[:1] if isinstance(pats, list) else pats  # single best only (was all 6)
+     # R99q21 ONE NAME (his 10-16: the same unique id was announced as one
+     # pattern and confirmed as another): every label key is set from the law's
+     # dominant drawn slug, never from three different detectors.
+diff --git a/analysis/setup_engines.py b/analysis/setup_engines.py
+index 412cdf1..a52d5db 100644
+--- a/analysis/setup_engines.py
++++ b/analysis/setup_engines.py
+@@ -19,7 +19,7 @@ SETUP_ENGINES = {
+         "line_keys": ["pattern_geo", "render_patterns",
+                       "tl_a_ts", "tl_b_ts", "tl_anchor_ts", "tl_stage", "tl_pattern"],
+         "zones": False,  # قانون فعال: زون فقط ALBROX (PINWALL retired)
+-        "notes": "shared-funnel-today",
++        "notes": "single-pattern-only",
+     },
+     "TLBREAK": {
+         "detectors": ["analysis.setups_experimental.detect_viva_tlbreak"],
+@@ -41,8 +41,8 @@ SETUP_ENGINES = {
+         "detectors": ["analysis.setups_experimental.detect_albrox"],
+         "line_keys": ["pattern_geo", "render_patterns",
+                       "viva_upper_points", "viva_lower_points"],
+-        "zones": True,  # تنها setup فعالِ zone-owning
+-        "notes": "box-to-same-tf-ceiling; shared-funnel-today",
++        "zones": False,  # VIVA law 2026-11-17: ONE precise pattern per chart, no extra zones (was True, caused clutter)
++        "notes": "single-pattern-only; no-clutter 2026-11-17",
+     },
+     # R99j (r40 09-26): PINWALLQ is not emitted -- the surviving setup is
+     # PINWALL LEGACY, which IS the PINVAL lane above (display name PINWALL).
+diff --git a/analysis/viva_geometry.py b/analysis/viva_geometry.py
+index 1da9eb9..bcd78b3 100644
+--- a/analysis/viva_geometry.py
++++ b/analysis/viva_geometry.py
+@@ -553,7 +553,7 @@ def _shift(ln: Line, off: int) -> Line:
+ 
+ 
+ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = None,
+-                 max_results: int = 6, robust: bool = False) -> List[PatternResult]:
++                 max_results: int = 1, robust: bool = False) -> List[PatternResult]:  # VIVA law: ONE precise pattern per chart (was 6, caused line clutter)
+     """کشف دوخطی پایدار: برش lookback فقط پنجرهٔ تحلیل است؛ offset ایندکس جهانی
+     را حفظ می‌کند تا خطوط با تغییر زوم/TF جابه‌جا نشوند."""
+     if lookback is not None and lookback < len(df):
+@@ -649,12 +649,22 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
+             res.outlook = both_sides(slug, leg.direction)
+             results.append(res)
+     results.sort(key=lambda r: -r.score)
++    # VIVA law: ONE pattern per chart — strict dedup by overlap, not just same slug
++    # Previously: dedup only if same slug + x0 within 6 bars, allowed 6 different patterns to stack
++    # Now: if any existing pattern overlaps >40% of span, it's duplicate regardless of type
+     dedup: List[PatternResult] = []
+     for r in results:
+-        if any(o.slug == r.slug and abs(o.x0 - r.x0) <= 6 for o in dedup):
++        _is_dup = False
++        for o in dedup:
++            _overlap = max(0, min(o.x1, r.x1) - max(o.x0, r.x0))
++            _span_r = max(1, r.x1 - r.x0)
++            if _overlap / _span_r > 0.40:  # >40% overlap = same chart space
++                _is_dup = True
++                break
++        if _is_dup:
+             continue
+         dedup.append(r)
+-    return dedup[:max_results]
++    return dedup[:max_results]  # max 1 = single precise pattern
+ 
+ 
+ def _outside_closes(L, u: Line, lo: Line, x0: int, n: int, atr: float,
+diff --git a/bot/messages_v7.py b/bot/messages_v7.py
+index a9f7f2c..e6f16c7 100644
+--- a/bot/messages_v7.py
++++ b/bot/messages_v7.py
+@@ -2684,7 +2684,7 @@ def _r62_tool_fit_lookback(df: pd.DataFrame, candidate, lookback: int,
+ # ── R99q14: which SETUP owns this chart, and how many candles does its own
+ # engine ask for? (his law: «بر اساس انتخاب پترن در زوم درست» — the pattern
+ # selection decides the zoom, each setup by its own rule, floored at 120.)
+-_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 120)
++_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 90)  # floor 90
+ _SETUP_COUNT_FN = {
+     "TECHCLASSIC": ("analysis.techclassic", "tc_candles_for"),
+     "ALBROX": ("analysis.albrox", "albrox_candles_for"),
+@@ -2727,7 +2727,7 @@ def _setup_pattern_span(candidate) -> int:
+ 
+ def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
+     """The chart window (bars) for a SETUP chart: the owning engine's own count
+-    for this TF and pattern span, floored at VIVA_SETUP_CANDLE_MIN (120), and
++    for this TF and pattern span, floored at VIVA_SETUP_CANDLE_MIN (90), and
+     never thinner than the pattern's own origin needs (his «هندسه باید دیده
+     بشه» law). SPOT is not routed here (own R99q12 law)."""
+     _base = int(base or 300)
+@@ -2760,7 +2760,11 @@ def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
+         pass
+     if frame is not None and len(frame):
+         _want = min(_want, len(frame))
+-    return max(60, min(max(_base, _want), 600))
++    _floor = 90
++    _want_open = max(_floor, _want, _base)
++    if frame is not None and len(frame) and _want_open > len(frame):
++        _want_open = len(frame)
++    return max(_floor, _want_open)  # open ceiling: no 600 cap
+ 
+ 
+ def _smart_y_window(c_lo: float, c_hi: float, atr: float,
+diff --git a/tools/render_spot_cryptocove.py b/tools/render_spot_cryptocove.py
+index 8df8321..3efe4fc 100644
+--- a/tools/render_spot_cryptocove.py
++++ b/tools/render_spot_cryptocove.py
+@@ -73,10 +73,11 @@ CTX_BARS_LONG = 10         # span > 90 → 10 bars before the pattern start
+ #     so the table can never land on a candle or a volume bar.
+ SPOT_PANEL_RIGHT = 0.9955
+ SPOT_RIGHT_PAD_FRAC = 0.128
+-MAX_BARS = 420                      # سقفِ ایمنی (قانون: سقف باز است، بر اساس پترن)
+-SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
+-                   "1h": 230, "2h": 230, "4h": 220, "6h": 230, "8h": 260,
+-                   "12h": 260, "1d": 260, "3d": 300, "1w": 300}
++MAX_BARS = None  # OPEN CEILING: سقف ثابت ۴۲۰ حذف شد — سقف واقعی = طول ساختار + context
++# SPOT_WINDOW_CAP retired 2026-11-17 — OPEN CEILING: no per-TF cap
++# SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
++#                    "1h": 230, "2h": 230, "4h": 220, "6h": 230, "8h": 260,
++#                    "12h": 260, "1d": 260, "3d": 300, "1w": 300}
+ 
+ 
+ 
+@@ -481,7 +482,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
+     _span_x = max(0, (n - 1) - x0p)
+     _pat_from = max(0, x0p - spot_ctx_bars(_span_x))
+     x_from = min(_pat_from, max(0, x_to - _want_count))
+-    if x_to - x_from > MAX_BARS:            # سقفِ کلی (when the pattern is huge)
++    if MAX_BARS is not None and x_to - x_from > MAX_BARS:
+         x_from = max(0, x_to - MAX_BARS)
+     if x_to - x_from < min(SPOT_COUNT_FLOOR, n):   # قفل سخت: هرگز زیر کفِ ۹۰
+         x_from = max(0, x_to - min(SPOT_COUNT_FLOOR, n))

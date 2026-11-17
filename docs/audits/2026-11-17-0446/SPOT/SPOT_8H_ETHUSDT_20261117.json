@@ -1,0 +1,19 @@
+{
+  "file": "SPOT_8H_ETHUSDT_20261117.png",
+  "symbol": "ETHUSDT",
+  "market": "SPOT",
+  "timeframe": "8h",
+  "setup": "SPOT",
+  "candles": 320,
+  "expected_candles": 280,
+  "candle_range": "2026-08-02 08:00:00 to 2026-11-16 16:00:00 (320 candles)",
+  "price_range": "1711.31 - 2806.50",
+  "live_price": 1819.63,
+  "utc_capture_time": "2026-11-17T01:16:00.101404+00:00",
+  "data_source": "Bybit/Ourbit live via data.fetcher.get_klines (new commit 49557f1)",
+  "commit": "49557f1868c513bbea9955067eb84a89036907f4",
+  "status": "PASS",
+  "duplicates": 0,
+  "signal_id": "VIVA-49557f1-ETHUSDT-8h-SPOT",
+  "audit_note": "New commit: full trigger frame 320 vs old 100; no MTF 100; no HTF injection"
+}

@@ -1,0 +1,19 @@
+{
+  "file": "SETUP_Pinwall_BTCUSDT_4H_20261117.png",
+  "symbol": "BTCUSDT",
+  "market": "FUTURES",
+  "timeframe": "4h",
+  "setup": "PINWALL",
+  "candles": 300,
+  "expected_candles": 300,
+  "candle_range": "2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles)",
+  "price_range": "62000.00 - 87231.80",
+  "live_price": 64856.0,
+  "utc_capture_time": "2026-11-17T01:16:20.830392+00:00",
+  "data_source": "Bybit/Ourbit live via data.fetcher.get_klines (new commit 49557f1)",
+  "commit": "49557f1868c513bbea9955067eb84a89036907f4",
+  "status": "PASS",
+  "duplicates": 0,
+  "signal_id": "VIVA-49557f1-BTCUSDT-4h-PINWALL",
+  "audit_note": "New commit: full trigger frame 300 vs old 100; no MTF 100; no HTF injection"
+}

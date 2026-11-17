@@ -1,0 +1,19 @@
+{
+  "file": "SETUP_TL_Break_AVAXUSDT_12H_20261117.png",
+  "symbol": "AVAXUSDT",
+  "market": "FUTURES",
+  "timeframe": "12h",
+  "setup": "TLBREAK",
+  "candles": 300,
+  "expected_candles": 260,
+  "candle_range": "2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles)",
+  "price_range": "5.82 - 12.00",
+  "live_price": 7.114,
+  "utc_capture_time": "2026-11-17T01:16:41.217911+00:00",
+  "data_source": "Bybit/Ourbit live via data.fetcher.get_klines (new commit 49557f1)",
+  "commit": "49557f1868c513bbea9955067eb84a89036907f4",
+  "status": "PASS",
+  "duplicates": 0,
+  "signal_id": "VIVA-49557f1-AVAXUSDT-12h-TLBREAK",
+  "audit_note": "New commit: full trigger frame 300 vs old 100; no MTF 100; no HTF injection"
+}

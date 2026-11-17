@@ -1,0 +1,19 @@
+{
+  "file": "SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png",
+  "symbol": "ETHUSDT",
+  "market": "FUTURES",
+  "timeframe": "1d",
+  "setup": "PINWALL_QUALITY",
+  "candles": 300,
+  "expected_candles": 300,
+  "candle_range": "2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles)",
+  "price_range": "1504.00 - 3067.38",
+  "live_price": 1819.63,
+  "utc_capture_time": "2026-11-17T01:16:30.120885+00:00",
+  "data_source": "Bybit/Ourbit live via data.fetcher.get_klines (new commit 49557f1)",
+  "commit": "49557f1868c513bbea9955067eb84a89036907f4",
+  "status": "PASS",
+  "duplicates": 0,
+  "signal_id": "VIVA-49557f1-ETHUSDT-1d-PINWALL_QUALITY",
+  "audit_note": "New commit: full trigger frame 300 vs old 100; no MTF 100; no HTF injection"
+}

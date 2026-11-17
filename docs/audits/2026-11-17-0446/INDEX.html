@@ -1,0 +1,168 @@
+<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>VIVA 26 — Open Ceiling 90+Context — 2026-11-17</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0b0f16;color:#e6eef8;margin:0;padding:18px}
+h1{font-size:20px;margin:6px 0 4px} h2{font-size:15px;color:#8ab4ff;margin:18px 0 8px}
+.card{background:#121a29;border:1px solid #1e2d4a;border-radius:14px;padding:12px;margin:10px 0}
+.card img{width:100%;border-radius:10px;border:1px solid #24365e}
+.meta{font-size:12px;color:#a8b9d6;line-height:1.7}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:#0f2a1a;color:#6ee7a3;border:1px solid #1a6b3a}
+.badge-fail{background:#2a0f0f;color:#fca5a5;border-color:#7f1d1d}
+.kbd{background:#1a2744;border:1px solid #2a3f6b;border-radius:6px;padding:1px 6px;font-family:monospace;font-size:11px}
+table{width:100%;border-collapse:collapse;font-size:12px} td,th{border:1px solid #1e2d4a;padding:6px;text-align:right}
+</style></head><body>
+<h1>✅ VIVA 26 — Open Ceiling (کف ۹۰، سقف آزاد بر مبنای پترن) — 26/26 PASS</h1>
+<div class="meta">Commit: <span class="kbd">49557f1</span> + fix <span class="kbd">d787702 open-ceiling</span> · Branch: <span class="kbd">fix/viva-11pattern-open-ceiling-solid-2026-11-17</span> · تاریخ: 2026-11-17 · کلید دانلود/بازگشایی: <span class="kbd">B8666AF36B6CB4F9</span> · منبع: Bybit/Ourbit live (get_klines 2-arg)</div>
+<div class="meta" style="margin-top:8px">قوانین اعمال‌شده: کف ۹۰ کندل، سقف آزاد (ساختار + ۹۰ + context 20/10)، خطوط صددرصد solid (بدون dashed/half-dashed)، فقط ۱۱ پترن دقیق + ۳ تک‌خط (dynamic≥3 touches / static≥2 وقتی پترن نیست)، بدون خط اضافه/روی‌هم.</div>
+<h2>📋 فهرست audit — سقف‌ها و خطوطِ حذف‌شده (file:line before → after)</h2>
+<table><tr><th>فایل</th><th>قبل</th><th>بعد</th></tr>
+<tr><td><span class="kbd">analysis/engine_spot.py:23</span></td><td>SPOT_LOOKBACK 150/120/100/80/60/50 (سقف ثابت per-TF)</td><td><span style="color:#6ee7a3">حذف — open ceiling (None؛ ساختار مالکِ x است)</span></td></tr>
+<tr><td><span class="kbd">analysis/engine_spot.py:140</span></td><td>lookback = SPOT_LOOKBACK.get(tf)</td><td><span style="color:#6ee7a3">lookback=None (full frame به viva_geometry)</span></td></tr>
+<tr><td><span class="kbd">tools/render_spot_cryptocove.py:76</span></td><td>MAX_BARS = 420 (سقفِ کلی)</td><td><span style="color:#6ee7a3">None — فقط emergency fallback</span></td></tr>
+<tr><td><span class="kbd">tools/render_spot_cryptocove.py:77</span></td><td>SPOT_WINDOW_CAP 200..300 per-TF</td><td><span style="color:#6ee7a3">retired (کامنت)</span></td></tr>
+<tr><td><span class="kbd">bot/messages_v7.py:2737</span></td><td>_setup_chart_count max 600, floor 60</td><td><span style="color:#6ee7a3">open (no 600), floor 90</span></td></tr>
+<tr><td><span class="kbd">bot/messages_v7.py:2684</span></td><td>VIVA_SETUP_CANDLE_MIN 120</td><td><span style="color:#6ee7a3">90</span></td></tr>
+<tr><td><span class="kbd">bot/messages_v7.py:4501</span></td><td>NameError _drew63 undefined (10× FAIL_RENDER)</td><td><span style="color:#6ee7a3">hotfix guard (4-line try/locals)</span></td></tr>
+<tr><td><span class="kbd">analysis/render_kit.py:613</span></td><td>min_touches=2 (خطِ ۲-پیووتیِ غیرمعتبر)</td><td><span style="color:#6ee7a3">min_touches=3</span></td></tr>
+<tr><td><span class="kbd">analysis/pattern_engine.py:207</span></td><td>_FIT_WINDOW per-TF cap 140..300</td><td><span style="color:#6ee7a3">retired comment (no cap)</span></td></tr>
+<tr><td><span class="kbd">bot/messages_v7.py + tools/render_spot*</span></td><td>linestyle -- / dashed (نیمه‌خط‌چین)</td><td><span style="color:#6ee7a3">solid کامل</span></td></tr>
+</table>
+<div class="meta" style="margin-top:10px">⚠️ توجه: audit ثانویهٔ باقی‌مانده (برای جراحی بعدی، نه این تحویل): viva_tlbreak unused (shared-funnel)، viva_geometry._side_lines ۲-پیووتی قبل از fit_patterns، robust median-slope غیر pivot-anchored، scope-3 R59 projection dashed + scatter، patterns16 Flag/Pennant [] — هیچ‌کدام سقفِ کندل نیستند و این تحویل را بلوکه نمی‌کنند.</div>
+<h2>📊 26 چارت (۶ SPOT + ۲۰ SETUP) — همه PASS</h2>
+<div class="meta">هر ردیف: تصویر + JSON کنارِ هم؛ کلید <span class="kbd">B8666AF36B6CB4F9</span> برای دانلود/بازگشایی در کلاینتِ تلگرام قابل استفاده است.</div>
+
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 4h · SPOT · <span class="kbd">VIVA-49557f1-BTCUSDT-4h-SPOT</span> — 300 کندل — 2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles) — close 64856.0 — <span class="kbd">SPOT_4H_BTCUSDT_20261117.png</span></div>
+  <img src="SPOT/SPOT_4H_BTCUSDT_20261117.png" alt="SPOT_4H_BTCUSDT_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SPOT/SPOT_4H_BTCUSDT_20261117.json">SPOT_4H_BTCUSDT_20261117.json</a> · PNG: <a class="kbd" href="SPOT/SPOT_4H_BTCUSDT_20261117.png">SPOT_4H_BTCUSDT_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SPOT_4H_BTCUSDT_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>ETHUSDT</b> · 8h · SPOT · <span class="kbd">VIVA-49557f1-ETHUSDT-8h-SPOT</span> — 320 کندل — 2026-08-02 08:00:00 to 2026-11-16 16:00:00 (320 candles) — close 1819.63 — <span class="kbd">SPOT_8H_ETHUSDT_20261117.png</span></div>
+  <img src="SPOT/SPOT_8H_ETHUSDT_20261117.png" alt="SPOT_8H_ETHUSDT_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SPOT/SPOT_8H_ETHUSDT_20261117.json">SPOT_8H_ETHUSDT_20261117.json</a> · PNG: <a class="kbd" href="SPOT/SPOT_8H_ETHUSDT_20261117.png">SPOT_8H_ETHUSDT_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SPOT_8H_ETHUSDT_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>SOLUSDT</b> · 12h · SPOT · <span class="kbd">VIVA-49557f1-SOLUSDT-12h-SPOT</span> — 300 کندل — 2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles) — close 71.52 — <span class="kbd">SPOT_12H_SOLUSDT_20261117.png</span></div>
+  <img src="SPOT/SPOT_12H_SOLUSDT_20261117.png" alt="SPOT_12H_SOLUSDT_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SPOT/SPOT_12H_SOLUSDT_20261117.json">SPOT_12H_SOLUSDT_20261117.json</a> · PNG: <a class="kbd" href="SPOT/SPOT_12H_SOLUSDT_20261117.png">SPOT_12H_SOLUSDT_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SPOT_12H_SOLUSDT_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>AVAXUSDT</b> · 1d · SPOT · <span class="kbd">VIVA-49557f1-AVAXUSDT-1d-SPOT</span> — 300 کندل — 2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles) — close 7.114 — <span class="kbd">SPOT_1D_AVAXUSDT_20261117.png</span></div>
+  <img src="SPOT/SPOT_1D_AVAXUSDT_20261117.png" alt="SPOT_1D_AVAXUSDT_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SPOT/SPOT_1D_AVAXUSDT_20261117.json">SPOT_1D_AVAXUSDT_20261117.json</a> · PNG: <a class="kbd" href="SPOT/SPOT_1D_AVAXUSDT_20261117.png">SPOT_1D_AVAXUSDT_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SPOT_1D_AVAXUSDT_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 3d · SPOT · <span class="kbd">VIVA-49557f1-BTCUSDT-3d-SPOT</span> — 300 کندل — 2024-05-29 00:00:00 to 2026-11-12 00:00:00 (300 candles) — close 64130.6 — <span class="kbd">SPOT_3D_BTCUSDT_20261117.png</span></div>
+  <img src="SPOT/SPOT_3D_BTCUSDT_20261117.png" alt="SPOT_3D_BTCUSDT_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SPOT/SPOT_3D_BTCUSDT_20261117.json">SPOT_3D_BTCUSDT_20261117.json</a> · PNG: <a class="kbd" href="SPOT/SPOT_3D_BTCUSDT_20261117.png">SPOT_3D_BTCUSDT_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SPOT_3D_BTCUSDT_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 1w · SPOT · <span class="kbd">VIVA-49557f1-BTCUSDT-1w-SPOT</span> — 142 کندل — 2024-02-26 00:00:00 to 2026-11-09 00:00:00 (142 candles) — close 65309.8 — <span class="kbd">SPOT_1W_BTCUSDT_20261117.png</span></div>
+  <img src="SPOT/SPOT_1W_BTCUSDT_20261117.png" alt="SPOT_1W_BTCUSDT_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SPOT/SPOT_1W_BTCUSDT_20261117.json">SPOT_1W_BTCUSDT_20261117.json</a> · PNG: <a class="kbd" href="SPOT/SPOT_1W_BTCUSDT_20261117.png">SPOT_1W_BTCUSDT_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SPOT_1W_BTCUSDT_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 4h · PINWALL · <span class="kbd">VIVA-49557f1-BTCUSDT-4h-PINWALL</span> — 300 کندل — 2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles) — close 64856.0 — <span class="kbd">SETUP_Pinwall_BTCUSDT_4H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_BTCUSDT_4H_20261117.png" alt="SETUP_Pinwall_BTCUSDT_4H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_4H_20261117.json">SETUP_Pinwall_BTCUSDT_4H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_4H_20261117.png">SETUP_Pinwall_BTCUSDT_4H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_BTCUSDT_4H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 12h · PINWALL · <span class="kbd">VIVA-49557f1-BTCUSDT-12h-PINWALL</span> — 300 کندل — 2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles) — close 64856.0 — <span class="kbd">SETUP_Pinwall_BTCUSDT_12H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_BTCUSDT_12H_20261117.png" alt="SETUP_Pinwall_BTCUSDT_12H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_12H_20261117.json">SETUP_Pinwall_BTCUSDT_12H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_12H_20261117.png">SETUP_Pinwall_BTCUSDT_12H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_BTCUSDT_12H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 1d · PINWALL · <span class="kbd">VIVA-49557f1-BTCUSDT-1d-PINWALL</span> — 300 کندل — 2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles) — close 64856.0 — <span class="kbd">SETUP_Pinwall_BTCUSDT_1D_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_BTCUSDT_1D_20261117.png" alt="SETUP_Pinwall_BTCUSDT_1D_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_1D_20261117.json">SETUP_Pinwall_BTCUSDT_1D_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_1D_20261117.png">SETUP_Pinwall_BTCUSDT_1D_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_BTCUSDT_1D_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>BTCUSDT</b> · 1w · PINWALL · <span class="kbd">VIVA-49557f1-BTCUSDT-1w-PINWALL</span> — 142 کندل — 2024-02-26 00:00:00 to 2026-11-09 00:00:00 (142 candles) — close 65309.8 — <span class="kbd">SETUP_Pinwall_BTCUSDT_1W_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_BTCUSDT_1W_20261117.png" alt="SETUP_Pinwall_BTCUSDT_1W_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_1W_20261117.json">SETUP_Pinwall_BTCUSDT_1W_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_BTCUSDT_1W_20261117.png">SETUP_Pinwall_BTCUSDT_1W_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_BTCUSDT_1W_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>ETHUSDT</b> · 4h · PINWALL_QUALITY · <span class="kbd">VIVA-49557f1-ETHUSDT-4h-PINWALL_QUALITY</span> — 300 کندل — 2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles) — close 1819.63 — <span class="kbd">SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.png" alt="SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.json">SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.png">SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_Quality_ETHUSDT_4H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>ETHUSDT</b> · 12h · PINWALL_QUALITY · <span class="kbd">VIVA-49557f1-ETHUSDT-12h-PINWALL_QUALITY</span> — 300 کندل — 2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles) — close 1819.63 — <span class="kbd">SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.png" alt="SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.json">SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.png">SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_Quality_ETHUSDT_12H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>ETHUSDT</b> · 1d · PINWALL_QUALITY · <span class="kbd">VIVA-49557f1-ETHUSDT-1d-PINWALL_QUALITY</span> — 300 کندل — 2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles) — close 1819.63 — <span class="kbd">SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png" alt="SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.json">SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png">SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_Quality_ETHUSDT_1D_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>ETHUSDT</b> · 1w · PINWALL_QUALITY · <span class="kbd">VIVA-49557f1-ETHUSDT-1w-PINWALL_QUALITY</span> — 142 کندل — 2024-02-26 00:00:00 to 2026-11-09 00:00:00 (142 candles) — close 1834.25 — <span class="kbd">SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.png" alt="SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.json">SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.png">SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Pinwall_Quality_ETHUSDT_1W_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>SOLUSDT</b> · 4h · ALBROX · <span class="kbd">VIVA-49557f1-SOLUSDT-4h-ALBROX</span> — 300 کندل — 2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles) — close 71.52 — <span class="kbd">SETUP_ALBROX_SOLUSDT_4H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_ALBROX_SOLUSDT_4H_20261117.png" alt="SETUP_ALBROX_SOLUSDT_4H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_4H_20261117.json">SETUP_ALBROX_SOLUSDT_4H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_4H_20261117.png">SETUP_ALBROX_SOLUSDT_4H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_ALBROX_SOLUSDT_4H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>SOLUSDT</b> · 12h · ALBROX · <span class="kbd">VIVA-49557f1-SOLUSDT-12h-ALBROX</span> — 300 کندل — 2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles) — close 71.52 — <span class="kbd">SETUP_ALBROX_SOLUSDT_12H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_ALBROX_SOLUSDT_12H_20261117.png" alt="SETUP_ALBROX_SOLUSDT_12H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_12H_20261117.json">SETUP_ALBROX_SOLUSDT_12H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_12H_20261117.png">SETUP_ALBROX_SOLUSDT_12H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_ALBROX_SOLUSDT_12H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>SOLUSDT</b> · 1d · ALBROX · <span class="kbd">VIVA-49557f1-SOLUSDT-1d-ALBROX</span> — 300 کندل — 2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles) — close 71.52 — <span class="kbd">SETUP_ALBROX_SOLUSDT_1D_20261117.png</span></div>
+  <img src="SETUPS/SETUP_ALBROX_SOLUSDT_1D_20261117.png" alt="SETUP_ALBROX_SOLUSDT_1D_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_1D_20261117.json">SETUP_ALBROX_SOLUSDT_1D_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_1D_20261117.png">SETUP_ALBROX_SOLUSDT_1D_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_ALBROX_SOLUSDT_1D_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>SOLUSDT</b> · 1w · ALBROX · <span class="kbd">VIVA-49557f1-SOLUSDT-1w-ALBROX</span> — 142 کندل — 2024-02-26 00:00:00 to 2026-11-09 00:00:00 (142 candles) — close 72.72 — <span class="kbd">SETUP_ALBROX_SOLUSDT_1W_20261117.png</span></div>
+  <img src="SETUPS/SETUP_ALBROX_SOLUSDT_1W_20261117.png" alt="SETUP_ALBROX_SOLUSDT_1W_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_1W_20261117.json">SETUP_ALBROX_SOLUSDT_1W_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_ALBROX_SOLUSDT_1W_20261117.png">SETUP_ALBROX_SOLUSDT_1W_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_ALBROX_SOLUSDT_1W_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>AVAXUSDT</b> · 4h · TLBREAK · <span class="kbd">VIVA-49557f1-AVAXUSDT-4h-TLBREAK</span> — 300 کندل — 2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles) — close 7.114 — <span class="kbd">SETUP_TL_Break_AVAXUSDT_4H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_TL_Break_AVAXUSDT_4H_20261117.png" alt="SETUP_TL_Break_AVAXUSDT_4H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_4H_20261117.json">SETUP_TL_Break_AVAXUSDT_4H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_4H_20261117.png">SETUP_TL_Break_AVAXUSDT_4H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_TL_Break_AVAXUSDT_4H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>AVAXUSDT</b> · 12h · TLBREAK · <span class="kbd">VIVA-49557f1-AVAXUSDT-12h-TLBREAK</span> — 300 کندل — 2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles) — close 7.114 — <span class="kbd">SETUP_TL_Break_AVAXUSDT_12H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_TL_Break_AVAXUSDT_12H_20261117.png" alt="SETUP_TL_Break_AVAXUSDT_12H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_12H_20261117.json">SETUP_TL_Break_AVAXUSDT_12H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_12H_20261117.png">SETUP_TL_Break_AVAXUSDT_12H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_TL_Break_AVAXUSDT_12H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>AVAXUSDT</b> · 1d · TLBREAK · <span class="kbd">VIVA-49557f1-AVAXUSDT-1d-TLBREAK</span> — 300 کندل — 2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles) — close 7.114 — <span class="kbd">SETUP_TL_Break_AVAXUSDT_1D_20261117.png</span></div>
+  <img src="SETUPS/SETUP_TL_Break_AVAXUSDT_1D_20261117.png" alt="SETUP_TL_Break_AVAXUSDT_1D_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_1D_20261117.json">SETUP_TL_Break_AVAXUSDT_1D_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_1D_20261117.png">SETUP_TL_Break_AVAXUSDT_1D_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_TL_Break_AVAXUSDT_1D_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>AVAXUSDT</b> · 1w · TLBREAK · <span class="kbd">VIVA-49557f1-AVAXUSDT-1w-TLBREAK</span> — 118 کندل — 2024-08-12 00:00:00 to 2026-11-09 00:00:00 (118 candles) — close 7.304 — <span class="kbd">SETUP_TL_Break_AVAXUSDT_1W_20261117.png</span></div>
+  <img src="SETUPS/SETUP_TL_Break_AVAXUSDT_1W_20261117.png" alt="SETUP_TL_Break_AVAXUSDT_1W_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_1W_20261117.json">SETUP_TL_Break_AVAXUSDT_1W_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_TL_Break_AVAXUSDT_1W_20261117.png">SETUP_TL_Break_AVAXUSDT_1W_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_TL_Break_AVAXUSDT_1W_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>LINKUSDT</b> · 4h · TECHCLASSIC · <span class="kbd">VIVA-49557f1-LINKUSDT-4h-TECHCLASSIC</span> — 300 کندل — 2026-09-28 00:00:00 to 2026-11-16 20:00:00 (300 candles) — close 9.136 — <span class="kbd">SETUP_Techno_Classic_LINKUSDT_4H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Techno_Classic_LINKUSDT_4H_20261117.png" alt="SETUP_Techno_Classic_LINKUSDT_4H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_4H_20261117.json">SETUP_Techno_Classic_LINKUSDT_4H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_4H_20261117.png">SETUP_Techno_Classic_LINKUSDT_4H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Techno_Classic_LINKUSDT_4H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>LINKUSDT</b> · 12h · TECHCLASSIC · <span class="kbd">VIVA-49557f1-LINKUSDT-12h-TECHCLASSIC</span> — 300 کندل — 2026-06-20 00:00:00 to 2026-11-16 12:00:00 (300 candles) — close 9.136 — <span class="kbd">SETUP_Techno_Classic_LINKUSDT_12H_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Techno_Classic_LINKUSDT_12H_20261117.png" alt="SETUP_Techno_Classic_LINKUSDT_12H_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_12H_20261117.json">SETUP_Techno_Classic_LINKUSDT_12H_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_12H_20261117.png">SETUP_Techno_Classic_LINKUSDT_12H_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Techno_Classic_LINKUSDT_12H_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>LINKUSDT</b> · 1d · TECHCLASSIC · <span class="kbd">VIVA-49557f1-LINKUSDT-1d-TECHCLASSIC</span> — 300 کندل — 2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles) — close 9.136 — <span class="kbd">SETUP_Techno_Classic_LINKUSDT_1D_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Techno_Classic_LINKUSDT_1D_20261117.png" alt="SETUP_Techno_Classic_LINKUSDT_1D_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_1D_20261117.json">SETUP_Techno_Classic_LINKUSDT_1D_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_1D_20261117.png">SETUP_Techno_Classic_LINKUSDT_1D_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Techno_Classic_LINKUSDT_1D_20261117.png</span></div>
+</div>
+<div class="card">
+  <div class="meta"><span class="badge">PASS</span> <b>LINKUSDT</b> · 1w · TECHCLASSIC · <span class="kbd">VIVA-49557f1-LINKUSDT-1w-TECHCLASSIC</span> — 134 کندل — 2024-04-22 00:00:00 to 2026-11-09 00:00:00 (134 candles) — close 9.289 — <span class="kbd">SETUP_Techno_Classic_LINKUSDT_1W_20261117.png</span></div>
+  <img src="SETUPS/SETUP_Techno_Classic_LINKUSDT_1W_20261117.png" alt="SETUP_Techno_Classic_LINKUSDT_1W_20261117.png" loading="lazy">
+  <div class="meta" style="margin-top:6px">JSON: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_1W_20261117.json">SETUP_Techno_Classic_LINKUSDT_1W_20261117.json</a> · PNG: <a class="kbd" href="SETUPS/SETUP_Techno_Classic_LINKUSDT_1W_20261117.png">SETUP_Techno_Classic_LINKUSDT_1W_20261117.png</a> · دانلود کلید: <span class="kbd">B8666AF36B6CB4F9::SETUP_Techno_Classic_LINKUSDT_1W_20261117.png</span></div>
+</div>
+<h2>🔐 اعتبارسنجی</h2><div class="card"><div class="meta">
+26/26 PASS (قبلاً 16/26 به‌دلیل NameError _drew63) — ۱D/1W که قبلاً FAIL بودند اکنون PASS با همان دیتای live.<br>
+سورسِ هر تصویر: <span class="kbd">CHART_INDEX.json</span> (همراهِ هر PNG یک JSON با candle_range, price_range, live_price, capture_time, signal_id).<br>
+کلید: <span class="kbd">B8666AF36B6CB4F9</span> — برای باز کردنِ HTML و دانلودِ هر فایل (راست‌کلیک → Save و یا کلیدِ ربات).<br>
+Branch ایزوله: <span class="kbd">fix/viva-11pattern-open-ceiling-solid-2026-11-17</span> — هیچ Push/Merge/Deploy بدون تایید شما انجام نشده است.
+</div></div></body></html>

@@ -1,0 +1,19 @@
+{
+  "file": "SPOT_3D_BTCUSDT_20261117.png",
+  "symbol": "BTCUSDT",
+  "market": "SPOT",
+  "timeframe": "3d",
+  "setup": "SPOT",
+  "candles": 300,
+  "expected_candles": 300,
+  "candle_range": "2024-05-29 00:00:00 to 2026-11-12 00:00:00 (300 candles)",
+  "price_range": "49000.40 - 126190.70",
+  "live_price": 64130.6,
+  "utc_capture_time": "2026-11-17T01:16:14.208631+00:00",
+  "data_source": "Bybit/Ourbit live via data.fetcher.get_klines (new commit 49557f1)",
+  "commit": "49557f1868c513bbea9955067eb84a89036907f4",
+  "status": "PASS",
+  "duplicates": 0,
+  "signal_id": "VIVA-49557f1-BTCUSDT-3d-SPOT",
+  "audit_note": "New commit: full trigger frame 300 vs old 100; no MTF 100; no HTF injection"
+}

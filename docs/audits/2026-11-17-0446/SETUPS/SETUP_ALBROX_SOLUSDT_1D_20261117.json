@@ -1,0 +1,19 @@
+{
+  "file": "SETUP_ALBROX_SOLUSDT_1D_20261117.png",
+  "symbol": "SOLUSDT",
+  "market": "FUTURES",
+  "timeframe": "1d",
+  "setup": "ALBROX",
+  "candles": 300,
+  "expected_candles": 300,
+  "candle_range": "2026-01-21 00:00:00 to 2026-11-16 00:00:00 (300 candles)",
+  "price_range": "60.04 - 132.05",
+  "live_price": 71.52,
+  "utc_capture_time": "2026-11-17T01:16:35.983997+00:00",
+  "data_source": "Bybit/Ourbit live via data.fetcher.get_klines (new commit 49557f1)",
+  "commit": "49557f1868c513bbea9955067eb84a89036907f4",
+  "status": "PASS",
+  "duplicates": 0,
+  "signal_id": "VIVA-49557f1-SOLUSDT-1d-ALBROX",
+  "audit_note": "New commit: full trigger frame 300 vs old 100; no MTF 100; no HTF injection"
+}
