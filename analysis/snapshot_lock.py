@@ -44,7 +44,6 @@ SNAPSHOT_KEYS = (
     "pattern_direction", "pattern_id", "pattern_instance_id",
     "pattern_law_verdict", "pattern_law_reason",
     "pattern_frame_bars", "pattern_frame_offset", "render_geometry_source",
-    "chart_view_tf",
     # R64.1 (his 10-03: «تکنوکلاسیک اسنپ‌شات نمیشه»): the TC/TLBREAK TRADE
     # lines are drawn from these metadata keys on every chart — they were
     # never snapshotted, so every update re-fitted them from the fresh scan
@@ -70,6 +69,7 @@ _RENDER_GEOMETRY_KEYS = (
     "tl_pattern", "pattern_bias", "pattern_direction", "pattern_id",
     "pattern_instance_id", "pattern_law_verdict", "pattern_law_reason",
     "pattern_frame_bars", "pattern_frame_offset", "render_geometry_source",
+    "chart_view_tf",
 )
 
 
