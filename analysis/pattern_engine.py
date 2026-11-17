@@ -615,6 +615,43 @@ def dedupe_events(events: List[Dict]) -> List[Dict]:
     return out
 
 
+_EDGE_FIT_CACHE_LOCK = threading.RLock()
+_EDGE_FIT_CACHE: Dict[tuple, tuple] = {}
+_EDGE_FIT_CACHE_MAX = 512
+
+
+def _edge_fit_cache_key(df: pd.DataFrame, symbol: str, pattern_tf: str, cfg) -> tuple:
+    """One fit per immutable source-tape window; live price is not in this key."""
+    ts_col = next((c for c in ("timestamp", "ts", "open_time", "time")
+                   if c in df.columns), None)
+    if ts_col:
+        first_ts = str(df[ts_col].iloc[0])
+        last_ts = str(df[ts_col].iloc[-1])
+    else:
+        first_ts, last_ts = str(df.index[0]), str(df.index[-1])
+    return (str(symbol or "").upper(), str(pattern_tf or "").lower(),
+            first_ts, last_ts, int(len(df)), str(cfg))
+
+
+def _fit_edges_cached(df: pd.DataFrame, cfg, symbol: str,
+                      pattern_tf: str) -> tuple:
+    """Deep-fit once per candle window; later scans monitor frozen edges live."""
+    key = _edge_fit_cache_key(df, symbol, pattern_tf, cfg)
+    with _EDGE_FIT_CACHE_LOCK:
+        cached = _EDGE_FIT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    n = len(df) - 1
+    fitted = (fit_edge_line(df, "HIGH", cfg, n),
+              fit_edge_line(df, "LOW", cfg, n))
+    with _EDGE_FIT_CACHE_LOCK:
+        # Another worker may have completed the same key while this one fit.
+        fitted = _EDGE_FIT_CACHE.setdefault(key, fitted)
+        while len(_EDGE_FIT_CACHE) > _EDGE_FIT_CACHE_MAX:
+            _EDGE_FIT_CACHE.pop(next(iter(_EDGE_FIT_CACHE)))
+    return fitted
+
+
 def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
                pattern_tf: str, live_price: Optional[float] = None,
                symbol: str = "UNKNOWN") -> List[Dict]:
@@ -632,9 +669,7 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     # here, ON everywhere trade-side.
     import dataclasses as _dc718
     cfg = _dc718.replace(cfg, atr_relevance_gate=False)
-    _n0 = len(pattern_df) - 1
-    upper = fit_edge_line(pattern_df, "HIGH", cfg, _n0)
-    lower = fit_edge_line(pattern_df, "LOW", cfg, _n0)
+    upper, lower = _fit_edges_cached(pattern_df, cfg, symbol, pattern_tf)
     if upper is None and lower is None:
         return events
     n = len(pattern_df) - 1
