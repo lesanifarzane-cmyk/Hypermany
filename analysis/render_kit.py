@@ -1330,7 +1330,8 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         md["pattern_law_all"] = [dict(p) for p in _pats_ungated21 if isinstance(p, dict)]
     except Exception:
         md["pattern_law_all"] = []
-    md["render_patterns"] = pats
+    # VIVA law: ONE precise pattern per chart — never draw 6 overlapping patterns
+    md["render_patterns"] = pats[:1] if isinstance(pats, list) else pats  # single best only (was all 6)
     # R99q21 ONE NAME (his 10-16: the same unique id was announced as one
     # pattern and confirmed as another): every label key is set from the law's
     # dominant drawn slug, never from three different detectors.

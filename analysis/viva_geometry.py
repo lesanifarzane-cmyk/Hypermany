@@ -553,7 +553,7 @@ def _shift(ln: Line, off: int) -> Line:
 
 
 def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = None,
-                 max_results: int = 6, robust: bool = False) -> List[PatternResult]:
+                 max_results: int = 1, robust: bool = False) -> List[PatternResult]:  # VIVA law: ONE precise pattern per chart (was 6, caused line clutter)
     """کشف دوخطی پایدار: برش lookback فقط پنجرهٔ تحلیل است؛ offset ایندکس جهانی
     را حفظ می‌کند تا خطوط با تغییر زوم/TF جابه‌جا نشوند."""
     if lookback is not None and lookback < len(df):
@@ -649,12 +649,22 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
             res.outlook = both_sides(slug, leg.direction)
             results.append(res)
     results.sort(key=lambda r: -r.score)
+    # VIVA law: ONE pattern per chart — strict dedup by overlap, not just same slug
+    # Previously: dedup only if same slug + x0 within 6 bars, allowed 6 different patterns to stack
+    # Now: if any existing pattern overlaps >40% of span, it's duplicate regardless of type
     dedup: List[PatternResult] = []
     for r in results:
-        if any(o.slug == r.slug and abs(o.x0 - r.x0) <= 6 for o in dedup):
+        _is_dup = False
+        for o in dedup:
+            _overlap = max(0, min(o.x1, r.x1) - max(o.x0, r.x0))
+            _span_r = max(1, r.x1 - r.x0)
+            if _overlap / _span_r > 0.40:  # >40% overlap = same chart space
+                _is_dup = True
+                break
+        if _is_dup:
             continue
         dedup.append(r)
-    return dedup[:max_results]
+    return dedup[:max_results]  # max 1 = single precise pattern
 
 
 def _outside_closes(L, u: Line, lo: Line, x0: int, n: int, atr: float,
