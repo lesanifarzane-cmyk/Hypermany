@@ -1316,14 +1316,11 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         float(getattr(candidate, "entry_zone_top", 0) or 0))
         if _zones_allowed else [])
     _log_axis = _chart_will_be_log(candidate, trigger_df)
-    # R64 CANDLE-COUNT LAW: the render patterns are fitted on EXACTLY the
-    # candles the chart shows (analysis.candle_counts) — chart ≡ trade window.
-    try:
-        from analysis.candle_counts import render_count as _cc64
-        _rw64 = _cc64(str(getattr(candidate, "trigger_timeframe", "") or ""), 300)
-    except Exception:
-        _rw64 = 300
-    pats = detect_patterns(trigger_df.tail(_rw64),
+    # Fit on the complete trigger tape. The chart frame is selected later
+    # from the actual pattern anchors (90-bar floor, open ceiling); clipping
+    # here to a render-count map would amputate the very pivots that own zoom.
+    _rw64 = int(len(trigger_df))
+    pats = detect_patterns(trigger_df,
                            getattr(candidate, "direction", ""),
                            log_axis=_log_axis,
                            include_past_market=True)
@@ -1368,14 +1365,14 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
     # chart then invented lines from a hull refit. The fit frame is stamped
     # here so every validator measures in the space the geometry was born in.
     try:
-        md["pattern_frame_bars"] = int(len(trigger_df.tail(_rw64)))
-        md["pattern_frame_offset"] = int(max(0, len(trigger_df) - _rw64))
+        md["pattern_frame_bars"] = int(len(trigger_df))
+        md["pattern_frame_offset"] = 0
     except Exception:
         pass
     # broken legs need a TIME for their break bar too: on a higher display TF
     # a bare bar index would land the break marker on the wrong candle.
     try:
-        _slice = trigger_df.tail(_rw64).reset_index(drop=True)
+        _slice = trigger_df.reset_index(drop=True)
         _sts = [str(x) for x in _slice["timestamp"].tolist()] \
             if "timestamp" in _slice.columns else []
         if _sts:

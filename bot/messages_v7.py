@@ -3261,26 +3261,16 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _mpl.rcParams["font.family"] = [_fam, "DejaVu Sans"]
     except Exception:
         pass
-    # ── 10-11 hotfix (his missing-lines charts: QNT/UNI/DOGE/AAVE/ONDO drew
-    # pivots but NO lines): spot DETECTION runs on tail(_spot_count) (300
-    # bars for 4H) while the chart rendered the FULL bundle frame (340) —
-    # G1 evaluated engine lines ~40 bars off, so steep lines flew off-chart
-    # and shallow ones floated beside their pivots (probed + photographed).
-    # R64's own law, enforced: chart ≡ scan window, BEFORE the live row
-    # joins (appending first would shift every index by one).
+    # SPOT geometry and chart coordinates now share the complete bundle
+    # tape. The spot renderer derives its visible window from the selected
+    # pattern's absolute first pivot (90-bar floor, open ceiling); trimming
+    # before rendering would shift the immutable engine coordinates.
     _is_spot = (str((candidate.metadata or {}).get("market")
                     or getattr(candidate, "market", "") or "").upper() == "SPOT"
                 or bool((candidate.metadata or {}).get("is_spot")))
-    if _is_spot and df is not None and not df.empty:
-        try:
-            from analysis.spot_engine import _spot_count as _sc73w
-            _tf73w = str((candidate.metadata or {}).get("chart_view_tf")
-                         or getattr(candidate, "trigger_timeframe", "") or "").lower()
-            _n73w = int(_sc73w(_tf73w)) if _tf73w else 300
-            if _n73w > 0 and len(df) > _n73w:
-                df = df.tail(_n73w).reset_index(drop=True)
-        except Exception:
-            pass
+    # SPOT is framed by the renderer from the selected pattern's true first
+    # pivot (90-bar floor, open ceiling). Do not truncate the tape here:
+    # detection geometry and chart coordinates must share the same full frame.
     # ── the forming candle joins the tape as one more NORMAL candle (round 13)
     df, _live_row = _frame_with_live_candle(df, candidate)
     # r37 (Viva 09-26, «اسپات ابزار لانگ و شورت نداره»): ONE early flag — the
@@ -3447,16 +3437,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             except Exception:
                 _lookback = min(len(df), 320)
         else:
-            # Viva TradingView Focus Law: Frame non-spot charts strictly to the active structure (95-145 bars)
+            # Open-ceiling setup framing: use the owning setup's pattern span
+            # and first anchor, with a 90-bar floor and no render-count cap.
+            # The setup count was already derived above; recompute against the
+            # clean full tape here only to ensure the actual chart uses it.
             try:
-                from analysis.candle_counts import render_count as _rc65
-                _rc_target = int(_rc65(str(_chart_tf), 110))
-                _lookback = _r65_focus_window(
-                    df, candidate, _rc_target, bool(confirmed),
-                    max_n=_rc_target)
-                _lookback = min(int(_lookback), _rc_target)
+                _lookback = _setup_chart_count(candidate, _chart_tf, 90, df)
             except Exception:
-                _lookback = 110
+                _lookback = min(len(df), max(90, int(_lookback or 90)))
         frame = _clean_render_frame(df, window=_lookback)
         if getattr(_clean_render_frame, "dropped_dead_rows", False):
             # r58: the frozen zoom was computed over dead data — discard it so
