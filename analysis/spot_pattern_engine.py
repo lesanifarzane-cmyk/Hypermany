@@ -268,7 +268,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # to show current price and breakout/confirmation context. No arbitrary cap.
     n_total = len(df_clean)
     if not all_points or earliest_pts is None:
-        start_idx = max(0, n_total - min(n_total, 60))
+        start_idx = max(0, n_total - min(n_total, 90))
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
     if n < 20:

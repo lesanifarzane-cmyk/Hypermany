@@ -440,7 +440,7 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
             d = _sane_ohlcv(df.reset_index(drop=True))
             # R64 CANDLE-COUNT LAW: detect on EXACTLY the candles the chart
             # shows (1d used to scan ~1,480 bars under a 210-bar picture).
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)
+            d = d.reset_index(drop=True)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -759,8 +759,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     sub_df = frames.get(sub_tf)
     if pat_df is None or sub_df is None or len(pat_df) < 45 or len(sub_df) < 25:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(
-        _spot_count(want_tf)).reset_index(drop=True)
+    d = _sane_ohlcv(pat_df.reset_index(drop=True)).reset_index(drop=True)
     atr = _atr(d)
     if atr <= 0 or len(d) < 45:
         return out
@@ -888,7 +887,7 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         from analysis.confirm_r62 import valid_break_candle, frame_minutes
     except Exception:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(_spot_count(want_tf)).reset_index(drop=True)
+    d = _sane_ohlcv(pat_df.reset_index(drop=True)).reset_index(drop=True)
     atr = _atr(d)
     if atr <= 0 or len(d) < 45:
         return out
@@ -1145,7 +1144,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
         if not _confirm_fresh(cf):
             continue
         try:
-            d = _sane_ohlcv(d.reset_index(drop=True)).tail(_spot_count(tf)).reset_index(drop=True)
+            d = _sane_ohlcv(d.reset_index(drop=True)).reset_index(drop=True)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -1370,7 +1369,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
             continue
         try:
             d = _sane_ohlcv(df.reset_index(drop=True))
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)   # R64: chart ≡ scan window
+            d = d.reset_index(drop=True)   # R64: chart ≡ scan window
             atr = _atr(d)
             if atr <= 0 or not _fresh(d, tf):
                 continue

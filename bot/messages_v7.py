@@ -2155,7 +2155,7 @@ def _live_candle(candidate: SignalCandidate, chart_df) -> Optional[Dict[str, flo
     try:
         from data.fetcher import get_klines
         _md = getattr(candidate, "metadata", None) or {}
-        tf = str(_md.get("chart_view_tf") or getattr(candidate, "trigger_timeframe", "15m") or "15m")
+        tf = str(getattr(candidate, "trigger_timeframe", "15m") or "15m")
         # r31 (Viva 09-26, «کندل‌ها هر ۱۵ دقیقه است؟ لایو واقعی نیست»): the
         # forming-candle probe bypasses the klines cache — a 3-bar request is
         # negligible and the live candle must carry the freshest intrabar
@@ -2287,7 +2287,7 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
         _last_px = 0.0
     return (str(getattr(candidate, "signal_id", "")), (str(mode) or bool(confirmed)),
             str(df["timestamp"].iloc[-1]), len(df),
-            str((candidate.metadata or {}).get("chart_view_tf") or ""), _last_px)
+            str(getattr(candidate, "trigger_timeframe", "") or ""), _last_px)
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
@@ -2955,8 +2955,7 @@ def _chart_tf_token(candidate, frame) -> str:
     # r52 (SUI 09-28: a deep tape stamped «15M» because a stale chart_view_tf
     # outranked the picture): the TAPE decides first — metadata is only a
     # fallback when the frame's own spacing can't be read.
-    drawn = str(_infer_chart_tf(frame, candidate)
-                or md.get("chart_view_tf") or trig).upper()
+    drawn = str(trig or _infer_chart_tf(frame, candidate)).upper()
     if not trig or drawn == trig:
         return drawn or trig
     return f"{drawn} (TRIG {trig})"
@@ -3257,16 +3256,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     _is_spot = (str((candidate.metadata or {}).get("market")
                     or getattr(candidate, "market", "") or "").upper() == "SPOT"
                 or bool((candidate.metadata or {}).get("is_spot")))
-    if _is_spot and df is not None and not df.empty:
-        try:
-            from analysis.spot_engine import _spot_count as _sc73w
-            _tf73w = str((candidate.metadata or {}).get("chart_view_tf")
-                         or getattr(candidate, "trigger_timeframe", "") or "").lower()
-            _n73w = int(_sc73w(_tf73w)) if _tf73w else 300
-            if _n73w > 0 and len(df) > _n73w:
-                df = df.tail(_n73w).reset_index(drop=True)
-        except Exception:
-            pass
+    # Do not tail-truncate the Spot chart to a fixed per-timeframe count.
+    # The complete trigger-frame tape is needed to retain every defining anchor;
+    # chart zoom is selected later from the detected pattern geometry.
     # ── the forming candle joins the tape as one more NORMAL candle (round 13)
     df, _live_row = _frame_with_live_candle(df, candidate)
     # r37 (Viva 09-26, «اسپات ابزار لانگ و شورت نداره»): ONE early flag — the
@@ -3292,8 +3284,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             from analysis import engine_spot as _es2
             from tools.render_spot_cryptocove import (render as _rs2,
                                                       pattern_title as _spt18)
-            _tf2 = str((candidate.metadata or {}).get("chart_view_tf")
-                       or getattr(candidate, "trigger_timeframe", "4h")).lower()
+            _tf2 = str(getattr(candidate, "trigger_timeframe", "4h") or "4h").lower()
             # R99q18: the ALERT's own geometry owns the picture (same engine that
             # judged the stage), so title, lines, stage and zoom all agree with
             # the message. engine_spot.analyze stays only as a fallback for a
@@ -3355,8 +3346,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # Macro timeframes need LESS zoom: fewer, larger candles expose the
         # same structural swings traders see on daily/3D/weekly CryptoCove-style
         # charts. Lower TFs keep the denser view used for entries.
-        _chart_tf = str((candidate.metadata or {}).get("chart_view_tf")
-                        or getattr(candidate, "trigger_timeframe", "15m") or "15m").lower()
+        _chart_tf = str(getattr(candidate, "trigger_timeframe", "15m") or "15m").lower()
         # r52 (Viva 09-28, his EXACT CryptoCove candle dictation — «خودم بهت
         # میگم چند تا کندل»): 4h/8h → 140–200, 12h/1d → 170–250, 3d → 250–350,
         # 1w → 170–250 (mid-points below; frames with less history render
@@ -3814,13 +3804,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                             _span99o = max(_sp99p) if _sp99p else 0
                         except Exception:
                             _span99o = 0
-                _tf99o = str(((candidate.metadata or {}).get("chart_view_tf")
-                               or getattr(candidate, "trigger_timeframe", "")
-                               or "15m")).lower()
+                # Trigger Snapshot owns the chart timeframe; no MTF/context override.
+                _tf99o = str(getattr(candidate, "trigger_timeframe", "") or "15m").lower()
                 # R99q9: the pattern family rides along — a trendline/channel
                 # earns a fuller frame (his «سقفش با توجه ... ترندلاین»).
-                _pat99o = str((candidate.metadata or {}).get("render_htf_pattern")
-                              or (candidate.metadata or {}).get("pattern_type")
+                _pat99o = str((candidate.metadata or {}).get("pattern_type")
                               or (candidate.metadata or {}).get("tl_pattern") or "")
                 try:
                     _cnt99o = int(_tcc99o(_tf99o, _span99o, _pat99o) or 0)
@@ -4267,14 +4255,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         _chip_ys8 = []
         for _bl8 in ((candidate.metadata or {}).get("brooks_labels") or []):
             notes.append((str(_bl8), CHART_THEME["muted"]))
-        _htfp = (candidate.metadata or {}).get("render_htf_pattern")
-        if _htfp:
-            # ── 10-12 STALE-BAR PACK (F7): the pill cited a hardcoded «4H»
-            # while htf_df can be 1h (or anything another caller passed) —
-            # cite the stamped TF, and say HTF (the header PAT is the line's
-            # own context TF, a different honest thing).
-            _htf_tf = str((candidate.metadata or {}).get("render_htf_tf") or "4H").upper()
-            notes.append((f"HTF {_htf_tf} · {str(_htfp)}", CHART_THEME["muted"]))
+        # MTF context belongs in the two-line analysis text, never on the chart.
         # pattern render commands: wedge / triangle / channel / flag / range
         from analysis.render_kit import line_xy as _line_xy, line_y as _line_y_cal
         # r51 MULTI-TF-TREND LAW: foreign patterns (anchors outside THIS
@@ -9177,15 +9158,11 @@ def _lifecycle_view_plan(candidate: SignalCandidate,
 
 def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
                            now: Optional[pd.Timestamp] = None) -> Optional[pd.DataFrame]:
-    """Chart frame for every render that carries a LIVE chart.
+    """Return the immutable trigger-timeframe frame for every lifecycle chart.
 
-    ALERT and CONFIRMATION charts keep the 09-14 pin (trigger TF). TP hits,
-    stop receipts, live updates and final results obey the 09-20 law: while
-    the price is still inside the drawn long/short tool they, too, stay on the
-    trigger TF — the moment ANY candle has left the tool, the SAME anchored
-    tool is re-rendered ONE TF higher with the ordered short note (never a
-    slide on the time axis). A venue that cannot serve the higher frame falls
-    back to the trigger TF WITHOUT a note — honest degradation, no stall.
+    The initial Trigger Snapshot owns the chart timeframe throughout the
+    signal lifecycle. MTF bias and price movement outside the tool may inform
+    explanatory text, but never switch the chart to another timeframe.
     """
     from data.fetcher import get_klines
     from database.repository_v7 import TF_MINUTES
@@ -9201,40 +9178,13 @@ def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
         frame = None
     if frame is None or getattr(frame, "empty", True):
         return None
-    view, escaped, note = _lifecycle_view_plan(candidate, now=now, frame=frame)
-    # ── his law (10-07, verbatim): «هشدار اولیه باید اسنپ‌شات بشه و در زمان
-    # تایید نره روی یک تایم دیگه ابزار بکشه». The chart TF of the FIRST alert is
-    # stamped in the per-code render snapshot; every later chart of the same
-    # unique code renders on THAT frame (its own data, its own geometry), never
-    # on a stepped-up lifecycle view.
-    try:
-        from analysis.snapshot_lock import snapshot_key as _sk_lk
-        from database.bot_kv import get_json as _gj_lk
-        _snap_lk = _gj_lk(_sk_lk(str(getattr(candidate, "signal_id", "") or ""))) or {}
-        _locked_tf = str((_snap_lk or {}).get("chart_view_tf") or "").strip().lower()
-        if _locked_tf and _locked_tf != str(view or "").strip().lower():
-            view, escaped, note = _locked_tf, 0, ""
-    except Exception:
-        pass
-    if view != base:
-        _stepped = None
-        try:
-            _stepped = get_klines(candidate.symbol, view, _chart_fetch_size(view),
-                                  closed_only=False, use_cache=True)
-        except Exception:
-            _stepped = None
-        if _stepped is not None and not getattr(_stepped, "empty", True):
-            frame = _stepped
-        else:
-            # venue cannot serve that frame (or it has no tape yet): stay on
-            # the trigger TF WITHOUT the note — honest degradation, never a stall
-            view, escaped, note = base, 0, ""
-    candidate.metadata["chart_view_tf"] = view
-    candidate.metadata["chart_view_escaped"] = int(escaped)
-    candidate.metadata["chart_view_note"] = note
-    m_base = float(TF_MINUTES.get(base, 15) or 15)
-    m_view = float(TF_MINUTES.get(view, m_base) or m_base)
-    candidate.metadata["chart_tf_scale"] = (m_base / m_view) if m_view else 1.0
+    # Trigger Snapshot is immutable across the entire lifecycle. A later
+    # candle, MTF bias, or escaped price cannot switch the chart to another TF.
+    view, escaped, note = base, 0, ""
+    candidate.metadata["chart_view_tf"] = base
+    candidate.metadata["chart_view_escaped"] = 0
+    candidate.metadata["chart_view_note"] = ""
+    candidate.metadata["chart_tf_scale"] = 1.0
     return frame
 
 

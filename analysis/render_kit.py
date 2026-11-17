@@ -1298,14 +1298,11 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         float(getattr(candidate, "entry_zone_top", 0) or 0))
         if _zones_allowed else [])
     _log_axis = _chart_will_be_log(candidate, trigger_df)
-    # R64 CANDLE-COUNT LAW: the render patterns are fitted on EXACTLY the
-    # candles the chart shows (analysis.candle_counts) — chart ≡ trade window.
-    try:
-        from analysis.candle_counts import render_count as _cc64
-        _rw64 = _cc64(str(getattr(candidate, "trigger_timeframe", "") or ""), 300)
-    except Exception:
-        _rw64 = 300
-    pats = detect_patterns(trigger_df.tail(_rw64),
+    # Trigger Snapshot owns pattern geometry. Fit on the complete trigger-TF
+    # tape; fixed tail counts must never cut off an older defining anchor.
+    # MTF frames are not inputs to chart geometry.
+    _pattern_frame = trigger_df.reset_index(drop=True)
+    pats = detect_patterns(_pattern_frame,
                            getattr(candidate, "direction", ""),
                            log_axis=_log_axis,
                            include_past_market=True)
@@ -1341,22 +1338,22 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         print(f"label sync warning: {_e21s}")
     # ── R99q19 COORDINATE-SPACE TRUTH (his 10-16, verbatim: «چرا تکنوکلاسیک
     # هنوز حتی یک پترن درست نمی‌ده ؟؟ ترندلاین‌های ول از گذشته .. پترن رو
-    # نمی‌شناسه»). These patterns are FITTED ON tail(_rw64) — their x coords
-    # live in that window's index space. The setup validators (TC/ALBROX)
+    # نمی‌شناسه»). These patterns are fitted on the COMPLETE trigger frame — their x coords
+    # live in that frame's index space. The setup validators (TC/ALBROX)
     # compared them with the FULL trigger frame's live index (LIT 1h: 340-bar
     # frame vs 205-bar fit window) so EVERY sloped pattern failed
     # «stale-end» and was thrown away; only the RANGE band survived, and the
     # chart then invented lines from a hull refit. The fit frame is stamped
     # here so every validator measures in the space the geometry was born in.
     try:
-        md["pattern_frame_bars"] = int(len(trigger_df.tail(_rw64)))
-        md["pattern_frame_offset"] = int(max(0, len(trigger_df) - _rw64))
+        md["pattern_frame_bars"] = int(len(_pattern_frame))
+        md["pattern_frame_offset"] = 0
     except Exception:
         pass
     # broken legs need a TIME for their break bar too: on a higher display TF
     # a bare bar index would land the break marker on the wrong candle.
     try:
-        _slice = trigger_df.tail(_rw64).reset_index(drop=True)
+        _slice = _pattern_frame
         _sts = [str(x) for x in _slice["timestamp"].tolist()] \
             if "timestamp" in _slice.columns else []
         if _sts:
@@ -1383,7 +1380,7 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         # inside a BROADENING shape, which the first version of this list
         # missed). RANGE keeps its own horizontal band.
         _band = None
-        _win_len = len(trigger_df.tail(_rw64))
+        _win_len = len(_pattern_frame)
         for _p in pats:
             _lns = _p.get("lines") or []
             if _p.get("type") == "RANGE" and _p.get("hi") and _p.get("lo"):
@@ -1443,28 +1440,10 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
          "p1": ((l.get("points") or [{}])[-1] if (l.get("points") or []) else {}),
          "break_x": l.get("break_x")}
         for pp in _pats_ungated21 for l in (pp.get("lines") or [])][:4]
-    # Viva 09-18 (his CRV note): the higher-TF pattern must be ANNOUNCED on
-    # the trigger chart — «وج باید در ۴ ساعته یا روزانه پیدا بشه و اعلام بشه».
-    try:
-        _hp = detect_patterns(htf_df.tail(300),
-                              getattr(candidate, "direction", ""),
-                              log_axis=_chart_will_be_log(candidate, htf_df)) \
-            if htf_df is not None and len(htf_df) >= 60 else []
-        md["render_htf_pattern"] = str(_hp[0]["type"]) if _hp else None
-        # ── 10-12 STALE-BAR PACK (F7): the pill used to hardcode «4H» but
-        # htf_df falls back to 1h (and other callers pass other TFs) — stamp
-        # the real TF inferred from the frame's own step so the note can cite
-        # it honestly («HTF 1H · X» instead of a lying «PAT 4H · X»).
-        try:
-            import pandas as _pd
-            _step = float(_pd.to_datetime(htf_df["timestamp"]).diff().dt.total_seconds().div(60).median() or 0.0)
-            _tags = ((1, "1M"), (5, "5M"), (15, "15M"), (30, "30M"), (60, "1H"),
-                     (120, "2H"), (240, "4H"), (1440, "1D"), (10080, "1W"))
-            md["render_htf_tf"] = min(_tags, key=lambda t: abs(t[0] - _step))[1] if _step > 0 else "4H"
-        except Exception:
-            md["render_htf_tf"] = md.get("render_htf_tf") or "4H"
-    except Exception:
-        md["render_htf_pattern"] = None
+    # MTF context is produced by the analysis text path only. It must not
+    # inject higher-timeframe patterns or zones into the trigger-position chart.
+    md["render_htf_pattern"] = None
+    md["render_htf_tf"] = None
     # FLAG / FLAG-LIMIT: the flag's far edge IS a limit-entry zone
     for _p in (pats if _zones_allowed else []):
         if _p.get("type") in ("FLAG_BULL", "FLAG_BEAR") and _p.get("lines"):
@@ -1487,13 +1466,9 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
         md["base_watch"] = base
         md["base_gate"] = base_gate(getattr(candidate, "direction", ""), base)
         gate_ladder(candidate, base)
-    if _zones_allowed and htf_df is not None and len(htf_df) > 45:
-        md["htf_zones"] = detect_zones(htf_df, getattr(candidate, "direction", ""),
-                                       cap=3)
-    else:
-        # Clear stale boxes if this candidate is re-enriched after a setup
-        # change or a prior render pass.
-        md["htf_zones"] = []
+    # Higher-timeframe zones are analysis-only and cannot be merged into the
+    # Trigger Snapshot chart.
+    md["htf_zones"] = []
     return candidate
 
 # ── base / continuation doctrine (Viva 09-16 night) ──────────────────────

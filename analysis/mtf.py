@@ -30,7 +30,7 @@ def analyze_mtf_swing(symbol: str) -> Dict:
     }
     
     # ─── 4H: Bias اصلی ───
-    df_4h = get_klines(symbol, "4h", 100)
+    df_4h = get_klines(symbol, "4h")
     if df_4h is None:
         return result
     
@@ -50,7 +50,7 @@ def analyze_mtf_swing(symbol: str) -> Dict:
     result["bias"] = bias_4h
     
     # ─── 1H: تایید ساختار ───
-    df_1h = get_klines(symbol, "1h", 100)
+    df_1h = get_klines(symbol, "1h")
     if df_1h is not None:
         sh_1h, sl_1h = find_swing_points(df_1h, lookback=3)
         structure_1h = classify_structure(sh_1h, sl_1h)
@@ -67,7 +67,7 @@ def analyze_mtf_swing(symbol: str) -> Dict:
             result["htf_confirmed"] = True
     
     # ─── 15M: ورود ───
-    df_15m = get_klines(symbol, "15m", 100)
+    df_15m = get_klines(symbol, "15m")
     if df_15m is not None:
         sh_15m, sl_15m = find_swing_points(df_15m, lookback=3)
         structure_15m = classify_structure(sh_15m, sl_15m)
@@ -103,7 +103,7 @@ def analyze_mtf_scalp(symbol: str) -> Dict:
     }
     
     # ─── 1H: Bias ───
-    df_1h = get_klines(symbol, "1h", 100)
+    df_1h = get_klines(symbol, "1h")
     if df_1h is None:
         return result
     
@@ -123,7 +123,7 @@ def analyze_mtf_scalp(symbol: str) -> Dict:
     result["bias"] = bias_1h
     
     # ─── 15M: تایید ───
-    df_15m = get_klines(symbol, "15m", 100)
+    df_15m = get_klines(symbol, "15m")
     if df_15m is not None:
         sh_15m, sl_15m = find_swing_points(df_15m, lookback=3)
         structure_15m = classify_structure(sh_15m, sl_15m)
@@ -139,7 +139,7 @@ def analyze_mtf_scalp(symbol: str) -> Dict:
             result["htf_confirmed"] = True
     
     # ─── 5M: Entry ───
-    df_5m = get_klines(symbol, "5m", 100)
+    df_5m = get_klines(symbol, "5m")
     if df_5m is not None:
         sh_5m, sl_5m = find_swing_points(df_5m, lookback=3)
         structure_5m = classify_structure(sh_5m, sl_5m)
