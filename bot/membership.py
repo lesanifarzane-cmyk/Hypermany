@@ -17,9 +17,12 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from config import env_int
+
 logger = logging.getLogger(__name__)
 
-FREE_ANALYSIS_LIMIT = int(os.getenv("FREE_ANALYSIS_LIMIT", "3"))
+# A malformed Railway value must not make importing the entire scanner fail.
+FREE_ANALYSIS_LIMIT = env_int("FREE_ANALYSIS_LIMIT", 3, minimum=0, maximum=1_000_000)
 
 PLANS = {
     "1m": (15, 1),

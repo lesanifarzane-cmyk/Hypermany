@@ -13,6 +13,7 @@ import time
 
 from waitress import serve
 
+from config import env_int
 from dashboard.app import app
 from main import main as scanner_main
 
@@ -38,7 +39,17 @@ def _run_scanner() -> None:
         except BaseException:
             LOGGER.exception("Scanner loop terminated unexpectedly")
             ran_for = time.time() - started
-            failures = failures + 1 if ran_for < 60 else 1
+            if ran_for >= 60:
+                # main() already created long-lived monitor/listener workers.
+                # Calling it again in this process would orphan those workers
+                # and duplicate polling, alerts and memory.  A fresh Railway
+                # process is the only safe recovery after a runtime failure.
+                LOGGER.error(
+                    "Scanner stopped after %.1fs — exiting for a clean container restart.",
+                    ran_for,
+                )
+                os._exit(1)
+            failures += 1
             if failures >= 5:
                 LOGGER.error("Scanner failed %d times in a row right after start — "
                              "restarting the container.", failures)
@@ -56,8 +67,10 @@ def main() -> None:
     )
     scanner.start()
     app.config["VIVA_SCANNER_THREAD"] = scanner
-    port = int(os.getenv("PORT", os.getenv("DASHBOARD_PORT", "8080")))
-    threads = int(os.getenv("WEB_THREADS", "6"))
+    # Invalid/redacted numeric values must never take down the web process.
+    port_default = env_int("DASHBOARD_PORT", 8080, minimum=1, maximum=65535)
+    port = env_int("PORT", port_default, minimum=1, maximum=65535)
+    threads = env_int("WEB_THREADS", 6, minimum=1, maximum=64)
     print(
         f"🌐 Viva combined service listening on 0.0.0.0:{port} "
         f"• scanner thread={scanner.name} • web threads={threads}"

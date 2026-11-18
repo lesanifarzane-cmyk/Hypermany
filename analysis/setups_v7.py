@@ -1460,9 +1460,8 @@ def _active_detectors() -> List:
         # registers as the family fallback, and scan_setups dedupes the
         # same-bar pair so we never emit two near-identical pinbar messages
         # (the richer Q message wins whenever it survived its own gate).
-        pinwall_q = bool(getattr(SETTINGS, "pinwall_quality_enabled", False))
-        if pinwall_q:
-            detectors.extend(exp.PINWALL_QUALITY_DETECTORS)
+        # PINWALL Quality is retired as a setup/scoring lane. Keep legacy
+        # render compatibility only; never register a live detector.
         if getattr(SETTINGS, "pinv_enabled", True):
             detectors.extend(exp.PINVAL_DETECTORS)
         # R64 (TC root cause #1, probe7 09-04..09-24: TC 0 vs 19/7/6/10 when

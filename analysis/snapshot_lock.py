@@ -64,6 +64,12 @@ SNAPSHOT_KEYS = (
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
     "pin_zone_locked", "pin_setup_owned_zones",
     "pin_render_contract_locked",
+    # Canonical v2 identity and immutable tool coordinates.
+    "pattern_instance_id", "pattern_identity_version", "pattern_identity_status",
+    "pattern_type", "tl_pattern", "viva_pattern", "law_slug", "law_state",
+    "pattern_label_fa", "pattern_ref", "pattern_rule_fa", "pattern_bias",
+    "pattern_break_side", "tool_entry_ts", "target_ladder", "spot_stop",
+    "spot_target", "entry_snapshot", "confirmed_snapshot", "chart_view_tf",
 )
 
 _PREFIX = "render_identity:"
@@ -108,6 +114,8 @@ def unify_trade_geometry(md: Dict[str, Any]) -> bool:
             md["render_patterns_trade"] = [_clone(owned)]
         return False
     if str(md.get("strategy_variant") or "").upper() != "VIVA_TLBREAK":
+        if md.get("render_patterns") or md.get("render_zones"):
+            md["render_geometry_source"] = "DETECTOR"
         return False
     if not _has_trade_lines(md):
         return False
@@ -152,6 +160,11 @@ def unify_trade_geometry(md: Dict[str, Any]) -> bool:
 # Snapshot schema tag.  It documents the format only; it is never a licence
 # to migrate/refit an existing signal.  A chart identity is immutable forever.
 GEOM_LAW = os.getenv("VIVA_GEOM_LAW", "IMMUTABLE-1")
+SNAPSHOT_SCHEMA_VERSION = "v2-immutable"
+CANDIDATE_TOOL_FIELDS = (
+    "entry_zone_bottom", "entry_zone_top", "planned_entry", "sl", "tp1", "tp2",
+    "trigger_timeframe",
+)
 
 
 def _clone(value):
@@ -187,6 +200,55 @@ def lock_render_geometry(candidate, kv_get=None, kv_set=None, frame=None) -> str
         stored = kv_get(snapshot_key(sid))
     except Exception:
         stored = None
+
+    # Canonical v2 snapshots are hash-protected and evidence-validated.  This
+    # branch is deliberately separate from the immutable v1 compatibility
+    # records below, so already-published October chains remain readable.
+    if isinstance(stored, dict) and str(stored.get("snapshot_schema") or "") \
+            == SNAPSHOT_SCHEMA_VERSION:
+        recorded_hash = str(stored.get("snapshot_hash") or "")
+        expected_hash = _snapshot_hash(stored)
+        if not recorded_hash or recorded_hash != expected_hash:
+            for key in SNAPSHOT_KEYS:
+                md.pop(key, None)
+            md.update({
+                "snapshot_locked": True,
+                "snapshot_supported": False,
+                "snapshot_schema": SNAPSHOT_SCHEMA_VERSION,
+                "snapshot_hash": recorded_hash,
+                "snapshot_reason_code": "SNAPSHOT_HASH_MISMATCH",
+            })
+            return "CORRUPT"
+        for key in SNAPSHOT_KEYS:
+            if key in stored:
+                md[key] = _clone(stored[key])
+            else:
+                md.pop(key, None)
+        for field, value in (stored.get("candidate_fields") or {}).items():
+            if field in CANDIDATE_TOOL_FIELDS:
+                try:
+                    setattr(candidate, field, _clone(value))
+                except Exception:
+                    pass
+        supported, support_reason = _snapshot_geometry_support(
+            stored, str(getattr(candidate, "setup_code", "") or ""))
+        tools_complete, tool_reason = _snapshot_tool_support(stored)
+        md.update({
+            "snapshot_locked": True,
+            "snapshot_supported": bool(supported and tools_complete),
+            "snapshot_schema": SNAPSHOT_SCHEMA_VERSION,
+            "snapshot_hash": recorded_hash,
+            "render_geometry_source": str(
+                stored.get("render_geometry_source") or "DETECTOR"),
+        })
+        if not supported:
+            md["snapshot_reason_code"] = f"UNSUPPORTED_GEOMETRY:{support_reason}"
+        elif not tools_complete:
+            md["snapshot_reason_code"] = f"UNSUPPORTED_TOOL_GEOMETRY:{tool_reason}"
+        else:
+            md.pop("snapshot_reason_code", None)
+        return "RESTORED"
+
     if isinstance(stored, dict) and stored.get("snapshot_version"):
         for key in SNAPSHOT_KEYS:
             if key in stored:
@@ -233,6 +295,42 @@ def lock_render_geometry(candidate, kv_get=None, kv_set=None, frame=None) -> str
         md["snapshot_locked"] = True
         return "RESTORED"
 
+    # Canonical detector commands mint the hash-protected v2 schema.  A v2
+    # command is recognisable from its stable identity/provenance stamps; old
+    # render commands continue through the sealed v1 branch below.
+    _patterns = [item for item in (md.get("render_patterns") or [])
+                 if isinstance(item, dict)]
+    _canonical_v2 = bool(_patterns) and all(
+        str(item.get("identity_version") or "") == "v2"
+        and str(item.get("identity_status") or "").upper() == "STABLE"
+        for item in _patterns
+    )
+    if _canonical_v2:
+        unify_trade_geometry(md)
+        snap = _snapshot_payload(candidate)
+        supported, support_reason = _snapshot_geometry_support(
+            snap, str(getattr(candidate, "setup_code", "") or ""))
+        tools_complete, tool_reason = _snapshot_tool_support(snap)
+        try:
+            write_result = kv_set(snapshot_key(sid), snap)
+            if write_result is False:
+                return ""
+        except Exception:
+            return ""
+        md.update({
+            "snapshot_locked": True,
+            "snapshot_supported": bool(supported and tools_complete),
+            "snapshot_schema": SNAPSHOT_SCHEMA_VERSION,
+            "snapshot_hash": str(snap.get("snapshot_hash") or ""),
+        })
+        if not supported:
+            md["snapshot_reason_code"] = f"UNSUPPORTED_GEOMETRY:{support_reason}"
+        elif not tools_complete:
+            md["snapshot_reason_code"] = f"UNSUPPORTED_TOOL_GEOMETRY:{tool_reason}"
+        else:
+            md.pop("snapshot_reason_code", None)
+        return "STAMPED"
+
     # First alert: normalize trade-vs-render ownership before freezing.  This
     # is the only mutation permitted, and it uses evidence already present on
     # the candidate (never the render frame).
@@ -259,11 +357,236 @@ def lock_render_geometry(candidate, kv_get=None, kv_set=None, frame=None) -> str
     return "STAMPED"
 
 
-def restamp_render_geometry(candidate, kv_set=None) -> bool:
-    """Deprecated by the immutable-snapshot law.
-
-    The painter is not an evidence engine and may never rewrite a snapshot.
-    Kept as a no-op for old imports during a rolling deploy.
-    """
-    _ = (candidate, kv_set)
+def restamp_render_geometry(candidate, kv_get=None, kv_set=None) -> bool:
+    """Deprecated immutable API; it never creates or rewrites a snapshot."""
+    _ = (candidate, kv_get, kv_set)
     return False
+
+
+def _snapshot_hash(payload: Dict[str, Any]) -> str:
+    import hashlib
+    import json
+    try:
+        body = {
+            "metadata": {k: payload.get(k) for k in SNAPSHOT_KEYS if k in payload},
+            "candidate_fields": payload.get("candidate_fields") or {},
+            "schema": payload.get("snapshot_schema"),
+        }
+        raw = json.dumps(body, sort_keys=True, ensure_ascii=False,
+                         separators=(",", ":"), default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+    except Exception:
+        return ""
+
+def _snapshot_payload(candidate) -> Dict[str, Any]:
+    import copy
+    from datetime import datetime, timezone
+
+    md = getattr(candidate, "metadata", None) or {}
+    snap = {k: copy.deepcopy(md.get(k)) for k in SNAPSHOT_KEYS if k in md}
+    snap.setdefault("render_patterns", copy.deepcopy(md.get("render_patterns") or []))
+    snap.setdefault("render_zones", copy.deepcopy(md.get("render_zones") or []))
+    snap["render_geometry_source"] = str(md.get("render_geometry_source") or "RENDER")
+    snap["snapshot_schema"] = SNAPSHOT_SCHEMA_VERSION
+    snap["frozen_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    snap["candidate_fields"] = {
+        field: copy.deepcopy(getattr(candidate, field, None))
+        for field in CANDIDATE_TOOL_FIELDS
+    }
+    snap["snapshot_hash"] = _snapshot_hash(snap)
+    return snap
+
+def _snapshot_geometry_support(stored: Dict[str, Any],
+                               setup_code: str = "") -> tuple[bool, str]:
+    """Validate equation-backed canonical geometry without repairing it."""
+    import math
+    try:
+        from analysis.geometry_contract import (
+            CANONICAL_PATTERN_FAMILIES, CANONICAL_SINGLE_LINE_TYPES,
+            normalize_pivot_evidence, stable_pattern_identity,
+        )
+    except Exception:
+        return False, "GEOMETRY_VALIDATOR_UNAVAILABLE"
+
+    patterns = stored.get("render_patterns") or []
+    zones = stored.get("render_zones") or []
+    setup = str(setup_code or "").upper()
+    snapshot_tf = str((stored.get("candidate_fields") or {}).get(
+        "trigger_timeframe") or "").lower()
+    if zones and setup != "ALBROX":
+        return False, "ZONE_OWNER_MISMATCH"
+    zone_kinds = {"FVG", "IFVG", "OB", "FLIP", "BOS", "SUPPLY", "DEMAND",
+                  "DIAMOND", "FLAG-LIMIT"}
+    for zone in zones:
+        if not isinstance(zone, dict):
+            return False, "ZONE_MALFORMED"
+        try:
+            bottom, top = float(zone.get("bottom")), float(zone.get("top"))
+        except Exception:
+            return False, "ZONE_PRICE_MISSING"
+        if not (math.isfinite(bottom) and math.isfinite(top)
+                and 0 < bottom < top):
+            return False, "ZONE_PRICE_INVALID"
+        if str(zone.get("kind") or "").upper() not in zone_kinds:
+            return False, "ZONE_KIND_UNSUPPORTED"
+        zone_tf = str(zone.get("timeframe") or zone.get("tf") or "").lower()
+        if not zone_tf:
+            return False, "ZONE_TIMEFRAME_MISSING"
+        if snapshot_tf and zone_tf != snapshot_tf:
+            return False, "ZONE_TIMEFRAME_MISMATCH"
+        if not str(zone.get("ts0") or "").strip():
+            return False, "ZONE_TIMESTAMP_MISSING"
+        if str(zone.get("source") or "").upper() != "DETECTOR":
+            return False, "ZONE_SOURCE_UNVERIFIED"
+        if str(zone.get("owner") or "").upper() != "ALBROX":
+            return False, "ZONE_OWNER_UNSTAMPED"
+
+    if not patterns:
+        return (True, "OK") if zones else (False, "NO_CANONICAL_RENDER_GEOMETRY")
+    if not isinstance(patterns, list):
+        return False, "PATTERN_SET_MALFORMED"
+
+    for pattern in patterns:
+        if not isinstance(pattern, dict):
+            return False, "PATTERN_MALFORMED"
+        family = str(pattern.get("type") or "").upper()
+        is_pair = family in CANONICAL_PATTERN_FAMILIES
+        is_single = family in CANONICAL_SINGLE_LINE_TYPES
+        if not (is_pair or is_single):
+            return False, "PATTERN_FAMILY_UNSUPPORTED"
+        classification_reason = pattern.get("classification_reason")
+        if str(pattern.get("law_slug") or "").upper() != family \
+                or str(pattern.get("classification_source") or "") != "PATTERN_LAW_V1_3" \
+                or not isinstance(classification_reason, list) \
+                or not any(str(item).strip() for item in classification_reason):
+            return False, "PATTERN_CLASSIFICATION_PROVENANCE_MISSING"
+        tf = str(pattern.get("tf") or pattern.get("timeframe") or "").lower()
+        if not tf:
+            return False, "PATTERN_TIMEFRAME_MISSING"
+        symbol = str(pattern.get("symbol") or "").upper()
+        market = str(pattern.get("market") or "").upper()
+        if not symbol or not market:
+            return False, "PATTERN_IDENTITY_CONTEXT_MISSING"
+        lines = [line for line in (pattern.get("lines") or [])
+                 if isinstance(line, dict)]
+        expected_count = 2 if is_pair else 1
+        if len(lines) != expected_count:
+            return False, "PATTERN_EDGE_COUNT_INVALID"
+        upper = lower = None
+        evidence_counts = []
+        for line in lines:
+            side = str(line.get("side") or "").upper()
+            if side in {"HIGH", "UPPER"}:
+                expected, upper = "PH", line
+            elif side in {"LOW", "LOWER"}:
+                expected, lower = "PL", line
+            else:
+                return False, "EDGE_SIDE_MISSING"
+            log_fit = bool(line.get("log_fit"))
+            space = str(line.get("geometry_space") or "").upper()
+            if log_fit:
+                values = (line.get("log_slope"), line.get("log_intercept"))
+                if space != "LOG10":
+                    return False, "EDGE_COORDINATE_SPACE_MISMATCH"
+            else:
+                values = (line.get("slope"), line.get("intercept"))
+                if space != "LINEAR_PRICE":
+                    return False, "EDGE_COORDINATE_SPACE_MISMATCH"
+            try:
+                if not all(math.isfinite(float(value)) for value in values):
+                    raise ValueError
+                fit_atr = float(line.get("fit_atr"))
+                evidence_tol = float(line.get("evidence_tolerance_atr"))
+                if not (math.isfinite(fit_atr) and fit_atr > 0
+                        and math.isfinite(evidence_tol) and 0 < evidence_tol <= 1.0):
+                    raise ValueError
+            except Exception:
+                return False, "EDGE_EQUATION_MISSING"
+            try:
+                window_length = max(
+                    1, int(line.get("fit_window_length") or 0)
+                    or (int(line.get("x1")) - int(line.get("x0")) + 1))
+            except Exception:
+                window_length = 0
+            evidence = normalize_pivot_evidence(
+                line.get("points"), expected_type=expected, timeframe=tf,
+                require_absolute_timestamp=True,
+                require_explicit_timeframe=True,
+                require_explicit_source_id=True,
+                minimum=2, window_length=window_length,
+            )
+            if not evidence.ok:
+                return False, f"EDGE_{evidence.reason_code}"
+            if int(line.get("touch_count") or 0) != int(evidence.touch_count):
+                return False, "EDGE_TOUCH_COUNT_MISMATCH"
+            for pivot in evidence.pivots:
+                try:
+                    x = float(pivot["index"])
+                    if log_fit:
+                        predicted = 10.0 ** (
+                            float(line["log_slope"]) * x
+                            + float(line["log_intercept"]))
+                    else:
+                        predicted = (float(line["slope"]) * x
+                                     + float(line["intercept"]))
+                    residual = abs(float(pivot["price"]) - predicted)
+                    if not (math.isfinite(predicted) and predicted > 0
+                            and residual <= evidence_tol * fit_atr + 1e-9):
+                        raise ValueError
+                except Exception:
+                    return False, "EDGE_EQUATION_EVIDENCE_MISMATCH"
+            evidence_counts.append(int(evidence.touch_count))
+        if is_pair and (upper is None or lower is None):
+            return False, "PATTERN_REQUIRES_UPPER_AND_LOWER"
+        if is_single:
+            from analysis.geometry_contract import single_line_type
+            only_line = upper if upper is not None else lower
+            if single_line_type(only_line) != family:
+                return False, "SINGLE_LINE_FAMILY_MISMATCH"
+        expected_stage = ("CONFIRMED" if evidence_counts and min(evidence_counts) >= 3
+                          else "CANDIDATE")
+        if str(pattern.get("formation_stage") or "").upper() != expected_stage:
+            return False, "PATTERN_FORMATION_STAGE_MISMATCH"
+        identity = stable_pattern_identity(
+            symbol=symbol, market=market, timeframe=tf, family=family,
+            upper=upper, lower=lower,
+        )
+        if not identity.ok:
+            return False, f"IDENTITY_{identity.reason_code}"
+        if str(pattern.get("identity_status") or "").upper() != "STABLE" \
+                or str(pattern.get("identity_version") or "") != "v2":
+            return False, "PATTERN_IDENTITY_NOT_STABLE"
+        if str(pattern.get("pid") or "") != identity.pattern_id:
+            return False, "PATTERN_IDENTITY_MISMATCH"
+    return True, "OK"
+
+def _snapshot_tool_support(stored: Dict[str, Any]) -> tuple[bool, str]:
+    """Validate frozen trade-tool coordinates without deriving replacements."""
+    import math
+
+    fields = stored.get("candidate_fields")
+    if not isinstance(fields, dict):
+        return False, "TOOL_FIELDS_MISSING"
+    if not str(fields.get("trigger_timeframe") or "").strip():
+        return False, "TOOL_TIMEFRAME_MISSING"
+    values = {}
+    for key in ("entry_zone_bottom", "entry_zone_top", "planned_entry",
+                "sl", "tp1", "tp2"):
+        try:
+            value = float(fields.get(key))
+        except Exception:
+            return False, f"TOOL_{key.upper()}_MISSING"
+        if not math.isfinite(value) or value <= 0:
+            return False, f"TOOL_{key.upper()}_INVALID"
+        values[key] = value
+    if values["entry_zone_bottom"] > values["entry_zone_top"]:
+        return False, "TOOL_ENTRY_ZONE_INVERTED"
+    if math.isclose(values["planned_entry"], values["sl"], rel_tol=0.0,
+                    abs_tol=1e-15):
+        return False, "TOOL_ZERO_RISK"
+    return True, "OK"
+
+def _legacy_geometry_supported(stored: Dict[str, Any],
+                               setup_code: str = "") -> bool:
+    """Compatibility bool; strict reason is available internally."""
+    return _snapshot_geometry_support(stored, setup_code)[0]

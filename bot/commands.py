@@ -20,6 +20,8 @@ CHAT_ID_ADMIN = os.environ.get("CHAT_ID", "")
 CHAT_ID_EXECUTION = os.environ.get("CHAT_ID_APPROACHING", "")
 CHANNEL_NAME = SETTINGS.channel_name
 _TG_SESSION = requests.Session()  # reuse TLS sockets for sends + long polling
+_COMMAND_LISTENER_THREAD = None
+_COMMAND_LISTENER_LOCK = threading.Lock()
 
 def _e(value) -> str:
     return html.escape(str(value), quote=False)
@@ -1152,7 +1154,20 @@ def command_listener():
 
 
 def start_command_listener():
-    register_bot_menu()
-    thread = threading.Thread(target=command_listener, daemon=True)
-    thread.start()
-    return thread
+    """Start exactly one Telegram long-poll worker per process.
+
+    The supervised scanner can retry startup.  Without this guard, every retry
+    created another getUpdates consumer that survived the failed scanner call.
+    """
+    global _COMMAND_LISTENER_THREAD
+    with _COMMAND_LISTENER_LOCK:
+        if _COMMAND_LISTENER_THREAD is not None and _COMMAND_LISTENER_THREAD.is_alive():
+            return _COMMAND_LISTENER_THREAD
+        register_bot_menu()
+        _COMMAND_LISTENER_THREAD = threading.Thread(
+            target=command_listener,
+            name="viva-telegram-command-listener",
+            daemon=True,
+        )
+        _COMMAND_LISTENER_THREAD.start()
+        return _COMMAND_LISTENER_THREAD

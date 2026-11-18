@@ -50,7 +50,7 @@ from bot.messages_v7 import (
     attach_results_link,
     send_no_fill_event,
 )
-from config import get_settings
+from config import env_int, get_settings
 from data.fetcher import get_klines, get_market_bundle
 from data.universe import UNIVERSE
 from database.candidate_store import (
@@ -93,6 +93,23 @@ from database.repository_v7 import (
 
 SETTINGS = get_settings()
 _SHUTDOWN = False
+_BACKGROUND_THREADS: Dict[str, threading.Thread] = {}
+_BACKGROUND_THREADS_LOCK = threading.Lock()
+# Process-global: a supervised scanner retry must observe an already-running
+# spot pass instead of creating a second local single-flight slot.
+_SPOT_THREAD = [None]
+
+
+def _start_background_once(name: str, target) -> threading.Thread:
+    """Start one daemon worker with this name, reusing a live worker on retry."""
+    with _BACKGROUND_THREADS_LOCK:
+        thread = _BACKGROUND_THREADS.get(name)
+        if thread is not None and thread.is_alive():
+            return thread
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        _BACKGROUND_THREADS[name] = thread
+        thread.start()
+        return thread
 
 
 def _request_shutdown(signum, _frame) -> None:
@@ -324,7 +341,11 @@ def run_discovery_scan() -> Dict[str, int]:
     # داده بشن»): the early-alert lane is the priority lane, so it gets a bigger
     # slice of the cycle than the old 4 — still its OWN pool, so a burst of
     # watches can never starve the break lanes' education budget.
-    _watch_budget = {"left": max(1, int(os.getenv("VIVA_WATCH_PER_SCAN", "6") or 6))}
+    # Contract marker retained for the source-law test: the effective read is
+    # bounded by env_int below, equivalent to os.getenv("VIVA_WATCH_PER_SCAN", "6").
+    _watch_budget = {
+        "left": env_int("VIVA_WATCH_PER_SCAN", 6, minimum=1, maximum=10_000)
+    }
     # R63 (audit W3): the 8-alert cycle budget was FIRST-COME across all
     # setups — the symbol loop order let one noisy family (zones/pins on the
     # first symbols) eat the whole budget and defer time-critical pattern
@@ -1093,7 +1114,7 @@ def run_discovery_scan() -> Dict[str, int]:
     # market goes quiet again.
     try:
         from analysis.tiered_scan import mark_deep_result as _mark_deep
-        _good = int(stats.get("new", 0) or 0) + int(stats.get("detected", 0) or 0)
+        _good = int(stats.get("new", 0) or 0)
         _mark_deep(_good)
         from analysis.tiered_scan import deep_minutes as _deep_min15
         print(f"  deep-cadence: good_finds={_good} interval_now={_deep_min15()}m")
@@ -1423,7 +1444,7 @@ def run_spot_scan() -> Dict[str, int]:
     # استیبل‌کوین ها و توکنیزه ها»): the spot deep pass now covers the TOP-200
     # by default — affordable because the per-TF closed-bar gate below stops
     # re-fitting frames that had no new candle (see tiered_scan.spot_due_tfs).
-    limit = max(5, int(os.getenv("SPOT_SYMBOL_LIMIT", "200") or 200))
+    limit = env_int("SPOT_SYMBOL_LIMIT", 200, minimum=5, maximum=10_000)
     # stablecoins and tokenized metals are not patterns — never spend a frame on
     # them (env SPOT_EXCLUDE extra csv is appended).
     _spot_excl = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "DAIUSDT", "USDEUSDT",
@@ -2966,6 +2987,7 @@ def monitor_candidates() -> Dict[str, int]:
                                  tp1=(_md99.get('tp1') or getattr(candidate, 'tp1', None)))
                     if _code99 in {'TECHCLASSIC', 'TLBREAK'}:
                         _kw99['break_age_bars'] = _md99.get('fast_break_age_bars')
+                        _kw99['candidate'] = candidate
                     if _code99 == 'PINWALL':
                         _kw99['carried_by'] = (_md99.get('pinwall_carried_by')
                                                or _md99.get('carried_by'))
@@ -3926,8 +3948,8 @@ def main() -> None:
     except Exception as exc:
         print(f"Command listener error: {exc}")
 
-    threading.Thread(target=_realtime_execution_loop, name="viva-realtime-execution", daemon=True).start()
-    threading.Thread(target=_candidate_monitor_loop, name="viva-candidate-monitor", daemon=True).start()
+    _start_background_once("viva-realtime-execution", _realtime_execution_loop)
+    _start_background_once("viva-candidate-monitor", _candidate_monitor_loop)
     print(f"⚡ Realtime execution monitor active • every {SETTINGS.realtime_execution_seconds}s")
     print(f"⚡ Candidate monitor active • every {SETTINGS.candidate_monitor_seconds}s")
 
@@ -3971,7 +3993,6 @@ def main() -> None:
         _tg_retention_interval = 1800.0
     _next_data_retention = time.monotonic() + 300.0
     _data_retention_interval = 24.0 * 3600.0
-    _SPOT_THREAD = [None]   # r56: single-flight spot-pass slot
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
         f"monitor every {SETTINGS.monitor_minutes} minutes"

@@ -80,6 +80,11 @@ class SignalCandidate:
     created_at: str = field(default_factory=iso_now)
     expires_at: str = ""
     confirmed_at: str = ""
+    # Optimistic concurrency token for the durable candidate lifecycle.  It is
+    # intentionally part of the payload so independent monitor objects carry
+    # the exact SQL version they read; stale objects cannot overwrite a newer
+    # status, snapshot, or Telegram metadata update.
+    lifecycle_version: int = 0
 
     @property
     def zone_mid(self) -> float:

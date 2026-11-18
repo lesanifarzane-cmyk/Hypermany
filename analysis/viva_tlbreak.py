@@ -69,7 +69,11 @@ class VivaTLBreakConfig:
 
 
 def load_config(path: Path = DEFAULT_CONFIG) -> VivaTLBreakConfig:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    """Load tuned values; packaged defaults are the fail-safe configuration."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError):
+        return VivaTLBreakConfig()
     pivot = raw["pivot_detection"]
     score = raw["scoring_system"]
     profiles = raw["timeframe_profiles"]
@@ -112,6 +116,11 @@ class ValidatedLine:
     log_fit: bool = False
     log_slope: float = 0.0
     log_intercept: float = 0.0
+    # Number of bars the authoritative fitter inspected. Independence uses
+    # max(5, ceil(0.08 * this window)); renderers never infer a new window.
+    fit_window_length: int = 0
+    fit_atr: float = 0.0
+    evidence_tolerance_atr: float = 0.0
 
     def price_at(self, index: float) -> float:
         if self.log_fit:
@@ -126,8 +135,9 @@ class ValidatedLine:
 
 
 def _atr(df: pd.DataFrame) -> float:
-    value = float((df["high"] - df["low"]).tail(14).mean())
-    return value if np.isfinite(value) and value > 0 else 0.0
+    """Canonical TR/SMA/14 volatility ruler, including gap risk."""
+    from analysis.volatility import atr_sma_value
+    return atr_sma_value(df, 14)
 
 
 # ── R64 SMART-GEOMETRY (Viva 10-02: «زوم هوشمند … اسپایک‌ها وج و مثلث رو خراب
@@ -634,6 +644,9 @@ def fit_validated_line(
                     last_index=int(lx),
                     points=tuple(touching),
                     break_index=break_at,
+                    fit_window_length=int(len(df)),
+                    fit_atr=float(atr),
+                    evidence_tolerance_atr=float(cfg.touch_tolerance_atr),
                 )
     # ── r61.3-R62 EARLIER-PIVOT LAW (his VVV 10-01: «اگر ترندلاین یا ترندهای
     # الگو به پیوت‌های قبل‌تر هم برخورد می‌کنند باید رسم بشن»): the winning
@@ -682,7 +695,8 @@ def fit_validated_line(
             if not _ext:
                 break
             _cur_min = min(float(q["index"]) for q in _ext)
-            _prev = [q for q in pool if float(q["index"]) < _cur_min - 0.5]
+            _prev = [q for q in pool
+                     if float(q["index"]) < _cur_min - 0.5]
             if not _prev:
                 break
             _q = max(_prev, key=lambda q: float(q["index"]))
@@ -709,6 +723,12 @@ def fit_validated_line(
                 log_fit=bool(getattr(best, "log_fit", False)),
                 log_slope=float(getattr(best, "log_slope", 0.0) or 0.0),
                 log_intercept=float(getattr(best, "log_intercept", 0.0) or 0.0),
+                fit_window_length=int(getattr(best, "fit_window_length", 0)
+                                      or len(df)),
+                fit_atr=float(getattr(best, "fit_atr", 0.0) or atr),
+                evidence_tolerance_atr=float(
+                    getattr(best, "evidence_tolerance_atr", 0.0)
+                    or cfg.touch_tolerance_atr),
             )
     return best
 
@@ -1255,7 +1275,8 @@ def fit_two_pivot_watch(df: pd.DataFrame, side: Literal["HIGH", "LOW"], cfg: Opt
         return None
     first, last = pts[-2], pts[-1]
     span = float(last["index"] - first["index"])
-    if span < cfg.pivot_left * 2:
+    independent_gap = max(5, int(math.ceil(0.08 * max(1, len(df)))))
+    if span < max(int(cfg.pivot_left) * 2, independent_gap):
         return None
     slope = (float(last["price"]) - float(first["price"])) / span
     if side == "HIGH" and slope >= 0:

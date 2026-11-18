@@ -40,12 +40,8 @@ MIN_REFINE_ATR = 0.18
 
 
 def _atr(df: pd.DataFrame, n: int = 14) -> float:
-    try:
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        return float((h - l).tail(int(n)).mean() or 0.0)
-    except Exception:
-        return 0.0
+    from analysis.volatility import atr_sma_value
+    return atr_sma_value(df, n)
 
 
 def frame_times(df: pd.DataFrame) -> List[pd.Timestamp]:

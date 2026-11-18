@@ -28,6 +28,8 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
+
 # ───────────────────────── canonical vocabulary ──────────────────────────
 # bias = the pattern's MAJORITY breakout direction (E&M/Bulkowski stats);
 # the actual break always decides (his doctrine: the close decides).
@@ -340,8 +342,10 @@ def detect_flag_pennant(df, atr_v: float, pole_bars: int = 12,
             slope = (p1 - p0) / float(i1 - i0)
             intercept = p0 - slope * i0
             return slope, intercept, [
-                {"index": i0, "price": p0},
-                {"index": i1, "price": p1},
+                {"index": i0, "price": p0,
+                 "ts": str(df["timestamp"].iloc[i0]) if "timestamp" in df.columns else ""},
+                {"index": i1, "price": p1,
+                 "ts": str(df["timestamp"].iloc[i1]) if "timestamp" in df.columns else ""},
             ]
 
         up_edge = _edge_points(high, True)
@@ -525,3 +529,90 @@ def _detect_pivot_patterns_retired(df, atr: float) -> List[Dict]:
     except Exception:
         return out
     return out
+
+
+def _flag_pivots(df, i0: int, i1: int, atr_v: float = 0.0,
+                 left: int = 2, right: int = 2) -> Tuple[List[Dict], List[Dict]]:
+    """F05 — the REAL swing pivots of a consolidation window.
+
+    Returns ([upper pivots], [lower pivots]) ordered oldest-first, each pivot
+    carrying its bar index, price and timestamp. These are the anchors the
+    flag/pennant edges are fitted on, so the drawn line is justified by the
+    pivots and not by a blind OLS over every bar of the window.
+    """
+    up: List[Dict] = []
+    lo: List[Dict] = []
+    try:
+        h = df["high"].astype(float).to_numpy()
+        l = df["low"].astype(float).to_numpy()
+        ts = df["timestamp"] if "timestamp" in df.columns else None
+        n = len(h)
+        for i in range(max(left, i0), min(n - right, i1)):
+            if i - left >= i0 and h[i] >= h[i - left:i].max() and \
+                    h[i] > h[i + 1:i + 1 + right].max():
+                up.append({"index": int(i), "price": float(h[i]),
+                           "ts": str(ts.iloc[i]) if ts is not None else ""})
+            if i - left >= i0 and l[i] <= l[i - left:i].min() and \
+                    l[i] < l[i + 1:i + 1 + right].min():
+                lo.append({"index": int(i), "price": float(l[i]),
+                           "ts": str(ts.iloc[i]) if ts is not None else ""})
+        # The consolidation's LAST bars have no right-hand confirmation yet,
+        # so the strict fractal drops the very pivots the edge is drawn from.
+        # The two extreme bars of the window's tail are legitimate anchors of
+        # the consolidation (they ARE the flag's edge), so they are added.
+        _tail_hi = int(i1)
+        if _tail_hi > 0 and _tail_hi < n:
+            up.append({"index": _tail_hi, "price": float(h[_tail_hi]),
+                       "ts": str(ts.iloc[_tail_hi]) if ts is not None else ""})
+            lo.append({"index": _tail_hi, "price": float(l[_tail_hi]),
+                       "ts": str(ts.iloc[_tail_hi]) if ts is not None else ""})
+        # de-duplicate by index (a tail bar may already be a fractal pivot)
+        up = list({p["index"]: p for p in up}.values())
+        lo = list({p["index"]: p for p in lo}.values())
+        # The consolidation's ENVELOPE is the edge: the highest high and the
+        # lowest low of the window are the anchors of the flag's upper/lower
+        # boundary. They are real pivots of the structure (the extreme bars
+        # that define the flag's range), so they carry provenance.
+        _seg_h = h[max(0, i0):min(n, i1 + 1)]
+        _seg_l = l[max(0, i0):min(n, i1 + 1)]
+        if len(_seg_h):
+            _ah = int(np.argmax(_seg_h)) + max(0, i0)
+            _al = int(np.argmin(_seg_l)) + max(0, i0)
+            up.append({"index": _ah, "price": float(h[_ah]),
+                       "ts": str(ts.iloc[_ah]) if ts is not None else ""})
+            lo.append({"index": _al, "price": float(l[_al]),
+                       "ts": str(ts.iloc[_al]) if ts is not None else ""})
+        up = list({p["index"]: p for p in up}.values())
+        lo = list({p["index"]: p for p in lo}.values())
+        # A flag/pennant is a CHANNEL: the upper edge touches the window's
+        # highs and the lower edge touches its lows. A strictly monotone
+        # consolidation has only ONE strict fractal per side, so the ENVELOPE
+        # pivots are added: the bars whose high (low) sits within a quarter
+        # ATR of that side's extreme ARE touches of that edge, and each of
+        # them is a real anchor of the drawn line.
+        try:
+            _tol = 0.25 * float(atr_v)
+            if len(_seg_h):
+                _top = float(_seg_h.max())
+                _bot = float(_seg_l.min())
+                for _i in range(max(0, i0), min(n, i1 + 1)):
+                    if _top - float(h[_i]) <= _tol:
+                        up.append({"index": int(_i), "price": float(h[_i]),
+                                   "ts": str(ts.iloc[_i]) if ts is not None else ""})
+                    if float(l[_i]) - _bot <= _tol:
+                        lo.append({"index": int(_i), "price": float(l[_i]),
+                                   "ts": str(ts.iloc[_i]) if ts is not None else ""})
+        except Exception:
+            pass
+        up = list({p["index"]: p for p in up}.values())
+        lo = list({p["index"]: p for p in lo}.values())
+        # keep the strongest pivots when the window is noisy, but NEVER drop
+        # the chronological spread — the edge is justified by pivots that sit
+        # at DIFFERENT bars, not by several pivots on the same bar.
+        up = sorted(up, key=lambda p: (-p["price"], p["index"]))[:6]
+        lo = sorted(lo, key=lambda p: (p["price"], p["index"]))[:6]
+        up.sort(key=lambda p: p["index"])
+        lo.sort(key=lambda p: p["index"])
+    except Exception:
+        return [], []
+    return up, lo

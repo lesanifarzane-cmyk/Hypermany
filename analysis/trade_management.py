@@ -642,15 +642,14 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
 
 
 def _window_atr(candles: List[Dict]) -> float:
-    """Canonical Wilder ATR used by the repository execution layer (R29)."""
+    """Canonical trailing TR/SMA ATR used by the execution layer."""
     try:
-        from analysis.indicators import atr as _wilder_atr
+        from analysis.volatility import atr_sma_value
         import pandas as _pd
         frame = _pd.DataFrame(candles)
-        if len(frame) >= 14:
-            value = float(_wilder_atr(frame, 14).iloc[-1])
-            if value > 0:
-                return value
+        value = atr_sma_value(frame, 14)
+        if value > 0:
+            return value
     except Exception:
         pass
     # Conservative fallback only for short/partial diagnostic windows.

@@ -25,6 +25,7 @@ import pandas as pd
 from analysis.indicators import adx, atr, structure_bias
 from analysis.models import EvidenceItem, SignalCandidate, generate_viva_public_code
 from analysis.pattern_engine import PATTERN_FA as _PATTERN_FA
+from analysis.volatility import atr_sma_value
 from config import get_settings
 
 
@@ -93,7 +94,7 @@ def drain_polarity_recovers() -> dict:
 
 def _find_1234(df, direction: str) -> Optional[dict]:
     ph, pl = pivots(df, 3, 3)
-    atr_now = float((df["high"] - df["low"]).tail(14).mean())
+    atr_now = atr_sma_value(df, 14)
     if atr_now <= 0:
         return None
     highs_needed, lows_needed = (2, 3) if direction == "SHORT" else (3, 2)
@@ -169,7 +170,7 @@ def detect_pattern_1234(bundle: MarketBundle, style: str) -> Optional[SignalCand
         adx_now = float(adx(trigger_df, 14).iloc[-1])
         if not np.isfinite(adx_now) or adx_now < min_adx:
             return None
-    atr_now = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+    atr_now = atr_sma_value(trigger_df, 14)
     level = found["level"]
     poi = {
         "bottom": level - 0.18 * atr_now,
@@ -231,7 +232,7 @@ def _fit_channel_line(df, direction: str) -> Optional[dict]:
     n = len(df)
     if n < 60:
         return None
-    atr_now = float((df["high"] - df["low"]).tail(14).mean())
+    atr_now = atr_sma_value(df, 14)
     if atr_now <= 0:
         return None
     pts = ph if direction == "LONG" else pl
@@ -297,7 +298,7 @@ def _intrabar_base(bundle: MarketBundle, context_df, trigger_tf: str, direction:
     head = inside.iloc[: max(2, int(n_in * 0.6))]  # consolidation portion before the thrust
     lo = float(head["low"].min())
     hi = float(head["high"].max())
-    atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+    atr_t = atr_sma_value(trigger_df, 14)
     if atr_t <= 0 or hi - lo <= 0:
         return None
     if hi - lo > 1.6 * atr_t:
@@ -357,7 +358,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             if watch is None:
                 continue
             line_price = watch.price_at(len(refine_df) - 1)
-            atr_watch = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+            atr_watch = atr_sma_value(trigger_df, 14)
             if atr_watch <= 0:
                 continue
             candidate = SignalCandidate(
@@ -406,7 +407,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
                 print(f"TLBREAK watch serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
             return candidate
         return None
-    atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+    atr_t = atr_sma_value(trigger_df, 14)
     if atr_t <= 0:
         return None
     for direction, line in (("LONG", upper), ("SHORT", lower)):
@@ -444,7 +445,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # VIVA-TLBREAK owns its score/geometry; generic candidate values are
         # replaced only for this isolated strategy.
         viva_score = structure_score(line) + breakout.score + confluence.total + failed_penalty
-        refine_atr = float((refine_df["high"] - refine_df["low"]).tail(14).mean())
+        refine_atr = atr_sma_value(refine_df, 14)
         # Viva 09-20 round 11: «بدون atr … پشت آخرین سویینگ با بافر» — the
         # buffer is the standard price allowance (5 ticks / 0.10%), no ATR.
         from analysis.trade_management import structural_buffer
@@ -480,7 +481,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # liquidity, not a distant weekly magnet. Beyond 25x trigger-ATR the
         # pattern's own measured projection represents the trade instead.
         try:
-            _tatr = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean()) or 0.0
+            _tatr = atr_sma_value(trigger_df, 14) or 0.0
         except Exception:
             _tatr = 0.0
         if _tatr > 0 and abs(final_target - candidate.planned_entry) > 25.0 * _tatr:
@@ -633,7 +634,7 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
         return None
     if upper is None and lower is None:
         return None
-    atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean() or 0.0)
+    atr_t = atr_sma_value(trigger_df, 14)
     if atr_t <= 0:
         return None
     row, prev = trigger_df.iloc[-1], trigger_df.iloc[-2]
@@ -836,7 +837,7 @@ def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[Sign
                 continue
             zb, zt = float(base["bottom"]), float(base["top"])
             trigger_df = bundle.get(trigger_tf)
-            atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+            atr_t = atr_sma_value(trigger_df, 14)
             extension = (last_close - zt) if direction == "LONG" else (zb - last_close)
             if extension > 2.5 * atr_t:
                 continue  # too far above the base; pullback expectancy gone
@@ -1831,8 +1832,15 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
     if body<.5*atr_v: anatomy+=8
     if opp_wick/rng>.15: anatomy=max(0,anatomy-6)
     md=base.metadata or {}; location=15.0 if md.get("pin_zone_kind") in {"FVG","FLIP","SD_FRESH","DEMAND","SUPPLY"} else 0.0
-    # Existing detector only emits fresh FVG/context candidates; award first-visit quality.
-    if not md.get("touched", False): location+=12
+    # First-touch credit requires an explicit history verdict. Missing history
+    # is UNKNOWN, not evidence that the zone has never been touched.
+    if "touched" not in md:
+        md["pinwall_touch_state"] = "UNKNOWN"
+    elif md.get("touched") is False:
+        md["pinwall_touch_state"] = "FIRST_TOUCH"
+        location += 12
+    else:
+        md["pinwall_touch_state"] = "TOUCHED"
     recent=df.iloc[max(0,len(df)-6):len(df)-1]; avg=float((recent["high"]-recent["low"]).mean()) if not recent.empty else 0
     context=12.0 if atr_v>0 and avg<.6*atr_v else 0.0
     if any(abs(float(r["close"])-float(r["open"]))<=.12*max(float(r["high"])-float(r["low"]),1e-12) for _,r in recent.tail(2).iterrows()): context+=8
@@ -1854,6 +1862,11 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
 
 
 def detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
+    """Retired lane: retained as a compatibility symbol, always inactive."""
+    return None
+
+
+def _retired_detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
     base=detect_pinbar_zone(bundle,style)
     if base is None: return None
     df=bundle.get(base.trigger_timeframe)
@@ -1922,6 +1935,12 @@ def detect_albrox(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]
         from analysis.pattern_engine import detect_technoclassic as _tc_engine
         cand = _tc_engine(bundle, style, setup_code="ALBROX")
         if cand is not None:
+            md = getattr(cand, "metadata", None)
+            if isinstance(md, dict):
+                md["albrox_lane"] = "ALBROX_LANEA"
+                md["albrox_origin"] = "ALBROX_PATTERN_LANE"
+                md["albrox_trigger"] = "PATTERN_EDGE_BREAK"
+                md["albrox_pattern_trigger"] = True
             return cand
     except Exception as exc:
         print(f"ALBROX pattern lane skipped {getattr(bundle, 'symbol', '?')}: {exc}")
@@ -2059,8 +2078,8 @@ def _albrox_zone_lane(bundle, style):
     sdf, tdf = bundle.get(structure_tf), bundle.get(trigger_tf)
     if sdf is None or len(sdf) < 60 or tdf is None or len(tdf) < 6:
         return None
-    atr_s = float((sdf["high"] - sdf["low"]).tail(14).mean() or 0.0)
-    atr_t = float((tdf["high"] - tdf["low"]).tail(14).mean() or 0.0) or atr_s
+    atr_s = atr_sma_value(sdf, 14)
+    atr_t = atr_sma_value(tdf, 14) or atr_s
     if atr_t <= 0:
         return None
     zones = _albrox_zones(sdf, bundle, structure_tf, atr_s)
@@ -2162,6 +2181,10 @@ def _albrox_zone_lane(bundle, style):
             "break_direction": "UP" if direction == "LONG" else "DOWN",
             "atr": atr_t, "touched": True, "scalp": bool(scalp),
             "public_code": generate_viva_public_code(_code1009, style),
+            "albrox_lane": "ALBROX_LANEC" if scalp else "ALBROX_LANEB",
+            "albrox_origin": "ALBROX_ZONE_LANE",
+            "albrox_trigger": "ZONE_REJECTION" if scalp else "ZONE_BREAK_RECLAIM",
+            "albrox_pattern_trigger": False,
         })
         if scalp:
             cand.metadata["rejection_scalp"] = True

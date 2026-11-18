@@ -11,6 +11,7 @@ allows scalp alerts on the same symbol's 5m/15m triggers.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -83,7 +84,7 @@ def _reset_active_cache() -> None:
 
 
 def _candidate_needs_publication(candidate: SignalCandidate) -> bool:
-    """Confirmed rows remain active only while their Telegram owner is unresolved."""
+    """Keep a confirmed row active until its durable Telegram hand-off ends."""
     if str(getattr(candidate, "status", "") or "").upper() != "CONFIRMED":
         return False
     md = dict(getattr(candidate, "metadata", {}) or {})
@@ -154,9 +155,9 @@ def _pg_connect():
 # Non-confirmed lifecycles are operational, not history.  The normal daily
 # retention pass removes them after seven days *with their auxiliary KV state*.
 # This eight-day fallback gives that coordinated pass a full-day safety margin
-# instead of deleting the only Telegram/message receipts first.  Confirmed
-# candidates are merely publication hand-off state; canonical history lives in
-# ``signals`` and they may disappear after 48 hours.
+# instead of deleting the only Telegram/message receipts first. Confirmed
+# candidates are publication hand-off state, but age alone still cannot erase
+# them; a separate explicit hand-off policy must first write the closure mark.
 RESOLVED_RETENTION_HOURS = int(os.getenv("CANDIDATE_RESOLVED_RETENTION_HOURS", "192"))
 CONFIRMED_RETENTION_HOURS = int(os.getenv("CANDIDATE_CONFIRMED_RETENTION_HOURS", "48"))
 
@@ -260,7 +261,8 @@ def init_candidate_store() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
-                telegram_purged_at TEXT NOT NULL DEFAULT ''
+                telegram_purged_at TEXT NOT NULL DEFAULT '',
+                lifecycle_version INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -272,6 +274,9 @@ def init_candidate_store() -> None:
             if "telegram_purged_at" not in columns:
                 conn.execute("ALTER TABLE signal_candidates ADD COLUMN "
                              "telegram_purged_at TEXT NOT NULL DEFAULT ''")
+            if "lifecycle_version" not in columns:
+                conn.execute("ALTER TABLE signal_candidates ADD COLUMN "
+                             "lifecycle_version INTEGER NOT NULL DEFAULT 0")
         else:
             # check-first: in steady state the column exists and we never even
             # ask for the ACCESS EXCLUSIVE lock that used to block the boot.
@@ -283,6 +288,10 @@ def init_candidate_store() -> None:
                 _guarded_ddl(conn, "ALTER TABLE signal_candidates ADD COLUMN "
                                    "telegram_purged_at TEXT NOT NULL DEFAULT ''",
                              "signal_candidates.telegram_purged_at")
+            if not _pg_column_exists(conn, "signal_candidates", "lifecycle_version"):
+                _guarded_ddl(conn, "ALTER TABLE signal_candidates ADD COLUMN "
+                                   "lifecycle_version INTEGER NOT NULL DEFAULT 0",
+                             "signal_candidates.lifecycle_version")
         _guarded_ddl(conn, "CREATE INDEX IF NOT EXISTS idx_candidates_active "
                            "ON signal_candidates(status, expires_at)",
                      "idx_candidates_active")
@@ -312,8 +321,8 @@ def _zone_kind(candidate: SignalCandidate) -> str:
     return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
 
 
-def same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
-    """Conservative shared identity test for a *single alert scenario*.
+def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+    """Conservative identity test for a *single alert scenario*.
 
     A same-symbol or same-trigger match is never enough: Viva allows multiple
     paper scenarios there.  Without an explicit detector lineage key, we only
@@ -584,14 +593,16 @@ def add_candidate(candidate: SignalCandidate) -> bool:
         insert_sql = """
             INSERT INTO signal_candidates
             (signal_id, dedupe_key, symbol, style, setup_code, direction,
-             score, status, approaching_sent, payload, created_at, updated_at, expires_at, trigger_tf)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             score, status, approaching_sent, payload, created_at, updated_at,
+             expires_at, trigger_tf, lifecycle_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (signal_id) DO NOTHING
             """ if _use_pg() else """
             INSERT OR IGNORE INTO signal_candidates
             (signal_id, dedupe_key, symbol, style, setup_code, direction,
-             score, status, approaching_sent, payload, created_at, updated_at, expires_at, trigger_tf)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             score, status, approaching_sent, payload, created_at, updated_at,
+             expires_at, trigger_tf, lifecycle_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
         conn.execute(
             insert_sql,
@@ -610,6 +621,7 @@ def add_candidate(candidate: SignalCandidate) -> bool:
                 now,
                 candidate.expires_at,
                 _trigger_tf(candidate),
+                max(0, int(getattr(candidate, "lifecycle_version", 0) or 0)),
             ),
         )
         inserted = conn.total_changes > 0
@@ -618,45 +630,76 @@ def add_candidate(candidate: SignalCandidate) -> bool:
     return inserted
 
 
-def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -> None:
+def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -> bool:
+    """Persist one lifecycle mutation with optimistic compare-and-swap.
+
+    Every independently loaded candidate carries ``lifecycle_version`` in its
+    payload.  Only the object that still matches the relational version may
+    advance it.  This prevents a slow monitor worker from writing an old status
+    or old snapshot over a newer confirmation/terminal transition.
+    """
     if status:
         candidate.status = status
+    try:
+        expected = int(getattr(candidate, "lifecycle_version", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if expected < 0:
+        return False
+    next_version = expected + 1
+    candidate.lifecycle_version = next_version
     payload = candidate.to_json()
-    with _connection() as conn:
-        conn.execute(
-            """
-            UPDATE signal_candidates
-            SET score=?, status=?, approaching_sent=?, payload=?, updated_at=?, expires_at=?, trigger_tf=?
-            WHERE signal_id=?
-            """,
-            (
-                candidate.score,
-                candidate.status,
-                int(candidate.approaching_sent),
-                payload,
-                iso_now(),
-                candidate.expires_at,
-                _trigger_tf(candidate),
-                candidate.signal_id,
-            ),
-        )
+    try:
+        with _connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE signal_candidates
+                SET score=?, status=?, approaching_sent=?, payload=?, updated_at=?,
+                    expires_at=?, trigger_tf=?, lifecycle_version=?
+                WHERE signal_id=? AND lifecycle_version=?
+                """,
+                (
+                    candidate.score,
+                    candidate.status,
+                    int(candidate.approaching_sent),
+                    payload,
+                    iso_now(),
+                    candidate.expires_at,
+                    _trigger_tf(candidate),
+                    next_version,
+                    candidate.signal_id,
+                    expected,
+                ),
+            )
+            changed = int(getattr(cursor, "rowcount", 0) or 0) == 1
+            if not changed:
+                # Do not commit/cache a payload whose compare-and-swap lost.
+                candidate.lifecycle_version = expected
+                return False
+    except Exception:
+        candidate.lifecycle_version = expected
+        raise
     _cache_candidate(candidate, payload)
+    return True
 
 
 def get_candidate(signal_id: str) -> Optional[SignalCandidate]:
-    """Load one exact candidate, including confirmed lifecycle geometry."""
+    """Load one exact candidate with its authoritative CAS version."""
     sid = str(signal_id or "")
     if not sid:
         return None
     with _connection() as conn:
         row = conn.execute(
-            "SELECT payload FROM signal_candidates WHERE signal_id=? LIMIT 1",
+            """SELECT payload, lifecycle_version FROM signal_candidates
+               WHERE signal_id=? LIMIT 1""",
             (sid,),
         ).fetchone()
     if not row:
         return None
     try:
-        return SignalCandidate.from_json(row["payload"])
+        candidate = SignalCandidate.from_json(row["payload"])
+        candidate.lifecycle_version = int(row["lifecycle_version"] or 0)
+        return candidate
     except Exception:
         return None
 
@@ -770,30 +813,32 @@ def chains_last_24h(symbol: str, setup_code: str, trigger_tf: str | None = None,
         return int(row[0])
 
 
-def set_status(signal_id: str, status: str) -> None:
+def set_status(signal_id: str, status: str) -> bool:
+    """CAS-protected convenience transition for callers holding only an ID."""
     with _connection() as conn:
-        row = conn.execute("SELECT payload FROM signal_candidates WHERE signal_id=?", (signal_id,)).fetchone()
-        if not row:
-            return
+        row = conn.execute(
+            "SELECT payload, lifecycle_version FROM signal_candidates WHERE signal_id=?",
+            (signal_id,),
+        ).fetchone()
+    if not row:
+        return False
+    try:
         candidate = SignalCandidate.from_json(row["payload"])
-        candidate.status = status
-        payload = candidate.to_json()
-        conn.execute(
-            "UPDATE signal_candidates SET status=?, payload=?, updated_at=? WHERE signal_id=?",
-            (status, payload, iso_now(), signal_id),
-        )
-    _cache_candidate(candidate, payload)
+        candidate.lifecycle_version = int(row["lifecycle_version"] or 0)
+    except Exception:
+        return False
+    return update_candidate(candidate, status=status)
 
 
 def cleanup_candidates(retention_days: int = 7) -> int:
     """Fallback pruning for transient candidate rows.
 
     The normal daily retention job removes resolved rows after ``retention_days``
-    together with their KV/registry state.  This local fallback waits at least
-    ``RESOLVED_RETENTION_HOURS`` so a scan can never erase the Telegram receipts
-    before that coordinated job sees them.  Expiry itself is performed by the
-    monitor, which also closes the public alert; SQL must not silently change
-    only the relational status while leaving the serialized payload active.
+    together with their KV/registry state. This local fallback requires a
+    durable closure/policy mark for *every* row; age alone can never erase the
+    payload or its retry evidence. Confirmed rows therefore remain until a
+    separate explicit hand-off policy marks them. The unconfirmed scheduler may
+    create a 48-hour Telegram timeout receipt and atomically set the mark.
     """
     now_dt = datetime.now(timezone.utc)
     resolved_hours = max(int(RESOLVED_RETENTION_HOURS), int(retention_days) * 24)
@@ -803,8 +848,11 @@ def cleanup_candidates(retention_days: int = 7) -> int:
         cursor = conn.execute(
             """
             DELETE FROM signal_candidates
-            WHERE (status='CONFIRMED' AND updated_at<?)
-               OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<?)
+            WHERE COALESCE(telegram_purged_at,'')<>''
+              AND (
+                    (status='CONFIRMED' AND updated_at<?)
+                 OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<?)
+                  )
             """,
             (confirmed_cutoff, resolved_cutoff),
         )
@@ -868,25 +916,223 @@ def get_telegram_cleanup_candidates(
     return out
 
 
-def mark_candidate_telegram_purged(signal_id: str, when: str = "") -> bool:
-    """Record one cleanup attempt without rewriting the large payload."""
-    stamp = str(when or iso_now())
-    with _connection() as conn:
-        cursor = conn.execute(
-            """UPDATE signal_candidates SET telegram_purged_at=?
-               WHERE signal_id=? AND status<>'CONFIRMED'
-                 AND COALESCE(telegram_purged_at,'')=''""",
-            (stamp, str(signal_id)),
-        )
-        changed = cursor.rowcount > 0
-    return changed
+def _telegram_purge_receipt_valid(signal_id: str, receipt: dict) -> bool:
+    """Accept only a self-consistent per-ID closure record for this candidate."""
+    if not isinstance(receipt, dict):
+        return False
+    if str(receipt.get("schema") or "") != "telegram-purge-v1":
+        return False
+    if str(receipt.get("signal_id") or "") != str(signal_id or ""):
+        return False
+    closure = str(receipt.get("closure_status") or "")
+    if closure not in {"VERIFIED_ABSENT", "TELEGRAM_48H_TIMEOUT"}:
+        return False
+    try:
+        closed_at = datetime.fromisoformat(
+            str(receipt.get("closed_at") or "").replace("Z", "+00:00"))
+        if closed_at.tzinfo is None:
+            return False
+        attempted = int(receipt.get("attempted") or 0)
+        resolved = int(receipt.get("resolved") or 0)
+        retryable = int(receipt.get("retryable") or 0)
+        terminal = int(receipt.get("terminal_failed") or 0)
+    except (TypeError, ValueError):
+        return False
+    if min(attempted, resolved, retryable, terminal) < 0:
+        return False
+    if resolved + retryable + terminal != attempted:
+        return False
+
+    lanes = receipt.get("lanes")
+    if not isinstance(lanes, list):
+        return False
+    lane_attempted = lane_resolved = lane_retryable = lane_terminal = 0
+
+    def _ids(value):
+        if not isinstance(value, list):
+            raise ValueError("message id list missing")
+        out = []
+        for raw in value:
+            mid = int(raw)
+            if mid <= 0 or mid in out:
+                raise ValueError("invalid or duplicate message id")
+            out.append(mid)
+        return out
+
+    try:
+        for lane in lanes:
+            if not isinstance(lane, dict) \
+                    or str(lane.get("schema") or "") != "telegram-delete-v1":
+                return False
+            requested = _ids(lane.get("requested_ids"))
+            done = _ids(lane.get("resolved_ids"))
+            again = _ids(lane.get("retryable_ids"))
+            failed = _ids(lane.get("terminal_failed_ids"))
+            requested_set = set(requested)
+            groups = (set(done), set(again), set(failed))
+            if any(not group.issubset(requested_set) for group in groups):
+                return False
+            if groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2]:
+                return False
+            if set().union(*groups) != requested_set:
+                return False
+            all_resolved = len(done) == len(requested)
+            if not requested:
+                expected_statuses = {"NOOP_RESOLVED", "ALL_RESOLVED"}
+            elif all_resolved:
+                expected_statuses = {"ALL_RESOLVED"}
+            elif done:
+                expected_statuses = {"PARTIAL"}
+            elif again:
+                expected_statuses = {"FAILED_RETRYABLE"}
+            else:
+                expected_statuses = {"FAILED_TERMINAL"}
+            if str(lane.get("status") or "") not in expected_statuses:
+                return False
+            if lane.get("ok") is not all_resolved:
+                return False
+            lane_attempted += len(requested)
+            lane_resolved += len(done)
+            lane_retryable += len(again)
+            lane_terminal += len(failed)
+    except (TypeError, ValueError):
+        return False
+    if (lane_attempted, lane_resolved, lane_retryable, lane_terminal) != (
+            attempted, resolved, retryable, terminal):
+        return False
+    package_status = str(receipt.get("status") or "")
+    if closure == "VERIFIED_ABSENT":
+        return (package_status == "VERIFIED_ABSENT"
+                and resolved == attempted and retryable == 0 and terminal == 0)
+    # Timeout is an explicit terminal policy, not a fabricated API success:
+    # it must preserve evidence of at least one unresolved API outcome.
+    return (package_status in {"PARTIAL", "FAILED_RETRYABLE", "FAILED_TERMINAL"}
+            and retryable + terminal > 0)
+
+
+def mark_candidate_telegram_purged(
+    signal_id: str, when: str = "", *, receipt: Optional[dict] = None,
+) -> bool:
+    """Atomically persist a closure receipt and its relational purge mark.
+
+    ``bot_kv`` and ``signal_candidates`` share the same database.  Writing both
+    in one transaction removes the former crash window where a row could be
+    marked purgeable after receipt persistence had failed.  Calls without a
+    valid receipt fail closed.
+    """
+    sid = str(signal_id or "")
+    if not sid or not _telegram_purge_receipt_valid(sid, receipt):
+        return False
+    closure = str(receipt.get("closure_status") or "")
+    stamp = str(when or receipt.get("closed_at") or iso_now())
+    key = f"telegram_delete_receipt:{sid}"
+    blob = json.dumps(receipt, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+    try:
+        with _connection() as conn:
+            row = conn.execute(
+                """SELECT status, created_at, COALESCE(telegram_purged_at,'') AS purged
+                   FROM signal_candidates WHERE signal_id=?""",
+                (sid,),
+            ).fetchone()
+            if not row:
+                return False
+            status = str(row["status"] if isinstance(row, dict) else row[0]).upper()
+            created_at = row["created_at"] if isinstance(row, dict) else row[1]
+            already_value = row["purged"] if isinstance(row, dict) else row[2]
+            already = str(already_value or "")
+            if status == "CONFIRMED":
+                return False
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS bot_kv (
+                       key TEXT PRIMARY KEY,
+                       value TEXT NOT NULL,
+                       updated_at TEXT NOT NULL
+                   )"""
+            )
+            if already:
+                # Idempotence is allowed only when this exact durable receipt
+                # already exists; do not rewrite a closed lifecycle.
+                existing = conn.execute(
+                    "SELECT value FROM bot_kv WHERE key=?", (key,)
+                ).fetchone()
+                existing_blob = (existing["value"] if isinstance(existing, dict)
+                                 else existing[0]) if existing else ""
+                try:
+                    return json.loads(str(existing_blob or "")) == receipt
+                except Exception:
+                    return False
+            if closure == "TELEGRAM_48H_TIMEOUT":
+                try:
+                    made = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                    if made.tzinfo is None:
+                        made = made.replace(tzinfo=timezone.utc)
+                    old_enough = (datetime.now(timezone.utc) - made.astimezone(timezone.utc)) \
+                        .total_seconds() >= 48 * 3600
+                except Exception:
+                    old_enough = False
+                if not old_enough:
+                    return False
+
+            conn.execute(
+                """INSERT INTO bot_kv (key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT (key) DO UPDATE SET
+                       value=excluded.value, updated_at=excluded.updated_at""",
+                (key, blob, stamp),
+            )
+            cursor = conn.execute(
+                """UPDATE signal_candidates SET telegram_purged_at=?
+                   WHERE signal_id=? AND status<>'CONFIRMED'
+                     AND COALESCE(telegram_purged_at,'')=''""",
+                (stamp, sid),
+            )
+            if cursor.rowcount <= 0:
+                raise RuntimeError("telegram purge mark lost lifecycle race")
+    except Exception as exc:
+        # Another worker may have committed the exact same closure after this
+        # transaction read the unmarked row. Reconcile once after rollback;
+        # semantic equality makes that race idempotent, while a different
+        # receipt remains a conflict and is never overwritten.
+        try:
+            with _connection() as check:
+                row = check.execute(
+                    """SELECT COALESCE(telegram_purged_at,'') AS purged
+                       FROM signal_candidates WHERE signal_id=?""", (sid,)
+                ).fetchone()
+                existing = check.execute(
+                    "SELECT value FROM bot_kv WHERE key=?", (key,)
+                ).fetchone()
+            purged = str((row["purged"] if isinstance(row, dict) else row[0]) or "") \
+                if row else ""
+            existing_blob = (existing["value"] if isinstance(existing, dict)
+                             else existing[0]) if existing else ""
+            if purged and json.loads(str(existing_blob or "")) == receipt:
+                try:
+                    from database import bot_kv
+                    bot_kv._reset_cache()
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            pass
+        print(f"telegram purge closure {sid} degraded: {exc}")
+        return False
+    try:
+        # The atomic write bypasses bot_kv.set_json, so invalidate its local
+        # read-through cache after commit.
+        from database import bot_kv
+        bot_kv._reset_cache()
+    except Exception:
+        pass
+    return True
 
 
 def delete_candidate(signal_id: str) -> bool:
-    """Delete one transient row after coordinated retention cleanup."""
+    """Delete only a row carrying a durable closure/policy mark."""
     with _connection() as conn:
         cursor = conn.execute(
-            "DELETE FROM signal_candidates WHERE signal_id=?",
+            """DELETE FROM signal_candidates
+               WHERE signal_id=? AND COALESCE(telegram_purged_at,'')<>''""",
             (str(signal_id),),
         )
         changed = cursor.rowcount > 0
@@ -981,3 +1227,33 @@ def retire_open_duplicate_chains() -> int:
     except Exception as _exc:
         print(f"R99p boot-hygiene skipped: {_exc}")
         return 0
+
+
+def same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
+    """Conservative shared identity test for a *single alert scenario*.
+
+    A same-symbol or same-trigger match is never enough: Viva allows multiple
+    paper scenarios there.  Without an explicit detector lineage key, we only
+    consider two alerts one lineage if their setup, direction, zone type and
+    actual zone price are almost identical.  False negatives merely leave an
+    extra alert visible; false positives could delete a valid setup, so they
+    are intentionally avoided.
+    """
+    if (
+        previous.symbol.upper() != candidate.symbol.upper()
+        or _trigger_tf(previous) != _trigger_tf(candidate)
+        or previous.setup_code.upper() != candidate.setup_code.upper()
+        or previous.direction.upper() != candidate.direction.upper()
+        or _zone_kind(previous) != _zone_kind(candidate)
+    ):
+        return False
+    old_key = str((previous.metadata or {}).get("alert_lineage_key") or "")
+    new_key = str((candidate.metadata or {}).get("alert_lineage_key") or "")
+    if old_key or new_key:
+        return bool(old_key and old_key == new_key)
+    old_atr = float((previous.metadata or {}).get("atr", 0) or 0)
+    new_atr = float((candidate.metadata or {}).get("atr", 0) or 0)
+    # 0.08 ATR is deliberately tighter than the 0.20-ATR material-update
+    # threshold. A moved zone is a new scenario, never a deletion candidate.
+    tolerance = max(max(old_atr, new_atr) * 0.08, abs(previous.zone_mid) * 0.0001, 1e-12)
+    return abs(float(previous.zone_mid) - float(candidate.zone_mid)) <= tolerance

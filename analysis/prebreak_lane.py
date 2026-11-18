@@ -238,11 +238,15 @@ def normalize(ev: Dict[str, Any], *, symbol: str, setup: str, tf: str) -> Option
     out["tf"] = str(ev.get("tf") or tf or "").lower()
     out.setdefault("chart_tf", out["tf"])
     try:
+        import math
         out["edge"] = float(out.get("edge") or 0.0)
         out["distance_atr"] = float(out.get("distance_atr"))
+        out["atr"] = float(out.get("atr"))
     except Exception:
         return None
-    if out["edge"] <= 0:
+    if (not math.isfinite(out["edge"]) or out["edge"] <= 0
+            or not math.isfinite(out["distance_atr"])
+            or not math.isfinite(out["atr"]) or out["atr"] <= 0):
         return None
     out["side"] = str(out.get("side") or "upper").lower()
     out["direction"] = str(out.get("direction") or ("LONG" if out["side"] == "upper" else "SHORT")).upper()

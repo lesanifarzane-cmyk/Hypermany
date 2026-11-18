@@ -343,7 +343,14 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _eng73 = _spot_engine_line_frame(line_info, start_idx)
             if _eng73 is not None:
                 slope_l, ic_l, _x0f73 = _eng73
-                x_start = max(0, min([_x0f73] + x_pts)) if x_pts else max(0, _x0f73)
+                # An off-frame equation may begin at its earliest visible real
+                # pivot, but never at a fabricated x=0 border anchor.
+                if 0 <= _x0f73 < n:
+                    x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
+                elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
+                    x_start = min(x_pts)
+                else:
+                    continue
             elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
                 # Legacy metadata without fit keys: fit in log10 space.
                 log_ys = np.log10(np.clip(y_pts, 1e-12, None))
@@ -373,14 +380,20 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
-    # If no lines in metadata (fallback to adaptive fit)
+    # No detector-owned line means no pattern line.  The renderer records a
+    # stable diagnostic instead of creating an adaptive substitute.
     if not drawn_lines:
-        pk_idx = int(np.argmax(highs[:max(5, n//3)]))
-        lo_idx = int(np.argmin(lows[:max(5, n//3)]))
-        slope_u = (np.log10(highs[-2]) - np.log10(highs[pk_idx])) / max(1, (n - 2 - pk_idx))
-        ic_u = np.log10(highs[pk_idx]) - slope_u * pk_idx
-        xs_u = np.linspace(pk_idx, n + future - 4, 100)
-        ax.plot(xs_u, 10.0 ** (slope_u * xs_u + ic_u), color='#1F2328', linewidth=1.4, zorder=5)
+        try:
+            from analysis.decision_trace import trace_gate as _trace_gate
+            _trace_gate(
+                "spot_render_geometry", decision="REJECT",
+                reason_code="NO_VALID_GEOMETRY", setup_code="SPOT",
+                symbol=str(getattr(candidate, "symbol", "") or ""),
+                trigger_tf=str(tf or getattr(candidate, "trigger_timeframe", "") or ""),
+            )
+        except Exception:
+            pass
+        print("VIVA_TRACE spot_render_geometry: NO_VALID_GEOMETRY")
 
     # 7. Measured Move Box or Breakdown Marker
     # Only draw bullish target box if it is actually a bullish setup or confirmation!

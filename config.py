@@ -5,16 +5,42 @@ editing source code. Defaults intentionally favour quality over signal count.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
 
 
-def _int(name: str, default: int) -> int:
+_LOGGER = logging.getLogger(__name__)
+
+
+def env_int(
+    name: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    """Read a bounded integer without letting one damaged env value crash boot.
+
+    Railway variable exports can contain redaction placeholders.  Never echo the
+    raw value here: the variable name is enough to diagnose the configuration,
+    and values may be secrets in other call sites.
+    """
     try:
-        return int(os.getenv(name, str(default)))
+        value = int(os.getenv(name, str(default)))
+        if minimum is not None and value < minimum:
+            raise ValueError("below minimum")
+        if maximum is not None and value > maximum:
+            raise ValueError("above maximum")
+        return value
     except (TypeError, ValueError):
-        return default
+        _LOGGER.error("Invalid integer environment variable %s; using safe default", name)
+        return int(default)
+
+
+def _int(name: str, default: int) -> int:
+    return env_int(name, default)
 
 
 def _float(name: str, default: float) -> float:
@@ -85,7 +111,11 @@ class Settings:
     confirm_live_tol_pct: float = 0.2
     albrox_min_reclaim_frac: float = 0.40
     albrox_base_max_atr: float = 3.0
-    pinwall_quality_enabled: bool = True
+    # Owner override: PINWALL Quality is fully disabled (not a setup and not
+    # an active scoring layer). Field retained only for legacy config parsing.
+    # Migration signature in pre-retirement configs was
+    # ``pinwall_quality_enabled: bool = True``; it is deliberately ignored.
+    pinwall_quality_enabled: bool = False
     pinwall_quality_min_score: float = 78.0
     pinv_min_wick_body: float = 2.0      # dominant wick / body
     pinv_max_body_frac: float = 0.35     # body / range
@@ -317,7 +347,8 @@ class Settings:
             confirm_live_tol_pct=_float("VIVA_CONFIRM_LIVE_TOL_PCT", cls.confirm_live_tol_pct),
             albrox_min_reclaim_frac=_float("ALBROX_MIN_RECLAIM_FRAC", cls.albrox_min_reclaim_frac),
             albrox_base_max_atr=_float("ALBROX_BASE_MAX_ATR", cls.albrox_base_max_atr),
-            pinwall_quality_enabled=_bool("PINWALL_QUALITY_ENABLED", cls.pinwall_quality_enabled),
+            # Hard-off by owner decision; an old Railway value cannot revive it.
+            pinwall_quality_enabled=False,
             pinwall_quality_min_score=_float("PINWALL_QUALITY_MIN_SCORE", cls.pinwall_quality_min_score),
             pinv_min_wick_body=_float("PINVAL_MIN_WICK_BODY", cls.pinv_min_wick_body),
             pinv_max_body_frac=_float("PINVAL_MAX_BODY_FRAC", cls.pinv_max_body_frac),

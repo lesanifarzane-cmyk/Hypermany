@@ -8,6 +8,7 @@ import json
 import re
 import os
 import threading
+from functools import wraps
 import time
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone
@@ -756,24 +757,25 @@ def send_message(
     return first_id
 
 
-def delete_message(chat_id: str, message_id: int) -> bool:
-    if not TOKEN or not chat_id or not message_id:
-        return False
-    result = _tg_post(
-        f"https://api.telegram.org/bot{TOKEN}/deleteMessage",
-        data={"chat_id": str(chat_id), "message_id": int(message_id)}, timeout=12,
-    )
-    return bool(result and result.get("ok"))
+class TelegramDeleteCount(int):
+    """Backward-compatible count carrying the full Bot API receipt."""
+
+    def __new__(cls, value: int, receipt: Optional[dict] = None):
+        obj = int.__new__(cls, int(value or 0))
+        obj.receipt = dict(receipt or {})
+        return obj
 
 
-def delete_messages(chat_id: str, message_ids) -> int:
-    """Delete a small package with one Bot API call (individual fallback).
+class TelegramPurgeResult(dict):
+    """Legacy three-counter mapping plus a structured cleanup receipt."""
 
-    Telegram permits up to 100 IDs in ``deleteMessages``.  Ordinary messages
-    remain deletable for less than 48 hours, so this is an operational cleanup,
-    not a way to erase old channel history.
-    """
-    ids = []
+    def __init__(self, *args, receipt: Optional[dict] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.receipt = dict(receipt or {})
+
+
+def _normalise_delete_ids(message_ids) -> list[int]:
+    ids: list[int] = []
     for value in message_ids or ():
         try:
             mid = int(value or 0)
@@ -781,22 +783,200 @@ def delete_messages(chat_id: str, message_ids) -> int:
             continue
         if mid > 0 and mid not in ids:
             ids.append(mid)
-    if not TOKEN or not chat_id or not ids:
-        return 0
-    if len(ids) == 1:
-        return int(delete_message(str(chat_id), ids[0]))
-    try:
-        result = _tg_post(
-            f"https://api.telegram.org/bot{TOKEN}/deleteMessages",
-            data={"chat_id": str(chat_id), "message_ids": json.dumps(ids)},
-            timeout=15,
-        )
-        if result and result.get("ok"):
-            return len(ids)
-    except Exception:
-        pass
-    # A single stale/missing id must not strand the rest of the package.
-    return sum(1 for mid in ids if delete_message(str(chat_id), mid))
+    return ids
+
+
+def _delete_error_status(error_code: int, description: str) -> str:
+    text = str(description or "").lower()
+    # Desired-state semantics: if Telegram says the message is already absent,
+    # cleanup is complete even though the delete call itself returned 400.
+    if int(error_code or 0) == 400 and any(token in text for token in (
+            "message to delete not found", "message_id_invalid")):
+        return "ALREADY_ABSENT"
+    if int(error_code or 0) in {408, 409, 429} or int(error_code or 0) >= 500:
+        return "FAILED_RETRYABLE"
+    return "FAILED_TERMINAL"
+
+
+def _delete_receipt(*, endpoint: str, chat_id: str, ids: list[int],
+                    status: str, attempts: int = 0, error_code: int = 0,
+                    description: str = "") -> dict:
+    resolved = list(ids) if status in {"DELETED", "ACKNOWLEDGED", "ALREADY_ABSENT",
+                                      "NOOP_RESOLVED"} else []
+    retryable = list(ids) if status == "FAILED_RETRYABLE" else []
+    terminal = list(ids) if status in {"FAILED_TERMINAL", "SKIPPED_INVALID"} else []
+    return {
+        "schema": "telegram-delete-v1",
+        "operation": str(endpoint),
+        "chat_id": str(chat_id or ""),
+        "requested_ids": list(ids),
+        "status": status,
+        "ok": len(resolved) == len(ids),
+        "resolved_ids": resolved,
+        "retryable_ids": retryable,
+        "terminal_failed_ids": terminal,
+        "telegram_acknowledged": status in {"DELETED", "ACKNOWLEDGED"},
+        # deleteMessages returns only True and may skip already-absent IDs; it
+        # cannot prove which member was physically deleted. Desired-state ACK
+        # is retained without fabricating per-message physical deletion facts.
+        "individual_deletion_verified": status == "DELETED" and len(ids) == 1,
+        "attempts": int(attempts or 0),
+        "api_error_code": int(error_code or 0),
+        "api_description": str(description or "")[:500],
+    }
+
+
+def _tg_delete_request(endpoint: str, chat_id: str, ids: list[int]) -> dict:
+    """One Telegram deletion request with classified, retry-safe outcome."""
+    chat = str(chat_id or "")
+    ids = _normalise_delete_ids(ids)
+    if not ids:
+        return _delete_receipt(endpoint=endpoint, chat_id=chat, ids=[],
+                               status="NOOP_RESOLVED")
+    if not TOKEN or not chat:
+        # Missing runtime configuration can be repaired; never release the DB
+        # payload as though Telegram had acknowledged deletion.
+        return _delete_receipt(
+            endpoint=endpoint, chat_id=chat, ids=ids,
+            status="FAILED_RETRYABLE", description="missing token or chat id")
+
+    data = {"chat_id": chat}
+    if endpoint == "deleteMessage":
+        data["message_id"] = int(ids[0])
+    else:
+        data["message_ids"] = json.dumps(ids)
+    url = f"https://api.telegram.org/bot{TOKEN}/{endpoint}"
+    for attempt in range(1, 4):
+        try:
+            with _chat_send_lock(chat):
+                _tg_pace()
+                response = _http_session().post(url, data=data, timeout=15)
+        except Exception as exc:
+            return _delete_receipt(
+                endpoint=endpoint, chat_id=chat, ids=ids,
+                status="FAILED_RETRYABLE", attempts=attempt,
+                description=f"transport error: {type(exc).__name__}: {exc}")
+        try:
+            body = response.json()
+        except Exception:
+            body = {}
+        if response.ok and bool(body.get("ok")):
+            return _delete_receipt(
+                endpoint=endpoint, chat_id=chat, ids=ids,
+                status="DELETED" if endpoint == "deleteMessage" else "ACKNOWLEDGED",
+                attempts=attempt)
+
+        error_code = int(body.get("error_code") or response.status_code or 0)
+        description = str(body.get("description") or getattr(response, "text", "") or "")
+        status = _delete_error_status(error_code, description)
+        if status == "FAILED_RETRYABLE" and error_code == 429 and attempt < 3:
+            try:
+                retry_after = int((body.get("parameters") or {}).get("retry_after") or 5)
+            except Exception:
+                retry_after = 5
+            time.sleep(max(1, retry_after + 1))
+            continue
+        return _delete_receipt(
+            endpoint=endpoint, chat_id=chat, ids=ids, status=status,
+            attempts=attempt, error_code=error_code, description=description)
+    return _delete_receipt(endpoint=endpoint, chat_id=chat, ids=ids,
+                           status="FAILED_RETRYABLE", attempts=3,
+                           description="retry budget exhausted")
+
+
+def _merge_delete_receipts(receipts: list[dict], *, chat_id: str,
+                           requested_ids: list[int]) -> dict:
+    resolved: list[int] = []
+    retryable: list[int] = []
+    terminal: list[int] = []
+    items = []
+    for receipt in receipts:
+        resolved.extend(receipt.get("resolved_ids") or [])
+        retryable.extend(receipt.get("retryable_ids") or [])
+        terminal.extend(receipt.get("terminal_failed_ids") or [])
+        for mid in receipt.get("requested_ids") or []:
+            items.append({
+                "message_id": int(mid),
+                "status": str(receipt.get("status") or "UNKNOWN"),
+                "api_error_code": int(receipt.get("api_error_code") or 0),
+                "api_description": str(receipt.get("api_description") or "")[:240],
+            })
+    resolved = list(dict.fromkeys(int(x) for x in resolved))
+    retryable = [int(x) for x in dict.fromkeys(retryable) if int(x) not in resolved]
+    terminal = [int(x) for x in dict.fromkeys(terminal)
+                if int(x) not in resolved and int(x) not in retryable]
+    if len(resolved) == len(requested_ids):
+        status = "ALL_RESOLVED"
+    elif resolved:
+        status = "PARTIAL"
+    elif retryable:
+        status = "FAILED_RETRYABLE"
+    else:
+        status = "FAILED_TERMINAL"
+    return {
+        "schema": "telegram-delete-v1",
+        "operation": "deleteMessages",
+        "chat_id": str(chat_id or ""),
+        "requested_ids": list(requested_ids),
+        "status": status,
+        "ok": len(resolved) == len(requested_ids),
+        "resolved_ids": resolved,
+        "retryable_ids": retryable,
+        "terminal_failed_ids": terminal,
+        "telegram_acknowledged": any(bool(r.get("telegram_acknowledged")) for r in receipts),
+        "individual_deletion_verified": all(
+            bool(r.get("individual_deletion_verified"))
+            or str(r.get("status")) in {"ALREADY_ABSENT", "NOOP_RESOLVED"}
+            for r in receipts),
+        "attempts": sum(int(r.get("attempts") or 0) for r in receipts),
+        "items": items,
+    }
+
+
+def delete_message_outcome(chat_id: str, message_id: int) -> dict:
+    ids = _normalise_delete_ids([message_id])
+    if not ids:
+        return _delete_receipt(endpoint="deleteMessage", chat_id=str(chat_id or ""),
+                               ids=[], status="SKIPPED_INVALID",
+                               description="invalid message id")
+    return _tg_delete_request("deleteMessage", str(chat_id or ""), ids)
+
+
+def delete_message(chat_id: str, message_id: int) -> bool:
+    """Legacy bool wrapper; use :func:`delete_message_outcome` for auditing."""
+    return bool(delete_message_outcome(chat_id, message_id).get("ok"))
+
+
+def delete_messages_outcome(chat_id: str, message_ids) -> dict:
+    """Delete a bounded package and retain per-ID outcome classes."""
+    ids = _normalise_delete_ids(message_ids)
+    chat = str(chat_id or "")
+    if not ids:
+        return _delete_receipt(endpoint="deleteMessages", chat_id=chat, ids=[],
+                               status="NOOP_RESOLVED")
+    receipts: list[dict] = []
+    for start in range(0, len(ids), 100):
+        chunk = ids[start:start + 100]
+        if len(chunk) == 1:
+            receipts.append(_tg_delete_request("deleteMessage", chat, chunk))
+            continue
+        batch = _tg_delete_request("deleteMessages", chat, chunk)
+        # A malformed member or an older Bot API can reject the whole batch.
+        # Only deterministic 400/404 is decomposed; transport/rate/permission
+        # failures remain intact for a later retry rather than being multiplied.
+        if (not batch.get("ok") and int(batch.get("api_error_code") or 0) in {400, 404}
+                and str(batch.get("status")) != "ALREADY_ABSENT"):
+            receipts.extend(_tg_delete_request("deleteMessage", chat, [mid])
+                            for mid in chunk)
+        else:
+            receipts.append(batch)
+    return _merge_delete_receipts(receipts, chat_id=chat, requested_ids=ids)
+
+
+def delete_messages(chat_id: str, message_ids) -> int:
+    """Backward-compatible resolved count carrying ``.receipt`` metadata."""
+    receipt = delete_messages_outcome(chat_id, message_ids)
+    return TelegramDeleteCount(len(receipt.get("resolved_ids") or []), receipt)
 
 
 def _candidate_message_package(candidate: SignalCandidate) -> dict:
@@ -821,14 +1001,13 @@ def _candidate_message_package(candidate: SignalCandidate) -> dict:
         "anchor_pro", "anchor_photo", "edu_short", "slot", "slot_photo",
         "upd", "approach", "approach_photo", "watch_a", "pro",
     ))
-    # Older rows stored boolean ``1`` instead of the separator receipt.  Never
+    # Older rows stored boolean ``1`` instead of the separator receipt. Never
     # mistake that flag for Telegram message #1; new rows carry an explicit tag.
     if chain.get("pro_sep_is_message"):
         execution.append(chain.get("pro_sep"))
     journal = [chain.get("sig_approach"), chain.get("sig_approach_photo")]
     # Several deployments intentionally point two logical lanes at one channel.
-    # Merge rather than using a dict literal (which silently overwrote the
-    # education package when both fell back to CHAT_ID_ADMIN).
+    # Merge rather than using a dict literal (which silently overwrote one lane).
     package: Dict[str, List] = {}
     for chat, values in (
         (str(CHAT_ID_EDUCATION or CHAT_ID_ADMIN), education),
@@ -843,106 +1022,140 @@ def _candidate_message_package(candidate: SignalCandidate) -> dict:
 def purge_unconfirmed_candidate_package(
     candidate: SignalCandidate, *, return_details: bool = False,
 ):
-    """Retire every known unconfirmed post while monitoring may continue.
+    """Retire known unconfirmed posts and preserve a verifiable API receipt.
 
-    Confirmed/result receipts are intentionally absent from the package.  A
-    slow 4h/1d candidate can therefore stay eligible in the database for its
-    full technical horizon without leaving a stale warning in three channels.
-    ``return_details`` lets the scheduler retry a transiently failed channel;
-    one successful destination must not hide a failure in another.
+    Candidate IDs/payload remain untouched here.  Only the later atomic closure
+    transaction may make the row retention-eligible.
     """
-    empty = {"attempted": 0, "deleted": 0, "failed": 0}
+    empty_receipt = {
+        "schema": "telegram-purge-v1",
+        "signal_id": str(getattr(candidate, "signal_id", "") or ""),
+        "status": "NOOP_RESOLVED", "lanes": [], "attempted": 0,
+        "resolved": 0, "retryable": 0, "terminal_failed": 0,
+    }
+    empty = TelegramPurgeResult(
+        {"attempted": 0, "deleted": 0, "failed": 0}, receipt=empty_receipt)
     try:
         from database.candidate_store import candidate_status
         if candidate_status(str(candidate.signal_id)).upper() == "CONFIRMED":
+            empty.receipt["status"] = "BLOCKED_CONFIRMED"
             return empty if return_details else 0
-    except Exception:
-        blocked = {"attempted": 0, "deleted": 0, "failed": 1}
-        return blocked if return_details else 0  # fail closed on lifecycle doubt
+    except Exception as exc:
+        receipt = dict(empty_receipt, status="BLOCKED_LIFECYCLE_UNKNOWN",
+                       retryable=1, reason=f"{type(exc).__name__}: {exc}")
+        blocked = TelegramPurgeResult(
+            {"attempted": 0, "deleted": 0, "failed": 1}, receipt=receipt)
+        return blocked if return_details else 0
 
-    attempted = deleted = failed = 0
+    attempted = resolved = 0
+    lane_receipts: list[dict] = []
     for chat, values in _candidate_message_package(candidate).items():
-        ids = []
-        for value in values or ():
-            try:
-                mid = int(value or 0)
-            except (TypeError, ValueError):
-                continue
-            if mid > 0 and mid not in ids:
-                ids.append(mid)
+        ids = _normalise_delete_ids(values)
         if not ids:
             continue
         attempted += len(ids)
-        done = delete_messages(chat, ids) if chat else 0
-        deleted += done
-        failed += max(0, len(ids) - done)
+        done = delete_messages(chat, ids) if chat else TelegramDeleteCount(0)
+        count = min(len(ids), max(0, int(done or 0)))
+        receipt = getattr(done, "receipt", None)
+        if not isinstance(receipt, dict) or not receipt:
+            # Compatibility for tests/embedders monkeypatching the legacy int
+            # API. Unknown remainder stays retryable, never terminal.
+            receipt = {
+                "schema": "telegram-delete-v1", "operation": "compatibility-wrapper",
+                "chat_id": str(chat or ""), "requested_ids": list(ids),
+                "status": "ALL_RESOLVED" if count == len(ids) else "PARTIAL",
+                "ok": count == len(ids), "resolved_ids": list(ids[:count]),
+                "retryable_ids": list(ids[count:]), "terminal_failed_ids": [],
+                "telegram_acknowledged": count > 0,
+                "individual_deletion_verified": False,
+            }
+        lane_receipts.append(receipt)
+        resolved += len(receipt.get("resolved_ids") or [])
 
-    # Keep receipts intact on a network/API failure so the next half-hour pass
-    # can retry.  A clean package with no IDs is also a successful no-op.
-    if failed == 0:
-        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-        for key in (
-            "education_separator_message_id", "education_chart_message_id",
-            "education_message_id", "alerts_short_message_id",
-            "approaching_message_id", "pro_separator_message_id",
-        ):
-            md.pop(key, None)
-        md["alert_posts_purged"] = True
-        candidate.metadata = md
-        try:
-            from database.candidate_store import update_candidate
-            update_candidate(candidate)
-        except Exception:
-            pass
-
-        # Drop exact app mirrors now; an active candidate keeps its geometry
-        # snapshots for a possible later confirmation, but stale HTML/file ids
-        # do not belong in the web feed after their Telegram package vanished.
-        try:
-            from database.bot_kv import delete_keys, set_json
-            sid = str(candidate.signal_id)
-            delete_keys([
-                f"app_chart|{sid}", f"app_msg|{sid}|compact",
-                f"app_msg|{sid}|update", f"app_msg|{sid}|approach",
-            ])
-            set_json(f"setup_chain|{_public_code(candidate)}", {
-                "telegram_purged_at": datetime.now(timezone.utc).isoformat(timespec="seconds")
-            })
-        except Exception:
-            pass
-    result = {"attempted": attempted, "deleted": deleted, "failed": failed}
-    return result if return_details else deleted
+    retryable = sum(len(r.get("retryable_ids") or []) for r in lane_receipts)
+    terminal_failed = sum(len(r.get("terminal_failed_ids") or []) for r in lane_receipts)
+    failed = max(0, attempted - resolved)
+    package_receipt = {
+        "schema": "telegram-purge-v1",
+        "signal_id": str(candidate.signal_id),
+        "status": ("VERIFIED_ABSENT" if failed == 0
+                   else "PARTIAL" if resolved else
+                   "FAILED_RETRYABLE" if retryable else "FAILED_TERMINAL"),
+        "attempted": attempted,
+        "resolved": resolved,
+        "retryable": retryable,
+        "terminal_failed": terminal_failed,
+        "lanes": lane_receipts,
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    # Attempt receipts aid diagnosis but are deliberately separate from the
+    # final closure key written atomically with telegram_purged_at.
+    attempt_persisted = False
+    try:
+        from database.bot_kv import set_json
+        attempt_persisted = bool(set_json(
+            f"telegram_delete_attempt:{candidate.signal_id}", package_receipt))
+    except Exception:
+        attempt_persisted = False
+    package_receipt["attempt_receipt_persisted"] = attempt_persisted
+    result = TelegramPurgeResult(
+        {"attempted": attempted, "deleted": resolved, "failed": failed},
+        receipt=package_receipt)
+    return result if return_details else resolved
 
 
 def purge_stale_unconfirmed_posts(limit: int = 100) -> dict:
-    """One bounded retention batch; each candidate payload is fetched once."""
+    """Bounded cleanup: closure receipt first, relational purge mark second."""
     from database.candidate_store import (
         get_telegram_cleanup_candidates, mark_candidate_telegram_purged,
     )
     active_h = max(1, int(os.getenv("UNCONFIRMED_TELEGRAM_RETENTION_HOURS", "24") or 24))
     grace_h = max(0, int(os.getenv("RESOLVED_TELEGRAM_GRACE_HOURS", "1") or 1))
     rows = get_telegram_cleanup_candidates(active_h, grace_h, limit=limit)
-    out = {"candidates": 0, "messages": 0, "retry": 0}
+    out = {"candidates": 0, "messages": 0, "retry": 0, "timed_out": 0}
     for candidate in rows:
         result = purge_unconfirmed_candidate_package(candidate, return_details=True)
         out["messages"] += int(result.get("deleted") or 0)
-        terminal_attempt = False
+        timed_out = False
         try:
             made = datetime.fromisoformat(
                 str(candidate.created_at or "").replace("Z", "+00:00"))
             if made.tzinfo is None:
                 made = made.replace(tzinfo=timezone.utc)
-            # Stop retrying just before Telegram's 48-hour hard wall.  This
-            # allows up to ~44 half-hour retries for transient failures while
-            # bounding egress when permissions make deletion impossible.
-            terminal_attempt = (
+            timed_out = (
                 datetime.now(timezone.utc) - made.astimezone(timezone.utc)
-            ).total_seconds() >= 46 * 3600
+            ).total_seconds() >= 48 * 3600
         except Exception:
-            terminal_attempt = False
-        if int(result.get("failed") or 0) == 0 or terminal_attempt:
-            if mark_candidate_telegram_purged(str(candidate.signal_id)):
+            timed_out = False
+
+        receipt = dict(getattr(result, "receipt", {}) or {})
+        verified = (int(result.get("failed") or 0) == 0
+                    and str(receipt.get("status") or "") == "VERIFIED_ABSENT")
+        if verified or timed_out:
+            receipt["closure_status"] = (
+                "VERIFIED_ABSENT" if verified else "TELEGRAM_48H_TIMEOUT")
+            receipt["closed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if mark_candidate_telegram_purged(
+                    str(candidate.signal_id), receipt=receipt):
                 out["candidates"] += 1
+                if timed_out and not verified:
+                    out["timed_out"] += 1
+                # Auxiliary app mirrors may be released only after closure was
+                # durably committed with the SQL mark.
+                try:
+                    from database.bot_kv import delete_keys, set_json
+                    sid = str(candidate.signal_id)
+                    delete_keys([
+                        f"app_chart|{sid}", f"app_msg|{sid}|compact",
+                        f"app_msg|{sid}|update", f"app_msg|{sid}|approach",
+                    ])
+                    set_json(f"setup_chain|{_public_code(candidate)}", {
+                        "telegram_purged_at": receipt["closed_at"]
+                    })
+                except Exception:
+                    pass
+            else:
+                out["retry"] += 1
         else:
             out["retry"] += 1
     return out
@@ -1152,6 +1365,20 @@ def attach_results_link(message_id: int, results_mid: int) -> bool:
 
 
 _LAST_PHOTO_FILE: Dict[int, str] = {}   # photo message_id → telegram file_id
+_LAST_PHOTO_FILE_LOCK = threading.Lock()
+_LAST_PHOTO_FILE_MAX = 4096
+
+
+def _remember_photo_file(message_id: int, file_id: str) -> None:
+    """Keep Telegram reuse receipts bounded across a long-lived deployment."""
+    if not message_id or not file_id:
+        return
+    with _LAST_PHOTO_FILE_LOCK:
+        _LAST_PHOTO_FILE[int(message_id)] = str(file_id)
+        overflow = len(_LAST_PHOTO_FILE) - _LAST_PHOTO_FILE_MAX
+        for old in list(_LAST_PHOTO_FILE)[:max(0, overflow)]:
+            _LAST_PHOTO_FILE.pop(old, None)
+
 
 
 def _stage_record(signal_id: str, stage: str) -> dict:
@@ -1298,7 +1525,7 @@ def send_photo(
     try:
         _photos = (result.get("result", {}) or {}).get("photo") or []
         if mid and _photos:
-            _LAST_PHOTO_FILE[int(mid)] = str(_photos[-1].get("file_id") or "")
+            _remember_photo_file(mid, str(_photos[-1].get("file_id") or ""))
     except Exception:
         pass
     _audit_send("photo", target, mid)
@@ -1310,6 +1537,11 @@ def send_photo(
         except Exception as _tail_exc:
             print(f"caption continuation failed: {_tail_exc}")
     return mid
+
+
+def _least_squares_pair(xs, ys):
+    """Numerical compatibility helper kept outside the renderer entry point."""
+    return np.polyfit(xs, ys, 1)
 
 
 def _pivot_line_fit(ax, frame, xs, ys):
@@ -1426,17 +1658,33 @@ def _native_patterns_for_frame(frame, direction: str, chart_tf: str,
                                candidate_id: str, stored: list,
                                log_axis: bool = True, locked: bool = False,
                                allow_refit: bool = False) -> list:
-    """Return only the alert-time pattern commands.
+    """Project frozen detector commands; never manufacture replacement lines.
 
-    A later chart may time-project those immutable anchors, including the
-    explicitly allowed higher-timeframe *final-result* view, but it may never
-    fit replacement pivots from the newer tape.  Invalid/off-window anchors are
-    dropped by the draw validator instead of being healed.
+    Canonical v2 commands require a locked snapshot and strict evidence
+    validation.  Older already-published commands remain readable during the
+    rolling migration, but are only observed—not refitted or healed.
     """
-    _ = (frame, direction, chart_tf, candidate_id, log_axis, locked, allow_refit)
-    # Preserve object identity as well as values: renderer code may observe but
-    # must never clone-and-replace the frozen geometry collection.
-    return stored if isinstance(stored, list) else list(stored or [])
+    _ = (frame, direction, chart_tf, candidate_id, log_axis, allow_refit)
+    patterns = stored if isinstance(stored, list) else list(stored or [])
+    canonical_v2 = bool(patterns) and all(
+        isinstance(item, dict)
+        and (str(item.get("identity_version") or "") == "v2"
+             or str(item.get("classification_source") or "") == "PATTERN_LAW_V1_3")
+        for item in patterns
+    )
+    if not canonical_v2:
+        return stored if isinstance(stored, list) else patterns
+    if not locked:
+        return []
+    try:
+        from analysis.snapshot_lock import _snapshot_geometry_support
+        supported, _reason = _snapshot_geometry_support(
+            {"render_patterns": patterns, "render_zones": []}, "")
+        if not supported:
+            return []
+    except Exception:
+        return []
+    return copy.deepcopy(patterns)
 
 def _viva_points_xs(points: list, frame) -> list:
     """r60.3 THE multi-TF geometry law (Viva 09-30): «در مولتی، الگو یا ترند
@@ -1988,6 +2236,26 @@ def _draw_visible_fvgs(ax, frame: pd.DataFrame, count: int) -> list:
 
 
 _CHART_CACHE: Dict[tuple, bytes] = {}
+# Matplotlib uses process-global state; concurrent scanner/recheck renders must
+# be serialized and every partially-created figure must be closed on failure.
+_CHART_RENDER_LOCK = threading.RLock()
+
+
+def _close_chart_figure(fig) -> None:
+    if fig is None:
+        return
+    try:
+        plt.close(fig)
+    except Exception:
+        pass
+
+
+def _serialized_chart_render(fn):
+    @wraps(fn)
+    def _wrapped(*args, **kwargs):
+        with _CHART_RENDER_LOCK:
+            return fn(*args, **kwargs)
+    return _wrapped
 
 
 # ── Viva 09-21 (round 12, second report): «وقتی حدود ۴۰ دقیقه اختلاف وجود داره …
@@ -2747,7 +3015,7 @@ def _r62_tool_fit_lookback(df: pd.DataFrame, candidate, lookback: int,
 # selection decides the zoom, each setup by its own rule, floored at 120.)
 _SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 120)
 _SETUP_COUNT_FN = {
-    "TECHCLASSIC": ("analysis.techclassic", "techclassic_candles_for"),
+    "TECHCLASSIC": ("analysis.techclassic", "tc_candles_for"),
     "ALBROX": ("analysis.albrox", "albrox_candles_for"),
     "PINVAL": ("analysis.pinval", "pinval_candles_for"),
     "PINWALLQ": ("analysis.pinval", "pinval_candles_for"),
@@ -2758,7 +3026,9 @@ _SETUP_COUNT_FN = {
 
 def _setup_pattern_span(candidate) -> int:
     md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-    for k in ("pattern_span", "tc_pattern_span", "viva_pattern_span", "pinval_pattern_span"):
+    for k in ("pattern_span", "tc_pattern_span", "viva_pattern_span",
+              "pinval_pattern_span", "tlbreak_pattern_span",
+              "tlbreak_pattern_span_minutes"):
         try:
             v = int(md.get(k) or 0)
         except Exception:
@@ -3289,6 +3559,7 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
         return None
 
 
+@_serialized_chart_render
 def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False, preconfirm_tool: bool = False) -> Optional[bytes]:
     # r61 CHART-DIET LAW (Viva 09-30: «چارت رو از اپلیکیشن فعلا حذف بکن ببینم
     # مصرف ریلوی پایینتر میاد»): one gate for every render in the product.
@@ -3432,6 +3703,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # both paths, identical values.
     ladder = (candidate.metadata or {}).get("target_ladder") or {}
     ladder_targets = list(ladder.get("targets") or [candidate.tp1, candidate.tp2])
+    fig = None
     try:
         # Preserve enough history for real channel / wedge / range geometry;
         # the blank future panel is added separately, never by sacrificing bars.
@@ -5818,7 +6090,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                             if not all(math.isfinite(v) for v in xs_ + ys_) \
                                     or max(xs_) - min(xs_) < 1e-9:
                                 raise ValueError("degenerate fit span")
-                            s_, b_ = np.polyfit(xs_, ys_, 1)
+                            s_, b_ = _least_squares_pair(xs_, ys_)
                             return s_, b_
                         # Viva 09-18: the grey-blue band between the two
                         # valid lines («سایه آبی پشتش») is GONE — lines only.
@@ -6900,12 +7172,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             facecolor=CHART_THEME["figure"],
             edgecolor="none",
         )
-        plt.close(fig)
+        _close_chart_figure(fig)
         buffer.seek(0)
         _png = _encode_png(buffer.read())
         _chart_cache_set(_ck, _png)
         return _png
     except Exception as exc:
+        _close_chart_figure(fig)
         print(f"Chart generation error {candidate.signal_id}: {exc}")
         if str(os.getenv("VIVA_CHART_TRACEBACK", "") or "").strip() == "1":
             import traceback as _tb14

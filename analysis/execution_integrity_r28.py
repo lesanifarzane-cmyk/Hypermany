@@ -217,13 +217,10 @@ def _last_closed(df) -> Optional[Mapping[str, Any]]:
 
 
 def _atr_like(df, period: int = 14) -> float:
-    """Compatibility wrapper around the repository's canonical Wilder ATR."""
+    """Compatibility wrapper around the canonical trailing TR/SMA ATR."""
     try:
-        if df is None or len(df) < period:
-            return 0.0
-        from analysis.indicators import atr as _wilder_atr
-        value = float(_wilder_atr(df, period).iloc[-1])
-        return value if value > 0 else 0.0
+        from analysis.volatility import atr_sma_value
+        return atr_sma_value(df, period)
     except Exception:
         return 0.0
 

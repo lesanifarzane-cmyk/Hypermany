@@ -70,14 +70,14 @@ def _pts_to_line(points: List[Dict], df, log_fit: bool = True) -> Optional[Dict]
             return None
         if log_fit:
             ly = [math.log10(v) for v in ys]
-            sl, ic = _polyfit(xs, ly)
+            sl, ic = _legacy_polyfit(xs, ly)
             return {"log_fit": True, "log_slope": float(sl), "log_intercept": float(ic),
                     "slope": float(sl), "intercept": float(ic),
                     "x0": int(min(xs)), "x1": int(len(df) - 1),
                     "points": [{"ts": str(p.get("ts") or p.get("timestamp")),
                                 "price": float(p.get("price") or p.get("p") or 0)}
                                for p in points]}
-        sl, ic = _polyfit(xs, ys)
+        sl, ic = _legacy_polyfit(xs, ys)
         return {"log_fit": False, "slope": float(sl), "intercept": float(ic),
                 "x0": int(min(xs)), "x1": int(len(df) - 1),
                 "points": [{"ts": str(p.get("ts") or p.get("timestamp")),
@@ -98,7 +98,8 @@ def _key(ts) -> str:
         return str(ts)[:16]
 
 
-def _polyfit(xs: List[float], ys: List[float]):
+def _legacy_polyfit(xs: List[float], ys: List[float]):
+    """Read-only compatibility math for explicit timestamped pivot evidence."""
     n = float(len(xs))
     sx = sum(xs)
     sy = sum(ys)
@@ -110,6 +111,12 @@ def _polyfit(xs: List[float], ys: List[float]):
     m = (n * sxy - sx * sy) / den
     b = (sy - m * sx) / n
     return m, b
+
+
+def _polyfit(xs, ys):
+    """Naming is not a detector; public fitting through this API is disabled."""
+    _ = xs, ys
+    return None
 
 
 def _fit_residual_atr(line: Dict, pts: List[Dict], atr: float) -> float:
@@ -153,9 +160,51 @@ def name_candidate(candidate, df, setup_code: str = "") -> Dict:
         md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
         if not md:
             return dict(out, reason="no metadata")
-        if md.get("render_patterns"):
-            # the engine already named it — never overwrite a richer answer
-            return dict(out, slug=str(md.get("pattern_type") or ""), reason="already named")
+        existing = [item for item in (md.get("render_patterns") or [])
+                    if isinstance(item, dict)]
+        if existing:
+            first = existing[0]
+            canonical = (str(first.get("identity_version") or "") == "v2"
+                         and str(first.get("identity_status") or "").upper() == "STABLE")
+            if canonical:
+                try:
+                    from analysis.snapshot_lock import _snapshot_geometry_support
+                    supported, reason = _snapshot_geometry_support(
+                        {"render_patterns": existing,
+                         "render_zones": list(md.get("render_zones") or [])},
+                        setup_code or str(getattr(candidate, "setup_code", "") or ""))
+                except Exception:
+                    supported, reason = False, "GEOMETRY_VALIDATOR_UNAVAILABLE"
+                if not supported:
+                    return dict(out, reason=f"UNSUPPORTED_GEOMETRY:{reason}")
+                slug = str(first.get("type") or "").upper()
+                pid = str(first.get("pid") or "")
+                if not slug or not pid:
+                    return dict(out, reason="STABLE_IDENTITY_MISSING")
+                from analysis.pattern_law import label_fa, sync_labels
+                sync_labels(md, existing)
+                md.update({
+                    "pattern_type": slug,
+                    "tl_pattern": slug,
+                    "pattern_label_fa": label_fa(slug),
+                    "pattern_instance_id": pid,
+                    "pattern_pid": pid,
+                    "selected_pattern_pid": pid,
+                    "pattern_identity_version": "v2",
+                    "pattern_identity_status": "STABLE",
+                })
+                return dict(out, slug=slug, written=True,
+                            reason="COPIED_FROM_DETECTOR_GEOMETRY",
+                            pattern_instance_id=pid,
+                            identity_ok=True, identity_reason_code="OK")
+            # Older detector commands were already named by their owner.
+            return dict(out, slug=str(md.get("pattern_type") or ""),
+                        reason="already named")
+        # An incomplete pattern_geo record is not detector-owned evidence and
+        # may not be healed by fitting a live frame.  Timestamped viva pivots
+        # remain readable solely for already-published compatibility records.
+        if not (md.get("viva_upper_points") or md.get("viva_lower_points")):
+            return dict(out, reason="NO_DETECTOR_OWNED_GEOMETRY")
         if df is None or len(df) < 45:
             return dict(out, reason="frame too short")
 
@@ -310,3 +359,18 @@ def apply_naming(candidates, frames=None) -> List[Dict]:
         except Exception as exc:
             print(f"apply_naming skipped {getattr(c, 'symbol', '?')}: {exc}")
     return out
+
+
+def _prov06(points, source_tf: str = "") -> List[Dict]:
+    """F05 — the pivot provenance of an edge, via the shared geometry law.
+
+    Every pivot records its bar index, price, timestamp, the TF it came from
+    and whether it was CONFIRMED — so the chart, the law and the manifest all
+    read the same evidence. Never a second fit.
+    """
+    try:
+        from analysis.geometry_law import build_pivot_provenance
+        pivots = [p for p in (points or []) if isinstance(p, dict)]
+        return build_pivot_provenance(pivots, source_tf=str(source_tf or ""))
+    except Exception:
+        return []

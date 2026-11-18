@@ -20,7 +20,7 @@ def _schema(path: Path) -> None:
             CREATE TABLE signal_symbol_locks(symbol TEXT PRIMARY KEY, expires_at TEXT);
             CREATE TABLE signal_candidates(
                 signal_id TEXT PRIMARY KEY, status TEXT, created_at TEXT,
-                updated_at TEXT
+                updated_at TEXT, telegram_purged_at TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE signal_public_code_registry(
                 public_code TEXT PRIMARY KEY, signal_id TEXT, created_at TEXT
@@ -42,8 +42,11 @@ def _seed(path: Path) -> None:
                   ("published", old, 1, 1, old, "WIN", "CONFIRMED", old))
         c.execute("INSERT INTO active_signals VALUES (?)", ("published",))
         c.execute("INSERT INTO signal_symbol_locks VALUES (?,?)", ("BTCUSDT", old))
-        c.execute("INSERT INTO signal_candidates VALUES (?,?,?,?)",
-                  ("candidate-old", "EXPIRED", old, old))
+        # Only a candidate with a durable Telegram/policy closure is eligible.
+        c.execute("INSERT INTO signal_candidates VALUES (?,?,?,?,?)",
+                  ("candidate-old", "EXPIRED", old, old, old))
+        c.execute("INSERT INTO signal_candidates VALUES (?,?,?,?,?)",
+                  ("candidate-unclosed", "EXPIRED", old, old, ""))
         c.execute("INSERT INTO signal_public_code_registry VALUES (?,?,?)",
                   ("VIVA-ORPHAN", "missing", old))
         c.execute("INSERT INTO signal_telegram_events VALUES (?,?,?)",
@@ -85,7 +88,9 @@ def test_retention_apply_is_bounded_and_preserves_canonical_history(tmp_path, mo
     with sqlite3.connect(db) as c:
         assert c.execute("SELECT signal_id FROM signals").fetchall() == [("published",)]
         assert c.execute("SELECT COUNT(*) FROM active_signals").fetchone()[0] == 0
-        assert c.execute("SELECT COUNT(*) FROM signal_candidates").fetchone()[0] == 0
+        assert c.execute("SELECT signal_id FROM signal_candidates").fetchall() == [
+            ("candidate-unclosed",)
+        ]
         assert c.execute("SELECT COUNT(*) FROM signal_symbol_locks").fetchone()[0] == 0
         assert c.execute("SELECT COUNT(*) FROM signal_public_code_registry").fetchone()[0] == 0
         assert c.execute("SELECT COUNT(*) FROM signal_telegram_events").fetchone()[0] == 0

@@ -386,7 +386,8 @@ def tlbreak_zones_from_pivots(pivots, direction="LONG"):
 def tlbreak_entry_check(*, broke: bool, closed_after_break: bool,
                         tohom_fired: bool = False, side: str = None,
                         direction: str = "LONG", live=None, entry=None, tp1=None,
-                        break_age_bars=None, foreign_gates=(), day=None):
+                        break_age_bars=None, foreign_gates=(), day=None,
+                        candidate=None):
     alarms, reasons = [], []
     for _g in (foreign_gates or ()):
         if _foreign_gate_hit(_g):
@@ -400,6 +401,11 @@ def tlbreak_entry_check(*, broke: bool, closed_after_break: bool,
         return {"decision": "WAIT", "alarms": alarms, "reasons": reasons}
     # The fresh close is the entry event; a historical close cannot be
     # re-labeled as a current TLBREAK confirmation after the tape has advanced.
+    #
+    # ── PHASE 4 (handoff 2026-11-08 §3): the late veto is a SAFETY NET and may
+    # NEVER refuse a confirmation whose entry the EVENT MONITOR already observed
+    # in time («چرا باید ۵۰۰ دقیقه بعد تایید بده؟»). It applies only when the
+    # event was genuinely missed.
     if closed_after_break and break_age_bars is not None:
         try:
             if int(break_age_bars) > 2:
@@ -410,11 +416,39 @@ def tlbreak_entry_check(*, broke: bool, closed_after_break: bool,
                         "1", "true", "yes", "on")
                 except Exception:
                     _veto = False
-                if _veto:
+                _touch_seen = False
+                try:
+                    from analysis.event_monitor import touch_already_fired as _taf
+                    _touch_seen = bool(_taf(candidate)) if candidate is not None else False
+                except Exception:
+                    _touch_seen = False
+                if _veto and not _touch_seen:
                     alarms.append(tlbreak_alarm(_stale + " -- confirm REFUSED"))
                     reasons.append(_stale)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v
+                        _dt_v("tlbreak_late_entry_veto", decision="REJECT",
+                               reason_code="STALE_BREAK_CLOSE",
+                               setup_code="TLBREAK",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": False})
+                    except Exception:
+                        pass
                     return {"decision": "STALE", "alarms": alarms, "reasons": reasons}
-                alarms.append(tlbreak_alarm(_stale + " -- annotated, entry proceeds"))
+                if _touch_seen:
+                    alarms.append(tlbreak_alarm(_stale + " -- annotated (entry observed in time), entry proceeds"))
+                    reasons.append(_stale)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v2
+                        _dt_v2("tlbreak_late_entry_veto", decision="PASS",
+                               reason_code="TOUCH_OBSERVED_IN_TIME",
+                               setup_code="TLBREAK",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": True})
+                    except Exception:
+                        pass
+                else:
+                    alarms.append(tlbreak_alarm(_stale + " -- annotated, entry proceeds"))
                 reasons.append(_stale)
         except (TypeError, ValueError):
             pass
@@ -631,3 +665,108 @@ def tlbreak_prebreak(df, tf: str, symbol: str = "", bundle=None,
                         f"و قیمت درون الگو به آن نزدیک شده ({edge:g}) — بریک هنوز تأیید نشده."),
         })
     return out
+
+
+def tlbreak_refine_geometry(candidate, bundle=None):
+    """TLBREAK-owned geometry gate.
+
+    A single trendline is valid only with two real anchors. A named two-edge
+    family (wedge/channel/triangle/flag/pennant) must carry two independently
+    anchored edges. Coordinates must belong to the pattern frame; invalid
+    geometry is removed from the render list, never replaced by a synthetic
+    line. Entry/confirmation rules are deliberately untouched.
+    """
+    try:
+        md = getattr(candidate, "metadata", None)
+        if not isinstance(md, dict):
+            return candidate
+        pats = list(md.get("render_patterns") or [])
+        tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+        try:
+            frame_n = int(md.get("pattern_frame_bars") or 0)
+        except Exception:
+            frame_n = 0
+        if frame_n <= 0 and bundle is not None:
+            try:
+                frame = bundle.get(tf)
+                frame_n = len(frame) if frame is not None else 0
+            except Exception:
+                frame_n = 0
+
+        multi_families = ("WEDGE", "CHANNEL", "TRIANGLE", "FLAG", "PENNANT")
+        kept, dropped, spans = [], [], []
+        for pat in pats:
+            if not isinstance(pat, dict):
+                dropped.append("NOT_A_PATTERN")
+                continue
+            ptype = str(pat.get("type") or pat.get("name") or "").upper()
+            lines = [line for line in (pat.get("lines") or [])
+                     if isinstance(line, dict)]
+            if not lines:
+                dropped.append(f"{ptype or 'UNKNOWN'}:NO_LINES")
+                continue
+            family = ptype.split("_")[0]
+            is_multi = any(family.startswith(x) for x in multi_families)
+            if is_multi and len(lines) < 2:
+                dropped.append(f"{ptype}:MISSING_SECOND_EDGE")
+                continue
+            valid = True
+            local_spans = []
+            # Validate the semantic anchor contract before coordinate bounds,
+            # so a one-anchor edge is diagnosed accurately rather than masked
+            # by a secondary frame/coordinate failure.
+            if is_multi and len(lines) >= 2 and any(
+                    len(line.get("points") or []) < 2 for line in lines):
+                dropped.append(f"{ptype}:EDGE_WITHOUT_TWO_ANCHORS")
+                continue
+            for line in lines:
+                try:
+                    x0, x1 = int(line.get("x0")), int(line.get("x1"))
+                    anchors = line.get("points") or []
+                    if len(anchors) < 2:
+                        valid = False
+                        break
+                    if (x0 < 0 or x1 <= x0
+                            or (frame_n > 0 and x1 >= frame_n)):
+                        valid = False
+                        break
+                    local_spans.append(x1 - x0)
+                except Exception:
+                    valid = False
+                    break
+            if not valid:
+                dropped.append(f"{ptype}:INVALID_OR_OFF_FRAME_EDGE")
+                continue
+            kept.append(dict(pat))
+            spans.extend(local_spans)
+
+        # Keep the freshest in-frame geometry first; never synthesize a line.
+        kept.sort(key=lambda pat: max(
+            [int(line.get("x1") or 0) for line in (pat.get("lines") or [])
+             if isinstance(line, dict)] or [0]), reverse=True)
+        md["render_patterns"] = kept
+        md["tlbreak_pattern_span"] = max(spans) if spans else 0
+        try:
+            from database.repository_v7 import TF_MINUTES as _tf_minutes
+            _tfm = float(_tf_minutes.get(tf) or 0)
+        except Exception:
+            _tfm = 0.0
+        md["tlbreak_pattern_span_minutes"] = (
+            int(max(spans) * _tfm) if spans and _tfm > 0 else 0)
+        md["tlbreak_dropped_geometry"] = dropped
+        md["tlbreak_refined"] = True
+        md["tlbreak_owned"] = True
+        # The law stamp is descriptive; it does not veto or alter the entry.
+        try:
+            from analysis.pattern_law import engine_stamp
+            frame = bundle.get(tf) if bundle is not None and tf else None
+            engine_stamp(md, frame, "TLBREAK")
+        except Exception as exc:
+            print(f"TLBREAK engine stamp warning: {exc}")
+        return candidate
+    except Exception as exc:
+        try:
+            print(f"[TLBREAK-REFINE] fail-open: {exc}")
+        except Exception:
+            pass
+        return candidate

@@ -136,8 +136,9 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
             conn, report, name="resolved_candidates",
             select_sql=(
                 f"SELECT signal_id FROM signal_candidates WHERE "
+                "COALESCE(telegram_purged_at, '')<>'' AND ("
                 f"(status NOT IN ({active}) AND COALESCE(updated_at, created_at, '') < ?) "
-                "OR (status='CONFIRMED' AND COALESCE(updated_at, created_at, '') < ?)"
+                "OR (status='CONFIRMED' AND COALESCE(updated_at, created_at, '') < ?))"
             ),
             params=(tuple(_ACTIVE_CANDIDATE_STATES)
                     + (candidate_cutoff, confirmed_candidate_cutoff)),

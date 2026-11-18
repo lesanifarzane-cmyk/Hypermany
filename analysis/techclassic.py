@@ -104,7 +104,7 @@ def _late_veto_enabled() -> bool:
 def tc_entry_check(*, broke: bool, closed_after_break: bool,
                    tohom_fired: bool = False, foreign_gates=(),
                    direction: str = "LONG", live=None, entry=None, tp1=None,
-                   break_age_bars=None, day=None):
+                   break_age_bars=None, day=None, candidate=None):
     """TECHCLASSIC's own entry law (§6.9), including a hard late-entry veto.
 
     A true first close (or a live TOHOM trigger) can confirm immediately, but
@@ -125,16 +125,50 @@ def tc_entry_check(*, broke: bool, closed_after_break: bool,
 
     # For the bar-close lane, the first-break stamp is authoritative. A later
     # rebase of the displayed plan must not reset its age to zero.
+    #
+    # ── PHASE 4 (handoff 2026-11-08 §3): the late veto is a SAFETY NET, and
+    # it may NEVER refuse a confirmation whose entry the EVENT MONITOR already
+    # observed in time. The user's complaint was precisely that a chain which
+    # DID reach its entry was vetoed afterwards («چرا باید ۵۰۰ دقیقه بعد تایید
+    # بده؟»). The veto only applies when the event was genuinely missed.
     if closed_after_break and break_age_bars is not None:
         try:
             if int(break_age_bars) > 2:
                 reason = f"STALE: first break close is {int(break_age_bars)} bars old"
-                if _late_veto_enabled():
+                _touch_seen = False
+                try:
+                    from analysis.event_monitor import touch_already_fired as _taf
+                    _touch_seen = bool(_taf(candidate)) if candidate is not None else False
+                except Exception:
+                    _touch_seen = False
+                if _late_veto_enabled() and not _touch_seen:
                     alarms.append(tc_alarm(reason + " — confirm refused"))
                     reasons.append(reason)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v
+                        _dt_v("techclassic_late_entry_veto", decision="REJECT",
+                               reason_code="STALE_BREAK_CLOSE",
+                               setup_code="TECHCLASSIC",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": False})
+                    except Exception:
+                        pass
                     return {"decision": "STALE", "alarms": alarms, "reasons": reasons}
-                alarms.append(tc_alarm(reason + " — annotated, entry proceeds"))
-                reasons.append(reason)
+                if _touch_seen:
+                    alarms.append(tc_alarm(reason + " — annotated (entry observed in time), entry proceeds"))
+                    reasons.append(reason)
+                    try:
+                        from analysis.decision_trace import trace_gate as _dt_v2
+                        _dt_v2("techclassic_late_entry_veto", decision="PASS",
+                               reason_code="TOUCH_OBSERVED_IN_TIME",
+                               setup_code="TECHCLASSIC",
+                               input_values={"break_age_bars": int(break_age_bars),
+                                             "touch_seen": True})
+                    except Exception:
+                        pass
+                else:
+                    alarms.append(tc_alarm(reason + " — annotated, entry proceeds"))
+                    reasons.append(reason)
         except (TypeError, ValueError):
             pass
 
@@ -407,8 +441,21 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "stale-end", None)  # R4: must reach live
     try:
         _touches = sum(len(L.get("points") or []) for L in _lines)
+        # Preserve the established under-touched reason for shapes that do not
+        # even reach the three-pivot minimum. Once that minimum is met, enforce
+        # the stricter per-edge two-anchor contract (F05).
+        if _tc_fam(_t) in _TC_MULTI_EDGE and len(_lines) >= 2 and _touches < 3:
+            return (False, "under-touched", None)
+        _edge_anchor_counts = [len(L.get("points") or []) for L in _lines]
+        if any(n < 2 for n in _edge_anchor_counts):
+            return (False, "edge-insufficient-anchors", None)
+        for _line in _lines:
+            _x0, _x1 = int(_line.get("x0") or 0), int(_line.get("x1") or 0)
+            if _x0 < 0 or _x1 <= _x0:
+                return (False, "invalid-anchor-span", None)
     except Exception:
         _touches = 0
+        return (False, "invalid-anchor-data", None)
     # R99q19 (his 10-16: «چرا تکنوکلاسیک حتی یک پترن درست نمی‌ده .. ترندلاین‌های
     # ول از گذشته .. زوم اشتباه»): the anchor cap used to be a fixed 72 bars on
     # 1h / 48 on 4h, so a REAL 7-day falling wedge on 4 pivots died as
@@ -427,9 +474,7 @@ def tc_validate_pattern(pat, label_family, live_idx, tf):
         return (False, "ancient-anchor", None)  # R2: the long-trash law
     if _touches == 0 and (max(_x1s) - min(_x0s)) < 20:
         return (False, "empty-noise", None)  # R5
-    if _tc_fam(_t) in _TC_MULTI_EDGE and len(_lines) >= 2 and _touches < 3:
-        return (False, "under-touched", None)  # R99q v2: 2 lines, <3 pivots
-        # = a wedge drawn on noise (his ETC/TAO 15M «پترن غلطه»)
+
     if _tc_fam(_t) in _TC_MULTI_EDGE:
         if label_family and _tc_fam(_t) != str(label_family).upper():
             if len(_lines) == 1:
@@ -582,9 +627,31 @@ def tc_refine_geometry(candidate, bundle=None):
             else:
                 _keep, _reason, _newt = tc_validate_pattern(_p, _fam, _live, _tf)
             if _keep:
+                # Canonical family and identity are detector-owned. A naming
+                # disagreement drops the command; this setup layer never
+                # relabels geometry under an existing PID.
+                if _newt and str(_newt).upper() != str(_p.get("type") or "").upper():
+                    _dropped.append(f"{(_p.get('type') or _p.get('name'))}:RELABEL_FORBIDDEN")
+                    continue
                 _q = dict(_p)
-                if _newt:
-                    _q["type"] = _newt
+                # Hash-schema v2 must satisfy the immutable provenance law.
+                # Historical commands and the established native TC contract
+                # retain their own validators; migration may not retroactively
+                # erase already-published detector geometry.
+                _is_v2_q = (str(_q.get("identity_version") or "") == "v2"
+                            and str(_q.get("identity_status") or "").upper() == "STABLE")
+                if _is_v2_q:
+                    try:
+                        from analysis.snapshot_lock import _snapshot_geometry_support
+                        _ok_q, _why_q = _snapshot_geometry_support(
+                            {"render_patterns": [_q], "render_zones": []},
+                            "TECHCLASSIC")
+                    except Exception:
+                        _ok_q, _why_q = False, "VALIDATOR_UNAVAILABLE"
+                    if not _ok_q:
+                        _dropped.append(
+                            f"{(_p.get('type') or _p.get('name'))}:{_why_q}")
+                        continue
                 _kept.append(_q)
                 try:
                     _lx = [int(L.get("x1") or 0) - int(L.get("x0") or 0)
@@ -740,12 +807,8 @@ _PREBREAK_TF_BELOW = {"5m": "1m", "15m": "5m", "30m": "15m", "1h": "15m",
 
 
 def _prebreak_atr(df) -> float:
-    try:
-        from analysis.brooks_pa import atr as _atr_b
-        _v = float(_atr_b(df))
-        return _v if _v > 0 else 0.0
-    except Exception:
-        return 0.0
+    from analysis.volatility import atr_sma_value
+    return atr_sma_value(df, 14)
 
 
 def techclassic_prebreak(df, tf: str, symbol: str = "", bundle=None,
@@ -886,6 +949,7 @@ def techclassic_prebreak(df, tf: str, symbol: str = "", bundle=None,
             "line_geo": ev.get("line_geo") or {},
             "edge_points": ev.get("edge_points") or [],
             "pattern_geo": ev.get("pattern_geo") or {},
+            "render_pattern": ev.get("render_pattern") or {},
             "upper_points": ev.get("upper_points") or [],
             "lower_points": ev.get("lower_points") or [],
             "measured": ev.get("measured") or {},

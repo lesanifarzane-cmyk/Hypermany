@@ -1789,9 +1789,13 @@ def build_spot_alert_candidate(item: dict):
     target = float(item.get("box_target") or item.get("box_top")
                    or item.get("box_bottom") or 0.0)
     bearish = stage == "BREAK_DOWN" or str(item.get("side") or "").upper() == "LOW"
+    # Trade permission is always LONG; bearish WATCH cards use SHORT only as
+    # non-trade display semantics for protection/exit guidance.
+    trade_direction="LONG"
     kind = str(item.get("pattern") or "")
     meta = {
         "market": "SPOT", "engine": "SPOT", "log_scale": True,
+        "spot_trade_direction": trade_direction,
         "spot_measured_box": True,
         "spot_box_target": target,
         "spot_box_top": target if target > close else 0.0,
@@ -1840,8 +1844,8 @@ def build_spot_alert_candidate(item: dict):
         setup_code=SPOT_SETUP_CODE,
         setup_name=f"Spot {item.get('pattern_fa') or ''}".strip(),
         strategy_fa=str(item.get("rule_fa") or ""),
-        # SHORT is display semantics for a bearish Spot warning (protection /
-        # exit), never permission to open a Spot short trade.
+        # SHORT here is presentation semantics on a render-only WATCH card.
+        # spot_trade_direction remains LONG and no trade signal is emitted.
         direction=("SHORT" if bearish else "LONG"), score=0, status="WATCH",
         entry_zone_bottom=min(close, edge) - 0.25 * atr,
         entry_zone_top=max(close, edge) + 0.25 * atr,

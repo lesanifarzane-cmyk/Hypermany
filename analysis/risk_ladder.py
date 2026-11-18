@@ -26,17 +26,8 @@ BUFFER_ATR_FRAC = 0.10      # small cushion behind the swing, both sides
 
 
 def _atr(df, n: int = 14) -> float:
-    try:
-        import numpy as np
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        c = df["close"].astype(float)
-        pc = c.shift(1)
-        tr = np.maximum(h - l, np.maximum((h - pc).abs(), (l - pc).abs()))
-        tr = tr.to_numpy()[1:]
-        return float(tr[-n:].mean()) if len(tr) else 0.0
-    except Exception:
-        return 0.0
+    from analysis.volatility import atr_sma_value
+    return atr_sma_value(df, n)
 
 
 def _last_swing(df, direction: str) -> float:

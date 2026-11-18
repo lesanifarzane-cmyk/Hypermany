@@ -93,46 +93,14 @@ def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
             enrich_candidate_context(bundle, candidate)
         except Exception:
             pass
-    # ── R99q29 NAMING LAYER (his 10-19, option B: «کامل»).
-    # Measured gap: SPOT and TECHCLASSIC/ALBROX name their structure through
-    # pattern_law; TLBREAK and the zone engines had ZERO references to it, so
-    # a TLBREAK alert could say «شکست خط روند» and never «کانال نزولی شکست».
-    # This runs ONCE in the shared funnel, after every detector has returned,
-    # and only ever writes metadata — no direction, entry, stop, target,
-    # score, status or gate is touched, and the TL-break engines stay
-    # byte-identical (his standing law).
+    # Read-only label synchronisation. Missing detector geometry remains
+    # explicit; this shared funnel never fits pivots or heals a setup producer.
     try:
         from analysis.pattern_naming import name_candidate as _name29
-        _named29 = 0
         for candidate in candidates:
-            try:
-                if (candidate.metadata or {}).get("render_patterns"):
-                    continue
-                _tf29 = str(getattr(candidate, "trigger_timeframe", "") or "")
-                _df29 = None
-                for _t29 in (_tf29, "4h", "2h", "1h", "30m", "15m"):
-                    if not _t29:
-                        continue
-                    try:
-                        _f29 = bundle.get(_t29)
-                    except Exception:
-                        _f29 = None
-                    if _f29 is not None and len(_f29) >= 45:
-                        _df29 = _f29
-                        break
-                if _df29 is None:
-                    continue
-                _nm29 = _name29(candidate, _df29)
-                candidate.metadata["pattern_naming"] = _nm29
-                if _nm29.get("written"):
-                    _named29 += 1
-            except Exception as _nmx29:
-                candidate.metadata["pattern_naming"] = {"written": False,
-                                                        "reason": str(_nmx29)[:160]}
-        if _named29:
-            print(f"R99q29 naming layer: {_named29} candidate(s) named by the law")
+            candidate.metadata["pattern_naming"] = _name29(candidate)
     except Exception as _nm29:
-        print(f"R99q29 naming layer skipped: {_nm29}")
+        print(f"pattern naming adapter skipped: {_nm29}")
 
     # R28 execution layer: attach CORE/CONTEXT/EXECUTION evidence only.
     # This does not alter Telegram templates, link-chain IDs, public codes, or
@@ -387,10 +355,11 @@ def _bars_since_candidate(candidate: SignalCandidate, closed_df: pd.DataFrame) -
 
 
 def _frame_atr(frame: pd.DataFrame, period: int = 14, fallback: float = 0.0) -> float:
-    """Return one consistent true-range ATR for the frame being judged."""
+    """Return the canonical trailing TR/SMA ATR for the judged frame."""
     try:
-        value = float(atr(frame, period).iloc[-1])
-        if pd.notna(value) and value > 0:
+        from analysis.volatility import atr_sma_value
+        value = atr_sma_value(frame, period)
+        if value > 0:
             return value
     except Exception:
         pass
@@ -1099,7 +1068,7 @@ def evaluate_confirmation(
     _is_internal = str(_md20.get("viva_entry_type") or "BREAKOUT").upper() == "INTERNAL"
     _row20 = closed_df.iloc[-1]
     _close20 = float(_row20["close"])
-    _atr20 = float((closed_df["high"] - closed_df["low"]).tail(14).mean() or 0.0) or _atr
+    _atr20 = _frame_atr(closed_df) or _atr
     _band20 = _md20.get("pattern_band") or {}
     _band_lo20 = _band_hi20 = None
     if _band20 and float(_band20.get("tf_minutes") or 0) > 0:
@@ -1617,7 +1586,7 @@ def evaluate_confirmation(
             except Exception:
                 pass
             _atr61 = float((candidate.metadata or {}).get("atr") or 0.0) \
-                or float((closed_df["high"] - closed_df["low"]).tail(14).mean() or 0.0)
+                or _frame_atr(closed_df)
             _sd61 = str((candidate.metadata or {}).get("break_edge")
                         or ("UPPER" if str(candidate.direction).upper() == "LONG" else "LOWER"))
             _c61 = float(_row61["close"])
@@ -1653,7 +1622,7 @@ def evaluate_confirmation(
         if _pinfam61 and bool(getattr(SETTINGS, "confirm_ceiling_gate", True)):
             from analysis.zone_polarity import evaluate_polarity as _ep61
             _atr_c61 = float((candidate.metadata or {}).get("atr") or 0.0) \
-                or float((closed_df["high"] - closed_df["low"]).tail(14).mean() or 0.0)
+                or _frame_atr(closed_df)
             if _atr_c61 > 0:
                 _pol61 = _ep61(
                     closed_df, None, candidate.direction, float(row["close"]),
@@ -1678,7 +1647,7 @@ def evaluate_confirmation(
     if bool(getattr(SETTINGS, "alt_triggers_enabled", True)):
         _atr_alt = float(candidate.metadata.get("atr", 0) or 0)
         if _atr_alt <= 0:
-            _atr_alt = float((closed_df["high"] - closed_df["low"]).tail(14).mean() or 0.0)
+            _atr_alt = _frame_atr(closed_df)
         try:
             from analysis.trigger_patterns import multi_candle_trigger
             alt = multi_candle_trigger(
@@ -1706,7 +1675,7 @@ def evaluate_confirmation(
         from analysis.viva_tlbreak import advance_live_state
         atr_state = float(candidate.metadata.get("atr", 0) or 0)
         if atr_state <= 0:
-            atr_state = float((closed_df["high"] - closed_df["low"]).tail(14).mean())
+            atr_state = _frame_atr(closed_df)
         state, ready = advance_live_state(candidate.metadata, row, previous, candidate.direction, zone_low=candidate.entry_zone_bottom, zone_high=candidate.entry_zone_top, atr_value=atr_state)
         from analysis.viva_tlbreak_state import VivaTLState, advance as advance_viva_state
         machine = VivaTLState.from_payload(candidate.metadata.get("viva_state_machine"))
@@ -2051,7 +2020,7 @@ def evaluate_confirmation(
         _span_frac = abs(float(candidate.tp2) - executable_entry) / max(executable_entry, 1e-12)
         _sl_frac = risk / max(executable_entry, 1e-12)
         _atr_abs = float(candidate.metadata.get("atr", 0) or 0) or \
-            float((closed_df["high"] - closed_df["low"]).tail(14).mean() or 0.0)
+            _frame_atr(closed_df)
         _span_floor = max(0.6 * _atr_abs / max(executable_entry, 1e-12), 0.003)
         # ── round 12 (his «هنوز باگ داریم»): the stop must sit on the side of
         # THIS scenario, measured from the price the confirmation trades from.
@@ -2253,7 +2222,7 @@ def evaluate_confirmation(
         if _pdf is not None and len(_pdf) >= 40:
             from analysis.indicators import pivots as _pv
             _ph, _pl = _pv(_pdf.reset_index(), 3, 3)
-            _patr = float((_pdf["high"] - _pdf["low"]).tail(14).mean() or 0.0)
+            _patr = _frame_atr(_pdf)
             if _patr > 0 and _ph and _pl:
                 _band = 0.5 * _patr
                 if candidate.direction == "LONG":
@@ -2345,3 +2314,46 @@ def _grade_signal_tier(candidate, closed_df) -> str:
         return ""
     except Exception:
         return ""
+
+
+def freeze_alert_snapshot(candidate) -> dict:
+    """PHASE 5 (handoff §4) — THE ALERT/ARMED SNAPSHOT.
+
+    دو اسنپ‌شاتِ جدا (قانون کاربر: «هندسه/پترن/زوم نسبی ثابت؛ قیمت و کندل
+    زنده؛ قاب تا آخرین کندل می‌آید»):
+
+      * **Alert/Armed snapshot** (اینجا): از لحظهٔ هشدار، pattern instance،
+        TF، pivot anchors و هندسهٔ انتخابی ثابت می‌مانند. این اسنپ‌شات از
+        لحظهٔ هشدار تا ابد نگه داشته می‌شود و با اسنپ‌شاتِ تأیید فرق دارد.
+      * **Confirmed trade snapshot** (`freeze_confirmed_snapshot`): در لحظهٔ
+        تأیید، entry/SL/TP و نردبان هدف تثبیت می‌شوند.
+
+    این تابع **هیچ رفتاری را عوض نمی‌کند**؛ فقط مدرکِ «هندسهٔ هشدار» را ثبت
+    می‌کند تا render و audit بتوانند ثابت‌بودنِ آن را اثبات کنند.
+    """
+    md = candidate.metadata if getattr(candidate, "metadata", None) is not None else {}
+    if isinstance(md.get("alert_snapshot"), dict):
+        return md["alert_snapshot"]
+    snap: dict = {}
+    try:
+        for key in ("pattern_instance_id", "pattern_lineage_key",
+                    "selected_pattern_slug", "pattern_type", "tl_pattern",
+                    "setup_code", "trigger_timeframe", "chart_view_tf",
+                    "pattern_frame_bars", "pattern_frame_offset",
+                    "selected_anchor_points", "upper_line_geometry",
+                    "lower_line_geometry", "geometry_space",
+                    "upper_touch_count", "lower_touch_count",
+                    "pivot_confirmation_status"):
+            if key in md:
+                snap[key] = md[key]
+        snap["setup_code"] = str(getattr(candidate, "setup_code", "") or
+                                 snap.get("setup_code") or "")
+        snap["trigger_timeframe"] = str(getattr(candidate, "trigger_timeframe", "") or
+                                        snap.get("trigger_timeframe") or "")
+        snap["symbol"] = str(getattr(candidate, "symbol", "") or "")
+        snap["signal_id"] = str(getattr(candidate, "signal_id", "") or "")
+        snap["frozen_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        md["alert_snapshot"] = snap
+    except Exception:
+        pass
+    return snap
