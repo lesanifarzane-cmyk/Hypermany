@@ -145,16 +145,18 @@ def test_spot_engine_never_returns_a_short_or_a_bearish_shape(monkeypatch):
     assert bullish_pattern_ok({"bias": "NEUTRAL"}, 100.0, 95.0) is True
     assert bullish_pattern_ok({"bias": "NEUTRAL"}, 94.0, 95.0) is False
     # a bearish shape (rising wedge) never becomes a spot LONG
-    monkeypatch.setattr("analysis.render_kit.detect_patterns",
-                        _fake_patterns(bias="BEAR", label="WEDGE_RISING", upper=99.0))
+    fake = _fake_patterns(bias="BEAR", label="WEDGE_RISING", upper=99.0)
+    monkeypatch.setattr("analysis.spot_adapter.detect_spot_patterns",
+                        lambda df, tf: fake(df, "", True))
     assert scan_spot_symbol("TESTUSDT", _spot_frames()) == []
 
 
 def test_a_spot_candidate_is_born_confirmed_long_with_log_chart_and_box(monkeypatch):
     from analysis.spot_engine import scan_spot_symbol, build_spot_candidate
     # a bullish falling wedge whose upper side is 105 and price closed at 112
-    monkeypatch.setattr("analysis.render_kit.detect_patterns",
-                        _fake_patterns(bias="BULL", label="WEDGE_FALLING", upper=105.0))
+    fake = _fake_patterns(bias="BULL", label="WEDGE_FALLING", upper=105.0)
+    monkeypatch.setattr("analysis.spot_adapter.detect_spot_patterns",
+                        lambda df, tf: fake(df, "", True))
     items = scan_spot_symbol("TESTUSDT", _spot_frames())
     assert items, "a bullish break of the shape's upper side must produce a signal"
     it = items[0]

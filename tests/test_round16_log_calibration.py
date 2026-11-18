@@ -170,8 +170,11 @@ def test_line_xy_draws_a_curve_for_log_lines_and_a_chord_otherwise():
 def test_detect_patterns_emits_calibrated_lines():
     from analysis.render_kit import detect_patterns, line_y
     df, _ = _wide_frame()
-    pats = detect_patterns(df, "LONG")
-    assert pats, "the rising rail must render as a structure"
+    # This fixture deliberately ends several ATR away from its old rail.  Ask
+    # for diagnostic history to test serialization; the normal publication
+    # path must (and does) suppress this stale geometry.
+    pats = detect_patterns(df, "LONG", include_past_market=True)
+    assert pats, "diagnostic mode must retain the calibrated historical rail"
     lines = [ln for p in pats for ln in (p.get("lines") or [])]
     assert lines
     assert any(ln.get("log_fit") for ln in lines)
@@ -261,7 +264,8 @@ def test_linear_charts_keep_the_linear_fit():
 def test_log_charts_get_calibrated_lines():
     from analysis.render_kit import detect_patterns
     df, _ = _wide_frame()
-    pats = detect_patterns(df, "LONG", log_axis=True)
+    pats = detect_patterns(df, "LONG", log_axis=True,
+                           include_past_market=True)
     assert pats
     assert any(ln.get("log_fit") for p in pats for ln in (p.get("lines") or []))
 

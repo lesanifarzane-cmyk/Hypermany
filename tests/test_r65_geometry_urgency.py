@@ -139,12 +139,15 @@ def test_find_break_bar_returns_the_first_clearing_close():
     assert find_break_bar(d, 12.0, 0.02) is None
 
 
-def _sub_tape(pat: pd.DataFrame, break_up: bool) -> pd.DataFrame:
-    """A 1h tape whose LAST CLOSED candle closes above the 4h edge."""
-    from analysis.render_kit import detect_patterns, line_y
-    pats = detect_patterns(pat, "LONG", log_axis=True)
-    assert pats, "the 4h shape must be detected first"
-    edge = max(float(line_y(l, len(pat) - 1)) for l in pats[0]["lines"])
+def _sub_tape(pat: pd.DataFrame, break_up: bool):
+    """A 1h tape plus its detector-owned 4h shape snapshot.
+
+    The urgency lane judges the structure stored when the alert was born; it
+    must not invoke the generic chart detector or refit a weak single line.
+    """
+    from analysis.render_kit import line_y
+    shape = _fake_bull_shape(float(pat["close"].iloc[-1]) + 1.0)(pat)[0]
+    edge = max(float(line_y(l, len(pat) - 1)) for l in shape["lines"])
     end = pd.Timestamp(pat["timestamp"].iloc[-1])
     ts = pd.date_range(end=end + pd.Timedelta(hours=1), periods=36, freq="1h")
     closes = np.linspace(edge - 3.0, edge - 0.4, len(ts))
@@ -155,16 +158,19 @@ def _sub_tape(pat: pd.DataFrame, break_up: bool) -> pd.DataFrame:
     o = closes - 0.15
     h = np.maximum(o, closes) + 0.2
     low = np.minimum(o, closes) - 0.2
-    return pd.DataFrame({"timestamp": ts, "open": o, "high": h, "low": low,
-                         "close": closes, "volume": np.full(len(ts), 900.0),
-                         "turnover": np.full(len(ts), 40000.0)})
+    sub = pd.DataFrame({"timestamp": ts, "open": o, "high": h, "low": low,
+                        "close": closes, "volume": np.full(len(ts), 900.0),
+                        "turnover": np.full(len(ts), 40000.0)})
+    return sub, shape
 
 
 def test_urgent_confirm_fires_on_sub_tf_close_without_pattern_tf_close():
     from analysis.spot_engine import scan_spot_urgent_confirms
     pat = _tape()                       # the 4h tape closes BELOW its edge
-    sub = _sub_tape(pat, break_up=True)  # …but the fresh 1h candle breaks out
-    items = scan_spot_urgent_confirms("TESTUSDT", {"4h": pat, "1h": sub}, "4h")
+    sub, shape = _sub_tape(pat, break_up=True)  # fresh 1h candle breaks out
+    items = scan_spot_urgent_confirms(
+        "TESTUSDT", {"4h": pat, "1h": sub}, "4h", shape=shape
+    )
     assert items, "the 1h break close must confirm the 4h shape early"
     it = items[0]
     assert it["urgent_confirm"] is True and it["confirm_tf"] == "1h"
@@ -176,8 +182,10 @@ def test_urgent_confirm_fires_on_sub_tf_close_without_pattern_tf_close():
 def test_urgent_confirm_refuses_when_sub_close_stays_inside():
     from analysis.spot_engine import scan_spot_urgent_confirms
     pat = _tape()
-    sub = _sub_tape(pat, break_up=False)
-    assert scan_spot_urgent_confirms("TESTUSDT", {"4h": pat, "1h": sub}, "4h") == []
+    sub, shape = _sub_tape(pat, break_up=False)
+    assert scan_spot_urgent_confirms(
+        "TESTUSDT", {"4h": pat, "1h": sub}, "4h", shape=shape
+    ) == []
 
 
 def test_spot_scan_records_the_real_break_bar():
@@ -389,16 +397,10 @@ def _night_3d_frames():
                        "open": o[:-1], "high": h[:-1], "low": lo[:-1],
                        "close": c[:-1], "volume": np.full(n - 1, 1000.0),
                        "turnover": np.full(n - 1, 50000.0)})
-    from analysis.render_kit import detect_patterns
-    pats = detect_patterns(d3, "LONG", log_axis=True)
-    n3 = len(d3) - 1
-    edges = []
-    import analysis.spot_engine as _S
-    for p in pats:
-        e = _S._edge_at_frac_index(p, float(n3) + 4.0 / 3.0)
-        if e:
-            edges.append(float(e))
-    edge = max(edges) if edges else 109.0
+    # The born alert owns one complete shape snapshot.  The urgent lane must
+    # project this immutable equation; it may not call the generic renderer.
+    edge = 109.0
+    shape = _fake_bull_shape(edge)(d3)[0]
     m = 40
     ts = pd.date_range(end=now - pd.Timedelta(days=1), periods=m, freq="1D")
     px = np.linspace(100.0, float(d3["close"].iloc[-2]) - 0.4, m)
@@ -410,17 +412,17 @@ def _night_3d_frames():
     sub = pd.DataFrame({"timestamp": ts, "open": so, "high": sh, "low": sl,
                         "close": sc, "volume": np.full(m, 1000.0),
                         "turnover": np.full(m, 50000.0)})
-    return {"3d": d3, "1d": sub, "4h": sub.tail(30).copy()}, edge
+    return {"3d": d3, "1d": sub, "4h": sub.tail(30).copy()}, edge, shape
 
 
 def test_nightusdt_3d_break_confirms_at_the_1d_close_not_three_days_later():
     from analysis.spot_engine import scan_spot_symbol, scan_spot_urgent_confirms
-    frames, edge = _night_3d_frames()
+    frames, edge, shape = _night_3d_frames()
     # the OLD lane needs the PATTERN TF to close before it can say anything:
     # the last closed 3d candle is still inside the shape -> silence.
     assert scan_spot_symbol("NIGHTUSDT", frames) == []
     # the new urgent lane confirms on the 1d close that left the edge
-    items = scan_spot_urgent_confirms("NIGHTUSDT", frames, "3d")
+    items = scan_spot_urgent_confirms("NIGHTUSDT", frames, "3d", shape=shape)
     assert items, "a 1d close beyond the broken 3d edge must confirm"
     it = items[0]
     assert it["urgent_confirm"] is True and it["confirm_tf"] == "1d"
@@ -432,18 +434,44 @@ def test_nightusdt_3d_break_confirms_at_the_1d_close_not_three_days_later():
 
 # ── 10. SPOT + the smart engine (TOHOM): earlier than the confirm candle ─────
 def _fake_bull_shape(upper=105.0):
-    """A bullish shape whose upper edge sits at ``upper`` (no pivots needed:
-    the spot lane's own filters are exercised by the round-15 tests)."""
-    def _fake(df, direction="", log_axis=None):
+    """A complete detector-owned bullish shape for urgency/snapshot tests.
+
+    It deliberately has two rails and 3-contact evidence on each rail: the
+    post-hotfix Spot lane must never be exercised with the old generic 2-point
+    TRENDLINE fallback.
+    """
+    def _fake(df, *_args, **_kwargs):
         n = len(df) - 1
-        line = {"side": "HIGH", "slope": 0.0, "intercept": upper, "x0": 30,
-                "x1": n, "points": [{"ts": str(df["timestamp"].iloc[30]),
-                                     "price": upper},
-                                    {"ts": str(df["timestamp"].iloc[n]),
-                                     "price": upper}]}
-        return [{"type": "TRENDLINE", "lines": [line], "name": "TRENDLINE",
-                 "bias": "NEUTRAL", "shape": "single", "break_direction": "UP",
-                 "label": "TRENDLINE"}]
+        a = max(2, min(10, n - 2))
+        b = max(a + 1, min(30, n - 1))
+        c = max(b, n)
+        lower_intercept = float(upper) - 6.0
+        lower_slope = 0.002
+
+        def _line(side, slope, intercept):
+            pts = [
+                {"index": a, "ts": str(df["timestamp"].iloc[a]),
+                 "price": float(slope * a + intercept), "anchor_role": "DEFINING"},
+                {"index": b, "ts": str(df["timestamp"].iloc[b]),
+                 "price": float(slope * b + intercept), "anchor_role": "DEFINING"},
+            ]
+            touches = pts + [{
+                "index": c, "ts": str(df["timestamp"].iloc[c]),
+                "price": float(slope * c + intercept),
+            }]
+            return {"side": side, "slope": float(slope),
+                    "intercept": float(intercept), "x0": a, "x1": n,
+                    "points": pts, "touch_evidence": touches,
+                    "touch_count": 3, "exact_anchor_pair": True,
+                    "validated_edge": True, "spot_dedicated_line": True}
+
+        return [{
+            "type": "TRIANGLE_ASCENDING", "name": "TRIANGLE_ASCENDING",
+            "bias": "BULL", "shape": "converging", "break_direction": "UP",
+            "label": "TRIANGLE_ASCENDING",
+            "lines": [_line("HIGH", 0.0, float(upper)),
+                      _line("LOW", lower_slope, lower_intercept)],
+        }]
     return _fake
 
 
@@ -493,10 +521,9 @@ def test_spot_tohom_confirms_before_the_confirm_candle_closes(monkeypatch):
     d15 = pd.DataFrame({"timestamp": ts15, "open": o15, "high": h15, "low": l15,
                         "close": c15, "volume": vol15,
                         "turnover": vol15 * np.linspace(100.0, 105.7, n15)})
-    monkeypatch.setattr("analysis.render_kit.detect_patterns",
-                        _fake_bull_shape(105.0))
+    shape = _fake_bull_shape(105.0)(d4)[0]
     frames = {"4h": d4, "15m": d15, "1h": d15.tail(20).copy()}
-    items = scan_spot_tohom_confirms("TESTUSDT", frames, "4h")
+    items = scan_spot_tohom_confirms("TESTUSDT", frames, "4h", shape=shape)
     assert items, "the smart engine must confirm on the sub-candles of the forming candle"
     it = items[0]
     assert it["tohom_confirm"] is True and it["urgent_confirm"] is True
@@ -527,10 +554,11 @@ def test_spot_tohom_is_fail_closed_without_evidence(monkeypatch):
                         "low": o15 - 0.2, "close": c15,
                         "volume": np.full(n15, 1000.0),
                         "turnover": np.full(n15, 5e4)})
-    monkeypatch.setattr("analysis.render_kit.detect_patterns",
-                        _fake_bull_shape(101.5))
+    shape = _fake_bull_shape(101.5)(d4)[0]
     frames = {"4h": d4, "15m": d15, "1h": d15.tail(20).copy()}
-    assert scan_spot_tohom_confirms("TESTUSDT", frames, "4h") == []
+    assert scan_spot_tohom_confirms(
+        "TESTUSDT", frames, "4h", shape=shape
+    ) == []
 
 
 # ── 11. the spot SNAPSHOT law: born frozen, judged on its own drawing ────────
@@ -556,8 +584,8 @@ def test_spot_snapshot_is_stamped_at_detection(monkeypatch):
     d = pd.DataFrame({"timestamp": ts, "open": o, "high": hh,
                       "low": ll, "close": cc,
                       "volume": np.full(n, 1000.0), "turnover": np.full(n, 5e4)})
-    monkeypatch.setattr("analysis.render_kit.detect_patterns",
-                        _fake_bull_shape(105.0))
+    monkeypatch.setattr("analysis.spot_engine._spot_principal_patterns",
+                        lambda frame, tf: _fake_bull_shape(105.0)(frame)[0:1])
     items = scan_spot_symbol("TESTUSDT", {"4h": d})
     assert items, "the shape must confirm on the 4h close"
     from analysis.spot_engine import build_spot_candidate
@@ -604,7 +632,8 @@ def test_stored_shape_is_judged_instead_of_a_refit(monkeypatch):
     assert items and float(items[0]["broken_level"]) == 106.0
     # without the stored shape the fresh detector sees a different (lower)
     # structure — the point of the snapshot
-    monkeypatch.setattr("analysis.render_kit.detect_patterns", lambda *a, **k: [])
+    monkeypatch.setattr("analysis.spot_engine._spot_principal_patterns",
+                        lambda *a, **k: [])
     assert scan_spot_urgent_confirms("TESTUSDT", frames, "4h") == []
 
 

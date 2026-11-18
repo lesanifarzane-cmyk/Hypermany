@@ -101,6 +101,12 @@ class Line:
     side: str = ""
     touches: Tuple[int, ...] = ()
     first_index: int = 0
+    # The defining pair is detector evidence, not a synonym for every pivot
+    # that merely fell inside the touch tolerance.  Price is stored in native
+    # (not log) units so downstream renderers can put the marker on the actual
+    # wick/body selected by the shared wick doctrine without re-fitting it.
+    # Optional-at-the-end keeps every legacy positional constructor compatible.
+    anchor_points: Tuple[Tuple[int, float], ...] = ()
 
     def at(self, x: float) -> float:
         return self.slope * x + self.intercept
@@ -366,9 +372,40 @@ def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
     return Line(float(sl), float(ic), side, tuple(touches), first_index)
 
 
+def _strict_pivot_envelope_ok(slope: float, intercept: float,
+                              points: Sequence[Dict], side: str,
+                              first_index: int, tail_cut: int) -> bool:
+    """True when an edge never cuts a valid same-side pivot.
+
+    ``zigzag_pivots`` has already applied the shared hybrid wick doctrine:
+    ordinary shadows remain exact prices and only a demonstrably abnormal
+    shadow is represented by its body.  Therefore no additional tolerance is
+    legal here beyond floating-point noise.  A sustained live breakout tail is
+    excluded by the caller; historical/reclaimed crossings are not.
+    """
+    try:
+        hi_side = str(side).lower() == "upper"
+        for point in points:
+            idx = int(point["index"])
+            if idx < int(first_index) or idx >= int(tail_cut):
+                continue
+            price_log = float(point["price"])
+            line_log = float(slope) * idx + float(intercept)
+            eps = max(1e-12, 1e-10 * max(abs(price_log), abs(line_log), 1.0))
+            if hi_side and price_log > line_log + eps:
+                return False
+            if not hi_side and price_log < line_log - eps:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 atr: float, n: int, spikes: Optional[np.ndarray] = None,
-                max_cand: int = 10, robust: bool = False) -> List[Line]:
+                max_cand: int = 10, robust: bool = False,
+                exact_anchors: bool = False,
+                strict_envelope: bool = False) -> List[Line]:
     want = "H" if side == "upper" else "L"
     vals = L["high"] if side == "upper" else L["low"]
     pts = [p for p in pivots if p["kind"] == want and p["confirmed"]]
@@ -397,6 +434,14 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 while j > p["index"] + 1 and cs[j - 1] < lv[j - 1] - CLOSE_VIOL_ATR * atr:
                     j -= 1
             tail_cut = j
+            # Spot's exact-edge contract: a resistance is an envelope above
+            # every standard high pivot and a support is an envelope below
+            # every standard low pivot.  This prevents a distant two-pivot
+            # chord from cutting a nearer, still-valid swing.  The currently
+            # sustained break tail remains lifecycle evidence, not a fit error.
+            if strict_envelope and not _strict_pivot_envelope_ok(
+                    sl, ic, pts, side, int(p["index"]), int(tail_cut)):
+                continue
             if side == "upper":
                 close_out = int(np.sum(L["close"][p["index"]:tail_cut] > lv[p["index"]:tail_cut] + CLOSE_VIOL_ATR * atr))
                 wick_out = int(np.sum(dev[p["index"]:tail_cut] > WICK_VIOL_ATR * atr))
@@ -414,19 +459,34 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
             scores.append((len(touch) ** 2 * span + 4.0 * max(touch), p, q, sl, ic, touch))
     scores.sort(key=lambda t: -t[0])
     for _, p, q, sl, ic, touch in scores[:max_cand]:
-        out.append(_fit_line(np.array([t["index"] for t in pts if t["index"] in touch]),
-                             np.array([t["price"] for t in pts if t["index"] in touch]),
-                             side, touch, p["index"], robust=robust))
+        if exact_anchors:
+            # Never replace the defining wick-pair equation with a cluster
+            # median/OLS equation.  Nearby pivots remain scoring evidence in
+            # ``touches``; they are not silently promoted to exact anchors.
+            out.append(Line(
+                float(sl), float(ic), side, tuple(touch), int(p["index"]),
+                ((int(p["index"]), float(math.exp(float(p["price"])))),
+                 (int(q["index"]), float(math.exp(float(q["price"]))))),
+            ))
+        else:
+            out.append(_fit_line(np.array([t["index"] for t in pts if t["index"] in touch]),
+                                 np.array([t["price"] for t in pts if t["index"] in touch]),
+                                 side, touch, p["index"], robust=robust))
     return out
 
 
 def _shift(ln: Line, off: int) -> Line:
     return Line(ln.slope, ln.intercept - ln.slope * off, ln.side,
-                tuple(t + off for t in ln.touches), ln.first_index + off)
+                tuple(t + off for t in ln.touches), ln.first_index + off,
+                tuple((int(i) + off, float(price))
+                      for i, price in (ln.anchor_points or ())))
 
 
 def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = None,
-                 max_results: int = 6, robust: bool = False) -> List[PatternResult]:
+                 max_results: int = 6, robust: bool = False,
+                 exact_anchors: bool = False,
+                 strict_envelope: bool = False,
+                 principal_strength_ranking: bool = False) -> List[PatternResult]:
     """کشف دوخطی پایدار: برش lookback فقط پنجرهٔ تحلیل است؛ offset ایندکس جهانی
     را حفظ می‌کند تا خطوط با تغییر زوم/TF جابه‌جا نشوند."""
     if lookback is not None and lookback < len(df):
@@ -439,8 +499,12 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
     atr = atr_log(L)
     sp = spike_mask(L, atr)
     piv = zigzag_pivots(L, atr, spikes=sp, confirmed_only=True)
-    ups = _side_lines(L, piv, "upper", atr, n, robust=robust)
-    lows = _side_lines(L, piv, "lower", atr, n, robust=robust)
+    ups = _side_lines(L, piv, "upper", atr, n, robust=robust,
+                       exact_anchors=exact_anchors,
+                       strict_envelope=strict_envelope)
+    lows = _side_lines(L, piv, "lower", atr, n, robust=robust,
+                        exact_anchors=exact_anchors,
+                        strict_envelope=strict_envelope)
     results: List[PatternResult] = []
     for u_l in ups:
         for lo_l in lows:
@@ -508,16 +572,45 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
             # خط‌های دو-تاچِ چسبیده به نوک کندلِ لایو از صدر می‌افتند).
             # (پاداش فقط تابع خودِ الگوست — x0/x1 — نه طول فریم؛ پس با رسیدن
             # کندل زنده یا برش زوم، رتبهٔ برنده جابه‌جا نمی‌شود.)
-            _fresh = 0.0
             _span9 = max(1, x1 - x0)
-            if len(u.touches) >= 3 and len(lo.touches) >= 3:
-                _weak = min(max(list(u.touches) or [0]), max(list(lo.touches) or [0]))
-                if _weak >= x0 + 0.75 * _span9:
-                    _fresh = 2.5
-            score = (2.0 * (len(u.touches) + len(lo.touches))
-                     + 0.02 * min(n - x0, 160) + 0.10 * last_touch
-                     + _fresh
-                     + 3.0 * meta["geometry_confidence"] - 20.0 * out)
+            if principal_strength_ranking:
+                _tu, _tl = len(u.touches), len(lo.touches)
+                _weak_touches = min(_tu, _tl)
+                _total_touches = _tu + _tl
+                _balance = _weak_touches / max(_tu, _tl, 1)
+                _weak_last = min(max(list(u.touches) or [x0]),
+                                 max(list(lo.touches) or [x0]))
+                _weak_recency = max(0.0, min(1.0,
+                                            (_weak_last - x0) / float(_span9)))
+                # Spot-only principal ranking: a recent 2+2 stub may not
+                # outrank a complete, well-tested wedge/channel merely because
+                # its absolute pivot index is larger.  Perp callers retain the
+                # established score below.
+                score = (4.0 * (_weak_touches ** 2)
+                         + 1.5 * _total_touches
+                         + 0.08 * min(_span9, 160)
+                         + 6.0 * _balance
+                         + 5.0 * _weak_recency
+                         + 3.0 * meta["geometry_confidence"]
+                         - 20.0 * out)
+                meta["touch_strength"] = {
+                    "upper": _tu, "lower": _tl, "weak": _weak_touches,
+                    "balance": round(_balance, 4),
+                    "weak_recency": round(_weak_recency, 4),
+                }
+            else:
+                # Established TECHCLASSIC/ALBROX/general calibration.  Keep it
+                # bit-for-bit stable; the stronger-structure law is Spot-owned.
+                _fresh = 0.0
+                if len(u.touches) >= 3 and len(lo.touches) >= 3:
+                    _weak = min(max(list(u.touches) or [0]),
+                                max(list(lo.touches) or [0]))
+                    if _weak >= x0 + 0.75 * _span9:
+                        _fresh = 2.5
+                score = (2.0 * (len(u.touches) + len(lo.touches))
+                         + 0.02 * min(n - x0, 160) + 0.10 * last_touch
+                         + _fresh
+                         + 3.0 * meta["geometry_confidence"] - 20.0 * out)
             res = PatternResult(slug, u, lo, x0, x1, float(score), leg, meta)
             res.outlook = both_sides(slug, leg.direction)
             results.append(res)

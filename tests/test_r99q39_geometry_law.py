@@ -70,8 +70,19 @@ def test_the_break_family_card_uses_its_own_pattern_geo():
 
 
 def test_a_validated_break_line_is_never_dropped_as_a_mini_flag():
-    src = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert 'and not _pat.get("engine_geometry")' in src
+    from bot.messages_v7 import _suppress_mini_pattern_rails
+
+    # Detector-owned or principal-locked flags are real setup geometry; only a
+    # generic painter-created mini overlay is suppressible.
+    assert _suppress_mini_pattern_rails(
+        {"type": "FLAG_BULL", "engine_geometry": True}, False
+    ) is False
+    assert _suppress_mini_pattern_rails(
+        {"type": "FLAG_BULL", "principal_geometry": True}, True
+    ) is False
+    assert _suppress_mini_pattern_rails(
+        {"type": "FLAG_BULL"}, False
+    ) is True
 
 
 def test_spot_edges_are_bounded_by_their_shared_window():

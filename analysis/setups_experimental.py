@@ -398,6 +398,12 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             candidate.metadata.update({"strategy_variant":"VIVA_TLBREAK","viva_state":"S0_WATCH","viva_pattern":"TWO_PIVOT_WATCH","viva_watch_line":line_price,"viva_touch_count":2,"viva_watch_points":[dict(watch.first),dict(watch.last)],"public_code":generate_viva_public_code("TLBREAK", style),
                                        "confirm_tf": confirm_timeframe_for_pattern(structure_tf, style, trigger_tf),
                                        "touched": False})
+            try:
+                from analysis.tlbreak import attach_tlbreak_validated_line
+                attach_tlbreak_validated_line(candidate, watch, refine_df, side=side,
+                                                  pattern_tf=refine_tf)
+            except Exception as _render_exc:
+                print(f"TLBREAK watch serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
             return candidate
         return None
     atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
@@ -576,6 +582,12 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
                 print(f"TLBREAK main-path stamp warning: {_e24t}")
         except Exception:
             pass
+        try:
+            from analysis.tlbreak import attach_tlbreak_validated_pair
+            attach_tlbreak_validated_pair(candidate, upper, lower, refine_df,
+                                          slug=pattern, pattern_tf=refine_tf)
+        except Exception as _render_exc:
+            print(f"TLBREAK pair serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
         return candidate
     return _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
                                     upper, lower, trigger_df, trigger_tf)
@@ -740,6 +752,20 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
             })
         if _lk:
             cand.metadata["alert_lineage_key"] = _lk
+        if not _ct1009:
+            # Downstream presentation boundary only.  The rejection detector's
+            # validated pivots would otherwise disappear here and leave only a
+            # scalar level, which the honesty gate correctly refuses to publish.
+            # Serializing the already-approved line does not alter fitting,
+            # detection, direction, entry, stop, targets or confirmation.
+            try:
+                from analysis.tlbreak import attach_tlbreak_validated_line
+                attach_tlbreak_validated_line(
+                    cand, line, refine_df,
+                    side="HIGH" if direction == "SHORT" else "LOW",
+                    pattern_tf=refine_tf)
+            except Exception as _render_exc:
+                print(f"TLBREAK display serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
         return cand
     return None
 
@@ -1000,8 +1026,87 @@ def _context_zone(bundle: MarketBundle, ctx_tf: str, direction: str, atr_c: floa
         above = np.any(closes[: int(older["index"])] > lv + 0.6 * atr_c)
         below = np.any(closes[: int(older["index"])] < lv - 0.6 * atr_c)
         if above and below:
-            return {"kind": "FLIP", "level": lv}
-    return {"kind": "SD_FRESH", "level": lv}
+            return {"kind": "FLIP", "level": lv,
+                    "index": int(seq[-1]["index"]), "tf": str(ctx_tf)}
+    return {"kind": "SD_FRESH", "level": lv,
+            "index": int(seq[-1]["index"]), "tf": str(ctx_tf)}
+
+
+def _pin_authorizing_zone_command(bundle, trigger_df, trigger_tf: str,
+                                    ctx_tf: str, direction: str, atr_value: float,
+                                    *, fvg=None, in_fvg: bool = False,
+                                    legacy_zone=None, legacy_in_zone: bool = False,
+                                    polarity=None) -> dict | None:
+    """Serialize the exact zone that authorised one pin at detection time.
+
+    No generic inventory is consulted.  The command comes from the polarity
+    verdict's active :class:`Zone`, the exact unmitigated FVG, or the legacy
+    context level/tolerance that the detector itself accepted.
+    """
+    try:
+        reason = str(getattr(polarity, "reason", "") or "").upper()
+        active = getattr(polarity, "active_zone", None) if polarity is not None else None
+        if reason == "SUPPLY_FLIP":
+            effective_bias = "DEMAND"
+        elif reason == "DEMAND_FLIP":
+            effective_bias = "SUPPLY"
+        else:
+            effective_bias = str(getattr(active, "side", "") or
+                                 ("DEMAND" if str(direction).upper() == "LONG" else "SUPPLY")).upper()
+        if effective_bias not in {"SUPPLY", "DEMAND"}:
+            effective_bias = "DEMAND" if str(direction).upper() == "LONG" else "SUPPLY"
+
+        if active is not None:
+            origin = str(getattr(active, "origin", "PIVOT") or "PIVOT").upper()
+            zone_tf = str(getattr(active, "tf", "") or
+                          (trigger_tf if origin == "FVG" else ctx_tf)).lower()
+            zone_df = bundle.get(zone_tf) if bundle is not None else None
+            idx = int(getattr(active, "last_index", 0) or 0)
+            ts0 = ""
+            if zone_df is not None and len(zone_df):
+                idx = max(0, min(idx, len(zone_df) - 1))
+                ts0 = str(zone_df["timestamp"].iloc[idx]) if "timestamp" in zone_df.columns else str(zone_df.index[idx])
+            kind = "FLIP" if reason in {"SUPPLY_FLIP", "DEMAND_FLIP"} else (
+                "FVG" if origin == "FVG" else str(getattr(polarity, "zone_kind", "") or origin))
+            return {
+                "kind": kind, "bottom": float(active.bottom), "top": float(active.top),
+                "x0": idx, "ts0": ts0, "tf": zone_tf, "bias": effective_bias,
+                "source": f"POLARITY_{origin}",
+                "detector_side": str(getattr(active, "side", "") or "").upper(),
+                "polarity_reason": reason,
+            }
+
+        if in_fvg and isinstance(fvg, dict):
+            idx = max(0, int(fvg.get("index", 0) or 0) - 2)
+            ts0 = (str(trigger_df["timestamp"].iloc[min(idx, len(trigger_df) - 1)])
+                   if trigger_df is not None and len(trigger_df) and "timestamp" in trigger_df.columns else "")
+            return {
+                "kind": "FVG", "bottom": float(fvg["bottom"]),
+                "top": float(fvg["top"]), "x0": idx, "ts0": ts0,
+                "tf": str(trigger_tf).lower(), "bias": effective_bias,
+                "source": "TRIGGER_FVG", "polarity_reason": reason,
+            }
+
+        if legacy_in_zone and isinstance(legacy_zone, dict):
+            level = float(legacy_zone["level"])
+            half = 0.70 * float(atr_value)
+            zone_tf = str(legacy_zone.get("tf") or ctx_tf).lower()
+            idx = int(legacy_zone.get("index", 0) or 0)
+            zone_df = bundle.get(zone_tf) if bundle is not None else None
+            ts0 = ""
+            if zone_df is not None and len(zone_df):
+                idx = max(0, min(idx, len(zone_df) - 1))
+                ts0 = str(zone_df["timestamp"].iloc[idx]) if "timestamp" in zone_df.columns else str(zone_df.index[idx])
+            return {
+                "kind": str(legacy_zone.get("kind") or "CONTEXT"),
+                "bottom": level - half, "top": level + half,
+                "x0": idx, "ts0": ts0, "tf": zone_tf,
+                "bias": effective_bias, "source": "LEGACY_CONTEXT",
+                "polarity_reason": reason,
+            }
+    except Exception as exc:
+        print(f"PINVAL authorising-zone serialization warning: {exc}")
+    return None
 
 
 def _channel_zone_geometry(df: pd.DataFrame) -> tuple:
@@ -1302,6 +1407,17 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                 continue  # Viva's rule: pinbar matters only inside an important area
             zone_kind = "FVG" if in_fvg else (line_kind if in_line else (zone["kind"] if in_zone else "NONE"))
 
+        _pin_authorizing_zone = _pin_authorizing_zone_command(
+            bundle, df, tf, ctx_tf, direction, atr_v,
+            fvg=fvg, in_fvg=bool(in_fvg),
+            legacy_zone=legacy_zone, legacy_in_zone=bool(legacy_in_zone),
+            polarity=polarity,
+        )
+        _pin_zone_bias = str(
+            (_pin_authorizing_zone or {}).get("bias") or
+            ("DEMAND" if direction == "LONG" else "SUPPLY")
+        ).upper()
+
         # adjacent doji confluence (previous two candles)
         has_doji = False
         for j in (-2, -3):
@@ -1526,6 +1642,11 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             "pin_ts": str(last_ts),
             "pin_zone_kind": zone_kind,
             "pin_zone_fa": zone_fa,
+            "pin_zone_bias": _pin_zone_bias,
+            "pin_zone_source": str((_pin_authorizing_zone or {}).get("source") or zone_kind),
+            "pin_authorizing_zone": _pin_authorizing_zone,
+            "pin_zone_locked": True,
+            "pin_setup_owned_zones": True,
             "pin_ctx_tf": ctx_tf,
             "pin_has_doji": bool(has_doji),
             "pin_shape": ("ENGULF" if _is_engulf1009 else "PINBAR"),
@@ -1628,9 +1749,30 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                 if _phtf is None or getattr(_phtf, "empty", True):
                     _phtf = bundle.get("1h")
                 enrich_render(best, _pdf, htf_df=_phtf)
+                # A complete native structure may explain the pin only when the
+                # pin wick actually touches one of its two validated boundaries.
+                # This strict association is setup-owned; it never accepts a
+                # generic nearby pattern merely because both share the frame.
+                if not isinstance(best.metadata.get("pinval_detected_pattern"), dict):
+                    try:
+                        from analysis.candle_counts import render_count as _pin_rc
+                        from analysis.pinval import associate_pin_pattern as _pin_assoc
+                        _pin_frame = _pdf.tail(_pin_rc(str(best.trigger_timeframe or ""), 200)).reset_index(drop=True)
+                        _pin_atr = float((_pin_frame["high"] - _pin_frame["low"]).tail(14).mean() or 0.0)
+                        _associated = _pin_assoc(
+                            _pin_frame, pin_index=len(_pin_frame) - 1,
+                            direction=best.direction,
+                            pin_low=float(best.metadata.get("pin_low") or _pin_frame["low"].iloc[-1]),
+                            pin_high=float(best.metadata.get("pin_high") or _pin_frame["high"].iloc[-1]),
+                            atr_value=_pin_atr,
+                        )
+                        if isinstance(_associated, dict):
+                            best.metadata["pinval_detected_pattern"] = _associated
+                    except Exception as _assoc_exc:
+                        print(f"PINVAL native association warning: {_assoc_exc}")
                 # The generic pass supplies base/confirmation context only.
-                # Geometry is reduced to the exact native pivot line/pair that
-                # participated in this pin's own location verdict.
+                # Geometry is reduced to the exact authorising zone and, when
+                # present, the strictly associated native pivot line/pair.
                 from analysis.pinval import pinval_apply_render_contract as _pcontract
                 _pcontract(best, _pdf)
                 # ── R99q23 PINVAL (its own file): the zone lane's pattern is
@@ -1832,6 +1974,83 @@ def _albrox_zones(sdf, bundle, structure_tf: str, atr_s: float) -> list:
     return zones[:6]
 
 
+def _albrox_owned_watch_pattern(metadata: dict, frame, direction: str):
+    """Promote one already-detected, edge-relevant watch line—never refit.
+
+    A zone alert may legitimately stand on a standalone trend edge rather than
+    a complete two-line pattern.  The old principal lock converted ``None`` to
+    an empty locked chart and also hid ``render_line_watch``.  This adapter can
+    preserve an existing exact watched edge only when it is the directional
+    break edge and projects onto the setup's own level.  Otherwise the caller
+    suppresses the candidate instead of inventing unrelated geometry.
+    """
+    try:
+        if not isinstance(metadata, dict) or frame is None or len(frame) < 7:
+            return None
+        from analysis.render_kit import (line_y as _line_y,
+                                         strict_standard_pivot_envelope_ok)
+        n = len(frame) - 1
+        target = float(metadata.get("viva_break_line")
+                       or metadata.get("viva_breakout_line") or 0.0)
+        atr_v = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
+        wanted = "HIGH" if str(direction).upper() == "LONG" else "LOW"
+        ranked = []
+        for raw in (metadata.get("render_line_watch") or []):
+            if not isinstance(raw, dict):
+                continue
+            side = str(raw.get("side") or "").upper()
+            side = "HIGH" if side == "UPPER" else ("LOW" if side == "LOWER" else side)
+            if side != wanted:
+                continue
+            p0, p1 = raw.get("p0"), raw.get("p1")
+            if not (isinstance(p0, dict) and isinstance(p1, dict)):
+                continue
+            points = []
+            for point in (p0, p1):
+                price = float(point.get("price") or 0.0)
+                if price <= 0:
+                    points = []
+                    break
+                points.append({"ts": str(point.get("ts") or point.get("timestamp") or ""),
+                               "timestamp": str(point.get("timestamp") or point.get("ts") or ""),
+                               "index": point.get("index"), "price": price,
+                               "anchor_role": "DEFINING"})
+            if len(points) < 2:
+                continue
+            line = {
+                "side": side,
+                "slope": float(raw.get("slope") or 0.0),
+                "intercept": float(raw.get("intercept") or 0.0),
+                "log_fit": bool(raw.get("log_fit")),
+                "log_slope": float(raw.get("log_slope") or 0.0),
+                "log_intercept": float(raw.get("log_intercept") or 0.0),
+                "x0": min(int(p.get("index")) for p in points if p.get("index") is not None),
+                "x1": n,
+                "points": points,
+                "exact_anchor_pair": True,
+                "validated_edge": True,
+            }
+            projected = float(_line_y(line, n))
+            tolerance = max(1.25 * atr_v, 0.015 * max(abs(target), abs(projected), 1e-12))
+            if target > 0 and abs(projected - target) > tolerance:
+                continue
+            if not strict_standard_pivot_envelope_ok(line, frame.reset_index(drop=True)):
+                continue
+            ranked.append((abs(projected - target) if target > 0 else 0.0, line))
+        if not ranked:
+            return None
+        line = min(ranked, key=lambda pair: pair[0])[1]
+        return {
+            "type": "TRENDLINE", "law_slug": "TRENDLINE", "law_valid": True,
+            "near_break": True, "lines": [line],
+            "select_state": "FRESH_BREAK", "break_state": "FRESH_BREAK",
+            "geometry_owner": "ALBROX_DETECTOR", "engine_geometry": True,
+            "trade_geometry": True,
+        }
+    except Exception:
+        return None
+
+
 def _albrox_zone_lane(bundle, style):
     settings = get_settings()
     structure_tf, _refine_tf, trigger_tf = timeframe_profile(style)
@@ -1969,11 +2188,25 @@ def _albrox_zone_lane(bundle, style):
                 from analysis.pattern_law import engine_stamp as _es23
                 _es23(cand.metadata, tdf, str(cand.setup_code or "ALBROX"))
                 from analysis.principal_geometry import lock_principal_geometry as _lock_albrox
-                _lock_albrox(cand.metadata, owner="ALBROX_DETECTOR")
+                _selected_albrox = _lock_albrox(cand.metadata, owner="ALBROX_DETECTOR")
+                if _selected_albrox is None and str(cand.setup_code).upper() == "ALBROX":
+                    _watch_albrox = _albrox_owned_watch_pattern(
+                        cand.metadata, tdf, cand.direction)
+                    if isinstance(_watch_albrox, dict):
+                        _selected_albrox = _lock_albrox(
+                            cand.metadata, preferred=_watch_albrox,
+                            owner="ALBROX_DETECTOR")
+                cand.metadata["albrox_actionable_geometry"] = bool(_selected_albrox)
             except Exception as _e23x:
                 print(f"ALBROX engine stamp warning: {_e23x}")
         except Exception:
             pass
+        # Terminal publication invariant: an ALBROX initial alert without one
+        # setup-owned drawable pattern/trend edge is suppressed.  PINVAL lane-C
+        # remains zone-owned and is governed by its separate render contract.
+        if (str(cand.setup_code).upper() == "ALBROX"
+                and not bool(cand.metadata.get("albrox_actionable_geometry"))):
+            continue
         return cand
     return None
 

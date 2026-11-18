@@ -507,6 +507,29 @@ def run_discovery_scan() -> Dict[str, int]:
                         continue
                 except Exception:
                     pass
+                # Publication-time freshness is independent of detection-time
+                # freshness.  A candidate that waited in a budget/retry queue
+                # may not mint an identity or a DB row after two more candles
+                # have closed.  Revalidate the frozen frame clock; never refit.
+                try:
+                    from analysis.publication_freshness import initial_publication_freshness
+                    _pub_frame = _chart_frame(candidate, bundle)
+                    _pub_ok, _pub_ev = initial_publication_freshness(
+                        candidate, _pub_frame)
+                    if not _pub_ok:
+                        stats["stale_at_publication"] = stats.get("stale_at_publication", 0) + 1
+                        _t(candidate)["stale_at_publication"] = \
+                            _t(candidate).get("stale_at_publication", 0) + 1
+                        print(f"PUBLICATION_FRESHNESS_BLOCK | {candidate.setup_code} | "
+                              f"{candidate.symbol} | {candidate.trigger_timeframe} | "
+                              f"{_pub_ev.get('reason')} | age="
+                              f"{_pub_ev.get('immutable_frame_age_bars')}")
+                        continue
+                except Exception as _pub_exc:
+                    stats["freshness_error"] = stats.get("freshness_error", 0) + 1
+                    print(f"PUBLICATION_FRESHNESS_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {_pub_exc}")
+                    continue
                 # Reserve before *any* public alert. A display code is a real
                 # position identity, not a random label that may later change.
                 # r32: publish-time score snapshot — the chart info box of

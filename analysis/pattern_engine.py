@@ -1445,6 +1445,28 @@ def _native_classic_shape_events(frame: pd.DataFrame, pattern_tf: str) -> tuple:
         return False, []
 
 
+INITIAL_BREAK_MAX_AGE_BARS = 1
+
+
+def initial_break_is_timely(event: Dict, max_age_bars: int = INITIAL_BREAK_MAX_AGE_BARS) -> bool:
+    """Initial publication window for a closed-break event.
+
+    The breaking close (age 0) and its immediate next candle (age 1) are the
+    only legal initial-alert moments.  Near/inside/retest events are evaluated
+    by their own current-candle laws and are not changed here.
+    """
+    try:
+        if str(event.get("state") or "") != STATE_BREAK:
+            return True
+        age = event.get("bars_since_break")
+        # Native detector events always carry the age.  Legacy edge events
+        # without it are treated as current for backward-compatible fail-open;
+        # the terminal state/distance guards still apply.
+        return age is None or 0 <= int(age) <= int(max_age_bars)
+    except Exception:
+        return False
+
+
 def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     """TECHCLASSIC live detector: only this setup issues pattern signals
     (breakouts AND confirmed edge-fades). Other setups untouched.
@@ -1566,6 +1588,11 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
             events += _keep24
         except Exception as _p63:
             print(f"R63 pivot lane skipped {getattr(bundle, 'symbol', '?')}: {_p63}")
+    # Terminal timing law for initial candidates.  The shared line recognizer
+    # intentionally remembers old breaks for retest analysis, but that archive
+    # window may never mint a NEW TECHCLASSIC/ALBROX initial alert seven or
+    # eight candles later.
+    events = [event for event in events if initial_break_is_timely(event)]
     if not events:
         return None
     events.sort(key=lambda e: e["structure_score"], reverse=True)
@@ -1708,6 +1735,8 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     from analysis.viva_tlbreak_state import VivaTLState
 
     is_break = ev["state"] == STATE_BREAK
+    if is_break and not initial_break_is_timely(ev):
+        return None
     fade = ev.get("fade") or {}
     direction = (ev["direction"] if is_break else str(fade.get("direction") or ev["direction"])).upper()
     # ── r54 DOCTRINE GATE (Viva 09-28, LIT falling-wedge short): a trade
@@ -2100,6 +2129,12 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         "direction_why_fa": (_factors54 if _counter54 else []),
         "viva_structure_score": float(ev.get("structure_score") or 0.0),
         "viva_final_score": raw, "viva_state": stage + "_CLOSED",
+        # Detection-time age is frozen so a queue/retry cannot publish a
+        # formerly fresh break after another candle has closed.
+        "initial_timing_state": str(ev.get("state") or ""),
+        "initial_break_age_bars": (int(ev.get("bars_since_break"))
+                                   if ev.get("bars_since_break") is not None else None),
+        "initial_freshness_tf": str(structure_tf or trigger_tf).lower(),
         "tl_context_tf": structure_tf, "tl_line": line_now,
         "tl_touches": int(ev.get("touches") or 0),
         "viva_upper_points": ev.get("upper_points") or [],
@@ -2107,8 +2142,25 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         "viva_retest_zone": [poi["bottom"], poi["top"]],
         "tc_projection": dict(ev["measured"], direction=direction),
         "tc_base": ev.get("base_box") or [],
-        "public_code": generate_viva_public_code("TLBREAK", style),
+        # The shared validated-geometry implementation is internal; public
+        # identity belongs to the setup that actually minted the candidate.
+        # HBAR K264182 was TECHCLASSIC but was published as VIVA-TLBREAK solely
+        # because this literal ignored ``setup_code``.
+        "public_code": generate_viva_public_code(str(setup_code or "TECHCLASSIC").upper(), style),
+        "public_setup_owner": str(setup_code or "TECHCLASSIC").upper(),
     })
+    try:
+        _src_open = pd.Timestamp(pat["timestamp"].iloc[-1])
+        if _src_open.tzinfo is None:
+            _src_open = _src_open.tz_localize("UTC")
+        else:
+            _src_open = _src_open.tz_convert("UTC")
+        _src_close = _src_open + pd.Timedelta(
+            minutes=float(tf_minutes_safe(str(structure_tf or trigger_tf))))
+        candidate.metadata["source_candle_open_utc"] = _src_open.isoformat()
+        candidate.metadata["source_candle_close_utc"] = _src_close.isoformat()
+    except Exception:
+        pass
     # R31.7 (why TECHCLASSIC was silent, cause #2): every scan minted a NEW
     # random signal_id for the SAME broken edge; the zone (a sloped line)
     # drifts every 15 minutes, so the lineage test (0.08 ATR) failed and the

@@ -517,7 +517,15 @@ def extend_line_to_new_base(line: dict, df: pd.DataFrame, side: str):
             out["intercept"] = float(yp0 - sl * x0)
         try:
             _ts = dd["timestamp"].iloc[xp] if "timestamp" in dd.columns else None
-            out["points"] = pts + [{"ts": str(_ts), "price": float(yp)}]
+            _new_anchor = {"ts": str(_ts), "price": float(yp),
+                           "index": int(xp), "anchor_role": "DEFINING"}
+            _first_anchor = dict(pts[0])
+            _first_anchor["index"] = int(x0)
+            _first_anchor["anchor_role"] = "DEFINING"
+            out["touch_evidence"] = list(ln.get("touch_evidence") or pts)
+            out["points"] = [_first_anchor, _new_anchor]
+            out["exact_anchor_pair"] = True
+            out["validated_edge"] = True
         except Exception:
             out["points"] = pts
         try:
@@ -597,6 +605,202 @@ def _canonical_anchor_ts(value) -> str:
         return ""
 
 
+def strict_standard_pivot_envelope_ok(line: Dict, df: pd.DataFrame) -> bool:
+    """Validate one principal edge against every standard same-side pivot.
+
+    This is a downstream presentation/ownership guard.  It deliberately does
+    not alter the TLBREAK fitter: the selected equation either envelopes the
+    hybrid wick pivots it claims to represent, or it is not paintable as a
+    principal edge.  A contiguous live close-break tail is excluded so the
+    breaking candle/first close can still be published.
+    """
+    try:
+        if not isinstance(line, dict) or df is None or len(df) < 7:
+            return False
+        side = str(line.get("side") or "").upper()
+        if side not in {"HIGH", "LOW", "UPPER", "LOWER"}:
+            return False
+        anchors = [p for p in (line.get("points") or []) if isinstance(p, dict)]
+        if len(anchors) < 2:
+            return False
+        idxs = []
+        stamps = pd.to_datetime(df["timestamp"]) if "timestamp" in df.columns else None
+        for point in anchors:
+            if point.get("index") is not None:
+                idxs.append(int(point["index"]))
+                continue
+            if stamps is None:
+                return False
+            target = pd.Timestamp(point.get("ts") or point.get("timestamp"))
+            if target.tzinfo is not None:
+                target = target.tz_convert("UTC").tz_localize(None)
+            ss = stamps
+            try:
+                if getattr(ss.dt, "tz", None) is not None:
+                    ss = ss.dt.tz_convert("UTC").dt.tz_localize(None)
+            except Exception:
+                pass
+            hits = ss[ss == target].index
+            if not len(hits):
+                return False
+            idxs.append(int(hits[0]))
+        start = max(0, min(idxs))
+        n = len(df)
+        atr_v = float((df["high"].astype(float) - df["low"].astype(float)).tail(14).mean() or 0.0)
+        close = df["close"].astype(float).to_numpy()
+        upper = side in {"HIGH", "UPPER"}
+        # Exclude only one contiguous breakout tail that is still holding.
+        tail_cut = n
+        while tail_cut > start + 1:
+            idx = tail_cut - 1
+            level = float(line_y(line, idx))
+            outside = (close[idx] > level + 0.10 * atr_v) if upper \
+                else (close[idx] < level - 0.10 * atr_v)
+            if not outside:
+                break
+            tail_cut -= 1
+        from analysis.indicators import pivots as _strict_pivots
+        highs, lows = _strict_pivots(df.reset_index(drop=True), 3, 3,
+                                     wick_policy="hybrid")
+        candidates = highs if upper else lows
+        for point in candidates:
+            idx = int(point["index"])
+            if idx < start or idx >= tail_cut:
+                continue
+            pivot_price = float(point["price"])
+            level = float(line_y(line, idx))
+            eps = max(1e-12, abs(pivot_price) * 1e-8)
+            if upper and pivot_price > level + eps:
+                return False
+            if not upper and pivot_price < level - eps:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def repair_standard_pivot_envelope(line: Dict, df: pd.DataFrame):
+    """Re-anchor an invalid render edge to the nearest valid pivot pair.
+
+    This is intentionally downstream of the shared TLBREAK fitter and is used
+    by the generic/TECHCLASSIC presentation detector only.  It does not alter
+    a TLBREAK trade equation.  The repair may keep the original slope sign or
+    flatten it (a descending support becoming the newer horizontal base), but
+    may not flip character.  If no current, strict envelope exists, ``None``
+    is returned and the edge/pattern is suppressed.
+    """
+    try:
+        if not isinstance(line, dict) or df is None or len(df) < 7:
+            return None
+        from analysis.indicators import pivots as _repair_pivots
+        import copy as _copy
+        import math as _math
+        side = str(line.get("side") or "").upper()
+        upper = side in {"HIGH", "UPPER"}
+        if side not in {"HIGH", "LOW", "UPPER", "LOWER"}:
+            return None
+        highs, lows = _repair_pivots(df.reset_index(drop=True), 3, 3,
+                                     wick_policy="hybrid")
+        pivs = highs if upper else lows
+        anchors = [p for p in (line.get("points") or []) if isinstance(p, dict)]
+        if len(anchors) < 2:
+            return None
+        original_start = min(int(p.get("index")) for p in anchors
+                             if p.get("index") is not None)
+        pivs = [p for p in pivs if int(p.get("index")) >= original_start]
+        if len(pivs) < 2:
+            return None
+        n = len(df) - 1
+        atr_v = float((df["high"].astype(float) - df["low"].astype(float)).tail(14).mean() or 0.0)
+        live = float(df["close"].iloc[-1])
+        use_log = bool(line.get("log_fit"))
+        original_slope = float(line.get("log_slope") if use_log else line.get("slope") or 0.0)
+        candidates = []
+        for ai in range(len(pivs)):
+            for bi in range(ai + 1, len(pivs)):
+                p, q = pivs[ai], pivs[bi]
+                i, j = int(p["index"]), int(q["index"])
+                if j - i < 5:
+                    continue
+                a, b = float(p["price"]), float(q["price"])
+                if a <= 0 or b <= 0:
+                    continue
+                if use_log:
+                    slope = (_math.log10(b) - _math.log10(a)) / float(j - i)
+                    intercept = _math.log10(a) - slope * i
+                    end_price = 10.0 ** (slope * n + intercept)
+                    tangent = _math.log(10.0) * slope * end_price
+                    candidate = {
+                        "side": "HIGH" if upper else "LOW",
+                        "slope": tangent, "intercept": end_price - tangent * n,
+                        "log_fit": True, "log_slope": slope,
+                        "log_intercept": intercept,
+                    }
+                else:
+                    slope = (b - a) / float(j - i)
+                    intercept = a - slope * i
+                    candidate = {
+                        "side": "HIGH" if upper else "LOW",
+                        "slope": slope, "intercept": intercept,
+                        "log_fit": False, "log_slope": 0.0,
+                        "log_intercept": 0.0,
+                    }
+                # A true extension can flatten but cannot reverse the move.
+                if abs(original_slope) > 1e-12 and original_slope * slope < -1e-12:
+                    continue
+                candidate.update({
+                    "x0": i, "x1": n,
+                    "points": [
+                        {"index": i, "price": a,
+                         "ts": pd.Timestamp(df["timestamp"].iloc[i]).isoformat(),
+                         "anchor_role": "DEFINING"},
+                        {"index": j, "price": b,
+                         "ts": pd.Timestamp(df["timestamp"].iloc[j]).isoformat(),
+                         "anchor_role": "DEFINING"},
+                    ],
+                    "exact_anchor_pair": True, "validated_edge": True,
+                    "envelope_reanchored": True,
+                })
+                if not strict_standard_pivot_envelope_ok(candidate, df):
+                    continue
+                projected = float(line_y(candidate, n))
+                distance_atr = abs(projected - live) / max(atr_v, 1e-12)
+                # The opposite rail of a legitimate wide wedge/channel can be
+                # several ATR from price while the watched rail is breaking.
+                if atr_v > 0 and distance_atr > 8.0:
+                    continue
+                touches = []
+                for touch in pivs:
+                    ti = int(touch["index"])
+                    if ti < i:
+                        continue
+                    if abs(float(touch["price"]) - float(line_y(candidate, ti))) \
+                            <= max(0.20 * atr_v, abs(float(touch["price"])) * 1e-8):
+                        touches.append({
+                            "index": ti, "price": float(touch["price"]),
+                            "ts": pd.Timestamp(df["timestamp"].iloc[ti]).isoformat(),
+                        })
+                candidate["touch_evidence"] = touches
+                candidate["touch_count"] = len(touches)
+                # A nearer pivot matters, but it may not collapse a complete
+                # major structure into a weak local two-touch stub.  Structural
+                # span/touches dominate; recency resolves comparable envelopes.
+                score = (2.0 * j + 5.0 * (j - i)
+                         + 10.0 * len(touches) ** 2
+                         - 5.0 * distance_atr)
+                candidates.append((score, candidate))
+        if not candidates:
+            return None
+        repaired = max(candidates, key=lambda pair: pair[0])[1]
+        # Preserve harmless display metadata, never the old equation/anchors.
+        for key in ("break_x", "source_tf", "spot_dedicated_line"):
+            if key in line:
+                repaired[key] = _copy.deepcopy(line[key])
+        return repaired
+    except Exception:
+        return None
+
+
 def _canonicalize_pattern_anchors(patterns: List[Dict], df: pd.DataFrame) -> List[Dict]:
     """Canonicalize pivot times and reject lines whose anchors are unknowable.
 
@@ -655,6 +859,36 @@ def _canonicalize_pattern_anchors(patterns: List[Dict], df: pd.DataFrame) -> Lis
             if len(points) < 2:
                 continue
             line["points"] = points
+            _strict_owned = bool(line.get("validated_edge")
+                                 or line.get("exact_anchor_pair")
+                                 or line.get("spot_dedicated_line"))
+            if _strict_owned:
+                # Markers are anchors only when the immutable equation passes
+                # through their detector prices exactly.  Tolerance touches
+                # may live in ``touch_evidence`` but never masquerade here.
+                _exact_ok = True
+                for point in points:
+                    try:
+                        _ix = point.get("index")
+                        if _ix is None:
+                            _stamp = pd.Timestamp(point["ts"])
+                            _series = pd.to_datetime(df["timestamp"])
+                            _hit = _series[_series == _stamp].index
+                            if not len(_hit):
+                                _exact_ok = False
+                                break
+                            _ix = int(_hit[0])
+                            point["index"] = _ix
+                        _actual = float(point["price"])
+                        _projected = float(line_y(line, int(_ix)))
+                        if abs(_actual - _projected) > max(1e-12, abs(_actual) * 1e-8):
+                            _exact_ok = False
+                            break
+                    except Exception:
+                        _exact_ok = False
+                        break
+                if not _exact_ok or not strict_standard_pivot_envelope_ok(line, df):
+                    continue
             lines.append(line)
         if not lines:
             continue
@@ -664,6 +898,10 @@ def _canonicalize_pattern_anchors(patterns: List[Dict], df: pd.DataFrame) -> Lis
             item["type"] = "TRENDLINE"
             item["law_slug"] = "NONE"
             item["law_valid"] = True
+            item["shape"] = "single"
+            item["name"] = "TRENDLINE"
+            item["name_fa"] = "خط روند"
+            item["label"] = "TRENDLINE"
             item["lines"] = lines[:1]
         else:
             item["lines"] = lines
@@ -817,26 +1055,39 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
             offset``.  A missing/unparseable anchor invalidates the line; the
             renderer is never allowed to heal it later from newer candles.
             """
-            _pts = []
-            _idxs = []
+            _touch_evidence = []
+            _exact = []
             for _pp in (ln.points or ()):
                 try:
-                    _gi = int(off) + int(_pp.get("index"))
+                    _li = int(_pp.get("index"))
+                    _gi = int(off) + _li
                     if _gi < 0 or _gi >= len(df):
                         return None
                     _raw_ts = df["timestamp"].iloc[_gi]
                     _ts = pd.Timestamp(_raw_ts)
                     if pd.isna(_ts):
                         return None
-                    _pts.append({"ts": _ts.isoformat(),
-                                 "price": float(_pp.get("price")),
-                                 "index": int(_gi)})
-                    _idxs.append(int(_gi))
+                    _price = float(_pp.get("price"))
+                    _item = {"ts": _ts.isoformat(), "price": _price,
+                             "index": int(_gi)}
+                    _touch_evidence.append(_item)
+                    # fit_validated_line is defined by one exact pivot pair;
+                    # all other points are tolerance touches.  Recover that
+                    # hidden identity downstream without modifying the
+                    # TLBREAK fit/detect/trade engine.
+                    _on_line = float(ln.price_at(_li))
+                    _eps = max(1e-12, abs(_price) * 1e-8)
+                    if abs(_price - _on_line) <= _eps:
+                        _exact.append({**_item, "anchor_role": "DEFINING"})
                 except Exception:
                     return None
-            if len(_pts) < 2:
+            if len(_exact) < 2:
                 return None
-            return {
+            _exact.sort(key=lambda point: int(point["index"]))
+            # More than two exactly collinear pivots are valid evidence, but
+            # the immutable equation identity is the outer defining pair.
+            _anchors = [_exact[0], _exact[-1]]
+            _serialized = {
                 "side": side,
                 "slope": float(ln.slope),
                 "intercept": float(ln.intercept) - float(ln.slope) * off,
@@ -846,9 +1097,16 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
                                   - float(getattr(ln, "log_slope", 0.0) or 0.0) * off),
                 "break_x": (int(off + ln.break_index)
                             if ln.break_index is not None else None),
-                "x0": int(min(_idxs)), "x1": int(n),
-                "points": _pts,
+                "x0": int(_anchors[0]["index"]), "x1": int(n),
+                "points": _anchors,
+                "touch_evidence": _touch_evidence,
+                "touch_count": int(getattr(ln, "touch_count", len(_touch_evidence)) or 0),
+                "exact_anchor_pair": True,
+                "validated_edge": True,
             }
+            if not strict_standard_pivot_envelope_ok(_serialized, df):
+                _serialized = repair_standard_pivot_envelope(_serialized, df)
+            return _serialized
 
         upper, sub_u = _scale("HIGH", _cfg_hi)
         lower, sub_l = _scale("LOW", _cfg_lo)
@@ -986,14 +1244,18 @@ def detect_patterns(df: pd.DataFrame, direction: str = "",
         _seen: List[Tuple[str, float, float]] = []
         for _item in out:
             _lns = list(_item.get("lines") or [])
+            _principal_pair = (len(_lns) >= 2 and
+                               str(_item.get("type") or "").upper()
+                               not in ("TRENDLINE", "NONE", ""))
             _good = []
             for _ln in _lns:
                 _sl = float(_ln.get("slope") or 0.0)
                 _ic = float(_ln.get("intercept") or 0.0)
                 _side = str(_ln.get("side") or "")
-                if (_atr_l > 0 and abs(float(line_y(_ln, n)) - _live) > 4.0 * _atr_l
+                if (not _principal_pair and _atr_l > 0
+                    and abs(float(line_y(_ln, n)) - _live) > 4.0 * _atr_l
                     and not _recently_broken(_ln, n)):
-                    continue                     # dead line projected far away
+                    continue                     # dead loose line projected far away
                 _dup = False
                 for _s2, _sl2, _ic2 in _seen:
                     if _s2 == _side and abs(_ic - _ic2) <= 0.12 * max(_atr_l, 1e-12) \

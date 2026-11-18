@@ -1,11 +1,11 @@
 """Round-23 MODEL LAW — «هزاربار این مدلی باید شناسایی بشه».
 
-Viva's hand-drawn model (the ZK 1D annotated chart, 09-21): a FALLING WEDGE
-(two converging falling edges, 3+ touches each) whose UPPER edge breaks with a
-closing candle → LONG only, never SHORT. These tests replay that exact
-sequence on a realistic pivot-zigzag frame through the REAL pipeline
-(detect_patterns → enrich_render → evaluate_confirmation) so the model can
-never silently regress again.
+Viva's hand-drawn ZK 1D model and its historical confirmation chain.  The
+legacy tolerance-fit still travels through enrich_render/evaluate_confirmation,
+but the renderer now refuses to call its non-enveloping outer HIGH chord a
+principal wedge: exact production-valid wedge naming is covered by the newer
+Spot replay suite.  Fresh break direction and immutable watch behavior remain
+pinned here.
 """
 from __future__ import annotations
 
@@ -57,18 +57,20 @@ def _watch() -> list[dict]:
     return c.metadata.get("render_line_watch") or []
 
 
-def test_falling_wedge_model_is_detected_by_name():
-    """The engine must NAME the hand-drawn model WEDGE_FALLING with both edges
-    carrying real touches — two anonymous trendlines is a regression."""
+def test_non_enveloping_legacy_wedge_is_not_misnamed():
+    """The old tolerance-fit called this tape a falling wedge even though its
+    outer HIGH chord cuts the standard pivots at bars 52 and 83.  Under the
+    exact-wick/no-cut law it must fail closed to honest line evidence; a
+    renderer may not keep the attractive name by moving or inventing anchors.
+
+    Exact valid falling-wedge production frames are pinned separately by the
+    2026-10-29 Spot replay suite (TRX 12h and ETH 8h).
+    """
     alert = _frame(0, 141, _MID[140])
     pats = detect_patterns(alert, "LONG")
-    kinds = [p["type"] for p in pats]
-    assert "WEDGE_FALLING" in kinds, kinds
-    wedge = next(p for p in pats if p["type"] == "WEDGE_FALLING")
-    sides = {ln.get("side") for ln in (wedge.get("lines") or [])}
-    assert sides == {"HIGH", "LOW"}
-    for ln in wedge["lines"]:
-        assert len(ln.get("points") or []) >= 2
+    assert not any(p["type"] == "WEDGE_FALLING" for p in pats)
+    for pat in pats:
+        assert len(pat.get("lines") or []) <= 1 or pat.get("type") == "RANGE"
 
 
 def test_wedge_upper_break_confirms_long_and_never_short():
@@ -177,13 +179,19 @@ def test_recently_broken_rising_support_survives_and_travels():
     from analysis.render_kit import detect_patterns, _recently_broken
     n = 170
     rng = np.random.default_rng(31)
-    # rising support touched 4×, broken down at bar 122 (mid-frame)
-    lows = [(10, 100.0), (45, 101.6), (80, 103.2), (115, 104.8)]
+    # Rising support touched repeatedly and broken on the penultimate closed
+    # bar.  The old fixture broke at bar 122 (47 bars ago), contradicting both
+    # its own “recently” name and the shared 0–1-bar lifecycle law.
+    lows = [(10, 100.0), (45, 101.6), (80, 103.2),
+            (115, 104.8), (150, 106.4)]
     xs = np.array([p[0] for p in lows], float)
     ys = np.array([p[1] for p in lows], float)
     support = np.interp(np.arange(n, dtype=float), xs, ys)
+    support[151:] = support[150] + (np.arange(151, n) - 150) * (
+        (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+    )
     mid = support + 1.2 + rng.normal(0, 0.12, n)
-    mid[122:] = support[122:] - 1.6 - np.linspace(0, 0.8, n - 122)
+    mid[168:] = support[168:] - 1.6 - np.linspace(0, 0.1, n - 168)
     df = pd.DataFrame({
         "timestamp": pd.date_range(end="2026-09-23 20:30", periods=n, freq="15min", tz="UTC"),
         "open": mid * 0.999, "high": mid * (1 + 0.004), "low": mid * (1 - 0.004),

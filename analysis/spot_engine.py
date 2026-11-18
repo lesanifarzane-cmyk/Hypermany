@@ -74,6 +74,21 @@ def _atr(df: pd.DataFrame, k: int = 14) -> float:
         return 0.0
 
 
+def _spot_principal_patterns(df: pd.DataFrame, tf: str) -> list:
+    """One complete structure from Spot's dedicated engine, or nothing.
+
+    Generic setup-pattern detection is intentionally not a fallback: flattening
+    a complete wedge/channel/triangle into an unrelated single trendline is the
+    production regression this boundary prevents.
+    """
+    try:
+        from analysis.spot_adapter import detect_spot_patterns
+        return detect_spot_patterns(df, str(tf or "").lower())
+    except Exception as exc:
+        print(f"Spot principal geometry skipped {str(tf).upper()}: {exc}")
+        return []
+
+
 def _minor_swing_low(df: pd.DataFrame, lookback: int = 12) -> float:
     """The last swing low the bullish premise would be invalidated behind."""
     try:
@@ -203,7 +218,9 @@ def _structural_weight(pat: dict) -> float:
     try:
         x0 = min(float(l.get("x0", 0)) for l in (pat.get("lines") or []))
         x1 = max(float(l.get("x1", 0)) for l in (pat.get("lines") or []))
-        touches = sum(len(l.get("points") or []) for l in (pat.get("lines") or []))
+        touches = sum(max(len(l.get("points") or []),
+                          int(l.get("touch_count") or 0))
+                      for l in (pat.get("lines") or []))
         span = max(1.0, x1 - x0)
         return span * max(1.0, float(touches))
     except Exception:
@@ -429,7 +446,6 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
     Returns plain dicts (the caller turns them into SignalCandidate rows), each
     already past the «first valid close above the shape» law.
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     out: List[dict] = []
     if not frames:
@@ -454,7 +470,7 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                 continue
             close = float(d["close"].iloc[-1])
             n = len(d) - 1
-            pats = detect_patterns(d, "LONG", log_axis=True)
+            pats = _spot_principal_patterns(d, tf)
             for pat in pats:
                 if pat.get("child"):
                     continue
@@ -750,7 +766,6 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     here. Fail-closed: the engine may only ADD a confirmation the close law
     would grant later, never invent one.
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     from analysis.tohom import evaluate_tohom_confirmation
     out: List[dict] = []
@@ -781,7 +796,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     # SNAPSHOT LAW: a shape stored by the ladder is judged AS DETECTED — the
     # live detector may pick different pivots on a shifted window, and a spot
     # chain's fate must belong to the drawing it was born with.
-    pats = [shape] if shape else detect_patterns(d, "LONG", log_axis=True)
+    pats = [shape] if shape else _spot_principal_patterns(d, want_tf)
     if not pats:
         return out
     n_pat = len(d) - 1
@@ -876,7 +891,6 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     sub-close as entry. The pattern-TF close still confirms as before; this lane
     only makes it EARLY — it can never invent a break the tape did not print.
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     out: List[dict] = []
     sub_tf = spot_confirm_tf(want_tf)
@@ -908,7 +922,7 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
             return out
     except Exception:
         pass
-    pats = [shape] if shape else detect_patterns(d, "LONG", log_axis=True)
+    pats = [shape] if shape else _spot_principal_patterns(d, want_tf)
     if not pats:
         return out
     n_pat = len(d) - 1
@@ -1118,7 +1132,6 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
     Same bullish filters, same risk engine, same freshness rule (the confirm
     frame's newest closed bar is the one that just printed).
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     out: List[dict] = []
     if not frames:
@@ -1152,7 +1165,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
             atr = _atr(d)
             if atr <= 0:
                 continue
-            pats = detect_patterns(d, "LONG", log_axis=True)
+            pats = _spot_principal_patterns(d, tf)
             for pat in pats:
                 if pat.get("child") or not pat.get("lines"):
                     continue
@@ -1268,8 +1281,8 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     RETEST      price is back AT the edge it (or the story) broke — his 10-17
                 conditions 3/4: «ریتست روی ضلع بالای پترن» / «پولبک به محل
                 شکست» — the break-even pullback, a first-class entry
-    NEAR_BREAK  close within 0.30·ATR of an edge — the break is imminent
-    TOUCH       wick reached an edge (≤0.25·ATR) while the close stayed >0.30·ATR inside
+    NEAR_BREAK  close within 0.60·ATR of an edge — a calibrated pre-break approach
+    TOUCH       wick reached an edge (≤0.25·ATR) while the close stayed >0.60·ATR inside
     """
     if atr <= 0:
         return None
@@ -1282,7 +1295,7 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     l = float(d["low"].iloc[-1])
     eps_break = 0.10 * atr
     eps_wick = 0.25 * atr
-    near = 0.30 * atr
+    near = 0.60 * atr
     # 1) valid break UP or DOWN — strictly the FIRST closed candle beyond the
     # projected edge. Subsequent closes belong to lifecycle/retest updates and
     # must not remint another BREAK alert (the old bearish-repeat bug).
@@ -1389,7 +1402,6 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
     Returns plain dicts (stage TOUCH / NEAR_BREAK / BREAK_DOWN); publication
     gating lives in the caller (spot_alert_check → send → spot_alert_commit).
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info
     out: List[dict] = []
     if not frames:
@@ -1409,7 +1421,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                 continue
             n = len(d) - 1
             close = float(d["close"].iloc[-1])
-            for pat in detect_patterns(d, "LONG", log_axis=True):
+            for pat in _spot_principal_patterns(d, tf):
                 if pat.get("child"):
                     continue                  # half a shape is not a shape
                 _lns = list(pat.get("lines") or [])

@@ -97,7 +97,8 @@ def test_a_fresh_alert_carries_no_late_warning():
 
 @pytest.mark.parametrize("tf,minutes,expected", [
     ("15m", 10, True),    # inside one candle → normal entry alert
-    ("15m", 40, False),   # > 2×15m → analysis note only
+    ("15m", 30, False),   # exactly age 2: the legal initial window has ended
+    ("15m", 40, False),   # > 2×15m → fully suppressed
     ("1h", 39, True),     # the GRAM case: late, warned, still an entry alert
     ("1h", 130, False),   # > 2h late → not a trade any more
 ])
@@ -108,16 +109,22 @@ def test_stale_alert_verdict(tf, minutes, expected):
     assert late == pytest.approx(minutes, abs=1)
 
 
-def test_past_market_alert_is_never_published_as_an_entry(monkeypatch):
-    """send_educational_setup must downgrade a 2-candle-old alert."""
-    posted = {"edu": 0, "compact": 0}
-    monkeypatch.setattr(M, "send_message", lambda *a, **k: 1)
-    monkeypatch.setattr(M, "send_photo", lambda *a, **k: 2)
-    monkeypatch.setattr(M, "_pro_slot_post", lambda *a, **k: (posted.__setitem__("compact", posted["compact"] + 1) or 3))
+def test_past_market_alert_is_suppressed_before_any_publication(monkeypatch):
+    """A two-candle-old initial alert is silent, not an analysis-note leak."""
+    posted = {"message": 0, "photo": 0, "compact": 0}
+    monkeypatch.setattr(M, "send_message", lambda *a, **k:
+                        posted.__setitem__("message", posted["message"] + 1) or 1)
+    monkeypatch.setattr(M, "send_photo", lambda *a, **k:
+                        posted.__setitem__("photo", posted["photo"] + 1) or 2)
+    monkeypatch.setattr(M, "_pro_slot_post", lambda *a, **k:
+                        posted.__setitem__("compact", posted["compact"] + 1) or 3)
     monkeypatch.setattr(M, "build_educational_message", lambda c: "detail")
     cand = _candidate(tf="15m", close_ago_min=90, detected_ago_min=90)
-    M.send_educational_setup(cand, _frame(tf_minutes=15, last_open_ago_min=90))
-    assert cand.metadata.get("stale_detection"), "the downgrade was not recorded"
+    sent = M.send_educational_setup(
+        cand, _frame(tf_minutes=15, last_open_ago_min=90))
+    assert sent is False
+    assert cand.metadata.get("stale_detection"), "suppression evidence was not recorded"
+    assert posted == {"message": 0, "photo": 0, "compact": 0}
 
 
 # ── the forming candle ──────────────────────────────────────────────────────

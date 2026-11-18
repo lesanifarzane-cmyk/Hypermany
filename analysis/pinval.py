@@ -4,7 +4,9 @@ The old multi-gate mess is unified HERE: pinval_detect walks the
 PINVAL_DETECTORS list in order — first hit wins, the firing gate is tagged
 (metadata pinval_gate), ONE voice speaks. PINVAL's OWN polarity gate may
 delay its entries (that is its law); foreign gates alarm + veto refused.
-PINVAL draws NO zones (pin lines only).
+PINVAL draws only the exact setup-owned zone that authorised the pin, plus an
+optional native pattern strictly associated with the pin wick. Generic zones
+and unrelated chart-time geometry are forbidden.
 """
 
 # R99n: this setup OWNS its concurrent-chain allowance (Viva 10-15:
@@ -22,7 +24,7 @@ PINVAL_ENGINES = {
     "candle_count": {"entry": "analysis.pinval.pinval_candles_for", "status": "wired",
                      "notes": "FROM the pattern span; no min/max"},
     "zones_render": {"entry": "analysis.pinval.pinval_zones_from_pivots", "status": "wired",
-                     "notes": "PINVAL draws NO zones by law — always []"},
+                     "notes": "generic pivot zones stay empty; the detector serializes its exact authorising zone"},
     "confirm_entry": {"entry": "analysis.pinval.pinval_entry_check", "status": "wired",
                       "notes": "pin close + own polarity; instant on trigger"},
     "trailing": {"entry": "analysis.pinval.pinval_trailing_check", "status": "wired",
@@ -43,6 +45,8 @@ PINVAL_ENTRY_RULES = {
     "tohom_early_entry": True,
     "forbidden_gates": ["techclassic_veto", "tlbreak_veto", "pinwall_veto",
                         "albrox_veto", "cross_setup_veto"],
+    # Generic pivot-zone drawing remains forbidden.  The detector-owned
+    # authorising zone is serialized explicitly on the setup payload instead.
     "zones_may_draw": False,
     "zones_may_gate": False,
 }
@@ -170,7 +174,11 @@ def pinval_zoom_window(n_bars, count, pad_right_frac=0.12):
 
 
 def pinval_zones_from_pivots(pivots, direction="LONG"):
-    """PINVAL draws NO zones by law — always empty (pin lines only)."""
+    """Never invent generic PINVAL zones.
+
+    The sole drawable zone is serialized by the detector as
+    ``pin_authorizing_zone``; a pivot inventory cannot substitute for it.
+    """
     return []
 
 
@@ -318,6 +326,21 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
             lines = [line for line in (raw.get("lines") or []) if isinstance(line, dict)]
             if len(lines) < 2 or any(len(line.get("points") or []) < 2 for line in lines[:2]):
                 continue
+            # Optional PIN geometry must be genuinely strong, not merely a
+            # complete-looking 2+2 stub minted around the signal candle.  The
+            # detector's defining pair stays in ``points``; additional valid
+            # contacts live in ``touch_evidence``/``touch_count``.  Both rails
+            # need at least three detector-owned contacts or PIN fails closed
+            # to its authorising zone only.
+            def _touches(line):
+                try:
+                    return max(int(line.get("touch_count") or 0),
+                               len(line.get("touch_evidence") or []),
+                               len(line.get("points") or []))
+                except Exception:
+                    return 0
+            if min(_touches(lines[0]), _touches(lines[1])) < 3:
+                continue
             vals = [float(line_y(line, idx)) for line in lines[:2]]
             lo_edge, hi_edge = min(vals), max(vals)
             touch = min(abs(anchor - val) for val in vals)
@@ -458,22 +481,38 @@ def pinwall_prebreak(df, tf: str, symbol: str = "", bundle=None,
 def pinval_apply_render_contract(candidate, frame):
     """Keep only geometry that participated in this PINVAL detection.
 
-    PINVAL is zone-first.  A generic post-selection scan may discover an
-    unrelated wedge/channel on the same tape, but that shape did not mint the
-    pin and may not appear as its explanation.  When the pin was accepted on a
-    validated line edge, the exact timestamped line/pair captured by the
-    detector is retained; otherwise the chart contains no pattern trendline.
+    PINVAL is zone-first.  The exact FVG/context/polarity zone that authorised
+    the pin is retained with its immutable detector-owned bias. A generic
+    post-selection scan may discover an unrelated wedge/channel on the same
+    tape, but that shape did not mint the pin and may not appear as its
+    explanation. When the pin was accepted on a validated line edge—or a
+    complete native pattern is strictly associated with its wick—the exact
+    timestamped line/pair is retained; otherwise no pattern trendline is drawn.
     Higher-timeframe context remains prose only.
     """
     try:
         md = getattr(candidate, "metadata", None)
         if not isinstance(md, dict):
             return candidate
+        import copy
         owned = md.get("pinval_detected_pattern")
-        pats = [dict(owned)] if isinstance(owned, dict) else []
+        pats = [copy.deepcopy(owned)] if isinstance(owned, dict) else []
+        zone = md.get("pin_authorizing_zone")
+        zones = []
+        if isinstance(zone, dict):
+            try:
+                bottom, top = float(zone.get("bottom")), float(zone.get("top"))
+                bias = str(zone.get("bias") or md.get("pin_zone_bias") or "").upper()
+                if top > bottom > 0 and bias in {"SUPPLY", "DEMAND"}:
+                    z = copy.deepcopy(zone)
+                    z.update({"bottom": bottom, "top": top, "bias": bias,
+                              "setup_owned": True, "pin_authorizing": True})
+                    zones = [z]
+            except (TypeError, ValueError):
+                zones = []
         md["render_patterns"] = pats
         md["pattern_law_all"] = list(pats)
-        md["render_zones"] = []
+        md["render_zones"] = zones
         md["htf_zones"] = []
         md["render_htf_pattern"] = None
         md["render_htf_tf"] = None
@@ -528,7 +567,10 @@ def pinval_apply_render_contract(candidate, frame):
             for key in ("law_slug", "pattern_type", "tl_pattern",
                         "pattern_label_fa", "selected_pattern_pid"):
                 md.pop(key, None)
-        md["pinval_render_contract"] = "SETUP_OWNED_NATIVE_V1"
+        md["pinval_render_contract"] = "SETUP_OWNED_NATIVE_V2"
+        md["pin_render_contract_locked"] = True
+        md["pin_zone_locked"] = True
+        md["pin_setup_owned_zones"] = True
         if pats:
             try:
                 from analysis.principal_geometry import lock_principal_geometry

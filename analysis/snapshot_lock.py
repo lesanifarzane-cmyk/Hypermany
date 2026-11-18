@@ -55,6 +55,15 @@ SNAPSHOT_KEYS = (
     # veto and by the live-edge core) freeze with the render. Before this the
     # chart stayed locked while the confirmation kept re-reading fresh edges.
     "pattern_geo", "break_line_geo",
+    # Downstream-only TLBREAK display command.  Namespacing keeps the frozen
+    # chart geometry independent from detector/trade decisions.
+    "tlbreak_display_pattern", "tlbreak_display_locked",
+    "tlbreak_display_owner", "tlbreak_render_selection",
+    # PINWALL/PINVAL exact authorising-zone contract.  These values freeze the
+    # detector-owned zone and polarity and disable generic render-time swaps.
+    "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
+    "pin_zone_locked", "pin_setup_owned_zones",
+    "pin_render_contract_locked",
 )
 
 _PREFIX = "render_identity:"

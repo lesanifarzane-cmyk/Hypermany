@@ -257,22 +257,32 @@ def _ts_axis(ax, df, tf):
     ax.xaxis.set_major_formatter(FuncFormatter(fmt))
 
 
+def _plain_price(v: float, *, min_places: int = 4) -> str:
+    """Plain, tick-readable price text for BTC through SHIB (no 0.0000)."""
+    value = float(v)
+    absolute = abs(value)
+    if absolute >= 1000:
+        return f"{value:,.0f}"
+    if absolute >= 100:
+        return f"{value:,.2f}"
+    if absolute >= 10:
+        return f"{value:,.2f}"
+    if absolute >= 1:
+        return f"{value:.4f}"
+    if absolute == 0:
+        return "0"
+    places = min(12, max(int(min_places),
+                         3 - int(math.floor(math.log10(absolute)))))
+    text = f"{value:.{places}f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
 def _price_fmt(v: float) -> str:
-    if v >= 1000:
-        return f"{v:,.0f}"
-    if v >= 10:
-        return f"{v:,.2f}"
-    return f"{v:.4f}"
+    return _plain_price(v, min_places=4)
 
 
 def _fmt_axis(v, _p=None) -> str:
-    if v >= 1000:
-        return f"{v:,.4f}"
-    if v >= 100:
-        return f"{v:,.2f}"
-    if v >= 1:
-        return f"{v:,.3f}"
-    return f"{v:.4f}"
+    return _plain_price(v, min_places=3)
 
 
 # R99q30 (his 10-20 reference set): every spot file in the reference folder
@@ -813,7 +823,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     fig.text(0.020, 0.916,
              f"O {_price_fmt(last_o)}   H {_price_fmt(last_h)}   "
              f"L {_price_fmt(last_l)}   C {_price_fmt(last_c)}   "
-             f"{chg:+.4f} ({chg_pct:+.2f}%)   •   BINANCE SPOT",
+             f"{'+' if chg >= 0 else ''}{_price_fmt(chg)} ({chg_pct:+.2f}%)   •   BINANCE SPOT",
              fontsize=10, fontweight="bold", color="#B3261E")
     # ── R99q23 TOP-RIGHT CREDIT (his 10-17, verbatim: «اون برچسب جدید چند دور
     # قبل هم نمی‌خواد، فقط به کنار اسم من بالای سمت راست چارت لوگو رو اضافه

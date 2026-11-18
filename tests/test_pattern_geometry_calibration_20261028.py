@@ -208,9 +208,28 @@ def test_tlbreak_downstream_selector_prefers_complete_strong_pattern_to_two_pivo
         "lines": [_line("HIGH", -0.2, 120, x0=32, x1=40, touches=2)],
     }
     complete = _shape("WEDGE_FALLING", pid="strong", touches=3)
+    for line in complete["lines"]:
+        evidence = list(line["points"])
+        line["points"] = [evidence[0], evidence[-1]]
+        line["touch_evidence"] = evidence
+        line["touch_count"] = len(evidence)
+        line["exact_anchor_pair"] = True
+        line["validated_edge"] = True
     got = choose_tlbreak_render_pattern([local, complete], baseline=local)
     assert got["pid"] == "strong"
     assert len(got["lines"]) == 2
+
+
+def test_tlbreak_selector_refuses_ambiguous_legacy_multi_touch_points():
+    from analysis.principal_geometry import choose_tlbreak_render_pattern
+
+    baseline = {"type": "TRENDLINE", "pid": "detector-line",
+                "lines": [_line("HIGH", -0.2, 120, touches=2)]}
+    ambiguous = _shape("TRIANGLE_ASCENDING", pid="legacy", touches=4)
+    # No defining-pair identity / exact equation flags: selecting two of four
+    # tolerance touches would be renderer-side invention.
+    got = choose_tlbreak_render_pattern([ambiguous], baseline=baseline)
+    assert got["pid"] == "detector-line"
 
 
 def _cand(lineage: str, *, signal_id: str = "c", zone: float = 100.0):
@@ -286,6 +305,21 @@ def test_pin_association_accepts_one_strong_native_pattern_touching_the_pin(monk
                                 pin_high=100.45, atr_value=1.0)
     assert got["pid"] == "pin-native"
     assert got["geometry_owner"] == "PINVAL_NATIVE_ASSOCIATION"
+
+
+def test_pin_association_rejects_weak_two_by_two_stub_at_the_pin(monkeypatch):
+    from analysis.pinval import associate_pin_pattern
+
+    df = _pin_frame()
+    weak = _shape("TRIANGLE_ASCENDING", pid="weak-2x2")
+    weak["lines"][1] = _line("LOW", 0.0, 99.55, x0=28, x1=40, touches=2)
+    weak["lines"][0] = _line("HIGH", 0.0, 101.5, x0=28, x1=40, touches=2)
+    monkeypatch.setattr("analysis.render_kit.detect_patterns", lambda *a, **k: [weak])
+
+    assert associate_pin_pattern(
+        df, pin_index=40, direction="LONG", pin_low=99.55,
+        pin_high=100.45, atr_value=1.0,
+    ) is None
 
 
 def test_pin_association_rejects_unrelated_pattern_even_if_named_and_valid(monkeypatch):

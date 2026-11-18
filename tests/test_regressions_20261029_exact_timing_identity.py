@@ -1,0 +1,343 @@
+"""Exact production regressions reported on 2026-10-29."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+
+_FIXTURES = Path(__file__).parent / "fixtures" / "regression_20261029"
+
+
+def _load(name: str) -> pd.DataFrame:
+    frame = pd.read_csv(_FIXTURES / name, parse_dates=["timestamp"])
+    for col in ("open", "high", "low", "close", "volume"):
+        frame[col] = pd.to_numeric(frame[col])
+    return frame
+
+
+def test_hbar_k264182_crossing_wedge_is_rejected_not_relabelled_fresh():
+    """Exact replay: the visible wedge cut standard pivots on both sides."""
+    from analysis.pattern_engine import (_native_classic_shape_events,
+                                         initial_break_is_timely, scan_edges)
+    from analysis.render_kit import (detect_patterns, line_y,
+                                     strict_standard_pivot_envelope_ok)
+
+    frame = _load("hbar_K264182_4h_ourbit_to_20261029T0000.csv")
+    frame.attrs["tf"] = "4h"
+    patterns = detect_patterns(frame, "SHORT", log_axis=True)
+    assert not any(p.get("type") == "WEDGE_FALLING" for p in patterns)
+    # Any surviving validated edge has only its defining pair on the chart and
+    # passes the strict standard-pivot envelope.
+    for pattern in patterns:
+        for line in pattern.get("lines") or []:
+            assert line["exact_anchor_pair"] is True
+            assert len(line["points"]) == 2
+            for point in line["points"]:
+                assert abs(float(point["price"]) - float(line_y(line, point["index"]))) \
+                    <= max(1e-12, abs(float(point["price"])) * 1e-8)
+            assert strict_standard_pivot_envelope_ok(line, frame) is True
+
+    has_shape, events = _native_classic_shape_events(frame, "4h")
+    assert has_shape is False and events == []
+    # Once the invalid wedge is gone, the only fallback break is archival
+    # (27 bars old), so it may not mint a new TECHCLASSIC/ALBROX alert.
+    fallback = scan_edges(frame, frame, "4h")
+    assert fallback and fallback[0]["bars_since_break"] == 27
+    assert initial_break_is_timely(fallback[0]) is False
+
+
+def test_initial_break_window_blocks_second_and_later_post_break_bars():
+    from analysis.pattern_engine import (STATE_BREAK, STATE_NEAR,
+                                         initial_break_is_timely)
+
+    assert initial_break_is_timely({"state": STATE_BREAK, "bars_since_break": 0})
+    assert initial_break_is_timely({"state": STATE_BREAK, "bars_since_break": 1})
+    assert not initial_break_is_timely({"state": STATE_BREAK, "bars_since_break": 2})
+    assert initial_break_is_timely({"state": STATE_NEAR, "bars_since_break": 20})
+
+
+def test_publication_revalidates_immutable_frame_and_never_moves_its_clock():
+    from types import SimpleNamespace
+    from analysis.publication_freshness import initial_publication_freshness
+
+    close = pd.Timestamp("2026-10-29 08:00:00", tz="UTC")
+    candidate = SimpleNamespace(
+        trigger_timeframe="15m", created_at=close.isoformat(),
+        metadata={"initial_freshness_tf": "15m",
+                  "source_candle_close_utc": close.isoformat(),
+                  "initial_break_age_bars": 0,
+                  "initial_timing_state": "BREAK_CLOSED"})
+    ok0, ev0 = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=14, seconds=59))
+    ok1, ev1 = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=15))
+    old, ev2 = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=30))
+    assert ok0 and ev0["total_break_age_bars"] == 0
+    assert ok1 and ev1["total_break_age_bars"] == 1
+    assert not old and ev2["reason"] == "IMMUTABLE_FRAME_TOO_OLD"
+    assert candidate.metadata["source_candle_close_utc"] == close.isoformat()
+
+
+def test_age_one_break_expires_as_soon_as_one_more_bar_closes():
+    from types import SimpleNamespace
+    from analysis.publication_freshness import initial_publication_freshness
+
+    close = pd.Timestamp("2026-10-29 08:00:00", tz="UTC")
+    candidate = SimpleNamespace(
+        trigger_timeframe="15m", created_at=close.isoformat(),
+        metadata={"initial_freshness_tf": "15m",
+                  "source_candle_close_utc": close.isoformat(),
+                  "initial_break_age_bars": 1,
+                  "initial_timing_state": "BREAK_CLOSED"})
+    assert initial_publication_freshness(candidate, now=close)[0] is True
+    allowed, evidence = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=15))
+    assert allowed is False
+    assert evidence["reason"] == "BREAK_WINDOW_EXPIRED"
+
+
+def test_sui_k131379_locked_albrox_flag_is_not_suppressed_as_generic_mini():
+    from analysis.patterns16 import detect_flag_pennant
+    from bot.messages_v7 import _suppress_mini_pattern_rails
+
+    frame = _load("sui_K131379_15m_ourbit_to_20261029T0730.csv")
+    atr = float((frame["high"] - frame["low"]).tail(14).mean())
+    native = detect_flag_pennant(frame, atr)
+    assert len(native) == 1 and native[0]["type"] == "FLAG_BEAR"
+    assert all(len(line.get("points") or []) == 2
+               for line in native[0]["lines"])
+
+    locked = {**native[0], "principal_geometry": True,
+              "geometry_owner": "ALBROX_DETECTOR"}
+    child = {"type": "FLAG_BEAR", "child": True}
+    assert _suppress_mini_pattern_rails(locked, principal_only=True) is False
+    assert _suppress_mini_pattern_rails(child, principal_only=False) is True
+
+
+def test_exact_spot_production_frames_choose_complete_canonical_structures():
+    from analysis import viva_geometry as vg
+    from analysis.engine_spot import analyze as analyze_spot
+    from analysis.render_kit import line_y
+    from analysis.spot_adapter import detect_spot_patterns
+    from analysis.spot_engine import _atr, _stage_for_pattern
+
+    cases = {
+        "spot_TRXUSDT_12h_production_frame.csv": ("12h", "WEDGE_FALLING", "NEAR_BREAK"),
+        "spot_ETHUSDT_8h_production_frame.csv": ("8h", "WEDGE_FALLING", None),
+        "spot_HYPEUSDT_8h_production_frame.csv": ("8h", "BROADENING", None),
+        "spot_SHIBUSDT_8h_production_frame.csv": ("8h", "BROADENING", None),
+        "spot_SHIBUSDT_12h_production_frame.csv": ("12h", "CHANNEL_DESCENDING", None),
+        "spot_SHIBUSDT_1d_production_frame.csv": ("1d", "TRIANGLE_ASCENDING", "TOUCH"),
+    }
+    for name, (tf, expected, expected_stage) in cases.items():
+        frame = pd.read_csv(_FIXTURES / "spot" / name,
+                            parse_dates=["timestamp"])
+        patterns = detect_spot_patterns(frame, tf)
+        assert len(patterns) == 1
+        pattern = patterns[0]
+        raw = analyze_spot(frame, tf)
+        assert raw is not None
+        assert raw["name_slug"] == expected
+        assert pattern["type"] == expected
+        assert pattern["type"] != "TRENDLINE"
+        assert pattern["spot_complete_structure"] is True
+        assert len(pattern["lines"]) == 2
+        for line in pattern["lines"]:
+            assert line["spot_dedicated_line"] is True
+            assert line["exact_anchor_pair"] is True
+            assert len(line["points"]) == 2
+            assert int(line["touch_count"]) >= 2
+            for point in line["points"]:
+                assert abs(float(point["price"]) - line_y(line, int(point["index"]))) \
+                    <= max(1e-12, abs(float(point["price"])) * 1e-9)
+        log_frame = vg.log_ohlc(frame)
+        atr_log = vg.atr_log(log_frame)
+        pivots = vg.zigzag_pivots(log_frame, atr_log, confirmed_only=True)
+        for side, kind in (("upper", "H"), ("lower", "L")):
+            detector_line = raw[side]
+            assert len(detector_line.anchor_points) == 2
+            side_pivots = [point for point in pivots if point["kind"] == kind]
+            assert vg._strict_pivot_envelope_ok(
+                detector_line.slope, detector_line.intercept, side_pivots,
+                side, detector_line.first_index, len(frame),
+            )
+        stage = _stage_for_pattern(pattern, frame, _atr(frame), len(frame) - 1)
+        assert (stage or {}).get("stage") == expected_stage
+
+
+def test_exact_ena_tlbreak_trade_line_fails_closed_without_mutating_its_engine():
+    import copy
+    import json
+
+    from analysis.models import SignalCandidate
+    from analysis.render_kit import strict_standard_pivot_envelope_ok
+    from analysis.tlbreak import (_render_line_from_points,
+                                  attach_tlbreak_validated_line)
+    from analysis.viva_tlbreak import fit_validated_line, load_config
+
+    root = _FIXTURES / "tlbreak"
+    payload = json.loads((root / "tlbreak_ena_0230_payload.json").read_text())
+    candidate = SignalCandidate.from_dict(payload)
+    frame = pd.read_csv(root / "tlbreak_ENAUSDT_1h_to_0300.csv",
+                        parse_dates=["timestamp"])
+    frame = frame[frame["timestamp"] <= pd.Timestamp("2026-10-28 02:00")].reset_index(drop=True)
+    line = fit_validated_line(frame, "HIGH", load_config())
+    assert line is not None
+    assert line.price_at(len(frame) - 1) == pytest.approx(
+        payload["metadata"]["tl_rejection_line"], abs=1e-12,
+    )
+    # The fitter/trade engine is intentionally untouched.  Its historical
+    # tolerance line, however, cuts later standard high pivots and therefore
+    # may not be painted as a principal exact-wick edge.
+    exact = []
+    for point in line.points:
+        idx = int(point["index"])
+        if abs(float(point["price"]) - float(line.price_at(idx))) \
+                <= max(1e-12, abs(float(point["price"])) * 1e-8):
+            exact.append({"index": idx, "price": float(point["price"]),
+                          "ts": str(frame["timestamp"].iloc[idx])})
+    assert len(exact) == 2
+    command = _render_line_from_points([exact[0], exact[-1]], "HIGH", fitted=line)
+    assert strict_standard_pivot_envelope_ok(command, frame) is False
+
+    protected = copy.deepcopy(candidate.metadata)
+    attach_tlbreak_validated_line(candidate, line, frame,
+                                  side="HIGH", pattern_tf="1h")
+    assert candidate.metadata == protected
+    assert "tlbreak_display_pattern" not in candidate.metadata
+
+
+def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypatch):
+    import dataclasses
+
+    import analysis.setups_experimental as setups
+    import data.fetcher as fetcher
+    from config import get_settings
+    from data.fetcher import MarketBundle
+
+    pin = _FIXTURES / "pin"
+    cases = {
+        "K119619": ("ETCUSDT", "15m", "DAYTRADE", "K119619_ETCUSDT_15m.csv",
+                    "4h", "pin_ETCUSDT_4h_context_to_20261028_0400.csv",
+                    "DEMAND", "DEMAND"),
+        "K130700": ("SOLUSDT", "30m", "SWING", "K130700_SOLUSDT_30m.csv",
+                    "1d", "pin_SOLUSDT_1d_context_to_20261027_0000.csv",
+                    "FVG", "DEMAND"),
+        "K240648": ("ENAUSDT", "2h", "SWING", "pin_ENAUSDT_2h_to_20261028_0800.csv",
+                    "1d", "pin_ENAUSDT_1d_context_to_20261027_0000.csv",
+                    "SUPPLY", "SUPPLY"),
+        "K648295": ("VVVUSDT", "30m", "SWING", "K648295_VVVUSDT_30m.csv",
+                    "1d", "pin_VVVUSDT_1d_context_to_20261027_0000.csv",
+                    "FVG", "DEMAND"),
+        "K719698": ("LINKUSDT", "4h", "SWING", "K719698_LINKUSDT_4h.csv",
+                    "1d", "pin_LINKUSDT_1d_context_to_20261027_0000.csv",
+                    "FLIP", "SUPPLY"),
+        "K857666": ("ETCUSDT", "2h", "SWING", "pin_ETCUSDT_2h_to_20261028_1000.csv",
+                    "1d", "pin_ETCUSDT_1d_context_to_20261027_0000.csv",
+                    "FVG", "SUPPLY"),
+    }
+    replay_settings = dataclasses.replace(get_settings(), full_scan_minutes=10**9)
+    holder = {"frames": {}}
+
+    def local_klines(_symbol, tf, *_args, **_kwargs):
+        return holder["frames"].get(str(tf).lower(), holder["trigger"])
+
+    monkeypatch.setattr(setups, "get_settings", lambda: replay_settings)
+    monkeypatch.setattr(setups, "generate_viva_public_code",
+                        lambda *_a, **_k: "VIVA-PINWALL-REPLAY")
+    monkeypatch.setattr(fetcher, "get_klines", local_klines)
+
+    for code, (symbol, tf, style, trigger_name, context_tf, context_name,
+               zone_kind, zone_bias) in cases.items():
+        trigger = pd.read_csv(pin / trigger_name, parse_dates=["timestamp"])
+        context = pd.read_csv(pin / context_name, parse_dates=["timestamp"])
+        holder["trigger"] = trigger
+        holder["frames"] = {tf: trigger, context_tf: context}
+        candidate = setups.detect_pinbar_zone(
+            MarketBundle(symbol, dict(holder["frames"]), {}), style,
+        )
+        assert candidate is not None, code
+        md = candidate.metadata
+        assert md["pinval_render_contract"] == "SETUP_OWNED_NATIVE_V2"
+        assert md["pin_render_contract_locked"] is True
+        assert md["pin_setup_owned_zones"] is True
+        assert md["render_patterns"] == []
+        assert md["render_htf_pattern"] is None
+        assert md["render_line_watch"] == []
+        assert md["pattern_type"] == "ZONE_REACTION"
+        assert len(md["render_zones"]) == 1
+        assert md["render_zones"][0] == md["pin_authorizing_zone"] | {
+            "setup_owned": True, "pin_authorizing": True,
+        }
+        assert md["render_zones"][0]["kind"] == zone_kind
+        assert md["render_zones"][0]["bias"] == zone_bias
+
+
+def test_exact_pin_frames_with_wrong_current_polarity_fail_closed(monkeypatch):
+    import dataclasses
+
+    import analysis.setups_experimental as setups
+    import data.fetcher as fetcher
+    from config import get_settings
+    from data.fetcher import MarketBundle
+
+    pin = _FIXTURES / "pin"
+    rejected = {
+        "K232518": ("ARBUSDT", "2h", "pin_ARBUSDT_2h_to_20261028_1000.csv",
+                    "pin_ARBUSDT_1d_context_to_20261027_0000.csv"),
+        "K799568": ("ENAUSDT", "30m", "K799568_ENAUSDT_30m.csv",
+                    "pin_ENAUSDT_1d_context_to_20261027_0000.csv"),
+        "K519497": ("ONDOUSDT", "2h", "pin_ONDOUSDT_2h_to_20261029_0400.csv",
+                    "pin_ONDOUSDT_1d_context_to_20261028_0000.csv"),
+    }
+    replay_settings = dataclasses.replace(get_settings(), full_scan_minutes=10**9)
+    holder = {}
+    monkeypatch.setattr(setups, "get_settings", lambda: replay_settings)
+    monkeypatch.setattr(setups, "generate_viva_public_code",
+                        lambda *_a, **_k: "VIVA-PINWALL-REPLAY")
+    monkeypatch.setattr(fetcher, "get_klines",
+                        lambda *_a, **_k: holder["trigger"])
+    for code, (symbol, tf, trigger_name, context_name) in rejected.items():
+        trigger = pd.read_csv(pin / trigger_name, parse_dates=["timestamp"])
+        context = pd.read_csv(pin / context_name, parse_dates=["timestamp"])
+        holder["trigger"] = trigger
+        candidate = setups.detect_pinbar_zone(
+            MarketBundle(symbol, {tf: trigger, "1d": context}, {}), "SWING",
+        )
+        assert candidate is None, code
+
+
+def test_spot_exact_pair_rejects_a_line_that_cuts_a_nearer_standard_pivot():
+    """Candidate 10→50 may not cut the standard high at 30."""
+    import math
+    import numpy as np
+    from analysis.viva_geometry import _side_lines
+
+    n = 70
+    close = np.full(n, math.log(80.0))
+    high = np.full(n, math.log(81.0))
+    low = np.full(n, math.log(79.0))
+    # The 10→50 chord is 110→100 and sits at 105 on x=30; x=30 high=106
+    # is a closer valid swing, so strict Spot semantics must reject that pair.
+    pivots = [
+        {"index": 10, "price": math.log(110.0), "kind": "H", "confirmed": True},
+        {"index": 30, "price": math.log(106.0), "kind": "H", "confirmed": True},
+        {"index": 50, "price": math.log(100.0), "kind": "H", "confirmed": True},
+    ]
+    for point in pivots:
+        high[point["index"]] = point["price"]
+    lines = _side_lines(
+        {"open": close.copy(), "high": high, "low": low, "close": close},
+        pivots, "upper", atr=math.log(1.02), n=n,
+        exact_anchors=True, strict_envelope=True, max_cand=20,
+    )
+    assert lines
+    assert all(tuple(i for i, _ in line.anchor_points) != (10, 50)
+               for line in lines)
+    for line in lines:
+        assert len(line.anchor_points) == 2
+        for idx, price in line.anchor_points:
+            assert abs(line.price_at(idx) - price) <= price * 1e-10

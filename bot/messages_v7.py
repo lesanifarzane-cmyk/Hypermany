@@ -191,6 +191,43 @@ def _zone_family(poi: str) -> str:
     return "DEF"
 
 
+def pin_setup_owned_zone_contract(md: dict, setup_code: str = "") -> bool:
+    """True only for a detector-frozen PINWALL/PINVAL zone contract."""
+    return bool(
+        str(setup_code or "").upper() in {"PINVAL", "PINWALL", "PINWALLQ"}
+        and isinstance(md, dict)
+        and (md.get("pin_zone_locked") or md.get("pin_render_contract_locked"))
+    )
+
+
+def pin_zone_presentation_bias(md: dict, direction: str = "",
+                               poi_mid: float = 0.0,
+                               live_price: float = 0.0) -> str:
+    """Immutable PIN polarity for labels/colours; live price is last fallback.
+
+    A valid short supply remains SUPPLY after price moves away from it.  The old
+    midpoint-vs-live rule relabelled exactly those charts as DEMAND.
+    """
+    md = md if isinstance(md, dict) else {}
+    zone = md.get("pin_authorizing_zone")
+    values = [md.get("pin_zone_bias"),
+              zone.get("bias") if isinstance(zone, dict) else None,
+              md.get("pin_zone_kind")]
+    for raw in values:
+        side = str(raw or "").upper()
+        if side in {"SUPPLY", "DEMAND"}:
+            return side
+    d = str(direction or "").upper()
+    if d == "SHORT":
+        return "SUPPLY"
+    if d == "LONG":
+        return "DEMAND"
+    try:
+        return "SUPPLY" if float(poi_mid) >= float(live_price) else "DEMAND"
+    except (TypeError, ValueError):
+        return "DEMAND"
+
+
 # r59 (Viva chart dictation 09-28): classic PATTERNS far from the live price
 # paint BLUE; trends and near-price patterns keep red-above/green-below.
 # Zone boxes AWAY from the price become faint family guides — red shades
@@ -243,6 +280,19 @@ def _setup_pattern_line_style(setup_code: str, side: str, base_color: str,
     if str(setup_code or "").upper() == "ALBROX":
         return _darken_hex(base_color, 0.84), max(float(base_width), 2.25)
     return base_color, float(base_width)
+
+
+def _suppress_mini_pattern_rails(pattern: dict, principal_only: bool) -> bool:
+    """Hide generic mini flags, never a detector-owned principal flag."""
+    try:
+        is_mini = str((pattern or {}).get("type") or "").upper().startswith(
+            ("FLAG", "PENNANT"))
+        return bool(is_mini
+                    and not (pattern or {}).get("engine_geometry")
+                    and not (bool(principal_only)
+                             and bool((pattern or {}).get("principal_geometry"))))
+    except Exception:
+        return False
 
 
 def _make_market_colors(mpf, setup_code: str = ""):
@@ -2148,7 +2198,9 @@ def _stale_alert_verdict(candidate: SignalCandidate) -> tuple:
         md = getattr(candidate, "metadata", None) or {}
         late = int(md.get("stale_detection") or 0)
     limit = 2 * _tf_minutes(getattr(candidate, "trigger_timeframe", "15m"))
-    return (late <= limit), late
+    # At exactly two full trigger candles the event is already age 2 and the
+    # legal initial window (break candle + first close) has ended.
+    return (late < limit), late
 
 
 def _live_candle(candidate: SignalCandidate, chart_df) -> Optional[Dict[str, float]]:
@@ -3947,6 +3999,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # log price axis so long-term trendline touches/breaks stay visible.
         notes = []
         md0 = candidate.metadata or {}
+        _pin_owned_zone = pin_setup_owned_zone_contract(
+            md0, getattr(candidate, "setup_code", ""))
         # ── Viva 09-22: the SPOT signature on the canvas corner — «لیبل spot
         # در چارت … و لیبل VIVA-SPOT-MON در پیام‌های اسپات فراموش نشه»
         if str(md0.get("market") or "").upper() == "SPOT":
@@ -3985,7 +4039,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # Viva Strict S/D Law: Never paint Demand above price or Supply below price!
         _cl_now = float(frame["close"].iloc[-1])
         _poi_mid = 0.5 * (float(candidate.entry_zone_bottom) + float(candidate.entry_zone_top))
-        _effective_side = "SUPPLY" if _poi_mid >= _cl_now else "DEMAND"
+        _effective_side = (pin_zone_presentation_bias(
+            md0, getattr(candidate, "direction", ""), _poi_mid, _cl_now)
+            if _pin_owned_zone else
+            ("SUPPLY" if _poi_mid >= _cl_now else "DEMAND"))
         _dir_key = "SHORT" if _effective_side == "SUPPLY" else "LONG"
         _poi = str((candidate.metadata or {}).get("poi_type") or "").upper()
         _fam = _zone_family(_poi)
@@ -4000,21 +4057,22 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # زیاد شده»): the DRAWN POI box is capped at a trade-sized band —
             # max(1.6×ATR_chart, |entry−stop|) — anchored on the edge nearest
             # the live price. Detection math is untouched; this is draw-side.
-            try:
-                _atz64 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                _zbz64, _ztz64 = float(candidate.entry_zone_bottom), float(candidate.entry_zone_top)
-                _capz64 = max(1.6 * _atz64, abs(float(candidate.planned_entry or _ztz64)
-                                                - float(candidate.sl or 0.0)),
-                              0.004 * float(candidate.planned_entry or _ztz64))
-                if _ztz64 - _zbz64 > _capz64 > 0:
-                    _clz64 = float(frame["close"].iloc[-1])
-                    if abs(_clz64 - _zbz64) <= abs(_ztz64 - _clz64):
-                        _ztz64 = _zbz64 + _capz64
-                    else:
-                        _zbz64 = _ztz64 - _capz64
-                    candidate.entry_zone_bottom, candidate.entry_zone_top = _zbz64, _ztz64
-            except Exception:
-                pass
+            if not _pin_owned_zone:
+                try:
+                    _atz64 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
+                    _zbz64, _ztz64 = float(candidate.entry_zone_bottom), float(candidate.entry_zone_top)
+                    _capz64 = max(1.6 * _atz64, abs(float(candidate.planned_entry or _ztz64)
+                                                    - float(candidate.sl or 0.0)),
+                                  0.004 * float(candidate.planned_entry or _ztz64))
+                    if _ztz64 - _zbz64 > _capz64 > 0:
+                        _clz64 = float(frame["close"].iloc[-1])
+                        if abs(_clz64 - _zbz64) <= abs(_ztz64 - _clz64):
+                            _ztz64 = _zbz64 + _capz64
+                        else:
+                            _zbz64 = _ztz64 - _capz64
+                        candidate.entry_zone_bottom, candidate.entry_zone_top = _zbz64, _ztz64
+                except Exception:
+                    pass
             ax.fill_between(
                 [zone_start, zone_end],
                 candidate.entry_zone_bottom,
@@ -4057,7 +4115,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # باشن» + his hand-drawn ONDO reference): stored zones came from the
         # DETECTION TF — the chart re-refines on ITS OWN tape, every time.
         _rz_list = list(_rz or [])
-        if _rz_list and str(_chart_tf or ""):
+        if _rz_list and str(_chart_tf or "") and not _pin_owned_zone:
             # r59.3 Railway-diet: the per-render refinement is MEMOIZED per
             # (candidate, tf, newest bar) — 28 update-charts per spot pass no
             # longer re-run a full zone detection on an unchanged tape.
@@ -4085,7 +4143,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # Fail-open: any problem leaves the list exactly as it was.
         try:
             from analysis.zone_refine import prepare_zones as _pz31, zone_report as _zr31
-            if _rz_list:
+            if _rz_list and not _pin_owned_zone:
                 _rz_new31 = _pz31(_rz_list, frame.reset_index(drop=True))
                 if _rz_new31:
                     _rz_list = _rz_new31
@@ -4129,9 +4187,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _zs8 = list(_rz_list)
             _rz_list = sorted(_zs8, key=_zone_importance)[:2]
             _cl_now_z = float(frame["close"].iloc[-1])
-            for _z8 in _rz_list:
-                _z8["bias"] = "SUPPLY" if float(
-                    _z8.get("bottom", _z8.get("lo", 0))) >= _cl_now_z else "DEMAND"
+            if not _pin_owned_zone:
+                for _z8 in _rz_list:
+                    _z8["bias"] = "SUPPLY" if float(
+                        _z8.get("bottom", _z8.get("lo", 0))) >= _cl_now_z else "DEMAND"
         # ── r60.4 THE box law (Viva 09-30, verbatim): «فقط ساپلای و دیمندِ
         # همون تایم. اگر در چارت تریگر وجود داره رسم بشه» — ONLY trigger-TF
         # (refined) boxes render. A giant 1–2-TF-higher box on a 15m chart
@@ -4151,17 +4210,18 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _zb9, _zt9 = float(_z["bottom"]), float(_z["top"])
             # R64.1d: same drawn-band cap as the POI box — clamp BEFORE the
             # side/legend decision so labels always describe the drawn band.
-            try:
-                _atz9 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
-                _capz9 = max(1.6 * _atz9, 0.004 * max(_zt9, 1e-12))
-                if _zt9 - _zb9 > _capz9 > 0:
-                    _clz9 = float(frame["close"].iloc[-1])
-                    if abs(_clz9 - _zb9) <= abs(_zt9 - _clz9):
-                        _zt9 = _zb9 + _capz9
-                    else:
-                        _zb9 = _zt9 - _capz9
-            except Exception:
-                pass
+            if not _pin_owned_zone:
+                try:
+                    _atz9 = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
+                    _capz9 = max(1.6 * _atz9, 0.004 * max(_zt9, 1e-12))
+                    if _zt9 - _zb9 > _capz9 > 0:
+                        _clz9 = float(frame["close"].iloc[-1])
+                        if abs(_clz9 - _zb9) <= abs(_zt9 - _clz9):
+                            _zt9 = _zb9 + _capz9
+                        else:
+                            _zb9 = _zt9 - _capz9
+                except Exception:
+                    pass
             _cl9z = float(frame["close"].iloc[-1])
             _away9 = (_zb9 > _cl9z) or (_zt9 < _cl9z)
             if _away9:
@@ -4294,12 +4354,20 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         _md65 = candidate.metadata or {}
         _spot65 = bool(str(_md65.get("market") or "").upper() == "SPOT"
                        or _md65.get("is_spot"))
+        _setup65 = str(getattr(candidate, "setup_code", "") or "").upper()
+        _tl_display65 = (_md65.get("tlbreak_display_pattern")
+                         if _setup65 == "TLBREAK" else None)
         # Immutable for every setup and timeframe: later tape may project the
         # stored timestamps, never fit replacement pivots. A detector-owned
         # principal command bypasses every replacement/append overlay below.
-        _principal_only65 = bool(_md65.get("principal_geometry_locked")
+        # TLBREAK deliberately uses its own namespaced DISPLAY command so chart
+        # calibration cannot rewrite any detector/trade field.
+        _principal_only65 = bool(isinstance(_tl_display65, dict)
+                                 or _md65.get("principal_geometry_locked")
                                  or isinstance(_md65.get("owned_pattern"), dict))
-        if _principal_only65:
+        if isinstance(_tl_display65, dict):
+            _draw_pats = [copy.deepcopy(_tl_display65)]
+        elif _principal_only65:
             try:
                 from analysis.principal_geometry import detached_principal_patterns
                 _draw_pats = detached_principal_patterns(_md65)
@@ -4651,7 +4719,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # already speak per chart bar and keep _tfscale untouched.
             _pscale8 = _tfscale
             try:
-                _ptf8 = str((candidate.metadata or {}).get("tl_context_tf") or "").lower()
+                _ptf8 = str(_pat.get("pattern_tf")
+                            or (candidate.metadata or {}).get("tl_context_tf")
+                            or "").lower()
                 _ttf8 = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
                 if _ptf8 and _ttf8 and _ptf8 != _ttf8 \
                         and (candidate.metadata or {}).get("snapshot_locked"):
@@ -5028,8 +5098,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # two-point segment they always had.
                 _ln["x1"] = float(count)      # r59.2: paint THROUGH live
                 # Viva Anti-Vertical & Mini-Pattern Guard:
-                _is_mini_flag = (str(_pat.get("type") or "").upper().startswith(("FLAG", "PENNANT"))
-                                 and not _pat.get("engine_geometry"))
+                # A detector-locked flag is not a generic mini overlay: it is
+                # the setup's one immutable principal structure.  SUI K131379
+                # carried a valid locked FLAG_BEAR and was rendered blank solely
+                # because the former guard ignored ownership.
+                _is_mini_flag = _suppress_mini_pattern_rails(
+                    _pat, _principal_only65)
                 # Relax slope limit to 2.2 ATR per bar to allow authentic momentum breakout lines
                 _is_too_steep = (_atr9 > 0 and abs(_sl) > 2.2 * _atr9)
                 _is_too_short = (_xend8 - _xa < 12 and not _ln.get("points"))
@@ -7738,11 +7812,15 @@ def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.Dat
     # alert any more (his words: «عملا من دارم گذشته مارکت رو می‌بینم و اصلا به
     # هیچ دردی نمی‌خوره») — it goes out as an analysis note, never as a position.
     _stamp_source_candle(candidate, chart_df)
-    _as_entry, _late_min = _stale_alert_verdict(candidate)
-    if not _as_entry:
-        candidate.metadata["stale_detection"] = int(_late_min)
-        print(f"⏳ STALE_DETECTION {candidate.signal_id}: source candle closed "
-              f"{_late_min} minutes ago (> 2×{candidate.trigger_timeframe}) — analysis note only")
+    from analysis.publication_freshness import initial_publication_freshness
+    _fresh, _fresh_ev = initial_publication_freshness(candidate, chart_df)
+    if not _fresh:
+        _late_min = int(round(float(_fresh_ev.get("late_minutes") or 0.0)))
+        candidate.metadata["stale_detection"] = _late_min
+        print(f"⏳ INITIAL_PUBLICATION_SUPPRESSED {candidate.signal_id}: "
+              f"{_fresh_ev.get('reason')} · immutable frame age "
+              f"{_fresh_ev.get('immutable_frame_age_bars')} bar(s)")
+        return False
     # ── R99q15 PACKAGE ATOMICITY (his 10-16 ruling, verbatim: «در کانال هشدارها
     # چارت میاد بعدش یک پیام دیگه میاد … کاری بکن که همیشه چارت و پیامش باهم و
     # پشت سرهم بیان»): the separator, the chart and the detailed alert are ONE

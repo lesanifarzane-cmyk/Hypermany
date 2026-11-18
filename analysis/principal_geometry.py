@@ -47,6 +47,42 @@ def _is_complete_canonical(pattern: dict) -> bool:
                 and all(_line_is_owned_geometry(line) for line in lines[:2]))
 
 
+def _line_is_exact_owned_geometry(line: dict) -> bool:
+    """True only for an unambiguous detector equation and defining pair.
+
+    Legacy TLBREAK payloads sometimes stored three or four tolerance touches
+    in ``points`` without saying which pair defined the equation.  A painter
+    cannot choose that identity honestly.  New downstream serializers carry
+    two defining points, calibrated coefficients and explicit ownership flags;
+    those are independently checkable without refitting.
+    """
+    try:
+        points = [p for p in (line.get("points") or []) if isinstance(p, dict)]
+        if len(points) != 2 or not line.get("exact_anchor_pair") \
+                or not line.get("validated_edge"):
+            return False
+        if any(p.get("index") is None or p.get("price") is None for p in points):
+            return False
+        # ``line_y`` handles both linear and calibrated log equations.
+        from analysis.render_kit import line_y
+        for point in points:
+            actual = float(point["price"])
+            projected = float(line_y(line, int(point["index"])))
+            if abs(actual - projected) > max(1e-12, abs(actual) * 1e-8):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _is_exact_complete_canonical(pattern: dict) -> bool:
+    canonical = canonical_pattern_slug(_slug(pattern))
+    lines = _lines(pattern)
+    return bool(canonical in _CANONICAL and len(lines) >= 2
+                and all(_line_is_exact_owned_geometry(line)
+                        for line in lines[:2]))
+
+
 def _touch_count(line: dict) -> int:
     try:
         return max(int(line.get("touch_count") or 0), len(line.get("points") or []))
@@ -160,7 +196,7 @@ def choose_tlbreak_render_pattern(patterns: Iterable[dict],
     returned verbatim.
     """
     candidates = [copy.deepcopy(p) for p in (patterns or [])
-                  if isinstance(p, dict) and _is_complete_canonical(p)
+                  if isinstance(p, dict) and _is_exact_complete_canonical(p)
                   and p.get("law_valid") is not False and p.get("near_break") is not False]
     if candidates:
         return max(candidates, key=pattern_strength)

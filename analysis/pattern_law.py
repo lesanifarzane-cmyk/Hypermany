@@ -184,7 +184,18 @@ CANONICAL_PATTERN_SLUGS: Tuple[str, ...] = (
     "BROADENING",
 )
 CANONICAL_PATTERN_SET = frozenset(CANONICAL_PATTERN_SLUGS)
-PATTERN_ALIASES: Dict[str, str] = {"RANGE": "RECTANGLE"}
+PATTERN_ALIASES: Dict[str, str] = {
+    "RANGE": "RECTANGLE",
+    # Legacy fitter names for expanding two-edge structures collapse into the
+    # one public family retained by the calibrated fourteen-pattern registry.
+    "CHANNEL_ASCENDING_BROAD": "BROADENING",
+    "CHANNEL_DESCENDING_BROAD": "BROADENING",
+    "BROADENING_CHANNEL": "BROADENING",
+    "BROADENING_WEDGE_ASC": "BROADENING",
+    "BROADENING_WEDGE_DESC": "BROADENING",
+    "BROADENING_WEDGE_RISING": "BROADENING",
+    "BROADENING_WEDGE_FALLING": "BROADENING",
+}
 PATTERN_FALLBACKS = frozenset({"TRIANGLE", "TRENDLINE", "NONE", ""})
 
 
@@ -725,7 +736,7 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
 # ─────────────────────────── near-break gate ─────────────────────────────
 def near_break(upper, lower, n: int, close: float, atr: float,
                break_age: Optional[int] = None,
-               fresh_bars: int = 18, max_atr: float = 4.0) -> Tuple[bool, Dict]:
+               fresh_bars: int = 1, max_atr: float = 4.0) -> Tuple[bool, Dict]:
     """«پترنی نیاز داریم که نزدیک به شکست باشه یا ابتدای شکست باشه».
 
     A pattern qualifies when:
@@ -758,17 +769,17 @@ def near_break(upper, lower, n: int, close: float, atr: float,
             info["state"] = "AT_EDGE" if min(du, dl) <= 0.75 else "INSIDE"
             return True, info
         if inside:
+            # The user's final timing law explicitly keeps a pattern visible
+            # while price is still anywhere inside it; distance only changes
+            # the label, never the eligibility.
             info["state"] = "FAR_INSIDE"
-            return False, info
-        # outside the band: a fresh break keeps it alive — and so does a
-        # RETEST (price back hugging the edge it broke; his «ابتدای شکست»
-        # includes the first retest, and a 0.4-ATR retest is not «گذشته
-        # مارکت» — only a pattern that price has LEFT far behind is).
+            return True, info
+        # Outside the band only the break candle and its immediately following
+        # close are legal.  An old line does not resurrect merely because price
+        # wanders back near it many bars later; a later pivot structure must be
+        # a new alert with a new identity.
         if break_age is not None and 0 <= break_age <= fresh_bars:
             info["state"] = "FRESH_BREAK"
-            return True, info
-        if min(du, dl) <= 1.0:
-            info["state"] = "RETEST"
             return True, info
         info["state"] = "STALE"
         return False, info
@@ -833,7 +844,7 @@ def _frame_cols(df) -> Tuple[list, list, list]:
 
 
 def select_state(df, upper, lower, atr: float,
-                 lookback: int = 90, fresh_bars: int = 18,
+                 lookback: int = 90, fresh_bars: int = 1,
                  reenter_bars: int = 3, approach_atr: float = APPROACH_ATR,
                  retest_atr: float = RETEST_ATR) -> Dict:
     """Judge WHERE price stands against a two-edge pattern.
@@ -922,32 +933,25 @@ def select_state(df, upper, lower, atr: float,
                            f"nearest edge ({side})")
             return info
         if up_age is not None and up_age <= fresh_bars:
-            info["state"] = "FRESH_BREAK"
+            info["state"] = ("RETEST_UPPER" if up_age == 1 and du <= retest_atr
+                             else "FRESH_BREAK")
             info["retest_from"] = "ABOVE" if close > u else None
             info["why"] = f"upper edge closed through {up_age} bars ago"
             return info
         if dn_age is not None and dn_age <= fresh_bars:
-            info["state"] = "FRESH_BREAK"
+            info["state"] = ("RETEST_LOWER" if dn_age == 1 and dl <= retest_atr
+                             else "FRESH_BREAK")
             info["retest_from"] = "BELOW" if close < l else None
             info["why"] = f"lower edge closed through {dn_age} bars ago"
             return info
-        # price left the band — is it coming BACK to the broken edge?
-        if du <= retest_atr and close > u:
-            info["state"] = "RETEST_UPPER"
-            info["retest_from"] = "ABOVE"
-            info["why"] = (f"broke up, price back within {round(du, 2)} ATR of the "
-                           f"broken upper edge (break-even pullback)")
-            return info
-        if dl <= retest_atr and close < l:
-            info["state"] = "RETEST_LOWER"
-            info["retest_from"] = "BELOW"
-            info["why"] = (f"broke down, price back within {round(dl, 2)} ATR of the "
-                           f"broken lower edge (break-even pullback)")
-            return info
-        if info["failed_break"] and min(du, dl) <= retest_atr * 2.0:
+        # An old outside retest is not an initial alert.  Once the first close
+        # after the break has passed, this immutable structure is past-market.
+        if (info["failed_break"] and info.get("break_age") is not None
+                and int(info["break_age"]) <= fresh_bars
+                and min(du, dl) <= retest_atr * 2.0):
             info["state"] = "FAILED_BREAK"
-            info["why"] = ("edge pierced then price re-entered the pattern within "
-                           f"{reenter_bars} bars — trap, still live")
+            info["why"] = ("edge pierced then price re-entered immediately — "
+                           "trap remains inside the initial window")
             return info
         info["state"] = "STALE"
         info["ok"] = False
@@ -959,8 +963,8 @@ def select_state(df, upper, lower, atr: float,
         return info
 
 
-def trendline_state(df, line, atr: float, lookback: int = 40,
-                    fresh_bars: int = 18, touch_atr: float = TOUCH_ATR,
+def trendline_state(df, line, atr: float, lookback: int = 90,
+                    fresh_bars: int = 1, touch_atr: float = TOUCH_ATR,
                     retest_atr: float = 0.60) -> Dict:
     """Condition 7 — the SINGLE-trendline lane.
 
@@ -1006,7 +1010,15 @@ def trendline_state(df, line, atr: float, lookback: int = 40,
         except Exception:
             pass
         # interaction history on the line
-        i0 = max(1, n - max(6, int(lookback)))
+        try:
+            _anchor_start = min(int(p.get("index")) for p in (line.get("points") or [])
+                                if p.get("index") is not None)
+        except Exception:
+            _anchor_start = max(1, n - max(6, int(lookback)))
+        # Read every close since the defining structure began.  Limiting this
+        # to the last 40 bars forgot an old break and resurrected the same line
+        # as a brand-new TOUCH when price happened to revisit it.
+        i0 = max(1, min(_anchor_start, n - 1))
         touched = rejected = 0
         break_age = None
         for x in range(i0, n):
@@ -1023,23 +1035,28 @@ def trendline_state(df, line, atr: float, lookback: int = 40,
                     if closes[x - 1] > vp and closes[x] < vx - CLOSE_BUFFER_ATR * atr:
                         break_age = n - 1 - x
         info["touches"] = touched
-        for x in range(max(1, n - 6), n):
+        rejected_age = None
+        for x in range(max(1, n - 2), n):
             vx = _price_at(line, x)
             if vx is None:
                 continue
             wick = (highs[x] - vx) if d >= 0 else (vx - lows[x])
             if 0 <= wick <= touch_atr * 1.5 * atr and abs(closes[x] - vx) > touch_atr * atr:
                 rejected += 1
+                rejected_age = n - 1 - x
         if break_age is not None and break_age <= fresh_bars:
-            info["state"] = "FRESH_BREAK"
+            info["state"] = ("RETEST_BE" if break_age == 1 and abs(d) <= retest_atr
+                             else "FRESH_BREAK")
             info["why"] = f"line closed through {break_age} bars ago"
             return info
-        if break_age is not None and abs(d) <= retest_atr:
-            info["state"] = "RETEST_BE"
-            info["why"] = ("price magnetised back to the break-even of the broken "
-                           f"line ({round(abs(d), 2)} ATR) after {break_age} bars")
+        if break_age is not None and break_age > fresh_bars:
+            info["state"] = "STALE"
+            info["ok"] = False
+            info["why"] = (f"line was already broken {break_age} bars ago; "
+                           "a later structure needs a new identity")
             return info
-        if rejected >= 1 and abs(d) <= retest_atr * 2.0:
+        if rejected >= 1 and rejected_age is not None and rejected_age <= 1 \
+                and abs(d) <= retest_atr * 2.0:
             info["state"] = "REJECTED"
             info["why"] = f"{rejected} touch-and-reject(s) on the line in the last bars"
             return info
@@ -1287,9 +1304,9 @@ def selection_for_shape(shape: dict, df, atr: float) -> Dict:
 
     Two-edge commands (wedges / triangles / channels / flags) go through
     select_state(); a single-trendline command goes through trendline_state().
-    Because his law has no veto except «پترن گذشته‌مارکت», the band's STALE is
-    the only state that returns ok=False — and a single trendline is NEVER
-    dropped here (the renderer keeps context lines; only its label changes).
+    STALE is the one veto for both a two-edge pattern and a single line.  A
+    context line that price broke more than one close ago is still past-market
+    and cannot remain on an initial-alert chart.
     """
     info: Dict = {"state": "UNKNOWN", "ok": True, "dist_atr": None,
                   "side": None, "why": ""}
@@ -1311,12 +1328,9 @@ def selection_for_shape(shape: dict, df, atr: float) -> Dict:
                                 {"slope": 0.0, "intercept": float(shape["lo"])},
                                 atr)
         info["one_line"] = len(lns) == 1
-        if info["one_line"]:
-            # A single trendline is the chart's CONTEXT line: his condition 7
-            # asks the law to NAME what price is doing with it (TOUCH /
-            # REJECTED / COMPRESSION / FRESH_BREAK / RETEST_BE), never to
-            # delete it — only a two-edge pattern price has LEFT is stale.
-            info["ok"] = True
+        # The final timing correction applies equally to single lines: a stale
+        # context line is still past-market and must not be painted as if it
+        # were actionable.
         return info
     except Exception as exc:
         info["why"] = f"selection error: {exc}"
