@@ -39,8 +39,11 @@ def test_snapshot_tool_never_embeds_a_production_database_url():
     assert "postgres://" not in source
 
 
-def test_chart_renderer_dependency_is_pinned_before_canvas_breakage():
+def test_chart_renderer_dependencies_are_complete_in_a_clean_railway_venv():
     requirements = (ROOT / "requirements.txt").read_text()
+    assert "mplfinance>=0.12.10b0,<0.13" in requirements
+    # mplfinance imports six.moves but its wheel does not declare six.
+    assert "six>=1.16,<2" in requirements
     assert "matplotlib>=3.7.0,<3.11" in requirements
 
 
