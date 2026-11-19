@@ -4,7 +4,7 @@ Verbatim:
   «پشت محور قیمت در چارت‌های ستاپ‌ها مثل ایرادی که دور قبل برای اسپات گفتم حاشیه
    خالی گذاشتی که بیهوده است و باید فضای نمودار اضافه بشه»
   «جای درست باکس ورود به پوزیشن رو مقابل پنل ولوم نذاشتی میاد روی کندل ها»
-  «ترندهای پترن‌ها هم بالا هم پایین و ترندلاین‌ها رو گفتم تا اندازه ۵ کندل بعد از
+  «ترندهای پترن‌ها هم بالا هم پایین و ترندلاین‌ها رو گفتم تا اندازه ۶ کندل بعد از
    کندل لایو بصورت خط ممتد و کامل رسم بکن و بعدش نقطه چین بشه»
   «کندل‌ها ارتفاع چارت رو گاهی پر می‌کنن و سقف ۷۰ درصد ارتفاع رو رعایت نمی‌کنن»
   «خط یکی کلفته یکی نازکه»
@@ -53,11 +53,11 @@ def test_the_entry_band_starts_at_the_live_candle():
     assert "zone_start = max(int(zone_start), int(count) - 1)" in MSG
 
 
-# ── 3) solid five bars past live, then dashed ─────────────────────────────
+# ── 3) solid six bars past live, then dashed ─────────────────────────────
 def test_both_edge_paths_run_solid_past_the_live_bar():
-    assert "_SOLID_PAST_LIVE36 = 5.0" in MSG
-    assert "else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))" in MSG
-    assert "_solid_to36 = min(x_edge, count + 5.0)" in MSG
+    assert "PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end" in MSG
+    assert "else projection_solid_end(float(count) - 1.0, float(_xe)))" in MSG
+    assert "_solid_to36 = projection_solid_end(float(count) - 1.0, x_edge)" in MSG
     assert "ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)]," in MSG
 
 

@@ -57,12 +57,42 @@ def store(tmp_path, monkeypatch):
     db_path = tmp_path / "candidates.db"
     monkeypatch.setenv("CANDIDATE_DB_BACKEND", "sqlite")
     monkeypatch.setenv("CANDIDATE_DB_PATH", str(db_path))
-    for name in ("database.candidate_store", "database.bot_kv"):
+
+    # These tests deliberately reload the persistence modules against an
+    # isolated SQLite file.  Preserve *both* sys.modules and the attributes on
+    # the database package: otherwise the last temporary module leaks into
+    # later test files, while their already-collected aliases still point at
+    # the original module (two independent KV stores in one process).
+    import database as database_package
+    names = ("database.candidate_store", "database.bot_kv")
+    missing = object()
+    saved_modules = {name: sys.modules.get(name, missing) for name in names}
+    saved_attrs = {
+        name.rsplit(".", 1)[1]: getattr(
+            database_package, name.rsplit(".", 1)[1], missing)
+        for name in names
+    }
+    for name in names:
         sys.modules.pop(name, None)
     module = importlib.import_module("database.candidate_store")
     kv = importlib.import_module("database.bot_kv")
     module.init_candidate_store()
-    yield module, kv
+    try:
+        yield module, kv
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+            previous = saved_modules[name]
+            if previous is not missing:
+                sys.modules[name] = previous
+        for attr, previous in saved_attrs.items():
+            if previous is missing:
+                try:
+                    delattr(database_package, attr)
+                except AttributeError:
+                    pass
+            else:
+                setattr(database_package, attr, previous)
 
 
 def _add(store_module, signal_id: str, *, status: str = "NEW",

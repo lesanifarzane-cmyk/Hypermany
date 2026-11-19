@@ -30,8 +30,16 @@ MAIN = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
 
 
 # ── the logo: bigger, sharper, beside the full brand line ──────────────────
-def test_the_spot_canvas_prints_at_the_setups_resolution():
-    assert "dpi=240" in SPOT          # was 180 while setups printed 240
+def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
+    # Superseding production evidence: 240 DPI peaked near 703 MB RSS in an
+    # otherwise ~98 MB process; Railway allows 1 GB and the live baseline was
+    # ~455 MB. Both renderers now share the 144-DPI hard ceiling (2304×1296 for
+    # Spot), preserving high-resolution text without a transient OOM kill.
+    from analysis.render_contract import SAFE_RENDER_DPI_MAX
+    assert SAFE_RENDER_DPI_MAX == 144
+    assert 'dpi=chart_render_dpi("SPOT_CHART_DPI")' in SPOT
+    assert 'dpi=chart_render_dpi("CHART_DPI")' in MSG
+    assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
 def test_the_mark_is_resampled_and_the_brand_sits_beside_it():
@@ -83,9 +91,11 @@ def test_price_ticks_are_round_on_a_log_axis():
     assert len(t2) >= 6 and d2 == 0 and 400.0 in t2
 
 
-# ── the pattern must sit on its pivots ─────────────────────────────────────
-def test_a_solid_edge_always_spans_first_pivot_to_last_touch():
-    assert "_span_end = min(n - 1, max(_last_t, _first_i + 1))" in SPOT
+# ── the pattern must sit on its pivots and project honestly ────────────────
+def test_a_solid_edge_spans_pivots_and_remains_solid_through_live_plus_six():
+    assert "_solid_boundary = projection_solid_end(float(n - 1), _projection_terminal)" in SPOT
+    assert "max(float(_last_t), float(_first_i + 1), _solid_boundary)" in SPOT
+    assert "if _projection_terminal > _span_end" in SPOT
     # the old collapse-to-one-bar form is gone
     assert "max(_last_t, int(getattr(ln, \"first_index\", x_from)))" not in SPOT
 

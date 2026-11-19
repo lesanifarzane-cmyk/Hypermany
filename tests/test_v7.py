@@ -133,9 +133,8 @@ class V7ModelTests(unittest.TestCase):
         self.assertIn("۱ ساعته", candidate.metadata["chart_view_note"])
 
     def test_branded_confirmed_chart_is_a_full_resolution_png(self):
-        """He asked for the SAME shape with a higher-quality canvas (09-22):
-        the aspect stays, the pixel grid doubles (1440×900 @180 → 2× grid at
-        the default CHART_DPI=240)."""
+        """The aspect stays and the source remains high resolution, while the
+        empirically safe 144-DPI cap avoids Railway's transient OOM peak."""
         from bot.messages_v7 import generate_chart
 
         candidate = make_candidate("CONFIRMED", 8)
@@ -156,7 +155,7 @@ class V7ModelTests(unittest.TestCase):
         self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
         _w = int.from_bytes(image[16:20], "big")
         _h = int.from_bytes(image[20:24], "big")
-        self.assertEqual((_w, _h), (3600, 2040))          # 15×8.5in @240dpi
+        self.assertEqual((_w, _h), (2160, 1224))          # 15×8.5in @144dpi
         self.assertAlmostEqual(_w / _h, 15 / 8.5, places=3)   # shape unchanged
 
     def test_money_management_caps_margin(self):

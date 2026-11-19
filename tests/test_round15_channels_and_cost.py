@@ -202,7 +202,12 @@ def test_unset_channel_makes_every_path_a_noop():
                             planned_entry=1.0, sl=0.99, tp1=1.02, tp2=1.04,
                             rr_tp1=2.0, rr_tp2=4.0, bias="BULLISH",
                             trigger_timeframe="15m", mandatory_gates={}, metadata={})
-        with patch.object(m, "CHAT_ID_SWING_SHORT", ""):
+        # Confirmed routing is setup-based now (TLBREAK -> MID), not based on
+        # the trigger timeframe.  Blank every announce lane so this remains
+        # isolated from earlier tests that configure a channel globally.
+        with (patch.object(m, "CHAT_ID_SWING_SHORT", ""),
+              patch.object(m, "CHAT_ID_SWING_MID", ""),
+              patch.object(m, "CHAT_ID_SWING_LONG", "")):
             assert m.tf_channel_publish_confirmed(c, b"png") == 0
         sm.assert_not_called()
         sp.assert_not_called()

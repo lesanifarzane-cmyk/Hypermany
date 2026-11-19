@@ -30,6 +30,9 @@ import pandas as pd
 import requests
 
 from analysis.models import SignalCandidate
+from analysis.render_contract import (
+    PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end,
+)
 from analysis.risk import build_money_management
 from analysis.trade_management import build_ladder
 from config import get_settings
@@ -411,6 +414,7 @@ LIFECYCLE_VIEW_LADDER = {
 # The tool's own drawn right edge: the confirmed chart paints 42 blank bars
 # ahead of the entry candle, so that margin IS the edge candles walk out of.
 TOOL_FORWARD_BARS = 42
+
 LIFECYCLE_MAX_VIEW_BARS = 110      # tool origin must stay on the 150-bar canvas
 
 
@@ -2254,7 +2258,17 @@ def _serialized_chart_render(fn):
     @wraps(fn)
     def _wrapped(*args, **kwargs):
         with _CHART_RENDER_LOCK:
-            return fn(*args, **kwargs)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                # Matplotlib/Pillow create large temporary arrays. Closing the
+                # figure happens in the renderer; collecting cycles here keeps
+                # Railway's baseline below the next render's bounded peak.
+                try:
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
     return _wrapped
 
 
@@ -5311,34 +5325,30 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # is a detection-window artifact). A line price hasn't broken
                 # runs to the LIVE bar, never to a stale stored end.
                 # ── R99q36c (his 10-20, verbatim: «ترندهای پترن‌ها هم بالا هم
-                # پایین و ترندلاین‌ها رو گفتم تا اندازه ۵ کندل بعد از کندل لایو
+                # پایین و ترندلاین‌ها رو گفتم تا اندازه ۶ کندل بعد از کندل لایو
                 # بصورت خط ممتد و کامل رسم بکن و بعدش نقطه چین بشه»). The solid
                 # edge used to stop exactly ON the live candle and switch to a
-                # dash there — so the actionable five bars ahead of the live bar
+                # dash there — so the actionable six bars ahead of the live bar
                 # (where the break happens) were drawn as a guess. The solid run
-                # now continues five bars PAST live and only then goes dashed.
-                _SOLID_PAST_LIVE36 = 5.0
+                # now continues six bars PAST live and only then goes dashed.
                 _xend8 = (min(float(count), float(_bx8))
                           if _bx8 is not None
-                          else min(float(count) + _SOLID_PAST_LIVE36, float(_xe)))
-                # ── R99q39b (his 10-21 evening, verbatim: «هندسه گند و بیخوده
-                # … طبق هندسه درست اصلاحش کن»). A bold solid edge is a CLAIM
-                # that the trend is still testing price. The painter used to
-                # run it solid from its first pivot to the live bar no matter
-                # how long ago the last test was — on the WLD 4h spot card the
-                # upper edge's last touch was 105 bars back and the line kept
-                # climbing at ~2.4 %/bar, i.e. +10× by the right edge: a
-                # diagonal through empty space that made the whole picture
-                # unreadable. The solid run now ends where the EVIDENCE ends —
-                # one pivot-span of grace past the last test — and the rest is
-                # the faint dashed context it always was. A genuinely live
-                # edge (last pivot within a few bars of the live candle) is
-                # untouched, so his «ممتد تا بعد از کندل لایو» law still holds.
+                          else projection_solid_end(float(count) - 1.0, float(_xe)))
+                # ── R99q39b context retirement. The former stale-evidence
+                # limiter could turn a still-valid owned edge dashed *before*
+                # LIVE, producing the rejected all-dashed projection. The
+                # superseding shared contract keeps every UNBROKEN edge solid
+                # through LIVE+6. A factual historical break can still end the
+                # solid evidence at its break bar; that is not a live projection.
                 try:
                     if _pts_x and float(count) > 0:
                         _ev_span39 = max(_pts_x) - min(_pts_x)
                         _solid_lim39 = max(_pts_x) + max(6.0, _ev_span39)
-                        if _xend8 > _solid_lim39:
+                        # Superseded by the shared projection contract: an
+                        # UNBROKEN owned edge may be de-emphasised by alpha, but
+                        # it may not turn dashed before LIVE+6. Broken edges keep
+                        # their factual break endpoint through the branch above.
+                        if _bx8 is not None and _xend8 > _solid_lim39:
                             _xend8 = float(max(_solid_lim39, min(_pts_x) + 4.0))
                 except Exception:
                     pass
@@ -6223,8 +6233,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         x0 = max(0.0, min(_in_xs9) - 1.0)
                     else:
                         x0 = max(0.0, min(xs))
-                    # R99q36c: solid through LIVE + 5 bars, dashed after.
-                    _solid_to36 = min(x_edge, count + 5.0)
+                    # Projection law: solid through LIVE + 6 bars, dashed after.
+                    _solid_to36 = projection_solid_end(float(count) - 1.0, x_edge)
                     x1 = min(max(xs) + 0.15 * max(1.0, max(xs) - min(xs)), x_edge, _solid_to36)
                     _xr = max(x1, min(x_edge, _solid_to36))
                     # r61.3-R62 FAR-FLOAT LAW (Viva 09-30, STX 15M/30M: the
@@ -7168,7 +7178,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         fig.savefig(
             buffer,
             format="png",
-            dpi=int(os.getenv("CHART_DPI", "240") or 240),
+            dpi=chart_render_dpi("CHART_DPI"),
             facecolor=CHART_THEME["figure"],
             edgecolor="none",
         )

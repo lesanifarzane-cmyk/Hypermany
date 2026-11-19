@@ -114,6 +114,31 @@ def test_telegram_listener_is_singleton_per_process(monkeypatch):
     commands._COMMAND_LISTENER_THREAD = None
 
 
+def test_chart_dpi_is_hard_capped_below_the_measured_oom_peak(monkeypatch):
+    from analysis.render_contract import chart_render_dpi
+
+    monkeypatch.setenv("CHART_DPI", "240")
+    assert chart_render_dpi("CHART_DPI") == 144
+    monkeypatch.setenv("CHART_DPI", "120")
+    assert chart_render_dpi("CHART_DPI") == 120
+    monkeypatch.setenv("CHART_DPI", "*****")
+    assert chart_render_dpi("CHART_DPI") == 144
+
+    setup_source = open("bot/messages_v7.py", encoding="utf-8").read()
+    spot_source = open("tools/render_spot_cryptocove.py", encoding="utf-8").read()
+    assert 'dpi=chart_render_dpi("CHART_DPI")' in setup_source
+    assert 'dpi=chart_render_dpi("SPOT_CHART_DPI")' in spot_source
+    assert "figsize=(16, 9), dpi=240" not in spot_source
+
+
+def test_combined_service_keeps_scanner_import_lazy_and_enables_fatal_diagnostics():
+    source = open("combined_service.py", encoding="utf-8").read()
+    assert "scanner_main = None" in source
+    assert "def _load_scanner():" in source
+    assert "faulthandler.enable(all_threads=True)" in source
+    assert "from main import main as scanner_main" not in source
+
+
 def test_telegram_photo_receipts_are_bounded(monkeypatch):
     from bot import messages_v7
 

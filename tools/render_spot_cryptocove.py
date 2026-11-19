@@ -25,6 +25,7 @@ import copy
 import io
 import math
 import os
+from functools import wraps
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 from analysis import viva_geometry as vg
+from analysis.render_contract import chart_render_dpi, projection_solid_end
 
 GREEN, RED = "#26A69A", "#EF5350"
 INK = "#1F2328"
@@ -381,6 +383,33 @@ def _log_ticks(lo: float, hi: float, target: int = 11):
         return [], 4
 
 
+def _close_new_render_figures(fn):
+    """Close figures even when a native/encoder step raises mid-render.
+
+    The production path is serialized by ``messages_v7``.  Tracking only figure
+    numbers created by this call avoids retaining a failed 2304×1296 canvas and
+    raising the baseline RSS before the next chart.
+    """
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        before = set(plt.get_fignums())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for number in set(plt.get_fignums()) - before:
+                try:
+                    plt.close(number)
+                except Exception:
+                    pass
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
+    return wrapped
+
+
+@_close_new_render_figures
 def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
            stage: str = "", title: str = "", trade: dict = None,
            uid: str = "") -> "str | bytes":
@@ -484,7 +513,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # ── R99q30 (his 10-20: «لوگو من … کیفیتش بالا بره»): spot printed at 180 dpi
     # while the setups canvas printed at 240 — same chart, 1.8× fewer pixels,
     # so every mark (logo included) came out soft. One resolution now.
-    fig, ax = plt.subplots(figsize=(16, 9), dpi=240)
+    fig, ax = plt.subplots(figsize=(16, 9), dpi=chart_render_dpi("SPOT_CHART_DPI"))
     fig.patch.set_facecolor("#FFFFFF")
     # حاشیهٔ کم (یادداشت خودش: «حاشیهٔ پشت محور و پایین صفحه رو کم کن»)
     # R99q30: the top band grew (0.915 -> 0.898) — the credit used to sit level
@@ -652,15 +681,21 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # that collapses to ONE BAR and matplotlib then joins the projection's
         # first point to it, drawing a visibly tilted segment that no pivot sits
         # on. A solid edge now always spans first pivot → last touch.
-        _span_end = min(n - 1, max(_last_t, _first_i + 1))
+        # Shared Spot/setup projection law: the live candle is x=n-1.  The
+        # owned edge remains solid through LIVE+6 even when its latest defining
+        # touch is old; only the remainder of the future strip is dashed.
+        _projection_terminal = float(x_to - 1)
+        _solid_boundary = projection_solid_end(float(n - 1), _projection_terminal)
+        _span_end = min(_projection_terminal,
+                        max(float(_last_t), float(_first_i + 1), _solid_boundary))
         if _span_end <= _first_i:
-            _span_end = min(n - 1, _first_i + 1)
-        xs = np.array([_first_i, _span_end])
+            _span_end = min(_projection_terminal, float(_first_i + 1))
+        xs = np.array([float(_first_i), float(_span_end)], dtype=float)
         ax.plot(xs, [ln.price_at(x) for x in xs], color=INK,
                 lw=2.55 if is_entry else 2.0,
                 alpha=1.0 if is_entry else 0.92, zorder=6, solid_capstyle="round")
-        if x_to > _span_end:   # faint, thin projection only — not a traded edge
-            xs_p = np.array([_span_end, x_to - 1])
+        if _projection_terminal > _span_end:  # dashed only strictly after LIVE+6
+            xs_p = np.array([_span_end, _projection_terminal], dtype=float)
             ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
                     lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)

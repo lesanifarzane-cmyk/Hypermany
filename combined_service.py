@@ -6,6 +6,7 @@ runs exactly one scanner thread and one production WSGI server in one process.
 """
 from __future__ import annotations
 
+import faulthandler
 import logging
 import os
 import threading
@@ -15,10 +16,30 @@ from waitress import serve
 
 from config import env_int
 from dashboard.app import app
-from main import main as scanner_main
 
 
 LOGGER = logging.getLogger("viva-combined-service")
+
+# Native chart/font/image failures and fatal signals otherwise leave an abrupt
+# Railway log with no Python traceback.  This is diagnostic only; it neither
+# handles nor suppresses the signal.
+try:
+    faulthandler.enable(all_threads=True)
+except Exception:
+    pass
+
+BUILD_TAG = str(os.getenv("RAILWAY_GIT_COMMIT_SHA")
+                or os.getenv("COMMIT_SHA") or "local")[:12]
+
+# Import the scanner lazily inside its supervised thread. A deep optional chart
+# import must never prevent the web/health process from starting and explaining
+# the fault in Railway logs.
+scanner_main = None
+
+
+def _load_scanner():
+    from main import main as loaded_scanner
+    return loaded_scanner
 
 
 def _run_scanner() -> None:
@@ -31,9 +52,13 @@ def _run_scanner() -> None:
     container down for Railway to rebuild.
     """
     failures = 0
+    global scanner_main
     while True:
         started = time.time()
         try:
+            if scanner_main is None:
+                scanner_main = _load_scanner()
+                LOGGER.info("Scanner module loaded")
             scanner_main()
             return
         except BaseException:
@@ -73,7 +98,8 @@ def main() -> None:
     threads = env_int("WEB_THREADS", 6, minimum=1, maximum=64)
     print(
         f"🌐 Viva combined service listening on 0.0.0.0:{port} "
-        f"• scanner thread={scanner.name} • web threads={threads}"
+        f"• scanner thread={scanner.name} • web threads={threads} "
+        f"• build={BUILD_TAG}"
     )
     serve(app, host="0.0.0.0", port=port, threads=threads)
 
