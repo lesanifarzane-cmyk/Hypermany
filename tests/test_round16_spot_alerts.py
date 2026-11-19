@@ -154,13 +154,13 @@ def test_gate_commit_only_after_send():
 
 # ── scan integration: the ladder picks the strongest stage per shape ───────
 def test_scan_spot_alerts_monkeypatched(monkeypatch):
-    import analysis.render_kit as rk
+    import analysis.spot_adapter as spot_adapter
 
-    def fake_detect(df, direction="", log_axis=None):
-        # the wedge's sides at THIS frame's last bar (n = len-1 = 50)
+    def fake_detect(df, tf):
+        # Dedicated Spot adapter owns the principal structure boundary.
         return [dict(WEDGE, label="WEDGE_FALLING")]
 
-    monkeypatch.setattr(rk, "detect_patterns", fake_detect)
+    monkeypatch.setattr(spot_adapter, "detect_spot_patterns", fake_detect)
     from analysis.spot_engine import scan_spot_alerts
     closes = [100.0] * 51
     closes[-1] = 94.8

@@ -12,7 +12,7 @@ from analysis.risk import build_money_management
 from bot.messages_v7 import build_confirmed_message, build_educational_message
 
 
-def make_candidate(status="EDUCATIONAL", score=7):
+def make_candidate(status="EDUCATIONAL", score=8):
     return SignalCandidate(
         signal_id=generate_viva_signal_id("BTCUSDT", "SWING", "LSR"),
         symbol="BTCUSDT",
@@ -95,9 +95,9 @@ class V7ModelTests(unittest.TestCase):
         self.assertEqual(candidate.metadata["chart_view_tf"], "15m")
         self.assertEqual(candidate.metadata["chart_view_note"], "")
 
-    def test_lifecycle_chart_steps_up_once_candles_left_the_tool(self):
-        """Viva 09-20 (clarified): the 40 bars were an example — as soon as
-        ANY candle has left the tool, the live chart moves one TF up."""
+    def test_only_final_chart_steps_up_once_candles_left_the_tool(self):
+        """Non-final lifecycle stages stay native; the final-result preservation
+        view alone may move one timeframe higher after candles leave the tool."""
         from unittest.mock import patch
         from bot.messages_v7 import _lifecycle_chart_frame
         candidate = make_candidate("CONFIRMED", 8)
@@ -119,7 +119,13 @@ class V7ModelTests(unittest.TestCase):
             "close": [101.0] * 40, "volume": [4000] * 40})
         with patch("data.fetcher.get_klines",
                    side_effect=lambda _s, tf, *_a, **_k: hourly if tf == "1h" else narrow):
-            frame = _lifecycle_chart_frame(candidate, [], now=entry + timedelta(minutes=15 * 56))
+            native = _lifecycle_chart_frame(
+                candidate, [], now=entry + timedelta(minutes=15 * 56))
+            self.assertIs(native, narrow)
+            self.assertEqual(candidate.metadata["chart_view_tf"], "15m")
+            frame = _lifecycle_chart_frame(
+                candidate, [], now=entry + timedelta(minutes=15 * 56),
+                allow_higher_tf=True)
         self.assertIs(frame, hourly)
         self.assertEqual(candidate.metadata["chart_view_tf"], "1h")
         self.assertEqual(candidate.metadata["chart_tf_scale"], 0.25)
@@ -127,9 +133,8 @@ class V7ModelTests(unittest.TestCase):
         self.assertIn("۱ ساعته", candidate.metadata["chart_view_note"])
 
     def test_branded_confirmed_chart_is_a_full_resolution_png(self):
-        """He asked for the SAME shape with a higher-quality canvas (09-22):
-        the aspect stays, the pixel grid doubles (1440×900 @180 → 2× grid at
-        the default CHART_DPI=240)."""
+        """The aspect stays and the source remains high resolution, while the
+        empirically safe 144-DPI cap avoids Railway's transient OOM peak."""
         from bot.messages_v7 import generate_chart
 
         candidate = make_candidate("CONFIRMED", 8)
@@ -150,7 +155,7 @@ class V7ModelTests(unittest.TestCase):
         self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
         _w = int.from_bytes(image[16:20], "big")
         _h = int.from_bytes(image[20:24], "big")
-        self.assertEqual((_w, _h), (3600, 2040))          # 15×8.5in @240dpi
+        self.assertEqual((_w, _h), (2160, 1224))          # 15×8.5in @144dpi
         self.assertAlmostEqual(_w / _h, 15 / 8.5, places=3)   # shape unchanged
 
     def test_money_management_caps_margin(self):
@@ -553,25 +558,40 @@ class V7PersistenceTests(unittest.TestCase):
             "confirmed_at": candidate.confirmed_at,
             "confirmation_sent": True,
         }
-        with patch.object(messages_v7, "send_message", return_value=True) as send_mock:
-            self.assertTrue(messages_v7.send_trade_result(valid_event))
-            self.assertFalse(messages_v7.send_trade_result({**valid_event, "strategy_version": "v6"}))
-            self.assertFalse(messages_v7.send_trade_result({**valid_event, "result": "LOSS"}))
-            # One branded divider plus one validated result message.
-            self.assertEqual(send_mock.call_count, 2)
+        with (
+            patch.object(messages_v7, "_stage_file_id", return_value="FINAL-FILE"),
+            patch.object(messages_v7, "_stage_delivered", return_value=False),
+            patch.object(messages_v7, "send_signal_separator", return_value=1),
+            patch.object(messages_v7, "_post_stage_chart_then_text",
+                         return_value=(901, 902)) as post_mock,
+            patch.object(messages_v7, "tf_channel_mark_hit", return_value=True),
+        ):
+            self.assertEqual(messages_v7.send_trade_result(valid_event), 902)
+            self.assertFalse(messages_v7.send_trade_result(
+                {**valid_event, "strategy_version": "v6"}))
+            self.assertFalse(messages_v7.send_trade_result(
+                {**valid_event, "result": "LOSS"}))
+            self.assertEqual(post_mock.call_count, 1)
+            self.assertEqual(post_mock.call_args.kwargs["file_id"], "FINAL-FILE")
 
     def test_confirmed_publication_resumes_without_duplicate_chart(self):
         from bot import messages_v7
 
         candidate = make_candidate("CONFIRMED", 8)
         candidate.confirmed_at = iso_now()
+        def _photo(*args, **kwargs):
+            messages_v7._LAST_PHOTO_FILE[101] = "CONFIRM-FILE"
+            return 101
+
         with (
             patch.object(messages_v7, "generate_chart", return_value=b"chart") as chart_mock,
-            patch.object(messages_v7, "send_photo", return_value=True) as photo_mock,
-            patch.object(messages_v7, "send_message", return_value=True) as message_mock,
+            patch.object(messages_v7, "send_photo", side_effect=_photo) as photo_mock,
+            patch.object(messages_v7, "send_message", return_value=102) as message_mock,
+            patch.object(messages_v7, "CHAT_ID_EXECUTION", "-100TEST"),
+            patch.object(messages_v7, "CHAT_ID_VIVA_SIGNALS", ""),
         ):
-            # 09-16 night transport: chart bubble first, readable text right
-            # behind as its own plain message (never a caption, never split).
+            # The first call creates/uploads one confirmation artifact; retry
+            # resolves from its destination receipt without rendering or posting.
             self.assertTrue(messages_v7.send_confirmed(candidate, pd.DataFrame({"x": [1]})))
             self.assertTrue(messages_v7.send_confirmed(candidate, pd.DataFrame({"x": [1]})))
             self.assertEqual(chart_mock.call_count, 1)

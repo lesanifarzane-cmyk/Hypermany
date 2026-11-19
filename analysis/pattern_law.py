@@ -18,8 +18,9 @@ already behind the live bar, «کانال، وج شد», patterns that were TRUE
 PAST-MARKET, and an alert whose pattern changed at confirmation.
 
 This module is the single source of truth:
-  * PATTERN_LAW — 13 live patterns (double top / double bottom / head&shoulders
-    are RETIRED per his instruction) each with the explicit international rule
+  * PATTERN_LAW — exactly 14 canonical live geometries (double top / double
+    bottom / head&shoulders are RETIRED per his instruction) each with the
+    explicit international rule
     (Edwards & Magee, Bulkowski, Brooks) AND its numeric conditions.
   * pair_metrics() — every measurement the law needs, computed in the space the
     chart is drawn in (log when the fit is log).
@@ -172,6 +173,44 @@ PATTERN_LAW: Dict[str, Dict] = {
              "ref": "-", "rule": "هندسهٔ معتبری شناسایی نشد (بی‌ساختار).", "need": {}},
 }
 
+# Canonical calibration registry.  Keep this explicit and ordered: aliases and
+# honest fallbacks live in PATTERN_LAW for display/backward compatibility but
+# are not additional supported geometries.
+CANONICAL_PATTERN_SLUGS: Tuple[str, ...] = (
+    "WEDGE_FALLING", "WEDGE_RISING",
+    "TRIANGLE_SYMMETRICAL", "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
+    "CHANNEL_ASCENDING", "CHANNEL_DESCENDING", "CHANNEL_FLAT",
+    "RECTANGLE", "FLAG_BULL", "FLAG_BEAR", "PENNANT_BULL", "PENNANT_BEAR",
+    "BROADENING",
+)
+CANONICAL_PATTERN_SET = frozenset(CANONICAL_PATTERN_SLUGS)
+PATTERN_ALIASES: Dict[str, str] = {
+    "RANGE": "RECTANGLE",
+    # Legacy fitter names for expanding two-edge structures collapse into the
+    # one public family retained by the calibrated fourteen-pattern registry.
+    "CHANNEL_ASCENDING_BROAD": "BROADENING",
+    "CHANNEL_DESCENDING_BROAD": "BROADENING",
+    "BROADENING_CHANNEL": "BROADENING",
+    "BROADENING_WEDGE_ASC": "BROADENING",
+    "BROADENING_WEDGE_DESC": "BROADENING",
+    "BROADENING_WEDGE_RISING": "BROADENING",
+    "BROADENING_WEDGE_FALLING": "BROADENING",
+}
+PATTERN_FALLBACKS = frozenset({"TRIANGLE", "TRENDLINE", "NONE", ""})
+
+
+def canonical_pattern_slug(slug: str) -> Optional[str]:
+    """Canonical geometry slug, resolving aliases; None for fallbacks/non-patterns.
+
+    RANGE deliberately resolves to RECTANGLE for geometry consumers while it
+    remains non-live as an independently counted pattern.
+    """
+    key = str(slug or "").upper()
+    if key in CANONICAL_PATTERN_SET:
+        return key
+    return PATTERN_ALIASES.get(key)
+
+
 # his 10-16 instruction: «دبل تاپ و دبل باتم و سر و شانه رو از اون ۱۶ پترن کم بکن»
 RETIRED_PATTERNS: Dict[str, str] = {
     "DOUBLE_TOP": "Viva 10-16: pivots-only trio removed from the pattern set (no reliable near-break geometry)",
@@ -187,11 +226,8 @@ _FAMILY_ORDER = ("flag", "box", "converging", "parallel", "diverging")
 
 
 def pattern_is_live(slug: str) -> bool:
-    """True when a slug may be emitted as a PATTERN (retired trio/family = no)."""
-    k = str(slug or "").upper()
-    if k in RETIRED_PATTERNS:
-        return False
-    return k in PATTERN_LAW and PATTERN_LAW[k].get("family") not in ("single",)
+    """True only for one of the exact fourteen calibrated geometries."""
+    return str(slug or "").upper() in CANONICAL_PATTERN_SET
 
 
 # ─────────────────────── measurements (the honest numbers) ───────────────
@@ -479,7 +515,7 @@ def _why(meta: Dict, text: str) -> None:
 
 
 def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
-    """The 13-pattern law. Returns the slug; `meta['why']` records every gate.
+    """The exact 14-pattern law. Returns the slug; `meta['why']` records every gate.
 
     Order matters and is fixed: flags/pennants (pole-gated) → box/rectangle →
     converging (wedges/triangles) → parallel (channels) → broadening → single.
@@ -539,14 +575,22 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
         displaced = pole_atr >= 1.0
         dead_flat = flat_u and flat_l
         if short_enough and displaced:
-            if pole > 0 and (rl < 0 or dead_flat):
+            # A pennant is a small converging triangle: after an up-pole its
+            # upper edge may fall while its lower edge rises (and vice versa
+            # after a down-pole). Requiring both rails to lean back renamed
+            # genuine pennants as generic triangles. Parallel flags still must
+            # lean against the pole; converging pennants need the opposing rail.
+            _pennant = conv <= 0.95
+            if pole > 0 and ((not _pennant and rl < 0)
+                             or (_pennant and ru < 0) or dead_flat):
                 _why(meta, f"flag: pole {pole:+.2%} up (disp {pole_atr:.1f}), "
                            f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BULL" if conv <= 0.95 else "FLAG_BULL"
-            if pole < 0 and (ru > 0 or dead_flat):
+                return "PENNANT_BULL" if _pennant else "FLAG_BULL"
+            if pole < 0 and ((not _pennant and ru > 0)
+                             or (_pennant and rl > 0) or dead_flat):
                 _why(meta, f"flag: pole {pole:+.2%} down (disp {pole_atr:.1f}), "
                            f"pause tight ({height_rel:.2%}) & leaning back")
-                return "PENNANT_BEAR" if conv <= 0.95 else "FLAG_BEAR"
+                return "PENNANT_BEAR" if _pennant else "FLAG_BEAR"
             _why(meta, f"pole {pole:+.2%} but the pause runs WITH the trend "
                        f"(ru {ru:+.2%}, rl {rl:+.2%}) -> channel, not a flag")
         elif not displaced:
@@ -562,8 +606,8 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
 
     # ③ CONVERGING — the wedge/triangle matrix. Evidence order: the TAILS
     # (what the eye reads on the live end, r61 HYPE law) decide the family;
-    # the window drifts are the fallback; the ENTRY SIDE vetoes «rising wedge»
-    # on a structure price fell into from above.
+    # the window drifts are the fallback. ENTRY SIDE is recorded for role and
+    # validation, but never changes the geometry's slug.
     conv_rel = float(m.get("conv_rel") or conv)
     converging = False
     if (conv <= 0.92 or conv_rel <= 0.92) and \
@@ -611,16 +655,10 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             _why(meta, "both tails falling -> falling wedge")
             return "WEDGE_FALLING"
         if su > 0 and sl > 0:
-            if es == "ABOVE":
-                # HYPE law: a converging structure price entered from ABOVE is a
-                # top being carved — never «رایزینگ وج»; name it by the lower tail
-                _why(meta, "rising tails but entered from above -> not a rising wedge")
-                if tl < 0:
-                    return "WEDGE_FALLING"
-                if tl > 0:
-                    return "TRIANGLE_SYMMETRICAL"
-                return "TRIANGLE_DESCENDING"
-            _why(meta, "both tails rising, entered from below -> rising wedge")
+            # Shape identity is geometry-only. Entry side informs role/bias and
+            # validation elsewhere; it may never rename two rising converging
+            # rails into a triangle or falling wedge.
+            _why(meta, f"both tails rising -> rising wedge (entry {es} affects role only)")
             return "WEDGE_RISING"
         if su < 0 and sl > 0:
             _why(meta, "upper tail down + lower tail up -> symmetrical")
@@ -639,9 +677,7 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
             _why(meta, "window: both falling")
             return "WEDGE_FALLING"
         if ru >= 0.004 and rl >= 0.004:
-            _why(meta, "window: both rising")
-            if es == "ABOVE":
-                return "WEDGE_FALLING"
+            _why(meta, f"window: both rising -> rising wedge (entry {es} affects role only)")
             return "WEDGE_RISING"
         if flat_u and ru < -0.004:
             return "TRIANGLE_DESCENDING"
@@ -700,7 +736,7 @@ def classify_pair(m: Dict, meta: Optional[Dict] = None) -> str:
 # ─────────────────────────── near-break gate ─────────────────────────────
 def near_break(upper, lower, n: int, close: float, atr: float,
                break_age: Optional[int] = None,
-               fresh_bars: int = 18, max_atr: float = 4.0) -> Tuple[bool, Dict]:
+               fresh_bars: int = 1, max_atr: float = 4.0) -> Tuple[bool, Dict]:
     """«پترنی نیاز داریم که نزدیک به شکست باشه یا ابتدای شکست باشه».
 
     A pattern qualifies when:
@@ -733,17 +769,17 @@ def near_break(upper, lower, n: int, close: float, atr: float,
             info["state"] = "AT_EDGE" if min(du, dl) <= 0.75 else "INSIDE"
             return True, info
         if inside:
+            # The user's final timing law explicitly keeps a pattern visible
+            # while price is still anywhere inside it; distance only changes
+            # the label, never the eligibility.
             info["state"] = "FAR_INSIDE"
-            return False, info
-        # outside the band: a fresh break keeps it alive — and so does a
-        # RETEST (price back hugging the edge it broke; his «ابتدای شکست»
-        # includes the first retest, and a 0.4-ATR retest is not «گذشته
-        # مارکت» — only a pattern that price has LEFT far behind is).
+            return True, info
+        # Outside the band only the break candle and its immediately following
+        # close are legal.  An old line does not resurrect merely because price
+        # wanders back near it many bars later; a later pivot structure must be
+        # a new alert with a new identity.
         if break_age is not None and 0 <= break_age <= fresh_bars:
             info["state"] = "FRESH_BREAK"
-            return True, info
-        if min(du, dl) <= 1.0:
-            info["state"] = "RETEST"
             return True, info
         info["state"] = "STALE"
         return False, info
@@ -808,7 +844,7 @@ def _frame_cols(df) -> Tuple[list, list, list]:
 
 
 def select_state(df, upper, lower, atr: float,
-                 lookback: int = 90, fresh_bars: int = 18,
+                 lookback: int = 90, fresh_bars: int = 1,
                  reenter_bars: int = 3, approach_atr: float = APPROACH_ATR,
                  retest_atr: float = RETEST_ATR) -> Dict:
     """Judge WHERE price stands against a two-edge pattern.
@@ -897,32 +933,25 @@ def select_state(df, upper, lower, atr: float,
                            f"nearest edge ({side})")
             return info
         if up_age is not None and up_age <= fresh_bars:
-            info["state"] = "FRESH_BREAK"
+            info["state"] = ("RETEST_UPPER" if up_age == 1 and du <= retest_atr
+                             else "FRESH_BREAK")
             info["retest_from"] = "ABOVE" if close > u else None
             info["why"] = f"upper edge closed through {up_age} bars ago"
             return info
         if dn_age is not None and dn_age <= fresh_bars:
-            info["state"] = "FRESH_BREAK"
+            info["state"] = ("RETEST_LOWER" if dn_age == 1 and dl <= retest_atr
+                             else "FRESH_BREAK")
             info["retest_from"] = "BELOW" if close < l else None
             info["why"] = f"lower edge closed through {dn_age} bars ago"
             return info
-        # price left the band — is it coming BACK to the broken edge?
-        if du <= retest_atr and close > u:
-            info["state"] = "RETEST_UPPER"
-            info["retest_from"] = "ABOVE"
-            info["why"] = (f"broke up, price back within {round(du, 2)} ATR of the "
-                           f"broken upper edge (break-even pullback)")
-            return info
-        if dl <= retest_atr and close < l:
-            info["state"] = "RETEST_LOWER"
-            info["retest_from"] = "BELOW"
-            info["why"] = (f"broke down, price back within {round(dl, 2)} ATR of the "
-                           f"broken lower edge (break-even pullback)")
-            return info
-        if info["failed_break"] and min(du, dl) <= retest_atr * 2.0:
+        # An old outside retest is not an initial alert.  Once the first close
+        # after the break has passed, this immutable structure is past-market.
+        if (info["failed_break"] and info.get("break_age") is not None
+                and int(info["break_age"]) <= fresh_bars
+                and min(du, dl) <= retest_atr * 2.0):
             info["state"] = "FAILED_BREAK"
-            info["why"] = ("edge pierced then price re-entered the pattern within "
-                           f"{reenter_bars} bars — trap, still live")
+            info["why"] = ("edge pierced then price re-entered immediately — "
+                           "trap remains inside the initial window")
             return info
         info["state"] = "STALE"
         info["ok"] = False
@@ -934,8 +963,8 @@ def select_state(df, upper, lower, atr: float,
         return info
 
 
-def trendline_state(df, line, atr: float, lookback: int = 40,
-                    fresh_bars: int = 18, touch_atr: float = TOUCH_ATR,
+def trendline_state(df, line, atr: float, lookback: int = 90,
+                    fresh_bars: int = 1, touch_atr: float = TOUCH_ATR,
                     retest_atr: float = 0.60) -> Dict:
     """Condition 7 — the SINGLE-trendline lane.
 
@@ -981,7 +1010,15 @@ def trendline_state(df, line, atr: float, lookback: int = 40,
         except Exception:
             pass
         # interaction history on the line
-        i0 = max(1, n - max(6, int(lookback)))
+        try:
+            _anchor_start = min(int(p.get("index")) for p in (line.get("points") or [])
+                                if p.get("index") is not None)
+        except Exception:
+            _anchor_start = max(1, n - max(6, int(lookback)))
+        # Read every close since the defining structure began.  Limiting this
+        # to the last 40 bars forgot an old break and resurrected the same line
+        # as a brand-new TOUCH when price happened to revisit it.
+        i0 = max(1, min(_anchor_start, n - 1))
         touched = rejected = 0
         break_age = None
         for x in range(i0, n):
@@ -998,23 +1035,28 @@ def trendline_state(df, line, atr: float, lookback: int = 40,
                     if closes[x - 1] > vp and closes[x] < vx - CLOSE_BUFFER_ATR * atr:
                         break_age = n - 1 - x
         info["touches"] = touched
-        for x in range(max(1, n - 6), n):
+        rejected_age = None
+        for x in range(max(1, n - 2), n):
             vx = _price_at(line, x)
             if vx is None:
                 continue
             wick = (highs[x] - vx) if d >= 0 else (vx - lows[x])
             if 0 <= wick <= touch_atr * 1.5 * atr and abs(closes[x] - vx) > touch_atr * atr:
                 rejected += 1
+                rejected_age = n - 1 - x
         if break_age is not None and break_age <= fresh_bars:
-            info["state"] = "FRESH_BREAK"
+            info["state"] = ("RETEST_BE" if break_age == 1 and abs(d) <= retest_atr
+                             else "FRESH_BREAK")
             info["why"] = f"line closed through {break_age} bars ago"
             return info
-        if break_age is not None and abs(d) <= retest_atr:
-            info["state"] = "RETEST_BE"
-            info["why"] = ("price magnetised back to the break-even of the broken "
-                           f"line ({round(abs(d), 2)} ATR) after {break_age} bars")
+        if break_age is not None and break_age > fresh_bars:
+            info["state"] = "STALE"
+            info["ok"] = False
+            info["why"] = (f"line was already broken {break_age} bars ago; "
+                           "a later structure needs a new identity")
             return info
-        if rejected >= 1 and abs(d) <= retest_atr * 2.0:
+        if rejected >= 1 and rejected_age is not None and rejected_age <= 1 \
+                and abs(d) <= retest_atr * 2.0:
             info["state"] = "REJECTED"
             info["why"] = f"{rejected} touch-and-reject(s) on the line in the last bars"
             return info
@@ -1195,9 +1237,18 @@ def engine_stamp(md: dict, df=None, setup_code: str = "") -> dict:
         # exactly the mismatch his 10-16 audit killed. The last writer now
         # renames every label key to the shape it actually stamped.
         if slug:
+            _pin_native_only = bool(md.get("pinval_render_contract"))
             for _lk in LABEL_KEYS:
+                # PINVAL may cite its detector-owned native pattern, but the
+                # legacy HTF alias must stay empty: MTF context is prose only
+                # and must never make a native line look higher-timeframe.
+                if _pin_native_only and _lk == "render_htf_pattern":
+                    continue
                 if _lk in md:
                     md[_lk] = slug
+            if _pin_native_only:
+                md["render_htf_pattern"] = None
+                md["render_htf_tf"] = None
             md["pattern_label_fa"] = label_fa(slug)
         lns = [l for l in (dom.get("lines") or []) if isinstance(l, dict)]
         if len(lns) == 1 and df is not None:
@@ -1253,9 +1304,9 @@ def selection_for_shape(shape: dict, df, atr: float) -> Dict:
 
     Two-edge commands (wedges / triangles / channels / flags) go through
     select_state(); a single-trendline command goes through trendline_state().
-    Because his law has no veto except «پترن گذشته‌مارکت», the band's STALE is
-    the only state that returns ok=False — and a single trendline is NEVER
-    dropped here (the renderer keeps context lines; only its label changes).
+    STALE is the one veto for both a two-edge pattern and a single line.  A
+    context line that price broke more than one close ago is still past-market
+    and cannot remain on an initial-alert chart.
     """
     info: Dict = {"state": "UNKNOWN", "ok": True, "dist_atr": None,
                   "side": None, "why": ""}
@@ -1277,12 +1328,9 @@ def selection_for_shape(shape: dict, df, atr: float) -> Dict:
                                 {"slope": 0.0, "intercept": float(shape["lo"])},
                                 atr)
         info["one_line"] = len(lns) == 1
-        if info["one_line"]:
-            # A single trendline is the chart's CONTEXT line: his condition 7
-            # asks the law to NAME what price is doing with it (TOUCH /
-            # REJECTED / COMPRESSION / FRESH_BREAK / RETEST_BE), never to
-            # delete it — only a two-edge pattern price has LEFT is stale.
-            info["ok"] = True
+        # The final timing correction applies equally to single lines: a stale
+        # context line is still past-market and must not be painted as if it
+        # were actionable.
         return info
     except Exception as exc:
         info["why"] = f"selection error: {exc}"
@@ -1341,163 +1389,6 @@ def engine_structure(setup_code: str, md: dict = None) -> Dict[str, str]:
 
 
 LABEL_KEYS = ("pattern_type", "tl_pattern", "render_htf_pattern", "viva_pattern")
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# F06 — CANDIDATE-SPECIFIC PATTERN IDENTITY (handoff 2026-11-08 §1 F06)
-# ═══════════════════════════════════════════════════════════════════════════
-#
-# قانون کاربر: هر candidate باید پیش از انتشار، «هویت» پترنی که واقعاً با
-# آن ساخته شده را حمل کند. `engine_stamp` نباید «اولین پترن نزدیک به شکست»
-# را به candidate وصل کند — باید همان instance/lineage‌ای را resolve کند که
-# candidate با آن ساخته شده. اگر آن instance پیدا نشد، candidate معامله‌پذیر
-# باید fail-closed شود (نه اینکه پترن دیگری بی‌صدا جایگزین شود).
-#
-# این تابع هیچ رفتاری را عوض نمی‌کند؛ فقط کلیدهای identity را می‌نویسد و
-# یک گزارش ساخت‌یافته برمی‌گرداند.
-
-# کلیدهایی که هندوف F06 برای «هویت پترن» نام می‌برد.
-IDENTITY_KEYS = (
-    "setup_code",
-    "engine_name",
-    "engine_version",
-    "pattern_instance_id",
-    "pattern_lineage_key",
-    "selected_pattern_slug",
-    "pattern_ref",
-    "pattern_rule_fa",
-    "pattern_bias",
-    "pattern_break_side",
-    "pattern_state",
-    "pattern_state_timestamp",
-    "break_direction",
-    "bars_since_break",
-    "selected_anchor_points",
-    "upper_line_geometry",
-    "lower_line_geometry",
-    "geometry_space",
-    "fit_residual_atr",
-    "upper_touch_count",
-    "lower_touch_count",
-    "pivot_confirmation_status",
-    "reference_status",
-    "context_only",
-)
-
-
-def stamp_pattern_identity(md: dict, *, setup_code: str = "",
-                           engine_name: str = "", engine_version: str = "",
-                           shape: Optional[dict] = None,
-                           lineage_key: str = "",
-                           pattern_ref: str = "",
-                           pattern_rule_fa: str = "",
-                           pattern_bias: str = "",
-                           pattern_break_side: str = "",
-                           pattern_state: str = "",
-                           pattern_state_timestamp: str = "",
-                           break_direction: str = "",
-                           bars_since_break: Optional[int] = None,
-                           selected_anchor_points: Optional[list] = None,
-                           upper_line_geometry: Optional[dict] = None,
-                           lower_line_geometry: Optional[dict] = None,
-                           geometry_space: str = "",
-                           fit_residual_atr: Optional[float] = None,
-                           upper_touch_count: Optional[int] = None,
-                           lower_touch_count: Optional[int] = None,
-                           pivot_confirmation_status: str = "",
-                           reference_status: str = "",
-                           context_only: bool = False) -> Dict:
-    """کلیدهای هویت F06 را روی metadata می‌نویسد و گزارش برمی‌گرداند.
-
-    خروجی: `{"ok": bool, "reason_code": str, "pattern_instance_id": str}`.
-    `ok=False` یعنی «instance پیدا نشد» → caller باید fail-closed کند.
-    """
-    out: Dict = {"ok": False, "reason_code": "", "pattern_instance_id": ""}
-    try:
-        if not isinstance(md, dict):
-            out["reason_code"] = "METADATA_MISSING"
-            return out
-        sh = shape if isinstance(shape, dict) else {}
-        pid = str(sh.get("pid") or "").strip()
-        if not pid:
-            pid = str(md.get("selected_pattern_pid") or md.get("pattern_pid")
-                      or md.get("pattern_lineage_key") or "").strip()
-        lk = str(lineage_key or md.get("alert_lineage_key")
-                 or md.get("pattern_lineage_key") or "").strip()
-        if not pid and not lk:
-            out["reason_code"] = "PATTERN_INSTANCE_UNRESOLVED"
-            return out
-        instance_id = pid or lk
-        slug = str(sh.get("law_slug") or sh.get("type")
-                   or md.get("selected_pattern_slug") or md.get("pattern_type") or "")
-        if setup_code:
-            md["setup_code"] = str(setup_code).upper()
-        if engine_name:
-            md["engine_name"] = str(engine_name)
-        if engine_version:
-            md["engine_version"] = str(engine_version)
-        md["pattern_instance_id"] = instance_id
-        md["pattern_lineage_key"] = lk or instance_id
-        if slug:
-            md["selected_pattern_slug"] = str(slug).upper()
-        if pattern_ref:
-            md["pattern_ref"] = str(pattern_ref)
-        if pattern_rule_fa:
-            md["pattern_rule_fa"] = str(pattern_rule_fa)
-        if pattern_bias:
-            md["pattern_bias"] = str(pattern_bias).upper()
-        if pattern_break_side:
-            md["pattern_break_side"] = str(pattern_break_side).upper()
-        if pattern_state:
-            md["pattern_state"] = str(pattern_state).upper()
-        if pattern_state_timestamp:
-            md["pattern_state_timestamp"] = str(pattern_state_timestamp)
-        if break_direction:
-            md["break_direction"] = str(break_direction).upper()
-        if bars_since_break is not None:
-            md["bars_since_break"] = int(bars_since_break)
-        if selected_anchor_points is not None:
-            md["selected_anchor_points"] = list(selected_anchor_points or [])
-        if upper_line_geometry is not None:
-            md["upper_line_geometry"] = dict(upper_line_geometry or {})
-        if lower_line_geometry is not None:
-            md["lower_line_geometry"] = dict(lower_line_geometry or {})
-        if geometry_space:
-            md["geometry_space"] = str(geometry_space)
-        if fit_residual_atr is not None:
-            md["fit_residual_atr"] = float(fit_residual_atr)
-        if upper_touch_count is not None:
-            md["upper_touch_count"] = int(upper_touch_count)
-        if lower_touch_count is not None:
-            md["lower_touch_count"] = int(lower_touch_count)
-        # F06: these three are ALWAYS present on a candidate — an absent key
-        # would read as "unknown" downstream, which is exactly the ambiguity
-        # the audit flagged.
-        md["pivot_confirmation_status"] = str(pivot_confirmation_status or "UNKNOWN").upper()
-        md["reference_status"] = str(reference_status or "RESOLVED").upper()
-        md["context_only"] = bool(context_only)
-        out["ok"] = True
-        out["reason_code"] = "OK"
-        out["pattern_instance_id"] = instance_id
-        return out
-    except Exception:
-        out["reason_code"] = "IDENTITY_STAMP_ERROR"
-        return out
-
-
-def identity_snapshot(md: dict) -> Dict:
-    """خواندنِ (بدون نوشتن) هویت F06 یک candidate — برای manifest و audit."""
-    out: Dict = {}
-    try:
-        if not isinstance(md, dict):
-            return out
-        for k in IDENTITY_KEYS:
-            if k in md:
-                out[k] = md[k]
-    except Exception:
-        pass
-    return out
-
 
 # the label the message layer should cite: the TRADEABLE shape first, the
 # context band last (a chart with a wedge AND a range box is a WEDGE chart).
@@ -1675,3 +1566,144 @@ def bias_of(slug: str) -> str:
 def break_side_of(slug: str) -> str:
     d = PATTERN_LAW.get(str(slug or "").upper()) or {}
     return str(d.get("break") or "ANY")
+
+
+def identity_snapshot(md: dict) -> Dict:
+    """خواندنِ (بدون نوشتن) هویت F06 یک candidate — برای manifest و audit."""
+    out: Dict = {}
+    try:
+        if not isinstance(md, dict):
+            return out
+        for k in IDENTITY_KEYS:
+            if k in md:
+                out[k] = md[k]
+    except Exception:
+        pass
+    return out
+
+IDENTITY_KEYS = (
+    "setup_code",
+    "engine_name",
+    "engine_version",
+    "pattern_instance_id",
+    "pattern_lineage_key",
+    "selected_pattern_slug",
+    "pattern_ref",
+    "pattern_rule_fa",
+    "pattern_bias",
+    "pattern_break_side",
+    "pattern_state",
+    "pattern_state_timestamp",
+    "break_direction",
+    "bars_since_break",
+    "selected_anchor_points",
+    "upper_line_geometry",
+    "lower_line_geometry",
+    "geometry_space",
+    "fit_residual_atr",
+    "upper_touch_count",
+    "lower_touch_count",
+    "pivot_confirmation_status",
+    "reference_status",
+    "context_only",
+)
+
+
+def stamp_pattern_identity(md: dict, *, setup_code: str = "",
+                           engine_name: str = "", engine_version: str = "",
+                           shape: Optional[dict] = None,
+                           lineage_key: str = "",
+                           pattern_ref: str = "",
+                           pattern_rule_fa: str = "",
+                           pattern_bias: str = "",
+                           pattern_break_side: str = "",
+                           pattern_state: str = "",
+                           pattern_state_timestamp: str = "",
+                           break_direction: str = "",
+                           bars_since_break: Optional[int] = None,
+                           selected_anchor_points: Optional[list] = None,
+                           upper_line_geometry: Optional[dict] = None,
+                           lower_line_geometry: Optional[dict] = None,
+                           geometry_space: str = "",
+                           fit_residual_atr: Optional[float] = None,
+                           upper_touch_count: Optional[int] = None,
+                           lower_touch_count: Optional[int] = None,
+                           pivot_confirmation_status: str = "",
+                           reference_status: str = "",
+                           context_only: bool = False) -> Dict:
+    """کلیدهای هویت F06 را روی metadata می‌نویسد و گزارش برمی‌گرداند.
+
+    خروجی: `{"ok": bool, "reason_code": str, "pattern_instance_id": str}`.
+    `ok=False` یعنی «instance پیدا نشد» → caller باید fail-closed کند.
+    """
+    out: Dict = {"ok": False, "reason_code": "", "pattern_instance_id": ""}
+    try:
+        if not isinstance(md, dict):
+            out["reason_code"] = "METADATA_MISSING"
+            return out
+        sh = shape if isinstance(shape, dict) else {}
+        pid = str(sh.get("pid") or "").strip()
+        if not pid:
+            pid = str(md.get("selected_pattern_pid") or md.get("pattern_pid")
+                      or md.get("pattern_lineage_key") or "").strip()
+        lk = str(lineage_key or md.get("alert_lineage_key")
+                 or md.get("pattern_lineage_key") or "").strip()
+        if not pid and not lk:
+            out["reason_code"] = "PATTERN_INSTANCE_UNRESOLVED"
+            return out
+        instance_id = pid or lk
+        slug = str(sh.get("law_slug") or sh.get("type")
+                   or md.get("selected_pattern_slug") or md.get("pattern_type") or "")
+        if setup_code:
+            md["setup_code"] = str(setup_code).upper()
+        if engine_name:
+            md["engine_name"] = str(engine_name)
+        if engine_version:
+            md["engine_version"] = str(engine_version)
+        md["pattern_instance_id"] = instance_id
+        md["pattern_lineage_key"] = lk or instance_id
+        if slug:
+            md["selected_pattern_slug"] = str(slug).upper()
+        if pattern_ref:
+            md["pattern_ref"] = str(pattern_ref)
+        if pattern_rule_fa:
+            md["pattern_rule_fa"] = str(pattern_rule_fa)
+        if pattern_bias:
+            md["pattern_bias"] = str(pattern_bias).upper()
+        if pattern_break_side:
+            md["pattern_break_side"] = str(pattern_break_side).upper()
+        if pattern_state:
+            md["pattern_state"] = str(pattern_state).upper()
+        if pattern_state_timestamp:
+            md["pattern_state_timestamp"] = str(pattern_state_timestamp)
+        if break_direction:
+            md["break_direction"] = str(break_direction).upper()
+        if bars_since_break is not None:
+            md["bars_since_break"] = int(bars_since_break)
+        if selected_anchor_points is not None:
+            md["selected_anchor_points"] = list(selected_anchor_points or [])
+        if upper_line_geometry is not None:
+            md["upper_line_geometry"] = dict(upper_line_geometry or {})
+        if lower_line_geometry is not None:
+            md["lower_line_geometry"] = dict(lower_line_geometry or {})
+        if geometry_space:
+            md["geometry_space"] = str(geometry_space)
+        if fit_residual_atr is not None:
+            md["fit_residual_atr"] = float(fit_residual_atr)
+        if upper_touch_count is not None:
+            md["upper_touch_count"] = int(upper_touch_count)
+        if lower_touch_count is not None:
+            md["lower_touch_count"] = int(lower_touch_count)
+        # F06: these three are ALWAYS present on a candidate — an absent key
+        # would read as "unknown" downstream, which is exactly the ambiguity
+        # the audit flagged.
+        md["pivot_confirmation_status"] = str(pivot_confirmation_status or "UNKNOWN").upper()
+        md["reference_status"] = str(reference_status or "RESOLVED").upper()
+        md["context_only"] = bool(context_only)
+        out["ok"] = True
+        out["reason_code"] = "OK"
+        out["pattern_instance_id"] = instance_id
+        return out
+    except Exception:
+        out["reason_code"] = "IDENTITY_STAMP_ERROR"
+        return out

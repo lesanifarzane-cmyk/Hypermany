@@ -187,6 +187,18 @@ def evaluate_tohom_confirmation(
         md["tohom_last_reject"] = code
         return False, candidate, msg
 
+    # Geometry identity is upstream of TOHOM.  Lower-TF momentum can confirm
+    # an already coherent native breakout; it cannot repair a cross-timeframe
+    # or opposite-side TECHCLASSIC event.
+    if str(getattr(candidate, "setup_code", "") or "").upper() == "TECHCLASSIC":
+        try:
+            from analysis.techclassic import tc_apply_terminal_geometry_veto
+            _ok_tc, _code_tc, _why_tc = tc_apply_terminal_geometry_veto(candidate)
+            if not _ok_tc:
+                return reject(_code_tc, _why_tc)
+        except Exception as _tc_exc:
+            return reject("TC_GEOMETRY_CONTRACT_ERROR", str(_tc_exc)[:240])
+
     direction = _direction(getattr(candidate, "direction", ""))
     tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
     sub_tf = sub_tf or tohom_frame_tf(candidate)
@@ -224,19 +236,20 @@ def evaluate_tohom_confirmation(
     # The caller hands CLOSED sub-candles (main drops the forming row of a
     # fresh, uncached fetch — audit TH3); nothing stamped after `now` counts.
     closed = frame[frame["timestamp"] <= _now_n]
-    # information boundary: sub-candles after the alert was minted; without
-    # a creation stamp (legacy callers) the forming trigger candle is the window.
-    _start = _open_n
-    try:
-        _ca = None if _explicit_open else getattr(candidate, "created_at", None)
-        if _ca:
-            _cat = pd.Timestamp(str(_ca))
-            if _cat.tzinfo is not None:
-                _cat = _cat.tz_convert("UTC").tz_localize(None)
-            _start = _cat
-    except Exception:
-        pass
-    closed = closed[closed["timestamp"] >= _start]
+    # Shared information boundary: a sub-candle is eligible only if it starts
+    # strictly after the immutable detector/alert boundary. Explicit trigger
+    # opens remain an intentional replay window supplied by the caller.
+    if _explicit_open:
+        closed = closed[closed["timestamp"] >= _open_n]
+    else:
+        from analysis.temporal_boundary import (closed_after_detection,
+                                                post_detection_boundary)
+        if post_detection_boundary(candidate) is None:
+            # Compatibility for detector-internal/legacy callers that have no
+            # candidate clock at all: their explicit scope is this trigger bar.
+            closed = closed[closed["timestamp"] >= _open_n]
+        else:
+            closed = closed_after_detection(candidate, closed)
     if len(closed):
         _last_bar = str(closed["timestamp"].iloc[-1])[:19]
         if md.get("tohom_last_sub_bar") == _last_bar:

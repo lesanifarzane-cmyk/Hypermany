@@ -30,15 +30,23 @@ MAIN = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
 
 
 # ── the logo: bigger, sharper, beside the full brand line ──────────────────
-def test_the_spot_canvas_prints_at_the_setups_resolution():
-    assert "dpi=240" in SPOT          # was 180 while setups printed 240
+def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
+    # Superseding production evidence: 240 DPI peaked near 703 MB RSS in an
+    # otherwise ~98 MB process; Railway allows 1 GB and the live baseline was
+    # ~455 MB. Both renderers now share the 144-DPI hard ceiling (2304×1296 for
+    # Spot), preserving high-resolution text without a transient OOM kill.
+    from analysis.render_contract import SAFE_RENDER_DPI_MAX
+    assert SAFE_RENDER_DPI_MAX == 144
+    assert 'dpi=chart_render_dpi("SPOT_CHART_DPI")' in SPOT
+    assert 'dpi=chart_render_dpi("CHART_DPI")' in MSG
+    assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
 def test_the_mark_is_resampled_and_the_brand_sits_beside_it():
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
-    assert SPOT.count("interpolation=\"lanczos\"") >= 2  # watermark + top logo are the two rendered image assets
+    assert SPOT.count("interpolation=\"lanczos\"") >= 3
     assert "_logo_img()" in SPOT                       # the 4× asset loader
-    assert "_lh30 = 0.072" in SPOT                    # current production logo height
+    assert "_lh30 = 0.062" in SPOT                    # bigger than the old 0.055
 
 
 def test_the_credit_cannot_land_on_the_price_axis():
@@ -83,9 +91,11 @@ def test_price_ticks_are_round_on_a_log_axis():
     assert len(t2) >= 6 and d2 == 0 and 400.0 in t2
 
 
-# ── the pattern must sit on its pivots ─────────────────────────────────────
-def test_a_solid_edge_always_spans_first_pivot_to_last_touch():
-    assert "_span_end = min(n - 1, max(_last_t, _first_i + 1))" in SPOT
+# ── the pattern must sit on its pivots and project honestly ────────────────
+def test_a_solid_edge_spans_pivots_and_remains_solid_through_live_plus_six():
+    assert "_solid_boundary = projection_solid_end(float(n - 1), _projection_terminal)" in SPOT
+    assert "max(float(_last_t), float(_first_i + 1), _solid_boundary)" in SPOT
+    assert "if _projection_terminal > _span_end" in SPOT
     # the old collapse-to-one-bar form is gone
     assert "max(_last_t, int(getattr(ln, \"first_index\", x_from)))" not in SPOT
 
@@ -159,7 +169,7 @@ def test_hourly_cap_behaves():
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────
 def test_the_credit_stays_inside_the_frame():
     """His 10-20: «گوشه سمت راست بالا اسم و برند و لوگو من از کادر خارج شده»."""
-    assert "_right30 = 0.9328" in SPOT
+    assert "_right30 = 0.982" in SPOT
     assert "_lx30 = _right30 - _lw30" in SPOT
     assert "0.990 - _lw30" not in SPOT          # the clipped placement is gone
 
@@ -179,5 +189,7 @@ def test_the_panel_leaves_a_column_for_the_trade_box():
 
 def test_the_unique_id_is_drawn_and_sits_clear_of_the_time_axis():
     assert 'f"ID  {uid}"' in SPOT
-    assert 'fig.text(0.020, 0.032, f"ID  {uid}"' in SPOT
+    # 2026-10-28 user law: footer/UID move slightly lower so they remain
+    # separated from the time-axis labels.
+    assert 'fig.text(0.020, 0.026, f"ID  {uid}"' in SPOT
     assert 'uid=str((candidate.metadata or {}).get("public_code")' in MSG

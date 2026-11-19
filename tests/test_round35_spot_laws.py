@@ -5,20 +5,24 @@ import os
 REPO = __import__("os").path.dirname(__import__("os").path.dirname(__import__("os").path.abspath(__file__)))  # R62: CI-portable (was a hard-coded sandbox path → 20 red tests on GitHub)
 
 
-# ── 1. the shared code path: spot charts ARE generate_chart ───────────────
+# ── 1. spot uses the same immutable stage-artifact path ───────────────────
 def test_spot_publishers_use_the_shared_renderer():
-    src = open(f"{REPO}/main.py", encoding="utf-8").read()
-    # both the confirmed publisher and the ladder render via generate_chart
-    assert src.count("generate_chart(frame, cand") >= 2
-    # ⇒ Tehran clocks, 50-bar line law, render identity, numeric pills,
-    #   ledger, smart-zoom recent floor all apply to spot automatically.
+    main_src = open(f"{REPO}/main.py", encoding="utf-8").read()
+    msg_src = open(f"{REPO}/bot/messages_v7.py", encoding="utf-8").read()
+    assert main_src.count("_stage_chart(") >= 4
+    assert "send_spot_alert" in main_src and "send_spot_hit" in main_src
+    assert "def send_spot_alert" in msg_src and "def send_spot_hit" in msg_src
+    assert "_post_stage_chart_then_text(" in msg_src
+    # Destinations consume one stage artifact/file identity; main.py never
+    # performs an ad-hoc per-destination render.
+    assert "generate_chart(frame, cand" not in main_src
 
 
 def test_spot_chart_gets_the_cryptocave_clean_pass():
     src = open(f"{REPO}/bot/messages_v7.py", encoding="utf-8").read()
     assert '_spot_clean35 = str((candidate.metadata or {}).get("market") or "").upper() == "SPOT"' in src
     assert "if not _clean_zone_view and not _spot_clean35:" in src
-    assert "if _spot_clean35 or not _setup_zones_allowed:\n            _rz = []" in src
+    assert "if _spot_clean35:\n            _rz = []" in src
 
 
 # ── 2. the lane is no longer strangled by the daily budget ────────────────

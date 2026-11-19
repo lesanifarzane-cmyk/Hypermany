@@ -132,15 +132,15 @@ class ViewPlanTests(unittest.TestCase):
             cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 6), frame=frame)
         self.assertEqual(view, "1h")
 
-    def test_very_old_tool_steps_all_the_way_to_4h(self):
+    def test_very_old_tool_still_steps_exactly_once_to_1h(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
         frame = self._frame_after_entry(_NOW_REF, bars=900, price=101.0)
         view, escaped, note = _lifecycle_view_plan(
             cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 901), frame=frame)
-        self.assertEqual(view, "4h")
+        self.assertEqual(view, "1h")
         self.assertGreaterEqual(escaped, 1)
-        self.assertIn("۴ ساعته", note)
+        self.assertIn("۱ ساعته", note)
 
     def test_1d_tool_has_nowhere_to_step(self):
         cand = _candidate(tf="1d", anchor_min_ago=0.0, entry_min_ago=0.0)
@@ -246,7 +246,7 @@ class LifecycleFrameFallbackTests(unittest.TestCase):
         self.assertEqual(cand.metadata["chart_view_note"], "")
         self.assertEqual(cand.metadata["chart_tf_scale"], 1.0)
 
-    def test_confirmed_chart_renders_on_the_stepped_up_frame(self):
+    def test_stage_opt_in_steps_up_and_default_remains_native(self):
         from bot.messages_v7 import generate_chart, _lifecycle_chart_frame
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata.update({
@@ -261,13 +261,21 @@ class LifecycleFrameFallbackTests(unittest.TestCase):
         hourly = _frame(150, "1h")
         with patch("data.fetcher.get_klines",
                    side_effect=lambda _s, tf, *_a, **_k: hourly if tf == "1h" else narrow):
-            frame = _lifecycle_chart_frame(cand, [], now=_NOW_REF + pd.Timedelta(minutes=15 * 56))
-            image = generate_chart(frame, cand, confirmed=True)
+            native = _lifecycle_chart_frame(
+                cand, [], now=_NOW_REF + pd.Timedelta(minutes=15 * 56))
+            self.assertIs(native, narrow)
+            self.assertEqual(cand.metadata["chart_view_tf"], "15m")
+            final = _lifecycle_chart_frame(
+                cand, [], now=_NOW_REF + pd.Timedelta(minutes=15 * 56),
+                allow_higher_tf=True)
+            image = generate_chart(final, cand, confirmed=True)
+        self.assertIs(final, hourly)
         self.assertEqual(cand.metadata["chart_view_tf"], "1h")
         self.assertEqual(cand.metadata["chart_tf_scale"], 0.25)
         self.assertTrue(cand.metadata["chart_view_note"])
         self.assertIsNotNone(image)
         self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+
 
 
 if __name__ == "__main__":

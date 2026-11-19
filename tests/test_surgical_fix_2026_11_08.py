@@ -938,11 +938,13 @@ def test_deep_scan_burst_uses_new_publishes_not_raw_detector_hits():
 
 
 
-def test_spot_off_frame_anchor_fix_preserves_existing_pivot_markers():
-    """Fix line origins without restyling the previously approved chart."""
+def test_spot_off_frame_anchor_fix_keeps_lines_without_pivot_markers_or_refit():
+    """Off-frame detector equations remain usable; SPOT paints no circles and
+    never fits legacy points on the display window."""
     with open(os.path.join(ROOT, "analysis", "spot_pattern_engine.py"),
               encoding="utf-8") as handle:
         source = handle.read()
     assert "if 0 <= _x0f73 < n:" in source
-    assert "for px, py in zip(x_pts, y_pts):" in source
-    assert "facecolor='#FDF49F'" in source
+    assert "for px, py in zip(x_pts, y_pts):" not in source
+    assert ".scatter(" not in source
+    assert "np.polyfit(x_pts" not in source

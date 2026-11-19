@@ -69,7 +69,10 @@ def test_candidate_from_row_legacy_row_falls_back_clean():
     row["entry_zone_bottom"] = 0
     row["entry_zone_top"] = 0
     cand = W._candidate_from_row(row)
-    assert cand.metadata["target_ladder"]["targets"] == [0.0739, 0.0746]
+    targets = cand.metadata["target_ladder"]["targets"]
+    assert all(abs(a - b) < 1e-12 for a, b in zip(
+        targets, [0.0736, 0.0741, 0.0746]))
+    assert cand.metadata["target_ladder"]["weights"] == [60.0, 20.0, 20.0]
     assert abs(cand.entry_zone_bottom - 0.0731 * 0.999) < 1e-12
 
 
@@ -161,6 +164,12 @@ def test_every_other_setup_passes_htf_context():
     assert 'enrich_render(candidate, trigger_df,\n                              htf_df=bundle.get("4h") or bundle.get("1h"))' in tl
     # v7 common lane (TECHCLASSIC + core setups)
     assert "enrich_render(_cand, trigger_df, htf_df=context_df)" in v7
-    # pin family lane (PINVAL — the merged PINWALL LEGACY)
-    pin = tl.split("def detect_pinbar_zone")[1].split("def _pinwall_quality_score")[0]
-    assert "enrich_render" in pin and 'htf_df=bundle.get("4h") or bundle.get("1h")' in pin
+    # PINVAL may inspect HTF context, but its final chart contract explicitly
+    # clears HTF geometry and keeps only detector-owned native pivots.
+    pin = tl.split("def detect_pinbar_zone")[1]
+    assert "enrich_render(best, _pdf, htf_df=_phtf)" in pin
+    assert "pinval_apply_render_contract" in pin
+    pin_contract = open(os.path.join(REPO, "analysis", "pinval.py"),
+                        encoding="utf-8").read()
+    assert 'md["htf_zones"] = []' in pin_contract
+    assert 'md["render_htf_pattern"] = None' in pin_contract

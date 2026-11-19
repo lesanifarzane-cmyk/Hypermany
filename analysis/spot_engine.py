@@ -57,7 +57,8 @@ SPOT_SETUP_CODE = "SPOTBREAK"
 # cannot promise a one-hour move. Bigger candle → bigger honest path.
 MIN_PATH_PCT_BY_TF = {"4h": 6.0, "8h": 8.0, "12h": 10.0,
                       "1d": 14.0, "3d": 20.0, "1w": 28.0}
-SPOT_WEIGHTS = (40.0, 30.0, 30.0)
+# Same canonical contract as futures: three equal price steps, 60/20/20 exits.
+SPOT_WEIGHTS = (60.0, 20.0, 20.0)
 
 # his stop law for spot (09-22): «استاپ هم ۱۰ درصد خوبه» — the structural stop
 # never stretches beyond 10% even on the daily/3-day tape
@@ -72,6 +73,21 @@ def _atr(df: pd.DataFrame, k: int = 14) -> float:
         return float((df["high"] - df["low"]).tail(k).mean() or 0.0)
     except Exception:
         return 0.0
+
+
+def _spot_principal_patterns(df: pd.DataFrame, tf: str) -> list:
+    """One complete structure from Spot's dedicated engine, or nothing.
+
+    Generic setup-pattern detection is intentionally not a fallback: flattening
+    a complete wedge/channel/triangle into an unrelated single trendline is the
+    production regression this boundary prevents.
+    """
+    try:
+        from analysis.spot_adapter import detect_spot_patterns
+        return detect_spot_patterns(df, str(tf or "").lower())
+    except Exception as exc:
+        print(f"Spot principal geometry skipped {str(tf).upper()}: {exc}")
+        return []
 
 
 def _minor_swing_low(df: pd.DataFrame, lookback: int = 12) -> float:
@@ -152,10 +168,9 @@ def spot_risk_levels(close: float, upper: float, lower_vals: list,
     −10%» number (DOGE 0.08905). The 10% ceiling law is unchanged; the stop
     just stops being gratuitously far.
 
-    TARGETS — rungs anchor on REAL resistance overhead (swing highs of the
-    last 120 bars inside 1.15×path); ATR floors keep TP1 honest when the
-    tape above is virgin air; the raw 0.2/0.6/1.0 fractions are only the
-    fallback. Output is always monotone tp1 < tp2 < tp3.
+    TARGETS — the final path may still anchor on real resistance overhead,
+    but entry→final is always divided into three exactly equal price steps.
+    This keeps the chart, execution and every message on one TP contract.
 
       close      entry (the confirming close)
       upper      the broken upper edge
@@ -178,20 +193,19 @@ def spot_risk_levels(close: float, upper: float, lower_vals: list,
                       if close * 1.002 < float(v) <= close + 1.15 * path})
     except Exception:
         _hs = []
-    # r57: virgin air (no real resistance inside the window) → TP1 scales
-    # WITH THE TIMEFRAME'S path — never a one-sun first pill on a 3d break
-    tp1 = min(_hs) if _hs else close + max(0.8 * atr, 0.35 * path)
-    # r57: the «یک‌سُن» TP1 came from the TF-flat path floors (3d was 6% →
-    # 0.45×path = 2.7%). With MIN_PATH_PCT_BY_TF now proportional to the TF,
-    # the resistance anchor AND the 45%-of-path bound both scale honestly.
-    tp1 = min(max(tp1, close + 0.6 * atr), close + 0.45 * path)
-    tp1 = max(tp1, close * 1.005)
-    above = [r for r in _hs if r > tp1 * 1.005]
-    tp3 = max(above) if above else close + path
-    tp3 = min(max(tp3, tp1 + 0.8 * atr, close + 0.55 * path), close + 1.10 * path)
-    mids = [r for r in above if r < tp3 * 0.995]
-    tp2 = min(mids) if mids else 0.5 * (tp1 + tp3)
-    tp2 = min(max(tp2, tp1 + 0.15 * atr), tp3 - 0.01 * path)
+    # A real overhead resistance may define the final destination, but may not
+    # distort the three-step ladder.  ATR/path floors keep the first equal
+    # segment meaningful on long timeframes; the final remains within the
+    # measured-move ceiling.
+    raw_final = max(_hs) if _hs else close + path
+    cap_final = close + 1.10 * path
+    floor_final = close + max(1.8 * atr, 0.55 * path, 0.015 * close)
+    tp3 = min(max(raw_final, floor_final), cap_final)
+    if tp3 <= close:
+        tp3 = close + max(path, 1.8 * atr, 0.015 * close)
+    step = (tp3 - close) / 3.0
+    tp1 = close + step
+    tp2 = close + 2.0 * step
     return {"sl": float(sl), "targets": [float(tp1), float(tp2), float(tp3)]}
 
 
@@ -203,7 +217,9 @@ def _structural_weight(pat: dict) -> float:
     try:
         x0 = min(float(l.get("x0", 0)) for l in (pat.get("lines") or []))
         x1 = max(float(l.get("x1", 0)) for l in (pat.get("lines") or []))
-        touches = sum(len(l.get("points") or []) for l in (pat.get("lines") or []))
+        touches = sum(max(len(l.get("points") or []),
+                          int(l.get("touch_count") or 0))
+                      for l in (pat.get("lines") or []))
         span = max(1.0, x1 - x0)
         return span * max(1.0, float(touches))
     except Exception:
@@ -302,8 +318,10 @@ def confirm_frame_break(d: pd.DataFrame, cf: Optional[pd.DataFrame], pat: dict,
         edge_prev = edge
         if x_prev is not None:
             try:
+                _wanted = (("HIGH", "UPPER", "") if direction == "LONG"
+                           else ("LOW", "LOWER", ""))
                 vals = [float(_ly(_l, x_prev)) for _l in lines
-                        if str(_l.get("side") or "").upper() in ("HIGH", "UPPER", "")]
+                        if str(_l.get("side") or "").upper() in _wanted]
                 if vals:
                     edge_prev = max(vals) if direction == "LONG" else min(vals)
             except Exception:
@@ -427,7 +445,6 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
     Returns plain dicts (the caller turns them into SignalCandidate rows), each
     already past the «first valid close above the shape» law.
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     out: List[dict] = []
     if not frames:
@@ -452,7 +469,7 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                 continue
             close = float(d["close"].iloc[-1])
             n = len(d) - 1
-            pats = detect_patterns(d, "LONG", log_axis=True)
+            pats = _spot_principal_patterns(d, tf)
             for pat in pats:
                 if pat.get("child"):
                     continue
@@ -748,7 +765,6 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     here. Fail-closed: the engine may only ADD a confirmation the close law
     would grant later, never invent one.
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     from analysis.tohom import evaluate_tohom_confirmation
     out: List[dict] = []
@@ -779,7 +795,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     # SNAPSHOT LAW: a shape stored by the ladder is judged AS DETECTED — the
     # live detector may pick different pivots on a shifted window, and a spot
     # chain's fate must belong to the drawing it was born with.
-    pats = [shape] if shape else detect_patterns(d, "LONG", log_axis=True)
+    pats = [shape] if shape else _spot_principal_patterns(d, want_tf)
     if not pats:
         return out
     n_pat = len(d) - 1
@@ -807,7 +823,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
             "label": state_label(_kind, "UP"),
             "rule_fa": pattern_info(_kind)["rule_fa"],
             "entry": c_sub, "sl": c_sub * 0.98,
-            "targets": [c_sub * 1.05, c_sub * 1.10],
+            "targets": [c_sub * 1.05, c_sub * 1.10, c_sub * 1.15],
             "weights": list(SPOT_WEIGHTS), "path_pct": round(_path / c_sub * 100.0, 3),
             "broken_level": float(upper), "pattern_commands": [pat],
             "atr": float(atr), "mtf_fa": _mtf_bias_fa(frames),
@@ -874,7 +890,6 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     sub-close as entry. The pattern-TF close still confirms as before; this lane
     only makes it EARLY — it can never invent a break the tape did not print.
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     out: List[dict] = []
     sub_tf = spot_confirm_tf(want_tf)
@@ -906,7 +921,7 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
             return out
     except Exception:
         pass
-    pats = [shape] if shape else detect_patterns(d, "LONG", log_axis=True)
+    pats = [shape] if shape else _spot_principal_patterns(d, want_tf)
     if not pats:
         return out
     n_pat = len(d) - 1
@@ -1032,8 +1047,13 @@ def build_spot_candidate(item: dict):
     # and rebuild the ladder from the default path when none survives.
     targets = [t for t in targets if entry > 0 and t > entry]
     if not targets:
-        targets = [entry * 1.05, entry * 1.10]
-    weights = [float(x) for x in (item.get("weights") or SPOT_WEIGHTS)]
+        targets = [entry * 1.05, entry * 1.10, entry * 1.15]
+    # One canonical ladder even for legacy/direct-call items: preserve their
+    # final destination, re-express the route as three equal price segments.
+    final_target = max(targets)
+    step = (final_target - entry) / 3.0
+    targets = [entry + step, entry + 2.0 * step, final_target]
+    weights = list(SPOT_WEIGHTS)
     # ── R99q15 ONE-ID LAW (his 10-16, verbatim: «دیگه آپدیت‌ها بدون چارت فقط
     # متن شماره‌گذاری میشن به آخرین چارت اون شناسه یکتا .. و چارت چهارم همراه
     # پیام تایید ورود به پوزیشن میاد»). The confirmation is CHART #4 of the same
@@ -1077,8 +1097,9 @@ def build_spot_candidate(item: dict):
         "mtf_fa": list(item.get("mtf_fa") or []),
     }
     cand = SignalCandidate(
-        signal_id=f"viva-spot-{str(item.get('symbol') or '').upper()}-{tf}-"
-                  f"{str(item.get('break_bar_ts') or '')[:13].replace(' ', 'T')}",
+        # One public identifier owns alert → confirmation → TP artifacts.
+        # The old timestamp id split chart #4 away from the s1…s3/h1…h3 chain.
+        signal_id=str(meta["public_code"]),
         symbol=str(item.get("symbol") or "").upper(),
         style=_SPOT_STYLE_BY_TF.get(tf, "SWING"),
         setup_code=SPOT_SETUP_CODE,
@@ -1115,7 +1136,6 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
     Same bullish filters, same risk engine, same freshness rule (the confirm
     frame's newest closed bar is the one that just printed).
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info, state_label
     out: List[dict] = []
     if not frames:
@@ -1149,7 +1169,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
             atr = _atr(d)
             if atr <= 0:
                 continue
-            pats = detect_patterns(d, "LONG", log_axis=True)
+            pats = _spot_principal_patterns(d, tf)
             for pat in pats:
                 if pat.get("child") or not pat.get("lines"):
                     continue
@@ -1265,8 +1285,8 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     RETEST      price is back AT the edge it (or the story) broke — his 10-17
                 conditions 3/4: «ریتست روی ضلع بالای پترن» / «پولبک به محل
                 شکست» — the break-even pullback, a first-class entry
-    NEAR_BREAK  close within 0.30·ATR of an edge — the break is imminent
-    TOUCH       wick reached an edge (≤0.25·ATR) while the close stayed >0.30·ATR inside
+    NEAR_BREAK  close within 0.60·ATR of an edge — a calibrated pre-break approach
+    TOUCH       wick reached an edge (≤0.25·ATR) while the close stayed >0.60·ATR inside
     """
     if atr <= 0:
         return None
@@ -1279,12 +1299,20 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     l = float(d["low"].iloc[-1])
     eps_break = 0.10 * atr
     eps_wick = 0.25 * atr
-    near = 0.30 * atr
-    # 1) valid break UP or DOWN — his «هشدار شکست هر دو جهت»
-    if upper is not None and c > upper + eps_break and (c - o) >= 0.20 * atr:
+    near = 0.60 * atr
+    # 1) valid break UP or DOWN — strictly the FIRST closed candle beyond the
+    # projected edge. Subsequent closes belong to lifecycle/retest updates and
+    # must not remint another BREAK alert (the old bearish-repeat bug).
+    prev_upper, prev_lower = _edges_at(pat, max(0, n - 1))
+    prev_close = float(d["close"].iloc[-2]) if len(d) >= 2 else c
+    first_up = prev_upper is None or prev_close <= prev_upper + eps_break
+    first_down = prev_lower is None or prev_close >= prev_lower - eps_break
+    if (upper is not None and first_up and c > upper + eps_break
+            and (c - o) >= 0.20 * atr):
         return {"stage": "BREAK_UP", "side": "HIGH", "edge": float(upper),
                 "gap": float(c - upper)}
-    if lower is not None and c < lower - eps_break and (o - c) >= 0.25 * atr:
+    if (lower is not None and first_down and c < lower - eps_break
+            and (o - c) >= 0.25 * atr):
         return {"stage": "BREAK_DOWN", "side": "LOW", "edge": float(lower),
                 "gap": float(lower - c)}
     # 1b) R99q22 RETEST (his conditions 3/4): the pattern's own selection law
@@ -1350,13 +1378,34 @@ def _structural_high_above(d: pd.DataFrame, close: float,
         return None
 
 
+def _structural_low_below(d: pd.DataFrame, close: float,
+                          lookback: int = 90,
+                          floor_idx: int = 0) -> Optional[float]:
+    """Mirror target for a bearish Spot warning: nearest major swing below."""
+    try:
+        lows = d["low"].astype(float).to_numpy()
+        n = len(lows)
+        try:
+            floor = max(0, int(floor_idx or 0))
+        except Exception:
+            floor = 0
+        start = max(3, n - lookback, floor)
+        for i in range(n - 3, start - 1, -1):
+            if (lows[i] <= lows[i - 1] and lows[i] <= lows[i + 1]
+                    and lows[i] <= lows[i - 2] and lows[i] <= lows[i + 2]
+                    and float(lows[i]) < close * 0.99):
+                return float(lows[i])
+        return None
+    except Exception:
+        return None
+
+
 def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]:
     """Pre-confirmation ladder items for one symbol across 4h/8h/12h/1d/3d/1w.
 
     Returns plain dicts (stage TOUCH / NEAR_BREAK / BREAK_DOWN); publication
     gating lives in the caller (spot_alert_check → send → spot_alert_commit).
     """
-    from analysis.render_kit import detect_patterns
     from analysis.patterns import pattern_info
     out: List[dict] = []
     if not frames:
@@ -1376,7 +1425,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                 continue
             n = len(d) - 1
             close = float(d["close"].iloc[-1])
-            for pat in detect_patterns(d, "LONG", log_axis=True):
+            for pat in _spot_principal_patterns(d, tf):
                 if pat.get("child"):
                     continue                  # half a shape is not a shape
                 _lns = list(pat.get("lines") or [])
@@ -1410,9 +1459,15 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     _px0 = min(int(ln.get("x0", 0)) for ln in _lns)
                 except Exception:
                     _px0 = 0
-                box_top = _structural_high_above(d, close, floor_idx=max(0, _px0 - 14))
-                if box_top:
-                    box_top = box_top * 1.01  # «کمی بالاترش»
+                _floor = max(0, _px0 - 14)
+                if str(hit.get("side") or "").upper() == "LOW":
+                    box_target = _structural_low_below(d, close, floor_idx=_floor)
+                    if box_target:
+                        box_target = box_target * 0.99  # کمی پایین‌تر از کف ساختاری
+                else:
+                    box_target = _structural_high_above(d, close, floor_idx=_floor)
+                    if box_target:
+                        box_target = box_target * 1.01  # «کمی بالاترش»
                 try:
                     _v20 = float(d["volume"].tail(20).mean() or 0.0)
                     vol_ratio = (float(d["volume"].iloc[-1]) / _v20) if _v20 > 0 else 0.0
@@ -1433,7 +1488,10 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     "distance_pct": round((float(hit["edge"]) - close)
                                           / close * 100.0, 3),
                     "atr": float(atr), "vol_ratio": round(vol_ratio, 2),
-                    "box_top": float(box_top) if box_top else 0.0,
+                    "box_target": float(box_target) if box_target else 0.0,
+                    # Compatibility keys for old senders/read-only history.
+                    "box_top": (float(box_target) if box_target and box_target > close else 0.0),
+                    "box_bottom": (float(box_target) if box_target and box_target < close else 0.0),
                     "pattern_commands": [pat], "sig": sig,
                     "spot_pattern_id": _spot_pid,
                     "bar_ts": str(d["timestamp"].iloc[-1]),
@@ -1732,12 +1790,20 @@ def build_spot_alert_candidate(item: dict):
     close = float(item.get("close") or 0.0)
     edge = float(item.get("edge") or 0.0)
     atr = float(item.get("atr") or 0.0)
-    top = float(item.get("box_top") or 0.0)
+    target = float(item.get("box_target") or item.get("box_top")
+                   or item.get("box_bottom") or 0.0)
+    bearish = stage == "BREAK_DOWN" or str(item.get("side") or "").upper() == "LOW"
+    # Trade permission is always LONG; bearish WATCH cards use SHORT only as
+    # non-trade display semantics for protection/exit guidance.
+    trade_direction="LONG"
     kind = str(item.get("pattern") or "")
     meta = {
         "market": "SPOT", "engine": "SPOT", "log_scale": True,
+        "spot_trade_direction": trade_direction,
         "spot_measured_box": True,
-        "spot_box_top": top if top > close else 0.0,
+        "spot_box_target": target,
+        "spot_box_top": target if target > close else 0.0,
+        "spot_box_bottom": target if 0 < target < close else 0.0,
         "spot_alert_stage": stage,
         "spot_alert_side": str(item.get("side") or ""),
         "atr": atr, "pattern_type": kind,
@@ -1772,33 +1838,8 @@ def build_spot_alert_candidate(item: dict):
                 meta["law_slug"] = _slug24
                 meta["pattern_ref"] = _rfa24(_slug24)
                 meta["pattern_label_fa"] = _lfa24(_slug24)
-                # ── F06 (handoff 2026-11-08): candidate-specific pattern
-                # identity. The instance/lineage this alert is ABOUT must be
-                # stamped on the candidate itself — `engine_stamp` must never
-                # resolve a DIFFERENT pattern just because it is nearer the
-                # break. The SPOT alert's lineage is its own pattern id.
-                _pid24 = str(_first24.get("pid") or "")
-                if _pid24:
-                    meta["pattern_instance_id"] = _pid24
-                    meta["pattern_lineage_key"] = _pid24
-                    meta["selected_pattern_slug"] = _slug24
     except Exception as _e24s:
         print(f"spot law stamp warning: {_e24s}")
-    # ── Phase 1 (handoff §9 مرحله ۱): structured decision trace — the SPOT
-    # candidate is CREATED here; its geometry is validated by the caller.
-    try:
-        from analysis.decision_trace import trace_candidate as _dt_c
-        _dt_c(None, "candidate_created", decision="ACCEPT",
-              reason_code="SPOT_ALERT_STAGE:" + stage,
-              gate_name="spot_alert_builder",
-              setup_code=SPOT_SETUP_CODE,
-              symbol=str(item.get("symbol") or ""),
-              trigger_tf=tf,
-              pattern_instance_id=str(meta.get("pattern_instance_id") or ""),
-              input_values={"stage": stage, "pattern": kind,
-                            "has_geometry": bool(item.get("pattern_commands"))})
-    except Exception:
-        pass
     return SignalCandidate(
         signal_id=(f"viva-spotalert-{str(item.get('symbol') or '').upper()}-"
                    f"{tf}-{stage}-{str(item.get('bar_ts') or '')[:13].replace(' ', 'T')}"),
@@ -1807,11 +1848,17 @@ def build_spot_alert_candidate(item: dict):
         setup_code=SPOT_SETUP_CODE,
         setup_name=f"Spot {item.get('pattern_fa') or ''}".strip(),
         strategy_fa=str(item.get("rule_fa") or ""),
-        direction="LONG", score=0, status="WATCH",
+        # SHORT here is presentation semantics on a render-only WATCH card.
+        # spot_trade_direction remains LONG and no trade signal is emitted.
+        # A public WATCH is a qualified publication object, not an unscored
+        # bookkeeping row.  The global boundary rejects anything below 8.
+        direction=("SHORT" if bearish else "LONG"), score=8, status="WATCH",
         entry_zone_bottom=min(close, edge) - 0.25 * atr,
         entry_zone_top=max(close, edge) + 0.25 * atr,
-        planned_entry=close, sl=close * (1.0 - 0.12), tp1=0.0, tp2=0.0,
-        rr_tp1=0.0, rr_tp2=0.0, bias="BULL",
+        planned_entry=close,
+        sl=close * (1.0 + 0.12 if bearish else 1.0 - 0.12),
+        tp1=0.0, tp2=0.0,
+        rr_tp1=0.0, rr_tp2=0.0, bias=("BEAR" if bearish else "BULL"),
         trigger_timeframe=tf, mandatory_gates={},
         created_at=str(item.get("detected_at") or ""), confirmed_at="",
         metadata=meta,
@@ -1860,9 +1907,12 @@ def spot_position_open(candidate, targets, confirm_mid: int = 0) -> dict:
         _stop = float(getattr(candidate, "sl", 0)
                       or getattr(candidate, "stop_loss", 0)
                       or md.get("stop_loss") or md.get("spot_stop") or 0.0)
-        _tg = [float(x) for x in (targets or []) if float(x) > 0]
+        _tg = [float(x) for x in (targets or []) if float(x) > _entry]
         if _entry <= 0 or not _tg:
             return {}
+        _final = max(_tg)
+        _step = (_final - _entry) / 3.0
+        _tg = [_entry + _step, _entry + 2.0 * _step, _final]
         from database.bot_kv import get_json, set_json
         store = dict(get_json(SPOT_POSITIONS_KEY, {}) or {})
         import time as _t
@@ -1870,11 +1920,15 @@ def spot_position_open(candidate, targets, confirm_mid: int = 0) -> dict:
             "code": code, "symbol": str(getattr(candidate, "symbol", "") or ""),
             "tf": str(getattr(candidate, "trigger_timeframe", "") or "").lower(),
             "entry": _entry, "stop": _stop, "targets": _tg[:3],
+            "weights": list(SPOT_WEIGHTS),
             "hits": [], "opened": _t.time(), "confirm": int(confirm_mid or 0),
             "alert": int(md.get("spot_alert_mid") or 0),
             "pattern": str(md.get("pattern_type") or ""),
             "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
             "render_patterns": list(md.get("render_patterns") or []),
+            "render_zones": list(md.get("render_zones") or []),
+            "tool_entry_ts": str(md.get("tool_entry_ts") or
+                                 getattr(candidate, "confirmed_at", "") or ""),
         }
         set_json(SPOT_POSITIONS_KEY, store)
         return store[code]
@@ -1969,10 +2023,17 @@ def spot_hit_candidate(pos: dict):
         md = {"market": "SPOT", "engine": "SPOT", "log_scale": True,
               "spot_measured_box": True, "public_code": str(pos.get("code") or ""),
               "pattern_type": str(pos.get("pattern") or ""),
-              "render_patterns": list(pos.get("render_patterns") or [])}
+              "render_patterns": list(pos.get("render_patterns") or []),
+              "render_zones": list(pos.get("render_zones") or []),
+              "tool_entry_ts": str(pos.get("tool_entry_ts") or "")}
         _entry = float(pos.get("entry") or 0.0)
         _tg = [float(x) for x in (pos.get("targets") or []) if float(x) > 0]
         _sl = float(pos.get("stop") or 0.0) or _entry * 0.9
+        md["target_ladder"] = {
+            "targets": _tg[:3],
+            "weights": list(SPOT_WEIGHTS),
+            "hit_index": len(list(pos.get("hits") or [])),
+        }
         from datetime import datetime, timezone
         _now = datetime.now(timezone.utc).isoformat()
         _rr = lambda _t: (((_t - _entry) / (_entry - _sl)) if _entry > _sl > 0 else 0.0)
@@ -1984,9 +2045,9 @@ def spot_hit_candidate(pos: dict):
             score=10.0, status="CONFIRMED",
             entry_zone_bottom=_entry, entry_zone_top=_entry, planned_entry=_entry,
             sl=_sl, tp1=(_tg[0] if _tg else _entry * 1.05),
-            tp2=(_tg[1] if len(_tg) > 1 else _entry * 1.10),
+            tp2=(_tg[-1] if _tg else _entry * 1.15),
             rr_tp1=_rr(_tg[0] if _tg else _entry * 1.05),
-            rr_tp2=_rr(_tg[1] if len(_tg) > 1 else _entry * 1.10),
+            rr_tp2=_rr(_tg[-1] if _tg else _entry * 1.15),
             bias="LONG", evidence=[], confirmations=[], warnings=[],
             mandatory_gates=[], market="SPOT", metadata=md,
             created_at=_now, confirmed_at=_now)

@@ -61,7 +61,8 @@ def test_legacy_touches_rank_without_live():
                                    _line(110, 199, 1, 0.01, 1.0)]),
              _pat("TRENDLINE", [_line(97, 199, 6, 0.01, 1.0)])]
     _kept = albrox_select_patterns(_pats, 199)
-    assert [str(p.get("type")) for p in _kept] == ["TRENDLINE", "WEDGE_FALLING"]
+    # A complete recent two-edge shape outranks an older loose trendline.
+    assert [str(p.get("type")) for p in _kept] == ["WEDGE_FALLING", "TRENDLINE"]
 
 
 # ── licence direction lane + dupe hygiene ──────────────────────────────
@@ -183,7 +184,7 @@ def test_r99q_spot_renderer_design_guards():
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
                encoding="utf-8").read()
-    assert 'ax.scatter(_tix' in _rs          # data-space Circle bug never returns
+    assert '.scatter(' not in _rs            # no pivot-selection circles on SPOT
     assert "Circle((ti" not in _rs
     assert "1.5 * d_span" in _rs            # GEO: a far box never squashes candles
     assert "PAD_RIGHT_BARS" in _rs and "MAX_BARS" in _rs  # tight refs zoom
@@ -558,51 +559,52 @@ def test_r99q9_spot_is_its_own_lane():
     assert "TIER_SPOT_DEEP_MINUTES" in _txt          # spot keeps its own cadence
 
 
-def test_r99q9_both_edges_lines_speak_the_render_contract():
-    """The both-edges guarantee must hand the painter {"ts","price"} points
-    (a raw pivot dict has no "ts" → the painter raised DateParseError 'None'
-    and the whole chart died — the webapp demo's 404)."""
-    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    _mv = open(os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert "_as_render_line" in _mv
-    assert '_d["points"] = _pts' in _mv
-    # the painter itself must never trust a stamp blindly
-    assert 'q.get("ts") or q.get("timestamp")' in _mv
-    _ind = open(os.path.join(_root, "analysis", "indicators.py"), encoding="utf-8").read()
-    assert "def _ts_at(" in _ind and "_ts_at(df, i)" in _ind
-
-
-def test_spot_zoom_uses_current_90_floor_and_pattern_span():
-    """The active production rule is 90 minimum + real pattern span.
-
-    The older 125-candle request is historical; the deployed bfc5 calibration
-    and current renderer use SPOT_COUNT_FLOOR=90 with 20/10 context bars.
+def test_r99q9_detector_anchors_are_canonicalized_without_healing():
+    """Explicit native indices may resolve to timestamps; an anchor with no
+    timestamp and no detector-owned index is rejected, never painter-healed.
     """
-    from tools.render_spot_cryptocove import spot_window_count, SPOT_COUNT_FLOOR
-    assert SPOT_COUNT_FLOOR == 90
-    # Short patterns use 20 context bars but never shrink below 90.
-    assert spot_window_count("8h", 240, 300) == 90
-    assert spot_window_count("4h", 200, 300) == 109
-    assert spot_window_count("1d", 295, 300) == 90
-    # Longer patterns earn exactly their own span + 10 context bars.
-    assert spot_window_count("8h", 150, 300) == 159
-    assert spot_window_count("8h", 60, 300) == 249
-    # The environment override may raise the floor, never lower it below 90.
+    import pandas as pd
+    from analysis.render_kit import _canonicalize_pattern_anchors
+    frame = pd.DataFrame({"timestamp": pd.date_range("2026-10-01", periods=8,
+                                                       freq="15min")})
+    good = {"type": "TRENDLINE", "lines": [{"side": "HIGH", "points": [
+        {"index": 1, "price": 10.0}, {"index": 6, "price": 11.0}]}]}
+    out = _canonicalize_pattern_anchors([good], frame)
+    assert len(out) == 1
+    assert all(p.get("ts") for p in out[0]["lines"][0]["points"])
+    bad = {"type": "TRENDLINE", "lines": [{"side": "HIGH", "points": [
+        {"price": 10.0}, {"price": 11.0}]}]}
+    assert _canonicalize_pattern_anchors([bad], frame) == []
+
+
+def test_r99q12_spot_zoom_floor_125():
+    """His 10-15 ruling on the FIL 8h spot chart: «تعداد کندل ۵۰ تا است ..
+    کمه .. باید از ۱۲۵ باشه به بالا بر اساس پترن .. زیر ۱۰۰ خیلی»."""
+    from tools.render_spot_cryptocove import spot_window_count, SPOT_WINDOW_CAP
+    # a small pattern must still get the 125-candle floor
+    assert spot_window_count("8h", 240, 300) == 125
+    assert spot_window_count("4h", 200, 300) == 125
+    assert spot_window_count("1d", 295, 300) == 125
+    # a bigger pattern earns a wider frame, up to its own cap
+    assert spot_window_count("8h", 150, 300) == 171
+    assert spot_window_count("8h", 60, 300) == SPOT_WINDOW_CAP["8h"]
+    # the hard floor can never be configured below 100
     import os as _os
     _keep = _os.environ.get("VIVA_SPOT_CANDLE_MIN")
     try:
         _os.environ["VIVA_SPOT_CANDLE_MIN"] = "40"
-        assert spot_window_count("8h", 295, 300) == 90
+        assert spot_window_count("8h", 295, 300) == 100   # the absolute hard floor
     finally:
         if _keep is None:
             _os.environ.pop("VIVA_SPOT_CANDLE_MIN", None)
         else:
             _os.environ["VIVA_SPOT_CANDLE_MIN"] = _keep
+    # the spot renderer really uses it (no more 120-bar narrow frame)
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
                encoding="utf-8").read()
     assert "spot_window_count" in _rs and "VIVA_SPOT_CANDLE_MIN" in _rs
-    assert "MAX_BARS = 420" in _rs
+    assert "MAX_BARS = 240" in _rs
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1052,23 +1054,18 @@ def test_r99q14_futures_envelope_law_bounds_the_visible_tape():
     assert _deep[0] > 20.0, _deep                      # r64 still holds
 
 
-def test_r99q14_pinval_chains_get_their_validated_edges():
-    """His 10-16 question: «چرا بعضی چارت‌های پینوال پترن و ترندلاین نمی‌کشه
-    روش؟» — the validated-edge overlay was variant-gated (TLBREAK/ALBROX only),
-    so PINVAL chains carrying their own viva_upper/lower_points never had them
-    painted. It now runs for any futures chain with an edge set, and an edge the
-    pattern painter already drew is skipped (never paint an edge twice)."""
+def test_r99q14_pinval_chains_use_principal_detector_geometry_not_point_refits():
+    """PINVAL geometry is supplied by its setup-owned render contract. The
+    shared renderer may not fit a fresh line from viva_* point inventories."""
     import os as _os
     _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert 'or (_has_edges9 and not _is_spot)' in _src
-    assert "def _covered9" in _src
-    # R99q17: the dedupe now takes the 60-bar witness too (his ETH 15M PINVAL
-    # painted the SAME upper trendline twice, 0.6 % apart — a one-bar
-    # coincidence test could not see it) and the refit shell yields to it.
-    assert "_covered9(key, _y_now9, _y_prev9)" in _src
-    assert "0.02 * float(frame[\"close\"].iloc[-1])" in _src
-    assert "if _covered9(_ky9, _y61):" in _src
+    assert 'or (_has_edges9 and not _is_spot)' not in _src
+    assert 'str(candidate.setup_code or "").upper() == "TECHCLASSIC"' in _src
+    assert "No display-window fitter is permitted here" in _src
+    assert "_fit_channel_line" not in _src
+    assert "_y61" not in _src
+    assert "len(_fits9) < 2" not in _src
 
 
 # ── R99q15 (his 10-16 four questions) ───────────────────────────────────────
@@ -1294,6 +1291,8 @@ def test_r99q17_edge_identity_law_no_duplicated_trendline():
     assert "_tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame[\"close\"].iloc[-1]))" in _src
     assert "if _covered9(key, _y_now9, _y_prev9):" in _src
     assert "_y_prev9 = (10 ** (slope * max(0, count - 60) + intercept))" in _src
-    # and a duplicated REFIT shell is skipped and painted faint when kept
-    assert "if _covered9(_ky9, _y61):" in _src
+    # A headless immutable edge may be demoted to context, but no synthetic
+    # REFIT partner is generated in the renderer.
     assert "_lw9, _al9 = 1.15, 0.5" in _src
+    assert "_y61" not in _src
+    assert "len(_fits9) < 2" not in _src

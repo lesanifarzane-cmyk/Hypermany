@@ -4,7 +4,7 @@ His findings, verbatim:
   «راستی اهداف ۴ و ۵ رو از همه پیامهای تی پی و تایید سیگنال و هیت شدنها و
    استاپ و ... حذف بکن … و درصدهای خروج هم اشتباه زده»
      → the TP-hit status table showed the DEAD 35/35/20/5/5 five-row layout;
-       it now shows the r40 three-pill ladder with its REAL 40/30/30 exits.
+       it now shows the r40 three-pill ladder with its REAL 60/20/20 exits.
   «گاهی در کانال اصلی چند تا پیام تکراری میاد»
      → the protection-floor ratchet fired a lookalike note every monitor
        cycle; Telegram now gets the first activation per TP level and only
@@ -32,14 +32,14 @@ def _src():
 
 # ── 1. TP table: three pills, real weights ──────────────────────────────────
 
-def test_tp_status_table_is_three_rows_forty_thirty_thirty():
+def test_tp_status_table_is_three_rows_sixty_twenty_twenty():
     from bot.messages_v7 import _tp_status_lines
     out = _tp_status_lines({"hit_index": 2})
     rows = out.split("\n")
     assert len(rows) == 3, rows
-    assert "TP1" in rows[0] and "40%" in rows[0] and "✅" in rows[0]
-    assert "TP2" in rows[1] and "30%" in rows[1] and "✅" in rows[1]
-    assert "TP3" in rows[2] and "30%" in rows[2] and "💰" in rows[2]
+    assert "TP1" in rows[0] and "60%" in rows[0] and "✅" in rows[0]
+    assert "TP2" in rows[1] and "20%" in rows[1] and "✅" in rows[1]
+    assert "TP3" in rows[2] and "20%" in rows[2] and "💰" in rows[2]
     assert "TP4" not in out and "TP5" not in out
 
 

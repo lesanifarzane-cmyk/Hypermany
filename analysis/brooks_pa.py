@@ -45,10 +45,9 @@ def _f(x, d=0.0) -> float:
 
 
 def atr(df: pd.DataFrame, n: int = 14) -> float:
-    try:
-        return _f((df["high"].astype(float) - df["low"].astype(float)).tail(n).mean())
-    except Exception:
-        return 0.0
+    """Canonical trailing TR/SMA volatility ruler."""
+    from analysis.volatility import atr_sma_value
+    return atr_sma_value(df, n)
 
 
 def bar_anatomy(o: float, h: float, l: float, c: float) -> Dict[str, float]:

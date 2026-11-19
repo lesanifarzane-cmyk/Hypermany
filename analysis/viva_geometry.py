@@ -27,6 +27,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from analysis.wick_doctrine import (WICK_OUTLIER_ATR_MULT,
+                                    WICK_OUTLIER_MEDIAN_MULT,
+                                    is_nonstandard_wick)
+
 UP, DOWN, NONE = "UP", "DOWN", "NONE"
 
 # ── آستانه‌های هندسه (همه قابل کالیبراسیون با نمونهٔ برچسب‌خوردهٔ ویوا) ──
@@ -42,7 +46,6 @@ MIN_PATTERN_BARS = 14
 MIN_TOUCHES = {"converging": 4, "diverging": 4, "parallel": 4, "box": 4,
                "flag": 4, "pivot": 3}
 TOUCH_TOL_ATR = 0.45
-_GEO_DEBUG = str(__import__('os').getenv('VIVA_GEO_DEBUG', '') or '') not in ('', '0')
 CLOSE_VIOL_ATR = 0.25
 WICK_VIOL_ATR = 0.9
 WICK_VIOL_MAX = 3
@@ -69,35 +72,36 @@ def log_ohlc(df: pd.DataFrame) -> Dict[str, np.ndarray]:
     if (bad.values <= 0).any() or np.isnan(bad.values).any():
         raise ValueError("OHLC نامعتبر: صفر/منفی/NaN در داده")
     out = {k: np.log(bad[k].to_numpy()) for k in ("open", "high", "low", "close")}
-    # ── F05 — the frame's own timestamps travel with the arrays, so every
-    # pivot can say WHICH bar it came from (its provenance). The law and the
-    # renderer read these; no consumer re-derives the timestamp.
     if "timestamp" in df.columns:
         try:
-            out["_ts"] = np.asarray([str(t) for t in df["timestamp"].tolist()], dtype=object)
+            out["_ts"] = np.asarray([str(t) for t in df["timestamp"].tolist()],
+                                     dtype=object)
         except Exception:
             pass
     return out
 
 
 def atr_log(L: Dict[str, np.ndarray], k: int = 14) -> float:
+    """Robust geometry scale in log space (not the trading/risk ATR contract).
+
+    Trading ATR is the canonical trailing TR/SMA in ``analysis.volatility``.
+    Geometry uses the median raw true range so one wick cannot move pivots,
+    labels, or the selected line when the display window changes.
+    """
     h, l, c = L["high"], L["low"], L["close"]
     pc = np.concatenate([[c[0]], c[:-1]])
     tr = np.maximum.reduce([h - l, np.abs(h - pc), np.abs(l - pc)])
-    if len(tr) < k:
-        return float(np.median(tr)) or 1e-9
-    # میانهٔ خام TR (نه میانگین متحرک): به ویک پرت/اسپایک کاملاً مقاوم (r58)
     return float(np.median(tr)) or 1e-9
 
 
 def spike_mask(L: Dict[str, np.ndarray], atr: float) -> np.ndarray:
-    """r58 hybrid: ویک اکسترم (≥۲×میانهٔ ویک‌ها و ≥۱×ATR) اسپایک است؛ از لنگر حذف
-    می‌شود ولی در رسم دیده می‌شود."""
+    """Shared hybrid law: only a 3×median AND 1.5×ATR wick is abnormal."""
     wick_up = L["high"] - np.maximum(L["open"], L["close"])
     wick_dn = np.minimum(L["open"], L["close"]) - L["low"]
     wick = np.maximum(wick_up, wick_dn)
     med = float(np.median(wick)) or 1e-9
-    return (wick >= 2.0 * med) & (wick >= 1.0 * atr)
+    return ((wick >= WICK_OUTLIER_MEDIAN_MULT * med)
+            & (wick >= WICK_OUTLIER_ATR_MULT * atr))
 
 
 @dataclass(frozen=True)
@@ -107,16 +111,15 @@ class Line:
     side: str = ""
     touches: Tuple[int, ...] = ()
     first_index: int = 0
-    # ── F05 GEOMETRY LAW — pivot provenance ────────────────────────────────
-    # A line that cannot say WHICH pivots it was fitted on is a guess. The
-    # provenance is carried on the line itself so every consumer (law,
-    # renderer, manifest) reads the SAME evidence — never a re-fit.
+    # Exact defining anchors retained for canonical/Spot compatibility.
+    anchor_points: Tuple[Tuple[int, float], ...] = ()
+    # Auditable detector provenance used by law, snapshot and renderer layers.
     pivot_timestamps: Tuple[str, ...] = ()
     pivot_prices: Tuple[float, ...] = ()
     pivot_indices: Tuple[int, ...] = ()
     source_tf: str = ""
     fit_residual_atr: float = 0.0
-    log_fit: bool = False
+    log_fit: bool = True
 
     def at(self, x: float) -> float:
         return self.slope * x + self.intercept
@@ -124,26 +127,22 @@ class Line:
     def price_at(self, x: float) -> float:
         return math.exp(self.at(x))
 
-    def pivot_provenance(self) -> List[Dict[str, Any]]:
-        """F05 — the line's own evidence, in one auditable record."""
+    def pivot_provenance(self) -> List[Dict[str, object]]:
         from analysis.geometry_law import build_pivot_provenance
-        pivots = []
-        for ix, ts, px in zip(self.pivot_indices, self.pivot_timestamps,
-                              self.pivot_prices):
-            pivots.append({"index": int(ix), "timestamp": str(ts),
-                           "price": float(px), "side": self.side,
-                           "kind": "H" if str(self.side).upper().startswith("H")
-                           else ("L" if str(self.side).upper().startswith("L") else ""),
-                           "confirmed": True})
-        prov = build_pivot_provenance(pivots, source_tf=self.source_tf)
-        for rec in prov:
+        pivots = [{"index": int(ix), "timestamp": str(ts),
+                   "price": float(px), "side": self.side,
+                   "kind": "H" if self.side.upper().startswith("H") else "L",
+                   "confirmed": True}
+                  for ix, ts, px in zip(self.pivot_indices,
+                                        self.pivot_timestamps,
+                                        self.pivot_prices)]
+        records = build_pivot_provenance(pivots, source_tf=self.source_tf)
+        for rec in records:
             rec.setdefault("side", self.side)
             rec["fit_residual_atr"] = self.fit_residual_atr
             rec["log_fit"] = bool(self.log_fit)
-            # the geometry space the price lives in (LOG for the perp engine's
-            # log-fit lines, PRICE for the linear fits)
             rec["geometry_space"] = "LOG" if self.log_fit else "PRICE"
-        return prov
+        return records
 
 
 @dataclass
@@ -190,7 +189,7 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
                                "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""}
             elif not piv or piv[-1]["index"] < i:
                 piv.append({"index": i, "price": float(h[i]), "kind": "H", "confirmed": True,
-                            "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""})
+                               "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""})
         elif l[i] <= win_l.min() and (win_h.max() - l[i]) >= ZIGZAG_ATR * atr:
             if piv and piv[-1]["kind"] == "L":
                 if l[i] < piv[-1]["price"]:
@@ -198,7 +197,7 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
                                "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""}
             elif not piv or piv[-1]["index"] < i:
                 piv.append({"index": i, "price": float(l[i]), "kind": "L", "confirmed": True,
-                            "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""})
+                               "timestamp": str(_ts[i]) if _ts is not None and i < len(_ts) else ""})
     # پیوت انتهاییِ در حال شکل‌گیری (بدون k تأیید راست) — فقط مشاهده، نه لنگر
     if piv and n - 1 > piv[-1]["index"]:
         t0 = piv[-1]["index"] + 1
@@ -215,8 +214,8 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
                 piv.append({"index": cand, "price": float(h[cand]), "kind": "H", "confirmed": False,
                             "timestamp": str(_ts[cand]) if _ts is not None and cand < len(_ts) else ""})
     # r58 hybrid — نسخهٔ پایدار: ویکِ پیوت فقط وقتی اسپایک است که نسبت به ویکِ
-    # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱×ATR)؛ در آن صورت
-    # لنگر به بدنه تنزل می‌کند. تماس‌های مشروع الگو دست‌نخورده می‌مانند.
+    # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱٫۵×ATR)؛ در آن
+    # صورت لنگر به بدنه تنزل می‌کند. تماس‌های مشروع الگو دست‌نخورده می‌مانند.
     body_hi = np.maximum(L["open"], L["close"])
     body_lo = np.minimum(L["open"], L["close"])
     for kind, body in (("H", body_hi), ("L", body_lo)):
@@ -226,7 +225,7 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
         wicks = np.array([abs(p["price"] - float(body[p["index"]])) for p in ps])
         med = float(np.median(wicks)) or 1e-9
         for p, wk in zip(ps, wicks):
-            if wk >= 3.0 * med and wk >= 1.0 * atr:
+            if is_nonstandard_wick(float(wk), med, atr):
                 p["price"] = float(body[p["index"]])
                 p["spike_adj"] = True
     if confirmed_only:
@@ -387,8 +386,7 @@ POLE_MIN_ATR = 3.0
 # ═══════════════════════════ فیت دوخطی ═══════════════════════════
 def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
               first_index: int, robust: bool = False,
-              pivot_ts: Sequence[str] = (),
-              source_tf: str = "",
+              pivot_ts: Sequence[str] = (), source_tf: str = "",
               fit_residual_atr: float = 0.0) -> Line:
     """THEIL–SEN, not least squares.
 
@@ -399,10 +397,6 @@ def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
     a 150-bar span). The median of all pairwise slopes is unmoved by any
     minority of outliers, so the edge follows the pivots he sees. The median
     intercept of the residuals then puts the line through the cluster.
-
-    F05 — the line also carries WHICH pivots it was fitted on (timestamps,
-    prices and bar indices), so the geometry law and the renderer read the
-    same evidence instead of re-deriving it.
     """
     if len(xs) >= 2 and robust:
         _slopes = [(float(ys[j] - ys[i]) / float(xs[j] - xs[i]))
@@ -414,18 +408,50 @@ def _fit_line(xs: np.ndarray, ys: np.ndarray, side: str, touches: Sequence[int],
         sl, ic = np.polyfit(xs, ys, 1)
     else:
         sl, ic = 0.0, float(ys[0])
+    _prices = tuple(float(math.exp(float(v))) for v in (ys if ys is not None else ()))
     return Line(float(sl), float(ic), side, tuple(touches), first_index,
                 pivot_timestamps=tuple(str(t) for t in (pivot_ts or ())),
-                pivot_prices=tuple(float(v) for v in (ys if ys is not None else ())),
+                pivot_prices=_prices,
                 pivot_indices=tuple(int(i) for i in (touches or ())),
                 source_tf=str(source_tf or ""),
                 fit_residual_atr=float(fit_residual_atr or 0.0),
                 log_fit=True)
 
 
+def _strict_pivot_envelope_ok(slope: float, intercept: float,
+                              points: Sequence[Dict], side: str,
+                              first_index: int, tail_cut: int) -> bool:
+    """True when an edge never cuts a valid same-side pivot.
+
+    ``zigzag_pivots`` has already applied the shared hybrid wick doctrine:
+    ordinary shadows remain exact prices and only a demonstrably abnormal
+    shadow is represented by its body.  Therefore no additional tolerance is
+    legal here beyond floating-point noise.  A sustained live breakout tail is
+    excluded by the caller; historical/reclaimed crossings are not.
+    """
+    try:
+        hi_side = str(side).lower() == "upper"
+        for point in points:
+            idx = int(point["index"])
+            if idx < int(first_index) or idx >= int(tail_cut):
+                continue
+            price_log = float(point["price"])
+            line_log = float(slope) * idx + float(intercept)
+            eps = max(1e-12, 1e-10 * max(abs(price_log), abs(line_log), 1.0))
+            if hi_side and price_log > line_log + eps:
+                return False
+            if not hi_side and price_log < line_log - eps:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 atr: float, n: int, spikes: Optional[np.ndarray] = None,
-                max_cand: int = 10, robust: bool = False) -> List[Line]:
+                max_cand: int = 10, robust: bool = False,
+                exact_anchors: bool = False,
+                strict_envelope: bool = False) -> List[Line]:
     want = "H" if side == "upper" else "L"
     vals = L["high"] if side == "upper" else L["low"]
     pts = [p for p in pivots if p["kind"] == want and p["confirmed"]]
@@ -454,96 +480,60 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 while j > p["index"] + 1 and cs[j - 1] < lv[j - 1] - CLOSE_VIOL_ATR * atr:
                     j -= 1
             tail_cut = j
-            # ── قانون ۱۰-۰۷ خودش: «برای اولین پیوت در کف پایین‌ترین شدوها هم
-            # باید محاسبه بشن به جز شدوهای ویک و خیلی بلند». سایهٔ اسپایک
-            # (همان که spike_mask علامت زده) نباید خط را رد کند؛ وگرنه خط بلندِ
-            # درستِ کف در روند نزولی حذف می‌شد و فقط یک تکه‌خط کوتاه می‌ماند
-            # (شاهد: XRP 1d و BTC 4h).
-            _sl = slice(p["index"], tail_cut)
-            _spk = None
-            try:
-                if spikes is not None:
-                    _spk = spikes[_sl]
-            except Exception:
-                _spk = None
-            _dv = dev[_sl]
-            if _spk is not None:
-                _dv = np.where(_spk, 0.0, _dv)
+            # Spot's exact-edge contract: a resistance is an envelope above
+            # every standard high pivot and a support is an envelope below
+            # every standard low pivot.  This prevents a distant two-pivot
+            # chord from cutting a nearer, still-valid swing.  The currently
+            # sustained break tail remains lifecycle evidence, not a fit error.
+            if strict_envelope and not _strict_pivot_envelope_ok(
+                    sl, ic, pts, side, int(p["index"]), int(tail_cut)):
+                continue
             if side == "upper":
-                close_out = int(np.sum(L["close"][_sl] > lv[_sl] + CLOSE_VIOL_ATR * atr))
-                wick_out = int(np.sum(_dv > WICK_VIOL_ATR * atr))
+                close_out = int(np.sum(L["close"][p["index"]:tail_cut] > lv[p["index"]:tail_cut] + CLOSE_VIOL_ATR * atr))
+                wick_out = int(np.sum(dev[p["index"]:tail_cut] > WICK_VIOL_ATR * atr))
             else:
-                close_out = int(np.sum(L["close"][_sl] < lv[_sl] - CLOSE_VIOL_ATR * atr))
-                wick_out = int(np.sum(_dv < -WICK_VIOL_ATR * atr))
-            # ── تحملِ متناسب با طول خط (اصلاح ۱۰-۰۷). شرط قبلی «صفر کلوز بیرون»
-            # در بازار واقعی تقریباً هیچ خط کفی را قبول نمی‌کرد؛ نتیجه: فقط
-            # تکه‌خط‌های انتهایی می‌ماندند («ضلع پایین بشدت احمقانه است» — XRP 1d,
-            # BTC 4h). حالا خط به‌اندازهٔ ۳٪ طول خودش کلوز بیرون و ۵٪ wick (روی
-            # سایه‌های غیراسپایک) تحمل دارد؛ خط‌های واقعاً شکسته همچنان رد می‌شوند.
-            _span_ln = max(1, tail_cut - p["index"])
-            _tol_close = max(1, int(round(0.03 * _span_ln)))
-            _tol_wick = max(WICK_VIOL_MAX, int(round(0.05 * _span_ln)))
-            if close_out > _tol_close or wick_out > _tol_wick:
-                if _GEO_DEBUG:
-                    print(f"[geo] {side} reject a={p['index']} b={q['index']} "
-                          f"p={p['price']:.5g} q={q['price']:.5g} "
-                          f"close_out={close_out}/{_tol_close} wick_out={wick_out}/{_tol_wick}", flush=True)
+                close_out = int(np.sum(L["close"][p["index"]:tail_cut] < lv[p["index"]:tail_cut] - CLOSE_VIOL_ATR * atr))
+                wick_out = int(np.sum(dev[p["index"]:tail_cut] < -WICK_VIOL_ATR * atr))
+            if close_out > 0 or wick_out > WICK_VIOL_MAX:
                 continue
             touch = [t["index"] for t in pts
                      if abs(t["price"] - (sl * t["index"] + ic)) <= TOUCH_TOL_ATR * atr]
             if len(touch) < 2 or p["index"] not in touch or q["index"] not in touch:
-                if _GEO_DEBUG:
-                    print(f"[geo] {side} reject-touch a={p['index']} b={q['index']} "
-                          f"touches={len(touch)}", flush=True)
                 continue
             span = q["index"] - p["index"]
-            # ── قانون ۱۰-۰۷ خودش (verbatim): «وقتی پیوت اول می‌خواهد در سقف
-            # انتخاب بشه باید از بالاترین پیوت سقف در چارت شروع بشه و برای اولین
-            # پیوت در کف پایین‌ترین شدوها هم باید محاسبه بشن به جز شدوهای ویک و
-            # خیلی بلند». خطی که از پیوت اکسترممِ همان سمت شروع می‌شود، وزن
-            # ساختاری می‌گیرد (۱٫۳۵×) — بقیهٔ معیارها (تعداد تماس، اسپن، تازگی)
-            # دست‌نخورده‌اند تا هیچ خط سالمی جابه‌جا نشود.
-            _ext_pts = [t["price"] for t in pts]
-            _ext = (max(_ext_pts) if side == "upper" else min(_ext_pts))
-            _from_extreme = abs(float(p["price"]) - float(_ext)) <= TOUCH_TOL_ATR * atr
-            _score = float(len(touch) ** 2 * span + 4.0 * max(touch))
-            if _from_extreme:
-                _score *= 1.35
-            scores.append((_score, p, q, sl, ic, touch))
-    # ── شرط ساختاری (قانون ۱۰-۰۷): ضلع باید از پیوت اکسترممِ همان سمت شروع
-    # شود، نه از هر پیوتی که امتیاز بیشتری گرفت. اگر کاندیدی با پیوت اکسترمم
-    # وجود داشته باشد، فقط همان‌ها رقابت می‌کنند؛ اگر هیچ‌کدام از فیلترهای
-    # سلامت خط رد نشده باشند (لیست خالی)، به همهٔ کاندیدها برمی‌گردیم تا هیچ
-    # پترنی بی‌دلیل حذف نشود (fail-open).
-    try:
-        if scores:
-            _prices = [t["price"] for t in pts]
-            _ext_i = int(np.argmax(_prices)) if side == "upper" else int(np.argmin(_prices))
-            _ext_idx = int(pts[_ext_i]["index"])
-            # پیوت اکسترمم باید «یکی از تماس‌های» همان خط باشد — نه لزوماً
-            # اولین لنگر. شرط قبلی (اولین لنگر = اکسترمم) در روند نزولی، پایین‌ترین
-            # پیوت را به آخرین کندل می‌چسباند و ضلع پایین را به یک تکه‌خط کوتاه
-            # تبدیل می‌کرد (شاهد خودش: XRP 1d و BTC 4h — «ضلع پایین بشدت احمقانه
-            # است»). خط باید همان خط بلندی باشد که پیوت اکسترمم را هم لمس می‌کند.
-            _only_ext = [s for s in scores
-                         if _ext_idx in [int(t) for t in (s[5] or [])]]
-            if _only_ext:
-                scores = _only_ext
-    except Exception:
-        pass
+            # پاداش تازگیِ تماس تا انتخابِ خط با برش تاریخچه پایدار بماند
+            scores.append((len(touch) ** 2 * span + 4.0 * max(touch), p, q, sl, ic, touch))
     scores.sort(key=lambda t: -t[0])
     for _, p, q, sl, ic, touch in scores[:max_cand]:
-        _tp = [t for t in pts if t["index"] in touch]
-        out.append(_fit_line(np.array([t["index"] for t in _tp]),
-                             np.array([t["price"] for t in _tp]),
-                             side, touch, p["index"], robust=robust,
-                             pivot_ts=[t.get("timestamp", "") for t in _tp]))
+        if exact_anchors:
+            # Never replace the defining wick-pair equation with a cluster
+            # median/OLS equation.  Nearby pivots remain scoring evidence in
+            # ``touches``; they are not silently promoted to exact anchors.
+            _anchors = ((int(p["index"]), float(math.exp(float(p["price"])))),
+                        (int(q["index"]), float(math.exp(float(q["price"])))))
+            out.append(Line(
+                float(sl), float(ic), side, tuple(touch), int(p["index"]),
+                _anchors,
+                pivot_timestamps=(str(p.get("timestamp") or ""),
+                                  str(q.get("timestamp") or "")),
+                pivot_prices=tuple(price for _, price in _anchors),
+                pivot_indices=(int(p["index"]), int(q["index"])),
+                log_fit=True,
+            ))
+        else:
+            _tp = [t for t in pts if t["index"] in touch]
+            out.append(_fit_line(np.array([t["index"] for t in _tp]),
+                                 np.array([t["price"] for t in _tp]),
+                                 side, touch, p["index"], robust=robust,
+                                 pivot_ts=[t.get("timestamp", "") for t in _tp]))
     return out
 
 
 def _shift(ln: Line, off: int) -> Line:
     return Line(ln.slope, ln.intercept - ln.slope * off, ln.side,
                 tuple(t + off for t in ln.touches), ln.first_index + off,
+                tuple((int(i) + off, float(price))
+                      for i, price in (ln.anchor_points or ())),
                 pivot_timestamps=ln.pivot_timestamps,
                 pivot_prices=ln.pivot_prices,
                 pivot_indices=tuple(t + off for t in ln.pivot_indices),
@@ -553,7 +543,10 @@ def _shift(ln: Line, off: int) -> Line:
 
 
 def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = None,
-                 max_results: int = 1, robust: bool = False) -> List[PatternResult]:  # VIVA law: ONE precise pattern per chart (was 6, caused line clutter)
+                 max_results: int = 6, robust: bool = False,
+                 exact_anchors: bool = False,
+                 strict_envelope: bool = False,
+                 principal_strength_ranking: bool = False) -> List[PatternResult]:
     """کشف دوخطی پایدار: برش lookback فقط پنجرهٔ تحلیل است؛ offset ایندکس جهانی
     را حفظ می‌کند تا خطوط با تغییر زوم/TF جابه‌جا نشوند."""
     if lookback is not None and lookback < len(df):
@@ -566,8 +559,12 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
     atr = atr_log(L)
     sp = spike_mask(L, atr)
     piv = zigzag_pivots(L, atr, spikes=sp, confirmed_only=True)
-    ups = _side_lines(L, piv, "upper", atr, n, spikes=sp, robust=robust)
-    lows = _side_lines(L, piv, "lower", atr, n, spikes=sp, robust=robust)
+    ups = _side_lines(L, piv, "upper", atr, n, robust=robust,
+                       exact_anchors=exact_anchors,
+                       strict_envelope=strict_envelope)
+    lows = _side_lines(L, piv, "lower", atr, n, robust=robust,
+                        exact_anchors=exact_anchors,
+                        strict_envelope=strict_envelope)
     results: List[PatternResult] = []
     for u_l in ups:
         for lo_l in lows:
@@ -635,36 +632,55 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
             # خط‌های دو-تاچِ چسبیده به نوک کندلِ لایو از صدر می‌افتند).
             # (پاداش فقط تابع خودِ الگوست — x0/x1 — نه طول فریم؛ پس با رسیدن
             # کندل زنده یا برش زوم، رتبهٔ برنده جابه‌جا نمی‌شود.)
-            _fresh = 0.0
             _span9 = max(1, x1 - x0)
-            if len(u.touches) >= 3 and len(lo.touches) >= 3:
-                _weak = min(max(list(u.touches) or [0]), max(list(lo.touches) or [0]))
-                if _weak >= x0 + 0.75 * _span9:
-                    _fresh = 2.5
-            score = (2.0 * (len(u.touches) + len(lo.touches))
-                     + 0.02 * min(n - x0, 160) + 0.10 * last_touch
-                     + _fresh
-                     + 3.0 * meta["geometry_confidence"] - 20.0 * out)
+            if principal_strength_ranking:
+                _tu, _tl = len(u.touches), len(lo.touches)
+                _weak_touches = min(_tu, _tl)
+                _total_touches = _tu + _tl
+                _balance = _weak_touches / max(_tu, _tl, 1)
+                _weak_last = min(max(list(u.touches) or [x0]),
+                                 max(list(lo.touches) or [x0]))
+                _weak_recency = max(0.0, min(1.0,
+                                            (_weak_last - x0) / float(_span9)))
+                # Spot-only principal ranking: a recent 2+2 stub may not
+                # outrank a complete, well-tested wedge/channel merely because
+                # its absolute pivot index is larger.  Perp callers retain the
+                # established score below.
+                score = (4.0 * (_weak_touches ** 2)
+                         + 1.5 * _total_touches
+                         + 0.08 * min(_span9, 160)
+                         + 6.0 * _balance
+                         + 5.0 * _weak_recency
+                         + 3.0 * meta["geometry_confidence"]
+                         - 20.0 * out)
+                meta["touch_strength"] = {
+                    "upper": _tu, "lower": _tl, "weak": _weak_touches,
+                    "balance": round(_balance, 4),
+                    "weak_recency": round(_weak_recency, 4),
+                }
+            else:
+                # Established TECHCLASSIC/ALBROX/general calibration.  Keep it
+                # bit-for-bit stable; the stronger-structure law is Spot-owned.
+                _fresh = 0.0
+                if len(u.touches) >= 3 and len(lo.touches) >= 3:
+                    _weak = min(max(list(u.touches) or [0]),
+                                max(list(lo.touches) or [0]))
+                    if _weak >= x0 + 0.75 * _span9:
+                        _fresh = 2.5
+                score = (2.0 * (len(u.touches) + len(lo.touches))
+                         + 0.02 * min(n - x0, 160) + 0.10 * last_touch
+                         + _fresh
+                         + 3.0 * meta["geometry_confidence"] - 20.0 * out)
             res = PatternResult(slug, u, lo, x0, x1, float(score), leg, meta)
             res.outlook = both_sides(slug, leg.direction)
             results.append(res)
     results.sort(key=lambda r: -r.score)
-    # VIVA law: ONE pattern per chart — strict dedup by overlap, not just same slug
-    # Previously: dedup only if same slug + x0 within 6 bars, allowed 6 different patterns to stack
-    # Now: if any existing pattern overlaps >40% of span, it's duplicate regardless of type
     dedup: List[PatternResult] = []
     for r in results:
-        _is_dup = False
-        for o in dedup:
-            _overlap = max(0, min(o.x1, r.x1) - max(o.x0, r.x0))
-            _span_r = max(1, r.x1 - r.x0)
-            if _overlap / _span_r > 0.40:  # >40% overlap = same chart space
-                _is_dup = True
-                break
-        if _is_dup:
+        if any(o.slug == r.slug and abs(o.x0 - r.x0) <= 6 for o in dedup):
             continue
         dedup.append(r)
-    return dedup[:max_results]  # max 1 = single precise pattern
+    return dedup[:max_results]
 
 
 def _outside_closes(L, u: Line, lo: Line, x0: int, n: int, atr: float,

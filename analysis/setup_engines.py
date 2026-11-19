@@ -18,8 +18,8 @@ SETUP_ENGINES = {
         "detectors": ["analysis.pattern_engine.detect_technoclassic"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "tl_a_ts", "tl_b_ts", "tl_anchor_ts", "tl_stage", "tl_pattern"],
-        "zones": False,  # قانون فعال: زون فقط ALBROX (PINWALL retired)
-        "notes": "single-pattern-only",
+        "zones": False,  # قانون: زون فقط ALBROX/PINWALL
+        "notes": "shared-funnel-today",
     },
     "TLBREAK": {
         "detectors": ["analysis.setups_experimental.detect_viva_tlbreak"],
@@ -32,8 +32,6 @@ SETUP_ENGINES = {
         "detectors": ["analysis.setups_experimental.PINVAL_DETECTORS"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "pin_high", "pin_low", "pin_tf", "pin_ctx_tf", "pin_has_doji"],
-        # PINWALL is retired as a separate zone-owning setup (R99j/r40).
-        # The canonical PINVAL engine remains zone-free by the existing law.
         "zones": False,
         "notes": "multi-gate-list; single-engine-routing-pending",
     },
@@ -41,8 +39,8 @@ SETUP_ENGINES = {
         "detectors": ["analysis.setups_experimental.detect_albrox"],
         "line_keys": ["pattern_geo", "render_patterns",
                       "viva_upper_points", "viva_lower_points"],
-        "zones": False,  # VIVA law 2026-11-17: ONE precise pattern per chart, no extra zones (was True, caused clutter)
-        "notes": "single-pattern-only; no-clutter 2026-11-17",
+        "zones": True,  # قانون: زون فقط ALBROX/PINWALL
+        "notes": "box-to-same-tf-ceiling; shared-funnel-today",
     },
     # R99j (r40 09-26): PINWALLQ is not emitted -- the surviving setup is
     # PINWALL LEGACY, which IS the PINVAL lane above (display name PINWALL).

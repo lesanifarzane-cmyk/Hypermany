@@ -68,8 +68,9 @@ def test_a_missing_row_never_corrupts_the_card():
 def test_the_three_hit_paths_call_the_tick_engine():
     src = open("bot/messages_v7.py", encoding="utf-8").read()
     assert src.count("tf_channel_mark_hit(") >= 4      # def + tp + stop + final
-    assert 'tf_channel_mark_hit(str(signal.get("public_code") or ""),\n                            str(event_key).lower()' in src
+    assert 'tf_channel_mark_hit(str(signal.get("public_code") or ""),\n                            stage, target, tp_mid' in src
     assert 'tf_channel_mark_hit(str(event.get("public_code") or ""), "stop"' in src
+    assert 'tf_channel_mark_hit(str(event.get("public_code") or ""), "final"' in src
 
 
 def test_techclassic_now_rides_the_long_board(monkeypatch):

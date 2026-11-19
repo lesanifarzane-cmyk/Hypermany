@@ -89,7 +89,9 @@ def test_xlm_twins_deduped_best_two_kept():
              _pat("DOUBLE_BOTTOM", [_line(185, 199, 0)]),
              _pat("DOUBLE_BOTTOM", [_line(185, 199, 0)])]
     _kept = albrox_select_patterns(_pats, 199)
-    assert [str(p.get("type")) for p in _kept] == ["TRENDLINE", "WEDGE_FALLING"]
+    # Native-window ownership wins before touch count: the wedge starts inside
+    # the 100-bar visual contract, while the trendline begins just outside it.
+    assert [str(p.get("type")) for p in _kept] == ["WEDGE_FALLING", "TRENDLINE"]
 
 
 def test_albrox_stale_dropped():

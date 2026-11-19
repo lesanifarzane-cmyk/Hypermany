@@ -47,12 +47,8 @@ def _price_at(line: Dict, x: float):
 
 
 def _atr(df, k: int = 14) -> float:
-    try:
-        h = df["high"].astype(float).tail(k)
-        l = df["low"].astype(float).tail(k)
-        return float((h - l).mean())
-    except Exception:
-        return 0.0
+    from analysis.volatility import atr_sma_value
+    return atr_sma_value(df, k)
 
 
 def touch_census(df, line: Dict, side: str = "HIGH",

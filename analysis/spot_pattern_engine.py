@@ -34,6 +34,8 @@ import matplotlib.patches as patches
 import matplotlib.image as mpimg
 from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, FixedLocator
 
+from analysis.render_contract import projection_solid_end
+
 
 def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
     pat_upper = str(pat_type or "").upper()
@@ -114,7 +116,7 @@ def _spot_engine_line_frame(line_info: dict, start_idx: int):
     coordinates. Detection fits live in GLOBAL x (the full df); the chart
     draws a TRIMMED frame starting at start_idx, so y(xf) = f(xf + start_idx).
     Returns (log_slope, log_intercept_frame, x0_frame) or None when the line
-    carries no usable fit (caller falls back to the legacy pivot polyfit).
+    carries no usable detector fit; the caller then draws no line.
     Pure (unit-tested)."""
     try:
         li = line_info or {}
@@ -330,7 +332,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # 6. Draw EXACT pattern lines from candidate (Honest Geometry)
     # 10-11 (G1): the ENGINE's calibrated line (log_fit keys, global x) is
     # drawn re-expressed in frame coords — the renderer never refits what
-    # the engine validated. Legacy lines without fit keys keep the polyfit.
+    # the engine validated. Legacy lines without fit keys remain absent.
     future = _spot_future_bars(n)
     drawn_lines = []
     if primary_pat and 'lines' in primary_pat:
@@ -343,81 +345,48 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _eng73 = _spot_engine_line_frame(line_info, start_idx)
             if _eng73 is not None:
                 slope_l, ic_l, _x0f73 = _eng73
-                # Never clamp an off-frame engine anchor to x=0: that paints
-                # a trendline as if it originated at the chart border. If the
-                # true origin is outside the visible frame, begin only at the
-                # earliest real pivot that is actually visible; otherwise
-                # reject the line rather than inventing an edge anchor.
+                # An off-frame equation may begin at its earliest visible real
+                # pivot, but never at a fabricated x=0 border anchor.
                 if 0 <= _x0f73 < n:
                     x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
                 elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
                     x_start = min(x_pts)
                 else:
                     continue
-            elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                # Legacy metadata without fit keys: fit in log10 space.
-                log_ys = np.log10(np.clip(y_pts, 1e-12, None))
-                slope_l, ic_l = np.polyfit(x_pts, log_ys, 1)
-                slope_l, ic_l = float(slope_l), float(ic_l)
-                x_start = max(0, min(x_pts))
+            # No calibrated engine equation means no line. The renderer may
+            # map anchors, but it may never refit legacy points on its window.
             if slope_l is None or x_start is None:
                 continue
-            # R99q28 (his 10-19: «ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا
-            # ادامه به اندازه ۵ کندل بعد از کندل لایو خط کامل باشه اگر نیاز بود
-            # بعدش خط چین بشه»): thinner stroke, and the line stays SOLID for
-            # five bars past the live candle — only then does it break up.
-            _hold = 5
-            xs_solid = np.linspace(x_start, n - 1 + _hold, 120)
+            # Shared setup/spot law: solid through LIVE+6, then optional dash.
+            _terminal = float(n + future - 4)
+            _solid_end = projection_solid_end(float(n - 1), _terminal)
+            xs_solid = np.linspace(x_start, _solid_end, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
             ax.plot(xs_solid, ys_solid, color='#1F2328', linewidth=1.5, zorder=5)
 
-            if (n - 1 + _hold) < (n + future - 4):
-                xs_proj = np.linspace(n - 1 + _hold, n + future - 4, 40)
+            if _solid_end < _terminal:
+                xs_proj = np.linspace(_solid_end, _terminal, 40)
                 ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
                 ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
-            # Preserve the existing pivot-touch markers. The geometry fix above
-            # changes only the off-frame line origin; it must not restyle the chart.
-            for px, py in zip(x_pts, y_pts):
-                ax.scatter(px, py, s=36, facecolor='#FDF49F',
-                           edgecolor='#1F2328', linewidth=1.3, zorder=6)
-
+            # Pivot-selection circles are intentionally absent on SPOT.
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
-    # ── F03 (handoff 2026-11-08 §1): the ADAPTIVE-FIT FALLBACK IS REMOVED.
-    # The old code drew an invented line from `argmax(highs)` when the metadata
-    # carried no lines — that line was neither pivot-confirmed nor
-    # pattern-confirmed, so it was a FAKE LINE (his complaint: «یه دونه بکشی
-    # وسط چارت‌ها»). The renderer may ONLY draw geometry that the engine
-    # validated and stored (Honest Geometry, G1).
-    #
-    # There is NO second fit here. When the engine stored nothing valid, the
-    # chart simply has no pattern line — the diagnostic below is the
-    # `NO_VALID_GEOMETRY` the handoff asks for (§6 اختلاف E): diagnostic,
-    # never a trade, and never an invented line.
+    # No detector-owned line means no pattern line.  The renderer records a
+    # stable diagnostic instead of creating an adaptive substitute.
     if not drawn_lines:
         try:
-            from analysis.decision_trace import trace_gate as _dt_gate
-            _dt_gate(
+            from analysis.decision_trace import trace_gate as _trace_gate
+            _trace_gate(
                 "spot_render_geometry", decision="REJECT",
-                reason_code="NO_VALID_GEOMETRY",
-                setup_code="SPOT",
+                reason_code="NO_VALID_GEOMETRY", setup_code="SPOT",
                 symbol=str(getattr(candidate, "symbol", "") or ""),
                 trigger_tf=str(tf or getattr(candidate, "trigger_timeframe", "") or ""),
-                pattern_instance_id=str(
-                    (getattr(candidate, "metadata", None) or {}).get(
-                        "pattern_instance_id")
-                    or (getattr(candidate, "metadata", None) or {}).get(
-                        "pattern_lineage_key") or ""),
-                input_values={"bars": int(n), "has_primary_pattern": bool(primary_pat),
-                              "lines_in_metadata": int(len(
-                                  (primary_pat or {}).get("lines") or []))},
             )
         except Exception:
             pass
-        print("VIVA_TRACE spot_render_geometry: NO_VALID_GEOMETRY "
-              "(fake-line fallback removed; chart has no pattern line)")
+        print("VIVA_TRACE spot_render_geometry: NO_VALID_GEOMETRY")
 
     # 7. Measured Move Box or Breakdown Marker
     # Only draw bullish target box if it is actually a bullish setup or confirmation!
@@ -581,20 +550,27 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
     _brand_y = 0.949
+    # Keep spot and setup canvases consistent: translate the complete logo +
+    # brand/name group a physical 2 cm left, without resizing either element.
+    _brand_shift_cm = 2.0
+    _brand_shift_x = (_brand_shift_cm / 2.54) / float(fig.get_figwidth())
     if os.path.isfile(logo_path):
         try:
-            _lg_ax = fig.add_axes([0.958, 0.916, 0.030, 0.040], zorder=10)
+            _lg_ax = fig.add_axes([0.958 - _brand_shift_x, 0.916, 0.030, 0.040], zorder=10)
             _lg_ax.imshow(mpimg.imread(logo_path), alpha=1.0,
                           interpolation='lanczos', resample=True)
             _lg_ax.axis('off')
             _lg_ax.patch.set_alpha(0)
-            fig.text(0.940, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
+            fig.text(0.940 - _brand_shift_x, _brand_y, BRAND,
+                     fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
         except Exception:
-            fig.text(0.955, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
+            fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
+                     fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
     else:
-        fig.text(0.955, _brand_y, BRAND, fontsize=11.0, fontweight='bold',
+        fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
+                 fontsize=11.0, fontweight='bold',
                  color='#1F2328', ha='right', va='center')
 
     # 11. Unique ID bottom-LEFT, deliberately BELOW the volume pane's tick

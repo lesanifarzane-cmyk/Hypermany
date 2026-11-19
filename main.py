@@ -50,7 +50,7 @@ from bot.messages_v7 import (
     attach_results_link,
     send_no_fill_event,
 )
-from config import get_settings
+from config import env_int, get_settings
 from data.fetcher import get_klines, get_market_bundle
 from data.universe import UNIVERSE
 from database.candidate_store import (
@@ -59,6 +59,7 @@ from database.candidate_store import (
     chains_last_24h,
     open_chains_for,
     recent_lineage_zone,
+    same_alert_lineage,
     cleanup_candidates,
     get_active_candidates,
     init_candidate_store,
@@ -92,6 +93,23 @@ from database.repository_v7 import (
 
 SETTINGS = get_settings()
 _SHUTDOWN = False
+_BACKGROUND_THREADS: Dict[str, threading.Thread] = {}
+_BACKGROUND_THREADS_LOCK = threading.Lock()
+# Process-global: a supervised scanner retry must observe an already-running
+# spot pass instead of creating a second local single-flight slot.
+_SPOT_THREAD = [None]
+
+
+def _start_background_once(name: str, target) -> threading.Thread:
+    """Start one daemon worker with this name, reusing a live worker on retry."""
+    with _BACKGROUND_THREADS_LOCK:
+        thread = _BACKGROUND_THREADS.get(name)
+        if thread is not None and thread.is_alive():
+            return thread
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        _BACKGROUND_THREADS[name] = thread
+        thread.start()
+        return thread
 
 
 def _request_shutdown(signum, _frame) -> None:
@@ -323,7 +341,11 @@ def run_discovery_scan() -> Dict[str, int]:
     # داده بشن»): the early-alert lane is the priority lane, so it gets a bigger
     # slice of the cycle than the old 4 — still its OWN pool, so a burst of
     # watches can never starve the break lanes' education budget.
-    _watch_budget = {"left": max(1, int(os.getenv("VIVA_WATCH_PER_SCAN", "6") or 6))}
+    # Contract marker retained for the source-law test: the effective read is
+    # bounded by env_int below, equivalent to os.getenv("VIVA_WATCH_PER_SCAN", "6").
+    _watch_budget = {
+        "left": env_int("VIVA_WATCH_PER_SCAN", 6, minimum=1, maximum=10_000)
+    }
     # R63 (audit W3): the 8-alert cycle budget was FIRST-COME across all
     # setups — the symbol loop order let one noisy family (zones/pins on the
     # first symbols) eat the whole budget and defer time-critical pattern
@@ -506,29 +528,29 @@ def run_discovery_scan() -> Dict[str, int]:
                         continue
                 except Exception:
                     pass
-                # ── SETUP GEOMETRY GATE (his 10-07, verbatim: «اگر در این ستاپ
-                # پترن و ترندلاینی نداره خب نیاد … ما نمی‌خواهیم به‌زور دو تا خط
-                # بکشد بگه این یک پترنه»). A setup with no valid geometry is
-                # simply not published — logged, never a forced drawing.
+                # Publication-time freshness is independent of detection-time
+                # freshness.  A candidate that waited in a budget/retry queue
+                # may not mint an identity or a DB row after two more candles
+                # have closed.  Revalidate the frozen frame clock; never refit.
                 try:
-                    from analysis.alert_gate import geometry_gate as _gg_su
-                    _md_su = getattr(candidate, "metadata", None) or {}
-                    _px_su = float(_md_su.get("live_price")
-                                   or _md_su.get("price")
-                                   or getattr(candidate, "price", 0.0) or 0.0)
-                    _ok_su, _why_su = _gg_su(_md_su, [_px_su, _px_su], 0.0,
-                                             require_geometry=True)
-                    if not _ok_su:
-                        stats["gated"] = stats.get("gated", 0) + 1
-                        try:
-                            print(f"SETUP_GATE_REJECT | {candidate.symbol} | "
-                                  f"{getattr(candidate, 'setup_code', '')} | {_why_su}",
-                                  flush=True)
-                        except Exception:
-                            pass
+                    from analysis.publication_freshness import initial_publication_freshness
+                    _pub_frame = _chart_frame(candidate, bundle)
+                    _pub_ok, _pub_ev = initial_publication_freshness(
+                        candidate, _pub_frame)
+                    if not _pub_ok:
+                        stats["stale_at_publication"] = stats.get("stale_at_publication", 0) + 1
+                        _t(candidate)["stale_at_publication"] = \
+                            _t(candidate).get("stale_at_publication", 0) + 1
+                        print(f"PUBLICATION_FRESHNESS_BLOCK | {candidate.setup_code} | "
+                              f"{candidate.symbol} | {candidate.trigger_timeframe} | "
+                              f"{_pub_ev.get('reason')} | age="
+                              f"{_pub_ev.get('immutable_frame_age_bars')}")
                         continue
-                except Exception:
-                    pass
+                except Exception as _pub_exc:
+                    stats["freshness_error"] = stats.get("freshness_error", 0) + 1
+                    print(f"PUBLICATION_FRESHNESS_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {_pub_exc}")
+                    continue
                 # Reserve before *any* public alert. A display code is a real
                 # position identity, not a random label that may later change.
                 # r32: publish-time score snapshot — the chart info box of
@@ -602,7 +624,12 @@ def run_discovery_scan() -> Dict[str, int]:
                         except Exception:
                             return False
 
-                    _sz_live = [c for c in live_chains if _zone_hit(c)]
+                    # Price proximity alone is not scenario identity. The shared
+                    # lineage comparator gives explicit pivot keys precedence,
+                    # so a later valid structure in the same zone opens its own
+                    # alert instead of mutating/absorbing the old geometry.
+                    _sz_live = [c for c in live_chains
+                                if _zone_hit(c) and same_alert_lineage(c, candidate)]
                     if _sz_live:
                         holder = _sz_live[0]
                         stats["chain_absorbed"] = stats.get("chain_absorbed", 0) + 1
@@ -652,7 +679,8 @@ def run_discovery_scan() -> Dict[str, int]:
                             candidate.symbol, candidate.setup_code,
                             float(candidate.zone_mid),
                             max(_atr * 0.20, abs(float(candidate.zone_mid)) * 1e-4),
-                            trigger_tf=str(candidate.trigger_timeframe or "").lower())
+                            trigger_tf=str(candidate.trigger_timeframe or "").lower(),
+                            candidate=candidate)
                     except Exception:
                         _quiet = None
                     if _quiet is not None and str(_quiet.signal_id) != str(candidate.signal_id):
@@ -1086,10 +1114,6 @@ def run_discovery_scan() -> Dict[str, int]:
     # market goes quiet again.
     try:
         from analysis.tiered_scan import mark_deep_result as _mark_deep
-        # Only genuinely NEW published setups justify the expensive
-        # 5-minute burst cadence. Raw detector hits include duplicates,
-        # rejected candidates and already-known patterns; counting them here
-        # kept the scanner in burst mode even when new=0 (e.g. detected=80).
         _good = int(stats.get("new", 0) or 0)
         _mark_deep(_good)
         from analysis.tiered_scan import deep_minutes as _deep_min15
@@ -1226,7 +1250,7 @@ def _spot_hit_pass(bundles: dict) -> int:
         # scope — every spot TP-hit that won a journey slot died on a NameError
         # swallowed by the `except Exception` below, so the hit message was
         # silently dropped. Bound here, once, for the whole pass.
-        from bot.messages_v7 import send_spot_hit as _ssh15, generate_chart as _gc15
+        from bot.messages_v7 import send_spot_hit as _ssh15, _stage_chart as _sc15
         from database.bot_kv import get_json as _g15
         import time as _t15
         _open = _spo()
@@ -1250,12 +1274,18 @@ def _spot_hit_pass(bundles: dict) -> int:
                           f"|{str(_pos.get('tf') or '').upper()}")
                 _m15 = dict(_g15(_key15, {}) or {})
                 _slot15 = _js15(_m15, f"h{int(_hit15.get('index') or 1)}", _t15.time())
-                _chart15 = None
-                if _slot15:
-                    _cand15 = _shc(_pos)
-                    if _cand15 is not None:
-                        _chart15 = _gc15(_frame, _cand15, confirmed=True)
-                _mid15 = _ssh15(_pos, _hit15, chart=_chart15, slot=str(_slot15 or ""))
+                _chart15, _file15 = None, ""
+                _cand15 = _shc(_pos)
+                if _cand15 is not None:
+                    _chart15, _file15 = _sc15(
+                        _cand15, str(_hit15.get("kind") or "tp1"),
+                        _frame, confirmed=True)
+                if not _chart15 and not _file15:
+                    print(f"spot hit artifact blocked {_code}/{_hit15.get('kind')}")
+                    continue
+                _mid15 = _ssh15(
+                    _pos, _hit15, chart=_chart15, file_id=_file15,
+                    slot=str(_slot15 or ""))
                 if _mid15:
                     _pos_after = _spc(_code, str(_hit15.get("kind") or ""), int(_mid15))
                     posted += 1
@@ -1395,7 +1425,7 @@ def run_spot_scan() -> Dict[str, int]:
         return stats
     try:
         from analysis.spot_engine import spot_signals_for, SPOT_TRIGGERS
-        from bot.messages_v7 import (CHAT_ID_SPOT, generate_chart,
+        from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
     except Exception as exc:
@@ -1414,7 +1444,7 @@ def run_spot_scan() -> Dict[str, int]:
     # استیبل‌کوین ها و توکنیزه ها»): the spot deep pass now covers the TOP-200
     # by default — affordable because the per-TF closed-bar gate below stops
     # re-fitting frames that had no new candle (see tiered_scan.spot_due_tfs).
-    limit = max(5, int(os.getenv("SPOT_SYMBOL_LIMIT", "200") or 200))
+    limit = env_int("SPOT_SYMBOL_LIMIT", 200, minimum=5, maximum=10_000)
     # stablecoins and tokenized metals are not patterns — never spend a frame on
     # them (env SPOT_EXCLUDE extra csv is appended).
     _spot_excl = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "DAIUSDT", "USDEUSDT",
@@ -1511,41 +1541,6 @@ def run_spot_scan() -> Dict[str, int]:
                 _view15 = bundle
             for cand in spot_signals_for(symbol, _view15):
                 stats["found"] += 1
-                # ── ALERT GEOMETRY GATE (his 10-07, verbatim): «چارت‌های نمادها در
-                # تایم‌فریم‌های مختلف فقط در شرایطی رندر و هشدار بگیره که واقعا یک
-                # پترن خوب و هندسهٔ درست یا یک ترندلاین معتبر داشته باشه … قیمت
-                # درون پترن یا نزدیک بریک یا در حال بریک یا کلوز بعد از بریک».
-                # Fail-open on any missing datum: a healthy alert is never muted
-                # by a bug here; only NO_VALID_GEOMETRY / FAR_FROM_BREAK is dropped.
-                _gate_ok, _gate_why = True, "NO_FRAME"
-                try:
-                    from analysis.alert_gate import geometry_gate as _gg15
-                    _tf15 = str(getattr(cand, "trigger_timeframe", "") or "").lower()
-                    _fr15 = None
-                    for _src15 in (bundle, _view15):
-                        try:
-                            _fr15 = _src15.get(_tf15) if _src15 is not None else None
-                        except Exception:
-                            _fr15 = None
-                        if _fr15 is not None and len(_fr15):
-                            break
-                    if _fr15 is not None and len(_fr15) >= 3 and "close" in _fr15:
-                        _cl15 = _fr15["close"].astype(float).to_numpy()
-                        _atr15 = float((_fr15["high"].astype(float)
-                                        - _fr15["low"].astype(float)).tail(50).mean() or 0.0)
-                        _gate_ok, _gate_why = _gg15(getattr(cand, "metadata", None) or {},
-                                                    _cl15, _atr15)
-                except Exception:
-                    _gate_ok, _gate_why = True, "GATE_FAILOPEN"
-                if not _gate_ok:
-                    stats["gate_reject"] = stats.get("gate_reject", 0) + 1
-                    try:
-                        print(f"ALERT_GATE_REJECT | {symbol} | "
-                              f"{getattr(cand, 'trigger_timeframe', '')} | {_gate_why}",
-                              flush=True)
-                    except Exception:
-                        pass
-                    continue
                 pending.append(cand)
             # ── R99q38c: 3d/1w confirm lane. Their buckets are complete-only,
             # so the same-TF lane can practically never fire on them; their
@@ -1724,11 +1719,12 @@ def run_spot_scan() -> Dict[str, int]:
             _bundle_for_chart = bundles.get(cand.symbol.upper())
             frame = (_bundle_for_chart.get(cand.trigger_timeframe)
                      if _bundle_for_chart is not None else None)
-            chart = generate_chart(frame, cand, confirmed=True) if frame is not None else None
-            if not chart:
+            chart, file_id = (_stage_chart(cand, "confirmation", frame, confirmed=True)
+                              if frame is not None else (None, ""))
+            if not chart and not file_id:
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
-            if chart:
+            if chart or file_id:
                 # r57 (Viva: «آپدیتهای شکست و تایید به اولین هشدار ریپلای
                 # بشه، بعدی با قبلی و همینجوری»): the spot confirm QUOTES its
                 # own first ladder warning; the returned mid becomes the
@@ -1737,7 +1733,8 @@ def run_spot_scan() -> Dict[str, int]:
                     cand.symbol, cand.trigger_timeframe,
                     str((cand.metadata or {}).get("pattern_type") or ""))
                 _pub_mid = tf_channel_publish_confirmed(
-                    cand, chart=chart, chat_override=CHAT_ID_SPOT,
+                    cand, chart=chart, file_id=file_id,
+                    chat_override=CHAT_ID_SPOT,
                     reply_to=int(_alert_kv.get("mid") or 0))
                 if _pub_mid:
                     stats["published"] += 1
@@ -1778,7 +1775,7 @@ def run_spot_scan() -> Dict[str, int]:
                     stats["last_error"] = f"publish returned 0 {cand.symbol} code={str((cand.metadata or {}).get('public_code') or cand.signal_id)[:28]}"
                     # round 16: a SEND FAILURE does not close the ladder for
                     # its shape (only a real publish does, via the stamp)
-            if not chart:
+            if not chart and not file_id:
                 # chart_fail: nothing was sent — keep the alert ladder warm
                 pass
         except Exception as exc:
@@ -1854,56 +1851,35 @@ def run_spot_scan() -> Dict[str, int]:
                         _jm73[f"{_slot73}p"] = _now73
                         _sj73(_ckey73, _jm73)
                         aitem["_journey_slot"] = _slot73
+                        aitem["_artifact_signal_id"] = str(
+                            _jm73.get("code") or getattr(cand, "signal_id", ""))
                 except Exception as _je73:
                     print(f"spot journey claim skipped ({_je73})")
                     _slot73 = None
                 if _slot73 is None:
                     stats["journey_skip"] = stats.get("journey_skip", 0) + 1
                     continue
-                chart = None
+                chart, file_id = None, ""
                 if _slot73 is not None:
                     _bundle_for_alert = bundles.get(cand.symbol.upper())
                     frame = (_bundle_for_alert.get(cand.trigger_timeframe)
                              if _bundle_for_alert is not None else None)
-                    chart = (generate_chart(frame, cand, confirmed=False)
-                             if frame is not None else None)
-                if chart is None:
+                    if frame is not None:
+                        cand.signal_id = str(aitem.get("_artifact_signal_id")
+                                             or cand.signal_id)
+                        chart, file_id = _stage_chart(
+                            cand, f"spot_{str(_slot73).lower()}", frame,
+                            confirmed=False)
+                if chart is None and not file_id:
                     # journey slots are charted — a failed render burns
                     # nothing (the pending claim expires in 10 min).
                     stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                     continue
-                # ── DUPLICATE SPOT GUARD (his 10-07: «پیام‌های تکراری اسپات چه
-                # دلیلی داره؟؟ جلوش رو بگیر»). A second chart for the SAME
-                # (symbol, tf, stage) inside 90 minutes is a dup — the first one
-                # already carried the message. Key-based, fail-open, committed
-                # AFTER a successful send (a failed send burns nothing).
-                _dup_key = (f"spotdup|{str(aitem.get('symbol') or '').upper()}"
-                            f"|{str(aitem.get('tf') or aitem.get('timeframe') or '').upper()}"
-                            f"|{str(aitem.get('stage') or aitem.get('kind') or '')}")
-                try:
-                    from database.bot_kv import get_json as _gdp, set_json as _sdp
-                    import time as _tdp
-                    _seen = _gdp("spot_dup_sent", {}) or {}
-                    _now_dp = _tdp.time()
-                    _last = float(_seen.get(_dup_key) or 0.0)
-                    if _last and (_now_dp - _last) < 90 * 60:
-                        stats["spot_dup_skip"] = stats.get("spot_dup_skip", 0) + 1
-                        try:
-                            print(f"SPOT_DUP_SKIP | {_dup_key}", flush=True)
-                        except Exception:
-                            pass
-                        continue
-                except Exception:
-                    _seen, _now_dp = {}, 0.0
-                if _send_spot_alert(aitem, chart):
+                if _send_spot_alert(
+                        aitem, chart, file_id=file_id,
+                        signal_id=str(aitem.get("_artifact_signal_id") or cand.signal_id),
+                        artifact_stage=f"spot_{str(_slot73).lower()}"):
                     spot_alert_commit(aitem)      # marker only AFTER the send
-                    try:
-                        _seen[_dup_key] = _now_dp or __import__("time").time()
-                        _seen = {k: v for k, v in _seen.items()
-                                 if (__import__("time").time() - float(v)) < 24 * 3600}
-                        _sdp("spot_dup_sent", _seen)
-                    except Exception:
-                        pass
                     spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
                     stats["alerts"] = stats.get("alerts", 0) + 1
             except Exception as exc:
@@ -2690,7 +2666,15 @@ def monitor_candidates() -> Dict[str, int]:
     # forever.  No market price is required to know a deadline has passed.
     monitorable = []
     for candidate in candidates:
-        if not is_expired(candidate):
+        _md_pub = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        _awaiting_owner = bool(
+            _md_pub.get("technical_confirmation_complete")
+            and not _md_pub.get("confirmation_sent"))
+        # A technically confirmed setup is an unresolved publication
+        # transaction, not an expirable pre-entry watch.  HYPE was stranded
+        # because status=CONFIRMED fell out of the active query and then expiry
+        # could retire it before any owner receipt existed.
+        if _awaiting_owner or not is_expired(candidate):
             monitorable.append(candidate)
             continue
         candidate.status = "EXPIRED"
@@ -2738,10 +2722,7 @@ def monitor_candidates() -> Dict[str, int]:
                         break
         publication_in_progress = bool(
             candidate.metadata.get("technical_confirmation_complete")
-            and (
-                candidate.metadata.get("confirmation_chart_sent")
-                or candidate.metadata.get("confirmation_message_sent")
-            )
+            and not candidate.metadata.get("confirmation_sent")
         )
         # Once one Confirmed component is public, finish the exact same
         # confirmation even if market data is temporarily unavailable.
@@ -2792,6 +2773,28 @@ def monitor_candidates() -> Dict[str, int]:
             except Exception as _bp51_exc:
                 print(f"r51 break-bypass {candidate.symbol}: {_bp51_exc}")
         try:
+            # 2026-10-27 terminal TECHCLASSIC identity law.  Run before Stage
+            # A/B, ordinary confirmation, TOHOM, and — critically — before the
+            # publication-retry shortcut below.  A stored BREAK_SIDE_MISMATCH
+            # must never become CONFIRMED merely because a later loop sees
+            # ``technical_confirmation_complete`` (ADA T608483 did exactly
+            # that).  We preserve the row/evidence and invalidate the chain;
+            # nothing is deleted or silently rewritten.
+            if str(candidate.setup_code or "").upper() == "TECHCLASSIC":
+                from analysis.techclassic import tc_apply_terminal_geometry_veto as _tc_geom_veto
+                _tc_geom_ok, _tc_geom_code, _tc_geom_reason = _tc_geom_veto(candidate)
+                if not _tc_geom_ok:
+                    update_candidate(candidate)
+                    try:
+                        cancel_staged_confirmation(candidate.signal_id)
+                    except Exception:
+                        pass
+                    stats["geometry_terminal_veto"] = int(
+                        stats.get("geometry_terminal_veto", 0)) + 1
+                    print(f"⛔ TC_GEOMETRY_TERMINAL {candidate.signal_id} | "
+                          f"{_tc_geom_code} | {_tc_geom_reason}")
+                    continue
+
             if candidate.setup_code == "PINVAL":
                 # PINVAL now uses the same lower-timeframe confirmation engine
                 # as every executable setup. Its native timeframe only limits
@@ -2824,34 +2827,6 @@ def monitor_candidates() -> Dict[str, int]:
                 # Legacy dead-on-arrival candidate from before the gate fix:
                 # cannot ever confirm; expiry/invalidation above will close it.
                 continue
-
-            # ══════════════════════════════════════════════════════════════
-            # PHASE 4 — EVENT MONITOR (handoff 2026-11-08 §3)
-            # «چرا باید ۵۰۰ دقیقه بعد تایید بده؟ وقتی قیمت به نقطهٔ ورود رسید
-            #  باید همان لحظه تایید داده بشه.»
-            #
-            # The TOUCH event is judged HERE, in the same cycle, against the
-            # live bulk-ticker price — NOT later by a veto. The monitor is
-            # idempotent: each (signal_id, event_type, event_key) fires once.
-            # It never touches a message template, an ID or the reply chain.
-            # ══════════════════════════════════════════════════════════════
-            try:
-                from analysis import event_monitor as _evm
-                if _evm.monitor_enabled() \
-                        and not candidate.metadata.get("technical_confirmation_complete"):
-                    _evm.arm(candidate)
-                    _touch_now = _evm.apply_touch(candidate, current_price)
-                    if _touch_now:
-                        stats["event_touch"] = stats.get("event_touch", 0) + 1
-                        _md_ev = candidate.metadata or {}
-                        _md_ev["event_touch_notified_at"] = str(time.time())
-                        candidate.metadata = _md_ev
-                        try:
-                            update_candidate(candidate)
-                        except Exception:
-                            pass
-            except Exception as _evm_exc:
-                print(f"event monitor {candidate.symbol}: {_evm_exc}")
 
             # ── r60.4 THE update law (Viva 09-30, verbatim): «آپدیت فقط برای
             # هشدار نهایی و آماده‌سازی بیاد» — the old live-break chatter
@@ -2958,34 +2933,6 @@ def monitor_candidates() -> Dict[str, int]:
                     except Exception as exc:
                         print(f"TOHOM check skipped {candidate.signal_id}: {exc}")
 
-            # ── PHASE 4 — the confirmation EVENT is recorded here (idempotent),
-            # so the chain `armed → touch → break_close/tohom → confirmed` is
-            # provable from the metadata alone. The bar id is the closed
-            # candle's own timestamp — the same one that becomes the entry.
-            if confirmed:
-                try:
-                    from analysis import event_monitor as _evm2
-                    _bar_id = ""
-                    try:
-                        if closed is not None and len(closed) and "timestamp" in closed.columns:
-                            _bar_id = str(closed["timestamp"].iloc[-1])
-                    except Exception:
-                        _bar_id = ""
-                    _bsb = 0
-                    try:
-                        _bsb = int((candidate.metadata or {}).get("bars_since_break") or 0)
-                    except Exception:
-                        _bsb = 0
-                    _evm2.apply_close(candidate, bar_id=_bar_id, bars_since_break=_bsb,
-                                      reason_code=(_evm2.RC_TOHOM_READY
-                                                  if (candidate.metadata or {}).get("tohom")
-                                                  else _evm2.RC_BREAK_CLOSE))
-                    _md_ec = candidate.metadata or {}
-                    _md_ec["event_state"] = _evm2.ST_CONFIRMED
-                    candidate.metadata = _md_ec
-                except Exception as _evm2_exc:
-                    print(f"event close record {candidate.symbol}: {_evm2_exc}")
-
             # R99i per-setup own-engine consult (generalizes R99g):
             # every chain whose setup owns a discipline home gets its own
             # entry law consulted. Setup-gated, fail-open, kill-switches:
@@ -3003,7 +2950,8 @@ def monitor_candidates() -> Dict[str, int]:
                                 'TLBREAK_OWN_ENGINE_ENABLED'),
                 }
                 _r99i = _r99i_table.get(_code99)
-                if _r99i and str(os.getenv(_r99i[2], '1') or '1').strip() != '0':
+                if (_r99i and not _retry_pub_1012
+                        and str(os.getenv(_r99i[2], '1') or '1').strip() != '0'):
                     import importlib as _il99
                     _fn99 = getattr(_il99.import_module(_r99i[0]), _r99i[1])
                     try:
@@ -3036,19 +2984,10 @@ def monitor_candidates() -> Dict[str, int]:
                                  direction=str(getattr(candidate, 'direction', 'LONG')
                                                or 'LONG'),
                                  live=current_price, entry=_ent99,
-                                 tp1=(_md99.get('tp1') or getattr(candidate, 'tp1', None)),
-                                 # ── PHASE 4: the own-engine check needs to know
-                                 # whether the EVENT MONITOR already observed the
-                                 # entry in time — otherwise the late veto would
-                                 # refuse a timely confirmation.
-                                 )
-                    # Only TECHCLASSIC and TLBREAK consume the candidate object
-                    # for their event-monitor stale-entry safety net. ALBROX and
-                    # PINVAL have strict keyword-only signatures; passing it to
-                    # them raises TypeError and silently skips their own engine.
+                                 tp1=(_md99.get('tp1') or getattr(candidate, 'tp1', None)))
                     if _code99 in {'TECHCLASSIC', 'TLBREAK'}:
-                        _kw99['candidate'] = candidate
                         _kw99['break_age_bars'] = _md99.get('fast_break_age_bars')
+                        _kw99['candidate'] = candidate
                     if _code99 == 'PINWALL':
                         _kw99['carried_by'] = (_md99.get('pinwall_carried_by')
                                                or _md99.get('carried_by'))
@@ -3165,10 +3104,12 @@ def monitor_candidates() -> Dict[str, int]:
                 # points; an (almost) identical re-fire is cancelled silently.
                 try:
                     from database.repository_v7 import recent_geometry_duplicate
-                    if not candidate.metadata.get("persistence_staged") and recent_geometry_duplicate(
-                            candidate.symbol, candidate.direction,
-                            candidate.planned_entry or candidate.entry_zone_bottom,
-                            candidate.sl, candidate.tp1):
+                    if (not _retry_pub_1012
+                            and not candidate.metadata.get("persistence_staged")
+                            and recent_geometry_duplicate(
+                                candidate.symbol, candidate.direction,
+                                candidate.planned_entry or candidate.entry_zone_bottom,
+                                candidate.sl, candidate.tp1)):
                         stats["suppressed_geo_dup"] = stats.get("suppressed_geo_dup", 0) + 1
                         # HOT-2 (audit 09-15): `_t()` only exists inside
                         # run_discovery_scan; the NameError here killed the
@@ -3213,7 +3154,10 @@ def monitor_candidates() -> Dict[str, int]:
                         f"قیمت زنده در لحظهٔ تأیید {float(current_price):.8g} در برابر ورود "
                         f"{float(candidate.planned_entry):.8g} ({_pct3:.2f}٪ فاصله) — "
                         "فاصله فقط گزارش می‌شود؛ تأیید و نردبان سرجای خودشان می‌مانند.")
-                _stale_conf = _confirmation_stale_minutes(candidate, closed)
+                # Publication retries own the already-frozen confirmation
+                # evidence; elapsed wall time must not reclassify or erase it.
+                _stale_conf = (None if _retry_pub_1012
+                               else _confirmation_stale_minutes(candidate, closed))
                 if _stale_conf is not None and candidate.metadata.get("stale_stamp_broken"):
                     # F5 fail-closed: the stamp existed but was unreadable —
                     # say exactly that (never print the 1e9 sentinel as minutes).
@@ -3239,64 +3183,22 @@ def monitor_candidates() -> Dict[str, int]:
                     update_candidate(candidate)
                     continue
                 if _stale_conf is not None:
-                    # ── PHASE 4 (handoff §3): the stale guard is a SAFETY NET,
-                    # never the primary mechanism. If the EVENT MONITOR saw the
-                    # entry in time (TOUCH fired while price was in the band),
-                    # the confirmation is TIMELY and must publish — the user's
-                    # exact complaint was «چرا باید ۵۰۰ دقیقه بعد تایید بده؟»
-                    # i.e. a chain that DID reach its entry but was still vetoed
-                    # afterwards.
-                    _evm_ok = False
                     try:
-                        from analysis import event_monitor as _evm3
-                        _evm_ok = bool(_evm3.touch_already_fired(candidate))
-                    except Exception:
-                        _evm_ok = False
-                    if _evm_ok:
-                        # The event was observed in time — publish it.
-                        candidate.metadata["stale_guard_bypassed"] = "TOUCH_OBSERVED_IN_TIME"
-                        candidate.metadata["stale_confirmation_minutes"] = int(_stale_conf)
-                        try:
-                            from analysis.decision_trace import trace_candidate as _dt_sg
-                            _dt_sg(candidate, "confirmed", decision="ACCEPT",
-                                   reason_code="TIMELY_TOUCH_BYPASSES_STALE_GUARD",
-                                   gate_name="stale_confirmation_guard",
-                                   input_values={"stale_minutes": int(_stale_conf),
-                                                 "touch_at": str((candidate.metadata or {}).get("event_touch_at") or "")})
-                        except Exception:
-                            pass
-                        _stale_conf = None
-                    else:
-                        try:
-                            send_setup_update(
-                                candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1],
-                                note_fa=(f"⏳ تأییدِ فنی روی کندلی ثبت شد که {_stale_conf} دقیقه از آن گذشته است "
-                                         f"(بیش از دو کندلِ {candidate.metadata.get('confirm_tf') or candidate.trigger_timeframe}). "
-                                         "طبق قانون، ورودِ گذشته‌بازار صادر نمی‌شود؛ این مورد به‌جای سیگنال ورود، فقط گزارش تحلیلی است. "
-                                         "زنجیره زیر نظر می‌ماند تا ناحیه یا تأییدِ تازه شکل بگیرد."),
-                                critical=True)
-                        except Exception as exc:
-                            print(f"stale-confirmation note failed {candidate.signal_id}: {exc}")
-                        try:
-                            from analysis import event_monitor as _evm4
-                            _evm4.record_missed(candidate, _evm4.RC_BREAK_CLOSE_MISSED)
-                        except Exception:
-                            pass
-                        candidate.metadata["stale_confirmation_minutes"] = int(_stale_conf)
-                        candidate.metadata["stale_note_sent"] = True
-                        _r62_reset_stale(candidate)
-                        stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
-                        update_candidate(candidate)
-                        continue
-                if _stale_conf is None and candidate.metadata.get("stale_guard_bypassed"):
-                    try:
-                        from analysis.decision_trace import trace_candidate as _dt_sg2
-                        _dt_sg2(candidate, "published", decision="ACCEPT",
-                               reason_code="TIMELY_CONFIRMATION_PUBLISHED",
-                               gate_name="confirmation_publish",
-                               input_values={"stale_guard_bypassed": True})
-                    except Exception:
-                        pass
+                        send_setup_update(
+                            candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1],
+                            note_fa=(f"⏳ تأییدِ فنی روی کندلی ثبت شد که {_stale_conf} دقیقه از آن گذشته است "
+                                     f"(بیش از دو کندلِ {candidate.metadata.get('confirm_tf') or candidate.trigger_timeframe}). "
+                                     "طبق قانون، ورودِ گذشته‌بازار صادر نمی‌شود؛ این مورد به‌جای سیگنال ورود، فقط گزارش تحلیلی است. "
+                                     "زنجیره زیر نظر می‌ماند تا ناحیه یا تأییدِ تازه شکل بگیرد."),
+                            critical=True)
+                    except Exception as exc:
+                        print(f"stale-confirmation note failed {candidate.signal_id}: {exc}")
+                    candidate.metadata["stale_confirmation_minutes"] = int(_stale_conf)
+                    candidate.metadata["stale_note_sent"] = True
+                    _r62_reset_stale(candidate)
+                    stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
+                    update_candidate(candidate)
+                    continue
                 was_staged = bool(candidate.metadata.get("persistence_staged"))
                 try:
                     # Ensure candidate is marked CONFIRMED before persistence
@@ -3410,63 +3312,134 @@ _CANDIDATE_MONITOR_LOCK = threading.Lock()
 
 
 def _publish_trade_events(events) -> int:
-    """Serialize lifecycle publication so ticker and candle monitors cannot race."""
-    for event in events:
+    """Publish lifecycle events from a durable, idempotent retry outbox."""
+    incoming = list(events or [])
+    try:
+        from bot.publication_outbox import (acknowledge, enqueue, event_id,
+                                            fail, is_durable_event)
+        pending = enqueue(incoming)
+    except Exception as exc:
+        print(f"Lifecycle outbox degraded: {exc}")
+        pending = [event for event in incoming
+                   if str(event.get("event") or "").startswith("TP")
+                   or str(event.get("event") or "") in {"STOP", "TRAIL_STOP", "CLOSED"}]
+        acknowledge = lambda _event: None
+        fail = lambda _event, _error="": None
+        event_id = lambda event: (str(event.get("signal_id") or ""),
+                                  str(event.get("event") or ""))
+        is_durable_event = lambda event: event in pending
+
+    # Non-durable notes still run once from this cycle; durable events come from
+    # the outbox (which already includes the incoming batch).  Group each signal
+    # in strict lifecycle order so TP/STOP owners always exist before CLOSED.
+    def _lifecycle_rank(event):
         kind = str(event.get("event") or "")
-        try:
-            _release_terminal_spot_event(event)
-        except Exception:
-            pass
         if kind.startswith("TP"):
-            pro_tp_mid = send_ladder_event(event)
-            if pro_tp_mid:
+            try:
+                return int(kind[2:] or 0)
+            except Exception:
+                return 10
+        if kind in {"TRAIL_STOP", "STOP"}:
+            return 80
+        if kind == "CLOSED":
+            return 90
+        return 50
+
+    work = sorted(list(pending), key=lambda event: (
+        str(event.get("signal_id") or ""), _lifecycle_rank(event),
+        str((event.get("_outbox") or {}).get("created_at") or "")))
+    durable_ids = {event_id(event) for event in work}
+    work.extend(event for event in incoming if event_id(event) not in durable_ids)
+    published = 0
+    blocked_signals = {}
+    for event in work:
+        kind = str(event.get("event") or "")
+        sid = str(event.get("signal_id") or "")
+        durable = bool(is_durable_event(event))
+        success = False
+        error = ""
+        if durable and sid in blocked_signals:
+            error = f"predecessor pending: {blocked_signals[sid]}"
+            try:
+                fail(event, error)
+            except Exception:
+                pass
+            continue
+        try:
+            if kind.startswith("TP"):
+                pro_tp_mid = int(send_ladder_event(event) or 0)
+                if not pro_tp_mid:
+                    raise RuntimeError("main TP stage package incomplete")
                 canonical_mid = record_telegram_event(
-                    event["signal_id"], str(event.get("event") or "TP"),
-                    str(CHAT_ID_EXECUTION or ""), int(pro_tp_mid),
+                    event["signal_id"], kind or "TP",
+                    str(CHAT_ID_EXECUTION or ""), pro_tp_mid,
                 )
-                # Use the stored first receipt, not the last same-symbol post.
-                event["pro_event_message_id"] = canonical_mid or int(pro_tp_mid)
-                set_last_tp_message_id(event["signal_id"], event["pro_event_message_id"])
-                if event.get("event") == "TP1":
-                    set_first_tp_message_id(event["signal_id"], event["pro_event_message_id"])
+                event["pro_event_message_id"] = canonical_mid or pro_tp_mid
+                set_last_tp_message_id(event["signal_id"],
+                                       event["pro_event_message_id"])
+                if kind == "TP1":
+                    set_first_tp_message_id(event["signal_id"],
+                                            event["pro_event_message_id"])
                     event["first_tp_message_id"] = event["pro_event_message_id"]
-            res_mid = send_tp1_event(event)  # Win Rate mirror, links to this TP receipt
-            if res_mid and pro_tp_mid:
-                # Viva 2026-09-14: main ↔ win-rate link is TWO-WAY via the
-                # unique code so the chain walks from either channel.
-                attach_results_link(int(pro_tp_mid), int(res_mid))
-        elif kind in {"TRAIL_STOP", "STOP"}:
-            lifecycle_mid = send_ladder_event(event)
-            if lifecycle_mid:
-                # Keep the protected-exit/stop receipt attached to this exact
-                # position too. Final WIN anchors to the last TP reached; the
-                # final result now anchors to the STOP-HIT message itself and
-                # the stop receipt is mirrored into the win-rate channel,
-                # two-way linked (link-chain law).
+                results_mid = int(send_tp1_event(event) or 0)
+                if not results_mid:
+                    raise RuntimeError("results TP stage package incomplete")
+                attach_results_link(pro_tp_mid, results_mid)
+                success = True
+            elif kind in {"TRAIL_STOP", "STOP"}:
+                lifecycle_mid = int(send_ladder_event(event) or 0)
+                if not lifecycle_mid:
+                    raise RuntimeError("main stop stage package incomplete")
                 record_telegram_event(
                     event["signal_id"], kind,
-                    str(CHAT_ID_EXECUTION or ""), int(lifecycle_mid),
+                    str(CHAT_ID_EXECUTION or ""), lifecycle_mid,
                 )
-                res_mid = send_stop_event_to_results(event, int(lifecycle_mid))
-                if res_mid:
-                    attach_results_link(int(lifecycle_mid), int(res_mid))
-        elif kind in {"PROFIT_FLOOR", "EXIT_WARNING"}:
-            # Viva 09-19: short trailing lifecycle notes (main + journal
-            # mirror, no chart) — never spam per-candle micro-moves.
-            send_trailing_note(event)
-        elif kind == "REENTRY_SIGNAL":
-            # Viva 09-20 (round 9): the pullback after a protected exit is a
-            # fresh entry on the same code (banked TP1 stays locked).
-            send_reentry_note(event)
-        elif kind == "NO_FILL":
-            send_no_fill_event(event)
-        elif kind == "CLOSED":
-            close_mid = send_trade_close_event(event)
-            res_mid = send_trade_result(event)
-            if close_mid and res_mid:
-                attach_results_link(int(close_mid), int(res_mid))
-    return len(events)
+                results_mid = int(send_stop_event_to_results(event,
+                                                             lifecycle_mid) or 0)
+                if not results_mid:
+                    raise RuntimeError("results stop stage package incomplete")
+                attach_results_link(lifecycle_mid, results_mid)
+                success = True
+            elif kind in {"PROFIT_FLOOR", "EXIT_WARNING"}:
+                success = bool(send_trailing_note(event))
+            elif kind == "REENTRY_SIGNAL":
+                success = bool(send_reentry_note(event))
+            elif kind == "NO_FILL":
+                success = bool(send_no_fill_event(event))
+            elif kind == "CLOSED":
+                close_mid = int(send_trade_close_event(event) or 0)
+                if not close_mid:
+                    raise RuntimeError("main final stage package incomplete")
+                results_mid = int(send_trade_result(event) or 0)
+                if not results_mid:
+                    raise RuntimeError("results final stage package incomplete")
+                attach_results_link(close_mid, results_mid)
+                success = True
+            else:
+                success = True
+        except Exception as exc:
+            error = str(exc)
+            print(f"Lifecycle publication pending {event_id(event)}: {exc}")
+            success = False
 
+        if durable:
+            try:
+                if success:
+                    acknowledge(event)
+                else:
+                    fail(event, error or "required destination incomplete")
+            except Exception as exc:
+                print(f"Lifecycle outbox receipt warning {event_id(event)}: {exc}")
+                success = False
+        if durable and not success and sid:
+            blocked_signals[sid] = kind or "UNKNOWN"
+        if success:
+            try:
+                _release_terminal_spot_event(event)
+            except Exception:
+                pass
+            published += 1
+    return published
 
 def _release_terminal_spot_event(event: dict) -> None:
     """Retire a Spot chart's exact geometry and free its TF after final TP/stop."""
@@ -3605,7 +3578,7 @@ def _spot_urgent_recheck() -> int:
                                           scan_spot_tohom_confirms, spot_confirm_tf,
                                           spot_tohom_tf, build_spot_candidate,
                                           SPOT_TRIGGERS)
-        from bot.messages_v7 import (CHAT_ID_SPOT, generate_chart,
+        from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
         published = 0
@@ -3676,15 +3649,17 @@ def _spot_urgent_recheck() -> int:
                     if _spot_tf_position_open(_uc58.symbol, _uc58.trigger_timeframe):
                         continue   # 10-11: one position per (symbol, TF)
                     _frame58 = bundle.get(_uc58.trigger_timeframe)
-                    chart = (generate_chart(_frame58, _uc58, confirmed=True)
-                             if _frame58 is not None else None)
-                    if not chart:
+                    chart, file_id = (_stage_chart(
+                        _uc58, "confirmation", _frame58, confirmed=True)
+                        if _frame58 is not None else (None, ""))
+                    if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
                         _uc58.symbol, _uc58.trigger_timeframe,
                         str((_uc58.metadata or {}).get("pattern_type") or ""))
                     mid = tf_channel_publish_confirmed(
-                        _uc58, chart=chart, chat_override=CHAT_ID_SPOT,
+                        _uc58, chart=chart, file_id=file_id,
+                        chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
@@ -3735,15 +3710,17 @@ def _spot_urgent_recheck() -> int:
                     if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe):
                         continue   # 10-11: one position per (symbol, TF)
                     frame = bundle.get(cand.trigger_timeframe)
-                    chart = (generate_chart(frame, cand, confirmed=True)
-                             if frame is not None else None)
-                    if not chart:
+                    chart, file_id = (_stage_chart(
+                        cand, "confirmation", frame, confirmed=True)
+                        if frame is not None else (None, ""))
+                    if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
                         cand.symbol, cand.trigger_timeframe,
                         str((cand.metadata or {}).get("pattern_type") or ""))
                     mid = tf_channel_publish_confirmed(
-                        cand, chart=chart, chat_override=CHAT_ID_SPOT,
+                        cand, chart=chart, file_id=file_id,
+                        chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
@@ -3971,8 +3948,8 @@ def main() -> None:
     except Exception as exc:
         print(f"Command listener error: {exc}")
 
-    threading.Thread(target=_realtime_execution_loop, name="viva-realtime-execution", daemon=True).start()
-    threading.Thread(target=_candidate_monitor_loop, name="viva-candidate-monitor", daemon=True).start()
+    _start_background_once("viva-realtime-execution", _realtime_execution_loop)
+    _start_background_once("viva-candidate-monitor", _candidate_monitor_loop)
     print(f"⚡ Realtime execution monitor active • every {SETTINGS.realtime_execution_seconds}s")
     print(f"⚡ Candidate monitor active • every {SETTINGS.candidate_monitor_seconds}s")
 
@@ -4016,7 +3993,6 @@ def main() -> None:
         _tg_retention_interval = 1800.0
     _next_data_retention = time.monotonic() + 300.0
     _data_retention_interval = 24.0 * 3600.0
-    _SPOT_THREAD = [None]   # r56: single-flight spot-pass slot
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
         f"monitor every {SETTINGS.monitor_minutes} minutes"

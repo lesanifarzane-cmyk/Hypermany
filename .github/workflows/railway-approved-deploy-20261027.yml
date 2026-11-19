@@ -80,9 +80,6 @@ jobs:
                       if e["node"]["name"] == "Zaramonad1"]
           if len(environments) != 1 or len(services) != 1:
               raise SystemExit("expected exactly one production environment and Zaramonad1 service")
-          # NOTE: `services` is already filtered by name == "Zaramonad1" above,
-          # so the sandbox service (same project, other environment) can never
-          # be picked up here.
 
           deployment_id = gql(
               "mutation($serviceId:String!,$environmentId:String!,$commitSha:String!){"

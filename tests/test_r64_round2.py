@@ -96,45 +96,40 @@ def test_tl_atr_distance_gate_skips_far_archive_lines(monkeypatch):
     assert fit_validated_line(f, "LOW", cfg) is not None  # legacy reachable
 
 
-def test_legacy_snapshot_heals_once_under_geom_law():
-    """R64.3 (his 10-03: «چارت‌ها رو فکر کنم برگردوندی به زمان ایرادات
-    قبلی») — snapshots stamped under an older geometry law re-paint their
-    dead pivots FOREVER (the lock forbids re-fits). A law-tagged snapshot is
-    healed ONCE with the current fitter on the chart's own frame, then
-    re-frozen: a side that no longer validates is dropped, a valid side is
-    re-frozen, and the second restore touches nothing."""
-    import matplotlib
-    matplotlib.use("Agg")
-    from analysis.snapshot_lock import lock_render_geometry, GEOM_LAW
+def test_legacy_snapshot_is_sealed_without_geometry_healing():
+    """A legacy identity is immutable too: seal its recorded values exactly and
+    never use later candles to repair, drop, or add an edge.
+    """
+    from analysis.snapshot_lock import lock_render_geometry
     n = 120
     ts = pd.date_range("2026-08-01", periods=n, freq="1h")
     closes = [100.0 + 0.3 * i for i in range(n)]
-    lows = [c - 2.0 for c in closes]
-    lows[20] = closes[20] - 5.0; lows[60] = closes[60] - 5.0
-    lows[100] = closes[100] - 5.0
-    highs = [c + 2.0 for c in closes]
-    frame = pd.DataFrame({"timestamp": ts, "open": closes, "high": highs,
-                          "low": lows, "close": closes, "volume": [1.0] * n})
-    garbage = [{"index": 3, "price": 999.0, "timestamp": "2026-01-01T00:00:00"}]
+    frame = pd.DataFrame({"timestamp": ts, "open": closes,
+                          "high": [c + 2.0 for c in closes],
+                          "low": [c - 2.0 for c in closes],
+                          "close": closes, "volume": [1.0] * n})
+    garbage = [{"index": 3, "price": 999.0,
+                "timestamp": "2026-01-01T00:00:00"}]
     store = {"render_patterns": [{"type": "TRIANGLE"}], "render_zones": [],
              "viva_upper_points": [dict(g) for g in garbage]}
+
     class _C:
-        signal_id = "T-HEAL"
-        metadata = {"viva_upper_points": [dict(g) for g in garbage]}
+        signal_id = "T-LEGACY-FROZEN"
+        metadata = {"viva_upper_points": [{"price": 1.0}]}
+
     c = _C()
-    lock_render_geometry(c, kv_get=lambda k: dict(store),
-                         kv_set=lambda k, v: store.update(v), frame=frame)
-    assert store.get("geom_law") == GEOM_LAW
-    assert c.metadata.get("viva_upper_points") is None      # dead side DROPPED
-    low_pts = c.metadata.get("viva_lower_points") or []
-    assert len(low_pts) >= 2 and float(low_pts[0]["price"]) < 120.0  # REAL refit
-    assert store.get("viva_lower_points") == low_pts
-    snapshot_after = {k: store[k] for k in ("viva_upper_points",
-                                            "viva_lower_points", "geom_law")}
-    lock_render_geometry(c, kv_get=lambda k: dict(store),
-                         kv_set=lambda k, v: store.update(v), frame=frame)
-    assert {k: store[k] for k in ("viva_upper_points",
-                                  "viva_lower_points", "geom_law")} == snapshot_after
+    assert lock_render_geometry(c, kv_get=lambda k: dict(store),
+                                kv_set=lambda k, v: store.update(v),
+                                frame=frame) == "RESTORED"
+    assert store.get("geom_law") == "LEGACY-FROZEN"
+    assert c.metadata.get("viva_upper_points") == garbage
+    assert not c.metadata.get("viva_lower_points")
+    sealed = dict(store)
+    assert lock_render_geometry(c, kv_get=lambda k: dict(store),
+                                kv_set=lambda k, v: store.update(v),
+                                frame=frame) == "RESTORED"
+    assert store == sealed
+    assert c.metadata.get("viva_upper_points") == garbage
 
 
 def test_log_axis_sub_decade_view_still_has_ticks():
@@ -349,17 +344,13 @@ def test_measured_box_skips_when_detached_from_live():
     assert "_upB8 - _lcB8 > 1.2 * _atrB8" in src
 
 
-def test_both_edges_fallback_is_pattern_context_permissive():
-    """R64.6 (his NEAR 8h: the red broken TL drew while the rally's rising
-    support stayed missing) — the both-edges fallback draws pattern CONTEXT:
-    the R64.3 ATR gate is OFF there and the touch/residual budget is
-    permissive enough for a real noisy support to pass."""
+def test_renderer_has_no_both_edges_refit_fallback():
+    """Detector ownership supersedes the old permissive display-window fit.
+    Missing geometry stays missing; the renderer may not heal/refit it."""
     src = open("bot/messages_v7.py", encoding="utf-8").read()
-    marker = src.index("def _last_resort_edges")
-    body = src[marker:marker + 2600]
-    assert "atr_relevance_gate=False" in body
-    assert "touch_tolerance_atr=0.45" in body
-    assert "max_fit_residual_atr=0.90" in body
+    assert "def _last_resort_edges" not in src
+    assert "fit_validated_line" not in src
+    assert "Renderer fallback fitting is intentionally absent" in src
 
 
 def test_spot_chain_code_format():

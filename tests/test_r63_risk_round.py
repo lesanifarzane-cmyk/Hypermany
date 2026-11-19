@@ -151,4 +151,4 @@ def test_reverse_flag_needs_swing_break_and_engulf_counts():
 
 def test_tp1_weight_is_40_percent():
     from analysis.trade_management import DEFAULT_WEIGHTS
-    assert abs(DEFAULT_WEIGHTS[0] - 40.0) < 1e-9
+    assert tuple(DEFAULT_WEIGHTS) == (60.0, 20.0, 20.0)

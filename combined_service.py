@@ -6,6 +6,7 @@ runs exactly one scanner thread and one production WSGI server in one process.
 """
 from __future__ import annotations
 
+import faulthandler
 import logging
 import os
 import threading
@@ -13,33 +14,32 @@ import time
 
 from waitress import serve
 
+from config import env_int
 from dashboard.app import app
 
 
 LOGGER = logging.getLogger("viva-combined-service")
 
-# Visible in the Railway log on every boot, so «چه کدی بالا آمده» is checkable
-# from the log alone (r27b: /health carries boot_sha, the log carries the tag).
-BUILD_TAG = "2026-11-07.rules3-batch"
+# Native chart/font/image failures and fatal signals otherwise leave an abrupt
+# Railway log with no Python traceback.  This is diagnostic only; it neither
+# handles nor suppresses the signal.
+try:
+    faulthandler.enable(all_threads=True)
+except Exception:
+    pass
 
-# Loaded lazily by _run_scanner (None until the scanner module is imported).
-# Kept as a module attribute so the Round-12 outage tests can still swap it.
+BUILD_TAG = str(os.getenv("RAILWAY_GIT_COMMIT_SHA")
+                or os.getenv("COMMIT_SHA") or "local")[:12]
+
+# Import the scanner lazily inside its supervised thread. A deep optional chart
+# import must never prevent the web/health process from starting and explaining
+# the fault in Railway logs.
 scanner_main = None
 
 
 def _load_scanner():
-    """Import the scanner lazily, inside its own thread.
-
-    2026-11-07 incident: `main` was imported at module import time, and a single
-    missing dependency deep in the chart stack (mplfinance -> six) killed the WEB
-    process too. Railway then only saw «Network > Healthcheck failure» — nothing
-    was alive to answer /health and the real `ModuleNotFoundError` was buried.
-    The web server now starts first and the scanner is loaded here, so a scanner
-    import error is logged verbatim and (as before Round-12) five quick failures
-    in a row still take the container down instead of failing silently.
-    """
-    from main import main as scanner_main
-    return scanner_main
+    from main import main as loaded_scanner
+    return loaded_scanner
 
 
 def _run_scanner() -> None:
@@ -58,13 +58,23 @@ def _run_scanner() -> None:
         try:
             if scanner_main is None:
                 scanner_main = _load_scanner()
-                LOGGER.info("Scanner module loaded.")
+                LOGGER.info("Scanner module loaded")
             scanner_main()
             return
         except BaseException:
             LOGGER.exception("Scanner loop terminated unexpectedly")
             ran_for = time.time() - started
-            failures = failures + 1 if ran_for < 60 else 1
+            if ran_for >= 60:
+                # main() already created long-lived monitor/listener workers.
+                # Calling it again in this process would orphan those workers
+                # and duplicate polling, alerts and memory.  A fresh Railway
+                # process is the only safe recovery after a runtime failure.
+                LOGGER.error(
+                    "Scanner stopped after %.1fs — exiting for a clean container restart.",
+                    ran_for,
+                )
+                os._exit(1)
+            failures += 1
             if failures >= 5:
                 LOGGER.error("Scanner failed %d times in a row right after start — "
                              "restarting the container.", failures)
@@ -82,8 +92,10 @@ def main() -> None:
     )
     scanner.start()
     app.config["VIVA_SCANNER_THREAD"] = scanner
-    port = int(os.getenv("PORT", os.getenv("DASHBOARD_PORT", "8080")))
-    threads = int(os.getenv("WEB_THREADS", "6"))
+    # Invalid/redacted numeric values must never take down the web process.
+    port_default = env_int("DASHBOARD_PORT", 8080, minimum=1, maximum=65535)
+    port = env_int("PORT", port_default, minimum=1, maximum=65535)
+    threads = env_int("WEB_THREADS", 6, minimum=1, maximum=64)
     print(
         f"🌐 Viva combined service listening on 0.0.0.0:{port} "
         f"• scanner thread={scanner.name} • web threads={threads} "

@@ -74,9 +74,9 @@ def test_locked_patterns_never_refit_per_tf():
     assert out is stored
 
 
-def test_legacy_pre_r63_snapshot_is_cleaned_on_restore():
-    """R63.1: a chain opened before the deploy restores its r33 snapshot, but
-    the render-fitter's second geometry is dropped (no new lines added)."""
+def test_legacy_pre_r63_snapshot_is_preserved_on_restore():
+    """A published legacy snapshot is evidence: restore it verbatim and never
+    reinterpret/drop geometry from a later candidate state."""
     store, g, s = _kv()
     store[snapshot_key("OLD1")] = {"render_patterns": [{"type": "WEDGE_RISING", "lines": [{}]},
                                                        {"type": "RANGE", "lo": 1, "hi": 2}],
@@ -84,9 +84,10 @@ def test_legacy_pre_r63_snapshot_is_cleaned_on_restore():
     c = _cand("OLD1", [], [], strategy_variant="VIVA_TLBREAK",
               viva_lower_points=[{"timestamp": "t1", "price": 1}, {"timestamp": "t2", "price": 1.1}])
     assert lock_render_geometry(c, g, s) == "RESTORED"
-    assert [p["type"] for p in c.metadata["render_patterns"]] == ["RANGE"]
+    assert [p["type"] for p in c.metadata["render_patterns"]] == [
+        "WEDGE_RISING", "RANGE"]
     assert c.metadata["render_zones"] == [{"kind": "OB"}]
-    assert store[snapshot_key("OLD1")]["render_geometry_source"] == "TRADE"
+    assert store[snapshot_key("OLD1")]["render_geometry_source"] == "LEGACY"
 
 
 def _ns1010(**kw):
@@ -115,9 +116,9 @@ def test_confirm_edges_freeze_with_the_render_1010():
     assert kv[snapshot_key("T1010")]["pattern_geo"] == edge
 
 
-def test_legacy_snapshot_upgrades_confirm_edges_once_1010():
-    """R64.1b for the new keys: a snapshot stamped before 10-10 (no edges)
-    freezes the current chart's edges ONCE, then holds them."""
+def test_legacy_snapshot_never_adopts_later_confirm_edges_1010():
+    """Missing historic evidence stays missing: a later frame/candidate cannot
+    heal an already published snapshot with newly observed edges."""
     from types import SimpleNamespace
     from analysis.snapshot_lock import lock_render_geometry, snapshot_key
     kv = {snapshot_key("T1010B"): {"render_patterns": [{"type": "TL"}],
@@ -126,7 +127,8 @@ def test_legacy_snapshot_upgrades_confirm_edges_once_1010():
         "render_patterns": [{"type": "TL"}],
         "pattern_geo": {"upper": {"a": 2.0}}, "break_line_geo": {"p0": [1, 2.0]}})
     assert lock_render_geometry(c, kv.get, kv.__setitem__) == "RESTORED"
-    assert kv[snapshot_key("T1010B")]["pattern_geo"] == {"upper": {"a": 2.0}}
+    assert "pattern_geo" not in kv[snapshot_key("T1010B")]
+    assert "pattern_geo" not in c.metadata
     c.metadata["pattern_geo"] = {"upper": {"a": 7.0}}
     assert lock_render_geometry(c, kv.get, kv.__setitem__) == "RESTORED"
-    assert c.metadata["pattern_geo"] == {"upper": {"a": 2.0}}
+    assert "pattern_geo" not in c.metadata

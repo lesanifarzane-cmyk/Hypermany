@@ -1,11 +1,9 @@
 """r51 — MULTI-TF-TREND LAW + CONFIRM-TIMING + UPDATE-EVENT + PRICE-AXIS.
 
 Viva 09-27 batch:
-1. Every visited TF must draw ITS OWN precise trendlines/patterns; foreign
-   anchors (pivot timestamps outside the render window) collapsed onto x=0
-   and fanned «tangled red lines» with the channel's lower line missing
-   (WLD 1D/2H/30m, RAY 1H, ADA/FIL 1D). The renderer now RE-FITS foreign
-   patterns and viva edges on the render frame's own tape.
+1. Every signal keeps the geometry detected on its native trigger timeframe.
+   Other views may time-project those immutable anchors, but may never refit
+   them from a different timeframe or from later candles.
 2. Structural lanes (TLBREAK/TECHCLASSIC/ALBROX) confirm at the FIRST close
    beyond the edge even when the duty-cycle window is closed (DASH T242271:
    63→74 swept +17% with zero confirms in 1670 minutes).
@@ -80,58 +78,42 @@ def test_range_boxes_are_always_native():
     assert _pattern_anchors_in_frame(pat, frame.index[0], frame.index[-1])
 
 
-def test_foreign_pattern_refit_returns_frame_native_geometry():
+def test_foreign_pattern_is_preserved_without_refit():
     from bot.messages_v7 import _native_patterns_for_frame
-    from bot.messages_v7 import _TF_PATTERN_CACHE
-    _TF_PATTERN_CACHE.clear()
     frame = _synthetic_frame()
+    stored = [_foreign_pattern()]
     out = _native_patterns_for_frame(frame, "LONG", "1h", "sig-r51",
-                                     [_foreign_pattern()], log_axis=False)
-    # the stored foreign pattern is never drawn as-is…
-    assert out != [_foreign_pattern()]
-    # …and whatever the TF's own fitter returns carries anchors INSIDE the frame
-    for pat in out:
-        t0, t1 = frame.index[0], frame.index[-1]
-        for ln in (pat.get("lines") or []):
-            for pt in (ln.get("points") or []):
-                ts = pd.Timestamp(str(pt.get("ts")))
-                if ts.tzinfo is not None:
-                    ts = ts.tz_localize(None)
-                assert t0.tz_localize(None) <= ts <= t1.tz_localize(None)
+                                     stored, log_axis=False)
+    assert out is stored
+    assert out[0] is stored[0]
 
 
 def test_native_pattern_is_not_refitted():
     from bot.messages_v7 import _native_patterns_for_frame
-    from bot.messages_v7 import _TF_PATTERN_CACHE
-    _TF_PATTERN_CACHE.clear()
     frame = _synthetic_frame()
     native = {"type": "TRENDLINE", "lines": [{"slope": 0.002, "intercept": 0.9,
              "x0": 0, "log_fit": False, "points": [
                  {"ts": str(frame.index[2]), "price": 0.95},
                  {"ts": str(frame.index[60]), "price": 1.05}]}]}
+    stored = [native]
     out = _native_patterns_for_frame(frame, "LONG", "1h", "sig-native",
-                                     [native], log_axis=False)
-    assert out == [native]
+                                     stored, log_axis=False)
+    assert out is stored and out[0] is native
 
 
 # ── 2. viva edge points ────────────────────────────────────────────────────
-def test_viva_points_nativity_and_refit():
-    from bot.messages_v7 import _viva_points_native, _refit_viva_points
+def test_viva_points_nativity_and_time_projection_without_refit():
+    from bot.messages_v7 import _viva_points_native, _viva_points_xs
     frame = _synthetic_frame(120, freq="1h")
     foreign = [{"timestamp": "2026-05-01T00:00:00", "price": 1.2},
                {"timestamp": "2026-05-20T00:00:00", "price": 1.3}]
     assert not _viva_points_native(foreign, frame)
+    xs = _viva_points_xs(foreign, frame)
+    assert len(xs) == 2 and all(np.isfinite(x) for x in xs)
+    assert xs[0] < 0 and xs[1] < 0  # immutable pre-window pivots extrapolate
     native = [{"timestamp": str(frame.index[10]), "price": 1.1},
               {"timestamp": str(frame.index[90]), "price": 1.2}]
     assert _viva_points_native(native, frame)
-    refit = _refit_viva_points(frame, "HIGH")
-    if refit:  # the synthetic tape often yields a valid 2-touch edge
-        assert len(refit) >= 2
-        for p in refit:
-            ts = pd.Timestamp(p["timestamp"])
-            if ts.tzinfo is not None:
-                ts = ts.tz_localize(None)
-            assert frame.index[0].tz_localize(None) <= ts <= frame.index[-1].tz_localize(None)
 
 
 # ── 3. price axis: plain decimals only ─────────────────────────────────────
@@ -144,7 +126,12 @@ def test_axis_price_never_scientific():
     assert _axis_price(60_000) == "60,000"
     assert _axis_price(123.456) == "123.46"
     assert _axis_price(0) == "0"
-    for v in (7.1, 0.6, 2.8e-1, 0.09, 1234.5):
+    # 2026-10-27 SHIB law: adjacent micro-price ticks stay distinguishable;
+    # six fixed decimals used to collapse both to the same 0.000005 label.
+    assert _axis_price(0.00000482) == "0.00000482"
+    assert _axis_price(0.00000488) == "0.00000488"
+    assert _axis_price(0.00000482) != _axis_price(0.00000488)
+    for v in (7.1, 0.6, 2.8e-1, 0.00000482, 0.09, 1234.5):
         out = _axis_price(v)
         assert "e" not in out.lower() and "×" not in out, out
 
@@ -198,8 +185,8 @@ def test_break_bypass_and_no_heartbeat_in_monitor_source():
     assert '_STRUCTURAL_QUALITY_LANES' in src
 
 
-def test_messages_module_still_importable():
+def test_messages_module_has_no_renderer_refit_api():
     import bot.messages_v7 as m
     assert hasattr(m, "_native_patterns_for_frame")
-    assert hasattr(m, "_refit_viva_points")
-    assert hasattr(m, "_TF_PATTERN_CACHE")
+    assert not hasattr(m, "_refit_viva_points")
+    assert not hasattr(m, "_TF_PATTERN_CACHE")

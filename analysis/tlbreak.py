@@ -71,6 +71,242 @@ def _foreign_gate_hit(gate_name: str) -> bool:
                                   ("techclassic", "pinval", "pinwall", "albrox"))
 
 
+def _render_line_from_points(points, side: str, fitted=None) -> dict | None:
+    """Serialize detector-owned pivots without asking the painter to refit.
+
+    ``fitted`` may be a :class:`ValidatedLine` (or a line-like dict).  Keeping
+    its calibrated coefficients is essential: the pivot timestamps are the
+    immutable anchors, while the detector's own log/linear equation is the
+    geometry that authorised the setup.
+    """
+    clean = []
+    for raw in points or []:
+        if not isinstance(raw, dict):
+            continue
+        ts = raw.get("ts") or raw.get("timestamp") or raw.get("bar_ts")
+        try:
+            price = float(raw.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if ts in (None, "") or price <= 0:
+            continue
+        point = {"ts": str(ts), "price": price}
+        if raw.get("index") is not None:
+            try:
+                point["index"] = int(raw.get("index"))
+            except (TypeError, ValueError):
+                pass
+        clean.append(point)
+    if len(clean) < 2:
+        return None
+    out = {"side": str(side or "").upper(), "points": clean}
+    if len(clean) == 2:
+        out["exact_anchor_pair"] = True
+        out["validated_edge"] = True
+        for point in out["points"]:
+            point["anchor_role"] = "DEFINING"
+    if fitted is not None:
+        _get = (lambda key, default=None: fitted.get(key, default)) \
+            if isinstance(fitted, dict) else (lambda key, default=None: getattr(fitted, key, default))
+        try:
+            out.update({
+                "slope": float(_get("slope", 0.0) or 0.0),
+                "intercept": float(_get("intercept", 0.0) or 0.0),
+                "log_fit": bool(_get("log_fit", False)),
+                "log_slope": float(_get("log_slope", 0.0) or 0.0),
+                "log_intercept": float(_get("log_intercept", 0.0) or 0.0),
+                "x0": int(_get("first_index", clean[0].get("index", 0)) or 0),
+                "x1": int(_get("last_index", clean[-1].get("index", 0)) or 0),
+            })
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def lock_tlbreak_display_pattern(candidate, pattern: dict, *, owner: str,
+                                 reason: str):
+    """Freeze a downstream chart command without rewriting TLBREAK's engine.
+
+    TLBREAK's trade fields (``pattern_type``, ``pattern_geo``, break level,
+    side and lineage) remain detector-owned.  Only this namespaced display key
+    is consumed by the renderer and snapshot lock.
+    """
+    try:
+        import copy
+        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        if not isinstance(pattern, dict) or not (pattern.get("lines") or []):
+            return candidate
+        cmd = copy.deepcopy(pattern)
+        cmd["geometry_owner"] = str(owner or "TLBREAK_DETECTOR")
+        cmd["tlbreak_display_only"] = True
+        md["tlbreak_display_pattern"] = cmd
+        md["tlbreak_display_locked"] = True
+        md["geometry_publication_required"] = True
+        md["tlbreak_display_owner"] = str(owner or "TLBREAK_DETECTOR")
+        md["tlbreak_render_selection"] = str(reason or "detector_geometry")
+        # TLBREAK's own chart law is lines-only; an absent key would make the
+        # generic renderer discover unrelated zones at publication time.
+        md["render_zones"] = []
+        md["htf_zones"] = []
+        candidate.metadata = md
+    except Exception as exc:
+        print(f"TLBREAK display lock warning: {exc}")
+    return candidate
+
+
+def _validated_line_render_command(line, frame, side: str = "") -> dict | None:
+    raw_points = list(getattr(line, "points", None) or [])
+    if not raw_points:
+        raw_points = [p for p in (getattr(line, "first", None),
+                                  getattr(line, "last", None)) if isinstance(p, dict)]
+    evidence, exact = [], []
+    for raw in raw_points:
+        idx = int(raw.get("index"))
+        if idx < 0 or idx >= len(frame):
+            return None
+        ts = frame["timestamp"].iloc[idx] if "timestamp" in frame.columns else frame.index[idx]
+        price = float(raw["price"])
+        point = {"ts": str(ts), "price": price, "index": idx}
+        evidence.append(point)
+        try:
+            projected = float(line.price_at(idx))
+            if abs(price - projected) <= max(1e-12, abs(price) * 1e-8):
+                exact.append({**point, "anchor_role": "DEFINING"})
+        except Exception:
+            pass
+    if len(exact) < 2:
+        return None
+    exact.sort(key=lambda point: int(point["index"]))
+    render = _render_line_from_points(
+        [exact[0], exact[-1]], side or getattr(line, "side", ""), fitted=line)
+    if render:
+        render["touch_evidence"] = evidence
+        render["touch_count"] = int(getattr(line, "touch_count", len(evidence)) or 0)
+        render["exact_anchor_pair"] = True
+        render["validated_edge"] = True
+        try:
+            from analysis.render_kit import strict_standard_pivot_envelope_ok
+            if not strict_standard_pivot_envelope_ok(render, frame.reset_index(drop=True)):
+                return None
+        except Exception:
+            return None
+    return render
+
+
+def validated_tlbreak_line_pattern(line, frame, *, side: str = "",
+                                   pattern_tf: str = "") -> dict | None:
+    """Build one paintable command from an already-validated detector line.
+
+    This adapter never fits or repairs geometry.  It returns ``None`` when the
+    detector's exact defining pair cannot pass the strict presentation
+    envelope, allowing the owning setup to fail closed instead of publishing a
+    chart with only a scalar level.
+    """
+    render_line = _validated_line_render_command(line, frame, side=side)
+    if not render_line:
+        return None
+    if pattern_tf:
+        render_line["source_tf"] = str(pattern_tf).lower()
+    return {
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "lines": [render_line], "law_valid": True,
+        "pattern_tf": str(pattern_tf or "").lower(),
+        "engine_geometry": True, "trade_geometry": True,
+    }
+
+
+def attach_tlbreak_validated_line(candidate, line, frame, *, side: str = "",
+                                  pattern_tf: str = ""):
+    """Downstream serializer for a single validated TLBREAK detector line."""
+    try:
+        pattern = validated_tlbreak_line_pattern(
+            line, frame, side=side, pattern_tf=pattern_tf)
+        if pattern:
+            lock_tlbreak_display_pattern(
+                candidate, pattern,
+                owner="TLBREAK_DETECTOR",
+                reason="validated_single_detector_line",
+            )
+    except Exception as exc:
+        print(f"TLBREAK validated-line serialization warning: {exc}")
+    return candidate
+
+
+def attach_tlbreak_validated_pair(candidate, upper, lower, frame, *, slug: str,
+                                  pattern_tf: str = ""):
+    """Serialize TLBREAK's exact complete pair into its display namespace."""
+    try:
+        up = _validated_line_render_command(upper, frame, side="HIGH") if upper else None
+        lo = _validated_line_render_command(lower, frame, side="LOW") if lower else None
+        if not (up and lo):
+            return candidate
+        if pattern_tf:
+            up["source_tf"] = lo["source_tf"] = str(pattern_tf).lower()
+        from analysis.pattern_law import canonical_pattern_slug
+        law_slug = canonical_pattern_slug(slug)
+        if not law_slug:
+            return candidate
+        lock_tlbreak_display_pattern(
+            candidate,
+            {"type": law_slug, "law_slug": law_slug, "lines": [up, lo],
+             "law_valid": True, "pattern_tf": str(pattern_tf or "").lower(),
+             "engine_geometry": True, "trade_geometry": True},
+            owner="TLBREAK_DETECTOR",
+            reason="validated_complete_detector_geometry",
+        )
+    except Exception as exc:
+        print(f"TLBREAK validated-pair serialization warning: {exc}")
+    return candidate
+
+
+def calibrate_tlbreak_render_geometry(candidate):
+    """Presentation-only strongest-complete-geometry adapter.
+
+    The TLBREAK fitting/detection/trade engine is deliberately untouched. Its
+    exact validated pair wins when complete. A detector-owned single line is
+    retained unless already-generated render evidence contains a stronger,
+    complete canonical shape. The selected command is namespaced so no trade
+    metadata can be rewritten by chart calibration.
+    """
+    try:
+        from analysis.pattern_law import canonical_pattern_slug
+        from analysis.principal_geometry import choose_tlbreak_render_pattern
+        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        existing = [p for p in (md.get("render_patterns") or []) if isinstance(p, dict)]
+        pre_serialized = md.get("tlbreak_display_pattern")
+        # New detector calls serialize their hidden exact defining pair before
+        # calibration.  Never replace that command with undifferentiated
+        # ``viva_*_points`` tolerance touches; legacy payloads without exact
+        # identity remain immutable and are not guessed/healed here.
+        if isinstance(pre_serialized, dict):
+            baseline = pre_serialized
+        else:
+            watch = _render_line_from_points(
+                md.get("viva_watch_points"),
+                "HIGH" if str(candidate.direction).upper() == "SHORT" else "LOW")
+            baseline = ({"type": "TRENDLINE", "law_slug": "TRENDLINE",
+                         "lines": [watch], "engine_geometry": True,
+                         "two_pivot_watch": True} if watch else None)
+        chosen = choose_tlbreak_render_pattern(existing, baseline=baseline)
+        if chosen is None:
+            return candidate
+        _chosen_lines = list(chosen.get("lines") or [])
+        _base_lines = list((baseline or {}).get("lines") or []) if isinstance(baseline, dict) else []
+        if len(_chosen_lines) >= 2 and len(_base_lines) < 2:
+            owner = "TLBREAK_RENDER_ADAPTER"
+            reason = "stronger_complete_pattern_over_single_line"
+        else:
+            owner = "TLBREAK_DETECTOR"
+            reason = ("validated_complete_detector_geometry"
+                      if len(_chosen_lines) >= 2 else
+                      ("validated_single_detector_line" if isinstance(pre_serialized, dict)
+                       else "two_pivot_watch_only"))
+        lock_tlbreak_display_pattern(candidate, chosen, owner=owner, reason=reason)
+    except Exception as exc:
+        print(f"TLBREAK render calibration warning: {exc}")
+    return candidate
+
+
 def tlbreak_detect(bundle, style="DAYTRADE"):
     from analysis.setups_experimental import detect_viva_tlbreak as _det
     cand = _det(bundle, style)
@@ -78,7 +314,14 @@ def tlbreak_detect(bundle, style="DAYTRADE"):
         try:
             if not isinstance(getattr(cand, "metadata", None), dict):
                 cand.metadata = {}
-            cand.metadata["tlbreak_owned"] = True
+            if str(getattr(cand, "setup_code", "TLBREAK") or "TLBREAK").upper() == "TLBREAK":
+                cand.metadata["tlbreak_owned"] = True
+                calibrate_tlbreak_render_geometry(cand)
+            else:
+                # A counter-trend rejection can be routed to PINVAL.  Its
+                # geometry was already frozen by the PIN adapter; TLBREAK's
+                # display lock would clear the authorising PIN zone.
+                cand.metadata["pinval_owned"] = True
         except Exception:
             pass
     return cand
@@ -333,111 +576,6 @@ def tlbreak_trailing_check(*, entry, stop, live, direction="LONG", trail=None,
     return {"state": "HEALTHY", "alarms": alarms, "reasons": reasons}
 
 
-def tlbreak_refine_geometry(candidate, bundle=None):
-    """TLBREAK-owned geometry gate.
-
-    A single trendline is valid only with two real anchors. A named two-edge
-    family (wedge/channel/triangle/flag/pennant) must carry two independently
-    anchored edges. Coordinates must belong to the pattern frame; invalid
-    geometry is removed from the render list, never replaced by a synthetic
-    line. Entry/confirmation rules are deliberately untouched.
-    """
-    try:
-        md = getattr(candidate, "metadata", None)
-        if not isinstance(md, dict):
-            return candidate
-        pats = list(md.get("render_patterns") or [])
-        tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
-        try:
-            frame_n = int(md.get("pattern_frame_bars") or 0)
-        except Exception:
-            frame_n = 0
-        if frame_n <= 0 and bundle is not None:
-            try:
-                frame = bundle.get(tf)
-                frame_n = len(frame) if frame is not None else 0
-            except Exception:
-                frame_n = 0
-
-        multi_families = ("WEDGE", "CHANNEL", "TRIANGLE", "FLAG", "PENNANT")
-        kept, dropped, spans = [], [], []
-        for pat in pats:
-            if not isinstance(pat, dict):
-                dropped.append("NOT_A_PATTERN")
-                continue
-            ptype = str(pat.get("type") or pat.get("name") or "").upper()
-            lines = [line for line in (pat.get("lines") or [])
-                     if isinstance(line, dict)]
-            if not lines:
-                dropped.append(f"{ptype or 'UNKNOWN'}:NO_LINES")
-                continue
-            family = ptype.split("_")[0]
-            is_multi = any(family.startswith(x) for x in multi_families)
-            if is_multi and len(lines) < 2:
-                dropped.append(f"{ptype}:MISSING_SECOND_EDGE")
-                continue
-            valid = True
-            local_spans = []
-            # Validate the semantic anchor contract before coordinate bounds,
-            # so a one-anchor edge is diagnosed accurately rather than masked
-            # by a secondary frame/coordinate failure.
-            if is_multi and len(lines) >= 2 and any(
-                    len(line.get("points") or []) < 2 for line in lines):
-                dropped.append(f"{ptype}:EDGE_WITHOUT_TWO_ANCHORS")
-                continue
-            for line in lines:
-                try:
-                    x0, x1 = int(line.get("x0")), int(line.get("x1"))
-                    anchors = line.get("points") or []
-                    if len(anchors) < 2:
-                        valid = False
-                        break
-                    if (x0 < 0 or x1 <= x0
-                            or (frame_n > 0 and x1 >= frame_n)):
-                        valid = False
-                        break
-                    local_spans.append(x1 - x0)
-                except Exception:
-                    valid = False
-                    break
-            if not valid:
-                dropped.append(f"{ptype}:INVALID_OR_OFF_FRAME_EDGE")
-                continue
-            kept.append(dict(pat))
-            spans.extend(local_spans)
-
-        # Keep the freshest in-frame geometry first; never synthesize a line.
-        kept.sort(key=lambda pat: max(
-            [int(line.get("x1") or 0) for line in (pat.get("lines") or [])
-             if isinstance(line, dict)] or [0]), reverse=True)
-        md["render_patterns"] = kept
-        md["tlbreak_pattern_span"] = max(spans) if spans else 0
-        try:
-            from database.repository_v7 import TF_MINUTES as _tf_minutes
-            _tfm = float(_tf_minutes.get(tf) or 0)
-        except Exception:
-            _tfm = 0.0
-        md["tlbreak_pattern_span_minutes"] = (
-            int(max(spans) * _tfm) if spans and _tfm > 0 else 0)
-        md["tlbreak_dropped_geometry"] = dropped
-        md["tlbreak_refined"] = True
-        md["tlbreak_owned"] = True
-        # The law stamp is descriptive; it does not veto or alter the entry.
-        try:
-            from analysis.pattern_law import engine_stamp
-            frame = bundle.get(tf) if bundle is not None and tf else None
-            engine_stamp(md, frame, "TLBREAK")
-        except Exception as exc:
-            print(f"TLBREAK engine stamp warning: {exc}")
-        return candidate
-    except Exception as exc:
-        try:
-            print(f"[TLBREAK-REFINE] fail-open: {exc}")
-        except Exception:
-            pass
-        return candidate
-
-
 def tlbreak_tohom_fired(candidate, lower_closed_df=None, **kw):
     try:
         from analysis.tohom import evaluate_tohom_confirmation as _ev
@@ -551,3 +689,108 @@ def tlbreak_prebreak(df, tf: str, symbol: str = "", bundle=None,
                         f"و قیمت درون الگو به آن نزدیک شده ({edge:g}) — بریک هنوز تأیید نشده."),
         })
     return out
+
+
+def tlbreak_refine_geometry(candidate, bundle=None):
+    """TLBREAK-owned geometry gate.
+
+    A single trendline is valid only with two real anchors. A named two-edge
+    family (wedge/channel/triangle/flag/pennant) must carry two independently
+    anchored edges. Coordinates must belong to the pattern frame; invalid
+    geometry is removed from the render list, never replaced by a synthetic
+    line. Entry/confirmation rules are deliberately untouched.
+    """
+    try:
+        md = getattr(candidate, "metadata", None)
+        if not isinstance(md, dict):
+            return candidate
+        pats = list(md.get("render_patterns") or [])
+        tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+        try:
+            frame_n = int(md.get("pattern_frame_bars") or 0)
+        except Exception:
+            frame_n = 0
+        if frame_n <= 0 and bundle is not None:
+            try:
+                frame = bundle.get(tf)
+                frame_n = len(frame) if frame is not None else 0
+            except Exception:
+                frame_n = 0
+
+        multi_families = ("WEDGE", "CHANNEL", "TRIANGLE", "FLAG", "PENNANT")
+        kept, dropped, spans = [], [], []
+        for pat in pats:
+            if not isinstance(pat, dict):
+                dropped.append("NOT_A_PATTERN")
+                continue
+            ptype = str(pat.get("type") or pat.get("name") or "").upper()
+            lines = [line for line in (pat.get("lines") or [])
+                     if isinstance(line, dict)]
+            if not lines:
+                dropped.append(f"{ptype or 'UNKNOWN'}:NO_LINES")
+                continue
+            family = ptype.split("_")[0]
+            is_multi = any(family.startswith(x) for x in multi_families)
+            if is_multi and len(lines) < 2:
+                dropped.append(f"{ptype}:MISSING_SECOND_EDGE")
+                continue
+            valid = True
+            local_spans = []
+            # Validate the semantic anchor contract before coordinate bounds,
+            # so a one-anchor edge is diagnosed accurately rather than masked
+            # by a secondary frame/coordinate failure.
+            if is_multi and len(lines) >= 2 and any(
+                    len(line.get("points") or []) < 2 for line in lines):
+                dropped.append(f"{ptype}:EDGE_WITHOUT_TWO_ANCHORS")
+                continue
+            for line in lines:
+                try:
+                    x0, x1 = int(line.get("x0")), int(line.get("x1"))
+                    anchors = line.get("points") or []
+                    if len(anchors) < 2:
+                        valid = False
+                        break
+                    if (x0 < 0 or x1 <= x0
+                            or (frame_n > 0 and x1 >= frame_n)):
+                        valid = False
+                        break
+                    local_spans.append(x1 - x0)
+                except Exception:
+                    valid = False
+                    break
+            if not valid:
+                dropped.append(f"{ptype}:INVALID_OR_OFF_FRAME_EDGE")
+                continue
+            kept.append(dict(pat))
+            spans.extend(local_spans)
+
+        # Keep the freshest in-frame geometry first; never synthesize a line.
+        kept.sort(key=lambda pat: max(
+            [int(line.get("x1") or 0) for line in (pat.get("lines") or [])
+             if isinstance(line, dict)] or [0]), reverse=True)
+        md["render_patterns"] = kept
+        md["tlbreak_pattern_span"] = max(spans) if spans else 0
+        try:
+            from database.repository_v7 import TF_MINUTES as _tf_minutes
+            _tfm = float(_tf_minutes.get(tf) or 0)
+        except Exception:
+            _tfm = 0.0
+        md["tlbreak_pattern_span_minutes"] = (
+            int(max(spans) * _tfm) if spans and _tfm > 0 else 0)
+        md["tlbreak_dropped_geometry"] = dropped
+        md["tlbreak_refined"] = True
+        md["tlbreak_owned"] = True
+        # The law stamp is descriptive; it does not veto or alter the entry.
+        try:
+            from analysis.pattern_law import engine_stamp
+            frame = bundle.get(tf) if bundle is not None and tf else None
+            engine_stamp(md, frame, "TLBREAK")
+        except Exception as exc:
+            print(f"TLBREAK engine stamp warning: {exc}")
+        return candidate
+    except Exception as exc:
+        try:
+            print(f"[TLBREAK-REFINE] fail-open: {exc}")
+        except Exception:
+            pass
+        return candidate

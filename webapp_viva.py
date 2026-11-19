@@ -887,9 +887,11 @@ def _candidate_from_row(row: dict) -> Any:
             return 0.0
     if _ltargets:
         ladder_md = {"targets": _ltargets,
-                     "weights": _lweights or [40.0, 30.0, 30.0][:len(_ltargets)]}
+                     "weights": _lweights or [60.0, 20.0, 20.0][:len(_ltargets)]}
     else:
-        ladder_md = {"targets": [tp1, tp2], "weights": [40, 30, 30]}
+        _step = (tp2 - entry) / 3.0
+        ladder_md = {"targets": [entry + _step, entry + 2.0 * _step, tp2],
+                     "weights": [60.0, 20.0, 20.0]}
     md = {
         "public_code": str(row.get("public_code") or ""),
         "market": "SPOT" if is_spot else "FUTURES",
@@ -1052,7 +1054,9 @@ def _demo_chart_png() -> Optional[bytes]:
                        "low": close - abs(rng.randn(n)) * 1.5 - 0.6, "close": close,
                        "volume": rng.rand(n) * 1_500_000 + 200_000})
     from analysis.models import SignalCandidate
-    md = {"target_ladder": {"targets": [close[-1] * 1.02, close[-1] * 1.06], "weights": [40, 30, 30]},
+    md = {"target_ladder": {"targets": [close[-1] * 1.02, close[-1] * 1.04,
+                                         close[-1] * 1.06],
+                             "weights": [60.0, 20.0, 20.0]},
           "tool_entry_ts": str(idx[-1]),
           "render_zones": [{"x0": n - 30, "x1": n - 8, "bottom": close[-1] - 3, "top": close[-1] - 1,
                             "poi_type": "DEMAND", "label": "DEMAND · POI / ENTRY"}]}

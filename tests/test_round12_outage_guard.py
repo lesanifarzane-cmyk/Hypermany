@@ -73,7 +73,8 @@ def _patch_connection(monkeypatch, conn):
 
 def test_existing_trigger_tf_column_never_triggers_an_alter(monkeypatch):
     """Check-first: in steady state we do not even ask for the exclusive lock."""
-    conn = _FakeConn(existing_columns=("trigger_tf", "telegram_purged_at"))
+    conn = _FakeConn(existing_columns=(
+        "trigger_tf", "telegram_purged_at", "lifecycle_version"))
     _patch_connection(monkeypatch, conn)
     candidate_store.init_candidate_store()
     assert not any(sql.upper().startswith("ALTER TABLE") for sql in conn.sql), conn.sql

@@ -33,7 +33,8 @@ def _near(level: Optional[float], price: float, atr: float, mult: float = 0.75) 
 
 def _levels(df: pd.DataFrame):
     tail = df.tail(80)
-    atr = float((tail["high"] - tail["low"]).tail(14).mean() or 0)
+    from analysis.volatility import atr_sma_value
+    atr = atr_sma_value(tail, 14)
     highs = tail["high"].astype(float)
     lows = tail["low"].astype(float)
     return atr, float(highs.max()), float(lows.min())

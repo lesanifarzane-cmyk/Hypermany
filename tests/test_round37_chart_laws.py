@@ -26,6 +26,8 @@ import math
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -179,9 +181,9 @@ def test_spot_targets_anchor_on_real_resistance():
                            atr=0.9, path_abs=path, swing_low=98.4,
                            df_highs=highs)
     t1, t2, t3 = out["targets"]
-    assert abs(t1 - 101.8) < 1e-9            # TP1 = first resistance
     assert abs(t3 - 105.2) < 1e-9            # TP3 = structural top
-    assert t1 < t2 < t3, (t1, t2, t3)
+    assert [t1 - close, t2 - t1, t3 - t2] == pytest.approx(
+        [(t3 - close) / 3.0] * 3)
 
 
 def test_spot_targets_fallback_stays_monotone_and_atr_honest():

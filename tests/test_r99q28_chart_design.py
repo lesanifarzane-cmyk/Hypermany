@@ -1,6 +1,6 @@
 """R99q28 — the chart design laws he restated on 10-19.
 
-«ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا ادامه به اندازه ۵ کندل بعد از کندل
+«ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا ادامه به اندازه ۶ کندل بعد از کندل
  لایو خط کامل باشه ... کندل‌ها در اسپات باید قرمز و سبز بشن ... سمت راست بالا لوگو
  کوچک با کیفیت و مقابلش VAHID LESANI - VIVA SIGNALS PRO ... از پایین سمت راست
  لوگو برداشته بشه ... پایین سمت چپ کد شناسه یکتا ... باکس قرمز برای شورت‌ها ...
@@ -31,8 +31,8 @@ def test_spot_candles_are_green_and_red():
     assert "c_dn = '#DC2626'" in SPOT
 
 
-def test_the_trendline_is_thinner_and_solid_for_five_bars_past_live():
-    assert "_hold = 5" in SPOT
+def test_the_trendline_is_thinner_and_solid_for_six_bars_past_live():
+    assert "projection_solid_end(float(n - 1), _terminal)" in SPOT
     assert "linewidth=1.5" in SPOT          # pattern line
     assert "linewidth=2.0" not in SPOT      # the old fat stroke is gone
 
@@ -60,6 +60,17 @@ def test_a_breakdown_gets_a_red_box_not_a_green_one():
 
 def test_setups_show_the_full_brand_line_top_right():
     assert "VAHID LESANI — VIVA SIGNALS PRO" in MSG
+
+
+def test_complete_author_credit_group_moves_two_physical_cm_left_everywhere():
+    # 2026-10-27: translate logo + adjacent name/brand as one group; sizes and
+    # their internal gap are deliberately untouched on setup and spot canvases.
+    assert "_credit_shift_cm = 2.0" in MSG
+    assert "_right36 = 0.9955 - _credit_shift_x" in MSG
+    assert "_brand_shift_cm = 2.0" in SPOT
+    assert "0.958 - _brand_shift_x" in SPOT       # logo
+    assert "0.940 - _brand_shift_x" in SPOT       # adjacent text
+    assert "0.030, 0.040" in SPOT                 # logo dimensions unchanged
 
 
 def test_setups_dropped_the_bottom_right_footer_logo():

@@ -83,15 +83,10 @@ jobs:
           services = [edge["node"] for edge in project["services"]["edges"]]
           if len(environments) != 1:
               raise SystemExit(f"expected one production environment, found {len(environments)}")
-          # Select the production service BY NAME (the sandbox service lives in
-          # the same project but in another environment) — a count-based guard
-          # would break as soon as a sandbox exists.
-          production_services = [s for s in services if s.get("name") == "Zaramonad1"]
-          if len(production_services) != 1:
-              raise SystemExit(
-                  f"expected exactly one service named Zaramonad1, found {len(production_services)}")
+          if len(services) != 1 or services[0].get("name") != "Zaramonad1":
+              raise SystemExit("expected exactly one service named Zaramonad1")
           environment_id = environments[0]["id"]
-          service_id = production_services[0]["id"]
+          service_id = services[0]["id"]
 
           domains = gql(
               "query($projectId:String!,$environmentId:String!,$serviceId:String!){"

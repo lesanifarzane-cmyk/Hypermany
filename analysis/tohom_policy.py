@@ -101,14 +101,11 @@ def evaluate_zone_confirmation(candidate, lower_closed_df: Optional[pd.DataFrame
             info["why"] = "ناحیهٔ ورود روی این کاندید تعریف نشده است."
             return False, info["why"], info
         d = _dir_sign(getattr(candidate, "direction", ""))
-        start = None
-        try:
-            ca = getattr(candidate, "created_at", None)
-            if ca:
-                start = pd.Timestamp(str(ca))
-        except Exception:
-            start = None
-        subs = _closed_since(lower_closed_df, start, now)
+        # First trim future/forming rows, then apply the same immutable
+        # post-detection close boundary used by the main and TOHOM engines.
+        subs = _closed_since(lower_closed_df, None, now)
+        from analysis.temporal_boundary import closed_after_detection
+        subs = closed_after_detection(candidate, subs)
         if len(subs) < 2:
             info["why"] = "هنوز کندلِ بسته‌شدهٔ کافی روی تایم پایین‌تر نداریم."
             return False, info["why"], info

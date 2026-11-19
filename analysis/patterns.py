@@ -32,7 +32,7 @@ PATTERN_LIBRARY: Dict[str, Dict] = {
     },
     "WEDGE_RISING": {
         "fa": "گوه صعودی (رایزینگ‌وج)", "bias": "BEAR", "shape": "converging",
-        "rule_fa": "دو ضلع همگرا با شیب صعودی؛ شکست و کلوز زیر ضلع پایین = برگشت نزولی، شکست بالای ضلع بالا = ادامهٔ صعودی (BREAKOUT_UP).",
+        "rule_fa": "دو ضلع همگرا با شیب صعودی که قیمت از پایین وارد آن شده؛ شکست و کلوز زیر ضلع پایین = برگشت نزولی، شکست بالای ضلع بالا = ادامهٔ صعودی (BREAKOUT_UP).",
     },
     "TRIANGLE_ASCENDING": {
         "fa": "مثلث صعودی", "bias": "BULL", "shape": "converging",
@@ -50,9 +50,17 @@ PATTERN_LIBRARY: Dict[str, Dict] = {
         "fa": "مثلث", "bias": "NEUTRAL", "shape": "converging",
         "rule_fa": "هندسهٔ همگرا بدون تقارن کامل؛ جهت = جهت ضلع شکسته‌شده با کلوز.",
     },
+    "BROADENING_ASCENDING": {
+        "fa": "کانال واگرای صعودی", "bias": "BULL", "shape": "diverging",
+        "rule_fa": "دو مرز صعودی با عرض افزایشی؛ جهت واقعی فقط با ضلع شکسته‌شده تعیین می‌شود.",
+    },
+    "BROADENING_DESCENDING": {
+        "fa": "کانال واگرای نزولی", "bias": "BEAR", "shape": "diverging",
+        "rule_fa": "دو مرز نزولی با عرض افزایشی؛ جهت واقعی فقط با ضلع شکسته‌شده تعیین می‌شود.",
+    },
     "BROADENING": {
-        "fa": "مگافون گشونده", "bias": "NEUTRAL", "shape": "converging",
-        "rule_fa": "دو ضلع واگرا؛ هر سمت با کلوز بیرونِ همان ضلع معتبر است (نوسان‌های بزرگ‌تر).",
+        "fa": "مگافون قدیمی", "bias": "NEUTRAL", "shape": "legacy",
+        "rule_fa": "برچسب تاریخی؛ برای هندسهٔ جدید منتشر نمی‌شود.",
     },
     "CHANNEL_ASCENDING": {
         "fa": "کانال صعودی", "bias": "BULL", "shape": "parallel",
@@ -78,21 +86,41 @@ PATTERN_LIBRARY: Dict[str, Dict] = {
         "fa": "پرچم نزولی", "bias": "BEAR", "shape": "parallel",
         "rule_fa": "پرچم کوچک صعودیِ موازی پس از یک پایهٔ نزولی؛ کلوز زیر پرچم = ادامهٔ نزولی.",
     },
+    "RECTANGLE_BULLISH": {
+        "fa": "مستطیل صعودی", "bias": "BULL", "shape": "box",
+        "rule_fa": "دو مرز افقی ۳+۳ پس از روند صعودی؛ جهت واقعی با ضلع شکسته تعیین می‌شود.",
+    },
+    "RECTANGLE_BEARISH": {
+        "fa": "مستطیل نزولی", "bias": "BEAR", "shape": "box",
+        "rule_fa": "دو مرز افقی ۳+۳ پس از روند نزولی؛ جهت واقعی با ضلع شکسته تعیین می‌شود.",
+    },
     "RECTANGLE": {
-        "fa": "مستطیل / رنج", "bias": "NEUTRAL", "shape": "box",
-        "rule_fa": "سقف و کف افقیِ چند‌برخوردی؛ کلوز بیرون هر کدام = تأیید همان سمت.",
+        "fa": "مستطیل قدیمی", "bias": "NEUTRAL", "shape": "legacy",
+        "rule_fa": "برچسب تاریخی بدون کانتکست روند؛ برای هندسهٔ جدید منتشر نمی‌شود.",
     },
     "RANGE": {
         "fa": "رنج", "bias": "NEUTRAL", "shape": "box",
         "rule_fa": "بازهٔ افقی؛ معامله از لبه‌ها با کلوز.",
     },
+    "DYNAMIC_ASCENDING": {
+        "fa": "خط روند صعودی", "bias": "NEUTRAL", "shape": "single",
+        "rule_fa": "دو برخورد مستقل کاندید؛ سه برخورد مستقل خط نهایی است.",
+    },
+    "DYNAMIC_DESCENDING": {
+        "fa": "خط روند نزولی", "bias": "NEUTRAL", "shape": "single",
+        "rule_fa": "دو برخورد مستقل کاندید؛ سه برخورد مستقل خط نهایی است.",
+    },
+    "STATIC_HORIZONTAL": {
+        "fa": "خط افقی حمایت/مقاومت", "bias": "NEUTRAL", "shape": "single",
+        "rule_fa": "دو برخورد مستقل کاندید؛ سه برخورد مستقل خط نهایی است.",
+    },
     "TRENDLINE": {
-        "fa": "خط روند اصلی", "bias": "NEUTRAL", "shape": "single",
-        "rule_fa": "یک خط روند معتبر (≥۲ برخورد)؛ کلوز آن‌طرفِ خط = تأیید.",
+        "fa": "خط روند قدیمی", "bias": "NEUTRAL", "shape": "legacy",
+        "rule_fa": "فقط برای نمایش رکورد تاریخی.",
     },
     "HORIZONTAL_SR": {
-        "fa": "سطح افقی مهم", "bias": "NEUTRAL", "shape": "single",
-        "rule_fa": "سطح افقیِ چند‌برخوردی؛ کلوز بیرون سطح = تأیید.",
+        "fa": "سطح افقی قدیمی", "bias": "NEUTRAL", "shape": "legacy",
+        "rule_fa": "فقط برای نمایش رکورد تاریخی.",
     },
     "NONE": {
         "fa": "—", "bias": "NEUTRAL", "shape": "single", "rule_fa": "هندسهٔ معتبری شناسایی نشد.",
@@ -107,17 +135,19 @@ def pattern_info(kind: str) -> Dict:
     rules + entry side) is the SOURCE OF TRUTH; this older dict only fills
     slugs the new law does not define."""
     k = str(kind or "").upper()
+    info = PATTERN_LIBRARY.get(k)
+    if info is not None:
+        return dict(info, key=k)
+    # Read-only compatibility for historical snapshots; new detection never
+    # calls the retired patterns16 classifiers.
     try:
         from analysis.patterns16 import info16
-        _n = info16(k)
-        if _n.get("key") != "NONE":
-            return _n
+        legacy = info16(k)
+        if legacy.get("key") != "NONE":
+            return legacy
     except Exception:
         pass
-    info = PATTERN_LIBRARY.get(k)
-    if info is None:
-        return dict(PATTERN_LIBRARY["NONE"], key="NONE")
-    return dict(info, key=k)
+    return dict(PATTERN_LIBRARY["NONE"], key="NONE")
 
 
 def pattern_fa(kind: str) -> str:
@@ -134,62 +164,17 @@ def pattern_shape(kind: str) -> str:
 
 def classify(upper, lower, n: int, atr: float = 0.0,
              width_history: Optional[Tuple[float, float]] = None) -> str:
-    """Name the validated two-line geometry (fallback: the older classifier).
+    """Compatibility adapter to the sole canonical evidence classifier.
 
-    `width_history` is (width_now, width_then) when the caller already measured
-    it; otherwise the widths are computed from the lines themselves.
+    ``atr`` and ``width_history`` remain in the public signature for old
+    callers, but they cannot create an alternate classification route.
     """
+    _ = atr, width_history
     try:
-        if upper is None and lower is None:
-            return "NONE"
-        if upper is None or lower is None:
-            return "TRENDLINE"
-        if width_history and len(width_history) == 2:
-            width_now, width_then = float(width_history[0]), float(width_history[1])
-        else:
-            start = max(int(upper.first_index), int(lower.first_index))
-            width_now = float(upper.price_at(n) - lower.price_at(n))
-            width_then = float(upper.price_at(start) - lower.price_at(start))
-        if width_now <= 0:
-            return "NONE"
-        span = max(1, int(n) - max(int(upper.first_index), int(lower.first_index)))
-        # slope deadband: a drift under 2% of the height over the span is flat
-        tol = 0.02 * width_now / span
-        if width_then > 0 and width_now > 1.18 * width_then \
-                and upper.slope > tol and lower.slope < -tol:
-            return "BROADENING"
-        # flags: a SHORT parallel channel that retraces a pole (Brooks)
-        if atr > 0 and span <= 60 and width_then > 0:
-            _w_ratio = width_now / width_then
-            if 0.75 <= _w_ratio <= 1.25:
-                _su, _sl = float(upper.slope), float(lower.slope)
-                if _su < -tol and _sl < -tol and abs(upper.slope - lower.slope) <= tol:
-                    return "FLAG_BULL"      # a downward parallel channel = bull flag
-                if _su > tol and _sl > tol and abs(upper.slope - lower.slope) <= tol:
-                    return "FLAG_BEAR"
-        converging = width_then > 0 and width_now < 0.85 * width_then
-        if not converging:
-            sgn = (upper.slope > tol) - (upper.slope < -tol)
-            return ("CHANNEL_ASCENDING" if sgn > 0
-                    else "CHANNEL_DESCENDING" if sgn < 0 else "CHANNEL_FLAT")
-        drift_u = abs(float(upper.slope)) * span
-        drift_l = abs(float(lower.slope)) * span
-        flat_u = drift_u <= 0.12 * width_now
-        flat_l = drift_l <= 0.12 * width_now
-        if flat_u and not flat_l and lower.slope > tol:
-            return "TRIANGLE_ASCENDING"
-        if flat_l and not flat_u and upper.slope < -tol:
-            return "TRIANGLE_DESCENDING"
-        if upper.slope < -tol < lower.slope:
-            return "TRIANGLE_SYMMETRICAL"
-        if upper.slope <= 0 and lower.slope <= 0:
-            return "WEDGE_FALLING"
-        if upper.slope >= 0 and lower.slope >= 0:
-            return "WEDGE_RISING"
-        return "TRIANGLE"
+        from analysis.pattern_law import pair_metrics, classify_pair
+        return classify_pair(pair_metrics(upper, lower, int(n)), {})
     except Exception:
         return "NONE"
-
 
 def measured_target(kind: str, price: float, upper=None, lower=None,
                     n: int = 0, direction: str = "LONG") -> float:

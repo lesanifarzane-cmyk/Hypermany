@@ -6,32 +6,25 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from analysis.wick_doctrine import (WICK_OUTLIER_ATR_MULT,
+                                    WICK_OUTLIER_MEDIAN_MULT,
+                                    is_nonstandard_wick)
+
 
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    prev_close = df["close"].shift(1)
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    return tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    """Repository-wide ATR contract: trailing TR/SMA (never Wilder/EMA)."""
+    from analysis.volatility import atr_sma
+    return atr_sma(df, period)
 
 
 def adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Wilder ADX(period). Trend-strength only; direction-free."""
-    high, low, close = df["high"], df["low"], df["close"]
+    """ADX-style trend strength using VIVA's canonical ATR denominator."""
+    high, low = df["high"], df["low"]
     up = high.diff().fillna(0.0)
     down = (-low.diff()).fillna(0.0)
     plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
     minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
-    prev_close = close.shift(1)
-    tr = pd.concat(
-        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()], axis=1
-    ).max(axis=1)
-    atr_s = tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    atr_s = atr(df, period).replace(0, np.nan)
     plus_di = 100 * plus_dm.ewm(alpha=1 / period, adjust=False, min_periods=period).mean() / atr_s
     minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False, min_periods=period).mean() / atr_s
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
@@ -68,10 +61,10 @@ WICK_NOISE_LOOKBACK = 20
 # a pivot wick anchors AT THE WICK unless it is EXTREME (≥ WICK_EXTREME_MED_MULT
 # × the recent median wick AND ≥ WICK_EXTREME_ATR_FRAC × ATR) — extreme wicks
 # (liquidation spikes) anchor on the body; reasonable wicks stay wicks.
-WICK_EXTREME_MED_MULT = 3.0
+WICK_EXTREME_MED_MULT = WICK_OUTLIER_MEDIAN_MULT
 # Viva 10-10 shadow law (his «به شدوهای معقول احترام»): a shadow under 1.5
 # ATR is ALWAYS reasonable — only very-very-long liquidation spikes demote.
-WICK_EXTREME_ATR_FRAC = 1.5
+WICK_EXTREME_ATR_FRAC = WICK_OUTLIER_ATR_MULT
 
 
 def _ts_at(_df, _i):
@@ -114,7 +107,8 @@ def pivots(df: pd.DataFrame, left: int = 3, right: int = 3,
     has_body = "open" in df.columns and "close" in df.columns
     o = df["open"].to_numpy(dtype=float) if has_body else None
     c = df["close"].to_numpy(dtype=float) if has_body else None
-    atr14 = float((df["high"] - df["low"]).tail(14).mean()) if len(df) >= 14 else 0.0
+    from analysis.volatility import atr_sma_value
+    atr14 = atr_sma_value(df, 14)
     if not has_body:
         wick_noise_filter = False
     _med_wick = 0.0
@@ -131,44 +125,48 @@ def pivots(df: pd.DataFrame, left: int = 3, right: int = 3,
             if wick_policy in ("bodies", "hybrid") and has_body:
                 _wick_up = float(h[i] - max(o[i], c[i]))
                 if wick_policy == "bodies" or (
-                        wick_policy == "hybrid" and atr14 > 0 and
-                        _wick_up >= WICK_EXTREME_MED_MULT * _med_wick and
-                        _wick_up >= WICK_EXTREME_ATR_FRAC * atr14):
+                        wick_policy == "hybrid" and
+                        is_nonstandard_wick(_wick_up, _med_wick, atr14)):
                     _price = float(max(o[i], c[i]))
                     _anchor = "body"
             elif wick_noise_filter and atr14 > 0 and has_body:
                 _wick = float(h[i] - max(o[i], c[i]))
                 _body = abs(float(c[i] - o[i]))
-                if ((_wick >= WICK_NOISE_OUTLIER_MULT * _med_wick
-                        and _wick >= WICK_NOISE_BODY_MULT * _body
-                        and _wick >= WICK_NOISE_ATR_FRAC * atr14)
-                        or (_wick >= 4.0 * _med_wick and _wick >= 1.5 * atr14)):
+                if is_nonstandard_wick(_wick, _med_wick, atr14):
                     _price = float(max(o[i], c[i]))
                     _anchor = "body"
-            highs.append({"index": i, "price": _price, "raw_price": float(h[i]),
-                          "anchor": _anchor, "timestamp": _ts_at(df, i)})
+            _ts = _ts_at(df, i)
+            _tf = str(getattr(df, "attrs", {}).get("tf", "") or "").lower()
+            highs.append({
+                "index": i, "price": _price, "raw_price": float(h[i]),
+                "anchor": _anchor, "timestamp": _ts, "ts": _ts,
+                "pivot_type": "PH", "confirmed": True, "timeframe": _tf,
+                "source_id": f"PH:{_ts}:{float(_price):.15g}",
+            })
         if l[i] <= np.min(l[i - left : i + right + 1]):
             _price = float(l[i])
             _anchor = "wick"
             if wick_policy in ("bodies", "hybrid") and has_body:
                 _wick_dn = float(min(o[i], c[i]) - l[i])
                 if wick_policy == "bodies" or (
-                        wick_policy == "hybrid" and atr14 > 0 and
-                        _wick_dn >= WICK_EXTREME_MED_MULT * _med_wick and
-                        _wick_dn >= WICK_EXTREME_ATR_FRAC * atr14):
+                        wick_policy == "hybrid" and
+                        is_nonstandard_wick(_wick_dn, _med_wick, atr14)):
                     _price = float(min(o[i], c[i]))
                     _anchor = "body"
             elif wick_noise_filter and atr14 > 0 and has_body:
                 _wick = float(min(o[i], c[i]) - l[i])
                 _body = abs(float(c[i] - o[i]))
-                if ((_wick >= WICK_NOISE_OUTLIER_MULT * _med_wick
-                        and _wick >= WICK_NOISE_BODY_MULT * _body
-                        and _wick >= WICK_NOISE_ATR_FRAC * atr14)
-                        or (_wick >= 4.0 * _med_wick and _wick >= 1.5 * atr14)):
+                if is_nonstandard_wick(_wick, _med_wick, atr14):
                     _price = float(min(o[i], c[i]))
                     _anchor = "body"
-            lows.append({"index": i, "price": _price, "raw_price": float(l[i]),
-                         "anchor": _anchor, "timestamp": _ts_at(df, i)})
+            _ts = _ts_at(df, i)
+            _tf = str(getattr(df, "attrs", {}).get("tf", "") or "").lower()
+            lows.append({
+                "index": i, "price": _price, "raw_price": float(l[i]),
+                "anchor": _anchor, "timestamp": _ts, "ts": _ts,
+                "pivot_type": "PL", "confirmed": True, "timeframe": _tf,
+                "source_id": f"PL:{_ts}:{float(_price):.15g}",
+            })
     return highs, lows
 
 

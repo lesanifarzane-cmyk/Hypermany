@@ -20,9 +20,7 @@ SPOT_TFS = ["4h", "8h", "12h", "1d", "3d", "1w"]
 # فقط از داخل همین پنجره (که همان چیزی است که روی چارت دیده می‌شود) می‌آیند.
 # offset داخلی fit_patterns ایندکس جهانی را حفظ می‌کند؛ چارت و انجین هم‌تراز
 # می‌مانند و مولتی‌تایم‌فریم فقط «تحلیلی» می‌شود، نه یک خط از ماه‌ها قبل.
-# OPEN CEILING LAW (2026-11-17, Viva: کف ۹۰، سقف آزاد بر مبنای بهترین پترن نزدیک به قیمت):
-# هیچ سقف ثابت per-timeframe مجاز نیست. SPOT_LOOKBACK حذف شد — lookback از طول ساختار + ۹۰ کف + context 20/10 محاسبه می‌شود.
-SPOT_LOOKBACK = None  # retired — use structure-driven window
+SPOT_LOOKBACK = {"4h": 150, "8h": 120, "12h": 100, "1d": 80, "3d": 60, "1w": 50}
 
 _FA = {"CHANNEL_FLAT": "کانال افقی", "BROADENING": "گوهٔ پهن‌شونده",
        "BROADENING_WEDGE_ASC": "کانال پهن‌شوندهٔ صعودی",
@@ -59,13 +57,37 @@ def _pivot_gate(res, brk):
         return dict(brk, status="INVALIDATED", gate_note=f"شکست {brk['edge']} = ابطال الگو")
     return brk
 
-def _shape_name(res) -> str:
+def _shape_name(res, frame: Optional[pd.DataFrame] = None) -> str:
     """نام هندسیِ واقعیِ الگو از خودِ دو ضلع (اسپات، فایل خودش).
 
     دسته‌بندِ عمومی گاهی «موازی/پهن‌شونده» می‌گوید در حالی که دو ضلع دارند به هم
     می‌رسند (همان «پترن غلط»). اینجا نسبتِ فاصلهٔ دو ضلع در ابتدا و انتهای الگو
     حساب می‌شود: نزدیک‌شونده = گوه/مثلث، دورشونده = پهن‌شونده، ثابت = کانال.
     """
+    try:
+        # One vocabulary/classifier must feed detector, message and chart.  The
+        # pole is information that a naked line pair cannot recover, so keep a
+        # detector-confirmed flag/pennant; classify every other two-edge shape
+        # through the canonical fourteen-pattern registry.
+        from analysis.pattern_law import (
+            canonical_pattern_slug, classify_pair, pair_metrics,
+        )
+        _raw = canonical_pattern_slug(str(getattr(res, "slug", "") or ""))
+        if _raw in {"FLAG", "PENNANT"}:
+            return _raw
+        if frame is not None and len(frame) >= 2:
+            _metrics = pair_metrics(res.upper, res.lower, len(frame) - 1, frame)
+            _shared = canonical_pattern_slug(classify_pair(_metrics))
+            if _shared:
+                return _shared
+            # Some historical fitter slugs encode a same-direction expanding
+            # channel.  The canonical law intentionally has only one public
+            # expanding family, so preserve that detector identity instead of
+            # leaking the retired CHANNEL_*_BROAD name to messages/charts.
+            if _raw:
+                return _raw
+    except Exception:
+        pass
     try:
         import math
         u, lo = res.upper, res.lower
@@ -86,6 +108,9 @@ def _shape_name(res) -> str:
                 return "WEDGE_RISING"
             return "TRIANGLE_SYMMETRICAL"
         if ratio >= 1.18:                      # دورشونده = واقعاً پهن‌شونده
+            # The no-frame helper is retained for legacy diagnostics; public
+            # detector/message/chart paths pass the frame above and therefore
+            # emit only the canonical fourteen-pattern vocabulary.
             return res.slug if "BROAD" in res.slug.upper() else (
                 "CHANNEL_DESCENDING_BROAD" if both_down else
                 "CHANNEL_ASCENDING_BROAD" if both_up else "BROADENING")
@@ -107,13 +132,20 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
     (کانال = هر دو ضلع هم‌جهت؛ قانون خودش «ترند ماژور»). موتور فقط همین‌جای
     اسپات است — سراغ انجین‌های دیگر نمی‌رود (§5: جراحی در فایل خودِ ستاپ).
     """
-    # R99q38l (his 10-21 spot card: «چرا ترند کف رو این‌جوری گرفته؟؟ درستش میشه
-    # خط آبی که من کشیدم»): the spot edges are fitted with the Theil–Sen
-    # estimator — the median pairwise slope is unmoved by one deep-wick pivot,
-    # so a flat floor stays flat. Futures keep their own calibration (untouched).
-    two = vg.fit_patterns(df, lookback=lookback, robust=True)
-    piv = vg.detect_pivot_patterns(df, lookback=lookback)
-    allp = sorted(two + piv, key=lambda r: -r.score)
+    # 2026-10-29 exact-anchor correction.  The former Spot-only Theil–Sen
+    # cluster fit replaced the candidate wick-pair equation with a median line
+    # that usually touched none of its defining pivots.  Spot now keeps the
+    # exact detector pair and applies a strict same-side pivot envelope; nearby
+    # tolerance touches score the edge but never move it.  Perp calibration is
+    # deliberately untouched.
+    two = vg.fit_patterns(df, lookback=lookback, robust=False,
+                          exact_anchors=True, strict_envelope=True,
+                          principal_strength_ranking=True)
+    # The supported public vocabulary is the calibrated fourteen.  Legacy
+    # double-top/H&S/cup pivot-only families were explicitly retired; letting
+    # one of them win here made the adapter return no complete structure even
+    # when a strong two-edge pattern ranked immediately behind it.
+    allp = sorted(two, key=lambda r: -r.score)
     if not allp:
         return None
     top = allp[0]
@@ -136,7 +168,7 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
     if tf not in SPOT_TFS:
         raise ValueError(f"TF اسپات نامعتبر: {tf} — مجاز: {SPOT_TFS}")
     if lookback is None:
-        lookback = None  # open ceiling: full frame to viva_geometry
+        lookback = SPOT_LOOKBACK.get(tf)
     res = best_pattern(df, tf, lookback)
     if res is None:
         return None
@@ -164,7 +196,7 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
         if c > line.price_at(len(df) - 1) * (1 - 0.01) and edge == "UPPER":
             alert = "نزدیک به شکست صعودی — در انتظار کلوز معتبر"
 
-    _name9 = _shape_name(res)
+    _name9 = _shape_name(res, df)
     return {
         "engine": "SPOT", "tf": tf, "slug": res.slug, "name_slug": _name9,
         "fa": _fa(_name9),

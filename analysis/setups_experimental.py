@@ -25,6 +25,7 @@ import pandas as pd
 from analysis.indicators import adx, atr, structure_bias
 from analysis.models import EvidenceItem, SignalCandidate, generate_viva_public_code
 from analysis.pattern_engine import PATTERN_FA as _PATTERN_FA
+from analysis.volatility import atr_sma_value
 from config import get_settings
 
 
@@ -93,7 +94,7 @@ def drain_polarity_recovers() -> dict:
 
 def _find_1234(df, direction: str) -> Optional[dict]:
     ph, pl = pivots(df, 3, 3)
-    atr_now = float((df["high"] - df["low"]).tail(14).mean())
+    atr_now = atr_sma_value(df, 14)
     if atr_now <= 0:
         return None
     highs_needed, lows_needed = (2, 3) if direction == "SHORT" else (3, 2)
@@ -169,7 +170,7 @@ def detect_pattern_1234(bundle: MarketBundle, style: str) -> Optional[SignalCand
         adx_now = float(adx(trigger_df, 14).iloc[-1])
         if not np.isfinite(adx_now) or adx_now < min_adx:
             return None
-    atr_now = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+    atr_now = atr_sma_value(trigger_df, 14)
     level = found["level"]
     poi = {
         "bottom": level - 0.18 * atr_now,
@@ -231,7 +232,7 @@ def _fit_channel_line(df, direction: str) -> Optional[dict]:
     n = len(df)
     if n < 60:
         return None
-    atr_now = float((df["high"] - df["low"]).tail(14).mean())
+    atr_now = atr_sma_value(df, 14)
     if atr_now <= 0:
         return None
     pts = ph if direction == "LONG" else pl
@@ -297,7 +298,7 @@ def _intrabar_base(bundle: MarketBundle, context_df, trigger_tf: str, direction:
     head = inside.iloc[: max(2, int(n_in * 0.6))]  # consolidation portion before the thrust
     lo = float(head["low"].min())
     hi = float(head["high"].max())
-    atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+    atr_t = atr_sma_value(trigger_df, 14)
     if atr_t <= 0 or hi - lo <= 0:
         return None
     if hi - lo > 1.6 * atr_t:
@@ -357,7 +358,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             if watch is None:
                 continue
             line_price = watch.price_at(len(refine_df) - 1)
-            atr_watch = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+            atr_watch = atr_sma_value(trigger_df, 14)
             if atr_watch <= 0:
                 continue
             candidate = SignalCandidate(
@@ -398,9 +399,15 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             candidate.metadata.update({"strategy_variant":"VIVA_TLBREAK","viva_state":"S0_WATCH","viva_pattern":"TWO_PIVOT_WATCH","viva_watch_line":line_price,"viva_touch_count":2,"viva_watch_points":[dict(watch.first),dict(watch.last)],"public_code":generate_viva_public_code("TLBREAK", style),
                                        "confirm_tf": confirm_timeframe_for_pattern(structure_tf, style, trigger_tf),
                                        "touched": False})
+            try:
+                from analysis.tlbreak import attach_tlbreak_validated_line
+                attach_tlbreak_validated_line(candidate, watch, refine_df, side=side,
+                                                  pattern_tf=refine_tf)
+            except Exception as _render_exc:
+                print(f"TLBREAK watch serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
             return candidate
         return None
-    atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+    atr_t = atr_sma_value(trigger_df, 14)
     if atr_t <= 0:
         return None
     for direction, line in (("LONG", upper), ("SHORT", lower)):
@@ -438,7 +445,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # VIVA-TLBREAK owns its score/geometry; generic candidate values are
         # replaced only for this isolated strategy.
         viva_score = structure_score(line) + breakout.score + confluence.total + failed_penalty
-        refine_atr = float((refine_df["high"] - refine_df["low"]).tail(14).mean())
+        refine_atr = atr_sma_value(refine_df, 14)
         # Viva 09-20 round 11: «بدون atr … پشت آخرین سویینگ با بافر» — the
         # buffer is the standard price allowance (5 ticks / 0.10%), no ATR.
         from analysis.trade_management import structural_buffer
@@ -474,7 +481,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # liquidity, not a distant weekly magnet. Beyond 25x trigger-ATR the
         # pattern's own measured projection represents the trade instead.
         try:
-            _tatr = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean()) or 0.0
+            _tatr = atr_sma_value(trigger_df, 14) or 0.0
         except Exception:
             _tatr = 0.0
         if _tatr > 0 and abs(final_target - candidate.planned_entry) > 25.0 * _tatr:
@@ -490,7 +497,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # Viva 09-20: the R:R floor no longer gates this setup (round 11:
         # «فرمول ریسک به ریوارد … اصلا اهمیت نداره»); only geometry must hold.
         # The path is the structural/measured level, clamped by the TF ceiling,
-        # and TP1 sits one fifth of the way (five-part split).
+        # and TP1 sits one third of the way (three-part split).
         try:
             from analysis.trade_management import doctrine_path
             _path, _src = doctrine_path(candidate.planned_entry, trigger_tf,
@@ -502,7 +509,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             pass
         candidate.tp2 = float(final_target)
         candidate.tp1 = float(candidate.planned_entry
-                              + (final_target - candidate.planned_entry) / 5.0)
+                              + (final_target - candidate.planned_entry) / 3.0)
         candidate.rr_tp1 = abs(candidate.tp1 - candidate.planned_entry) / max(risk, 1e-12)
         candidate.rr_tp2 = rr_final
         # ── R99q40e: the plan must be ahead of the market, not behind it.
@@ -576,6 +583,30 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
                 print(f"TLBREAK main-path stamp warning: {_e24t}")
         except Exception:
             pass
+        try:
+            from analysis.tlbreak import (attach_tlbreak_validated_line,
+                                          attach_tlbreak_validated_pair)
+            attach_tlbreak_validated_pair(candidate, upper, lower, refine_df,
+                                          slug=pattern, pattern_tf=refine_tf)
+            # A legitimate one-sided break must not disappear merely because
+            # the opposite rail is not paintable.  Preserve the exact traded
+            # edge; never fit a replacement pair in the renderer.
+            if not isinstance(candidate.metadata.get("tlbreak_display_pattern"), dict):
+                attach_tlbreak_validated_line(
+                    candidate, line, refine_df,
+                    side="HIGH" if direction == "LONG" else "LOW",
+                    pattern_tf=refine_tf)
+        except Exception as _render_exc:
+            print(f"TLBREAK geometry serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
+        if not isinstance(candidate.metadata.get("tlbreak_display_pattern"), dict):
+            # Keep the detector row for diagnostics/lifecycle accounting, but
+            # the publication geometry gate will suppress every chart-bearing
+            # stage.  Detection must not be rewritten merely to hide a render
+            # contract failure.
+            candidate.metadata["geometry_publication_blocked"] = \
+                "TLBREAK_VALIDATED_EDGE_NOT_PAINTABLE"
+            print(f"TLBREAK geometry unavailable {getattr(bundle, 'symbol', '?')}: "
+                  "validated trade edge is not paintable")
         return candidate
     return _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
                                     upper, lower, trigger_df, trigger_tf)
@@ -621,7 +652,7 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
         return None
     if upper is None and lower is None:
         return None
-    atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean() or 0.0)
+    atr_t = atr_sma_value(trigger_df, 14)
     if atr_t <= 0:
         return None
     row, prev = trigger_df.iloc[-1], trigger_df.iloc[-2]
@@ -740,6 +771,43 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
             })
         if _lk:
             cand.metadata["alert_lineage_key"] = _lk
+        if _ct1009:
+            # The public family is PINVAL, so TLBREAK's namespaced display key
+            # would be ignored by the painter.  Transfer the SAME validated
+            # rejection edge into PINVAL's owned contract; no refit/fallback.
+            try:
+                from analysis.pinval import attach_routed_tlbreak_pin_geometry
+                _pin_geo_ok = attach_routed_tlbreak_pin_geometry(
+                    cand, line, refine_df, direction=direction, level=lvl,
+                    atr_value=atr_t, pattern_tf=refine_tf)
+            except Exception as _render_exc:
+                _pin_geo_ok = False
+                print(f"PINVAL routed-line serialization warning "
+                      f"{getattr(bundle, 'symbol', '?')}: {_render_exc}")
+            if not _pin_geo_ok:
+                cand.metadata["geometry_publication_blocked"] = \
+                    "PINVAL_ROUTED_TLBREAK_EDGE_NOT_PAINTABLE"
+                print(f"PINVAL routed TLBREAK geometry unavailable "
+                      f"{getattr(bundle, 'symbol', '?')}: validated edge is not paintable")
+        else:
+            # Downstream presentation boundary only.  The rejection detector's
+            # validated pivots would otherwise disappear here and leave only a
+            # scalar level, which the honesty gate correctly refuses to publish.
+            # Serializing the already-approved line does not alter fitting,
+            # detection, direction, entry, stop, targets or confirmation.
+            try:
+                from analysis.tlbreak import attach_tlbreak_validated_line
+                attach_tlbreak_validated_line(
+                    cand, line, refine_df,
+                    side="HIGH" if direction == "SHORT" else "LOW",
+                    pattern_tf=refine_tf)
+            except Exception as _render_exc:
+                print(f"TLBREAK display serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
+            if not isinstance(cand.metadata.get("tlbreak_display_pattern"), dict):
+                cand.metadata["geometry_publication_blocked"] = \
+                    "TLBREAK_REJECTION_EDGE_NOT_PAINTABLE"
+                print(f"TLBREAK rejection geometry unavailable "
+                      f"{getattr(bundle, 'symbol', '?')}: validated edge is not paintable")
         return cand
     return None
 
@@ -747,7 +815,18 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
 def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
     settings = get_settings()
     if getattr(settings, "viva_tlbreak_enabled", False):
-        return detect_viva_tlbreak(bundle, style)
+        cand = detect_viva_tlbreak(bundle, style)
+        if cand is not None and str(getattr(cand, "setup_code", "")).upper() == "TLBREAK":
+            # Downstream presentation adapter only; the TLBREAK fitter,
+            # breakout decision and trade plan above remain untouched.  A
+            # counter-trend rejection routed to PINVAL already owns a PINVAL
+            # contract and must never be re-locked into TLBREAK's namespace.
+            try:
+                from analysis.tlbreak import calibrate_tlbreak_render_geometry
+                calibrate_tlbreak_render_geometry(cand)
+            except Exception as _render_cal_exc:
+                print(f"TLBREAK render adapter warning: {_render_cal_exc}")
+        return cand
     override_tf = (getattr(settings, "tlbreak_context_tf", "") or "").strip()
     context_tf, _middle_tf, trigger_tf = timeframe_profile(style)
     context_tf = override_tf or context_tf
@@ -801,7 +880,7 @@ def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[Sign
                 continue
             zb, zt = float(base["bottom"]), float(base["top"])
             trigger_df = bundle.get(trigger_tf)
-            atr_t = float((trigger_df["high"] - trigger_df["low"]).tail(14).mean())
+            atr_t = atr_sma_value(trigger_df, 14)
             extension = (last_close - zt) if direction == "LONG" else (zb - last_close)
             if extension > 2.5 * atr_t:
                 continue  # too far above the base; pullback expectancy gone
@@ -991,40 +1070,161 @@ def _context_zone(bundle: MarketBundle, ctx_tf: str, direction: str, atr_c: floa
         above = np.any(closes[: int(older["index"])] > lv + 0.6 * atr_c)
         below = np.any(closes[: int(older["index"])] < lv - 0.6 * atr_c)
         if above and below:
-            return {"kind": "FLIP", "level": lv}
-    return {"kind": "SD_FRESH", "level": lv}
+            return {"kind": "FLIP", "level": lv,
+                    "index": int(seq[-1]["index"]), "tf": str(ctx_tf)}
+    return {"kind": "SD_FRESH", "level": lv,
+            "index": int(seq[-1]["index"]), "tf": str(ctx_tf)}
 
 
-def _channel_zone_position(df: pd.DataFrame) -> tuple:
-    """R65 PIN-LOCATION LAW — where the pin sits inside the shape the chart
-    draws: (pos, kind, upper, lower) with pos ∈ [0, 1] (0 = on the lower edge,
-    1 = on the upper edge). ``pos`` is None when no validated pair exists.
+def _pin_authorizing_zone_command(bundle, trigger_df, trigger_tf: str,
+                                    ctx_tf: str, direction: str, atr_value: float,
+                                    *, fvg=None, in_fvg: bool = False,
+                                    legacy_zone=None, legacy_in_zone: bool = False,
+                                    polarity=None) -> dict | None:
+    """Serialize the exact zone that authorised one pin at detection time.
 
-    Cost-aware by design: two validated-line fits (≈15 ms) instead of a full
-    pattern scan — the same fitter the chart uses, so the guard agrees with
-    the picture.
+    No generic inventory is consulted.  The command comes from the polarity
+    verdict's active :class:`Zone`, the exact unmitigated FVG, or the legacy
+    context level/tolerance that the detector itself accepted.
+    """
+    try:
+        reason = str(getattr(polarity, "reason", "") or "").upper()
+        active = getattr(polarity, "active_zone", None) if polarity is not None else None
+        if reason == "SUPPLY_FLIP":
+            effective_bias = "DEMAND"
+        elif reason == "DEMAND_FLIP":
+            effective_bias = "SUPPLY"
+        else:
+            effective_bias = str(getattr(active, "side", "") or
+                                 ("DEMAND" if str(direction).upper() == "LONG" else "SUPPLY")).upper()
+        if effective_bias not in {"SUPPLY", "DEMAND"}:
+            effective_bias = "DEMAND" if str(direction).upper() == "LONG" else "SUPPLY"
+
+        if active is not None:
+            origin = str(getattr(active, "origin", "PIVOT") or "PIVOT").upper()
+            zone_tf = str(getattr(active, "tf", "") or
+                          (trigger_tf if origin == "FVG" else ctx_tf)).lower()
+            zone_df = bundle.get(zone_tf) if bundle is not None else None
+            idx = int(getattr(active, "last_index", 0) or 0)
+            ts0 = ""
+            if zone_df is not None and len(zone_df):
+                idx = max(0, min(idx, len(zone_df) - 1))
+                ts0 = str(zone_df["timestamp"].iloc[idx]) if "timestamp" in zone_df.columns else str(zone_df.index[idx])
+            kind = "FLIP" if reason in {"SUPPLY_FLIP", "DEMAND_FLIP"} else (
+                "FVG" if origin == "FVG" else str(getattr(polarity, "zone_kind", "") or origin))
+            return {
+                "kind": kind, "bottom": float(active.bottom), "top": float(active.top),
+                "x0": idx, "ts0": ts0, "tf": zone_tf, "bias": effective_bias,
+                "source": f"POLARITY_{origin}",
+                "detector_side": str(getattr(active, "side", "") or "").upper(),
+                "polarity_reason": reason,
+            }
+
+        if in_fvg and isinstance(fvg, dict):
+            idx = max(0, int(fvg.get("index", 0) or 0) - 2)
+            ts0 = (str(trigger_df["timestamp"].iloc[min(idx, len(trigger_df) - 1)])
+                   if trigger_df is not None and len(trigger_df) and "timestamp" in trigger_df.columns else "")
+            return {
+                "kind": "FVG", "bottom": float(fvg["bottom"]),
+                "top": float(fvg["top"]), "x0": idx, "ts0": ts0,
+                "tf": str(trigger_tf).lower(), "bias": effective_bias,
+                "source": "TRIGGER_FVG", "polarity_reason": reason,
+            }
+
+        if legacy_in_zone and isinstance(legacy_zone, dict):
+            level = float(legacy_zone["level"])
+            half = 0.70 * float(atr_value)
+            zone_tf = str(legacy_zone.get("tf") or ctx_tf).lower()
+            idx = int(legacy_zone.get("index", 0) or 0)
+            zone_df = bundle.get(zone_tf) if bundle is not None else None
+            ts0 = ""
+            if zone_df is not None and len(zone_df):
+                idx = max(0, min(idx, len(zone_df) - 1))
+                ts0 = str(zone_df["timestamp"].iloc[idx]) if "timestamp" in zone_df.columns else str(zone_df.index[idx])
+            return {
+                "kind": str(legacy_zone.get("kind") or "CONTEXT"),
+                "bottom": level - half, "top": level + half,
+                "x0": idx, "ts0": ts0, "tf": zone_tf,
+                "bias": effective_bias, "source": "LEGACY_CONTEXT",
+                "polarity_reason": reason,
+            }
+    except Exception as exc:
+        print(f"PINVAL authorising-zone serialization warning: {exc}")
+    return None
+
+
+def _channel_zone_geometry(df: pd.DataFrame) -> tuple:
+    """Return the exact native-frame lines used by the PIN location verdict.
+
+    The fifth element is a setup-owned render command (or ``None``).  Pivot
+    timestamps are resolved from their native indices here, at detection time;
+    the generic renderer is never asked to rediscover a different pattern.
     """
     try:
         import dataclasses as _dc
         from analysis.viva_tlbreak import fit_validated_line, load_config
         from analysis.pattern_engine import classify_shape
+        from analysis.render_kit import _law_stamp
         cfg = _dc.replace(load_config(), pivot_left=3, pivot_right=3, min_touches=2,
                           touch_tolerance_atr=0.20, max_fit_residual_atr=0.45,
                           require_alive=False)
-        d = df.reset_index(drop=True)
+        d = df.copy()
+        if "timestamp" not in d.columns:
+            d["timestamp"] = d.index
+        d = d.reset_index(drop=True)
         n = len(d) - 1
         up = fit_validated_line(d, "HIGH", cfg)
         lo = fit_validated_line(d, "LOW", cfg)
         if up is None or lo is None:
-            return None, "", 0.0, 0.0
+            return None, "", 0.0, 0.0, None
         hi = float(up.price_at(n))
         low = float(lo.price_at(n))
         if hi <= low:
-            return None, "", 0.0, 0.0
-        kind = str(classify_shape(up, lo, n) or "")
-        return (hi - low), kind, hi, low
+            return None, "", 0.0, 0.0, None
+
+        def _line(ln, side):
+            pts = []
+            idxs = []
+            for p in (ln.points or ()):
+                i = int(p.get("index"))
+                if i < 0 or i >= len(d):
+                    return None
+                ts = pd.Timestamp(d["timestamp"].iloc[i])
+                if pd.isna(ts):
+                    return None
+                pts.append({"ts": ts.isoformat(), "price": float(p["price"]),
+                            "index": i})
+                idxs.append(i)
+            if len(pts) < 2:
+                return None
+            return {"side": side, "slope": float(ln.slope),
+                    "intercept": float(ln.intercept),
+                    "log_fit": bool(getattr(ln, "log_fit", False)),
+                    "log_slope": float(getattr(ln, "log_slope", 0.0) or 0.0),
+                    "log_intercept": float(getattr(ln, "log_intercept", 0.0) or 0.0),
+                    "x0": min(idxs), "x1": n, "points": pts}
+
+        upper, lower = _line(up, "HIGH"), _line(lo, "LOW")
+        if upper is None or lower is None:
+            return None, "", 0.0, 0.0, None
+        kind = str(classify_shape(up, lo, n, df=d) or "NONE").upper()
+        command = None
+        if kind not in {"", "NONE", "TRENDLINE"}:
+            stamped = _law_stamp({"type": kind, "lines": [upper, lower]},
+                                 d, up, lo, replace_type=True)
+            if stamped.get("law_valid") and str(stamped.get("type") or "") != "NONE":
+                command = stamped
+                kind = str(stamped["type"])
+        return (hi - low), kind, hi, low, {
+            "shape": command, "upper": upper, "lower": lower,
+        }
     except Exception:
-        return None, "", 0.0, 0.0
+        return None, "", 0.0, 0.0, None
+
+
+def _channel_zone_position(df: pd.DataFrame) -> tuple:
+    """Compatibility view: (height, kind, upper, lower)."""
+    return _channel_zone_geometry(df)[:4]
 
 
 def _pin_channel_top_blocked(df: pd.DataFrame, direction: str, probe: float,
@@ -1136,8 +1336,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
         # 10-09: one validated-line fit per TF — shared by the R65 guard and
         # the line/edge locations below.
         try:
-            _czp1009 = _channel_zone_position(df)
+            _czgeo1009 = _channel_zone_geometry(df)
+            _czp1009 = _czgeo1009[:4]
         except Exception:
+            _czgeo1009 = None
             _czp1009 = None
         _chan_blocked, _chan_note = _pin_channel_top_blocked(df, direction, probe, _czp1009)
         if _chan_blocked and str(os.getenv("PINVAL_CHANNEL_TOP_GATE", "1") or "1").strip() \
@@ -1172,6 +1374,27 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     line_kind = "TL_RESIST"
         except Exception:
             in_line = False
+
+        _pin_render_pattern = None
+        if in_line and isinstance(_czgeo1009, tuple) and len(_czgeo1009) >= 5:
+            try:
+                _owned = _czgeo1009[4] or {}
+                if _owned.get("shape"):
+                    _pin_render_pattern = dict(_owned["shape"])
+                else:
+                    # A canonical pair rejection does not erase the one edge
+                    # the pin actually touched.  Draw that validated native
+                    # line only; never resurrect the rejected shape.
+                    _edge = _owned.get("lower" if direction == "LONG" else "upper")
+                    if _edge:
+                        _pin_render_pattern = {
+                            "type": "TRENDLINE", "lines": [dict(_edge)],
+                            "law_valid": True, "pinval_owned": True,
+                        }
+                if _pin_render_pattern:
+                    _pin_render_pattern["pinval_owned"] = True
+            except Exception:
+                _pin_render_pattern = None
 
         polarity_on = bool(getattr(settings, "pinv_polarity_gate_enabled", False))
         polarity = None
@@ -1227,6 +1450,17 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             if not (in_fvg or in_zone or in_line):
                 continue  # Viva's rule: pinbar matters only inside an important area
             zone_kind = "FVG" if in_fvg else (line_kind if in_line else (zone["kind"] if in_zone else "NONE"))
+
+        _pin_authorizing_zone = _pin_authorizing_zone_command(
+            bundle, df, tf, ctx_tf, direction, atr_v,
+            fvg=fvg, in_fvg=bool(in_fvg),
+            legacy_zone=legacy_zone, legacy_in_zone=bool(legacy_in_zone),
+            polarity=polarity,
+        )
+        _pin_zone_bias = str(
+            (_pin_authorizing_zone or {}).get("bias") or
+            ("DEMAND" if direction == "LONG" else "SUPPLY")
+        ).upper()
 
         # adjacent doji confluence (previous two candles)
         has_doji = False
@@ -1452,10 +1686,16 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             "pin_ts": str(last_ts),
             "pin_zone_kind": zone_kind,
             "pin_zone_fa": zone_fa,
+            "pin_zone_bias": _pin_zone_bias,
+            "pin_zone_source": str((_pin_authorizing_zone or {}).get("source") or zone_kind),
+            "pin_authorizing_zone": _pin_authorizing_zone,
+            "pin_zone_locked": True,
+            "pin_setup_owned_zones": True,
             "pin_ctx_tf": ctx_tf,
             "pin_has_doji": bool(has_doji),
             "pin_shape": ("ENGULF" if _is_engulf1009 else "PINBAR"),
             "pin_line_shape": line_shape,
+            "pinval_detected_pattern": _pin_render_pattern,
             "pin_verdict_candles": int(getattr(settings, "alert_verdict_candles", 3)),
             "context_tf": ctx_tf,
             "confirm_tf": confirm_timeframe_for_pattern(ctx_tf, style, tf),
@@ -1471,18 +1711,9 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             # R67 PIN RISK CORRIDOR (Viva 10-03): quality_engine skips the
             # round-14 clamp for corridor stops — his newer 3.5–5% law wins.
             candidate.metadata["stop_corridor"] = _corridor_meta67
-        try:
-            # R67.1 (Viva 10-03 round-7.1: «وج نزولی ماهیتش صعودیه؛ ربات در
-            # جریان هست؟؟» + ENA: «با بریکِ لانگ در اولین کلوز تایید نداده
-            # بود») — the pin family carried NO pattern contract: no
-            # pattern_band, no render_line_watch, so the 09-21 break-side
-            # veto was unarmed on pins (PYTH K245401 confirmed a SHORT while
-            # the falling wedge broke UP → LOSS) and the drawn line's first
-            # close could never confirm (ENA missed). Same laws, every setup.
-            from analysis.render_kit import enrich_render as _er671
-            _er671(candidate, df, htf_df=ctx_df)
-        except Exception as _er671_exc:
-            print(f"pin enrich_render skipped {getattr(bundle, 'symbol', '?')}: {_er671_exc}")
+        # Rendering is enriched once, after the winning pin is selected.  The
+        # old in-loop call plus the final call fitted two potentially different
+        # generic structures for one pin identifier.
         if polarity_on and polarity is not None:
             active = polarity.active_zone
             candidate.metadata.update({
@@ -1554,12 +1785,43 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             best = candidate
     # CHART-8: the pin family paints its zones/patterns like every other setup
     if best is not None:
+        # Stamp the strict boundary before enrichment.  If frame retrieval or
+        # serialization fails, the row survives but cannot publish a chart.
+        best.metadata["geometry_publication_required"] = True
         try:
             from analysis.render_kit import enrich_render
             _pdf = bundle.get(str(best.trigger_timeframe or "").lower())
             if _pdf is not None:
-                enrich_render(best, _pdf,
-                              htf_df=bundle.get("4h") or bundle.get("1h"))
+                _phtf = bundle.get("4h")
+                if _phtf is None or getattr(_phtf, "empty", True):
+                    _phtf = bundle.get("1h")
+                enrich_render(best, _pdf, htf_df=_phtf)
+                # A complete native structure may explain the pin only when the
+                # pin wick actually touches one of its two validated boundaries.
+                # This strict association is setup-owned; it never accepts a
+                # generic nearby pattern merely because both share the frame.
+                if not isinstance(best.metadata.get("pinval_detected_pattern"), dict):
+                    try:
+                        from analysis.candle_counts import render_count as _pin_rc
+                        from analysis.pinval import associate_pin_pattern as _pin_assoc
+                        _pin_frame = _pdf.tail(_pin_rc(str(best.trigger_timeframe or ""), 200)).reset_index(drop=True)
+                        _pin_atr = float((_pin_frame["high"] - _pin_frame["low"]).tail(14).mean() or 0.0)
+                        _associated = _pin_assoc(
+                            _pin_frame, pin_index=len(_pin_frame) - 1,
+                            direction=best.direction,
+                            pin_low=float(best.metadata.get("pin_low") or _pin_frame["low"].iloc[-1]),
+                            pin_high=float(best.metadata.get("pin_high") or _pin_frame["high"].iloc[-1]),
+                            atr_value=_pin_atr,
+                        )
+                        if isinstance(_associated, dict):
+                            best.metadata["pinval_detected_pattern"] = _associated
+                    except Exception as _assoc_exc:
+                        print(f"PINVAL native association warning: {_assoc_exc}")
+                # The generic pass supplies base/confirmation context only.
+                # Geometry is reduced to the exact authorising zone and, when
+                # present, the strictly associated native pivot line/pair.
+                from analysis.pinval import pinval_apply_render_contract as _pcontract
+                _pcontract(best, _pdf)
                 # ── R99q23 PINVAL (its own file): the zone lane's pattern is
                 # OPTIONAL — when the law sees one it is named and referenced,
                 # never invented.
@@ -1616,21 +1878,15 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
     if body<.5*atr_v: anatomy+=8
     if opp_wick/rng>.15: anatomy=max(0,anatomy-6)
     md=base.metadata or {}; location=15.0 if md.get("pin_zone_kind") in {"FVG","FLIP","SD_FRESH","DEMAND","SUPPLY"} else 0.0
-    # ── AUDIT REF-001 (handoff §2 PINWALL): the old code read
-    # `md.get("touched", False)` — a MISSING key means "history unknown", NOT
-    # "first touch". Awarding the first-visit bonus on unknown history is
-    # exactly the defect the audit named. The correct state is UNKNOWN:
-    # no bonus, and the state is recorded so the next reader can see why.
-    # A candidate that explicitly says `touched=False` still earns the bonus.
-    _touch_state = md.get("touched", None)
-    if _touch_state is None:
-        location += 0.0
-        details_touch = "UNKNOWN"
-    elif not bool(_touch_state):
+    # First-touch credit requires an explicit history verdict. Missing history
+    # is UNKNOWN, not evidence that the zone has never been touched.
+    if "touched" not in md:
+        md["pinwall_touch_state"] = "UNKNOWN"
+    elif md.get("touched") is False:
+        md["pinwall_touch_state"] = "FIRST_TOUCH"
         location += 12
-        details_touch = "FIRST_TOUCH"
     else:
-        details_touch = "TOUCHED"
+        md["pinwall_touch_state"] = "TOUCHED"
     recent=df.iloc[max(0,len(df)-6):len(df)-1]; avg=float((recent["high"]-recent["low"]).mean()) if not recent.empty else 0
     context=12.0 if atr_v>0 and avg<.6*atr_v else 0.0
     if any(abs(float(r["close"])-float(r["open"]))<=.12*max(float(r["high"])-float(r["low"]),1e-12) for _,r in recent.tail(2).iterrows()): context+=8
@@ -1648,20 +1904,15 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
         # only when anatomy+location are already strong, never a free 10.
         bias_score=3.0 if anatomy+location>=45 else 0.0
     total=anatomy+location+context+bias_score
-    # The score-components dict keeps its ORIGINAL four-component shape (a
-    # frozen contract: tests and the message layer read exactly these keys).
-    # The touch state is carried on the CANDIDATE metadata instead, so the
-    # UNKNOWN-vs-FIRST_TOUCH distinction stays observable without changing
-    # the scoring contract.
-    try:
-        base.metadata["pinwall_touch_state"] = details_touch
-    except Exception:
-        pass
-    return total,{"anatomy":anatomy,"location":location,"context":context,"bias":bias_score,
-                  "total":total}
+    return total,{"anatomy":anatomy,"location":location,"context":context,"bias":bias_score,"total":total}
 
 
 def detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
+    """Retired lane: retained as a compatibility symbol, always inactive."""
+    return None
+
+
+def _retired_detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
     base=detect_pinbar_zone(bundle,style)
     if base is None: return None
     df=bundle.get(base.trigger_timeframe)
@@ -1730,46 +1981,16 @@ def detect_albrox(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]
         from analysis.pattern_engine import detect_technoclassic as _tc_engine
         cand = _tc_engine(bundle, style, setup_code="ALBROX")
         if cand is not None:
-            # ── ALBROX LANE PROVENANCE (Lane A = the PATTERN lane). The
-            # candidate came from the pattern engine, so its trigger IS a
-            # pattern trigger — recorded explicitly so the message/chart can
-            # never confuse a zone-only candidate with a pattern one.
-            try:
-                md = getattr(cand, "metadata", None)
-                if isinstance(md, dict):
-                    md["albrox_lane"] = "ALBROX_LANEA"
-                    md["albrox_origin"] = "ALBROX_PATTERN_LANE"
-                    md["albrox_trigger"] = "PATTERN_EDGE_BREAK"
-                    md["albrox_pattern_trigger"] = True
-            except Exception:
-                pass
-            try:
-                from analysis.decision_trace import trace_candidate as _dt_al
-                _dt_al(cand, "candidate_created", decision="ACCEPT",
-                       reason_code="ALBROX_LANEA_PATTERN",
-                       gate_name="albrox_detector",
-                       input_values={"lane": "ALBROX_LANEA",
-                                     "origin": "ALBROX_PATTERN_LANE"})
-            except Exception:
-                pass
+            md = getattr(cand, "metadata", None)
+            if isinstance(md, dict):
+                md["albrox_lane"] = "ALBROX_LANEA"
+                md["albrox_origin"] = "ALBROX_PATTERN_LANE"
+                md["albrox_trigger"] = "PATTERN_EDGE_BREAK"
+                md["albrox_pattern_trigger"] = True
             return cand
     except Exception as exc:
         print(f"ALBROX pattern lane skipped {getattr(bundle, 'symbol', '?')}: {exc}")
-    try:
-        _zc = _albrox_zone_lane(bundle, style)
-        if _zc is not None:
-            try:
-                from analysis.decision_trace import trace_candidate as _dt_al2
-                _dt_al2(_zc, "candidate_created", decision="ACCEPT",
-                        reason_code="ALBROX_LANEB_OR_C_ZONE",
-                        gate_name="albrox_detector",
-                        input_values={"lane": str((_zc.metadata or {}).get("albrox_lane") or ""),
-                                      "origin": str((_zc.metadata or {}).get("albrox_origin") or "")})
-            except Exception:
-                pass
-        return _zc
-    except Exception:
-        return None
+    return _albrox_zone_lane(bundle, style)
 
 
 def _albrox_zones(sdf, bundle, structure_tf: str, atr_s: float) -> list:
@@ -1818,6 +2039,83 @@ def _albrox_zones(sdf, bundle, structure_tf: str, atr_s: float) -> list:
     return zones[:6]
 
 
+def _albrox_owned_watch_pattern(metadata: dict, frame, direction: str):
+    """Promote one already-detected, edge-relevant watch line—never refit.
+
+    A zone alert may legitimately stand on a standalone trend edge rather than
+    a complete two-line pattern.  The old principal lock converted ``None`` to
+    an empty locked chart and also hid ``render_line_watch``.  This adapter can
+    preserve an existing exact watched edge only when it is the directional
+    break edge and projects onto the setup's own level.  Otherwise the caller
+    suppresses the candidate instead of inventing unrelated geometry.
+    """
+    try:
+        if not isinstance(metadata, dict) or frame is None or len(frame) < 7:
+            return None
+        from analysis.render_kit import (line_y as _line_y,
+                                         strict_standard_pivot_envelope_ok)
+        n = len(frame) - 1
+        target = float(metadata.get("viva_break_line")
+                       or metadata.get("viva_breakout_line") or 0.0)
+        atr_v = float((frame["high"] - frame["low"]).tail(14).mean() or 0.0)
+        wanted = "HIGH" if str(direction).upper() == "LONG" else "LOW"
+        ranked = []
+        for raw in (metadata.get("render_line_watch") or []):
+            if not isinstance(raw, dict):
+                continue
+            side = str(raw.get("side") or "").upper()
+            side = "HIGH" if side == "UPPER" else ("LOW" if side == "LOWER" else side)
+            if side != wanted:
+                continue
+            p0, p1 = raw.get("p0"), raw.get("p1")
+            if not (isinstance(p0, dict) and isinstance(p1, dict)):
+                continue
+            points = []
+            for point in (p0, p1):
+                price = float(point.get("price") or 0.0)
+                if price <= 0:
+                    points = []
+                    break
+                points.append({"ts": str(point.get("ts") or point.get("timestamp") or ""),
+                               "timestamp": str(point.get("timestamp") or point.get("ts") or ""),
+                               "index": point.get("index"), "price": price,
+                               "anchor_role": "DEFINING"})
+            if len(points) < 2:
+                continue
+            line = {
+                "side": side,
+                "slope": float(raw.get("slope") or 0.0),
+                "intercept": float(raw.get("intercept") or 0.0),
+                "log_fit": bool(raw.get("log_fit")),
+                "log_slope": float(raw.get("log_slope") or 0.0),
+                "log_intercept": float(raw.get("log_intercept") or 0.0),
+                "x0": min(int(p.get("index")) for p in points if p.get("index") is not None),
+                "x1": n,
+                "points": points,
+                "exact_anchor_pair": True,
+                "validated_edge": True,
+            }
+            projected = float(_line_y(line, n))
+            tolerance = max(1.25 * atr_v, 0.015 * max(abs(target), abs(projected), 1e-12))
+            if target > 0 and abs(projected - target) > tolerance:
+                continue
+            if not strict_standard_pivot_envelope_ok(line, frame.reset_index(drop=True)):
+                continue
+            ranked.append((abs(projected - target) if target > 0 else 0.0, line))
+        if not ranked:
+            return None
+        line = min(ranked, key=lambda pair: pair[0])[1]
+        return {
+            "type": "TRENDLINE", "law_slug": "TRENDLINE", "law_valid": True,
+            "near_break": True, "lines": [line],
+            "select_state": "FRESH_BREAK", "break_state": "FRESH_BREAK",
+            "geometry_owner": "ALBROX_DETECTOR", "engine_geometry": True,
+            "trade_geometry": True,
+        }
+    except Exception:
+        return None
+
+
 def _albrox_zone_lane(bundle, style):
     settings = get_settings()
     structure_tf, _refine_tf, trigger_tf = timeframe_profile(style)
@@ -1826,8 +2124,8 @@ def _albrox_zone_lane(bundle, style):
     sdf, tdf = bundle.get(structure_tf), bundle.get(trigger_tf)
     if sdf is None or len(sdf) < 60 or tdf is None or len(tdf) < 6:
         return None
-    atr_s = float((sdf["high"] - sdf["low"]).tail(14).mean() or 0.0)
-    atr_t = float((tdf["high"] - tdf["low"]).tail(14).mean() or 0.0) or atr_s
+    atr_s = atr_sma_value(sdf, 14)
+    atr_t = atr_sma_value(tdf, 14) or atr_s
     if atr_t <= 0:
         return None
     zones = _albrox_zones(sdf, bundle, structure_tf, atr_s)
@@ -1878,7 +2176,7 @@ def _albrox_zone_lane(bundle, style):
         if path <= risk:
             continue
         tp2 = entry + path if direction == "LONG" else entry - path
-        tp1 = entry + (tp2 - entry) / 5.0 if direction == "LONG" else entry - (entry - tp2) / 5.0
+        tp1 = entry + (tp2 - entry) / 3.0 if direction == "LONG" else entry - (entry - tp2) / 3.0
         _kind = str(z["kind"])
         _ts = str(z.get("ts") or str(row["timestamp"])[:16])
         # ── 10-09 PINWALL ROUTING (Viva: «این اجازه فقط مختص پینوال است»):
@@ -1929,14 +2227,9 @@ def _albrox_zone_lane(bundle, style):
             "break_direction": "UP" if direction == "LONG" else "DOWN",
             "atr": atr_t, "touched": True, "scalp": bool(scalp),
             "public_code": generate_viva_public_code(_code1009, style),
-            # ── ALBROX LANE PROVENANCE (handoff §2 ALBROX + user law:
-            # «آلبروکس باید lane و origin candidate را مشخص کند»). Lane B is
-            # the zone-break/reclaim lane; Lane C is the zone-rejection scalp.
-            # A zone-only candidate must NEVER be presented as a pattern
-            # trigger — so `albrox_lane` and `albrox_origin` are explicit.
             "albrox_lane": "ALBROX_LANEC" if scalp else "ALBROX_LANEB",
             "albrox_origin": "ALBROX_ZONE_LANE",
-            "albrox_trigger": ("ZONE_REJECTION" if scalp else "ZONE_BREAK_RECLAIM"),
+            "albrox_trigger": "ZONE_REJECTION" if scalp else "ZONE_BREAK_RECLAIM",
             "albrox_pattern_trigger": False,
         })
         if scalp:
@@ -1957,23 +2250,81 @@ def _albrox_zone_lane(bundle, style):
         try:  # r41 parity: zone-lane charts paint zones/HTF context like every setup
             from analysis.render_kit import enrich_render
             enrich_render(cand, tdf, htf_df=sdf)
-            # ── R99q23 ALBROX (its own file): the union lane (TLBREAK +
-            # TECHCLASSIC + zones) carries the law of whichever geometry its
-            # chart actually draws.
-            try:
-                from analysis.pattern_law import engine_stamp as _es23
-                _es23(cand.metadata, tdf, str(cand.setup_code or "ALBROX"))
-            except Exception as _e23x:
-                print(f"ALBROX engine stamp warning: {_e23x}")
-        except Exception:
-            pass
+            if str(cand.setup_code).upper() == "PINVAL":
+                # Lane-C was routed into the PIN family.  Generic geometry that
+                # enrich_render happened to find is not the reason this pin
+                # exists, so it may not be locked under ALBROX ownership.  Keep
+                # only the exact authorising zone and an optional native shape
+                # whose boundary the routed pin wick genuinely touches.
+                from analysis.pinval import (associate_pin_pattern as _pin_assoc,
+                                             pinval_apply_render_contract as _pin_contract)
+                _associated_pin = _pin_assoc(
+                    tdf.reset_index(drop=True), pin_index=len(tdf) - 1,
+                    direction=cand.direction,
+                    pin_low=float(cand.metadata.get("pin_low") or row["low"]),
+                    pin_high=float(cand.metadata.get("pin_high") or row["high"]),
+                    atr_value=float(atr_t),
+                )
+                if isinstance(_associated_pin, dict):
+                    _associated_pin["pinval_owned"] = True
+                    _associated_pin["routed_from"] = "ALBROX_LANEC"
+                    cand.metadata["pinval_detected_pattern"] = _associated_pin
+                cand.metadata.update({
+                    "pin_authorizing_zone": {
+                        "kind": _kind, "bottom": zlo, "top": zhi,
+                        "x0": 0, "ts0": _ts, "tf": str(structure_tf).lower(),
+                        "bias": "DEMAND" if direction == "LONG" else "SUPPLY",
+                        "source": "ALBROX_ZONE_REJECTION",
+                        "detector_side": "LOW" if direction == "LONG" else "HIGH",
+                    },
+                    "pin_zone_bias": "DEMAND" if direction == "LONG" else "SUPPLY",
+                    "pin_zone_source": "ALBROX_ZONE_REJECTION",
+                    "pin_zone_locked": True,
+                    "pin_setup_owned_zones": True,
+                })
+                _pin_contract(cand, tdf)
+                try:
+                    from analysis.pattern_law import engine_stamp as _es23
+                    _es23(cand.metadata, tdf, "PINVAL")
+                except Exception as _e23p:
+                    print(f"PINVAL routed ALBROX stamp warning: {_e23p}")
+            else:
+                # ── R99q23 ALBROX (its own file): the union lane (TLBREAK +
+                # TECHCLASSIC + zones) carries the law of whichever geometry
+                # its chart actually draws.
+                try:
+                    from analysis.pattern_law import engine_stamp as _es23
+                    _es23(cand.metadata, tdf, "ALBROX")
+                    from analysis.principal_geometry import lock_principal_geometry as _lock_albrox
+                    _selected_albrox = _lock_albrox(cand.metadata, owner="ALBROX_DETECTOR")
+                    if _selected_albrox is None:
+                        _watch_albrox = _albrox_owned_watch_pattern(
+                            cand.metadata, tdf, cand.direction)
+                        if isinstance(_watch_albrox, dict):
+                            _selected_albrox = _lock_albrox(
+                                cand.metadata, preferred=_watch_albrox,
+                                owner="ALBROX_DETECTOR")
+                    cand.metadata["geometry_publication_required"] = True
+                    cand.metadata["albrox_actionable_geometry"] = bool(_selected_albrox)
+                except Exception as _e23x:
+                    print(f"ALBROX engine stamp warning: {_e23x}")
+        except Exception as _render_exc:
+            print(f"ALBROX/PINVAL render contract warning: {_render_exc}")
+        # Preserve detector truth even when no ALBROX-owned edge can be
+        # serialized.  The shared publication boundary (not the detector) owns
+        # suppression of every chart-bearing stage; no renderer refit is legal.
+        if (str(cand.setup_code).upper() == "ALBROX"
+                and not bool(cand.metadata.get("albrox_actionable_geometry"))):
+            cand.metadata["geometry_publication_required"] = True
+            cand.metadata["geometry_publication_blocked"] = \
+                "ALBROX_OWNED_GEOMETRY_NOT_PAINTABLE"
         return cand
     return None
 
 ALBROX_DETECTORS = [detect_albrox]
 PINVAL_DETECTORS = [detect_pinbar_zone]
-SETUP_NAMES["TECHCLASSIC"] = "TechnoClassic HTF Pattern Break (4H/1D)"
-SETUP_NAMES_FA["TECHCLASSIC"] = "تکنوکلاسیک | شکست الگوی کلاسیک ۴ساعته/روزانه با پولبک تأییدشده"
+SETUP_NAMES["TECHCLASSIC"] = "TechnoClassic Native Pattern Break"
+SETUP_NAMES_FA["TECHCLASSIC"] = "تکنوکلاسیک | شکست الگوی کلاسیک در تایم‌فریم مبدأ با اولین کلوز معتبر"
 
 def detect_technoclassic(bundle, style: str) -> Optional[SignalCandidate]:
     """Stage-5 wrapper: keeps the module gate (experimental symbol allowlists)

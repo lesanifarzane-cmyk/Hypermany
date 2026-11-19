@@ -157,22 +157,32 @@ def test_dedupe_overlapping_trendlines():
 
 
 # ── 5. Single Message Exit Consolidation ────────────────────────────────────
-def test_trade_close_event_skips_when_ladder_exit_already_sent():
-    """If send_ladder_event already handled final exit, send_trade_close_event skips duplicate chart."""
-    from bot.messages_v7 import send_trade_close_event, _mark_ladder_exit_sent
+def test_trade_close_event_is_a_distinct_final_stage_despite_ladder_exit(monkeypatch):
+    """A TP/stop receipt does not suppress the required immutable FINAL stage."""
+    import bot.messages_v7 as M
 
     event = {
         "signal_id": "TEST_SIG_CONSOLIDATE_01",
         "public_code": "TC999",
         "event": "CLOSED",
         "result": "WIN",
+        "symbol": "BTCUSDT", "direction": "LONG", "style": "SWING",
+        "entry": 100.0, "sl": 95.0, "original_sl": 95.0,
+        "targets": [105.0, 110.0, 115.0],
     }
-    # Before marking ladder exit
-    # Mark ladder exit sent as send_ladder_event does on final TP / stop
-    _mark_ladder_exit_sent(event["signal_id"])
+    M._mark_ladder_exit_sent(event["signal_id"])
+    calls = []
+    monkeypatch.setattr(M, "_published_lifecycle_event", lambda e: True)
+    monkeypatch.setattr(M, "_final_lifecycle_anchor", lambda e: 777)
+    monkeypatch.setattr(M, "_stage_file_id", lambda sid, stage: "FINAL-FILE")
+    monkeypatch.setattr(M, "CHAT_ID_VIVA_SIGNALS", "")
+    monkeypatch.setattr(
+        M, "_post_stage_chart_then_text",
+        lambda owner, stage, role, chart, text, target, **kw:
+        calls.append((stage, role, chart, kw.get("file_id"), kw.get("reply_to"))) or (901, 902))
 
-    # send_trade_close_event should return True immediately without publishing duplicate chart
-    assert send_trade_close_event(event) is True
+    assert M.send_trade_close_event(event) == 902
+    assert calls == [("final", "execution", None, "FINAL-FILE", 777)]
 
 
 # ── 6. Pre-Confirm Update Limit ─────────────────────────────────────────────

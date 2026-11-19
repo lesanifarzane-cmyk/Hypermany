@@ -177,7 +177,7 @@ def _fvg_zones(df: pd.DataFrame, side: str, price: float, band_atr: float,
 
 
 def _mark_breakouts(df: pd.DataFrame, zones: List[Zone], direction_for_long: str,
-                    body_atr_min: float) -> None:
+                    body_atr_min: float, atr_reference: float = 0.0) -> None:
     """Tag each zone as broken/flipped based on the most recent CLOSED context candle.
 
     A zone's polarity flips once price closes BEYOND its distal edge (beyond the
@@ -216,9 +216,19 @@ def _mark_breakouts(df: pd.DataFrame, zones: List[Zone], direction_for_long: str
                 cc = float(closes.iloc[j]); oo = float(opens.iloc[j])
                 if cc <= z.distal or cc <= oo:
                     continue
-                prev_atr = float(candle_displacement(df, max(0, j - 1), 0.0).get("atr", 0) or 0)
+                context_atr = float(candle_displacement(
+                    df, max(0, j - 1), 0.0).get("atr", 0) or 0)
+                reference_atr = float(atr_reference or 0.0)
+                # Use the trigger ruler only when this is effectively the same
+                # timeframe.  A daily context candle measured in a 30m ATR
+                # would make every old wall look broken.
+                ratio = context_atr / reference_atr if reference_atr > 0 else 0.0
+                prev_atr = (reference_atr if reference_atr > 0
+                            and (context_atr <= 0 or 0.25 <= ratio <= 3.0)
+                            else context_atr)
                 if prev_atr <= 0:
-                    prev_atr = float(candle_displacement(df, j, 0.0).get("atr", 0) or 1.0)
+                    prev_atr = float(candle_displacement(
+                        df, j, 0.0).get("atr", 0) or 1.0)
                 if abs(cc - oo) / prev_atr >= body_atr_min:
                     z.broken = True
                     z.flipped = True
@@ -229,9 +239,19 @@ def _mark_breakouts(df: pd.DataFrame, zones: List[Zone], direction_for_long: str
                 cc = float(closes.iloc[j]); oo = float(opens.iloc[j])
                 if cc >= z.distal or cc >= oo:
                     continue
-                prev_atr = float(candle_displacement(df, max(0, j - 1), 0.0).get("atr", 0) or 0)
+                context_atr = float(candle_displacement(
+                    df, max(0, j - 1), 0.0).get("atr", 0) or 0)
+                reference_atr = float(atr_reference or 0.0)
+                # Use the trigger ruler only when this is effectively the same
+                # timeframe.  A daily context candle measured in a 30m ATR
+                # would make every old wall look broken.
+                ratio = context_atr / reference_atr if reference_atr > 0 else 0.0
+                prev_atr = (reference_atr if reference_atr > 0
+                            and (context_atr <= 0 or 0.25 <= ratio <= 3.0)
+                            else context_atr)
                 if prev_atr <= 0:
-                    prev_atr = float(candle_displacement(df, j, 0.0).get("atr", 0) or 1.0)
+                    prev_atr = float(candle_displacement(
+                        df, j, 0.0).get("atr", 0) or 1.0)
                 if abs(cc - oo) / prev_atr >= body_atr_min:
                     z.broken = True
                     z.flipped = True
@@ -271,8 +291,8 @@ def evaluate_polarity(
         if include_fvg and trigger_df is not None:
             supply += _fvg_zones(trigger_df, "SUPPLY", probe, atr_c)
             demand += _fvg_zones(trigger_df, "DEMAND", probe, atr_c)
-        _mark_breakouts(context_df, supply, "LONG", breakout_body_atr)
-        _mark_breakouts(context_df, demand, "SHORT", breakout_body_atr)
+        _mark_breakouts(context_df, supply, "LONG", breakout_body_atr, atr_c)
+        _mark_breakouts(context_df, demand, "SHORT", breakout_body_atr, atr_c)
 
         def _facing_dist(z: Zone, side: str) -> float:
             # distance from probe to the zone's proximal (near) edge; only
@@ -360,7 +380,13 @@ def evaluate_polarity(
                 details={"zone_dist_atr": round(flipped_supply.dist_atr, 2)},
             )
         at_demand = _near(nearest_demand, near_atr)
-        if at_demand and not _supply_blocking_long():
+        _own_demand_precedes_wall = bool(
+            at_demand and nearest_demand is not None
+            and (nearest_supply is None
+                 or nearest_supply.dist_atr > near_atr
+                 or nearest_demand.dist_atr <= nearest_supply.dist_atr))
+        if at_demand and (not _supply_blocking_long()
+                          or _own_demand_precedes_wall):
             kind = "FVG" if nearest_demand.origin == "FVG" else "DEMAND"
             return PolarityVerdict(
                 "LONG", True, "AT_DEMAND",
@@ -413,7 +439,13 @@ def evaluate_polarity(
             details={"zone_dist_atr": round(flipped_demand.dist_atr, 2)},
         )
     at_supply = _near(nearest_supply, near_atr)
-    if at_supply and not _demand_blocking_short():
+    _own_supply_precedes_wall = bool(
+        at_supply and nearest_supply is not None
+        and (nearest_demand is None
+             or nearest_demand.dist_atr > near_atr
+             or nearest_supply.dist_atr <= nearest_demand.dist_atr))
+    if at_supply and (not _demand_blocking_short()
+                      or _own_supply_precedes_wall):
         kind = "FVG" if nearest_supply.origin == "FVG" else "SUPPLY"
         return PolarityVerdict(
             "SHORT", True, "AT_SUPPLY",

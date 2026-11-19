@@ -73,8 +73,8 @@ def test_condition_2_price_near_the_upper_edge_is_at_edge():
     assert info2["state"] == "AT_EDGE" and info2["side"] == "LOWER"
 
 
-# ─────────────────── ۳) RETEST of the broken UPPER edge ───────────────────
-def test_condition_3_retest_of_the_broken_upper_edge_from_above():
+# ───────── final timing correction: an OLD retest is not an initial alert ─────
+def test_old_retest_of_the_broken_upper_edge_is_past_market():
     up, lo = _wedge_edges()
     n = 120
     closes = []
@@ -87,13 +87,22 @@ def test_condition_3_retest_of_the_broken_upper_edge_from_above():
         else:
             closes.append(u + 0.45)                # pulled back to the edge
     info = select_state(_frame(closes), up, lo, ATR)
+    assert info["state"] == "STALE"
+    assert info["ok"] is False
+
+
+# The immediate first close after a break may still be a retest.
+def test_first_close_retest_of_upper_edge_is_live():
+    up, lo = _wedge_edges()
+    n = 120
+    closes = [_up_at(up, x) - 1.0 for x in range(n - 2)]
+    closes += [_up_at(up, n - 2) + 1.2, _up_at(up, n - 1) + 0.45]
+    info = select_state(_frame(closes), up, lo, ATR)
     assert info["state"] == "RETEST_UPPER"
-    assert info["retest_from"] == "ABOVE"
-    assert info["ok"] is True
+    assert info["retest_from"] == "ABOVE" and info["ok"] is True
 
 
-# ─────────────────── ۴) RETEST of the broken LOWER edge ───────────────────
-def test_condition_4_retest_of_the_broken_lower_edge_from_below():
+def test_old_retest_of_the_broken_lower_edge_is_past_market():
     up, lo = _wedge_edges()
     n = 120
     closes = []
@@ -106,9 +115,18 @@ def test_condition_4_retest_of_the_broken_lower_edge_from_below():
         else:
             closes.append(l - 0.45)                # came back up to the edge
     info = select_state(_frame(closes), up, lo, ATR)
+    assert info["state"] == "STALE"
+    assert info["ok"] is False
+
+
+def test_first_close_retest_of_lower_edge_is_live():
+    up, lo = _wedge_edges()
+    n = 120
+    closes = [_lo_at(lo, x) + 1.0 for x in range(n - 2)]
+    closes += [_lo_at(lo, n - 2) - 1.2, _lo_at(lo, n - 1) - 0.45]
+    info = select_state(_frame(closes), up, lo, ATR)
     assert info["state"] == "RETEST_LOWER"
-    assert info["retest_from"] == "BELOW"
-    assert info["ok"] is True
+    assert info["retest_from"] == "BELOW" and info["ok"] is True
 
 
 # ─────────────────── ۵) break then RE-ENTRY in a candle or two ────────────
@@ -125,11 +143,11 @@ def test_condition_5_break_that_reenters_the_pattern_stays_live():
         elif x == n - 39:
             closes.append(u - 0.6)                  # …and closed back INSIDE
         else:
-            closes.append(u + 1.6)                  # then drifted away above
+            closes.append(u - 0.6)                  # remains inside the pattern
     info = select_state(_frame(closes), up, lo, ATR)
     assert info["failed_break"] is True
-    assert info["state"] == "FAILED_BREAK"
-    assert info["ok"] is True, "a failed break is still a live pattern, not past-market"
+    assert info["state"] in ("INSIDE", "AT_EDGE")
+    assert info["ok"] is True, "price still inside is live after the failed break"
 
 
 def test_only_a_pattern_price_left_behind_is_stale():
@@ -188,16 +206,20 @@ def test_condition_7_single_line_fresh_break_and_touch_and_retest():
     touch = [lv(x) - 0.4 for x in range(n)]
     info = trendline_state(_frame(touch), ln, ATR)
     assert info["state"] in ("TOUCH", "NEAR") and info["role"] == "RESISTANCE"
-    # (b) a closed breakthrough two bars ago = FRESH_BREAK
+    # (b) a breakthrough two bars ago is already past the initial window.
     brk = [lv(x) - 1.5 for x in range(n - 3)] + [lv(x) + 0.9 for x in range(n - 3, n)]
     info2 = trendline_state(_frame(brk), ln, ATR)
-    assert info2["state"] == "FRESH_BREAK" and info2["role"] == "SUPPORT"
-    # (c) broke 30 bars ago, now magnetised back to the break-even = RETEST_BE
+    assert info2["state"] == "STALE" and info2["ok"] is False
+    # The immediately following close is still legal.
+    brk1 = [lv(x) - 1.5 for x in range(n - 2)] + [lv(x) + 0.9 for x in range(n - 2, n)]
+    info2b = trendline_state(_frame(brk1), ln, ATR)
+    assert info2b["state"] == "FRESH_BREAK" and info2b["role"] == "SUPPORT"
+    # (c) an old break cannot resurrect as a break-even retest.
     back = [lv(x) - 1.0 for x in range(n - 40)] + \
            [lv(x) + 1.4 for x in range(n - 40, n - 6)] + \
            [lv(x) + 0.35 for x in range(n - 6, n)]
     info3 = trendline_state(_frame(back), ln, ATR)
-    assert info3["state"] == "RETEST_BE"
+    assert info3["state"] == "STALE" and info3["ok"] is False
 
 
 def test_condition_7_touch_and_reject_and_compression_and_candle_evidence():
@@ -221,14 +243,14 @@ def test_condition_7_touch_and_reject_and_compression_and_candle_evidence():
     assert info2["candle"] in ("DOJI", "PINBAR", "INV_PINBAR", None)
 
 
-def test_condition_7_a_lone_line_is_never_deleted():
+def test_condition_7_a_stale_lone_line_is_deleted_too():
     n = 120
     ln = _line()
     far = [_line()["intercept"] + 30.0] * n          # price 30 ATR away
     shape = {"type": "TRENDLINE", "lines": [ln]}
     info = selection_for_shape(shape, _frame(far), ATR)
     assert info["state"] == "STALE" and info["one_line"] is True
-    assert info["ok"] is True, "context lines stay on the chart"
+    assert info["ok"] is False, "past-market context lines must not survive"
 
 
 def test_the_vocabulary_and_the_only_veto():

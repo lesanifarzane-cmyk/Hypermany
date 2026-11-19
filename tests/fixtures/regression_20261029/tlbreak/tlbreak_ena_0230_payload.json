@@ -1,0 +1,596 @@
+{
+  "approaching_sent": false,
+  "bias": "BEARISH",
+  "confirmations": [],
+  "confirmed_at": "2026-10-28T04:10:23+00:00",
+  "created_at": "2026-10-28T03:18:18+00:00",
+  "direction": "SHORT",
+  "entry_zone_bottom": 0.207892,
+  "entry_zone_top": 0.20892948159727315,
+  "evidence": [
+    {
+      "confirmed": true,
+      "detail": "قیمت به خط مقاومتی 0.2087 در 30M برخورد کرد و با پین‌بار برگشت؛ هیچ کلوزی پشت خط ثبت نشده است. ورود اسکلپ خلاف روند فقط با تأیید موتور توهم (کندل‌های تایم پایین‌تر + رشد حجم + الگوی کندلی) صادر می‌شود.",
+      "key": "tl_rejection",
+      "level": 0.20870148159727314,
+      "points": 2,
+      "timeframe": "30m",
+      "title": "ریجکت خط روند (بدون شکست)",
+      "value": null
+    }
+  ],
+  "expires_at": "",
+  "mandatory_gates": {
+    "viva_tlbreak_rejection": true
+  },
+  "market": {
+    "market_intelligence": {
+      "derivatives": {
+        "funding_history": [],
+        "funding_rate": 0.0,
+        "oi_change_2h_pct": 0.0,
+        "oi_usd": 0.0
+      },
+      "liquidity_map": {
+        "status": "UNAVAILABLE"
+      },
+      "onchain": {
+        "provider": null,
+        "status": "UNAVAILABLE"
+      },
+      "orderbook": {
+        "status": "UNAVAILABLE"
+      },
+      "positioning": {
+        "status": "UNAVAILABLE"
+      },
+      "source": "Bybit public market data",
+      "status": "OK",
+      "version": "MI-1",
+      "volume_24h_usd": 69423950.19
+    }
+  },
+  "metadata": {
+    "activation_price": 0.19916,
+    "alert_lineage_key": "TLBREAK|ENAUSDT|30m|1h|rejection|SHORT|EDGE|2026-10-21 18:00|2026-10-26 08:00",
+    "alert_stamped_at_utc": "2026-10-28T03:18:29+00:00",
+    "atr": 0.002280000000000002,
+    "chart_tf_scale": 1.0,
+    "chart_view_note": "",
+    "chart_view_tf": "30m",
+    "confirm_tf": "15m",
+    "confirmed_snapshot": {
+      "confirmed_at": "",
+      "direction": "SHORT",
+      "entry": 0.20812,
+      "frozen_at": "2026-10-28T03:21:51+00:00",
+      "pattern_bias": "NEUTRAL",
+      "pattern_type": "TRENDLINE",
+      "setup_code": "TLBREAK",
+      "sl": 0.20918812,
+      "targets": [
+        0.20534506666666666,
+        0.20257013333333335,
+        0.1997952
+      ],
+      "tool_entry_ts": "2026-10-28 03:00:00",
+      "tp1": 0.20645504,
+      "tp2": 0.1997952,
+      "trigger_timeframe": "30m",
+      "weights": [
+        40.0,
+        30.0,
+        30.0
+      ]
+    },
+    "confirmed_snapshot_fa": "اسنپ‌شات تأیید قفل شد: ورود، استاپ، نردبان هدف و خطوط همان لحظهٔ تأیید تثبیت شدند و آپدیت‌های بعدی آن‌ها را جابه‌جا نمی‌کنند (فقط تریلینگ و تی‌پی‌های زده‌شده جلو می‌روند).",
+    "education_separator_attempted": true,
+    "education_separator_message_id": 88758,
+    "engine_stamp": {
+      "candle_evidence": "",
+      "law_slug": "TRENDLINE",
+      "law_state": "UNKNOWN",
+      "line_state": "",
+      "pattern_pid": "",
+      "pattern_ref": "",
+      "selection": "cited:TRENDLINE"
+    },
+    "first_detected_at_utc": "2026-10-28T03:18:18+00:00",
+    "gemini_advisory": "(ریسک chase / تعقیب قیمت)",
+    "htf_edge_delta": 0,
+    "htf_edge_note": "ورود روی ضلعِ مقاومتیِ معتبر 1h",
+    "last_reject_code": "TOHOM_VOL",
+    "law_slug": "TRENDLINE",
+    "law_state": "UNKNOWN",
+    "law_state_fa": "نامشخص",
+    "live_break_bar": "2026-10-28T04:00:00",
+    "live_break_note": "⚡ عبورِ زیرِِ خط/لبه در لحظه — کندلِ ۳۰دقیقه‌ای هنوز باز است و حدود 28 دقیقه تا کلوزِ آن باقی مانده (قیمت 0.20688 در برابر مرجع 0.208701). با کلوزِ معتبر، قانونِ یک‌کلوز تأیید می‌کند؛ بازگشت تا پیش از کلوز نقض است.",
+    "live_price": 0.20698,
+    "market_intelligence": {
+      "derivatives": {
+        "funding_history": [],
+        "funding_rate": 0.0,
+        "oi_change_2h_pct": 0.0,
+        "oi_usd": 0.0
+      },
+      "liquidity_map": {
+        "status": "UNAVAILABLE"
+      },
+      "onchain": {
+        "provider": null,
+        "status": "UNAVAILABLE"
+      },
+      "orderbook": {
+        "status": "UNAVAILABLE"
+      },
+      "positioning": {
+        "status": "UNAVAILABLE"
+      },
+      "source": "Bybit public market data",
+      "status": "OK",
+      "version": "MI-1",
+      "volume_24h_usd": 69423950.19
+    },
+    "money_management": {
+      "account": 1000.0,
+      "cost_pct": 0.18,
+      "estimated_roundtrip_cost": 1.08,
+      "grade": "VIVA",
+      "leverage": 20,
+      "liq_distance_pct": 5.0,
+      "liq_headroom": 9.74235104669882,
+      "margin": 30.0,
+      "margin_capped": false,
+      "margin_limit_pct": 3.0,
+      "margin_pct": 3.0,
+      "max_loss_with_cost": 4.159338842975224,
+      "max_safe_leverage": 20,
+      "partial_tp1": 60.0,
+      "partial_tp2": 40.0,
+      "position_size": 600.0,
+      "profile": "VIVA",
+      "quality": "VIVA-MANAGEMENT",
+      "quality_leverage_cap": 20,
+      "quantity": 2882.952142994426,
+      "risk_amount": 3.0793388429752233,
+      "risk_pct": 0.30793388429752233,
+      "sl_pct": 0.5132231404958706,
+      "total_profit": 11.399999999999979,
+      "tp1": 0.20645504,
+      "tp1_profit": 2.2319999999999878,
+      "tp2": 0.1997952,
+      "tp2_profit": 9.16799999999999
+    },
+    "mtf_candle_error": "'MarketBundle' object is not iterable",
+    "mtf_fa": [
+      "• تایم روزانه: ساختار خنثی ⚪ • RSI≈51",
+      "• تایم ۴ساعته: ساختار خنثی ⚪ • RSI≈55",
+      "• تایم ۱ساعته: ساختار نزولی 🔴 • RSI≈50",
+      "• تایم ۱۵دقیقه: ساختار نزولی 🔴 • RSI≈45",
+      "• تایم ۵دقیقه: ساختار نزولی 🔴 • RSI≈44"
+    ],
+    "mtf_struct": {
+      "15m": {
+        "bias": "BEARISH",
+        "rsi": 45.23402128449263
+      },
+      "1d": {
+        "bias": "NEUTRAL",
+        "rsi": 51.076768721812975
+      },
+      "1h": {
+        "bias": "BEARISH",
+        "rsi": 49.83917792232223
+      },
+      "4h": {
+        "bias": "NEUTRAL",
+        "rsi": 55.16630908832347
+      },
+      "5m": {
+        "bias": "BEARISH",
+        "rsi": 43.85336275034509
+      }
+    },
+    "nearest_zones": [
+      {
+        "dist_atr": 0.11,
+        "level": 0.2084,
+        "side": "above",
+        "tf": "4h"
+      },
+      {
+        "dist_atr": 0.11,
+        "level": 0.2084,
+        "side": "above",
+        "tf": "1h"
+      },
+      {
+        "dist_atr": 0.17,
+        "level": 0.20857,
+        "side": "above",
+        "tf": "15m"
+      },
+      {
+        "dist_atr": 0.23,
+        "level": 0.2075,
+        "side": "below",
+        "tf": "15m"
+      },
+      {
+        "dist_atr": 0.26,
+        "level": 0.2088,
+        "side": "above",
+        "tf": "15m"
+      },
+      {
+        "dist_atr": 0.27,
+        "level": 0.20739,
+        "side": "below",
+        "tf": "15m"
+      }
+    ],
+    "pattern_bias": "NEUTRAL",
+    "pattern_break_side": "ANY",
+    "pattern_label_fa": "خط روند",
+    "pattern_law_all": [
+      {
+        "law_slug": "TRENDLINE",
+        "level": 0.20870148159727314,
+        "name_fa": "خط روند",
+        "single_line": true,
+        "type": "TRENDLINE"
+      }
+    ],
+    "pattern_naming": {
+      "reason": "break level only",
+      "slug": "TRENDLINE",
+      "written": true
+    },
+    "pattern_pid": null,
+    "pattern_ref": "E&M Ch.3 (trendline: ≥2 touches, same side)",
+    "pattern_rule_fa": "یک خط معتبر با ≥۲ برخورد؛ کلوز آن‌طرف = تأیید.",
+    "pattern_selection": "cited:TRENDLINE",
+    "pattern_type": "TRENDLINE",
+    "public_code": "VIVA-TLBREAK-K652345",
+    "publication_pending": true,
+    "publish_score": 6,
+    "r28_execution": {
+      "CONTEXT_SCORE": 20,
+      "CONTEXT_STATE": "AVAILABLE",
+      "CORE_SCORE": 6,
+      "CORE_STATE": "VALID",
+      "EXECUTION_SCORE": 65,
+      "EXECUTION_STATE": "INVALID",
+      "entry": {
+        "mode": "CLOSE_BREAK",
+        "quality": 100,
+        "reason": "setup-defined entry mode",
+        "valid": true
+      },
+      "pattern_context": {
+        "age": 0,
+        "approach_direction": "UNKNOWN",
+        "break_direction": "",
+        "break_quality": {},
+        "convergence": 0.0,
+        "direction": "SHORT",
+        "evidence": [],
+        "legal_direction": true,
+        "lower_edge": 0.0,
+        "lower_touch_count": 0,
+        "parallelism": 0.0,
+        "pattern_id": "",
+        "pattern_role": "UNKNOWN",
+        "pattern_type": "TRENDLINE",
+        "quality": 0.0,
+        "retest_quality": {},
+        "upper_edge": 0.20870148159727314,
+        "upper_touch_count": 0
+      },
+      "spot_long_only": true,
+      "stop": {
+        "buffer": 0.0,
+        "initial_stop": 0.20918812,
+        "risk_R": 1.0,
+        "risk_valid": false,
+        "stop_distance_abs": 0.0010681200000000057,
+        "stop_distance_pct": 0.5132231404958706,
+        "stop_quality": "TOO_TIGHT",
+        "stop_reason": "structural invalidation / timeframe floor",
+        "stop_regime": "STRUCTURAL",
+        "structural_invalidation": 0.20870148159727314,
+        "structure_reference": 0.20870148159727314,
+        "valid": false
+      },
+      "target": {
+        "obstruction": "",
+        "projected_R": 7.79388083735905,
+        "runner_target": 0.1997952,
+        "target_quality": "STRUCTURAL_GOOD",
+        "target_reason": "target uses actual structural stop",
+        "target_type": "TP_EXECUTION",
+        "tp1": 0.20645504,
+        "tp2": 0.1997952,
+        "valid": true
+      },
+      "trend_context": {
+        "HTF_alignment": "CONFLICT",
+        "MTF_alignment": "ALIGNED",
+        "conflict": true,
+        "direction": "NEUTRAL",
+        "evidence": [
+          "1d:slope=+1.051%",
+          "4h:slope=+11.079%",
+          "1h:slope=+0.858%",
+          "15m:slope=-0.096%",
+          "5m:slope=-0.759%",
+          "volatility=NORMAL",
+          "conflict=True"
+        ],
+        "momentum": "NEUTRAL",
+        "strength": 0,
+        "structure": "RANGING",
+        "trend_quality": 20,
+        "volatility_regime": "NORMAL"
+      }
+    },
+    "r29_execution": {
+      "CONTEXT_SCORE": 15,
+      "CONTEXT_STATE": "AVAILABLE",
+      "CORE_SCORE": 6,
+      "CORE_STATE": "VALID",
+      "EXECUTION_SCORE": 35,
+      "EXECUTION_STATE": "BLOCKED",
+      "ExecutionGate": {
+        "reasons": [
+          "STOP_TOO_TIGHT",
+          "TARGET_OBSTRUCTED"
+        ],
+        "score": 35,
+        "state": "BLOCKED",
+        "stop_distance_pct": 0.5132231404958706,
+        "stop_floor_pct": 0.55,
+        "target": {
+          "obstruction": "OPPOSITE_STRUCTURE@0.2075",
+          "reason": "TARGET_OBSTRUCTED",
+          "target_R": 7.79388083735905,
+          "target_distance_pct": 3.9999999999999964,
+          "target_price": 0.1997952,
+          "target_type": "TP_EXECUTION",
+          "valid": false
+        }
+      },
+      "LocalBase": {
+        "reason": "NO_COMPACT_BASE",
+        "valid": false
+      },
+      "MTF_Evidence_Matrix": {
+        "advisory_only": true,
+        "direction": "SHORT",
+        "layers": [
+          {
+            "alignment": "ALIGNED",
+            "direction": "SHORT",
+            "role": "LTF_CONFIRMATION",
+            "state": "AVAILABLE",
+            "strength": 100.0,
+            "structure": "DOWNTREND",
+            "tf": "1d",
+            "volatility_pct": 9.7735
+          },
+          {
+            "alignment": "MIXED",
+            "direction": "SHORT",
+            "role": "LTF_CONFIRMATION",
+            "state": "AVAILABLE",
+            "strength": 35.0,
+            "structure": "UPTREND",
+            "tf": "4h",
+            "volatility_pct": 3.8498
+          },
+          {
+            "alignment": "MIXED",
+            "direction": "SHORT",
+            "role": "LTF_CONFIRMATION",
+            "state": "AVAILABLE",
+            "strength": 29.33,
+            "structure": "DOWNTREND",
+            "tf": "1h",
+            "volatility_pct": 1.9756
+          },
+          {
+            "alignment": "MIXED",
+            "direction": "SHORT",
+            "role": "LTF_CONFIRMATION",
+            "state": "AVAILABLE",
+            "strength": 39.57,
+            "structure": "DOWNTREND",
+            "tf": "15m",
+            "volatility_pct": 0.7591
+          },
+          {
+            "alignment": "MIXED",
+            "direction": "SHORT",
+            "role": "LTF_CONFIRMATION",
+            "state": "AVAILABLE",
+            "strength": 37.08,
+            "structure": "DOWNTREND",
+            "tf": "5m",
+            "volatility_pct": 0.3698
+          }
+        ],
+        "summary": {
+          "aligned": 1,
+          "available": 5,
+          "conflicts": 0,
+          "state": "MIXED"
+        },
+        "trigger_tf": "30m",
+        "version": "MTF-EVIDENCE-1"
+      },
+      "PatternEdges": {
+        "approach": "UNKNOWN",
+        "edge": 0.20870148159727314,
+        "events": [
+          "EDGE_NEAR",
+          "RETEST"
+        ],
+        "pattern_id": "TRENDLINE",
+        "role": "UNKNOWN"
+      },
+      "TrendQuality": {
+        "HTF_alignment": "UNKNOWN",
+        "MTF_alignment": "CONFLICT",
+        "conflict": true,
+        "direction": "SHORT",
+        "evidence": {
+          "htf": 0.0,
+          "local": 28.66,
+          "mtf": 0.0
+        },
+        "momentum": "NEUTRAL",
+        "strength": 28,
+        "structure": "UPTREND",
+        "trend_quality": 15
+      },
+      "causal": true
+    },
+    "r29_execution_reasons": [
+      "STOP_TOO_TIGHT",
+      "TARGET_OBSTRUCTED"
+    ],
+    "r29_execution_state": "BLOCKED",
+    "rejection_scalp": true,
+    "scalp": true,
+    "selected_pattern_pid": null,
+    "setup_code": "TLBREAK",
+    "snapshot_reapplied_at": "2026-10-28T12:57:42+00:00",
+    "source_candle_close_utc": "2026-10-28T03:00:00+00:00",
+    "source_candle_open_utc": "2026-10-28T02:30:00+00:00",
+    "strategy_variant": "VIVA_TLBREAK",
+    "target_ladder": {
+      "band_extreme": null,
+      "band_floors": [
+        0.20714877333333334,
+        0.20437384
+      ],
+      "band_hit_index": 0,
+      "band_ks": [
+        0.3500000000000003,
+        0.3499999999999993
+      ],
+      "be_gap": 0.000374616,
+      "cap_pct": 5.0,
+      "close_reason": "",
+      "closed": false,
+      "current_sl": 0.20918812,
+      "direction": "SHORT",
+      "entry": 0.20812,
+      "exit_reasons_fa": [],
+      "final_target": 0.1997952,
+      "floor_announced": 0,
+      "hit_index": 0,
+      "initial_stop_dist": 0.0010681200000000057,
+      "original_sl": 0.20918812,
+      "path_distance": 0.008324799999999993,
+      "path_pct": 3.9999999999999964,
+      "raw_final_target": 0.1997952,
+      "realized_r": 0.0,
+      "risk": 0.0010681200000000057,
+      "seg_step": 0.0027749333333333312,
+      "structural_tp1": 0.20645504,
+      "target_capped": false,
+      "target_pct": [
+        1.3333333333333368,
+        2.6666666666666603,
+        3.9999999999999964
+      ],
+      "target_r": [
+        2.597960279119692,
+        5.195920558239358,
+        7.79388083735905
+      ],
+      "targets": [
+        0.20534506666666666,
+        0.20257013333333335,
+        0.1997952
+      ],
+      "tick_gap": 5e-05,
+      "tp1_source": "FIVE_PART_SPLIT",
+      "tp_gap": 0.0013527799999999979,
+      "trail_mode": "INIT_DIST_V2",
+      "trail_stops": [
+        0.207745384,
+        0.20529506666666666,
+        0.20252013333333335
+      ],
+      "trigger_tf": "30m",
+      "version": 2,
+      "warned_band": 0,
+      "weights": [
+        40.0,
+        30.0,
+        30.0
+      ]
+    },
+    "tech_aids": [
+      "📊 قیمت به EMA21 چسبیده؛ بازار بینِ دو قدرت متعادل شده و جهت از کندلِ بعد بیرون می‌آید.",
+      "📊 فاصلهٔ قیمت تا EMA51 فقط 0.02٪ است؛ هر کلوزی دو طرفِ این عدد می‌تواند سوئیچِ روند باشد.",
+      "📊 قیمت بالای EMA200 است و خودِ 200 هم صعودی؛ روند کوتاه‌مدت در کنترل خریداران.",
+      "📊 EMA تایم الگو → زیرِ 21 • بالای 51 • بالای 100 • بالای 200",
+      "🌀 لمسِ 61.8٪ و پس‌زدنِ سریع — سفارجات limit روی این لول کار کرده‌اند.",
+      "📈 RSI روی 48 در منطقۀ بی‌طرف است؛ نه هیجان خرید هست نه فروش."
+    ],
+    "technical_confirmation_complete": true,
+    "tl_pattern": "TRENDLINE",
+    "tl_rejection_line": 0.20870148159727314,
+    "tohom": 1,
+    "tohom_confirm_bar": "2026-10-28 04:05:00",
+    "tohom_confirm_close": 0.2053,
+    "tohom_edge": 0.20870148159727314,
+    "tohom_fetch_bar": "2026-10-28 04:10",
+    "tohom_last_reject": "TOHOM_VOL",
+    "tohom_last_sub_bar": "2026-10-28 04:05:00",
+    "tohom_note_fa": "⚡ تأیید زودهنگام توهم در First Time Back (FTB): 3 کلوزِ پیوستهٔ تایم 5M در جهت نزولی با رشد حجم 3.4× و الگوی کندلِ قدرتی، روی لبهٔ شکست ثبت شد — به همین دلیل ورود پیش از کلوزِ کندلِ 30M تأیید شد.",
+    "tohom_pattern": "کندلِ قدرتی",
+    "tohom_required": true,
+    "tohom_sub_tf": "5m",
+    "tohom_subs": 3,
+    "tohom_vol_ratio": 3.36,
+    "tool_entry_ts": "2026-10-28 03:00:00",
+    "touched": true,
+    "tp_min_band_applied": true,
+    "tp_path_before_band": 0.0019226160000000159,
+    "viva_break_line": 0.20870148159727314,
+    "viva_breakout_line": 0.20870148159727314,
+    "zones_fa": [
+      "⬆️ مقاومت ۴ساعته در 0.2084 — فاصله ≈0.1 ATR از قیمت فعلی",
+      "⬆️ مقاومت ۴ساعته در 0.2129 — فاصله ≈1.8 ATR از قیمت فعلی",
+      "⬇️ حمایت ۴ساعته در 0.2072 — فاصله ≈0.4 ATR از قیمت فعلی",
+      "⬇️ حمایت ۴ساعته در 0.2034 — فاصله ≈1.8 ATR از قیمت فعلی",
+      "⬆️ مقاومت ۱ساعته در 0.2084 — فاصله ≈0.1 ATR از قیمت فعلی",
+      "⬆️ مقاومت ۱ساعته در 0.2089 — فاصله ≈0.3 ATR از قیمت فعلی",
+      "⬇️ حمایت ۱ساعته در 0.205 — فاصله ≈1.2 ATR از قیمت فعلی",
+      "⬇️ حمایت ۱ساعته در 0.2047 — فاصله ≈1.3 ATR از قیمت فعلی"
+    ]
+  },
+  "planned_entry": 0.20812,
+  "rr_tp1": 1.1999999999999948,
+  "rr_tp2": 1.8000000000000052,
+  "score": 6,
+  "setup_code": "TLBREAK",
+  "setup_name": "Trendline/Channel Break (measured-move targets)",
+  "signal_id": "viva-tlscalp-ENAUSDT-30m-2026-10-28 02:30",
+  "sl": 0.20918812,
+  "status": "APPROACHING",
+  "strategy_fa": "VIVA-TLBREAK | اسکلپ ریجکت خط — فقط با تأیید موتور توهم",
+  "style": "SWING",
+  "symbol": "ENAUSDT",
+  "tp1": 0.20645504,
+  "tp2": 0.1997952,
+  "trigger_timeframe": "30m",
+  "warnings": [
+    "این اسکلپ خلاف روند است و فقط با تأیید توهم زودتر از کلوز فعال می‌شود.",
+    "عبور معتبر قیمت از 0.2092 سناریو را باطل می‌کند."
+  ]
+}

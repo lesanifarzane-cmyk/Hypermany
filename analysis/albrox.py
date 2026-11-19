@@ -275,6 +275,13 @@ def albrox_select_patterns(patterns, live_idx, live_price=None, atr=None):
     for _p in (patterns or []):
         if not isinstance(_p, dict):
             continue
+        _ptype0 = str(_p.get("type") or _p.get("name") or "").upper()
+        _two0 = len([_l for _l in (_p.get("lines") or []) if isinstance(_l, dict)]) >= 2
+        # Canonical pattern-law rejection is terminal.  A stale engine label
+        # must never resurrect an incompatible two-edge pair (INJ K548824).
+        if _ptype0 == "NONE" or _p.get("law_valid") is False \
+                or (_two0 and str(_p.get("law_slug") or "").upper() == "NONE"):
+            continue
         try:
             _sig = (str(_p.get("type") or _p.get("name") or "").upper(),
                     tuple(sorted(
@@ -322,13 +329,14 @@ def albrox_select_patterns(patterns, live_idx, live_price=None, atr=None):
         try:
             _t = sum(len(L.get("points") or []) for L in _lines) if _lines else 1
             _x = max(int(L.get("x1") or 0) for L in _lines) if _lines else _live
+            _x0_local = min(int(L.get("x0") or 0) for L in _lines) if _lines else _live
         except Exception:
-            _t, _x = 0, 0
+            _t, _x, _x0_local = 0, 0, 0
         _fam = str(_p.get("type") or _p.get("name") or "").upper().split("_")[0]
         # R99q پنجرهٔ تنگ خودش: الگویی که پیوت اولش ۱۲۰ کندل عقب‌تر است، قاب را
         # به «جادهٔ بی‌سر» تبدیل می‌کند (حکم ۱۰-۱۵: تعداد کندل غلط). داخلِ قاب
         # رتبهٔ بهتری می‌گیرد، ولی حذف نمی‌شود (خطِ بلند ماژور معتبر است).
-        _in99 = 0 if (_x0 >= max(0, _live - 100)) else 1
+        _in99 = 0 if (_x0_local >= max(0, _live - 100)) else 1
         return (_in99,
                 albrox_pattern_distance_atr(_p, _live, live_price, atr),
                 -_t, -_x, _ALBROX_TYPE_ORDER.get(_fam, 5))
@@ -382,9 +390,15 @@ def albrox_refine_geometry(candidate, bundle=None):
                 md["albrox_context_was"] = md.get("tl_context_tf")
             md["tl_context_tf"] = _trig99o
         if _kept:
-            _drawn = str(_kept[0].get("type") or _kept[0].get("name") or "")
-            if _drawn:
-                md["render_htf_pattern"] = _drawn
+            _drawn = str(_kept[0].get("law_slug") or _kept[0].get("type")
+                         or _kept[0].get("name") or "")
+            if _drawn and _drawn != "NONE":
+                md["pattern_type"] = _drawn
+                md["tl_pattern"] = _drawn
+        # The selected geometry is trigger-native.  ``render_htf_pattern`` is
+        # reserved for a one-line textual MTF note and must never relabel or
+        # move this chart's own pivots to another timeframe.
+        md["render_htf_pattern"] = None
         md["albrox_owned"] = True
         md["albrox_refined"] = True
         md["albrox_dropped"] = [
