@@ -13,7 +13,7 @@ Round 10 (his chart-corrective message) additions:
 Covered:
   1. R:R never vetoes an entry (reported only).
   2. TP ladder: uniform spacing, no oversized TP1→TP2 gap, structural TP1,
-     final pill = TF-capped structural ceiling, exits 40/30/30.
+     final pill = TF-capped structural ceiling, exits 60/20/20.
   3. Inside-pattern close must NOT confirm (INSIDE_PATTERN_NO_BREAK).
   4. Internal-entry lane: long from a range floor with candle confirmation,
      stop behind the channel + buffer, targets under the channel ceiling.
@@ -41,7 +41,7 @@ def test_ladder_gaps_are_uniform_and_never_balloon():
                        structural_tp1=100.4, trigger_tf="1h")
     tg = [float(t) for t in lad["targets"]]
     gaps = [round(tg[i + 1] - tg[i], 6) for i in range(len(tg) - 1)]
-    assert len(tg) == 3 and lad["weights"] == [40.0, 30.0, 30.0]
+    assert len(tg) == 3 and lad["weights"] == [60.0, 20.0, 20.0]
     assert max(gaps) - min(gaps) < 1e-9, gaps
     # 106 is 6% away — above the 1h ceiling → clamped to 105 (5% path)
     assert abs(tg[-1] - 105.0) < 1e-9 and abs(tg[0] - (100.0 + 5.0 / 3.0)) < 1e-9
@@ -76,7 +76,7 @@ def test_round10_path_doctrine_examples():
        • after a break with a VALID level → entry-to-level distance split in 5
        • no valid level → the announced TF band (15m 3–5%) split in 5
        • inside a range/channel → entry-to-wall distance split in 5
-       • exits are TP1..TP3 (40/30/30) → 60% of the path, always before the wall
+       • exits are TP1..TP3 (60/20/20) → 60% of the path, always before the wall
     """
     from analysis.trade_management import build_ladder, tf_target_distance
     # 4h: a valid floor 5.5% away is in-band → used

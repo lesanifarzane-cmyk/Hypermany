@@ -69,7 +69,10 @@ def test_candidate_from_row_legacy_row_falls_back_clean():
     row["entry_zone_bottom"] = 0
     row["entry_zone_top"] = 0
     cand = W._candidate_from_row(row)
-    assert cand.metadata["target_ladder"]["targets"] == [0.0739, 0.0746]
+    targets = cand.metadata["target_ladder"]["targets"]
+    assert all(abs(a - b) < 1e-12 for a, b in zip(
+        targets, [0.0736, 0.0741, 0.0746]))
+    assert cand.metadata["target_ladder"]["weights"] == [60.0, 20.0, 20.0]
     assert abs(cand.entry_zone_bottom - 0.0731 * 0.999) < 1e-12
 
 

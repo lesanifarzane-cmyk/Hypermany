@@ -34,6 +34,8 @@ import matplotlib.patches as patches
 import matplotlib.image as mpimg
 from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, FixedLocator
 
+from analysis.render_contract import projection_solid_end
+
 
 def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
     pat_upper = str(pat_type or "").upper()
@@ -114,7 +116,7 @@ def _spot_engine_line_frame(line_info: dict, start_idx: int):
     coordinates. Detection fits live in GLOBAL x (the full df); the chart
     draws a TRIMMED frame starting at start_idx, so y(xf) = f(xf + start_idx).
     Returns (log_slope, log_intercept_frame, x0_frame) or None when the line
-    carries no usable fit (caller falls back to the legacy pivot polyfit).
+    carries no usable detector fit; the caller then draws no line.
     Pure (unit-tested)."""
     try:
         li = line_info or {}
@@ -330,7 +332,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # 6. Draw EXACT pattern lines from candidate (Honest Geometry)
     # 10-11 (G1): the ENGINE's calibrated line (log_fit keys, global x) is
     # drawn re-expressed in frame coords — the renderer never refits what
-    # the engine validated. Legacy lines without fit keys keep the polyfit.
+    # the engine validated. Legacy lines without fit keys remain absent.
     future = _spot_future_bars(n)
     drawn_lines = []
     if primary_pat and 'lines' in primary_pat:
@@ -351,33 +353,24 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                     x_start = min(x_pts)
                 else:
                     continue
-            elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                # Legacy metadata without fit keys: fit in log10 space.
-                log_ys = np.log10(np.clip(y_pts, 1e-12, None))
-                slope_l, ic_l = np.polyfit(x_pts, log_ys, 1)
-                slope_l, ic_l = float(slope_l), float(ic_l)
-                x_start = max(0, min(x_pts))
+            # No calibrated engine equation means no line. The renderer may
+            # map anchors, but it may never refit legacy points on its window.
             if slope_l is None or x_start is None:
                 continue
-            # R99q28 (his 10-19: «ترندلاین‌های پترن باید کمی نازک‌تر بشه و تا
-            # ادامه به اندازه ۵ کندل بعد از کندل لایو خط کامل باشه اگر نیاز بود
-            # بعدش خط چین بشه»): thinner stroke, and the line stays SOLID for
-            # five bars past the live candle — only then does it break up.
-            _hold = 5
-            xs_solid = np.linspace(x_start, n - 1 + _hold, 120)
+            # Shared setup/spot law: solid through LIVE+6, then optional dash.
+            _terminal = float(n + future - 4)
+            _solid_end = projection_solid_end(float(n - 1), _terminal)
+            xs_solid = np.linspace(x_start, _solid_end, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
             ax.plot(xs_solid, ys_solid, color='#1F2328', linewidth=1.5, zorder=5)
 
-            if (n - 1 + _hold) < (n + future - 4):
-                xs_proj = np.linspace(n - 1 + _hold, n + future - 4, 40)
+            if _solid_end < _terminal:
+                xs_proj = np.linspace(_solid_end, _terminal, 40)
                 ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
                 ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
-            # Scatter pivot touch points
-            for px, py in zip(x_pts, y_pts):
-                ax.scatter(px, py, s=36, facecolor='#FDF49F', edgecolor='#1F2328', linewidth=1.3, zorder=6)
-
+            # Pivot-selection circles are intentionally absent on SPOT.
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
     # No detector-owned line means no pattern line.  The renderer records a

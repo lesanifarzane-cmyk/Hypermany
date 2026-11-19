@@ -706,16 +706,14 @@ def _structural_targets(
 ) -> Optional[Dict]:
     """Target path per Viva 09-20 round 11 (verbatim).
 
-    1. «اگر سطح معتبر در سقف یا کف وجود داشت همان فاصله به ۵ قسمت تقسیم» →
-       a valid ceiling/floor (of the trigger TF, else the higher TF) sets the
+    1. A valid ceiling/floor (of the trigger TF, else the higher TF) sets the
        path; only the TF distance ceiling may clamp it.
     2. «اگر کف و سقف معتبر نبود … هم سقف و هم کف ۳ تا ۵ درصد بسته با موقعیت
        پوزیشن و سقف و کف قبلی» → otherwise the path is the distance to the
        PREVIOUS opposite extreme clamped into the TF band (3–5% for 15m/1h,
        5–7% for 4h, up to 10% for 1d); no previous extreme → the band middle.
-    3. TP1 is always one fifth of that path and the ladder exits 40/30/30 at
-       TP1..TP3 (60% of the path) — «۴۰ درصد در تی‌پی۱ و دو تا ۳۰ درصد تا ۲ و
-       ۳ خالی بشه».
+    3. The path is divided into three equal price steps and exits 60/20/20 at
+       TP1..TP3; ``tp2`` below remains the legacy final-target field.
     NO ATR and NO stop distance anywhere in this arithmetic.
     """
     try:
@@ -763,7 +761,7 @@ def _structural_targets(
             return None
         if require_real_levels and level <= 0:
             return None
-        step = path / 5.0
+        step = path / 3.0
         tp1 = entry + (step if direction == "LONG" else -step)
         tp2 = entry + (path if direction == "LONG" else -path)
         return {
@@ -1680,10 +1678,10 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
                 if _entry_f > 0 and _path_f > 0:
                     if str(getattr(cand, "direction", "")).upper() == "LONG":
                         cand.tp2 = _entry_f + _path_f
-                        cand.tp1 = _entry_f + _path_f / 5.0
+                        cand.tp1 = _entry_f + _path_f / 3.0
                     else:
                         cand.tp2 = _entry_f - _path_f
-                        cand.tp1 = _entry_f - _path_f / 5.0
+                        cand.tp1 = _entry_f - _path_f / 3.0
                     _md_f = getattr(cand, "metadata", None)
                     if isinstance(_md_f, dict):
                         _md_f["tp_source"] = _src_f
@@ -1710,15 +1708,15 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
                 _path_t = abs(_tp2_t - _entry_t)
                 if _band_t > 0 and _path_t < _band_t - 1e-12:
                     cand.tp2 = float(_entry_t + _dir_t * _band_t)
-                    cand.tp1 = float(_entry_t + _dir_t * _band_t / 5.0)
+                    cand.tp1 = float(_entry_t + _dir_t * _band_t / 3.0)
                     if isinstance(_md_t, dict):
                         _md_t["tp_min_band_applied"] = True
                         _md_t["tp_path_before_band"] = float(_path_t)
                 elif getattr(cand, "tp1", 0):
-                    # keep TP1 on the five-part split of the FINAL path
+                    # keep TP1 on the three-part split of the FINAL path
                     _p1_t = abs(float(cand.tp1) - _entry_t)
-                    if _p1_t <= 0 or abs(_p1_t - _path_t / 5.0) > 0.25 * _path_t:
-                        cand.tp1 = float(_entry_t + _dir_t * _path_t / 5.0)
+                    if _p1_t <= 0 or abs(_p1_t - _path_t / 3.0) > 0.25 * _path_t:
+                        cand.tp1 = float(_entry_t + _dir_t * _path_t / 3.0)
         except Exception:
             pass
         why = sanity_reject(cand)

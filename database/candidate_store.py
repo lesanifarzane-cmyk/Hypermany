@@ -243,6 +243,23 @@ def _guarded_ddl(conn, sql: str, label: str, attempts: int = 3) -> bool:
     return False
 
 
+def _ensure_semantic_reservation_table(conn) -> None:
+    """One durable owner for one market scenario across all workers."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS candidate_semantic_reservations (
+            semantic_key TEXT PRIMARY KEY,
+            signal_id TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_candidate_semantic_signal
+           ON candidate_semantic_reservations(signal_id)"""
+    )
+
+
 def init_candidate_store() -> None:
     with _connection() as conn:
         conn.execute(
@@ -266,6 +283,7 @@ def init_candidate_store() -> None:
             )
             """
         )
+        _ensure_semantic_reservation_table(conn)
         # Migration (SQLite only): per-timeframe locking needs trigger TF as a column.
         if not _use_pg():
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(signal_candidates)")}
@@ -319,36 +337,6 @@ def _dedupe_key(candidate: SignalCandidate) -> str:
 def _zone_kind(candidate: SignalCandidate) -> str:
     md = candidate.metadata or {}
     return str(md.get("pin_zone_kind") or md.get("zone_kind") or md.get("viva_pattern") or "").upper()
-
-
-def _same_alert_lineage(previous: SignalCandidate, candidate: SignalCandidate) -> bool:
-    """Conservative identity test for a *single alert scenario*.
-
-    A same-symbol or same-trigger match is never enough: Viva allows multiple
-    paper scenarios there.  Without an explicit detector lineage key, we only
-    consider two alerts one lineage if their setup, direction, zone type and
-    actual zone price are almost identical.  False negatives merely leave an
-    extra alert visible; false positives could delete a valid setup, so they
-    are intentionally avoided.
-    """
-    if (
-        previous.symbol.upper() != candidate.symbol.upper()
-        or _trigger_tf(previous) != _trigger_tf(candidate)
-        or previous.setup_code.upper() != candidate.setup_code.upper()
-        or previous.direction.upper() != candidate.direction.upper()
-        or _zone_kind(previous) != _zone_kind(candidate)
-    ):
-        return False
-    old_key = str((previous.metadata or {}).get("alert_lineage_key") or "")
-    new_key = str((candidate.metadata or {}).get("alert_lineage_key") or "")
-    if old_key or new_key:
-        return bool(old_key and old_key == new_key)
-    old_atr = float((previous.metadata or {}).get("atr", 0) or 0)
-    new_atr = float((candidate.metadata or {}).get("atr", 0) or 0)
-    # 0.08 ATR is deliberately tighter than the 0.20-ATR material-update
-    # threshold. A moved zone is a new scenario, never a deletion candidate.
-    tolerance = max(max(old_atr, new_atr) * 0.08, abs(previous.zone_mid) * 0.0001, 1e-12)
-    return abs(float(previous.zone_mid) - float(candidate.zone_mid)) <= tolerance
 
 
 def _live_candidates_for_symbol_tf(candidate: SignalCandidate) -> List[SignalCandidate]:
@@ -585,11 +573,33 @@ def recent_lineage_zone(symbol: str, setup_code: str, zone_mid: float, tol: floa
 
 
 def add_candidate(candidate: SignalCandidate) -> bool:
-    if find_similar(candidate):
-        return False
+    """Atomically reserve semantic scenario identity and insert its owner row.
+
+    The previous SELECT-then-INSERT sequence let two workers observe no similar
+    row and publish the same chart under different signal IDs.  The scenario
+    key is now a primary-key reservation acquired in the same transaction as
+    the candidate insert.  Public/display IDs are deliberately irrelevant.
+    """
+    from analysis.semantic_identity import reservation_key
+
     now = iso_now()
     payload = candidate.to_json()
+    scenario = reservation_key(candidate)
     with _connection() as conn:
+        _ensure_semantic_reservation_table(conn)
+        reserve_sql = (
+            """INSERT INTO candidate_semantic_reservations
+               (semantic_key, signal_id, created_at) VALUES (?, ?, ?)
+               ON CONFLICT (semantic_key) DO NOTHING"""
+            if _use_pg() else
+            """INSERT OR IGNORE INTO candidate_semantic_reservations
+               (semantic_key, signal_id, created_at) VALUES (?, ?, ?)"""
+        )
+        reserved = conn.execute(
+            reserve_sql, (scenario, str(candidate.signal_id), now))
+        if int(getattr(reserved, "rowcount", 0) or 0) != 1:
+            return False
+
         insert_sql = """
             INSERT INTO signal_candidates
             (signal_id, dedupe_key, symbol, style, setup_code, direction,
@@ -604,7 +614,7 @@ def add_candidate(candidate: SignalCandidate) -> bool:
              expires_at, trigger_tf, lifecycle_version)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
-        conn.execute(
+        inserted_cursor = conn.execute(
             insert_sql,
             (
                 candidate.signal_id,
@@ -624,7 +634,15 @@ def add_candidate(candidate: SignalCandidate) -> bool:
                 max(0, int(getattr(candidate, "lifecycle_version", 0) or 0)),
             ),
         )
-        inserted = conn.total_changes > 0
+        inserted = int(getattr(inserted_cursor, "rowcount", 0) or 0) == 1
+        if not inserted:
+            # A legacy/pre-reservation signal_id conflict must not strand a
+            # semantic owner with no candidate row.
+            conn.execute(
+                """DELETE FROM candidate_semantic_reservations
+                   WHERE semantic_key=? AND signal_id=?""",
+                (scenario, str(candidate.signal_id)),
+            )
     if inserted:
         _cache_candidate(candidate, payload)
     return inserted

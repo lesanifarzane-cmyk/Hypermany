@@ -69,7 +69,10 @@ SNAPSHOT_KEYS = (
     "pattern_type", "tl_pattern", "viva_pattern", "law_slug", "law_state",
     "pattern_label_fa", "pattern_ref", "pattern_rule_fa", "pattern_bias",
     "pattern_break_side", "tool_entry_ts", "target_ladder", "spot_stop",
-    "spot_target", "entry_snapshot", "confirmed_snapshot", "chart_view_tf",
+    "spot_target", "entry_snapshot", "confirmed_snapshot",
+    # ``chart_view_tf`` is deliberately transient: after a real tool escape
+    # the same frozen geometry may be displayed exactly one TF higher. The
+    # immutable native TF is candidate.trigger_timeframe below.
 )
 
 _PREFIX = "render_identity:"

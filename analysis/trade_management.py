@@ -7,20 +7,14 @@ from __future__ import annotations
 import numpy as np
 from typing import Dict, List, Optional
 
-# Viva 09-19 ruling (WR73% / −22.68% diagnosis): the old hidden 5-segment
-# ladder banked 70% of size inside the first half of the move (typical win
-# +0.14R..0.42R, max +0.84R) against a full −1R loss — breakeven needed a
-# 77–88% win rate. The aligned ladder exits ON the drawn levels instead:
-#   3 exits 50/30/20 when the final target is ≥2R away,
-#   2 exits 60/40 when it is ≥1R, single final exit below that.
-# Viva 09-19/20 ruling (revisit of the ladder): the tool keeps its ORIGINAL
-# five-pill shape (five equal price segments entry→final — the art he
-# approved), TP1 distance stays exactly as before (no 1R floor: «نیاز نیست
-# TP1 و استاپ هم‌اندازه باشن»), and the EXITS are 40/30/30 on TP1..TP3 while
-# TP4/TP5 stay drawn as information-only levels (he may move to four TPs
-# later; journal data decides). The P&L guards (net-BE, protection floors,
-# ratchet, smart exit) stay on top of this geometry.
-DEFAULT_WEIGHTS = (40.0, 30.0, 30.0, 0.0, 0.0)
+# Canonical three-exit contract (2026-10-19): one price path is split into
+# three equal segments and the exact position exits are TP1=60%, TP2=20%,
+# TP3=20%.  This tuple is shared by execution, charts, messages and results;
+# no renderer/channel may carry a private fallback distribution.
+EXIT_WEIGHTS = (60.0, 20.0, 20.0)
+DEFAULT_WEIGHTS = EXIT_WEIGHTS
+# Compatibility only for historical two-target rows whose final field
+# represented the combined TP2+TP3 remainder. New ladders never use it.
 FALLBACK_WEIGHTS_2 = (60.0, 40.0)
 TP1_FLOOR_R = 1.0            # RETIRED 09-19/20 (Viva: TP1 و استاپ هم‌اندازه نیستند); kept for legacy state readers
 STRUCTURAL_TP1_SHARE = 0.40  # detector TP1 = 40% of the entry→final path
@@ -414,7 +408,7 @@ def cap_final_target(entry: float, final_target: float, direction: str,
 
     «مدیریت ویوا» §4 + §11: targets come from structure, but a structural
     level 19% away on a 15m trade is not a target — it is a different trade.
-    The cap keeps the five-segment ladder meaningful (15m: TP1≈1%, TP5=5%).
+    The cap keeps the three-segment ladder meaningful (15m: TP3≤5%).
     """
     try:
         entry = float(entry)
@@ -460,9 +454,10 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
                  wall_level: Optional[float] = None,
                  ltf_df=None, ltf_cap_pct: float = 0.0,
                  trail_mode: str = "INIT_DIST_V2") -> Dict:
-    """Three-pill exit ladder — r40 (Viva 09-26, verbatim: «TP4 و TP5 رو حذف
-    کن»): the path entry→final is split into THREE equal segments, exits
-    40/30/30 land on TP1..TP3 and the ladder stops there. TP1 distance keeps
+    """Three-pill exit ladder.
+
+    The path entry→final is split into THREE equal price segments and exits
+    60/20/20 land on TP1..TP3; the ladder stops there. TP1 distance keeps
     the structural/LTF snap rules; after TP1 the stop moves to NET breakeven
     (entry plus the round-trip fee/slippage allowance — professional point 5),
     after each later target to just beyond the previous target (5 ticks).
@@ -506,8 +501,8 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
     # تا ۳» + «اگر کف و سقف معتبر نبود … طبق درصدهای اعلان‌شده … از نقطه ورود
     # تا آن‌جا به ۵ قسمت». So the PATH is a **price distance**, chosen in this
     # order: the opposite wall of the pattern → a valid TF ceiling/floor →
-    # the TF norm distance — and it is split into five equal parts. TP1..TP3
-    # (40/30/30) exit at 20/40/60% of that path, always BEFORE the wall.
+    # the TF norm distance — and it is split into three equal parts. TP1..TP3
+    # exit 60/20/20 at one-third/two-thirds/the full path.
     # The stop never enters this arithmetic (his repeated ruling).
     _path = tf_target_distance(entry, _cap_tf, structural_level=final_price,
                                direction=direction, wall_level=float(wall_level or 0.0))
@@ -524,7 +519,7 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
     step = _path / 3.0
     tp1 = entry + sign * step
     # a structural first level may SNAP the first pill, but only when it is
-    # within ±20% of the five-part step (a deeper level is a different trade,
+    # within ±20% of the three-part step (a deeper level is a different trade,
     # and forcing it produced the cramped ladders Viva crossed out).
     _struct_tp1 = float(structural_tp1 or 0.0)
     if _struct_tp1 > 0:
@@ -1007,19 +1002,15 @@ def advance_ladder(state: Dict, high: float, low: float) -> Dict:
         idx += 1
         out["hit_index"] = idx
         events.append({"event": f"TP{idx}", "target": target, "weight": weight, "new_sl": out["current_sl"]})
-        # Viva 09-19/20 + «مدیریت ویوا» §5: exits end at TP3 (40/30/30).
-        # A zero-weight INFO pill is not an exit level — once the weight is
-        # exhausted the position closes on this candle, even when the same
-        # candle also prints the later informational pills (with the 09-20
-        # TF ceiling the five pills sit close together, so this matters).
+        # Canonical lifecycle: exits end at TP3 (60/20/20). Once the
+        # position weight is exhausted the position closes on this candle.
         if (100.0 - sum(float(w) for w in out["weights"][:idx])) <= 1e-9:
             break
     if idx >= len(out["targets"]):
         out["closed"] = True
         events.append({"event": "LADDER_COMPLETE", "realized_r": out["realized_r"]})
     elif (100.0 - sum(float(w) for w in out["weights"][:idx])) <= 1e-9:
-        # Viva 09-19/20: exits end at TP3 (40/30/30) — zero-weight TP4/TP5 are
-        # information pills, so the position closes once weight is exhausted.
+        # Canonical TP3 closes the final 20%; no later exit exists.
         out["closed"] = True
         events.append({"event": "LADDER_COMPLETE", "realized_r": out["realized_r"]})
     return {"state": out, "events": events}

@@ -254,3 +254,50 @@ def _f(value, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def rank_ourbit_futures(rows: List[Dict], limit: int = 100) -> List[Dict]:
+    """Return the exact liquid Ourbit USDT-futures leaderboard.
+
+    ``turnover24h`` is the primary venue-volume truth.  Contract volume,
+    absolute 24-hour movement and a valid last price are deterministic
+    tie-breakers, so the scanner receives price + trend/movement context with
+    every ranked symbol instead of substituting a market-cap list from another
+    venue.  Invalid/non-USDT ticker rows never consume one of the 100 seats.
+    """
+    eligible: List[Dict] = []
+    for raw in rows or []:
+        if not isinstance(raw, dict):
+            continue
+        symbol = str(raw.get("symbol") or "").replace("_", "").upper()
+        last = _f(raw.get("last_price", raw.get("lastPrice")))
+        turnover = _f(raw.get("turnover24h", raw.get("amount24")))
+        volume = _f(raw.get("volume24h", raw.get("volume24")))
+        movement = _f(raw.get("price_change_24h", raw.get("riseFallRate")))
+        if not symbol.endswith("USDT") or len(symbol) <= 4 or last <= 0 or turnover < 0:
+            continue
+        item = dict(raw)
+        item.update({
+            "symbol": symbol,
+            "last_price": last,
+            "turnover24h": turnover,
+            "volume24h": volume,
+            "price_change_24h": movement,
+            "market_movement": ("UP" if movement > 0 else
+                                "DOWN" if movement < 0 else "FLAT"),
+        })
+        eligible.append(item)
+    eligible.sort(
+        key=lambda item: (
+            -float(item["turnover24h"]),
+            -float(item["volume24h"]),
+            -abs(float(item["price_change_24h"])),
+            -float(item["last_price"]),
+            str(item["symbol"]),
+        )
+    )
+    ranked = eligible[:max(0, int(limit))]
+    for rank, item in enumerate(ranked, start=1):
+        item["ourbit_rank"] = rank
+        item["rank_source"] = "OURBIT_FUTURES_24H"
+    return ranked

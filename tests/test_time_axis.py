@@ -132,15 +132,15 @@ class ViewPlanTests(unittest.TestCase):
             cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 6), frame=frame)
         self.assertEqual(view, "1h")
 
-    def test_very_old_tool_steps_all_the_way_to_4h(self):
+    def test_very_old_tool_still_steps_exactly_once_to_1h(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
         frame = self._frame_after_entry(_NOW_REF, bars=900, price=101.0)
         view, escaped, note = _lifecycle_view_plan(
             cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 901), frame=frame)
-        self.assertEqual(view, "4h")
+        self.assertEqual(view, "1h")
         self.assertGreaterEqual(escaped, 1)
-        self.assertIn("۴ ساعته", note)
+        self.assertIn("۱ ساعته", note)
 
     def test_1d_tool_has_nowhere_to_step(self):
         cand = _candidate(tf="1d", anchor_min_ago=0.0, entry_min_ago=0.0)
@@ -246,7 +246,7 @@ class LifecycleFrameFallbackTests(unittest.TestCase):
         self.assertEqual(cand.metadata["chart_view_note"], "")
         self.assertEqual(cand.metadata["chart_tf_scale"], 1.0)
 
-    def test_nonfinal_stays_native_and_only_final_may_step_up(self):
+    def test_stage_opt_in_steps_up_and_default_remains_native(self):
         from bot.messages_v7 import generate_chart, _lifecycle_chart_frame
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata.update({

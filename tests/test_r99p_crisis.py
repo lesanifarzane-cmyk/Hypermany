@@ -184,7 +184,7 @@ def test_r99q_spot_renderer_design_guards():
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
                encoding="utf-8").read()
-    assert 'ax.scatter(_tix' in _rs          # data-space Circle bug never returns
+    assert '.scatter(' not in _rs            # no pivot-selection circles on SPOT
     assert "Circle((ti" not in _rs
     assert "1.5 * d_span" in _rs            # GEO: a far box never squashes candles
     assert "PAD_RIGHT_BARS" in _rs and "MAX_BARS" in _rs  # tight refs zoom
@@ -1054,21 +1054,16 @@ def test_r99q14_futures_envelope_law_bounds_the_visible_tape():
     assert _deep[0] > 20.0, _deep                      # r64 still holds
 
 
-def test_r99q14_pinval_chains_get_their_validated_edges():
-    """His 10-16 question: «چرا بعضی چارت‌های پینوال پترن و ترندلاین نمی‌کشه
-    روش؟» — the validated-edge overlay was variant-gated (TLBREAK/ALBROX only),
-    so PINVAL chains carrying their own viva_upper/lower_points never had them
-    painted. It now runs for any futures chain with an edge set, and an edge the
-    pattern painter already drew is skipped (never paint an edge twice)."""
+def test_r99q14_pinval_chains_use_principal_detector_geometry_not_point_refits():
+    """PINVAL geometry is supplied by its setup-owned render contract. The
+    shared renderer may not fit a fresh line from viva_* point inventories."""
     import os as _os
     _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
     _src = open(_os.path.join(_root, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert 'or (_has_edges9 and not _is_spot)' in _src
-    assert "def _covered9" in _src
-    # Dedupe takes the 60-bar witness too.  No renderer-side shell/refit is
-    # allowed to compete with this detector-owned edge.
-    assert "_covered9(key, _y_now9, _y_prev9)" in _src
-    assert "0.02 * float(frame[\"close\"].iloc[-1])" in _src
+    assert 'or (_has_edges9 and not _is_spot)' not in _src
+    assert 'str(candidate.setup_code or "").upper() == "TECHCLASSIC"' in _src
+    assert "No display-window fitter is permitted here" in _src
+    assert "_fit_channel_line" not in _src
     assert "_y61" not in _src
     assert "len(_fits9) < 2" not in _src
 

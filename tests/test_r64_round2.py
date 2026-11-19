@@ -344,17 +344,13 @@ def test_measured_box_skips_when_detached_from_live():
     assert "_upB8 - _lcB8 > 1.2 * _atrB8" in src
 
 
-def test_both_edges_fallback_is_pattern_context_permissive():
-    """R64.6 (his NEAR 8h: the red broken TL drew while the rally's rising
-    support stayed missing) — the both-edges fallback draws pattern CONTEXT:
-    the R64.3 ATR gate is OFF there and the touch/residual budget is
-    permissive enough for a real noisy support to pass."""
+def test_renderer_has_no_both_edges_refit_fallback():
+    """Detector ownership supersedes the old permissive display-window fit.
+    Missing geometry stays missing; the renderer may not heal/refit it."""
     src = open("bot/messages_v7.py", encoding="utf-8").read()
-    marker = src.index("def _last_resort_edges")
-    body = src[marker:marker + 2600]
-    assert "atr_relevance_gate=False" in body
-    assert "touch_tolerance_atr=0.45" in body
-    assert "max_fit_residual_atr=0.90" in body
+    assert "def _last_resort_edges" not in src
+    assert "fit_validated_line" not in src
+    assert "Renderer fallback fitting is intentionally absent" in src
 
 
 def test_spot_chain_code_format():

@@ -111,7 +111,8 @@ class DynamicUniverse:
         - metals (PAXG/XAUT …) injected from Ourbit/Bybit even if missing
           from crypto-only rankings.
         """
-        from data.ourbit import get_ourbit_tickers, ourbit_listed
+        from data.ourbit import (get_ourbit_tickers, ourbit_listed,
+                                rank_ourbit_futures)
         from data.ranking import get_global_ranking, get_ranked_symbols
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -170,16 +171,26 @@ class DynamicUniverse:
         rows: List[Dict] = []
         seen = set()
 
-        def _append(symbol: str, global_turnover: float, venue_row: Dict, rank_source: str) -> None:
+        def _append(symbol: str, global_turnover: float, venue_row: Dict,
+                    rank_source: str, *, ourbit_rank: int = 0) -> None:
             if symbol in seen:
                 return
             base = symbol.upper().removesuffix("USDT").removesuffix("USDC")
-            if base in TOKENIZED_NONCRYPTO_BASES:
+            # The venue top-100 lane is an explicit scanner requirement and is
+            # therefore ranked before the legacy market-cap whitelist.  The
+            # old exclusion remains intact for every fallback/global lane.
+            if not ourbit_rank and base in TOKENIZED_NONCRYPTO_BASES:
                 return
             spread = venue_row.get("spread_pct")
             last = float(venue_row.get("last_price") or 0)
-            if last <= 0 or spread is None or spread > SETTINGS.watchlist_max_spread_percent:
+            # Missing bid/ask must not silently remove a volume-ranked futures
+            # contract from analysis.  It is retained with an unknown (0)
+            # spread; execution guards still judge live tradability later.
+            if last <= 0 or (not ourbit_rank and
+                             (spread is None or spread > SETTINGS.watchlist_max_spread_percent)):
                 return
+            spread_value = float(spread or 0.0)
+            movement = float(venue_row.get("price_change_24h") or 0.0)
             rows.append({
                 "symbol": symbol,
                 "venue": venue_row["venue"],
@@ -188,23 +199,53 @@ class DynamicUniverse:
                 "turnover24h": float(global_turnover),
                 "trading_day_turnover": 0.0,
                 "projected_day_turnover": 0.0,
-                "volume24h": 0.0,
-                "spread_pct": float(spread),
+                "volume24h": float(venue_row.get("volume24h") or 0.0),
+                "spread_pct": spread_value,
                 "last_price": last,
-                "price_change_24h": 0.0,
+                "price_change_24h": movement,
+                "market_movement": ("UP" if movement > 0 else
+                                    "DOWN" if movement < 0 else "FLAT"),
                 "funding_rate": float(venue_row.get("funding_rate") or 0),
                 "open_interest": float(venue_row.get("open_interest") or 0),
                 "max_leverage": float(venue_row.get("max_leverage", 20.0)),
                 "relative_volume": 1.0,
                 "rank_source": rank_source,
+                "ourbit_rank": int(ourbit_rank or 0),
                 # Persist provenance into every candidate/signal market_json so
-                # results can be audited by native-crypto vs allowed commodity.
-                "eligibility_source": "NATIVE_MARKETCAP" if venue_row.get("asset_class", "CRYPTO") == "CRYPTO" else "ALLOWED_NONCRYPTO",
+                # results can be audited by venue leaderboard vs fallback.
+                "eligibility_source": ("OURBIT_TOP100" if ourbit_rank else
+                                       "NATIVE_MARKETCAP" if venue_row.get("asset_class", "CRYPTO") == "CRYPTO"
+                                       else "ALLOWED_NONCRYPTO"),
                 "native_crypto": bool(venue_row.get("asset_class", "CRYPTO") == "CRYPTO" and base in crypto_whitelist),
             })
             seen.add(symbol)
 
-        # 1) Global ranking order (independent venue): top candidates only.
+        # 1) Exact Ourbit futures leaderboard. These 100 seats are selected
+        # from venue turnover/volume with last-price and movement context and
+        # are never displaced by another venue's market-cap rank.
+        ourbit_priority = rank_ourbit_futures(list(ourbit_rows.values()), limit=100)
+        for ob in ourbit_priority:
+            symbol = str(ob.get("symbol") or "").upper()
+            if not symbol:
+                continue
+            asset = _asset_class({"symbol": symbol,
+                                  "baseCoin": symbol[:-4], "quoteCoin": "USDT"})
+            venue_row = {
+                "venue": "OURBIT",
+                "last_price": float(ob.get("last_price") or 0),
+                "spread_pct": ob.get("spread_pct"),
+                "venue_turnover": float(ob.get("turnover24h") or 0),
+                "volume24h": float(ob.get("volume24h") or 0),
+                "price_change_24h": float(ob.get("price_change_24h") or 0),
+                "funding_rate": float(ob.get("funding_rate") or 0),
+                "open_interest": float(ob.get("open_interest") or 0),
+                "max_leverage": 20.0,
+                "asset_class": asset,
+            }
+            _append(symbol, float(ob.get("turnover24h") or 0), venue_row,
+                    "OURBIT_FUTURES_24H", ourbit_rank=int(ob.get("ourbit_rank") or 0))
+
+        # 2) Global ranking order (independent venue): fallback candidates only.
         for index, symbol in enumerate(ranked):
             if len(rows) >= SETTINGS.watchlist_prefilter_symbols:
                 break
@@ -225,6 +266,8 @@ class DynamicUniverse:
                     "last_price": float(ob["last_price"]),
                     "spread_pct": ob.get("spread_pct"),
                     "venue_turnover": float(ob.get("turnover24h") or 0),
+                    "volume24h": float(ob.get("volume24h") or 0),
+                    "price_change_24h": float(ob.get("price_change_24h") or 0),
                     "funding_rate": float(ob.get("funding_rate") or 0),
                     "open_interest": float(ob.get("open_interest") or 0),
                     "max_leverage": 20.0,
@@ -299,14 +342,27 @@ class DynamicUniverse:
         liquid_today: List[Dict] = []
         allowed_assets = {x.strip().upper() for x in str(SETTINGS.watchlist_allowed_asset_classes).split(",") if x.strip()}
         for row in rows:
-            if allowed_assets and str(row.get("asset_class", "CRYPTO")).upper() not in allowed_assets:
+            is_ourbit_top = int(row.get("ourbit_rank") or 0) > 0
+            if (not is_ourbit_top and allowed_assets
+                    and str(row.get("asset_class", "CRYPTO")).upper() not in allowed_assets):
                 continue
             daily = get_klines(row["symbol"], "1d", 10, closed_only=False)
             if daily is None or len(daily) < 4 or "turnover" not in daily:
+                if is_ourbit_top:
+                    # Venue ticker turnover is already a complete 24-hour
+                    # liquidity fact. A delayed/missing daily candle may not
+                    # evict an exact leaderboard seat from the scan cycle.
+                    row["trading_day_turnover"] = float(row.get("turnover24h") or 0.0)
+                    row["projected_day_turnover"] = float(row.get("turnover24h") or 0.0)
+                    liquid_today.append(row)
                 continue
             timestamps = daily["timestamp"]
             current_mask = timestamps >= day_start.replace(tzinfo=None)
             if not bool(current_mask.any()):
+                if is_ourbit_top:
+                    row["trading_day_turnover"] = float(row.get("turnover24h") or 0.0)
+                    row["projected_day_turnover"] = float(row.get("turnover24h") or 0.0)
+                    liquid_today.append(row)
                 continue
             current_turnover = float(daily.loc[current_mask, "turnover"].iloc[-1])
             projected = current_turnover / elapsed_fraction
@@ -323,7 +379,7 @@ class DynamicUniverse:
                 if asset_class in {"METAL", "COMMODITY"}
                 else SETTINGS.watchlist_min_turnover_usd
             )
-            if projected >= floor:
+            if is_ourbit_top or projected >= floor:
                 liquid_today.append(row)
 
         # At UTC rollover, current-day candles/provider delay can temporarily
@@ -362,7 +418,13 @@ class DynamicUniverse:
         selected: List[Dict] = []
         chosen = set()
         forex_selected = 0
-        for row in top_forex + top_tradfi + top_turnover + top_relative:
+        # Exact Ourbit rank owns the first 100 scanner seats. Other venue and
+        # asset-class lanes fill only when Ourbit returns fewer valid futures.
+        top_ourbit = sorted(
+            [row for row in liquid_today if int(row.get("ourbit_rank") or 0) > 0],
+            key=lambda row: int(row.get("ourbit_rank") or 10**9),
+        )
+        for row in top_ourbit + top_forex + top_tradfi + top_turnover + top_relative:
             if row["symbol"] in chosen:
                 continue
             if (

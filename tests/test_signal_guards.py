@@ -115,7 +115,7 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         ev = {"symbol": "GTTSTUSDT", "pattern_tf": "4h", "state": "EDGE_NEAR",
               "pattern": "CHANNEL_DESCENDING", "pattern_fa": "کانال نزولی",
               "side": "lower", "direction": "SHORT", "line_price": 65.0, "live": 65.1,
-              "distance_atr": 0.15, "touches": 3, "structure_score": 7,
+              "distance_atr": 0.15, "touches": 3, "structure_score": 8,
               "reactions": {"touches": 3, "rejects": 3, "breaks": 0, "reject_rate": 1.0},
               "scenarios": {"hold": "پایداریِ کانال", "break": "شکست معتبر",
                             "prob": "هیچ‌کدام ۱۰٪ نیست"},
@@ -1273,7 +1273,7 @@ def test_zec_protected_exit_settlement_is_win():
     # band floor (3%) and there is no previous extreme in the ladder call, so
     # the path is the band middle (4%); r40: split in three → TP1 = entry − 1.33%.
     assert abs(lad["targets"][0] - (1136.41 - 0.04 * 1136.41 / 3.0)) < 0.05
-    assert lad["weights"] == [40.0, 30.0, 30.0]
+    assert lad["weights"] == [60.0, 20.0, 20.0]
     step = advance_ladder(lad, 1131.0, 1121.0)               # TP1 printed (round-10 path)
     assert step["state"]["hit_index"] == 1
     assert abs(step["state"]["current_sl"] - 1136.36) < 1e-6  # entry −5 ticks (short)

@@ -14,7 +14,7 @@ def _cand(**kw):
     from analysis.models import SignalCandidate
     base = dict(signal_id="viva-X", symbol="TESTUSDT", style="DAYTRADE",
                 setup_code="TC", setup_name="t", strategy_fa="t",
-                direction="LONG", score=5, status="EDUCATIONAL",
+                direction="LONG", score=8, status="EDUCATIONAL",
                 entry_zone_bottom=99.0, entry_zone_top=100.0,
                 planned_entry=99.5, sl=98.0, tp1=101.0, tp2=102.0,
                 rr_tp1=1.0, rr_tp2=2.0, bias="BULL", trigger_timeframe="15m")

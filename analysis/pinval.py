@@ -293,6 +293,13 @@ def _prebreak_atr(df) -> float:
         return 0.0
 
 
+# Recall calibration remains association-only: geometry strength/equations are
+# untouched. A wick can visually interact with a thick market edge within
+# 0.75 ATR, while a 0.45 ATR overlap guard still rejects remote extrapolations.
+PIN_PATTERN_TOUCH_TOLERANCE_ATR = 0.75
+PIN_PATTERN_OVERLAP_TOLERANCE_ATR = 0.45
+
+
 def associate_pin_pattern(df, *, pin_index: int, direction: str,
                           pin_low: float, pin_high: float,
                           atr_value: float,
@@ -301,7 +308,8 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
 
     This is association, not a generic decoration scan: both calibrated edges
     must exist, the shape must be live/valid, and the relevant pin wick must be
-    within 0.60 ATR of one edge while the candle overlaps the bounded pattern.
+    within the calibrated 0.75 ATR edge band while the candle overlaps the
+    bounded pattern. Geometry is never refit or weakened.
     """
     try:
         import copy
@@ -318,8 +326,10 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
         anchor = float(pin_low if str(direction).upper() == "LONG" else pin_high)
         atr_v = float(atr_value)
         for raw in pats:
-            if not isinstance(raw, dict) or raw.get("law_valid") is False \
-                    or raw.get("near_break") is False:
+            # PIN is a boundary-reaction setup, not a breakout setup. A strong
+            # live native shape need not be in the generic ``near_break`` state
+            # when the pin wick itself proves the boundary interaction.
+            if not isinstance(raw, dict) or raw.get("law_valid") is False:
                 continue
             if canonical_pattern_slug(raw.get("law_slug") or raw.get("type")) is None:
                 continue
@@ -344,12 +354,12 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
             vals = [float(line_y(line, idx)) for line in lines[:2]]
             lo_edge, hi_edge = min(vals), max(vals)
             touch = min(abs(anchor - val) for val in vals)
-            if touch > 0.60 * atr_v:
+            if touch > PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v:
                 continue
             # The pin candle must interact with the shape, not merely share a
             # distant extrapolated equation on the same tape.
-            if float(pin_high) < lo_edge - 0.35 * atr_v \
-                    or float(pin_low) > hi_edge + 0.35 * atr_v:
+            if float(pin_high) < lo_edge - PIN_PATTERN_OVERLAP_TOLERANCE_ATR * atr_v \
+                    or float(pin_low) > hi_edge + PIN_PATTERN_OVERLAP_TOLERANCE_ATR * atr_v:
                 continue
             relevant.append((pattern_strength(raw) - 250.0 * touch / atr_v, raw))
         if not relevant:
@@ -357,6 +367,8 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
         selected = copy.deepcopy(max(relevant, key=lambda pair: pair[0])[1])
         selected["geometry_owner"] = "PINVAL_NATIVE_ASSOCIATION"
         selected["pin_association"] = True
+        selected["pin_association_state"] = "BOUNDARY_TOUCH"
+        selected["near_break_at_association"] = bool(selected.get("near_break"))
         selected["pin_index"] = idx
         return selected
     except Exception as exc:
@@ -478,6 +490,72 @@ def pinwall_prebreak(df, tf: str, symbol: str = "", bundle=None,
     return _evs
 
 
+def attach_routed_tlbreak_pin_geometry(candidate, line, frame, *, direction: str,
+                                        level: float, atr_value: float,
+                                        pattern_tf: str = "") -> bool:
+    """Freeze the exact TLBREAK rejection edge under PINVAL ownership.
+
+    Counter-trend line rejections are intentionally routed into PINVAL.  The
+    route changes the public setup family, so TLBREAK's display namespace is
+    not consumed by the renderer.  This adapter transfers only the already
+    validated edge and its detector-authorising tolerance band into PINVAL's
+    own contract; it never refits a replacement line.
+    """
+    try:
+        import copy
+        from analysis.tlbreak import validated_tlbreak_line_pattern
+
+        side = "LOW" if str(direction or "").upper() == "LONG" else "HIGH"
+        pattern = validated_tlbreak_line_pattern(
+            line, frame, side=side, pattern_tf=pattern_tf)
+        if not isinstance(pattern, dict):
+            return False
+        pattern = copy.deepcopy(pattern)
+        pattern.update({
+            "pinval_owned": True,
+            "pin_association": True,
+            "geometry_owner": "PINVAL_ROUTED_TLBREAK_REJECTION",
+            "routed_from": "TLBREAK_REJECTION",
+        })
+
+        lvl = float(level)
+        atr_v = float(atr_value)
+        if not (lvl > 0 and atr_v > 0):
+            return False
+        first = int(getattr(line, "first_index", 0) or 0)
+        first = max(0, min(first, len(frame) - 1))
+        ts0 = (str(frame["timestamp"].iloc[first])
+               if "timestamp" in frame.columns else str(frame.index[first]))
+        long_side = str(direction or "").upper() == "LONG"
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        md.update({
+            "pinval_detected_pattern": pattern,
+            "pin_authorizing_zone": {
+                "kind": "TL_SUPPORT" if long_side else "TL_RESIST",
+                "bottom": lvl - 0.15 * atr_v,
+                "top": lvl + 0.15 * atr_v,
+                "x0": first,
+                "ts0": ts0,
+                "tf": str(pattern_tf or "").lower(),
+                "bias": "DEMAND" if long_side else "SUPPLY",
+                "source": "TLBREAK_REJECTION_VALIDATED_LINE",
+                "detector_side": side,
+            },
+            "pin_zone_kind": "TL_SUPPORT" if long_side else "TL_RESIST",
+            "pin_zone_bias": "DEMAND" if long_side else "SUPPLY",
+            "pin_zone_source": "TLBREAK_REJECTION_VALIDATED_LINE",
+            "pin_zone_locked": True,
+            "pin_setup_owned_zones": True,
+        })
+        candidate.metadata = md
+        pinval_apply_render_contract(candidate, frame)
+        owned = candidate.metadata.get("owned_pattern")
+        return bool(isinstance(owned, dict) and (owned.get("lines") or []))
+    except Exception as exc:
+        print(f"PINVAL routed TLBREAK geometry warning: {exc}")
+        return False
+
+
 def pinval_apply_render_contract(candidate, frame):
     """Keep only geometry that participated in this PINVAL detection.
 
@@ -568,6 +646,7 @@ def pinval_apply_render_contract(candidate, frame):
                         "pattern_label_fa", "selected_pattern_pid"):
                 md.pop(key, None)
         md["pinval_render_contract"] = "SETUP_OWNED_NATIVE_V2"
+        md["geometry_publication_required"] = True
         md["pin_render_contract_locked"] = True
         md["pin_zone_locked"] = True
         md["pin_setup_owned_zones"] = True

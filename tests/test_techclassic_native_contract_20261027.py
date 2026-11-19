@@ -8,12 +8,29 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import hashlib
+import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from analysis.models import SignalCandidate
+
+
+_FROZEN_TECHCLASSIC_SHA256 = (
+    "294fd1b4fe21e44bdcc5df0543f6dc28f709fdfd5965b6f7154584ae8a608417"
+)
+_ADA_NATIVE_GOLDEN_SHA256 = (
+    "b0c791efaeb11d0b6c85cad4a2aa581503823ad2b44262a5ad24a83e01cc913a"
+)
+
+
+def test_techclassic_source_is_byte_frozen():
+    """The audit repair must never change the detector/owner implementation."""
+    source = Path(__file__).resolve().parents[1] / "analysis" / "techclassic.py"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == _FROZEN_TECHCLASSIC_SHA256
 
 
 def _candidate(*, signal_id="TC-OK", direction="LONG", trigger_tf="2h", metadata=None):
@@ -117,6 +134,63 @@ def test_exact_ada_native_lifecycle_is_2h_wedge_watch_then_long_break():
             ev["lifecycle"]) == ("WEDGE_FALLING", "LONG", "UP", "upper", "FRESH_BREAK")
     assert ev["bars_since_break"] == 0
     assert ev["owned_pattern"]["pid"] == ev["pattern_id"]
+
+
+def test_exact_ada_native_geometry_matches_locked_golden_output():
+    """Lock the real ADA watch/break geometry, not merely descriptive metadata."""
+    from analysis.pattern_engine import _native_classic_shape_events
+    from analysis.techclassic import techclassic_prebreak
+
+    frame = _ada_2h_fixture()
+    watch = frame[frame["timestamp"] <= pd.Timestamp("2026-10-26 20:00:00")].tail(140)
+    pre = techclassic_prebreak(
+        watch, "2h", "ADAUSDT", live_price=float(watch["close"].iloc[-1]))[0]
+    broken = frame[frame["timestamp"] <= pd.Timestamp("2026-10-27 00:00:00")].tail(140)
+    _, events = _native_classic_shape_events(broken.reset_index(drop=True), "2h")
+    event = events[0]
+
+    def _point(point):
+        return {
+            "ts": str(point.get("ts") or point.get("timestamp") or ""),
+            "price": round(float(point.get("price") or 0.0), 12),
+        }
+
+    def _pattern(owner):
+        pattern = owner.get("owned_pattern") or {}
+        return {
+            "type": str(pattern.get("type") or ""),
+            "pid": str(pattern.get("pid") or pattern.get("pattern_id") or ""),
+            "lines": [
+                {
+                    "side": str(line.get("side") or ""),
+                    "points": [_point(point) for point in (line.get("points") or [])],
+                }
+                for line in (pattern.get("lines") or [])
+            ],
+        }
+
+    golden = {
+        "watch": {
+            "pattern": pre.get("pattern"), "direction": pre.get("direction"),
+            "break_direction": pre.get("break_direction"), "state": pre.get("state"),
+            "pattern_id": pre.get("pattern_id"), "owned_pattern": _pattern(pre),
+        },
+        "break": {
+            "pattern": event.get("pattern"), "direction": event.get("direction"),
+            "break_direction": event.get("break_direction"), "side": event.get("side"),
+            "lifecycle": event.get("lifecycle"),
+            "bars_since_break": event.get("bars_since_break"),
+            "pattern_id": event.get("pattern_id"), "owned_pattern": _pattern(event),
+        },
+    }
+    blob = json.dumps(
+        golden, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(blob).hexdigest() == _ADA_NATIVE_GOLDEN_SHA256
+    assert all(
+        len(line["points"]) >= 2
+        for phase in golden.values()
+        for line in phase["owned_pattern"]["lines"]
+    )
 
 
 def test_exact_ada_t608483_cross_timeframe_short_is_terminal():

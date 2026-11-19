@@ -1,6 +1,7 @@
 """Orchestrates separate Swing/Scalp engines and candidate confirmation."""
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
@@ -337,21 +338,9 @@ def approach_stage(candidate, current_price: float) -> Tuple[str, float, float]:
 
 
 def _bars_since_candidate(candidate: SignalCandidate, closed_df: pd.DataFrame) -> pd.DataFrame:
-    if closed_df is None or closed_df.empty:
-        return closed_df
-    created = pd.Timestamp(candidate.created_at)
-    if created.tzinfo is not None:
-        created = created.tz_convert("UTC").tz_localize(None)
-    timestamps = pd.to_datetime(closed_df["timestamp"])
-    if getattr(timestamps.dt, "tz", None) is not None:
-        timestamps = timestamps.dt.tz_convert("UTC").dt.tz_localize(None)
-    # The alert candle is the information boundary. Including it (or falling
-    # back to historical bars) can confirm a signal using pre-alert data.
-    # 10-15 note: the boundary stays the alert's own candle. Widening it to the
-    # bar CONTAINING the alert (its close is post-alert information) was tried
-    # and reverted: it shifts which bar the r61.2 reclaim gate judges, which is
-    # a separate doctrine decision (Viva's call).
-    return closed_df.loc[timestamps > created].copy()
+    """Candles whose open stamp is strictly after the detector boundary."""
+    from analysis.temporal_boundary import closed_after_detection
+    return closed_after_detection(candidate, closed_df)
 
 
 def _frame_atr(frame: pd.DataFrame, period: int = 14, fallback: float = 0.0) -> float:
@@ -402,8 +391,13 @@ def pattern_bias_of(kind: str) -> str:
 
 
 CONFIRMED_SNAPSHOT_KEYS = (
-    "pattern_band", "render_patterns", "render_zones", "tl_a_ts", "tl_a_price",
-    "tl_b_ts", "tl_b_price", "tool_entry_ts", "tool_anchor_ts", "pattern_type",
+    "pattern_band", "render_patterns", "render_zones", "render_patterns_trade",
+    "render_line_watch", "render_htf_pattern", "tlbreak_display_pattern",
+    "tlbreak_display_owner", "owned_pattern", "principal_geometry_locked",
+    "geometry_owner", "selected_pattern_pid", "pattern_pid",
+    "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
+    "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price",
+    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
 )
@@ -438,8 +432,12 @@ def freeze_confirmed_snapshot(candidate) -> dict:
     }
     for key in CONFIRMED_SNAPSHOT_KEYS:
         if key in md:
-            snap[key] = md[key]
+            snap[key] = copy.deepcopy(md[key])
+    # Detach the snapshot itself: later renderer annotations must never mutate
+    # the frozen nested geometry through a shared list/dict reference.
+    snap = copy.deepcopy(snap)
     md["confirmed_snapshot"] = snap
+    candidate.metadata = md
     md["confirmed_snapshot_fa"] = (
         "اسنپ‌شات تأیید قفل شد: ورود، استاپ، نردبان هدف و خطوط همان لحظهٔ تأیید "
         "تثبیت شدند و آپدیت‌های بعدی آن‌ها را جابه‌جا نمی‌کنند (فقط تریلینگ و "
@@ -462,7 +460,7 @@ def apply_confirmed_snapshot(candidate) -> bool:
             candidate.tp1 = float(snap["tp1"])
         if float(snap.get("tp2") or 0) > 0:
             candidate.tp2 = float(snap["tp2"])
-        ladder = dict(md.get("target_ladder") or {})
+        ladder = copy.deepcopy(dict(md.get("target_ladder") or {}))
         if snap.get("targets"):
             ladder["targets"] = [float(x) for x in snap["targets"]]
         if snap.get("weights"):
@@ -471,8 +469,16 @@ def apply_confirmed_snapshot(candidate) -> bool:
             md["target_ladder"] = ladder
         for key in CONFIRMED_SNAPSHOT_KEYS:
             if key in snap:
-                md[key] = snap[key]
+                md[key] = copy.deepcopy(snap[key])
+            else:
+                # Geometry introduced by a later absorb is not part of the
+                # confirmed identity and must not survive a restore.
+                md.pop(key, None)
+        for attr in ("direction", "setup_code", "trigger_timeframe", "confirmed_at"):
+            if snap.get(attr) not in (None, ""):
+                setattr(candidate, attr, copy.deepcopy(snap[attr]))
         md["snapshot_reapplied_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        candidate.metadata = md
         return True
     except Exception:
         return False
@@ -625,10 +631,10 @@ def rebase_confirm_entry(candidate: SignalCandidate, close: float,
         if tp1 > 0 and _ahead(tp1):
             pass                                   # first rung still open
         else:
-            # the first rung was already consumed by the break close: rebuild it
-            # from the new entry (doctrine: TP1 = one fifth of the intact path)
+            # The first rung was already consumed by the break close: rebuild
+            # the canonical first third from the new immutable entry.
             _path = abs(float(candidate.tp2 or 0) - _close)
-            _step = _path / 5.0 if _path > 0 else 0.0
+            _step = _path / 3.0 if _path > 0 else 0.0
             if _step <= 0:
                 try:
                     _step = max(1.5 * float(md.get("atr") or 0), 0.01 * _close)
@@ -1313,8 +1319,8 @@ def evaluate_confirmation(
                 if _bull_pin or _bull_engulf or _bull_close:
                     # Viva 09-20 round 10 (verbatim): «هدف در شورت کف الگو و در
                     # صعودی زیر سقف الگو» → the PATH is entry→opposite wall;
-                    # TP1 is one fifth of it and the exits (TP1..TP3) land at
-                    # 60% of the way, i.e. strictly UNDER the wall.
+                    # The wall path is divided into three equal steps; the
+                    # final TP3 remains strictly under the buffered wall.
                     _wall = _band_hi20 - _buf20i
                     _path = max(_wall - _close20, 0.0)
                     # his verbatim stop rule for the internal lane: «استاپ پشت
@@ -1927,8 +1933,8 @@ def evaluate_confirmation(
         pass
     # ── «مدیریت ویوا» §4 (09-20): TF distance ceiling for the FINAL target ──
     # A structural level 19% away on a 15m trade is a different trade; the
-    # ceiling (1d 10% · 4h 7% · 1h/15m 5%) clamps TP2 so the five-segment
-    # ladder stays inside a distance this timeframe can travel. Nothing here
+    # ceiling (1d 10% · 4h 7% · 1h/15m 5%) clamps the final target so the
+    # three-segment ladder stays inside a distance this timeframe can travel. Nothing here
     # derives a target from stop distance or a fixed R:R ratio (§3.3/§11).
     try:
         from analysis.trade_management import cap_final_target
@@ -1941,12 +1947,12 @@ def evaluate_confirmation(
                 f"محدود شد؛ هدف ساختاری خام {candidate.tp2:.8g} بود.")
             candidate.metadata["raw_structural_tp2"] = float(candidate.tp2)
             candidate.tp2 = float(_capped_tp2)
-            # keep the five-part doctrine intact after the clamp: TP1 is one
-            # fifth of the CAPPED path (round 11), never a leftover ratio.
+            # Keep the three-part contract intact after the clamp: TP1 is one
+            # third of the capped path, never a leftover ratio.
             if candidate.direction == "LONG" and candidate.tp2 > executable_entry:
-                candidate.tp1 = executable_entry + (candidate.tp2 - executable_entry) / 5.0
+                candidate.tp1 = executable_entry + (candidate.tp2 - executable_entry) / 3.0
             elif candidate.direction == "SHORT" and candidate.tp2 < executable_entry:
-                candidate.tp1 = executable_entry - (executable_entry - candidate.tp2) / 5.0
+                candidate.tp1 = executable_entry - (executable_entry - candidate.tp2) / 3.0
     except Exception:
         pass
     atr_value = float(candidate.metadata.get("atr", 0) or 0)

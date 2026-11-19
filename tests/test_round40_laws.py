@@ -10,7 +10,7 @@
    the pin family take the INTERNAL lane.
 ④ SETUP-CONSOLIDATION: PINWALLQ is no longer emitted; its quality audit
    rides the classic PINVAL (PINWALL LEGACY).
-⑤ LADDER: three pills, exits 40/30/30, TP3 IS the final target.
+⑤ LADDER: three pills, exits 60/20/20, TP3 IS the final target.
 """
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ def test_ladder_three_pills_tp3_is_final():
     p = build_ladder(100, 98, "LONG", {"tick_size": 0.01}, 110, trigger_tf="1d")
     assert len(p["targets"]) == 3
     assert p["targets"][-1] == 110.0
-    assert p["weights"] == [40.0, 30.0, 30.0]
+    assert p["weights"] == [60.0, 20.0, 20.0]
 
 
 def test_ladder_source_has_no_five_part_split():

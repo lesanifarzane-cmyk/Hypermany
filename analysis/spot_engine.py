@@ -57,7 +57,8 @@ SPOT_SETUP_CODE = "SPOTBREAK"
 # cannot promise a one-hour move. Bigger candle → bigger honest path.
 MIN_PATH_PCT_BY_TF = {"4h": 6.0, "8h": 8.0, "12h": 10.0,
                       "1d": 14.0, "3d": 20.0, "1w": 28.0}
-SPOT_WEIGHTS = (40.0, 30.0, 30.0)
+# Same canonical contract as futures: three equal price steps, 60/20/20 exits.
+SPOT_WEIGHTS = (60.0, 20.0, 20.0)
 
 # his stop law for spot (09-22): «استاپ هم ۱۰ درصد خوبه» — the structural stop
 # never stretches beyond 10% even on the daily/3-day tape
@@ -167,10 +168,9 @@ def spot_risk_levels(close: float, upper: float, lower_vals: list,
     −10%» number (DOGE 0.08905). The 10% ceiling law is unchanged; the stop
     just stops being gratuitously far.
 
-    TARGETS — rungs anchor on REAL resistance overhead (swing highs of the
-    last 120 bars inside 1.15×path); ATR floors keep TP1 honest when the
-    tape above is virgin air; the raw 0.2/0.6/1.0 fractions are only the
-    fallback. Output is always monotone tp1 < tp2 < tp3.
+    TARGETS — the final path may still anchor on real resistance overhead,
+    but entry→final is always divided into three exactly equal price steps.
+    This keeps the chart, execution and every message on one TP contract.
 
       close      entry (the confirming close)
       upper      the broken upper edge
@@ -193,20 +193,19 @@ def spot_risk_levels(close: float, upper: float, lower_vals: list,
                       if close * 1.002 < float(v) <= close + 1.15 * path})
     except Exception:
         _hs = []
-    # r57: virgin air (no real resistance inside the window) → TP1 scales
-    # WITH THE TIMEFRAME'S path — never a one-sun first pill on a 3d break
-    tp1 = min(_hs) if _hs else close + max(0.8 * atr, 0.35 * path)
-    # r57: the «یک‌سُن» TP1 came from the TF-flat path floors (3d was 6% →
-    # 0.45×path = 2.7%). With MIN_PATH_PCT_BY_TF now proportional to the TF,
-    # the resistance anchor AND the 45%-of-path bound both scale honestly.
-    tp1 = min(max(tp1, close + 0.6 * atr), close + 0.45 * path)
-    tp1 = max(tp1, close * 1.005)
-    above = [r for r in _hs if r > tp1 * 1.005]
-    tp3 = max(above) if above else close + path
-    tp3 = min(max(tp3, tp1 + 0.8 * atr, close + 0.55 * path), close + 1.10 * path)
-    mids = [r for r in above if r < tp3 * 0.995]
-    tp2 = min(mids) if mids else 0.5 * (tp1 + tp3)
-    tp2 = min(max(tp2, tp1 + 0.15 * atr), tp3 - 0.01 * path)
+    # A real overhead resistance may define the final destination, but may not
+    # distort the three-step ladder.  ATR/path floors keep the first equal
+    # segment meaningful on long timeframes; the final remains within the
+    # measured-move ceiling.
+    raw_final = max(_hs) if _hs else close + path
+    cap_final = close + 1.10 * path
+    floor_final = close + max(1.8 * atr, 0.55 * path, 0.015 * close)
+    tp3 = min(max(raw_final, floor_final), cap_final)
+    if tp3 <= close:
+        tp3 = close + max(path, 1.8 * atr, 0.015 * close)
+    step = (tp3 - close) / 3.0
+    tp1 = close + step
+    tp2 = close + 2.0 * step
     return {"sl": float(sl), "targets": [float(tp1), float(tp2), float(tp3)]}
 
 
@@ -824,7 +823,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
             "label": state_label(_kind, "UP"),
             "rule_fa": pattern_info(_kind)["rule_fa"],
             "entry": c_sub, "sl": c_sub * 0.98,
-            "targets": [c_sub * 1.05, c_sub * 1.10],
+            "targets": [c_sub * 1.05, c_sub * 1.10, c_sub * 1.15],
             "weights": list(SPOT_WEIGHTS), "path_pct": round(_path / c_sub * 100.0, 3),
             "broken_level": float(upper), "pattern_commands": [pat],
             "atr": float(atr), "mtf_fa": _mtf_bias_fa(frames),
@@ -1048,8 +1047,13 @@ def build_spot_candidate(item: dict):
     # and rebuild the ladder from the default path when none survives.
     targets = [t for t in targets if entry > 0 and t > entry]
     if not targets:
-        targets = [entry * 1.05, entry * 1.10]
-    weights = [float(x) for x in (item.get("weights") or SPOT_WEIGHTS)]
+        targets = [entry * 1.05, entry * 1.10, entry * 1.15]
+    # One canonical ladder even for legacy/direct-call items: preserve their
+    # final destination, re-express the route as three equal price segments.
+    final_target = max(targets)
+    step = (final_target - entry) / 3.0
+    targets = [entry + step, entry + 2.0 * step, final_target]
+    weights = list(SPOT_WEIGHTS)
     # ── R99q15 ONE-ID LAW (his 10-16, verbatim: «دیگه آپدیت‌ها بدون چارت فقط
     # متن شماره‌گذاری میشن به آخرین چارت اون شناسه یکتا .. و چارت چهارم همراه
     # پیام تایید ورود به پوزیشن میاد»). The confirmation is CHART #4 of the same
@@ -1846,7 +1850,9 @@ def build_spot_alert_candidate(item: dict):
         strategy_fa=str(item.get("rule_fa") or ""),
         # SHORT here is presentation semantics on a render-only WATCH card.
         # spot_trade_direction remains LONG and no trade signal is emitted.
-        direction=("SHORT" if bearish else "LONG"), score=0, status="WATCH",
+        # A public WATCH is a qualified publication object, not an unscored
+        # bookkeeping row.  The global boundary rejects anything below 8.
+        direction=("SHORT" if bearish else "LONG"), score=8, status="WATCH",
         entry_zone_bottom=min(close, edge) - 0.25 * atr,
         entry_zone_top=max(close, edge) + 0.25 * atr,
         planned_entry=close,
@@ -1901,9 +1907,12 @@ def spot_position_open(candidate, targets, confirm_mid: int = 0) -> dict:
         _stop = float(getattr(candidate, "sl", 0)
                       or getattr(candidate, "stop_loss", 0)
                       or md.get("stop_loss") or md.get("spot_stop") or 0.0)
-        _tg = [float(x) for x in (targets or []) if float(x) > 0]
+        _tg = [float(x) for x in (targets or []) if float(x) > _entry]
         if _entry <= 0 or not _tg:
             return {}
+        _final = max(_tg)
+        _step = (_final - _entry) / 3.0
+        _tg = [_entry + _step, _entry + 2.0 * _step, _final]
         from database.bot_kv import get_json, set_json
         store = dict(get_json(SPOT_POSITIONS_KEY, {}) or {})
         import time as _t
@@ -1911,11 +1920,15 @@ def spot_position_open(candidate, targets, confirm_mid: int = 0) -> dict:
             "code": code, "symbol": str(getattr(candidate, "symbol", "") or ""),
             "tf": str(getattr(candidate, "trigger_timeframe", "") or "").lower(),
             "entry": _entry, "stop": _stop, "targets": _tg[:3],
+            "weights": list(SPOT_WEIGHTS),
             "hits": [], "opened": _t.time(), "confirm": int(confirm_mid or 0),
             "alert": int(md.get("spot_alert_mid") or 0),
             "pattern": str(md.get("pattern_type") or ""),
             "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
             "render_patterns": list(md.get("render_patterns") or []),
+            "render_zones": list(md.get("render_zones") or []),
+            "tool_entry_ts": str(md.get("tool_entry_ts") or
+                                 getattr(candidate, "confirmed_at", "") or ""),
         }
         set_json(SPOT_POSITIONS_KEY, store)
         return store[code]
@@ -2010,10 +2023,17 @@ def spot_hit_candidate(pos: dict):
         md = {"market": "SPOT", "engine": "SPOT", "log_scale": True,
               "spot_measured_box": True, "public_code": str(pos.get("code") or ""),
               "pattern_type": str(pos.get("pattern") or ""),
-              "render_patterns": list(pos.get("render_patterns") or [])}
+              "render_patterns": list(pos.get("render_patterns") or []),
+              "render_zones": list(pos.get("render_zones") or []),
+              "tool_entry_ts": str(pos.get("tool_entry_ts") or "")}
         _entry = float(pos.get("entry") or 0.0)
         _tg = [float(x) for x in (pos.get("targets") or []) if float(x) > 0]
         _sl = float(pos.get("stop") or 0.0) or _entry * 0.9
+        md["target_ladder"] = {
+            "targets": _tg[:3],
+            "weights": list(SPOT_WEIGHTS),
+            "hit_index": len(list(pos.get("hits") or [])),
+        }
         from datetime import datetime, timezone
         _now = datetime.now(timezone.utc).isoformat()
         _rr = lambda _t: (((_t - _entry) / (_entry - _sl)) if _entry > _sl > 0 else 0.0)
@@ -2025,9 +2045,9 @@ def spot_hit_candidate(pos: dict):
             score=10.0, status="CONFIRMED",
             entry_zone_bottom=_entry, entry_zone_top=_entry, planned_entry=_entry,
             sl=_sl, tp1=(_tg[0] if _tg else _entry * 1.05),
-            tp2=(_tg[1] if len(_tg) > 1 else _entry * 1.10),
+            tp2=(_tg[-1] if _tg else _entry * 1.15),
             rr_tp1=_rr(_tg[0] if _tg else _entry * 1.05),
-            rr_tp2=_rr(_tg[1] if len(_tg) > 1 else _entry * 1.10),
+            rr_tp2=_rr(_tg[-1] if _tg else _entry * 1.15),
             bias="LONG", evidence=[], confirmations=[], warnings=[],
             mandatory_gates=[], market="SPOT", metadata=md,
             created_at=_now, confirmed_at=_now)

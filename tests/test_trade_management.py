@@ -33,24 +33,24 @@ def test_entry_fill_requires_a_real_ohlc_touch():
     assert not entry_touched(100.0, 99.99, 98.0)
 
 
-# ── Viva 09-19/20 ladder v3: original 5-pill shape, exits 40/30/30 ────────
+# ── Viva 09-19/20 ladder v3: original 5-pill shape, exits 60/20/20 ────────
 
 
-def test_ladder_v40_three_pills_forty_thirty_thirty():
+def test_ladder_v40_three_pills_sixty_twenty_twenty():
     p = build_ladder(100, 98, "LONG", {"tick_size": 0.01}, 110, trigger_tf="1d")
     # r40 (Viva 09-26): TP4/TP5 removed — THREE equal thirds entry→final,
-    # exits 40/30/30 on TP1..TP3, TP3 IS the final target.
+    # exits 60/20/20 on TP1..TP3, TP3 IS the final target.
     assert len(p["targets"]) == 3
     assert abs(p["targets"][0] - (100.0 + 10.0 / 3.0)) < 1e-6
     assert abs(p["targets"][1] - (100.0 + 20.0 / 3.0)) < 1e-6
     assert p["targets"][2] == 110.0
-    assert p["weights"] == [40.0, 30.0, 30.0]
+    assert p["weights"] == [60.0, 20.0, 20.0]
     assert p["trail_stops"][0] == 100.05          # net BE, fee 0 → 5 ticks
     result = advance_ladder(p, float(p["targets"][0]) + 0.1, 100.2)
     assert result["events"][0]["event"] == "TP1"
     assert result["state"]["current_sl"] == 100.05
     assert result["state"]["hit_index"] == 1
-    assert abs(result["state"]["realized_r"] - 0.4 * p["target_r"][0]) < 1e-9
+    assert abs(result["state"]["realized_r"] - 0.6 * p["target_r"][0]) < 1e-9
 
 
 def test_ladder_closes_when_weight_exhausted_at_tp3():
@@ -74,7 +74,7 @@ def test_ladder_short_three_segments_and_trail():
     assert len(p["targets"]) == 3
     assert abs(p["targets"][0] - (100.0 - 10.0 / 3.0)) < 1e-6
     assert p["targets"][2] == 90.0
-    assert p["weights"] == [40.0, 30.0, 30.0]
+    assert p["weights"] == [60.0, 20.0, 20.0]
     result = advance_ladder(p, 99.9, 96.5)
     assert result["events"][0]["event"] == "TP1"
     assert result["state"]["current_sl"] == 99.95
@@ -183,9 +183,9 @@ def test_tf_target_ceiling_clamps_far_structural_targets():
 
 def test_ladder_events_end_at_tp3():
     """r40: TP4/TP5 removed — one candle that sweeps the whole tape closes
-    the ladder at TP3 (40/30/30) with exactly three receipts."""
+    the ladder at TP3 (60/20/20) with exactly three receipts."""
     p = build_ladder(100, 98, "LONG", {"tick_size": 0.01}, 110, trigger_tf="15m")
-    assert p["weights"] == [40.0, 30.0, 30.0]
+    assert p["weights"] == [60.0, 20.0, 20.0]
     step = advance_ladder(p, 200.0, 99.0)   # one candle sweeps every pill
     assert [e["event"] for e in step["events"]] == ["TP1", "TP2", "TP3", "LADDER_COMPLETE"]
     assert step["state"]["closed"] is True

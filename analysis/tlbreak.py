@@ -141,6 +141,7 @@ def lock_tlbreak_display_pattern(candidate, pattern: dict, *, owner: str,
         cmd["tlbreak_display_only"] = True
         md["tlbreak_display_pattern"] = cmd
         md["tlbreak_display_locked"] = True
+        md["geometry_publication_required"] = True
         md["tlbreak_display_owner"] = str(owner or "TLBREAK_DETECTOR")
         md["tlbreak_render_selection"] = str(reason or "detector_geometry")
         # TLBREAK's own chart law is lines-only; an absent key would make the
@@ -192,20 +193,37 @@ def _validated_line_render_command(line, frame, side: str = "") -> dict | None:
     return render
 
 
+def validated_tlbreak_line_pattern(line, frame, *, side: str = "",
+                                   pattern_tf: str = "") -> dict | None:
+    """Build one paintable command from an already-validated detector line.
+
+    This adapter never fits or repairs geometry.  It returns ``None`` when the
+    detector's exact defining pair cannot pass the strict presentation
+    envelope, allowing the owning setup to fail closed instead of publishing a
+    chart with only a scalar level.
+    """
+    render_line = _validated_line_render_command(line, frame, side=side)
+    if not render_line:
+        return None
+    if pattern_tf:
+        render_line["source_tf"] = str(pattern_tf).lower()
+    return {
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "lines": [render_line], "law_valid": True,
+        "pattern_tf": str(pattern_tf or "").lower(),
+        "engine_geometry": True, "trade_geometry": True,
+    }
+
+
 def attach_tlbreak_validated_line(candidate, line, frame, *, side: str = "",
                                   pattern_tf: str = ""):
     """Downstream serializer for a single validated TLBREAK detector line."""
     try:
-        render_line = _validated_line_render_command(line, frame, side=side)
-        if render_line:
-            if pattern_tf:
-                render_line["source_tf"] = str(pattern_tf).lower()
+        pattern = validated_tlbreak_line_pattern(
+            line, frame, side=side, pattern_tf=pattern_tf)
+        if pattern:
             lock_tlbreak_display_pattern(
-                candidate,
-                {"type": "TRENDLINE", "law_slug": "TRENDLINE",
-                 "lines": [render_line], "law_valid": True,
-                 "pattern_tf": str(pattern_tf or "").lower(),
-                 "engine_geometry": True, "trade_geometry": True},
+                candidate, pattern,
                 owner="TLBREAK_DETECTOR",
                 reason="validated_single_detector_line",
             )
@@ -296,8 +314,14 @@ def tlbreak_detect(bundle, style="DAYTRADE"):
         try:
             if not isinstance(getattr(cand, "metadata", None), dict):
                 cand.metadata = {}
-            cand.metadata["tlbreak_owned"] = True
-            calibrate_tlbreak_render_geometry(cand)
+            if str(getattr(cand, "setup_code", "TLBREAK") or "TLBREAK").upper() == "TLBREAK":
+                cand.metadata["tlbreak_owned"] = True
+                calibrate_tlbreak_render_geometry(cand)
+            else:
+                # A counter-trend rejection can be routed to PINVAL.  Its
+                # geometry was already frozen by the PIN adapter; TLBREAK's
+                # display lock would clear the authorising PIN zone.
+                cand.metadata["pinval_owned"] = True
         except Exception:
             pass
     return cand

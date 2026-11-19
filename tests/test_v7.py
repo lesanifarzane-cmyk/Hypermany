@@ -12,7 +12,7 @@ from analysis.risk import build_money_management
 from bot.messages_v7 import build_confirmed_message, build_educational_message
 
 
-def make_candidate(status="EDUCATIONAL", score=7):
+def make_candidate(status="EDUCATIONAL", score=8):
     return SignalCandidate(
         signal_id=generate_viva_signal_id("BTCUSDT", "SWING", "LSR"),
         symbol="BTCUSDT",

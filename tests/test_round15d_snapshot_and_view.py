@@ -31,7 +31,7 @@ def _confirmed():
         confirmed_at="2026-09-21T09:05:00+00:00",
         metadata={"atr": 0.8, "touched": True,
                   "target_ladder": {"targets": [90.2, 88.9, 87.1],
-                                    "weights": [40.0, 30.0, 30.0],
+                                    "weights": [60.0, 20.0, 20.0],
                                     "path_pct": 4.2},
                   "tool_entry_ts": "2026-09-21T09:04:00+00:00",
                   "render_patterns": [{"type": "WEDGE_FALLING", "lo": 88.0, "hi": 93.0}],
@@ -45,7 +45,7 @@ def test_confirmation_freezes_the_whole_plan():
     snap = freeze_confirmed_snapshot(cand)
     assert snap["entry"] == 91.8 and snap["sl"] == 93.4
     assert snap["targets"] == [90.2, 88.9, 87.1]
-    assert snap["weights"] == [40.0, 30.0, 30.0]
+    assert snap["weights"] == [60.0, 20.0, 20.0]
     assert snap["tool_entry_ts"] == "2026-09-21T09:04:00+00:00"
     assert snap["pattern_band"]["kind"] == "WEDGE_FALLING"
     assert cand.metadata["confirmed_snapshot_fa"]
@@ -66,7 +66,7 @@ def test_an_update_or_absorb_can_never_slide_a_confirmed_plan():
     assert cand.planned_entry == 91.8 and cand.sl == 93.4
     assert cand.tp1 == 90.2 and cand.tp2 == 88.9
     assert cand.metadata["target_ladder"]["targets"] == [90.2, 88.9, 87.1]
-    assert cand.metadata["target_ladder"]["weights"] == [40.0, 30.0, 30.0]
+    assert cand.metadata["target_ladder"]["weights"] == [60.0, 20.0, 20.0]
     assert cand.metadata["tool_entry_ts"] == "2026-09-21T09:04:00+00:00"
     assert cand.metadata["snapshot_reapplied_at"]
 

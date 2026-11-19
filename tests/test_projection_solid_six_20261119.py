@@ -30,13 +30,13 @@ def test_shared_boundary_is_exactly_the_sixth_candle_after_live(lane):
     assert projection_solid_end(139, 143) == 143  # true apex/terminal still wins
 
 
-def test_setup_renderer_uses_actual_live_coordinate_in_both_owned_line_paths():
+def test_setup_renderer_uses_actual_live_coordinate_in_every_owned_line_path():
     source = open("bot/messages_v7.py", encoding="utf-8").read()
     # count == len(frame), hence the live candle is count-1.  Using count+6
     # would be an off-by-one LIVE+7 regression.
     assert source.count(
         "projection_solid_end(float(count) - 1.0,"
-    ) == 2
+    ) >= 5  # owned edges + neckline + watch/break-line projections
     assert "projection_solid_end(float(count)," not in source
     # A stale but still-unbroken owned edge cannot switch to dashed at an old
     # pivot.  Only a factual break may shorten its solid segment.

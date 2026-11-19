@@ -497,7 +497,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # Viva 09-20: the R:R floor no longer gates this setup (round 11:
         # «فرمول ریسک به ریوارد … اصلا اهمیت نداره»); only geometry must hold.
         # The path is the structural/measured level, clamped by the TF ceiling,
-        # and TP1 sits one fifth of the way (five-part split).
+        # and TP1 sits one third of the way (three-part split).
         try:
             from analysis.trade_management import doctrine_path
             _path, _src = doctrine_path(candidate.planned_entry, trigger_tf,
@@ -509,7 +509,7 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             pass
         candidate.tp2 = float(final_target)
         candidate.tp1 = float(candidate.planned_entry
-                              + (final_target - candidate.planned_entry) / 5.0)
+                              + (final_target - candidate.planned_entry) / 3.0)
         candidate.rr_tp1 = abs(candidate.tp1 - candidate.planned_entry) / max(risk, 1e-12)
         candidate.rr_tp2 = rr_final
         # ── R99q40e: the plan must be ahead of the market, not behind it.
@@ -584,11 +584,29 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         except Exception:
             pass
         try:
-            from analysis.tlbreak import attach_tlbreak_validated_pair
+            from analysis.tlbreak import (attach_tlbreak_validated_line,
+                                          attach_tlbreak_validated_pair)
             attach_tlbreak_validated_pair(candidate, upper, lower, refine_df,
                                           slug=pattern, pattern_tf=refine_tf)
+            # A legitimate one-sided break must not disappear merely because
+            # the opposite rail is not paintable.  Preserve the exact traded
+            # edge; never fit a replacement pair in the renderer.
+            if not isinstance(candidate.metadata.get("tlbreak_display_pattern"), dict):
+                attach_tlbreak_validated_line(
+                    candidate, line, refine_df,
+                    side="HIGH" if direction == "LONG" else "LOW",
+                    pattern_tf=refine_tf)
         except Exception as _render_exc:
-            print(f"TLBREAK pair serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
+            print(f"TLBREAK geometry serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
+        if not isinstance(candidate.metadata.get("tlbreak_display_pattern"), dict):
+            # Keep the detector row for diagnostics/lifecycle accounting, but
+            # the publication geometry gate will suppress every chart-bearing
+            # stage.  Detection must not be rewritten merely to hide a render
+            # contract failure.
+            candidate.metadata["geometry_publication_blocked"] = \
+                "TLBREAK_VALIDATED_EDGE_NOT_PAINTABLE"
+            print(f"TLBREAK geometry unavailable {getattr(bundle, 'symbol', '?')}: "
+                  "validated trade edge is not paintable")
         return candidate
     return _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
                                     upper, lower, trigger_df, trigger_tf)
@@ -753,7 +771,25 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
             })
         if _lk:
             cand.metadata["alert_lineage_key"] = _lk
-        if not _ct1009:
+        if _ct1009:
+            # The public family is PINVAL, so TLBREAK's namespaced display key
+            # would be ignored by the painter.  Transfer the SAME validated
+            # rejection edge into PINVAL's owned contract; no refit/fallback.
+            try:
+                from analysis.pinval import attach_routed_tlbreak_pin_geometry
+                _pin_geo_ok = attach_routed_tlbreak_pin_geometry(
+                    cand, line, refine_df, direction=direction, level=lvl,
+                    atr_value=atr_t, pattern_tf=refine_tf)
+            except Exception as _render_exc:
+                _pin_geo_ok = False
+                print(f"PINVAL routed-line serialization warning "
+                      f"{getattr(bundle, 'symbol', '?')}: {_render_exc}")
+            if not _pin_geo_ok:
+                cand.metadata["geometry_publication_blocked"] = \
+                    "PINVAL_ROUTED_TLBREAK_EDGE_NOT_PAINTABLE"
+                print(f"PINVAL routed TLBREAK geometry unavailable "
+                      f"{getattr(bundle, 'symbol', '?')}: validated edge is not paintable")
+        else:
             # Downstream presentation boundary only.  The rejection detector's
             # validated pivots would otherwise disappear here and leave only a
             # scalar level, which the honesty gate correctly refuses to publish.
@@ -767,6 +803,11 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
                     pattern_tf=refine_tf)
             except Exception as _render_exc:
                 print(f"TLBREAK display serialization warning {getattr(bundle, 'symbol', '?')}: {_render_exc}")
+            if not isinstance(cand.metadata.get("tlbreak_display_pattern"), dict):
+                cand.metadata["geometry_publication_blocked"] = \
+                    "TLBREAK_REJECTION_EDGE_NOT_PAINTABLE"
+                print(f"TLBREAK rejection geometry unavailable "
+                      f"{getattr(bundle, 'symbol', '?')}: validated edge is not paintable")
         return cand
     return None
 
@@ -775,9 +816,11 @@ def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[Sign
     settings = get_settings()
     if getattr(settings, "viva_tlbreak_enabled", False):
         cand = detect_viva_tlbreak(bundle, style)
-        if cand is not None:
+        if cand is not None and str(getattr(cand, "setup_code", "")).upper() == "TLBREAK":
             # Downstream presentation adapter only; the TLBREAK fitter,
-            # breakout decision and trade plan above remain untouched.
+            # breakout decision and trade plan above remain untouched.  A
+            # counter-trend rejection routed to PINVAL already owns a PINVAL
+            # contract and must never be re-locked into TLBREAK's namespace.
             try:
                 from analysis.tlbreak import calibrate_tlbreak_render_geometry
                 calibrate_tlbreak_render_geometry(cand)
@@ -1742,6 +1785,9 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             best = candidate
     # CHART-8: the pin family paints its zones/patterns like every other setup
     if best is not None:
+        # Stamp the strict boundary before enrichment.  If frame retrieval or
+        # serialization fails, the row survives but cannot publish a chart.
+        best.metadata["geometry_publication_required"] = True
         try:
             from analysis.render_kit import enrich_render
             _pdf = bundle.get(str(best.trigger_timeframe or "").lower())
@@ -2130,7 +2176,7 @@ def _albrox_zone_lane(bundle, style):
         if path <= risk:
             continue
         tp2 = entry + path if direction == "LONG" else entry - path
-        tp1 = entry + (tp2 - entry) / 5.0 if direction == "LONG" else entry - (entry - tp2) / 5.0
+        tp1 = entry + (tp2 - entry) / 3.0 if direction == "LONG" else entry - (entry - tp2) / 3.0
         _kind = str(z["kind"])
         _ts = str(z.get("ts") or str(row["timestamp"])[:16])
         # ── 10-09 PINWALL ROUTING (Viva: «این اجازه فقط مختص پینوال است»):
@@ -2204,32 +2250,74 @@ def _albrox_zone_lane(bundle, style):
         try:  # r41 parity: zone-lane charts paint zones/HTF context like every setup
             from analysis.render_kit import enrich_render
             enrich_render(cand, tdf, htf_df=sdf)
-            # ── R99q23 ALBROX (its own file): the union lane (TLBREAK +
-            # TECHCLASSIC + zones) carries the law of whichever geometry its
-            # chart actually draws.
-            try:
-                from analysis.pattern_law import engine_stamp as _es23
-                _es23(cand.metadata, tdf, str(cand.setup_code or "ALBROX"))
-                from analysis.principal_geometry import lock_principal_geometry as _lock_albrox
-                _selected_albrox = _lock_albrox(cand.metadata, owner="ALBROX_DETECTOR")
-                if _selected_albrox is None and str(cand.setup_code).upper() == "ALBROX":
-                    _watch_albrox = _albrox_owned_watch_pattern(
-                        cand.metadata, tdf, cand.direction)
-                    if isinstance(_watch_albrox, dict):
-                        _selected_albrox = _lock_albrox(
-                            cand.metadata, preferred=_watch_albrox,
-                            owner="ALBROX_DETECTOR")
-                cand.metadata["albrox_actionable_geometry"] = bool(_selected_albrox)
-            except Exception as _e23x:
-                print(f"ALBROX engine stamp warning: {_e23x}")
-        except Exception:
-            pass
-        # Terminal publication invariant: an ALBROX initial alert without one
-        # setup-owned drawable pattern/trend edge is suppressed.  PINVAL lane-C
-        # remains zone-owned and is governed by its separate render contract.
+            if str(cand.setup_code).upper() == "PINVAL":
+                # Lane-C was routed into the PIN family.  Generic geometry that
+                # enrich_render happened to find is not the reason this pin
+                # exists, so it may not be locked under ALBROX ownership.  Keep
+                # only the exact authorising zone and an optional native shape
+                # whose boundary the routed pin wick genuinely touches.
+                from analysis.pinval import (associate_pin_pattern as _pin_assoc,
+                                             pinval_apply_render_contract as _pin_contract)
+                _associated_pin = _pin_assoc(
+                    tdf.reset_index(drop=True), pin_index=len(tdf) - 1,
+                    direction=cand.direction,
+                    pin_low=float(cand.metadata.get("pin_low") or row["low"]),
+                    pin_high=float(cand.metadata.get("pin_high") or row["high"]),
+                    atr_value=float(atr_t),
+                )
+                if isinstance(_associated_pin, dict):
+                    _associated_pin["pinval_owned"] = True
+                    _associated_pin["routed_from"] = "ALBROX_LANEC"
+                    cand.metadata["pinval_detected_pattern"] = _associated_pin
+                cand.metadata.update({
+                    "pin_authorizing_zone": {
+                        "kind": _kind, "bottom": zlo, "top": zhi,
+                        "x0": 0, "ts0": _ts, "tf": str(structure_tf).lower(),
+                        "bias": "DEMAND" if direction == "LONG" else "SUPPLY",
+                        "source": "ALBROX_ZONE_REJECTION",
+                        "detector_side": "LOW" if direction == "LONG" else "HIGH",
+                    },
+                    "pin_zone_bias": "DEMAND" if direction == "LONG" else "SUPPLY",
+                    "pin_zone_source": "ALBROX_ZONE_REJECTION",
+                    "pin_zone_locked": True,
+                    "pin_setup_owned_zones": True,
+                })
+                _pin_contract(cand, tdf)
+                try:
+                    from analysis.pattern_law import engine_stamp as _es23
+                    _es23(cand.metadata, tdf, "PINVAL")
+                except Exception as _e23p:
+                    print(f"PINVAL routed ALBROX stamp warning: {_e23p}")
+            else:
+                # ── R99q23 ALBROX (its own file): the union lane (TLBREAK +
+                # TECHCLASSIC + zones) carries the law of whichever geometry
+                # its chart actually draws.
+                try:
+                    from analysis.pattern_law import engine_stamp as _es23
+                    _es23(cand.metadata, tdf, "ALBROX")
+                    from analysis.principal_geometry import lock_principal_geometry as _lock_albrox
+                    _selected_albrox = _lock_albrox(cand.metadata, owner="ALBROX_DETECTOR")
+                    if _selected_albrox is None:
+                        _watch_albrox = _albrox_owned_watch_pattern(
+                            cand.metadata, tdf, cand.direction)
+                        if isinstance(_watch_albrox, dict):
+                            _selected_albrox = _lock_albrox(
+                                cand.metadata, preferred=_watch_albrox,
+                                owner="ALBROX_DETECTOR")
+                    cand.metadata["geometry_publication_required"] = True
+                    cand.metadata["albrox_actionable_geometry"] = bool(_selected_albrox)
+                except Exception as _e23x:
+                    print(f"ALBROX engine stamp warning: {_e23x}")
+        except Exception as _render_exc:
+            print(f"ALBROX/PINVAL render contract warning: {_render_exc}")
+        # Preserve detector truth even when no ALBROX-owned edge can be
+        # serialized.  The shared publication boundary (not the detector) owns
+        # suppression of every chart-bearing stage; no renderer refit is legal.
         if (str(cand.setup_code).upper() == "ALBROX"
                 and not bool(cand.metadata.get("albrox_actionable_geometry"))):
-            continue
+            cand.metadata["geometry_publication_required"] = True
+            cand.metadata["geometry_publication_blocked"] = \
+                "ALBROX_OWNED_GEOMETRY_NOT_PAINTABLE"
         return cand
     return None
 

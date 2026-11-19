@@ -121,13 +121,15 @@ def test_3d_targets_are_never_one_sun():
     t1, t2, t3 = (float(t) for t in far["targets"])
     assert (t1 - close) / close >= 0.055, f"TP1 {100*(t1-close)/close:.2f}% is one-sun"
     assert t1 < t2 < t3
-    # real resistance NEARER than the floor still anchors honestly (r37 law)
+    # Real resistance still anchors the FINAL destination; the route to it is
+    # re-expressed as three exactly equal price steps.
     near = spot_risk_levels(close, close * 1.02, [close * 0.9], atr,
                             path, swing_low=close * 0.94,
                             df_highs=[close * 1.018, close * 1.08, close * 1.17])
-    # r37 unchanged: real overhead resistance anchors TP1 (here the ATR floor
-    # 0.6·ATR lifts it the one tick above the 1.8% level)
-    assert abs(float(near["targets"][0]) - close * 1.02) < 0.005
+    n1, n2, n3 = (float(x) for x in near["targets"])
+    assert abs(n3 - close * 1.17) < 1e-9
+    assert abs((n1 - close) - (n2 - n1)) < 1e-9
+    assert abs((n2 - n1) - (n3 - n2)) < 1e-9
 
 
 # ── 4. the reply-chain law ─────────────────────────────────────────────────

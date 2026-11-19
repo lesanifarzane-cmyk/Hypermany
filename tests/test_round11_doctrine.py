@@ -7,7 +7,7 @@
     the TF band (3–5% for 15m/1h, 5–7% for 4h, 5–10% for 1d).
   • «اگر سطح معتبر در سقف یا کف وجود داشت همان فاصله به ۵ قسمت تقسیم و ۴۰
     درصد در تی‌پی۱ و دو تا ۳۰ درصد تا ۲ و ۳» → the level distance becomes the
-    path; TP1 = 1/5, exits 40/30/30, emergency exit unchanged.
+    path; TP1 = 1/5, exits 60/20/20, emergency exit unchanged.
   • «همه این تغییرات … روی همه ستاپها» → one shared funnel for every engine.
 """
 from __future__ import annotations
@@ -77,10 +77,10 @@ def test_every_engine_uses_the_shared_path_and_no_rr_gate():
     assert "(tp2 - entry) / 5.0" in pe
 
 
-def test_ladder_from_a_valid_level_splits_three_ways_with_303030():
+def test_ladder_from_a_valid_level_splits_three_ways_with_602020():
     lad = build_ladder(100.0, 98.4, "SHORT", {"tick_size": 0.01}, 95.0, trigger_tf="15m")
     tg = [float(t) for t in lad["targets"]]
-    assert len(tg) == 3 and lad["weights"] == [40.0, 30.0, 30.0]
+    assert len(tg) == 3 and lad["weights"] == [60.0, 20.0, 20.0]
     assert abs(tg[-1] - 95.0) < 1e-9                       # the level itself
     gaps = [round(tg[i] - tg[i + 1], 6) for i in range(2)]
     assert max(gaps) - min(gaps) < 1e-9, gaps              # three equal parts (r40)
