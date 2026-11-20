@@ -18,6 +18,7 @@
 6. بعد از close معتبرِ کندل، موقعیت امتیاز ۱۰ هیچ تأخیر مصنوعی زمانی ندارد؛ همان مسیر confirmation اجرا می‌شود.
 7. پیام‌های مدیریت موقعیتِ از قبل عمومی‌شده—TP، Stop، Closed، ابطال و verdict—در تمام ساعات تحویل داده می‌شوند و مشمول محدودیت شبانه نیستند.
 8. یک hold کاملاً خصوصی که هیچ receipt عمومی ندارد، هنگام expiry/ابطال نیز پیام ناگهانی تولید نمی‌کند.
+9. اگر انتشار هشدار اولیه شکست بخورد اما confirmation قبلاً در DB stage شده باشد، وضعیت نمایشی `UNPOSTED` حق ندارد recovery را از active monitor حذف کند؛ evidence پایدار `technical_confirmation_complete + persistence_staged/publication_pending` مالک retry است.
 
 ## 2) مرز امتیاز عمومی
 

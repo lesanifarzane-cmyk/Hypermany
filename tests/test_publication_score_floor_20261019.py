@@ -75,6 +75,24 @@ def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monke
     assert publication_decision(private, stage="verdict", now=noon).allowed
 
 
+def test_unposted_but_staged_confirmation_remains_recoverable():
+    from database.candidate_store import _candidate_needs_publication
+
+    orphan = _candidate(score=10, signal_id="STAGED-UNPOSTED-RECOVERY")
+    orphan.status = "UNPOSTED"
+    orphan.metadata.update({
+        "technical_confirmation_complete": True,
+        "persistence_staged": True,
+        "publication_pending": True,
+    })
+    assert _candidate_needs_publication(orphan) is True
+    orphan.metadata["confirmation_sent"] = True
+    assert _candidate_needs_publication(orphan) is False
+    orphan.metadata["confirmation_sent"] = False
+    orphan.status = "CANCELLED"
+    assert _candidate_needs_publication(orphan) is False
+
+
 def test_environment_cannot_lower_either_publication_floor(monkeypatch):
     from config import Settings
 

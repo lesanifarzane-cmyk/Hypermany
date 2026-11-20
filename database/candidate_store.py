@@ -92,11 +92,23 @@ def _reset_active_cache() -> None:
 
 
 def _candidate_needs_publication(candidate: SignalCandidate) -> bool:
-    """Keep a confirmed row active until its durable Telegram hand-off ends."""
-    if str(getattr(candidate, "status", "") or "").upper() != "CONFIRMED":
+    """Keep every staged confirmation active until Telegram hand-off ends.
+
+    A failed initial educational package used to mark the candidate UNPOSTED
+    even after its confirmation had already been staged in ``signals``.  On
+    restart that status fell outside the active query forever (the live INJ
+    score-10 orphan).  Durable technical/publication evidence—not the display
+    status string—owns recovery. Terminal invalidations remain excluded.
+    """
+    status = str(getattr(candidate, "status", "") or "").upper()
+    if status in {"CANCELLED", "EXPIRED", "SUPERSEDED", "INVALIDATED"}:
         return False
     md = dict(getattr(candidate, "metadata", {}) or {})
     if not md.get("technical_confirmation_complete"):
+        return False
+    staged = bool(md.get("persistence_staged") or md.get("publication_pending")
+                  or status == "CONFIRMED")
+    if not staged:
         return False
     if not md.get("confirmation_sent"):
         return True
@@ -756,7 +768,7 @@ def get_active_candidates() -> List[SignalCandidate]:
                     """
                     SELECT signal_id, created_at, payload FROM signal_candidates
                     WHERE status IN ('EDUCATIONAL', 'APPROACHING', 'QUALITY_HOLD')
-                       OR (status='CONFIRMED' AND updated_at>=?)
+                       OR (status IN ('CONFIRMED','UNPOSTED') AND updated_at>=?)
                     ORDER BY created_at
                     """,
                     (recovery_cutoff,),
