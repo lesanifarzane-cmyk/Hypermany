@@ -282,29 +282,42 @@ def render_once(signal_id: str, stage: str, frame,
         evidence_sha = _stable_hash(evidence or {})
         expected_frame = str(record.get("frame_sha256") or "")
         expected_evidence = str(record.get("evidence_sha256") or "")
+        _status = str(record.get("status") or "")
+        _no_external_effect = bool(
+            not record.get("file_id") and not (record.get("deliveries") or {}))
         recoverable_reservation = bool(
-            str(record.get("status") or "") in {"", "RESERVED"}
-            and not record.get("sha256") and not record.get("file_id")
-            and not (record.get("deliveries") or {}))
+            _status in {"", "RESERVED"} and not record.get("sha256")
+            and _no_external_effect)
+        # Before persisted-frame receipts existed, a renderer could write its
+        # PNG hash and then fail the Telegram send. Those RENDERED records have
+        # no external owner and are safe to migrate once; otherwise they strand
+        # every future retry on finalized candle/evidence hashes forever.
+        recoverable_legacy_render = bool(
+            _status == "RENDERED" and record.get("sha256")
+            and _no_external_effect and not persisted)
+        recoverable_identity = recoverable_reservation or recoverable_legacy_render
         recovered = False
+        if recoverable_legacy_render:
+            record.setdefault("recovery_previous_png_sha256", record.get("sha256"))
+            record.pop("sha256", None)
+            recovered = True
         if expected_frame and frame_sha and expected_frame != frame_sha:
-            if not recoverable_reservation or persisted:
+            if not recoverable_identity or persisted:
                 raise ArtifactConflict(
                     f"immutable frame mismatch for {sid}/{stage_name}: "
                     f"{expected_frame} != {frame_sha}")
-            # Legacy reservations captured a forming row but never rendered or
-            # escaped the process.  Rebase once to that bucket's final closed
-            # OHLC; no public bytes or receipt exists to contradict it.
+            # Legacy reservations/renders captured a forming row but never
+            # escaped the process. Rebase once to its final closed OHLC.
             record.setdefault("recovery_previous_frame_sha256", expected_frame)
             record["frame_sha256"] = frame_sha
             recovered = True
         if expected_evidence and expected_evidence != evidence_sha:
-            if not recoverable_reservation:
+            if not recoverable_identity:
                 raise ArtifactConflict(
                     f"immutable evidence mismatch for {sid}/{stage_name}: "
                     f"{expected_evidence} != {evidence_sha}")
-            # Canonical plan repair (empty snapshot ladder -> 3x60/20/20) is
-            # safe while the stage is only RESERVED and has no external effect.
+            # Canonical-plan repair is safe while no Telegram file/delivery
+            # receipt exists to contradict it.
             record.setdefault("recovery_previous_evidence_sha256", expected_evidence)
             record["evidence_sha256"] = evidence_sha
             recovered = True
@@ -341,7 +354,9 @@ def render_once(signal_id: str, stage: str, frame,
                 changed = True
             if recovered:
                 record["recovered_at"] = datetime.now(timezone.utc).isoformat()
-                record["recovery_reason"] = "UNRENDERED_LEGACY_RESERVATION"
+                record["recovery_reason"] = (
+                    "UNDELIVERED_LEGACY_RENDER" if recoverable_legacy_render
+                    else "UNRENDERED_LEGACY_RESERVATION")
             if changed:
                 _set(key, record, kv_set=kv_set)
 

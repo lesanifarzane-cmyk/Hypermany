@@ -115,6 +115,43 @@ def test_spot_universe_does_not_wait_for_deep_discovery_lock(monkeypatch):
     assert "UNIVERSE.get()" not in spot_body
 
 
+def test_spot_receipts_commit_per_successful_symbol():
+    import main
+
+    calls = []
+
+    class Marker:
+        @staticmethod
+        def spot_tf_mark(symbol, _bundle, timeframes):
+            calls.append(("tf", symbol, tuple(timeframes)))
+
+        @staticmethod
+        def spot_unchanged_mark(symbol, _bundle):
+            calls.append(("aggregate", symbol))
+
+    batch = [("BTCUSDT", object(), ("4h",), Marker),
+             ("ETHUSDT", object(), ("1d",), Marker)]
+    result = main._commit_spot_receipts(batch, {"ETHUSDT"})
+    assert result == {"marked": 1, "deferred": 1, "mark_errors": 0}
+    assert calls == [("tf", "BTCUSDT", ("4h",)), ("aggregate", "BTCUSDT")]
+    calls.clear()
+    result = main._commit_spot_receipts(batch, set(), global_failure=True)
+    assert result == {"marked": 0, "deferred": 2, "mark_errors": 0}
+    assert calls == []
+
+
+def test_spot_quality_gate_runs_before_artifact_reservation():
+    source = open("main.py", encoding="utf-8").read()
+    spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]
+    confirm_gate = spot_body.index('_spot_score_decision(cand, stage="confirmation_announce")')
+    confirmation_render = spot_body.index(
+        '_stage_chart(cand, "confirmation", frame, confirmed=True)')
+    alert_gate = spot_body.index('_alert_score_decision(cand, stage="spot_watch")')
+    alert_render = spot_body.index('chart, file_id = _stage_chart(\n                            cand, f"spot_')
+    assert confirm_gate < confirmation_render
+    assert alert_gate < alert_render
+
+
 def test_spot_aggregate_receipt_is_explicit_two_phase(monkeypatch):
     from analysis import tiered_scan as T
 
@@ -196,6 +233,32 @@ def test_unrendered_legacy_artifact_can_recover_to_final_closed_identity():
     assert png == b"recovered"
     assert record["status"] == "RENDERED"
     assert record["recovery_reason"] == "UNRENDERED_LEGACY_RESERVATION"
+    assert record.get("frame_snapshot_gzip")
+
+
+def test_undelivered_legacy_render_can_recover_once():
+    from bot import stage_artifacts as A
+
+    store = {}
+    get = lambda key, default=None: store.get(key, default)
+    set_ = lambda key, value: store.__setitem__(key, value)
+    frame = _frame(4)
+    key = A.artifact_key("LEGACY-RENDERED", "spot_s1")
+    store[key] = {
+        "signal_id": "LEGACY-RENDERED", "stage": "spot_s1",
+        "status": "RENDERED", "sha256": "old-undelivered-png",
+        "frame_last_ts": pd.Timestamp(frame["timestamp"].iloc[-1]).isoformat(),
+        "frame_sha256": "forming-frame", "evidence_sha256": "old-evidence",
+        "deliveries": {},
+    }
+    A.clear_memory_cache()
+    png, _, record = A.render_once(
+        "LEGACY-RENDERED", "spot_s1", frame, lambda _f: b"final-closed-png",
+        chart_tf="30m", evidence={"final": True}, kv_get=get, kv_set=set_)
+    assert png == b"final-closed-png"
+    assert record["status"] == "RENDERED"
+    assert record["recovery_reason"] == "UNDELIVERED_LEGACY_RENDER"
+    assert record["recovery_previous_png_sha256"] == "old-undelivered-png"
     assert record.get("frame_snapshot_gzip")
 
 

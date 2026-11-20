@@ -1464,6 +1464,26 @@ def _spot_sym_tf_stamped(symbol: str, tf: str) -> bool:
         return False
 
 
+def _commit_spot_receipts(batch, failed_symbols, *, global_failure: bool = False) -> Dict[str, int]:
+    """Commit successful symbols only after a complete Spot publication pass."""
+    result = {"marked": 0, "deferred": 0, "mark_errors": 0}
+    failed = {str(symbol or "").upper() for symbol in (failed_symbols or set())}
+    for symbol, bundle, timeframes, module in list(batch or []):
+        normalized = str(symbol or "").upper()
+        if global_failure or normalized in failed:
+            result["deferred"] += 1
+            continue
+        try:
+            module.spot_tf_mark(symbol, bundle, timeframes)
+            module.spot_unchanged_mark(symbol, bundle)
+            result["marked"] += 1
+        except Exception as exc:
+            result["deferred"] += 1
+            result["mark_errors"] += 1
+            print(f"spot receipt commit warning {symbol}: {exc}")
+    return result
+
+
 def _spot_status_write(reason: str, stats: Optional[Dict[str, int]] = None) -> None:
     """Viva 09-23/24 («چرا اسپات رو فعال نمیکنی؟؟»): the lane's liveness is
     VISIBLE — reason + last-pass counters in KV, surfaced in the app."""
@@ -1581,6 +1601,8 @@ def run_spot_scan() -> Dict[str, int]:
     # after detection *and* all publication attempts finish; a crash anywhere
     # before that deliberately replays the pass (downstream sends are idempotent).
     _spot_mark_batch = []
+    _spot_failed_symbols = set()
+    _spot_global_receipt_failure = False
     for symbol in symbols:
         try:
             bundle = get_market_bundle(
@@ -1644,6 +1666,8 @@ def run_spot_scan() -> Dict[str, int]:
                         except Exception as _b38:
                             print(f"long-frame candidate warning {symbol}: {_b38}")
             except Exception as _l38:
+                _spot_failed_symbols.add(str(symbol).upper())
+                stats["errors"] += 1
                 print(f"spot long-frame lane warning {symbol}: {_l38}")
             # the ladder rides the SAME fetched frames — zero extra downloads
             try:
@@ -1697,6 +1721,8 @@ def run_spot_scan() -> Dict[str, int]:
                     except Exception as _lw58:
                         print(f"line watch pin warning {symbol}: {_lw58}")
             except Exception as exc:
+                _spot_failed_symbols.add(str(symbol).upper())
+                stats["errors"] += 1
                 print(f"spot ladder scan warning {symbol}: {exc}")
             # Viva Law: No noisy volume/displacement spam in spot channel.
             # Spot updates strictly restricted to 3 stages: TOUCH, BREAK, and CONFIRM.
@@ -1711,6 +1737,7 @@ def run_spot_scan() -> Dict[str, int]:
             except Exception:
                 pass
         except Exception as exc:
+            _spot_failed_symbols.add(str(symbol).upper())
             stats["errors"] += 1
             print(f"spot scan warning {symbol}: {exc}")
     # strongest path first — the daily budget only ever spends on the best
@@ -1793,6 +1820,30 @@ def run_spot_scan() -> Dict[str, int]:
                 stats['spot_own_confirm'] = stats.get('spot_own_confirm', 0) + 1
         except Exception as _sp99e:
             print(f'SPOT own-engine consult skipped: {_sp99e}')
+        # Apply the non-bypassable public quality law BEFORE reserving/rendering
+        # an artifact. A score-window rejection is a successful analysis result,
+        # not a transport failure and must not create a stranded PNG or replay
+        # all 97 symbols every hour.
+        try:
+            from analysis.publication_policy import (
+                geometry_publication_decision as _spot_geometry_decision,
+                publication_decision as _spot_score_decision,
+            )
+            _score_gate = _spot_score_decision(cand, stage="confirmation_announce")
+            _geometry_gate = _spot_geometry_decision(
+                cand, stage="confirmation_announce")
+            if not _score_gate.allowed or not _geometry_gate.allowed:
+                stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
+                _reason = (_score_gate.reason if not _score_gate.allowed
+                           else _geometry_gate.reason)
+                _reasons = stats.setdefault("quality_gate_reasons", {})
+                _reasons[_reason] = int(_reasons.get(_reason, 0)) + 1
+                continue
+        except Exception as _gate_exc:
+            _spot_failed_symbols.add(str(cand.symbol).upper())
+            stats["errors"] += 1
+            print(f"spot publication gate warning {cand.symbol}: {_gate_exc}")
+            continue
         # R65 SNAPSHOT AT DETECTION (spot): the shape/trend is frozen the
         # moment its chain is born, so the confirmation or the rejection is
         # always judged and drawn on the SAME geometry.
@@ -1808,6 +1859,7 @@ def run_spot_scan() -> Dict[str, int]:
             chart, file_id = (_stage_chart(cand, "confirmation", frame, confirmed=True)
                               if frame is not None else (None, ""))
             if not chart and not file_id:
+                _spot_failed_symbols.add(str(cand.symbol).upper())
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
             if chart or file_id:
@@ -1857,6 +1909,7 @@ def run_spot_scan() -> Dict[str, int]:
                     _spot_confirm_book(cand, _pub_mid,
                                        alert_mid=int(_alert_kv.get("mid") or 0))
                 else:
+                    _spot_failed_symbols.add(str(cand.symbol).upper())
                     stats["send_fail"] = stats.get("send_fail", 0) + 1
                     stats["last_error"] = f"publish returned 0 {cand.symbol} code={str((cand.metadata or {}).get('public_code') or cand.signal_id)[:28]}"
                     # round 16: a SEND FAILURE does not close the ladder for
@@ -1865,6 +1918,7 @@ def run_spot_scan() -> Dict[str, int]:
                 # chart_fail: nothing was sent — keep the alert ladder warm
                 pass
         except Exception as exc:
+            _spot_failed_symbols.add(str(cand.symbol).upper())
             stats["errors"] += 1
             stats["last_error"] = f"{type(exc).__name__}: {exc}"[:160]
             print(f"spot publish warning {cand.symbol}: {exc}")
@@ -1900,6 +1954,25 @@ def run_spot_scan() -> Dict[str, int]:
                 if not spot_alert_check(aitem):
                     continue
                 cand = build_spot_alert_candidate(aitem)
+                try:
+                    from analysis.publication_policy import (
+                        geometry_publication_decision as _alert_geometry_decision,
+                        publication_decision as _alert_score_decision,
+                    )
+                    _alert_score = _alert_score_decision(cand, stage="spot_watch")
+                    _alert_geometry = _alert_geometry_decision(cand, stage="spot_watch")
+                    if not _alert_score.allowed or not _alert_geometry.allowed:
+                        stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
+                        _reason = (_alert_score.reason if not _alert_score.allowed
+                                   else _alert_geometry.reason)
+                        _reasons = stats.setdefault("quality_gate_reasons", {})
+                        _reasons[_reason] = int(_reasons.get(_reason, 0)) + 1
+                        continue
+                except Exception as _gate_exc:
+                    _spot_failed_symbols.add(str(cand.symbol).upper())
+                    stats["errors"] += 1
+                    print(f"spot alert publication gate warning {cand.symbol}: {_gate_exc}")
+                    continue
                 # ── 10-12 journey: each chain charts at most twice — s1 the
                 # first warning (TOUCH/NEAR/BREAK alike), s2 the first break
                 # after it. Every other ladder send is SKIPPED (no per-scan
@@ -1959,6 +2032,7 @@ def run_spot_scan() -> Dict[str, int]:
                 if chart is None and not file_id:
                     # journey slots are charted — a failed render burns
                     # nothing (the pending claim expires in 10 min).
+                    _spot_failed_symbols.add(str(cand.symbol).upper())
                     stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                     continue
                 if _send_spot_alert(
@@ -1968,44 +2042,56 @@ def run_spot_scan() -> Dict[str, int]:
                     spot_alert_commit(aitem)      # marker only AFTER the send
                     spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
                     stats["alerts"] = stats.get("alerts", 0) + 1
+                else:
+                    _spot_failed_symbols.add(str(cand.symbol).upper())
+                    stats["alert_send_fail"] = stats.get("alert_send_fail", 0) + 1
             except Exception as exc:
+                _spot_failed_symbols.add(str(aitem.get("symbol") or "").upper())
                 stats["errors"] += 1
                 print(f"spot alert warning {aitem.get('symbol')}: {exc}")
     except ImportError as exc:
+        _spot_global_receipt_failure = True
+        stats["errors"] += 1
         print(f"spot ladder import failed: {exc}")
     # ── R99q15 SPOT HIT LANE (charts five…seven of each unique id, his 10-16
     # law). Rides the frames this pass already holds — zero extra requests.
     try:
         stats["hits_posted"] = _spot_hit_pass(bundles)
     except Exception as _hp15:
+        _spot_global_receipt_failure = True
         stats["hit_errors"] = stats.get("hit_errors", 0) + 1
         print(f"spot hit lane warning: {_hp15}")
 
-    # Commit closed-bar receipts only after every detection/publication phase.
-    # Any render/send/processing failure leaves the whole batch due, trading a
-    # bounded replay for the guarantee that no signal disappears after a crash.
+    # Commit receipts per symbol after every detection/publication phase. One
+    # broken artifact may replay its own symbol, but cannot force 96 clean
+    # symbols through another 500-frame pass. A process crash before this loop
+    # still commits nothing, preserving the original crash-safety guarantee.
     _blocking_failures = (int(stats.get("errors", 0) or 0)
                           + int(stats.get("send_fail", 0) or 0)
-                          + int(stats.get("chart_fail", 0) or 0))
-    if not _blocking_failures:
-        for _msym, _mbundle, _mtfs, _mmodule in _spot_mark_batch:
-            try:
-                _mmodule.spot_tf_mark(_msym, _mbundle, _mtfs)
-                _mmodule.spot_unchanged_mark(_msym, _mbundle)
-                stats["spot_marked_symbols"] = stats.get("spot_marked_symbols", 0) + 1
-            except Exception as _mark_exc:
-                stats["mark_errors"] = stats.get("mark_errors", 0) + 1
-                print(f"spot receipt commit warning {_msym}: {_mark_exc}")
-    else:
-        stats["spot_marks_deferred"] = len(_spot_mark_batch)
+                          + int(stats.get("alert_send_fail", 0) or 0)
+                          + int(stats.get("chart_fail", 0) or 0)
+                          + int(stats.get("hit_errors", 0) or 0))
+    _receipt_result = _commit_spot_receipts(
+        _spot_mark_batch, _spot_failed_symbols,
+        global_failure=_spot_global_receipt_failure)
+    if _receipt_result["marked"]:
+        stats["spot_marked_symbols"] = _receipt_result["marked"]
+    if _receipt_result["deferred"]:
+        stats["spot_marks_deferred"] = _receipt_result["deferred"]
+    if _receipt_result["mark_errors"]:
+        stats["mark_errors"] = _receipt_result["mark_errors"]
+    stats["spot_failed_symbols"] = len([s for s in _spot_failed_symbols if s])
 
     stats["dur_s"] = round(time.monotonic() - started, 1)
-    if stats["found"] and not stats["published"] and not stats.get("alerts"):
+    if _blocking_failures:
+        _spot_status_write("retry_pending", stats)
+    elif (stats["found"] and not stats["published"] and not stats.get("alerts")
+          and stats.get("quality_gate_skip")):
+        _spot_status_write("quality_filtered", stats)
+    elif stats["found"] and not stats["published"] and not stats.get("alerts"):
         # the lane LIVES but nothing reaches the channel — make that state
         # loud in the app instead of a green «فعال» hiding a dead sender
         _spot_status_write("zero_sent", stats)
-    elif _blocking_failures:
-        _spot_status_write("retry_pending", stats)
     else:
         _spot_status_write("ok", stats)
     print(f"🪙 SPOT pass finished in {stats['dur_s']}s • "
