@@ -64,7 +64,10 @@ def test_an_update_or_absorb_can_never_slide_a_confirmed_plan():
     cand.metadata["tool_entry_ts"] = "2026-09-22T00:00:00+00:00"
     assert apply_confirmed_snapshot(cand) is True
     assert cand.planned_entry == 91.8 and cand.sl == 93.4
-    assert cand.tp1 == 90.2 and cand.tp2 == 88.9
+    # Scalar TP2 is the final executable leg of the same canonical 3-target
+    # plan; it may not retain the old second-leg value beside a different
+    # lifecycle ladder.
+    assert cand.tp1 == 90.2 and cand.tp2 == 87.1
     assert cand.metadata["target_ladder"]["targets"] == [90.2, 88.9, 87.1]
     assert cand.metadata["target_ladder"]["weights"] == [60.0, 20.0, 20.0]
     assert cand.metadata["tool_entry_ts"] == "2026-09-21T09:04:00+00:00"

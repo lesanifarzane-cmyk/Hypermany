@@ -12,6 +12,8 @@ Otherwise publication fails closed rather than silently moving an old chart.
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import json
 import threading
@@ -142,24 +144,96 @@ def _stable_hash(value) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def _frame_hash(frame) -> str:
+_STAGE_TF_SECONDS = {
+    "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
+    "1h": 3600, "2h": 7200, "4h": 14400, "8h": 28800,
+    "12h": 43200, "1d": 86400, "3d": 259200, "1w": 604800,
+}
+
+
+def closed_stage_frame(frame, chart_tf: str, now=None):
+    """Return a deep, reproducible closed-candle stage tape.
+
+    Venue ``closed_only=False`` frames end in a mutable bucket.  Reserving that
+    row made a restart compare the final OHLC with its earlier forming OHLC and
+    permanently strand the artifact.  Stage images now freeze only buckets
+    whose close time is known to have passed; ordinary non-stage charts may
+    still display a live candle.
+    """
+    if frame is None or getattr(frame, "empty", True):
+        return frame
+    try:
+        work = frame.copy(deep=True)
+        tf_seconds = int(_STAGE_TF_SECONDS.get(str(chart_tf or "").lower(), 0))
+        if not tf_seconds or "timestamp" not in work.columns:
+            return work
+        clock = pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
+        clock = (clock.tz_localize("UTC") if clock.tzinfo is None
+                 else clock.tz_convert("UTC"))
+        stamps = pd.to_datetime(work["timestamp"], utc=True, errors="coerce")
+        mask = stamps + pd.to_timedelta(tf_seconds, unit="s") <= clock
+        closed = work.loc[mask].copy()
+        # Fail closed rather than relabel a forming row as immutable.  Callers
+        # turn an empty frame into a retryable publication, never a false chart.
+        return closed.reset_index(drop=True)
+    except Exception:
+        return frame.copy(deep=True)
+
+
+def _frame_json(frame) -> str:
     if frame is None or getattr(frame, "empty", True):
         return ""
+    work = frame.copy()
+    if "timestamp" not in work.columns:
+        work = work.reset_index()
+        if "timestamp" not in work.columns and len(work.columns):
+            work = work.rename(columns={work.columns[0]: "timestamp"})
+    cols = [c for c in ("timestamp", "open", "high", "low", "close", "volume", "turnover")
+            if c in work.columns]
+    if not cols:
+        return ""
+    if "timestamp" in work.columns:
+        stamps = pd.to_datetime(work["timestamp"], utc=True, errors="coerce")
+        work["timestamp"] = stamps.dt.tz_convert("UTC").dt.tz_localize(None)
+    return work[cols].to_json(
+        orient="split", date_format="iso", date_unit="ns", double_precision=15)
+
+
+def _frame_hash(frame) -> str:
     try:
-        work = frame.copy()
-        if "timestamp" not in work.columns:
-            work = work.reset_index()
-            if "timestamp" not in work.columns and len(work.columns):
-                work = work.rename(columns={work.columns[0]: "timestamp"})
-        cols = [c for c in ("timestamp", "open", "high", "low", "close", "volume", "turnover")
-                if c in work.columns]
-        if not cols:
-            return ""
-        payload = work[cols].to_json(
-            orient="split", date_format="iso", date_unit="ns", double_precision=15)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        payload = _frame_json(frame)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest() if payload else ""
     except Exception:
         return ""
+
+
+def _encode_frame(frame) -> str:
+    """Bounded compressed OHLCV receipt used only until Telegram owns bytes."""
+    try:
+        payload = _frame_json(frame).encode("utf-8")
+        if not payload:
+            return ""
+        return base64.b64encode(gzip.compress(payload, compresslevel=6, mtime=0)).decode("ascii")
+    except Exception:
+        return ""
+
+
+def _decode_frame(value: str):
+    try:
+        raw = gzip.decompress(base64.b64decode(str(value).encode("ascii"))).decode("utf-8")
+        payload = json.loads(raw)
+        frame = pd.DataFrame(payload.get("data") or [], columns=payload.get("columns") or [])
+        if "timestamp" in frame.columns:
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+            # Preserve the product's conventional naive-UTC tape; hashing uses
+            # ISO instants and remains stable across aware/naive callers.
+            frame["timestamp"] = frame["timestamp"].dt.tz_convert("UTC").dt.tz_localize(None)
+        for col in ("open", "high", "low", "close", "volume", "turnover"):
+            if col in frame.columns:
+                frame[col] = pd.to_numeric(frame[col], errors="coerce")
+        return frame
+    except Exception:
+        return None
 
 
 def render_once(signal_id: str, stage: str, frame,
@@ -187,7 +261,13 @@ def render_once(signal_id: str, stage: str, frame,
             return _BYTES[key], "", record
 
         stamp = str(record.get("frame_last_ts") or "")
-        if stamp:
+        persisted = str(record.get("frame_snapshot_gzip") or "")
+        if persisted:
+            frozen = _decode_frame(persisted)
+            if frozen is None or getattr(frozen, "empty", True):
+                raise ArtifactConflict(
+                    f"persisted frame unreadable for {sid}/{stage_name}")
+        elif stamp:
             frozen = _trim_to_stamp(frame, stamp)
             if frozen is None:
                 raise ArtifactConflict(
@@ -202,15 +282,34 @@ def render_once(signal_id: str, stage: str, frame,
         evidence_sha = _stable_hash(evidence or {})
         expected_frame = str(record.get("frame_sha256") or "")
         expected_evidence = str(record.get("evidence_sha256") or "")
+        recoverable_reservation = bool(
+            str(record.get("status") or "") in {"", "RESERVED"}
+            and not record.get("sha256") and not record.get("file_id")
+            and not (record.get("deliveries") or {}))
+        recovered = False
         if expected_frame and frame_sha and expected_frame != frame_sha:
-            raise ArtifactConflict(
-                f"immutable frame mismatch for {sid}/{stage_name}: "
-                f"{expected_frame} != {frame_sha}")
+            if not recoverable_reservation or persisted:
+                raise ArtifactConflict(
+                    f"immutable frame mismatch for {sid}/{stage_name}: "
+                    f"{expected_frame} != {frame_sha}")
+            # Legacy reservations captured a forming row but never rendered or
+            # escaped the process.  Rebase once to that bucket's final closed
+            # OHLC; no public bytes or receipt exists to contradict it.
+            record.setdefault("recovery_previous_frame_sha256", expected_frame)
+            record["frame_sha256"] = frame_sha
+            recovered = True
         if expected_evidence and expected_evidence != evidence_sha:
-            raise ArtifactConflict(
-                f"immutable evidence mismatch for {sid}/{stage_name}: "
-                f"{expected_evidence} != {evidence_sha}")
+            if not recoverable_reservation:
+                raise ArtifactConflict(
+                    f"immutable evidence mismatch for {sid}/{stage_name}: "
+                    f"{expected_evidence} != {evidence_sha}")
+            # Canonical plan repair (empty snapshot ladder -> 3x60/20/20) is
+            # safe while the stage is only RESERVED and has no external effect.
+            record.setdefault("recovery_previous_evidence_sha256", expected_evidence)
+            record["evidence_sha256"] = evidence_sha
+            recovered = True
 
+        snapshot = persisted or _encode_frame(frozen)
         if not record.get("frame_last_ts"):
             record.update({
                 "signal_id": sid,
@@ -219,20 +318,30 @@ def render_once(signal_id: str, stage: str, frame,
                 "frame_sha256": frame_sha,
                 "evidence_sha256": evidence_sha,
                 "chart_tf": str(chart_tf or "").lower(),
+                "frame_policy": "CLOSED_ONLY_PERSISTED_V1",
+                "frame_snapshot_gzip": snapshot,
                 "reserved_at": datetime.now(timezone.utc).isoformat(),
                 "status": "RESERVED",
             })
             _set(key, record, kv_set=kv_set)
         else:
-            # Upgrade an early record created before frame/evidence fingerprints
-            # existed, without permitting replacement of populated identities.
-            changed = False
+            # Upgrade an early record before rendering. Populated immutable
+            # identities remain protected unless the no-side-effect recovery
+            # rule above explicitly audited their previous hash.
+            changed = recovered
             if frame_sha and not record.get("frame_sha256"):
                 record["frame_sha256"] = frame_sha
                 changed = True
             if not record.get("evidence_sha256"):
                 record["evidence_sha256"] = evidence_sha
                 changed = True
+            if snapshot and not record.get("frame_snapshot_gzip"):
+                record["frame_snapshot_gzip"] = snapshot
+                record["frame_policy"] = "CLOSED_ONLY_PERSISTED_V1"
+                changed = True
+            if recovered:
+                record["recovered_at"] = datetime.now(timezone.utc).isoformat()
+                record["recovery_reason"] = "UNRENDERED_LEGACY_RESERVATION"
             if changed:
                 _set(key, record, kv_set=kv_set)
 
@@ -281,6 +390,11 @@ def bind_file_id(signal_id: str, stage: str, file_id: str,
             "status": "UPLOADED",
             "uploaded_at": record.get("uploaded_at") or datetime.now(timezone.utc).isoformat(),
         })
+        # Telegram now owns the immutable bytes.  The compressed tape was only
+        # a crash bridge before this receipt; release it to keep durable KV
+        # bounded while retaining frame/evidence hashes for audit.
+        if record.pop("frame_snapshot_gzip", None):
+            record["frame_snapshot_released_at"] = datetime.now(timezone.utc).isoformat()
         if message_id:
             record.setdefault("origin_message_id", int(message_id))
         if chat_id:

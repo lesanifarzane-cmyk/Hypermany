@@ -237,6 +237,69 @@ def clamp_stop_price(entry: float, direction: str, stop: float,
         return stop, False
 
 
+def canonical_stop_price(entry: float, direction: str, stop: float,
+                         trigger_tf: str, metadata: Optional[Dict] = None,
+                         market: str = "") -> tuple:
+    """Single initial-stop policy used by engines, snapshots and publishers.
+
+    Returns ``(stop, clamped, cap_pct, regime)``.  The newer PIN corridor is a
+    structural regime of its own and is intentionally not cut by the legacy
+    per-timeframe ceiling.  Spot has its independent 10% ceiling.  Every other
+    futures plan uses :func:`clamp_stop_price` and the canonical TF table.
+    """
+    md = metadata if isinstance(metadata, dict) else {}
+    market_name = str(md.get("market") or market or "").upper()
+    if md.get("stop_corridor"):
+        return float(stop or 0.0), False, 0.0, "PIN_CORRIDOR"
+    if market_name == "SPOT":
+        # Runtime import avoids coupling the futures primitive to spot startup.
+        try:
+            from analysis.spot_engine import SPOT_STOP_CAP_PCT
+            cap = float(SPOT_STOP_CAP_PCT)
+        except Exception:
+            cap = 10.0
+        value, changed = clamp_stop_price(
+            entry, direction, stop, trigger_tf, max_pct=cap)
+        return float(value), bool(changed), cap, "SPOT"
+    cap = stop_ceiling_pct(trigger_tf)
+    value, changed = clamp_stop_price(
+        entry, direction, stop, trigger_tf, max_pct=cap)
+    return float(value), bool(changed), float(cap), "FUTURES_TF"
+
+
+def apply_initial_stop_policy(candidate):
+    """Mutate a plan at its canonical construction/freeze boundary.
+
+    Renderers and message builders must call this on a clone.  Detection and
+    confirmation code call it before freezing/persisting, so chart, snapshot,
+    database ladder and lifecycle monitor all see one stop value.
+    """
+    try:
+        md = (candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict)
+              else {})
+        old = float(getattr(candidate, "sl", 0) or 0)
+        entry = float(getattr(candidate, "planned_entry", 0) or 0)
+        value, changed, cap, regime = canonical_stop_price(
+            entry, str(getattr(candidate, "direction", "") or "").upper(), old,
+            str(getattr(candidate, "trigger_timeframe", "15m") or "15m"),
+            md, str(getattr(candidate, "market", "") or ""),
+        )
+        if changed:
+            candidate.sl = value
+            md["stop_clamped"] = f"{cap:.2f}%"
+            md["stop_policy"] = regime
+            md["stop_clamped_fa"] = (
+                f"استاپ ساختاری {abs(old - entry) / entry * 100.0:.2f}٪ از ورود فاصله داشت؛ "
+                f"طبق سقف تایم {str(getattr(candidate, 'trigger_timeframe', '')).upper()} "
+                f"روی {cap:.2f}٪ بریده شد (سناریو حذف نمی‌شود).") if entry > 0 else ""
+        else:
+            md.setdefault("stop_policy", regime)
+        candidate.metadata = md
+    except Exception:
+        pass
+    return candidate
+
+
 def band_for_tf(trigger_tf: str) -> tuple:
     """The 3–5% style band of a trigger TF (4h 5–7%, 1d 5–10%)."""
     return TARGET_BAND_PCT_BY_TF.get(str(trigger_tf or "15m").lower(),

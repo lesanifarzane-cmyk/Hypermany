@@ -263,6 +263,7 @@ class V7ModelTests(unittest.TestCase):
             patch("data.ranking.get_global_ranking", return_value={}),
             patch("data.ranking.get_ranked_symbols", return_value=[]),
             patch("data.ourbit.get_ourbit_tickers", return_value=[]),
+            patch("data.ourbit.get_contract_details", return_value={}),
         ):
             symbols, metrics = universe.DynamicUniverse()._build()
 

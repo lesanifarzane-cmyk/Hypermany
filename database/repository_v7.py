@@ -657,6 +657,11 @@ def recent_geometry_duplicate(symbol: str, direction: str, entry, sl, tp1,
 
 
 def save_confirmed_signal(candidate: SignalCandidate) -> bool:
+    # One plan must feed the immutable snapshot, SQL scalars and target_state.
+    # Do this before any eligibility/duplicate checks so those checks inspect
+    # the exact stop/entry/TP geometry that will be persisted and published.
+    from analysis.quality_engine import canonicalize_confirmation_plan
+    canonical_ladder = canonicalize_confirmation_plan(candidate)
     if candidate.status != "CONFIRMED" or not candidate.confirmed_at:
         raise ValueError("Only a CONFIRMED candidate can be persisted")
     if candidate.score < SETTINGS.execution_min_score or not candidate.execution_ready:
@@ -799,15 +804,12 @@ def save_confirmed_signal(candidate: SignalCandidate) -> bool:
         VALUES ({','.join([p] * 29)})
     """
 
-    # Viva 09-19 ladder ruling: exits sit on the DRAWN levels (TP1 floor = 1R),
-    # BE is net of the round-trip fee/slippage allowance (professional point 5).
-    ladder = build_ladder(
-        candidate.planned_entry, candidate.sl, candidate.direction, candidate.market,
-        candidate.tp2, structural_tp1=candidate.tp1,
-        fee_pct=(SETTINGS.fee_rate_percent + SETTINGS.slippage_percent) * 2.0 / 100.0,
-        trigger_tf=str(candidate.trigger_timeframe or "15m"),
-        wall_level=float((candidate.metadata or {}).get("internal_wall") or 0.0),
-    )
+    # Persist the exact ladder already frozen into the confirmation plan.  The
+    # former second build silently diverged when READY used LTF/wall context:
+    # charts showed one TP1 while result monitoring executed another.
+    ladder = dict(canonical_ladder or (candidate.metadata or {}).get("target_ladder") or {})
+    if len(ladder.get("targets") or []) != 3 or len(ladder.get("weights") or []) != 3:
+        raise RuntimeError("Canonical confirmation ladder is incomplete")
     ladder_json = json.dumps(ladder, ensure_ascii=False)
     with legacy_db.db_cursor() as cursor:
         cursor.execute(sql, params)

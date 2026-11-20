@@ -96,9 +96,27 @@ SETTINGS = get_settings()
 _SHUTDOWN = False
 _BACKGROUND_THREADS: Dict[str, threading.Thread] = {}
 _BACKGROUND_THREADS_LOCK = threading.Lock()
-# Process-global: a supervised scanner retry must observe an already-running
-# spot pass instead of creating a second local single-flight slot.
+# Process-global single-flight slots. Discovery and Spot are independent: a
+# 60-minute discovery pass must never prevent Spot from reaching its own clock.
+_DISCOVERY_THREAD = [None]
 _SPOT_THREAD = [None]
+_SCHEDULED_MONITOR_THREAD = [None]
+_SINGLEFLIGHT_LOCK = threading.Lock()
+
+
+def _start_singleflight(slot: list, name: str, target) -> Optional[threading.Thread]:
+    """Start one bounded job, returning ``None`` when that lane is still busy."""
+    with _SINGLEFLIGHT_LOCK:
+        current = slot[0] if slot else None
+        if current is not None and current.is_alive():
+            return None
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        if slot:
+            slot[0] = thread
+        else:
+            slot.append(thread)
+        thread.start()
+        return thread
 
 
 def _start_background_once(name: str, target) -> threading.Thread:
@@ -1494,8 +1512,14 @@ def run_spot_scan() -> Dict[str, int]:
         return stats
     try:
         symbols, _metrics = UNIVERSE.get()
+        # The shared futures universe deliberately reserves GOLD/SILVER/OIL
+        # seats.  Spot remains native-crypto only; classify from the durable
+        # universe metadata instead of maintaining another fragile symbol list.
+        symbols = [symbol for symbol in symbols
+                   if str((_metrics.get(symbol) or {}).get("asset_class")
+                          or "CRYPTO").upper() == "CRYPTO"]
     except Exception:
-        symbols = []
+        symbols, _metrics = [], {}
     # R99q15 (his 10-16: «هر ۶۰ دقیقه … بین ۲۰۰ کوین برتر اول مارکت کپ بجز
     # استیبل‌کوین ها و توکنیزه ها»): the spot deep pass now covers the TOP-200
     # by default — affordable because the per-TF closed-bar gate below stops
@@ -1549,6 +1573,10 @@ def run_spot_scan() -> Dict[str, int]:
     pending = []
     ladder = []          # round 16: TOUCH / NEAR_BREAK / BREAK_DOWN warnings
     bundles = {}         # one fetched bundle per symbol; charts reuse it
+    # Closed-bar receipts are a transaction boundary. They are committed only
+    # after detection *and* all publication attempts finish; a crash anywhere
+    # before that deliberately replays the pass (downstream sends are idempotent).
+    _spot_mark_batch = []
     for symbol in symbols:
         try:
             bundle = get_market_bundle(
@@ -1562,13 +1590,9 @@ def run_spot_scan() -> Dict[str, int]:
                 # R64 (his 10-02 «۲۵۰ تا ۳۵۰ کندل … هم اسپات»): the ONE map.
                 limits=__import__("analysis.candle_counts", fromlist=["fetch_limits"]).fetch_limits())
             bundles[symbol.upper()] = bundle
-            try:
-                from analysis import tiered_scan as _tier99c
-                if _tier99c.spot_unchanged_skip(symbol, bundle):
-                    stats["spot_skipped_unchanged"] = stats.get("spot_skipped_unchanged", 0) + 1
-                    continue
-            except Exception:
-                pass
+            # Do not use the legacy aggregate pre-stamp here.  The per-TF gate
+            # below is crash-safe and its receipts are committed as one batch at
+            # the successful end of this pass.
             # ── R99q15 PER-TF CLOSED-BAR GATE (cost): only the frames whose
             # newest CLOSED candle is new are handed to the engine this pass;
             # frames with an open watch pin stay in as well. First pass after
@@ -1673,11 +1697,13 @@ def run_spot_scan() -> Dict[str, int]:
             # Viva Law: No noisy volume/displacement spam in spot channel.
             # Spot updates strictly restricted to 3 stages: TOUCH, BREAK, and CONFIRM.
             # Zero unnecessary event spam to protect channel and server resources.
-            # R99q15: the processed bars are stamped ONLY now (a crash mid-pass
-            # never eats a candle — the next pass re-scans that TF).
+            # Defer the receipt until candidate + ladder publication below has
+            # completed.  Keeping it in memory means a process crash cannot
+            # acknowledge a candle whose signal was still pending.
             try:
                 if _tfs_due:
-                    _tier15.spot_tf_mark(symbol, bundle, _tfs_due)
+                    _spot_mark_batch.append(
+                        (symbol, bundle, tuple(_tfs_due), _tier15))
             except Exception:
                 pass
         except Exception as exc:
@@ -1943,19 +1969,41 @@ def run_spot_scan() -> Dict[str, int]:
                 print(f"spot alert warning {aitem.get('symbol')}: {exc}")
     except ImportError as exc:
         print(f"spot ladder import failed: {exc}")
-    stats["dur_s"] = round(time.monotonic() - started, 1)
-    if stats["found"] and not stats["published"] and not stats.get("alerts"):
-        # the lane LIVES but nothing reaches the channel — make that state
-        # loud in the app instead of a green «فعال» hiding a dead sender
-        _spot_status_write("zero_sent", stats)
-    else:
-        _spot_status_write("ok", stats)
     # ── R99q15 SPOT HIT LANE (charts five…seven of each unique id, his 10-16
     # law). Rides the frames this pass already holds — zero extra requests.
     try:
         stats["hits_posted"] = _spot_hit_pass(bundles)
     except Exception as _hp15:
+        stats["hit_errors"] = stats.get("hit_errors", 0) + 1
         print(f"spot hit lane warning: {_hp15}")
+
+    # Commit closed-bar receipts only after every detection/publication phase.
+    # Any render/send/processing failure leaves the whole batch due, trading a
+    # bounded replay for the guarantee that no signal disappears after a crash.
+    _blocking_failures = (int(stats.get("errors", 0) or 0)
+                          + int(stats.get("send_fail", 0) or 0)
+                          + int(stats.get("chart_fail", 0) or 0))
+    if not _blocking_failures:
+        for _msym, _mbundle, _mtfs, _mmodule in _spot_mark_batch:
+            try:
+                _mmodule.spot_tf_mark(_msym, _mbundle, _mtfs)
+                _mmodule.spot_unchanged_mark(_msym, _mbundle)
+                stats["spot_marked_symbols"] = stats.get("spot_marked_symbols", 0) + 1
+            except Exception as _mark_exc:
+                stats["mark_errors"] = stats.get("mark_errors", 0) + 1
+                print(f"spot receipt commit warning {_msym}: {_mark_exc}")
+    else:
+        stats["spot_marks_deferred"] = len(_spot_mark_batch)
+
+    stats["dur_s"] = round(time.monotonic() - started, 1)
+    if stats["found"] and not stats["published"] and not stats.get("alerts"):
+        # the lane LIVES but nothing reaches the channel — make that state
+        # loud in the app instead of a green «فعال» hiding a dead sender
+        _spot_status_write("zero_sent", stats)
+    elif _blocking_failures:
+        _spot_status_write("retry_pending", stats)
+    else:
+        _spot_status_write("ok", stats)
     print(f"🪙 SPOT pass finished in {stats['dur_s']}s • "
           f"symbols={stats['symbols']} found={stats['found']} "
           f"published={stats['published']} stamp_skip={stats.get('stamp_skip', 0)} "
@@ -2126,6 +2174,13 @@ def _heal_zone_stop(candidate, live_price) -> bool:
             return False
         candidate.metadata["stop_clamped"] = True
         candidate.metadata["stop_clamp_reason"] = "r33_zone_heal"
+        # Zone repair and timeframe/spot/corridor policy are one atomic plan
+        # mutation.  Nothing later in a renderer or caption may alter it.
+        try:
+            from analysis.trade_management import apply_initial_stop_policy
+            apply_initial_stop_policy(candidate)
+        except Exception:
+            pass
         try:
             from database.candidate_store import update_candidate as _uc33
             _uc33(candidate)
@@ -4122,9 +4177,17 @@ def main() -> None:
         print(f"🔎 Legacy protected-exit audit: repaired={repaired}")
     except Exception as exc:
         print(f"Legacy TP1 repair skipped: {exc}")
-    symbols, _ = UNIVERSE.get()
+    # Building the dynamic universe is a deep network pass.  Do not perform it
+    # synchronously merely to count a disabled startup message; discovery owns
+    # that work in its independent lane below.
     if SETTINGS.startup_message_enabled:
-        send_startup_message(len(symbols))
+        def _startup_notice():
+            try:
+                symbols, _ = UNIVERSE.get()
+                send_startup_message(len(symbols))
+            except Exception as exc:
+                print(f"Startup universe/message skipped: {exc}")
+        _start_background_once("viva-startup-notice", _startup_notice)
     try:
         start_command_listener()
         print("🤖 Telegram command listener active")
@@ -4137,32 +4200,96 @@ def main() -> None:
     print(f"⚡ Candidate monitor active • every {SETTINGS.candidate_monitor_seconds}s")
 
     now = datetime.now(timezone.utc)
+    # The scheduler owns clocks only; every potentially long lane has an
+    # independent single-flight worker.  This is what lets Spot start two
+    # minutes after boot even when the startup discovery is still scanning.
+    _hb = {"next": 0.0, "loops": 0, "scans": 0, "monitors": 0,
+           "spot_runs": 0, "last_scan": None, "last_monitor": None,
+           "stats": {}, "mon_stats": {}, "spot_stats": {}}
 
     def _write_heartbeat(payload: dict) -> None:
-        """Liveness proof (round-12 incident): the first discovery scan takes
-        ~11 minutes, so the heartbeat is written BEFORE it starts too — the bot
-        can never look silent-and-alive at the same time again."""
         payload = dict(payload)
         payload["when"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         payload["pid"] = os.getpid()
+        payload["discovery_running"] = bool(
+            _DISCOVERY_THREAD[0] is not None and _DISCOVERY_THREAD[0].is_alive())
+        payload["spot_running"] = bool(
+            _SPOT_THREAD[0] is not None and _SPOT_THREAD[0].is_alive())
         try:
             from database.bot_kv import set_json as _hb_set
             _hb_set("scanner_heartbeat", payload)
         except Exception as _hb_exc:
             print(f"heartbeat write skipped: {_hb_exc}")
         print(f"♥ HEARTBEAT • {payload['when']} • {payload.get('stage', 'loop')} • "
-              f"scans={payload.get('scans', 0)} monitors={payload.get('monitors', 0)}")
-    _write_heartbeat({"stage": "boot", "scans": 0, "monitors": 0})
-    if SETTINGS.run_scan_on_start:
-        run_discovery_scan()
+              f"scans={payload.get('scans', 0)} monitors={payload.get('monitors', 0)} "
+              f"discovery_running={int(payload['discovery_running'])} "
+              f"spot_running={int(payload['spot_running'])}")
+
+    def _launch_discovery(trigger: str) -> bool:
+        started_at = datetime.now(timezone.utc)
+
+        def _job():
+            try:
+                _hb["stats"] = dict(run_discovery_scan() or {})
+                _hb["last_scan_finished"] = datetime.now(timezone.utc).strftime("%H:%M")
+            except Exception as exc:
+                _hb["stats"] = {"errors": 1, "last_error": str(exc)[:240]}
+                print(f"discovery pass thread failed ({trigger}): {exc}")
+
+        thread = _start_singleflight(
+            _DISCOVERY_THREAD, "viva-discovery-pass", _job)
+        if thread is None:
+            print("discovery pass still running — slot skipped, no stacking")
+            return False
+        _hb["scans"] += 1
+        _hb["last_scan"] = started_at.strftime("%H:%M")
+        _hb["discovery_trigger"] = trigger
+        return True
+
+    def _launch_scheduled_monitor() -> bool:
+        started_at = datetime.now(timezone.utc)
+
+        def _job():
+            try:
+                _hb["mon_stats"] = dict(run_monitor_cycle() or {})
+            except Exception as exc:
+                _hb["mon_stats"] = {"errors": 1, "last_error": str(exc)[:240]}
+                print(f"scheduled monitor thread failed: {exc}")
+
+        thread = _start_singleflight(
+            _SCHEDULED_MONITOR_THREAD, "viva-scheduled-monitor", _job)
+        if thread is None:
+            print("scheduled monitor still running — slot skipped, no stacking")
+            return False
+        _hb["monitors"] += 1
+        _hb["last_monitor"] = started_at.strftime("%H:%M")
+        return True
+
+    def _launch_spot() -> bool:
+        def _job():
+            try:
+                _hb["spot_stats"] = dict(run_spot_scan() or {})
+            except Exception as exc:
+                _hb["spot_stats"] = {"errors": 1, "last_error": str(exc)[:240]}
+                print(f"spot pass thread failed: {exc}")
+
+        thread = _start_singleflight(_SPOT_THREAD, "viva-spot-pass", _job)
+        if thread is None:
+            print("spot pass still running — slot skipped, no stacking")
+            return False
+        _hb["spot_runs"] += 1
+        _hb["last_spot"] = datetime.now(timezone.utc).strftime("%H:%M")
+        return True
+
     next_scan = _next_aligned_scan(datetime.now(timezone.utc))
     next_spot = datetime.now(timezone.utc) + timedelta(minutes=2)
-    # Monitor on a candle-close grid: each cycle sees the most decisive final
-    # minute of the smallest trigger timeframe (5m), and every 12th/48th/288th
-    # cycle coincides with the 1h/4h/1D close.
     next_monitor = _next_aligned(
         datetime.now(timezone.utc), SETTINGS.monitor_minutes, SETTINGS.monitor_offset_minute
     )
+    if SETTINGS.run_scan_on_start:
+        _launch_discovery("startup")
+    _write_heartbeat({"stage": "boot", "scans": _hb["scans"],
+                      "monitors": _hb["monitors"], "spot_runs": 0})
     last_daily_report = ""
     last_weekly_digest = ""
     # Telegram allows ordinary Bot API deletion for less than 48 hours.  A
@@ -4178,29 +4305,21 @@ def main() -> None:
     _data_retention_interval = 24.0 * 3600.0
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
-        f"monitor every {SETTINGS.monitor_minutes} minutes"
+        f"spot independent in 2m • monitor every {SETTINGS.monitor_minutes} minutes"
     )
 
-    # ── Viva 09-21 (round-12 incident): the outage was invisible — the web part
-    # was healthy while the scanner thread was dead, and nothing on the outside
-    # proved silence. The scanner now writes a heartbeat every 5 minutes, to the
-    # log AND to the durable KV store, so liveness is checkable from outside.
-    _hb = {"next": 0.0, "loops": 0, "scans": 0, "monitors": 0,
-           "last_scan": None, "last_monitor": None, "stats": {}, "mon_stats": {}}
+    # Heartbeat is durable proof that the scheduler keeps ticking even while
+    # either deep lane is still busy.
     while not _SHUTDOWN:
         now = datetime.now(timezone.utc)
         _hb["loops"] += 1
         if now >= next_monitor:
-            _hb["monitors"] += 1
-            _hb["last_monitor"] = now.strftime("%H:%M")
-            _hb["mon_stats"] = dict(run_monitor_cycle() or {})
+            _launch_scheduled_monitor()
             next_monitor = _next_aligned(
                 datetime.now(timezone.utc), SETTINGS.monitor_minutes, SETTINGS.monitor_offset_minute
             )
         if now >= next_scan:
-            _hb["scans"] += 1
-            _hb["last_scan"] = now.strftime("%H:%M")
-            _hb["stats"] = dict(run_discovery_scan() or {})
+            _launch_discovery("scheduled")
             next_scan = _next_aligned_scan(datetime.now(timezone.utc))
         # ── spot lane on its own cadence (never blocks the futures scan).
         # r56 RAILWAY OPTIMISATION (his «بهینه‌سازی ریلوی فراموش نشه»): the
@@ -4210,19 +4329,7 @@ def main() -> None:
         # own single-flight thread; a still-running pass skips its slot
         # instead of stacking.
         if now >= next_spot:
-            if _SPOT_THREAD[0] is not None and _SPOT_THREAD[0].is_alive():
-                print("spot pass still running — slot skipped, no stacking")
-            else:
-                _hb["spot_runs"] = _hb.get("spot_runs", 0) + 1
-
-                def _spot_pass_job():
-                    try:
-                        _hb["spot_stats"] = dict(run_spot_scan() or {})
-                    except Exception as _sp_exc:
-                        print(f"spot pass thread failed: {_sp_exc}")
-                _SPOT_THREAD[0] = threading.Thread(
-                    target=_spot_pass_job, name="viva-spot-pass", daemon=True)
-                _SPOT_THREAD[0].start()
+            _launch_spot()
             try:
                 from analysis.tiered_scan import spot_deep_minutes as _tier_spot_deep
                 _spot_min99 = _tier_spot_deep()
@@ -4234,8 +4341,11 @@ def main() -> None:
             _write_heartbeat({
                 "stage": "loop",
                 "scans": _hb["scans"], "monitors": _hb["monitors"],
+                "spot_runs": _hb["spot_runs"],
                 "last_scan": _hb["last_scan"], "last_monitor": _hb["last_monitor"],
+                "last_spot": _hb.get("last_spot"),
                 "scan_stats": _hb["stats"], "monitor_stats": _hb["mon_stats"],
+                "spot_stats": _hb["spot_stats"],
             })
             try:
                 from data.fetcher import cost_counters as _cc

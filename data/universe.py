@@ -42,14 +42,28 @@ TOKENIZED_NONCRYPTO_BASES = {
     "AAPL", "AMZN", "AMD", "AVGO", "BA", "COIN", "GOOG", "GOOGL", "HOOD", "INTC", "KORU", "META", "MSFT", "MSTR", "MU", "NFLX", "NVDA", "NVDAX", "PLTR", "QQQ", "SAMSUNG", "SKHYNIX", "SNDK", "SNXX", "SPCX", "SPY", "TSLA",
 }
 
+# The production scanner has a fixed 100-seat composition.  Venue turnover
+# chooses the 97 native-crypto seats; three explicit macro seats keep one
+# genuine gold, silver and oil contract without letting tokenized stocks/ETFs
+# displace crypto merely because Ourbit includes them in the same leaderboard.
+OURBIT_CRYPTO_SEATS = 97
+OURBIT_MACRO_SEATS = {
+    "GOLD": ("XAUUSDT", "GOLDUSDT", "PAXGUSDT", "XAUTUSDT"),
+    "SILVER": ("SILVERUSDT", "XAGUSDT"),
+    "OIL": ("BRENTOILUSDT", "OILUSDT", "WTIUSDT", "XBRUSDT", "XTIUSDT"),
+}
+
 
 def _asset_class(instrument: Dict) -> str:
     symbol = str(instrument.get("symbol", "")).upper().replace("+", "")
     base = str(instrument.get("baseCoin", "")).upper()
     quote = str(instrument.get("quoteCoin", "")).upper()
     descriptor = " ".join(
-        str(instrument.get(key, ""))
-        for key in ("symbolType", "displayName", "contractType")
+        (" ".join(str(x) for x in instrument.get(key, []))
+         if isinstance(instrument.get(key), (list, tuple, set))
+         else str(instrument.get(key, "")))
+        for key in ("symbolType", "displayName", "displayNameEn",
+                    "contractType", "conceptPlate")
     ).upper()
     if (
         (base in FIAT_CODES and quote in FIAT_CODES and base not in STABLECOINS)
@@ -64,11 +78,13 @@ def _asset_class(instrument: Dict) -> str:
         "STOCK" in descriptor
         or "EQUITY" in descriptor
         or "XSTOCK" in descriptor
+        or "OB_TRADE_ZONE_STOCK" in descriptor
         or base in MAJOR_EQUITY_CODES
         or any(symbol.startswith(code + "USDT") for code in MAJOR_EQUITY_CODES)
     ):
         return "EQUITY"
-    if "TRADFI" in descriptor or "RWA" in descriptor:
+    if ("TRADFI" in descriptor or "RWA" in descriptor
+            or "OB_TRADE_ZONE_ETF" in descriptor or " ETF" in f" {descriptor}"):
         return "TRADFI"
     return "CRYPTO"
 
@@ -78,6 +94,82 @@ def _float(value, default=0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
+                             max_symbols: int = 100) -> List[Dict]:
+    """Return the deterministic ``97 crypto + gold + silver + oil`` seat list.
+
+    ``rows`` must already be in venue-liquidity order.  When a macro contract is
+    temporarily unavailable, its seat is filled by the next native crypto so
+    the scanner remains operational; it is never filled by a stock, ETF, forex
+    wrapper or stablecoin.  Each returned copy carries its composition role.
+    """
+    limit = max(0, int(max_symbols or 0))
+    if not limit:
+        return []
+    details = {str(key).replace("_", "").upper(): dict(value or {})
+               for key, value in (contract_details or {}).items()}
+    normalized: List[Dict] = []
+    by_symbol: Dict[str, Dict] = {}
+    for raw in rows or []:
+        if not isinstance(raw, dict):
+            continue
+        symbol = str(raw.get("symbol") or "").replace("_", "").upper()
+        if not symbol or symbol in by_symbol:
+            continue
+        item = dict(raw)
+        item["symbol"] = symbol
+        by_symbol[symbol] = item
+        normalized.append(item)
+
+    reserve_count = min(len(OURBIT_MACRO_SEATS), limit)
+    crypto_goal = min(OURBIT_CRYPTO_SEATS, max(0, limit - reserve_count))
+    crypto: List[Dict] = []
+    for item in normalized:
+        symbol = item["symbol"]
+        base = symbol.removesuffix("USDT").removesuffix("USDC")
+        detail = details.get(symbol) or {
+            "symbol": symbol, "baseCoin": base,
+            "quoteCoin": "USDT",
+        }
+        if (base in STABLECOINS or base in TOKENIZED_NONCRYPTO_BASES
+                or _asset_class(detail) != "CRYPTO"):
+            continue
+        selected = dict(item)
+        selected["universe_role"] = "CRYPTO"
+        crypto.append(selected)
+
+    macros: List[Dict] = []
+    used = set()
+    for role, preferred in OURBIT_MACRO_SEATS.items():
+        for symbol in preferred:
+            item = by_symbol.get(symbol)
+            if item is None or symbol in used:
+                continue
+            selected = dict(item)
+            selected["universe_role"] = role
+            macros.append(selected)
+            used.add(symbol)
+            break
+        if len(macros) >= reserve_count:
+            break
+
+    out = crypto[:crypto_goal] + macros
+    # A venue maintenance window must not shrink the scanner. Fill only with
+    # additional native crypto, preserving the no-tokenized-assets contract.
+    if len(out) < limit:
+        chosen = {str(item.get("symbol") or "") for item in out}
+        for item in crypto[crypto_goal:]:
+            if item["symbol"] in chosen:
+                continue
+            out.append(item)
+            chosen.add(item["symbol"])
+            if len(out) >= limit:
+                break
+    for seat, item in enumerate(out, start=1):
+        item["universe_seat"] = seat
+    return out[:limit]
 
 
 class DynamicUniverse:
@@ -111,8 +203,8 @@ class DynamicUniverse:
         - metals (PAXG/XAUT …) injected from Ourbit/Bybit even if missing
           from crypto-only rankings.
         """
-        from data.ourbit import (get_ourbit_tickers, ourbit_listed,
-                                rank_ourbit_futures)
+        from data.ourbit import (get_contract_details, get_ourbit_tickers,
+                                ourbit_listed, rank_ourbit_futures)
         from data.ranking import get_global_ranking, get_ranked_symbols
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -127,10 +219,12 @@ class DynamicUniverse:
         instruments = {str(i.get("symbol", "")).upper(): i for i in get_instruments() or [] if i.get("symbol")}
         bybit_tickers = {str(t.get("symbol", "")): t for t in (get_tickers(use_cache=False) or [])}
         ourbit_rows = {}
+        ourbit_details: Dict[str, Dict] = {}
         try:
             ourbit_rows = {row["symbol"]: row for row in (get_ourbit_tickers() or [])}
+            ourbit_details = get_contract_details()
         except Exception as exc:
-            print(f"⚠️ Ourbit tickers unavailable: {exc}")
+            print(f"⚠️ Ourbit market catalogue unavailable: {exc}")
 
         def _bybit_row(symbol: str) -> Optional[Dict]:
             instrument = instruments.get(symbol)
@@ -211,6 +305,8 @@ class DynamicUniverse:
                 "relative_volume": 1.0,
                 "rank_source": rank_source,
                 "ourbit_rank": int(ourbit_rank or 0),
+                "universe_role": str(venue_row.get("universe_role") or ""),
+                "universe_seat": int(venue_row.get("universe_seat") or 0),
                 # Persist provenance into every candidate/signal market_json so
                 # results can be audited by venue leaderboard vs fallback.
                 "eligibility_source": ("OURBIT_TOP100" if ourbit_rank else
@@ -220,16 +316,22 @@ class DynamicUniverse:
             })
             seen.add(symbol)
 
-        # 1) Exact Ourbit futures leaderboard. These 100 seats are selected
-        # from venue turnover/volume with last-price and movement context and
-        # are never displaced by another venue's market-cap rank.
-        ourbit_priority = rank_ourbit_futures(list(ourbit_rows.values()), limit=100)
+        # 1) Ourbit production composition: 97 native crypto seats selected by
+        # venue liquidity plus exactly one gold, one silver and one oil seat.
+        # Rank the full catalogue first; filtering a raw top-100 would let
+        # tokenized NVDA/ETFs consume crypto seats before they were identified.
+        _ranked_all = rank_ourbit_futures(
+            list(ourbit_rows.values()), limit=max(300, len(ourbit_rows)))
+        ourbit_priority = compose_ourbit_priority(
+            _ranked_all, ourbit_details,
+            max_symbols=int(SETTINGS.watchlist_max_symbols or 100))
         for ob in ourbit_priority:
             symbol = str(ob.get("symbol") or "").upper()
             if not symbol:
                 continue
-            asset = _asset_class({"symbol": symbol,
-                                  "baseCoin": symbol[:-4], "quoteCoin": "USDT"})
+            _detail = ourbit_details.get(symbol) or {
+                "symbol": symbol, "baseCoin": symbol[:-4], "quoteCoin": "USDT"}
+            asset = _asset_class(_detail)
             venue_row = {
                 "venue": "OURBIT",
                 "last_price": float(ob.get("last_price") or 0),
@@ -241,6 +343,8 @@ class DynamicUniverse:
                 "open_interest": float(ob.get("open_interest") or 0),
                 "max_leverage": 20.0,
                 "asset_class": asset,
+                "universe_role": str(ob.get("universe_role") or "CRYPTO"),
+                "universe_seat": int(ob.get("universe_seat") or 0),
             }
             _append(symbol, float(ob.get("turnover24h") or 0), venue_row,
                     "OURBIT_FUTURES_24H", ourbit_rank=int(ob.get("ourbit_rank") or 0))
@@ -446,9 +550,14 @@ class DynamicUniverse:
             forex_count = sum(1 for row in selected if row["asset_class"] == "FOREX")
             tradfi_count = sum(1 for row in selected if row["asset_class"] != "CRYPTO")
             ourbit_count = sum(1 for row in selected if row["venue"] == "OURBIT")
+            role_counts = {role: sum(1 for row in selected
+                                     if str(row.get("universe_role") or "") == role)
+                           for role in ("CRYPTO", "GOLD", "SILVER", "OIL")}
             print(
                 f"📈 Dynamic watchlist: {len(symbols)} symbols by current-day liquidity "
-                f"({rv_count} relative-volume ≥ 1.5x • {forex_count} FX • {tradfi_count} TradFi • {ourbit_count} Ourbit)"
+                f"({rv_count} relative-volume ≥ 1.5x • {forex_count} FX • {tradfi_count} TradFi • {ourbit_count} Ourbit • "
+                f"composition={role_counts['CRYPTO']}+{role_counts['GOLD']}+"
+                f"{role_counts['SILVER']}+{role_counts['OIL']})"
             )
         return symbols, metrics
 

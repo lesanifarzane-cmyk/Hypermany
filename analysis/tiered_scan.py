@@ -519,29 +519,46 @@ def concurrent_ok(open_n: int) -> bool:
         return True
 
 
+def _spot_aggregate_stamp(bundle, tfs) -> tuple:
+    stamp = []
+    for tf in tfs:
+        try:
+            frame = bundle.get(tf)
+            stamp.append(str(frame["timestamp"].iloc[-1])
+                         if frame is not None and len(frame) else "-")
+        except Exception:
+            stamp.append("?")
+    return tuple(stamp)
+
+
 def spot_unchanged_skip(symbol: str, bundle,
                          tfs=("4h", "8h", "12h", "1d", "3d", "1w")) -> bool:
-    """True when no spot TF closed a new candle since the last pass.
+    """Pure aggregate check; never acknowledges work before it finishes.
 
-    Same idea as the discovery skip (Round-15): no new closed candle and
-    the pass cannot see anything it did not already see. Stamp lives in
-    durable kv (survives restarts). Fail-open: False (never skip on doubt).
+    The old implementation wrote its stamp *before* detection/publication.  A
+    crash then made the restart skip the unprocessed closed candle.  Commit is
+    now explicit via :func:`spot_unchanged_mark` at the successful end of the
+    pass; the per-TF gate remains the primary scanner gate.
     """
     try:
-        _stamp = []
-        for _tf in tfs:
-            try:
-                _df = bundle.get(_tf)
-                _stamp.append(str(_df["timestamp"].iloc[-1])
-                              if _df is not None and len(_df) else "-")
-            except Exception:
-                _stamp.append("?")
-        _stamp = tuple(_stamp)
-        _key = f"tier_spot_stamp:{str(symbol or '').upper()}"
-        _prev = _kv().get_json(_key, None)
-        _kv().set_json(_key, list(_stamp))
-        return bool(_prev is not None and tuple(_prev) == _stamp
-                    and "?" not in _stamp)
+        stamp = _spot_aggregate_stamp(bundle, tfs)
+        previous = _kv().get_json(
+            f"tier_spot_stamp:{str(symbol or '').upper()}", None)
+        return bool(previous is not None and tuple(previous) == stamp
+                    and "?" not in stamp)
+    except Exception:
+        return False
+
+
+def spot_unchanged_mark(symbol: str, bundle,
+                        tfs=("4h", "8h", "12h", "1d", "3d", "1w")) -> bool:
+    """Commit the aggregate receipt after the whole symbol/pass succeeds."""
+    try:
+        stamp = _spot_aggregate_stamp(bundle, tfs)
+        if "?" in stamp:
+            return False
+        return _kv().set_json(
+            f"tier_spot_stamp:{str(symbol or '').upper()}", list(stamp)) is not False
     except Exception:
         return False
 

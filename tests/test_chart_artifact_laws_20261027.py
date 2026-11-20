@@ -61,15 +61,16 @@ def test_stage_artifact_renders_once_and_restart_reuses_exact_file_id():
         chart_tf="15m", evidence={"owner": "native"}, kv_get=get, kv_set=set_)
     assert png2 == png and not fid2 and len(renders) == 1
 
-    # Before Telegram owns a file_id, a restart cannot silently rebuild the
-    # stage from changed candles.
+    # Before Telegram owns a file_id, restart recovery renders from the exact
+    # compressed frame receipt — never from the caller's changed tape.
     A.clear_memory_cache()
     changed = frame.copy()
     changed.loc[changed.index[-1], "close"] += 7.0
-    with pytest.raises(A.ArtifactConflict):
-        A.render_once(
-            sid, "confirmation", changed, render,
-            chart_tf="15m", evidence={"owner": "native"}, kv_get=get, kv_set=set_)
+    png_restart, fid_restart, _ = A.render_once(
+        sid, "confirmation", changed, render,
+        chart_tf="15m", evidence={"owner": "native"}, kv_get=get, kv_set=set_)
+    assert png_restart == png and fid_restart == "" and len(renders) == 2
+    assert float(renders[-1]["close"].iloc[-1]) != float(changed["close"].iloc[-1])
 
     # Once uploaded, restart recovery uses Telegram's exact immutable bytes,
     # even if the caller happens to hold a later tape.
@@ -79,7 +80,7 @@ def test_stage_artifact_renders_once_and_restart_reuses_exact_file_id():
     png3, fid3, _ = A.render_once(
         sid, "confirmation", changed, render,
         chart_tf="15m", evidence={"owner": "native"}, kv_get=get, kv_set=set_)
-    assert png3 is None and fid3 == "TG-FILE-EXACT" and len(renders) == 1
+    assert png3 is None and fid3 == "TG-FILE-EXACT" and len(renders) == 2
 
 
 def test_cross_stage_legacy_file_identity_is_refused_and_quarantined():

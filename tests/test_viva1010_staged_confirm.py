@@ -226,8 +226,8 @@ def test_stage_c_independent_chart_replies_to_ready(monkeypatch):
     assert c.metadata.get("confirmation_chart_sent") is True
 
 
-# ── absorb reset clears B state ───────────────────────────────────────
-def test_absorb_reset_clears_b_state():
+# ── absorb cannot replace an already-public READY plan ────────────────
+def test_absorb_preserves_frozen_b_state():
     from database.candidate_store import absorb_update_into_chain, init_candidate_store
     init_candidate_store()
     holder = _cand()
@@ -239,11 +239,12 @@ def test_absorb_reset_clears_b_state():
     fresh = _cand(signal_id="STG-2", entry_zone_bottom=98.0, entry_zone_top=98.1,
                   planned_entry=98.05, metadata={"atr": 1.0})
     absorb_update_into_chain(holder, fresh)
-    assert holder.status == "EDUCATIONAL"
-    assert holder.approaching_sent is False
-    assert "stage_b_sent" not in holder.metadata
-    assert "stage_b_chart_mid" not in holder.metadata
-    assert "confirmed_snapshot" not in holder.metadata
+    assert holder.status == "APPROACHING"
+    assert holder.approaching_sent is True
+    assert holder.metadata["stage_b_sent"] is True
+    assert holder.metadata["stage_b_chart_mid"] == 111
+    assert holder.metadata["confirmed_snapshot"]["entry"] == 99.95
+    assert "فریز" in str(holder.metadata.get("last_absorb_note") or "")
 
 
 # ── READY-mode render smoke (real renderer, 3 modes) ──────────────────

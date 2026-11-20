@@ -114,8 +114,11 @@ def test_spot_unchanged_skip(monkeypatch):
         def get(self, _tf):
             return self._df
 
-    assert ts.spot_unchanged_skip("BTCUSDT", _B("2026-10-14 00:00")) is False
-    assert ts.spot_unchanged_skip("BTCUSDT", _B("2026-10-14 00:00")) is True
+    first = _B("2026-10-14 00:00")
+    assert ts.spot_unchanged_skip("BTCUSDT", first) is False
+    assert _store == {}  # checking is pure; a crash cannot acknowledge work
+    assert ts.spot_unchanged_mark("BTCUSDT", first) is True
+    assert ts.spot_unchanged_skip("BTCUSDT", first) is True
     assert ts.spot_unchanged_skip("BTCUSDT", _B("2026-10-14 04:00")) is False
 
 

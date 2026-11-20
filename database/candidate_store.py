@@ -459,8 +459,8 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
     # جابه‌جا شود». A confirmed trade keeps its frozen entry/stop/ladder; only
     # the market-side CONTEXT (zones, evidence, notes) may refresh.
     from analysis.quality_engine import apply_confirmed_snapshot as _apply_snap
-    _frozen = str(getattr(holder, "status", "") or "").upper() == "CONFIRMED" \
-        and isinstance((holder.metadata or {}).get("confirmed_snapshot"), dict)
+    _plan_frozen = isinstance((holder.metadata or {}).get("confirmed_snapshot"), dict)
+    _ready_frozen = bool((holder.metadata or {}).get("stage_b_sent")) or _plan_frozen
     atr = max(float((fresh.metadata or {}).get("atr", 0) or 0), 1e-9)
     old_mid = float(getattr(holder, "zone_mid", 0) or 0)
     new_mid = float(getattr(fresh, "zone_mid", 0) or 0)
@@ -470,25 +470,27 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
     # later scan for the same symbol must not stretch its tool or overwrite its
     # entry/SL/TP with another candidate's geometry. A different signal_id has
     # its own holder and therefore gets its own snapshot naturally.
-    _published = bool(getattr(holder, "approaching_sent", False)) or _frozen or any(
+    _published = bool(getattr(holder, "approaching_sent", False)) or _plan_frozen or any(
         k in (holder.metadata or {}) for k in (
             "education_message_id", "education_chart_message_id",
             "approaching_message_id", "pro_separator_message_id"))
     if moved_atr > 0.30:
         note = (f"ناحیه با اسکنِ تازه جابه‌جا شد: میانهٔ قبلی {old_mid:g} → جدید {new_mid:g} "
                 f"(≈{moved_atr:.2f} ATR)؛ شرط تأیید از این پس روی ناحیهٔ جدید بررسی می‌شود.")
-        if holder.approaching_sent:
+        if holder.approaching_sent and not _ready_frozen:
             holder.approaching_sent = False
             holder.status = "EDUCATIONAL"
-            # 10-10 STAGED WATCH: a moved zone invalidates the frozen B-plan —
-            # drop the B chart state + snapshot so A/B refire fresh.
-            for _k73 in ("stage_a_sent", "stage_b_sent", "stage_b_at",
-                         "stage_b_chart_mid", "stage_b_text_mid", "stage_b_file_id",
-                         "confirmed_snapshot", "activation_price"):
+            # A pre-READY watch may re-arm on a genuinely relocated zone.  Once
+            # READY froze a public plan, however, the same signal id may never
+            # discard that plan and silently freeze fresh scan geometry later.
+            for _k73 in ("stage_a_sent", "activation_price"):
                 try:
                     (holder.metadata or {}).pop(_k73, None)
                 except Exception:
                     pass
+        elif _ready_frozen:
+            note = ("اسکن تازه ناحیهٔ دیگری دید، اما پلن READY همین شناسه "
+                    "فریز است؛ ورود، استاپ و نردبان آن جابه‌جا نشد.")
     if not _published:
         holder.entry_zone_bottom = fresh.entry_zone_bottom
         holder.entry_zone_top = fresh.entry_zone_top
@@ -516,6 +518,16 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
     # different trendline under the same signal id (the «خط کش اومده باز»
     # bug: every absorb carried the fresh re-fit's anchor points). Geometry
     # keys keep their ALERT-TIME values for the chain's whole life.
+    if _ready_frozen:
+        # Stage-B is a public immutable plan even before technical confirmation.
+        # Fresh detector metadata is context only and cannot replace its ladder,
+        # snapshot, activation or Telegram anchors under the same signal id.
+        keep |= {
+            "stage_a_sent", "stage_b_sent", "stage_b_at",
+            "stage_b_chart_mid", "stage_b_text_mid", "stage_b_file_id",
+            "confirmed_snapshot", "confirmed_snapshot_fa", "target_ladder",
+            "activation_price", "tool_entry_ts", "tool_anchor_ts",
+        }
     if _published:
         keep |= {
             "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price", "tl_anchor_ts",
@@ -544,9 +556,9 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
     if moved_atr > 0.30:
         holder.metadata["last_absorb_note"] = note
     holder.metadata["absorbed_scans"] = int(holder.metadata.get("absorbed_scans") or 0) + 1
-    if _frozen:
-        _apply_snap(holder)          # the snapshot wins over the fresh scan
-        note = note or "نقشهٔ تأییدشده دست‌نخورده ماند (اسنپ‌شات تأیید)."
+    if _plan_frozen:
+        _apply_snap(holder)          # READY/confirmed snapshot wins over fresh scan
+        note = note or "نقشهٔ فریز‌شده دست‌نخورده ماند (اسنپ‌شات پلن)."
     update_candidate(holder)
     return note
 

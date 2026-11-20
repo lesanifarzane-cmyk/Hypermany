@@ -59,6 +59,7 @@ _CACHE_LOCK = threading.Lock()
 _CACHE: Dict[Tuple, Tuple[float, object]] = {}
 _CONTRACT_LOCK = threading.Lock()
 _CONTRACT_SYMBOLS: Optional[set] = None
+_CONTRACT_DETAILS: Optional[Dict[str, Dict]] = None
 _CONTRACT_FETCHED_AT = 0.0
 
 
@@ -126,18 +127,25 @@ def from_ourbit_symbol(symbol: str) -> str:
     return (symbol or "").replace("_", "").upper()
 
 
-def get_contract_symbols(force: bool = False) -> set:
-    """Cached set of tradeable perpetual symbols (e.g. {'BTC_USDT', ...})."""
-    global _CONTRACT_SYMBOLS, _CONTRACT_FETCHED_AT
+def get_contract_details(force: bool = False) -> Dict[str, Dict]:
+    """Tradeable Ourbit contracts keyed by normalized scanner symbol.
+
+    Ticker rows do not carry the venue's asset taxonomy.  Keeping the detail
+    payload lets the universe distinguish native crypto from tokenized stocks,
+    ETFs, metals and energy contracts before any of them consume a scanner
+    seat.  The public endpoint is cached for six hours.
+    """
+    global _CONTRACT_SYMBOLS, _CONTRACT_DETAILS, _CONTRACT_FETCHED_AT
     with _CONTRACT_LOCK:
         fresh = (
-            _CONTRACT_SYMBOLS is not None
+            _CONTRACT_DETAILS is not None
             and time.monotonic() - _CONTRACT_FETCHED_AT < 6 * 3600
         )
         if fresh and not force:
-            return set(_CONTRACT_SYMBOLS)
+            return {key: dict(value) for key, value in _CONTRACT_DETAILS.items()}
         data = _get("/api/v1/contract/detail")
-        symbols = set()
+        details: Dict[str, Dict] = {}
+        raw_symbols = set()
         for item in data or []:
             raw = str(item.get("symbol", "")).upper()
             if not raw.endswith("_USDT"):
@@ -147,11 +155,24 @@ def get_contract_symbols(force: bool = False) -> set:
             api_allowed = item.get("apiAllowed", True)
             if state not in (None, 0) or not api_allowed:
                 continue
-            symbols.add(raw)
-        if symbols:
-            _CONTRACT_SYMBOLS = symbols
+            normalized = from_ourbit_symbol(raw)
+            if not normalized:
+                continue
+            details[normalized] = dict(item)
+            raw_symbols.add(raw)
+        if details:
+            _CONTRACT_DETAILS = details
+            _CONTRACT_SYMBOLS = raw_symbols
             _CONTRACT_FETCHED_AT = time.monotonic()
-        return set(_CONTRACT_SYMBOLS or set())
+        return {key: dict(value) for key, value in (_CONTRACT_DETAILS or {}).items()}
+
+
+def get_contract_symbols(force: bool = False) -> set:
+    """Cached set of tradeable perpetual symbols (e.g. {'BTC_USDT', ...})."""
+    details = get_contract_details(force=force)
+    if details:
+        return {to_ourbit_symbol(symbol) for symbol in details if to_ourbit_symbol(symbol)}
+    return set(_CONTRACT_SYMBOLS or set())
 
 
 def ourbit_listed(symbol: str) -> bool:

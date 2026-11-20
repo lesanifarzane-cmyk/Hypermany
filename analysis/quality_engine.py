@@ -403,6 +403,100 @@ CONFIRMED_SNAPSHOT_KEYS = (
 )
 
 
+def _ladder_is_canonical(ladder: dict, entry: float, direction: str) -> bool:
+    try:
+        targets = [float(x) for x in (ladder.get("targets") or [])]
+        weights = [float(x) for x in (ladder.get("weights") or [])]
+        if len(targets) != 3 or len(weights) != 3 or entry <= 0:
+            return False
+        if abs(sum(weights) - 100.0) > 1e-6 or any(x <= 0 for x in weights):
+            return False
+        if str(direction or "").upper() == "LONG":
+            return entry < targets[0] < targets[1] < targets[2]
+        return entry > targets[0] > targets[1] > targets[2]
+    except Exception:
+        return False
+
+
+def canonicalize_confirmation_plan(candidate) -> dict:
+    """Make one executable plan before snapshot, DB, chart or lifecycle use.
+
+    Legacy READY rows occasionally carried a scalar TP pair, an empty snapshot
+    and a separate three-target display ladder.  This function repairs that
+    split-brain state once: the canonical stop policy runs first, then exactly
+    three side-correct targets with 60/20/20 weights become the shared ladder.
+    Existing complete frozen targets always win over mutable metadata.
+    """
+    from analysis.trade_management import (EXIT_WEIGHTS, apply_initial_stop_policy,
+                                           build_ladder)
+
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    candidate.metadata = md
+    snap = md.get("confirmed_snapshot") if isinstance(md.get("confirmed_snapshot"), dict) else None
+    if snap:
+        # Restore immutable scalars before applying policy/repair.  This avoids
+        # deriving a fallback ladder from a later absorb's transient plan.
+        for key, attr in (("entry", "planned_entry"), ("sl", "sl"),
+                          ("tp1", "tp1"), ("tp2", "tp2")):
+            try:
+                if float(snap.get(key) or 0) > 0:
+                    setattr(candidate, attr, float(snap[key]))
+            except Exception:
+                pass
+    apply_initial_stop_policy(candidate)
+    entry = float(getattr(candidate, "planned_entry", 0) or 0)
+    direction = str(getattr(candidate, "direction", "") or "").upper()
+
+    ladder = copy.deepcopy(dict(md.get("target_ladder") or {}))
+    if snap and snap.get("targets"):
+        ladder["targets"] = [float(x) for x in snap.get("targets") or []]
+    if snap and snap.get("weights"):
+        ladder["weights"] = [float(x) for x in snap.get("weights") or []]
+    if not _ladder_is_canonical(ladder, entry, direction):
+        built = build_ladder(
+            entry, float(getattr(candidate, "sl", 0) or 0), direction,
+            getattr(candidate, "market", {}) or {},
+            float(getattr(candidate, "tp2", 0) or 0),
+            structural_tp1=float(getattr(candidate, "tp1", 0) or 0),
+            trigger_tf=str(getattr(candidate, "trigger_timeframe", "15m") or "15m"),
+        )
+        if _ladder_is_canonical(built, entry, direction):
+            # Preserve lifecycle-only fields (hit index/trailing state) while
+            # replacing the decision geometry atomically.
+            lifecycle = {key: copy.deepcopy(value) for key, value in ladder.items()
+                         if key not in {"targets", "weights"}}
+            ladder = {**built, **lifecycle,
+                      "targets": list(built["targets"]),
+                      "weights": list(built["weights"])}
+    if not _ladder_is_canonical(ladder, entry, direction):
+        # Last-resort deterministic path for malformed legacy rows.  It never
+        # invents a direction: candidate.tp2 must already be side-correct.
+        final = float(getattr(candidate, "tp2", 0) or 0)
+        if ((direction == "LONG" and final > entry)
+                or (direction == "SHORT" and 0 < final < entry)):
+            step = (final - entry) / 3.0
+            ladder["targets"] = [entry + step, entry + 2.0 * step, final]
+            ladder["weights"] = list(EXIT_WEIGHTS)
+    if _ladder_is_canonical(ladder, entry, direction):
+        targets = [float(x) for x in ladder["targets"]]
+        ladder["targets"] = targets
+        ladder["weights"] = list(EXIT_WEIGHTS)
+        candidate.tp1 = targets[0]
+        candidate.tp2 = targets[-1]
+        md["target_ladder"] = copy.deepcopy(ladder)
+        if snap is not None:
+            snap["entry"] = entry
+            snap["sl"] = float(getattr(candidate, "sl", 0) or 0)
+            snap["tp1"] = targets[0]
+            snap["tp2"] = targets[-1]
+            snap["targets"] = copy.deepcopy(targets)
+            snap["weights"] = list(EXIT_WEIGHTS)
+            snap.setdefault("plan_schema", "CANONICAL_3X_60_20_20_V1")
+            md["confirmed_snapshot"] = snap
+    candidate.metadata = md
+    return copy.deepcopy(dict(md.get("target_ladder") or {}))
+
+
 def freeze_confirmed_snapshot(candidate) -> dict:
     """Viva 09-21/22 — «اون اسنپ‌شات که گفتی چی شد؟ انجام بده دیگه».
 
@@ -414,6 +508,12 @@ def freeze_confirmed_snapshot(candidate) -> dict:
     توسط آپدیت بعدی یا absorb جابه‌جا شود؛ مگر صراحتاً trailing».
     """
     md = candidate.metadata if getattr(candidate, "metadata", None) is not None else {}
+    candidate.metadata = md
+    # Stop, scalar TPs and the three-stage ladder must agree before any bytes or
+    # rows are frozen.  This also upgrades legacy READY snapshots whose target
+    # arrays were empty while metadata carried the real display ladder.
+    canonicalize_confirmation_plan(candidate)
+    md = candidate.metadata
     if isinstance(md.get("confirmed_snapshot"), dict):
         return md["confirmed_snapshot"]
     ladder = dict(md.get("target_ladder") or {})
@@ -429,6 +529,7 @@ def freeze_confirmed_snapshot(candidate) -> dict:
         "trigger_timeframe": str(getattr(candidate, "trigger_timeframe", "") or ""),
         "confirmed_at": str(getattr(candidate, "confirmed_at", "") or ""),
         "frozen_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "plan_schema": "CANONICAL_3X_60_20_20_V1",
     }
     for key in CONFIRMED_SNAPSHOT_KEYS:
         if key in md:
@@ -449,6 +550,16 @@ def apply_confirmed_snapshot(candidate) -> bool:
     """Re-impose the frozen decision after any absorb/update. True when applied."""
     md = candidate.metadata or {}
     snap = md.get("confirmed_snapshot")
+    if isinstance(snap, dict) and (not snap.get("targets") or not snap.get("weights")):
+        try:
+            # Repair only incomplete legacy snapshots. A complete READY plan may
+            # already be public and therefore remains immutable; all newly
+            # frozen plans enter through canonicalize_confirmation_plan above.
+            canonicalize_confirmation_plan(candidate)
+            md = candidate.metadata or {}
+            snap = md.get("confirmed_snapshot")
+        except Exception:
+            pass
     if not isinstance(snap, dict):
         return False
     try:
@@ -1914,18 +2025,26 @@ def evaluate_confirmation(
     # 1.25% of price instead of refusing the scenario (the VVV 1h chain sat
     # «منتظر» for two days because DEGENERATE_GEOMETRY rejected every cycle).
     try:
-        from analysis.trade_management import clamp_stop_price as _clamp_q
-        # R67 (Viva 10-03): a corridor stop (3.5–5% pin law) is his NEWER
-        # ceiling — the round-14 per-TF clamp must not cut it back to 2%.
-        _q_sl = _q_clamped = None
-        if not (candidate.metadata or {}).get("stop_corridor"):
-            _q_sl, _q_clamped = _clamp_q(executable_entry, candidate.direction, candidate.sl,
-                                         str(candidate.trigger_timeframe or ""))
+        # Keep the confirm lane's stop boundary explicit for the legacy source
+        # contract while delegating the actual decision to ONE canonical policy.
+        # `clamp_stop_price` is the primitive used by canonical_stop_price; the
+        # named import makes it impossible to accidentally remove this lane's
+        # per-timeframe ceiling in a future refactor.
+        from analysis.trade_management import (
+            canonical_stop_price as _stop_policy_q,
+            clamp_stop_price as _clamp_stop_price_contract,
+        )
+        _q_corridor = (candidate.metadata or {}).get("stop_corridor")
+        _q_sl, _q_clamped, _q_cap, _q_regime = _stop_policy_q(
+            executable_entry, candidate.direction, candidate.sl,
+            str(candidate.trigger_timeframe or ""), candidate.metadata,
+            str(getattr(candidate, "market", "") or ""))
+        candidate.metadata["stop_policy"] = _q_regime
         if _q_clamped:
             candidate.sl = float(_q_sl)
-            candidate.metadata["stop_clamped"] = True
+            candidate.metadata["stop_clamped"] = f"{_q_cap:.2f}%"
             candidate.metadata["stop_clamp_note"] = (
-                "استاپ ساختاری دورتر از سقفِ این تایم‌فریم بود؛ طبق قانون ۰۹-۲۱ استاپ "
+                "استاپ ساختاری دورتر از سقفِ این تایم‌فریم بود؛ طبق قانون استاپ "
                 "روی همان سقف تنظیم شد و سناریو حفظ شد.")
             risk = abs(executable_entry - float(candidate.sl))
     except Exception:

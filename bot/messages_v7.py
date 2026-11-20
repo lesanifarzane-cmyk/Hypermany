@@ -1484,13 +1484,18 @@ def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
     the retry boundary and freezes that exact frame for all later destinations.
     """
     try:
-        from bot.stage_artifacts import render_once
+        from bot.stage_artifacts import closed_stage_frame, render_once
         _tf = str((candidate.metadata or {}).get("chart_view_tf")
                   or getattr(candidate, "trigger_timeframe", "") or "").lower()
+        # Lifecycle artifacts may never reserve the mutable last venue bucket.
+        # The frozen tape is also rendered with network/live-candle enrichment
+        # disabled, so retries cannot smuggle a different candle into the PNG.
+        _closed = closed_stage_frame(frame, _tf)
         return render_once(
-            str(candidate.signal_id), stage, frame,
+            str(candidate.signal_id), stage, _closed,
             lambda frozen: generate_chart(frozen, candidate, confirmed=confirmed,
-                                          preconfirm_tool=preconfirm_tool),
+                                          preconfirm_tool=preconfirm_tool,
+                                          immutable_frame=True),
             chart_tf=_tf,
             evidence=_stage_evidence(candidate, stage),
         )[:2]
@@ -3535,7 +3540,9 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
 
 
 @_serialized_chart_render
-def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False, preconfirm_tool: bool = False) -> Optional[bytes]:
+def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False,
+                   preconfirm_tool: bool = False,
+                   immutable_frame: bool = False) -> Optional[bytes]:
     # r61 CHART-DIET LAW (Viva 09-30: «چارت رو از اپلیکیشن فعلا حذف بکن ببینم
     # مصرف ریلوی پایینتر میاد»): one gate for every render in the product.
     # Off = every lane posts text-only; nothing upstream changes.
@@ -3597,8 +3604,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 df = df.tail(_n73w).reset_index(drop=True)
         except Exception:
             pass
-    # ── the forming candle joins the tape as one more NORMAL candle (round 13)
-    df, _live_row = _frame_with_live_candle(df, candidate)
+    # Ordinary interactive charts may append the venue's forming candle.  A
+    # lifecycle stage artifact is evidence-bound to its persisted closed tape,
+    # so network enrichment is forbidden for that render.
+    if immutable_frame:
+        _live_row = None
+    else:
+        df, _live_row = _frame_with_live_candle(df, candidate)
     # r37 (Viva 09-26, «اسپات ابزار لانگ و شورت نداره»): ONE early flag — the
     # whole futures trade-tool (fills, dashed TP guides, numbered pills, axis
     # tags, INFO box, bottom ledger) is skipped on spot; the chart keeps the
@@ -7174,42 +7186,23 @@ def _viva_tlbreak_sections(candidate: SignalCandidate) -> str:
 
 
 def _final_stop_guard(candidate: SignalCandidate) -> SignalCandidate:
-    """Viva 09-22 (his ADAUSDT 1h chart: entry 0.2197 / stop 0.2397 ≈ 9%):
-    «استاپ طبق سقف همان تایم‌فریم». Whatever path built the stop — pinbar,
-    structure, absorb, snapshot — the LAST touch before a chart or a message is
-    published clamps it onto the timeframe's own ceiling (R14 table), never
-    onto the entry, and reports the clamp so the message can say it.
+    """Return a display clone governed by the canonical initial-stop policy.
+
+    Publication used to clamp the durable candidate in place.  A caption render
+    could therefore move a frozen READY/confirmed stop without persisting the
+    matching ladder (the SKHYNIX defect).  Construction/freeze owns executable
+    mutation; this final safety net may alter only its private display clone.
     """
     try:
-        from analysis.trade_management import stop_ceiling_pct
-        tf = str(getattr(candidate, "trigger_timeframe", "15m") or "15m").lower()
-        entry = float(getattr(candidate, "planned_entry", 0) or 0)
-        sl = float(getattr(candidate, "sl", 0) or 0)
-        if entry <= 0 or sl <= 0:
-            return candidate
-        # ── round 16 (Viva 09-22, «هیچ ارتباطی بین ستاپ‌های فیوچرز و اسپات»):
-        # a SPOT card is clamped by SPOT's own 10% law — the futures per-TF
-        # table (2.75% on 1d …) must never touch the spot engine.
-        _mdg = candidate.metadata if candidate.metadata is not None else {}
-        if str(_mdg.get("market") or getattr(candidate, "market", "") or "").upper() == "SPOT":
-            from analysis.spot_engine import SPOT_STOP_CAP_PCT
-            cap_pct = float(SPOT_STOP_CAP_PCT) / 100.0
-        else:
-            cap_pct = float(stop_ceiling_pct(tf)) / 100.0
-        dist = abs(sl - entry) / entry
-        if dist <= cap_pct + 1e-12:
-            return candidate
-        new_sl = entry * (1.0 - cap_pct) if str(candidate.direction).upper() == "LONG" \
-            else entry * (1.0 + cap_pct)
-        candidate.sl = float(new_sl)
-        md = candidate.metadata if candidate.metadata is not None else {}
-        md["stop_clamped"] = f"{cap_pct * 100:.2f}%"
-        md["stop_clamped_fa"] = (
-            f"استاپ ساختاری {dist * 100:.2f}٪ از ورود فاصله داشت؛ طبق سقف تایم "
-            f"{tf.upper()} روی {cap_pct * 100:.2f}٪ بریده شد (سناریو حذف نمی‌شود).")
-        return candidate
+        guarded = copy.deepcopy(candidate)
     except Exception:
-        return candidate
+        guarded = copy.copy(candidate)
+        guarded.metadata = copy.deepcopy(getattr(candidate, "metadata", {}) or {})
+    try:
+        from analysis.trade_management import apply_initial_stop_policy
+        return apply_initial_stop_policy(guarded)
+    except Exception:
+        return guarded
 
 
 def build_educational_message(candidate: SignalCandidate) -> str:
@@ -9819,6 +9812,32 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         return False
 
 
+def _latest_preconfirmation_anchor(candidate: SignalCandidate, chain: dict) -> int:
+    """Newest execution-channel receipt before confirmation.
+
+    READY and approach retries can leave several valid aliases.  Telegram
+    message ids increase monotonically within one chat, so choosing by fixed
+    field priority can reply to an older warning.  Confirmed must quote the
+    newest pre-confirmation message for the same chain.
+    """
+    md = getattr(candidate, "metadata", {}) or {}
+    values = []
+    for value in (
+        (chain or {}).get("watch_a"), (chain or {}).get("ready"),
+        (chain or {}).get("approach"), (chain or {}).get("pro"),
+        (chain or {}).get("slot"), (chain or {}).get("anchor_pro"),
+        (chain or {}).get("edu_short"), md.get("stage_a_text_mid"),
+        md.get("stage_b_text_mid"), md.get("approaching_message_id"),
+    ):
+        try:
+            number = int(value or 0)
+            if number > 0:
+                values.append(number)
+        except (TypeError, ValueError):
+            pass
+    return max(values) if values else 0
+
+
 def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame]) -> bool:
     """Publish one evidence-bound confirmation chart to all required channels.
 
@@ -9926,10 +9945,7 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
                                         "url": link}]]}
                 if link else None)
     chain = _setup_chain_get(candidate)
-    parent = (int(chain.get("ready") or chain.get("approach")
-                  or candidate.metadata.get("approaching_message_id") or 0)
-              or int(chain.get("slot") or 0)
-              or int(chain.get("anchor_pro") or chain.get("edu_short") or 0)) or None
+    parent = _latest_preconfirmation_anchor(candidate, chain) or None
     text = _confirmed_chart_caption(candidate)
     label = _chart_label(symbol=candidate.symbol, code=_public_code(candidate),
                          title_fa="تأیید سیگنال")
@@ -10800,20 +10816,35 @@ def _event_chart_candidate(event: dict) -> SignalCandidate:
             metadata={},
         )
     cand.metadata = dict(cand.metadata or {})
-    try:
-        from analysis.quality_engine import apply_confirmed_snapshot
-        apply_confirmed_snapshot(cand)
-    except Exception:
-        pass
-    # A confirmed snapshot outranks event payloads. The event may advance only
-    # lifecycle state (hit/trailing/live); it may not replace entry/SL/targets,
-    # weights, anchors, pattern geometry or the native trigger TF.
+    _snapshot = cand.metadata.get("confirmed_snapshot")
+    _snapshot_complete = bool(
+        isinstance(_snapshot, dict)
+        and len(_snapshot.get("targets") or []) == 3
+        and len(_snapshot.get("weights") or []) == 3)
+    # Only a complete snapshot may outrank the authoritative lifecycle event.
+    # Legacy PAXG rows had entry/SL scalars but empty target arrays; applying
+    # such a snapshot first rebuilt a different display ladder.  SQL/event
+    # targets are already the executable ladder and must repair that hole.
+    if _snapshot_complete:
+        try:
+            from analysis.quality_engine import apply_confirmed_snapshot
+            apply_confirmed_snapshot(cand)
+        except Exception:
+            pass
     lifecycle_ladder = copy.deepcopy(cand.metadata.get("target_ladder") or {})
-    if not lifecycle_ladder.get("targets"):
+    if not _snapshot_complete and len(targets) == 3:
+        lifecycle_ladder["targets"] = [float(value) for value in targets]
+        _event_weights = list(event.get("weights") or [])[:3]
+        lifecycle_ladder["weights"] = (
+            [float(value) for value in _event_weights]
+            if len(_event_weights) == 3 else list(EXIT_WEIGHTS))
+        cand.tp1 = float(targets[0])
+        cand.tp2 = float(targets[-1])
+    elif len(lifecycle_ladder.get("targets") or []) != 3:
         lifecycle_ladder["targets"] = targets or build_ladder(
             entry, sl, direction, {}, tp2,
             trigger_tf=str(event.get("trigger_timeframe") or "15m")).get("targets", [])
-    if not lifecycle_ladder.get("weights"):
+    if len(lifecycle_ladder.get("weights") or []) != 3:
         lifecycle_ladder["weights"] = list(EXIT_WEIGHTS)
     lifecycle_ladder["hit_index"] = int(event.get("hit_index") or 0)
     cand.metadata.update({

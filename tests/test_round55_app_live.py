@@ -218,8 +218,9 @@ def test_spot_pass_runs_offloop_single_flight():
     monitor/confirm cadence — it runs in its own single-flight thread."""
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
     seg = src.split("# r56 RAILWAY OPTIMISATION")[1][:1800]
-    assert "threading.Thread(" in seg and "_SPOT_THREAD[0].start()" in seg
-    assert "slot skipped, no stacking" in seg
+    assert "_launch_spot()" in seg
+    assert "_start_singleflight(_SPOT_THREAD" in src
+    assert "slot skipped, no stacking" in src
     assert src.count("_SPOT_THREAD = [None]") == 1
 
 

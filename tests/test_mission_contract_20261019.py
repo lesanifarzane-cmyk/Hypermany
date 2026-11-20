@@ -115,6 +115,7 @@ def test_scan_universe_keeps_every_ourbit_top_100_seat(monkeypatch):
 
     rows = _ourbit_rows()
     monkeypatch.setattr(ourbit, "get_ourbit_tickers", lambda use_cache=True: copy.deepcopy(rows))
+    monkeypatch.setattr(ourbit, "get_contract_details", lambda force=False: {})
     monkeypatch.setattr(ourbit, "ourbit_listed", lambda symbol: True)
     monkeypatch.setattr(ranking, "get_global_ranking", lambda: {})
     monkeypatch.setattr(ranking, "get_ranked_symbols", lambda: [])
@@ -228,7 +229,9 @@ def test_confirmed_snapshot_restores_detached_geometry_anchors_ladder_and_trigge
 
     assert apply_confirmed_snapshot(candidate) is True
     assert candidate.planned_entry == 100.0
-    assert candidate.sl == 96.0
+    # The canonical 15m stop policy runs before the immutable snapshot, so the
+    # 4% legacy input is normalized once to the 2% ceiling and then restored.
+    assert candidate.sl == 98.0
     assert candidate.tp1 == 104.0
     assert candidate.tp2 == 112.0
     assert candidate.trigger_timeframe == "15m"
