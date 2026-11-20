@@ -98,5 +98,5 @@ def test_github_output_is_single_line_and_message_describes_dispatch(tmp_path: P
     }
     write_github_output(str(out), fields)
     assert "incident_message=line one line two\n" in out.read_text()
-    assert "Zaramonad1" in telegram_text(fields)
+    assert "mon.setup" in telegram_text(fields)
     assert "release" in telegram_text(fields)

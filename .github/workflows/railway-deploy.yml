@@ -1,8 +1,8 @@
 name: Railway explicit release deploy
 
 # Future releases only. This workflow never runs on push and never guesses IDs:
-# it resolves the exact Zaramonad1 project/service at dispatch time. The initial
-# migration is owned by railway-bootstrap.yml and uses serviceConnect once.
+# it resolves the exact mon.setup project/service at dispatch time. Initial
+# source connection is performed separately after GitHub OAuth is verified.
 on:
   workflow_dispatch:
     inputs:
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve Zaramonad1 and deploy this release commit once
+      - name: Resolve mon.setup and deploy this release commit once
         run: |
           python3 - <<'PY'
           import json, os, sys, urllib.error, urllib.request
@@ -48,7 +48,7 @@ jobs:
                   headers={
                       "Authorization": "Bearer " + token,
                       "Content-Type": "application/json",
-                      "User-Agent": "zaramonad1-ops/2.0",
+                      "User-Agent": "mon-setup-ops/2.0",
                   },
               )
               try:
@@ -64,16 +64,16 @@ jobs:
 
           projects = gql("{projects{edges{node{id name environments{edges{node{id name}}}"
                          "services{edges{node{id name}}}}}}}")["projects"]["edges"]
-          project = next((e["node"] for e in projects if e["node"]["name"] == "Zaramonad1"), None)
+          project = next((e["node"] for e in projects if e["node"]["name"] == "mon.setup"), None)
           if not project:
-              raise SystemExit("Railway project Zaramonad1 was not found")
+              raise SystemExit("Railway project mon.setup was not found")
           environment_id = next(
               e["node"]["id"] for e in project["environments"]["edges"]
               if e["node"]["name"] == "production"
           )
           service_id = next(
               e["node"]["id"] for e in project["services"]["edges"]
-              if e["node"]["name"] == "Zaramonad1"
+              if e["node"]["name"] == "mon.setup"
           )
 
           instance = gql(

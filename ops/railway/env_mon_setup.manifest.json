@@ -1,14 +1,10 @@
 {
-  "schema_version": 1,
-  "project": "Zaramonad1",
-  "service": "Zaramonad1",
-  "repository": "lesanifarzane-cmyk/Zaramonad1",
+  "schema_version": 2,
+  "project": "mon.setup",
+  "service": "mon.setup",
+  "repository": "lesanifarzane-cmyk/mon.setup",
   "branch": "release",
   "user_managed_variable_count": 84,
-  "encrypted_payload_variable_count": 83,
-  "github_secret_injected_at_upsert": [
-    "TELEGRAM_TOKEN"
-  ],
   "protected_value_keys": [
     "DATABASE_URL",
     "GEMINI_API_KEY",
@@ -118,5 +114,7 @@
     "WATCHLIST_PREFILTER_SYMBOLS",
     "WATCHLIST_TOP_TURNOVER",
     "WEB_THREADS"
-  ]
+  ],
+  "secret_values_in_repository": false,
+  "provisioning_source": "verified encrypted recovery archive; values restored directly with skipDeploys=true"
 }

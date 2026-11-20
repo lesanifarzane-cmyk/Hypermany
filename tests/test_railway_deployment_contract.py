@@ -7,20 +7,22 @@ OPS = ROOT / "ops" / "railway"
 
 
 def test_authoritative_manifest_has_exactly_84_unique_keys():
-    manifest = json.loads((OPS / "env_zaramonad1.manifest.json").read_text())
+    manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = manifest["keys"]
+    assert manifest["schema_version"] == 2
+    assert manifest["project"] == manifest["service"] == "mon.setup"
+    assert manifest["repository"] == "lesanifarzane-cmyk/mon.setup"
     assert manifest["user_managed_variable_count"] == 84
     assert manifest["reference_nonsecret_count"] == 80
-    assert manifest["encrypted_payload_variable_count"] == 83
+    assert manifest["secret_values_in_repository"] is False
     assert len(keys) == len(set(keys)) == 84
     assert set(manifest["protected_value_keys"]) == {
         "TELEGRAM_TOKEN", "DATABASE_URL", "GEMINI_API_KEY", "VIVA_APP_PASSWORD",
     }
-    assert manifest["github_secret_injected_at_upsert"] == ["TELEGRAM_TOKEN"]
 
 
 def test_new_controls_do_not_silently_inflate_the_84_variable_contract():
-    manifest = json.loads((OPS / "env_zaramonad1.manifest.json").read_text())
+    manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = set(manifest["keys"])
     excluded = (
         set(manifest["code_default_controls_not_uploaded"])
@@ -47,26 +49,23 @@ def test_chart_renderer_dependencies_are_complete_in_a_clean_railway_venv():
     assert "matplotlib>=3.7.0,<3.11" in requirements
 
 
-def test_deployment_payload_is_openssl_ciphertext_not_plaintext_json():
-    payload = (OPS / "env_zaramonad1.json.enc").read_bytes()
-    assert payload.startswith(b"Salted__")
-    assert b"TELEGRAM_TOKEN" not in payload
-    assert b"DATABASE_URL" not in payload
-    assert len(payload) > 1000
+def test_legacy_bootstrap_payload_is_not_in_the_active_tree():
+    assert not (OPS / "env_zaramonad1.json.enc").exists()
+    assert not (ROOT / ".github/workflows/railway-bootstrap.yml").exists()
 
 
-def test_bootstrap_has_one_bulk_upsert_and_one_initial_deploy_trigger():
-    workflow = (ROOT / ".github/workflows/railway-bootstrap.yml").read_text()
-    assert 'PROJECT_NAME = "Zaramonad1"' in workflow
-    assert 'SERVICE_NAME = "Zaramonad1"' in workflow
-    assert 'EXPECTED_REPO = "lesanifarzane-cmyk/Zaramonad1"' in workflow
-    assert 'EXPECTED_BRANCH = "release"' in workflow
-    assert workflow.count("variableCollectionUpsert(input:$input)") == 1
-    assert '"skipDeploys": True' in workflow
-    assert workflow.count("serviceConnect(id:$id,input:$input)") == 1
-    assert "serviceInstanceDeploy(" not in workflow
-    assert "serviceInstanceDeployV2(" not in workflow
-    assert "serviceInstanceRedeploy(" not in workflow
+def test_only_current_mon_setup_explicit_deploy_workflow_is_active():
+    for name in (
+        "railway-approved-deploy-2026-11-07-pattern-selection.yml",
+        "railway-approved-deploy-20261027.yml",
+        "railway-approved-deploy-20261028-pattern-geometry.yml",
+    ):
+        assert not (ROOT / ".github/workflows" / name).exists()
+    workflow = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
+    assert 'e["node"]["name"] == "mon.setup"' in workflow
+    assert "Railway project mon.setup was not found" in workflow
+    assert "serviceInstanceDeployV2" in workflow
+    assert "Zaramonad1" not in workflow
 
 
 def test_generic_ops_path_cannot_bypass_release_only_deployment():

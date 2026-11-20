@@ -193,7 +193,7 @@ def telegram_text(fields: Mapping[str, str]) -> str:
         "اعلان فعالِ توقف ثبت‌نام/Provisioning: <b>ندارد</b>\n"
         f"رخداد GraphQL: <code>{html.escape(incident)}</code> ({html.escape(prior)})\n"
         f"<a href=\"{html.escape(url, quote=True)}\">صفحهٔ رسمی وضعیت</a>\n\n"
-        "ورک‌فلو مهاجرت امن Zaramonad1 از شاخهٔ release فراخوانی شد.\n"
+        "ورک‌فلو مهاجرت امن mon.setup از شاخهٔ release فراخوانی شد.\n"
         "واچر ۱۰ دقیقه‌ای پس از این پیام خاموش می‌شود."
     )
 
