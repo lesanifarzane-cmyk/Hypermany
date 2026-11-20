@@ -8,7 +8,10 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _charts_on_for_law_tests():
+def _charts_on_for_law_tests(monkeypatch):
+    # Wall-clock policy tests opt in explicitly with deterministic timestamps;
+    # unrelated chart/message regressions must not depend on the hour pytest ran.
+    monkeypatch.setenv("VIVA_SCORE10_WINDOW_ENABLED", "0")
     try:
         import bot.messages_v7 as _mv
         _prev = _mv.SETTINGS

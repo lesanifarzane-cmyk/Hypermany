@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Sequence, Tuple
 from database.candidate_store import _connection, _reset_active_cache, _use_pg
 
 _TERMINAL_RESULTS = ("WIN", "LOSS", "CANCELLED", "BREAKEVEN", "NO_FILL")
-_ACTIVE_CANDIDATE_STATES = ("EDUCATIONAL", "APPROACHING", "CONFIRMED")
+_ACTIVE_CANDIDATE_STATES = ("EDUCATIONAL", "APPROACHING", "QUALITY_HOLD", "CONFIRMED")
 
 
 def _hours(name: str, default: int) -> int:

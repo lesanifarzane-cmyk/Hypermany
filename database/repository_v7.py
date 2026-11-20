@@ -392,6 +392,43 @@ def has_unresolved_symbol(symbol: str, exclude_signal_id: str = "", trigger_tf: 
         return count >= max(1, int(getattr(SETTINGS, "max_signals_per_symbol_trigger", 3)))
 
 
+def hold_staged_confirmation(signal_id: str, reason: str = "") -> None:
+    """Disarm an unpublished staged row without destroying its retry identity.
+
+    Score-8/9 confirmations found during the Tehran 22:00–12:00 window remain
+    internal.  QUALITY_HOLD is excluded from portfolio/result monitoring, but
+    the same immutable signal id can be promoted later if a fresh evaluation
+    genuinely upgrades it to score 10.
+    """
+    p = legacy_db._ph()
+    false = "FALSE" if legacy_db.USE_POSTGRES else "0"
+    now = _now()
+    _ = reason  # retained for call-site diagnostics; no user-facing field is overwritten
+    with legacy_db.db_cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE signals SET status='QUALITY_HOLD', last_checked_at={p}
+            WHERE signal_id={p} AND strategy_version={p}
+              AND confirmation_sent={false}
+              AND status IN ('AWAITING_PUBLICATION','QUALITY_HOLD')
+            """,
+            (now, signal_id, SETTINGS.strategy_version),
+        )
+        cursor.execute(
+            f"""
+            UPDATE active_signals SET status='QUALITY_HOLD', last_checked_at={p}
+            WHERE signal_id={p} AND strategy_version={p}
+              AND confirmation_sent={false}
+              AND status IN ('AWAITING_PUBLICATION','QUALITY_HOLD')
+            """,
+            (now, signal_id, SETTINGS.strategy_version),
+        )
+        cursor.execute(
+            f"DELETE FROM signal_symbol_locks WHERE signal_id={p} AND strategy_version={p}",
+            (signal_id, SETTINGS.strategy_version),
+        )
+
+
 def cancel_staged_confirmation(signal_id: str) -> None:
     """Release a symbol when an unpublished staged confirmation is cancelled."""
     p = legacy_db._ph()
@@ -402,7 +439,8 @@ def cancel_staged_confirmation(signal_id: str) -> None:
             f"""
             UPDATE signals SET status='CANCELLED', result='CANCELLED', closed_at={p}
             WHERE signal_id={p} AND strategy_version={p}
-              AND confirmation_sent={false} AND status='AWAITING_PUBLICATION'
+              AND confirmation_sent={false}
+              AND status IN ('AWAITING_PUBLICATION','QUALITY_HOLD')
             """,
             (_now(), signal_id, SETTINGS.strategy_version),
         )
@@ -410,7 +448,8 @@ def cancel_staged_confirmation(signal_id: str) -> None:
             f"""
             UPDATE active_signals SET status='CANCELLED', is_cancelled={truth}
             WHERE signal_id={p} AND strategy_version={p}
-              AND confirmation_sent={false} AND status='AWAITING_PUBLICATION'
+              AND confirmation_sent={false}
+              AND status IN ('AWAITING_PUBLICATION','QUALITY_HOLD')
             """,
             (signal_id, SETTINGS.strategy_version),
         )
@@ -859,7 +898,7 @@ def mark_confirmation_published(signal_id: str) -> None:
                 status='CONFIRMED', last_checked_at={p}
             WHERE signal_id={p} AND strategy_version={p}
               AND confirmed_at IS NOT NULL
-              AND status IN ('AWAITING_PUBLICATION', 'CONFIRMED')
+              AND status IN ('AWAITING_PUBLICATION', 'QUALITY_HOLD', 'CONFIRMED')
             """,
             (published_at, published_at, signal_id, SETTINGS.strategy_version),
         )
@@ -871,7 +910,7 @@ def mark_confirmation_published(signal_id: str) -> None:
             SET confirmation_sent={truth}, confirmation_sent_at={p},
                 status='CONFIRMED', last_checked_at={p}
             WHERE signal_id={p} AND strategy_version={p}
-              AND status IN ('AWAITING_PUBLICATION', 'CONFIRMED')
+              AND status IN ('AWAITING_PUBLICATION', 'QUALITY_HOLD', 'CONFIRMED')
             """,
             (published_at, published_at, signal_id, SETTINGS.strategy_version),
         )

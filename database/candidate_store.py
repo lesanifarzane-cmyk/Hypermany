@@ -33,6 +33,14 @@ _ACTIVE_CACHE_NAMESPACE = None
 _ACTIVE_CACHE_LOADED_AT = 0.0
 _ACTIVE_CACHE_ROWS = None  # {signal_id: (created_at, payload_json)} once loaded
 
+# QUALITY_HOLD is an internally monitored, never-yet-public position found
+# below score 10 during the 22:00–12:00 Tehran window.  It deliberately does
+# not consume a public concurrency seat, but remains active until it upgrades
+# to 10 or reaches its ordinary expiry/invalidation.
+_ACTIVE_MONITOR_STATES = frozenset({"EDUCATIONAL", "APPROACHING", "QUALITY_HOLD"})
+_PUBLIC_CHAIN_STATES = frozenset({"EDUCATIONAL", "APPROACHING"})
+
+
 def _db_path() -> str:
     # resolved per call: tests and deploy env may set CANDIDATE_DB_PATH AFTER
     # this module was imported once — freezing it at import caused order-
@@ -103,7 +111,7 @@ def _cache_candidate(candidate: SignalCandidate, payload: str) -> None:
     with _ACTIVE_CACHE_LOCK:
         if _ACTIVE_CACHE_ROWS is None or _ACTIVE_CACHE_NAMESPACE != namespace:
             return
-        active = (str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+        active = (str(candidate.status or "").upper() in _ACTIVE_MONITOR_STATES
                   or _candidate_needs_publication(candidate))
         # Keep an expired-but-not-yet-settled row for one monitor tick.  The old
         # expiry filter hid it from monitor_candidates(), making the explicit
@@ -346,7 +354,8 @@ def _live_candidates_for_symbol_tf(candidate: SignalCandidate) -> List[SignalCan
             """
             SELECT payload FROM signal_candidates
             WHERE symbol=? AND trigger_tf=?
-              AND status IN ('EDUCATIONAL', 'APPROACHING') AND expires_at>?
+              AND status IN ('EDUCATIONAL', 'APPROACHING', 'QUALITY_HOLD')
+              AND expires_at>?
             ORDER BY created_at DESC
             """,
             (candidate.symbol.upper(), _trigger_tf(candidate), now),
@@ -746,7 +755,7 @@ def get_active_candidates() -> List[SignalCandidate]:
                 rows = conn.execute(
                     """
                     SELECT signal_id, created_at, payload FROM signal_candidates
-                    WHERE status IN ('EDUCATIONAL', 'APPROACHING')
+                    WHERE status IN ('EDUCATIONAL', 'APPROACHING', 'QUALITY_HOLD')
                        OR (status='CONFIRMED' AND updated_at>=?)
                     ORDER BY created_at
                     """,
@@ -764,7 +773,7 @@ def get_active_candidates() -> List[SignalCandidate]:
     candidates = [SignalCandidate.from_json(payload) for payload in payloads]
     return [
         candidate for candidate in candidates
-        if (str(candidate.status or "").upper() in {"EDUCATIONAL", "APPROACHING"}
+        if (str(candidate.status or "").upper() in _ACTIVE_MONITOR_STATES
             or _candidate_needs_publication(candidate))
     ]
 
@@ -869,7 +878,7 @@ def cleanup_candidates(retention_days: int = 7) -> int:
             WHERE COALESCE(telegram_purged_at,'')<>''
               AND (
                     (status='CONFIRMED' AND updated_at<?)
-                 OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<?)
+                 OR (status NOT IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD','CONFIRMED') AND updated_at<?)
                   )
             """,
             (confirmed_cutoff, resolved_cutoff),
@@ -885,7 +894,7 @@ def get_resolved_candidates(limit: int = 400) -> List[SignalCandidate]:
         rows = conn.execute(
             """
             SELECT payload FROM signal_candidates
-            WHERE status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED')
+            WHERE status NOT IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD','CONFIRMED')
             ORDER BY updated_at ASC LIMIT ?
             """, (int(limit),)
         ).fetchall()
@@ -918,8 +927,8 @@ def get_telegram_cleanup_candidates(
             WHERE COALESCE(telegram_purged_at,'')=''
               AND status<>'CONFIRMED'
               AND (
-                    (status IN ('EDUCATIONAL','APPROACHING') AND created_at<=?)
-                 OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<=?)
+                    (status IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD') AND created_at<=?)
+                 OR (status NOT IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD','CONFIRMED') AND updated_at<=?)
               )
             ORDER BY created_at ASC LIMIT ?
             """,

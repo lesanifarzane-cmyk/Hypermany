@@ -2,16 +2,39 @@
 
 A detector may keep lower-scored rows for diagnostics, but no signal/watch/
 confirmation carrying a score below 8 may cross a Telegram publication
-boundary.  The floor is product law, not a tunable deployment threshold.
+boundary. From 22:00 through 12:00 Asia/Tehran, new Spot/setup position stages
+require score 10; TP/stop/closed lifecycle delivery remains unconditional in
+time. The floors are product law, not tunable deployment thresholds.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
+import os
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PUBLICATION_MIN_SCORE = 8.0
+SCORE10_WINDOW_MIN_SCORE = 10.0
+SCORE10_WINDOW_TZ = "Asia/Tehran"
+
+# Only stages that can introduce/activate a new position belong to the
+# 22:00–12:00 score-10 law.  TP/stop/closed/verdict traffic is deliberately
+# absent: an already-public position must always be managed, at every hour.
+_SCORE10_POSITION_STAGES = frozenset({
+    "alert", "approach", "approaching", "ready", "confirmation",
+    "confirmed", "confirmation_announce", "spot_watch",
+    "techclassic_preview",
+})
+_PUBLIC_RECEIPT_KEYS = frozenset({
+    "education_message_id", "education_chart_message_id",
+    "alerts_short_message_id", "approaching_message_id",
+    "stage_a_message_id", "stage_b_text_mid", "stage_b_chart_mid",
+    "confirmation_chart_message_id", "confirmation_photo_message_id",
+    "confirmation_message_sent", "confirmation_chart_sent",
+})
 
 
 @dataclass(frozen=True)
@@ -42,23 +65,116 @@ def publication_score(subject: Any) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def publication_decision(subject: Any, *, stage: str = "") -> PublicationDecision:
+def _metadata(subject: Any) -> dict:
+    value = _field(subject, "metadata", {})
+    return value if isinstance(value, dict) else {}
+
+
+def _enabled(value: str | None, default: bool = True) -> bool:
+    if value is None:
+        return default
+    return str(value or "").strip().lower() not in {"0", "false", "off", "no"}
+
+
+def score10_window_timezone() -> ZoneInfo:
+    """Configured law timezone; invalid deployment input fails to Tehran.
+
+    The user explicitly selected Tehran for the 22:00–12:00 clock.  Keeping the
+    name configurable permits a deliberate future change without editing code,
+    while a typo can never silently turn the law off.
+    """
+    name = str(os.getenv("VIVA_SCORE10_WINDOW_TZ", SCORE10_WINDOW_TZ)
+               or SCORE10_WINDOW_TZ).strip()
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo(SCORE10_WINDOW_TZ)
+
+
+def _hour_env(name: str, default: int) -> int:
+    try:
+        return max(0, min(23, int(os.getenv(name, str(default)) or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def score10_window_active(now: datetime | None = None) -> bool:
+    """True from 22:00 inclusive until 12:00 exclusive in Asia/Tehran."""
+    if not _enabled(os.getenv("VIVA_SCORE10_WINDOW_ENABLED"), True):
+        return False
+    instant = now or datetime.now(timezone.utc)
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    local = instant.astimezone(score10_window_timezone())
+    start = _hour_env("VIVA_SCORE10_WINDOW_START_HOUR", 22)
+    end = _hour_env("VIVA_SCORE10_WINDOW_END_HOUR", 12)
+    minute = local.hour * 60 + local.minute
+    start_minute, end_minute = start * 60, end * 60
+    if start_minute == end_minute:
+        return True
+    if start_minute < end_minute:
+        return start_minute <= minute < end_minute
+    return minute >= start_minute or minute < end_minute
+
+
+def score10_hold_required(subject: Any, *, stage: str = "",
+                          now: datetime | None = None) -> bool:
+    """Whether this position-publication boundary currently requires score 10.
+
+    A row first detected below 10 inside the restricted window carries a
+    durable ``score10_window_hold`` marker.  The marker keeps it internal after
+    noon as requested: it may publish later only if its real score upgrades to
+    10, never merely because the clock crossed 12:00.
+    """
+    stage_name = str(stage or "unknown").strip().lower()
+    if stage_name not in _SCORE10_POSITION_STAGES:
+        return False
+    return bool(_metadata(subject).get("score10_window_hold")) \
+        or score10_window_active(now)
+
+
+def _has_public_receipt(subject: Any) -> bool:
+    md = _metadata(subject)
+    if bool(_field(subject, "approaching_sent", False)):
+        return True
+    return any(bool(md.get(key)) for key in _PUBLIC_RECEIPT_KEYS)
+
+
+def publication_decision(subject: Any, *, stage: str = "",
+                         now: datetime | None = None) -> PublicationDecision:
     score = publication_score(subject)
     sid = str(_field(subject, "signal_id", "") or "")
     stage_name = str(stage or "unknown").strip().lower()
+    md = _metadata(subject)
+
+    # An internal score-window hold has no public chain to update or close.
+    # Lifecycle messages remain unrestricted for positions that *do* have a
+    # public receipt, exactly as the user selected.
+    if md.get("score10_window_hold") and stage_name not in _SCORE10_POSITION_STAGES \
+            and not _has_public_receipt(subject):
+        return PublicationDecision(
+            False, score, SCORE10_WINDOW_MIN_SCORE,
+            "PRIVATE_SCORE10_HOLD_HAS_NO_PUBLIC_CHAIN", stage_name, sid)
+
+    minimum = (SCORE10_WINDOW_MIN_SCORE
+               if score10_hold_required(subject, stage=stage_name, now=now)
+               else PUBLICATION_MIN_SCORE)
     if score is None:
         return PublicationDecision(
-            False, None, PUBLICATION_MIN_SCORE, "SCORE_MISSING", stage_name, sid)
-    if score < PUBLICATION_MIN_SCORE:
-        return PublicationDecision(
-            False, score, PUBLICATION_MIN_SCORE, "SCORE_BELOW_PUBLICATION_FLOOR",
-            stage_name, sid)
-    return PublicationDecision(
-        True, score, PUBLICATION_MIN_SCORE, "", stage_name, sid)
+            False, None, minimum, "SCORE_MISSING", stage_name, sid)
+    if score < minimum:
+        reason = ("SCORE10_HOLD_BELOW_REQUIRED"
+                  if md.get("score10_window_hold")
+                  else "SCORE_BELOW_SCORE10_WINDOW"
+                  if minimum == SCORE10_WINDOW_MIN_SCORE
+                  else "SCORE_BELOW_PUBLICATION_FLOOR")
+        return PublicationDecision(False, score, minimum, reason, stage_name, sid)
+    return PublicationDecision(True, score, minimum, "", stage_name, sid)
 
 
-def publication_allowed(subject: Any, *, stage: str = "") -> bool:
-    return publication_decision(subject, stage=stage).allowed
+def publication_allowed(subject: Any, *, stage: str = "",
+                        now: datetime | None = None) -> bool:
+    return publication_decision(subject, stage=stage, now=now).allowed
 
 
 @dataclass(frozen=True)
@@ -149,8 +265,58 @@ def _geometry_contract_declared(metadata: dict, setup_code: str) -> bool:
     return False
 
 
+def _drawable_owned_pin_zone(metadata: dict) -> bool:
+    """Validate PINVAL's detector-owned zone as first-class geometry.
+
+    PINVAL is intentionally zone-first: an FVG/flip/order-block/pivot reaction
+    can mint the setup without a structural trendline.  That zone is safe to
+    publish only when the detector locked it, retained an immutable anchor and
+    copied the same zone into the renderer with explicit ownership stamps.  A
+    generic bottom/top dict is not enough and remains blocked.
+    """
+    md = metadata if isinstance(metadata, dict) else {}
+    zone = md.get("pin_authorizing_zone")
+    if not isinstance(zone, dict):
+        return False
+    if not (md.get("pin_setup_owned_zones") and md.get("pin_zone_locked")):
+        return False
+    try:
+        bottom, top = float(zone.get("bottom")), float(zone.get("top"))
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(bottom) and math.isfinite(top)
+            and top > bottom > 0):
+        return False
+    bias = str(zone.get("bias") or md.get("pin_zone_bias") or "").upper()
+    if bias not in {"SUPPLY", "DEMAND"}:
+        return False
+    if not str(zone.get("kind") or "").strip() \
+            or not str(zone.get("source") or md.get("pin_zone_source") or "").strip():
+        return False
+    if zone.get("x0") is None and not (zone.get("ts0") or zone.get("ts")):
+        return False
+
+    def same_owned_zone(rendered: Any) -> bool:
+        if not isinstance(rendered, dict):
+            return False
+        if not (rendered.get("setup_owned") and rendered.get("pin_authorizing")):
+            return False
+        try:
+            return (math.isclose(float(rendered.get("bottom")), bottom,
+                                 rel_tol=1e-10, abs_tol=1e-12)
+                    and math.isclose(float(rendered.get("top")), top,
+                                     rel_tol=1e-10, abs_tol=1e-12)
+                    and str(rendered.get("bias") or "").upper() == bias
+                    and str(rendered.get("source") or "")
+                    == str(zone.get("source") or md.get("pin_zone_source") or ""))
+        except (TypeError, ValueError):
+            return False
+
+    return any(same_owned_zone(item) for item in (md.get("render_zones") or []))
+
+
 def _owned_geometry_ok(metadata: dict, setup_code: str) -> bool:
-    """Validate ownership, not merely the presence of a generic chart shape."""
+    """Validate ownership, not merely the presence of generic chart geometry."""
     code = str(setup_code or "").upper()
     md = metadata if isinstance(metadata, dict) else {}
 
@@ -170,22 +336,25 @@ def _owned_geometry_ok(metadata: dict, setup_code: str) -> bool:
         pattern = (md.get("owned_pattern")
                    if isinstance(md.get("owned_pattern"), dict)
                    else md.get("pinval_detected_pattern"))
-        slug = str((pattern or {}).get("law_slug")
-                   or (pattern or {}).get("type") or "").upper()
-        # A PINBAR scalar level is candle evidence, not drawable structural
-        # pattern geometry.  It cannot satisfy this publication contract.
-        if slug in {"", "NONE", "PINBAR", "ZONE_REACTION"}:
-            return False
         owner = str((pattern or {}).get("geometry_owner")
                     or md.get("geometry_owner") or "").upper()
-        # An explicit foreign owner is terminal even if stale compatibility
-        # flags such as pin_association survived on the contaminated row.
+        # An explicit foreign owner is terminal even if a valid native zone is
+        # also present: contaminated ALBROX/TLBREAK lines must never be painted
+        # as PINVAL evidence.
         if owner and not owner.startswith("PINVAL_"):
             return False
+        slug = str((pattern or {}).get("law_slug")
+                   or (pattern or {}).get("type") or "").upper()
         pin_owned = bool((pattern or {}).get("pinval_owned")
                          or (pattern or {}).get("pin_association")
                          or owner.startswith("PINVAL_"))
-        return _drawable_pattern(pattern) and pin_owned
+        if slug not in {"", "NONE", "PINBAR", "ZONE_REACTION"} \
+                and _drawable_pattern(pattern) and pin_owned:
+            return True
+        # A scalar PINBAR is candle evidence, not a line command; however the
+        # exact detector-authorising FVG/flip/order-block/pivot zone is itself
+        # drawable, setup-owned geometry and is a valid native PINVAL contract.
+        return _drawable_owned_pin_zone(md)
 
     return True
 

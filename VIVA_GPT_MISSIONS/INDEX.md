@@ -18,6 +18,9 @@ https://github.com/lesanifarzane-cmyk/Zaramonad1/tree/main/VIVA_GPT_MISSIONS
 | 5 | `VIVA_PRODUCTION_INTEGRATION_AUDIT_v1.2_REAL.json` | 25K | جدید | ممیزی REAL با دسترسی Repo — 20/23 FIXED |
 | 6-11 | `VIVA_AUDIT_PART1..6_OF_6_*.json` | 7-14K هرکدام | — | 6 بخش جدا برای ارسال به GPT |
 
+## الحاقیهٔ قانون اجرایی زنده
+- `VIVA_RUNTIME_PUBLICATION_AND_COST_RULES_2026_10_19.md` — قانون قطعی ۲۲ تا ۱۲ به وقت تهران، score=10 برای موقعیت‌های جدید Spot/setup، رفتار QUALITY_HOLD، تحویل دائمی TP/Stop/Closed، هندسهٔ zone-first در PINVAL و کنترل retry/write storm بدون تغییر cadence یا detection.
+
 ## پوشه‌های ممیزی
 - `audit_v1_1/` — 12 فایل، 10/10 PASS
 - `audit_v1_2/` — 11 فایل، 15/15 PASS + 7 تست مخرب

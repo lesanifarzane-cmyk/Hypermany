@@ -474,10 +474,24 @@ def apply_confirmed_snapshot(candidate) -> bool:
                 # Geometry introduced by a later absorb is not part of the
                 # confirmed identity and must not survive a restore.
                 md.pop(key, None)
-        for attr in ("direction", "setup_code", "trigger_timeframe", "confirmed_at"):
+        for attr in ("direction", "setup_code", "trigger_timeframe"):
             if snap.get(attr) not in (None, ""):
                 setattr(candidate, attr, copy.deepcopy(snap[attr]))
-        md["snapshot_reapplied_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        # READY may own a frozen plan before it owns a confirmation. A
+        # score-window hold deliberately disarms the old confirm bar; restoring
+        # its historical confirmed_at on every tick would make a later score-10
+        # close look hours old. Restore that timestamp only while confirmation
+        # is still technically/publicly armed.
+        if (snap.get("confirmed_at") not in (None, "")
+                and (str(getattr(candidate, "status", "") or "").upper() == "CONFIRMED"
+                     or md.get("technical_confirmation_complete")
+                     or md.get("confirmation_sent"))):
+            candidate.confirmed_at = copy.deepcopy(snap["confirmed_at"])
+        # Do not stamp wall-clock time here. This function runs every monitor
+        # tick; a changing ``snapshot_reapplied_at`` forced a full ~30 KB CAS
+        # UPDATE even when every protected value was already identical.  The
+        # frozen_at timestamp inside the immutable snapshot is the durable
+        # audit receipt; actual repairs still alter the repaired field itself.
         candidate.metadata = md
         return True
     except Exception:

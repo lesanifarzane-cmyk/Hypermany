@@ -68,7 +68,12 @@ def test_an_update_or_absorb_can_never_slide_a_confirmed_plan():
     assert cand.metadata["target_ladder"]["targets"] == [90.2, 88.9, 87.1]
     assert cand.metadata["target_ladder"]["weights"] == [60.0, 20.0, 20.0]
     assert cand.metadata["tool_entry_ts"] == "2026-09-21T09:04:00+00:00"
-    assert cand.metadata["snapshot_reapplied_at"]
+    # Re-applying an already-correct snapshot must be byte-stable; the old
+    # wall-clock stamp forced a full Supabase payload UPDATE every monitor tick.
+    repaired = cand.to_json()
+    assert apply_confirmed_snapshot(cand) is True
+    assert cand.to_json() == repaired
+    assert "snapshot_reapplied_at" not in cand.metadata
 
 
 def test_enforce_freezes_on_first_sight_and_reapplies_later():

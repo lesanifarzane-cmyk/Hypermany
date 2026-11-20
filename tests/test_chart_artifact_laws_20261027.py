@@ -314,7 +314,11 @@ def test_nonfinal_lifecycle_is_native_tf_final_is_only_exception(monkeypatch):
 
 
 @pytest.fixture
-def lifecycle_db(tmp_path):
+def lifecycle_db(tmp_path, monkeypatch):
+    # These tests model a later scheduler pass synchronously. Production uses
+    # bounded backoff; zero keeps the fixture deterministic without sleeping.
+    monkeypatch.setenv("OUTBOX_RETRY_BASE_SECONDS", "0")
+    monkeypatch.setenv("OUTBOX_RETRY_MAX_ATTEMPTS", "32")
     from database import db
     old = (db.USE_POSTGRES, db.DB_PATH)
     db.USE_POSTGRES = False
@@ -424,6 +428,37 @@ def test_transactional_outbox_rolls_back_with_market_transaction(lifecycle_db):
     with db.db_cursor() as cursor:
         enqueue_with_cursor(cursor, [event])
     assert [row["signal_id"] for row in pending()] == ["TX-ROLLBACK"]
+
+
+def test_outbox_backoff_and_quarantine_preserve_payload(monkeypatch, lifecycle_db):
+    from database import db
+    from bot.publication_outbox import enqueue, fail, pending
+
+    monkeypatch.setenv("OUTBOX_RETRY_BASE_SECONDS", "30")
+    monkeypatch.setenv("OUTBOX_RETRY_MAX_SECONDS", "3600")
+    monkeypatch.setenv("OUTBOX_RETRY_MAX_ATTEMPTS", "3")
+    event = _tp_event("BACKOFF-QUARANTINE")
+    assert [row["signal_id"] for row in enqueue([event])] == ["BACKOFF-QUARANTINE"]
+
+    fail(event, "temporary")
+    assert pending() == []
+    deferred = pending(include_deferred=True)
+    assert len(deferred) == 1
+    assert deferred[0]["_outbox"]["retry_due"] is False
+    assert deferred[0]["_outbox"]["next_retry_at"]
+
+    fail(event, "still broken")
+    fail(event, "terminal package incomplete")
+    assert pending(include_deferred=True) == []
+    with db.db_cursor() as cursor:
+        cursor.execute(
+            "SELECT status,attempts,payload_json FROM publication_outbox WHERE event_id=?",
+            ("BACKOFF-QUARANTINE:TP1",),
+        )
+        status, attempts, payload = cursor.fetchone()
+    assert status == "QUARANTINED"
+    assert attempts == 3
+    assert "BACKOFF-QUARANTINE" in payload
 
 
 def test_seven_hour_delayed_confirmation_uses_live_tape_not_ready_file(monkeypatch):

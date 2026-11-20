@@ -1125,7 +1125,7 @@ def test_gate_demotion_and_tolerant_liquidity():
     assert expiry_hours_for("GRAND") >= 300
     assert expiry_hours_for("SCALP") >= 12
     cs = _io.open("database/candidate_store.py", encoding="utf-8").read()
-    assert "OR (status NOT IN ('EDUCATIONAL','APPROACHING','CONFIRMED') AND updated_at<?)" in cs
+    assert "OR (status NOT IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD','CONFIRMED') AND updated_at<?)" in cs
     cfg = _io.open("config.py", encoding="utf-8").read()
     for flag in ("albrox_enabled: bool = True", "technoclassic_enabled: bool = True",
                  "pinwall_quality_enabled: bool = True"):

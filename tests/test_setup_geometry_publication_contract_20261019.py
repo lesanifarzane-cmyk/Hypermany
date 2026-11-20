@@ -40,6 +40,26 @@ def test_chart_publication_requires_setup_owned_geometry_but_results_can_close()
     blocked = geometry_publication_decision(zone_only, stage="alert")
     assert blocked.allowed is False
     assert blocked.reason == "PINVAL_DETECTOR_GEOMETRY_MISSING"
+
+    # PINVAL is zone-first. The exact detector-authorising zone is valid native
+    # geometry when (and only when) ownership, lock, anchor and render-copy all
+    # agree; this is not a renderer fallback or an invented pattern line.
+    owned_zone = {
+        "kind": "FVG", "bottom": 99.0, "top": 100.0,
+        "bias": "DEMAND", "source": "POLARITY_FVG",
+        "x0": 12, "ts0": "2026-10-19 01:00:00", "tf": "1h",
+    }
+    zone_native = _candidate("PINVAL", {
+        "pinval_render_contract": "SETUP_OWNED_NATIVE_V2",
+        "pin_authorizing_zone": owned_zone,
+        "pin_setup_owned_zones": True,
+        "pin_zone_locked": True,
+        "pin_zone_bias": "DEMAND",
+        "pin_zone_source": "POLARITY_FVG",
+        "render_zones": [{**owned_zone, "setup_owned": True,
+                           "pin_authorizing": True}],
+    })
+    assert geometry_publication_decision(zone_native, stage="alert").allowed is True
     # A pre-existing chain must still be able to publish its terminal receipt.
     assert geometry_publication_decision(zone_only, stage="verdict").allowed is True
     assert geometry_publication_decision(zone_only, stage="final").allowed is True
@@ -79,7 +99,8 @@ def test_chart_publication_requires_setup_owned_geometry_but_results_can_close()
     assert legacy_block.reason == "PINWALL_DETECTOR_GEOMETRY_MISSING"
 
 
-def test_message_boundary_combines_score_and_geometry_fail_closed():
+def test_message_boundary_combines_score_and_geometry_fail_closed(monkeypatch):
+    monkeypatch.setenv("VIVA_SCORE10_WINDOW_ENABLED", "0")
     import bot.messages_v7 as messages
 
     zone_only = _candidate("PINVAL", {

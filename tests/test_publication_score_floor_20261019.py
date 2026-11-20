@@ -29,6 +29,52 @@ def test_policy_fails_closed_for_missing_invalid_and_sub_eight_scores():
         assert publication_decision(subject, stage="alert").allowed is False
 
 
+def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monkeypatch):
+    from analysis.publication_policy import (
+        publication_decision, score10_window_active,
+    )
+
+    monkeypatch.setenv("VIVA_SCORE10_WINDOW_ENABLED", "1")
+    monkeypatch.setenv("VIVA_SCORE10_WINDOW_TZ", "Asia/Tehran")
+    # Tehran is UTC+03:30 on these dates: 18:30 UTC == 22:00 local,
+    # 08:30 UTC == 12:00 local.
+    before = datetime(2026, 10, 19, 18, 29, tzinfo=timezone.utc)
+    start = datetime(2026, 10, 19, 18, 30, tzinfo=timezone.utc)
+    morning = datetime(2026, 10, 20, 5, 0, tzinfo=timezone.utc)
+    noon = datetime(2026, 10, 20, 8, 30, tzinfo=timezone.utc)
+    assert score10_window_active(before) is False
+    assert score10_window_active(start) is True
+    assert score10_window_active(morning) is True
+    assert score10_window_active(noon) is False
+
+    blocked = publication_decision({"score": 9}, stage="confirmation", now=start)
+    assert blocked.allowed is False
+    assert blocked.minimum == 10
+    assert blocked.reason == "SCORE_BELOW_SCORE10_WINDOW"
+    assert publication_decision({"score": 10}, stage="confirmation", now=start).allowed
+    assert not publication_decision({"score": 9}, stage="spot_watch", now=morning).allowed
+
+    # Position-management traffic always gets through the time law.
+    assert publication_decision({"score": 8}, stage="tp1", now=morning).allowed
+    assert publication_decision({"score": 8}, stage="verdict", now=morning).allowed
+
+    # A lower score first seen at night remains internal after noon; the clock
+    # alone may not release a stale message. A real upgrade to 10 may release it.
+    held = {"score": 9, "metadata": {"score10_window_hold": True}}
+    held_after_noon = publication_decision(held, stage="alert", now=noon)
+    assert held_after_noon.allowed is False
+    assert held_after_noon.reason == "SCORE10_HOLD_BELOW_REQUIRED"
+    held["score"] = 10
+    assert publication_decision(held, stage="alert", now=noon).allowed
+
+    # A never-public private holder must also expire silently. Once an initial
+    # receipt exists, cancellation/TP/stop messages remain unrestricted.
+    private = {"score": 9, "metadata": {"score10_window_hold": True}}
+    assert not publication_decision(private, stage="verdict", now=noon).allowed
+    private["metadata"]["education_message_id"] = 123
+    assert publication_decision(private, stage="verdict", now=noon).allowed
+
+
 def test_environment_cannot_lower_either_publication_floor(monkeypatch):
     from config import Settings
 

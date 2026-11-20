@@ -407,6 +407,14 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_publication_outbox_pending
             ON publication_outbox(status, created_at)
         """)
+        # The v7 identity is signal_id. Production had no uniqueness guarantee
+        # on the canonical history table even though every caller assumes one;
+        # the preflight audit found zero duplicates, so boot can safely install
+        # the missing race barrier once.
+        c.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_signal_id_unique
+            ON signals(signal_id)
+        """)
 
     print(f"✅ DB initialized ({'PostgreSQL' if USE_POSTGRES else 'SQLite'})")
 
