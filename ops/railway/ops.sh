@@ -32,6 +32,43 @@ case "$ACTION" in
   usage)
     python3 "$HERE/rw_api.py" usage
     ;;
+  runtime-audit)
+    # Read-only, allowlisted scanner controls only. Secret/chat/database values
+    # are never selected and therefore can never reach the job log.
+    for s in $(services); do
+      [ "$s" = "mon.setup" ] || continue
+      tmp="$(mktemp)"
+      railway variables --service "$s" --json > "$tmp" 2>/dev/null
+      python3 - "$tmp" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+keys = [
+ "APP_VERSION", "WATCHLIST_MAX_SYMBOLS", "WATCHLIST_PREFILTER_SYMBOLS",
+ "WATCHLIST_TOP_TURNOVER", "WATCHLIST_TOP_RELATIVE_VOLUME",
+ "WATCHLIST_ALLOWED_ASSET_CLASSES", "WATCHLIST_MAX_FOREX_SYMBOLS",
+ "WATCHLIST_MAX_TRADFI_SYMBOLS", "SPOT_SYMBOL_LIMIT",
+ "FULL_SCAN_MINUTES", "MONITOR_MINUTES", "MONITOR_OFFSET_MINUTE",
+ "VIVA_WATCH_PER_SCAN", "VIVA_MAX_SIGNALS_PER_DAY",
+ "TIER_DEEP_MINUTES", "TIER_GUARD_ENABLED", "TIER_GUARD_SECONDS",
+ "TIER_DEEP_BURST_MINUTES", "TIER_DEEP_BURST_MIN_HITS",
+ "TIER_DEEP_BURST_WINDOW_MINUTES", "TIER_SPOT_DEEP_MINUTES",
+ "ALBROX_ENABLED", "PINVAL_ENABLED", "VIVA_TLBREAK_ENABLED",
+ "EXPERIMENTAL_TLBREAK_ENABLED", "TECHCLASSIC_ENABLED",
+ "CORE_V7_SETUPS_ENABLED", "PINWALL_QUALITY_ENABLED",
+ "PINWALL_QUALITY_MIN_SCORE", "SKIP_DEAD_GATE_CANDIDATES",
+ "VIVA_SETUP_CANDLE_MIN", "VIVA_CANDLE_MIN", "VIVA_SPOT_CANDLE_MIN",
+ "VIVA_SETUP_WEEKLY_LICENCE", "MAX_SIGNALS_PER_SYMBOL_TRIGGER",
+ "VIVA_MAX_CONCURRENT_POSITIONS", "VIVA_PREBREAK_ENABLED",
+ "VIVA_PREBREAK_EVERY_MIN", "VIVA_PREBREAK_MAX_PER_CYCLE",
+ "VIVA_PREBREAK_DAILY_CAP"
+]
+print("== SAFE RUNTIME CONTROL VALUES: mon.setup/production")
+for k in keys:
+    print(f"{k}={d[k] if k in d else '<unset -> code default>'}")
+PY
+      rm -f "$tmp"
+    done
+    ;;
   backup)
     : "${BACKUP_PASSPHRASE:?BACKUP_PASSPHRASE secret is required for backup}"
     mask "$BACKUP_PASSPHRASE"
