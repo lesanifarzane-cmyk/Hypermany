@@ -71,6 +71,50 @@ def test_scheduler_never_runs_startup_discovery_inline():
     assert "_start_singleflight(_SPOT_THREAD" in main_body
 
 
+def test_spot_universe_does_not_wait_for_deep_discovery_lock(monkeypatch):
+    import data.ourbit as ourbit
+    import data.universe as universe
+
+    rows = [
+        {"symbol": "BTCUSDT", "last_price": 100.0, "turnover24h": 1000.0},
+        {"symbol": "XAUUSDT", "last_price": 100.0, "turnover24h": 900.0},
+        {"symbol": "SILVERUSDT", "last_price": 100.0, "turnover24h": 800.0},
+        {"symbol": "BRENTOILUSDT", "last_price": 100.0, "turnover24h": 700.0},
+    ]
+    details = {
+        "BTCUSDT": {"symbol": "BTC_USDT", "baseCoin": "BTC", "quoteCoin": "USDT"},
+        "XAUUSDT": {"symbol": "XAU_USDT", "baseCoin": "XAU", "quoteCoin": "USDT",
+                    "conceptPlate": ["ob_trade_zone_metals"]},
+        "SILVERUSDT": {"symbol": "SILVER_USDT", "baseCoin": "SILVER", "quoteCoin": "USDT",
+                       "conceptPlate": ["ob_trade_zone_metals"]},
+        "BRENTOILUSDT": {"symbol": "BRENTOIL_USDT", "baseCoin": "BRENTOIL", "quoteCoin": "USDT",
+                         "conceptPlate": ["ob_trade_zone_energy"]},
+    }
+    monkeypatch.setattr(ourbit, "get_ourbit_tickers", lambda use_cache=True: rows)
+    monkeypatch.setattr(ourbit, "get_contract_details", lambda force=False: details)
+
+    result = {}
+    universe.UNIVERSE._lock.acquire()
+    try:
+        worker = threading.Thread(
+            target=lambda: result.setdefault(
+                "value", universe.current_ourbit_composition(4)), daemon=True)
+        worker.start()
+        worker.join(0.5)
+        assert not worker.is_alive(), "Spot composition blocked on discovery lock"
+    finally:
+        universe.UNIVERSE._lock.release()
+    symbols, metrics = result["value"]
+    assert symbols == ["BTCUSDT", "XAUUSDT", "SILVERUSDT", "BRENTOILUSDT"]
+    assert [metrics[s]["asset_class"] for s in symbols] == [
+        "CRYPTO", "METAL", "METAL", "COMMODITY"]
+
+    source = open("main.py", encoding="utf-8").read()
+    spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]
+    assert "current_ourbit_composition(100)" in spot_body
+    assert "UNIVERSE.get()" not in spot_body
+
+
 def test_spot_aggregate_receipt_is_explicit_two_phase(monkeypatch):
     from analysis import tiered_scan as T
 

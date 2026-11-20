@@ -1511,15 +1511,19 @@ def run_spot_scan() -> Dict[str, int]:
         _spot_status_write("no_spot_channel", stats)
         return stats
     try:
-        symbols, _metrics = UNIVERSE.get()
-        # The shared futures universe deliberately reserves GOLD/SILVER/OIL
-        # seats.  Spot remains native-crypto only; classify from the durable
-        # universe metadata instead of maintaining another fragile symbol list.
-        symbols = [symbol for symbol in symbols
-                   if str((_metrics.get(symbol) or {}).get("asset_class")
-                          or "CRYPTO").upper() == "CRYPTO"]
-    except Exception:
-        symbols, _metrics = [], {}
+        # Never wait on DynamicUniverse's deep discovery lock.  The lightweight
+        # composition uses the same Ourbit taxonomy/97+3 contract but downloads
+        # no candles, so Spot can actually start two minutes after boot.
+        from data.universe import current_ourbit_composition
+        symbols, _metrics = current_ourbit_composition(100)
+    except Exception as exc:
+        print(f"spot lightweight universe fallback: {exc}")
+        symbols, _metrics = UNIVERSE.peek()
+    # The shared production universe deliberately reserves GOLD/SILVER/OIL
+    # seats. Spot remains native-crypto only; filter from taxonomy metadata.
+    symbols = [symbol for symbol in symbols
+               if str((_metrics.get(symbol) or {}).get("asset_class")
+                      or "CRYPTO").upper() == "CRYPTO"]
     # R99q15 (his 10-16: «هر ۶۰ دقیقه … بین ۲۰۰ کوین برتر اول مارکت کپ بجز
     # استیبل‌کوین ها و توکنیزه ها»): the spot deep pass now covers the TOP-200
     # by default — affordable because the per-TF closed-bar gate below stops

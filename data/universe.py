@@ -172,6 +172,44 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
     return out[:limit]
 
 
+def current_ourbit_composition(max_symbols: int = 100) -> Tuple[List[str], Dict[str, Dict]]:
+    """Lightweight production composition without the deep-universe lock.
+
+    Spot starts two minutes after boot while discovery may spend many minutes on
+    daily-volume enrichment under ``DynamicUniverse._lock``.  Reading the same
+    two Ourbit catalogue endpoints directly keeps Spot independent and still
+    enforces the exact taxonomy/seat contract.  This helper performs no candle
+    downloads and normally returns from the shared venue caches.
+    """
+    from data.ourbit import (get_contract_details, get_ourbit_tickers,
+                            rank_ourbit_futures)
+
+    ticker_rows = list(get_ourbit_tickers() or [])
+    details = dict(get_contract_details() or {})
+    if not ticker_rows:
+        raise RuntimeError("Ourbit ticker catalogue is unavailable")
+    ranked = rank_ourbit_futures(ticker_rows, limit=max(300, len(ticker_rows)))
+    selected = compose_ourbit_priority(ranked, details, max_symbols=max_symbols)
+    if not selected:
+        raise RuntimeError("Ourbit production composition is empty")
+    metrics: Dict[str, Dict] = {}
+    symbols: List[str] = []
+    for raw in selected:
+        item = dict(raw)
+        symbol = str(item.get("symbol") or "").upper()
+        if not symbol:
+            continue
+        detail = details.get(symbol) or {
+            "symbol": symbol, "baseCoin": symbol.removesuffix("USDT"),
+            "quoteCoin": "USDT",
+        }
+        item["asset_class"] = _asset_class(detail)
+        item["venue"] = "OURBIT"
+        metrics[symbol] = item
+        symbols.append(symbol)
+    return symbols, metrics
+
+
 class DynamicUniverse:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -194,6 +232,24 @@ class DynamicUniverse:
             self._metrics = metrics
             self._updated_monotonic = time.monotonic()
             return list(self._symbols), {k: dict(v) for k, v in self._metrics.items()}
+
+    def peek(self) -> Tuple[List[str], Dict[str, Dict]]:
+        """Return the current cache immediately; never wait for a deep build."""
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            # List/dict reference assignment is atomic in CPython. Even when a
+            # builder owns the lock, copying the last completed snapshot is
+            # safer than blocking another scheduler lane for many minutes.
+            symbols = list(self._symbols)
+            metrics = {key: dict(value) for key, value in self._metrics.items()}
+        finally:
+            if acquired:
+                self._lock.release()
+        if not symbols:
+            symbols = list(FALLBACK_SYMBOLS)
+            metrics = {symbol: {"asset_class": "CRYPTO", "universe_role": "CRYPTO"}
+                       for symbol in symbols}
+        return symbols, metrics
 
     def _build(self) -> Tuple[List[str], Dict[str, Dict]]:
         """Multi-source universe:
