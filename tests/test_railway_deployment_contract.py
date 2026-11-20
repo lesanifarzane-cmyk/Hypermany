@@ -62,8 +62,11 @@ def test_only_current_mon_setup_explicit_deploy_workflow_is_active():
     ):
         assert not (ROOT / ".github/workflows" / name).exists()
     workflow = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
-    assert 'e["node"]["name"] == "mon.setup"' in workflow
-    assert "Railway project mon.setup was not found" in workflow
+    assert "vars.RAILWAY_PROJECT_ID" in workflow
+    assert "vars.RAILWAY_ENVIRONMENT_ID" in workflow
+    assert "vars.RAILWAY_SERVICE_ID" in workflow
+    assert 'project.get("name") != "mon.setup"' in workflow
+    assert "Railway project ID does not resolve to mon.setup" in workflow
     assert "serviceInstanceDeployV2" in workflow
     assert "Zaramonad1" not in workflow
 
