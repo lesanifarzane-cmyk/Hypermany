@@ -14,10 +14,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import threading
 import uuid
 from typing import Any
 
-from database.candidate_store import _connection, _use_pg
+from database.candidate_store import _active_cache_namespace, _connection, _use_pg
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def _ensure_table(conn) -> None:
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_READY = set()
+
+
+def _create_table(conn) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS publication_state (
@@ -74,6 +79,42 @@ def _ensure_table(conn) -> None:
         """CREATE INDEX IF NOT EXISTS idx_publication_state_status
            ON publication_state(state, updated_at)"""
     )
+
+
+def _ensure_table() -> None:
+    """Initialize once per database, never run DDL inside delivery mutations.
+
+    The former hot path executed two ``CREATE ... IF NOT EXISTS`` statements in
+    every claim/receipt transaction.  Concurrent publisher threads then held a
+    row lock while asking PostgreSQL for a relation lock in opposite order,
+    producing real deadlocks and stranded lifecycle packages.  Probe the table
+    under one process lock; production's existing table needs only SELECT, while
+    a fresh SQLite/test database performs DDL in its own committed transaction.
+    """
+    namespace = _active_cache_namespace()
+    if namespace in _SCHEMA_READY:
+        return
+    with _SCHEMA_LOCK:
+        if namespace in _SCHEMA_READY:
+            return
+        missing = False
+        try:
+            with _connection() as conn:
+                conn.execute("SELECT 1 FROM publication_state LIMIT 1").fetchone()
+        except Exception as exc:
+            # DDL is justified only by a proven missing table.  A network,
+            # timeout or deadlock error must propagate; treating every probe
+            # failure as "missing" would reintroduce relation locks exactly
+            # when PostgreSQL is already under contention.
+            code = str(getattr(exc, "pgcode", "") or "")
+            text = str(exc).lower()
+            missing = code == "42P01" or "no such table" in text
+            if not missing:
+                raise
+        if missing:
+            with _connection() as conn:
+                _create_table(conn)
+        _SCHEMA_READY.add(namespace)
 
 
 def _canonical_stage(stage: str) -> str:
@@ -154,8 +195,8 @@ def claim_publication(subject: Any, stage: str, role: str, destination: str,
             photo_message_id,text_message_id,attempts,last_error,created_at,updated_at)
            VALUES (?,?,?,?,?,'RESERVED',?,0,0,1,'',?,?)"""
     )
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         cursor = conn.execute(
             insert_sql, (key, stage_name, role_name, chat, sid, token, now, now))
         if int(getattr(cursor, "rowcount", 0) or 0) == 1:
@@ -241,8 +282,8 @@ def claim_publication(subject: Any, stage: str, role: str, destination: str,
 def mark_sending(claim: PublicationClaim) -> bool:
     if not claim.acquired:
         return False
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         cursor = conn.execute(
             """UPDATE publication_state SET state='SENDING',updated_at=?
                WHERE semantic_key=? AND stage=? AND role=? AND destination=?
@@ -269,8 +310,8 @@ def record_partial(claim: PublicationClaim, *, photo_message_id: int = 0,
         return False
     values.extend([_now(), claim.semantic_key, claim.stage, claim.role,
                    claim.destination, claim.token])
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         cursor = conn.execute(
             "UPDATE publication_state SET " + ",".join(fields)
             + ",updated_at=? WHERE semantic_key=? AND stage=? AND role=? "
@@ -286,8 +327,8 @@ def commit_publication(claim: PublicationClaim, *, photo_message_id: int,
     if not claim.token or not photo or not text:
         return False
     now = _now()
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         cursor = conn.execute(
             """UPDATE publication_state
                SET state='COMMITTED',photo_message_id=?,text_message_id=?,
@@ -304,8 +345,8 @@ def _mark_failure(claim: PublicationClaim, state: str, error: str,
                   *, photo_message_id: int = 0, text_message_id: int = 0) -> bool:
     if not claim.token:
         return False
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         cursor = conn.execute(
             """UPDATE publication_state
                SET state=?,last_error=?,photo_message_id=?,text_message_id=?,updated_at=?
@@ -345,8 +386,8 @@ def reconcile_orphaned_publications() -> dict:
         "partial": 0, "zero": 0, "uncertain": 0, "raced": 0,
     }
     now = _now()
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         rows = conn.execute(
             """SELECT semantic_key,stage,role,destination,signal_id,state,
                       photo_message_id,text_message_id,last_error,updated_at
@@ -407,6 +448,6 @@ def reconcile_orphaned_publications() -> dict:
 
 
 def clear_for_tests() -> None:
+    _ensure_table()
     with _connection() as conn:
-        _ensure_table(conn)
         conn.execute("DELETE FROM publication_state")

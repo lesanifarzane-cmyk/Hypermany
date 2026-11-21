@@ -99,6 +99,55 @@ def test_publication_claim_is_atomic_and_destination_aware(monkeypatch, tmp_path
     assert other.acquired is True
 
 
+def test_schema_ddl_runs_once_outside_hot_delivery_transactions(
+        monkeypatch, tmp_path):
+    _sqlite(monkeypatch, tmp_path)
+    import database.publication_state as state
+
+    creates = []
+    real_create = state._create_table
+
+    def counted_create(conn):
+        creates.append(True)
+        return real_create(conn)
+
+    monkeypatch.setattr(state, "_create_table", counted_create)
+    state.clear_for_tests()  # fresh SQLite namespace: one committed DDL pass
+    candidate = _candidate("DDL-ONCE")
+    claim = state.claim_publication(
+        candidate, "confirmation", "execution", "-100DDL")
+    assert claim.acquired
+    assert state.mark_sending(claim)
+    assert state.record_partial(claim, photo_message_id=71)
+    assert state.record_partial(claim, text_message_id=72)
+    assert state.commit_publication(
+        claim, photo_message_id=71, text_message_id=72)
+    assert creates == [True]
+
+
+def test_schema_probe_transient_failure_never_falls_into_ddl(monkeypatch):
+    from contextlib import contextmanager
+    import pytest
+    import database.publication_state as state
+
+    @contextmanager
+    def broken_connection():
+        class Broken:
+            def execute(self, *_args, **_kwargs):
+                raise RuntimeError("deadlock detected")
+        yield Broken()
+
+    creates = []
+    monkeypatch.setattr(state, "_active_cache_namespace",
+                        lambda: ("transient-test", id(creates)))
+    monkeypatch.setattr(state, "_connection", broken_connection)
+    monkeypatch.setattr(state, "_create_table",
+                        lambda _conn: creates.append(True))
+    with pytest.raises(RuntimeError, match="deadlock detected"):
+        state._ensure_table()
+    assert creates == []
+
+
 def test_sending_is_never_blindly_reclaimed_but_committed_is_idempotent(
         monkeypatch, tmp_path):
     _sqlite(monkeypatch, tmp_path)

@@ -7976,7 +7976,16 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         if not photo_mid:
             _rollback_external([], "photo send returned no receipt")
             return 0, 0
-        if not record_partial(claim, photo_message_id=photo_mid):
+        try:
+            photo_recorded = record_partial(
+                claim, photo_message_id=photo_mid)
+        except Exception as exc:
+            photo_recorded = False
+            print(f"Stage photo receipt persist failed {sid}/{stage}/{role}: {exc}")
+        if not photo_recorded:
+            # We know the Telegram id even when PostgreSQL deadlocks.  Delete
+            # that addressable orphan before returning; never leave a known
+            # external side effect behind merely because its DB write raised.
             _rollback_external([photo_mid], "photo receipt could not be persisted")
             return 0, 0
 
@@ -7996,7 +8005,13 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         if not text_mid:
             _rollback_external([photo_mid], "text send returned no receipt")
             return 0, 0
-        if not record_partial(claim, text_message_id=text_mid):
+        try:
+            text_recorded = record_partial(
+                claim, text_message_id=text_mid)
+        except Exception as exc:
+            text_recorded = False
+            print(f"Stage text receipt persist failed {sid}/{stage}/{role}: {exc}")
+        if not text_recorded:
             _rollback_external([photo_mid, text_mid],
                                "text receipt could not be persisted")
             return 0, 0
