@@ -23,6 +23,7 @@ Covered:
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from analysis.trade_management import build_ladder, smart_exit_scan, reentry_setup
 
@@ -65,10 +66,14 @@ def test_ladder_three_pills_survive_a_deep_structural_tp1():
     tg = [float(t) for t in lad["targets"]]
     assert len(tg) == 3 and len(set(round(t, 8) for t in tg)) == 3
     assert all(tg[i] > tg[i + 1] for i in range(2))
-    # 0.1862 is 4.56% away → INSIDE the 15m band (3–5%), so it IS the path
-    assert abs(lad["path_pct"] - 4.5618) < 0.001
-    assert abs(tg[0] - (0.1951 - 0.1951 * 0.0456176 / 3)) < 1e-6   # TP1 = 1/3 of the path
-    assert abs(tg[2] - 0.1862) < 1e-6   # r40: TP3 IS the final level
+    # The structural proposal is only ~1.65R; the current contract raises TP3
+    # to 2.5R from the same stop and keeps three equal price segments.
+    risk = 0.2005 - 0.1951
+    assert lad["final_reward_r"] == pytest.approx(2.5)
+    assert lad["path_pct"] == pytest.approx(2.5 * risk / 0.1951 * 100.0)
+    assert tg == pytest.approx([0.1951 - 2.5 * risk / 3.0,
+                                0.1951 - 2.5 * risk * 2.0 / 3.0,
+                                0.1951 - 2.5 * risk])
 
 
 def test_round10_path_doctrine_examples():
@@ -82,7 +87,9 @@ def test_round10_path_doctrine_examples():
     # 4h: a valid floor 5.5% away is in-band → used
     assert abs(tf_target_distance(100.0, "4h", structural_level=94.5) - 5.5) < 1e-9
     lad = build_ladder(100.0, 103.0, "SHORT", {"tick_size": 0.001}, 94.5, trigger_tf="4h")
-    assert abs(lad["targets"][0] - (100.0 - 5.5 / 3.0)) < 1e-9 and abs(lad["targets"][-1] - 94.5) < 1e-9
+    # 5.5 is only 1.83R for this stop; canonical TP3 is lifted to 7.5 (2.5R).
+    assert lad["targets"] == pytest.approx([97.5, 95.0, 92.5])
+    assert lad["final_reward_r"] == pytest.approx(2.5)
     # 15m round 11: a level only 1% away is the NEXT structure, not a target
     # → with no previous extreme the band middle (4%) is used
     assert abs(tf_target_distance(100.0, "15m", structural_level=99.0) - 4.0) < 1e-9

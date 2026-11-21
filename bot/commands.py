@@ -143,6 +143,9 @@ def main_menu_keyboard(user_id=None):
             {"text": "🧾 حسابرسی نتایج", "callback_data": "protected_audit"},
             {"text": "🧬 حسابرسی منبع بازار", "callback_data": "market_audit"},
         ])
+        rows.append([
+            {"text": "🌙 قانون امتیاز ۱۰", "callback_data": "score10_manage"},
+        ])
     return {"inline_keyboard": rows}
 
 
@@ -237,7 +240,7 @@ def handle_help(chat_id, user_id=None):
     )
     if user_id is not None and _is_admin(user_id):
         text += ("\n\n👑 <b>ادمین:</b> /backtest SYMBOL /approve UID "
-                 "/activate UID MONTHS /users /signals")
+                 "/activate UID MONTHS /users /signals /scorewindow [on|off]")
     send_message(text, chat_id, main_menu_keyboard(user_id))
 
 
@@ -802,6 +805,76 @@ def handle_protected_exit_audit(chat_id):
         send_message(f"❌ خطا در حسابرسی: {exc}", chat_id, main_menu_keyboard(chat_id))
 
 
+def handle_score10_window(chat_id, message_id=None):
+    """Admin view of the exact Tehran score-10 publication law."""
+    from analysis.publication_policy import (
+        score10_window_active, score10_window_settings,
+    )
+    from bot.railway_control import setup_toggle_available
+
+    cfg = score10_window_settings()
+    active = score10_window_active()
+    enabled = bool(cfg["enabled"])
+    state = "فعال" if enabled else "خاموش"
+    live = "اکنون داخل بازهٔ محدود" if active else "اکنون خارج از بازهٔ محدود"
+    local = cfg["local_now"].strftime("%Y-%m-%d %H:%M")
+    control = ("آماده" if setup_toggle_available()
+               else "پیکربندی Railway در دسترس نیست")
+    text = (
+        "🌙 <b>کنترل قانون امتیاز ۱۰</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"وضعیت تنظیم: <b>{state}</b>\n"
+        f"وضعیت لحظه‌ای: <b>{live}</b>\n"
+        f"ساعت محلی: <b>{_e(local)} • {_e(cfg['timezone'])}</b>\n"
+        f"بازه: <b>{int(cfg['start_hour']):02d}:00 شامل</b> تا "
+        f"<b>{int(cfg['end_hour']):02d}:00 غیرشامل</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "• در این بازه فقط امتیاز ۱۰ می‌تواند ستاپ/هشدار/تأیید یا Spot جدید منتشر کند.\n"
+        "• امتیاز ۸ یا ۹ خصوصی می‌ماند و صرفاً با رسیدن ساعت ۱۲ آزاد نمی‌شود؛ "
+        "فقط ارتقای واقعی به ۱۰ مجازش می‌کند.\n"
+        "• TP، استاپ، تریل و نتیجهٔ پوزیشنِ قبلاً منتشرشده در تمام ساعات عبور می‌کند.\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"کنترل Railway: <b>{control}</b>\n"
+        "دکمهٔ فعال‌سازی هر چهار مقدار canonical را اتمیک روی "
+        "Asia/Tehran، 22 و 12 می‌گذارد؛ Railway سپس سرویس را restart می‌کند."
+    )
+    keyboard = {"inline_keyboard": [
+        [{"text": "🟢 فعال: تهران ۲۲←۱۲", "callback_data": "score10_on"},
+         {"text": "🔴 خاموش", "callback_data": "score10_off"}],
+        [{"text": "◀️ مدیریت ستاپ‌ها", "callback_data": "setup_manage"}],
+        [{"text": "🏠 منوی اصلی", "callback_data": "main_menu"}],
+    ]}
+    if message_id:
+        edit_message(chat_id, message_id, text, keyboard)
+    else:
+        send_message(text, chat_id, keyboard)
+
+
+def handle_score10_toggle(chat_id, enabled: bool, message_id=None):
+    """Admin mutation through Railway; no local/env illusion before restart."""
+    from bot.railway_control import set_env_values, setup_toggle_available
+
+    if not setup_toggle_available():
+        send_message("❌ کنترل Railway در ربات پیکربندی نشده؛ هیچ تغییری انجام نشد.",
+                     chat_id)
+        return False
+    values = {"VIVA_SCORE10_WINDOW_ENABLED": "true" if enabled else "false"}
+    if enabled:
+        values.update({
+            "VIVA_SCORE10_WINDOW_TZ": "Asia/Tehran",
+            "VIVA_SCORE10_WINDOW_START_HOUR": "22",
+            "VIVA_SCORE10_WINDOW_END_HOUR": "12",
+        })
+    ok = set_env_values(values)
+    if ok:
+        send_message(
+            "✅ قانون امتیاز ۱۰ در Railway ذخیره شد؛ سرویس با مقدار جدید restart می‌شود.",
+            chat_id)
+    else:
+        send_message("❌ تغییر Railway انجام نشد؛ وضعیت قبلی حفظ شد.", chat_id)
+    return bool(ok)
+
+
 def handle_setup_management(chat_id, message_id=None):
     # Viva 09-19: the management panel covers ALL FIVE setups — stats per
     # setup from the journal, switches only where an env gate exists
@@ -843,6 +916,7 @@ def handle_setup_management(chat_id, message_id=None):
         [{"text": "📊 TECHCLASSIC", "callback_data": "res_TECHCLASSIC"},
          {"text": "📊 PINWALL", "callback_data": "res_PINVAL"}],
         [{"text": "📊 PINWALL-Q", "callback_data": "res_PINWALLQ"}],
+        [{"text": "🌙 قانون امتیاز ۱۰ (تهران)", "callback_data": "score10_manage"}],
         [{"text": "◀️ بازگشت", "callback_data": "main_menu"}],
     ]}
     if message_id: edit_message(chat_id, message_id, "\n".join(lines), keyboard)
@@ -883,6 +957,15 @@ def handle_callback(callback_query):
         handle_strategies(chat_id)
     elif data == "setup_manage":
         if _is_admin(uid): handle_setup_management(chat_id, message_id)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "score10_manage":
+        if _is_admin(uid): handle_score10_window(chat_id, message_id)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "score10_on":
+        if _is_admin(uid): handle_score10_toggle(chat_id, True, message_id)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "score10_off":
+        if _is_admin(uid): handle_score10_toggle(chat_id, False, message_id)
         else: answer_callback(callback_id, "فقط ادمین")
     elif data == "setup_vtl_on":
         if _is_admin(uid): handle_setup_toggle(chat_id, message_id, True)
@@ -1064,6 +1147,14 @@ def handle_message(message):
             send_message(f"🪪 شناسه Telegram شما: <code>{uid}</code>", chat_id)
     elif cmd == "/status":
         handle_status(chat_id, uid)
+    elif cmd == "/scorewindow" and _is_admin(uid):
+        action = str(args[0] if args else "status").strip().lower()
+        if action in {"on", "enable", "1"}:
+            handle_score10_toggle(chat_id, True)
+        elif action in {"off", "disable", "0"}:
+            handle_score10_toggle(chat_id, False)
+        else:
+            handle_score10_window(chat_id)
     elif cmd == "/audit" and _is_admin(uid):
         handle_protected_exit_audit(chat_id)
     elif cmd == "/market_audit" and _is_admin(uid):

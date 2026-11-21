@@ -662,8 +662,8 @@ def _run(cand, closes, line=None):
 def test_r99q13_first_close_after_break_confirms_every_setup():
     """The first valid close beyond the break edge confirms IMMEDIATELY for every
     setup — the pre-break ladder (`tp1` behind that close) may never veto it: the
-    entry is re-based on the confirming close, TP1 is rebuilt ahead of it and the
-    tool's structural target (tp2) stays. T698813 shape."""
+    entry is re-based on the confirming close and the three-step ladder is
+    rebuilt ahead of it, with TP3 raised when needed to preserve 2.5R. T698813."""
     for setup in ("TECHCLASSIC", "PINVAL", "TLBREAK", "ALBROX"):
         cand = _confirm_cand(setup, tp1=100.9, tp2=104.0, entry=100.3)
         ok, c2, reason = _run(cand, [99.9, 100.0, 100.05, 100.1, 101.6])
@@ -674,7 +674,9 @@ def test_r99q13_first_close_after_break_confirms_every_setup():
         assert abs(float(rec.get("to")) - 101.6) < 1e-9, setup
         assert abs(c2.planned_entry - 101.6) < 1e-9, setup
         assert c2.tp1 > c2.planned_entry, setup          # the veto can never re-fire
-        assert abs(c2.tp2 - 104.0) < 1e-9, setup         # the tool's target is kept
+        risk = abs(c2.planned_entry - c2.sl)
+        assert c2.tp2 >= c2.planned_entry + 2.5 * risk - 1e-9, setup
+        assert md.get("minimum_reward_applied") is True, setup
         assert str(md.get("confirm_entry_bar") or "")[:4] == "2026", setup
         assert float(md.get("confirm_entry_tf_min") or 0) == 15.0, setup
 

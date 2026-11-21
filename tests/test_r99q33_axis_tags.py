@@ -65,7 +65,15 @@ def _render(confirmed=True):
     finally:
         Figure.savefig = orig
     assert png and len(png) > 1000
-    return figs[-1]
+    fig = figs[-1]
+    # Matplotlib 3.10 detaches the backend canvas when production correctly
+    # closes the rendered figure. Reattach an Agg canvas for pixel assertions;
+    # never weaken the production close/memory law just to inspect the figure.
+    if not hasattr(fig.canvas, "get_renderer"):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        FigureCanvasAgg(fig)
+        fig.canvas.draw()
+    return fig
 
 
 def _inter(a, b):

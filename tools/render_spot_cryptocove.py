@@ -896,14 +896,9 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # ── 10) فوتر
     fig.text(0.020, 0.006, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",
              fontsize=10, color=INK)
-    # R99q23: the footer brand word is GONE too — only the mark remains.
-    if os.path.isfile(logo_path):
-        try:
-            b_ax = fig.add_axes([0.956, 0.006, 0.026, 0.046], zorder=10)
-            b_ax.imshow(_logo_img(), alpha=0.95, interpolation="lanczos", resample=True)
-            b_ax.axis("off")
-        except Exception:
-            pass
+    # One-logo contract: the high-resolution mark lives only beside the author
+    # credit in the top-right header.  The former bottom-right duplicate is
+    # intentionally absent (it was still visible in production screenshots).
 
     # ── 10b) R99q31b TRADE BOX — one grouped pill column on the RIGHT, beside
     # the volume histogram (his 10-20, verbatim: «در مورد برچسب های ورود و خروج

@@ -28,11 +28,12 @@ GitHub Actions secrets فعال:
 - push معمولی deployment ایجاد نمی‌کند.
 - `.github/workflows/railway-deploy.yml` فقط روی ref `release` و با تأیید دقیق
   `DEPLOY` یک `serviceInstanceDeployV2` برای همان SHA اجرا می‌کند.
-- `.github/workflows/railway-ops.yml` deploy ندارد و فقط access/usage/backup است.
+- `.github/workflows/railway-ops.yml` deploy ندارد؛ access/usage/backup/runtime-audit و توقفِ محافظت‌شدهٔ sandbox را دارد.
+- `stop-sandbox` فقط با تأیید دقیق `STOP-MON-SETUP-SANDBOX` اجرا می‌شود، شناسهٔ سرویس را از inventory احرازشده resolve می‌کند، تفاوت آن را با ID تولید چک می‌کند و فقط deployment سرویس `mon.setup-sandbox` را با `railway down` برمی‌دارد؛ خود سرویس/تنظیمات برای redeploy بعدی باقی می‌ماند.
 - اتصال اولیهٔ source فقط پس از تأیید GitHub OAuth حساب جدید انجام می‌شود.
 
 ## تنظیمات runtime
 
 `railway.json` منبع تنظیمات build/start/health است. lifecycle production و
-sandbox پیش از اتصال source با یک replica، `/health`، timeout 120 و policy
-`ON_FAILURE` با 10 retry بازیابی شده است.
+sandbox با یک replica، probe سبک `/healthz`، timeout 120 و policy
+`ON_FAILURE` با 10 retry تعریف شده است؛ `/health` برای diagnostics دستی باقی است.

@@ -121,13 +121,18 @@ def test_the_target_path_never_reads_the_stop():
         assert p == pytest.approx(3.5)
 
 
-def test_the_ladder_prices_and_protection_floors_are_stop_independent():
+def test_the_ladder_honours_the_structural_stop_with_a_2_5r_floor():
     a = build_ladder(100.0, 98.0, "LONG", {"tick_size": 0.01}, 110.0, trigger_tf="1d")
     b = build_ladder(100.0, 95.0, "LONG", {"tick_size": 0.01}, 110.0, trigger_tf="1d")
-    assert a["targets"] == b["targets"]
-    assert a["target_pct"] == b["target_pct"]
-    assert a["band_floors"] == b["band_floors"]
-    assert a["band_ks"] == b["band_ks"]
+    # The 10-point structural path already gives A 5R, so it is preserved.
+    assert a["final_reward_r"] == pytest.approx(5.0)
+    assert a["targets"][-1] == pytest.approx(110.0)
+    # B would have only 2R at 110; the latest owner law lifts TP3 to 2.5R.
+    assert b["final_reward_r"] == pytest.approx(2.5)
+    assert b["targets"] == pytest.approx([104.1666666667, 108.3333333333, 112.5])
+    assert b["minimum_reward_applied"] is True
+    assert a["band_ks"] == pytest.approx([0.35, 0.35])
+    assert b["band_ks"] == pytest.approx([0.35, 0.35])
 
 
 def test_no_r_multiple_is_shown_to_him_any_more():

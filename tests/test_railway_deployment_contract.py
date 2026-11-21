@@ -32,6 +32,7 @@ def test_new_controls_do_not_silently_inflate_the_84_variable_contract():
     railway = json.loads((ROOT / "railway.json").read_text())
     assert railway["deploy"]["overlapSeconds"] == "0"
     assert railway["deploy"]["drainingSeconds"] == "10"
+    assert railway["deploy"]["healthcheckPath"] == "/healthz"
 
 
 def test_snapshot_tool_never_embeds_a_production_database_url():
@@ -79,6 +80,80 @@ def test_generic_ops_path_cannot_bypass_release_only_deployment():
     explicit = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
     assert "if: github.ref_name == 'release'" in explicit
     assert "serviceInstanceDeployV2" in explicit
+
+
+def test_sandbox_stop_is_exact_identity_bound_and_cannot_target_production():
+    workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
+    script = (OPS / "ops.sh").read_text()
+    assert "STOP-MON-SETUP-SANDBOX" in workflow
+    assert "stop-sandbox requires exact confirmation" in workflow
+    assert '"trail_stop"' not in workflow  # unrelated runtime controls stay out
+    assert 'access sandbox' in script
+    assert 'environment_name" = "sandbox"' in script
+    assert '^- mon\\.setup-sandbox  id=' in script
+    assert '^- mon\\.setup  id=' in script
+    assert '[ "$sandbox_id" != "$production_id" ]' in script
+    assert 'sandbox already has no deployment; nothing to stop' in script
+    assert 'railway down --service "$sandbox_id" --environment "$environment_id" --yes' in script
+    assert 'railway down --service "$production_id"' not in script
+    assert 'railway down --service "mon.setup"' not in script
+
+
+def test_account_inspector_resolves_workspace_project_and_exact_environment(monkeypatch):
+    from ops.railway import rw_api
+
+    monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
+    monkeypatch.delenv("RAILWAY_TOKEN", raising=False)
+    monkeypatch.delenv("RAILWAY_PROJECT_ID", raising=False)
+    monkeypatch.delenv("RAILWAY_ENVIRONMENT_ID", raising=False)
+    monkeypatch.setenv("RAILWAY_PROJECT_NAME", "mon.setup")
+
+    def fake_gql(query, variables=None, account=False):
+        if "projectToken" in query:
+            return {"projectToken": None}, []
+        assert account is True
+        assert "me { workspaces" in query
+        return {
+            "me": {"workspaces": [{"projects": {"edges": [{"node": {
+                "id": "project-1", "name": "mon.setup",
+                "environments": {"edges": [
+                    {"node": {"id": "env-prod", "name": "production"}},
+                    {"node": {"id": "env-sandbox", "name": "sandbox"}},
+                ]},
+            }}]}}]}
+        }, []
+
+    monkeypatch.setattr(rw_api, "gql", fake_gql)
+    assert rw_api.ids("sandbox") == ("project-1", "env-sandbox")
+    assert rw_api.ids("production") == ("project-1", "env-prod")
+
+
+def test_named_environment_uses_account_scope_when_both_tokens_exist(monkeypatch):
+    from ops.railway import rw_api
+
+    monkeypatch.setenv("RAILWAY_TOKEN", "production-project-token")
+    monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
+    monkeypatch.delenv("RAILWAY_PROJECT_ID", raising=False)
+    monkeypatch.delenv("RAILWAY_ENVIRONMENT_ID", raising=False)
+    seen = []
+
+    def fake_gql(query, variables=None, account=False):
+        seen.append((query, account))
+        if "projectToken" in query:
+            return {"projectToken": {
+                "projectId": "project-1", "environmentId": "env-prod"}}, []
+        assert account is True
+        return {"project": {
+            "id": "project-1", "name": "mon.setup",
+            "environments": {"edges": [
+                {"node": {"id": "env-prod", "name": "production"}},
+                {"node": {"id": "env-sandbox", "name": "sandbox"}},
+            ]},
+        }}, []
+
+    monkeypatch.setattr(rw_api, "gql", fake_gql)
+    assert rw_api.ids("sandbox") == ("project-1", "env-sandbox")
+    assert seen[-1][1] is True
 
 
 def test_readiness_watcher_is_retired_after_manual_handoff():

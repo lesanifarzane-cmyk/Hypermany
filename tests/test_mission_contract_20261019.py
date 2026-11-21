@@ -110,12 +110,14 @@ def test_ourbit_rank_helper_is_deterministic_exact_top_100():
     assert all(row["market_movement"] in {"UP", "DOWN", "FLAT"} for row in ranked)
 
 
-def test_scan_universe_keeps_every_ourbit_top_100_seat(monkeypatch):
+def test_scan_universe_reserves_three_exact_macro_seats(monkeypatch):
     from data import marketcap, ourbit, ranking, universe as u
 
     rows = _ourbit_rows()
     monkeypatch.setattr(ourbit, "get_ourbit_tickers", lambda use_cache=True: copy.deepcopy(rows))
     monkeypatch.setattr(ourbit, "get_contract_details", lambda force=False: {})
+    monkeypatch.setattr(ourbit, "get_ourbit_hot_contracts",
+                        lambda limit=100, use_cache=True: [])
     monkeypatch.setattr(ourbit, "ourbit_listed", lambda symbol: True)
     monkeypatch.setattr(ranking, "get_global_ranking", lambda: {})
     monkeypatch.setattr(ranking, "get_ranked_symbols", lambda: [])
@@ -142,10 +144,14 @@ def test_scan_universe_keeps_every_ourbit_top_100_seat(monkeypatch):
     )
 
     symbols, metrics = u.DynamicUniverse()._build()
-    assert symbols == [f"C{i:03d}USDT" for i in range(100)]
-    assert len(metrics) == 100
-    assert [metrics[s]["ourbit_rank"] for s in symbols] == list(range(1, 101))
-    assert all(metrics[s]["eligibility_source"] == "OURBIT_TOP100" for s in symbols)
+    # The three macro seats are no longer silently backfilled by crypto.  This
+    # fixture omits XAU/SILVER/BRENTOIL, so the visible short list is exactly the
+    # 97 crypto allocation rather than an incorrect 100-crypto composition.
+    assert symbols == [f"C{i:03d}USDT" for i in range(97)]
+    assert len(metrics) == 97
+    assert [metrics[s]["ourbit_rank"] for s in symbols] == list(range(1, 98))
+    assert all(metrics[s]["selection_source"] == "OURBIT_TURNOVER_FALLBACK"
+               for s in symbols)
 
 
 def test_futures_and_spot_ladders_are_three_equal_price_steps_with_60_20_20():

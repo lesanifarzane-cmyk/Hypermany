@@ -46,7 +46,9 @@ def _cand(edge=1147.69, atr=16.71, created_idx=24):
     return SignalCandidate(
         signal_id="viva-TEST-Q40", symbol="ZECUSDT", style="SWING",
         setup_code="TLBREAK", setup_name="TLBREAK", strategy_fa="t",
-        direction="LONG", score=6.5, status="EDUCATIONAL",
+        # Isolate the one-close geometry law from the independent 8/10
+        # execution-quality floor enforced after a technical confirmation.
+        direction="LONG", score=8, status="EDUCATIONAL",
         entry_zone_bottom=edge - 2.0, entry_zone_top=edge + 2.0,
         planned_entry=edge, sl=edge - 12.0, tp1=edge + 11.5, tp2=edge + 57.4,
         rr_tp1=1.0, rr_tp2=2.0, bias="BULLISH", trigger_timeframe="30m",

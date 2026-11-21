@@ -135,38 +135,236 @@ def trend_quality(frames: Mapping[str, Any], trigger_tf: str,
 
 
 def _local_base(df: pd.DataFrame, direction: str, bars: int = 10) -> Dict[str, Any]:
-    """Find a compact causal base immediately before the latest impulse."""
-    if df is None or len(df) < 24:
+    """Return the latest compact *causal* base before a directional impulse.
+
+    ``latest`` is a time decision, not a smallest-range contest: inspect the
+    newest closed candle first, then walk backwards only a short distance.  For
+    that impulse choose the longest immediately-preceding window that remains
+    locally compact (≤2.5 ATR). No future bar or centred pivot is used.
+    """
+    direction = str(direction or "").upper()
+    if direction not in {"LONG", "SHORT"}:
+        return {"valid": False, "reason": "DIRECTION_INVALID"}
+    if df is None or len(df) < 18:
         return {"valid": False, "reason": "INSUFFICIENT_DATA"}
-    a = atr(df)
-    if pd.isna(a.iloc[-1]) or float(a.iloc[-1]) <= 0:
-        return {"valid": False, "reason": "ATR_UNAVAILABLE"}
-    av = float(a.iloc[-1])
-    recent = df.tail(min(28, len(df))).reset_index(drop=True)
-    ranges = (recent["high"] - recent["low"]).astype(float)
-    candidates = []
-    for width in range(3, min(bars, len(recent) - 3) + 1):
-        base = recent.iloc[-width-1:-1]
-        if base.empty:
-            continue
-        lo, hi = float(base["low"].min()), float(base["high"].max())
-        span = hi - lo
-        if 0 < span <= 1.75 * av:
-            impulse = recent.iloc[-1]
+    try:
+        frame = df.reset_index(drop=True).copy()
+        for column in ("open", "high", "low", "close"):
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        if frame[["open", "high", "low", "close"]].tail(32).isna().any().any():
+            return {"valid": False, "reason": "OHLC_INVALID"}
+        atr_series = atr(frame)
+        recent_start = max(0, len(frame) - 32)
+        # The newest closed decision bar owns the latest local base. If its
+        # immediately preceding window is not compact, the micro-base fallback
+        # below uses the newest three bars; an older compact range never wins
+        # merely because it looks prettier.
+        first_impulse = len(frame) - 1
+        # Chronology outranks candle colour: several setup cores validate a
+        # line/zone break while the newest bar is a doji or retest candle. The
+        # newest qualifying base is therefore selected first; direction match
+        # remains explicit audit evidence, never a reason to choose an older base.
+        for require_direction in (False,):
+            for impulse_idx in range(len(frame) - 1, first_impulse - 1, -1):
+                av = float(atr_series.iloc[impulse_idx]) if pd.notna(
+                    atr_series.iloc[impulse_idx]) else 0.0
+                if av <= 0:
+                    continue
+                impulse = frame.iloc[impulse_idx]
+                signed = float(impulse["close"]) - float(impulse["open"])
+                expected = signed > 0 if direction == "LONG" else signed < 0
+                if require_direction and not expected:
+                    continue
+                choices = []
+                max_width = min(int(bars), impulse_idx - recent_start)
+                for width in range(3, max_width + 1):
+                    start = impulse_idx - width
+                    base = frame.iloc[start:impulse_idx]
+                    if len(base) != width:
+                        continue
+                    lo = float(base["low"].min())
+                    hi = float(base["high"].max())
+                    span = hi - lo
+                    # A zero-range base can occur on coarse/tick-constrained
+                    # tapes; the boundary still receives a non-zero buffer.
+                    if not (lo > 0 and hi >= lo and span <= 2.50 * av):
+                        continue
+                    compression = float((base["high"] - base["low"]).mean()) / av
+                    choices.append((width, -compression, start, lo, hi, span))
+                if not choices:
+                    continue
+                width, neg_comp, start, lo, hi, span = max(choices)
+
+                def _stamp(index: int) -> str:
+                    try:
+                        return _ts(frame["timestamp"].iloc[index])
+                    except Exception:
+                        return ""
+
+                return {
+                    "valid": True,
+                    "bottom": float(lo), "top": float(hi), "span": float(span),
+                    "bars": int(width), "compression_atr": round(-neg_comp, 3),
+                    "base_start_index": int(start),
+                    "base_end_index": int(impulse_idx - 1),
+                    "impulse_index": int(impulse_idx),
+                    "base_start_timestamp": _stamp(start),
+                    "base_end_timestamp": _stamp(impulse_idx - 1),
+                    "impulse_timestamp": _stamp(impulse_idx),
+                    "impulse_open": float(impulse["open"]),
+                    "impulse_high": float(impulse["high"]),
+                    "impulse_low": float(impulse["low"]),
+                    "impulse_close": float(impulse["close"]),
+                    "impulse_direction": direction,
+                    "impulse_direction_match": bool(expected),
+                    "atr": float(av),
+                    "source": "LATEST_CAUSAL_LOCAL_BASE_V2",
+                }
+        # No compression window met the calibrated threshold. A valid setup
+        # still needs structural invalidation, so use the newest three closed
+        # candles as a causal micro-base rather than falling back to a percent.
+        width = min(3, len(frame))
+        start = len(frame) - width
+        micro = frame.iloc[start:]
+        lo = float(micro["low"].min())
+        hi = float(micro["high"].max())
+        av = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+        if lo > 0 and hi >= lo and av > 0:
+            impulse = frame.iloc[-1]
+
+            def _stamp_micro(index: int) -> str:
+                try:
+                    return _ts(frame["timestamp"].iloc[index])
+                except Exception:
+                    return ""
+
             signed = float(impulse["close"]) - float(impulse["open"])
             expected = signed > 0 if direction == "LONG" else signed < 0
-            if expected:
-                compression = float(base["high"].sub(base["low"]).mean()) / av
-                candidates.append((span, -compression, lo, hi, width))
-    if not candidates:
-        return {"valid": False, "reason": "NO_COMPACT_BASE"}
-    span, neg_comp, lo, hi, width = sorted(candidates)[0]
-    return {
-        "valid": True, "bottom": lo, "top": hi, "span": span,
-        "bars": int(width), "compression_atr": round(-neg_comp, 3),
-        "impulse_direction": direction,
-        "source": "LOCAL_TRIGGER_TF",
-    }
+            return {
+                "valid": True,
+                "bottom": lo, "top": hi, "span": hi - lo,
+                "bars": int(width),
+                "compression_atr": round(float((micro["high"] - micro["low"]).mean()) / av, 3),
+                "base_start_index": int(start),
+                "base_end_index": int(len(frame) - 1),
+                "impulse_index": int(len(frame) - 1),
+                "base_start_timestamp": _stamp_micro(start),
+                "base_end_timestamp": _stamp_micro(len(frame) - 1),
+                "impulse_timestamp": _stamp_micro(len(frame) - 1),
+                "impulse_open": float(impulse["open"]),
+                "impulse_high": float(impulse["high"]),
+                "impulse_low": float(impulse["low"]),
+                "impulse_close": float(impulse["close"]),
+                "impulse_direction": direction,
+                "impulse_direction_match": bool(expected),
+                "atr": av,
+                "source": "LATEST_CAUSAL_MICRO_BASE_FALLBACK_V2",
+                "compact": False,
+            }
+        return {"valid": False, "reason": "NO_LOCAL_BASE"}
+    except Exception as exc:
+        return {"valid": False, "reason": "LOCAL_BASE_ERROR",
+                "detail": str(exc)[:160]}
+
+
+def local_base_stop(df: pd.DataFrame, direction: str, entry: float,
+                    market: Optional[Mapping[str, Any]] = None,
+                    source_tf: str = "", bars: int = 10,
+                    base: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Build the canonical initial stop strictly behind the latest local base.
+
+    The base boundary is market structure; the standard five-tick/0.10% buffer
+    is placed beyond it.  A percentage cap is never allowed to pull the stop
+    back inside that base—monetary risk is handled by position sizing.
+    """
+    direction = str(direction or "").upper()
+    try:
+        entry = float(entry or 0.0)
+    except Exception:
+        entry = 0.0
+    found = dict(base or _local_base(df, direction, bars=bars))
+    found["source_tf"] = str(source_tf or "").lower()
+    if not found.get("valid"):
+        return found
+    try:
+        from analysis.trade_management import structural_buffer
+        if direction == "LONG":
+            # The departure/rejection candle's wick is part of the local base's
+            # fatal-side structure (important for a reversal off a range floor).
+            boundary = min(float(found["bottom"]),
+                           float(found.get("impulse_low") or found["bottom"]))
+        else:
+            boundary = max(float(found["top"]),
+                           float(found.get("impulse_high") or found["top"]))
+        buffer = float(structural_buffer(boundary or entry, dict(market or {})))
+        stop = boundary - buffer if direction == "LONG" else boundary + buffer
+        side_ok = ((direction == "LONG" and 0 < stop < entry and boundary < entry)
+                   or (direction == "SHORT" and stop > entry and boundary > entry))
+        if entry <= 0 or not side_ok:
+            return {**found, "valid": False, "reason": "BASE_WRONG_SIDE",
+                    "boundary": boundary, "buffer": buffer,
+                    "proposed_stop": float(stop)}
+        return {
+            **found,
+            "valid": True,
+            "boundary": float(boundary),
+            "buffer": float(buffer),
+            "stop": float(stop),
+            "stop_distance_pct": float(abs(entry - stop) / entry * 100.0),
+            "stop_source": "LATEST_LOCAL_BASE_PLUS_STRUCTURAL_BUFFER",
+        }
+    except Exception as exc:
+        return {**found, "valid": False, "reason": "LOCAL_BASE_STOP_ERROR",
+                "detail": str(exc)[:160]}
+
+
+def apply_local_base_stop(candidate: Any, frame: Optional[pd.DataFrame],
+                          source_tf: str = "",
+                          base: Optional[Mapping[str, Any]] = None,
+                          entry: float = 0.0) -> Dict[str, Any]:
+    """Apply local-base geometry to a mutable plan and leave an audit packet."""
+    md = (getattr(candidate, "metadata", None)
+          if isinstance(getattr(candidate, "metadata", None), dict) else {})
+    # A published/frozen plan is immutable.  This adapter is for discovery and
+    # confirmation construction only; lifecycle trailing has its own contract.
+    if isinstance(md.get("confirmed_snapshot"), dict):
+        return {"valid": False, "reason": "FROZEN_SNAPSHOT_IMMUTABLE"}
+    result = local_base_stop(
+        frame, str(getattr(candidate, "direction", "") or ""),
+        float(entry or getattr(candidate, "planned_entry", 0) or 0),
+        getattr(candidate, "market", {}) if isinstance(getattr(candidate, "market", {}), dict) else {},
+        source_tf=source_tf or str(getattr(candidate, "trigger_timeframe", "") or ""),
+        base=base,
+    )
+    md["local_base"] = {key: value for key, value in result.items()
+                        if key not in {"stop_source"}}
+    if result.get("valid"):
+        previous = float(getattr(candidate, "sl", 0) or 0)
+        stop = float(result["stop"])
+        candidate.sl = stop
+        packet = dict(result)
+        packet["previous_stop"] = previous
+        md["local_base_stop"] = packet
+        md["stop_policy"] = "LATEST_LOCAL_BASE"
+        md["stop_source"] = str(result.get("stop_source") or "")
+        # A prior detector/funnel cap is now stale and would make the caption
+        # falsely claim that this structural stop was shortened.
+        md.pop("stop_clamped", None)
+        md.pop("stop_clamped_fa", None)
+        md.pop("stop_clamp_note", None)
+        try:
+            from analysis.trade_management import stop_ceiling_pct
+            cap = float(stop_ceiling_pct(str(source_tf or getattr(
+                candidate, "trigger_timeframe", "") or "")))
+            if float(result.get("stop_distance_pct") or 0.0) > cap + 1e-9:
+                md["stop_cap_overridden_for_local_base"] = True
+                md["legacy_stop_cap_pct"] = cap
+        except Exception:
+            pass
+    else:
+        md["local_base_stop_error"] = str(result.get("reason") or "UNKNOWN")
+    candidate.metadata = md
+    return result
 
 
 def pattern_edges(candidate: Any, frame: Optional[pd.DataFrame]) -> Dict[str, Any]:
@@ -471,8 +669,21 @@ def apply_r29(candidate: Any, frames: Mapping[str, Any]) -> Dict[str, Any]:
     )
     ctx = trend_quality(frames, tf, direction)
     base = _local_base(frame, direction)
+    # The execution layer now owns initial-stop construction, not merely its
+    # diagnosis: every mutable futures plan uses the newest causal LocalBase.
+    # This runs before the execution gate so reward/risk and stop-distance
+    # checks all see the same canonical stop.
+    base_stop = apply_local_base_stop(candidate, frame, source_tf=tf, base=base)
     edges = pattern_edges(candidate, frame)
     gate = execution_gate(candidate, frames)
+    if not base_stop.get("valid"):
+        reasons = list(gate.get("reasons") or [])
+        if "LOCAL_BASE_MISSING" not in reasons:
+            reasons.append("LOCAL_BASE_MISSING")
+        gate["reasons"] = reasons
+        gate["state"] = "BLOCKED"
+        gate["score"] = max(0, int(gate.get("score") or 0) - 40)
+        gate["local_base_reason"] = str(base_stop.get("reason") or "UNKNOWN")
     mtf_matrix = mtf_evidence_matrix(frames, tf, direction)
     return {
         "CORE_STATE": "VALID" if core_valid else "OBSERVATION",
@@ -483,6 +694,7 @@ def apply_r29(candidate: Any, frames: Mapping[str, Any]) -> Dict[str, Any]:
         "EXECUTION_SCORE": int(gate["score"]),
         "TrendQuality": ctx,
         "LocalBase": base,
+        "LocalBaseStop": base_stop,
         "PatternEdges": edges,
         "ExecutionGate": gate,
         "MTF_Evidence_Matrix": mtf_matrix,
@@ -493,5 +705,6 @@ def apply_r29(candidate: Any, frames: Mapping[str, Any]) -> Dict[str, Any]:
 __all__ = [
     "CausalPivot", "causal_pivots", "trend_quality", "pattern_edges",
     "execution_gate", "mtf_evidence_matrix", "ProfessionalTrailingEngine", "trailing_from_ladder",
-    "apply_r29", "TF_STOP_FLOOR_PCT", "KNOWN_CORES",
+    "_local_base", "local_base_stop", "apply_local_base_stop", "apply_r29",
+    "TF_STOP_FLOOR_PCT", "KNOWN_CORES",
 ]

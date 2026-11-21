@@ -30,7 +30,16 @@ def _candidate(signal_id="LAW-1", setup="PINVAL", tf="15m", status="CONFIRMED"):
         entry_zone_bottom=99.8, entry_zone_top=100.2,
         planned_entry=100.0, sl=98.0, tp1=103.0, tp2=106.0,
         rr_tp1=1.5, rr_tp2=3.0, bias="BULLISH",
-        trigger_timeframe=tf, metadata={"public_code": f"VIVA-{setup}-K000001"},
+        trigger_timeframe=tf, metadata={
+            "public_code": f"VIVA-{setup}-K000001",
+            "target_ladder": {
+                "entry": 100.0, "original_sl": 98.0,
+                "targets": [102.0, 104.0, 106.0],
+                "weights": [60.0, 20.0, 20.0],
+                "final_reward_r": 3.0,
+                "plan_schema": "CANONICAL_3X_60_20_20_MIN_2_5R_V2",
+            },
+        },
         created_at=now, confirmed_at=now,
     )
 
@@ -471,10 +480,13 @@ def test_seven_hour_delayed_confirmation_uses_live_tape_not_ready_file(monkeypat
     cand.direction = "SHORT"
     cand.planned_entry = 77.7573
     cand.sl = 79.06315714285715
-    cand.tp1 = 76.3643857142857
-    cand.tp2 = 75.1455857142857
+    _risk = cand.sl - cand.planned_entry
+    targets = [cand.planned_entry - 2.5 * _risk / 3.0,
+               cand.planned_entry - 2.5 * _risk * 2.0 / 3.0,
+               cand.planned_entry - 2.5 * _risk]
+    cand.tp1 = targets[0]
+    cand.tp2 = targets[-1]
     cand.confirmed_at = "2026-10-26T21:15:13+00:00"
-    targets = [76.88672857142856, 76.01615714285714, 75.1455857142857]
     cand.metadata.update({
         "technical_confirmation_complete": True,
         "stage_b_sent": True,
@@ -483,12 +495,12 @@ def test_seven_hour_delayed_confirmation_uses_live_tape_not_ready_file(monkeypat
         "source_candle_open_utc": "2026-10-26T20:00:00+00:00",
         "fast_break_bar": "2026-10-26 20:45:00",
         "chart_view_tf": "30m",
-        "target_ladder": {"targets": targets, "weights": [40, 30, 30],
+        "target_ladder": {"targets": targets, "weights": [60, 20, 20],
                           "hit_index": 0},
         "confirmed_snapshot": {
             "entry": cand.planned_entry, "sl": cand.sl,
             "tp1": cand.tp1, "tp2": cand.tp2,
-            "targets": targets, "weights": [40, 30, 30],
+            "targets": targets, "weights": [60, 20, 20],
             "direction": "SHORT", "setup_code": "TLBREAK",
             "trigger_timeframe": "30m",
         },

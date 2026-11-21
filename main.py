@@ -2508,6 +2508,19 @@ def _r62_reset_stale(candidate) -> None:
         md["viva_state"] = "S2_BREAKOUT_CLOSED"
     if str(getattr(candidate, "status", "") or "").upper() == "CONFIRMED":
         candidate.status = "APPROACHING"
+    # The READY snapshot may have been frozen before the freshness verdict.
+    # Disarming only the root timestamp left two contradictory truths in the
+    # same durable payload: candidate.confirmed_at="" while the snapshot still
+    # claimed a confirmation (ZEC K323505).  Preserve the rejected clock as an
+    # audit note, then clear every active confirmation clock atomically.  Levels
+    # and geometry remain frozen; only a later fresh close may stamp a new time.
+    _snap = md.get("confirmed_snapshot")
+    if isinstance(_snap, dict) and _snap.get("confirmed_at"):
+        md.setdefault("stale_disarmed_confirmed_at", str(_snap.get("confirmed_at")))
+        _snap["confirmed_at"] = ""
+    if md.get("confirmed_at"):
+        md.setdefault("stale_disarmed_confirmed_at", str(md.get("confirmed_at")))
+        md["confirmed_at"] = ""
     candidate.confirmed_at = ""
     candidate.metadata = md
 
@@ -2854,6 +2867,61 @@ def _candidate_has_public_chain(candidate) -> bool:
     ))
 
 
+# Confirmation publication is a durable transaction, but a failed Telegram or
+# chart operation must not become a 10-second hot loop.  Keep the original
+# evidence frozen and retry with a bounded exponential schedule.  This is not a
+# terminal drop policy: due retries continue indefinitely (capped at 30 min)
+# until reconciliation/receipts complete the package.
+_CONFIRM_PUBLISH_BACKOFF_BASE_SECONDS = max(
+    30, int(os.getenv("CONFIRM_PUBLISH_BACKOFF_BASE_SECONDS", "60") or 60))
+_CONFIRM_PUBLISH_BACKOFF_MAX_SECONDS = max(
+    _CONFIRM_PUBLISH_BACKOFF_BASE_SECONDS,
+    int(os.getenv("CONFIRM_PUBLISH_BACKOFF_MAX_SECONDS", "1800") or 1800))
+
+
+def _publication_retry_due(candidate, now: Optional[datetime] = None) -> bool:
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    raw = str(md.get("publication_retry_after") or "").strip()
+    if not raw:
+        return True
+    try:
+        due = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=timezone.utc)
+        clock = now or datetime.now(timezone.utc)
+        if clock.tzinfo is None:
+            clock = clock.replace(tzinfo=timezone.utc)
+        return clock >= due.astimezone(timezone.utc)
+    except Exception:
+        # Malformed old metadata must not strand a genuine publication forever.
+        return True
+
+
+def _defer_confirmation_publication(candidate, error: str = "") -> int:
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    attempts = max(0, int(md.get("publication_retry_attempts") or 0)) + 1
+    exponent = min(20, attempts - 1)
+    delay = min(_CONFIRM_PUBLISH_BACKOFF_MAX_SECONDS,
+                _CONFIRM_PUBLISH_BACKOFF_BASE_SECONDS * (2 ** exponent))
+    now = datetime.now(timezone.utc)
+    md["publication_retry_attempts"] = attempts
+    md["publication_last_attempt_at"] = now.isoformat(timespec="seconds")
+    md["publication_retry_after"] = (now + timedelta(seconds=delay)).isoformat(
+        timespec="seconds")
+    if error:
+        md["publication_last_error"] = str(error)[:240]
+    candidate.metadata = md
+    return int(delay)
+
+
+def _clear_confirmation_publication_retry(candidate) -> None:
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    for key in ("publication_retry_attempts", "publication_last_attempt_at",
+                "publication_retry_after", "publication_last_error"):
+        md.pop(key, None)
+    candidate.metadata = md
+
+
 def _release_private_score10_hold(candidate) -> bool:
     """Attach public identity only after a private holder genuinely reaches 10."""
     if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
@@ -2931,6 +2999,25 @@ def monitor_candidates() -> Dict[str, int]:
             pass
         stats["cancelled"] += 1
     candidates = monitorable
+    if not candidates:
+        return stats
+
+    # A technically completed package owns immutable confirmation evidence.
+    # While its publication backoff is not due it needs neither candles nor a
+    # Telegram attempt; excluding it here is the key cost/log-storm guard.
+    due_candidates = []
+    for candidate in candidates:
+        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        waiting = bool(md.get("technical_confirmation_complete")
+                       and not md.get("confirmation_sent"))
+        if waiting and md.get("publication_terminal"):
+            stats["publish_terminal"] = int(stats.get("publish_terminal", 0)) + 1
+            continue
+        if waiting and not _publication_retry_due(candidate):
+            stats["publish_backoff"] = int(stats.get("publish_backoff", 0)) + 1
+            continue
+        due_candidates.append(candidate)
+    candidates = due_candidates
     if not candidates:
         return stats
 
@@ -3508,6 +3595,42 @@ def monitor_candidates() -> Dict[str, int]:
                     stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
                     update_candidate(candidate)
                     continue
+                # The executable plan is frozen at this point.  Judge reward
+                # from its actual Entry/Stop/TP3 prices—never stale rr scalars.
+                # New ladders are built to ≥2.5R; an older READY artifact below
+                # the law cannot be silently stretched after publication and is
+                # therefore closed as a non-executable setup.
+                try:
+                    from analysis.publication_policy import minimum_reward_decision
+                    _reward_decision = minimum_reward_decision(
+                        candidate, stage="confirmation")
+                except Exception as _reward_exc:
+                    _reward_decision = None
+                    print(f"REWARD_POLICY_ERROR | {candidate.signal_id} | {_reward_exc}")
+                if _reward_decision is None or not _reward_decision.allowed:
+                    _reason = (_reward_decision.reason if _reward_decision is not None
+                               else "REWARD_POLICY_ERROR")
+                    candidate.metadata["publication_reward_block_reason"] = _reason
+                    candidate.metadata["publication_reward_r"] = (
+                        _reward_decision.reward_r if _reward_decision is not None else None)
+                    candidate.metadata["publication_reward_min_r"] = (
+                        _reward_decision.minimum_r if _reward_decision is not None else 2.5)
+                    try:
+                        cancel_staged_confirmation(candidate.signal_id)
+                    except Exception as _cancel_reward_exc:
+                        print(f"REWARD_STAGE_CANCEL_ERROR | {candidate.signal_id} | "
+                              f"{_cancel_reward_exc}")
+                    _r62_reset_stale(candidate)
+                    candidate.status = "CANCELLED"
+                    send_candidate_cancelled(
+                        candidate,
+                        "پلن فریز‌شده حداقل نسبت سود به زیان ۲.۵ را ندارد؛ "
+                        "ورود صادر نشد.")
+                    stats["reward_floor_cancelled"] = int(
+                        stats.get("reward_floor_cancelled", 0)) + 1
+                    stats["cancelled"] += 1
+                    update_candidate(candidate)
+                    continue
                 was_staged = bool(candidate.metadata.get("persistence_staged"))
                 try:
                     # Ensure candidate is marked CONFIRMED before persistence
@@ -3543,6 +3666,7 @@ def monitor_candidates() -> Dict[str, int]:
                         candidate.status = "CONFIRMED"
                         candidate.metadata["confirmation_sent"] = True
                         candidate.metadata.pop("publication_pending", None)
+                        _clear_confirmation_publication_retry(candidate)
                         if candidate.metadata.pop("score10_window_hold", None):
                             candidate.metadata["score10_window_completed_at"] = \
                                 datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -3588,6 +3712,7 @@ def monitor_candidates() -> Dict[str, int]:
                             candidate.status = "CONFIRMED"
                             candidate.metadata["confirmation_sent"] = True
                             candidate.metadata.pop("publication_pending", None)
+                            _clear_confirmation_publication_retry(candidate)
                             if candidate.metadata.pop("score10_window_hold", None):
                                 candidate.metadata["score10_window_completed_at"] = \
                                     datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -3602,12 +3727,26 @@ def monitor_candidates() -> Dict[str, int]:
                     else:
                         candidate.status = "APPROACHING"
                         candidate.metadata["publication_pending"] = True
-                        stats["publish_retry"] = stats.get("publish_retry", 0) + 1
-                        print(
-                            f"CONFIRM_PUBLISH_FAILED | {candidate.symbol} | "
-                            f"{candidate.setup_code} | {candidate.signal_id} — retrying next cycle "
-                            "(R99q14: a failed post is retried, never silent)"
-                        )
+                        if candidate.metadata.get("publication_terminal"):
+                            _clear_confirmation_publication_retry(candidate)
+                            stats["publish_terminal"] = int(
+                                stats.get("publish_terminal", 0)) + 1
+                            print(
+                                f"CONFIRM_PUBLISH_TERMINAL | {candidate.symbol} | "
+                                f"{candidate.setup_code} | {candidate.signal_id} — "
+                                f"{candidate.metadata.get('publication_terminal_state')}: "
+                                f"{candidate.metadata.get('publication_terminal_reason')} "
+                                "(manual reconciliation required; no blind replay)"
+                            )
+                        else:
+                            delay = _defer_confirmation_publication(
+                                candidate, "confirmation package incomplete")
+                            stats["publish_retry"] = stats.get("publish_retry", 0) + 1
+                            print(
+                                f"CONFIRM_PUBLISH_FAILED | {candidate.symbol} | "
+                                f"{candidate.setup_code} | {candidate.signal_id} — "
+                                f"retry deferred {delay}s (durable, bounded backoff)"
+                            )
             _sid42 = str(candidate.signal_id)
             _payload42 = _candidate_persist_fingerprint(candidate)
             if _payload42 != _persisted_payload.get(_sid42, ""):
@@ -4233,6 +4372,24 @@ def main() -> None:
                           f"schema problems will be retried next cycle.")
                 else:
                     time.sleep(5 * _attempt)
+    # Crash reconciliation runs before any Telegram worker starts.  Complete
+    # chart+text receipts from the previous process are adopted atomically;
+    # partial/zero/UNCERTAIN outcomes are quarantined and never replayed.
+    try:
+        from database.publication_state import reconcile_orphaned_publications
+        _pub_reconcile = reconcile_orphaned_publications()
+        print(
+            "🔐 Publication boot reconciliation: "
+            f"examined={_pub_reconcile['examined']} "
+            f"adopted={_pub_reconcile['adopted']} "
+            f"quarantined={_pub_reconcile['quarantined']} "
+            f"partial={_pub_reconcile['partial']} "
+            f"zero={_pub_reconcile['zero']} "
+            f"uncertain={_pub_reconcile['uncertain']} "
+            f"raced={_pub_reconcile['raced']}"
+        )
+    except Exception as _pub_reconcile_exc:
+        print(f"⚠️ Publication boot reconciliation skipped: {_pub_reconcile_exc}")
     # R99p (Viva 10-15, the #18 silence): retire exempt-era chain-per-scan
     # duplicates (same zone+direction open dupes, keep newest) so fresh
     # scenarios flow again. Loud-but-never-fatal like every boot step.

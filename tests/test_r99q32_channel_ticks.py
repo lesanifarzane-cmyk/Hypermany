@@ -54,6 +54,14 @@ def test_stop_ticks_its_own_row():
     assert '<a href="https://t.me/c/1/109"><b>1,129.02</b></a>' in out
 
 
+def test_trailing_stop_replaces_the_old_stop_value():
+    out = M._tf_channel_apply_mark(
+        _card(), "trail_stop", "https://t.me/c/1/110", stop_price=1158.25)
+    assert "🔒 استاپ تریلینگ:" in out
+    assert '<a href="https://t.me/c/1/110"><b>1,158.25</b></a>' in out
+    assert "1,129.02" not in out
+
+
 def test_an_unknown_leg_is_a_no_op():
     assert M._tf_channel_apply_mark(_card(), "nonsense", "u") == _card()
     assert M._tf_channel_apply_mark(_card(), "final", "u") == _card()
@@ -69,7 +77,7 @@ def test_the_three_hit_paths_call_the_tick_engine():
     src = open("bot/messages_v7.py", encoding="utf-8").read()
     assert src.count("tf_channel_mark_hit(") >= 4      # def + tp + stop + final
     assert 'tf_channel_mark_hit(str(signal.get("public_code") or ""),\n                            stage, target, tp_mid' in src
-    assert 'tf_channel_mark_hit(str(event.get("public_code") or ""), "stop"' in src
+    assert '"trail_stop" if trailed else "stop"' in src
     assert 'tf_channel_mark_hit(str(event.get("public_code") or ""), "final"' in src
 
 

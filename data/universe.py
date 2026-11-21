@@ -42,16 +42,32 @@ TOKENIZED_NONCRYPTO_BASES = {
     "AAPL", "AMZN", "AMD", "AVGO", "BA", "COIN", "GOOG", "GOOGL", "HOOD", "INTC", "KORU", "META", "MSFT", "MSTR", "MU", "NFLX", "NVDA", "NVDAX", "PLTR", "QQQ", "SAMSUNG", "SKHYNIX", "SNDK", "SNXX", "SPCX", "SPY", "TSLA",
 }
 
-# The production scanner has a fixed 100-seat composition.  Venue turnover
-# chooses the 97 native-crypto seats; three explicit macro seats keep one
-# genuine gold, silver and oil contract without letting tokenized stocks/ETFs
-# displace crypto merely because Ourbit includes them in the same leaderboard.
+# The production scanner has a fixed 100-seat composition chosen by the owner:
+# 97 native-crypto contracts in official Ourbit Hot/Trending order, plus these
+# three exact macro contracts.  Gold aliases (XAUT/PAXG), alternate silver/oil
+# wrappers, equities, ETFs and RWA contracts are not substitutes and may not
+# create parallel positions for the same underlying market.
 OURBIT_CRYPTO_SEATS = 97
 OURBIT_MACRO_SEATS = {
-    "GOLD": ("XAUUSDT", "GOLDUSDT", "PAXGUSDT", "XAUTUSDT"),
-    "SILVER": ("SILVERUSDT", "XAGUSDT"),
-    "OIL": ("BRENTOILUSDT", "OILUSDT", "WTIUSDT", "XBRUSDT", "XTIUSDT"),
+    "GOLD": ("XAUUSDT",),
+    "SILVER": ("SILVERUSDT",),
+    "OIL": ("BRENTOILUSDT",),
 }
+# Aliases formerly accepted as fallback seats.  They remain valid venue
+# contracts, but they are not distinct portfolio underlyings and therefore may
+# not cross a READY/confirmation/publication boundary in this scanner.
+OURBIT_EXCLUDED_MACRO_ALIASES = {
+    "GOLDUSDT": "XAUUSDT", "PAXGUSDT": "XAUUSDT", "XAUTUSDT": "XAUUSDT",
+    "XAGUSDT": "SILVERUSDT",
+    "OILUSDT": "BRENTOILUSDT", "WTIUSDT": "BRENTOILUSDT",
+    "XBRUSDT": "BRENTOILUSDT", "XTIUSDT": "BRENTOILUSDT",
+}
+
+
+def excluded_macro_alias(symbol: str) -> str:
+    """Return the selected canonical contract for a forbidden macro alias."""
+    normalized = str(symbol or "").replace("_", "").upper()
+    return str(OURBIT_EXCLUDED_MACRO_ALIASES.get(normalized) or "")
 
 
 def _asset_class(instrument: Dict) -> str:
@@ -97,13 +113,21 @@ def _float(value, default=0.0) -> float:
 
 
 def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
-                             max_symbols: int = 100) -> List[Dict]:
-    """Return the deterministic ``97 crypto + gold + silver + oil`` seat list.
+                             max_symbols: int = 100,
+                             hot_rows: Optional[List[Dict]] = None) -> List[Dict]:
+    """Choose official Hot/Trending crypto first, then the three exact macros.
 
-    ``rows`` must already be in venue-liquidity order.  When a macro contract is
-    temporarily unavailable, its seat is filled by the next native crypto so
-    the scanner remains operational; it is never filled by a stock, ETF, forex
-    wrapper or stablecoin.  Each returned copy carries its composition role.
+    ``rows`` is the complete venue-turnover order; ``hot_rows`` is the official
+    ``hotContracts`` order.  Every eligible native-crypto Hot row keeps venue
+    order.  Because Ourbit exposes at most 100 raw Hot rows and that feed also
+    contains metals, energy, equities and ETFs, any shortfall below 97 is filled
+    deterministically from the native-crypto turnover list.  Turnover is thus a
+    continuity fallback, never a lane interleaved with the owner's chosen trend
+    report.
+
+    Taxonomy is applied *before* a row gets a seat.  A tokenized stock, ETF,
+    forex/RWA wrapper, stablecoin or alternate macro alias can never consume a
+    crypto seat or create a duplicate position on the same underlying market.
     """
     limit = max(0, int(max_symbols or 0))
     if not limit:
@@ -112,7 +136,7 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
                for key, value in (contract_details or {}).items()}
     normalized: List[Dict] = []
     by_symbol: Dict[str, Dict] = {}
-    for raw in rows or []:
+    for turnover_rank, raw in enumerate(rows or [], start=1):
         if not isinstance(raw, dict):
             continue
         symbol = str(raw.get("symbol") or "").replace("_", "").upper()
@@ -120,53 +144,106 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
             continue
         item = dict(raw)
         item["symbol"] = symbol
+        item["turnover_rank"] = int(item.get("ourbit_rank") or turnover_rank)
         by_symbol[symbol] = item
         normalized.append(item)
 
-    reserve_count = min(len(OURBIT_MACRO_SEATS), limit)
-    crypto_goal = min(OURBIT_CRYPTO_SEATS, max(0, limit - reserve_count))
-    crypto: List[Dict] = []
-    for item in normalized:
-        symbol = item["symbol"]
+    hot_normalized: List[Dict] = []
+    hot_by_symbol: Dict[str, Dict] = {}
+    for venue_rank, raw in enumerate(hot_rows or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        symbol = str(raw.get("symbol") or "").replace("_", "").upper()
+        if not symbol or symbol in hot_by_symbol:
+            continue
+        hot_rank = int(raw.get("trending_rank") or raw.get("hot_rank")
+                       or venue_rank)
+        # Ticker facts (turnover/spread/OI) remain authoritative; Hot contributes
+        # rank/flags and can refresh price/movement only when the ticker is absent.
+        item = dict(by_symbol.get(symbol) or {})
+        for key, value in dict(raw).items():
+            if key not in item or item.get(key) in (None, "", 0, 0.0):
+                item[key] = value
+        item.update({
+            "symbol": symbol,
+            "trending_rank": hot_rank,
+            "hot_rank": hot_rank,
+            "hot_is_new": bool(raw.get("is_new", raw.get("isNew", False))),
+            "hot_is_featured": bool(raw.get("is_hot", raw.get("isHot", False))),
+        })
+        hot_by_symbol[symbol] = item
+        hot_normalized.append(item)
+        if symbol in by_symbol:
+            by_symbol[symbol].update({
+                "trending_rank": hot_rank,
+                "hot_rank": hot_rank,
+                "hot_is_new": item["hot_is_new"],
+                "hot_is_featured": item["hot_is_featured"],
+            })
+
+    def _native_crypto(item: Dict) -> bool:
+        symbol = str(item.get("symbol") or "").upper()
         base = symbol.removesuffix("USDT").removesuffix("USDC")
         detail = details.get(symbol) or {
-            "symbol": symbol, "baseCoin": base,
-            "quoteCoin": "USDT",
+            "symbol": symbol, "baseCoin": base, "quoteCoin": "USDT",
         }
-        if (base in STABLECOINS or base in TOKENIZED_NONCRYPTO_BASES
-                or _asset_class(detail) != "CRYPTO"):
-            continue
-        selected = dict(item)
-        selected["universe_role"] = "CRYPTO"
-        crypto.append(selected)
+        return bool(
+            symbol and base not in STABLECOINS
+            and base not in TOKENIZED_NONCRYPTO_BASES
+            and _asset_class(detail) == "CRYPTO"
+        )
 
+    turnover_crypto = [dict(item) for item in normalized if _native_crypto(item)]
+    trending_crypto = [dict(item) for item in hot_normalized if _native_crypto(item)]
+
+    # Owner-selected priority: consume every eligible official Hot/Trending row
+    # first, in venue order.  Turnover only fills the unavoidable shortfall left
+    # by non-crypto rows inside Ourbit's capped 100-row Hot response.
+    crypto: List[Dict] = []
+    chosen_crypto = set()
+    for lane_name, lane in (("HOT", trending_crypto),
+                            ("TURNOVER_FALLBACK", turnover_crypto)):
+        for raw in lane:
+            item = dict(raw)
+            symbol = item["symbol"]
+            if symbol in chosen_crypto:
+                continue
+            if lane_name == "HOT" and symbol in by_symbol:
+                merged = dict(by_symbol[symbol])
+                merged.update({key: value for key, value in item.items()
+                               if key.startswith("hot_") or key == "trending_rank"})
+                item = merged
+            item["universe_role"] = "CRYPTO"
+            item["selection_lane"] = lane_name
+            item["selection_source"] = (
+                "OURBIT_HOT_TRENDING" if lane_name == "HOT"
+                else "OURBIT_TURNOVER_FALLBACK"
+            )
+            crypto.append(item)
+            chosen_crypto.add(symbol)
+
+    reserve_count = min(len(OURBIT_MACRO_SEATS), limit)
+    crypto_goal = min(OURBIT_CRYPTO_SEATS, max(0, limit - reserve_count))
     macros: List[Dict] = []
     used = set()
     for role, preferred in OURBIT_MACRO_SEATS.items():
         for symbol in preferred:
-            item = by_symbol.get(symbol)
+            item = by_symbol.get(symbol) or hot_by_symbol.get(symbol)
             if item is None or symbol in used:
                 continue
             selected = dict(item)
             selected["universe_role"] = role
+            selected["selection_source"] = "OURBIT_EXPLICIT_MACRO"
             macros.append(selected)
             used.add(symbol)
             break
         if len(macros) >= reserve_count:
             break
 
+    # Never replace an unavailable requested macro with XAUT/PAXG/XAG/WTI or
+    # an extra crypto seat.  A visibly short list is safer than silently
+    # violating the exact market selection and duplicating an underlying.
     out = crypto[:crypto_goal] + macros
-    # A venue maintenance window must not shrink the scanner. Fill only with
-    # additional native crypto, preserving the no-tokenized-assets contract.
-    if len(out) < limit:
-        chosen = {str(item.get("symbol") or "") for item in out}
-        for item in crypto[crypto_goal:]:
-            if item["symbol"] in chosen:
-                continue
-            out.append(item)
-            chosen.add(item["symbol"])
-            if len(out) >= limit:
-                break
     for seat, item in enumerate(out, start=1):
         item["universe_seat"] = seat
     return out[:limit]
@@ -181,15 +258,21 @@ def current_ourbit_composition(max_symbols: int = 100) -> Tuple[List[str], Dict[
     enforces the exact taxonomy/seat contract.  This helper performs no candle
     downloads and normally returns from the shared venue caches.
     """
-    from data.ourbit import (get_contract_details, get_ourbit_tickers,
-                            rank_ourbit_futures)
+    from data.ourbit import (get_contract_details, get_ourbit_hot_contracts,
+                            get_ourbit_tickers, rank_ourbit_futures)
 
     ticker_rows = list(get_ourbit_tickers() or [])
     details = dict(get_contract_details() or {})
+    try:
+        hot_rows = list(get_ourbit_hot_contracts(100) or [])
+    except Exception as exc:
+        print(f"⚠️ Ourbit Hot/Trending catalogue unavailable: {exc}")
+        hot_rows = []
     if not ticker_rows:
         raise RuntimeError("Ourbit ticker catalogue is unavailable")
     ranked = rank_ourbit_futures(ticker_rows, limit=max(300, len(ticker_rows)))
-    selected = compose_ourbit_priority(ranked, details, max_symbols=max_symbols)
+    selected = compose_ourbit_priority(
+        ranked, details, max_symbols=max_symbols, hot_rows=hot_rows)
     if not selected:
         raise RuntimeError("Ourbit production composition is empty")
     metrics: Dict[str, Dict] = {}
@@ -259,8 +342,9 @@ class DynamicUniverse:
         - metals (PAXG/XAUT …) injected from Ourbit/Bybit even if missing
           from crypto-only rankings.
         """
-        from data.ourbit import (get_contract_details, get_ourbit_tickers,
-                                ourbit_listed, rank_ourbit_futures)
+        from data.ourbit import (get_contract_details, get_ourbit_hot_contracts,
+                                get_ourbit_tickers, ourbit_listed,
+                                rank_ourbit_futures)
         from data.ranking import get_global_ranking, get_ranked_symbols
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -276,11 +360,16 @@ class DynamicUniverse:
         bybit_tickers = {str(t.get("symbol", "")): t for t in (get_tickers(use_cache=False) or [])}
         ourbit_rows = {}
         ourbit_details: Dict[str, Dict] = {}
+        ourbit_hot_rows: List[Dict] = []
         try:
             ourbit_rows = {row["symbol"]: row for row in (get_ourbit_tickers() or [])}
             ourbit_details = get_contract_details()
         except Exception as exc:
             print(f"⚠️ Ourbit market catalogue unavailable: {exc}")
+        try:
+            ourbit_hot_rows = list(get_ourbit_hot_contracts(100) or [])
+        except Exception as exc:
+            print(f"⚠️ Ourbit Hot/Trending catalogue unavailable: {exc}")
 
         def _bybit_row(symbol: str) -> Optional[Dict]:
             instrument = instruments.get(symbol)
@@ -361,13 +450,25 @@ class DynamicUniverse:
                 "relative_volume": 1.0,
                 "rank_source": rank_source,
                 "ourbit_rank": int(ourbit_rank or 0),
+                "turnover_rank": int(venue_row.get("turnover_rank") or
+                                     ourbit_rank or 0),
+                "trending_rank": int(venue_row.get("trending_rank") or
+                                     venue_row.get("hot_rank") or 0),
+                "hot_rank": int(venue_row.get("hot_rank") or
+                                venue_row.get("trending_rank") or 0),
+                "hot_is_new": bool(venue_row.get("hot_is_new")),
+                "hot_is_featured": bool(venue_row.get("hot_is_featured")),
+                "selection_lane": str(venue_row.get("selection_lane") or ""),
+                "selection_source": str(venue_row.get("selection_source") or ""),
                 "universe_role": str(venue_row.get("universe_role") or ""),
                 "universe_seat": int(venue_row.get("universe_seat") or 0),
                 # Persist provenance into every candidate/signal market_json so
-                # results can be audited by venue leaderboard vs fallback.
-                "eligibility_source": ("OURBIT_TOP100" if ourbit_rank else
-                                       "NATIVE_MARKETCAP" if venue_row.get("asset_class", "CRYPTO") == "CRYPTO"
-                                       else "ALLOWED_NONCRYPTO"),
+                # results can be audited by Hot/Trending vs turnover vs fallback.
+                "eligibility_source": (
+                    str(venue_row.get("selection_source") or "OURBIT_TURNOVER")
+                    if ourbit_rank else
+                    "NATIVE_MARKETCAP" if venue_row.get("asset_class", "CRYPTO") == "CRYPTO"
+                    else "ALLOWED_NONCRYPTO"),
                 "native_crypto": bool(venue_row.get("asset_class", "CRYPTO") == "CRYPTO" and base in crypto_whitelist),
             })
             seen.add(symbol)
@@ -380,7 +481,8 @@ class DynamicUniverse:
             list(ourbit_rows.values()), limit=max(300, len(ourbit_rows)))
         ourbit_priority = compose_ourbit_priority(
             _ranked_all, ourbit_details,
-            max_symbols=int(SETTINGS.watchlist_max_symbols or 100))
+            max_symbols=int(SETTINGS.watchlist_max_symbols or 100),
+            hot_rows=ourbit_hot_rows)
         for ob in ourbit_priority:
             symbol = str(ob.get("symbol") or "").upper()
             if not symbol:
@@ -399,11 +501,25 @@ class DynamicUniverse:
                 "open_interest": float(ob.get("open_interest") or 0),
                 "max_leverage": 20.0,
                 "asset_class": asset,
+                "turnover_rank": int(ob.get("turnover_rank") or
+                                     ob.get("ourbit_rank") or 0),
+                "trending_rank": int(ob.get("trending_rank") or
+                                     ob.get("hot_rank") or 0),
+                "hot_rank": int(ob.get("hot_rank") or
+                                ob.get("trending_rank") or 0),
+                "hot_is_new": bool(ob.get("hot_is_new")),
+                "hot_is_featured": bool(ob.get("hot_is_featured")),
+                "selection_lane": str(ob.get("selection_lane") or ""),
+                "selection_source": str(ob.get("selection_source") or
+                                        "OURBIT_TURNOVER"),
                 "universe_role": str(ob.get("universe_role") or "CRYPTO"),
                 "universe_seat": int(ob.get("universe_seat") or 0),
             }
-            _append(symbol, float(ob.get("turnover24h") or 0), venue_row,
-                    "OURBIT_FUTURES_24H", ourbit_rank=int(ob.get("ourbit_rank") or 0))
+            _append(
+                symbol, float(ob.get("turnover24h") or 0), venue_row,
+                str(ob.get("selection_source") or "OURBIT_FUTURES_24H"),
+                ourbit_rank=int(ob.get("ourbit_rank") or 0),
+            )
 
         # 2) Global ranking order (independent venue): fallback candidates only.
         for index, symbol in enumerate(ranked):
@@ -606,12 +722,17 @@ class DynamicUniverse:
             forex_count = sum(1 for row in selected if row["asset_class"] == "FOREX")
             tradfi_count = sum(1 for row in selected if row["asset_class"] != "CRYPTO")
             ourbit_count = sum(1 for row in selected if row["venue"] == "OURBIT")
+            trending_count = sum(1 for row in selected
+                                 if int(row.get("trending_rank") or 0) > 0)
+            hot_lane_count = sum(1 for row in selected
+                                 if row.get("selection_lane") == "HOT")
             role_counts = {role: sum(1 for row in selected
                                      if str(row.get("universe_role") or "") == role)
                            for role in ("CRYPTO", "GOLD", "SILVER", "OIL")}
             print(
                 f"📈 Dynamic watchlist: {len(symbols)} symbols by current-day liquidity "
                 f"({rv_count} relative-volume ≥ 1.5x • {forex_count} FX • {tradfi_count} TradFi • {ourbit_count} Ourbit • "
+                f"hot-members={trending_count}/hot-lane={hot_lane_count} • "
                 f"composition={role_counts['CRYPTO']}+{role_counts['GOLD']}+"
                 f"{role_counts['SILVER']}+{role_counts['OIL']})"
             )

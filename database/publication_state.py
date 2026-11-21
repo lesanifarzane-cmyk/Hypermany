@@ -169,6 +169,8 @@ def claim_publication(subject: Any, stage: str, role: str, destination: str,
             return _claim_from_row(row, "COMMITTED", sid)
         if state in {"SENDING", "UNCERTAIN"}:
             return _claim_from_row(row, "UNCERTAIN", sid)
+        if state == "QUARANTINED":
+            return _claim_from_row(row, "QUARANTINED", sid)
 
         reclaim = state == "RETRYABLE"
         if state == "RESERVED":
@@ -292,6 +294,83 @@ def mark_uncertain(claim: PublicationClaim, error: str = "", *,
     return _mark_failure(
         claim, "UNCERTAIN", error,
         photo_message_id=photo_message_id, text_message_id=text_message_id)
+
+
+def reconcile_orphaned_publications() -> dict:
+    """Resolve rows left by the previous process, without any Telegram replay.
+
+    This function is intentionally boot-only and must run before publication
+    workers start.  The only safe adoption is a ``SENDING`` row whose two
+    Telegram identities were already durably recorded.  Partial/zero receipts
+    and every ``UNCERTAIN`` row are moved to an explicit terminal quarantine;
+    they can be inspected manually but can never be lease-reclaimed or blindly
+    replayed.  Every transition uses compare-and-swap predicates in one DB
+    transaction, so a changed row is never adopted from stale evidence.
+    """
+    report = {
+        "examined": 0, "adopted": 0, "quarantined": 0,
+        "partial": 0, "zero": 0, "uncertain": 0, "raced": 0,
+    }
+    now = _now()
+    with _connection() as conn:
+        _ensure_table(conn)
+        rows = conn.execute(
+            """SELECT semantic_key,stage,role,destination,signal_id,state,
+                      photo_message_id,text_message_id,last_error,updated_at
+               FROM publication_state
+               WHERE state IN ('SENDING','UNCERTAIN')
+               ORDER BY created_at,semantic_key,stage,role,destination"""
+        ).fetchall()
+        report["examined"] = len(rows)
+        for row in rows:
+            key = str(_row_value(row, "semantic_key", 0) or "")
+            stage = str(_row_value(row, "stage", 1) or "")
+            role = str(_row_value(row, "role", 2) or "")
+            destination = str(_row_value(row, "destination", 3) or "")
+            state = str(_row_value(row, "state", 5) or "").upper()
+            photo = int(_row_value(row, "photo_message_id", 6) or 0)
+            text = int(_row_value(row, "text_message_id", 7) or 0)
+            previous_error = str(_row_value(row, "last_error", 8) or "")
+
+            if state == "SENDING" and photo > 0 and text > 0:
+                cursor = conn.execute(
+                    """UPDATE publication_state
+                       SET state='COMMITTED',owner_token='',updated_at=?,
+                           committed_at=?,last_error=''
+                       WHERE semantic_key=? AND stage=? AND role=? AND destination=?
+                         AND state='SENDING' AND photo_message_id=?
+                         AND text_message_id=?""",
+                    (now, now, key, stage, role, destination, photo, text),
+                )
+                if int(getattr(cursor, "rowcount", 0) or 0) == 1:
+                    report["adopted"] += 1
+                else:
+                    report["raced"] += 1
+                continue
+
+            if state == "UNCERTAIN":
+                reason = "boot reconciliation: uncertain external outcome"
+                report["uncertain"] += 1
+            elif photo > 0 or text > 0:
+                reason = "boot reconciliation: partial Telegram receipt"
+                report["partial"] += 1
+            else:
+                reason = "boot reconciliation: no Telegram receipts"
+                report["zero"] += 1
+            if previous_error:
+                reason = (previous_error[:700] + " | " + reason)[:1000]
+            cursor = conn.execute(
+                """UPDATE publication_state
+                   SET state='QUARANTINED',owner_token='',last_error=?,updated_at=?
+                   WHERE semantic_key=? AND stage=? AND role=? AND destination=?
+                     AND state=? AND photo_message_id=? AND text_message_id=?""",
+                (reason, now, key, stage, role, destination, state, photo, text),
+            )
+            if int(getattr(cursor, "rowcount", 0) or 0) == 1:
+                report["quarantined"] += 1
+            else:
+                report["raced"] += 1
+    return report
 
 
 def clear_for_tests() -> None:

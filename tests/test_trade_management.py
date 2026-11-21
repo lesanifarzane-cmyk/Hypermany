@@ -1,3 +1,5 @@
+import pytest
+
 from analysis.trade_management import (
     build_ladder,
     advance_ladder,
@@ -141,9 +143,10 @@ def test_band_trailing_ignores_legacy_v1_ladders():
     assert not step["events"]
 
 
-def test_band_floor_ratios_adapt_to_band_width():
-    # Round 14 (his verbatim: «لطفا ارتباطی بین تی پی و استاپ نذار»): k is
-    # measured in LADDER STEPS — a pure price distance — never in R.
+def test_band_floor_ratios_adapt_to_band_width_and_2_5r_floor():
+    # The protection interpolation is still measured in equal ladder steps.
+    # The owner superseded the old stop-independent path on 2026-11-21: TP3 is
+    # now at least 2.5 times the structural stop distance.
     p = build_ladder(100, 98, "LONG", {"tick_size": 0.01}, 110, trigger_tf="1d")
     assert [round(k, 3) for k in p["band_ks"]] == [0.35] * 2   # uniform 1-step bands
     assert abs(p["band_floors"][0] - (100.0 + 0.35 * 10.0 / 3.0)) < 1e-9
@@ -152,11 +155,12 @@ def test_band_floor_ratios_adapt_to_band_width():
     r = build_ladder(100, 98, "LONG", {"tick_size": 0.01}, 110, trigger_tf="1h")
     assert r["target_capped"] is True and abs(r["final_target"] - 105) < 1e-9
     assert [round(k, 3) for k in r["band_ks"]] == [0.35] * 2
-    # PROOF of decoupling: move the stop 1.0 and NOTHING in the TP path changes
+    # A wider structural stop raises the path to 2.5R and overrides the old
+    # 5% target ceiling rather than manufacturing a tighter invalidation.
     r2 = build_ladder(100, 97, "LONG", {"tick_size": 0.01}, 110, trigger_tf="1h")
-    assert r2["targets"] == r["targets"]
-    assert r2["band_floors"] == r["band_floors"]
-    assert r2["target_pct"] == r["target_pct"]
+    assert r2["target_cap_overridden_for_min_r"] is True
+    assert r2["final_reward_r"] == pytest.approx(2.5)
+    assert r2["targets"] == pytest.approx([102.5, 105.0, 107.5])
 
 
 def test_tf_target_ceiling_clamps_far_structural_targets():
@@ -172,10 +176,12 @@ def test_tf_target_ceiling_clamps_far_structural_targets():
     assert abs(_px - 1.31195) < 1e-6
     ladder = build_ladder(1.381, 1.462, "SHORT", {"tick_size": 0.0001}, 1.119,
                           trigger_tf="15m")
-    assert ladder["target_capped"] is True
+    assert ladder["target_capped"] is False
+    assert ladder["target_cap_overridden_for_min_r"] is True
     assert ladder["raw_final_target"] == 1.119
-    assert abs(ladder["targets"][0] - (1.381 - 0.05 * 1.381 / 3.0)) < 1e-4   # TP1 = ⅓ of the 5% path
-    assert abs(ladder["targets"][-1] - 1.31195) < 1e-4   # TP3 = 5% ceiling
+    assert ladder["final_reward_r"] == pytest.approx(2.5)
+    assert abs(ladder["targets"][0] - (1.381 - (1.462 - 1.381) * 2.5 / 3.0)) < 1e-4
+    assert abs(ladder["targets"][-1] - (1.381 - (1.462 - 1.381) * 2.5)) < 1e-4
     # a target already inside the ceiling is untouched
     _px2, capped2, _ = cap_final_target(1.381, 1.34, "SHORT", "15m")
     assert not capped2 and _px2 == 1.34

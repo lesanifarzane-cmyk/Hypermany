@@ -1550,7 +1550,12 @@ def sanity_reject(candidate) -> Optional[str]:
             _stop_ceiling14 = float(_scp14(tf))
         except Exception:
             _stop_ceiling14 = 1.25
-        if abs(entry - sl) / entry * 100.0 > _stop_ceiling14 * 1.02:
+        _local_base_owned = bool(
+            isinstance(getattr(candidate, "metadata", None), dict)
+            and ((candidate.metadata.get("local_base_stop") or {}).get("valid"))
+        )
+        if (not _local_base_owned
+                and abs(entry - sl) / entry * 100.0 > _stop_ceiling14 * 1.02):
             return "STOP_HORIZON"
         # 2% tolerance: rounding in the ladder must not kill a legitimate path.
         if abs(tp2 - entry) / entry * 100.0 > cap * 1.02:
@@ -1618,6 +1623,21 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
     # ── the single net every lane must pass (see sanity_reject above).
     kept: List[SignalCandidate] = []
     for cand in candidates:
+        # ── 2026-11-21 canonical stop law: before any legacy clamp or sanity
+        # check, anchor the mutable plan strictly behind the newest causal local
+        # base on its trigger frame.  Percentage ceilings may not move a stop
+        # inside real structure; monetary exposure belongs to position sizing.
+        try:
+            from analysis.execution_integrity_r29 import apply_local_base_stop as _lb_stop
+            _tf_lb = str(getattr(cand, "trigger_timeframe", "") or "15m").lower()
+            try:
+                _frame_lb = bundle.get(_tf_lb)
+            except Exception:
+                _frame_lb = None
+            if _frame_lb is not None and len(_frame_lb):
+                _lb_stop(cand, _frame_lb, source_tf=_tf_lb)
+        except Exception:
+            pass
         # ── Round-14b guard: a stop that ended up on the wrong side of its own
         # entry — or closer to it than one standard buffer — is re-anchored on
         # the trigger frame's fatal-side structure before anything else runs,
@@ -1657,14 +1677,18 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
         # farther than 1.25% of price is CUT there — never a dropped scenario.
         try:
             from analysis.trade_management import clamp_stop_price as _clamp_f
-            _new_sl, _was_clamped = _clamp_f(getattr(cand, "planned_entry", 0) or 0,
-                                             getattr(cand, "direction", ""), getattr(cand, "sl", 0) or 0,
-                                             str(getattr(cand, "trigger_timeframe", "") or ""))
-            if _was_clamped:
-                cand.sl = float(_new_sl)
-                _md_f = getattr(cand, "metadata", None)
-                if isinstance(_md_f, dict):
-                    _md_f["stop_clamped"] = True
+            _md_f = getattr(cand, "metadata", None)
+            _has_local_base = bool(isinstance(_md_f, dict)
+                                   and (_md_f.get("local_base_stop") or {}).get("valid"))
+            if not _has_local_base:
+                _new_sl, _was_clamped = _clamp_f(
+                    getattr(cand, "planned_entry", 0) or 0,
+                    getattr(cand, "direction", ""), getattr(cand, "sl", 0) or 0,
+                    str(getattr(cand, "trigger_timeframe", "") or ""))
+                if _was_clamped:
+                    cand.sl = float(_new_sl)
+                    if isinstance(_md_f, dict):
+                        _md_f["stop_clamped"] = True
         except Exception:
             pass
         # ── a WATCH-stage candidate (the two-pivot TLBREAK preview) legitimately

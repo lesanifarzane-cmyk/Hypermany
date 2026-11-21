@@ -657,11 +657,29 @@ def recent_geometry_duplicate(symbol: str, direction: str, entry, sl, tp1,
 
 
 def save_confirmed_signal(candidate: SignalCandidate) -> bool:
+    # Canonical-market boundary: aliases of the three selected macro contracts
+    # are never independent positions.  Discovery normally cannot see them, but
+    # this second defense also blocks pre-deploy READY rows and direct/manual
+    # confirmation paths without touching any setup detector.
+    from data.universe import excluded_macro_alias
+    canonical_symbol = excluded_macro_alias(candidate.symbol)
+    if canonical_symbol:
+        raise ValueError(
+            f"Excluded macro alias {candidate.symbol}; selected contract is "
+            f"{canonical_symbol}"
+        )
     # One plan must feed the immutable snapshot, SQL scalars and target_state.
     # Do this before any eligibility/duplicate checks so those checks inspect
     # the exact stop/entry/TP geometry that will be persisted and published.
     from analysis.quality_engine import canonicalize_confirmation_plan
     canonical_ladder = canonicalize_confirmation_plan(candidate)
+    from analysis.publication_policy import minimum_reward_decision
+    reward_decision = minimum_reward_decision(candidate, stage="confirmation")
+    if not reward_decision.allowed:
+        raise ValueError(
+            f"Confirmation reward policy failed: {reward_decision.reason} "
+            f"({reward_decision.reward_r!r}R < {reward_decision.minimum_r:g}R)"
+        )
     if candidate.status != "CONFIRMED" or not candidate.confirmed_at:
         raise ValueError("Only a CONFIRMED candidate can be persisted")
     if candidate.score < SETTINGS.execution_min_score or not candidate.execution_ready:

@@ -170,9 +170,14 @@ def test_stale_reset_disarms_the_old_bar():
     import main
     c = make_candidate()
     c.status = "CONFIRMED"
+    c.confirmed_at = "2026-09-30T13:15:00+00:00"
     c.metadata.update({"technical_confirmation_complete": True, "tl_fast_break": True,
                        "fast_break_bar": "2026-09-30 13:00:00", "viva_state": "S6_CONFIRMED",
-                       "confirmation_sent": True})
+                       "confirmation_sent": True,
+                       "confirmed_snapshot": {
+                           "entry": 100.0, "sl": 98.0,
+                           "confirmed_at": "2026-09-30T13:15:00+00:00",
+                       }})
     main._r62_reset_stale(c)
     md = c.metadata
     assert md["stale_after_bar"] == "2026-09-30 13:00:00"
@@ -180,6 +185,9 @@ def test_stale_reset_disarms_the_old_bar():
     assert not md.get("fast_break_bar")
     assert md["viva_state"] == "S2_BREAKOUT_CLOSED"
     assert c.status == "APPROACHING"
+    assert c.confirmed_at == ""
+    assert md["confirmed_snapshot"]["confirmed_at"] == ""
+    assert md["stale_disarmed_confirmed_at"] == "2026-09-30T13:15:00+00:00"
     # a chain that has NEVER published keeps its armed verdict untouched
     c2 = make_candidate()
     c2.status = "APPROACHING"

@@ -226,7 +226,7 @@ def test_family_block_template_everywhere():
     from test_v7 import make_candidate
     cap = _approaching_caption(make_candidate(), 99.7, 0.31)
     assert cap.count(VIVA_SEP) >= 4                      # blocks separated
-    for needle in ("🏷 <b>VIVA ✦", "<b>هشدار نهایی | آماده‌سازی ورود</b>",
+    for needle in ("🏷 <b>VIVA ✦", "<b>مرحله A | رصد نزدیک‌شدن به ناحیه</b>",
                    "🪙 <b>BTCUSDT</b>", "🔎 در آستانه تأیید",
                    "📍 ناحیه:", "🎯 جهت محتمل پس از تأیید معتبر:",
                    "📏 فاصلهٔ زنده تا ناحیه: 0.31 ATR", "⚖️", "🌀",
@@ -333,10 +333,10 @@ def test_setup_chain_final_doctrine(monkeypatch):
         assert M.send_setup_update(cand, None, note_fa="ادامه") is False
         assert M.send_setup_update(cand, None, note_fa="توهمی") is False
 
-        # final alert: a NEW message replying to the LAST update (any number)
+        # Stage A is a NEW immutable watch message replying to the latest update.
         assert M.send_approaching(cand, 99.7, 0.31) is True
-        fin = [x for x in posts if "⚡<b>هشدار نهایی" in x[1]][0]
-        assert fin[3] == up1[0]                           # «ریپلای به آخرین آپدیت با هر شماره‌ای»
+        fin = [x for x in posts if "مرحله A | رصد نزدیک‌شدن" in x[1]][0]
+        assert fin[3] == up1[0]                           # newest pre-confirmation receipt
         assert not edits_t and not edits_c                # nothing was overwritten
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
         assert chain.get("approach") == fin[0]
@@ -1212,7 +1212,7 @@ def test_link_chain_laws_2026_09_14():
     assert 'chain.get("slot")' in ap and "reply_to=parent" in ap
     cf = src.split("def send_confirmed", 1)[1].split("def send_candidate_cancelled", 1)[0]
     assert "edit_chart_message" not in cf                 # Confirmed never overwrites
-    assert 'chain.get("approach")' in cf                  # it quotes the final alert
+    assert "_latest_preconfirmation_anchor" in cf        # newest Stage A/B receipt
     # 5) main ↔ win-rate two-way links + stop receipts mirrored.
     assert "def attach_results_link" in src and "def send_stop_event_to_results" in src
     mn = _io.open("main.py", encoding="utf-8").read()

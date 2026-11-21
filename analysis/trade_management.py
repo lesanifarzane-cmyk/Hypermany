@@ -16,8 +16,12 @@ DEFAULT_WEIGHTS = EXIT_WEIGHTS
 # Compatibility only for historical two-target rows whose final field
 # represented the combined TP2+TP3 remainder. New ladders never use it.
 FALLBACK_WEIGHTS_2 = (60.0, 40.0)
-TP1_FLOOR_R = 1.0            # RETIRED 09-19/20 (Viva: TP1 و استاپ هم‌اندازه نیستند); kept for legacy state readers
-STRUCTURAL_TP1_SHARE = 0.40  # detector TP1 = 40% of the entry→final path
+TP1_FLOOR_R = 1.0            # RETIRED; kept only for legacy state readers
+# 2026-11-21 owner ruling: the structural stop defines one unit of risk and
+# TP3 must be at least 2.5 of those units away.  The full path is then divided
+# into three equal PRICE segments (TP1≈0.833R, TP2≈1.667R, TP3≥2.5R).
+MIN_FINAL_REWARD_R = 2.5
+STRUCTURAL_TP1_SHARE = 0.40  # legacy detector hint; canonical ladder uses thirds
 # Viva 09-19 (his delegation: «اندازه فرمول باید انعطاف داشته باشد — تو بگو»):
 # protection-floor ratios adapt to the WIDTH of each band in R — a wider band
 # carries more give-back risk, so it protects a larger share of it. Clipped
@@ -242,13 +246,35 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
                          market: str = "") -> tuple:
     """Single initial-stop policy used by engines, snapshots and publishers.
 
-    Returns ``(stop, clamped, cap_pct, regime)``.  The newer PIN corridor is a
-    structural regime of its own and is intentionally not cut by the legacy
-    per-timeframe ceiling.  Spot has its independent 10% ceiling.  Every other
-    futures plan uses :func:`clamp_stop_price` and the canonical TF table.
+    Returns ``(stop, changed, cap_pct, regime)``. Latest LocalBase and the PIN
+    corridor are structural regimes and are never cut by legacy percentage
+    ceilings. Spot keeps its 10% compatibility ceiling only when no LocalBase
+    packet exists; other legacy futures plans use :func:`clamp_stop_price`.
     """
     md = metadata if isinstance(metadata, dict) else {}
     market_name = str(md.get("market") or market or "").upper()
+    # Latest LocalBase is the canonical invalidation.  A legacy percentage cap
+    # would pull a wide stop *inside* the structure and turn normal noise into
+    # a false invalidation; preserve the base and size the position instead.
+    local = md.get("local_base_stop") if isinstance(md.get("local_base_stop"), dict) else {}
+    if local.get("valid"):
+        try:
+            local_stop = float(local.get("stop") or stop or 0.0)
+            boundary = float(local.get("boundary") or 0.0)
+            d = str(direction or "").upper()
+            side_ok = ((d == "LONG" and 0 < local_stop < float(entry)
+                        and (boundary <= 0 or local_stop < boundary < float(entry)))
+                       or (d == "SHORT" and local_stop > float(entry)
+                           and (boundary <= 0 or local_stop > boundary > float(entry))))
+            if side_ok:
+                cap = (10.0 if market_name == "SPOT" else stop_ceiling_pct(trigger_tf))
+                if initial_stop_distance_pct(entry, local_stop) > cap + 1e-9:
+                    md["stop_cap_overridden_for_local_base"] = True
+                    md["legacy_stop_cap_pct"] = float(cap)
+                return local_stop, abs(local_stop - float(stop or 0.0)) > 1e-12, \
+                    float(cap), "LATEST_LOCAL_BASE"
+        except Exception:
+            pass
     if md.get("stop_corridor"):
         return float(stop or 0.0), False, 0.0, "PIN_CORRIDOR"
     if market_name == "SPOT":
@@ -286,14 +312,24 @@ def apply_initial_stop_policy(candidate):
         )
         if changed:
             candidate.sl = value
-            md["stop_clamped"] = f"{cap:.2f}%"
             md["stop_policy"] = regime
-            md["stop_clamped_fa"] = (
-                f"استاپ ساختاری {abs(old - entry) / entry * 100.0:.2f}٪ از ورود فاصله داشت؛ "
-                f"طبق سقف تایم {str(getattr(candidate, 'trigger_timeframe', '')).upper()} "
-                f"روی {cap:.2f}٪ بریده شد (سناریو حذف نمی‌شود).") if entry > 0 else ""
+            if regime == "LATEST_LOCAL_BASE":
+                md.pop("stop_clamped", None)
+                md.pop("stop_clamped_fa", None)
+                md.pop("stop_clamp_note", None)
+                md["stop_restored_from_local_base"] = True
+            else:
+                md["stop_clamped"] = f"{cap:.2f}%"
+                md["stop_clamped_fa"] = (
+                    f"استاپ ساختاری {abs(old - entry) / entry * 100.0:.2f}٪ از ورود فاصله داشت؛ "
+                    f"طبق سقف تایم {str(getattr(candidate, 'trigger_timeframe', '')).upper()} "
+                    f"روی {cap:.2f}٪ بریده شد (سناریو حذف نمی‌شود).") if entry > 0 else ""
         else:
             md.setdefault("stop_policy", regime)
+            if regime == "LATEST_LOCAL_BASE":
+                md.pop("stop_clamped", None)
+                md.pop("stop_clamped_fa", None)
+                md.pop("stop_clamp_note", None)
         candidate.metadata = md
     except Exception:
         pass
@@ -511,19 +547,37 @@ def venue_tick(price: float, market: Optional[Dict] = None) -> float:
     return 0.1 if p >= 10_000 else (0.01 if p >= 10 else (0.0001 if p >= 1 else (0.00001 if p >= .1 else .000001)))
 
 
+def ladder_final_reward_r(ladder: Optional[Dict], *, entry: float = 0.0,
+                          stop: float = 0.0) -> float:
+    """Compute final reward/risk from prices, never legacy scalar RR fields."""
+    try:
+        state = ladder if isinstance(ladder, dict) else {}
+        e = float(entry or state.get("entry") or 0.0)
+        s = float(stop or state.get("original_sl") or state.get("initial_sl") or 0.0)
+        targets = [float(value) for value in (state.get("targets") or [])]
+        risk = abs(e - s)
+        if e <= 0 or s <= 0 or risk <= 0 or not targets:
+            return 0.0
+        return float(abs(targets[-1] - e) / risk)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
 def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict] = None,
                  final_target: Optional[float] = None, structural_tp1: Optional[float] = None,
                  fee_pct: float = 0.0, trigger_tf: str = "",
                  wall_level: Optional[float] = None,
                  ltf_df=None, ltf_cap_pct: float = 0.0,
                  trail_mode: str = "INIT_DIST_V2") -> Dict:
-    """Three-pill exit ladder.
+    """Three-pill exit ladder with a hard 2.5R final-reward floor.
 
-    The path entry→final is split into THREE equal price segments and exits
-    60/20/20 land on TP1..TP3; the ladder stops there. TP1 distance keeps
-    the structural/LTF snap rules; after TP1 the stop moves to NET breakeven
-    (entry plus the round-trip fee/slippage allowance — professional point 5),
-    after each later target to just beyond the previous target (5 ticks).
+    Risk is the immutable distance from Entry to the structural stop.  Market
+    structure/timeframe doctrine may propose a farther path, but never a
+    shorter one than ``2.5 × risk``.  Entry→final is split into THREE equal
+    price segments and exits 60/20/20 land on TP1..TP3; the ladder stops there.
+    After TP1 the stop moves to NET breakeven (entry plus the round-trip
+    fee/slippage allowance — professional point 5), after each later target to
+    just beyond the previous target (5 ticks).
       • Between targets a formula-based protection floor trails the stop
         (band_trailing) — adaptive ratios, ratchet-only, never loosens.
       • The position closes when the exit weight is exhausted (TP3) or the
@@ -571,14 +625,26 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
                                direction=direction, wall_level=float(wall_level or 0.0))
     if _path <= 0:
         _path = abs(final_price - entry)
-    # hard TF ceiling on the path
+    # The timeframe ceiling still bounds the *structural proposal*, but it may
+    # not make a trade violate the owner's risk contract.  If the structural
+    # stop needs more room, the 2.5R floor wins; position sizing—not a fake
+    # tighter stop—controls monetary risk.  This is auditable in the returned
+    # ``target_cap_overridden_for_min_r`` field.
     _limit = abs(entry) * target_distance_cap_pct(_cap_tf) / 100.0
     if _limit > 0 and _path > _limit:
         _path = _limit
+    _structural_path = float(_path)
+    _minimum_path = float(risk * MIN_FINAL_REWARD_R)
+    _minimum_reward_applied = _path + 1e-12 < _minimum_path
+    if _minimum_reward_applied:
+        _path = _minimum_path
+    _target_cap_overridden = bool(_limit > 0 and _path > _limit + 1e-12)
     final_price = entry + sign * _path
+    if final_price <= 0:
+        raise ValueError("2.5R final target is not a positive price")
     dist = abs(final_price - entry)
-    # r40 (Viva 09-26): THREE equal parts — TP4/TP5 are removed from the
-    # ladder; the third pill IS the final target.
+    # Owner ruling 2026-11-21: the full ≥2.5R path is divided into THREE
+    # exactly equal price parts — TP4/TP5 do not exist.
     step = _path / 3.0
     tp1 = entry + sign * step
     # a structural first level may SNAP the first pill, but only when it is
@@ -632,6 +698,9 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
     if dist <= 1e-12:
         targets = [final_price]
         weights = [100.0]
+    # The canonical first target is the first equal third.  Older structural/LTF
+    # hints remain in audit metadata but may not bend the owner-selected thirds.
+    tp1 = float(targets[0])
     # after TP1 stop moves to net BE; afterwards just beyond the prior TP
     trail_stops = [entry + sign * be_gap]
     trail_stops += [targets[n] + sign * tick_gap for n in range(len(targets) - 1)]
@@ -653,7 +722,8 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
         # (targets[i] − prev_lvl) already carries the direction sign.
         band_floors.append(prev_lvl + k * (targets[i] - prev_lvl))
     return {
-        "version": 2,
+        "version": 3,
+        "plan_schema": "CANONICAL_3X_60_20_20_MIN_2_5R_V2",
         "direction": str(direction).upper(),
         "entry": entry,
         "original_sl": sl,
@@ -687,7 +757,12 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
         # «مدیریت ویوا» §4 audit trail: how far the raw structural target was
         # and whether the TF ceiling clamped it
         "cap_pct": float(_cap_pct),
-        "target_capped": bool(_was_capped),
+        "target_capped": bool(_was_capped and not _target_cap_overridden),
+        "target_cap_overridden_for_min_r": _target_cap_overridden,
+        "minimum_final_reward_r": float(MIN_FINAL_REWARD_R),
+        "minimum_reward_applied": bool(_minimum_reward_applied),
+        "structural_path_distance": float(_structural_path),
+        "final_reward_r": float(_path / risk),
         "raw_final_target": float(proposed_final or 0.0),
         "trigger_tf": str(_cap_tf),
         # round-9 ladder audit: uniform spacing proof (no TP1→TP2 balloon)
@@ -695,7 +770,7 @@ def build_ladder(entry: float, sl: float, direction: str, market: Optional[Dict]
         "path_distance": float(_path),
         "path_pct": float(_path / abs(entry) * 100.0),
         "tp_gap": float(_space),
-        "tp1_source": "STRUCTURE_SNAP" if _struct_tp1 and abs(tp1 - _struct_tp1) < 1e-12 else "FIVE_PART_SPLIT",
+        "tp1_source": "RISK_PATH_EQUAL_THIRDS",
     }
 
 

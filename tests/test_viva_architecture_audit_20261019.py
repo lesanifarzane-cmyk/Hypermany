@@ -307,8 +307,12 @@ def test_prebreak_requires_canonical_positive_atr_and_does_not_invent_one():
 def test_setup_capacity_is_scoped_per_setup():
     from analysis.tiered_scan import count_open_by_setup, concurrent_ok_for_setup
 
-    rows = [SimpleNamespace(setup_code="ALBROX") for _ in range(2)]
-    rows += [SimpleNamespace(setup_code="TLBREAK") for _ in range(3)]
+    rows = [SimpleNamespace(setup_code="ALBROX", status="EDUCATIONAL")
+            for _ in range(2)]
+    rows += [SimpleNamespace(setup_code="TLBREAK", status="APPROACHING")
+             for _ in range(3)]
+    rows += [SimpleNamespace(setup_code="ALBROX", status="QUALITY_HOLD")
+             for _ in range(40)]
     counts = count_open_by_setup(rows)
     assert counts == {"ALBROX": 2, "TLBREAK": 3}
     assert concurrent_ok_for_setup("PINVAL", counts) is True

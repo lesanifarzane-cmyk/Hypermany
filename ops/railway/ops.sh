@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# R62-ARENA Railway read/backup ops — access | usage | backup
+# R62-ARENA Railway ops — access | usage | backup | runtime-audit | stop-sandbox
 # Deploys are intentionally excluded; use the release-only guarded workflow.
+# stop-sandbox removes only the deployment whose authenticated inventory maps
+# to the exact service name mon.setup-sandbox; production is identity-guarded.
 # Runs in GitHub Actions (.github/workflows/railway-ops.yml) or locally:
 #   export RAILWAY_TOKEN=<project token>   # never commit it
 #   bash ops/railway/ops.sh access
@@ -60,7 +62,12 @@ keys = [
  "VIVA_SETUP_WEEKLY_LICENCE", "MAX_SIGNALS_PER_SYMBOL_TRIGGER",
  "VIVA_MAX_CONCURRENT_POSITIONS", "VIVA_PREBREAK_ENABLED",
  "VIVA_PREBREAK_EVERY_MIN", "VIVA_PREBREAK_MAX_PER_CYCLE",
- "VIVA_PREBREAK_DAILY_CAP"
+ "VIVA_PREBREAK_DAILY_CAP", "VIVA_SCORE10_WINDOW_ENABLED",
+ "VIVA_SCORE10_WINDOW_TZ", "VIVA_SCORE10_WINDOW_START_HOUR",
+ "VIVA_SCORE10_WINDOW_END_HOUR", "DATA_PROVIDER", "OURBIT_BASE_URL",
+ "OURBIT_MIN_REQUEST_INTERVAL", "OURBIT_TIMEOUT_SECONDS",
+ "OUTBOX_RETRY_BASE_SECONDS", "OUTBOX_RETRY_MAX_SECONDS",
+ "OUTBOX_RETRY_MAX_ATTEMPTS"
 ]
 print("== SAFE RUNTIME CONTROL VALUES: mon.setup/production")
 for k in keys:
@@ -68,6 +75,44 @@ for k in keys:
 PY
       rm -f "$tmp"
     done
+    ;;
+  stop-sandbox)
+    # Destructive but reversible: remove the active sandbox deployment while
+    # retaining the service/config for a later explicit redeploy.  Never accept
+    # a caller-supplied service name or ID at this boundary.
+    : "${RAILWAY_STOP_CONFIRM:?RAILWAY_STOP_CONFIRM is required}"
+    [ "$RAILWAY_STOP_CONFIRM" = "STOP-MON-SETUP-SANDBOX" ] || {
+      echo "refusing stop: confirmation must be STOP-MON-SETUP-SANDBOX"; exit 2;
+    }
+    # Resolve the SANDBOX environment explicitly.  The default inspector target
+    # is production; reusing that ID here previously made the command point at
+    # the wrong environment even though the service-name guard looked correct.
+    inventory="$(python3 "$HERE/rw_api.py" access sandbox)"
+    sandbox_id="$(sed -n 's/^- mon\.setup-sandbox  id=\([^ ]*\).*/\1/p' <<<"$inventory")"
+    production_id="$(sed -n 's/^- mon\.setup  id=\([^ ]*\).*/\1/p' <<<"$inventory")"
+    environment_id="$(sed -n 's/^environment_id=//p' <<<"$inventory" | head -1)"
+    environment_name="$(sed -n 's/^environment_name=//p' <<<"$inventory" | head -1)"
+    sandbox_deployment_id="$(sed -n '/^- mon\.setup-sandbox  id=/{n;s/.*deployment_id=//p;q;}' <<<"$inventory")"
+    [ "$(grep -c '^- mon\.setup-sandbox  id=' <<<"$inventory")" -eq 1 ] || {
+      echo "refusing stop: exact sandbox service did not resolve uniquely"; exit 3;
+    }
+    [ "$(grep -c '^- mon\.setup  id=' <<<"$inventory")" -eq 1 ] || {
+      echo "refusing stop: production identity did not resolve uniquely"; exit 3;
+    }
+    [ -n "$sandbox_id" ] && [ -n "$production_id" ] \
+      && [ -n "$environment_id" ] && [ "$environment_name" = "sandbox" ] \
+      && [ "$sandbox_id" != "$production_id" ] || {
+      echo "refusing stop: service/environment identity guard failed"; exit 3;
+    }
+    echo "validated target: mon.setup-sandbox id=$sandbox_id environment=$environment_name/$environment_id"
+    echo "protected production: mon.setup id=$production_id"
+    if [ -z "$sandbox_deployment_id" ] || [ "$sandbox_deployment_id" = "None" ]; then
+      echo "sandbox already has no deployment; nothing to stop"
+      exit 0
+    fi
+    echo "validated sandbox deployment: $sandbox_deployment_id"
+    railway down --service "$sandbox_id" --environment "$environment_id" --yes
+    echo "sandbox deployment removed; mon.setup production was not targeted"
     ;;
   backup)
     : "${BACKUP_PASSPHRASE:?BACKUP_PASSPHRASE secret is required for backup}"

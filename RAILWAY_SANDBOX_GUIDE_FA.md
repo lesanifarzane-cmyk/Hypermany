@@ -1,7 +1,9 @@
-# راهنمای دستورات Railway برای ایجنت
+# راهنمای تاریخی Railway برای ایجنت (سامانهٔ قدیمی؛ اجرا نکنید)
+
+> **منسوخ:** این سند وضعیت حساب/پروژهٔ قدیمی `Zaramonad1` در 2026-11-08 را ثبت کرده است. آن حساب و IDها بعداً بازنشسته شدند؛ دامنهٔ زیر اکنون `404 Application not found` می‌دهد و هیچ‌کدام برای `mon.setup` منبع وضعیت زنده نیستند. عملیات جاری فقط از `ops/railway/README.md` و workflowهای identity-bound انجام می‌شود.
 
 **ساخته‌شده:** ۱۷ آبان ۱۴۰۵ / 2026-11-08
-**محیط سندباکس:** فعال ✅ — `https://zaramonad1-sandbox-sandbox.up.railway.app`
+**وضعیت تاریخی آن روز:** فعال بود — `https://zaramonad1-sandbox-sandbox.up.railway.app`
 
 ---
 
@@ -18,7 +20,7 @@
 | شاخه | `main` | **`test/surgical-fix-2026-11-08`** |
 | دامنه | (دامنهٔ زنده) | `https://zaramonad1-sandbox-sandbox.up.railway.app` |
 | startCommand | `python combined_service.py` | همان |
-| healthcheck | `/health` (timeout 120) | همان |
+| healthcheck | `/healthz` سبک (timeout 120) | همان؛ `/health` برای diagnostics دستی |
 | replicas | 1 | 1 |
 | متغیرها | ۹۵ | **۱۰۵** (۹۵ کپی + ۱۰ ایمنی) |
 

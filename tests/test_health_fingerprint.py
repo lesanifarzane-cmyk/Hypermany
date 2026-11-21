@@ -23,6 +23,13 @@ def test_health_carries_boot_fingerprint(monkeypatch):
     assert body["status"] == "ok" and body["confirmed_only"] is True
     assert "version" in body and "scanner_alive" in body
 
+    # Railway probes the constant-time endpoint; diagnostics stay on /health.
+    light = client.get("/healthz")
+    assert light.status_code == 200
+    light_body = light.get_json()
+    assert light_body["boot_sha"] == body["boot_sha"]
+    assert "diag" not in light_body
+
 
 def test_boot_sha_falls_back_without_env(monkeypatch):
     monkeypatch.delenv("RAILWAY_GIT_COMMIT_SHA", raising=False)

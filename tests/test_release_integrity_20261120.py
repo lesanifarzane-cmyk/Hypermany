@@ -92,6 +92,8 @@ def test_spot_universe_does_not_wait_for_deep_discovery_lock(monkeypatch):
     }
     monkeypatch.setattr(ourbit, "get_ourbit_tickers", lambda use_cache=True: rows)
     monkeypatch.setattr(ourbit, "get_contract_details", lambda force=False: details)
+    monkeypatch.setattr(ourbit, "get_ourbit_hot_contracts",
+                        lambda limit=100, use_cache=True: [])
 
     result = {}
     universe.UNIVERSE._lock.acquire()
@@ -352,6 +354,44 @@ def test_incomplete_snapshot_uses_authoritative_event_ladder(monkeypatch):
     assert ladder["targets"] == expected
     assert ladder["weights"] == [60.0, 20.0, 20.0]
     assert event_cand.tp1 == expected[0] and event_cand.tp2 == expected[-1]
+
+
+def test_ready_snapshot_wins_over_later_tohom_entry_before_persistence():
+    """Exact XAUT/T320016 split-brain regression from 2026-11-20 01:30 UTC."""
+    from analysis.quality_engine import canonicalize_confirmation_plan
+
+    old_targets = [3542.972, 3495.094, 3447.216]
+    cand = _candidate("XAUT-T320016", tf="30m", sl=3671.644125,
+                      metadata={
+                          "entry_source": "TOHOM_SUB_CLOSE",
+                          "tohom_confirm_close": 3572.48,
+                          "target_ladder": {
+                              "targets": old_targets,
+                              "weights": [60.0, 20.0, 20.0],
+                          },
+                          "confirmed_snapshot": {
+                              "entry": 3590.85, "sl": 3671.644125,
+                              "tp1": old_targets[0], "tp2": old_targets[-1],
+                              "targets": old_targets,
+                              "weights": [60.0, 20.0, 20.0],
+                              "direction": "SHORT", "setup_code": "TECHCLASSIC",
+                              "trigger_timeframe": "30m",
+                              "frozen_at": "2026-11-20T01:04:31+00:00",
+                          },
+                      })
+    cand.symbol = "XAUTUSDT"
+    cand.setup_code = "TECHCLASSIC"
+    cand.direction = "SHORT"
+    cand.bias = "BEARISH"
+    # This is the transient write performed by the TOHOM confirmation lane.
+    cand.planned_entry = 3572.48
+    cand.tp1, cand.tp2 = old_targets[0], old_targets[-1]
+
+    ladder = canonicalize_confirmation_plan(cand)
+    assert cand.planned_entry == pytest.approx(3590.85)
+    assert cand.sl == pytest.approx(3671.644125)
+    assert ladder["targets"] == pytest.approx(old_targets)
+    assert cand.metadata["confirmed_snapshot"]["entry"] == pytest.approx(3590.85)
 
 
 def test_confirmed_replies_to_latest_preconfirmation_anchor():

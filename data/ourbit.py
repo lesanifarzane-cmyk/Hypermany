@@ -31,7 +31,10 @@ TF_MAP = {
     "15m": "Min15",
     "30m": "Min30",
     "1h": "Min60",
-    "2h": "Hour2",
+    # Ourbit rejects every observed native 2h spelling (Hour2/Min120/Min240)
+    # with code=600.  ``get_ourbit_klines`` therefore builds 2h only from the
+    # venue's valid 1h tape; keeping a fake route here would re-open fallback
+    # drift to another venue for direct 2h callers.
     "4h": "Hour4",
     "1d": "Day1",
 }
@@ -203,6 +206,55 @@ def _parse_klines(data: Dict) -> Optional[pd.DataFrame]:
     return df.dropna(subset=["open", "high", "low", "close"]).drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
 
 
+def _aggregate_ourbit_2h(hourly: Optional[pd.DataFrame], *,
+                         include_partial_last: bool = False) -> Optional[pd.DataFrame]:
+    """Fold the native 1h Ourbit tape into UTC-aligned 2h candles.
+
+    Candle timestamps are opens.  Every historical bucket must contain the
+    exact ``HH:00`` and ``HH+1:00`` pair; a truncated first bucket is always
+    discarded.  The final partial bucket is returned only for an explicit
+    ``closed_only=False`` caller, matching the live-candle contract of native
+    routes without ever presenting it as closed.
+    """
+    try:
+        if hourly is None or hourly.empty:
+            return None
+        frame = hourly.copy()
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+        frame = (frame.dropna(subset=["timestamp", "open", "high", "low", "close"])
+                 .drop_duplicates("timestamp").sort_values("timestamp"))
+        if frame.empty:
+            return None
+        frame["_bucket"] = frame["timestamp"].dt.floor("2h")
+        rows: List[Dict] = []
+        buckets = list(frame.groupby("_bucket", sort=True))
+        for index, (bucket, group) in enumerate(buckets):
+            group = group.sort_values("timestamp")
+            stamps = list(group["timestamp"])
+            complete = (
+                len(group) == 2
+                and stamps[0] == bucket
+                and stamps[1] == bucket + pd.Timedelta(hours=1)
+            )
+            is_last = index == len(buckets) - 1
+            if not complete and not (include_partial_last and is_last and index > 0):
+                continue
+            row = {
+                "timestamp": pd.Timestamp(bucket).tz_localize(None),
+                "open": float(group["open"].iloc[0]),
+                "high": float(group["high"].max()),
+                "low": float(group["low"].min()),
+                "close": float(group["close"].iloc[-1]),
+                "volume": float(group["volume"].sum()) if "volume" in group else 0.0,
+            }
+            if "turnover" in group:
+                row["turnover"] = float(group["turnover"].sum())
+            rows.append(row)
+        return pd.DataFrame(rows) if rows else None
+    except Exception:
+        return None
+
+
 def get_ourbit_klines(
     symbol: str,
     interval: str,
@@ -211,10 +263,37 @@ def get_ourbit_klines(
     end_s: Optional[int] = None,
     use_cache: bool = True,
 ) -> Optional[pd.DataFrame]:
+    interval = str(interval or "").lower()
     ob_symbol = to_ourbit_symbol(symbol)
-    if not ob_symbol or interval not in TF_MAP:
+    if not ob_symbol or interval not in TF_SECONDS:
         return None
     requested = min(max(int(limit), 1), 2000)
+
+    # The public Ourbit endpoint has no valid 2h interval.  Direct callers must
+    # stay on the execution venue just like bundle callers, so use two native
+    # 1h candles instead of falling through to Bybit after a predictable 600.
+    if interval == "2h":
+        key = ("ob_kline", ob_symbol, interval, requested, closed_only, end_s)
+        if end_s is None and use_cache:
+            cached = _cache_get(key)
+            if cached is not None:
+                return cached
+        hourly_limit = min(2000, requested * 2 + 2)
+        hourly = get_ourbit_klines(
+            symbol, "1h", limit=hourly_limit, closed_only=closed_only,
+            end_s=end_s, use_cache=use_cache,
+        )
+        frame = _aggregate_ourbit_2h(
+            hourly, include_partial_last=not closed_only)
+        if frame is None or frame.empty:
+            return None
+        frame = frame.iloc[-requested:].reset_index(drop=True)
+        if end_s is None and use_cache:
+            _cache_set(key, frame, _closed_ttl(interval) if closed_only else 45)
+        return frame
+
+    if interval not in TF_MAP:
+        return None
     fetch = min(requested + (1 if closed_only and end_s is None else 0), 2000)
     params: Dict[str, object] = {"interval": TF_MAP[interval], "limit": fetch}
     if end_s is not None:
@@ -268,6 +347,50 @@ def get_ourbit_tickers(use_cache: bool = True) -> List[Dict]:
     if rows:
         _cache_set(key, rows, 60)
     return rows
+
+
+def get_ourbit_hot_contracts(limit: int = 100,
+                             use_cache: bool = True) -> List[Dict]:
+    """Official Ourbit Hot/Trending futures order (not a turnover proxy).
+
+    The endpoint exposes at most 100 contracts and may mix native crypto with
+    tokenized equities, ETFs, metals and energy.  This client preserves the raw
+    venue rank and flags; the universe taxonomy is solely responsible for
+    deciding which rows may consume crypto seats.
+    """
+    requested = min(100, max(1, int(limit or 100)))
+    key = ("ob_hot_contracts", 100)
+    cached = _cache_get(key) if use_cache else None
+    if cached is not None:
+        return [dict(item) for item in cached[:requested]]
+    data = _get("/api/v1/contract/hotContracts", {"limit": 100})
+    rows: List[Dict] = []
+    for venue_rank, raw in enumerate(data or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        venue_symbol = str(raw.get("symbol") or "").upper()
+        symbol = from_ourbit_symbol(venue_symbol)
+        if not symbol.endswith("USDT") or len(symbol) <= 4:
+            continue
+        movement = _f(raw.get("riseFallRate")) * 100.0
+        rows.append({
+            "symbol": symbol,
+            "ourbit_symbol": venue_symbol,
+            "base_coin": str(raw.get("baseCoin") or symbol[:-4]).upper(),
+            "quote_coin": str(raw.get("quoteCoin") or "USDT").upper(),
+            "last_price": _f(raw.get("lastPrice")),
+            "price_change_24h": movement,
+            "market_movement": ("UP" if movement > 0 else
+                                "DOWN" if movement < 0 else "FLAT"),
+            "trending_rank": venue_rank,
+            "hot_rank": venue_rank,
+            "is_hot": bool(raw.get("isHot")),
+            "is_new": bool(raw.get("isNew")),
+            "rank_source": "OURBIT_HOT_CONTRACTS",
+        })
+    if rows:
+        _cache_set(key, rows, 60)
+    return [dict(item) for item in rows[:requested]]
 
 
 def _f(value, default: float = 0.0) -> float:

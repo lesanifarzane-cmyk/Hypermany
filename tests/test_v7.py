@@ -264,6 +264,7 @@ class V7ModelTests(unittest.TestCase):
             patch("data.ranking.get_ranked_symbols", return_value=[]),
             patch("data.ourbit.get_ourbit_tickers", return_value=[]),
             patch("data.ourbit.get_contract_details", return_value={}),
+            patch("data.ourbit.get_ourbit_hot_contracts", return_value=[]),
         ):
             symbols, metrics = universe.DynamicUniverse()._build()
 
@@ -399,6 +400,11 @@ class V7PersistenceTests(unittest.TestCase):
         independent.setup_code = "TLR"
         independent.direction = "SHORT"
         duplicate = make_candidate("EDUCATIONAL", 8)
+        # Reservation dedupe is evidence-based by design. Geometry-less legacy
+        # rows are ID-isolated, so give the true twin a shared detector lineage
+        # while leaving the independent scenario genuinely independent.
+        first.metadata["alert_lineage_key"] = "test-v7-exact-twin"
+        duplicate.metadata["alert_lineage_key"] = "test-v7-exact-twin"
         self.assertTrue(add_candidate(first))
         self.assertTrue(add_candidate(independent))
         self.assertFalse(add_candidate(duplicate))

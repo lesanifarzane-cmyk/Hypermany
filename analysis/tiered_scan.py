@@ -714,11 +714,27 @@ def setup_cap(setup_code: str) -> int:
     return 30
 
 
+_PUBLIC_OPEN_SETUP_STATES = frozenset({"EDUCATIONAL", "APPROACHING"})
+
+
 def count_open_by_setup(actives) -> dict:
-    """Group open chains per setup (R99n). Fail-open: {}."""
+    """Group only public unresolved chains per setup (R99n).
+
+    ``get_active_candidates`` deliberately also returns private ``QUALITY_HOLD``
+    rows so the 10-second monitor can observe score upgrades.  Those rows have
+    no public code, Telegram package or symbol lock and therefore consume no
+    public setup seat.  Counting every cache member here made a private score
+    window look like a full public book (for example PINVAL 217/30 while only
+    18 public chains were open).
+
+    Unknown/terminal states are excluded rather than guessed.  Fail-open: {}.
+    """
     _out: dict = {}
     try:
         for _c in (actives or []):
+            _status = str(getattr(_c, "status", "") or "").strip().upper()
+            if _status not in _PUBLIC_OPEN_SETUP_STATES:
+                continue
             _k = str(getattr(_c, "setup_code", "") or "").strip().upper()
             if not _k:
                 continue

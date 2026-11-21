@@ -98,16 +98,29 @@ def _hour_env(name: str, default: int) -> int:
         return default
 
 
-def score10_window_active(now: datetime | None = None) -> bool:
-    """True from 22:00 inclusive until 12:00 exclusive in Asia/Tehran."""
-    if not _enabled(os.getenv("VIVA_SCORE10_WINDOW_ENABLED"), True):
-        return False
+def score10_window_settings(now: datetime | None = None) -> dict:
+    """Return the sanitized effective law settings for audit/admin UX."""
     instant = now or datetime.now(timezone.utc)
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=timezone.utc)
-    local = instant.astimezone(score10_window_timezone())
-    start = _hour_env("VIVA_SCORE10_WINDOW_START_HOUR", 22)
-    end = _hour_env("VIVA_SCORE10_WINDOW_END_HOUR", 12)
+    zone = score10_window_timezone()
+    return {
+        "enabled": _enabled(os.getenv("VIVA_SCORE10_WINDOW_ENABLED"), True),
+        "timezone": str(getattr(zone, "key", None) or SCORE10_WINDOW_TZ),
+        "start_hour": _hour_env("VIVA_SCORE10_WINDOW_START_HOUR", 22),
+        "end_hour": _hour_env("VIVA_SCORE10_WINDOW_END_HOUR", 12),
+        "local_now": instant.astimezone(zone),
+    }
+
+
+def score10_window_active(now: datetime | None = None) -> bool:
+    """True from 22:00 inclusive until 12:00 exclusive in Asia/Tehran."""
+    settings = score10_window_settings(now)
+    if not settings["enabled"]:
+        return False
+    local = settings["local_now"]
+    start = int(settings["start_hour"])
+    end = int(settings["end_hour"])
     minute = local.hour * 60 + local.minute
     start_minute, end_minute = start * 60, end * 60
     if start_minute == end_minute:
@@ -175,6 +188,56 @@ def publication_decision(subject: Any, *, stage: str = "",
 def publication_allowed(subject: Any, *, stage: str = "",
                         now: datetime | None = None) -> bool:
     return publication_decision(subject, stage=stage, now=now).allowed
+
+
+@dataclass(frozen=True)
+class RewardPublicationDecision:
+    allowed: bool
+    reward_r: float | None
+    minimum_r: float
+    reason: str
+    stage: str
+    signal_id: str
+
+
+_REWARD_REQUIRED_STAGES = frozenset({
+    "ready", "confirmation", "confirmed", "confirmation_announce",
+    "techclassic_preview",
+})
+
+
+def minimum_reward_decision(subject: Any, *, stage: str = "") -> RewardPublicationDecision:
+    """Judge the immutable price plan against the owner's ≥2.5R contract.
+
+    The calculation always uses Entry, structural Stop and TP3 from the frozen
+    snapshot/ladder.  Legacy ``rr_tp1``/``rr_tp2`` scalars are deliberately
+    ignored because production rows proved they can disagree with the plan that
+    charts and lifecycle execution actually use.
+    """
+    from analysis.trade_management import MIN_FINAL_REWARD_R, ladder_final_reward_r
+
+    sid = str(_field(subject, "signal_id", "") or "")
+    stage_name = str(stage or "unknown").strip().lower()
+    minimum = float(MIN_FINAL_REWARD_R)
+    if stage_name not in _REWARD_REQUIRED_STAGES:
+        return RewardPublicationDecision(True, None, minimum, "", stage_name, sid)
+
+    md = _metadata(subject)
+    snap = md.get("confirmed_snapshot") if isinstance(md.get("confirmed_snapshot"), dict) else {}
+    ladder = dict(md.get("target_ladder") or {})
+    if snap.get("targets"):
+        ladder["targets"] = list(snap.get("targets") or [])
+    entry = snap.get("entry") or _field(subject, "planned_entry", 0.0)
+    stop = snap.get("sl") or _field(subject, "sl", 0.0)
+    reward = ladder_final_reward_r(ladder, entry=float(entry or 0.0),
+                                   stop=float(stop or 0.0))
+    if reward <= 0:
+        return RewardPublicationDecision(
+            False, None, minimum, "FROZEN_REWARD_PLAN_MISSING", stage_name, sid)
+    if reward + 1e-9 < minimum:
+        return RewardPublicationDecision(
+            False, float(reward), minimum, "FINAL_REWARD_BELOW_2_5R", stage_name, sid)
+    return RewardPublicationDecision(True, float(reward), minimum, "", stage_name, sid)
 
 
 @dataclass(frozen=True)

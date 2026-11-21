@@ -54,36 +54,79 @@ def gql(query, variables=None, account=False):
     return out.get("data"), errs
 
 
-def ids():
-    if os.getenv("RAILWAY_PROJECT_ID") and os.getenv("RAILWAY_ENVIRONMENT_ID"):
-        return os.environ["RAILWAY_PROJECT_ID"], os.environ["RAILWAY_ENVIRONMENT_ID"]
+def _pick_environment(project, requested_name="", default_id=""):
+    """Resolve one environment by exact name, never by list position."""
+    envs = _edges((project or {}).get("environments"))
+    wanted = str(requested_name or "").strip().lower()
+    if wanted:
+        return next((env for env in envs
+                     if str(env.get("name") or "").strip().lower() == wanted), None)
+    if default_id:
+        found = next((env for env in envs if env.get("id") == default_id), None)
+        if found:
+            return found
+    return next((env for env in envs
+                 if str(env.get("name") or "").strip().lower() == "production"), None)
+
+
+def ids(environment_name=""):
+    requested = str(environment_name or os.getenv(
+        "RAILWAY_ENVIRONMENT_NAME", "")).strip()
+    explicit_pid = os.getenv("RAILWAY_PROJECT_ID", "").strip()
+    explicit_eid = os.getenv("RAILWAY_ENVIRONMENT_ID", "").strip()
+    if explicit_pid and explicit_eid and not requested:
+        return explicit_pid, explicit_eid
+
+    # Project-token mode gives the linked project/environment directly.  An
+    # explicit environment name (notably stop-sandbox) is resolved from the
+    # authenticated project's inventory rather than accidentally reusing the
+    # token's production environment.
     d, e = gql("query { projectToken { projectId environmentId } }")
-    if d and d.get("projectToken"):
-        return d["projectToken"]["projectId"], d["projectToken"]["environmentId"]
-    # Viva 10-10: account-token-only mode. Under a Bearer account token the
-    # projectToken field resolves to null, so the project is resolved by
-    # listing account projects (RAILWAY_PROJECT_NAME picks one, else first)
-    # and the production environment instead of failing.
+    token = (d or {}).get("projectToken") or {}
+    token_pid = str(token.get("projectId") or explicit_pid or "")
+    token_eid = str(token.get("environmentId") or explicit_eid or "")
+    if token_pid:
+        if not requested:
+            return token_pid, token_eid
+        project_data, project_errors = gql(
+            "query($id:String!){project(id:$id){id name environments{edges{node{id name}}}}}",
+            {"id": token_pid}, account=bool(os.getenv("RAILWAY_API_TOKEN", "").strip()))
+        project = (project_data or {}).get("project") or {}
+        env = _pick_environment(project, requested, token_eid)
+        if env and env.get("id"):
+            return token_pid, env["id"]
+        print(f"environment lookup failed: project={project.get('name') or token_pid} "
+              f"requested={requested} errors={project_errors}")
+        return None, None
+
+    # Account-token mode: Railway's current schema exposes owned projects under
+    # me.workspaces[].projects.  The old top-level projects query returns an
+    # empty list for this account and must not be used as a source of truth.
     at = os.getenv("RAILWAY_API_TOKEN", "").strip()
-    pt = os.getenv("RAILWAY_TOKEN", "").strip()
-    if at and not pt:
-        dp, ep = gql("query { projects(first: 10) { edges { node { id name "
-                     "environments { edges { node { id name } } } } } } }",
-                     account=True)
-        projs = _edges((dp or {}).get("projects"))
-        if projs:
-            want = os.getenv("RAILWAY_PROJECT_NAME", "").strip().lower()
-            pick = next((p for p in projs
-                         if want and str(p.get("name", "")).lower() == want),
-                        projs[0])
-            envs = _edges(pick.get("environments"))
-            env = next((n for n in envs
-                        if str(n.get("name", "")).lower() == "production"),
-                       envs[0] if envs else None)
+    if at:
+        dp, ep = gql(
+            "query { me { workspaces { id name projects { edges { node { id name "
+            "environments { edges { node { id name } } } } } } } } }",
+            account=True)
+        projs = []
+        for workspace in (((dp or {}).get("me") or {}).get("workspaces") or []):
+            projs.extend(_edges((workspace or {}).get("projects")))
+        want = os.getenv("RAILWAY_PROJECT_NAME", "").strip().lower()
+        if not want and explicit_pid:
+            pick = next((project for project in projs
+                         if project.get("id") == explicit_pid), None)
+        else:
+            pick = next((project for project in projs
+                         if want and str(project.get("name") or "").lower() == want), None)
+        if pick is None and len(projs) == 1:
+            pick = projs[0]
+        if pick:
+            env = _pick_environment(pick, requested or "production", explicit_eid)
             if pick.get("id") and env and env.get("id"):
-                print(f"(account mode: project={pick.get('name')})")
+                print(f"(account mode: project={pick.get('name')} "
+                      f"environment={env.get('name')})")
                 return pick["id"], env["id"]
-        print("account project lookup failed:", ep)
+        print("account project/environment lookup failed:", ep)
         return None, None
     print("projectToken lookup failed:", e)
     return None, None
@@ -93,8 +136,8 @@ def _edges(x):
     return [n.get("node") for n in ((x or {}).get("edges") or [])]
 
 
-def access():
-    pid, eid = ids()
+def access(environment_name=""):
+    pid, eid = ids(environment_name)
     print(f"project_id={pid}\nenvironment_id={eid}")
     if not pid:
         return 1
@@ -112,6 +155,7 @@ def access():
     p = (d or {}).get("project") or {}
     print(f"\n== project: {p.get('name')}  (created {p.get('createdAt')})")
     envs = {n["id"]: n["name"] for n in _edges(p.get("environments"))}
+    print(f"environment_name={envs.get(eid, '')}")
     print("environments:", ", ".join(f"{v}" + (" *" if k == eid else "") for k, v in envs.items()))
     print("\n== services")
     for s in _edges(p.get("services")):
@@ -121,7 +165,8 @@ def access():
                 continue
             ld = si.get("latestDeployment") or {}
             print(f"- {s['name']}  id={s['id']}\n"
-                  f"    last deploy: {ld.get('status')} @ {ld.get('createdAt')}")
+                  f"    last deploy: {ld.get('status')} @ {ld.get('createdAt')} "
+                  f"deployment_id={ld.get('id')}")
             _shown = True
         if not _shown:
             print(f"- {s['name']}  id={s['id']}  (no instance in this env)")
@@ -174,9 +219,15 @@ def usage(days=7):
 
 
 if __name__ == "__main__":
-    cmd = (sys.argv[1:] or ["access"])[0]
+    args = sys.argv[1:] or ["access"]
+    cmd = args[0]
+    environment_name = args[1] if len(args) > 1 else ""
     if cmd == "ids":
-        p, e = ids()
+        p, e = ids(environment_name)
         print(p or "", e or "")
         sys.exit(0 if p else 1)
-    sys.exit({"access": access, "usage": usage}.get(cmd, access)())
+    if cmd == "access":
+        sys.exit(access(environment_name))
+    if cmd == "usage":
+        sys.exit(usage())
+    sys.exit(access(environment_name))

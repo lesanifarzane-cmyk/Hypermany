@@ -12,9 +12,9 @@ Rules he fixed for spot, verbatim:
   only (futures charts carry none);
 * no lower-timeframe re-watch after the scan; **touch = final warning**,
   **close above the area = confirmation**;
-* stop structural behind the last swing, else 12–15%; targets large and
-  independent of the stop; volume / smart-money / on-chain may only ADVANCE
-  confidence, never gate.
+* stop strictly behind the latest causal LocalBase; TP3 at least 2.5R from
+  that stop and Entry→TP3 split into three equal price segments; volume /
+  smart-money / on-chain may only ADVANCE confidence, never gate.
 
 This module produces fully-formed, already-confirmed spot signals: the entry is
 the closed candle that broke the shape's upper side, so there is no waiting
@@ -159,54 +159,71 @@ def _fresh(d: pd.DataFrame, tf: str) -> bool:
 
 def spot_risk_levels(close: float, upper: float, lower_vals: list,
                      atr: float, path_abs: float, swing_low: float,
-                     df_highs=None) -> dict:
-    """r37 (Viva 09-26, «تارگت‌ها احمقانه است گاهی و استاپ هم احمقانه است»).
+                     df_highs=None, base_frame: Optional[pd.DataFrame] = None,
+                     source_tf: str = "") -> dict:
+    """Canonical Spot stop + three-target geometry.
 
-    STOP — the invalidation is the MINOR SWING the breakout stands on. The
-    old code took min(swing, pattern lower edges) which dragged every stop to
-    the far pattern base and let the 10% cap print a mechanical «exactly
-    −10%» number (DOGE 0.08905). The 10% ceiling law is unchanged; the stop
-    just stops being gratuitously far.
-
-    TARGETS — the final path may still anchor on real resistance overhead,
-    but entry→final is always divided into three exactly equal price steps.
-    This keeps the chart, execution and every message on one TP contract.
-
-      close      entry (the confirming close)
-      upper      the broken upper edge
-      lower_vals pattern line values at the break bar (context only now)
-      atr        ATR of the trigger TF (absolute price)
-      path_abs   measured-move path in PRICE units (already ≥ TF floor)
-      swing_low  minor swing low (absolute price)
-      df_highs   iterable of recent highs (defaults to nothing)
+    Production callers provide ``base_frame``.  The stop then sits strictly
+    behind that frame's latest causal LocalBase plus the standard structural
+    buffer; failure to identify a base is fail-closed.  ``swing_low`` remains
+    only as a compatibility fallback for direct/legacy callers that have no
+    frame.  TP3 is at least 2.5R from the *final buffered stop*, and the route
+    is split into three equal price segments with 60/20/20 exit weights.
     """
     close = float(close)
     path = float(path_abs)
     atr = float(atr) if atr and atr > 0 else path / 4.0
-    # ── stop: the RAW minor swing (the caller applies its own buffer) ──
-    sl = float(swing_low)
-    if not (sl > 0 and sl < close):
-        sl = close * (1.0 - 0.02)
-    # ── targets: structural first ──
+    base_stop = None
+    if base_frame is not None:
+        from analysis.execution_integrity_r29 import local_base_stop
+        base_stop = local_base_stop(
+            base_frame, "LONG", close, source_tf=str(source_tf or ""))
+        if not base_stop.get("valid"):
+            return {"valid": False,
+                    "reason": str(base_stop.get("reason") or "LOCAL_BASE_MISSING"),
+                    "local_base_stop": base_stop, "sl": 0.0, "targets": []}
+        sl = float(base_stop["stop"])
+    else:
+        # Legacy/direct-call compatibility. Every live scan path passes a frame.
+        sl = float(swing_low)
+        if not (sl > 0 and sl < close):
+            sl = close * (1.0 - 0.02)
+
     try:
         _hs = sorted({float(v) for v in (df_highs or [])
                       if close * 1.002 < float(v) <= close + 1.15 * path})
     except Exception:
         _hs = []
-    # A real overhead resistance may define the final destination, but may not
-    # distort the three-step ladder.  ATR/path floors keep the first equal
-    # segment meaningful on long timeframes; the final remains within the
-    # measured-move ceiling.
     raw_final = max(_hs) if _hs else close + path
     cap_final = close + 1.10 * path
     floor_final = close + max(1.8 * atr, 0.55 * path, 0.015 * close)
-    tp3 = min(max(raw_final, floor_final), cap_final)
-    if tp3 <= close:
-        tp3 = close + max(path, 1.8 * atr, 0.015 * close)
+    structural_tp3 = min(max(raw_final, floor_final), cap_final)
+    if structural_tp3 <= close:
+        structural_tp3 = close + max(path, 1.8 * atr, 0.015 * close)
+
+    from analysis.trade_management import MIN_FINAL_REWARD_R
+    risk = max(close - sl, 0.0)
+    if risk <= 0:
+        return {"valid": False, "reason": "RISK_INVALID",
+                "local_base_stop": base_stop or {}, "sl": float(sl), "targets": []}
+    minimum_tp3 = close + MIN_FINAL_REWARD_R * risk
+    tp3 = max(structural_tp3, minimum_tp3)
     step = (tp3 - close) / 3.0
     tp1 = close + step
     tp2 = close + 2.0 * step
-    return {"sl": float(sl), "targets": [float(tp1), float(tp2), float(tp3)]}
+    return {
+        "valid": True,
+        "sl": float(sl),
+        "targets": [float(tp1), float(tp2), float(tp3)],
+        "weights": list(SPOT_WEIGHTS),
+        "local_base_stop": dict(base_stop or {}),
+        "minimum_final_reward_r": float(MIN_FINAL_REWARD_R),
+        "minimum_reward_applied": bool(structural_tp3 + 1e-12 < minimum_tp3),
+        "target_cap_overridden_for_min_r": bool(structural_tp3 + 1e-12 < minimum_tp3),
+        "final_reward_r": float((tp3 - close) / risk),
+        "structural_final_target": float(structural_tp3),
+        "plan_schema": "CANONICAL_3X_60_20_20_MIN_2_5R_V2",
+    }
 
 
 def _structural_weight(pat: dict) -> float:
@@ -507,20 +524,20 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                 for _l in (pat.get("lines") or []):
                     from analysis.render_kit import line_y as _ly2
                     lower_vals.append(float(_ly2(_l, n)))
-                # r37: stop = minor swing − buffer (NOT the far pattern base,
-                # which only dragged every stop to the 10% cap); targets anchor
-                # on real overhead resistance — see spot_risk_levels.
+                # Stop/targets are constructed together from the latest local
+                # base; the minor swing remains only a legacy fallback argument.
                 sl_struct = _minor_swing_low(d)
                 measured = close + (upper - min(lower_vals)) if lower_vals else close * 1.06
                 floor_path = close * MIN_PATH_PCT_BY_TF.get(tf, 5.0) / 100.0
                 path = max(measured - close, floor_path)
                 _risk = spot_risk_levels(
                     close, upper, lower_vals, atr, path, sl_struct,
-                    df_highs=list(d["high"].tail(120)))
-                sl = _risk["sl"] * (1.0 - float(buffer_pct) / 100.0)
-                if sl >= close:
-                    sl = close * (1.0 - 0.02)
-                targets = _risk["targets"]
+                    df_highs=list(d["high"].tail(120)),
+                    base_frame=d, source_tf=tf)
+                if not _risk.get("valid"):
+                    continue
+                sl = float(_risk["sl"])
+                targets = list(_risk["targets"])
                 # ── R65 A1 BREAK-BAR TRUTH: the entry/`tool_entry_ts` is the
                 # candle that PRINTED the break, not merely «the newest close».
                 # When the break is up to one bar old (the legal freshness
@@ -572,7 +589,13 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                     "rule_fa": pattern_info(kind)["rule_fa"],
                     "entry": close, "sl": float(sl), "targets": targets,
                     "weights": list(SPOT_WEIGHTS),
-                    "path_pct": round(path / close * 100.0, 3),
+                    "path_pct": round((targets[-1] - close) / close * 100.0, 3),
+                    "local_base_stop": dict(_risk.get("local_base_stop") or {}),
+                    "minimum_reward_applied": bool(_risk.get("minimum_reward_applied")),
+                    "target_cap_overridden_for_min_r": bool(
+                        _risk.get("target_cap_overridden_for_min_r")),
+                    "final_reward_r": float(_risk.get("final_reward_r") or 0.0),
+                    "plan_schema": str(_risk.get("plan_schema") or ""),
                     "broken_level": float(upper),
                     "break_bar_ts": _bts,
                     "break_close": close,
@@ -848,16 +871,24 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         entry = float(md2.get("tohom_confirm_close") or c_sub)
         if not spot_break_recency_ok(0, (entry - float(upper)) / atr if atr else 99.0):
             continue
-        _risk = spot_risk_levels(entry, float(upper), _lower, atr, _path,
-                                 _sl_struct, df_highs=list(d["high"].tail(120)))
-        sl = float(_risk["sl"]) * (1.0 - 0.10 / 100.0)
-        if sl >= entry:
-            sl = entry * 0.98
+        _risk = spot_risk_levels(
+            entry, float(upper), _lower, atr, _path, _sl_struct,
+            df_highs=list(d["high"].tail(120)),
+            base_frame=sub, source_tf=sub_tf)
+        if not _risk.get("valid"):
+            continue
+        sl = float(_risk["sl"])
         item = dict(base_item)
         item.update({
             "entry": entry, "sl": float(sl),
             "targets": list(_risk["targets"]),
-            "path_pct": round((max(_path, entry - float(upper))) / entry * 100.0, 3),
+            "path_pct": round((float(_risk["targets"][-1]) - entry) / entry * 100.0, 3),
+            "local_base_stop": dict(_risk.get("local_base_stop") or {}),
+            "minimum_reward_applied": bool(_risk.get("minimum_reward_applied")),
+            "target_cap_overridden_for_min_r": bool(
+                _risk.get("target_cap_overridden_for_min_r")),
+            "final_reward_r": float(_risk.get("final_reward_r") or 0.0),
+            "plan_schema": str(_risk.get("plan_schema") or ""),
             "break_bar_ts": str(sub["timestamp"].iloc[-1]),
             "confirm_bar_ts": str(md2.get("tohom_confirm_bar")
                                   or sub["timestamp"].iloc[-1]),
@@ -967,11 +998,13 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         measured = close + (float(upper) - min(lower_vals)) if lower_vals else close * 1.06
         floor_path = close * MIN_PATH_PCT_BY_TF.get(want_tf, 5.0) / 100.0
         path = max(measured - close, floor_path)
-        _risk = spot_risk_levels(close, float(upper), lower_vals, atr, path,
-                                 sl_struct, df_highs=list(d["high"].tail(120)))
-        sl = float(_risk["sl"]) * (1.0 - 0.10 / 100.0)
-        if sl >= close:
-            sl = close * 0.98
+        _risk = spot_risk_levels(
+            close, float(upper), lower_vals, atr, path, sl_struct,
+            df_highs=list(d["high"].tail(120)),
+            base_frame=sub, source_tf=sub_tf)
+        if not _risk.get("valid"):
+            continue
+        sl = float(_risk["sl"])
         out.append({
             "symbol": symbol.upper(), "tf": want_tf, "pattern": _kind,
             "horizon": ("SHORT" if want_tf in SPOT_SHORT_TFS
@@ -981,7 +1014,13 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
             "rule_fa": pattern_info(_kind)["rule_fa"],
             "entry": close, "sl": float(sl), "targets": list(_risk["targets"]),
             "weights": list(SPOT_WEIGHTS),
-            "path_pct": round(path / close * 100.0, 3),
+            "path_pct": round((float(_risk["targets"][-1]) - close) / close * 100.0, 3),
+            "local_base_stop": dict(_risk.get("local_base_stop") or {}),
+            "minimum_reward_applied": bool(_risk.get("minimum_reward_applied")),
+            "target_cap_overridden_for_min_r": bool(
+                _risk.get("target_cap_overridden_for_min_r")),
+            "final_reward_r": float(_risk.get("final_reward_r") or 0.0),
+            "plan_schema": str(_risk.get("plan_schema") or ""),
             "broken_level": float(upper),
             "break_bar_ts": str(sub["timestamp"].iloc[_bi]),
             "pattern_commands": [pat],
@@ -1028,18 +1067,30 @@ def build_spot_candidate(item: dict):
     the green measured-move box — and nothing of that appears on futures.
     Round 16: the setup identity is SPOTBREAK (never the futures TLBREAK/
     TECHCLASSIC codes) so licences, chains and stats stay fully decoupled, the
-    trade tool anchors at the confirming candle, and the stop keeps the 10%
-    spot ceiling («استاپ هم ۱۰ درصد خوبه»).
+    trade tool anchors at the confirming candle. A latest-LocalBase stop is
+    never pulled inside structure by the legacy 10% compatibility ceiling.
     """
     from analysis.models import SignalCandidate
     tf = str(item.get("tf") or "4h").lower()
     entry = float(item["entry"])
     sl = float(item["sl"])
-    # ── Viva 09-22: SPOT's ceiling is HIS 10% law alone («در اسپات تا ۱۰
-    # درصد هم باشه ایرادی نداره») — the futures per-TF table (2.75% on 1d …)
-    # must never bind the spot engine.
+    local_base = (dict(item.get("local_base_stop") or {})
+                  if isinstance(item.get("local_base_stop"), dict) else {})
+    # LocalBase supersedes Spot's legacy 10% ceiling: moving the stop back to
+    # exactly −10% can place it inside the base.  Direct legacy items without a
+    # base packet retain the old compatibility cap.
     cap = float(SPOT_STOP_CAP_PCT) / 100.0
-    if entry > 0 and sl > 0 and (entry - sl) / entry > cap:
+    stop_cap_overridden = False
+    if local_base.get("valid"):
+        try:
+            base_stop = float(local_base.get("stop") or sl)
+            boundary = float(local_base.get("boundary") or 0.0)
+            if 0 < base_stop < boundary < entry:
+                sl = base_stop
+                stop_cap_overridden = (entry - sl) / entry > cap + 1e-12
+        except Exception:
+            pass
+    elif entry > 0 and sl > 0 and (entry - sl) / entry > cap:
         sl = entry * (1.0 - cap)
     targets = [float(x) for x in (item.get("targets") or [])]
     # r53 result-integrity: a LONG spot target AT/BELOW the entry can only
@@ -1048,12 +1099,16 @@ def build_spot_candidate(item: dict):
     targets = [t for t in targets if entry > 0 and t > entry]
     if not targets:
         targets = [entry * 1.05, entry * 1.10, entry * 1.15]
-    # One canonical ladder even for legacy/direct-call items: preserve their
-    # final destination, re-express the route as three equal price segments.
-    final_target = max(targets)
+    # One canonical ladder even for legacy/direct-call items: preserve a farther
+    # structural destination, but never less than 2.5R from the final stop.
+    from analysis.trade_management import MIN_FINAL_REWARD_R
+    structural_final = max(targets)
+    risk = max(entry - sl, 0.0)
+    final_target = max(structural_final, entry + MIN_FINAL_REWARD_R * risk)
     step = (final_target - entry) / 3.0
     targets = [entry + step, entry + 2.0 * step, final_target]
     weights = list(SPOT_WEIGHTS)
+    final_reward_r = ((final_target - entry) / risk) if risk > 0 else 0.0
     # ── R99q15 ONE-ID LAW (his 10-16, verbatim: «دیگه آپدیت‌ها بدون چارت فقط
     # متن شماره‌گذاری میشن به آخرین چارت اون شناسه یکتا .. و چارت چهارم همراه
     # پیام تایید ورود به پوزیشن میاد»). The confirmation is CHART #4 of the same
@@ -1089,8 +1144,25 @@ def build_spot_candidate(item: dict):
         "spot_confirm_candle_fa": str(item.get("confirm_candle_fa") or ""),
         "tool_entry_ts": str(item.get("confirm_bar_ts") or item.get("break_bar_ts") or ""),
         "spot_broken_level": float(item.get("broken_level") or 0.0),
-        "target_ladder": {"targets": targets, "weights": weights,
-                          "path_pct": float(item.get("path_pct") or 0.0)},
+        "local_base": dict(local_base),
+        "local_base_stop": dict(local_base),
+        "stop_policy": ("LATEST_LOCAL_BASE" if local_base.get("valid") else "SPOT_LEGACY_CAP"),
+        "stop_cap_overridden_for_local_base": bool(stop_cap_overridden),
+        "target_ladder": {
+            "version": 3,
+            "plan_schema": "CANONICAL_3X_60_20_20_MIN_2_5R_V2",
+            "direction": "LONG", "entry": entry, "original_sl": sl,
+            "initial_sl": sl, "current_sl": sl,
+            "risk": risk, "targets": targets, "weights": weights,
+            "path_distance": final_target - entry,
+            "path_pct": (final_target - entry) / entry * 100.0 if entry > 0 else 0.0,
+            "minimum_final_reward_r": float(MIN_FINAL_REWARD_R),
+            "minimum_reward_applied": bool(structural_final + 1e-12 < final_target),
+            "target_cap_overridden_for_min_r": bool(
+                item.get("target_cap_overridden_for_min_r")
+                or structural_final + 1e-12 < final_target),
+            "final_reward_r": float(final_reward_r),
+        },
         "viva_state": "S6_CONFIRMED",
         "technical_confirmation_complete": True,
         "confirmed_snapshot_fa": "سیگنال اسپات روی کلوز معتبر بالای سقف الگو صادر شد.",
@@ -1199,11 +1271,13 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
                 sl_struct = _minor_swing_low(d)
                 path = max(entry + (upper - min(_lower)) - entry if _lower else entry * 0.06,
                            entry * MIN_PATH_PCT_BY_TF.get(tf, 20.0) / 100.0)
-                _risk = spot_risk_levels(entry, upper, _lower, atr, path,
-                                         sl_struct, df_highs=list(d["high"].tail(120)))
-                sl = float(_risk["sl"]) * (1.0 - 0.10 / 100.0)
-                if sl >= entry:
-                    sl = entry * 0.98
+                _risk = spot_risk_levels(
+                    entry, upper, _lower, atr, path, sl_struct,
+                    df_highs=list(d["high"].tail(120)),
+                    base_frame=cf, source_tf=SPOT_CONFIRM_TF.get(tf, "1d"))
+                if not _risk.get("valid"):
+                    continue
+                sl = float(_risk["sl"])
                 out.append({
                     "symbol": symbol.upper(), "tf": tf, "pattern": kind,
                     "horizon": "LONG",
@@ -1212,7 +1286,13 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
                     "rule_fa": pattern_info(kind)["rule_fa"],
                     "entry": entry, "sl": float(sl), "targets": list(_risk["targets"]),
                     "weights": list(SPOT_WEIGHTS),
-                    "path_pct": round(path / entry * 100.0, 3),
+                    "path_pct": round((float(_risk["targets"][-1]) - entry) / entry * 100.0, 3),
+                    "local_base_stop": dict(_risk.get("local_base_stop") or {}),
+                    "minimum_reward_applied": bool(_risk.get("minimum_reward_applied")),
+                    "target_cap_overridden_for_min_r": bool(
+                        _risk.get("target_cap_overridden_for_min_r")),
+                    "final_reward_r": float(_risk.get("final_reward_r") or 0.0),
+                    "plan_schema": str(_risk.get("plan_schema") or ""),
                     "broken_level": upper,
                     "break_bar_ts": str(_hit["bar_ts"]),
                     "break_close": entry,

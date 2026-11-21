@@ -509,6 +509,8 @@ def absorb_update_into_chain(holder: SignalCandidate, fresh: SignalCandidate) ->
         "public_code", "created_at", "confirm_tf",
         "education_message_id", "education_chart_message_id", "alerts_short_message_id",
         "education_separator_attempted", "approaching_message_id", "pro_separator_message_id",
+        "stage_a_message_id", "stage_a_text_mid", "stage_a_chart_mid",
+        "stage_b_text_mid", "stage_b_chart_mid", "stage_b_file_id", "stage_b_at",
         "chain_opened_at",
     }
     # ── Viva 09-23/24 (snapshot identity, verbatim): «اسنپ‌شات برای همون

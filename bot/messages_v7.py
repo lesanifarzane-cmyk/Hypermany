@@ -42,10 +42,21 @@ TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 
 
 def _publication_score_gate(subject, stage: str) -> bool:
-    """Fail closed before public side effects on score or geometry breaches."""
+    """Fail closed before public side effects on score, symbol or geometry."""
     from analysis.publication_policy import (geometry_publication_decision,
                                              publication_decision)
+    from data.universe import excluded_macro_alias
 
+    symbol = str(getattr(subject, "symbol", "")
+                 or (subject.get("symbol") if isinstance(subject, dict) else "") or "")
+    canonical_symbol = excluded_macro_alias(symbol)
+    if canonical_symbol:
+        print(
+            "PUBLICATION_UNIVERSE_BLOCK | "
+            f"{getattr(subject, 'signal_id', '?')} | {stage} | "
+            f"alias={symbol} | selected={canonical_symbol}"
+        )
+        return False
     decision = publication_decision(subject, stage=stage)
     if not decision.allowed:
         print(
@@ -63,6 +74,32 @@ def _publication_score_gate(subject, stage: str) -> bool:
         )
         return False
     return True
+
+
+def _publication_reward_gate(subject, stage: str) -> bool:
+    """Fail closed on an absent or sub-2.5R immutable target plan."""
+    from analysis.publication_policy import minimum_reward_decision
+
+    decision = minimum_reward_decision(subject, stage=stage)
+    if decision.allowed:
+        return True
+    print(
+        "PUBLICATION_REWARD_BLOCK | "
+        f"{decision.signal_id or '?'} | {decision.stage} | "
+        f"reward_r={decision.reward_r!r} | min={decision.minimum_r:g} | "
+        f"{decision.reason}"
+    )
+    try:
+        md = subject.metadata if isinstance(getattr(subject, "metadata", None), dict) else {}
+        md["publication_reward_block_reason"] = decision.reason
+        md["publication_reward_r"] = decision.reward_r
+        md["publication_reward_min_r"] = decision.minimum_r
+        subject.metadata = md
+    except Exception:
+        pass
+    return False
+
+
 CHAT_ID_EDUCATION = os.getenv("CHAT_ID_SIGNALS", "")
 CHAT_ID_EXECUTION = os.getenv("CHAT_ID_APPROACHING", "")
 CHAT_ID_RESULTS = os.getenv("CHAT_ID_RESULTS", "")
@@ -357,7 +394,7 @@ CHART_BRAND_NAME = os.getenv("CHART_BRAND_NAME", "VIVA SIGNALS PRO").upper()
 CHART_BRAND_HANDLE = os.getenv("CHART_BRAND_HANDLE", "")
 CHART_LOGO_PATH = os.getenv(
     "CHART_LOGO_PATH",
-    os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "vivasignals-logo.png"),
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "vivasignals-logo@4x.png"),
 )
 SETUP_STICKER_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "stickers")
 
@@ -1025,17 +1062,24 @@ def _candidate_message_package(candidate: SignalCandidate) -> dict:
     ]
     execution = [
         md.get("alerts_short_message_id"), md.get("approaching_message_id"),
+        md.get("stage_a_message_id"), md.get("stage_a_chart_mid"),
+        md.get("stage_b_text_mid"), md.get("stage_b_chart_mid"),
         md.get("pro_separator_message_id"),
     ]
     execution.extend(chain.get(key) for key in (
         "anchor_pro", "anchor_photo", "edu_short", "slot", "slot_photo",
-        "upd", "approach", "approach_photo", "watch_a", "pro",
+        "upd", "approach", "approach_photo", "watch_a", "ready",
+        "ready_photo", "pro",
     ))
     # Older rows stored boolean ``1`` instead of the separator receipt. Never
     # mistake that flag for Telegram message #1; new rows carry an explicit tag.
     if chain.get("pro_sep_is_message"):
         execution.append(chain.get("pro_sep"))
-    journal = [chain.get("sig_approach"), chain.get("sig_approach_photo")]
+    journal = [
+        chain.get("sig_watch_a"), chain.get("sig_watch_a_photo"),
+        chain.get("sig_ready"), chain.get("sig_ready_photo"),
+        chain.get("sig_approach"), chain.get("sig_approach_photo"),
+    ]
     # Several deployments intentionally point two logical lanes at one channel.
     # Merge rather than using a dict literal (which silently overwrote one lane).
     package: Dict[str, List] = {}
@@ -1216,10 +1260,15 @@ def purge_pro_watch_post(candidate: SignalCandidate) -> bool:
     except Exception:
         chain = {}
     ids = [candidate.metadata.get("approaching_message_id"),
+           candidate.metadata.get("stage_a_message_id"),
+           candidate.metadata.get("stage_a_chart_mid"),
+           candidate.metadata.get("stage_b_text_mid"),
+           candidate.metadata.get("stage_b_chart_mid"),
            candidate.metadata.get("pro_separator_message_id")]
     ids.extend(chain.get(key) for key in (
         "anchor_pro", "anchor_photo", "edu_short", "slot", "slot_photo",
-        "upd", "approach", "approach_photo", "watch_a", "pro",
+        "upd", "approach", "approach_photo", "watch_a", "ready",
+        "ready_photo", "pro",
     ))
     if chain.get("pro_sep_is_message"):
         ids.append(chain.get("pro_sep"))
@@ -2672,26 +2721,29 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
-    """R99q20 RAILWAY LEVER — 8-bit palette encode (his 10-16 ask: «روشی به
-    ذهنت نرسید که مصرف ریلوی پایین‌تر بیاد اما کیفیت بالاتر بره»). Measured on
-    the current canvases: LIT 1h 579 KB → 174 KB, ZEC 3d spot 197 KB → 52 KB —
-    a ~70 % byte cut with a mean |ΔL| of 0.33/255 (text and lines stay crisp,
-    p99 6/255 only on anti-aliased edges). Same pixels, ~1/3 the upload. Set
-    VIVA_PNG_PALETTE=0 for the old encoder, VIVA_PNG_PALETTE_COLORS to tune.
+    """Losslessly optimize a true-colour PNG; indexed palettes are forbidden.
+
+    Adaptive ``P`` mode reduced upload bytes but also collapsed the lemon→sky
+    gradient, candle anti-aliasing and small logo into 256 shared colours.  The
+    resulting production files had PNG colour type 3 even though the renderer
+    authored RGB artwork.  Keep colour type 2 (RGB) end-to-end; optimization is
+    lossless and may be disabled without changing pixels.
     """
     try:
-        if str(os.getenv("VIVA_PNG_PALETTE", "1") or "1").strip().lower() \
-                in ("0", "false", "no", "off"):
-            return png_bytes
         import io as _io
         from PIL import Image as _Im
         _im = _Im.open(_io.BytesIO(png_bytes)).convert("RGB")
-        _cols = int(os.getenv("VIVA_PNG_PALETTE_COLORS", "256") or 256)
         _out = _io.BytesIO()
-        _im.convert("P", palette=_Im.ADAPTIVE, colors=_cols).save(
-            _out, "PNG", optimize=True)
+        _im.save(_out, "PNG", optimize=True, compress_level=9)
         _new = _out.getvalue()
-        return _new if len(_new) < len(png_bytes) else png_bytes
+        # Both branches are true-colour.  Prefer the optimized stream when it is
+        # smaller; otherwise emit a fresh RGB stream rather than an indexed
+        # source that may have entered through a legacy artifact.
+        if len(_new) <= len(png_bytes):
+            return _new
+        _out = _io.BytesIO()
+        _im.save(_out, "PNG", compress_level=6)
+        return _out.getvalue()
     except Exception:
         return png_bytes
 
@@ -5750,9 +5802,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             ladder = (candidate.metadata or {}).get("target_ladder") or {}
             ladder_targets = list(ladder.get("targets") or [candidate.tp1, candidate.tp2])
             ladder_weights = list(ladder.get("weights") or EXIT_WEIGHTS)
+            _chart_hit = int(ladder.get("hit_index")
+                             or (candidate.metadata or {}).get("hit_index") or 0)
+            _chart_trailing = float((candidate.metadata or {}).get("current_trailing_sl") or 0)
+            _chart_protected = bool(_chart_hit > 0 and _chart_trailing > 0)
             levels = ([] if (candidate.metadata or {}).get("update_event") else [
                 (candidate.planned_entry, "ENTRY", CHART_THEME["entry"]),
-                (candidate.sl, "FIRST STOP", CHART_THEME["invalidation"]),
+                (candidate.sl, "TRAILING STOP" if _chart_protected else "FIRST STOP",
+                 CHART_THEME["invalidation"]),
             ])
             _tpg = (candidate.metadata or {}).get("tp_gates") or {}
             _tp_locked = set(_tpg.get("locked") or [])
@@ -5779,7 +5836,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _tags = list(levels)
             hit_index = int(ladder.get("hit_index") or (candidate.metadata or {}).get("hit_index") or 0)
             trailing_sl = float((candidate.metadata or {}).get("current_trailing_sl") or 0)
-            if hit_index > 0 and trailing_sl > 0:
+            if (hit_index > 0 and trailing_sl > 0
+                    and abs(trailing_sl - float(candidate.sl or 0)) > _tol):
                 _tags.append((trailing_sl, "SL", CHART_THEME["liquidity"]))
             _groups: list = []
             for level, label, color in _tags:
@@ -6986,11 +7044,16 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # r34 (Viva 09-26 night): ENGLISH abbreviations — «اگر با فونت
                 # خوانا و خوش‌خط فارسی نمی‌تونی روی چارت بنویسی، گوشه پایین با
                 # entry و مخفف انگلیسی بنویس» — readable, beautiful, NOT big.
-                _rows32 = [
-                    f"ENTRY  {_price(float(candidate.planned_entry))}",
-                    f"INITIAL STOP  {_price(_orig32)}" + ("  ✓" if _hit32 > 0 or _trail32 > 0 else ""),
-                    f"TRAILING  {_price(_trail32) if _trail32 > 0 else '—'}",
-                ]
+                _rows32 = [f"ENTRY  {_price(float(candidate.planned_entry))}"]
+                if _hit32 > 0 and _trail32 > 0:
+                    # Protected-exit cards show the stop that is actually live;
+                    # the immutable first stop remains metadata-only for audit.
+                    _rows32.append(f"TRAILING STOP  {_price(_trail32)}")
+                else:
+                    _rows32.extend([
+                        f"INITIAL STOP  {_price(_orig32)}",
+                        "TRAILING  —",
+                    ])
                 for _r32, _lv32 in enumerate(ladder_targets, start=1):
                     _rows32.append(f"TP{_r32}  {_price(float(_lv32))}"
                                    + ("  ✓" if _hit32 >= _r32 else ""))
@@ -7814,10 +7877,32 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         claim_publication, commit_publication, mark_retryable, mark_sending,
         mark_uncertain, record_partial,
     )
+    def _terminal_external_outcome(reason: str, state: str = "UNCERTAIN") -> None:
+        # At-most-once means an unaddressable Telegram outcome is never blindly
+        # replayed.  Stamp the candidate as operator-owned so its 10-second
+        # monitor cannot keep fetching/rendering/logging a transaction that the
+        # publication ledger has deliberately closed.
+        if not hasattr(candidate_or_sid, "metadata"):
+            return
+        md = candidate_or_sid.metadata if isinstance(candidate_or_sid.metadata, dict) else {}
+        md["publication_terminal"] = True
+        md["publication_terminal_state"] = str(state or "UNCERTAIN").upper()
+        md["publication_terminal_stage"] = str(stage)
+        md["publication_terminal_role"] = str(role)
+        md["publication_terminal_destination"] = str(chat)
+        md["publication_terminal_reason"] = str(reason or "external outcome unknown")[:500]
+        md["publication_terminal_at"] = datetime.now(timezone.utc).isoformat(
+            timespec="seconds")
+        candidate_or_sid.metadata = md
+
     claim = claim_publication(candidate_or_sid, stage, role, chat)
     if claim.committed:
         return int(claim.photo_message_id or 0), int(claim.text_message_id or 0)
     if not claim.acquired:
+        if str(claim.state or "").upper() in {"UNCERTAIN", "QUARANTINED"}:
+            _terminal_external_outcome(
+                f"publication ledger blocked replay: {claim.outcome}:{claim.state}",
+                str(claim.state or "UNCERTAIN"))
         print(f"Stage delivery claim blocked {sid}/{stage}/{role}/{chat}: "
               f"{claim.outcome}:{claim.state}")
         return 0, 0
@@ -7852,6 +7937,7 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
             # A Telegram request was attempted but returned no identity.  Its
             # external outcome cannot be proven, so at-most-once stays closed.
             mark_uncertain(claim, reason)
+            _terminal_external_outcome(reason, "UNCERTAIN")
             return
         try:
             receipt = delete_messages_outcome(chat, clean)
@@ -7865,10 +7951,12 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
             # Deleting all *known* IDs is insufficient when another request may
             # have succeeded without returning its ID (notably a text timeout).
             # That unaddressable side effect keeps the package UNCERTAIN.
+            _terminal_reason = reason + " | rollback=" + str(receipt)[:600]
             mark_uncertain(
-                claim, reason + " | rollback=" + str(receipt)[:600],
+                claim, _terminal_reason,
                 photo_message_id=(clean[0] if clean and not rolled_back else 0),
                 text_message_id=(clean[1] if len(clean) > 1 and not rolled_back else 0))
+            _terminal_external_outcome(_terminal_reason, "UNCERTAIN")
 
     with _chat_send_lock(chat):
         # This transition commits before the first external request. A second
@@ -7941,10 +8029,24 @@ def _sig_mirror(code: str, kind: str, text: str, chart=None, reply_kind: str = "
         return 0
     try:
         chain = _chain_by_code_get(code)
-        reply = int(chain.get(f"sig_{reply_kind}") or 0) or None
+        if reply_kind == "preconfirm":
+            _pre = []
+            for _key in ("sig_ready", "sig_watch_a", "sig_approach"):
+                try:
+                    _value = int(chain.get(_key) or 0)
+                    if _value > 0:
+                        _pre.append(_value)
+                except (TypeError, ValueError):
+                    pass
+            reply = max(_pre) if _pre else None
+        else:
+            reply = int(chain.get(f"sig_{reply_kind}") or 0) or None
         markup = ({"inline_keyboard": [[{"text": link_text, "url": link}]]}
                   if link else None)
-        _ttl = {"approach": "هشدار آماده‌سازی", "confirmed": "تأیید سیگنال",
+        _ttl = {"approach": "هشدار آماده‌سازی قدیمی",
+                "watch_a": "مرحله A · رصد نزدیک‌شدن",
+                "ready": "مرحله B · آمادهٔ بررسی تأیید",
+                "confirmed": "تأیید سیگنال",
                 "stop": "استاپ / تریل", "result": "نتیجه نهایی"}.get(kind, "")
         if kind.startswith("tp"):
             _ttl = f"هدف {kind[2:]} زده شد"
@@ -8477,7 +8579,9 @@ def _ai_rich_note(candidate: SignalCandidate) -> str:
     return " ".join(bits)
 
 
-def _approaching_caption(candidate: SignalCandidate, current_price: float, distance_atr: float) -> str:
+def _approaching_caption(candidate: SignalCandidate, current_price: float,
+                         distance_atr: float, stage: str = "watch_a") -> str:
+    """One shared body with explicit, non-interchangeable Stage-A/B language."""
     why = candidate.strategy_fa
     badge, _ = _setup_badge(candidate)
     advisory = _fa_advisory(str((candidate.metadata or {}).get("gemini_advisory") or "").strip()
@@ -8493,9 +8597,17 @@ def _approaching_caption(candidate: SignalCandidate, current_price: float, dista
                        f"🚨{_e(event.strip())} | ⭐ {candidate.score}/10\n")
     else:
         target_line = f"🎯 <b>{head}</b> | {_e(why)} • ⭐ {candidate.score}/10\n"
+    _ready = str(stage or "").strip().lower() in {"ready", "ready_b", "b", "stage_b"}
+    _stage_title = ("🟠 <b>مرحله B | داخل ناحیه؛ آمادهٔ بررسی تأیید</b>"
+                    if _ready else
+                    "🟡 <b>مرحله A | رصد نزدیک‌شدن به ناحیه</b>")
+    _stage_state = ("قیمت به ناحیهٔ ورود رسیده است؛ این پیام هنوز Confirmed و مجوز ورود نیست."
+                    if _ready else
+                    "قیمت به محدودهٔ رصد نزدیک شده است؛ هنوز داخل مرحلهٔ آمادهٔ تأیید نیست.")
     return (
         f"🏷 <b>{_e(badge)}</b>\n{VIVA_SEP}\n"
-        f"⚡<b>هشدار نهایی | آماده‌سازی ورود</b>\n\n"
+        f"{_stage_title}\n"
+        f"ℹ️ {_stage_state}\n\n"
         f"🪙 <b>{_e(candidate.symbol)}</b> • {_e(candidate.style)} • "
         f"{_e(candidate.direction)}\n{VIVA_SEP}\n"
         f"🔎 در آستانه تأیید — {_e(name.strip() or head)}\n"
@@ -8553,7 +8665,7 @@ def send_approaching(candidate: SignalCandidate, current_price: float, distance_
         return False
 
     label = _chart_label(symbol=candidate.symbol, code=_public_code(candidate),
-                         title_fa="هشدار آماده‌سازی")
+                         title_fa="مرحله A · رصد نزدیک‌شدن")
     photo_mid, mid = _post_stage_chart_then_text(
         candidate, "approach", "execution", chart, caption, target,
         reply_to=parent, reply_markup=markup, label=label, file_id=file_id)
@@ -8573,7 +8685,7 @@ def send_approaching(candidate: SignalCandidate, current_price: float, distance_
         link = (_telegram_message_link(CHAT_ID_EXECUTION or CHAT_ID_ADMIN, anchor)
                 if anchor else "")
         mirror_mid = _sig_mirror(
-            _public_code(candidate), "approach", caption,
+            _public_code(candidate), "watch_a", caption,
             None if file_id else chart, link=link,
             link_text="🔗 پیام مختصر در کانال اصلی", file_id=file_id,
             signal_id=candidate.signal_id, stage="approach")
@@ -9342,7 +9454,7 @@ _MARK_ROW = {
 
 
 def _tf_channel_apply_mark(text: str, kind: str, url: str,
-                           label: str = "") -> str:
+                           label: str = "", stop_price: float = 0.0) -> str:
     """Tick ONE leg of an announce card (pure, testable).
 
     tpN  → «• TP1: <b>1.17</b> …»   becomes  «• ✅ TP1: <a …><b>1.17</b></a> …»
@@ -9384,26 +9496,35 @@ def _tf_channel_apply_mark(text: str, kind: str, url: str,
                 return txt[:j] + new + txt[k2 + 4:]
             return txt
         if k in ("stop", "trail_stop"):
-            if "🛑 استاپ:" in txt:
+            # A protected exit must replace the card's original-stop number
+            # with the stop that actually executed.  The previous edit only
+            # changed the icon/link and left First Stop illuminated, which made
+            # every setup's otherwise-correct trailing receipt look wrong.
+            patterns = (
+                r"(?:⛔️|⛔|🛑) استاپ:\s*(?:<a[^>]*>)?<b>([^<]+)</b>(?:</a>)?",
+                r"🔒 استاپ تریلینگ:\s*(?:<a[^>]*>)?<b>([^<]+)</b>(?:</a>)?",
+            )
+            match = next((m for pattern in patterns
+                          if (m := re.search(pattern, txt))), None)
+            if match is None:
                 return txt
-            j = txt.find("⛔️ استاپ: <b>")
-            if j < 0:
-                j = txt.find("⛔ استاپ: <b>")
-            if j < 0:
-                return txt
-            k2 = txt.find("</b>", j)
-            if k2 < 0:
-                return txt
-            price = txt[j + len("⛔️ استاپ: <b>"):k2] if "⛔️" in txt[j:j + 8] \
-                else txt[j + len("⛔ استاپ: <b>"):k2]
-            return txt[:j] + f"🛑 استاپ: {href}<b>{price}</b>{close}" + txt[k2 + 4:]
+            old_price = str(match.group(1) or "")
+            try:
+                actual = float(stop_price or 0.0)
+            except (TypeError, ValueError):
+                actual = 0.0
+            shown_price = _price(actual) if actual > 0 else old_price
+            prefix = "🔒 استاپ تریلینگ:" if k == "trail_stop" else "🛑 استاپ:"
+            replacement = f"{prefix} {href}<b>{shown_price}</b>{close}"
+            return txt[:match.start()] + replacement + txt[match.end():]
         return txt
     except Exception:
         return text
 
 
 def tf_channel_mark_hit(code: str, kind: str, results_chat: str,
-                        results_mid: int, label: str = "") -> bool:
+                        results_mid: int, label: str = "",
+                        stop_price: float = 0.0) -> bool:
     """Tick the fired leg on the announce card AND point «آخرین نتیجه» at it.
 
     One Telegram edit does both, so the card a member opens mid-trade shows
@@ -9422,7 +9543,11 @@ def tf_channel_mark_hit(code: str, kind: str, results_chat: str,
     marks = dict(chain.get("tfc_marks") or {})
     if not text:
         return False
-    new_text = _tf_channel_apply_mark(text, kind, link)
+    display_kind = ("trail_stop"
+                    if str(kind).lower() == "final" and float(stop_price or 0) > 0
+                    else kind)
+    new_text = _tf_channel_apply_mark(text, display_kind, link,
+                                      stop_price=stop_price)
     _lbl = label or (f"{str(kind).upper()} HIT" if str(kind).lower().startswith("tp")
                      else ("خروج با استاپ" if str(kind).lower() in ("stop", "trail_stop")
                            else "نتیجه نهایی"))
@@ -9659,6 +9784,9 @@ def send_stage_a_watch(candidate: SignalCandidate, current_price: float,
                 _setup_chain_set(candidate, receipt)
                 _store_alert_message_id(candidate, "stage_a_message_id",
                                         int(receipt["approach"]))
+                candidate.metadata["stage_a_text_mid"] = int(receipt["approach"])
+                candidate.metadata["stage_a_chart_mid"] = int(
+                    receipt.get("approach_photo") or 0)
         except Exception:
             pass
     return bool(ok)
@@ -9748,11 +9876,14 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
             except Exception:
                 pass
 
+        if not _publication_reward_gate(candidate, "ready"):
+            return False
         if not chart and not file_id:
             print(f"Stage-B render failed {candidate.signal_id}")
             return False
-        caption = (_approaching_caption(candidate, current_price, distance_atr)
-                   + "\n📌 چارت با ابزار فریز شد؛ تأیید، چارت مستقل همان لحظه را خواهد داشت.")
+        caption = (_approaching_caption(candidate, current_price, distance_atr,
+                                         stage="ready_b")
+                   + "\n📌 پلن مرحله B فریز شد؛ Confirmed فقط با کلوز معتبر و در چارت مستقل صادر می‌شود.")
         target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
         chain = _setup_chain_get(candidate)
         parent = (int(chain.get("watch_a") or 0)
@@ -9771,7 +9902,7 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
             reply_to=parent, reply_markup=markup,
             label=_chart_label(symbol=candidate.symbol,
                                code=_public_code(candidate),
-                               title_fa="آماده ورود"),
+                               title_fa="مرحله B · آمادهٔ بررسی تأیید"),
             file_id=file_id)
         if not text_mid:
             print(f"Stage-B post failed {candidate.signal_id}")
@@ -9780,17 +9911,17 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         chain = _setup_chain_get(candidate)
         chain["ready"] = int(text_mid)
         chain["ready_photo"] = int(photo_mid or 0)
-        # Keep the legacy latest-preconfirm aliases for reply-chain readers.
-        chain["approach"] = int(text_mid)
-        chain["approach_photo"] = int(photo_mid or 0)
+        # Stage A (approach/watch_a) and Stage B (ready) are distinct immutable
+        # artifacts.  Never overwrite the Stage-A alias with a READY receipt;
+        # confirmation chooses the numerically newest explicit preconfirm key.
         _setup_chain_set(candidate, chain)
 
         if CHAT_ID_VIVA_SIGNALS:
             main_link = _telegram_message_link(target, int(text_mid))
             mirror_mid = _sig_mirror(
-                _public_code(candidate), "approach", caption,
-                None if file_id else chart,
-                link=main_link, link_text="🔗 پیام آماده‌سازی در کانال اصلی",
+                _public_code(candidate), "ready", caption,
+                None if file_id else chart, reply_kind="watch_a",
+                link=main_link, link_text="🔗 پیام مرحله B در کانال اصلی",
                 file_id=file_id, signal_id=candidate.signal_id, stage=stage)
             if not mirror_mid:
                 return False
@@ -9805,7 +9936,6 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         candidate.metadata["stage_b_chart_mid"] = int(photo_mid or 0)
         candidate.metadata["stage_b_text_mid"] = int(text_mid)
         candidate.metadata["stage_b_file_id"] = file_id
-        _store_alert_message_id(candidate, "approaching_message_id", int(text_mid))
         return True
     except Exception as exc:
         print(f"Stage-B ready skipped {getattr(candidate, 'signal_id', '?')}: {exc}")
@@ -9930,6 +10060,8 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
             return False
         chart, file_id = _stage_chart(candidate, stage, frame, confirmed=True)
 
+    if not _publication_reward_gate(candidate, "confirmation"):
+        return False
     if not chart and not file_id:
         attempts = int((candidate.metadata or {}).get("chart_fail_attempts") or 0) + 1
         candidate.metadata["chart_fail_attempts"] = attempts
@@ -9966,14 +10098,14 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
     candidate.metadata["confirmation_chart_sent"] = True
 
     if CHAT_ID_VIVA_SIGNALS:
-        anchor = (int(chain.get("anchor_pro") or 0)
+        anchor = (_latest_preconfirmation_anchor(candidate, chain)
+                  or int(chain.get("anchor_pro") or 0)
                   or int(chain.get("slot") or 0)
-                  or int(chain.get("edu_short") or 0)
-                  or int(chain.get("approach") or 0))
+                  or int(chain.get("edu_short") or 0))
         main_link = (_telegram_message_link(target, anchor) if anchor else "")
         mirror_mid = _sig_mirror(
             _public_code(candidate), "confirmed", text,
-            None if file_id else chart, reply_kind="approach",
+            None if file_id else chart, reply_kind="preconfirm",
             link=main_link, link_text="🔗 پیام مختصر در کانال اصلی",
             file_id=file_id, signal_id=candidate.signal_id, stage=stage)
         if not mirror_mid:
@@ -10043,8 +10175,9 @@ def send_candidate_cancelled(candidate: SignalCandidate, reason: str) -> bool:
         print(f"cancel update-slot warning {candidate.signal_id}: {exc}")
     if candidate.metadata.get("approaching_sent"):
         _ch = _setup_chain_get(candidate)
-        slot = int(_ch.get("approach") or _ch.get("pro") or 0) or int(
-            candidate.metadata.get("approaching_message_id") or 0)
+        slot = (_latest_preconfirmation_anchor(candidate, _ch)
+                or int(_ch.get("pro") or 0)
+                or int(candidate.metadata.get("approaching_message_id") or 0))
         if slot:
             try:
                 edit_text_message(
@@ -10171,6 +10304,35 @@ def _tp_status_lines(event: dict) -> str:
     return "\n".join(rows)
 
 
+def _lifecycle_stop_state(event: dict) -> Tuple[bool, float, float]:
+    """Return (protected, displayed stop, original stop) for every setup.
+
+    The trade engine already persists the moved ``sl`` after TP.  Presentation
+    must therefore use that authoritative lifecycle value on protected-exit
+    cards instead of relabelling the immutable initial stop as if it were still
+    active.  This helper is deliberately setup-agnostic and changes no detector
+    or trade-management rule.
+    """
+    def _number(*keys: str) -> float:
+        for key in keys:
+            try:
+                value = float(event.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return 0.0
+
+    original = _number("original_sl", "publish_original_sl")
+    current = _number("current_trailing_sl", "new_sl", "sl", "stop")
+    hit = int(event.get("hit_index") or 0)
+    protected = bool(event.get("trailing_used")) or bool(
+        hit > 0 and current > 0
+        and (original <= 0 or abs(current - original) > 1e-9)
+    )
+    return protected, (current if protected else original or current), original
+
+
 def send_tp1_event(signal: dict) -> int:
     """Mirror a TP receipt with the exact stage artifact used in Main."""
     event_key = str(signal.get("event") or "")
@@ -10248,11 +10410,13 @@ def send_stop_event_to_results(event: dict, pro_mid: int) -> int:
                  if main_link else f"🆔 <code>{code}</code>")
     setup = _setup_display(event.get("source") or event.get("strategy_fa"))
     hit = int(event.get("hit_index") or 0)
-    trailed = bool(event.get("trailing_used")) or (
-        hit > 0 and abs(float(event.get("sl") or 0)
-                        - float(event.get("original_sl") or 0)) > 1e-9)
+    trailed, displayed_sl, _original_sl = _lifecycle_stop_state(event)
     title = (f"🔐 TP{hit} HIT • خروجِ محافظت‌شده باقی‌مانده"
              if trailed else "⛔ STOP LOSS HIT")
+    stop_line = (
+        f"🔒 Trailing Stop: <b>{_price(displayed_sl)}</b>"
+        if trailed else f"⭕️ First Stop: <b>{_price(displayed_sl)}</b>"
+    )
     text = (
         f"{title}   {code_line}\n\n"
         f"🏷 <b>{_e(setup)}</b>\n\n"
@@ -10261,7 +10425,7 @@ def send_stop_event_to_results(event: dict, pro_mid: int) -> int:
         f"━━━━━━━━━━━━━━━━━━\n{_event_timing_lines(event)}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🔰 Entry: <b>{_price(float(event.get('entry') or 0))}</b>\n"
-        f"⭕️ First Stop: <b>{_price(float(event.get('original_sl') or 0))}</b>\n"
+        f"{stop_line}\n"
         f"📍 استاپِ اجراشده: <b>{_price(float(event.get('stop') or event.get('sl') or 0))}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"• سود/ضرر تجمعی: <b>${float(event.get('realized_profit_usd', 0)):+.2f}</b>\n\n"
@@ -10280,10 +10444,12 @@ def send_stop_event_to_results(event: dict, pro_mid: int) -> int:
     if not stop_mid:
         return 0
     try:
-        tf_channel_mark_hit(str(event.get("public_code") or ""), "stop",
+        tf_channel_mark_hit(str(event.get("public_code") or ""),
+                            "trail_stop" if trailed else "stop",
                             target, stop_mid,
                             "خروج با استاپ" if not trailed
-                            else f"خروج محافظت‌شده TP{hit}")
+                            else f"خروج محافظت‌شده TP{hit}",
+                            stop_price=displayed_sl)
     except Exception as exc:
         print(f"TF-channel stop tick skipped: {exc}")
     return stop_mid
@@ -10560,9 +10726,7 @@ def send_trade_close_event(event: dict) -> int:
     code = _e(event.get("public_code") or sid)
     setup = _setup_display(event.get("source") or event.get("strategy_fa"))
     hit = int(event.get("hit_index") or 0)
-    trailed = bool(event.get("trailing_used")) or (
-        hit > 0 and abs(float(event.get("sl") or 0)
-                        - float(event.get("original_sl") or 0)) > 1e-9)
+    trailed, displayed_sl, _original_sl = _lifecycle_stop_state(event)
     target_count = len(event.get("targets") or []) or 3
     smart = str(event.get("close_reason") or "") == "SMART_EXIT"
     exit_kind = ("خروج هوشمند — تأیید بازگشت در تایم مانیتور" if smart else
@@ -10576,13 +10740,17 @@ def send_trade_close_event(event: dict) -> int:
         if smart and reasons else ""
     result_fa = {"WIN": "برد ✅", "LOSS": "باخت ❌"}.get(result,
                                                             "بدون معامله ⚪")
+    stop_line = (
+        f"🔒 استاپ تریلینگ: <b>{_price(displayed_sl)}</b>"
+        if trailed else f"⭕️ استاپ ابتدایی: <b>{_price(displayed_sl)}</b>"
+    )
     text = (
         f"{emoji} <b>نتیجه نهایی پوزیشن</b>   🆔 <code>{code}</code>\n\n"
         f"🏷 <b>{_e(setup)}</b>\n\n"
         f"🏦 {_e(event.get('symbol'))} • {_e(event.get('trigger_timeframe') or event.get('style'))} • {_e(event.get('style'))} • {_e(event.get('direction'))}\n\n"
         f"━━━━━━━━━━━━━━━━━━\n{_event_timing_lines(event, include_confirmed=True)}\n"
         f"━━━━━━━━━━━━━━━━━━\n🔰 ورود: <b>{_price(float(event.get('entry') or 0))}</b>\n"
-        f"⭕️ استاپ ابتدایی: <b>{_price(float(event.get('original_sl') or 0))}</b>\n"
+        f"{stop_line}\n"
         f"📈 قیمت زنده/خروج: <b>{_price(float(event.get('live_price') or 0))}</b>\n"
         f"🏁 TPهای زده‌شده: <b>{hit}/{target_count}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n📌 نوع خروج: <b>{exit_kind}</b>\n\n"
@@ -10733,13 +10901,18 @@ def send_trade_result(event: dict) -> int:
                  if link else f"🆔 <code>{code}</code>\n")
     setup = _setup_display(event.get("source") or event.get("strategy_fa"))
     target_count = len(event.get("targets") or []) or 3
+    trailed, displayed_sl, _original_sl = _lifecycle_stop_state(event)
+    stop_line = (
+        f"🔒 Trailing Stop: <b>{_price(displayed_sl)}</b>"
+        if trailed else f"⭕️ First Stop: <b>{_price(displayed_sl)}</b>"
+    )
     text = (
         f"{emoji} <b>نتیجه نهایی پوزیشن</b>   {link_line}\n"
         f"🏷 <b>{_e(setup)}</b>\n\n"
         f"🏦 <b>{_e(event.get('symbol'))}</b> • {_e(event.get('trigger_timeframe') or event.get('style', ''))} • {_e(event.get('style', ''))} • {_e(event.get('direction',''))}\n\n"
         f"━━━━━━━━━━━━━━━━━━\n{_event_timing_lines(event, include_confirmed=True)}\n"
         f"━━━━━━━━━━━━━━━━━━\n🔰 Entry: <b>{_price(float(event.get('entry') or 0))}</b>\n"
-        f"⭕️ First Stop: <b>{_price(float(event.get('original_sl') or 0))}</b>\n"
+        f"{stop_line}\n"
         f"📈 Live / Exit Price: <b>{_price(float(event.get('live_price') or 0))}</b>\n"
         f"🏁 TPهای زده‌شده: <b>{int(event.get('hit_index') or 0)}/{target_count}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n📊 <b>نتیجه نهایی</b>\n\n"
@@ -10762,7 +10935,8 @@ def send_trade_result(event: dict) -> int:
         return 0
     try:
         tf_channel_mark_hit(str(event.get("public_code") or ""), "final",
-                            target, result_mid, f"نتیجه نهایی {result}")
+                            target, result_mid, f"نتیجه نهایی {result}",
+                            stop_price=displayed_sl if trailed else 0.0)
     except Exception as exc:
         print(f"TF-channel final-link refresh skipped: {exc}")
     return result_mid
@@ -10787,7 +10961,8 @@ def _iran_now() -> str:
 def _event_chart_candidate(event: dict) -> SignalCandidate:
     targets = list(event.get("targets") or [])[:3]   # r61.3-R62: TP1..TP3 only
     entry = float(event.get("entry") or 0)
-    sl = float(event.get("original_sl") or event.get("sl") or 0)
+    protected_stop, current_stop, original_stop = _lifecycle_stop_state(event)
+    sl = float(original_stop or event.get("sl") or 0)
     tp1 = float(targets[0]) if targets else entry
     tp2 = float(targets[1]) if len(targets) > 1 else tp1
     direction = str(event.get("direction") or "LONG").upper()
@@ -10851,9 +11026,15 @@ def _event_chart_candidate(event: dict) -> SignalCandidate:
         "target_event": str(event.get("event") or ""),
         "public_code": event.get("public_code") or cand.metadata.get("public_code") or cand.signal_id,
         "target_ladder": lifecycle_ladder,
-        "current_trailing_sl": float(event.get("sl") or event.get("new_sl") or 0),
+        "original_sl": float(original_stop or sl),
+        "current_trailing_sl": float(current_stop if protected_stop else 0),
         "hit_index": int(event.get("hit_index") or 0),
     })
+    # Lifecycle charts use the active stop as their primary stop line once the
+    # position is protected.  The immutable first stop remains in metadata for
+    # audit/ledger context, but can no longer masquerade as the active stop.
+    if protected_stop and current_stop > 0:
+        cand.sl = float(current_stop)
     if not cand.metadata.get("tool_entry_ts"):
         cand.metadata["tool_entry_ts"] = str(event.get("entry_filled_at")
                                                or event.get("confirmed_at") or "")
@@ -10912,6 +11093,11 @@ def send_ladder_event(event: dict) -> bool:
     code = _e(event.get("public_code") or event.get("signal_id"))
     setup = _setup_display(event.get("source") or event.get("strategy_fa"))
     _mtf = str(event.get("monitor_tf") or "")
+    protected_stop, displayed_sl, original_sl = _lifecycle_stop_state(event)
+    if not kind.startswith("TP") and protected_stop:
+        stop_line = f"🔒 Trailing Stop: <b>{_price(displayed_sl)}</b>"
+    else:
+        stop_line = f"⭕️ First Stop: <b>{_price(original_sl or displayed_sl)}</b>"
     common = (
         f"🏷 <b>{_e(setup)}</b>\n\n"
         f"🏦 <b>{_e(event.get('symbol'))}</b> • {_e(event.get('trigger_timeframe') or event.get('style'))} • {_e(event.get('style'))} • {_e(event.get('direction'))}"
@@ -10919,7 +11105,7 @@ def send_ladder_event(event: dict) -> bool:
         f"━━━━━━━━━━━━━━━━━━\n{_event_timing_lines(event)}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🔰 Entry: <b>{_price(float(event.get('entry') or 0))}</b>\n"
-        f"⭕️ First Stop: <b>{_price(float(event.get('original_sl') or 0))}</b>\n"
+        f"{stop_line}\n"
         f"📈 Live Price: <b>{_price(float(event.get('live_price') or 0))}</b>\n"
     )
     if kind.startswith("TP"):

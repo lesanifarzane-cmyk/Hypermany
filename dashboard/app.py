@@ -400,12 +400,12 @@ def api_backtest():
     return jsonify(get_backtest_stats())
 
 
-@app.route("/health")
-def health():
+def _health_core():
+    """Constant-time process liveness with no DB, KV, venue or app-state I/O."""
     scanner = app.config.get("VIVA_SCANNER_THREAD")
     scanner_alive = scanner.is_alive() if scanner is not None else None
     status = "ok" if scanner_alive is not False else "degraded"
-    payload = {
+    return status, {
         "status": status,
         "version": SETTINGS.version,
         "confirmed_only": True,
@@ -413,6 +413,18 @@ def health():
         "boot_sha": _BOOT_SHA,
         "boot_at": _BOOT_AT,
     }
+
+
+@app.route("/healthz")
+def healthz():
+    """Railway probe: deliberately lightweight; use /health for diagnostics."""
+    status, payload = _health_core()
+    return jsonify(payload), (200 if status == "ok" else 503)
+
+
+@app.route("/health")
+def health():
+    status, payload = _health_core()
     # r55 DIAGNOSTICS (Viva 09-28: «ببین علت طبیعیه یا گیت خفه‌کننده یا باگ؟؟»)
     # Everything below is fail-open: a broken probe never degrades /health.
     import json as _json

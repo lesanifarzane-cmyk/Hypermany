@@ -52,7 +52,10 @@ def _degenerate_short():
     return SignalCandidate(
         signal_id="test-round14b-short", symbol="TRXUSDT", style="DAYTRADE",
         setup_code="TLBREAK", setup_name="t", strategy_fa="t", direction="SHORT",
-        score=7, status="WATCH", entry_zone_bottom=0.3430, entry_zone_top=0.3440,
+        # The current publication contract has an 8/10 hard floor. Keep this
+        # geometry regression above that unrelated gate so it exercises the
+        # stop-reanchor funnel rather than being filtered before the funnel.
+        score=8, status="WATCH", entry_zone_bottom=0.3430, entry_zone_top=0.3440,
         planned_entry=ENTRY, sl=ENTRY, tp1=0.34077184, tp2=0.3297792,
         rr_tp1=0.0, rr_tp2=0.0, bias="BEARISH", trigger_timeframe="15m",
         mandatory_gates={}, metadata={},
@@ -140,7 +143,11 @@ def test_funnel_reanchors_a_long_whose_stop_landed_on_the_entry():
     assert rejects == []
     assert len(kept) == 1
     assert kept[0].sl < kept[0].planned_entry
-    assert kept[0].metadata.get("stop_reanchored") is True
+    assert (kept[0].metadata.get("stop_reanchored") is True
+            or kept[0].metadata.get("stop_policy") == "LATEST_LOCAL_BASE")
+    if kept[0].metadata.get("stop_policy") == "LATEST_LOCAL_BASE":
+        base = kept[0].metadata["local_base_stop"]
+        assert kept[0].sl < base["boundary"] < kept[0].planned_entry
 
 
 def test_guard_is_silent_when_the_frame_is_missing():

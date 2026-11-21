@@ -23,9 +23,14 @@ def test_unknown_setup_fail_open_30():
     assert _ts.setup_cap("SOMETHING_NEW") == 30
 
 
-def test_count_groups_by_setup():
-    _rows = [SimpleNamespace(setup_code="PINVAL")] * 24 + [
-        SimpleNamespace(setup_code="tlbreak")]
+def test_count_groups_only_public_open_states_by_setup():
+    _rows = [SimpleNamespace(setup_code="PINVAL", status="EDUCATIONAL")] * 12
+    _rows += [SimpleNamespace(setup_code="PINVAL", status="APPROACHING")] * 12
+    _rows += [SimpleNamespace(setup_code="tlbreak", status="APPROACHING")]
+    # Private monitor rows and resolved/unknown rows own no public setup seat.
+    _rows += [SimpleNamespace(setup_code="PINVAL", status="QUALITY_HOLD")] * 186
+    _rows += [SimpleNamespace(setup_code="TLBREAK", status="CONFIRMED")]
+    _rows += [SimpleNamespace(setup_code="TLBREAK")]
     _by = _ts.count_open_by_setup(_rows)
     assert _by == {"PINVAL": 24, "TLBREAK": 1}, _by
 

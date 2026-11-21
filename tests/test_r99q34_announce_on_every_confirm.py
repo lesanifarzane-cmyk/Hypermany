@@ -16,12 +16,19 @@ def _cand():
         signal_id="r99q34", symbol="ZECUSDT", style="x", setup_code="PINVAL",
         setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
         status="WATCH", entry_zone_bottom=1148.0, entry_zone_top=1152.0,
-        planned_entry=1150.0, sl=1099.0, tp1=1197.0, tp2=1220.0,
+        planned_entry=1150.0, sl=1099.0, tp1=1192.5, tp2=1277.5,
         rr_tp1=1.0, rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",
         market={"asset_class": "CRYPTO", "venue": "BYBIT"},
         metadata={"market": "FUTURES", "engine": "SWING",
                   "public_code": "Z1", "stage_b_sent": True,
-                  "stage_b_text_mid": 77},
+                  "stage_b_text_mid": 77,
+                  "target_ladder": {
+                      "entry": 1150.0, "original_sl": 1099.0,
+                      "targets": [1192.5, 1235.0, 1277.5],
+                      "weights": [60.0, 20.0, 20.0],
+                      "final_reward_r": 2.5,
+                      "plan_schema": "CANONICAL_3X_60_20_20_MIN_2_5R_V2",
+                  }},
     )
 
 

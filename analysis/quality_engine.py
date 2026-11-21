@@ -427,8 +427,9 @@ def canonicalize_confirmation_plan(candidate) -> dict:
     three side-correct targets with 60/20/20 weights become the shared ladder.
     Existing complete frozen targets always win over mutable metadata.
     """
-    from analysis.trade_management import (EXIT_WEIGHTS, apply_initial_stop_policy,
-                                           build_ladder)
+    from analysis.trade_management import (EXIT_WEIGHTS, MIN_FINAL_REWARD_R,
+                                           apply_initial_stop_policy, build_ladder,
+                                           ladder_final_reward_r)
 
     md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
     candidate.metadata = md
@@ -452,7 +453,14 @@ def canonicalize_confirmation_plan(candidate) -> dict:
         ladder["targets"] = [float(x) for x in snap.get("targets") or []]
     if snap and snap.get("weights"):
         ladder["weights"] = [float(x) for x in snap.get("weights") or []]
-    if not _ladder_is_canonical(ladder, entry, direction):
+    _reward_r = ladder_final_reward_r(
+        ladder, entry=entry, stop=float(getattr(candidate, "sl", 0) or 0))
+    # A complete public READY/confirmed snapshot is immutable and is assessed by
+    # the publication reward gate instead of being silently redrawn.  Mutable
+    # pre-READY ladders from the former target doctrine are rebuilt to the new
+    # ≥2.5R contract before any artifact can be reserved.
+    _needs_reward_upgrade = not snap and _reward_r + 1e-9 < MIN_FINAL_REWARD_R
+    if not _ladder_is_canonical(ladder, entry, direction) or _needs_reward_upgrade:
         built = build_ladder(
             entry, float(getattr(candidate, "sl", 0) or 0), direction,
             getattr(candidate, "market", {}) or {},
@@ -461,10 +469,18 @@ def canonicalize_confirmation_plan(candidate) -> dict:
             trigger_tf=str(getattr(candidate, "trigger_timeframe", "15m") or "15m"),
         )
         if _ladder_is_canonical(built, entry, direction):
-            # Preserve lifecycle-only fields (hit index/trailing state) while
-            # replacing the decision geometry atomically.
-            lifecycle = {key: copy.deepcopy(value) for key, value in ladder.items()
-                         if key not in {"targets", "weights"}}
+            # Preserve only true lifecycle progress while replacing decision
+            # geometry atomically.  The former "everything except targets"
+            # merge let stale target_r/path/version fields overwrite a freshly
+            # rebuilt 2.5R ladder.
+            lifecycle_keys = {
+                "hit_index", "realized_r", "closed", "current_sl",
+                "band_extreme", "band_hit_index", "floor_announced",
+                "warned_band", "close_reason", "exit_reasons_fa",
+                "highest_since_entry", "lowest_since_entry",
+            }
+            lifecycle = {key: copy.deepcopy(ladder[key]) for key in lifecycle_keys
+                         if key in ladder}
             ladder = {**built, **lifecycle,
                       "targets": list(built["targets"]),
                       "weights": list(built["weights"])}
@@ -491,7 +507,8 @@ def canonicalize_confirmation_plan(candidate) -> dict:
             snap["tp2"] = targets[-1]
             snap["targets"] = copy.deepcopy(targets)
             snap["weights"] = list(EXIT_WEIGHTS)
-            snap.setdefault("plan_schema", "CANONICAL_3X_60_20_20_V1")
+            snap.setdefault("plan_schema", str(ladder.get("plan_schema")
+                                                or "CANONICAL_3X_60_20_20_MIN_2_5R_V2"))
             md["confirmed_snapshot"] = snap
     candidate.metadata = md
     return copy.deepcopy(dict(md.get("target_ladder") or {}))
@@ -529,7 +546,8 @@ def freeze_confirmed_snapshot(candidate) -> dict:
         "trigger_timeframe": str(getattr(candidate, "trigger_timeframe", "") or ""),
         "confirmed_at": str(getattr(candidate, "confirmed_at", "") or ""),
         "frozen_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "plan_schema": "CANONICAL_3X_60_20_20_V1",
+        "plan_schema": str(ladder.get("plan_schema")
+                           or "CANONICAL_3X_60_20_20_MIN_2_5R_V2"),
     }
     for key in CONFIRMED_SNAPSHOT_KEYS:
         if key in md:
@@ -2019,17 +2037,51 @@ def evaluate_confirmation(
             candidate.metadata["entry_source"] = "CONFIRM_TF_LAST_CLOSE"
     except Exception:
         pass
-    risk = abs(executable_entry - candidate.sl)
-    # ── his 09-21 ruling, verbatim: «استاپ اصلا ساختاری اگر فاصله داشت حذف نشه و
-    # تا ۱.۲۵ قیمت نماد محاسبه بشه» — the confirmation uses a stop that is CUT at
-    # 1.25% of price instead of refusing the scenario (the VVV 1h chain sat
-    # «منتظر» for two days because DEGENERATE_GEOMETRY rejected every cycle).
+    # 2026-11-21 structural-stop contract: confirmation gets one last causal
+    # read of the closed confirmation frame.  A newly detected compact base
+    # supersedes the detector's earlier base; when no newer base exists, the
+    # last valid stored base remains the latest known one.  A plan with neither
+    # has no defensible invalidation and cannot become a trade.
     try:
-        # Keep the confirm lane's stop boundary explicit for the legacy source
-        # contract while delegating the actual decision to ONE canonical policy.
-        # `clamp_stop_price` is the primitive used by canonical_stop_price; the
-        # named import makes it impossible to accidentally remove this lane's
-        # per-timeframe ceiling in a future refactor.
+        from analysis.execution_integrity_r29 import apply_local_base_stop
+        _existing_lb = ((candidate.metadata or {}).get("local_base_stop") or {})
+        _existing_base = ((candidate.metadata or {}).get("local_base") or {})
+        _latest_lb = apply_local_base_stop(
+            candidate, closed_df,
+            source_tf=str(candidate.trigger_timeframe or ""),
+            entry=float(executable_entry),
+        )
+        if not _latest_lb.get("valid"):
+            if isinstance(_existing_lb, dict) and _existing_lb.get("valid"):
+                _stored_stop = float(_existing_lb.get("stop") or 0.0)
+                _stored_boundary = float(_existing_lb.get("boundary") or 0.0)
+                _stored_ok = ((candidate.direction == "LONG"
+                               and 0 < _stored_stop < _stored_boundary < executable_entry)
+                              or (candidate.direction == "SHORT"
+                                  and _stored_stop > _stored_boundary > executable_entry))
+                if _stored_ok:
+                    candidate.sl = _stored_stop
+                    candidate.metadata["local_base_stop"] = _existing_lb
+                    candidate.metadata["local_base"] = _existing_base or _existing_lb
+                    candidate.metadata["stop_policy"] = "LATEST_LOCAL_BASE"
+                    candidate.metadata.pop("local_base_stop_error", None)
+                else:
+                    return reject("LOCAL_BASE_MISSING",
+                                  "آخرین بیس محلیِ معتبر برای ابطال ساختاری پیدا نشد؛ "
+                                  "بدون Stop پشت Base تأیید ورود صادر نمی‌شود.")
+            else:
+                return reject("LOCAL_BASE_MISSING",
+                              "آخرین بیس محلیِ معتبر برای ابطال ساختاری پیدا نشد؛ "
+                              "بدون Stop پشت Base تأیید ورود صادر نمی‌شود.")
+    except Exception as _lb_exc:
+        return reject("LOCAL_BASE_ERROR",
+                      f"محاسبهٔ Stop پشت آخرین Base نامعتبر شد: {str(_lb_exc)[:100]}")
+
+    risk = abs(executable_entry - candidate.sl)
+    # Legacy percentage-cap adapter.  A valid latest-LocalBase packet now owns
+    # the stop and canonical_stop_price deliberately preserves it.  The named
+    # clamp import keeps backward-compatible source contracts for legacy plans.
+    try:
         from analysis.trade_management import (
             canonical_stop_price as _stop_policy_q,
             clamp_stop_price as _clamp_stop_price_contract,
@@ -2042,10 +2094,14 @@ def evaluate_confirmation(
         candidate.metadata["stop_policy"] = _q_regime
         if _q_clamped:
             candidate.sl = float(_q_sl)
-            candidate.metadata["stop_clamped"] = f"{_q_cap:.2f}%"
-            candidate.metadata["stop_clamp_note"] = (
-                "استاپ ساختاری دورتر از سقفِ این تایم‌فریم بود؛ طبق قانون استاپ "
-                "روی همان سقف تنظیم شد و سناریو حفظ شد.")
+            if _q_regime == "LATEST_LOCAL_BASE":
+                candidate.metadata.pop("stop_clamped", None)
+                candidate.metadata.pop("stop_clamp_note", None)
+            else:
+                candidate.metadata["stop_clamped"] = f"{_q_cap:.2f}%"
+                candidate.metadata["stop_clamp_note"] = (
+                    "استاپ ساختاری دورتر از سقفِ این تایم‌فریم بود؛ طبق قانون استاپ "
+                    "روی همان سقف تنظیم شد و سناریو حفظ شد.")
             risk = abs(executable_entry - float(candidate.sl))
     except Exception:
         pass
@@ -2057,13 +2113,30 @@ def evaluate_confirmation(
     # to the entry or silently manufacturing risk geometry.
     try:
         from analysis.trade_management import initial_stop_is_valid
-        if not initial_stop_is_valid(executable_entry, candidate.direction,
-                                     float(candidate.sl), str(candidate.trigger_timeframe or "15m")):
+        _base_owned = bool(((candidate.metadata or {}).get("local_base_stop") or {}).get("valid"))
+        if (not _base_owned and not initial_stop_is_valid(
+                executable_entry, candidate.direction, float(candidate.sl),
+                str(candidate.trigger_timeframe or "15m"))):
             return reject("STOP_TOO_TIGHT",
                           "استاپ اولیه نسبت به تایم‌فریم بسیار نزدیک است؛ "
                           "سناریو بدون ساختار معتبرِ ابطال منتشر نمی‌شود.")
     except Exception:
         pass
+    # Wrong-side targets are broken detector geometry, not a shortfall that the
+    # 2.5R floor is allowed to heal silently.
+    _tp_wrong_side = (
+        (candidate.direction == "LONG"
+         and (float(candidate.tp1) <= executable_entry
+              or float(candidate.tp2) <= executable_entry))
+        or (candidate.direction == "SHORT"
+            and (float(candidate.tp1) >= executable_entry
+                 or float(candidate.tp2) >= executable_entry))
+    )
+    if _tp_wrong_side:
+        return reject("ENTRY_AFTER_TARGET", (
+            f"نردبان هدف در سمت اشتباه ورود است: Entry {executable_entry:.8g}، "
+            f"TP1 {float(candidate.tp1):.8g}، TP3 {float(candidate.tp2):.8g}."))
+
     # ── «مدیریت ویوا» §4 (09-20): TF distance ceiling for the FINAL target ──
     # A structural level 19% away on a 15m trade is a different trade; the
     # ceiling (1d 10% · 4h 7% · 1h/15m 5%) clamps the final target so the
@@ -2086,6 +2159,22 @@ def evaluate_confirmation(
                 candidate.tp1 = executable_entry + (candidate.tp2 - executable_entry) / 3.0
             elif candidate.direction == "SHORT" and candidate.tp2 < executable_entry:
                 candidate.tp1 = executable_entry - (executable_entry - candidate.tp2) / 3.0
+    except Exception:
+        pass
+    # The 2026-11-21 contract supersedes the old cap whenever it would leave
+    # TP3 below 2.5R.  Keep scalar TP fields coherent now; canonicalization will
+    # persist the identical three-step 60/20/20 ladder at freeze time.
+    try:
+        from analysis.trade_management import MIN_FINAL_REWARD_R
+        _min_path = float(risk) * float(MIN_FINAL_REWARD_R)
+        _current_path = abs(float(candidate.tp2) - float(executable_entry))
+        if _current_path + 1e-12 < _min_path:
+            _sign = 1.0 if candidate.direction == "LONG" else -1.0
+            candidate.tp2 = float(executable_entry + _sign * _min_path)
+            candidate.tp1 = float(executable_entry + _sign * _min_path / 3.0)
+            candidate.metadata["minimum_reward_applied"] = True
+            candidate.metadata["target_cap_overridden_for_min_r"] = True
+            candidate.metadata["minimum_final_reward_r"] = float(MIN_FINAL_REWARD_R)
     except Exception:
         pass
     atr_value = float(candidate.metadata.get("atr", 0) or 0)
@@ -2147,11 +2236,9 @@ def evaluate_confirmation(
     # اصلا اهمیت نداره» → R:R NEVER gates an entry. It is REPORTED only.
     # The old degraded-ratio rejection is gone; the ratio rides the message.
     candidate.metadata["rr_readout"] = f"R/R (فقط گزارش): {rr1:.2f}R / {rr2:.2f}R — مبنای تصمیم نیست"
-    # Hard geometry sanity stays, but it no longer speaks the language of R:R
-    # (his stop distance must not define the tool). Two absolute defects are
-    # still rejected: a tool whose whole target span is a rounding error
-    # («ابزار بی‌معنی»), and a stop absurdly far for this timeframe (the SUI
-    # 1D case: a 64%-away invalidation against a 10% daily ceiling).
+    # Hard geometry sanity still rejects a rounding-error target path.  A stop
+    # that is demonstrably behind Latest LocalBase is not rejected merely for
+    # crossing an old percentage ceiling; position sizing owns monetary risk.
     try:
         from analysis.trade_management import target_distance_cap_pct
         _cap_abs = executable_entry * target_distance_cap_pct(
@@ -2188,8 +2275,10 @@ def evaluate_confirmation(
             return reject("ZERO_TARGET_PATH", (
                 f"مسیر هدف تقریباً صفر است ({_path_g:.3f}٪ از ورود) — نردبانی که "
                 "حرکت ندارد ابزار نیست؛ سناریو فقط هشدار/تحلیل می‌ماند."))
-        _tol_cap_abs = _cap_abs * 1.20 if _cap_abs > 0 else 0.0   # ±20% tolerance
-        if _span_frac < _span_floor or (_tol_cap_abs > 0 and risk > _tol_cap_abs):
+        _tol_cap_abs = _cap_abs * 1.20 if _cap_abs > 0 else 0.0   # legacy tolerance
+        _base_owned = bool(((candidate.metadata or {}).get("local_base_stop") or {}).get("valid"))
+        if (_span_frac < _span_floor
+                or (_tol_cap_abs > 0 and risk > _tol_cap_abs and not _base_owned)):
             return reject("DEGENERATE_GEOMETRY", (
                 f"هندسهٔ ابزار بی‌معنی است: استاپ {_sl_frac * 100:.1f}% از ورود دور است "
                 f"در حالی که افق همین تایم‌فریم "

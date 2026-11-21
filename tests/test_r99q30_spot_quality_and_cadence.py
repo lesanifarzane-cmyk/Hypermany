@@ -44,7 +44,9 @@ def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
 
 def test_the_mark_is_resampled_and_the_brand_sits_beside_it():
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
-    assert SPOT.count("interpolation=\"lanczos\"") >= 3
+    # Header credit + chart watermark. The old third occurrence was a duplicate
+    # bottom-right logo, now deliberately removed by the one-logo contract.
+    assert SPOT.count("interpolation=\"lanczos\"") == 2
     assert "_logo_img()" in SPOT                       # the 4× asset loader
     assert "_lh30 = 0.062" in SPOT                    # bigger than the old 0.055
 
