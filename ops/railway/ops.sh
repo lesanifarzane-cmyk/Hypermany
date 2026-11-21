@@ -145,9 +145,12 @@ PY
         sudo apt-get -qq update && sudo apt-get -qq install -y postgresql-client-17 >/dev/null
         export PATH="/usr/lib/postgresql/17/bin:$PATH"
       fi
-      echo "== pg_dump ($(pg_dump --version))"
-      pg_dump "$DBURL" --no-owner --no-privileges -Fc -f "$WORK/db.dump"
-      pg_dump "$DBURL" --no-owner --no-privileges --schema-only -f "$WORK/schema.sql"
+      echo "== pg_dump public application schema ($(pg_dump --version))"
+      # Supabase's connection role intentionally cannot lock managed auth,
+      # storage or realtime schemas.  The application owns public; scope both
+      # dumps explicitly so a managed-schema permission cannot abort backups.
+      pg_dump "$DBURL" --no-owner --no-privileges --schema=public -Fc -f "$WORK/db.dump"
+      pg_dump "$DBURL" --no-owner --no-privileges --schema=public --schema-only -f "$WORK/schema.sql"
       ls -la "$WORK/db.dump" | awk '{print "db.dump bytes:",$5}'
     else
       echo "!! no reachable DATABASE_URL — if the app uses SQLite on a volume, run: railway ssh -s <svc> 'sqlite3 \$DB_PATH .dump' > db.sql"

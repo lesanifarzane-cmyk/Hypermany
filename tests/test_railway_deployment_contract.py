@@ -82,6 +82,12 @@ def test_generic_ops_path_cannot_bypass_release_only_deployment():
     assert "serviceInstanceDeployV2" in explicit
 
 
+def test_backup_scopes_pg_dump_to_the_app_owned_public_schema():
+    script = (OPS / "ops.sh").read_text()
+    assert script.count('pg_dump "$DBURL" --no-owner --no-privileges --schema=public') == 2
+    assert 'pg_dump "$DBURL" --no-owner --no-privileges -Fc' not in script
+
+
 def test_sandbox_stop_is_exact_identity_bound_and_cannot_target_production():
     workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
     script = (OPS / "ops.sh").read_text()
