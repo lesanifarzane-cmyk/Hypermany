@@ -1832,12 +1832,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     print(f"PINVAL engine stamp warning: {_e23x}")
         except Exception:
             pass
-        # r40 SETUP-CONSOLIDATION (Viva 09-26, «هر چیز خوب PINWALL-QUALITY در
-        # PINWAL کلاسیک ادغام بشه؛ فقط PINWALL LEGACY بمونه»): the Q lane's
-        # four-component quality audit (anatomy / location / context / HTF
-        # polarity) now rides ON the classic pin as EVIDENCE + metadata — the
-        # separate PINWALLQ candidate is no longer emitted (its detector list
-        # is empty below), legacy PINWALLQ rows keep rendering as history.
+        # PINWALL single-candidate routing: the four-component quality audit
+        # rides on the classic pin.  At the configured quality floor the SAME
+        # candidate is promoted to PINWALLQ; below it, PINVAL/PINWALL classic
+        # survives.  There is never a duplicate detector twin for one pin.
         try:
             _qdf = bundle.get(str(best.trigger_timeframe or "").lower())
             if _qdf is not None and len(_qdf) >= 20:
@@ -1857,11 +1855,50 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                         f"pinq_{_k}", _t,
                         f"{_d} امتیاز جزء: {_v:g} از {_comp_max[_k]:g} ({_v / _comp_max[_k]:.0%}).",
                         _v >= 0.6 * _comp_max[_k], 2, timeframe=best.trigger_timeframe)]
-                if _qscore >= float(getattr(get_settings(), "pinwall_quality_min_score", 78.0)):
-                    best.score = min(10, best.score + 1)
+                _qsettings = get_settings()
+                _qmin = float(getattr(_qsettings, "pinwall_quality_min_score", 60.0))
+                if bool(getattr(_qsettings, "pinwall_quality_enabled", True)):
+                    _promote_pinwall_quality(best, _qscore, _qdetails, _qmin)
         except Exception:
             pass
     return best
+
+
+def _promote_pinwall_quality(candidate: SignalCandidate, score: float,
+                             details: dict, threshold: float) -> bool:
+    """Route one strong classic pin as PINWALLQ without emitting a twin.
+
+    The old separate detector either duplicated the same pin or, after its
+    retirement, left PINWALLQ permanently empty.  Identity promotion keeps the
+    single-candidate/semantic-dedupe law: high-quality pins wear the quality
+    identity; every other valid pin remains the classic fallback.
+    """
+    try:
+        if candidate is None or str(candidate.setup_code or "").upper() != "PINVAL":
+            return False
+        if float(score) < float(threshold):
+            return False
+        candidate.setup_code = "PINWALLQ"
+        candidate.setup_name = SETUP_NAMES["PINWALLQ"]
+        candidate.strategy_fa = SETUP_NAMES_FA["PINWALLQ"]
+        if str(candidate.signal_id or "").startswith("viva-pinv-"):
+            candidate.signal_id = str(candidate.signal_id).replace(
+                "viva-pinv-", "viva-pinwallq-", 1)
+        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        md.setdefault("pinwall_quality_score", dict(details or {}))
+        md.update({
+            "strategy_variant": "PINWALL_QUALITY",
+            "pinwall_quality_promoted": True,
+            "pinwall_quality_total": float(score),
+            "pinwall_quality_threshold": float(threshold),
+            "pinwall_classic_fallback": False,
+            "public_code": generate_viva_public_code("PINWALLQ", candidate.style),
+        })
+        candidate.metadata = md
+        candidate.score = min(10, int(candidate.score) + 1)
+        return True
+    except Exception:
+        return False
 
 
 def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[float, dict]:
@@ -1908,7 +1945,12 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
 
 
 def detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
-    """Retired lane: retained as a compatibility symbol, always inactive."""
+    """Compatibility symbol; live quality routing occurs in detect_pinbar_zone.
+
+    Keeping this function inactive prevents a second pass from emitting the
+    same pin twice.  The classic detector promotes the single winning candidate
+    to PINWALLQ when its four-component quality score reaches the live floor.
+    """
     return None
 
 

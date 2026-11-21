@@ -1047,8 +1047,14 @@ def get_backtest_stats() -> list:
     ]
 
 
-def get_recent_signals(limit: int = 50) -> list:
-    """سیگنال‌های اخیر برای داشبورد"""
+def get_recent_signals(limit: int = 50, source: str = "") -> list:
+    """سیگنال‌های اخیر؛ فیلتر منبع در خود پایگاه اعمال می‌شود، نه پس از LIMIT."""
+    _source = str(source or "").strip().upper()
+    _where = _published_v7_clause()
+    _params = [get_settings().strategy_version]
+    if _source:
+        _where += f" AND UPPER(source)={_ph()}"
+        _params.append(_source)
     with db_cursor() as c:
         c.execute(f"""
             SELECT signal_id, symbol, source, strategy_fa, direction,
@@ -1056,10 +1062,10 @@ def get_recent_signals(limit: int = 50) -> list:
                    leverage, margin_usd, trade_style, created_at, closed_at,
                    target_state_json, public_code, pro_message_id, first_tp_message_id, trigger_timeframe
             FROM signals
-            WHERE {_published_v7_clause()}
+            WHERE {_where}
             ORDER BY created_at DESC
             LIMIT {int(limit)}
-        """, (get_settings().strategy_version,))
+        """, tuple(_params))
         rows = c.fetchall()
 
     return [

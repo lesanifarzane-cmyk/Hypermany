@@ -111,12 +111,11 @@ class Settings:
     confirm_live_tol_pct: float = 0.2
     albrox_min_reclaim_frac: float = 0.40
     albrox_base_max_atr: float = 3.0
-    # Owner override: PINWALL Quality is fully disabled (not a setup and not
-    # an active scoring layer). Field retained only for legacy config parsing.
-    # Migration signature in pre-retirement configs was
-    # ``pinwall_quality_enabled: bool = True``; it is deliberately ignored.
-    pinwall_quality_enabled: bool = False
-    pinwall_quality_min_score: float = 78.0
+    # PINWALL Quality is a non-duplicating identity tier inside the classic
+    # pin detector: one pin produces one candidate.  Qualified pins are routed
+    # as PINWALLQ; the rest remain PINVAL/PINWALL classic.
+    pinwall_quality_enabled: bool = True
+    pinwall_quality_min_score: float = 60.0
     pinv_min_wick_body: float = 2.0      # dominant wick / body
     pinv_max_body_frac: float = 0.35     # body / range
     pinv_min_range_atr: float = 0.6      # candle range / ATR floor
@@ -350,8 +349,8 @@ class Settings:
             confirm_live_tol_pct=_float("VIVA_CONFIRM_LIVE_TOL_PCT", cls.confirm_live_tol_pct),
             albrox_min_reclaim_frac=_float("ALBROX_MIN_RECLAIM_FRAC", cls.albrox_min_reclaim_frac),
             albrox_base_max_atr=_float("ALBROX_BASE_MAX_ATR", cls.albrox_base_max_atr),
-            # Hard-off by owner decision; an old Railway value cannot revive it.
-            pinwall_quality_enabled=False,
+            pinwall_quality_enabled=_bool(
+                "PINWALL_QUALITY_ENABLED", cls.pinwall_quality_enabled),
             pinwall_quality_min_score=_float("PINWALL_QUALITY_MIN_SCORE", cls.pinwall_quality_min_score),
             pinv_min_wick_body=_float("PINVAL_MIN_WICK_BODY", cls.pinv_min_wick_body),
             pinv_max_body_frac=_float("PINVAL_MAX_BODY_FRAC", cls.pinv_max_body_frac),

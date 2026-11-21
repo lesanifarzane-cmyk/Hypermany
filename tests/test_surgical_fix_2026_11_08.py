@@ -415,16 +415,16 @@ def test_phase3_albrox_lane_provenance_is_explicit():
 
 
 def test_phase3_pinwall_q_is_enrichment_not_a_veto():
-    """PINWALL/Q: Q may only ADD to the base candidate; it may never remove it."""
+    """PINWALL/Q may change the one candidate's identity, never remove it."""
     import inspect
     from analysis import setups_experimental as SE
     src = inspect.getsource(SE.detect_pinbar_zone)
-    # the Q score must only ever raise the score, never gate the base
-    assert "if _qscore >=" in src
-    seg = src[src.find("if _qscore >="):]
-    seg = seg[:seg.find("\n", seg.find("best.score ="))]
-    assert "return None" not in seg, "PINWALL/Q: Q must not veto the base candidate"
-    assert "best.score = min(10, best.score + 1)" in src
+    assert "_promote_pinwall_quality(best, _qscore, _qdetails, _qmin)" in src
+    quality_segment = src[src.find("_qscore, _qdetails ="):]
+    assert "return None" not in quality_segment, \
+        "PINWALL/Q: a low quality score must leave the classic candidate alive"
+    # A separate quality detector would mint a twin for the same physical pin.
+    assert SE.PINWALL_QUALITY_DETECTORS == []
 
 
 def test_phase3_pinwall_quality_first_touch_is_unknown_not_assumed():

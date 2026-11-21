@@ -650,7 +650,9 @@ def handle_strategies(chat_id):
 def handle_setup_results(chat_id, setup_code):
     from database.db import get_recent_signals
     code = str(setup_code).upper()
-    signals = [x for x in get_recent_signals(80) if str(x.get("source") or "").upper() == code]
+    # Filter before LIMIT in SQL. Filtering a global 80-row page made a
+    # low-volume setup look empty whenever busier families filled that page.
+    signals = get_recent_signals(80, source=code)
     if not signals:
         send_message(f"📌 هنوز نتیجه‌ای برای <b>{_e(code)}</b> ثبت نشده.", chat_id, main_menu_keyboard())
         return

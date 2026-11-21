@@ -272,11 +272,15 @@ def test_zone_ownership_and_exact_timeframe_are_enforced():
     assert _snapshot_geometry_support(wrong_tf, "ALBROX")[1] == "ZONE_TIMEFRAME_MISMATCH"
 
 
-def test_pinwall_quality_is_hard_off_and_not_registered():
+def test_pinwall_quality_is_single_candidate_identity_not_duplicate_detector():
     from config import get_settings
     from analysis import setups_experimental as experimental
 
-    assert get_settings().pinwall_quality_enabled is False
+    settings = get_settings()
+    assert settings.pinwall_quality_enabled is True
+    assert settings.pinwall_quality_min_score == 60.0
+    # Quality is routed by the classic detector; a second detector pass would
+    # duplicate one physical pin under two setup names.
     assert experimental.PINWALL_QUALITY_DETECTORS == []
     assert experimental.detect_pinwall_quality(SimpleNamespace(), "SWING") is None
 

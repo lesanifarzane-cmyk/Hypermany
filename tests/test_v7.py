@@ -433,6 +433,8 @@ class V7PersistenceTests(unittest.TestCase):
 
         mark_confirmation_published(candidate.signal_id)
         self.assertEqual(len(get_recent_signals()), 1)
+        self.assertEqual(len(get_recent_signals(source="lsr")), 1)
+        self.assertEqual(get_recent_signals(source="PINWALLQ"), [])
         self.assertEqual(len(get_active_signals()), 1)
         self.assertTrue(get_recent_signals()[0]["signal_id"].startswith("viva-"))
 

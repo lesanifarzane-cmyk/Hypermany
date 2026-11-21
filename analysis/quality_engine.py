@@ -830,6 +830,18 @@ def rebase_confirm_entry(candidate: SignalCandidate, close: float,
         return None
 
 
+def _albrox_first_edge_contract(candidate: SignalCandidate) -> bool:
+    """Whether this ALBROX candidate carries an explicit first-edge owner."""
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    setup = str(getattr(candidate, "setup_code", "") or "").upper()
+    lane = str(md.get("albrox_lane") or "").upper()
+    trigger = str(md.get("albrox_trigger") or "").upper()
+    return bool(
+        setup == "ALBROX" and (
+            (lane == "ALBROX_LANEA" and trigger == "PATTERN_EDGE_BREAK")
+            or (lane == "ALBROX_LANEB" and trigger == "ZONE_BREAK_RECLAIM")))
+
+
 def evaluate_confirmation(
     candidate: SignalCandidate, closed_df: pd.DataFrame,
     htf_closed_df: Optional[pd.DataFrame] = None,
@@ -972,8 +984,15 @@ def evaluate_confirmation(
             _sane = abs(_maj - float(getattr(candidate, "planned_entry", _maj) or _maj)) <= max(
                 0.04 * _maj, 2.5 * _atr_m)
             if _beyond and _sane:
-                _edge = _maj
-                candidate.metadata["confirm_edge_source"] = "MAJOR_TL"
+                if _albrox_first_edge_contract(candidate):
+                    # ALBROX owns the first edge the market actually breaks:
+                    # its pattern/trendline or its authorising zone.  A farther
+                    # major line is context for the caption, never a second
+                    # confirmation lock after the first close already fired.
+                    candidate.metadata["albrox_major_line_warning"] = float(_maj)
+                else:
+                    _edge = _maj
+                    candidate.metadata["confirm_edge_source"] = "MAJOR_TL"
     except Exception:
         pass
     # ── Viva 10-09 PURE-BREAK LAW (surgical confirm fix): TECHCLASSIC and
@@ -1560,9 +1579,19 @@ def evaluate_confirmation(
     #   • once the engine has evidence of a valid close beyond the named level,
     #     containment cannot contradict it — the level is the authority
     #     («اولین کلوز بالا یا پایین هر ناحیه/ترند = تأیید»).
-    _pattern_premise = str(getattr(candidate, "setup_code", "") or "").upper() in {
-        "TLBREAK", "TECHCLASSIC", "ALBROX"}
+    _setup20 = str(getattr(candidate, "setup_code", "") or "").upper()
+    _pattern_premise = _setup20 in {"TLBREAK", "TECHCLASSIC", "ALBROX"}
     _fast_lane_ok = bool((candidate.metadata or {}).get("tl_fast_break"))
+    # ALBROX's own contract is first-edge-first-close.  Lane B is authorised
+    # by its zone edge; lane A by its selected pattern/trendline edge.  A
+    # generic render band may be useful context, but after that owned edge has
+    # a valid close it may not demand a second, farther break.  This exemption
+    # is intentionally ALBROX-only: TECHCLASSIC/TLBREAK containment laws stay
+    # byte-for-byte unchanged.
+    _albrox_owned_first_close = bool(
+        _albrox_first_edge_contract(candidate)
+        and _fast_lane_ok
+        and not bool((candidate.metadata or {}).get("rejection_scalp")))
     # …and when the fast lane fired, containment only speaks if the level that
     # was actually cleared sits INSIDE the pattern (a mirror-zone edge, not the
     # pattern's own side). Clearing the pattern's own side is the breakout.
@@ -1577,7 +1606,8 @@ def evaluate_confirmation(
     # is NOT a breakout — containment must still veto it. Clearing the
     # pattern's OWN edge stays the breakout (gate stands down).
     if (_band_lo20 is not None and _band_hi20 is not None and not _is_internal
-            and _pattern_premise and (not _fast_lane_ok or _inside_band20)):
+            and _pattern_premise and not _albrox_owned_first_close
+            and (not _fast_lane_ok or _inside_band20)):
         _dir20 = 1.0 if candidate.direction == "LONG" else -1.0
         _buf20 = 0.10 * _atr20
         _outside20 = (_close20 >= _band_hi20 + _buf20) if _dir20 > 0 \
