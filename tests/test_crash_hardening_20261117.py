@@ -50,7 +50,7 @@ def test_long_running_scanner_failure_requests_clean_process_restart(monkeypatch
 
     ticks = iter((100.0, 161.0))
     monkeypatch.setattr(combined_service, "scanner_main", broken_runtime)
-    monkeypatch.setattr(combined_service.time, "time", lambda: next(ticks))
+    monkeypatch.setattr(combined_service.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(
         combined_service.time, "sleep", lambda seconds: calls["sleep"].append(seconds)
     )

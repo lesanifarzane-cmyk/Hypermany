@@ -54,7 +54,10 @@ def _run_scanner() -> None:
     failures = 0
     global scanner_main
     while True:
-        started = time.time()
+        # Elapsed-runtime decisions must use a monotonic clock.  Besides being
+        # immune to wall-clock jumps, this keeps logging's internal time.time()
+        # calls from perturbing deterministic supervision tests.
+        started = time.monotonic()
         try:
             if scanner_main is None:
                 scanner_main = _load_scanner()
@@ -63,7 +66,7 @@ def _run_scanner() -> None:
             return
         except BaseException:
             LOGGER.exception("Scanner loop terminated unexpectedly")
-            ran_for = time.time() - started
+            ran_for = time.monotonic() - started
             if ran_for >= 60:
                 # main() already created long-lived monitor/listener workers.
                 # Calling it again in this process would orphan those workers
