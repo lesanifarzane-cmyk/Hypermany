@@ -187,6 +187,44 @@ def test_stage_package_is_linear_parent_to_photo_to_text(monkeypatch):
     assert replies == {"photo": 77, "text": 101}
 
 
+def test_stage_package_does_not_delete_receipts_adopted_by_handover(monkeypatch):
+    import bot.messages_v7 as messages
+    import bot.stage_artifacts as artifacts
+    import database.publication_state as publication_state
+
+    candidate = _candidate("viva-handover-package")
+    owner = SimpleNamespace(
+        committed=False, acquired=True, state="RESERVED", outcome="ACQUIRED",
+        photo_message_id=0, text_message_id=0,
+    )
+    adopted = SimpleNamespace(
+        committed=True, acquired=False, state="COMMITTED", outcome="COMMITTED",
+        photo_message_id=301, text_message_id=302,
+    )
+    claims = iter((owner, adopted))
+    deleted = []
+
+    monkeypatch.setattr(messages, "_publication_score_gate", lambda *_a, **_k: True)
+    monkeypatch.setattr(publication_state, "claim_publication",
+                        lambda *_a, **_k: next(claims))
+    monkeypatch.setattr(publication_state, "mark_sending", lambda *_a, **_k: True)
+    monkeypatch.setattr(publication_state, "mark_retryable", lambda *_a, **_k: True)
+    monkeypatch.setattr(publication_state, "mark_uncertain", lambda *_a, **_k: True)
+    monkeypatch.setattr(publication_state, "record_partial", lambda *_a, **_k: True)
+    monkeypatch.setattr(publication_state, "commit_publication", lambda *_a, **_k: False)
+    monkeypatch.setattr(artifacts, "get_delivery", lambda *_a, **_k: None)
+    monkeypatch.setattr(artifacts, "record_delivery", lambda *_a, **_k: True)
+    monkeypatch.setattr(messages, "_send_photo_file_id", lambda *_a, **_k: 301)
+    monkeypatch.setattr(messages, "send_message", lambda *_a, **_k: 302)
+    monkeypatch.setattr(messages, "delete_messages_outcome",
+                        lambda *_a, **_k: deleted.append(True) or {"ok": True})
+
+    assert messages._post_stage_chart_then_text(
+        candidate, "confirmation", "journal", None, "confirmed", "-1002",
+        file_id="FILE-CONFIRM") == (301, 302)
+    assert deleted == []
+
+
 def test_lifecycle_parent_contract_and_final_always_returns_to_confirmed(monkeypatch):
     import bot.messages_v7 as messages
 

@@ -8000,11 +8000,33 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
             _rollback_external([photo_mid, text_mid],
                                "text receipt could not be persisted")
             return 0, 0
-        if not commit_publication(
-                claim, photo_message_id=photo_mid, text_message_id=text_mid):
-            _rollback_external([photo_mid, text_mid],
-                               "publication commit lost ownership")
-            return 0, 0
+        try:
+            committed = commit_publication(
+                claim, photo_message_id=photo_mid, text_message_id=text_mid)
+        except Exception as exc:
+            committed = False
+            print(f"Stage delivery commit recheck {sid}/{stage}/{role}: {exc}")
+        if not committed:
+            # During a Railway rolling handover, a new worker may atomically
+            # adopt this already-complete (photo,text) receipt between our last
+            # record_partial and COMMITTED CAS.  Re-read the authoritative row
+            # before deleting anything: matching committed ids mean success,
+            # not lost ownership.  Different/no ids still take the strict
+            # rollback path, preserving the at-most-once contract.
+            try:
+                observed = claim_publication(
+                    candidate_or_sid, stage, role, chat)
+            except Exception:
+                observed = None
+            observed_ids = (
+                int(getattr(observed, "photo_message_id", 0) or 0),
+                int(getattr(observed, "text_message_id", 0) or 0),
+            )
+            if not (getattr(observed, "committed", False)
+                    and observed_ids == (photo_mid, text_mid)):
+                _rollback_external([photo_mid, text_mid],
+                                   "publication commit lost ownership")
+                return 0, 0
 
         # The relational state above is authoritative.  Keep the artifact JSON
         # receipt as a compatibility/read model; its failure cannot justify

@@ -102,6 +102,8 @@ _BACKGROUND_THREADS_LOCK = threading.Lock()
 _DISCOVERY_THREAD = [None]
 _SPOT_THREAD = [None]
 _SCHEDULED_MONITOR_THREAD = [None]
+_TELEGRAM_RETENTION_THREAD = [None]
+_DATA_RETENTION_THREAD = [None]
 _SINGLEFLIGHT_LOCK = threading.Lock()
 
 
@@ -2246,8 +2248,16 @@ def _heal_zone_stop(candidate, live_price) -> bool:
     the r30 clamp still carry (and DISPLAY) an invalidation inside the entry
     zone. One protective repair: LONG stop below the zone floor, SHORT stop
     above the ceiling, using the standard structural buffer. The monitor's
-    transition writer persists it once with the rest of this pass."""
+    transition writer persists it once with the rest of this pass.
+
+    The newer canonical stop policy may legitimately own a different value
+    (notably Latest LocalBase, or a timeframe cap).  If that policy restores the
+    exact stop we started with, the attempted legacy repair is a semantic no-op:
+    restore its metadata too and do not create a write/log loop every monitor
+    pass.  The effective plan—including TECHCLASSIC—therefore stays unchanged.
+    """
     try:
+        from copy import deepcopy
         zb = float(candidate.entry_zone_bottom)
         zt = float(candidate.entry_zone_top)
         sl = float(candidate.sl or 0)
@@ -2256,6 +2266,8 @@ def _heal_zone_stop(candidate, live_price) -> bool:
             return False
         if (candidate.metadata or {}).get("technical_confirmation_complete"):
             return False
+        original_sl = sl
+        original_metadata = deepcopy(candidate.metadata or {})
         from analysis.trade_management import structural_buffer
         buf = structural_buffer(float(live_price or sl))
         if direction == "LONG" and sl >= zb:
@@ -2273,6 +2285,11 @@ def _heal_zone_stop(candidate, live_price) -> bool:
             apply_initial_stop_policy(candidate)
         except Exception:
             pass
+        final_sl = float(candidate.sl or 0)
+        if abs(final_sl - original_sl) <= max(1e-12, abs(original_sl) * 1e-12):
+            candidate.sl = original_sl
+            candidate.metadata = original_metadata
+            return False
         print(f"🛠 zone-stop heal {candidate.symbol} {candidate.signal_id} → {candidate.sl}")
         return True
     except Exception:
@@ -3839,6 +3856,35 @@ _EXECUTION_PUBLISH_LOCK = threading.Lock()
 _CANDIDATE_MONITOR_LOCK = threading.Lock()
 
 
+def _telegram_retention_job() -> None:
+    """Run the bounded Telegram cleanup outside the scheduler clock lane."""
+    try:
+        from bot.messages_v7 import purge_stale_unconfirmed_posts
+        # Serialize with confirmation publication: a candidate cannot become
+        # CONFIRMED between the lifecycle recheck and deletion.
+        with _CANDIDATE_MONITOR_LOCK:
+            cleaned = purge_stale_unconfirmed_posts(limit=100)
+        if cleaned.get("candidates"):
+            print(f"Telegram retention: candidates={cleaned['candidates']} "
+                  f"messages={cleaned['messages']}")
+    except Exception as exc:
+        print(f"Telegram retention warning: {exc}")
+
+
+def _data_retention_job() -> None:
+    """Run database retention outside the scheduler clock lane, single-flight."""
+    try:
+        from database.retention import run_retention
+        apply = str(os.getenv("RETENTION_APPLY", "0") or "0").lower() \
+            in {"1", "true", "on", "yes"}
+        with _CANDIDATE_MONITOR_LOCK, _EXECUTION_PUBLISH_LOCK:
+            result = run_retention(dry_run=not apply, batch_limit=500)
+        print(f"Data retention {'apply' if apply else 'dry-run'}: "
+              f"eligible={result['eligible_total']} deleted={result['deleted_total']}")
+    except Exception as exc:
+        print(f"Data retention warning: {exc}")
+
+
 def _publish_trade_events(events) -> int:
     """Publish lifecycle events from a durable, idempotent retry outbox."""
     incoming = list(events or [])
@@ -4675,29 +4721,16 @@ def main() -> None:
                 and str(os.getenv("TELEGRAM_RETENTION_ENABLED", "1") or "1").lower()
                     not in {"0", "false", "off", "no"}):
             _next_tg_retention = time.monotonic() + _tg_retention_interval
-            try:
-                from bot.messages_v7 import purge_stale_unconfirmed_posts
-                # Serialize with confirmation publication: a candidate cannot
-                # become CONFIRMED between the lifecycle recheck and deletion.
-                with _CANDIDATE_MONITOR_LOCK:
-                    _tg_clean = purge_stale_unconfirmed_posts(limit=100)
-                if _tg_clean.get("candidates"):
-                    print(f"Telegram retention: candidates={_tg_clean['candidates']} "
-                          f"messages={_tg_clean['messages']}")
-            except Exception as _tg_ret_exc:
-                print(f"Telegram retention warning: {_tg_ret_exc}")
+            if _start_singleflight(
+                    _TELEGRAM_RETENTION_THREAD, "viva-telegram-retention",
+                    _telegram_retention_job) is None:
+                print("Telegram retention still running — slot skipped, no stacking")
         if time.monotonic() >= _next_data_retention:
             _next_data_retention = time.monotonic() + _data_retention_interval
-            try:
-                from database.retention import run_retention
-                _ret_apply = str(os.getenv("RETENTION_APPLY", "0") or "0").lower() \
-                    in {"1", "true", "on", "yes"}
-                with _CANDIDATE_MONITOR_LOCK, _EXECUTION_PUBLISH_LOCK:
-                    _ret = run_retention(dry_run=not _ret_apply, batch_limit=500)
-                print(f"Data retention {'apply' if _ret_apply else 'dry-run'}: "
-                      f"eligible={_ret['eligible_total']} deleted={_ret['deleted_total']}")
-            except Exception as _ret_exc:
-                print(f"Data retention warning: {_ret_exc}")
+            if _start_singleflight(
+                    _DATA_RETENTION_THREAD, "viva-data-retention",
+                    _data_retention_job) is None:
+                print("Data retention still running — slot skipped, no stacking")
         report_key = now.strftime("%Y-%m-%d")
         if now.hour == 8 and now.minute < 2 and report_key != last_daily_report:
             _daily_report()

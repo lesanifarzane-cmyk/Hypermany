@@ -122,6 +122,39 @@ def test_sending_is_never_blindly_reclaimed_but_committed_is_idempotent(
     assert (replay.photo_message_id, replay.text_message_id) == (41, 42)
 
 
+def test_complete_sending_receipt_is_adopted_during_rolling_handover(
+        monkeypatch, tmp_path):
+    _sqlite(monkeypatch, tmp_path)
+    from database.publication_state import (
+        claim_publication, clear_for_tests, commit_publication, mark_sending,
+        record_partial,
+    )
+
+    clear_for_tests()
+    candidate = _candidate("HANDOVER-A")
+    owner = claim_publication(
+        candidate, "confirmation", "journal", "-100JOURNAL")
+    assert owner.acquired and mark_sending(owner)
+    assert record_partial(owner, photo_message_id=501)
+    assert record_partial(owner, text_message_id=502)
+
+    # A replacement worker observes a complete external receipt.  It adopts
+    # those exact ids rather than replaying Telegram or leaving the candidate
+    # permanently stuck behind SENDING.
+    replacement = claim_publication(
+        candidate, "confirmation", "journal", "-100JOURNAL")
+    assert replacement.committed
+    assert (replacement.photo_message_id, replacement.text_message_id) == (501, 502)
+
+    # The old worker can lose its final CAS after the adoption; this is not a
+    # reason to delete the already-committed Telegram package.
+    assert not commit_publication(owner, photo_message_id=501, text_message_id=502)
+    replay = claim_publication(
+        candidate, "confirmation", "journal", "-100JOURNAL")
+    assert replay.committed
+    assert (replay.photo_message_id, replay.text_message_id) == (501, 502)
+
+
 def test_stage_delivery_reuses_semantic_receipt_across_different_ids(
         monkeypatch, tmp_path):
     _sqlite(monkeypatch, tmp_path)

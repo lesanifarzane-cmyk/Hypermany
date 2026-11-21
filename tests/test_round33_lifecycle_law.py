@@ -59,6 +59,38 @@ def test_zone_stop_heal_skips_confirmed_and_correct_rows():
     assert m._heal_zone_stop(conf, 70.0) is False  # lifecycle owns its stop
 
 
+def test_zone_heal_is_noop_when_latest_local_base_restores_original_stop():
+    import main as m
+    c = _cand(100.0, 110.0, 105.0)
+    c.planned_entry = 106.0
+    c.trigger_timeframe = "15m"
+    c.market = {}
+    c.metadata = {
+        "stop_policy": "LATEST_LOCAL_BASE",
+        "local_base_stop": {
+            "valid": True, "stop": 105.0, "boundary": 105.5,
+        },
+    }
+    before = dict(c.metadata)
+    assert m._heal_zone_stop(c, 106.0) is False
+    assert c.sl == 105.0
+    assert c.metadata == before
+
+
+def test_zone_heal_converges_when_tf_cap_wins_instead_of_hot_looping():
+    import main as m
+    c = _cand(63.37, 72.4, 68.0)
+    c.planned_entry = 72.0
+    c.trigger_timeframe = "15m"
+    c.market = {}
+    # First pass converges to the canonical 2% stop.  Although that canonical
+    # value is inside the broad watch zone, every later pass is a true no-op.
+    assert m._heal_zone_stop(c, 70.0) is True
+    once = (c.sl, dict(c.metadata))
+    assert m._heal_zone_stop(c, 70.0) is False
+    assert (c.sl, c.metadata) == once
+
+
 def test_heal_is_wired_into_monitor():
     src = open(f"{REPO}/main.py", encoding="utf-8").read()
     assert "_heal_zone_stop(candidate, current_price)" in src

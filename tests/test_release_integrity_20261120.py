@@ -63,12 +63,16 @@ def test_deep_lanes_have_independent_singleflight_slots():
     first_d.join(2); first_s.join(2)
 
 
-def test_scheduler_never_runs_startup_discovery_inline():
+def test_scheduler_never_runs_startup_discovery_or_retention_inline():
     source = open("main.py", encoding="utf-8").read()
     main_body = source.split("def main()", 1)[1]
     assert '_launch_discovery("startup")' in main_body
     assert "if SETTINGS.run_scan_on_start:\n        run_discovery_scan()" not in main_body
     assert "_start_singleflight(_SPOT_THREAD" in main_body
+    assert "_start_singleflight(\n                    _TELEGRAM_RETENTION_THREAD" in main_body
+    assert "_start_singleflight(\n                    _DATA_RETENTION_THREAD" in main_body
+    assert "purge_stale_unconfirmed_posts" not in main_body
+    assert "run_retention(" not in main_body
 
 
 def test_spot_universe_does_not_wait_for_deep_discovery_lock(monkeypatch):

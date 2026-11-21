@@ -3,9 +3,11 @@
 A process-local lock and a JSON receipt cannot coordinate Railway workers.  One
 row here owns (semantic scenario, lifecycle stage, role, destination).  The row
 is RESERVED before work and SENDING before the first Telegram request.  A
-SENDING row is never lease-retried automatically: after a crash its external
-side effect is unknowable, so retrying could create the exact duplicate this
-state machine exists to prevent.
+SENDING row with a missing receipt is never lease-retried automatically: after
+a crash its external side effect is unknowable, so retrying could create the
+exact duplicate this state machine exists to prevent.  A SENDING row with both
+Telegram message ids is different: the complete external receipt is durable and
+may be atomically adopted as COMMITTED during a rolling-deploy handover.
 """
 from __future__ import annotations
 
@@ -167,7 +169,38 @@ def claim_publication(subject: Any, stage: str, role: str, destination: str,
         state = str(_row_value(row, "state", 5) or "").upper()
         if state == "COMMITTED":
             return _claim_from_row(row, "COMMITTED", sid)
-        if state in {"SENDING", "UNCERTAIN"}:
+        if state == "SENDING":
+            # A rolling deploy can terminate the old worker in the tiny window
+            # after both Telegram ids were persisted but before its COMMITTED
+            # CAS.  Those two ids are complete proof of the external package;
+            # adopt that exact receipt instead of leaving a successfully sent
+            # confirmation blocked forever.  The id predicates make this safe
+            # against a concurrent partial-write transition.
+            photo = int(_row_value(row, "photo_message_id", 7) or 0)
+            text = int(_row_value(row, "text_message_id", 8) or 0)
+            if photo > 0 and text > 0:
+                adopted_at = _now()
+                adopted = conn.execute(
+                    """UPDATE publication_state
+                       SET state='COMMITTED',owner_token='',updated_at=?,
+                           committed_at=?,last_error=''
+                       WHERE semantic_key=? AND stage=? AND role=? AND destination=?
+                         AND state='SENDING' AND photo_message_id=?
+                         AND text_message_id=?""",
+                    (adopted_at, adopted_at,
+                     str(_row_value(row, "semantic_key", 0)), stage_name,
+                     role_name, chat, photo, text),
+                )
+                if int(getattr(adopted, "rowcount", 0) or 0) == 1:
+                    fresh = _select_owner(conn, key, stage_name, role_name, chat, sid)
+                    return _claim_from_row(fresh, "COMMITTED", sid)
+                latest = _select_owner(conn, key, stage_name, role_name, chat, sid)
+                latest_state = str(_row_value(latest, "state", 5) or "").upper() \
+                    if latest else ""
+                if latest_state == "COMMITTED":
+                    return _claim_from_row(latest, "COMMITTED", sid)
+            return _claim_from_row(row, "UNCERTAIN", sid)
+        if state == "UNCERTAIN":
             return _claim_from_row(row, "UNCERTAIN", sid)
         if state == "QUARANTINED":
             return _claim_from_row(row, "QUARANTINED", sid)
