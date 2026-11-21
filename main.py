@@ -10,6 +10,7 @@ Quality-first architecture:
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import threading
@@ -2244,7 +2245,8 @@ def _heal_zone_stop(candidate, live_price) -> bool:
     """r33 (Viva 09-26, «هنوز عدد ابطال بین ناحیه هست»): chains created before
     the r30 clamp still carry (and DISPLAY) an invalidation inside the entry
     zone. One protective repair: LONG stop below the zone floor, SHORT stop
-    above the ceiling, using the standard structural buffer. Persists once."""
+    above the ceiling, using the standard structural buffer. The monitor's
+    transition writer persists it once with the rest of this pass."""
     try:
         zb = float(candidate.entry_zone_bottom)
         zt = float(candidate.entry_zone_top)
@@ -2271,11 +2273,6 @@ def _heal_zone_stop(candidate, live_price) -> bool:
             apply_initial_stop_policy(candidate)
         except Exception:
             pass
-        try:
-            from database.candidate_store import update_candidate as _uc33
-            _uc33(candidate)
-        except Exception:
-            pass  # the in-memory repair still governs this pass
         print(f"🛠 zone-stop heal {candidate.symbol} {candidate.signal_id} → {candidate.sl}")
         return True
     except Exception:
@@ -2452,10 +2449,6 @@ def _live_break_watch(candidate, live_frame) -> Tuple[str, str]:
         if md.get("live_break_bar"):
             md.pop("live_break_bar", None)
             candidate.metadata = md
-            try:
-                update_candidate(candidate)
-            except Exception:
-                pass
         return "", ""
     if str(md.get("live_break_bar") or "") == _key:
         return "", ""
@@ -2525,6 +2518,15 @@ def _r62_reset_stale(candidate) -> None:
     candidate.metadata = md
 
 
+# Process-local TOHOM watermarks.  They are scheduling state, not candidate
+# lifecycle evidence: persisting two new timestamps in every 30 KB candidate on
+# every 1m/5m sub-candle caused the measured Supabase hot-write storm.  A restart
+# may re-read the newest closed sub-bar once; confirmation remains fail-closed and
+# no market opportunity is delayed.
+_TOHOM_FETCH_BARS: Dict[Tuple[str, str], str] = {}
+_TOHOM_CLOSED_BARS: Dict[Tuple[str, str], str] = {}
+
+
 def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=""):
     """R62-ARENA — the smart engine (TOHOM) as a continuous listener.
 
@@ -2559,18 +2561,61 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
                     else (px <= _edge + 0.25 * _atr)
                 if not _near:
                     return confirmed, candidate, reason     # nothing to confirm; no fetch
-        # once per NEW sub-candle (Railway diet): the bar that is forming now
+        # Once per NEW sub-candle (Railway diet): the bar that is forming now.
+        # These are process-local watermarks.  Persisting ``tohom_fetch_bar``
+        # and ``tohom_last_sub_bar`` rewrote the full candidate payload for
+        # every routine reject even though no lifecycle fact had changed.
         _mins = float(_TF_MINUTES_LIVE.get(sub, 5) or 5)
         _bar = pd.Timestamp.utcnow().tz_localize(None).floor(pd.Timedelta(minutes=_mins))
         _bar_key = str(_bar)[:16]
-        if md.get("tohom_fetch_bar") == _bar_key:
+        _runtime_key = (str(getattr(candidate, "signal_id", "") or ""), str(sub))
+        _seen_fetch = _TOHOM_FETCH_BARS.get(
+            _runtime_key, str(md.get("tohom_fetch_bar") or ""))
+        if _seen_fetch == _bar_key:
             return confirmed, candidate, reason
-        md["tohom_fetch_bar"] = _bar_key
+        _TOHOM_FETCH_BARS[_runtime_key] = _bar_key
+        if len(_TOHOM_FETCH_BARS) > 4000:
+            _TOHOM_FETCH_BARS.clear()
+            _TOHOM_FETCH_BARS[_runtime_key] = _bar_key
+
         live = get_klines(candidate.symbol, sub, 80, closed_only=False, use_cache=False)
         if live is None or len(live) < 26:
             return confirmed, candidate, reason
         closed_sub = live.iloc[:-1].reset_index(drop=True)   # forming row dropped (TH3)
-        ok, candidate, why = evaluate_tohom_confirmation(candidate, closed_sub, sub_tf=sub)
+        try:
+            _closed_key = str(pd.Timestamp(closed_sub["timestamp"].iloc[-1]))[:19]
+        except Exception:
+            _closed_key = ""
+        _seen_closed = _TOHOM_CLOSED_BARS.get(
+            _runtime_key, str(md.get("tohom_last_sub_bar") or ""))
+        if _closed_key and _seen_closed == _closed_key:
+            return confirmed, candidate, reason
+        if _closed_key:
+            _TOHOM_CLOSED_BARS[_runtime_key] = _closed_key
+            if len(_TOHOM_CLOSED_BARS) > 4000:
+                _TOHOM_CLOSED_BARS.clear()
+                _TOHOM_CLOSED_BARS[_runtime_key] = _closed_key
+
+        # ``evaluate_tohom_confirmation`` remains reusable by replay/backtest
+        # callers and therefore still stamps its durable checkpoint.  The live
+        # listener restores that one volatile key after a routine rejection;
+        # reject-code changes and every successful confirmation remain durable.
+        _missing = object()
+        _prior_sub_bar = md.get("tohom_last_sub_bar", _missing)
+        try:
+            ok, candidate, why = evaluate_tohom_confirmation(
+                candidate, closed_sub, sub_tf=sub)
+        except Exception:
+            if _prior_sub_bar is _missing:
+                md.pop("tohom_last_sub_bar", None)
+            else:
+                md["tohom_last_sub_bar"] = _prior_sub_bar
+            raise
+        if not ok:
+            if _prior_sub_bar is _missing:
+                md.pop("tohom_last_sub_bar", None)
+            else:
+                md["tohom_last_sub_bar"] = _prior_sub_bar
         if ok:
             # the entry is the sub-close that confirmed (tool anchored there),
             # as long as it sits between the stop and TP1 of this scenario
@@ -2841,11 +2886,32 @@ def _expected_closed_bar(tf: str) -> str:
 
 
 def _candidate_persist_fingerprint(candidate) -> str:
-    """Exact durable payload; unchanged monitor ticks must not rewrite 30 KB."""
+    """Canonical lifecycle payload, excluding the SQL compare-and-swap token.
+
+    ``update_candidate`` increments ``lifecycle_version`` itself.  Treating that
+    mechanical token as a business mutation made one legitimate write trigger a
+    second write at the end of the same monitor pass.  Every actual candidate
+    field and metadata value remains in this fingerprint.
+    """
     try:
-        return candidate.to_json()
+        payload = candidate.to_dict()
+        payload.pop("lifecycle_version", None)
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), default=str)
     except Exception:
         return ""
+
+
+def _persist_candidate_transition(candidate, fingerprints: Dict[str, str]) -> bool:
+    """Persist one real monitor transition and refresh its pass-local baseline."""
+    signal_id = str(getattr(candidate, "signal_id", "") or "")
+    current = _candidate_persist_fingerprint(candidate)
+    if current == fingerprints.get(signal_id, ""):
+        return False
+    changed = bool(update_candidate(candidate))
+    if changed:
+        fingerprints[signal_id] = _candidate_persist_fingerprint(candidate)
+    return changed
 
 
 def _candidate_lock_fingerprint(candidate) -> tuple:
@@ -2983,7 +3049,7 @@ def monitor_candidates() -> Dict[str, int]:
             monitorable.append(candidate)
             continue
         candidate.status = "EXPIRED"
-        update_candidate(candidate)
+        _persist_candidate_transition(candidate, _persisted_payload)
         try:
             cancel_staged_confirmation(candidate.signal_id)
             release_symbol_lock(candidate.symbol, candidate.signal_id)
@@ -3108,7 +3174,7 @@ def monitor_candidates() -> Dict[str, int]:
                 from analysis.techclassic import tc_apply_terminal_geometry_veto as _tc_geom_veto
                 _tc_geom_ok, _tc_geom_code, _tc_geom_reason = _tc_geom_veto(candidate)
                 if not _tc_geom_ok:
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     try:
                         cancel_staged_confirmation(candidate.signal_id)
                     except Exception:
@@ -3130,7 +3196,7 @@ def monitor_candidates() -> Dict[str, int]:
                 # alert supersedes this one; only real invalidation/expiry ends it.
             if not publication_in_progress and is_invalidated(candidate, current_price):
                 candidate.status = "CANCELLED"
-                update_candidate(candidate)
+                _persist_candidate_transition(candidate, _persisted_payload)
                 try:
                     cancel_staged_confirmation(candidate.signal_id)
                 except Exception as exc:
@@ -3172,7 +3238,7 @@ def monitor_candidates() -> Dict[str, int]:
                             _md["live_break_note"] = str(_live_note)[:220]
                             candidate.metadata = _md
                             try:   # r60.4: ONE metadata write per new bar (Railway diet)
-                                update_candidate(candidate)
+                                _persist_candidate_transition(candidate, _persisted_payload)
                             except Exception:
                                 pass
                 except Exception as _lb_exc:
@@ -3363,7 +3429,7 @@ def monitor_candidates() -> Dict[str, int]:
                     _r62_reset_stale(candidate)
                     candidate.status = ("APPROACHING" if _candidate_has_public_chain(candidate)
                                         else "QUALITY_HOLD")
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     stats["score10_policy_error"] = int(
                         stats.get("score10_policy_error", 0)) + 1
                     continue
@@ -3397,7 +3463,7 @@ def monitor_candidates() -> Dict[str, int]:
                                         else "QUALITY_HOLD")
                     stats["score10_confirmation_hold"] = int(
                         stats.get("score10_confirmation_hold", 0)) + 1
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     print(f"SCORE10_CONFIRMATION_HOLD | {candidate.setup_code} | "
                           f"{candidate.symbol} | score={_score10_confirm.score} | "
                           f"{candidate.signal_id}")
@@ -3432,7 +3498,7 @@ def monitor_candidates() -> Dict[str, int]:
                 # on a non-terminal reject forever.
                 candidate.status = "CANCELLED"
                 candidate.metadata["cancel_reason"] = "BREAK_RECLAIMED"
-                update_candidate(candidate)
+                _persist_candidate_transition(candidate, _persisted_payload)
                 try:
                     cancel_staged_confirmation(candidate.signal_id)
                 except Exception:
@@ -3462,7 +3528,7 @@ def monitor_candidates() -> Dict[str, int]:
                     _far = abs(float(current_price) - _edge33) / _atr_md if _atr_md else 0.0
                     candidate.status = "CANCELLED"
                     candidate.metadata["cancel_reason"] = "OUT_OF_REACH"
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     _tombstone_write(candidate)
                     try:
                         cancel_staged_confirmation(candidate.signal_id)
@@ -3515,7 +3581,7 @@ def monitor_candidates() -> Dict[str, int]:
                         candidate.metadata["cancel_note_fa"] = (
                             "نقاط این سیگنال با سیگنالِ تأییدشدهِ ۲۴ ساعتِ اخیرِ همین نماد "
                             "تقریباً یکسان بود؛ تا تشکیلِ ناحیه‌ی جدید (نقاطِ تازه) منتشر نمی‌شود")
-                        update_candidate(candidate)
+                        _persist_candidate_transition(candidate, _persisted_payload)
                         continue
                 except RuntimeError as exc:
                     print(f"geometry-dup gate skipped {candidate.signal_id}: {exc}")
@@ -3569,14 +3635,14 @@ def monitor_candidates() -> Dict[str, int]:
                     candidate.metadata["stale_note_sent"] = True
                     _r62_reset_stale(candidate)
                     stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     continue
                 if _stale_conf is not None and candidate.metadata.get("stale_note_sent"):
                     # R62-ARENA (audit C5): ONE analysis note per chain — the old
                     # loop re-sent «⏳ …» every cycle because the retry lane kept
                     # re-confirming the same stale bar.
                     _r62_reset_stale(candidate)
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     continue
                 if _stale_conf is not None:
                     try:
@@ -3593,7 +3659,7 @@ def monitor_candidates() -> Dict[str, int]:
                     candidate.metadata["stale_note_sent"] = True
                     _r62_reset_stale(candidate)
                     stats["stale_confirmation"] = stats.get("stale_confirmation", 0) + 1
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     continue
                 # The executable plan is frozen at this point.  Judge reward
                 # from its actual Entry/Stop/TP3 prices—never stale rr scalars.
@@ -3629,7 +3695,7 @@ def monitor_candidates() -> Dict[str, int]:
                     stats["reward_floor_cancelled"] = int(
                         stats.get("reward_floor_cancelled", 0)) + 1
                     stats["cancelled"] += 1
-                    update_candidate(candidate)
+                    _persist_candidate_transition(candidate, _persisted_payload)
                     continue
                 was_staged = bool(candidate.metadata.get("persistence_staged"))
                 try:
@@ -3679,7 +3745,7 @@ def monitor_candidates() -> Dict[str, int]:
                             try:
                                 from bot.messages_v7 import send_confirmed_photo_followup as _ph72
                                 if _ph72(candidate):
-                                    update_candidate(candidate)
+                                    _persist_candidate_transition(candidate, _persisted_payload)
                             except Exception as _ph72_exc:
                                 print(f"Confirmed photo followup hook skipped {candidate.signal_id}: {_ph72_exc}")
                     elif not gate_lookup_ok:
@@ -3690,7 +3756,7 @@ def monitor_candidates() -> Dict[str, int]:
                         candidate.status = "APPROACHING"
                         candidate.metadata["publication_pending"] = True
                         try:
-                            update_candidate(candidate)
+                            _persist_candidate_transition(candidate, _persisted_payload)
                             mark_confirmation_published(candidate.signal_id)
                             if candidate.metadata.get("confirmation_chart_message_id"):
                                 confirmed_mid = record_telegram_event(
@@ -3750,7 +3816,7 @@ def monitor_candidates() -> Dict[str, int]:
             _sid42 = str(candidate.signal_id)
             _payload42 = _candidate_persist_fingerprint(candidate)
             if _payload42 != _persisted_payload.get(_sid42, ""):
-                update_candidate(candidate)
+                _persist_candidate_transition(candidate, _persisted_payload)
             try:
                 _lock42 = _candidate_lock_fingerprint(candidate)
                 if candidate.status in {"EDUCATIONAL", "APPROACHING", "CONFIRMED"}:

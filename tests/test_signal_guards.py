@@ -149,8 +149,8 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         pro_mid = texts[1][0]
         edu_mid = 0
         assert "📊 چارت" in photos[0][1]                          # label-only bubble
-        assert photos[0][3] == "-100TEST" and photos[0][2] is None   # PRO slot, no reply
-        assert texts[1][2] is None and not texts[1][4]              # nothing to link to
+        assert photos[0][3] == "-100TEST" and photos[0][2] is None   # package root
+        assert texts[1][2] == photos[0][0] and not texts[1][4]       # text quotes its chart
         link = KV.get_json("tc_link|GTTSTUSDT|4h", {})
         assert link.get("mid") == pro_mid                             # confirmations → PRO anchor
         cap = texts[1][1]
@@ -313,7 +313,9 @@ def test_setup_chain_final_doctrine(monkeypatch):
         compacts = [x for x in posts if "📚 <b>تحلیل آموزشی" in x[1]]
         assert len(compacts) == 1 and compacts[0][2] == M.CHAT_ID_EXECUTION
         compact_mid = compacts[0][0]
-        assert compacts[0][3] is None                     # the compact IS the anchor
+        compact_photo = [x for x in posts if x[0] == compacts[0][3]][0]
+        assert compact_photo[3] is None                    # chart roots the package
+        assert compacts[0][3] == compact_photo[0]          # text quotes its own chart
         assert sep_calls                                   # «بین پیام‌های کانال اصلی هم جداکننده»
         assert compacts[0][4] and str(edu_mid) in compacts[0][4]["inline_keyboard"][0][0]["url"]
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
@@ -333,10 +335,12 @@ def test_setup_chain_final_doctrine(monkeypatch):
         assert M.send_setup_update(cand, None, note_fa="ادامه") is False
         assert M.send_setup_update(cand, None, note_fa="توهمی") is False
 
-        # Stage A is a NEW immutable watch message replying to the latest update.
+        # Stage A is a NEW immutable chart→text package below the latest update.
         assert M.send_approaching(cand, 99.7, 0.31) is True
         fin = [x for x in posts if "مرحله A | رصد نزدیک‌شدن" in x[1]][0]
-        assert fin[3] == up1[0]                           # newest pre-confirmation receipt
+        fin_photo = [x for x in posts if x[0] == fin[3]][0]
+        assert fin_photo[3] == up1[0]                     # chart quotes latest update
+        assert fin[3] == fin_photo[0]                     # text quotes its own chart
         assert not edits_t and not edits_c                # nothing was overwritten
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
         assert chain.get("approach") == fin[0]
@@ -350,7 +354,10 @@ def test_setup_chain_final_doctrine(monkeypatch):
         cand.metadata["target_ladder"] = {"targets": [102.0, 105.0], "weights": [35, 35]}
         assert M.send_confirmed(cand, frame) is True
         conf = [x for x in posts if "✅ <b>سیگنال تأییدشده</b>" in x[1]][0]
-        assert conf[2] == M.CHAT_ID_EXECUTION and conf[3] == fin[0]
+        conf_photo = [x for x in posts if x[0] == conf[3]][0]
+        assert conf[2] == M.CHAT_ID_EXECUTION
+        assert conf_photo[3] == fin[0]                    # chart quotes newest pre-confirm text
+        assert conf[3] == conf_photo[0]                   # text quotes confirmation chart
         assert cand.metadata["confirmation_chart_message_id"] == conf[0]
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
         assert chain.get("confirmed") == conf[0]
@@ -1310,10 +1317,9 @@ def test_aids_banks_state_aware_persian():
 
 
 def test_tp_ladder_reply_chain_2026_09_15():
-    """Viva 2026-09-15 (verbatim ladder): «تی پی ها هر کدوم به تی پی قبلی
-    لینک بشه، فقط اولین تی پی به پیام تایید سیگنال، تی پی ۲ به ۱، ۳ به ۲،
-    ۴ به ۳، ۵ به ۴ و پیام نتیجه به ۵». Stop receipts quote Confirmed
-    (09-14 verbatim); the final result anchors to the exact last receipt."""
+    """TP1 quotes Confirmed; each later TP quotes its predecessor; Stop quotes
+    Confirmed. The current owner contract separately requires FINAL → Confirmed
+    for both WIN and LOSS."""
     import bot.messages_v7 as M
     from bot.messages_v7 import _ladder_reply_id, _final_lifecycle_anchor
     # Parentage is receipt-keyed, never a generic mutable `last_tp_message_id`.
@@ -1333,19 +1339,14 @@ def test_tp_ladder_reply_chain_2026_09_15():
         assert _ladder_reply_id(event, "TRAIL_STOP") == 111
     finally:
         M._exact_event_message_id = orig
-    # final result: WIN → the exact last TP receipt (…→ TP5); stop-exit → stop receipt
-    _mids = {"TP5": 555, "TP2": 222, "TRAIL_STOP": 999, "STOP": 998, "CONFIRMED": 111}
+    # FINAL always returns to Confirmed; TP/Stop receipts never own its parent.
+    _mids = {"TP5": 555, "TP2": 222, "TRAIL_STOP": 999,
+             "STOP": 998, "CONFIRMED": 111}
     orig = M._exact_event_message_id
     M._exact_event_message_id = lambda sid, key, fb=0: int(_mids.get(key, fb) or 0)
     try:
-        assert _final_lifecycle_anchor({"signal_id": "viva-x", "result": "WIN", "hit_index": 5}) == 555
-        assert _final_lifecycle_anchor({"signal_id": "viva-x", "result": "WIN", "hit_index": 2}) == 222
-        assert _final_lifecycle_anchor({"signal_id": "viva-x", "result": "LOSS", "hit_index": 0}) == 999
-    finally:
-        M._exact_event_message_id = orig
-    # a position that never printed a stop falls back to Confirmed
-    M._exact_event_message_id = lambda sid, key, fb=0: int(({"CONFIRMED": 111}).get(key, fb) or 0)
-    try:
+        assert _final_lifecycle_anchor({"signal_id": "viva-x", "result": "WIN", "hit_index": 5}) == 111
+        assert _final_lifecycle_anchor({"signal_id": "viva-x", "result": "WIN", "hit_index": 2}) == 111
         assert _final_lifecycle_anchor({"signal_id": "viva-x", "result": "LOSS", "hit_index": 0}) == 111
     finally:
         M._exact_event_message_id = orig

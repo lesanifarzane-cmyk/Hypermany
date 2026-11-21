@@ -7986,8 +7986,12 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
                 _rollback_external([photo_mid], "photo file identity binding failed")
                 return 0, 0
 
+        # One package is one linear Telegram chain: the chart quotes the
+        # lifecycle parent and its text quotes that exact chart.  Replying both
+        # bubbles to the parent produced sibling branches, so later stages could
+        # not walk compact → chart → text → next chart deterministically.
         text_mid = int(send_message(
-            text, chat, reply_to_message_id=int(reply_to or 0) or None,
+            text, chat, reply_to_message_id=int(photo_mid),
             reply_markup=reply_markup) or 0)
         if not text_mid:
             _rollback_external([photo_mid], "text send returned no receipt")
@@ -10455,25 +10459,15 @@ def send_stop_event_to_results(event: dict, pro_mid: int) -> int:
     return stop_mid
 
 def _final_lifecycle_anchor(event: dict) -> int:
-    """Choose the only valid parent for a final result of this exact position.
+    """Anchor every FINAL package to this position's exact Confirmed receipt.
 
-    Initial-stop LOSS belongs below its own Confirmed chart.  A WIN belongs
-    below the last reached TP (TP1..TP5), including a protected remainder that
-    exits at Entry+5 ticks / prior-TP+5 ticks.
+    TP and stop cards keep their own ladder chain, but the owner's explicit
+    contract is unambiguous: both WIN and LOSS final summaries reply directly
+    to Confirmed—not to the last TP and not to Stop.
     """
     signal_id = str(event.get("signal_id") or "")
-    result = str(event.get("result") or "").upper()
-    hit_index = max(0, min(5, int(event.get("hit_index") or 0)))
-    if result == "WIN" and hit_index:
-        return _exact_event_message_id(signal_id, f"TP{hit_index}")
-    # Viva 2026-09-14 (verbatim): «نتیجه نهایی هم ریپلای میشه به پیام هیت
-    # شدن استاپ لاس با همون کد» — quote the position's own stop-hit receipt;
-    # only a position that never printed a stop falls back to Confirmed.
-    for _stop_key in ("TRAIL_STOP", "STOP"):
-        _mid = _exact_event_message_id(signal_id, _stop_key)
-        if _mid:
-            return _mid
-    return _exact_event_message_id(signal_id, "CONFIRMED", int(event.get("pro_message_id") or 0))
+    return _exact_event_message_id(
+        signal_id, "CONFIRMED", int(event.get("pro_message_id") or 0))
 
 
 def send_no_fill_event(event: dict) -> bool:
@@ -10800,7 +10794,7 @@ def send_trade_close_event(event: dict) -> int:
         mirror_mid = _sig_mirror(
             str(event.get("public_code") or ""), "result", text,
             None if file_id else chart,
-            reply_kind=(f"tp{hit}" if hit else "stop"),
+            reply_kind="confirmed",
             link=main_link, link_text="🔗 همین پیام در کانال اصلی",
             file_id=file_id, signal_id=sid, stage="final")
         if not mirror_mid:
@@ -11055,9 +11049,8 @@ def _ladder_reply_id(event: dict, kind: str) -> Optional[int]:
     تی پی ۲ به ۱، تی پی ۳ به ۲، ۴ به ۳ و ۵ به ۴، و پیام نتیجه به ۵».
     TP1 quotes the Confirmed receipt (pro_message_id); every later TP quotes
     the previous TP receipt (last_tp_message_id). Stop/trailing receipts quote
-    Confirmed (09-14 verbatim). The FINAL result anchors through
-    _final_lifecycle_anchor: WIN → the exact last TP receipt (…→TP5), a
-    stop-exit → its own stop receipt, never anything else."""
+    Confirmed. The FINAL summary is intentionally separate from this ladder and
+    always anchors directly to Confirmed via ``_final_lifecycle_anchor``."""
     sid = str(event.get("signal_id") or "")
     if kind.startswith("TP"):
         try:

@@ -82,6 +82,30 @@ def _live_styles() -> List[str]:
     return styles or ["DAYTRADE", "SWING", "GRAND", "SCALP"]
 
 
+def _apply_pattern_naming(bundle: MarketBundle,
+                          candidates: List[SignalCandidate]) -> None:
+    """Synchronise labels from detector-owned geometry on the native frame.
+
+    Naming is an additive adapter, never a detector.  The 2026-11 runtime was
+    calling ``name_candidate(candidate)`` without its required frame, so one
+    ``TypeError`` skipped every candidate in the bundle.  Keep failures local
+    to one candidate and leave TECHCLASSIC byte-for-byte outside this repair.
+    """
+    from analysis.pattern_naming import name_candidate
+
+    for candidate in candidates:
+        if str(getattr(candidate, "setup_code", "") or "").upper() == "TECHCLASSIC":
+            continue
+        try:
+            trigger_tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+            frame = bundle.get(trigger_tf) if trigger_tf else None
+            candidate.metadata["pattern_naming"] = name_candidate(
+                candidate, frame, str(getattr(candidate, "setup_code", "") or ""))
+        except Exception as exc:
+            print(f"pattern naming adapter skipped "
+                  f"{getattr(candidate, 'signal_id', '?')}: {exc}")
+
+
 def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
     """Run only the explicitly enabled tiers. Lower TF may still confirm a
     DAYTRADE/SWING entry even while standalone SCALP discovery is paused."""
@@ -97,11 +121,9 @@ def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
     # Read-only label synchronisation. Missing detector geometry remains
     # explicit; this shared funnel never fits pivots or heals a setup producer.
     try:
-        from analysis.pattern_naming import name_candidate as _name29
-        for candidate in candidates:
-            candidate.metadata["pattern_naming"] = _name29(candidate)
+        _apply_pattern_naming(bundle, candidates)
     except Exception as _nm29:
-        print(f"pattern naming adapter skipped: {_nm29}")
+        print(f"pattern naming adapter unavailable: {_nm29}")
 
     # R28 execution layer: attach CORE/CONTEXT/EXECUTION evidence only.
     # This does not alter Telegram templates, link-chain IDs, public codes, or
