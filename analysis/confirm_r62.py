@@ -295,17 +295,15 @@ def confirm_edge_at(candidate, when=None) -> float:
 
 def pattern_line_edge_at(candidate, when=None) -> float:
     """R99q38b — the LINE a pure-break setup (TECHCLASSIC/TLBREAK) broke at
-    ``when``, resolved from geometry only. Returns 0.0 when the chain has no
-    line: a ZONE edge is never a substitute for these setups (his 10-21:
-    «تایید های تی‌ال‌بریک و تکنوکلاسیک هیچ ربطی به نواحی نداره»)."""
+    ``when``.  Detector geometry owns a timed query; alert-time scalar samples
+    are fallback only. Returns 0.0 when the chain has no line: a ZONE edge is
+    never a substitute for these setups (his 10-21: «تایید های تی‌ال‌بریک و
+    تکنوکلاسیک هیچ ربطی به نواحی نداره»)."""
     md = getattr(candidate, "metadata", None) or {}
-    for _k in ("viva_breakout_line", "viva_break_line", "viva_watch_line"):
-        try:
-            _v = float(md.get(_k) or 0)
-            if _v > 0:
-                return _v
-        except Exception:
-            pass
+    # The scalar fields are samples written when the candidate was created.
+    # Reading them before geometry flattened every sloped detector equation in
+    # quality_engine's pure-break override.  At a concrete bar time, project the
+    # detector-owned edge first; use a scalar only for legacy/no-geometry rows.
     _geo = md.get("break_line_geo") or {}
     if _geo and when is not None:
         try:
@@ -335,6 +333,13 @@ def pattern_line_edge_at(candidate, when=None) -> float:
                     return float(v)
     except Exception:
         pass
+    for _k in ("viva_breakout_line", "viva_break_line", "viva_watch_line"):
+        try:
+            _v = float(md.get(_k) or 0)
+            if _v > 0:
+                return _v
+        except Exception:
+            pass
     return 0.0
 
 

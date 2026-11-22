@@ -424,6 +424,22 @@ CONFIRMED_SNAPSHOT_KEYS = (
     "break_line_geo", "pattern_geo",
 )
 
+SNAPSHOT_PHASE_READY = "READY"
+SNAPSHOT_PHASE_CONFIRMED = "CONFIRMED"
+
+
+def _confirmation_snapshot_phase(snapshot) -> str:
+    """Classify an execution snapshot without weakening legacy immutability.
+
+    Old rows have no marker and therefore remain final/CONFIRMED.  Only snapshots
+    explicitly minted by Stage B as READY may make the one controlled transition
+    to the first-close confirmation package.
+    """
+    if not isinstance(snapshot, dict):
+        return ""
+    phase = str(snapshot.get("snapshot_phase") or "").strip().upper()
+    return SNAPSHOT_PHASE_READY if phase == SNAPSHOT_PHASE_READY else SNAPSHOT_PHASE_CONFIRMED
+
 
 def _ladder_is_canonical(ladder: dict, entry: float, direction: str) -> bool:
     try:
@@ -440,14 +456,16 @@ def _ladder_is_canonical(ladder: dict, entry: float, direction: str) -> bool:
         return False
 
 
-def canonicalize_confirmation_plan(candidate) -> dict:
+def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) -> dict:
     """Make one executable plan before snapshot, DB, chart or lifecycle use.
 
     Legacy READY rows occasionally carried a scalar TP pair, an empty snapshot
     and a separate three-target display ladder.  This function repairs that
     split-brain state once: the canonical stop policy runs first, then exactly
     three side-correct targets with 60/20/20 weights become the shared ladder.
-    Existing complete frozen targets always win over mutable metadata.
+    Existing complete *final* snapshots always win over mutable metadata.
+    ``force_rebuild`` is reserved for the atomic READY→CONFIRMED transition,
+    after first-close Entry and latest LocalBase Stop are already installed.
     """
     from analysis.trade_management import (EXIT_WEIGHTS, MIN_FINAL_REWARD_R,
                                            apply_initial_stop_policy, build_ladder,
@@ -456,7 +474,7 @@ def canonicalize_confirmation_plan(candidate) -> dict:
     md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
     candidate.metadata = md
     snap = md.get("confirmed_snapshot") if isinstance(md.get("confirmed_snapshot"), dict) else None
-    if snap:
+    if snap and not force_rebuild:
         # Restore immutable scalars before applying policy/repair.  This avoids
         # deriving a fallback ladder from a later absorb's transient plan.
         for key, attr in (("entry", "planned_entry"), ("sl", "sl"),
@@ -471,9 +489,9 @@ def canonicalize_confirmation_plan(candidate) -> dict:
     direction = str(getattr(candidate, "direction", "") or "").upper()
 
     ladder = copy.deepcopy(dict(md.get("target_ladder") or {}))
-    if snap and snap.get("targets"):
+    if snap and not force_rebuild and snap.get("targets"):
         ladder["targets"] = [float(x) for x in snap.get("targets") or []]
-    if snap and snap.get("weights"):
+    if snap and not force_rebuild and snap.get("weights"):
         ladder["weights"] = [float(x) for x in snap.get("weights") or []]
     _reward_r = ladder_final_reward_r(
         ladder, entry=entry, stop=float(getattr(candidate, "sl", 0) or 0))
@@ -481,8 +499,10 @@ def canonicalize_confirmation_plan(candidate) -> dict:
     # the publication reward gate instead of being silently redrawn.  Mutable
     # pre-READY ladders from the former target doctrine are rebuilt to the new
     # ≥2.5R contract before any artifact can be reserved.
-    _needs_reward_upgrade = not snap and _reward_r + 1e-9 < MIN_FINAL_REWARD_R
-    if not _ladder_is_canonical(ladder, entry, direction) or _needs_reward_upgrade:
+    _needs_reward_upgrade = (not snap or force_rebuild) and \
+        _reward_r + 1e-9 < MIN_FINAL_REWARD_R
+    if (force_rebuild or not _ladder_is_canonical(ladder, entry, direction)
+            or _needs_reward_upgrade):
         built = build_ladder(
             entry, float(getattr(candidate, "sl", 0) or 0), direction,
             getattr(candidate, "market", {}) or {},
@@ -522,7 +542,7 @@ def canonicalize_confirmation_plan(candidate) -> dict:
         candidate.tp1 = targets[0]
         candidate.tp2 = targets[-1]
         md["target_ladder"] = copy.deepcopy(ladder)
-        if snap is not None:
+        if snap is not None and not force_rebuild:
             snap["entry"] = entry
             snap["sl"] = float(getattr(candidate, "sl", 0) or 0)
             snap["tp1"] = targets[0]
@@ -536,25 +556,57 @@ def canonicalize_confirmation_plan(candidate) -> dict:
     return copy.deepcopy(dict(md.get("target_ladder") or {}))
 
 
-def freeze_confirmed_snapshot(candidate) -> dict:
-    """Viva 09-21/22 — «اون اسنپ‌شات که گفتی چی شد؟ انجام بده دیگه».
+def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRMED) -> dict:
+    """Freeze READY evidence or the final executable confirmation package.
 
-    The moment a scenario is CONFIRMED, the whole decision is frozen: entry,
-    stop, the target ladder (targets + weights), the pattern/zone/line render
-    commands and the tool anchors. Later scans, absorbs or updates may move
-    nothing here — only the moving parts of the lifecycle (hit index, trailing
-    stop) are allowed to evolve. «استاپی که در زمان Confirmed ذخیره شد، نباید
-    توسط آپدیت بعدی یا absorb جابه‌جا شود؛ مگر صراحتاً trailing».
+    Stage B owns an immutable *pre-confirmation* artifact, but it must not steal
+    the confirmation event's Entry or prevent the latest causal LocalBase from
+    setting Stop.  Its snapshot is therefore marked ``READY`` and may transition
+    exactly once to ``CONFIRMED``.  Legacy/unmarked snapshots are treated as
+    final forever.  The final phase remains fully immutable across absorbs,
+    retries and lifecycle updates.
     """
-    md = candidate.metadata if getattr(candidate, "metadata", None) is not None else {}
+    requested = str(phase or SNAPSHOT_PHASE_CONFIRMED).strip().upper()
+    if requested not in {SNAPSHOT_PHASE_READY, SNAPSHOT_PHASE_CONFIRMED}:
+        raise ValueError(f"unknown confirmation snapshot phase: {phase!r}")
+    md = (candidate.metadata
+          if isinstance(getattr(candidate, "metadata", None), dict) else {})
     candidate.metadata = md
+    existing = md.get("confirmed_snapshot")
+    existing_phase = _confirmation_snapshot_phase(existing)
+    if isinstance(existing, dict):
+        # Final means final.  A Stage-B retry may never downgrade it, and an
+        # ordinary final retry simply reuses the same detached bytes.
+        if existing_phase == SNAPSHOT_PHASE_CONFIRMED or requested == SNAPSHOT_PHASE_READY:
+            # Idempotent freeze calls historically re-imposed the snapshot before
+            # returning.  Keep that property so a failed Stage-B artifact retry
+            # cannot render levels introduced by a later absorb.
+            apply_confirmed_snapshot(candidate)
+            return candidate.metadata["confirmed_snapshot"]
+
+    # READY→CONFIRMED is the sole legal mutation boundary.  Keep the READY
+    # geometry as a fallback, remove its trade scalars from authority, rebuild
+    # Entry/Stop/ladder from the already-evaluated confirmation, then freeze all
+    # of it in one replacement snapshot.
+    ready_source = (copy.deepcopy(existing)
+                    if isinstance(existing, dict)
+                    and existing_phase == SNAPSHOT_PHASE_READY
+                    and requested == SNAPSHOT_PHASE_CONFIRMED else None)
+    if ready_source is not None:
+        md.pop("confirmed_snapshot", None)
+        md["ready_snapshot_promoted_from"] = str(ready_source.get("frozen_at") or "")
+
+    local_base = md.get("local_base_stop") or {}
+    force_rebuild = bool(
+        requested == SNAPSHOT_PHASE_CONFIRMED
+        and (ready_source is not None or md.get("entry_rebased")
+             or (isinstance(local_base, dict) and local_base.get("valid"))))
     # Stop, scalar TPs and the three-stage ladder must agree before any bytes or
-    # rows are frozen.  This also upgrades legacy READY snapshots whose target
-    # arrays were empty while metadata carried the real display ladder.
-    canonicalize_confirmation_plan(candidate)
+    # rows are frozen.  A final first-close/LocalBase package always rebuilds the
+    # ladder so stale READY targets cannot survive merely because they remained
+    # side-correct by accident.
+    canonicalize_confirmation_plan(candidate, force_rebuild=force_rebuild)
     md = candidate.metadata
-    if isinstance(md.get("confirmed_snapshot"), dict):
-        return md["confirmed_snapshot"]
     ladder = dict(md.get("target_ladder") or {})
     snap = {
         "entry": float(getattr(candidate, "planned_entry", 0) or 0.0),
@@ -566,20 +618,31 @@ def freeze_confirmed_snapshot(candidate) -> dict:
         "direction": str(getattr(candidate, "direction", "") or ""),
         "setup_code": str(getattr(candidate, "setup_code", "") or ""),
         "trigger_timeframe": str(getattr(candidate, "trigger_timeframe", "") or ""),
-        "confirmed_at": str(getattr(candidate, "confirmed_at", "") or ""),
+        "confirmed_at": ("" if requested == SNAPSHOT_PHASE_READY else
+                         str(getattr(candidate, "confirmed_at", "") or "")),
         "frozen_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "snapshot_phase": requested,
         "plan_schema": str(ladder.get("plan_schema")
                            or "CANONICAL_3X_60_20_20_MIN_2_5R_V2"),
     }
     for key in CONFIRMED_SNAPSHOT_KEYS:
         if key in md:
             snap[key] = copy.deepcopy(md[key])
+        elif ready_source is not None and key in ready_source:
+            # Absorb/restart must not make detector/render identity disappear at
+            # the one permitted trade-plan transition.
+            snap[key] = copy.deepcopy(ready_source[key])
     # Detach the snapshot itself: later renderer annotations must never mutate
     # the frozen nested geometry through a shared list/dict reference.
     snap = copy.deepcopy(snap)
     md["confirmed_snapshot"] = snap
+    if ready_source is not None:
+        md["ready_snapshot_promoted_at"] = snap["frozen_at"]
     candidate.metadata = md
     md["confirmed_snapshot_fa"] = (
+        "اسنپ‌شات مرحله B قفل شد؛ هندسهٔ هشدار ثابت می‌ماند و Entry/Stop/نردبان "
+        "فقط یک‌بار با اولین کلوز و آخرین بیس محلی نهایی می‌شوند."
+        if requested == SNAPSHOT_PHASE_READY else
         "اسنپ‌شات تأیید قفل شد: ورود، استاپ، نردبان هدف و خطوط همان لحظهٔ تأیید "
         "تثبیت شدند و آپدیت‌های بعدی آن‌ها را جابه‌جا نمی‌کنند (فقط تریلینگ و "
         "تی‌پی‌های زده‌شده جلو می‌روند).")
@@ -657,10 +720,18 @@ def enforce_confirmed_snapshot(candidate) -> str:
     """
     status = str(getattr(candidate, "status", "") or "").upper()
     md = candidate.metadata or {}
-    has_snap = isinstance(md.get("confirmed_snapshot"), dict)
+    snapshot = md.get("confirmed_snapshot")
+    has_snap = isinstance(snapshot, dict)
     if status == "CONFIRMED" and not has_snap:
         freeze_confirmed_snapshot(candidate)
         return "frozen"
+    if (has_snap and _confirmation_snapshot_phase(snapshot) == SNAPSHOT_PHASE_READY
+            and (status == "CONFIRMED" or md.get("technical_confirmation_complete"))):
+        # Crash/restart safety: if evaluation persisted before main's explicit
+        # freeze call, promote the candidate's first-close/LocalBase scalars
+        # before a generic snapshot restore can overwrite them with READY data.
+        freeze_confirmed_snapshot(candidate, phase=SNAPSHOT_PHASE_CONFIRMED)
+        return "promoted"
     if has_snap:
         apply_confirmed_snapshot(candidate)
         return "applied"
@@ -761,8 +832,11 @@ def rebase_confirm_entry(candidate: SignalCandidate, close: float,
     """
     try:
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        _snap = md.get("confirmed_snapshot")
+        _final_snap = (isinstance(_snap, dict)
+                       and _confirmation_snapshot_phase(_snap) != SNAPSHOT_PHASE_READY)
         if md.get("technical_confirmation_complete") or md.get("confirmation_sent") \
-                or isinstance(md.get("confirmed_snapshot"), dict):
+                or _final_snap:
             return None
         entry_old = float(getattr(candidate, "planned_entry", 0) or 0.0)
         _close = float(close or 0.0)
@@ -2036,57 +2110,57 @@ def evaluate_confirmation(
             if (trigger_valid or fast_lane) else
             "پولبک عمیق به ناحیهٔ شکسته؛ هنوز نه کندل تأییدی و نه شکست تازه.")
 
-    # The executable entry is the confirmation close, not the historical POI
-    # midpoint. Reject a late confirmation if its real risk/reward has degraded.
-    executable_entry = close
+    # The executable entry belongs to the candle that actually satisfied the
+    # one-close law.  The scan deliberately walks every bar since creation; its
+    # winner may therefore be older than ``row`` (the newest closed bar).  Using
+    # ``row.close`` here erased the stored first close on a later pullback (FET
+    # 2026-11-20: fast_break_close=0.1188, frozen Entry=0.11995).
+    _break_md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    _has_first_break = bool(fast_lane or _break_md.get("tl_fast_break"))
+    try:
+        _first_break_close = float(_break_md.get("fast_break_close") or 0.0)
+    except Exception:
+        _first_break_close = 0.0
+    executable_entry = (_first_break_close
+                        if _has_first_break and _first_break_close > 0 else close)
     # ── 10-15 CONFIRM-TIMING LAW (in-engine, every setup): once the ONE-CLOSE
-    # law has fired, the confirming close IS the entry — the plan is re-anchored
-    # HERE, before any geometry gate, so `ENTRY_AFTER_TARGET` /
-    # `TP_HIT_BEFORE_CONFIRM` / the chase line can never turn a valid first
-    # close into hours of silence (UNIUSDT·T698813: first valid close 15:30,
-    # published 19:05). Never touches a frozen/published plan.
-    if fast_lane or (candidate.metadata or {}).get("tl_fast_break"):
+    # law has fired, the FIRST confirming close IS the entry — the plan is
+    # re-anchored HERE, before any geometry gate.  Newer bars may contribute a
+    # newer causal LocalBase below, but may never replace this entry.
+    if _has_first_break:
         try:
-            _rb_bar = str(row["timestamp"])[:19] if "timestamp" in getattr(closed_df, "columns", ()) else None
+            _rb_bar = (str(_break_md.get("fast_break_bar") or "")[:19]
+                       or (str(row["timestamp"])[:19]
+                           if "timestamp" in getattr(closed_df, "columns", ()) else None))
+            _rb_tf = float(_break_md.get("fast_break_tf_min") or frame_tf_minutes or 0.0)
             _rb = rebase_confirm_entry(
-                candidate, close, bar_ts=_rb_bar,
-                bar_tf_min=float(frame_tf_minutes or 0.0),
-                source=str((candidate.metadata or {}).get("break_confirm_source") or "FIRST_CLOSE"))
+                candidate, executable_entry, bar_ts=_rb_bar,
+                bar_tf_min=_rb_tf,
+                source=str(_break_md.get("break_confirm_source") or "FIRST_CLOSE"))
             if _rb:
                 candidate.metadata["break_confirm_source"] = "ONE_CLOSE_REBASED"
                 executable_entry = float(_rb["to"])
         except Exception as _rb_exc:
             print(f"confirm rebase skipped {getattr(candidate, 'signal_id', '?')}: {_rb_exc}")
-        # ── R99q14 (Viva 10-15: «تأیید سر وقت برسه») — the stale guard in main
-        # measures the age of the bar the ENTRY comes from (`confirm_entry_bar`).
-        # The rebase DECLINES a chased plan (the close already ran past the old
-        # ladder) and in exactly that case nothing used to be stamped, so the
-        # guard fell back to the OLD break bar and condemned a verdict computed
-        # on the LIVE close («⏳ ۱۶۵ دقیقه» — UNIUSDT·T698813, published 215
-        # minutes after its first valid close). Stamp the bar the entry is
-        # actually taken from, always — a chased ladder is a CAPTION fact, never
-        # a reason to call the fresh close stale.
+        # The stale guard must judge the bar that owns Entry, not the newest row
+        # in the fetched frame.  Even when no directional rebase was necessary,
+        # stamp the first-close identity explicitly.
         try:
             _md14 = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-            if _rb_bar and not _md14.get("confirm_entry_bar"):
+            if _rb_bar:
                 _md14["confirm_entry_bar"] = str(_rb_bar)[:19]
                 try:
-                    _md14["confirm_entry_tf_min"] = float(frame_tf_minutes or 0.0) or None
+                    _md14["confirm_entry_tf_min"] = float(_rb_tf or 0.0) or None
                 except Exception:
                     pass
-                _md14["entry_source"] = "CONFIRM_TF_LAST_CLOSE"
+                _md14["entry_source"] = "FIRST_BREAK_CLOSE"
             candidate.metadata = _md14
         except Exception as _st14:
             print(f"confirm entry stamp skipped {getattr(candidate, 'signal_id', '?')}: {_st14}")
-    # R62-ARENA (audit C6, evaluated): the executable entry stays the NEWEST
-    # closed price — that is what a member can actually fill; the confirming
-    # close is recorded next to it for the record (a break bar older than two
-    # candles is disarmed by the stale guard in main, so the two stay close).
     try:
-        _fbc62 = float((candidate.metadata or {}).get("fast_break_close") or 0.0)
-        if fast_lane and _fbc62 > 0:
-            candidate.metadata["confirm_break_close"] = _fbc62
-            candidate.metadata["entry_source"] = "CONFIRM_TF_LAST_CLOSE"
+        if _has_first_break and _first_break_close > 0:
+            candidate.metadata["confirm_break_close"] = _first_break_close
+            candidate.metadata["entry_source"] = "FIRST_BREAK_CLOSE"
     except Exception:
         pass
     # 2026-11-21 structural-stop contract: confirmation gets one last causal

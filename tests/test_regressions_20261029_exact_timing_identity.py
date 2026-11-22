@@ -168,15 +168,16 @@ def test_exact_spot_production_frames_choose_complete_canonical_structures():
         assert (stage or {}).get("stage") == expected_stage
 
 
-def test_exact_ena_tlbreak_trade_line_fails_closed_without_mutating_its_engine():
+def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_policy():
     import copy
     import json
 
     from analysis.models import SignalCandidate
+    from analysis.publication_policy import geometry_publication_decision
     from analysis.render_kit import strict_standard_pivot_envelope_ok
     from analysis.tlbreak import (_render_line_from_points,
-                                  attach_tlbreak_validated_line)
-    from analysis.viva_tlbreak import fit_validated_line, load_config
+                                  attach_tlbreak_validated_line,
+                                  fit_tlbreak_validated_line)
 
     root = _FIXTURES / "tlbreak"
     payload = json.loads((root / "tlbreak_ena_0230_payload.json").read_text())
@@ -184,14 +185,11 @@ def test_exact_ena_tlbreak_trade_line_fails_closed_without_mutating_its_engine()
     frame = pd.read_csv(root / "tlbreak_ENAUSDT_1h_to_0300.csv",
                         parse_dates=["timestamp"])
     frame = frame[frame["timestamp"] <= pd.Timestamp("2026-10-28 02:00")].reset_index(drop=True)
-    line = fit_validated_line(frame, "HIGH", load_config())
+    line = fit_tlbreak_validated_line(frame, "HIGH")
     assert line is not None
     assert line.price_at(len(frame) - 1) == pytest.approx(
         payload["metadata"]["tl_rejection_line"], abs=1e-12,
     )
-    # The fitter/trade engine is intentionally untouched.  Its historical
-    # tolerance line, however, cuts later standard high pivots and therefore
-    # may not be painted as a principal exact-wick edge.
     exact = []
     for point in line.points:
         idx = int(point["index"])
@@ -201,13 +199,23 @@ def test_exact_ena_tlbreak_trade_line_fails_closed_without_mutating_its_engine()
                           "ts": str(frame["timestamp"].iloc[idx])})
     assert len(exact) == 2
     command = _render_line_from_points([exact[0], exact[-1]], "HIGH", fitted=line)
+    # This exact production edge exposes the policy mismatch: the TLBREAK
+    # fitter used 5/5 outlier pivots, while the generic painter re-judges it
+    # with independent 3/3 hybrid pivots.
     assert strict_standard_pivot_envelope_ok(command, frame) is False
 
     protected = copy.deepcopy(candidate.metadata)
     attach_tlbreak_validated_line(candidate, line, frame,
                                   side="HIGH", pattern_tf="1h")
-    assert candidate.metadata == protected
-    assert "tlbreak_display_pattern" not in candidate.metadata
+    # Presentation serializes the detector-owned equation; it may not veto or
+    # mutate the trade because another setup's pivot policy disagrees.
+    for key, value in protected.items():
+        assert candidate.metadata[key] == value
+    rendered = candidate.metadata["tlbreak_display_pattern"]
+    assert rendered["geometry_owner"] == "TLBREAK_DETECTOR"
+    assert len(rendered["lines"]) == 1
+    assert geometry_publication_decision(
+        candidate, stage="confirmation").allowed is True
 
 
 def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypatch):

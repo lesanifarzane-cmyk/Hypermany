@@ -70,7 +70,11 @@ def test_major_tl_entry_gate(direction, major, edge, expect_block):
     from analysis.quality_engine import evaluate_confirmation
     idx = pd.date_range(end="2026-09-23 12:00", periods=40, freq="15m")
     close = np.full(40, 100.0)
-    close[-3:] = [101.6, 102.2, 105.6]               # the confirm candle closes past both
+    # Keep every prior bar below the tool edge: this test owns the major-line
+    # selection law, not delayed-entry behavior.  The final candle is therefore
+    # the first close past both the 101 tool edge and (when applicable) 105 major
+    # line; first-close Entry regressions are covered separately.
+    close[-3:] = [100.6, 100.8, 105.6]
     df = pd.DataFrame({"timestamp": idx, "open": close - 0.4, "high": close + 0.3,
                        "low": close - 0.8, "close": close,
                        "volume": np.full(40, 1e6)})

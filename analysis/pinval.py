@@ -482,12 +482,9 @@ def pinval_prebreak(df, tf: str, symbol: str = "", bundle=None,
 
 def pinwall_prebreak(df, tf: str, symbol: str = "", bundle=None,
                      live_price: float = None) -> list:
-    """PINWALL QUALITY rides the same own-engine pin law (its zones are pins)."""
-    _evs = pinval_prebreak(df, tf, symbol=symbol, bundle=bundle, live_price=live_price)
-    for _e in _evs:
-        _e["setup"] = "PINWALLQ"
-        _e["setup_name"] = "PINWALL QUALITY"
-    return _evs
+    """Historical alias; it may only return the native PINVAL watch identity."""
+    return pinval_prebreak(
+        df, tf, symbol=symbol, bundle=bundle, live_price=live_price)
 
 
 def attach_routed_tlbreak_pin_geometry(candidate, line, frame, *, direction: str,

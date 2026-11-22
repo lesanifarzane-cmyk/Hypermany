@@ -341,16 +341,17 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
     then waits for the configured retest/5M confirmation.
     """
     from analysis.viva_tlbreak import (
-        build_pattern_plan, classify_pattern, classify_pattern_detailed, fit_validated_line, fit_two_pivot_watch,
+        build_pattern_plan, classify_pattern, classify_pattern_detailed, fit_two_pivot_watch,
         assess_projected_breakout, score_confluences, structure_score,
         pattern_length_ok, pattern_geometry_ok, recent_failed_breakout_penalty,
     )
+    from analysis.tlbreak import fit_tlbreak_validated_line
     structure_tf, refine_tf, trigger_tf = timeframe_profile(style)
     if not _ensure_frames(bundle, (structure_tf, refine_tf, trigger_tf)):
         return None
     structure_df, refine_df, trigger_df = bundle.get(structure_tf), bundle.get(refine_tf), bundle.get(trigger_tf)
-    upper = fit_validated_line(refine_df, "HIGH")
-    lower = fit_validated_line(refine_df, "LOW")
+    upper = fit_tlbreak_validated_line(refine_df, "HIGH")
+    lower = fit_tlbreak_validated_line(refine_df, "LOW")
     if upper is None and lower is None:
         # Two-pivot preview: visible chart watch only, never lifecycle/entry.
         for direction, side in (("LONG", "HIGH"), ("SHORT", "LOW")):
@@ -530,9 +531,11 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         # R31.7: stable alert lineage = the broken line's defining pivots
         try:
             from analysis.pattern_engine import alert_lineage_key as _alk
+            _identity_pair = (getattr(line, "defining_points", ())
+                              or line.points)
             _lk = _alk("TLBREAK", bundle.symbol, trigger_tf, refine_tf,
                        "upper" if direction == "LONG" else "lower", direction,
-                       [dict(p) for p in line.points], True)
+                       [dict(p) for p in _identity_pair], True)
             if _lk:
                 candidate.metadata["alert_lineage_key"] = _lk
         except Exception:
@@ -750,9 +753,11 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
             ],
             mandatory_gates={"viva_tlbreak_rejection": True},
         )
+        _identity_pair = (getattr(line, "defining_points", ())
+                          or line.points or ())
         _lk = alert_lineage_key(_code1009, str(bundle.symbol), str(trigger_tf),
                                 str(refine_tf), "rejection", direction,
-                                [dict(p) for p in (line.points or ())], is_break=False)
+                                [dict(p) for p in _identity_pair], is_break=False)
         cand.metadata.update({
             "strategy_variant": "VIVA_TLBREAK", "rejection_scalp": True,
             "tohom_required": True, "scalp": True,
@@ -1832,10 +1837,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     print(f"PINVAL engine stamp warning: {_e23x}")
         except Exception:
             pass
-        # PINWALL single-candidate routing: the four-component quality audit
-        # rides on the classic pin.  At the configured quality floor the SAME
-        # candidate is promoted to PINWALLQ; below it, PINVAL/PINWALL classic
-        # survives.  There is never a duplicate detector twin for one pin.
+        # PINWALL quality is a PINVAL-owned diagnostic, never another setup
+        # identity.  The four components ride on the one classic pin and may
+        # mark it quality-qualified, but setup code, signal/public identity and
+        # score remain PINVAL.  Historical PINWALLQ rows stay renderable only.
         try:
             _qdf = bundle.get(str(best.trigger_timeframe or "").lower())
             if _qdf is not None and len(_qdf) >= 20:
@@ -1858,45 +1863,38 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                 _qsettings = get_settings()
                 _qmin = float(getattr(_qsettings, "pinwall_quality_min_score", 60.0))
                 if bool(getattr(_qsettings, "pinwall_quality_enabled", True)):
-                    _promote_pinwall_quality(best, _qscore, _qdetails, _qmin)
+                    _annotate_pinwall_quality(best, _qscore, _qdetails, _qmin)
         except Exception:
             pass
     return best
 
 
-def _promote_pinwall_quality(candidate: SignalCandidate, score: float,
-                             details: dict, threshold: float) -> bool:
-    """Route one strong classic pin as PINWALLQ without emitting a twin.
+def _annotate_pinwall_quality(candidate: SignalCandidate, score: float,
+                              details: dict, threshold: float) -> bool:
+    """Attach the optional quality audit while preserving PINVAL identity.
 
-    The old separate detector either duplicated the same pin or, after its
-    retirement, left PINWALLQ permanently empty.  Identity promotion keeps the
-    single-candidate/semantic-dedupe law: high-quality pins wear the quality
-    identity; every other valid pin remains the classic fallback.
+    PINWALLQ is historical display compatibility only. A strong pin remains the
+    same PINVAL candidate: no setup/signal/public-code rewrite, no extra score,
+    no second provider and no semantic twin.
     """
     try:
         if candidate is None or str(candidate.setup_code or "").upper() != "PINVAL":
             return False
-        if float(score) < float(threshold):
-            return False
-        candidate.setup_code = "PINWALLQ"
-        candidate.setup_name = SETUP_NAMES["PINWALLQ"]
-        candidate.strategy_fa = SETUP_NAMES_FA["PINWALLQ"]
-        if str(candidate.signal_id or "").startswith("viva-pinv-"):
-            candidate.signal_id = str(candidate.signal_id).replace(
-                "viva-pinv-", "viva-pinwallq-", 1)
+        qualified = float(score) >= float(threshold)
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
         md.setdefault("pinwall_quality_score", dict(details or {}))
         md.update({
-            "strategy_variant": "PINWALL_QUALITY",
-            "pinwall_quality_promoted": True,
+            "pinwall_quality_qualified": bool(qualified),
             "pinwall_quality_total": float(score),
             "pinwall_quality_threshold": float(threshold),
-            "pinwall_classic_fallback": False,
-            "public_code": generate_viva_public_code("PINWALLQ", candidate.style),
+            "pinwall_quality_identity": "PINVAL",
+            "pinwall_classic_fallback": not bool(qualified),
         })
+        # Remove stale in-memory route markers if an old caller recycled a
+        # pre-retirement object before persistence.
+        md.pop("pinwall_quality_promoted", None)
         candidate.metadata = md
-        candidate.score = min(10, int(candidate.score) + 1)
-        return True
+        return bool(qualified)
     except Exception:
         return False
 
@@ -1945,50 +1943,14 @@ def _pinwall_quality_score(df, direction: str, base: SignalCandidate) -> tuple[f
 
 
 def detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
-    """Compatibility symbol; live quality routing occurs in detect_pinbar_zone.
+    """Historical import only; PINWALLQ has no live detector or identity.
 
-    Keeping this function inactive prevents a second pass from emitting the
-    same pin twice.  The classic detector promotes the single winning candidate
-    to PINWALLQ when its four-component quality score reaches the live floor.
+    The four-component audit is optional metadata on ``detect_pinbar_zone``'s
+    PINVAL candidate. Keeping this symbol inert also protects older imports
+    from emitting a duplicate setup.
     """
     return None
 
-
-def _retired_detect_pinwall_quality(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
-    base=detect_pinbar_zone(bundle,style)
-    if base is None: return None
-    df=bundle.get(base.trigger_timeframe)
-    if df is None or len(df)<20: return None
-    score, details=_pinwall_quality_score(df,base.direction,base)
-    settings=get_settings()
-    if score<float(getattr(settings,"pinwall_quality_min_score",78.0)):
-        return None
-    candidate=SignalCandidate.from_dict(base.to_dict())
-    candidate.signal_id=f"viva-pinwallq-{bundle.symbol}-{base.trigger_timeframe}-{str(df['timestamp'].iloc[-1])[:16]}"
-    candidate.setup_code="PINWALLQ"; candidate.setup_name=SETUP_NAMES["PINWALLQ"]; candidate.strategy_fa=SETUP_NAMES_FA["PINWALLQ"]; candidate.score=min(10,max(6,round(score/10)))
-    candidate.metadata.update({"strategy_variant":"PINWALL_QUALITY","pinwall_quality":details,"public_code":generate_viva_public_code("PINWALLQ",style)})
-    # FORMAT-2 (audit 09-15): doctrine prose blocks from the quality score's
-    # own four components — the golden-template shape for PINWALLQ messages.
-    # ✅ = the component earned at least 60% of its maximum.
-    _comp_max={"anatomy":30.0,"location":27.0,"context":20.0,"bias":10.0}
-    _comp_fa={
-        "anatomy":("کیفیت آناتومی پین","نسبت شدو به دامنه، محل کلوز، اندازهٔ بدنه نسبت به ATR و جریمهٔ شدوی مخالف."),
-        "location":("کیفیت ناحیه و مکان","نوع ناحیهٔ پین (FVG/فلیپ/عرضه-تقاضای تازه/ناحیهٔ کلیدی) و تازگی لمسِ اول."),
-        "context":("کامپرشن و کانتکست کندلی","فشردگی ۵ کندل اخیر نسبت به ATR و کندل‌های دوجی‌مانندِ پیش از پین."),
-        "bias":("همسویی بایاس تایم بالاتر","داوری گیت قطبیت ناحیه (AT_DEMAND/AT_SUPPLY = قوی؛ فلیپ پس از شکست = متوسط) — نه جهت خودِ پین."),
-    }
-    _q_ev=[]
-    for _k in ("anatomy","location","context","bias"):
-        _v=float(details.get(_k) or 0.0); _t,_d=_comp_fa[_k]
-        _q_ev.append(EvidenceItem(
-            f"pinq_{_k}",_t,
-            f"{_d} امتیاز جزء: {_v:g} از {_comp_max[_k]:g} ({_v/_comp_max[_k]:.0%}). "
-            f"امتیاز کل کیفیت: {score:g} — آستانهٔ پذیرش: {float(getattr(settings,'pinwall_quality_min_score',78.0)):g}.",
-            _v>=0.6*_comp_max[_k],2,timeframe=base.trigger_timeframe))
-    candidate.evidence=_q_ev+list(candidate.evidence or [])
-    # base md already inherited from detect_pinbar_zone; PINWALLQ keeps its
-    # own quality gate (Viva law: pinwall trigger untouched)
-    return candidate
 
 
 # r40 SETUP-CONSOLIDATION (Viva 09-26): PINWALLQ is no longer emitted — its

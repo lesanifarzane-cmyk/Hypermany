@@ -43,7 +43,8 @@ PROVIDERS: Dict[str, tuple] = {
     "TECHCLASSIC": ("analysis.techclassic", "techclassic_prebreak"),
     "ALBROX": ("analysis.albrox", "albrox_prebreak"),
     "PINVAL": ("analysis.pinval", "pinval_prebreak"),
-    "PINWALLQ": ("analysis.pinval", "pinwall_prebreak"),
+    # PINWALLQ is historical identity compatibility, not a live setup/provider.
+    # Its optional quality audit rides the single PINVAL chain.
     "TLBREAK": ("analysis.tlbreak", "tlbreak_prebreak"),
 }
 
@@ -208,7 +209,6 @@ def setup_enabled(setup: str) -> bool:
             "TECHCLASSIC": getattr(s, "technoclassic_enabled", False),
             "ALBROX": getattr(s, "albrox_enabled", False),
             "PINVAL": getattr(s, "pinv_enabled", False),
-            "PINWALLQ": getattr(s, "pinwall_quality_enabled", False),
             "TLBREAK": getattr(s, "tlbreak_enabled", True),
         }.get(_code, False))
     except Exception:

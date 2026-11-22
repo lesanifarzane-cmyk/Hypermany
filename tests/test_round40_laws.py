@@ -92,14 +92,16 @@ def test_tlbreak_up_long_is_not_vetoed_by_own_high_side_break():
 
 # ── ④ SETUP-CONSOLIDATION ────────────────────────────────────────────────────
 
-def test_pinwallq_is_routed_inside_classic_without_duplicate_detector():
+def test_pinwallq_is_a_pinval_audit_without_duplicate_identity():
     from analysis import setups_experimental as exp
     assert exp.PINWALL_QUALITY_DETECTORS == []
     src = open(os.path.abspath(exp.__file__), encoding="utf-8").read()
-    # The classic detector owns both the quality audit and the identity route.
+    # The classic detector owns the audit, but live identity stays PINVAL.
     assert "_pinwall_quality_score(_qdf, best.direction, best)" in src
-    assert "_promote_pinwall_quality(best, _qscore, _qdetails, _qmin)" in src
-    # The compatibility function remains inert so old imports cannot emit twins.
+    assert "_annotate_pinwall_quality(best, _qscore, _qdetails, _qmin)" in src
+    assert "candidate.setup_code = \"PINWALLQ\"" not in \
+        src[src.index("def _annotate_pinwall_quality"):src.index("def _pinwall_quality_score")]
+    # The compatibility detector remains inert so old imports cannot emit twins.
     assert "def detect_pinwall_quality" in src
 
 

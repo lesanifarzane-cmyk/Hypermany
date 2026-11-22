@@ -151,14 +151,10 @@ def test_albrox_wrong_break_direction_and_rejection_lane_are_not_bypassed(monkey
     assert checked.metadata.get("last_reject_code") == "INSIDE_PATTERN_NO_BREAK"
 
 
-def test_pinwall_quality_promotes_the_same_semantic_pin_without_a_twin(monkeypatch):
+def test_pinwall_quality_annotates_the_same_pinval_without_a_twin():
     from analysis.semantic_identity import semantic_key
-    from analysis.setups_experimental import _promote_pinwall_quality
+    from analysis.setups_experimental import _annotate_pinwall_quality
 
-    monkeypatch.setattr(
-        "analysis.setups_experimental.generate_viva_public_code",
-        lambda *_a, **_k: "VIVA-PINWALLQ-K123456",
-    )
     candidate = _candidate("PINVAL")
     candidate.signal_id = "viva-pinv-TESTUSDT-1h-2026-09-21 05:00"
     candidate.metadata.update({
@@ -166,10 +162,13 @@ def test_pinwall_quality_promotes_the_same_semantic_pin_without_a_twin(monkeypat
         "pin_high": 100.0,
         "pin_low": 97.6,
         "pin_shape": "HAMMER",
+        "public_code": "VIVA-PINVAL-K123456",
     })
     before = semantic_key(candidate)
+    original_id = candidate.signal_id
+    original_score = candidate.score
 
-    promoted = _promote_pinwall_quality(
+    qualified = _annotate_pinwall_quality(
         candidate,
         67.0,
         {"anatomy": 28.0, "location": 22.0, "context": 10.0,
@@ -177,27 +176,33 @@ def test_pinwall_quality_promotes_the_same_semantic_pin_without_a_twin(monkeypat
         60.0,
     )
 
-    assert promoted is True
-    assert candidate.setup_code == "PINWALLQ"
-    assert candidate.signal_id.startswith("viva-pinwallq-")
-    assert candidate.metadata["strategy_variant"] == "PINWALL_QUALITY"
-    assert candidate.metadata["public_code"] == "VIVA-PINWALLQ-K123456"
+    assert qualified is True
+    assert candidate.setup_code == "PINVAL"
+    assert candidate.signal_id == original_id
+    assert candidate.score == original_score
+    assert candidate.metadata["public_code"] == "VIVA-PINVAL-K123456"
+    assert candidate.metadata["pinwall_quality_qualified"] is True
+    assert candidate.metadata["pinwall_quality_identity"] == "PINVAL"
+    assert "pinwall_quality_promoted" not in candidate.metadata
     assert semantic_key(candidate) == before
 
 
 def test_pinwall_classic_survives_below_quality_floor():
-    from analysis.setups_experimental import _promote_pinwall_quality
+    from analysis.setups_experimental import _annotate_pinwall_quality
 
     candidate = _candidate("PINVAL")
     original_id = candidate.signal_id
 
-    assert _promote_pinwall_quality(candidate, 59.99, {"total": 59.99}, 60.0) is False
+    assert _annotate_pinwall_quality(
+        candidate, 59.99, {"total": 59.99}, 60.0) is False
     assert candidate.setup_code == "PINVAL"
     assert candidate.signal_id == original_id
+    assert candidate.metadata["pinwall_quality_qualified"] is False
+    assert candidate.metadata["pinwall_quality_identity"] == "PINVAL"
 
 
-def test_live_pin_detector_routes_one_winner_to_quality_identity(monkeypatch):
-    """The wired classic detector, not a dead helper, performs the routing."""
+def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
+    """The wired detector records quality without creating a second setup."""
     import dataclasses
     from pathlib import Path
 
@@ -242,9 +247,11 @@ def test_live_pin_detector_routes_one_winner_to_quality_identity(monkeypatch):
         MarketBundle("ETCUSDT", frames, {}), "DAYTRADE")
 
     assert candidate is not None
-    assert candidate.setup_code == "PINWALLQ"
-    assert candidate.metadata["pinwall_quality_promoted"] is True
+    assert candidate.setup_code == "PINVAL"
+    assert candidate.metadata["pinwall_quality_qualified"] is True
+    assert candidate.metadata["pinwall_quality_identity"] == "PINVAL"
     assert candidate.metadata["pinwall_quality_total"] == pytest.approx(67.0)
+    assert candidate.metadata["public_code"] == "VIVA-PINVAL-K123456"
     assert setups.PINWALL_QUALITY_DETECTORS == []
 
 

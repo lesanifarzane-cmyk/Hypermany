@@ -9903,7 +9903,7 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
                 pass
             try:
                 from analysis.quality_engine import freeze_confirmed_snapshot
-                freeze_confirmed_snapshot(candidate)
+                freeze_confirmed_snapshot(candidate, phase="READY")
             except Exception as exc:
                 print(f"Stage-B freeze failed {candidate.signal_id}: {exc}")
                 return False
@@ -9924,7 +9924,8 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
             return False
         caption = (_approaching_caption(candidate, current_price, distance_atr,
                                          stage="ready_b")
-                   + "\n📌 پلن مرحله B فریز شد؛ Confirmed فقط با کلوز معتبر و در چارت مستقل صادر می‌شود.")
+                   + "\n📌 هندسه و چارت مرحله B فریز شد؛ Entry/Stop/نردبان اجرایی فقط یک‌بار "
+                     "با اولین کلوز معتبر و آخرین LocalBase در چارت مستقل Confirmed نهایی می‌شود.")
         target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
         chain = _setup_chain_get(candidate)
         parent = (int(chain.get("watch_a") or 0)

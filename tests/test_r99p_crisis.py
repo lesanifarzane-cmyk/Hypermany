@@ -678,6 +678,78 @@ def test_r99q13_first_close_after_break_confirms_every_setup():
         assert float(md.get("confirm_entry_tf_min") or 0) == 15.0, setup
 
 
+def test_r99q13_first_close_latest_base_then_atomic_freeze_with_or_without_ready():
+    """FET production regression (2026-11-20).
+
+    The scan found the first TLBREAK close, then a newer closed bar pulled back
+    while remaining outside the line.  Confirmation used that newest close as
+    Entry, so the first-close price vanished.  A Stage-B snapshot made the same
+    bug terminal by blocking both rebase and the latest-LocalBase stop.  Both
+    lanes must execute one order: first break close -> latest causal LocalBase
+    -> one rebuilt 60/20/20 ladder -> final immutable snapshot.
+    """
+    from analysis.quality_engine import (apply_confirmed_snapshot,
+                                         freeze_confirmed_snapshot)
+
+    cases = (
+        # The mirrored LONG case proves this is a direction-independent law.
+        dict(direction="LONG", entry=100.3, sl=98.0, tp1=104.0, tp2=107.0,
+             line=100.0, closes=[99.9, 99.95, 99.98, 100.0, 101.6, 100.2],
+             first_close=101.6),
+        # FET was SHORT: first close below the line, then a newer pullback close
+        # above the old plan Entry while still remaining outside the line.
+        dict(direction="SHORT", entry=100.3, sl=102.0, tp1=97.0, tp2=94.0,
+             line=101.0, closes=[100.9, 100.95, 100.98, 101.0, 99.4, 100.8],
+             first_close=99.4),
+    )
+    for stage_b_ready in (False, True):
+        for case in cases:
+            cand = _confirm_cand(
+                "TLBREAK", direction=case["direction"], entry=case["entry"],
+                sl=case["sl"], tp1=case["tp1"], tp2=case["tp2"],
+                line=case["line"],
+                extra={"break_edge": ("UPPER" if case["direction"] == "LONG"
+                                      else "LOWER")},
+            )
+            if stage_b_ready:
+                ready = freeze_confirmed_snapshot(cand, phase="READY")
+                assert ready["snapshot_phase"] == "READY"
+                assert ready["entry"] == case["entry"]
+
+            # The last bar may provide newer base evidence, never a replacement
+            # confirmation entry.
+            ok, out, reason = _run(cand, case["closes"], line=case["line"])
+            tag = f"{case['direction']}/stage_b={stage_b_ready}"
+            assert ok is True, f"{tag}: {reason}"
+            assert out.metadata["fast_break_close"] == case["first_close"]
+            assert out.planned_entry == case["first_close"]
+            assert out.metadata["entry_rebased"]["to"] == case["first_close"]
+            assert out.metadata["confirm_entry_bar"] == out.metadata["fast_break_bar"]
+
+            latest_base = out.metadata["local_base_stop"]
+            assert latest_base["valid"] is True
+            assert latest_base["base_end_timestamp"].startswith("2026-10-15T12:45")
+            assert out.sl == latest_base["stop"]
+
+            snap = freeze_confirmed_snapshot(out)
+            ladder = out.metadata["target_ladder"]
+            assert snap["snapshot_phase"] == "CONFIRMED"
+            assert snap["entry"] == out.planned_entry == ladder["entry"]
+            assert snap["sl"] == out.sl == ladder["original_sl"]
+            assert snap["targets"] == ladder["targets"]
+            assert snap["weights"] == ladder["weights"] == [60.0, 20.0, 20.0]
+            assert len(snap["targets"]) == 3
+            assert ladder["final_reward_r"] + 1e-9 >= 2.5
+
+            # Once promoted, retries restore the exact executable package.
+            out.planned_entry, out.sl = 999.0, 998.0
+            out.metadata["target_ladder"] = {"targets": [997.0], "weights": [100.0]}
+            assert apply_confirmed_snapshot(out) is True
+            assert out.planned_entry == snap["entry"]
+            assert out.sl == snap["sl"]
+            assert out.metadata["target_ladder"]["targets"] == snap["targets"]
+
+
 def test_r99q13_stale_stamp_never_disarms_a_first_close():
     """UNIUSDT·T698813: `stale_after_bar` + no FTB touch used to leave the chain
     silent for 215 minutes. A chain that never published keeps confirming on the
@@ -759,16 +831,18 @@ def _pb_event(setup="TECHCLASSIC", side="upper", edge=100.5, dist=0.40, tf="1h",
     return ev
 
 
-def test_r99q14_every_setup_answers_through_its_own_engine():
-    """ONE law, every setup — but each setup's answer is produced by its OWN
-    module (his «فقط بدون هر ستاپ جدا جدا جراحی بشه»)."""
+def test_r99q14_every_live_setup_answers_through_its_own_engine():
+    """Every live setup uses its own provider; PINWALLQ is history-only."""
     from analysis import prebreak_lane as pb
-    for setup in ("TECHCLASSIC", "ALBROX", "PINVAL", "PINWALLQ", "TLBREAK"):
+    for setup in ("TECHCLASSIC", "ALBROX", "PINVAL", "TLBREAK"):
         assert setup in pb.PROVIDERS, setup
         _mod, _fn = pb.PROVIDERS[setup]
         assert pb.provide(setup) is not None, (setup, _mod, _fn)
         assert _fn in ("techclassic_prebreak", "albrox_prebreak", "pinval_prebreak",
-                       "pinwall_prebreak", "tlbreak_prebreak"), setup
+                       "tlbreak_prebreak"), setup
+    assert "PINWALLQ" not in pb.PROVIDERS
+    assert pb.provide("PINWALLQ") is None
+    assert pb.setup_enabled("PINWALLQ") is False
     # the lane never speaks for a setup whose switch is off
     assert pb.setup_enabled("TECHCLASSIC") is True
 

@@ -61,6 +61,21 @@ def tlbreak_alarm(message):
     return f"[TLBREAK-ALARM] {message}"
 
 
+def fit_tlbreak_validated_line(frame, side: str):
+    """Run the shared fitter under TLBREAK's own steep-line law.
+
+    Only R68's generic slope cap is disabled. Pivot discovery, touch count,
+    wick/body envelopes, recency, breakout history and scoring remain the
+    shared implementation.  Calling the shared fitter directly keeps its
+    default guard, so TECHCLASSIC cannot drift through this adapter.
+    """
+    from analysis.viva_tlbreak import (fit_validated_line,
+                                       tlbreak_owned_config)
+
+    return fit_validated_line(
+        frame, str(side or "").upper(), tlbreak_owned_config())
+
+
 def _foreign_gate_hit(gate_name: str) -> bool:
     _g = str(gate_name or "").lower()
     if not _g:
@@ -115,8 +130,14 @@ def _render_line_from_points(points, side: str, fitted=None) -> dict | None:
                 "log_fit": bool(_get("log_fit", False)),
                 "log_slope": float(_get("log_slope", 0.0) or 0.0),
                 "log_intercept": float(_get("log_intercept", 0.0) or 0.0),
-                "x0": int(_get("first_index", clean[0].get("index", 0)) or 0),
-                "x1": int(_get("last_index", clean[-1].get("index", 0)) or 0),
+                # Display identity belongs to the defining pair, not the wider
+                # tolerance-touch span stored on the fitted line.
+                "x0": int(clean[0].get("index")
+                          if clean[0].get("index") is not None
+                          else (_get("first_index", 0) or 0)),
+                "x1": int(clean[-1].get("index")
+                          if clean[-1].get("index") is not None
+                          else (_get("last_index", 0) or 0)),
             })
         except (TypeError, ValueError):
             pass
@@ -159,37 +180,74 @@ def _validated_line_render_command(line, frame, side: str = "") -> dict | None:
     if not raw_points:
         raw_points = [p for p in (getattr(line, "first", None),
                                   getattr(line, "last", None)) if isinstance(p, dict)]
-    evidence, exact = [], []
-    for raw in raw_points:
+
+    def _serialize(raw, *, defining: bool = False):
+        if not isinstance(raw, dict) or raw.get("index") is None:
+            return None
         idx = int(raw.get("index"))
         if idx < 0 or idx >= len(frame):
             return None
-        ts = frame["timestamp"].iloc[idx] if "timestamp" in frame.columns else frame.index[idx]
+        ts = (frame["timestamp"].iloc[idx]
+              if "timestamp" in frame.columns else frame.index[idx])
         price = float(raw["price"])
+        if price <= 0:
+            return None
         point = {"ts": str(ts), "price": price, "index": idx}
+        if defining:
+            point["anchor_role"] = "DEFINING"
+        return point
+
+    evidence = []
+    for raw in raw_points:
+        point = _serialize(raw)
+        if point is None:
+            return None
         evidence.append(point)
-        try:
-            projected = float(line.price_at(idx))
-            if abs(price - projected) <= max(1e-12, abs(price) * 1e-8):
-                exact.append({**point, "anchor_role": "DEFINING"})
-        except Exception:
-            pass
-    if len(exact) < 2:
+
+    # New detector lines carry the pair that created their equation.  Legacy
+    # and two-pivot watch objects fall back to exact-equation recovery so old
+    # persisted/test payloads remain readable without inventing an anchor.
+    stored_pair = list(getattr(line, "defining_points", None) or [])
+    exact = []
+    if len(stored_pair) >= 2:
+        for raw in (stored_pair[0], stored_pair[-1]):
+            point = _serialize(raw, defining=True)
+            if point is None:
+                return None
+            try:
+                projected = float(line.price_at(point["index"]))
+            except Exception:
+                return None
+            if abs(float(point["price"]) - projected) > \
+                    max(1e-12, abs(float(point["price"])) * 1e-8):
+                return None
+            exact.append(point)
+    else:
+        for point in evidence:
+            try:
+                projected = float(line.price_at(point["index"]))
+                if abs(float(point["price"]) - projected) <= \
+                        max(1e-12, abs(float(point["price"])) * 1e-8):
+                    exact.append({**point, "anchor_role": "DEFINING"})
+            except Exception:
+                pass
+        if len(exact) >= 2:
+            exact = [exact[0], exact[-1]]
+    if len(exact) != 2 or int(exact[0]["index"]) == int(exact[1]["index"]):
         return None
     exact.sort(key=lambda point: int(point["index"]))
     render = _render_line_from_points(
-        [exact[0], exact[-1]], side or getattr(line, "side", ""), fitted=line)
+        exact, side or getattr(line, "side", ""), fitted=line)
     if render:
         render["touch_evidence"] = evidence
         render["touch_count"] = int(getattr(line, "touch_count", len(evidence)) or 0)
         render["exact_anchor_pair"] = True
         render["validated_edge"] = True
-        try:
-            from analysis.render_kit import strict_standard_pivot_envelope_ok
-            if not strict_standard_pivot_envelope_ok(render, frame.reset_index(drop=True)):
-                return None
-        except Exception:
-            return None
+        # Do not re-judge TLBREAK with render_kit's independent 3/3-hybrid
+        # envelope.  The owning detector already validated this equation under
+        # its 5/5 outlier policy; a second pivot policy was suppressing genuine
+        # one-sided breakouts (exact ENA/SPX production regression).
+        render["detector_validation_authoritative"] = True
     return render
 
 
@@ -197,10 +255,10 @@ def validated_tlbreak_line_pattern(line, frame, *, side: str = "",
                                    pattern_tf: str = "") -> dict | None:
     """Build one paintable command from an already-validated detector line.
 
-    This adapter never fits or repairs geometry.  It returns ``None`` when the
-    detector's exact defining pair cannot pass the strict presentation
-    envelope, allowing the owning setup to fail closed instead of publishing a
-    chart with only a scalar level.
+    This adapter never fits, repairs or independently revalidates geometry. It
+    returns ``None`` only when the detector's own defining pair/equation cannot
+    be serialized exactly, allowing the setup to fail closed on corrupt data
+    without letting a foreign pivot policy veto valid TLBREAK geometry.
     """
     render_line = _validated_line_render_command(line, frame, side=side)
     if not render_line:

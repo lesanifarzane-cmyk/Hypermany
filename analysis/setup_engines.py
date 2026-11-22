@@ -42,9 +42,9 @@ SETUP_ENGINES = {
         "zones": True,  # قانون: زون فقط ALBROX/PINWALL
         "notes": "box-to-same-tf-ceiling; shared-funnel-today",
     },
-    # PINWALLQ is not a second detector/engine.  The PINVAL owner may promote
-    # its single winning candidate to this quality identity; registering it
-    # here would incorrectly advertise a duplicate detector pass.
+    # PINWALLQ is historical display compatibility, not a second detector,
+    # engine or promotable identity. Optional quality evidence stays metadata
+    # on PINVAL; registering it here would advertise a duplicate live setup.
 }
 
 # انجین‌های مشترک (دست نمی‌خورند مگر با دلیل مشترک):

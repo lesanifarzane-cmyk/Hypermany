@@ -130,7 +130,8 @@ def test_stage_b_posts_chart_and_freezes(monkeypatch):
     assert c.metadata.get("stage_b_chart_mid") == 111
     assert c.metadata.get("stage_b_text_mid") == 222
     snap = c.metadata.get("confirmed_snapshot") or {}
-    assert snap.get("entry") == 99.95  # frozen at B
+    assert snap.get("snapshot_phase") == "READY"
+    assert snap.get("entry") == 99.95  # Stage-B artifact price; confirmation finalizes once
     assert not any(size >= 140 for _, size in calls["fetch"])  # frame given: no big fetch
 
 

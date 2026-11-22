@@ -325,9 +325,14 @@ def apply_local_base_stop(candidate: Any, frame: Optional[pd.DataFrame],
     """Apply local-base geometry to a mutable plan and leave an audit packet."""
     md = (getattr(candidate, "metadata", None)
           if isinstance(getattr(candidate, "metadata", None), dict) else {})
-    # A published/frozen plan is immutable.  This adapter is for discovery and
-    # confirmation construction only; lifecycle trailing has its own contract.
-    if isinstance(md.get("confirmed_snapshot"), dict):
+    # A final published plan is immutable.  Stage B carries an explicitly
+    # pre-confirmation READY snapshot: its chart geometry stays fixed, while the
+    # first close is still entitled to one latest-causal-base stop before the
+    # atomic READY→CONFIRMED promotion.
+    _snapshot = md.get("confirmed_snapshot")
+    _snapshot_phase = (str((_snapshot or {}).get("snapshot_phase") or "CONFIRMED").upper()
+                       if isinstance(_snapshot, dict) else "")
+    if isinstance(_snapshot, dict) and _snapshot_phase != "READY":
         return {"valid": False, "reason": "FROZEN_SNAPSHOT_IMMUTABLE"}
     result = local_base_stop(
         frame, str(getattr(candidate, "direction", "") or ""),

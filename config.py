@@ -111,9 +111,9 @@ class Settings:
     confirm_live_tol_pct: float = 0.2
     albrox_min_reclaim_frac: float = 0.40
     albrox_base_max_atr: float = 3.0
-    # PINWALL Quality is a non-duplicating identity tier inside the classic
-    # pin detector: one pin produces one candidate.  Qualified pins are routed
-    # as PINWALLQ; the rest remain PINVAL/PINWALL classic.
+    # PINWALL quality is an optional four-component audit on the one PINVAL
+    # candidate. It never creates or promotes to a PINWALLQ live identity;
+    # that code remains readable only for historical rows/results.
     pinwall_quality_enabled: bool = True
     pinwall_quality_min_score: float = 60.0
     pinv_min_wick_body: float = 2.0      # dominant wick / body

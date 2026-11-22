@@ -66,6 +66,10 @@ class VivaTLBreakConfig:
     # through («خط قرمز لنگ در هوا»). Above the threshold the fit itself moves
     # into log10 space so the line touches its pivots on the rendered chart.
     log_fit_min_span: float = 0.03
+    # R68 remains the shared/default policy (TECHCLASSIC and generic render
+    # consumers keep it).  TLBREAK's own adapter disables only this veto because
+    # its explicit setup law says steep detector-valid lines are never rejected.
+    slope_sanity_guard: bool = True
 
 
 def load_config(path: Path = DEFAULT_CONFIG) -> VivaTLBreakConfig:
@@ -98,6 +102,12 @@ def load_config(path: Path = DEFAULT_CONFIG) -> VivaTLBreakConfig:
     )
 
 
+def tlbreak_owned_config(cfg: Optional[VivaTLBreakConfig] = None) -> VivaTLBreakConfig:
+    """Return TLBREAK's setup-owned view without changing shared defaults."""
+    from dataclasses import replace
+    return replace(cfg or load_config(), slope_sanity_guard=False)
+
+
 @dataclass(frozen=True)
 class ValidatedLine:
     side: Literal["HIGH", "LOW"]
@@ -121,6 +131,11 @@ class ValidatedLine:
     fit_window_length: int = 0
     fit_atr: float = 0.0
     evidence_tolerance_atr: float = 0.0
+    # The equation is created by one immutable pivot pair. ``points`` is the
+    # wider tolerance-touch evidence and is not an identity store: de-dup or an
+    # earlier-pivot absorber may change it.  Presentation must consume this pair
+    # directly instead of guessing anchors back from floating-point equality.
+    defining_points: tuple[dict, ...] = ()
 
     def price_at(self, index: float) -> float:
         if self.log_fit:
@@ -363,13 +378,16 @@ def fit_validated_line(
         intercept = y0 - slope * x0
         _u = _unit_log if log_space else _unit_lin
 
-        # R68 Slope Sanity Guard (Kills steep 80-deg lines like QNT 1H/1D):
-        if log_space:
-            if abs(ls) > 0.025:
-                return None
-        else:
-            if atr > 0 and abs(slope) > 1.25 * atr:
-                return None
+        # R68 Slope Sanity Guard (shared/default policy). TLBREAK's setup-owned
+        # adapter explicitly disables this one veto; all other fit laws remain
+        # identical, so TECHCLASSIC and generic consumers do not drift.
+        if bool(getattr(cfg, "slope_sanity_guard", True)):
+            if log_space:
+                if abs(ls) > 0.025:
+                    return None
+            else:
+                if atr > 0 and abs(slope) > 1.25 * atr:
+                    return None
 
         # R68 Start Pivot Cluster Rule:
         # Anchor must be the extreme of its cluster (no interior lower/higher start):
@@ -647,6 +665,7 @@ def fit_validated_line(
                     fit_window_length=int(len(df)),
                     fit_atr=float(atr),
                     evidence_tolerance_atr=float(cfg.touch_tolerance_atr),
+                    defining_points=(dict(pool[i]), dict(pool[j])),
                 )
     # ── r61.3-R62 EARLIER-PIVOT LAW (his VVV 10-01: «اگر ترندلاین یا ترندهای
     # الگو به پیوت‌های قبل‌تر هم برخورد می‌کنند باید رسم بشن»): the winning
@@ -729,6 +748,9 @@ def fit_validated_line(
                 evidence_tolerance_atr=float(
                     getattr(best, "evidence_tolerance_atr", 0.0)
                     or cfg.touch_tolerance_atr),
+                defining_points=tuple(
+                    dict(point) for point in
+                    (getattr(best, "defining_points", ()) or ())),
             )
     return best
 
@@ -755,7 +777,7 @@ def classify_pattern(upper: Optional[ValidatedLine], lower: Optional[ValidatedLi
 
 def fit_viva_breakout_line(df: pd.DataFrame, direction: str, cfg: Optional[VivaTLBreakConfig] = None) -> Optional[dict]:
     """Return a Scanner-2 compatible validated line for live paper alerts."""
-    cfg = cfg or load_config()
+    cfg = tlbreak_owned_config(cfg)
     side: Literal["HIGH", "LOW"] = "HIGH" if str(direction).upper() == "LONG" else "LOW"
     line = fit_validated_line(df, side, cfg)
     if line is None:
@@ -774,8 +796,9 @@ def fit_viva_breakout_line(df: pd.DataFrame, direction: str, cfg: Optional[VivaT
     atr = _atr(df)
     if height < 1.5 * atr or height > 25 * atr:
         return None
+    _pair = tuple(getattr(line, "defining_points", ()) or line.points)
     return {
-        "a": line.points[0], "b": line.points[-1], "anchor": anchor,
+        "a": _pair[0], "b": _pair[-1], "anchor": anchor,
         "slope": line.slope, "line_now": line_now, "line_prev": line.price_at(n - 2),
         "bound_now": bound_now, "height": height, "touches": line.touch_count,
         "forward_touches": 0, "fit_error_atr": line.fit_residual_atr, "atr": atr,
@@ -1020,17 +1043,27 @@ class ConfluenceScore:
 
 
 def line_price_at_time(line: ValidatedLine, timestamp) -> float:
-    """Project a refine-TF regression line by time for trigger-TF checks."""
-    if len(line.points) < 2:
+    """Project the detector equation onto another frame by timestamp.
+
+    Time establishes the corresponding refine-frame x coordinate; ``price_at``
+    remains the authority (including log fits). Tolerance touches never replace
+    the immutable pair that created the equation.
+    """
+    pair = tuple(getattr(line, "defining_points", ()) or line.points)
+    if len(pair) < 2:
         return line.price_at(line.last_index)
-    first, last = line.points[0], line.points[-1]
-    t0 = pd.Timestamp(first["timestamp"]).timestamp()
-    t1 = pd.Timestamp(last["timestamp"]).timestamp()
-    target = pd.Timestamp(timestamp).timestamp()
-    if t1 <= t0:
+    first, last = pair[0], pair[-1]
+    try:
+        t0 = pd.Timestamp(first.get("timestamp") or first.get("ts")).timestamp()
+        t1 = pd.Timestamp(last.get("timestamp") or last.get("ts")).timestamp()
+        target = pd.Timestamp(timestamp).timestamp()
+        x0, x1 = float(first["index"]), float(last["index"])
+    except Exception:
         return line.price_at(line.last_index)
-    price_per_second = (float(last["price"]) - float(first["price"])) / (t1 - t0)
-    return float(last["price"]) + price_per_second * (target - t1)
+    if t1 <= t0 or x1 <= x0:
+        return line.price_at(line.last_index)
+    target_x = x1 + (target - t1) * (x1 - x0) / (t1 - t0)
+    return float(line.price_at(target_x))
 
 
 def _ema(values: pd.Series, span: int) -> pd.Series:
@@ -1140,7 +1173,7 @@ def evaluate_viva_tlbreak(
     It produces a transparent assessment/candidate input and does not mutate
     any existing scanner or global strategy.
     """
-    cfg = cfg or load_config()
+    cfg = tlbreak_owned_config(cfg)
     upper = fit_validated_line(refine_df, "HIGH", cfg)
     lower = fit_validated_line(refine_df, "LOW", cfg)
     chosen = upper if str(direction).upper()=="LONG" else lower

@@ -414,16 +414,18 @@ def test_phase3_albrox_lane_provenance_is_explicit():
     assert "albrox_pattern_trigger" in src_zone
 
 
-def test_phase3_pinwall_q_is_enrichment_not_a_veto():
-    """PINWALL/Q may change the one candidate's identity, never remove it."""
+def test_phase3_pinwall_q_is_pinval_enrichment_not_a_veto_or_identity():
+    """The quality audit annotates the one PINVAL candidate and never removes it."""
     import inspect
     from analysis import setups_experimental as SE
     src = inspect.getsource(SE.detect_pinbar_zone)
-    assert "_promote_pinwall_quality(best, _qscore, _qdetails, _qmin)" in src
+    assert "_annotate_pinwall_quality(best, _qscore, _qdetails, _qmin)" in src
     quality_segment = src[src.find("_qscore, _qdetails ="):]
     assert "return None" not in quality_segment, \
         "PINWALL/Q: a low quality score must leave the classic candidate alive"
-    # A separate quality detector would mint a twin for the same physical pin.
+    annotate = inspect.getsource(SE._annotate_pinwall_quality)
+    assert 'candidate.setup_code = "PINWALLQ"' not in annotate
+    # A separate quality detector/provider would mint a twin for one pin.
     assert SE.PINWALL_QUALITY_DETECTORS == []
 
 
