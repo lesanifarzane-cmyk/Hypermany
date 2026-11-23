@@ -396,3 +396,41 @@ def test_detector_analyzes_trigger_native_tape_and_keeps_htf_text_only(monkeypat
     assert out.metadata["mtf_context_tf"] == "4h"
     assert out.metadata["geometry_timeframe_contract"] == "TRIGGER_NATIVE_V1"
     assert out.metadata["render_htf_pattern"] is None
+
+
+def test_detection_boundary_blocks_tf_mismatch_before_first_public_chart():
+    from analysis.pattern_engine import _finalize_technoclassic_detection
+
+    md = _coherent_metadata()
+    md["technoclassic"] = dict(md["technoclassic"], pattern_tf="1d")
+    md.pop("pattern_origin_tf", None)
+    md["render_patterns_trade"] = [dict(_owned(), tf="1d")]
+    candidate = _candidate(trigger_tf="2h", metadata=md)
+
+    out = _finalize_technoclassic_detection(
+        candidate, None, "TECHCLASSIC", "2h", "1d")
+
+    assert out is None
+    assert candidate.status == "INVALIDATED"
+    assert candidate.metadata["geometry_terminal_veto"] is True
+    assert candidate.metadata["geometry_terminal_veto_code"] \
+        == "TC_GEOMETRY_TF_MISMATCH"
+    # The boundary must retain the detector's real origin, never launder it by
+    # overwriting the field with the requested chart timeframe.
+    assert candidate.metadata["pattern_origin_tf"] == "1d"
+
+
+def test_detection_boundary_accepts_one_coherent_owned_native_object():
+    from analysis.pattern_engine import _finalize_technoclassic_detection
+
+    candidate = _candidate(trigger_tf="2h", metadata=_coherent_metadata())
+    out = _finalize_technoclassic_detection(
+        candidate, None, "TECHCLASSIC", "2h", "1d")
+
+    assert out is candidate
+    assert candidate.status != "INVALIDATED"
+    assert candidate.metadata["pattern_origin_tf"] == "2h"
+    assert candidate.metadata["geometry_timeframe_contract"] \
+        == "TRIGGER_NATIVE_V1"
+    assert candidate.metadata["render_patterns"][0]["geometry_owner"] \
+        == "TECHCLASSIC_DETECTOR"

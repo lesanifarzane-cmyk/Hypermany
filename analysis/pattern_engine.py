@@ -1467,6 +1467,56 @@ def initial_break_is_timely(event: Dict, max_age_bars: int = INITIAL_BREAK_MAX_A
         return False
 
 
+def _finalize_technoclassic_detection(candidate, bundle, setup_code: str,
+                                       trigger_tf: str, context_tf: str):
+    """Lock and validate TECHCLASSIC identity before the first public chart.
+
+    Confirmation already applies the terminal geometry veto, but that is too
+    late for an educational alert: a mismatched generic/HTF picture may already
+    have been posted.  The detector boundary now runs the same immutable
+    contract before minting its guard or returning the candidate.  ALBROX can
+    reuse the shared builder without being reclassified as TECHCLASSIC.
+    """
+    if candidate is None:
+        return None
+    md = getattr(candidate, "metadata", None)
+    if not isinstance(md, dict):
+        md = {}
+        candidate.metadata = md
+    tc_event = md.get("technoclassic") if isinstance(
+        md.get("technoclassic"), dict) else {}
+    # Preserve the detector's actual origin.  Stamping the requested trigger TF
+    # over an older/different ``pattern_tf`` would launder the exact mismatch
+    # this contract exists to catch.
+    origin_tf = str(tc_event.get("pattern_tf") or trigger_tf or "").lower()
+    md["pattern_origin_tf"] = origin_tf
+    md["mtf_context_tf"] = str(context_tf or "").lower()
+    md["geometry_timeframe_contract"] = "TRIGGER_NATIVE_V1"
+    md["render_htf_pattern"] = None
+    md["render_htf_tf"] = None
+    if str(setup_code or "").upper() != "TECHCLASSIC":
+        return candidate
+    try:
+        from analysis.techclassic import tc_refine_geometry
+        refined = tc_refine_geometry(candidate, bundle)
+        if refined is None:
+            # The frozen validator may normalize display aliases while proving
+            # the mismatch. Restore the detector's origin for the terminal
+            # audit packet; no invalid row should claim a laundered timeframe.
+            md["pattern_origin_tf"] = origin_tf
+        return refined
+    except Exception as exc:
+        try:
+            md["geometry_terminal_veto"] = True
+            md["geometry_terminal_veto_code"] = "TC_GEOMETRY_CONTRACT_ERROR"
+            md["geometry_terminal_veto_reason"] = str(exc)[:240]
+            md["last_reject_code"] = "TC_GEOMETRY_CONTRACT_ERROR"
+            candidate.status = "INVALIDATED"
+        except Exception:
+            pass
+        return None
+
+
 def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     """TECHCLASSIC live detector: only this setup issues pattern signals
     (breakouts AND confirmed edge-fades). Other setups untouched.
@@ -1678,20 +1728,14 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
         candidate = _build_candidate(bundle, style, ev, pat, trig, structure_tf, trigger_tf, cfg,
                                      setup_code=setup_code)
         if candidate is not None:
-            _cmd = getattr(candidate, "metadata", None)
-            if not isinstance(_cmd, dict):
-                _cmd = {}
-                try:
-                    candidate.metadata = _cmd
-                except Exception:
-                    pass
-            _cmd["pattern_origin_tf"] = str(trigger_tf).lower()
-            _cmd["mtf_context_tf"] = str(context_tf).lower()
-            _cmd["geometry_timeframe_contract"] = "TRIGGER_NATIVE_V1"
-            # HTF may be cited in one or two text lines, never painted as if it
-            # were native geometry on this candidate's chart.
-            _cmd["render_htf_pattern"] = None
-            _cmd["render_htf_tf"] = None
+            candidate = _finalize_technoclassic_detection(
+                candidate, bundle, setup_code, trigger_tf, context_tf)
+            if candidate is None:
+                # Identity/geometry contradictions are terminal for this event,
+                # but another independently valid event in the same scan may
+                # still be considered.  Do not burn the mint guard for a row
+                # that was correctly stopped before publication.
+                continue
             try:
                 from database.bot_kv import set_json as _sj
                 import time as _t60
