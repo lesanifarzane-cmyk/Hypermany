@@ -94,7 +94,9 @@ def test_deep_cadence_mutation_is_specific_identity_bound_and_non_deploying():
     assert script.count('"TIER_SPOT_DEEP_MINUTES": "15"') == 1
     assert '"replace": False' in script
     assert '"skipDeploys": True' in script
-    assert "set(after) != set(before) or len(after) != 84" in script
+    assert "set(after) != set(before) or len(after) != len(before)" in script
+    assert '"RAILWAY_SERVICE_MON_SETUP_URL"' in script
+    assert 'startswith("RAILWAY_")' not in script  # no broad prefix exemption
     assert 'deployment_after.get("id") != deployment_before.get("id")' in script
     assert "serviceInstanceDeploy" not in script
 
@@ -104,6 +106,7 @@ def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch,
 
     names = json.loads((OPS / "env_mon_setup.manifest.json").read_text())["keys"]
     before = {name: f"same-{name}" for name in names}
+    before.update({name: f"runtime-{name}" for name in cadence.RAILWAY_INJECTED_KEYS})
     before.update({"TIER_DEEP_MINUTES": "60", "TIER_SPOT_DEEP_MINUTES": "60"})
     after = dict(before)
     after.update(cadence.UPDATES)

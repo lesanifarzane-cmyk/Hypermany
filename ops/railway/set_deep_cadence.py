@@ -28,6 +28,23 @@ UPDATES = {
     "TIER_SPOT_DEEP_MINUTES": "15",
 }
 _ALLOWED_PRIOR = {"15", "60"}
+# Railway's variables query returns the 84 user-managed keys plus these
+# platform-injected runtime identities. They are not part of the mutable
+# collection/manifest, but their exact names and values are still frozen in the
+# pre/post comparison so no broad ``RAILWAY_*`` exemption can hide drift.
+RAILWAY_INJECTED_KEYS = {
+    "RAILWAY_ENVIRONMENT",
+    "RAILWAY_ENVIRONMENT_ID",
+    "RAILWAY_ENVIRONMENT_NAME",
+    "RAILWAY_PRIVATE_DOMAIN",
+    "RAILWAY_PROJECT_ID",
+    "RAILWAY_PROJECT_NAME",
+    "RAILWAY_PUBLIC_DOMAIN",
+    "RAILWAY_SERVICE_ID",
+    "RAILWAY_SERVICE_MON_SETUP_URL",
+    "RAILWAY_SERVICE_NAME",
+    "RAILWAY_STATIC_URL",
+}
 _VARS_QUERY = (
     "query($p:String!,$e:String!,$s:String){variables("
     "projectId:$p,environmentId:$e,serviceId:$s)}"
@@ -120,13 +137,17 @@ def main() -> int:
         Path(__file__).with_name("env_mon_setup.manifest.json").read_text(encoding="utf-8"))
     expected_names = set(manifest.get("keys") or [])
     actual_names = set(before)
-    if len(expected_names) != 84 or actual_names != expected_names:
+    allowed_name_sets = {
+        frozenset(expected_names),
+        frozenset(expected_names | RAILWAY_INJECTED_KEYS),
+    }
+    if len(expected_names) != 84 or frozenset(actual_names) not in allowed_name_sets:
         missing = ",".join(sorted(expected_names - actual_names)) or "-"
         extra = ",".join(sorted(actual_names - expected_names)) or "-"
         raise SystemExit(
             "refusing cadence update: production variable names no longer match "
-            f"the exact 84-key manifest; actual_count={len(actual_names)}; "
-            f"missing={missing}; extra={extra}")
+            f"the exact 84-key user manifest plus the exact Railway runtime allowlist; "
+            f"actual_count={len(actual_names)}; missing={missing}; extra={extra}")
     for key in UPDATES:
         if before.get(key) not in _ALLOWED_PRIOR:
             raise SystemExit(
@@ -161,7 +182,7 @@ def main() -> int:
         raise SystemExit("cadence mutation was not acknowledged")
 
     after = _read_variables(project_id, environment_id, service_id)
-    if set(after) != set(before) or len(after) != 84:
+    if set(after) != set(before) or len(after) != len(before):
         raise SystemExit("post-write proof failed: variable name set/count changed")
     unrelated = set(before) - set(UPDATES)
     if any(after.get(key) != before.get(key) for key in unrelated):
@@ -176,7 +197,8 @@ def main() -> int:
     print("validated target: mon.setup/production")
     print("TIER_DEEP_MINUTES: 60/15-compatible prior -> 15")
     print("TIER_SPOT_DEEP_MINUTES: 60/15-compatible prior -> 15")
-    print("84 variables preserved; unrelated values unchanged; deployment id unchanged")
+    print("84 user variables and exact Railway runtime keys preserved; "
+          "unrelated values unchanged; deployment id unchanged")
     return 0
 
 

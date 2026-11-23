@@ -28,7 +28,8 @@ GitHub Actions secrets فعال:
 تنها mutation فعالِ متغیرها یک عملیات ثابت و غیرعمومی است:
 `set-deep-cadence-15`. این مسیر فقط روی شاخهٔ `release` و با تأیید دقیق
 `SET-DEEP-CADENCE-15` اجرا می‌شود، هویت `mon.setup/production` و مجموعهٔ کامل
-۸۴ کلید را پیش از نوشتن بررسی می‌کند، فقط `TIER_DEEP_MINUTES` و
+۸۴ کلید کاربر را پیش از نوشتن بررسی می‌کند (و ۱۱ کلید runtime تزریق‌شدهٔ Railway
+را با allowlist دقیق، نه wildcard، جداگانه می‌شناسد)، فقط `TIER_DEEP_MINUTES` و
 `TIER_SPOT_DEEP_MINUTES` را با `skipDeploys=true` روی ۱۵ می‌گذارد، و سپس ثابت
 می‌کند مقدارهای نامرتبط و شناسهٔ deployment فعال تغییر نکرده‌اند.
 
