@@ -159,7 +159,9 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     assert deploy_request["confirmation"] in {"inspect", "DEPLOY"}
     if deploy_request["confirmation"] == "DEPLOY":
         assert len(deploy_request["base_sha"]) == 40
+        assert "github.event.before" in deploy_workflow
         assert "base\" = \"$parent" in deploy_workflow
+        assert "deploy/production-started-${GITHUB_SHA}" in deploy_workflow
     assert 'paths: ["ops/railway/deploy-request.json"]' in deploy_workflow
     assert "ci/release-${GITHUB_SHA}" in deploy_workflow
     assert "runtime_controls" in deploy_workflow

@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "0075bf864f9e1b4e14dd57e76f3f13962fb1f65a",
-  "nonce": 2,
-  "note": "One-time production deployment request. The workflow must prove this file's base_sha is the exact parent of the requested release commit."
+  "base_sha": "81c6dbbe370e51637aba6deda6efc94f61cf9638",
+  "nonce": 3,
+  "note": "One-time production deployment request. The workflow must prove this file's base_sha equals github.event.before for the requested release commit."
 }

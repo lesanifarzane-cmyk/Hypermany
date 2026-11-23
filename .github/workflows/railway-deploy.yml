@@ -36,27 +36,52 @@ jobs:
       PRODUCTION_HEALTH_URL: https://monsetup-production.up.railway.app/healthz
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: resolve guarded deploy request
         id: request
         run: |
           set -euo pipefail
           confirm="${{ github.event.inputs.confirm }}"
+          from_push=0
           if [ -z "$confirm" ]; then
+            from_push=1
             action=$(python3 -c "import json;print(json.load(open('ops/railway/deploy-request.json')).get('action',''))")
             [ "$action" = "deploy-production" ] || {
               echo "::error::deploy request action must be deploy-production"; exit 2;
             }
             confirm=$(python3 -c "import json;print(json.load(open('ops/railway/deploy-request.json')).get('confirmation','inspect'))")
+          fi
+          case "$confirm" in inspect|DEPLOY) ;; *) echo "::error::confirmation must be inspect or DEPLOY"; exit 2;; esac
+          # Publish the requested mode before later guards so an exact failure
+          # marker can still run when a one-time request is malformed.
+          echo "confirm=$confirm" >> "$GITHUB_OUTPUT"
+          echo "CONFIRM=$confirm" >> "$GITHUB_ENV"
+          if [ "$from_push" -eq 1 ]; then
             base=$(python3 -c "import json;print(json.load(open('ops/railway/deploy-request.json')).get('base_sha',''))")
-            parent=$(git rev-parse "${GITHUB_SHA}^")
+            parent="${{ github.event.before }}"
             [ -n "$base" ] && [ "$base" = "$parent" ] || {
               echo "::error::push deploy request is not bound to its exact parent release SHA"; exit 2;
             }
           fi
-          case "$confirm" in inspect|DEPLOY) ;; *) echo "::error::confirmation must be inspect or DEPLOY"; exit 2;; esac
-          echo "confirm=$confirm" >> "$GITHUB_OUTPUT"
-          echo "CONFIRM=$confirm" >> "$GITHUB_ENV"
+
+      - name: publish production deploy start marker
+        if: steps.request.outputs.confirm == 'DEPLOY'
+        run: |
+          set -euo pipefail
+          tag="deploy/production-started-${GITHUB_SHA}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "start marker already exists: $tag"
+            exit 0
+          fi
+          git config user.name "Arena Railway Deploy"
+          git config user.email "agent@arena.ai"
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          result=started
+          commit=$GITHUB_SHA
+          workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push origin "refs/tags/$tag"
 
       - name: wait for CI success on this exact release SHA
         id: ci_gate
@@ -78,7 +103,9 @@ jobs:
       - name: resolve mon.setup, deploy once, and wait for Railway success
         id: railway
         run: |
-          python3 - <<'PY'
+          set -o pipefail
+          set +e
+          python3 - <<'PY' 2>&1 | tee /tmp/railway-deploy.log
           import json, os, time, urllib.error, urllib.request
 
           API = "https://backboard.railway.com/graphql/v2"
@@ -200,6 +227,13 @@ jobs:
               handle.write("railway_status=SUCCESS\n")
               handle.write(f"railway_commit={deployed_sha}\n")
           PY
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            err=$(tail -n 12 /tmp/railway-deploy.log | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-1200)
+            echo "railway_error=$err" >> "$GITHUB_OUTPUT"
+            exit "$rc"
+          fi
 
       - name: verify public runtime fingerprint and cadence
         id: runtime
@@ -243,6 +277,9 @@ jobs:
                   last = f"{type(exc).__name__}: {str(exc)[:180]}"
               print("waiting for public runtime:", last)
               time.sleep(10)
+          safe_last = str(last).replace("\r", " ").replace("\n", " ")[:900]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"runtime_error={safe_last}\n")
           raise SystemExit("public runtime proof timed out; last=" + last)
           PY
 
@@ -279,6 +316,8 @@ jobs:
           CI_GATE_OUTCOME: ${{ steps.ci_gate.outcome }}
           RAILWAY_OUTCOME: ${{ steps.railway.outcome }}
           RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
+          RAILWAY_ERROR: ${{ steps.railway.outputs.railway_error }}
+          RUNTIME_ERROR: ${{ steps.runtime.outputs.runtime_error }}
         run: |
           set -euo pipefail
           tag="deploy/production-failed-${GITHUB_SHA}"
@@ -292,6 +331,8 @@ jobs:
           result=failed
           ci_gate=$CI_GATE_OUTCOME
           railway=$RAILWAY_OUTCOME
+          railway_error=$RAILWAY_ERROR
           runtime=$RUNTIME_OUTCOME
+          runtime_error=$RUNTIME_ERROR
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           git push origin "refs/tags/$tag"
