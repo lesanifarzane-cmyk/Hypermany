@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# R62-ARENA Railway ops — access | usage | backup | runtime-audit | stop-sandbox
+# R62-ARENA Railway ops — access | usage | backup | runtime-audit |
+# set-deep-cadence-15 | stop-sandbox
 # Deploys are intentionally excluded; use the release-only guarded workflow.
 # stop-sandbox removes only the deployment whose authenticated inventory maps
 # to the exact service name mon.setup-sandbox; production is identity-guarded.
@@ -75,6 +76,13 @@ for k in keys:
 PY
       rm -f "$tmp"
     done
+    ;;
+  set-deep-cadence-15)
+    # Deliberately specific: not a generic variable editor. The Python guard
+    # resolves mon.setup/production, verifies the complete 84-key name set,
+    # changes only the two cadence keys with skipDeploys=true, then proves that
+    # unrelated values and the active deployment identity did not move.
+    python3 "$HERE/set_deep_cadence.py"
     ;;
   stop-sandbox)
     # Destructive but reversible: remove the active sandbox deployment while

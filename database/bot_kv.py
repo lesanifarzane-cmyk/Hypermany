@@ -123,6 +123,64 @@ def get_json(key: str, default: Any = None) -> Any:
         return _decode(stale, default)
 
 
+def get_json_fresh(key: str, default: Any = None) -> Any:
+    """Read one key from storage, bypassing the long-lived process cache.
+
+    Publication terminal markers use this at the final pre-send boundary.  A
+    rolling worker must not trust a value cached before another worker committed
+    a confirmation marker.
+    """
+    key = str(key)
+    try:
+        with _connection() as conn:
+            _ensure_table(conn)
+            row = conn.execute("SELECT value FROM bot_kv WHERE key=?", (key,)).fetchone()
+        blob = str(row["value"]) if row else None
+        with _KV_CACHE_LOCK:
+            _cache_namespace_locked()
+            _cache_put_locked(key, blob, time.monotonic())
+        return _decode(blob, default)
+    except Exception as exc:
+        print(f"bot_kv fresh get {key} degraded: {exc}")
+        # Terminal checks fail safe at their caller; do not substitute a stale
+        # cache value and pretend it was a fresh cross-worker observation.
+        return default
+
+
+def put_json_if_absent(key: str, value: Any) -> bool:
+    """Atomically create an immutable marker; never overwrite its first value.
+
+    ``bot_kv`` JSON blobs are normally read/modify/write documents.  That is not
+    safe for a terminal publication fact during a rolling deploy.  The primary
+    key plus ``ON CONFLICT DO NOTHING`` makes the marker a one-statement claim on
+    both PostgreSQL and SQLite.  An existing row is success (idempotence), while
+    its original evidence remains untouched.
+    """
+    from analysis.models import iso_now
+
+    key = str(key)
+    try:
+        blob = json.dumps(value, ensure_ascii=False, default=str)
+        with _connection() as conn:
+            _ensure_table(conn)
+            conn.execute(
+                """INSERT INTO bot_kv (key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT (key) DO NOTHING""",
+                (key, blob, iso_now()),
+            )
+            row = conn.execute("SELECT value FROM bot_kv WHERE key=?", (key,)).fetchone()
+        stored = str(row["value"]) if row else None
+        if stored is None:
+            return False
+        with _KV_CACHE_LOCK:
+            _cache_namespace_locked()
+            _cache_put_locked(key, stored, time.monotonic())
+        return True
+    except Exception as exc:
+        print(f"bot_kv put-if-absent {key} degraded: {exc}")
+        return False
+
+
 def delete_keys(keys) -> int:
     """Delete exact KV keys in one transaction and invalidate their cache.
 

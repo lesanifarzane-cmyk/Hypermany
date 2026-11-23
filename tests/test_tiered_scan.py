@@ -53,7 +53,7 @@ def test_cadence_env_parsing(monkeypatch):
     assert ts.deep_minutes() == 10
     monkeypatch.delenv("TIER_SPOT_DEEP_MINUTES", raising=False)
     monkeypatch.delenv("SPOT_SCAN_MINUTES", raising=False)
-    assert ts.spot_deep_minutes() == 60
+    assert ts.spot_deep_minutes() == 15
     monkeypatch.setenv("TIER_GUARD_SECONDS", "45")
     assert ts.guard_seconds() == 45
     monkeypatch.setenv("TIER_GUARD_ENABLED", "0")

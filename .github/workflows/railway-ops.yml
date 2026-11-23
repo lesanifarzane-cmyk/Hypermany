@@ -1,5 +1,5 @@
 name: railway-ops
-# R62-ARENA — Railway access/usage/backup/deploy from GitHub runners.
+# R62-ARENA — Railway access/usage/backup/audit and narrowly guarded runtime controls.
 # The Arena sandbox has no network route to Railway; secrets live ONLY in
 # GitHub → Settings → Secrets and variables → Actions:
 #   RAILWAY_TOKEN      (project token, required)
@@ -10,8 +10,8 @@ on:
     paths: ["ops/railway/request.json"]
   workflow_dispatch:
     inputs:
-      action: {description: "access | usage | backup | runtime-audit | stop-sandbox (deploy is separate)", default: access}
-      confirmation: {description: "For stop-sandbox only: STOP-MON-SETUP-SANDBOX", default: ""}
+      action: {description: "access | usage | backup | runtime-audit | set-deep-cadence-15 | stop-sandbox (deploy is separate)", default: access}
+      confirmation: {description: "Exact guard: SET-DEEP-CADENCE-15 or STOP-MON-SETUP-SANDBOX", default: ""}
 permissions:
   contents: read
 concurrency: {group: railway-ops, cancel-in-progress: false}
@@ -36,14 +36,22 @@ jobs:
           if [ -z "$A" ]; then
             A=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('action','access'))")
           fi
-          case "$A" in access|usage|backup|runtime-audit|stop-sandbox) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
+          case "$A" in access|usage|backup|runtime-audit|set-deep-cadence-15|stop-sandbox) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
+          echo "RAILWAY_STOP_CONFIRM=" >> "$GITHUB_ENV"
+          echo "RAILWAY_CADENCE_CONFIRM=" >> "$GITHUB_ENV"
           if [ "$A" = "stop-sandbox" ]; then
             [ "$C" = "STOP-MON-SETUP-SANDBOX" ] || {
               echo "::error::stop-sandbox requires exact confirmation STOP-MON-SETUP-SANDBOX"; exit 2;
             }
             echo "RAILWAY_STOP_CONFIRM=STOP-MON-SETUP-SANDBOX" >> "$GITHUB_ENV"
-          else
-            echo "RAILWAY_STOP_CONFIRM=" >> "$GITHUB_ENV"
+          elif [ "$A" = "set-deep-cadence-15" ]; then
+            [ "$GITHUB_REF_NAME" = "release" ] || {
+              echo "::error::set-deep-cadence-15 is release-branch only"; exit 2;
+            }
+            [ "$C" = "SET-DEEP-CADENCE-15" ] || {
+              echo "::error::set-deep-cadence-15 requires exact confirmation SET-DEEP-CADENCE-15"; exit 2;
+            }
+            echo "RAILWAY_CADENCE_CONFIRM=SET-DEEP-CADENCE-15" >> "$GITHUB_ENV"
           fi
           echo "action=$A" >> "$GITHUB_OUTPUT"; echo "service=$S" >> "$GITHUB_OUTPUT"
           [ -n "$RAILWAY_TOKEN$RAILWAY_API_TOKEN" ] || { echo "::error::RAILWAY_TOKEN secret is missing"; exit 1; }

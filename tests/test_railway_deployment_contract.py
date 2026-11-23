@@ -82,6 +82,56 @@ def test_generic_ops_path_cannot_bypass_release_only_deployment():
     assert "serviceInstanceDeployV2" in explicit
 
 
+def test_deep_cadence_mutation_is_specific_identity_bound_and_non_deploying():
+    workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
+    script = (OPS / "set_deep_cadence.py").read_text()
+    assert "set-deep-cadence-15 requires exact confirmation SET-DEEP-CADENCE-15" in workflow
+    assert 'GITHUB_REF_NAME" = "release"' in workflow
+    assert 'EXPECTED_PROJECT = "mon.setup"' in script
+    assert 'EXPECTED_ENVIRONMENT = "production"' in script
+    assert 'EXPECTED_SERVICE = "mon.setup"' in script
+    assert script.count('"TIER_DEEP_MINUTES": "15"') == 1
+    assert script.count('"TIER_SPOT_DEEP_MINUTES": "15"') == 1
+    assert '"replace": False' in script
+    assert '"skipDeploys": True' in script
+    assert "set(after) != set(before) or len(after) != 84" in script
+    assert 'deployment_after.get("id") != deployment_before.get("id")' in script
+    assert "serviceInstanceDeploy" not in script
+
+
+def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch):
+    from ops.railway import set_deep_cadence as cadence
+
+    names = json.loads((OPS / "env_mon_setup.manifest.json").read_text())["keys"]
+    before = {name: f"same-{name}" for name in names}
+    before.update({"TIER_DEEP_MINUTES": "60", "TIER_SPOT_DEEP_MINUTES": "60"})
+    after = dict(before)
+    after.update(cadence.UPDATES)
+    reads = iter((before, after))
+    calls = []
+
+    monkeypatch.setenv("RAILWAY_CADENCE_CONFIRM", cadence.CONFIRMATION)
+    monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REF_NAME", "release")
+    monkeypatch.setattr(cadence, "_resolve_exact_target",
+                        lambda: ("project-1", "env-prod", "service-1"))
+    monkeypatch.setattr(cadence, "_read_variables", lambda *_args: next(reads))
+    monkeypatch.setattr(cadence, "_latest_deployment",
+                        lambda *_args: {"id": "deploy-1", "status": "SUCCESS"})
+
+    def fake_gql(query, variables=None, account=False):
+        calls.append((query, variables, account))
+        return {"variableCollectionUpsert": True}, []
+
+    monkeypatch.setattr(cadence.rw_api, "gql", fake_gql)
+    assert cadence.main() == 0
+    assert len(calls) == 1 and calls[0][2] is True
+    payload = calls[0][1]["i"]
+    assert payload["variables"] == cadence.UPDATES
+    assert payload["replace"] is False and payload["skipDeploys"] is True
+
+
 def test_backup_scopes_pg_dump_to_the_app_owned_public_schema():
     script = (OPS / "ops.sh").read_text()
     assert script.count('pg_dump "$DBURL" --no-owner --no-privileges --schema=public') == 2

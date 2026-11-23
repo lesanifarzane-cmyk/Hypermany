@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
 import io
 import json
@@ -1536,6 +1537,18 @@ def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
         from bot.stage_artifacts import closed_stage_frame, render_once
         _tf = str((candidate.metadata or {}).get("chart_view_tf")
                   or getattr(candidate, "trigger_timeframe", "") or "").lower()
+        # A declared execution ladder may not produce an immutable artifact
+        # unless the exact canonical 60/20/20 plan is materializable.  Legacy
+        # test/manual candidates with no declared ladder remain compatible; real
+        # READY/confirmed candidates always carry one.
+        _declared_plan = bool(((candidate.metadata or {}).get("target_ladder")
+                              or (candidate.metadata or {}).get("confirmed_snapshot")))
+        if (confirmed or preconfirm_tool) and _declared_plan:
+            _targets, _weights = _render_ladder_plan(candidate)
+            if (len(_targets) != 3 or len(_weights) != 3
+                    or any(abs(float(a) - float(b)) > 1e-9
+                           for a, b in zip(_weights, (60.0, 20.0, 20.0)))):
+                raise ValueError("immutable chart requires canonical 3-target 60/20/20 plan")
         # Lifecycle artifacts may never reserve the mutable last venue bucket.
         # The frozen tape is also rendered with network/live-candle enrichment
         # disabled, so retries cannot smuggle a different candle into the PNG.
@@ -1920,6 +1933,50 @@ def _zone_left_edge(zone_end: float, x0: float, span: float = None) -> float:
         return max(0.0, _left)
     except Exception:
         return float(x0)
+
+
+def _select_render_zones(zones, live_price: float, per_side: int = 2) -> list:
+    """Keep at most ``per_side`` important zones above and below live price.
+
+    The previous final diet sorted the combined inventory and sliced ``[:2]``;
+    two nearby supply boxes could therefore erase every demand box (or vice
+    versa), despite the public contract saying two *per side*.  Objects are
+    returned unchanged so target-zone identity markers remain valid.
+    """
+    try:
+        live = float(live_price)
+        limit = max(0, int(per_side))
+    except Exception:
+        return []
+    if limit <= 0:
+        return []
+
+    def _bounds(zone):
+        lo = float(zone.get("bottom", zone.get("lo", 0)) or 0)
+        hi = float(zone.get("top", zone.get("hi", 0)) or 0)
+        return (min(lo, hi), max(lo, hi))
+
+    def _importance(zone):
+        lo, hi = _bounds(zone)
+        return abs(((lo + hi) / 2.0) - live) - 0.9 * abs(hi - lo)
+
+    above, below = [], []
+    for zone in list(zones or []):
+        try:
+            lo, hi = _bounds(zone)
+            if lo >= live:
+                above.append(zone)
+            elif hi <= live:
+                below.append(zone)
+            elif (lo + hi) / 2.0 >= live:
+                above.append(zone)
+            else:
+                below.append(zone)
+        except Exception:
+            continue
+    selected = (sorted(above, key=_importance)[:limit]
+                + sorted(below, key=_importance)[:limit])
+    return sorted(selected, key=_importance)
 
 
 def _enforce_block_share(ax, px_lo: float, px_hi: float,
@@ -2688,14 +2745,60 @@ def _frame_with_live_candle(df: pd.DataFrame, candidate: SignalCandidate) -> tup
         return df, None
 
 
-def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool, mode: str = "") -> tuple:
-    """Cache identity of a render — the LIVE close is part of it.
+def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
+    """Return the immutable three-leg plan used by charts and trade tables.
 
-    Round 13 (his report): the key used to stop at the newest TIMESTAMP, and the
-    forming candle keeps one timestamp for a whole hour/four hours/day — so the
-    rendered picture froze for the length of the candle and every later update
-    re-posted «گذشته مارکت». The live price now rides in the key, so a chart is
-    only reused while the market on it is genuinely unchanged.
+    A final/READY snapshot outranks mutable metadata.  This is intentionally
+    read-only: confirmation construction owns plan repair; the painter merely
+    consumes the same targets/weights that DB and lifecycle already froze.
+    """
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    snap = md.get("confirmed_snapshot")
+    ladder = md.get("target_ladder")
+    snap = snap if isinstance(snap, dict) else {}
+    ladder = ladder if isinstance(ladder, dict) else {}
+    for source in (snap, ladder):
+        try:
+            targets = [float(x) for x in (source.get("targets") or [])]
+            weights = [float(x) for x in (source.get("weights") or [])]
+            if len(targets) == 3 and len(weights) == 3:
+                return targets, weights
+        except Exception:
+            continue
+    try:
+        return [float(candidate.tp1), float(candidate.tp2)], []
+    except Exception:
+        return [], []
+
+
+def _render_plan_fingerprint(candidate: SignalCandidate) -> str:
+    """Digest every material plan/evidence field that can change chart pixels."""
+    try:
+        payload = _stage_evidence(candidate, "render_cache")
+        blob = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), default=str).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()
+    except Exception:
+        # Entry/SL/scalars still keep the key safe when unusual evidence cannot
+        # be serialized.  Never return the old signal-only identity.
+        raw = repr((
+            getattr(candidate, "planned_entry", 0), getattr(candidate, "sl", 0),
+            getattr(candidate, "tp1", 0), getattr(candidate, "tp2", 0),
+            getattr(candidate, "metadata", {}) or {},
+        )).encode("utf-8", errors="replace")
+        return hashlib.sha256(raw).hexdigest()
+
+
+def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool, mode: str = "") -> tuple:
+    """Cache identity of a render — live tape *and frozen plan* are part of it.
+
+    Round 13 added the forming close so an image could not freeze for a whole
+    candle.  The production T211057 audit exposed the complementary defect: the
+    same signal/frame key could reuse bytes rendered before its canonical third
+    target existed.  Entry, stop, all targets/weights and geometry evidence now
+    contribute one deterministic digest, so a two-target image can never answer
+    a three-target plan.
     """
     try:
         _px_now = float(df["close"].iloc[-1])
@@ -2717,7 +2820,8 @@ def _chart_cache_key(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bo
         _last_px = 0.0
     return (str(getattr(candidate, "signal_id", "")), (str(mode) or bool(confirmed)),
             str(df["timestamp"].iloc[-1]), len(df),
-            str((candidate.metadata or {}).get("chart_view_tf") or ""), _last_px)
+            str((candidate.metadata or {}).get("chart_view_tf") or ""),
+            _render_plan_fingerprint(candidate), _last_px)
 
 
 def _encode_png(png_bytes: bytes) -> bytes:
@@ -3706,7 +3810,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _trade30 = {}
                 try:
                     _md30t = candidate.metadata if isinstance(candidate.metadata, dict) else {}
-                    _tlad30 = (_md30t.get("target_ladder") or {}).get("targets") or []
+                    _tlad30, _tw30 = _render_ladder_plan(candidate)
                     _trade30 = {
                         "direction": str(getattr(candidate, "direction", "") or "LONG"),
                         "entry": float(getattr(candidate, "planned_entry", 0) or
@@ -3741,7 +3845,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # chart raised UnboundLocalError and printed nothing. Born here, used by
     # both paths, identical values.
     ladder = (candidate.metadata or {}).get("target_ladder") or {}
-    ladder_targets = list(ladder.get("targets") or [candidate.tp1, candidate.tp2])
+    ladder_targets, ladder_weights = _render_ladder_plan(candidate)
     fig = None
     try:
         # Preserve enough history for real channel / wedge / range geometry;
@@ -4484,19 +4588,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             in {"1", "true", "on", "yes"}
         if _rz_list:
             _live8z = float(frame["close"].iloc[-1])
-
-            def _zone_importance(_z8: dict) -> float:
-                _lo8 = float(_z8.get("lo", _z8.get("bottom", 0)) or 0)
-                _hi8 = float(_z8.get("hi", _z8.get("top", 0)) or 0)
-                _mid8 = (_lo8 + _hi8) / 2.0
-                _h8 = abs(_hi8 - _lo8)
-                return abs(_mid8 - _live8z) - 0.9 * _h8
-
-            # r15d (Viva 09-21, «معتبرترین نواحی رسم شوند»): zones are on a
-            # diet — at most two per side, picked by IMPORTANCE (nearest to
-            # live price, size-adjusted), never by arrival order.
-            _zs8 = list(_rz_list)
-            _rz_list = sorted(_zs8, key=_zone_importance)[:2]
+            # Final diet is genuinely PER SIDE: two supply boxes above plus two
+            # demand boxes below.  A combined [:2] silently deleted one whole
+            # side whenever its nearest boxes happened to rank third/fourth.
+            _rz_list = _select_render_zones(_rz_list, _live8z, per_side=2)
             _cl_now_z = float(frame["close"].iloc[-1])
             if not _pin_owned_zone:
                 for _z8 in _rz_list:
@@ -5532,7 +5627,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                float(_b8["slope"]) * (count - 1) + float(_b8["intercept"])) if not (_a8.get("log_fit") or _b8.get("log_fit")) else max(_eval_ln8(_a8, count - 1), _eval_ln8(_b8, count - 1))
                     _sbt8 = float((candidate.metadata or {}).get("spot_box_top") or 0.0)
                     _bt8 = _up8  # CryptoCove Law 5: anchored EXACTLY on upper trendline
-                    _tp8 = max(_sbt8, _bt8 * 1.15)
+                    # Never invent a +15% destination in the painter.  Use only
+                    # detector/frozen-plan targets; absent evidence means no box.
+                    _box_targets8 = [_sbt8] + [float(x) for x in
+                        (((candidate.metadata or {}).get("target_ladder") or {})
+                         .get("targets") or [])]
+                    _box_targets8 = [x for x in _box_targets8 if x > _bt8]
+                    _tp8 = max(_box_targets8) if _box_targets8 else 0.0
                     if _tp8 > _bt8 and _lc8 > 0:
                         _h8 = _tp8 - _bt8
                         # r37: NO panel clamp — the smart zoom now reserves room for spot_box_top
@@ -5549,14 +5650,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                 color="#388E3C", linewidth=1.1,
                                 alpha=0.85, zorder=4)
                         _mx8 = (_bx0 + _bx1) / 2
-                        # CryptoCove vertical target arrow inside the box
-                        # r37: NO arrow inside the spot box (legacy)
-                        try:
-                            ax.annotate("", xy=(_mx8, _tp8), xytext=(_mx8, _bt8),
-                                        arrowprops=dict(arrowstyle="->", color="#1F2328", lw=1.5, mutation_scale=12),
-                                        zorder=6)
-                        except Exception:
-                            pass
+                        # No arrow inside the box; baseline and target edge are
+                        # sufficient and preserve the approved clean design.
                         # CryptoCove profit percentage label at the top
                         _diff = _tp8 - _bt8
                         _pct_gain = (_tp8 / _bt8 - 1.0) * 100.0
@@ -5800,8 +5895,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 zorder=1,
             )
             ladder = (candidate.metadata or {}).get("target_ladder") or {}
-            ladder_targets = list(ladder.get("targets") or [candidate.tp1, candidate.tp2])
-            ladder_weights = list(ladder.get("weights") or EXIT_WEIGHTS)
+            ladder_targets, ladder_weights = _render_ladder_plan(candidate)
+            ladder_weights = list(ladder_weights or EXIT_WEIGHTS)
             _chart_hit = int(ladder.get("hit_index")
                              or (candidate.metadata or {}).get("hit_index") or 0)
             _chart_trailing = float((candidate.metadata or {}).get("current_trailing_sl") or 0)
@@ -7827,21 +7922,20 @@ def _post_chart_then_text(chart, text: str, target, reply_to=None,
         photo_mid = 0
         chart_required = bool(required_chart or file_id or chart)
         if file_id:
-            photo_mid = int(_send_photo_file_id(file_id, target, label=label,
-                                                reply_to_message_id=reply_to,
-                                                reply_markup=reply_markup) or 0)
+            # Photo bubble is deliberately standalone: no reply edge, no URL
+            # button.  The immediately-following text owns the lifecycle chain
+            # and every link/markup (the user's Telegram contract).
+            photo_mid = int(_send_photo_file_id(file_id, target, label=label) or 0)
         elif chart:
-            photo_mid = int(send_photo(chart, label or "📊 چارت", target,
-                                       reply_to_message_id=int(reply_to or 0) or None,
-                                       reply_markup=reply_markup,
-                                       caption_limit=1024) or 0)
+            photo_mid = int(send_photo(chart, label or "📊 چارت", target) or 0)
         # Required-chart publication is all-or-nothing.  A failed photo can no
         # longer leak a text-only signal card into any destination.
         if chart_required and not photo_mid:
             return 0, 0
-        text_mid = int(send_message(text, target,
-                                    reply_to_message_id=int(reply_to or 0) or None,
-                                    reply_markup=reply_markup) or 0)
+        _text_kw = {"reply_to_message_id": int(reply_to or 0) or None}
+        if reply_markup is not None:
+            _text_kw["reply_markup"] = reply_markup
+        text_mid = int(send_message(text, target, **_text_kw) or 0)
         if chart_required and not text_mid:
             # Telegram has no multi-request transaction.  Roll the orphan photo
             # back; its file_id remains reusable for an exact retry.
@@ -7965,14 +8059,10 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
             return 0, 0
         if file_id:
             photo_mid = int(_send_photo_file_id(
-                file_id, chat, label=label,
-                reply_to_message_id=int(reply_to or 0) or None,
-                reply_markup=reply_markup) or 0)
+                file_id, chat, label=label) or 0)
         else:
             photo_mid = int(send_photo(
-                chart, label or "📊 چارت", chat,
-                reply_to_message_id=int(reply_to or 0) or None,
-                reply_markup=reply_markup, caption_limit=1024) or 0)
+                chart, label or "📊 چارت", chat) or 0)
         if not photo_mid:
             _rollback_external([], "photo send returned no receipt")
             return 0, 0
@@ -7995,13 +8085,14 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
                 _rollback_external([photo_mid], "photo file identity binding failed")
                 return 0, 0
 
-        # One package is one linear Telegram chain: the chart quotes the
-        # lifecycle parent and its text quotes that exact chart.  Replying both
-        # bubbles to the parent produced sibling branches, so later stages could
-        # not walk compact → chart → text → next chart deterministically.
-        text_mid = int(send_message(
-            text, chat, reply_to_message_id=int(photo_mid),
-            reply_markup=reply_markup) or 0)
+        # The photo is visually adjacent but structurally neutral.  The text is
+        # the durable chain node: it quotes the lifecycle parent and alone owns
+        # buttons/links.  This prevents Telegram from attaching navigation to an
+        # image while preserving the exact READY→CONFIRMED→hit reply ladder.
+        _text_kw = {"reply_to_message_id": int(reply_to or 0) or None}
+        if reply_markup is not None:
+            _text_kw["reply_markup"] = reply_markup
+        text_mid = int(send_message(text, chat, **_text_kw) or 0)
         if not text_mid:
             _rollback_external([photo_mid], "text send returned no receipt")
             return 0, 0
@@ -9083,12 +9174,14 @@ def send_spot_event(event: dict, chart: Optional[bytes] = None) -> bool:
         except Exception:
             _reply = 0
         if chart:
-            # r58: the update arrives WITH its live chart (photo post); if the
-            # upload fails, the text still goes out — the update is never lost.
-            mid = int(send_photo(chart, text, chat,
-                                 reply_to_message_id=_reply or None) or 0) \
-                or int(send_message(text, chat,
-                                    reply_to_message_id=_reply or None) or 0)
+            # Photo stays standalone; the text alone carries the event chain.
+            # If the image package cannot complete, preserve the old text-only
+            # fail-open behaviour so an operational warning is never lost.
+            _photo_mid, mid = _post_chart_then_text(
+                chart, text, chat, reply_to=_reply or None,
+                label=_chart_label(symbol=sym, title_fa="رویداد مهم اسپات"))
+            mid = int(mid or 0) or int(send_message(
+                text, chat, reply_to_message_id=_reply or None) or 0)
         else:
             mid = int(send_message(text, chat, reply_to_message_id=_reply or None) or 0)
         if mid:
@@ -9192,6 +9285,13 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
             chart = None
             file_id = ""
         item["chain_code"] = str(_meta64.get("code") or "")
+        # A confirmation closes the PUBLIC journey, not merely one geometric
+        # signature.  Read the immutable marker freshly before spending render/
+        # send work; a second check runs at the external-send boundary below.
+        from analysis.spot_terminal import current_chain_is_terminal as _term64
+        if _term64(sym, tf, item["chain_code"]):
+            print(f"SPOT terminal suppress {sym}|{tf}|{item['chain_code']} before prepare")
+            return False
         _sj64(_ck64, {"code": _meta64["code"], "ts": time.time(),
                       "mid": int(_meta64.get("mid") or 0),
                       "first": _firstmid64, "head": _head64,
@@ -9242,6 +9342,16 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     if item.get("chain_code"):
         lines += ["", "━━━━━━━━━━━━━━━━━━", f"🆔 {item['chain_code']}"]
     text = "\n".join(lines)
+    # Final cross-worker recheck immediately before the Telegram request.  This
+    # is intentionally after chart/text materialization: a confirmation that
+    # won the race while this warning was being prepared must still suppress it.
+    try:
+        from analysis.spot_terminal import current_chain_is_terminal as _term_send64
+        if _term_send64(sym, tf, str(item.get("chain_code") or "")):
+            print(f"SPOT terminal suppress {sym}|{tf}|{item.get('chain_code')} at send")
+            return False
+    except Exception as _term_exc64:
+        print(f"spot terminal pre-send check degraded {sym}|{tf}: {_term_exc64}")
     try:
         # r57: the ladder warning's mid is STORED — the future confirmation of
         # this exact (symbol, tf, pattern) replies to it, and every later
@@ -9269,7 +9379,13 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
                     file_id=file_id)
                 mid = int(mid or 0)
             else:  # rolling-deploy compatibility for legacy/manual callers
-                mid = int(send_photo(chart, text, chat, **_kw64) or 0)
+                _legacy_photo, mid = _post_chart_then_text(
+                    chart, text, chat, reply_to=_rt64 or None,
+                    label=_chart_label(symbol=sym,
+                                       code=str(item.get("chain_code") or ""),
+                                       title_fa=_SPOT_ALERT_TITLE.get(stage, "هشدار اسپات")),
+                    file_id=file_id)
+                mid = int(mid or 0)
             # 10-12: a charted upgrade REPLACES a pending text update —
             # only the last update remains (his journey law).
             if mid and _last_text64:
@@ -9467,6 +9583,24 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         if not mid:
             print(f"TF-channel publish failed {code} → {chat}")
             return 0
+        # Common full/urgent Spot publication boundary: close the public
+        # (symbol, TF, code) journey atomically before any slower bookkeeping.
+        # Warning senders perform a fresh read of this marker immediately before
+        # Telegram, so a confirmed chain cannot emit a later warning (Y558770).
+        _is_spot_confirm = bool(
+            str(getattr(candidate, "setup_code", "") or "").upper() == "SPOTBREAK"
+            or str((getattr(candidate, "metadata", None) or {}).get("market") or "").upper() == "SPOT")
+        if _is_spot_confirm:
+            try:
+                from analysis.spot_terminal import mark_terminal as _mark_spot_terminal
+                if not _mark_spot_terminal(
+                        getattr(candidate, "symbol", ""),
+                        getattr(candidate, "trigger_timeframe", ""), code,
+                        message_id=int(mid),
+                        confirmed_at=str(getattr(candidate, "confirmed_at", "") or "")):
+                    print(f"SPOT terminal marker failed {code}; confirmation remains published")
+            except Exception as _terminal_exc:
+                print(f"SPOT terminal marker degraded {code}: {_terminal_exc}")
         print(f"📡 announce published {code} [{str(getattr(candidate, 'setup_code', '') or '').upper()}] → {chat}")
         chain = _chain_by_code_get(code)
         chain["tfc_chat"] = str(chat)

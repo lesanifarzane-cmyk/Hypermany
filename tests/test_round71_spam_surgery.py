@@ -76,8 +76,9 @@ def test_kind_flip_warnings_share_one_journey_meta():
         assert m1 and m2
         meta = KV.get_json(f"spot_chain|{sym}|4H", {})
         assert meta.get("n") == 2            # one journey, two numbered posts
-        assert meta.get("head") == m1        # second quotes the first chart
-        assert calls["msgs"][0]["reply"] == m1
+        assert meta.get("head") == m1        # second quotes the first chart text
+        assert calls["photos"][0]["reply"] is None  # photo is standalone
+        assert calls["msgs"][-1]["reply"] == m1
         code = meta.get("code")
         assert code
         # no per-pattern side chains were minted

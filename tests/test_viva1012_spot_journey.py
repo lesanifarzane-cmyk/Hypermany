@@ -129,10 +129,12 @@ def test_chain_key_unity_divider_and_slot_persist():
         assert want == f"spot_chain|{sym}|4H"
         meta = KV.get_json(want, {})
         assert meta.get("s1") == m1 and meta.get("n") == 1
-        assert calls["photos"][0]["text"].split("\n")[0] == M._SPOT_DIV73
-        # s2 text then s2 chart-upgrade: text replaced, slot = chart mid
-        m2 = M.send_spot_alert(_item(sym, "BREAK_DOWN", "s2"), chart=None)
+        assert calls["photos"][0]["reply"] is None
+        assert calls["photos"][0]["text"].startswith("📊 چارت")
         assert calls["msgs"][0]["text"].split("\n")[0] == M._SPOT_DIV73
+        # s2 text then s2 chart-upgrade: text replaced, slot = chart-text mid
+        m2 = M.send_spot_alert(_item(sym, "BREAK_DOWN", "s2"), chart=None)
+        assert calls["msgs"][1]["text"].split("\n")[0] == M._SPOT_DIV73
         m3 = M.send_spot_alert(_item(sym, "BREAK_DOWN", "s2"),
                                chart=b"png-2")
         assert calls["dels"] == [m2]

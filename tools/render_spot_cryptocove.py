@@ -82,6 +82,11 @@ SPOT_WINDOW_CAP = {"1m": 200, "3m": 200, "5m": 200, "15m": 220, "30m": 220,
 # Pads now total 0.39·span → 1/1.39 = 71.9%; the target box may open it further.
 SPOT_PAD_BELOW_FRAC = 0.60
 SPOT_ENVELOPE_TARGET = 0.72
+# The measured-move box is a readable strip, not a six-bar needle and not a
+# wall that can own half the panel.  The actual target stays unchanged; far
+# targets clip honestly at the frame edge while candles retain the complement.
+SPOT_TARGET_BOX_MIN_BARS = 10
+SPOT_TARGET_BOX_MAX_PANEL_FRAC = 0.34
 
 
 def spot_spike_band(low, high, open_, close, sl, lo: float, hi: float,
@@ -491,11 +496,14 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # («باکسِ دور کندل‌ها را له نمی‌کند») broken by the box the alert itself
     # asked for. The candle block now always owns ≥60 % of the panel; a taller
     # box is simply cut by the frame edge (its target line/label sit above the
-    # picture), which is honest: the target is beyond the visible range.
+    # picture), which is honest: the target is beyond the visible range.  The
+    # visible target strip may own at most 34% of the panel, so the candle block
+    # keeps at least the 66% complement even for a far structural destination.
     try:
         _block18 = (math.log(d_hi) - math.log(d_lo)) / (math.log(y_hi) - math.log(y_lo))
-        if _block18 < 0.60:
-            _need18 = (math.log(d_hi) - math.log(d_lo)) / 0.60
+        _min_candle_share18 = 1.0 - SPOT_TARGET_BOX_MAX_PANEL_FRAC
+        if _block18 < _min_candle_share18:
+            _need18 = (math.log(d_hi) - math.log(d_lo)) / _min_candle_share18
             if up_dir:
                 _y_hi_max = math.exp(math.log(y_lo) + _need18)
                 y_hi = min(y_hi, _y_hi_max)
@@ -724,7 +732,14 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     #     به‌روز ۱۰-۱۵: «برای شکست‌ها در اسپات هم باکس قرمز بذار»).
     if box_drawn:
         bx0 = n + 1
-        bx1 = n + 7
+        # Six bars rendered as a needle on 4H–1W screenshots.  Keep a readable
+        # ten-bar minimum, bounded by the already-empty future strip so the
+        # candle tape and the ≤20% right-space contract remain untouched.
+        _box_w14 = max(SPOT_TARGET_BOX_MIN_BARS,
+                       int(round(0.055 * max(1, x_to - x_from))))
+        bx1 = min(x_to - 1, bx0 + _box_w14)
+        if bx1 <= bx0:
+            bx1 = bx0 + SPOT_TARGET_BOX_MIN_BARS
         # ── R99q14 BOX CALIBRATION (Viva 10-15, verbatim: «باکس باید در انتهای
         # پترن یا ترندلاین روی بالای ترند بالایی … برای لانگ و زیر ترند پایین
         # پترن یا زیر ترندلاین برای شورت بصورت کالیبره روی و زیر اضلاع پترن‌ها و
@@ -755,10 +770,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                                linewidth=1.4, alpha=0.65, zorder=5))
         ax.plot([bx0, bx1], [_lvl14] * 2, color=INK, lw=1.2, zorder=6)
         ax.plot([bx0, bx1], [_tgt14] * 2, color=_ece, lw=1.2, zorder=6)
-        ax.annotate("", xy=((bx0 + bx1) / 2, _tgt14),
-                    xytext=((bx0 + bx1) / 2, _lvl14),
-                    arrowprops=dict(arrowstyle="-|>", color=INK, lw=1.4,
-                                    mutation_scale=14), zorder=7)
+        # No arrow inside the box: its calibrated edge + target line already
+        # encode direction, and an arrow was visual clutter over the pattern.
         delta = abs(_tgt14 - _lvl14)
         pct = (_tgt14 / _lvl14 - 1.0) * 100.0 if _lvl14 else 0.0
         _ytx = _tgt14 * math.exp(0.05 * d_span) if up_dir else \

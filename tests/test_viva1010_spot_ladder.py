@@ -151,8 +151,10 @@ def test_chain_stage_charts_once_repeat_goes_text():
         m2 = M.send_spot_alert(_item(sym, "BREAK_DOWN"), chart=b"fake-png-2")
         assert m1 and m2
         assert len(calls["photos"]) == 1        # second BREAK: no new chart
-        assert len(calls["msgs"]) == 1
-        assert calls["msgs"][0]["reply"] == m1  # quotes the first chart
+        assert calls["photos"][0]["reply"] is None  # photo stays standalone
+        assert len(calls["msgs"]) == 2          # every chart has its text card
+        assert calls["msgs"][0]["reply"] is None
+        assert calls["msgs"][1]["reply"] == m1  # quotes the first chart's text
         assert calls["dels"] == []              # no pure-text to replace yet
         meta = KV.get_json(f"spot_chain|{sym}|4H", {})  # 10-11: TF-wide journey
         assert meta.get("chart_stages") == ["BREAK_DOWN"]

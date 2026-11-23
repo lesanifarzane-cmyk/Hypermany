@@ -175,5 +175,5 @@ def test_chart_writings_and_the_green_marker_never_sit_on_the_candles():
     assert "transform=ax.transAxes" in src
     # …and the tool's own read-out left the tape as well
     assert "fig.text(\n                _posi.x0 + 0.012," in src
-    # zones are on a diet: at most two per side
-    assert "sorted(_zs8, key=_zone_importance)[:2]" in src
+    # zones are on a diet: independently at most two above + two below
+    assert "_select_render_zones(_rz_list, _live8z, per_side=2)" in src

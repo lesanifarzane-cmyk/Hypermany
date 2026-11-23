@@ -192,14 +192,23 @@ def test_send_spot_event_uses_photo_with_chart():
                            lambda img, cap, chat, reply_to_message_id=None,
                            reply_markup=None, caption_limit=1000:
                            captured.update(img=img, cap=cap, chat=chat,
-                                           reply=reply_to_message_id) or 777), \
+                                           photo_reply=reply_to_message_id,
+                                           photo_markup=reply_markup) or 777), \
+         mock.patch.object(M, "send_message",
+                           lambda text, chat, reply_to_message_id=None,
+                           reply_markup=None:
+                           captured.update(text=text, text_chat=chat,
+                                           text_reply=reply_to_message_id,
+                                           text_markup=reply_markup) or 778), \
          mock.patch("database.bot_kv.get_json", return_value={"last": 55}), \
          mock.patch("database.bot_kv.set_json") as sj:
         assert M.send_spot_event(ev, chart=b"\x89PNG-fake") is True
     assert captured["img"].startswith(b"\x89PNG")
-    assert "رویداد مهم اسپوت" in captured["cap"]
-    assert captured["reply"] == 55                    # reply-chain law holds
-    sj.assert_called_once()                           # chain updated to 777
+    assert "رویداد مهم اسپات" in captured["cap"]
+    assert captured["photo_reply"] is None and captured["photo_markup"] is None
+    assert captured["text_reply"] == 55               # text owns the reply chain
+    sj.assert_called_once()                            # chain updated to text mid 778
+    assert sj.call_args.args[1]["last"] == 778
 
 
 def test_main_renders_update_chart_from_same_bundle():

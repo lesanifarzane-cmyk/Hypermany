@@ -148,7 +148,7 @@ def test_candidate_fingerprint_ignores_only_cas_version_and_transition_is_noop(m
     assert writes == [candidate.signal_id]
 
 
-def test_stage_package_is_linear_parent_to_photo_to_text(monkeypatch):
+def test_stage_package_keeps_photo_standalone_and_text_on_parent(monkeypatch):
     import bot.messages_v7 as messages
     import bot.stage_artifacts as artifacts
     import database.publication_state as publication_state
@@ -184,7 +184,7 @@ def test_stage_package_is_linear_parent_to_photo_to_text(monkeypatch):
     assert messages._post_stage_chart_then_text(
         candidate, "ready", "execution", None, "ready text", "-1001",
         reply_to=77, file_id="FILE-READY") == (101, 102)
-    assert replies == {"photo": 77, "text": 101}
+    assert replies == {"photo": None, "text": 77}
 
 
 def test_stage_package_rolls_back_known_photo_when_receipt_write_raises(monkeypatch):

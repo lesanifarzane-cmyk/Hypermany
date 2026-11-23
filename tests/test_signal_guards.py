@@ -149,8 +149,8 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         pro_mid = texts[1][0]
         edu_mid = 0
         assert "📊 چارت" in photos[0][1]                          # label-only bubble
-        assert photos[0][3] == "-100TEST" and photos[0][2] is None   # package root
-        assert texts[1][2] == photos[0][0] and not texts[1][4]       # text quotes its chart
+        assert photos[0][3] == "-100TEST" and photos[0][2] is None   # standalone photo
+        assert texts[1][2] is None and not texts[1][4]               # text is the chain root
         link = KV.get_json("tc_link|GTTSTUSDT|4h", {})
         assert link.get("mid") == pro_mid                             # confirmations → PRO anchor
         cap = texts[1][1]
@@ -313,9 +313,10 @@ def test_setup_chain_final_doctrine(monkeypatch):
         compacts = [x for x in posts if "📚 <b>تحلیل آموزشی" in x[1]]
         assert len(compacts) == 1 and compacts[0][2] == M.CHAT_ID_EXECUTION
         compact_mid = compacts[0][0]
-        compact_photo = [x for x in posts if x[0] == compacts[0][3]][0]
-        assert compact_photo[3] is None                    # chart roots the package
-        assert compacts[0][3] == compact_photo[0]          # text quotes its own chart
+        compact_photo = posts[posts.index(compacts[0]) - 1]
+        assert "📊 چارت" in compact_photo[1]
+        assert compact_photo[3] is None                    # photo is standalone
+        assert compacts[0][3] is None                      # text roots this lifecycle
         assert sep_calls                                   # «بین پیام‌های کانال اصلی هم جداکننده»
         assert compacts[0][4] and str(edu_mid) in compacts[0][4]["inline_keyboard"][0][0]["url"]
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
@@ -338,9 +339,9 @@ def test_setup_chain_final_doctrine(monkeypatch):
         # Stage A is a NEW immutable chart→text package below the latest update.
         assert M.send_approaching(cand, 99.7, 0.31) is True
         fin = [x for x in posts if "مرحله A | رصد نزدیک‌شدن" in x[1]][0]
-        fin_photo = [x for x in posts if x[0] == fin[3]][0]
-        assert fin_photo[3] == up1[0]                     # chart quotes latest update
-        assert fin[3] == fin_photo[0]                     # text quotes its own chart
+        fin_photo = posts[posts.index(fin) - 1]
+        assert fin_photo[3] is None                       # photo stays standalone
+        assert fin[3] == up1[0]                           # text quotes latest update
         assert not edits_t and not edits_c                # nothing was overwritten
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
         assert chain.get("approach") == fin[0]
@@ -351,13 +352,14 @@ def test_setup_chain_final_doctrine(monkeypatch):
                              index=pd.date_range("2026-09-11", periods=1, freq="15min"))
         cand.metadata.pop("confirmation_chart_sent", None)
         cand.metadata.pop("confirmation_chart_message_id", None)
-        cand.metadata["target_ladder"] = {"targets": [102.0, 105.0], "weights": [35, 35]}
+        cand.metadata["target_ladder"] = {
+            "targets": [102.0, 103.5, 105.0], "weights": [60, 20, 20]}
         assert M.send_confirmed(cand, frame) is True
         conf = [x for x in posts if "✅ <b>سیگنال تأییدشده</b>" in x[1]][0]
-        conf_photo = [x for x in posts if x[0] == conf[3]][0]
+        conf_photo = posts[posts.index(conf) - 1]
         assert conf[2] == M.CHAT_ID_EXECUTION
-        assert conf_photo[3] == fin[0]                    # chart quotes newest pre-confirm text
-        assert conf[3] == conf_photo[0]                   # text quotes confirmation chart
+        assert conf_photo[3] is None                      # confirmation photo is standalone
+        assert conf[3] == fin[0]                          # text quotes newest pre-confirm text
         assert cand.metadata["confirmation_chart_message_id"] == conf[0]
         chain = KV.get_json("setup_chain|VIVA-TLBREAK-K000001", {})
         assert chain.get("confirmed") == conf[0]

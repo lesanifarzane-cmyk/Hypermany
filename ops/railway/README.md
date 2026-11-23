@@ -19,9 +19,18 @@ production دقیقاً ۸۴ variable کاربر دارد. نام کلیدها �
 
 GitHub Actions secrets فعال:
 
-- `RAILWAY_API_TOKEN`: account token حساب جدید؛ فقط برای resolver/deploy صریح.
+- `RAILWAY_API_TOKEN`: account token حساب جدید؛ برای resolver، deploy صریح و mutation ثابت cadence.
 - `RAILWAY_TOKEN`: project token محدود production؛ برای access/backup.
 - `BACKUP_PASSPHRASE`: کلید مستقل archiveهای backup.
+
+## تغییر محافظت‌شدهٔ cadence عمیق
+
+تنها mutation فعالِ متغیرها یک عملیات ثابت و غیرعمومی است:
+`set-deep-cadence-15`. این مسیر فقط روی شاخهٔ `release` و با تأیید دقیق
+`SET-DEEP-CADENCE-15` اجرا می‌شود، هویت `mon.setup/production` و مجموعهٔ کامل
+۸۴ کلید را پیش از نوشتن بررسی می‌کند، فقط `TIER_DEEP_MINUTES` و
+`TIER_SPOT_DEEP_MINUTES` را با `skipDeploys=true` روی ۱۵ می‌گذارد، و سپس ثابت
+می‌کند مقدارهای نامرتبط و شناسهٔ deployment فعال تغییر نکرده‌اند.
 
 ## قانون deploy
 

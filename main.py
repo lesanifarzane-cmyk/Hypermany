@@ -1941,6 +1941,18 @@ def run_spot_scan() -> Dict[str, int]:
         for aitem in ladder:   # r56: no budget — cooldown stamps are the layer
             try:
                 _stage73s = str(aitem.get('stage') or '').upper()
+                # Public journey terminal guard (fresh DB read): geometric alert
+                # signatures may keep changing after confirmation, but the
+                # symbol|TF|code chain is closed and may emit no later warning.
+                try:
+                    from analysis.spot_terminal import current_chain_is_terminal as _spot_term
+                    if _spot_term(str(aitem.get('symbol') or ''),
+                                  str(aitem.get('tf') or '')):
+                        stats["terminal_warning_skip"] = \
+                            stats.get("terminal_warning_skip", 0) + 1
+                        continue
+                except Exception:
+                    pass
                 # ── 10-10 (ii): BREAK_UP is a dup when the confirm lane
                 # already published this (symbol, tf) — the CONFIRM chart
                 # owns the event (DOWN has no confirm lane: never skipped).
@@ -4315,6 +4327,8 @@ def _spot_urgent_recheck() -> int:
                             _scs(_pc(cand), _chain)
                         except Exception:
                             pass
+                        _spot_confirm_book(
+                            cand, mid, alert_mid=int(_alert_kv.get("mid") or 0))
             except Exception as exc:
                 print(f"spot urgent recheck warning {symbol}: {exc}")
         if published:
@@ -4693,7 +4707,7 @@ def main() -> None:
                 from analysis.tiered_scan import spot_deep_minutes as _tier_spot_deep
                 _spot_min99 = _tier_spot_deep()
             except Exception:
-                _spot_min99 = max(15, int(os.getenv("SPOT_SCAN_MINUTES", "60") or 60))
+                _spot_min99 = max(15, int(os.getenv("SPOT_SCAN_MINUTES", "15") or 15))
             next_spot = now + timedelta(minutes=_spot_min99)
         if time.time() >= _hb["next"]:
             _hb["next"] = time.time() + 300

@@ -4,8 +4,8 @@ Layers:
   * GUARD  — the existing fast lanes (candidate monitor 10s, line-watch,
              urgent confirms). UNTOUCHED by this pack — they already watch
              every chain every few seconds, so the deep pass can breathe.
-  * DEEP   — discovery cadence (TIER_DEEP_MINUTES, default honors FULL_SCAN).
-  * SPOT   — spot pass cadence (TIER_SPOT_DEEP_MINUTES, default 60).
+  * DEEP   — discovery cadence (TIER_DEEP_MINUTES, production contract 15m).
+  * SPOT   — spot pass cadence (TIER_SPOT_DEEP_MINUTES, production contract 15m).
 
 The aggregation stair-step already lives in data.fetcher.get_market_bundle
 (R64: venue fetches only 5m/15m/1h/4h/1d; everything else is derived).
@@ -400,19 +400,17 @@ def _now_utc_s() -> str:
 
 
 def deep_minutes() -> int:
-    """Discovery cadence (R99q15, his 10-16 verbatim: «هر ۶۰ دقیقه نیازه که
-    دوباره اسکن عمیق بکنه .. مگر اینکه موارد خوبی پیدا بکنه بین ۲۰۰ کوین برتر
-    اول مارکت کپ»).
+    """Discovery cadence: a full deep pass every 15 minutes.
 
-    base = TIER_DEEP_MINUTES else FULL_SCAN_MINUTES else 10 — and while a recent
-    pass DID find good setups among the top-200 the cadence bursts to
-    TIER_DEEP_BURST_MINUTES until the burst window expires. So the market is
-    watched every 60 min when it is quiet and every 5 min while it is paying.
+    Fast candidate/line-watch/urgent-confirm lanes remain independent and keep
+    their seconds-level cadence.  A recent productive pass may still burst to
+    ``TIER_DEEP_BURST_MINUTES``; closed-bar/tape caches prevent the 15-minute
+    clock from refetching unchanged higher-timeframe history.
     """
     if str(os.getenv("TIER_DEEP_MINUTES", "") or "").strip():
-        base = max(2, _int_env("TIER_DEEP_MINUTES", 60))
+        base = max(2, _int_env("TIER_DEEP_MINUTES", 15))
     else:
-        base = max(2, _int_env("FULL_SCAN_MINUTES", 10))
+        base = max(2, _int_env("FULL_SCAN_MINUTES", 15))
     try:
         _until = str(_kv().get_json("tier_deep_burst_until", "") or "")
         if _until and _now_utc_s() and _until > _now_utc_s():
@@ -448,8 +446,8 @@ def guard_enabled() -> bool:
 
 def spot_deep_minutes() -> int:
     if str(os.getenv("TIER_SPOT_DEEP_MINUTES", "") or "").strip():
-        return max(15, _int_env("TIER_SPOT_DEEP_MINUTES", 60))
-    return max(15, _int_env("SPOT_SCAN_MINUTES", 60))
+        return max(15, _int_env("TIER_SPOT_DEEP_MINUTES", 15))
+    return max(15, _int_env("SPOT_SCAN_MINUTES", 15))
 
 
 def daily_cap() -> int:
