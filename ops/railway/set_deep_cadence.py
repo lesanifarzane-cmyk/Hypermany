@@ -46,6 +46,18 @@ def _must(data, errors, label: str):
     return data
 
 
+def _emit_proof_outputs(deployment_id: str, mode: str) -> None:
+    """Expose only non-secret proof fields to the enclosing Actions step."""
+    path = os.getenv("GITHUB_OUTPUT", "").strip()
+    if not path:
+        return
+    safe_id = str(deployment_id or "").replace("\n", "")
+    safe_mode = str(mode or "").replace("\n", "")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"cadence_deployment_id={safe_id}\n")
+        handle.write(f"cadence_mode={safe_mode}\n")
+
+
 def _read_variables(project_id: str, environment_id: str,
                     service_id: str) -> dict[str, str]:
     data, errors = rw_api.gql(
@@ -117,7 +129,10 @@ def main() -> int:
                 f"refusing cadence update: {key} has unexpected prior value")
 
     deployment_before = _latest_deployment(environment_id, service_id)
+    if not deployment_before.get("id"):
+        raise SystemExit("refusing cadence update: active deployment identity is empty")
     if all(before.get(key) == value for key, value in UPDATES.items()):
+        _emit_proof_outputs(str(deployment_before["id"]), "already-15")
         print("cadence already 15/15; identity and 84-key manifest verified; no mutation")
         return 0
 
@@ -153,6 +168,7 @@ def main() -> int:
     deployment_after = _latest_deployment(environment_id, service_id)
     if deployment_after.get("id") != deployment_before.get("id"):
         raise SystemExit("post-write proof failed: skipDeploys did not preserve deployment id")
+    _emit_proof_outputs(str(deployment_after.get("id") or ""), "updated")
     print("validated target: mon.setup/production")
     print("TIER_DEEP_MINUTES: 60/15-compatible prior -> 15")
     print("TIER_SPOT_DEEP_MINUTES: 60/15-compatible prior -> 15")

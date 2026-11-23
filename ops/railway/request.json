@@ -1,6 +1,7 @@
 {
-  "action": "access",
+  "action": "set-deep-cadence-15",
   "service": "",
-  "nonce": 7,
-  "note": "10-11: access query v2 (minimal fields; v1 400s on current schema)."
+  "confirmation": "SET-DEEP-CADENCE-15",
+  "nonce": 8,
+  "note": "First Azar guarded production cadence update: exact two-key 15/15 mutation with skipDeploys and post-write proof."
 }

@@ -405,6 +405,13 @@ def _health_core():
     scanner = app.config.get("VIVA_SCANNER_THREAD")
     scanner_alive = scanner.is_alive() if scanner is not None else None
     status = "ok" if scanner_alive is not False else "degraded"
+
+    def _safe_minutes(name: str, default: int = 15) -> int:
+        try:
+            return max(1, int(str(os.getenv(name, default) or default).strip()))
+        except (TypeError, ValueError):
+            return default
+
     return status, {
         "status": status,
         "version": SETTINGS.version,
@@ -412,6 +419,13 @@ def _health_core():
         "scanner_alive": scanner_alive,
         "boot_sha": _BOOT_SHA,
         "boot_at": _BOOT_AT,
+        # Public, non-secret runtime proof for the two scan cadence controls.
+        # Keeping this in the constant-time probe lets a release audit prove
+        # both deployed code identity and the effective process environment.
+        "runtime_controls": {
+            "tier_deep_minutes": _safe_minutes("TIER_DEEP_MINUTES"),
+            "tier_spot_deep_minutes": _safe_minutes("TIER_SPOT_DEEP_MINUTES"),
+        },
     }
 
 

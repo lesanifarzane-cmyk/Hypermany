@@ -99,7 +99,7 @@ def test_deep_cadence_mutation_is_specific_identity_bound_and_non_deploying():
     assert "serviceInstanceDeploy" not in script
 
 
-def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch):
+def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch, tmp_path):
     from ops.railway import set_deep_cadence as cadence
 
     names = json.loads((OPS / "env_mon_setup.manifest.json").read_text())["keys"]
@@ -114,6 +114,8 @@ def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch)
     monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_REF_NAME", "release")
+    proof_output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(proof_output))
     monkeypatch.setattr(cadence, "_resolve_exact_target",
                         lambda: ("project-1", "env-prod", "service-1"))
     monkeypatch.setattr(cadence, "_read_variables", lambda *_args: next(reads))
@@ -130,6 +132,31 @@ def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch)
     payload = calls[0][1]["i"]
     assert payload["variables"] == cadence.UPDATES
     assert payload["replace"] is False and payload["skipDeploys"] is True
+    proof = proof_output.read_text()
+    assert "cadence_deployment_id=deploy-1" in proof
+    assert "cadence_mode=updated" in proof
+
+
+def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
+    ops_workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
+    deploy_workflow = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
+    tests_workflow = (ROOT / ".github/workflows/tests.yml").read_text()
+    request = json.loads((OPS / "request.json").read_text())
+    deploy_request = json.loads((OPS / "deploy-request.json").read_text())
+
+    assert "get('confirmation','')" in ops_workflow
+    assert "ops/deep-cadence-15-${GITHUB_SHA}" in ops_workflow
+    assert request["action"] == "set-deep-cadence-15"
+    assert request["confirmation"] == "SET-DEEP-CADENCE-15"
+
+    assert deploy_request["action"] == "deploy-production"
+    assert deploy_request["confirmation"] in {"inspect", "DEPLOY"}
+    assert 'paths: ["ops/railway/deploy-request.json"]' in deploy_workflow
+    assert "ci/release-${GITHUB_SHA}" in deploy_workflow
+    assert "runtime_controls" in deploy_workflow
+    assert "tier_deep_minutes" in deploy_workflow
+    assert "deploy/production-${GITHUB_SHA}" in deploy_workflow
+    assert "ci/release-${GITHUB_SHA}" in tests_workflow
 
 
 def test_backup_scopes_pg_dump_to_the_app_owned_public_schema():

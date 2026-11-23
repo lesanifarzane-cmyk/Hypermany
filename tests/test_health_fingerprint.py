@@ -11,6 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def test_health_carries_boot_fingerprint(monkeypatch):
     monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "f895da7deadbeef1234")
+    monkeypatch.setenv("TIER_DEEP_MINUTES", "15")
+    monkeypatch.setenv("TIER_SPOT_DEEP_MINUTES", "15")
     import dashboard.app as dash
     dash = importlib.reload(dash)          # env is read once at module boot
     client = dash.app.test_client()
@@ -22,12 +24,17 @@ def test_health_carries_boot_fingerprint(monkeypatch):
     # legacy keys intact (Railway healthcheck + old clients)
     assert body["status"] == "ok" and body["confirmed_only"] is True
     assert "version" in body and "scanner_alive" in body
+    assert body["runtime_controls"] == {
+        "tier_deep_minutes": 15,
+        "tier_spot_deep_minutes": 15,
+    }
 
     # Railway probes the constant-time endpoint; diagnostics stay on /health.
     light = client.get("/healthz")
     assert light.status_code == 200
     light_body = light.get_json()
     assert light_body["boot_sha"] == body["boot_sha"]
+    assert light_body["runtime_controls"] == body["runtime_controls"]
     assert "diag" not in light_body
 
 

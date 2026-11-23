@@ -34,9 +34,12 @@ GitHub Actions secrets فعال:
 
 ## قانون deploy
 
-- push معمولی deployment ایجاد نمی‌کند.
+- push معمولی deployment ایجاد نمی‌کند؛ فقط تغییر صریح فایل
+  `ops/railway/deploy-request.json` می‌تواند مسیر درخواست production را فعال کند.
 - `.github/workflows/railway-deploy.yml` فقط روی ref `release` و با تأیید دقیق
-  `DEPLOY` یک `serviceInstanceDeployV2` برای همان SHA اجرا می‌کند.
+  `DEPLOY` کار می‌کند، تا ایجاد tag موفق CI برای **همان SHA** منتظر می‌ماند، سپس
+  یک `serviceInstanceDeployV2` اجرا می‌کند و موفقیت Railway، commit hash،
+  `/healthz` و cadence مؤثر ۱۵/۱۵ را پیش از ثبت proof tag بررسی می‌کند.
 - `.github/workflows/railway-ops.yml` deploy ندارد؛ access/usage/backup/runtime-audit و توقفِ محافظت‌شدهٔ sandbox را دارد.
 - `stop-sandbox` فقط با تأیید دقیق `STOP-MON-SETUP-SANDBOX` اجرا می‌شود، شناسهٔ سرویس را از inventory احرازشده resolve می‌کند، تفاوت آن را با ID تولید چک می‌کند و فقط deployment سرویس `mon.setup-sandbox` را با `railway down` برمی‌دارد؛ خود سرویس/تنظیمات برای redeploy بعدی باقی می‌ماند.
 - اتصال اولیهٔ source فقط پس از تأیید GitHub OAuth حساب جدید انجام می‌شود.
@@ -46,3 +49,5 @@ GitHub Actions secrets فعال:
 `railway.json` منبع تنظیمات build/start/health است. lifecycle production و
 sandbox با یک replica، probe سبک `/healthz`، timeout 120 و policy
 `ON_FAILURE` با 10 retry تعریف شده است؛ `/health` برای diagnostics دستی باقی است.
+هر دو health surface شناسهٔ boot و فقط دو کنترل غیرمحرمانهٔ cadence عمیق را برای
+اثبات runtime منتشر می‌کنند.

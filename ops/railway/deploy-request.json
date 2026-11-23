@@ -1,0 +1,6 @@
+{
+  "action": "deploy-production",
+  "confirmation": "inspect",
+  "nonce": 1,
+  "note": "Guarded push trigger. Set confirmation to DEPLOY only after the exact release SHA has a CI proof tag."
+}

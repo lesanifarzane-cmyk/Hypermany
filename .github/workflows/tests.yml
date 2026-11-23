@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
@@ -24,3 +27,33 @@ jobs:
             grep -E "^E  " /tmp/pytest.log | head -20 | while read -r l; do echo "::warning::$l"; done
             exit 1; }
       - run: python -m pyflakes analysis/execution_integrity_r28.py
+
+  release-proof:
+    needs: unit-tests
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      UNIT_RESULT: ${{ needs.unit-tests.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: publish immutable CI result tag
+        run: |
+          set -euo pipefail
+          if [ "$UNIT_RESULT" = "success" ]; then
+            tag="ci/release-${GITHUB_SHA}"
+          else
+            tag="ci/release-failed-${GITHUB_SHA}"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "proof tag already exists: $tag"
+            exit 0
+          fi
+          git config user.name "Arena CI"
+          git config user.email "agent@arena.ai"
+          git tag -a "$tag" "$GITHUB_SHA" -m "suite=tests
+          result=$UNIT_RESULT
+          commit=$GITHUB_SHA
+          workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push origin "refs/tags/$tag"

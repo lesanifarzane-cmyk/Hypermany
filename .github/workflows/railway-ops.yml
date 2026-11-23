@@ -19,6 +19,10 @@ jobs:
   ops:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      action: ${{ steps.req.outputs.action }}
+      cadence_deployment_id: ${{ steps.operation.outputs.cadence_deployment_id }}
+      cadence_mode: ${{ steps.operation.outputs.cadence_mode }}
     env:
       RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
@@ -35,6 +39,8 @@ jobs:
           A="${{ github.event.inputs.action }}"; S=""; C="${{ github.event.inputs.confirmation }}"
           if [ -z "$A" ]; then
             A=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('action','access'))")
+            S=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('service',''))")
+            C=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('confirmation',''))")
           fi
           case "$A" in access|usage|backup|runtime-audit|set-deep-cadence-15|stop-sandbox) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
           echo "RAILWAY_STOP_CONFIRM=" >> "$GITHUB_ENV"
@@ -58,6 +64,7 @@ jobs:
       - name: install railway cli
         run: npm i -g @railway/cli >/dev/null && railway --version
       - name: run
+        id: operation
         run: bash ops/railway/ops.sh "${{ steps.req.outputs.action }}" "${{ steps.req.outputs.service }}"
       - name: upload encrypted backup
         if: steps.req.outputs.action == 'backup'
@@ -67,3 +74,43 @@ jobs:
           path: backup-out/
           retention-days: 7
           if-no-files-found: error
+
+  cadence-proof:
+    needs: ops
+    if: always() && needs.ops.outputs.action == 'set-deep-cadence-15'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      OPS_RESULT: ${{ needs.ops.result }}
+      DEPLOYMENT_ID: ${{ needs.ops.outputs.cadence_deployment_id }}
+      CADENCE_MODE: ${{ needs.ops.outputs.cadence_mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: publish immutable cadence result tag
+        run: |
+          set -euo pipefail
+          if [ "$OPS_RESULT" = "success" ]; then
+            [ -n "$DEPLOYMENT_ID" ] || { echo "::error::cadence proof has no deployment id"; exit 1; }
+            tag="ops/deep-cadence-15-${GITHUB_SHA}"
+            proof="cadence=15/15
+          manifest_keys=84
+          unrelated_values=unchanged
+          skip_deploys=true
+          preserved_deployment_id=$DEPLOYMENT_ID
+          mode=$CADENCE_MODE"
+          else
+            tag="ops/deep-cadence-15-failed-${GITHUB_SHA}"
+            proof="cadence_proof=not-established"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "proof tag already exists: $tag"
+            exit 0
+          fi
+          git config user.name "Arena Railway Ops"
+          git config user.email "agent@arena.ai"
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          result=$OPS_RESULT
+          $proof
+          workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push origin "refs/tags/$tag"
