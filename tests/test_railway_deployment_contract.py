@@ -149,11 +149,17 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
 
     assert "get('confirmation','')" in ops_workflow
     assert "ops/deep-cadence-15-${GITHUB_SHA}" in ops_workflow
-    assert request["action"] == "set-deep-cadence-15"
-    assert request["confirmation"] == "SET-DEEP-CADENCE-15"
+    assert request["action"] in {"access", "set-deep-cadence-15"}
+    if request["action"] == "set-deep-cadence-15":
+        assert request["confirmation"] == "SET-DEEP-CADENCE-15"
+    else:
+        assert request.get("confirmation", "") == ""
 
     assert deploy_request["action"] == "deploy-production"
     assert deploy_request["confirmation"] in {"inspect", "DEPLOY"}
+    if deploy_request["confirmation"] == "DEPLOY":
+        assert len(deploy_request["base_sha"]) == 40
+        assert "base\" = \"$parent" in deploy_workflow
     assert 'paths: ["ops/railway/deploy-request.json"]' in deploy_workflow
     assert "ci/release-${GITHUB_SHA}" in deploy_workflow
     assert "runtime_controls" in deploy_workflow

@@ -1,7 +1,7 @@
 {
-  "action": "set-deep-cadence-15",
+  "action": "access",
   "service": "",
-  "confirmation": "SET-DEEP-CADENCE-15",
-  "nonce": 11,
-  "note": "First Azar guarded production cadence update: exact two-key 15/15 mutation with skipDeploys and post-write proof."
+  "confirmation": "",
+  "nonce": 12,
+  "note": "Cadence 15/15 completed with immutable proof; return the standing ops request to read-only access."
 }

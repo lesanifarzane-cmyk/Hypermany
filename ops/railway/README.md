@@ -36,7 +36,8 @@ GitHub Actions secrets فعال:
 ## قانون deploy
 
 - push معمولی deployment ایجاد نمی‌کند؛ فقط تغییر صریح فایل
-  `ops/railway/deploy-request.json` می‌تواند مسیر درخواست production را فعال کند.
+  `ops/railway/deploy-request.json` می‌تواند مسیر درخواست production را فعال کند
+  و `base_sha` آن باید دقیقاً parent همان commit درخواست باشد تا درخواست یک‌بارمصرف بماند.
 - `.github/workflows/railway-deploy.yml` فقط روی ref `release` و با تأیید دقیق
   `DEPLOY` کار می‌کند، تا ایجاد tag موفق CI برای **همان SHA** منتظر می‌ماند، سپس
   یک `serviceInstanceDeployV2` اجرا می‌کند و موفقیت Railway، commit hash،

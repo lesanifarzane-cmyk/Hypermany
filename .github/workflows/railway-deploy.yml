@@ -48,6 +48,11 @@ jobs:
               echo "::error::deploy request action must be deploy-production"; exit 2;
             }
             confirm=$(python3 -c "import json;print(json.load(open('ops/railway/deploy-request.json')).get('confirmation','inspect'))")
+            base=$(python3 -c "import json;print(json.load(open('ops/railway/deploy-request.json')).get('base_sha',''))")
+            parent=$(git rev-parse "${GITHUB_SHA}^")
+            [ -n "$base" ] && [ "$base" = "$parent" ] || {
+              echo "::error::push deploy request is not bound to its exact parent release SHA"; exit 2;
+            }
           fi
           case "$confirm" in inspect|DEPLOY) ;; *) echo "::error::confirmation must be inspect or DEPLOY"; exit 2;; esac
           echo "confirm=$confirm" >> "$GITHUB_OUTPUT"
