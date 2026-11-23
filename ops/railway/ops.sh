@@ -16,8 +16,12 @@ SERVICE="${2:-${RAILWAY_SERVICE:-}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mask() { [ -n "${GITHUB_ACTIONS:-}" ] && [ -n "$1" ] && echo "::add-mask::$1" || true; }
 
-command -v railway >/dev/null || npm i -g @railway/cli >/dev/null 2>&1
-railway --version
+# The fixed cadence mutation uses the account GraphQL API directly and must not
+# depend on an unrelated npm/CLI install. All other ops actions use Railway CLI.
+if [ "$ACTION" != "set-deep-cadence-15" ]; then
+  command -v railway >/dev/null || npm i -g @railway/cli >/dev/null 2>&1
+  railway --version
+fi
 
 services() { python3 "$HERE/rw_api.py" access | sed -n 's/^- \([^ ]*\)  id=.*/\1/p'; }
 

@@ -23,6 +23,7 @@ jobs:
       action: ${{ steps.req.outputs.action }}
       cadence_deployment_id: ${{ steps.operation.outputs.cadence_deployment_id }}
       cadence_mode: ${{ steps.operation.outputs.cadence_mode }}
+      cadence_error: ${{ steps.operation.outputs.cadence_error }}
     env:
       RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
@@ -62,10 +63,25 @@ jobs:
           echo "action=$A" >> "$GITHUB_OUTPUT"; echo "service=$S" >> "$GITHUB_OUTPUT"
           [ -n "$RAILWAY_TOKEN$RAILWAY_API_TOKEN" ] || { echo "::error::RAILWAY_TOKEN secret is missing"; exit 1; }
       - name: install railway cli
+        if: steps.req.outputs.action != 'set-deep-cadence-15'
         run: npm i -g @railway/cli >/dev/null && railway --version
       - name: run
         id: operation
-        run: bash ops/railway/ops.sh "${{ steps.req.outputs.action }}" "${{ steps.req.outputs.service }}"
+        run: |
+          set -o pipefail
+          if [ "${{ steps.req.outputs.action }}" = "set-deep-cadence-15" ]; then
+            set +e
+            bash ops/railway/ops.sh "${{ steps.req.outputs.action }}" "${{ steps.req.outputs.service }}" 2>&1 | tee /tmp/cadence.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              err=$(tail -n 8 /tmp/cadence.log | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-900)
+              echo "cadence_error=$err" >> "$GITHUB_OUTPUT"
+              exit "$rc"
+            fi
+          else
+            bash ops/railway/ops.sh "${{ steps.req.outputs.action }}" "${{ steps.req.outputs.service }}"
+          fi
       - name: upload encrypted backup
         if: steps.req.outputs.action == 'backup'
         uses: actions/upload-artifact@v4
@@ -85,6 +101,7 @@ jobs:
       OPS_RESULT: ${{ needs.ops.result }}
       DEPLOYMENT_ID: ${{ needs.ops.outputs.cadence_deployment_id }}
       CADENCE_MODE: ${{ needs.ops.outputs.cadence_mode }}
+      CADENCE_ERROR: ${{ needs.ops.outputs.cadence_error }}
     steps:
       - uses: actions/checkout@v4
       - name: publish immutable cadence result tag
@@ -101,7 +118,8 @@ jobs:
           mode=$CADENCE_MODE"
           else
             tag="ops/deep-cadence-15-failed-${GITHUB_SHA}"
-            proof="cadence_proof=not-established"
+            proof="cadence_proof=not-established
+          error=$CADENCE_ERROR"
           fi
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
             echo "proof tag already exists: $tag"
