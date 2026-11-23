@@ -75,7 +75,9 @@ def test_figure_has_thin_black_frame():
     assert 'edgecolor="black", linewidth=1.0, zorder=100' in _chart_region()
 
 
-def test_webapp_behind_kill_switch_default_off():
-    _db = open(os.path.join(ROOT, "dashboard", "app.py"), encoding="utf-8").read()
-    assert 'os.getenv("WEBAPP_ENABLED", "0")' in _db
-    assert "/health" in _db
+def test_unrequested_results_webapp_is_not_wired_into_production_http():
+    assert not os.path.exists(os.path.join(ROOT, "dashboard", "app.py"))
+    service = open(os.path.join(ROOT, "runtime_http.py"), encoding="utf-8").read()
+    assert 'app.route("/healthz")' in service and 'app.route("/health")' in service
+    assert "install_viva_app" not in service
+    assert "get_strategy_performance" not in service

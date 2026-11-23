@@ -36,22 +36,3 @@ services:
         sync: false
       - key: ACCOUNT_SIZE
         value: "1000"
-
-  - type: web
-    name: viva-signal-dashboard
-    runtime: python
-    region: frankfurt
-    plan: starter
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn --preload --bind 0.0.0.0:$PORT --workers 2 --threads 4 dashboard.app:app
-    healthCheckPath: /health
-    autoDeploy: true
-    envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
-      - key: DASHBOARD_PORT
-        value: "10000"
-      - key: DATABASE_URL
-        sync: false
-      - key: VIVA_APP_PASSWORD
-        sync: false

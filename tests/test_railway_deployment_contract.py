@@ -42,6 +42,16 @@ def test_snapshot_tool_never_embeds_a_production_database_url():
     assert "postgres://" not in source
 
 
+def test_unrequested_results_dashboard_is_deleted_from_all_service_wiring():
+    combined = (ROOT / "combined_service.py").read_text()
+    render = (ROOT / "render.yaml").read_text()
+    assert not (ROOT / "dashboard" / "app.py").exists()
+    assert "from runtime_http import app" in combined
+    assert "dashboard.app" not in combined
+    assert "viva-signal-dashboard" not in render
+    assert "dashboard.app:app" not in render
+
+
 def test_chart_renderer_dependencies_are_complete_in_a_clean_railway_venv():
     requirements = (ROOT / "requirements.txt").read_text()
     assert "mplfinance>=0.12.10b0,<0.13" in requirements
@@ -166,6 +176,8 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     assert "ci/release-${GITHUB_SHA}" in deploy_workflow
     assert "runtime_controls" in deploy_workflow
     assert "tier_deep_minutes" in deploy_workflow
+    assert "results_panel=removed" in deploy_workflow
+    assert 'for path in ("/", "/api/summary", "/api/signals"' in deploy_workflow
     assert "deploy/production-${GITHUB_SHA}" in deploy_workflow
     assert "ci/release-${GITHUB_SHA}" in tests_workflow
 

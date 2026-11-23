@@ -240,7 +240,7 @@ jobs:
         if: steps.request.outputs.confirm == 'DEPLOY'
         run: |
           python3 - <<'PY'
-          import json, os, time, urllib.request
+          import json, os, time, urllib.error, urllib.request
 
           expected = os.environ["COMMIT_SHA"][:12].lower()
           url = os.environ["PRODUCTION_HEALTH_URL"]
@@ -251,28 +251,44 @@ jobs:
                   with urllib.request.urlopen(url, timeout=20) as response:
                       body = json.loads(response.read())
                   controls = body.get("runtime_controls") or {}
-                  if (response.status == 200
-                          and str(body.get("boot_sha") or "").lower() == expected
-                          and body.get("status") == "ok"
-                          and body.get("scanner_alive") is not False
-                          and controls.get("tier_deep_minutes") == 15
-                          and controls.get("tier_spot_deep_minutes") == 15):
-                      print("runtime proof:", json.dumps({
+                  core_ok = (response.status == 200
+                             and str(body.get("boot_sha") or "").lower() == expected
+                             and body.get("status") == "ok"
+                             and body.get("scanner_alive") is not False
+                             and controls.get("tier_deep_minutes") == 15
+                             and controls.get("tier_spot_deep_minutes") == 15)
+                  if core_ok:
+                      origin = url.rsplit("/healthz", 1)[0]
+                      removed = {}
+                      for path in ("/", "/api/summary", "/api/signals",
+                                   "/api/strategies", "/api/backtest", "/app"):
+                          try:
+                              with urllib.request.urlopen(origin + path, timeout=15) as page:
+                                  removed[path] = page.status
+                          except urllib.error.HTTPError as page_error:
+                              removed[path] = page_error.code
+                      if all(code == 404 for code in removed.values()):
+                          print("runtime proof:", json.dumps({
+                              "boot_sha": body.get("boot_sha"),
+                              "status": body.get("status"),
+                              "scanner_alive": body.get("scanner_alive"),
+                              "runtime_controls": controls,
+                              "removed_results_surface": removed,
+                          }, sort_keys=True))
+                          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                              handle.write(f"boot_sha={body['boot_sha']}\n")
+                              handle.write("results_panel=removed\n")
+                          raise SystemExit(0)
+                      last = json.dumps({"results_surface": removed}, sort_keys=True)
+                      print("waiting for results surface removal:", last)
+                  else:
+                      last = json.dumps({
+                          "http": response.status,
                           "boot_sha": body.get("boot_sha"),
                           "status": body.get("status"),
                           "scanner_alive": body.get("scanner_alive"),
                           "runtime_controls": controls,
-                      }, sort_keys=True))
-                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-                          handle.write(f"boot_sha={body['boot_sha']}\n")
-                      raise SystemExit(0)
-                  last = json.dumps({
-                      "http": response.status,
-                      "boot_sha": body.get("boot_sha"),
-                      "status": body.get("status"),
-                      "scanner_alive": body.get("scanner_alive"),
-                      "runtime_controls": controls,
-                  }, sort_keys=True)
+                      }, sort_keys=True)
               except Exception as exc:
                   last = f"{type(exc).__name__}: {str(exc)[:180]}"
               print("waiting for public runtime:", last)
@@ -288,9 +304,11 @@ jobs:
         env:
           DEPLOYMENT_ID: ${{ steps.railway.outputs.deployment_id }}
           BOOT_SHA: ${{ steps.runtime.outputs.boot_sha }}
+          RESULTS_PANEL: ${{ steps.runtime.outputs.results_panel }}
         run: |
           set -euo pipefail
-          [ -n "$DEPLOYMENT_ID" ] && [ "$BOOT_SHA" = "${GITHUB_SHA:0:12}" ] || {
+          [ -n "$DEPLOYMENT_ID" ] && [ "$BOOT_SHA" = "${GITHUB_SHA:0:12}" ] \
+            && [ "$RESULTS_PANEL" = "removed" ] || {
             echo "::error::deploy proof inputs are incomplete"; exit 1;
           }
           tag="deploy/production-${GITHUB_SHA}"
@@ -307,6 +325,8 @@ jobs:
           public_boot_sha=$BOOT_SHA
           tier_deep_minutes=15
           tier_spot_deep_minutes=15
+          results_panel=removed
+          results_routes_http=404
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           git push origin "refs/tags/$tag"
 

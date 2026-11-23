@@ -1,8 +1,8 @@
-"""Single-container Railway entry point for Scanner + Dashboard.
+"""Single-container Railway entry point for scanner + health-only HTTP.
 
-Render can run the worker and dashboard as separate services via render.yaml.
-Railway commonly selects only the Procfile `web` process, so this entry point
-runs exactly one scanner thread and one production WSGI server in one process.
+The production service runs exactly one scanner thread and one minimal WSGI
+health server. It intentionally serves no dashboard, signal feed, or results
+panel.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import time
 from waitress import serve
 
 from config import env_int
-from dashboard.app import app
+from runtime_http import app
 
 
 LOGGER = logging.getLogger("viva-combined-service")
@@ -100,7 +100,7 @@ def main() -> None:
     port = env_int("PORT", port_default, minimum=1, maximum=65535)
     threads = env_int("WEB_THREADS", 6, minimum=1, maximum=64)
     print(
-        f"🌐 Viva combined service listening on 0.0.0.0:{port} "
+        f"🌐 Viva scanner health service listening on 0.0.0.0:{port} "
         f"• scanner thread={scanner.name} • web threads={threads} "
         f"• build={BUILD_TAG}"
     )

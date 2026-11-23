@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "81c6dbbe370e51637aba6deda6efc94f61cf9638",
-  "nonce": 3,
-  "note": "One-time production deployment request. The workflow must prove this file's base_sha equals github.event.before for the requested release commit."
+  "base_sha": "755641928c513ee8c08a8c23aacd6af9f7193d44",
+  "nonce": 4,
+  "note": "Urgent one-time deploy: remove the unrequested public results dashboard and verify every former results route returns HTTP 404."
 }

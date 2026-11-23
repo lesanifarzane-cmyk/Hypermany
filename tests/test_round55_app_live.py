@@ -155,14 +155,16 @@ def test_rebuild_failure_keeps_last_good_state():
         W._LAST_STATE_ERROR = old_err
 
 
-def test_health_diag_present_and_fail_open():
-    import dashboard.app as D
-    with D.app.test_client() as cli:
+def test_health_diag_present_and_fail_open_without_results_panel():
+    import runtime_http as service
+    with service.app.test_client() as cli:
         r = cli.get("/health")
         assert r.status_code in (200, 503)
         diag = r.get_json().get("diag")
         assert isinstance(diag, dict) and diag, "the diagnostics block exists"
-        assert "app_state" in diag
+        assert "scheduler" in diag
+        assert cli.get("/").status_code == 404
+        assert cli.get("/api/strategies").status_code == 404
 
 
 # ── 4. wiring in the served page + phantom law ─────────────────────────────

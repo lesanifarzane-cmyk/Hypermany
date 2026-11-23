@@ -181,13 +181,8 @@ python scripts/purge_legacy_unconfirmed.py
 python scripts/purge_legacy_unconfirmed.py --apply
 ```
 
-Dashboard:
-
-```bash
-python dashboard/app.py
-# or
-gunicorn --bind 0.0.0.0:8080 dashboard.app:app
-```
+HTTP production فقط endpointهای سلامت `/healthz` و `/health` را ارائه می‌کند؛
+پنل عمومی نتایج و APIهای آمار عمداً حذف شده‌اند.
 
 ## متغیرهای محیطی اصلی
 
@@ -247,16 +242,15 @@ Railway معمولاً فقط Process نوع `web` در Procfile را اجرا �
 web: python combined_service.py
 ```
 
-`combined_service.py` دقیقاً یک Scanner thread و یک Waitress WSGI Dashboard را در همان Container اجرا می‌کند. اگر Scanner به‌طور غیرمنتظره متوقف شود، Container خارج می‌شود تا Railway آن را Restart کند. پاسخ `/health` وضعیت `scanner_alive` را نیز نشان می‌دهد.
+`combined_service.py` دقیقاً یک Scanner thread و یک Waitress WSGI **health-only**
+را در همان Container اجرا می‌کند. هیچ صفحه یا API نتایج ارائه نمی‌شود. اگر Scanner
+به‌طور غیرمنتظره متوقف شود، Container خارج می‌شود تا Railway آن را Restart کند.
+پاسخ `/health` وضعیت `scanner_alive` را نیز نشان می‌دهد.
 
-### Render (دو سرویس)
+### Render
 
-`render.yaml` شامل دو سرویس مستقل است:
-
-- `viva-signal-worker`
-- `viva-signal-dashboard`
-
-Secrets باید از پنل میزبان برای هر سرویس تنظیم شوند. Dashboard فقط آمار سیگنال‌های Confirmed را نمایش می‌دهد و endpoint سلامت آن `/health` است.
+`render.yaml` فقط worker اسکنر را تعریف می‌کند؛ سرویس وبِ نتایج حذف شده است.
+Secrets باید از پنل میزبان تنظیم شوند.
 
 ## هشدار
 

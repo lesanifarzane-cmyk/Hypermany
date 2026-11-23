@@ -13,7 +13,7 @@ def test_health_carries_boot_fingerprint(monkeypatch):
     monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "f895da7deadbeef1234")
     monkeypatch.setenv("TIER_DEEP_MINUTES", "15")
     monkeypatch.setenv("TIER_SPOT_DEEP_MINUTES", "15")
-    import dashboard.app as dash
+    import runtime_http as dash
     dash = importlib.reload(dash)          # env is read once at module boot
     client = dash.app.test_client()
     r = client.get("/health")
@@ -38,9 +38,18 @@ def test_health_carries_boot_fingerprint(monkeypatch):
     assert "diag" not in light_body
 
 
+def test_unrequested_results_dashboard_and_apis_are_not_served():
+    import runtime_http as service
+
+    client = service.app.test_client()
+    for path in ("/", "/api/summary", "/api/signals", "/api/strategies",
+                 "/api/backtest", "/app", "/app/api/state"):
+        assert client.get(path).status_code == 404, path
+
+
 def test_boot_sha_falls_back_without_env(monkeypatch):
     monkeypatch.delenv("RAILWAY_GIT_COMMIT_SHA", raising=False)
     monkeypatch.delenv("COMMIT_SHA", raising=False)
-    import dashboard.app as dash
+    import runtime_http as dash
     dash = importlib.reload(dash)
     assert isinstance(dash._BOOT_SHA, str) and len(dash._BOOT_SHA) >= 7
