@@ -253,6 +253,27 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
     """
     md = metadata if isinstance(metadata, dict) else {}
     market_name = str(md.get("market") or market or "").upper()
+    # A setup's own detector can explicitly own its invalidation.  This check
+    # precedes LocalBase because legacy rows may still carry a generic overwrite
+    # packet whose ``previous_stop`` is the recoverable detector value.
+    try:
+        from analysis.stop_ownership import owned_stop_contract
+        class _StopSubject:
+            pass
+        _subject = _StopSubject()
+        _subject.metadata = md
+        _subject.setup_code = str(md.get("stop_owner") or "").split("_", 1)[0]
+        _subject.direction = str(direction or "").upper()
+        _subject.planned_entry = float(entry or 0.0)
+        _subject.sl = float(stop or 0.0)
+        _owned = owned_stop_contract(_subject)
+        if _owned.get("valid"):
+            owned_stop = float(_owned["stop"])
+            return (owned_stop,
+                    abs(owned_stop - float(stop or 0.0)) > 1e-12,
+                    0.0, str(_owned.get("policy") or "DETECTOR_OWNED"))
+    except Exception:
+        pass
     # Latest LocalBase is the canonical invalidation.  A legacy percentage cap
     # would pull a wide stop *inside* the structure and turn normal noise into
     # a false invalidation; preserve the base and size the position instead.

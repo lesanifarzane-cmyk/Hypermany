@@ -2240,7 +2240,12 @@ def evaluate_confirmation(
     try:
         from analysis.trade_management import initial_stop_is_valid
         _base_owned = bool(((candidate.metadata or {}).get("local_base_stop") or {}).get("valid"))
-        if (not _base_owned and not initial_stop_is_valid(
+        try:
+            from analysis.stop_ownership import has_owned_stop as _has_owned_stop
+            _detector_stop_owned = bool(_has_owned_stop(candidate))
+        except Exception:
+            _detector_stop_owned = False
+        if (not _base_owned and not _detector_stop_owned and not initial_stop_is_valid(
                 executable_entry, candidate.direction, float(candidate.sl),
                 str(candidate.trigger_timeframe or "15m"))):
             return reject("STOP_TOO_TIGHT",
@@ -2289,11 +2294,18 @@ def evaluate_confirmation(
         pass
     # The 2026-11-21 contract supersedes the old cap whenever it would leave
     # TP3 below 2.5R.  Keep scalar TP fields coherent now; canonicalization will
-    # persist the identical three-step 60/20/20 ladder at freeze time.
+    # persist the identical three-step 60/20/20 ladder at freeze time. Preserve
+    # the detector's pre-expansion path for the later rounding-error sanity gate:
+    # a 0.5% toy target must not become valid merely because an owned stop makes
+    # the 2.5R synthesizer draw a much longer replacement ladder.
+    try:
+        _pre_min_reward_path = abs(float(candidate.tp2) - float(executable_entry))
+    except Exception:
+        _pre_min_reward_path = 0.0
     try:
         from analysis.trade_management import MIN_FINAL_REWARD_R
         _min_path = float(risk) * float(MIN_FINAL_REWARD_R)
-        _current_path = abs(float(candidate.tp2) - float(executable_entry))
+        _current_path = _pre_min_reward_path
         if _current_path + 1e-12 < _min_path:
             _sign = 1.0 if candidate.direction == "LONG" else -1.0
             candidate.tp2 = float(executable_entry + _sign * _min_path)
@@ -2403,8 +2415,20 @@ def evaluate_confirmation(
                 "حرکت ندارد ابزار نیست؛ سناریو فقط هشدار/تحلیل می‌ماند."))
         _tol_cap_abs = _cap_abs * 1.20 if _cap_abs > 0 else 0.0   # legacy tolerance
         _base_owned = bool(((candidate.metadata or {}).get("local_base_stop") or {}).get("valid"))
-        if (_span_frac < _span_floor
-                or (_tol_cap_abs > 0 and risk > _tol_cap_abs and not _base_owned)):
+        try:
+            from analysis.stop_ownership import has_owned_stop as _has_owned_stop_g
+            _detector_stop_owned = bool(_has_owned_stop_g(candidate))
+        except Exception:
+            _detector_stop_owned = False
+        _pre_min_span_frac = float(_pre_min_reward_path or 0.0) / max(
+            executable_entry, 1e-12)
+        _owned_pre_min_too_small = bool(
+            _detector_stop_owned
+            and candidate.metadata.get("minimum_reward_applied")
+            and _pre_min_span_frac < _span_floor)
+        if (_span_frac < _span_floor or _owned_pre_min_too_small
+                or (_tol_cap_abs > 0 and risk > _tol_cap_abs
+                    and not _base_owned and not _detector_stop_owned)):
             return reject("DEGENERATE_GEOMETRY", (
                 f"هندسهٔ ابزار بی‌معنی است: استاپ {_sl_frac * 100:.1f}% از ورود دور است "
                 f"در حالی که افق همین تایم‌فریم "

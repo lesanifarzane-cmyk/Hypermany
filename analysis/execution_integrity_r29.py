@@ -341,6 +341,52 @@ def apply_local_base_stop(candidate: Any, frame: Optional[pd.DataFrame],
         source_tf=source_tf or str(getattr(candidate, "trigger_timeframe", "") or ""),
         base=base,
     )
+
+    # Setup engines that explicitly own their invalidation geometry outrank this
+    # shared confirmation adapter.  The LocalBase remains useful audit evidence,
+    # but it is advisory: replacing a PIN corridor / TLBREAK pattern stop here
+    # makes the chart, corridor packet and persisted SL describe different plans.
+    try:
+        from analysis.stop_ownership import owned_stop_contract
+        owner = owned_stop_contract(candidate)
+    except Exception:
+        owner = {"valid": False}
+    if owner.get("valid"):
+        preferred = float(owner["stop"])
+        current = float(getattr(candidate, "sl", 0) or 0)
+        candidate.sl = preferred
+        advisory = dict(result)
+        advisory["would_replace_stop"] = (float(result.get("stop"))
+                                            if result.get("valid") else None)
+        advisory["current_stop"] = current
+        advisory["owned_stop"] = preferred
+        md["local_base_advisory"] = advisory
+        # A legacy 6b10b19 overwrite may already be present on an unfrozen row.
+        # Keep it as history, but remove it from canonical authority so a later
+        # policy pass cannot restore the generic stop over the detector value.
+        legacy_local = md.pop("local_base_stop", None)
+        if isinstance(legacy_local, dict):
+            md["superseded_local_base_stop"] = legacy_local
+        md.pop("local_base", None)
+        md.pop("local_base_stop_error", None)
+        md["stop_owner_preserved"] = True
+        md["stop_owner_preserved_against"] = "LATEST_LOCAL_BASE"
+        md["stop_policy"] = str(owner.get("policy") or "DETECTOR_OWNED")
+        md["stop_source"] = str(owner.get("owner") or "DETECTOR")
+        candidate.metadata = md
+        return {
+            "valid": True,
+            "preserved": True,
+            "reason": "STOP_OWNER_PRESERVED",
+            "owner": str(owner.get("owner") or ""),
+            "policy": str(owner.get("policy") or ""),
+            "stop": preferred,
+            "previous_stop": current,
+            "local_base_valid": bool(result.get("valid")),
+            "proposed_local_base_stop": (float(result.get("stop"))
+                                           if result.get("valid") else None),
+        }
+
     md["local_base"] = {key: value for key, value in result.items()
                         if key not in {"stop_source"}}
     if result.get("valid"):

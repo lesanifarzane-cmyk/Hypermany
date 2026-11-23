@@ -1554,7 +1554,12 @@ def sanity_reject(candidate) -> Optional[str]:
             isinstance(getattr(candidate, "metadata", None), dict)
             and ((candidate.metadata.get("local_base_stop") or {}).get("valid"))
         )
-        if (not _local_base_owned
+        try:
+            from analysis.stop_ownership import has_owned_stop as _has_owned_stop
+            _detector_stop_owned = bool(_has_owned_stop(candidate))
+        except Exception:
+            _detector_stop_owned = False
+        if (not _local_base_owned and not _detector_stop_owned
                 and abs(entry - sl) / entry * 100.0 > _stop_ceiling14 * 1.02):
             return "STOP_HORIZON"
         # 2% tolerance: rounding in the ladder must not kill a legitimate path.
@@ -1623,10 +1628,19 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
     # ── the single net every lane must pass (see sanity_reject above).
     kept: List[SignalCandidate] = []
     for cand in candidates:
+        # A setup-specific detector may own the stop it just built (PIN extreme
+        # / corridor, TLBREAK pattern anchor, TECHCLASSIC or ALBROX engine).
+        # Capture that value before the shared LocalBase adapter gets a chance
+        # to propose an alternative. Unowned legacy setup families are no-ops.
+        try:
+            from analysis.stop_ownership import claim_setup_stop as _claim_stop
+            _claim_stop(cand)
+        except Exception:
+            pass
         # ── 2026-11-21 canonical stop law: before any legacy clamp or sanity
-        # check, anchor the mutable plan strictly behind the newest causal local
-        # base on its trigger frame.  Percentage ceilings may not move a stop
-        # inside real structure; monetary exposure belongs to position sizing.
+        # check, anchor unowned mutable plans behind the newest causal local
+        # base on its trigger frame.  For detector-owned plans this computes an
+        # advisory packet only; ownership keeps the setup's own invalidation.
         try:
             from analysis.execution_integrity_r29 import apply_local_base_stop as _lb_stop
             _tf_lb = str(getattr(cand, "trigger_timeframe", "") or "15m").lower()
@@ -1680,7 +1694,12 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
             _md_f = getattr(cand, "metadata", None)
             _has_local_base = bool(isinstance(_md_f, dict)
                                    and (_md_f.get("local_base_stop") or {}).get("valid"))
-            if not _has_local_base:
+            try:
+                from analysis.stop_ownership import has_owned_stop as _has_owned_stop_f
+                _has_detector_stop = bool(_has_owned_stop_f(cand))
+            except Exception:
+                _has_detector_stop = False
+            if not _has_local_base and not _has_detector_stop:
                 _new_sl, _was_clamped = _clamp_f(
                     getattr(cand, "planned_entry", 0) or 0,
                     getattr(cand, "direction", ""), getattr(cand, "sl", 0) or 0,
