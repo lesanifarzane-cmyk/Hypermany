@@ -119,10 +119,14 @@ def main() -> int:
     manifest = json.loads(
         Path(__file__).with_name("env_mon_setup.manifest.json").read_text(encoding="utf-8"))
     expected_names = set(manifest.get("keys") or [])
-    if len(expected_names) != 84 or set(before) != expected_names:
+    actual_names = set(before)
+    if len(expected_names) != 84 or actual_names != expected_names:
+        missing = ",".join(sorted(expected_names - actual_names)) or "-"
+        extra = ",".join(sorted(actual_names - expected_names)) or "-"
         raise SystemExit(
             "refusing cadence update: production variable names no longer match "
-            "the exact 84-key manifest")
+            f"the exact 84-key manifest; actual_count={len(actual_names)}; "
+            f"missing={missing}; extra={extra}")
     for key in UPDATES:
         if before.get(key) not in _ALLOWED_PRIOR:
             raise SystemExit(
