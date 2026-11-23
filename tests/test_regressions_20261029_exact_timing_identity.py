@@ -218,7 +218,7 @@ def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_pol
         candidate, stage="confirmation").allowed is True
 
 
-def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypatch):
+def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(monkeypatch):
     import dataclasses
 
     import analysis.setups_experimental as setups
@@ -230,22 +230,26 @@ def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypat
     cases = {
         "K119619": ("ETCUSDT", "15m", "DAYTRADE", "K119619_ETCUSDT_15m.csv",
                     "4h", "pin_ETCUSDT_4h_context_to_20261028_0400.csv",
-                    "DEMAND", "DEMAND"),
+                    "DEMAND", "DEMAND", None),
         "K130700": ("SOLUSDT", "30m", "SWING", "K130700_SOLUSDT_30m.csv",
                     "1d", "pin_SOLUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "DEMAND"),
+                    "FVG", "DEMAND", None),
         "K240648": ("ENAUSDT", "2h", "SWING", "pin_ENAUSDT_2h_to_20261028_0800.csv",
                     "1d", "pin_ENAUSDT_1d_context_to_20261027_0000.csv",
-                    "SUPPLY", "SUPPLY"),
+                    "SUPPLY", "SUPPLY", None),
         "K648295": ("VVVUSDT", "30m", "SWING", "K648295_VVVUSDT_30m.csv",
                     "1d", "pin_VVVUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "DEMAND"),
+                    "FVG", "DEMAND", None),
         "K719698": ("LINKUSDT", "4h", "SWING", "K719698_LINKUSDT_4h.csv",
                     "1d", "pin_LINKUSDT_1d_context_to_20261027_0000.csv",
-                    "FLIP", "SUPPLY"),
+                    "FLIP", "SUPPLY", None),
+        # This frozen SHORT pin has a real native HIGH trendline: three
+        # detector contacts and a 0.139877-ATR wick interaction. The old
+        # two-edge-only association discarded it even though no second rail is
+        # needed or allowed for a one-line trend.
         "K857666": ("ETCUSDT", "2h", "SWING", "pin_ETCUSDT_2h_to_20261028_1000.csv",
                     "1d", "pin_ETCUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "SUPPLY"),
+                    "FVG", "SUPPLY", "TRENDLINE"),
     }
     replay_settings = dataclasses.replace(get_settings(), full_scan_minutes=10**9)
     holder = {"frames": {}}
@@ -259,7 +263,7 @@ def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypat
     monkeypatch.setattr(fetcher, "get_klines", local_klines)
 
     for code, (symbol, tf, style, trigger_name, context_tf, context_name,
-               zone_kind, zone_bias) in cases.items():
+               zone_kind, zone_bias, expected_pattern) in cases.items():
         trigger = pd.read_csv(pin / trigger_name, parse_dates=["timestamp"])
         context = pd.read_csv(pin / context_name, parse_dates=["timestamp"])
         holder["trigger"] = trigger
@@ -272,10 +276,23 @@ def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypat
         assert md["pinval_render_contract"] == "SETUP_OWNED_NATIVE_V2"
         assert md["pin_render_contract_locked"] is True
         assert md["pin_setup_owned_zones"] is True
-        assert md["render_patterns"] == []
+        if expected_pattern is None:
+            assert md["render_patterns"] == [], code
+            assert md["render_line_watch"] == [], code
+            assert md["pattern_type"] == "ZONE_REACTION", code
+        else:
+            assert len(md["render_patterns"]) == 1, code
+            pattern = md["owned_pattern"]
+            assert pattern["type"] == expected_pattern
+            assert pattern["geometry_owner"] == "PINVAL_DETECTOR"
+            assert pattern["pin_association_kind"] == "SINGLE_VALIDATED_TRENDLINE"
+            assert pattern["pin_association_side"] == "HIGH"
+            assert pattern["pin_association_touch_atr"] == pytest.approx(0.139877)
+            assert len(pattern["lines"]) == 1  # never synthesize the opposite rail
+            line = pattern["lines"][0]
+            assert max(int(line.get("touch_count") or 0),
+                       len(line.get("touch_evidence") or [])) >= 3
         assert md["render_htf_pattern"] is None
-        assert md["render_line_watch"] == []
-        assert md["pattern_type"] == "ZONE_REACTION"
         assert len(md["render_zones"]) == 1
         assert md["render_zones"][0] == md["pin_authorizing_zone"] | {
             "setup_owned": True, "pin_authorizing": True,

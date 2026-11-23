@@ -5,7 +5,8 @@ These regressions lock the user's rules:
 * geometry, not trade/entry direction, owns the slug;
 * one detached principal geometry owns one alert for its whole lifecycle;
 * an explicit pivot lineage is never absorbed/quieted by a nearby old lineage;
-* PINWALL can associate one strong native pattern that the pin actually touches;
+* PINWALL can associate one strong native pattern—or one real 3-contact
+  direction-consistent trendline—that the pin actually touches;
 * TLBREAK presentation may prefer a complete stronger shape without changing
   its trade detector; standard wicks remain exact anchors;
 * bearish Spot alerts are first-close events and render a downward target.

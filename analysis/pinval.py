@@ -306,10 +306,11 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                           patterns=None):
     """Attach one strong native-TF shape only when the pin touches its boundary.
 
-    This is association, not a generic decoration scan: both calibrated edges
-    must exist, the shape must be live/valid, and the relevant pin wick must be
-    within the calibrated 0.75 ATR edge band while the candle overlaps the
-    bounded pattern. Geometry is never refit or weakened.
+    This is association, not a generic decoration scan. A named pattern needs
+    both calibrated 3-contact rails; a native one-rail TRENDLINE needs three
+    contacts on the direction-consistent wick side. The relevant pin wick must
+    reach the calibrated 0.75 ATR edge band. Geometry is never refit, completed,
+    or weakened for appearance.
     """
     try:
         import copy
@@ -331,17 +332,16 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
             # when the pin wick itself proves the boundary interaction.
             if not isinstance(raw, dict) or raw.get("law_valid") is False:
                 continue
-            if canonical_pattern_slug(raw.get("law_slug") or raw.get("type")) is None:
+            raw_slug = str(raw.get("law_slug") or raw.get("type") or "").upper()
+            is_trendline = raw_slug == "TRENDLINE"
+            if canonical_pattern_slug(raw_slug) is None and not is_trendline:
                 continue
             lines = [line for line in (raw.get("lines") or []) if isinstance(line, dict)]
-            if len(lines) < 2 or any(len(line.get("points") or []) < 2 for line in lines[:2]):
-                continue
+
             # Optional PIN geometry must be genuinely strong, not merely a
             # complete-looking 2+2 stub minted around the signal candle.  The
             # detector's defining pair stays in ``points``; additional valid
-            # contacts live in ``touch_evidence``/``touch_count``.  Both rails
-            # need at least three detector-owned contacts or PIN fails closed
-            # to its authorising zone only.
+            # contacts live in ``touch_evidence``/``touch_count``.
             def _touches(line):
                 try:
                     return max(int(line.get("touch_count") or 0),
@@ -349,6 +349,46 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                                len(line.get("points") or []))
                 except Exception:
                     return 0
+
+            if is_trendline:
+                # A real one-rail trendline is valid PINWALL structure too. It
+                # was previously discarded solely because this association
+                # path demanded a two-edge named pattern, even when the native
+                # fitter supplied 3+ contacts on the exact wick-facing side.
+                # Keep only the direction-consistent boundary: support/LOW for
+                # LONG, resistance/HIGH for SHORT. Never complete a second rail
+                # and never accept a weak two-pivot chart stub.
+                wanted_side = "LOW" if str(direction).upper() == "LONG" else "HIGH"
+                eligible = [line for line in lines
+                            if str(line.get("side") or "").upper() == wanted_side
+                            and len(line.get("points") or []) >= 2
+                            and _touches(line) >= 3]
+                if not eligible:
+                    continue
+                line = max(eligible, key=_touches)
+                value = float(line_y(line, idx))
+                touch = abs(anchor - value)
+                if touch > PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v:
+                    continue
+                # The calibrated tolerance describes the thickness of the
+                # market edge. The actual candle must still reach that band;
+                # a remote extrapolation on the same tape is not association.
+                if float(pin_high) < value - PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v \
+                        or float(pin_low) > value + PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v:
+                    continue
+                candidate = copy.deepcopy(raw)
+                candidate["lines"] = [copy.deepcopy(line)]
+                candidate["type"] = "TRENDLINE"
+                candidate["law_slug"] = "TRENDLINE"
+                relevant.append((pattern_strength(candidate) - 250.0 * touch / atr_v,
+                                 candidate, "SINGLE_VALIDATED_TRENDLINE",
+                                 wanted_side, touch / atr_v))
+                continue
+
+            if len(lines) < 2 or any(len(line.get("points") or []) < 2 for line in lines[:2]):
+                continue
+            # Named patterns remain stricter: both detector-owned rails need at
+            # least three contacts. A 2+2 pair is not promoted for appearance.
             if min(_touches(lines[0]), _touches(lines[1])) < 3:
                 continue
             vals = [float(line_y(line, idx)) for line in lines[:2]]
@@ -361,13 +401,21 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
             if float(pin_high) < lo_edge - PIN_PATTERN_OVERLAP_TOLERANCE_ATR * atr_v \
                     or float(pin_low) > hi_edge + PIN_PATTERN_OVERLAP_TOLERANCE_ATR * atr_v:
                 continue
-            relevant.append((pattern_strength(raw) - 250.0 * touch / atr_v, raw))
+            relevant.append((pattern_strength(raw) - 250.0 * touch / atr_v,
+                             raw, "TWO_EDGE_PATTERN", "", touch / atr_v))
         if not relevant:
             return None
-        selected = copy.deepcopy(max(relevant, key=lambda pair: pair[0])[1])
+        _score, raw_selected, association_kind, association_side, touch_atr = max(
+            relevant, key=lambda item: item[0])
+        selected = copy.deepcopy(raw_selected)
         selected["geometry_owner"] = "PINVAL_NATIVE_ASSOCIATION"
+        selected["pinval_owned"] = True
         selected["pin_association"] = True
         selected["pin_association_state"] = "BOUNDARY_TOUCH"
+        selected["pin_association_kind"] = association_kind
+        if association_side:
+            selected["pin_association_side"] = association_side
+        selected["pin_association_touch_atr"] = round(float(touch_atr), 6)
         selected["near_break_at_association"] = bool(selected.get("near_break"))
         selected["pin_index"] = idx
         return selected
