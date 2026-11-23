@@ -292,6 +292,36 @@ _QUIET_RUN = 0
 _STRUCTURAL_QUALITY_LANES = frozenset()
 
 
+# Primary (mutually exclusive) discovery exits. Auxiliary diagnostics such as
+# ``add_failed`` and ``chain_slot`` accompany ``dup``/``absorbed`` and are not
+# included, otherwise reconciliation would double-count candidates.
+_FUNNEL_TERMINAL_KEYS = (
+    "low_score", "dead_gate", "suppressed_pre_tp1", "dup",
+    "ready_new", "absorbed", "license_cap", "same_zone_quiet",
+    "sep2pct", "budget_deferred", "educate_failed", "open_zone_dup",
+    "control_gated", "stale_at_publication", "freshness_error",
+    "score10_private_hold", "score10_hold_refreshed",
+    "score10_hold_error", "reservation_failed", "funnel_exception",
+    "tier_deferred", "bias_only_skip", "weekly_deferred",
+    "session_deferred", "weekly_pace_deferred",
+)
+
+
+def _funnel_terminal_count(setup_tally: dict) -> int:
+    return sum(int((setup_tally or {}).get(key, 0) or 0)
+               for key in _FUNNEL_TERMINAL_KEYS)
+
+
+def _reconcile_funnel_tally(tally: dict) -> dict:
+    """Persist whether every detector candidate has an accountable exit."""
+    for setup_tally in (tally or {}).values():
+        accounted = _funnel_terminal_count(setup_tally)
+        setup_tally["accounted"] = accounted
+        setup_tally["unaccounted"] = max(
+            0, int(setup_tally.get("seen", 0) or 0) - accounted)
+    return tally
+
+
 # ── Round-15 cost guard (Viva 09-21: «ببین استفاده الکی نداشته باشیم»).
 # A symbol whose four detection timeframes produced no new CLOSED candle cannot
 # yield a new detection — re-analysing it every 5 minutes was pure waste. The
@@ -457,6 +487,12 @@ def run_discovery_scan() -> Dict[str, int]:
             "absorbed": 0, "license_cap": 0, "same_zone_quiet": 0, "sep2pct": 0,
             "budget_deferred": 0, "add_failed": 0, "educate_failed": 0, "chain_slot": 0,
             "open_zone_dup": 0,
+            # Branches below used to have only global counters (or none), so a
+            # setup could read seen>0 / ready_new=0 with no accountable exit.
+            "control_gated": 0, "freshness_error": 0,
+            "score10_private_hold": 0, "score10_hold_refreshed": 0,
+            "score10_hold_error": 0, "reservation_failed": 0,
+            "funnel_exception": 0,
         })
     # ── R99q28 SESSION GATE (his 10-19 «بقیه اوقات بین سشن ها کلا اسکن قطع
     # بشه .. از ۱۵ دقیقه قبل از هر سشن اسکن پیدا کردن موقعیت رو اعمال بکنه»):
@@ -481,6 +517,8 @@ def run_discovery_scan() -> Dict[str, int]:
     for index, symbol in enumerate(symbols, start=1):
         if _SHUTDOWN:
             break
+        _candidate_in_funnel = None
+        _candidate_terminal_before = 0
         try:
             # r48 (Viva 09-27): the futures discovery bundle carries the two
             # NEW trigger frames (30m, 2h) — derived locally, zero extra calls.
@@ -530,7 +568,9 @@ def run_discovery_scan() -> Dict[str, int]:
                     print(f"TECHCLASSIC prebreak skipped {symbol}: {exc}")
             stats["detected"] += len(candidates)
             for candidate in candidates:
+                _candidate_in_funnel = candidate
                 _t(candidate)["seen"] += 1
+                _candidate_terminal_before = _funnel_terminal_count(_t(candidate))
                 # r30 anti-flood: this exact scenario was cancelled/expired
                 # recently — do NOT resurrect it as a «new» chain (the LTC
                 # invalidate→re-find→invalidate loop flooded 113 msgs/20min).
@@ -547,6 +587,8 @@ def run_discovery_scan() -> Dict[str, int]:
                     from webapp_viva import publish_allowed
                     if not publish_allowed(candidate):
                         stats["gated"] = stats.get("gated", 0) + 1
+                        _t(candidate)["control_gated"] = \
+                            _t(candidate).get("control_gated", 0) + 1
                         continue
                 except Exception:
                     pass
@@ -570,6 +612,8 @@ def run_discovery_scan() -> Dict[str, int]:
                         continue
                 except Exception as _pub_exc:
                     stats["freshness_error"] = stats.get("freshness_error", 0) + 1
+                    _t(candidate)["freshness_error"] = \
+                        _t(candidate).get("freshness_error", 0) + 1
                     print(f"PUBLICATION_FRESHNESS_ERROR | "
                           f"{getattr(candidate, 'signal_id', '?')} | {_pub_exc}")
                     continue
@@ -810,7 +854,11 @@ def run_discovery_scan() -> Dict[str, int]:
                         absorb_update_into_chain(previous, candidate)
                         stats["score10_hold_refreshed"] = int(
                             stats.get("score10_hold_refreshed", 0)) + 1
+                        _t(candidate)["score10_hold_refreshed"] = \
+                            _t(candidate).get("score10_hold_refreshed", 0) + 1
                     except Exception as _hold_absorb_exc:
+                        _t(candidate)["score10_hold_error"] = \
+                            _t(candidate).get("score10_hold_error", 0) + 1
                         print(f"SCORE10_HOLD_REFRESH_ERROR | "
                               f"{candidate.signal_id} | {_hold_absorb_exc}")
                     continue
@@ -829,6 +877,8 @@ def run_discovery_scan() -> Dict[str, int]:
                         if add_candidate(candidate):
                             stats["score10_private_hold"] = int(
                                 stats.get("score10_private_hold", 0)) + 1
+                            _t(candidate)["score10_private_hold"] = \
+                                _t(candidate).get("score10_private_hold", 0) + 1
                             print(f"SCORE10_WINDOW_HOLD | {candidate.setup_code} | "
                                   f"{candidate.symbol} | score={candidate.score} | "
                                   f"{candidate.signal_id}")
@@ -836,6 +886,8 @@ def run_discovery_scan() -> Dict[str, int]:
                             _t(candidate)["dup"] += 1
                     except Exception as _hold_store_exc:
                         stats["errors"] += 1
+                        _t(candidate)["score10_hold_error"] = \
+                            _t(candidate).get("score10_hold_error", 0) + 1
                         print(f"SCORE10_HOLD_STORE_ERROR | "
                               f"{candidate.signal_id} | {_hold_store_exc}")
                     continue
@@ -938,6 +990,8 @@ def run_discovery_scan() -> Dict[str, int]:
                     reserve_public_code(candidate)
                 except Exception as exc:
                     stats["errors"] += 1
+                    _t(candidate)["reservation_failed"] = \
+                        _t(candidate).get("reservation_failed", 0) + 1
                     print(f"Public-code reservation failed {candidate.signal_id}: {exc}")
                     continue  # fail closed; never publish an unreserved code
                 for prior in supersede_alert_lineage(candidate):
@@ -1008,6 +1062,18 @@ def run_discovery_scan() -> Dict[str, int]:
                 print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
         except Exception as exc:
             stats["errors"] += 1
+            if _candidate_in_funnel is not None:
+                try:
+                    _failed_tally = _t(_candidate_in_funnel)
+                    # Do not double-count a candidate that already reached a
+                    # terminal branch and was followed by an unrelated symbol-
+                    # level failure (for example, the progress logger).
+                    if _funnel_terminal_count(_failed_tally) \
+                            <= _candidate_terminal_before:
+                        _failed_tally["funnel_exception"] = \
+                            _failed_tally.get("funnel_exception", 0) + 1
+                except Exception:
+                    pass
             print(f"Discovery error {symbol}: {exc}")
     # ── R99q15 DEFERRED-EDUCATION RETRY (see the deferral above): every chain
     # the cycle budget could not post gets ONE more chance with the freed
@@ -1066,6 +1132,10 @@ def run_discovery_scan() -> Dict[str, int]:
                                          "cap": int(_tier99s.setup_cap(_k))})
         except Exception:
             _slots99, _lic99 = {}, {}
+        # Every ``seen`` candidate must finish in exactly one primary funnel
+        # outcome. A non-zero remainder is itself persisted, so the next silent
+        # setup can be located without production-log archaeology.
+        _reconcile_funnel_tally(tally)
         _summary = {
             "when": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "streams": _streams,

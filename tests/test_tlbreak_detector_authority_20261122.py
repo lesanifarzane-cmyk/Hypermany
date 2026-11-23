@@ -190,3 +190,21 @@ def test_one_sided_detector_edge_is_drawable_and_confirmation_publishable():
         break_age_bars=0, candidate=candidate,
     )
     assert verdict["decision"] == "CONFIRM"
+
+
+def test_discovery_tally_exposes_the_five_post_detection_exits():
+    """Production read seen=7 / low_score=2 / ready_new=0 while five rows had
+    no recorded branch. Reconciliation must keep that gap visible, then close
+    it once a newly instrumented branch accounts for the same five rows."""
+    from main import _reconcile_funnel_tally
+
+    tally = {"TLBREAK": {"seen": 7, "low_score": 2, "ready_new": 0}}
+    _reconcile_funnel_tally(tally)
+    assert tally["TLBREAK"]["accounted"] == 2
+    assert tally["TLBREAK"]["unaccounted"] == 5
+
+    tally["TLBREAK"]["freshness_error"] = 3
+    tally["TLBREAK"]["score10_private_hold"] = 2
+    _reconcile_funnel_tally(tally)
+    assert tally["TLBREAK"]["accounted"] == 7
+    assert tally["TLBREAK"]["unaccounted"] == 0
