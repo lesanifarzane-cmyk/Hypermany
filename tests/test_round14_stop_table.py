@@ -9,6 +9,9 @@ His words, verbatim:
 * «و لطفا ارتباطی بین تی پی و استاپ نذار»
 * «در روزانه شاید باید تا ۱۵ درصد رو هم در نظر بگیریم … اینم انجام بده تا فردا
   ببینیم چی بهتره که تغییر بکنه»
+
+The table remains the fallback safety contract for unowned legacy plans.
+SETUP_OWNED_V1 detector geometry is intentionally exempt from this clamp.
 """
 
 import io
@@ -88,14 +91,33 @@ def test_the_structural_buffer_itself_is_inside_the_new_ceiling():
         assert structural_buffer(100.0) < 100.0 * stop_ceiling_pct(tf) / 100.0 / 2.0
 
 
-def test_every_lane_clamps_with_its_own_timeframe():
-    """A single 1.25% ceiling for a daily chart was the round-12 stop bug; each
-    lane now hands its trigger TF to the clamp."""
-    for path in ("analysis/setups_v7.py", "analysis/pattern_engine.py",
-                 "analysis/quality_engine.py", "analysis/setups_experimental.py"):
-        src = io.open(path, encoding="utf-8").read()
-        assert "clamp_stop_price" in src, path
-        assert "trigger_timeframe" in src or "trigger_tf" in src
+@pytest.mark.parametrize("tf,ceiling", [
+    ("15m", 2.00), ("1h", 2.75), ("4h", 4.50), ("1d", 8.00),
+])
+def test_unowned_safety_uses_its_timeframe_but_owned_stop_keeps_structure(
+        tf, ceiling):
+    from analysis.trade_management import canonical_stop_price
+
+    generic, changed, cap, regime = canonical_stop_price(
+        100.0, "LONG", 85.0, tf, {})
+    assert changed is True
+    assert generic == pytest.approx(100.0 - ceiling)
+    assert cap == pytest.approx(ceiling)
+    assert regime == "FUTURES_TF"
+
+    metadata = {
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": 85.0,
+        "detector_stop_entry": 100.0,
+    }
+    owned, changed, cap, regime = canonical_stop_price(
+        100.0, "LONG", 85.0, tf, metadata)
+    assert owned == pytest.approx(85.0)
+    assert changed is False
+    assert cap == 0.0
+    assert regime == "PIN_EXTREME_SWING"
 
 
 # ── 3. daily TP room up to 15% (his ZEC observation) ───────────────────────

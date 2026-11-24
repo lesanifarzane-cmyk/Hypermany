@@ -307,22 +307,32 @@ def test_confirmation_plan_repairs_empty_snapshot_ladder():
     assert cand.metadata["target_ladder"]["targets"] == snap["targets"]
 
 
-def test_final_stop_guard_is_non_mutating_and_respects_corridor():
+def test_final_stop_guard_is_non_mutating_and_respects_detector_ownership():
     from bot.messages_v7 import _final_stop_guard
 
     cand = _candidate(tf="30m", sl=90.0)
     out = _final_stop_guard(cand)
     assert cand.sl == 90.0
     assert out.sl == pytest.approx(97.75)
-    corridor = _candidate("REL-CORRIDOR", tf="30m", sl=95.0,
-                          metadata={"stop_corridor": {"floor": 3.5, "cap": 5.0}})
-    corridor_out = _final_stop_guard(corridor)
-    assert corridor_out.sl == 95.0 and corridor.sl == 95.0
+    owned = _candidate("REL-OWNED", tf="30m", sl=95.0, metadata={
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": 95.0,
+        "detector_stop_entry": 100.0,
+    })
+    owned_out = _final_stop_guard(owned)
+    assert owned_out.sl == 95.0 and owned.sl == 95.0
 
     # Exact production defect: caption-only rendering must not slide this
-    # frozen SKHYNIX stop from 812.05196 to 813.45595.
-    sk = _candidate("SKHYNIX-STOP", tf="15m", sl=812.05196,
-                    metadata={"stop_corridor": {"floor": 2.0, "cap": 5.0}})
+    # frozen SKHYNIX detector stop from 812.05196 to 813.45595.
+    sk = _candidate("SKHYNIX-STOP", tf="15m", sl=812.05196, metadata={
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": 812.05196,
+        "detector_stop_entry": 830.0570918367347,
+    })
     sk.planned_entry = 830.0570918367347
     sk_out = _final_stop_guard(sk)
     assert sk.sl == pytest.approx(812.05196)

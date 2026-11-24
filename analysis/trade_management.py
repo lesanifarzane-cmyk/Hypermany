@@ -246,10 +246,11 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
                          market: str = "") -> tuple:
     """Single initial-stop policy used by engines, snapshots and publishers.
 
-    Returns ``(stop, changed, cap_pct, regime)``. Latest LocalBase and the PIN
-    corridor are structural regimes and are never cut by legacy percentage
-    ceilings. Spot keeps its 10% compatibility ceiling only when no LocalBase
-    packet exists; other legacy futures plans use :func:`clamp_stop_price`.
+    Returns ``(stop, changed, cap_pct, regime)``. Explicit detector ownership
+    and Latest LocalBase are structural regimes and are never cut by legacy
+    percentage ceilings. Spot keeps its 10% compatibility ceiling only when no
+    owned structural packet exists; unowned legacy plans use
+    :func:`clamp_stop_price`.
     """
     md = metadata if isinstance(metadata, dict) else {}
     market_name = str(md.get("market") or market or "").upper()
@@ -272,8 +273,19 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
             return (owned_stop,
                     abs(owned_stop - float(stop or 0.0)) > 1e-12,
                     0.0, str(_owned.get("policy") or "DETECTOR_OWNED"))
+        if md.get("stop_owner_locked") and md.get("stop_owner"):
+            # Never turn a malformed detector contract into permission for a
+            # percentage/LocalBase rewrite. Preserve it for the owning funnel
+            # or confirmation gate to reject explicitly.
+            md["stop_contract_error"] = str(
+                _owned.get("reason") or "OWNED_STOP_CONTRACT_INVALID")
+            return float(stop or 0.0), False, 0.0, "OWNED_STOP_INVALID"
     except Exception:
-        pass
+        if md.get("stop_owner_locked") and md.get("stop_owner"):
+            # Ownership resolution itself must also fail closed. An import or
+            # parser fault is not permission to manufacture a generic stop.
+            md["stop_contract_error"] = "STOP_OWNER_CHECK_FAILED"
+            return float(stop or 0.0), False, 0.0, "OWNED_STOP_INVALID"
     # Latest LocalBase is the canonical invalidation.  A legacy percentage cap
     # would pull a wide stop *inside* the structure and turn normal noise into
     # a false invalidation; preserve the base and size the position instead.
@@ -296,8 +308,6 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
                     float(cap), "LATEST_LOCAL_BASE"
         except Exception:
             pass
-    if md.get("stop_corridor"):
-        return float(stop or 0.0), False, 0.0, "PIN_CORRIDOR"
     if market_name == "SPOT":
         # Runtime import avoids coupling the futures primitive to spot startup.
         try:
@@ -339,6 +349,14 @@ def apply_initial_stop_policy(candidate):
                 md.pop("stop_clamped_fa", None)
                 md.pop("stop_clamp_note", None)
                 md["stop_restored_from_local_base"] = True
+            elif cap <= 0 or regime not in {"FUTURES_TF", "SPOT"}:
+                # Recovery of a detector-owned value is not a percentage clamp.
+                # Labelling it "0.00%" made the message/chart claim the exact
+                # opposite of what happened.
+                md.pop("stop_clamped", None)
+                md.pop("stop_clamped_fa", None)
+                md.pop("stop_clamp_note", None)
+                md["stop_restored_from_detector"] = True
             else:
                 md["stop_clamped"] = f"{cap:.2f}%"
                 md["stop_clamped_fa"] = (

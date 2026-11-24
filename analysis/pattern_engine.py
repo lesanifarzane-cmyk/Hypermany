@@ -1139,15 +1139,21 @@ def pivot_pattern_events(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
             if abs(live - neck) > 0.60 * height:
                 continue
             target = neck - height if short else neck + height
+            # Keep the raw named-pattern invalidation separate from the legacy
+            # ATR-buffered display hint. The candidate builder applies the one
+            # canonical price/tick buffer to this actual handle/shoulder/top.
             buf = 0.15 * atr_p
             if kind == "CUP_HANDLE":
-                hl = float(pdf["low"].iloc[last_i:].min())
-                stop_hint = hl - buf
+                stop_anchor_hint = float(pdf["low"].iloc[last_i:].min())
+                stop_anchor_kind = "CUP_HANDLE_HANDLE_LOW"
             elif kind in ("HEAD_SHOULDERS", "INV_HEAD_SHOULDERS"):
-                rs = float(piv[-1]["price"])                # right shoulder
-                stop_hint = rs + buf if short else rs - buf
+                stop_anchor_hint = float(piv[-1]["price"])   # right shoulder
+                stop_anchor_kind = "HEAD_SHOULDERS_RIGHT_SHOULDER"
             else:
-                stop_hint = (max(extremes) + buf) if short else (min(extremes) - buf)
+                stop_anchor_hint = (max(extremes) if short else min(extremes))
+                stop_anchor_kind = "NAMED_PATTERN_OUTER_PIVOT"
+            stop_hint = (stop_anchor_hint + buf if short
+                         else stop_anchor_hint - buf)
             if kind == "CUP_HANDLE":
                 # the rim IS the neckline (left lip → right lip)
                 neck_pts = [_pt(first_i, neck), _pt(last_i, neck)]
@@ -1198,6 +1204,8 @@ def pivot_pattern_events(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
                 "ref_ts": str(tdf["timestamp"].iloc[-1]) if "timestamp" in tdf.columns else "",
                 "base_box": [float(tdf["low"].tail(8).min()), float(tdf["high"].tail(8).max())],
                 "stop_hint": float(stop_hint),
+                "stop_anchor_hint": float(stop_anchor_hint),
+                "stop_anchor_hint_kind": stop_anchor_kind,
                 "pivot_pattern": {
                     "type": kind, "role": role, "neckline": neck, "height": height,
                     "pivots_ts": [_pt(p["index"], p["price"]) for p in piv],
@@ -1859,19 +1867,26 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     # Viva 09-20 round 11: «بدون atr … پشت آخرین سویینگ با بافر» → the buffer
     # is the standard price allowance, never an ATR multiple.
     from analysis.trade_management import (structural_buffer, clamp_path_to_band,
-                                           clamp_stop_price, target_distance_cap_pct)
+                                           target_distance_cap_pct)
     buffer = structural_buffer(live)
     stop = None
+    _native_stop_anchor = 0.0
+    _native_stop_anchor_kind = ""
     if opp is not None:
         cands = []
         for p in (opp.points or ()):
             pr = float(p["price"])
             if direction == "LONG" and pr < live - 0.1 * atr_p:
-                cands.append(pr)
+                cands.append((int(p.get("index", -1) or -1), pr))
             elif direction == "SHORT" and pr > live + 0.1 * atr_p:
-                cands.append(pr)
+                cands.append((int(p.get("index", -1) or -1), pr))
         if cands:
-            stop = (max(cands) if direction == "LONG" else min(cands)) + (-buffer if direction == "LONG" else buffer)
+            cands.sort(key=lambda item: item[0])
+            _native_stop_anchor = float(cands[-1][1])
+            _native_stop_anchor_kind = "NATIVE_OPPOSITE_RAIL_LAST_PIVOT"
+            buffer = structural_buffer(_native_stop_anchor)
+            stop = (_native_stop_anchor - buffer if direction == "LONG"
+                    else _native_stop_anchor + buffer)
     if is_break:
         entry = live
         # ── Viva 09-21 (round 12): the measured-move projection is NOT a live
@@ -1884,20 +1899,27 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                                                           trigger_tf, _measured_to)
         if final_target <= 0:
             return None
-        # ── his 09-21 ruling: a far structural swing never deletes the scenario;
-        # the stop is CUT at 1.25% of price (the VVV 1h case carried a 19%-away
-        # swing for two days because the old code refused to publish it at all).
-        # R63 P4: the pivot family's stop is its structural doctrine stop
-        # (right shoulder / the tops / the handle low) — Bulkowski, E&M.
+        # Named pivot families own their raw handle/shoulder/outer-pivot
+        # invalidation. Apply only the canonical price/tick buffer; the legacy
+        # ATR-buffered ``stop_hint`` is audit history and is not executable.
         try:
-            _sh63 = float(ev.get("stop_hint") or 0.0)
+            _sh63 = float(ev.get("stop_anchor_hint") or 0.0)
             if _sh63 > 0 and ((direction == "LONG" and _sh63 < entry)
                               or (direction == "SHORT" and _sh63 > entry)):
-                stop = _sh63
+                _native_stop_anchor = _sh63
+                _native_stop_anchor_kind = str(
+                    ev.get("stop_anchor_hint_kind") or "NAMED_PATTERN_PIVOT")
+                buffer = structural_buffer(_native_stop_anchor)
+                stop = (_native_stop_anchor - buffer if direction == "LONG"
+                        else _native_stop_anchor + buffer)
         except Exception:
             pass
         if stop is None:
-            stop = (line_now - buffer) if direction == "LONG" else (line_now + buffer)
+            _native_stop_anchor = float(line_now)
+            _native_stop_anchor_kind = "NATIVE_BROKEN_RAIL_RECROSS"
+            buffer = structural_buffer(_native_stop_anchor)
+            stop = (_native_stop_anchor - buffer if direction == "LONG"
+                    else _native_stop_anchor + buffer)
     else:
         entry = float(fade.get("entry") or live)
         _wall = float(fade.get("target") or 0.0)
@@ -1919,8 +1941,13 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         stop = float(fade.get("stop") or stop or 0.0)
         if stop <= 0:
             return None
-    stop, _stop_was_clamped = clamp_stop_price(entry, direction, stop,
-                                               str(trigger_tf or ""))
+        _native_stop_anchor = (stop + buffer if direction == "LONG"
+                               else stop - buffer)
+        _native_stop_anchor_kind = "NATIVE_FADE_EDGE_OR_REJECTION_WICK"
+    # Native pattern geometry owns invalidation. A timeframe percentage cap
+    # would move the stop inside the opposite rail / named pivot and falsify
+    # the setup; position sizing handles a wide structural stop instead.
+    _stop_was_clamped = False
     risk = (entry - stop) if direction == "LONG" else (stop - entry)
     reward = (final_target - entry) if direction == "LONG" else (entry - final_target)
     # Viva 09-20 round 11: no ATR limits and NO R:R gate on the stop/targets
@@ -1945,9 +1972,23 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
           f"برخوردِ دفع‌شده در ضلع؛ نرخ دفع تاریخی {int(float(ev['reactions']['reject_rate'])*100)}٪ (قانون آلفونسو).")),
         True, 2, level=line_now, timeframe=structure_tf)
     gate = f"{setup_code.lower()}_break_closed" if is_break else f"{setup_code.lower()}_rejection_confirmed"
-    candidate = _base_candidate(bundle, style, setup_code, direction, structure_tf,
-                               trigger_tf, context, poi, impulse,
-                               special, gate, True)
+    if _native_stop_anchor <= 0:
+        _native_stop_anchor = (float(stop) + float(buffer) if direction == "LONG"
+                               else float(stop) - float(buffer))
+    _native_stop_spec = {
+        "owner": f"{str(setup_code).upper()}_DETECTOR",
+        "policy": f"{str(setup_code).upper()}_PATTERN_ENGINE",
+        "anchor": float(_native_stop_anchor),
+        "anchor_kind": _native_stop_anchor_kind or "NATIVE_PATTERN_RAIL_PIVOT_OR_BASE",
+        "anchor_index": -1,
+        "anchor_tf": str(structure_tf).lower(),
+        "zone_far_edge": float(poi["bottom"] if direction == "LONG" else poi["top"]),
+        "setup_code": str(setup_code).upper(),
+    }
+    candidate = _base_candidate(
+        bundle, style, setup_code, direction, structure_tf,
+        trigger_tf, context, poi, impulse,
+        special, gate, True, stop_spec=_native_stop_spec)
     if candidate is None:
         return None
     # ── r60 bug-D: TC/ALBROX candidates now carry the same stable alert
@@ -1982,6 +2023,11 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
              "(تغییر کاراکتر تقویت است، نه خلاف‌روند)."),
             True, 1, level=line_now, timeframe=str(structure_tf)))
     candidate.sl = float(stop)
+    _final_stop_anchor = float(_native_stop_anchor)
+    _final_stop_anchor_kind = (_native_stop_anchor_kind
+                               or "NATIVE_PATTERN_RAIL_PIVOT_OR_BASE")
+    _final_stop_anchor_tf = str(structure_tf or trigger_tf).lower()
+    _final_stop_buffer = float(abs(float(stop) - _final_stop_anchor))
     # ── Viva 09-23 (his chart ruling, verbatim): «استاپ باید از کف بیس ۴
     # ساعته در بیاد … اگر استاپ و تی‌پی‌ها رو از نواحی تایم پایین‌تر از تایم
     # تریگر در بیاریم خیلی بهتر بشه» — the LTF base hosts the stop and the
@@ -1996,11 +2042,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         _ltf_df = get_klines(str(bundle.symbol), _ltf, 60, closed_only=False, use_cache=True)
         _lstop = ltf_structural_stop(entry, direction, _ltf_df)
         if _lstop > 0:
-            _lstop2, _clamp2 = clamp_stop_price(entry, direction, _lstop, str(trigger_tf or ""))
-            if abs(entry - _lstop2) > abs(entry - stop) * 0.8:   # materially behind
-                stop = float(_lstop2)
+            if abs(entry - _lstop) > abs(entry - stop) * 0.8:   # materially behind
+                stop = float(_lstop)
                 candidate.sl = stop
                 _ltf_note = f"LTF{_ltf}"
+                if direction == "LONG":
+                    _final_stop_anchor = float(
+                        _ltf_df["low"].astype(float).tail(12).min())
+                else:
+                    _final_stop_anchor = float(
+                        _ltf_df["high"].astype(float).tail(12).max())
+                _final_stop_anchor_kind = "LOWER_TF_PROTECTIVE_BASE"
+                _final_stop_anchor_tf = str(_ltf).lower()
+                _final_stop_buffer = abs(stop - _final_stop_anchor)
     except Exception as _exc:
         print(f"TECHCLASSIC LTF stop skipped {getattr(bundle, 'symbol', '?')}: {_exc}")
     tp2 = float(final_target)
@@ -2067,12 +2121,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                 _pedge60 = (float(_prot60[0].get("top", 0) or 0) + _buf60) if _prot60 else 0.0
                 _between = _prot60 and entry < _pedge60 < stop
             if _between:
-                _sl60 = clamp_stop_price(entry, direction, float(_pedge60),
-                                         str(trigger_tf or ""))[0]
+                _sl60 = float(_pedge60)
                 if 0.45 * _risk60 <= abs(entry - _sl60) <= 1.10 * _risk60:
                     stop = float(_sl60)
+                    _final_stop_anchor = float(
+                        _prot60[0].get("bottom" if direction == "LONG" else "top")
+                        or 0.0)
+                    _final_stop_anchor_kind = "PROTECTIVE_ZONE_FAR_EDGE"
+                    _final_stop_anchor_tf = str(
+                        _prot60[0].get("tf") or trigger_tf).lower()
+                    _final_stop_buffer = abs(stop - _final_stop_anchor)
     except Exception:
         pass
+    candidate.sl = float(stop)
     _path_full = abs(tp2 - entry)
     tp1 = entry + (tp2 - entry) / 5.0 if direction == "LONG" else entry - (entry - tp2) / 5.0
     try:
@@ -2226,9 +2287,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         _zt30 = float(candidate.entry_zone_top)
         _sl30 = float(candidate.sl or 0)
         if _sl30 > 0 and direction == "LONG" and _sl30 >= _zb30:
-            candidate.sl = round(_zb30 - buffer, 8)
+            _buf30 = float(structural_buffer(_zb30))
+            candidate.sl = round(_zb30 - _buf30, 8)
+            _final_stop_anchor = _zb30
+            _final_stop_anchor_kind = "ENTRY_ZONE_FAR_EDGE"
+            _final_stop_anchor_tf = str(trigger_tf).lower()
+            _final_stop_buffer = _buf30
         elif _sl30 > 0 and direction == "SHORT" and 0 < _sl30 <= _zt30:
-            candidate.sl = round(_zt30 + buffer, 8)
+            _buf30 = float(structural_buffer(_zt30))
+            candidate.sl = round(_zt30 + _buf30, 8)
+            _final_stop_anchor = _zt30
+            _final_stop_anchor_kind = "ENTRY_ZONE_FAR_EDGE"
+            _final_stop_anchor_tf = str(trigger_tf).lower()
+            _final_stop_buffer = _buf30
     except Exception:
         pass
     # ── r61.1 SANE-ZONE LAW (Viva 09-30: «ناحیه های بررسی و ابطال عقلانی و
@@ -2254,14 +2325,11 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                 return None
     except Exception:
         pass
-    # ── r63 RISK-LADDER STOP (his 10-01 amendment, law ①, verbatim: «استاپ
-    # اولیه پشتِ آخرین سوینگِ یک تایم‌فریم بالاتر از تایم‌فریم تریگر؛ نبود →
-    # دو TF بالاتر؛ نبود → ۳٫۵ تا ۵٪، سقف ۵٪») — replaces the structural stop
-    # for the break/structure lanes (newest law wins over the 09-23 LTF-base
-    # stop; the LTF law keeps hosting TP1). Pin/reject lanes are exempt
-    # (law ④ keeps them exactly behind the same-TF extreme + last swing).
-    # The r30 sane-zone guard is re-applied after the ladder so the stop
-    # never lands inside the entry zone. Fail-open everywhere.
+    # Optional higher-TF structural refinement: a real +1/+2-TF swing may move
+    # the native pattern stop farther behind structure. A percentage fallback
+    # is not setup geometry and is ignored; if no swing exists, the pattern's
+    # own rail/pivot/base stop remains authoritative. The zone guard is then
+    # re-applied so invalidation never lands inside the entry zone.
     try:
         # R64 (found by the TC probe): ``config`` exposes get_settings(), not
         # SETTINGS — the old import raised on EVERY build and the fail-open
@@ -2279,25 +2347,38 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                 if (_entry63 > 0 and _sl063 > 0) else 0.0
             _lad63 = _ls63(str(bundle.symbol), direction, _entry63,
                            str(trigger_tf or ""), _struct_pct63, _gk63)
-            if _lad63 and _lad63.get("stop") and _sl063 > 0:
+            if (_lad63 and str(_lad63.get("basis") or "").upper() == "SWING"
+                    and _lad63.get("stop") and _sl063 > 0):
                 _new63 = float(_lad63["stop"])
-                # r30 sane-zone guard: invalidation stays BEYOND the zone
+                _lad_anchor63 = float(_lad63.get("anchor") or 0.0)
+                _lad_buffer63 = float(_lad63.get("buffer") or 0.0)
+                _lad_kind63 = "HIGHER_TF_PROTECTIVE_SWING"
+                # r30 sane-zone guard: invalidation stays BEYOND the zone.
                 _zb63 = float(candidate.entry_zone_bottom)
                 _zt63 = float(candidate.entry_zone_top)
                 if direction == "LONG" and _new63 >= _zb63:
-                    _new63 = round(_zb63 - float(buffer), 8)
+                    _lad_anchor63 = _zb63
+                    _lad_buffer63 = float(structural_buffer(_zb63))
+                    _lad_kind63 = "ENTRY_ZONE_FAR_EDGE"
+                    _new63 = round(_zb63 - _lad_buffer63, 8)
                 elif direction == "SHORT" and 0 < _new63 <= _zt63:
-                    _new63 = round(_zt63 + float(buffer), 8)
+                    _lad_anchor63 = _zt63
+                    _lad_buffer63 = float(structural_buffer(_zt63))
+                    _lad_kind63 = "ENTRY_ZONE_FAR_EDGE"
+                    _new63 = round(_zt63 + _lad_buffer63, 8)
                 if ((direction == "LONG" and _new63 < _sl063)
-                        or (direction == "SHORT" and _new63 > _sl063)
-                        or _lad63.get("basis") == "PCT"):
-                    # take the ladder when it is materially behind the old
-                    # stop, or when it IS the approved pct fallback
-                    if abs(_entry63 - _new63) / max(_entry63, 1e-12) > 0.001:
-                        candidate.sl = _new63
-                candidate.metadata["stop_ladder"] = {
-                    "tf": _lad63.get("tf"), "hop": _lad63.get("hop"),
-                    "basis": _lad63.get("basis")}
+                        or (direction == "SHORT" and _new63 > _sl063)) \
+                        and abs(_entry63 - _new63) / max(_entry63, 1e-12) > 0.001:
+                    candidate.sl = _new63
+                    _final_stop_anchor = _lad_anchor63
+                    _final_stop_anchor_kind = _lad_kind63
+                    _final_stop_anchor_tf = str(_lad63.get("tf") or "").lower()
+                    _final_stop_buffer = _lad_buffer63
+                    candidate.metadata["stop_ladder"] = {
+                        "tf": _lad63.get("tf"), "hop": _lad63.get("hop"),
+                        "basis": _lad63.get("basis"),
+                        "anchor": _lad_anchor63, "buffer": _lad_buffer63,
+                    }
     except Exception as _lad63_exc:
         print(f"risk-ladder stop skipped {getattr(bundle, 'symbol', '?')}: {_lad63_exc}")
     # ── Viva 09-23 (round 20 ENTRY LAW): remember the MAJOR-pivot trendline
@@ -2313,6 +2394,41 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
             candidate.metadata["viva_major_break_line_tf"] = str(_maj_cands[0]["tf"])
     except Exception:
         pass
+
+    # Freeze the final detector-owned stop only after all native rail/pivot,
+    # LTF-base, protective-zone and optional real HTF-swing refinements.  No
+    # generic LocalBase or percentage cap may become authoritative downstream.
+    try:
+        _owner_code = str(setup_code or "TECHCLASSIC").upper()
+        _final_stop = float(candidate.sl or 0.0)
+        _final_risk = abs(float(entry) - _final_stop)
+        if _final_risk <= 0 or not (
+                (direction == "LONG" and 0 < _final_stop < entry)
+                or (direction == "SHORT" and _final_stop > entry)):
+            return None
+        _has_htf_swing = (
+            str(_final_stop_anchor_kind).upper()
+            == "HIGHER_TF_PROTECTIVE_SWING")
+        _policy = (f"{_owner_code}_HTF_SWING"
+                   if _has_htf_swing else f"{_owner_code}_PATTERN_ENGINE")
+        candidate.metadata.update({
+            "stop_owner": f"{_owner_code}_DETECTOR",
+            "stop_owner_policy": _policy,
+            "stop_owner_locked": True,
+            "detector_stop": _final_stop,
+            "detector_stop_entry": float(entry),
+            "stop_anchor": float(_final_stop_anchor),
+            "stop_anchor_kind": str(_final_stop_anchor_kind),
+            "stop_anchor_tf": str(_final_stop_anchor_tf).lower(),
+            "stop_buffer": float(_final_stop_buffer),
+            "stop_contract_version": "SETUP_OWNED_V1",
+        })
+        candidate.metadata.pop("stop_clamped", None)
+        candidate.metadata.pop("stop_clamp_note", None)
+        candidate.rr_tp1 = abs(float(candidate.tp1) - float(entry)) / _final_risk
+        candidate.rr_tp2 = abs(float(candidate.tp2) - float(entry)) / _final_risk
+    except Exception:
+        return None
     _attach_r63_geometry(candidate, ev, structure_tf)
     return candidate
 

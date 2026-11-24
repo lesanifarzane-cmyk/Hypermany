@@ -398,6 +398,144 @@ def _render_patterns(ev: Dict[str, Any], edge_ts: str = "") -> list:
     return [{"type": str(ev.get("pattern") or "PATTERN"), "lines": lns}]
 
 
+def _watch_stop_contract(ev: Dict[str, Any], frame=None) -> Optional[Dict[str, Any]]:
+    """Resolve a pre-break watch's stop from its owning setup evidence.
+
+    A WATCH is not yet an entry, but its chart and later one-close confirmation
+    must already agree on the premise that would be invalidated.  No shared
+    ``edge ± ATR`` stop is legal:
+
+    * PINVAL uses the pin wick;
+    * ALBROX uses the far edge of its own zone;
+    * TECHCLASSIC uses the opposite native pattern rail (then last swing);
+    * TLBREAK uses the latest protective swing behind its watched line.
+    """
+    try:
+        setup = str(ev.get("setup") or "").upper()
+        direction = str(ev.get("direction") or "").upper()
+        entry = float(ev.get("edge") or 0.0)
+        if setup not in PROVIDERS or direction not in {"LONG", "SHORT"} or entry <= 0:
+            return None
+        anchor = 0.0
+        anchor_kind = ""
+        anchor_index = -1
+        policy = ""
+
+        # Explicit provider authority, when supplied, wins.
+        try:
+            raw = float(ev.get("stop_anchor") or 0.0)
+        except Exception:
+            raw = 0.0
+        if raw > 0:
+            anchor = raw
+            anchor_kind = str(ev.get("stop_anchor_kind") or "PROVIDER_STOP_ANCHOR")
+            policy = str(ev.get("stop_policy") or f"{setup}_WATCH_PROVIDER_ANCHOR")
+
+        if anchor <= 0 and setup == "PINVAL":
+            raw = ev.get("pin_low") if direction == "LONG" else ev.get("pin_high")
+            try:
+                anchor = float(raw or 0.0)
+            except Exception:
+                anchor = 0.0
+            anchor_kind = "PIN_WICK_EXTREME"
+            policy = "PIN_WATCH_WICK_EXTREME"
+
+        if anchor <= 0 and setup == "ALBROX":
+            zones = [z for z in (ev.get("zones") or []) if isinstance(z, dict)]
+            if zones:
+                z = zones[0]
+                try:
+                    anchor = float(z.get("bottom") if direction == "LONG"
+                                   else z.get("top"))
+                except Exception:
+                    anchor = 0.0
+            anchor_kind = "ALBROX_ZONE_FAR_EDGE"
+            policy = "ALBROX_WATCH_ZONE_FAR_EDGE"
+
+        # Current projected opposite rail from the native pattern command.
+        if anchor <= 0 and setup == "TECHCLASSIC":
+            geo = ev.get("pattern_geo") if isinstance(ev.get("pattern_geo"), dict) else {}
+            opposite = geo.get("lower" if direction == "LONG" else "upper")
+            if isinstance(opposite, dict):
+                try:
+                    anchor = float(opposite.get("price") or 0.0)
+                except Exception:
+                    anchor = 0.0
+            if anchor > 0:
+                anchor_kind = "TECHCLASSIC_OPPOSITE_PATTERN_RAIL"
+                policy = "TECHCLASSIC_WATCH_OPPOSITE_RAIL"
+
+        # Timestamped detector points are the non-refitted fallback for TC and
+        # synthetic/legacy PIN watches. Never use the traded edge's own points
+        # as a fake opposite rail for a one-line TLBREAK watch.
+        if anchor <= 0 and setup in {"TECHCLASSIC", "PINVAL"}:
+            points = (ev.get("lower_points") if direction == "LONG"
+                      else ev.get("upper_points")) or []
+            for point in reversed(points):
+                try:
+                    price = float(point.get("price") or 0.0)
+                    if ((direction == "LONG" and 0 < price < entry)
+                            or (direction == "SHORT" and price > entry)):
+                        anchor = price
+                        anchor_index = int(point.get("index", -1) or -1)
+                        break
+                except Exception:
+                    continue
+            if anchor > 0:
+                anchor_kind = ("TECHCLASSIC_OPPOSITE_PATTERN_RAIL"
+                               if setup == "TECHCLASSIC" else "PIN_PROTECTIVE_EDGE")
+                policy = ("TECHCLASSIC_WATCH_OPPOSITE_RAIL"
+                          if setup == "TECHCLASSIC" else "PIN_WATCH_PROTECTIVE_EDGE")
+
+        # A single-line TLBREAK (or TC without a complete opposite rail) is
+        # invalidated by the latest confirmed protective swing on that frame.
+        if anchor <= 0 and setup in {"TLBREAK", "TECHCLASSIC"} \
+                and frame is not None and len(frame) >= 7:
+            try:
+                from analysis.indicators import pivots as _pivots
+                highs, lows = _pivots(frame.reset_index(drop=True), 3, 3)
+                points = lows if direction == "LONG" else highs
+                causal = [p for p in points
+                          if ((direction == "LONG" and 0 < float(p["price"]) < entry)
+                              or (direction == "SHORT" and float(p["price"]) > entry))]
+                if causal:
+                    p = causal[-1]
+                    anchor = float(p["price"])
+                    anchor_index = int(p.get("index", -1) or -1)
+            except Exception:
+                anchor = 0.0
+            if anchor > 0:
+                anchor_kind = f"{setup}_WATCH_LAST_SWING"
+                policy = f"{setup}_WATCH_LAST_SWING"
+
+        # Missing setup evidence fails closed. The traded edge is not an
+        # opposite rail, wick, zone far edge, or protective swing, so using it
+        # would manufacture a stop and let an unauditable WATCH later confirm.
+        if anchor <= 0:
+            return None
+
+        if not ((0 < anchor <= entry) if direction == "LONG"
+                else (anchor >= entry > 0)):
+            return None
+        from analysis.trade_management import structural_buffer
+        buffer_value = float(structural_buffer(anchor))
+        stop = anchor - buffer_value if direction == "LONG" else anchor + buffer_value
+        if not ((0 < stop < entry) if direction == "LONG" else (stop > entry > 0)):
+            return None
+        return {
+            "owner": f"{setup}_DETECTOR",
+            "policy": policy,
+            "anchor": float(anchor),
+            "anchor_kind": anchor_kind,
+            "anchor_index": int(anchor_index),
+            "anchor_tf": str(ev.get("pattern_tf") or ev.get("tf") or "").lower(),
+            "buffer": float(buffer_value),
+            "stop": float(stop),
+        }
+    except Exception:
+        return None
+
+
 def build_watch_candidate(ev: Dict[str, Any], frame=None):
     """The pre-break WATCH chain — the anchor the confirmation later replies to."""
     from analysis.models import SignalCandidate, generate_viva_public_code
@@ -421,6 +559,9 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
     except Exception:
         _ts = ""
     _sgn = 1.0 if _dir == "LONG" else -1.0
+    _stop_contract = _watch_stop_contract(ev, frame)
+    if not _stop_contract:
+        raise ValueError(f"{_setup} pre-break watch has no valid owned stop anchor")
     cand = SignalCandidate(
         signal_id=f"viva-pb-{_sym}-{_setup}-{_tf}-{time.strftime('%y%m%d%H%M', time.gmtime())}",
         symbol=_sym, style=("DAYTRADE" if _tf in ("15m", "30m") else "SWING"),
@@ -436,7 +577,7 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         entry_zone_bottom=(float(_edge) if _dir == "LONG" else float(_edge) - 0.30 * _atr),
         entry_zone_top=(float(_edge) + 0.30 * _atr if _dir == "LONG" else float(_edge)),
         planned_entry=float(_edge),
-        sl=float(_edge) - _sgn * 1.5 * _atr,
+        sl=float(_stop_contract["stop"]),
         tp1=float(_edge) + _sgn * 0.8 * _height,
         tp2=float(_edge) + _sgn * 1.5 * _height,
         rr_tp1=0.0, rr_tp2=0.0,
@@ -481,6 +622,17 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         "measured": dict(_measured),
         "render_patterns": _render_patterns(ev, _geom_ts),
         "prebreak_note_fa": str(ev.get("note_fa") or ""),
+        "stop_owner": str(_stop_contract["owner"]),
+        "stop_owner_policy": str(_stop_contract["policy"]),
+        "stop_owner_locked": True,
+        "detector_stop": float(_stop_contract["stop"]),
+        "detector_stop_entry": float(_edge),
+        "stop_anchor": float(_stop_contract["anchor"]),
+        "stop_anchor_kind": str(_stop_contract["anchor_kind"]),
+        "stop_anchor_index": int(_stop_contract["anchor_index"]),
+        "stop_anchor_tf": str(_stop_contract["anchor_tf"]),
+        "stop_buffer": float(_stop_contract["buffer"]),
+        "stop_contract_version": "SETUP_OWNED_V1",
     })
     # One pre-break identifier owns exactly one detached geometry command. For
     # PINVAL/PINWALLQ this is the strong native pattern associated with the pin

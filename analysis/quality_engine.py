@@ -2205,14 +2205,10 @@ def evaluate_confirmation(
 
     risk = abs(executable_entry - candidate.sl)
     # Legacy percentage-cap adapter.  A valid latest-LocalBase packet now owns
-    # the stop and canonical_stop_price deliberately preserves it.  The named
-    # clamp import keeps backward-compatible source contracts for legacy plans.
+    # the stop and canonical_stop_price deliberately preserves it. Unowned
+    # legacy plans still use the canonical policy's compatibility clamp.
     try:
-        from analysis.trade_management import (
-            canonical_stop_price as _stop_policy_q,
-            clamp_stop_price as _clamp_stop_price_contract,
-        )
-        _q_corridor = (candidate.metadata or {}).get("stop_corridor")
+        from analysis.trade_management import canonical_stop_price as _stop_policy_q
         _q_sl, _q_clamped, _q_cap, _q_regime = _stop_policy_q(
             executable_entry, candidate.direction, candidate.sl,
             str(candidate.trigger_timeframe or ""), candidate.metadata,
@@ -2223,6 +2219,10 @@ def evaluate_confirmation(
             if _q_regime == "LATEST_LOCAL_BASE":
                 candidate.metadata.pop("stop_clamped", None)
                 candidate.metadata.pop("stop_clamp_note", None)
+            elif _q_cap <= 0 or _q_regime not in {"FUTURES_TF", "SPOT"}:
+                candidate.metadata.pop("stop_clamped", None)
+                candidate.metadata.pop("stop_clamp_note", None)
+                candidate.metadata["stop_restored_from_detector"] = True
             else:
                 candidate.metadata["stop_clamped"] = f"{_q_cap:.2f}%"
                 candidate.metadata["stop_clamp_note"] = (

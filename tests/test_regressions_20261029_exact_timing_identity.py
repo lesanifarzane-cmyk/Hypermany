@@ -273,6 +273,15 @@ def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(m
         )
         assert candidate is not None, code
         md = candidate.metadata
+        assert md["stop_owner"] == "PINVAL_DETECTOR", code
+        assert md["stop_owner_policy"] == "PIN_EXTREME_SWING", code
+        assert md["detector_stop"] == pytest.approx(candidate.sl), code
+        assert md["stop_anchor_kind"] == "PIN_EXTREME_AND_LAST_SWING", code
+        assert "stop_corridor" not in md, code
+        if candidate.direction == "LONG":
+            assert candidate.sl < md["stop_anchor"] < candidate.planned_entry, code
+        else:
+            assert candidate.sl > md["stop_anchor"] > candidate.planned_entry, code
         assert md["pinval_render_contract"] == "SETUP_OWNED_NATIVE_V2"
         assert md["pin_render_contract_locked"] is True
         assert md["pin_setup_owned_zones"] is True

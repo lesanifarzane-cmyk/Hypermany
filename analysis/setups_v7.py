@@ -698,6 +698,177 @@ def _liquidity_protected_invalidation(
     }
 
 
+def _latest_protective_pivot(
+    trigger_df: pd.DataFrame,
+    direction: str,
+    *,
+    before_index: int,
+    reference: float,
+) -> Optional[Dict]:
+    """Return the last causal swing on the protective side of ``reference``.
+
+    This is deliberately a detector-input helper, not a generic stop formula:
+    callers decide whether their setup is actually invalidated by a swing,
+    zone edge, raid wick, or named pattern point.  The helper only resolves the
+    most recent confirmed pivot when that setup's own doctrine asks for one.
+    """
+    try:
+        highs, lows = pivots(trigger_df.reset_index(drop=True), 3, 3)
+        points = lows if str(direction).upper() == "LONG" else highs
+        causal = [p for p in points
+                  if int(p.get("index", -1)) < int(before_index)
+                  and ((float(p["price"]) < float(reference))
+                       if str(direction).upper() == "LONG"
+                       else (float(p["price"]) > float(reference)))]
+        if not causal:
+            return None
+        return dict(causal[-1])
+    except Exception:
+        return None
+
+
+def _setup_stop_spec(
+    setup_code: str,
+    trigger_df: pd.DataFrame,
+    direction: str,
+    poi: Dict,
+    *,
+    event: Optional[Dict] = None,
+    trigger_tf: str = "",
+) -> Optional[Dict]:
+    """Resolve the *setup-owned* invalidation anchor for core/P1234 setups.
+
+    There is intentionally no universal ``last base`` fallback here.  Each
+    branch names the structure whose failure disproves that setup:
+
+    * LSR     — the liquidity-raid wick;
+    * BOS1    — the fresh BOS origin plus its last causal protective swing;
+    * TLR     — the last protective swing behind the broken-line retest;
+    * SDR     — the far edge of the flipped supply/demand zone;
+    * IFVG    — the far edge of the inverse-FVG / breaker;
+    * P1234   — Point 3 (the pattern's structural invalidation).
+
+    The standard price/tick allowance is applied later; ATR and a shared
+    LocalBase are never used to choose the anchor.
+    """
+    code = str(setup_code or "").upper()
+    side = str(direction or "").upper()
+    if code not in {"LSR", "BOS1", "TLR", "SDR", "IFVG", "P1234"} \
+            or side not in {"LONG", "SHORT"}:
+        return None
+    try:
+        bottom, top = sorted((float(poi["bottom"]), float(poi["top"])))
+        entry = (bottom + top) / 2.0
+    except Exception:
+        return None
+    edge = bottom if side == "LONG" else top
+    ev = event if isinstance(event, dict) else {}
+    anchor = edge
+    anchor_index = int(poi.get("origin_index", -1) or -1)
+    anchor_kind = "ZONE_FAR_EDGE"
+    policy = ""
+
+    if code == "LSR":
+        try:
+            raid = float(ev["extreme"])
+            if not ((0 < raid < entry) if side == "LONG" else (raid > entry > 0)):
+                return None
+            anchor = min(edge, raid) if side == "LONG" else max(edge, raid)
+            anchor_index = int(ev.get("index", -1) or -1)
+        except Exception:
+            return None
+        anchor_kind = "LIQUIDITY_RAID_WICK"
+        policy = "LSR_RAID_EXTREME"
+    elif code in {"BOS1", "TLR"}:
+        before = int(ev.get("index", len(trigger_df)) or len(trigger_df))
+        pivot = _latest_protective_pivot(
+            trigger_df, side, before_index=before, reference=entry)
+        if pivot is not None:
+            p = float(pivot["price"])
+            anchor = min(edge, p) if side == "LONG" else max(edge, p)
+            anchor_index = int(pivot.get("index", -1) or -1)
+            anchor_kind = ("BOS_ORIGIN_LAST_SWING" if code == "BOS1"
+                           else "BROKEN_TRENDLINE_LAST_SWING")
+        else:
+            anchor_kind = ("BOS_ORIGIN_FAR_EDGE" if code == "BOS1"
+                           else "BROKEN_TRENDLINE_FAR_EDGE")
+        policy = ("BOS1_ORIGIN_SWING" if code == "BOS1"
+                  else "TLR_RETEST_SWING")
+    elif code == "SDR":
+        policy = "SDR_FLIP_ZONE_FAR_EDGE"
+        anchor_kind = "SUPPLY_DEMAND_FLIP_FAR_EDGE"
+    elif code == "IFVG":
+        policy = "IFVG_BREAKER_FAR_EDGE"
+        anchor_kind = "INVERSE_FVG_BREAKER_FAR_EDGE"
+    else:  # P1234
+        p3 = ev.get("p3") if isinstance(ev.get("p3"), dict) else ev
+        try:
+            p3_price = float(p3["price"])
+            if not ((0 < p3_price < entry) if side == "LONG"
+                    else (p3_price > entry > 0)):
+                return None
+            anchor = min(edge, p3_price) if side == "LONG" else max(edge, p3_price)
+            anchor_index = int(p3.get("index", -1) or -1)
+        except Exception:
+            return None
+        policy = "P1234_POINT3_INVALIDATION"
+        anchor_kind = "P1234_POINT3"
+
+    side_ok = (0 < anchor < entry) if side == "LONG" else (anchor > entry > 0)
+    if not side_ok:
+        return None
+    return {
+        "owner": f"{code}_DETECTOR",
+        "policy": policy,
+        "anchor": float(anchor),
+        "anchor_kind": anchor_kind,
+        "anchor_index": int(anchor_index),
+        "anchor_tf": str(trigger_tf or "").lower(),
+        "zone_far_edge": float(edge),
+        "setup_code": code,
+    }
+
+
+def _owned_stop_invalidation(
+    spec: Dict,
+    direction: str,
+    entry: float,
+    *,
+    spread_pct: float = 0.0,
+    market: Optional[Dict] = None,
+) -> Optional[Dict]:
+    """Apply only the small execution buffer to a detector-selected anchor."""
+    try:
+        from analysis.trade_management import structural_buffer
+        anchor = float(spec["anchor"])
+        side = str(direction or "").upper()
+        entry = float(entry)
+        base_gap = _five_tick_gap(anchor, market)
+        spread_buffer = abs(anchor) * max(0.0, float(spread_pct)) / 100.0 * 2.0
+        buffer_value = max(float(structural_buffer(anchor, market)),
+                           float(base_gap), float(spread_buffer))
+        price = anchor - buffer_value if side == "LONG" else anchor + buffer_value
+        side_ok = (0 < price < anchor < entry) if side == "LONG" \
+            else (price > anchor > entry > 0)
+        if not side_ok:
+            return None
+        return {
+            "price": float(price),
+            "liquidity_anchor": float(anchor),
+            "buffer": float(buffer_value),
+            "protected_pivots": 1 if "SWING" in str(spec.get("anchor_kind")) else 0,
+            "base_gap": float(base_gap),
+            "no_atr": True,
+            "stop_clamped": False,
+            "setup_owned": True,
+            "owner": str(spec.get("owner") or ""),
+            "policy": str(spec.get("policy") or ""),
+            "anchor_kind": str(spec.get("anchor_kind") or ""),
+        }
+    except Exception:
+        return None
+
+
 def _structural_targets(
     df: pd.DataFrame, direction: str, entry: float, sl: float, *,
     extra_df: Optional[pd.DataFrame] = None, atr_value: float = 0.0,
@@ -818,6 +989,8 @@ def _base_candidate(
     special_evidence: EvidenceItem,
     special_gate_name: str,
     special_gate_value: bool,
+    *,
+    stop_spec: Optional[Dict] = None,
 ) -> Optional[SignalCandidate]:
     context_df = bundle.get(context_tf)
     trigger_df = bundle.get(trigger_tf)
@@ -839,15 +1012,27 @@ def _base_candidate(
     atr_values = atr(trigger_df)
     atr_value = float(atr_values.iloc[-1]) if pd.notna(atr_values.iloc[-1]) else abs(poi["top"] - poi["bottom"])
     entry = (float(poi["bottom"]) + float(poi["top"])) / 2
-    invalidation = _liquidity_protected_invalidation(
-        trigger_df,
-        poi,
-        direction,
-        atr_value,
-        style,
-        float((bundle.ticker or {}).get("spread_pct", 0) or 0),
-        dict(bundle.ticker or {}),
-    )
+    if isinstance(stop_spec, dict):
+        invalidation = _owned_stop_invalidation(
+            stop_spec, direction, entry,
+            spread_pct=float((bundle.ticker or {}).get("spread_pct", 0) or 0),
+            market=dict(bundle.ticker or {}),
+        )
+        # A setup-owned contract may never silently fall back to the shared
+        # liquidity/local-base formula: an invalid named anchor invalidates the
+        # candidate, not the doctrine.
+        if not invalidation:
+            return None
+    else:
+        invalidation = _liquidity_protected_invalidation(
+            trigger_df,
+            poi,
+            direction,
+            atr_value,
+            style,
+            float((bundle.ticker or {}).get("spread_pct", 0) or 0),
+            dict(bundle.ticker or {}),
+        )
     sl = float(invalidation["price"])
     if invalidation.get("stop_clamped"):
         stop_clamped_note = True
@@ -855,16 +1040,20 @@ def _base_candidate(
         stop_clamped_note = False
     if entry <= 0 or abs(entry - sl) / entry < 0.0008:
         return None
-    # R28: a few-tick stop is not a valid initial structural invalidation.
-    # Never manufacture a tiny stop just to make the candidate publishable.
-    try:
-        from analysis.trade_management import initial_stop_is_valid
-        if not initial_stop_is_valid(entry, direction, sl, trigger_tf):
-            return None
-    except Exception:
-        # If the integrity helper itself fails, keep the historical fail-open
-        # behavior rather than silencing the whole scanner.
-        pass
+    # The historical percentage-distance floor remains a safety gate only for
+    # unowned generic plans. A named detector anchor is already structural; it
+    # may be close to entry without being moved or rejected merely to satisfy a
+    # portfolio percentage. The absolute 8-bp degeneracy guard above still
+    # rejects zero/noise geometry.
+    if not isinstance(stop_spec, dict):
+        try:
+            from analysis.trade_management import initial_stop_is_valid
+            if not initial_stop_is_valid(entry, direction, sl, trigger_tf):
+                return None
+        except Exception:
+            # If the integrity helper itself fails, keep the historical
+            # fail-open behavior rather than silencing the whole scanner.
+            pass
     # Viva 09-20: the TRIGGER timeframe's own next high/low is the primary
     # target; the higher (context) TF only contributes its important zones.
     targets = _structural_targets(
@@ -1006,22 +1195,20 @@ def _base_candidate(
         # TechnoClassic (score 8) died there five cycles running. Ratios are
         # printed for the reader; the alert and its monitor life are unconditional.
         gates.pop("rr", None)
-    # ── Viva 09-21 (round 12): a stop may never live beyond the horizon the
-    # targets are allowed to travel («حدود ۱۲ درصد استاپ؟؟» — SEI 9.7%, LIT
-    # 14% on 15m/1h). The TF distance ceiling (15m/1h 5% · 4h 7% · 1d 10%) is
-    # the same horizon used for targets, so a farther invalidation means the
-    # premise is not in this timeframe's trade: «حذف نشه» — the stop is CUT at
-    # 1.25% of price instead and the alert keeps its honest note.
-    try:
-        from analysis.trade_management import (clamp_stop_price as _clamp_12,
-                                               MAX_STOP_PCT as _max_stop_12)
-        sl, _clamped12 = _clamp_12(entry, direction, sl, str(trigger_tf or ""))
-        if _clamped12 or stop_clamped_note:
-            candidate_stop_clamped = True
-        else:
-            candidate_stop_clamped = False
-    except Exception:
+    # Legacy/unowned lanes keep their historical horizon clamp.  A named
+    # detector stop does not: moving it inside the raid wick, Point 3, flip
+    # zone, breaker, or protective swing would falsify the setup's premise.
+    # Exposure for a wide but real invalidation belongs to position sizing.
+    if isinstance(stop_spec, dict):
         candidate_stop_clamped = False
+    else:
+        try:
+            from analysis.trade_management import clamp_stop_price as _clamp_12
+            sl, _clamped12 = _clamp_12(entry, direction, sl,
+                                       str(trigger_tf or ""))
+            candidate_stop_clamped = bool(_clamped12 or stop_clamped_note)
+        except Exception:
+            candidate_stop_clamped = False
     expiry_hours = expiry_hours_for(style, trigger_tf)
     expires = utc_now() + timedelta(hours=expiry_hours)
     signal_id = generate_viva_signal_id(bundle.symbol, style, setup_code)
@@ -1081,6 +1268,28 @@ def _base_candidate(
         },
         expires_at=expires.isoformat(timespec="seconds"),
     )
+    if isinstance(stop_spec, dict):
+        # Freeze the detector's own invalidation before any common funnel,
+        # confirmation adapter, renderer, or persistence canonicalizer can see
+        # the candidate.  ``detector_stop`` is the executable buffered price;
+        # ``stop_anchor`` remains the unmodified structural reason on chart.
+        _cand.metadata.update({
+            "stop_owner": str(stop_spec.get("owner") or
+                              f"{str(setup_code).upper()}_DETECTOR"),
+            "stop_owner_policy": str(stop_spec.get("policy") or
+                                     "SETUP_OWN_INVALIDATION"),
+            "stop_owner_locked": True,
+            "detector_stop": float(sl),
+            "detector_stop_entry": float(entry),
+            "stop_anchor": float(stop_spec.get("anchor") or
+                                 invalidation["liquidity_anchor"]),
+            "stop_anchor_kind": str(stop_spec.get("anchor_kind") or ""),
+            "stop_anchor_index": int(stop_spec.get("anchor_index", -1) or -1),
+            "stop_anchor_tf": str(stop_spec.get("anchor_tf") or trigger_tf).lower(),
+            "stop_zone_far_edge": float(stop_spec.get("zone_far_edge") or 0.0),
+            "stop_buffer": float(invalidation["buffer"]),
+            "stop_contract_version": "SETUP_OWNED_V1",
+        })
     # FORMAT-3 (Viva 09-16): «مهم‌ترین نشانهٔ داخلی روی ناحیه + تحلیل دوخطی» —
     # whichever of engulfing/pin/doji/compression actually formed near the
     # zone travels with the candidate, so every detailed message analyzes it
@@ -1200,9 +1409,13 @@ def detect_liquidity_reversal(bundle: MarketBundle, style: str) -> Optional[Sign
         f"ولی ورود فقط بعد از MSS و Retest بررسی می‌شود."
     )
     special = EvidenceItem("liquidity", "جمع‌آوری نقدینگی", detail, True, 2, level=sweep["level"], timeframe=trigger_tf)
+    stop_spec = _setup_stop_spec(
+        "LSR", trigger_df, direction, poi, event=sweep, trigger_tf=trigger_tf)
+    if not stop_spec:
+        return None
     candidate = _base_candidate(
         bundle, style, "LSR", direction, context_tf, trigger_tf, context, poi, mss,
-        special, "liquidity_sweep", True,
+        special, "liquidity_sweep", True, stop_spec=stop_spec,
     )
     if candidate:
         candidate.metadata.update({"sweep_level": sweep["level"], "sweep_index": sweep["index"], "mss_level": mss["level"]})
@@ -1230,9 +1443,13 @@ def detect_bos_first_pullback(bundle: MarketBundle, style: str) -> Optional[Sign
         f"پولبک دوم یا سوم به‌علت مصرف‌شدن سفارش‌های ناحیه، ستاپ جدید محسوب نخواهد شد."
     )
     special = EvidenceItem("first_pullback", "BOS و اولین پولبک", detail, True, 2, level=bos["level"], timeframe=trigger_tf)
+    stop_spec = _setup_stop_spec(
+        "BOS1", trigger_df, direction, poi, event=bos, trigger_tf=trigger_tf)
+    if not stop_spec:
+        return None
     return _base_candidate(
         bundle, style, "BOS1", direction, context_tf, trigger_tf, context, poi, bos,
-        special, "first_pullback", True,
+        special, "first_pullback", True, stop_spec=stop_spec,
     )
 
 
@@ -1302,9 +1519,13 @@ def detect_trendline_first_retest(bundle: MarketBundle, style: str) -> Optional[
         f"قیمت خط را در {_fmt(broken['level'])} با Close و Displacement شکسته و هنوز پولبک ثبت نشده؛ فقط First Retest قابل بررسی است."
     )
     special = EvidenceItem("trendline", "اعتبار خط روند و شکست", detail, True, 2, level=broken["level"], timeframe=trigger_tf)
+    stop_spec = _setup_stop_spec(
+        "TLR", trigger_df, direction, poi, event=broken, trigger_tf=trigger_tf)
+    if not stop_spec:
+        return None
     candidate = _base_candidate(
         bundle, style, "TLR", direction, context_tf, trigger_tf, context, poi, broken,
-        special, "valid_trendline_break", True,
+        special, "valid_trendline_break", True, stop_spec=stop_spec,
     )
     if candidate:
         candidate.metadata.update({"trendline_slope": broken["slope"], "trendline_intercept": broken["intercept"]})
@@ -1372,9 +1593,13 @@ def detect_supply_demand_retest(bundle: MarketBundle, style: str) -> Optional[Si
         f"از زمان شکست هنوز Retest رخ نداده؛ بنابراین فقط اولین بازگشت و حفظ سمت جدید سطح قابل معامله است."
     )
     special = EvidenceItem("supply_demand", "شکست ناحیه عرضه/تقاضا", detail, True, 2, level=broken["level"], timeframe=trigger_tf)
+    stop_spec = _setup_stop_spec(
+        "SDR", trigger_df, direction, poi, event=broken, trigger_tf=trigger_tf)
+    if not stop_spec:
+        return None
     return _base_candidate(
         bundle, style, "SDR", direction, context_tf, trigger_tf, context, poi, broken,
-        special, "valid_supply_demand_break", True,
+        special, "valid_supply_demand_break", True, stop_spec=stop_spec,
     )
 
 
@@ -1420,9 +1645,14 @@ def detect_ifvg_breaker(bundle: MarketBundle, style: str) -> Optional[SignalCand
                     f"به‌همراه حفظ ساختار و کندل تأیید، اجازه ورود خواهد داد."
                 )
                 special = EvidenceItem("ifvg", "تبدیل FVG به Breaker", detail, True, 2, level=(bottom + top) / 2, timeframe=trigger_tf)
+                stop_spec = _setup_stop_spec(
+                    "IFVG", df, direction, poi, event=impulse,
+                    trigger_tf=trigger_tf)
+                if not stop_spec:
+                    continue
                 return _base_candidate(
                     bundle, style, "IFVG", direction, context_tf, trigger_tf, context, poi, impulse,
-                    special, "valid_breaker", True,
+                    special, "valid_breaker", True, stop_spec=stop_spec,
                 )
     return None
 
@@ -1628,8 +1858,8 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
     # ── the single net every lane must pass (see sanity_reject above).
     kept: List[SignalCandidate] = []
     for cand in candidates:
-        # A setup-specific detector may own the stop it just built (PIN extreme
-        # / corridor, TLBREAK pattern anchor, TECHCLASSIC or ALBROX engine).
+        # A setup-specific detector may own the stop it just built (PIN wick +
+        # swing, TLBREAK pattern anchor, TECHCLASSIC or ALBROX engine).
         # Capture that value before the shared LocalBase adapter gets a chance
         # to propose an alternative. Unowned legacy setup families are no-ops.
         try:
@@ -1652,10 +1882,11 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
                 _lb_stop(cand, _frame_lb, source_tf=_tf_lb)
         except Exception:
             pass
-        # ── Round-14b guard: a stop that ended up on the wrong side of its own
-        # entry — or closer to it than one standard buffer — is re-anchored on
-        # the trigger frame's fatal-side structure before anything else runs,
-        # so the geometry net never has to drop the scenario.
+        # ── Round-14b guard for unowned legacy plans only. A locked detector
+        # contract that is wrong-side/inside its own buffer is internally
+        # invalid and must fail closed; the shared funnel may not silently
+        # replace it with unrelated trigger-frame structure.
+        _owned_stop_invalid = False
         try:
             from analysis.trade_management import structural_buffer as _sb_g
             _e_g = float(getattr(cand, "planned_entry", 0) or 0)
@@ -1670,23 +1901,34 @@ def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
                 or abs(_e_g - _s_g) < _buf_g
             )
             if _bad_g:
-                _frame_g = None
-                for _key_g in (_tf_g, "15m", "5m", "1h", "4h"):
-                    try:
-                        _f_try = bundle.get(_key_g)
-                    except Exception:
-                        _f_try = None
-                    if _f_try is not None and len(_f_try):
-                        _frame_g = _f_try
-                        break
-                _new_g = _fatal_side_stop(_frame_g, _d_g, _e_g, _buf_g)
-                if _new_g:
-                    cand.sl = float(_new_g)
-                    _md_g = getattr(cand, "metadata", None)
-                    if isinstance(_md_g, dict):
-                        _md_g["stop_reanchored"] = True
+                _md_g = getattr(cand, "metadata", None)
+                _locked_g = bool(isinstance(_md_g, dict)
+                                 and _md_g.get("stop_owner_locked")
+                                 and _md_g.get("stop_owner"))
+                if _locked_g:
+                    _owned_stop_invalid = True
+                    _md_g["stop_contract_error"] = "OWNED_STOP_WRONG_SIDE_OR_INSIDE_BUFFER"
+                else:
+                    _frame_g = None
+                    for _key_g in (_tf_g, "15m", "5m", "1h", "4h"):
+                        try:
+                            _f_try = bundle.get(_key_g)
+                        except Exception:
+                            _f_try = None
+                        if _f_try is not None and len(_f_try):
+                            _frame_g = _f_try
+                            break
+                    _new_g = _fatal_side_stop(_frame_g, _d_g, _e_g, _buf_g)
+                    if _new_g:
+                        cand.sl = float(_new_g)
+                        if isinstance(_md_g, dict):
+                            _md_g["stop_reanchored"] = True
         except Exception:
             pass
+        if _owned_stop_invalid:
+            _SANITY_REJECT_LOG.append(
+                f"{getattr(cand, 'signal_id', '?')}:OWNED_STOP_CONTRACT_INVALID")
+            continue
         # ── his 09-21 ruling, applied once at the funnel: a structural stop
         # farther than 1.25% of price is CUT there — never a dropped scenario.
         try:

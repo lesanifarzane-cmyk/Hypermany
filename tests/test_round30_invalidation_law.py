@@ -44,10 +44,12 @@ def test_confirmed_chain_keeps_stop_ownership():
     assert is_invalidated(c, 69.0) is True  # lifecycle stop still governs
 
 
-def test_builder_clamps_stop_outside_zone():
+def test_builder_anchors_stop_outside_zone_with_canonical_buffer():
     src = open(os.path.join(REPO, "analysis", "pattern_engine.py"), encoding="utf-8").read()
     assert "must sit BEYOND the entry zone" in src
-    assert "candidate.sl = round(_zb30 - buffer, 8)" in src
+    assert "_buf30 = float(structural_buffer(_zb30))" in src
+    assert "candidate.sl = round(_zb30 - _buf30, 8)" in src
+    assert '_final_stop_anchor_kind = "ENTRY_ZONE_FAR_EDGE"' in src
 
 
 # ── law 2: OUT_OF_REACH must never cancel a breakout in progress ─────────

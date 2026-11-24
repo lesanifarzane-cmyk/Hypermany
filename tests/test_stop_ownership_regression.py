@@ -2,8 +2,8 @@
 
 Production anchor (VIVA-PINWALL-K669621): PINVAL built a SHORT invalidation at
 6.9069 (pin high 6.9000 + structural buffer).  The generic 6b10b19 funnel later
-replaced it with LocalBase 6.802796 while ``stop_corridor`` still described the
-detector plan.  Chart metadata and persisted risk therefore disagreed.
+replaced it with LocalBase 6.802796. Chart metadata and persisted risk therefore
+disagreed; a stale pre-contract corridor field is ignored audit history only.
 """
 from __future__ import annotations
 
@@ -72,13 +72,8 @@ def _gt_candidate(metadata=None) -> SignalCandidate:
             "pin_shape": "PINBAR",
             "pin_high": 6.9,
             "pin_low": 6.728,
-            "stop_corridor": {
-                "basis": "SWING_4H",
-                "pin_pct": 4.431,
-                "final_pct": 4.524,
-                "ladder_tf": "4h",
-                "ladder_pct": 4.524,
-            },
+            "stop_anchor": 6.9,
+            "stop_anchor_kind": "PIN_EXTREME_AND_LAST_SWING",
         }),
     )
 
@@ -88,7 +83,7 @@ def test_gt_detector_stop_is_preserved_and_local_base_is_advisory():
     claimed = claim_setup_stop(candidate)
     assert claimed["valid"] is True
     assert claimed["owner"] == "PINVAL_DETECTOR"
-    assert claimed["policy"] == "PIN_CORRIDOR"
+    assert claimed["policy"] == "PIN_EXTREME_SWING"
 
     result = apply_local_base_stop(
         candidate,
@@ -108,7 +103,7 @@ def test_gt_detector_stop_is_preserved_and_local_base_is_advisory():
     assert result["proposed_local_base_stop"] == pytest.approx(LOCAL_BASE_STOP)
     assert candidate.sl == pytest.approx(DETECTOR_STOP)
     assert candidate.metadata["detector_stop"] == pytest.approx(DETECTOR_STOP)
-    assert candidate.metadata["stop_policy"] == "PIN_CORRIDOR"
+    assert candidate.metadata["stop_policy"] == "PIN_EXTREME_SWING"
     assert candidate.metadata["stop_owner_preserved"] is True
     assert candidate.metadata["local_base_advisory"]["stop"] == pytest.approx(
         LOCAL_BASE_STOP)
@@ -146,7 +141,60 @@ def test_legacy_gt_packet_recovers_previous_detector_stop_before_freeze():
     assert "local_base_stop" not in candidate.metadata
 
 
-def test_scan_funnel_keeps_gt_stop_and_does_not_reject_its_wide_corridor(monkeypatch):
+def test_invalid_locked_detector_stop_fails_closed_instead_of_generic_reanchor(
+        monkeypatch):
+    candidate = _gt_candidate({
+        "pinv": 1,
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": ENTRY + 0.0001,
+        "detector_stop_entry": ENTRY,
+    })
+    candidate.sl = ENTRY + 0.0001  # correct side for SHORT, but inside one buffer
+    original = candidate.sl
+    bundle = MarketBundle(symbol="GTUSDT", frames={"1h": _gt_frame()}, ticker={})
+    monkeypatch.setattr(setups, "_active_detectors", lambda: [lambda _b, _s: candidate])
+    setups.drain_sanity_rejects()
+
+    kept = setups.scan_setups(bundle, "SWING")
+    rejects = setups.drain_sanity_rejects()
+
+    assert kept == []
+    assert any("OWNED_STOP_CONTRACT_INVALID" in row for row in rejects)
+    assert candidate.sl == pytest.approx(original)
+    assert "stop_reanchored" not in candidate.metadata
+    assert candidate.metadata["stop_contract_error"] \
+        == "OWNED_STOP_WRONG_SIDE_OR_INSIDE_BUFFER"
+
+
+def test_wrong_side_locked_detector_stop_is_not_replaced_by_local_base(
+        monkeypatch):
+    bad_stop = ENTRY - 0.1  # wrong side for SHORT
+    candidate = _gt_candidate({
+        "pinv": 1,
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": bad_stop,
+        "detector_stop_entry": ENTRY,
+    })
+    candidate.sl = bad_stop
+    bundle = MarketBundle(symbol="GTUSDT", frames={"1h": _gt_frame()}, ticker={})
+    monkeypatch.setattr(setups, "_active_detectors", lambda: [lambda _b, _s: candidate])
+    setups.drain_sanity_rejects()
+
+    kept = setups.scan_setups(bundle, "SWING")
+    rejects = setups.drain_sanity_rejects()
+
+    assert kept == []
+    assert any("OWNED_STOP_CONTRACT_INVALID" in row for row in rejects)
+    assert candidate.sl == pytest.approx(bad_stop)
+    assert "local_base_stop" not in candidate.metadata
+    assert candidate.metadata["local_base_advisory"]["owned_stop_invalid"] is True
+
+
+def test_scan_funnel_keeps_gt_detector_stop_without_percentage_rewrite(monkeypatch):
     candidate = _gt_candidate()
     bundle = MarketBundle(symbol="GTUSDT", frames={"1h": _gt_frame()}, ticker={})
     monkeypatch.setattr(setups, "_active_detectors", lambda: [lambda _b, _s: candidate])
@@ -160,6 +208,6 @@ def test_scan_funnel_keeps_gt_stop_and_does_not_reject_its_wide_corridor(monkeyp
     got = kept[0]
     assert got.sl == pytest.approx(DETECTOR_STOP)
     assert got.metadata["stop_owner"] == "PINVAL_DETECTOR"
-    assert got.metadata["stop_owner_policy"] == "PIN_CORRIDOR"
+    assert got.metadata["stop_owner_policy"] == "PIN_EXTREME_SWING"
     assert got.metadata["local_base_advisory"]["stop"] == pytest.approx(
         LOCAL_BASE_STOP)

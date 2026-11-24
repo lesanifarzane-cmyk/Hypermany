@@ -14,8 +14,20 @@ from __future__ import annotations
 from typing import Any, Dict
 
 
-_OWNED_SETUPS = {"PINVAL", "PINWALL", "PINWALLQ", "TLBREAK",
-                 "TECHCLASSIC", "ALBROX"}
+_OWNED_SETUPS = {
+    "LSR", "BOS1", "TLR", "SDR", "IFVG", "P1234",
+    "PINVAL", "PINWALL", "PINWALLQ", "TLBREAK",
+    "TECHCLASSIC", "ALBROX",
+}
+
+_CORE_POLICIES = {
+    "LSR": "LSR_RAID_EXTREME",
+    "BOS1": "BOS1_ORIGIN_SWING",
+    "TLR": "TLR_RETEST_SWING",
+    "SDR": "SDR_FLIP_ZONE_FAR_EDGE",
+    "IFVG": "IFVG_BREAKER_FAR_EDGE",
+    "P1234": "P1234_POINT3_INVALIDATION",
+}
 
 
 def _metadata(subject: Any) -> Dict[str, Any]:
@@ -40,25 +52,52 @@ def _inferred_owner(subject: Any, md: Dict[str, Any]) -> tuple[str, str]:
     if setup not in _OWNED_SETUPS:
         return "", ""
 
+    # Core and P1234 candidates are created only by their named detector.  New
+    # rows carry an explicit lock; this branch keeps already-persisted rows on
+    # the same setup-owned doctrine during migration.
+    if setup in _CORE_POLICIES:
+        return f"{setup}_DETECTOR", _CORE_POLICIES[setup]
+
     if setup in {"PINVAL", "PINWALL", "PINWALLQ"} and (
-            md.get("pinv") or md.get("pin_shape")
-            or isinstance(md.get("stop_corridor"), dict)):
-        return ("PINVAL_DETECTOR",
-                "PIN_CORRIDOR" if isinstance(md.get("stop_corridor"), dict)
-                else "PIN_EXTREME_SWING")
+            md.get("pinv") or md.get("pin_shape")):
+        # Legacy percentage-corridor fields are deliberately ignored. Only
+        # setup identity/anatomy may infer PIN ownership during migration.
+        routed = str(md.get("pin_routed_from") or "").upper()
+        if routed == "TLBREAK_REJECTION":
+            policy = "PIN_TLBREAK_REJECTION_WICK"
+        elif routed == "ALBROX_LANEC":
+            policy = "PIN_ALBROX_ZONE_REJECTION_FAR_EDGE"
+        else:
+            policy = "PIN_EXTREME_SWING"
+        return "PINVAL_DETECTOR", policy
 
     if setup == "TLBREAK" and (
             str(md.get("strategy_variant") or "").upper() == "VIVA_TLBREAK"
             or md.get("tlbreak_owned") or md.get("viva_stop_anchor") is not None):
-        return "TLBREAK_DETECTOR", "TLBREAK_PATTERN"
+        if md.get("rejection_scalp"):
+            policy = "TLBREAK_REJECTION_WICK"
+        elif str(md.get("viva_state") or "").upper().startswith("S0_WATCH"):
+            policy = "TLBREAK_WATCH_LAST_SWING"
+        else:
+            policy = "TLBREAK_PATTERN_SWING"
+        return "TLBREAK_DETECTOR", policy
 
     if setup == "TECHCLASSIC" and (
             md.get("tc_owned") or md.get("tc_clean")
             or isinstance(md.get("technoclassic"), dict)):
-        return "TECHCLASSIC_DETECTOR", "TECHCLASSIC_ENGINE"
+        policy = ("TECHCLASSIC_HTF_SWING_LADDER"
+                  if isinstance(md.get("stop_ladder"), dict)
+                  else "TECHCLASSIC_PATTERN_ENGINE")
+        return "TECHCLASSIC_DETECTOR", policy
 
     if setup == "ALBROX" and (md.get("albrox_owned") or md.get("albrox_lane")):
-        return "ALBROX_DETECTOR", "ALBROX_ENGINE"
+        lane = str(md.get("albrox_lane") or "").upper()
+        policy = {
+            "ALBROX_LANEA": "ALBROX_PATTERN_ENGINE",
+            "ALBROX_LANEB": "ALBROX_ZONE_FAR_EDGE",
+            "ALBROX_LANEC": "ALBROX_ZONE_REJECTION_FAR_EDGE",
+        }.get(lane, "ALBROX_ENGINE")
+        return "ALBROX_DETECTOR", policy
 
     return "", ""
 

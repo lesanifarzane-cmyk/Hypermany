@@ -343,14 +343,39 @@ def apply_local_base_stop(candidate: Any, frame: Optional[pd.DataFrame],
     )
 
     # Setup engines that explicitly own their invalidation geometry outrank this
-    # shared confirmation adapter.  The LocalBase remains useful audit evidence,
-    # but it is advisory: replacing a PIN corridor / TLBREAK pattern stop here
-    # makes the chart, corridor packet and persisted SL describe different plans.
+    # shared confirmation adapter. The LocalBase remains useful audit evidence,
+    # but it is advisory: replacing a wick/rail/pivot/zone stop here would make
+    # the chart, detector packet and persisted SL describe different plans.
     try:
         from analysis.stop_ownership import owned_stop_contract
         owner = owned_stop_contract(candidate)
     except Exception:
         owner = {"valid": False}
+    if (md.get("stop_owner_locked") and md.get("stop_owner")
+            and not owner.get("valid")):
+        # A malformed locked detector contract is a detector bug, not
+        # permission for the shared adapter to invent a replacement. Keep the
+        # value untouched so the owning funnel can reject it fail-closed.
+        md["stop_contract_error"] = str(
+            owner.get("reason") or "OWNED_STOP_CONTRACT_INVALID")
+        md["local_base_advisory"] = {
+            **dict(result),
+            "would_replace_stop": (float(result.get("stop"))
+                                    if result.get("valid") else None),
+            "owned_stop_invalid": True,
+        }
+        candidate.metadata = md
+        return {
+            "valid": False,
+            "preserved": True,
+            "reason": "OWNED_STOP_CONTRACT_INVALID",
+            "owner": str(md.get("stop_owner") or ""),
+            "policy": str(md.get("stop_owner_policy") or ""),
+            "stop": float(getattr(candidate, "sl", 0) or 0),
+            "local_base_valid": bool(result.get("valid")),
+            "proposed_local_base_stop": (float(result.get("stop"))
+                                           if result.get("valid") else None),
+        }
     if owner.get("valid"):
         preferred = float(owner["stop"])
         current = float(getattr(candidate, "sl", 0) or 0)

@@ -71,6 +71,25 @@ def test_pattern_plan_uses_pattern_height_and_pivot_stop():
     assert plan is not None
     assert plan.measured_target > plan.breakout_price
     assert plan.stop_anchor <= 98.2
+    assert plan.stop_anchor_kind == "TLBREAK_OPPOSITE_RAIL_LAST_PIVOT"
+
+
+def test_pattern_plan_without_a_real_protective_swing_fails_closed(monkeypatch):
+    import analysis.viva_tlbreak as vt
+
+    df = pd.DataFrame([
+        {"timestamp": pd.Timestamp("2026-01-01") + pd.Timedelta(hours=i),
+         "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0,
+         "volume": 1000.0, "turnover": 100000.0}
+        for i in range(50)
+    ])
+    upper = ValidatedLine(
+        "HIGH", -0.05, 105.0, 3, .1, 5, 40,
+        ({"index": 5, "price": 104.75}, {"index": 20, "price": 104.0},
+         {"index": 40, "price": 103.0}),
+    )
+    monkeypatch.setattr(vt, "pivots", lambda *_a, **_k: ([], []))
+    assert vt.build_pattern_plan(df, upper, None, "LONG") is None
 
 from analysis.viva_tlbreak import line_price_at_time, score_confluences
 

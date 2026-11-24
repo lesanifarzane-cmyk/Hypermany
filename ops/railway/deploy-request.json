@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "755641928c513ee8c08a8c23aacd6af9f7193d44",
-  "nonce": 4,
-  "note": "Urgent one-time deploy: remove the unrequested public results dashboard and verify every former results route returns HTTP 404."
+  "base_sha": "c62ae3c4fd8711cb778e295285150986023dec9b",
+  "nonce": 5,
+  "note": "One low-cost batch: publish real PINWALL geometry plus detector-owned structural initial stops; no percentage corridor, clamp, or fallback for setup-owned futures plans."
 }

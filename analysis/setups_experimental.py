@@ -10,8 +10,9 @@ Bullish sequence (SHORT mirrors it):
   Point 4: price closes above Point 2  => structural trigger level
 Candidate POI is the broken Point-2 level (flip zone); entry still waits for
 the first retest and a closed-candle confirmation, so the pattern plugs into
-the existing lifecycle unchanged. Invalidation is handled by the engine's
-liquidity-protected logic, which anchors beyond Point 3 when nearby.
+the existing lifecycle unchanged. Invalidation is owned by this pattern and
+sits beyond Point 3 plus the standard price/tick buffer; no shared LocalBase or
+percentage stop may replace it.
 """
 from __future__ import annotations
 
@@ -55,6 +56,7 @@ from analysis.setups_v7 import (
     _direction,
     _ensure_frames,
     _liquidity_protected_invalidation,
+    _setup_stop_spec,
     _structural_targets,
     confirm_timeframe,
     confirm_timeframe_for_pattern,
@@ -196,9 +198,14 @@ def detect_pattern_1234(bundle: MarketBundle, style: str) -> Optional[SignalCand
         "body_atr": 0.8,
         "volume_ratio": 1.0,
     }
+    stop_spec = _setup_stop_spec(
+        "P1234", trigger_df, direction, poi, event={"p3": p3},
+        trigger_tf=trigger_tf)
+    if not stop_spec:
+        return None
     candidate = _base_candidate(
         bundle, style, "P1234", direction, context_tf, trigger_tf, context, poi, impulse,
-        special, "p1234_break", True,
+        special, "p1234_break", True, stop_spec=stop_spec,
     )
     if candidate:
         candidate.metadata.update({
@@ -362,18 +369,50 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             atr_watch = atr_sma_value(trigger_df, 14)
             if atr_watch <= 0:
                 continue
+            _watch_entry = float(trigger_df["close"].iloc[-1])
+            try:
+                _watch_highs, _watch_lows = pivots(
+                    refine_df.reset_index(drop=True), 3, 3)
+                _watch_points = (_watch_lows if direction == "LONG"
+                                 else _watch_highs)
+                _watch_points = [p for p in _watch_points if (
+                    (direction == "LONG" and 0 < float(p["price"]) < _watch_entry)
+                    or (direction == "SHORT" and float(p["price"]) > _watch_entry))]
+                if not _watch_points:
+                    continue
+                _watch_pivot = _watch_points[-1]
+                _watch_anchor = float(_watch_pivot["price"])
+                from analysis.trade_management import structural_buffer
+                _watch_buffer = float(structural_buffer(
+                    _watch_anchor, dict(bundle.ticker or {})))
+                _watch_stop = (_watch_anchor - _watch_buffer if direction == "LONG"
+                               else _watch_anchor + _watch_buffer)
+            except Exception:
+                continue
             candidate = SignalCandidate(
                 signal_id=f"viva-vtlwatch-{bundle.symbol}-{trigger_tf}-{str(trigger_df['timestamp'].iloc[-1])[:16]}",
                 symbol=bundle.symbol, style=str(style).upper(), setup_code="TLBREAK",
                 setup_name="VIVA TLBREAK 2-Pivot Watch", strategy_fa="VIVA-TLBREAK | خط دوپیوتی در انتظار اعتبار", direction=direction,
                 score=6, status="EDUCATIONAL", entry_zone_bottom=line_price-.15*atr_watch,
-                entry_zone_top=line_price+.15*atr_watch, planned_entry=float(trigger_df['close'].iloc[-1]),
-                sl=float(trigger_df['low'].iloc[-1] if direction=="LONG" else trigger_df['high'].iloc[-1]),
-                tp1=0.0, tp2=0.0, rr_tp1=0.0, rr_tp2=0.0,
+                entry_zone_top=line_price+.15*atr_watch, planned_entry=_watch_entry,
+                sl=float(_watch_stop), tp1=0.0, tp2=0.0, rr_tp1=0.0, rr_tp2=0.0,
                 bias="BULLISH" if direction=="LONG" else "BEARISH", trigger_timeframe=trigger_tf,
                 mandatory_gates={"viva_watch_only": False},
             )
-            _px = float(trigger_df["close"].iloc[-1])
+            candidate.metadata.update({
+                "stop_owner": "TLBREAK_DETECTOR",
+                "stop_owner_policy": "TLBREAK_WATCH_LAST_SWING",
+                "stop_owner_locked": True,
+                "detector_stop": float(_watch_stop),
+                "detector_stop_entry": float(_watch_entry),
+                "stop_anchor": float(_watch_anchor),
+                "stop_anchor_kind": "TLBREAK_WATCH_LAST_SWING",
+                "stop_anchor_index": int(_watch_pivot.get("index", -1) or -1),
+                "stop_anchor_tf": str(refine_tf).lower(),
+                "stop_buffer": float(_watch_buffer),
+                "stop_contract_version": "SETUP_OWNED_V1",
+            })
+            _px = _watch_entry
             _dist = abs(_px - line_price) / atr_watch
             candidate.evidence = [
                 EvidenceItem("tl_watch", "اعتبار خط دوپیوتی", f"خط از ۲ پیوتِ معتبر روی {refine_tf} ساخته شده؛ هر دو پیوت در جهتِ سناریو تست شده‌اند. این نسخه هنوز «در انتظار اعتبار» است و با یک کلوزِ معتبرِ فراتر از خط به ستاپ تمام‌عیار تبدیل می‌شود.", False, 1, level=line_price, timeframe=refine_tf),
@@ -439,42 +478,44 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         context = {"bias": bias.get("bias", "NEUTRAL")}
         special = EvidenceItem("viva_tlbreak", "شکست ساختاری - VIVA-TLBREAK", f"سطح {pattern} با {line.touch_count} پیوت تاییدشده و خطای فیت {line.fit_residual_atr:.2f} ATR؛ کلوز شکست {breakout.beyond_atr:.2f} ATR بیرون خط است.", True, 2, level=breakout.line_price, timeframe=refine_tf)
         impulse = {"index": len(trigger_df)-1, "level": breakout.line_price, "valid": True, "direction": "BULLISH" if direction=="LONG" else "BEARISH", "body_atr": breakout.body_atr, "volume_ratio": 1.0}
-        candidate = _base_candidate(bundle, style, "TLBREAK", direction, structure_tf, trigger_tf, context, poi, impulse, special, "viva_tlbreak_geometry", True)
+        # Resolve TLBREAK invalidation before the common builder runs.  Letting
+        # that builder mint a generic stop first could reject/clamp the setup
+        # before the detector got a chance to install its real pattern swing.
+        _tl_entry = (float(poi["bottom"]) + float(poi["top"])) / 2.0
+        _pattern_anchor = float(plan.stop_anchor or 0.0)
+        if not ((direction == "LONG" and 0 < _pattern_anchor < _tl_entry)
+                or (direction == "SHORT" and _pattern_anchor > _tl_entry > 0)):
+            continue
+        _zone_far_edge = float(poi["bottom"] if direction == "LONG" else poi["top"])
+        if ((direction == "LONG" and _zone_far_edge < _pattern_anchor)
+                or (direction == "SHORT" and _zone_far_edge > _pattern_anchor)):
+            _final_tl_anchor = _zone_far_edge
+            _final_tl_anchor_kind = "TLBREAK_RETEST_ZONE_FAR_EDGE"
+        else:
+            _final_tl_anchor = _pattern_anchor
+            _final_tl_anchor_kind = str(
+                getattr(plan, "stop_anchor_kind", "")
+                or "TLBREAK_PATTERN_LAST_SWING")
+        _tl_stop_spec = {
+            "owner": "TLBREAK_DETECTOR",
+            "policy": "TLBREAK_PATTERN_SWING",
+            "anchor": float(_final_tl_anchor),
+            "anchor_kind": _final_tl_anchor_kind,
+            "anchor_index": -1,
+            "anchor_tf": str(refine_tf).lower(),
+            "zone_far_edge": _zone_far_edge,
+            "setup_code": "TLBREAK",
+        }
+        candidate = _base_candidate(
+            bundle, style, "TLBREAK", direction, structure_tf, trigger_tf,
+            context, poi, impulse, special, "viva_tlbreak_geometry", True,
+            stop_spec=_tl_stop_spec,
+        )
         if candidate is None:
             continue
         confluence = score_confluences(structure_df, refine_df, trigger_df, direction, retest_score=0.0)
-        # VIVA-TLBREAK owns its score/geometry; generic candidate values are
-        # replaced only for this isolated strategy.
         viva_score = structure_score(line) + breakout.score + confluence.total + failed_penalty
-        refine_atr = atr_sma_value(refine_df, 14)
-        # Viva 09-20 round 11: «بدون atr … پشت آخرین سویینگ با بافر» — the
-        # buffer is the standard price allowance (5 ticks / 0.10%), no ATR.
-        from analysis.trade_management import structural_buffer
-        buffer = structural_buffer(candidate.planned_entry, candidate.market)
-        pattern_sl = plan.stop_anchor - buffer if direction == "LONG" else plan.stop_anchor + buffer
-        # Viva 09-21: the stop is the pattern's OWN last-swing anchor + buffer
-        # («پشت آخرین سویینگ با بافر»). The old min/max widening kept the
-        # FARTHER of the generic and pattern stops — that is how 10–14% stops
-        # were born. Only fall back to the generic stop when the anchor sits
-        # on the wrong side of the entry (then the premise is the entry itself).
-        if direction == "LONG":
-            candidate.sl = pattern_sl if pattern_sl < candidate.planned_entry else candidate.sl
-        else:
-            candidate.sl = pattern_sl if pattern_sl > candidate.planned_entry else candidate.sl
-        # Viva 09-21: «استاپ نهایتا ۱.۲۵ درصد قیمت نماد» — a far swing anchor is
-        # CUT at 1.25%, the scenario stays alive with an honest note.
-        from analysis.trade_management import clamp_stop_price as _clamp_sl
-        # Viva Law: Invalidation MUST strictly sit beyond the entry zone and on the correct side
-        _zb_tl = float(candidate.entry_zone_bottom)
-        _zt_tl = float(candidate.entry_zone_top)
-        if direction == "LONG" and candidate.sl >= _zb_tl:
-            candidate.sl = round(_zb_tl - buffer, 8)
-        elif direction == "SHORT" and candidate.sl <= _zt_tl:
-            candidate.sl = round(_zt_tl + buffer, 8)
-        _sl_c, _sl_clamped = _clamp_sl(candidate.planned_entry, direction, candidate.sl,
-                                        str(candidate.trigger_timeframe or ""))
-        candidate.sl = float(_sl_c)
-        candidate.metadata["stop_clamped"] = bool(_sl_clamped)
+        candidate.metadata.pop("stop_clamped", None)
         final_target = plan.structural_target or plan.measured_target
         # Viva 09-17 (XRP complaint: 15m setup announced a 24%-away final
         # target): a target must stay believable inside the trigger TF's own
@@ -557,6 +598,9 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
             "viva_confluence_score": confluence.total, "viva_confluence": list(confluence.reasons),
             "viva_structure_score": structure_score(line), "viva_failed_breakout_penalty": failed_penalty,
             "viva_final_score": viva_score,
+            # ``viva_stop_anchor`` remains the legacy executable-stop field;
+            # SETUP_OWNED_V1 metadata written by _base_candidate records the
+            # unbuffered pattern/zone reason separately.
             "viva_stop_anchor": candidate.sl, "viva_measured_target": plan.measured_target,
             "viva_final_target": final_target,
             "viva_structural_target": plan.structural_target, "viva_state": "S2_BREAKOUT_CLOSED",
@@ -764,6 +808,17 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
             "viva_break_line": lvl, "viva_breakout_line": lvl,
             "tl_rejection_line": lvl, "atr": atr_t, "touched": True,
             "public_code": generate_viva_public_code(_code1009, style),
+            "stop_owner": f"{_code1009}_DETECTOR",
+            "stop_owner_policy": ("PIN_TLBREAK_REJECTION_WICK" if _ct1009
+                                  else "TLBREAK_REJECTION_WICK"),
+            "stop_owner_locked": True,
+            "detector_stop": float(sl),
+            "detector_stop_entry": float(entry),
+            "stop_anchor": float(wick),
+            "stop_anchor_kind": "REJECTION_CANDLE_WICK",
+            "stop_anchor_tf": str(trigger_tf).lower(),
+            "stop_buffer": float(buffer),
+            "stop_contract_version": "SETUP_OWNED_V1",
         })
         if _ct1009:
             # the pin premise the confirm side needs (pin level + volume lift)
@@ -917,9 +972,24 @@ def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[Sign
         impulse = {"index": -1, "level": line_now, "valid": True,
                    "direction": bias,
                    "body_atr": abs(last_close - last_open) / atr_c, "volume_ratio": 1.0}
+        _legacy_anchor = float(fit["bound_now"])
+        if not ((direction == "LONG" and 0 < _legacy_anchor < (zb + zt) / 2.0)
+                or (direction == "SHORT" and _legacy_anchor > (zb + zt) / 2.0)):
+            return None
+        _legacy_stop_spec = {
+            "owner": "TLBREAK_DETECTOR",
+            "policy": "TLBREAK_CHANNEL_OPPOSITE_RAIL",
+            "anchor": _legacy_anchor,
+            "anchor_kind": "TLBREAK_CHANNEL_OPPOSITE_RAIL",
+            "anchor_index": int(fit.get("anchor", {}).get("index", -1) or -1),
+            "anchor_tf": str(context_tf).lower(),
+            "zone_far_edge": float(zb if direction == "LONG" else zt),
+            "setup_code": "TLBREAK",
+        }
         candidate = _base_candidate(
             bundle, style, "TLBREAK", direction, context_tf, trigger_tf,
             context, poi, impulse, special, "tlbreak_line", True,
+            stop_spec=_legacy_stop_spec,
         )
         if not candidate:
             return None
@@ -1532,29 +1602,12 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
         risk = abs(entry - sl)
         if risk <= 0:
             continue
-        # ── R67 PIN RISK CORRIDOR (Viva 10-03 round-7, verbatim: «قوانین استاپ
-        # ۳ تا ۵ درصد کجا رفت؟؟ … دوباره برگشتیم با هفته‌های قبل؟؟») — the
-        # 10-01 amendment-① ladder that has governed every break lane since
-        # r63 now governs the pin family too (DAYTRADE/SWING): the stop is
-        # anchored behind the +1TF swing (ladder), FLOORED by the 3.5%
-        # corridor (his ETC 0.70% / ENA 1.80% breaches) and capped at 5%.
-        # The pin's own extreme keeps sanctity: a structural invalidation
-        # wider than 5% is never cut. SCALP/rejection pins keep the micro
-        # regime; the round-14 clamp does not apply to this corridor
-        # (metadata flag `stop_corridor` — quality_engine skips the clamp).
-        _corridor_meta67 = None
-        if str(style).upper() in {"DAYTRADE", "SWING"}:
-            try:
-                from analysis.risk_ladder import ladder_stop as _ls67, pin_corridor_stop as _pcs67
-                from data.fetcher import get_klines as _gk67
-                _lad67 = _ls67(str(bundle.symbol), direction, entry, str(tf),
-                               risk / entry * 100.0, _gk67)
-                sl, _corridor_meta67 = _pcs67(entry, direction, sl, _lad67)
-                risk = abs(entry - sl)
-            except Exception as _corr67_exc:
-                print(f"pin risk corridor skipped {getattr(bundle, 'symbol', '?')}: {_corr67_exc}")
-            except Exception as _corr67_exc:
-                print(f"pin risk corridor skipped {getattr(bundle, 'symbol', '?')}: {_corr67_exc}")
+        # Setup-owned stop law: the pin is disproved only beyond its own wick
+        # and latest causal same-TF swing. A 3.5/5% corridor is a portfolio
+        # convention, not PINWALL structure, and may not move this invalidation.
+        # Position sizing absorbs the resulting risk distance.
+        _structural_stop_anchor = (
+            float(sl + _sbuf) if direction == "LONG" else float(sl - _sbuf))
         # PINWALL-only execution refinement: after a valid directional break,
         # place a second, earlier limit-entry zone just above the last valid
         # local swing for LONG (below it for SHORT), while the structural stop
@@ -1706,16 +1759,24 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             "confirm_tf": confirm_timeframe_for_pattern(ctx_tf, style, tf),
             "invalidation_liquidity_anchor": invalidation["liquidity_anchor"],
             "invalidation_buffer": invalidation["buffer"],
+            "stop_owner": "PINVAL_DETECTOR",
+            "stop_owner_policy": "PIN_EXTREME_SWING",
+            "stop_owner_locked": True,
+            "detector_stop": float(sl),
+            "detector_stop_entry": float(entry),
+            "stop_anchor": float(_structural_stop_anchor),
+            "stop_anchor_kind": "PIN_EXTREME_AND_LAST_SWING",
+            "stop_anchor_tf": str(tf).lower(),
+            "stop_buffer": float(_sbuf),
+            "stop_contract_version": "SETUP_OWNED_V1",
             # PINVAL is now eligible for the same real confirmation lifecycle
             # as every other setup; it is not a verdict-only pseudo-signal.
             "alert_only": 0,
             "pinwall_entry2": float(pinwall_entry2 or 0.0),
             "pinwall_entry2_rule": "پس از کلوز معتبر، ورود دوم نزدیک سویینگ محلی؛ استاپ پشت همان سویینگ با بافر.",
         })
-        if _corridor_meta67:
-            # R67 PIN RISK CORRIDOR (Viva 10-03): quality_engine skips the
-            # round-14 clamp for corridor stops — his newer 3.5–5% law wins.
-            candidate.metadata["stop_corridor"] = _corridor_meta67
+        # No percentage corridor metadata is emitted: the detector-owned wick
+        # and swing are the sole initial-stop authority.
         # Rendering is enriched once, after the winning pin is selected.  The
         # old in-loop call plus the final call fitted two potentially different
         # generic structures for one pin identifier.
@@ -2235,6 +2296,18 @@ def _albrox_zone_lane(bundle, style):
             "albrox_origin": "ALBROX_ZONE_LANE",
             "albrox_trigger": "ZONE_REJECTION" if scalp else "ZONE_BREAK_RECLAIM",
             "albrox_pattern_trigger": False,
+            "stop_owner": f"{_code1009}_DETECTOR",
+            "stop_owner_policy": ("PIN_ALBROX_ZONE_REJECTION_FAR_EDGE" if _ct1009
+                                  else ("ALBROX_ZONE_REJECTION_FAR_EDGE" if scalp
+                                        else "ALBROX_ZONE_FAR_EDGE")),
+            "stop_owner_locked": True,
+            "detector_stop": float(sl),
+            "detector_stop_entry": float(entry),
+            "stop_anchor": float(zlo if direction == "LONG" else zhi),
+            "stop_anchor_kind": "ALBROX_ZONE_FAR_EDGE",
+            "stop_anchor_tf": str(structure_tf).lower(),
+            "stop_buffer": float(buffer),
+            "stop_contract_version": "SETUP_OWNED_V1",
         })
         if scalp:
             cand.metadata["rejection_scalp"] = True
