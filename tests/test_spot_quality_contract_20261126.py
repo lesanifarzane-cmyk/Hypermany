@@ -1,0 +1,360 @@
+"""Locked acceptance contract for the Spot-only quality surgery.
+
+The visual evidence was frozen before production code changed in
+``tests/fixtures/spot_quality_20261126``.  These tests intentionally describe
+fail-closed behaviour: a missing/ambiguous edge produces no public geometry.
+"""
+from __future__ import annotations
+
+from io import BytesIO
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from PIL import Image
+
+from analysis import engine_spot, spot_adapter, spot_engine
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "spot_quality_20261126"
+
+
+def _frame(n: int = 100) -> pd.DataFrame:
+    ts = pd.date_range("2026-01-01", periods=n, freq="4h", tz="UTC")
+    return pd.DataFrame({
+        "timestamp": ts,
+        "open": [100.0] * n,
+        "high": [110.0] * n,
+        "low": [90.0] * n,
+        "close": [100.0] * n,
+        "volume": [1_000.0] * n,
+    })
+
+
+def _line(side: str, touches, *, anchor_price=None, x0=None, x1=80):
+    side = side.upper()
+    price = float(anchor_price if anchor_price is not None else (110.0 if side == "HIGH" else 90.0))
+    touches = list(touches)
+    first, last = touches[0], touches[-1]
+    return {
+        "side": side,
+        "log_fit": True,
+        "log_slope": 0.0,
+        "log_intercept": math.log10(price),
+        "slope": 0.0,
+        "intercept": price,
+        "x0": int(first if x0 is None else x0),
+        "x1": int(x1),
+        "points": [
+            {"index": int(first), "ts": str(pd.Timestamp("2026-01-01", tz="UTC") + pd.Timedelta(hours=4 * first)),
+             "timestamp": str(pd.Timestamp("2026-01-01", tz="UTC") + pd.Timedelta(hours=4 * first)),
+             "price": price, "anchor_role": "DEFINING"},
+            {"index": int(last), "ts": str(pd.Timestamp("2026-01-01", tz="UTC") + pd.Timedelta(hours=4 * last)),
+             "timestamp": str(pd.Timestamp("2026-01-01", tz="UTC") + pd.Timedelta(hours=4 * last)),
+             "price": price, "anchor_role": "DEFINING"},
+        ],
+        "touch_indices": touches,
+        "touch_count": len(touches),
+        "exact_anchor_pair": True,
+        "spot_dedicated_line": True,
+    }
+
+
+def _pattern(upper_touches=(10, 30, 60), lower_touches=(15, 55), *, slug="RECTANGLE_BULLISH"):
+    return {
+        "type": slug,
+        "law_slug": slug,
+        "shape": "parallel",
+        "lines": [_line("HIGH", upper_touches), _line("LOW", lower_touches)],
+        "law_valid": True,
+        "spot_complete_structure": True,
+        "spot_dedicated_engine": True,
+        "geometry_owner": "SPOT_ENGINE",
+        "engine_geometry": True,
+        "trade_geometry": True,
+        "x0": 15,
+        "x1": 80,
+    }
+
+
+def _verdict(pattern, frame=None):
+    fn = getattr(spot_adapter, "validate_spot_public_geometry", None)
+    assert callable(fn), "Spot must expose one fail-closed public-geometry validator"
+    return fn(pattern, frame if frame is not None else _frame())
+
+
+def test_visual_fixture_manifest_freezes_all_twenty_user_images():
+    manifest = json.loads((FIXTURES / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["contract"] == "SPOT_QUALITY_VISUAL_FIXTURES_V1"
+    assert manifest["count"] == 20
+    assert {x["role"] for x in manifest["files"]} == {
+        "cryptocove_reference", "rejected_current", "channel_evidence"
+    }
+    assert sum(x["role"] == "cryptocove_reference" for x in manifest["files"]) == 5
+    assert sum(x["role"] == "rejected_current" for x in manifest["files"]) == 12
+    assert sum(x["role"] == "channel_evidence" for x in manifest["files"]) == 3
+    for item in manifest["files"]:
+        path = FIXTURES / item["file"]
+        assert path.is_file()
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"]
+        with Image.open(path) as image:
+            assert [image.width, image.height] == [item["width"], item["height"]]
+
+
+def test_only_four_spot_trigger_timeframes_remain():
+    expected = ("4h", "1d", "3d", "1w")
+    assert spot_engine.SPOT_TRIGGERS == expected
+    assert tuple(engine_spot.SPOT_TFS) == expected
+    from analysis import tiered_scan
+    assert tiered_scan.SPOT_GATE_TFS == expected
+    assert "8h" not in spot_engine.SPOT_CONFIRM_TF
+    assert "12h" not in spot_engine.SPOT_CONFIRM_TF
+    main_source = (Path(__file__).parents[1] / "main.py").read_text(encoding="utf-8")
+    assert "_want_tf not in SPOT_TRIGGERS" in main_source
+
+
+def test_adaptive_windows_reach_beyond_350_without_falling_below_150():
+    windows = tuple(getattr(engine_spot, "SPOT_ANALYSIS_WINDOWS", ()))
+    assert windows[0] == 150
+    assert 350 in windows
+    assert max(windows) > 350
+    choose = getattr(engine_spot, "spot_analysis_windows", None)
+    assert callable(choose)
+    assert choose(145) == ()
+    assert choose(220) == (150, 210, 220)
+    assert choose(500)[-1] > 350
+
+
+def test_exact_eleven_pattern_vocabulary_and_three_plus_two_is_accepted():
+    families = tuple(getattr(spot_adapter, "SPOT_CANONICAL_PATTERN_FAMILIES", ()))
+    assert len(families) == 11
+    assert set(families) == {
+        "WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_ASCENDING",
+        "TRIANGLE_DESCENDING", "TRIANGLE_SYMMETRICAL",
+        "RECTANGLE_BULLISH", "RECTANGLE_BEARISH",
+        "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
+        "BROADENING_ASCENDING", "BROADENING_DESCENDING",
+    }
+    verdict = _verdict(_pattern())
+    assert verdict.allowed, verdict.reason
+
+
+def test_named_pattern_with_two_plus_two_touches_fails_closed():
+    verdict = _verdict(_pattern((10, 60), (15, 55)))
+    assert not verdict.allowed
+    assert verdict.reason == "PATTERN_TOUCH_LAW_3_PLUS_2"
+
+
+def test_named_pattern_with_missing_second_edge_fails_closed():
+    pattern = _pattern()
+    pattern["lines"] = pattern["lines"][:1]
+    verdict = _verdict(pattern)
+    assert not verdict.allowed
+    assert verdict.reason == "PATTERN_REQUIRES_TWO_COMPLETE_EDGES"
+
+
+def test_unknown_or_legacy_family_fails_closed():
+    verdict = _verdict(_pattern(slug="FLAG_BULL"))
+    assert not verdict.allowed
+    assert verdict.reason == "NON_CANONICAL_SPOT_FAMILY"
+
+
+def test_defining_anchor_must_be_exact_standard_wick_tip_not_body():
+    pattern = _pattern()
+    pattern["lines"][0] = _line("HIGH", (10, 30, 60), anchor_price=105.0)
+    verdict = _verdict(pattern)
+    assert not verdict.allowed
+    assert verdict.reason == "ANCHOR_NOT_STANDARD_WICK_TIP"
+
+
+def test_unreasonable_edge_length_difference_fails_closed():
+    verdict = _verdict(_pattern((10, 30, 70), (65, 70)))
+    assert not verdict.allowed
+    assert verdict.reason == "EDGE_EVIDENCE_SPAN_IMBALANCE"
+
+
+def test_single_trendline_is_allowed_only_after_three_real_touches():
+    good = {
+        "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
+        "shape": "single", "lines": [_line("HIGH", (10, 35, 70))],
+        "spot_dedicated_engine": True, "geometry_owner": "SPOT_ENGINE",
+        "engine_geometry": True, "trade_geometry": True, "x0": 10, "x1": 80,
+    }
+    verdict = _verdict(good)
+    assert verdict.allowed, verdict.reason
+    bad = dict(good, lines=[_line("HIGH", (10, 70))])
+    verdict = _verdict(bad)
+    assert not verdict.allowed
+    assert verdict.reason == "SINGLE_LINE_REQUIRES_3_TOUCHES"
+
+
+def test_detector_order_is_eleven_patterns_then_single_line_then_silence(monkeypatch):
+    calls = []
+    monkeypatch.setattr(engine_spot, "analyze", lambda frame, tf: calls.append("patterns") or None)
+    single = getattr(engine_spot, "best_single_trendline", None)
+    assert callable(single)
+    monkeypatch.setattr(engine_spot, "best_single_trendline",
+                        lambda frame, tf: calls.append("single") or None)
+    assert spot_adapter.detect_spot_patterns(_frame(180), "4h") == []
+    assert calls == ["patterns", "single"]
+
+
+def test_best_timeframe_selection_uses_geometry_quality_not_target_path():
+    choose = getattr(spot_engine, "select_best_spot_timeframe", None)
+    assert callable(choose)
+    weak_long_path = {
+        "symbol": "BTCUSDT", "tf": "4h", "path_pct": 80.0,
+        "pattern_commands": [_pattern((10, 30, 60), (15, 55))],
+    }
+    strong_short_path = {
+        "symbol": "BTCUSDT", "tf": "1d", "path_pct": 5.0,
+        "pattern_commands": [_pattern((5, 20, 35, 50, 75), (10, 30, 55, 70))],
+    }
+    assert choose([weak_long_path, strong_short_path]) == [strong_short_path]
+
+
+def test_same_symbol_owner_is_cross_timeframe_and_cross_window():
+    key = getattr(spot_engine, "spot_symbol_owner_key", None)
+    assert callable(key)
+    assert key("btcusdt", "4h", "window-150") == key("BTCUSDT", "1d", "window-420")
+
+
+def test_geometry_owner_persists_one_chain_across_rounds(monkeypatch):
+    import main
+    from database import bot_kv
+
+    store = {}
+    monkeypatch.setattr(bot_kv, "get_json",
+                        lambda key, default=None: store.get(key, default))
+
+    def set_json(key, value):
+        store[key] = value
+        return True
+
+    monkeypatch.setattr(bot_kv, "set_json", set_json)
+    assert main._spot_geometry_owner_allows(
+        "BTCUSDT", "4h", "CHANNEL_DESCENDING")
+    assert main._spot_geometry_owner_commit(
+        "BTCUSDT", "4h", "CHANNEL_DESCENDING")
+    assert main._spot_geometry_owner_allows(
+        "btcusdt", "4h", "CHANNEL_DESCENDING")
+    assert not main._spot_geometry_owner_allows(
+        "BTCUSDT", "1d", "CHANNEL_DESCENDING")
+    assert not main._spot_geometry_owner_allows(
+        "BTCUSDT", "4h", "WEDGE_FALLING")
+    main._spot_geometry_owner_clear("BTCUSDT")
+    assert main._spot_geometry_owner_allows(
+        "BTCUSDT", "1d", "WEDGE_FALLING")
+
+
+def test_quality_first_default_caps_new_spot_charts_at_ten_or_less():
+    cap = int(getattr(spot_engine, "SPOT_NEW_CHART_DAILY_CAP", 0))
+    assert 1 <= cap <= 10
+
+
+def test_daily_cap_scheduler_places_confirmations_before_warnings():
+    schedule = getattr(spot_engine, "prioritize_spot_chart_items", None)
+    assert callable(schedule)
+    confirm = {"symbol": "CONFIRM", "stage": "CONFIRM",
+               "pattern_commands": [_pattern()]}
+    warning = {"symbol": "WARNING", "stage": "TOUCH",
+               "pattern_commands": [_pattern()]}
+    assert schedule([confirm], [warning], slots=1) == [confirm]
+    assert schedule([confirm], [warning], slots=2) == [confirm, warning]
+
+
+def test_ticker_warning_lane_is_text_only_and_cannot_spend_chart_budget():
+    source = (Path(__file__).parents[1] / "analysis" / "line_watch.py").read_text(
+        encoding="utf-8")
+    assert "_ssa73(_titem73, None)" in source
+    assert "generate_chart as _gc73" not in source
+    assert '"4h", "1d", "3d", "1w"' in source
+
+
+def test_public_spot_chart_path_uses_quality_renderer_without_redetection():
+    source = (Path(__file__).parents[1] / "bot" / "messages_v7.py").read_text(
+        encoding="utf-8")
+    start = source.index("    if _is_spot:", source.index("def generate_chart("))
+    end = source.index("    # Always initialize chart-only price-axis tags", start)
+    branch = source[start:end]
+    assert "render_cryptocove_spot_chart as _render_spot_quality" in branch
+    assert "tools.render_spot_cryptocove" not in branch
+    assert "engine_spot.analyze" not in branch
+    assert "len(_commands) != 1" in branch
+    assert "ELEVEN_3_PLUS_2_WICK_V1" in branch
+    assert "SINGLE_3_TOUCH_WICK_V1" in branch and 'return b""' in branch
+
+
+def test_spot_renderer_uses_master_logo_and_plain_ten_bar_box():
+    from analysis import spot_pattern_engine as renderer
+    logo = Path(getattr(renderer, "SPOT_MASTER_LOGO_PATH", ""))
+    assert logo.name == "vivasignals-logo-master.png"
+    assert logo.is_file()
+    geom = getattr(renderer, "_spot_plain_box_geometry", None)
+    assert callable(geom)
+    box = geom(200, 100.0, 125.0)
+    assert box[1] - box[0] in (9, 10)
+
+
+def test_renderer_rebases_detector_indices_by_absolute_anchor_time_not_window_origin():
+    from analysis.spot_pattern_engine import _spot_engine_line_frame
+    times = pd.date_range("2026-01-01", periods=220, freq="4h")
+    source_index = 40                 # index in a 100-row detector tail
+    render_index = 160                # same timestamp in the 220-row render tape
+    anchor = 125.0
+    slope = -0.001
+    line = {
+        "log_fit": True, "log_slope": slope,
+        "log_intercept": math.log10(anchor) - slope * source_index,
+        "x0": source_index,
+        "points": [{"index": source_index, "ts": str(times[render_index]),
+                    "price": anchor}],
+    }
+    out_slope, out_intercept, out_x0 = _spot_engine_line_frame(
+        line, 0, frame_ts=list(times))
+    assert out_x0 == render_index
+    assert 10 ** (out_slope * render_index + out_intercept) == pytest.approx(anchor)
+
+
+def test_renderer_never_pairs_an_offframe_anchor_with_another_anchors_index():
+    from analysis.spot_pattern_engine import _spot_engine_line_frame
+    times = pd.date_range("2026-01-01", periods=100, freq="4h")
+    source_second, render_second = 80, 40
+    slope = 0.001
+    second_price = 125.0
+    line = {
+        "log_fit": True, "log_slope": slope,
+        "log_intercept": math.log10(second_price) - slope * source_second,
+        "x0": 10,
+        "points": [
+            {"index": 10, "ts": "2025-01-01", "price": 100.0},
+            {"index": source_second, "ts": str(times[render_second]),
+             "price": second_price},
+        ],
+    }
+    out_slope, out_intercept, out_x0 = _spot_engine_line_frame(
+        line, 0, frame_ts=list(times))
+    assert out_x0 == render_second + (line["x0"] - source_second)
+    assert 10 ** (out_slope * render_second + out_intercept) == \
+        pytest.approx(second_price)
+
+
+def test_malformed_touch_evidence_fails_closed_instead_of_raising():
+    pattern = _pattern()
+    pattern["lines"][0]["touch_indices"] = [10, "not-an-index", 60]
+    verdict = _verdict(pattern)
+    assert not verdict.allowed and verdict.reason == "LINE_EVIDENCE_MALFORMED"
+
+
+def test_true_colour_encoder_never_returns_palette_png():
+    from bot.messages_v7 import _encode_png
+    source = Image.new("RGB", (24, 24), (12, 101, 211))
+    raw = BytesIO()
+    source.save(raw, "PNG")
+    encoded = _encode_png(raw.getvalue())
+    with Image.open(BytesIO(encoded)) as result:
+        assert result.mode in {"RGB", "RGBA"}
+        assert result.mode != "P"

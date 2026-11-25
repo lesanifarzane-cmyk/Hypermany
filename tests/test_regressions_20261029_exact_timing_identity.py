@@ -117,55 +117,59 @@ def test_sui_k131379_locked_albrox_flag_is_not_suppressed_as_generic_mini():
     assert _suppress_mini_pattern_rails(child, principal_only=False) is True
 
 
-def test_exact_spot_production_frames_choose_complete_canonical_structures():
-    from analysis import viva_geometry as vg
+def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch):
+    from analysis import spot_adapter
     from analysis.engine_spot import analyze as analyze_spot
     from analysis.render_kit import line_y
-    from analysis.spot_adapter import detect_spot_patterns
-    from analysis.spot_engine import _atr, _stage_for_pattern
 
-    cases = {
-        "spot_TRXUSDT_12h_production_frame.csv": ("12h", "WEDGE_FALLING", "NEAR_BREAK"),
-        "spot_ETHUSDT_8h_production_frame.csv": ("8h", "WEDGE_FALLING", None),
-        "spot_HYPEUSDT_8h_production_frame.csv": ("8h", "BROADENING", None),
-        "spot_SHIBUSDT_8h_production_frame.csv": ("8h", "BROADENING", None),
-        "spot_SHIBUSDT_12h_production_frame.csv": ("12h", "CHANNEL_DESCENDING", None),
-        "spot_SHIBUSDT_1d_production_frame.csv": ("1d", "TRIANGLE_ASCENDING", "TOUCH"),
+    # The historical fixtures remain frozen, but their synthetic trigger views
+    # are retired: no detector, adapter, alert, ID, or chart can revive 8h/12h.
+    retired = {
+        "spot_TRXUSDT_12h_production_frame.csv": "12h",
+        "spot_ETHUSDT_8h_production_frame.csv": "8h",
+        "spot_HYPEUSDT_8h_production_frame.csv": "8h",
+        "spot_SHIBUSDT_8h_production_frame.csv": "8h",
+        "spot_SHIBUSDT_12h_production_frame.csv": "12h",
     }
-    for name, (tf, expected, expected_stage) in cases.items():
+    for name, tf in retired.items():
         frame = pd.read_csv(_FIXTURES / "spot" / name,
                             parse_dates=["timestamp"])
-        patterns = detect_spot_patterns(frame, tf)
-        assert len(patterns) == 1
-        pattern = patterns[0]
-        raw = analyze_spot(frame, tf)
-        assert raw is not None
-        assert raw["name_slug"] == expected
-        assert pattern["type"] == expected
-        assert pattern["type"] != "TRENDLINE"
-        assert pattern["spot_complete_structure"] is True
-        assert len(pattern["lines"]) == 2
-        for line in pattern["lines"]:
-            assert line["spot_dedicated_line"] is True
-            assert line["exact_anchor_pair"] is True
-            assert len(line["points"]) == 2
-            assert int(line["touch_count"]) >= 2
-            for point in line["points"]:
-                assert abs(float(point["price"]) - line_y(line, int(point["index"]))) \
-                    <= max(1e-12, abs(float(point["price"])) * 1e-9)
-        log_frame = vg.log_ohlc(frame)
-        atr_log = vg.atr_log(log_frame)
-        pivots = vg.zigzag_pivots(log_frame, atr_log, confirmed_only=True)
-        for side, kind in (("upper", "H"), ("lower", "L")):
-            detector_line = raw[side]
-            assert len(detector_line.anchor_points) == 2
-            side_pivots = [point for point in pivots if point["kind"] == kind]
-            assert vg._strict_pivot_envelope_ok(
-                detector_line.slope, detector_line.intercept, side_pivots,
-                side, detector_line.first_index, len(frame),
-            )
-        stage = _stage_for_pattern(pattern, frame, _atr(frame), len(frame) - 1)
-        assert (stage or {}).get("stage") == expected_stage
+        assert spot_adapter.detect_spot_patterns(frame, tf) == []
+        with pytest.raises(ValueError, match="TF اسپات نامعتبر"):
+            analyze_spot(frame, tf)
+
+    # The remaining legal 1d fixture still reaches a canonical detector result,
+    # but its old extensions cut independently confirmed same-side pivots. The
+    # public adapter must reject it rather than repair/refit either edge.
+    frame = pd.read_csv(
+        _FIXTURES / "spot" / "spot_SHIBUSDT_1d_production_frame.csv",
+        parse_dates=["timestamp"])
+    raw = analyze_spot(frame, "1d")
+    assert raw is not None and raw["name_slug"] == "TRIANGLE_ASCENDING"
+
+    real_validate = spot_adapter.validate_spot_public_geometry
+    captured = {}
+
+    def capture(command, _frame):
+        captured["command"] = command
+        return spot_adapter.SpotGeometryVerdict(True, "OK", {})
+
+    monkeypatch.setattr(spot_adapter, "validate_spot_public_geometry", capture)
+    command = spot_adapter.analysis_to_render_pattern(raw, frame)
+    monkeypatch.setattr(spot_adapter, "validate_spot_public_geometry", real_validate)
+    assert command is not None and len(command["lines"]) == 2
+    assert max(int(line["touch_count"]) for line in command["lines"]) >= 3
+    assert min(int(line["touch_count"]) for line in command["lines"]) >= 2
+    for line in command["lines"]:
+        assert line["exact_anchor_pair"] is True
+        assert len(line["points"]) == 2
+        for point in line["points"]:
+            assert float(point["price"]) == pytest.approx(
+                line_y(line, int(point["index"])), rel=1e-9)
+
+    verdict = real_validate(captured["command"], frame)
+    assert not verdict.allowed and verdict.reason == "EXTENSION_PIVOT_IGNORED"
+    assert spot_adapter.detect_spot_patterns(frame, "1d") == []
 
 
 def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_policy():

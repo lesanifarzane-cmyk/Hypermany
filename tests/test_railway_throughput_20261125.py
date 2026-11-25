@@ -229,10 +229,11 @@ def test_spot_receipt_snapshot_retains_timestamps_not_full_frames():
     receipt = main._spot_receipt_snapshot(bundle)
 
     assert receipt.symbol == "BTCUSDT"
-    for tf in ("4h", "8h", "12h", "1d", "3d", "1w"):
+    for tf in ("4h", "1d", "3d", "1w"):
         assert list(receipt.get(tf).columns) == ["timestamp"]
         assert len(receipt.get(tf)) == 1
         assert receipt.get(tf)["timestamp"].iloc[-1] == full["timestamp"].iloc[-1]
+    assert receipt.get("8h") is None and receipt.get("12h") is None
 
 
 def test_ram_guard_collects_before_eviction(monkeypatch):

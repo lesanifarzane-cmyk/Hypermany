@@ -172,12 +172,14 @@ def test_r99q_spot_single_render_path():
                encoding="utf-8").read()
     _seg = _mv[_mv.find("if _is_spot:"):]
     _seg = _seg[:_seg.find("# Always initialize chart-only price-axis tags")]
-    # R99q18: still ONE renderer — it now also brings the alert's own title
-    # helper, because the geometry drawn is the alert's own (not a 2nd engine).
-    assert ("from tools.render_spot_cryptocove import (render as _rs2,\n"
-            "                                                      pattern_title as _spt18)" in _seg)
-    assert "render_cryptocove_spot_chart" not in _seg   # old renderer off-path
-    assert "return b\"\"" in _seg                       # no chart → text-only
+    # One immutable-command renderer; no second detector and no legacy visual
+    # fallback are permitted when the candidate carries no valid geometry.
+    assert "render_cryptocove_spot_chart as _render_spot_quality" in _seg
+    assert "tools.render_spot_cryptocove" not in _seg
+    assert "engine_spot.analyze" not in _seg
+    assert "len(_commands) != 1" in _seg
+    assert "spot_geometry_contract" in _seg
+    assert "return b\"\"" in _seg                       # no chart → silence
 
 
 def test_r99q_spot_renderer_design_guards():
@@ -194,16 +196,18 @@ def test_r99q_spot_renderer_design_guards():
 
 
 def test_r99q_spot_major_pivot_window():
-    """His «به پیوت ماژور داخل اون تایم‌فریم احترام بذار» — the spot analyzer
-    window is bounded per TF, and the best-pattern score rewards the pattern
-    whose BOTH edges live to the live end (the 6-week half-dead road dies)."""
+    """Spot compares adaptive major-pivot windows from 150 through >350 while
+    leaving the shared/futures geometry liveness law intact."""
     from analysis import engine_spot as es
-    assert es.SPOT_LOOKBACK["4h"] == 150
-    assert max(es.SPOT_LOOKBACK.values()) < 300
+    assert es.SPOT_ANALYSIS_WINDOWS == (150, 210, 280, 350, 420)
+    assert set(es.SPOT_LOOKBACK) == {"4h", "1d", "3d", "1w"}
+    assert set(es.SPOT_LOOKBACK.values()) == {420}
+    assert es.spot_analysis_windows(145) == ()
+    assert es.spot_analysis_windows(500)[-1] == 420
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _vg = open(os.path.join(_root, "analysis", "viva_geometry.py"),
                encoding="utf-8").read()
-    assert "_weak >= x0 + 0.75 * _span9" in _vg      # both-edges liveness rank
+    assert "_weak >= x0 + 0.75 * _span9" in _vg      # shared liveness rank
     assert "_fresh = 2.5" in _vg
     assert "_leg_local" in _vg                      # latent flag_stats crash fixed
 
@@ -223,38 +227,29 @@ def test_r99q_drying_gate_removed():
 def test_r99q_spot_shape_name_from_geometry():
     from analysis.engine_spot import _shape_name
 
-    class _L:
-        def __init__(self, s, i):
-            self.slope, self.intercept = s, i
-
-        def price_at(self, x):
-            return math.exp(self.slope * x + self.intercept)
-
     class _R:
-        def __init__(self, u, lo, x0, x1):
-            self.upper, self.lower, self.x0, self.x1, self.slug = u, lo, x0, x1, "CHANNEL_DESCENDING_BROAD"
+        def __init__(self, slug):
+            self.slug = slug
 
-    # converging downward (the ENA hand-drawn shape) → wedge, not «broad»
-    conv = _shape_name(_R(_L(-0.0021, -0.60), _L(-0.0012, -1.15), 321, 419))
-    assert conv == "WEDGE_FALLING"
-    # parallel downward → plain channel
-    par = _shape_name(_R(_L(-0.0021, -0.60), _L(-0.0021, -1.00), 321, 419))
-    assert par == "CHANNEL_DESCENDING"
-    # diverging downward → the broad label is honest
-    div = _shape_name(_R(_L(-0.0005, -0.70), _L(-0.0021, -0.60), 321, 419))
-    assert div == "CHANNEL_DESCENDING_BROAD"
+    # Public names are now exactly the eleven canonical families. Legacy broad
+    # aliases map once; slope heuristics cannot rename detector-owned geometry.
+    assert _shape_name(_R("CHANNEL_DESCENDING_BROAD")) == "BROADENING_DESCENDING"
+    assert _shape_name(_R("CHANNEL_DESCENDING")) == "CHANNEL_DESCENDING"
+    assert _shape_name(_R("WEDGE_FALLING")) == "WEDGE_FALLING"
+    assert _shape_name(_R("FLAG_BULL")) == ""
 
 
 def test_r99q_spot_prefers_real_channel():
     import inspect
     from analysis import engine_spot as es
     src = inspect.getsource(es.best_pattern)
-    assert "_up * _lo > 0" in src and ">= top.score - 4.0" in src
+    # Geometry evidence, not a legacy score-nearness/channel heuristic, owns
+    # adaptive-window selection; every candidate passes the strict contract.
+    assert "_spot_pattern_contract" in src
+    assert "exact_anchors=True" in src and "strict_envelope=True" in src
+    assert "principal_strength_ranking=True" in src
+    assert "spot_geometry_quality" in src
     assert "name_slug" in inspect.getsource(es.analyze)
-    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
-               encoding="utf-8").read()
-    assert 'a.get("name_slug") or a.get("slug")' in _rs
 
 
 # ── R99q: axis density law + signature (his 10-15 dictation) ────────────

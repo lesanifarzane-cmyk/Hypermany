@@ -29,33 +29,36 @@ def _cand(spot=True):
         metadata={}, created_at="2026-10-11T00:00:00",
         expires_at="2027-10-11T00:00:00")
     if spot:
-        c.metadata = {"market": "SPOT", "is_spot": True, "chart_view_tf": "4h"}
+        c.metadata = {"market": "SPOT", "is_spot": True, "chart_view_tf": "4h",
+                      "render_patterns": [{"type": "STATIC_HORIZONTAL",
+                                           "spot_geometry_contract":
+                                               "SINGLE_3_TOUCH_WICK_V1",
+                                           "lines": []}]}
     return c
 
 
 def test_spot_chart_trims_to_scan_window_before_live_row(monkeypatch):
-    """R99q: the single spot path is engine_spot.analyze + the one renderer."""
+    """The single Spot path passes the scan-depth tape to the quality renderer."""
     import bot.messages_v7 as M
     from analysis.spot_engine import _spot_count
     seen = {}
 
-    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
+    def fake_render(df, candidate, confirmed=False):
         # R99q18: the spot call now also carries the ALERT's own pattern title
         seen["n"] = len(df)
-        seen["title"] = title
         seen["last_ts"] = pd.Timestamp(df["timestamp"].iloc[-1])
         return b"PNG" * 400
 
-    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr("analysis.spot_pattern_engine.render_cryptocove_spot_chart", fake_render)
     monkeypatch.setattr("analysis.engine_spot.analyze", lambda df, tf: {"tf": tf})
     # no live row without live data — capture the trimmed closed window
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    full = _df(340)
+    full = _df(460)
     out = M.generate_chart(full, _cand(spot=True), confirmed=False)
     assert out is not None
-    assert seen["n"] == _spot_count("4h") == 300
+    assert seen["n"] == _spot_count("4h") == 420
     assert seen["last_ts"] == pd.Timestamp(full["timestamp"].iloc[-1])
 
 
@@ -63,12 +66,11 @@ def test_spot_chart_keeps_short_frames_untouched(monkeypatch):
     import bot.messages_v7 as M
     seen = {}
 
-    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
+    def fake_render(df, candidate, confirmed=False):
         seen["n"] = len(df)
-        seen["title"] = title
         return b"PNG" * 400
 
-    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr("analysis.spot_pattern_engine.render_cryptocove_spot_chart", fake_render)
     monkeypatch.setattr("analysis.engine_spot.analyze", lambda df, tf: {"tf": tf})
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
@@ -82,14 +84,13 @@ def test_futures_chart_frame_untouched(monkeypatch):
     import bot.messages_v7 as M
     seen = {}
 
-    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
+    def fake_render(df, candidate, confirmed=False):
         seen["n"] = len(df)
-        seen["title"] = title
         return b"PNG" * 400
 
     # futures path renders elsewhere; spot renderer must NOT be reached and
     # the frame must NOT be trimmed — patch the futures renderer instead.
-    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr("analysis.spot_pattern_engine.render_cryptocove_spot_chart", fake_render)
     monkeypatch.setattr("analysis.engine_spot.analyze", lambda df, tf: {"tf": tf})
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
@@ -109,27 +110,46 @@ def test_spot_alert_geometry_never_calls_the_second_engine(monkeypatch):
     import bot.messages_v7 as M
     seen = {}
 
-    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
-        seen["a"] = a
-        seen["title"] = title
+    def fake_render(df, candidate, confirmed=False):
+        seen["candidate"] = candidate
+        seen["confirmed"] = confirmed
         return b"PNG" * 400
 
     def boom(*a, **kw):
         raise AssertionError("engine_spot.analyze must not run for a geometry alert")
 
-    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr("analysis.spot_pattern_engine.render_cryptocove_spot_chart", fake_render)
     monkeypatch.setattr("analysis.engine_spot.analyze", boom)
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
     c = _cand(spot=True)
-    c.metadata = {**c.metadata, "pattern_type": "DOUBLE_BOTTOM",
+    c.metadata = {**c.metadata, "pattern_type": "CHANNEL_DESCENDING",
                   "spot_alert_stage": "TOUCH", "spot_alert_side": "HIGH",
-                  "render_patterns": [{"type": "DOUBLE_BOTTOM", "lines": [
+                  "render_patterns": [{"type": "CHANNEL_DESCENDING",
+                                       "spot_geometry_contract":
+                                           "ELEVEN_3_PLUS_2_WICK_V1", "lines": [
                       {"side": "HIGH", "log_fit": False, "slope": 0.0,
                        "intercept": 100.0, "x0": 5, "x1": 100,
                        "points": [{"ts": "2026-06-01 00:00:00", "price": 100.0},
                                   {"ts": "2026-06-20 00:00:00", "price": 100.0}]}]}]}
     assert M.generate_chart(_df(300), c, confirmed=False) is not None
-    assert seen["title"] == "Double Bottom"
-    assert seen["a"]["level"] == 100.0          # the alert's own line, not a refit
+    assert seen["candidate"].metadata["render_patterns"] == \
+        c.metadata["render_patterns"]
+    assert seen["confirmed"] is False
+
+
+def test_spot_without_detector_owned_geometry_is_silent(monkeypatch):
+    import bot.messages_v7 as M
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("renderer must not run without an accepted command")
+
+    monkeypatch.setattr(
+        "analysis.spot_pattern_engine.render_cryptocove_spot_chart", boom)
+    monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
+    monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
+    monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
+    candidate = _cand(spot=True)
+    candidate.metadata["render_patterns"] = []
+    assert M.generate_chart(_df(180), candidate, confirmed=False) == b""

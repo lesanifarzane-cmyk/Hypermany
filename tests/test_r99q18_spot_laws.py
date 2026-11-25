@@ -86,12 +86,17 @@ def test_r99q18_break_stage_takes_the_alerts_box_top():
     assert a["target"] == pytest.approx(110.0)
 
 
-def test_r99q18_second_engine_is_only_a_fallback():
+def test_r99q18_second_engine_fallback_is_retired():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "bot", "messages_v7.py"), encoding="utf-8").read()
-    i_view = src.index("_a2 = _spot_alert_view(candidate, df, _tf2)")
-    i_eng = src.index("_a2 = _es2.analyze(df, _tf2)")
-    assert i_view < i_eng, "the alert's geometry must be tried BEFORE the engine"
+    start = src.index("    if _is_spot:", src.index("def generate_chart("))
+    end = src.index("    # Always initialize chart-only price-axis tags", start)
+    branch = src[start:end]
+    assert "_render_spot_quality(df, candidate" in branch
+    assert "engine_spot.analyze" not in branch
+    assert "tools.render_spot_cryptocove" not in branch
+    assert "len(_commands) != 1" in branch
+    assert "spot_geometry_contract" in branch
 
 
 def _ylim_spy():

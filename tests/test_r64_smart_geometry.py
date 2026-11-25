@@ -158,7 +158,10 @@ def test_spot_scan_window_is_the_chart_window():
     src = open(os.path.join(ROOT, "analysis", "spot_engine.py"), encoding="utf-8").read()
     assert src.count("d = d.tail(_spot_count(tf)).reset_index(drop=True)") == 2
     from analysis.spot_engine import _spot_count
-    assert _spot_count("1d") == 300 and _spot_count("1w") == 250
+    # Spot alone now carries the adaptive 350+ quality window; the shared
+    # futures candle-count table above remains unchanged.
+    assert _spot_count("4h") == 420 and _spot_count("1d") == 420
+    assert _spot_count("3d") == 420 and _spot_count("1w") == 360
 
 
 def test_bundle_1h_2h_ride_direct_1h_tape(monkeypatch):

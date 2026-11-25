@@ -103,8 +103,9 @@ def test_log_axis_is_unconditional_law():
 def test_tf_proportional_paths():
     from analysis.spot_engine import MIN_PATH_PCT_BY_TF
     assert MIN_PATH_PCT_BY_TF["3d"] >= 18.0, "a 3d break is not a 1h move"
-    assert MIN_PATH_PCT_BY_TF["1w"] > MIN_PATH_PCT_BY_TF["3d"] > MIN_PATH_PCT_BY_TF["1d"] \
-        > MIN_PATH_PCT_BY_TF["12h"] > MIN_PATH_PCT_BY_TF["8h"] > MIN_PATH_PCT_BY_TF["4h"]
+    assert MIN_PATH_PCT_BY_TF["1w"] > MIN_PATH_PCT_BY_TF["3d"] \
+        > MIN_PATH_PCT_BY_TF["1d"] > MIN_PATH_PCT_BY_TF["4h"]
+    assert "8h" not in MIN_PATH_PCT_BY_TF and "12h" not in MIN_PATH_PCT_BY_TF
 
 
 def test_3d_targets_are_never_one_sun():

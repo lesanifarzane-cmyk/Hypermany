@@ -6,7 +6,7 @@ Rules he fixed for spot, verbatim:
 * **LONG only**; only **bullish** patterns (falling wedge · descending trendline
   break · ascending/continuation triangle · bullish rectangle) «دقیقا دقیق همین»
   CryptoCove shapes;
-* timeframes **4h · 8h · 12h · 1d · 3d · 1w**; 4h/8h are short-term, 12h/1d mid-term, 3d/1w long-term (3d/1w are aggregated from the daily tape);
+* Spot trigger timeframes are **4h · 1d · 3d · 1w**; legacy 8h/12h views are retired from every public Spot path;
 * **LOG scale** chart; pivots extended; supply/demand boxes; a green vertical
   measured-move box (upward, with value + % label) — the box he wants on SPOT
   only (futures charts carry none);
@@ -30,11 +30,21 @@ import hashlib
 import json
 import pandas as pd
 
-SPOT_SHORT_TFS = ("4h", "8h")
-SPOT_MID_TFS = ("12h", "1d")
+# Spot-only quality contract: synthetic 8h/12h trigger views are retired.
+SPOT_SHORT_TFS = ("4h",)
+SPOT_MID_TFS = ("1d",)
 SPOT_LONG_TFS = ("3d", "1w")
 SPOT_TRIGGERS = SPOT_SHORT_TFS + SPOT_MID_TFS + SPOT_LONG_TFS
 SPOT_SETUPS = ("TLBREAK", "TECHCLASSIC")
+
+# Quality beats quantity.  This is a hard default ceiling for newly rendered
+# Spot charts (confirmations are processed before warnings).  An operator may
+# lower it, never raise it above the user's accepted ten-per-day boundary.
+try:
+    SPOT_NEW_CHART_DAILY_CAP = max(
+        1, min(10, int(os.getenv("SPOT_NEW_CHART_DAILY_CAP", "10") or 10)))
+except Exception:
+    SPOT_NEW_CHART_DAILY_CAP = 10
 
 # ── ROUND 16 DECOUPLING (Viva 09-22, verbatim: «هیچ ارتباطی بین ستاپ‌های
 # فیوچرز و اسپات نباید وجود داشته باشه»): the spot engine must never share a
@@ -46,17 +56,16 @@ SPOT_SETUPS = ("TLBREAK", "TECHCLASSIC")
 # shared setup).
 SPOT_SETUP_CODE = "SPOTBREAK"
 
-# Spot horizon law: 4h/8h = short, 12h/1d = medium, 3d/1w = long.
-# 8h/12h may be locally derived from the 4h structural tape; 3d/1w from 1d.
-# This preserves the requested six spot views without changing message IDs/chains.
+# Spot horizon law: 4h = short, 1d = medium, 3d/1w = long.
+# The retired synthetic 8h/12h views remain available to non-Spot consumers in
+# shared fetcher maps, but cannot enter this detector, ID, chart, or alert lane.
 
 # his band law for these timeframes (round 15): the ladder never sits closer
 # than this to the entry, whatever the structure says
 # r57 (Viva: «ترند ۳ روزه شکسته واسش ۳ تا تی پی یک سنی اعلام شده؟؟ تناسب
 # کجاست؟»): the path must be PROPORTIONAL to the timeframe — a 3d break
 # cannot promise a one-hour move. Bigger candle → bigger honest path.
-MIN_PATH_PCT_BY_TF = {"4h": 6.0, "8h": 8.0, "12h": 10.0,
-                      "1d": 14.0, "3d": 20.0, "1w": 28.0}
+MIN_PATH_PCT_BY_TF = {"4h": 6.0, "1d": 14.0, "3d": 20.0, "1w": 28.0}
 # Same canonical contract as futures: three equal price steps, 60/20/20 exits.
 SPOT_WEIGHTS = (60.0, 20.0, 20.0)
 
@@ -64,8 +73,8 @@ SPOT_WEIGHTS = (60.0, 20.0, 20.0)
 # never stretches beyond 10% even on the daily/3-day tape
 SPOT_STOP_CAP_PCT = 10.0
 
-_SPOT_STYLE_BY_TF = {"4h": "SWING", "8h": "SWING", "12h": "SWING",
-                     "1d": "GRAND", "3d": "GRAND", "1w": "GRAND"}
+_SPOT_STYLE_BY_TF = {"4h": "SWING", "1d": "GRAND",
+                     "3d": "GRAND", "1w": "GRAND"}
 
 
 def _atr(df: pd.DataFrame, k: int = 14) -> float:
@@ -145,13 +154,12 @@ def _fresh(d: pd.DataFrame, tf: str) -> bool:
         _last = pd.Timestamp(d["timestamp"].iloc[-1])
         if _last.tzinfo is not None:
             _last = _last.tz_convert("UTC").tz_localize(None)
-        _tf_hours = {"4h": 4, "8h": 8, "12h": 12, "1d": 24, "3d": 72,
-                     "1w": 168}.get(tf, 24)
+        _tf_hours = {"4h": 4, "1d": 24, "3d": 72, "1w": 168}.get(tf, 24)
         _bucket_end = _last + pd.Timedelta(hours=_tf_hours)
         _age_h = (_now - _bucket_end).total_seconds() / 3600.0
         # R62-ARENA (audit S3): «just-closed» = until the NEXT close of the
-        # same TF (4h → 4h, 8h → 8h, 12h → 12h, 1d → 24h); 3d/1w keep 30h.
-        _limit_h = float(_tf_hours) if tf in ("4h", "8h", "12h", "1d") else 30.0
+        # same TF (4h → 4h, 1d → 24h); 3d/1w keep 30h.
+        _limit_h = float(_tf_hours) if tf in ("4h", "1d") else 30.0
         return _age_h <= _limit_h
     except Exception:
         return True
@@ -241,6 +249,150 @@ def _structural_weight(pat: dict) -> float:
         return span * max(1.0, float(touches))
     except Exception:
         return 0.0
+
+
+def spot_fetch_limits() -> dict:
+    """Spot-only deep history budget; futures candle depths stay untouched."""
+    from analysis.candle_counts import fetch_limits
+    limits = fetch_limits(SPOT_TRIGGERS)
+    # 4h/1d can carry the full adaptive maximum directly.  3d keeps it through
+    # the durable daily history; 1w uses 360 complete weeks (>350) to avoid an
+    # unnecessary 3,000-row daily tail for every symbol.
+    limits.update({"4h": 460, "1d": 460, "3d": 420, "1w": 360})
+    return limits
+
+
+def _item_pattern(item) -> dict:
+    try:
+        if isinstance(item, dict):
+            return dict((item.get("pattern_commands") or [{}])[0] or {})
+        md = getattr(item, "metadata", None) or {}
+        return dict((md.get("render_patterns") or md.get("pattern_commands")
+                     or [{}])[0] or {})
+    except Exception:
+        return {}
+
+
+def spot_geometry_quality(item) -> float:
+    """Comparable strength of public geometry; target distance is irrelevant."""
+    pattern = _item_pattern(item)
+    try:
+        precomputed = float(pattern.get("spot_geometry_quality") or 0.0)
+        if precomputed > 0:
+            return precomputed
+        lines = list(pattern.get("lines") or [])
+        if not lines:
+            return 0.0
+        counts, spans, last = [], [], []
+        for line in lines:
+            touches = sorted({int(x) for x in (line.get("touch_indices") or [])})
+            count = int(line.get("touch_count") or len(touches))
+            counts.append(count)
+            spans.append((max(touches) - min(touches)) if len(touches) >= 2 else 0)
+            last.append(max(touches) if touches else 0)
+        weak = min(counts)
+        total = sum(counts)
+        span = min(spans)
+        balance = min(spans) / max(spans) if max(spans) > 0 else 0.0
+        recency = min(last)
+        return float(100.0 * weak + 18.0 * total + 0.35 * min(span, 420)
+                     + 35.0 * balance + 0.05 * recency)
+    except Exception:
+        return 0.0
+
+
+def select_best_spot_timeframe(items: List) -> List:
+    """One strongest geometry per symbol across 4h/1d/3d/1w.
+
+    This is applied to confirmations and warnings.  A longer projected target
+    or a different timeframe can never outrank better pivot evidence.
+    """
+    best: Dict[str, tuple] = {}
+    for item in list(items or []):
+        if isinstance(item, dict):
+            symbol = str(item.get("symbol") or "").upper()
+            stage = str(item.get("stage") or "")
+        else:
+            symbol = str(getattr(item, "symbol", "") or "").upper()
+            stage = str((getattr(item, "metadata", None) or {}).get(
+                "spot_alert_stage") or getattr(item, "status", "") or "")
+        if not symbol:
+            continue
+        quality = spot_geometry_quality(item)
+        rank = int(STAGE_RANK.get(stage.upper(), 0)) if "STAGE_RANK" in globals() else 0
+        current = best.get(symbol)
+        if current is None or (quality, rank) > (current[0], current[1]):
+            best[symbol] = (quality, rank, item)
+    return [entry[2] for entry in sorted(
+        best.values(), key=lambda entry: (entry[0], entry[1]), reverse=True)]
+
+
+def spot_symbol_owner_key(symbol: str, tf: str = "", window: str = "") -> str:
+    """Cross-timeframe owner key; tf/window intentionally cannot mint a new ID."""
+    _ = tf, window
+    return f"SPOT_SYMBOL_OWNER|{str(symbol or '').upper()}"
+
+
+def _spot_budget_day() -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Tehran")).date().isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).date().isoformat()
+
+
+def spot_chart_budget_available() -> bool:
+    """Read-only hard chart ceiling.  Storage uncertainty fails closed."""
+    try:
+        from database.bot_kv import get_json
+        state = dict(get_json("spot_quality_chart_budget", {}) or {})
+        return int(state.get(_spot_budget_day()) or 0) < SPOT_NEW_CHART_DAILY_CAP
+    except Exception:
+        return False
+
+
+def spot_chart_budget_commit() -> int:
+    """Increment only after a successful chart send and return today's count."""
+    try:
+        from database.bot_kv import get_json, set_json
+        day = _spot_budget_day()
+        state = dict(get_json("spot_quality_chart_budget", {}) or {})
+        state = {k: int(v or 0) for k, v in state.items() if str(k) >= day}
+        state[day] = min(SPOT_NEW_CHART_DAILY_CAP,
+                         int(state.get(day) or 0) + 1)
+        set_json("spot_quality_chart_budget", state)
+        return int(state[day])
+    except Exception:
+        return SPOT_NEW_CHART_DAILY_CAP
+
+
+def spot_chart_budget_slots_left() -> int:
+    """Conservative remaining slots for ordering confirmations before warnings."""
+    try:
+        from database.bot_kv import get_json
+        state = dict(get_json("spot_quality_chart_budget", {}) or {})
+        used = max(0, int(state.get(_spot_budget_day()) or 0))
+        return max(0, SPOT_NEW_CHART_DAILY_CAP - used)
+    except Exception:
+        return 0
+
+
+def prioritize_spot_chart_items(confirmations: List, warnings: List,
+                                slots: Optional[int] = None) -> List:
+    """Daily-cap scheduler: confirmations consume slots before warnings.
+
+    Each lane remains geometry-ranked; this helper only establishes the
+    cross-lane publication order required by the quality contract.
+    """
+    if slots is None:
+        slots = spot_chart_budget_slots_left()
+    try:
+        room = max(0, min(SPOT_NEW_CHART_DAILY_CAP, int(slots)))
+    except Exception:
+        room = 0
+    ordered = (select_best_spot_timeframe(list(confirmations or []))
+               + select_best_spot_timeframe(list(warnings or [])))
+    return ordered[:room]
 
 
 def _frac_index_at(d: pd.DataFrame, when) -> Optional[float]:
@@ -359,12 +511,9 @@ def confirm_frame_break(d: pd.DataFrame, cf: Optional[pd.DataFrame], pat: dict,
 
 
 def _spot_count(tf: str) -> int:
-    """R64: the dictated candle count of a spot TF (analysis.candle_counts)."""
-    try:
-        from analysis.candle_counts import candle_count
-        return candle_count(tf, 300)
-    except Exception:
-        return 300
+    """Spot-only adaptive detector depth; global/futures counts stay unchanged."""
+    return {"4h": 420, "1d": 420, "3d": 420, "1w": 360}.get(
+        str(tf or "").lower(), 420)
 
 
 def _sane_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
@@ -457,7 +606,7 @@ def spot_pattern_is_retired(symbol: str, tf: str, fingerprint: str) -> bool:
 
 def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                      buffer_pct: float = 0.10) -> List[dict]:
-    """Confirmed spot setups for one symbol across 4h/8h/12h/1d/3d/1w.
+    """Confirmed Spot setups for one symbol across 4h/1d/3d/1w.
 
     Returns plain dicts (the caller turns them into SignalCandidate rows), each
     already past the «first valid close above the shape» law.
@@ -609,17 +758,9 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
         except Exception as exc:
             print(f"spot scan warning {symbol} {tf}: {exc}")
             continue
-    # one setup per (symbol, tf): r58 SUPERIORITY — the most VALID structure
-    # (span × touches) is the reference; path breaks the tie. «معتبرتر ملاک».
-    best: Dict[tuple, dict] = {}
-    for item in out:
-        key = (item["symbol"], item["tf"])
-        _w = _structural_weight((item.get("pattern_commands") or [{}])[0])
-        item["_weight"] = _w
-        if key not in best or (_w, item["path_pct"]) > (
-                best[key]["_weight"], best[key]["path_pct"]):
-            best[key] = item
-    return [b for b in best.values()]
+    # One best geometry per symbol across every legal Spot timeframe.  Target
+    # path is deliberately absent from the ranking contract.
+    return select_best_spot_timeframe(out)
 
 
 # ── R65 SPOT URGENCY (Viva 10-02, verbatim): «ترند سه روزه چرا بعد از بریک
@@ -629,9 +770,8 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
 # بریک شده باشه، تایید پوزیشن داده».
 # ONE step below every spot timeframe — the frame whose close is allowed to
 # confirm the break without waiting for the pattern TF's own close:
-#   4h←1h · 8h←1h · 12h←4h · 1d←4h · 3d←1d · 1w←1d
-SPOT_CONFIRM_TF = {"4h": "1h", "8h": "4h", "12h": "4h", "1d": "4h",
-                   "3d": "1d", "1w": "1d"}
+#   4h←1h · 1d←4h · 3d←1d · 1w←1d
+SPOT_CONFIRM_TF = {"4h": "1h", "1d": "4h", "3d": "1d", "1w": "1d"}
 
 
 # R65 BREAK-RECENCY LEDGER: spot breaks refused because the break was old
@@ -712,7 +852,7 @@ def _edge_at_frac_index(pat: dict, x: float) -> Optional[float]:
         return None
 
 
-SPOT_TF_MIN = {"4h": 240.0, "8h": 480.0, "12h": 720.0, "1d": 1440.0,
+SPOT_TF_MIN = {"4h": 240.0, "1d": 1440.0,
                "3d": 4320.0, "1w": 10080.0}
 
 
@@ -1136,6 +1276,10 @@ def build_spot_candidate(item: dict):
         "pattern_state_label": str(item.get("label") or ""),
         "pattern_rule_fa": str(item.get("rule_fa") or ""),
         "render_patterns": list(item.get("pattern_commands") or []),
+        "spot_analysis_window": int((item.get("pattern_commands") or [{}])[0].get(
+            "spot_analysis_window") or 0),
+        "spot_geometry_quality": float((item.get("pattern_commands") or [{}])[0].get(
+            "spot_geometry_quality") or 0.0),
         "spot_break_bar": str(item.get("break_bar_ts") or ""),
         "spot_break_close": float(item.get("break_close") or item.get("entry") or 0.0),
         "spot_bars_since_break": item.get("bars_since_break"),
@@ -1481,7 +1625,7 @@ def _structural_low_below(d: pd.DataFrame, close: float,
 
 
 def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]:
-    """Pre-confirmation ladder items for one symbol across 4h/8h/12h/1d/3d/1w.
+    """Pre-confirmation ladder items for one symbol across 4h/1d/3d/1w.
 
     Returns plain dicts (stage TOUCH / NEAR_BREAK / BREAK_DOWN); publication
     gating lives in the caller (spot_alert_check → send → spot_alert_commit).
@@ -1587,10 +1731,10 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
         if cur is None or STAGE_RANK[item["stage"]] > STAGE_RANK[cur["stage"]]:
             best[item["sig"]] = item
     items = list(best.values())
-    # 10-10 (his ENA «20 chart repeats»): one BREAK per tf per pass — the
-    # most VALID structure wins (r58 superiority, the same law as confirms).
-    # TOUCH/NEAR stay unfiltered (cheap analysis texts); BREAKs carry charts.
-    return _best_break_per_tf(items)
+    # One public geometry per symbol across all legal timeframes.  The chosen
+    # timeframe owns its alert/confirmation chain; other views stay analytical
+    # context and cannot mint a second identifier in this or the next round.
+    return select_best_spot_timeframe(items)
 
 
 def _best_break_per_tf(items: List[dict]) -> List[dict]:
@@ -1761,8 +1905,8 @@ def spot_alert_mark_confirmed(sig: str) -> None:
         pass
 
 
-_SPOT_BREAK_LOCK_H = {"4h": 4.0, "8h": 8.0, "12h": 12.0,
-                      "1d": 24.0, "3d": 72.0, "1w": 168.0}
+_SPOT_BREAK_LOCK_H = {"4h": 4.0, "1d": 24.0,
+                      "3d": 72.0, "1w": 168.0}
 
 
 def _spot_break_lock_key(item: dict) -> str:

@@ -1,26 +1,49 @@
 """engine_spot — انجین نهایی اسپات (لایهٔ سیاست روی viva_geometry).
 
-قوانین: فقط لانگ؛ شکست نزولی = هشدار/ابطال، نه شورت. همهٔ تایم‌فریم‌های اسپات
-(4h·8h·12h·1d·3d·1w) از همین یک انجین و همین یک هستهٔ هندسه استفاده می‌کنند.
+قوانین: فقط لانگ؛ شکست نزولی = هشدار/ابطال، نه شورت. چهار تایم‌فریم اسپات
+(4h·1d·3d·1w) از همین یک انجین و همین یک هستهٔ هندسه استفاده می‌کنند.
 چارت = ترید (G1): رندر فقط خروجی analyze() را می‌کشد، هرگز دوباره کشف نمی‌کند.
 """
 from __future__ import annotations
 
 from typing import Dict, List, Optional
 
+import math
 import pandas as pd
 
 from analysis import viva_geometry as vg
 
-SPOT_TFS = ["4h", "8h", "12h", "1d", "3d", "1w"]
+# Spot-only 2026-11 quality contract.  8h/12h were synthetic trigger views and
+# produced repeated low-quality identities; they are not legal publication
+# timeframes anymore.  Keep this list independent from every futures profile.
+SPOT_TFS = ["4h", "1d", "3d", "1w"]
 
-# R99q (Viva 10-15, verbatim: «به پیوت ماژور داخل اون تایم‌فریم و چارتش احترام
-# بذار .. نه اینکه از ۲۰۰ کندل قبل‌تر یک پیوت پیدا بکنی مثل جاده بی‌سر و ته یه
-# دونه بکشی وسط چارت‌ها»): پنچرهٔ تحلیل هر TF کوچک‌تر از کل فریم است — پیوت‌ها
-# فقط از داخل همین پنجره (که همان چیزی است که روی چارت دیده می‌شود) می‌آیند.
-# offset داخلی fit_patterns ایندکس جهانی را حفظ می‌کند؛ چارت و انجین هم‌تراز
-# می‌مانند و مولتی‌تایم‌فریم فقط «تحلیلی» می‌شود، نه یک خط از ماه‌ها قبل.
-SPOT_LOOKBACK = {"4h": 150, "8h": 120, "12h": 100, "1d": 80, "3d": 60, "1w": 50}
+# Adaptive analysis depths.  The detector compares current structure at
+# multiple scales instead of forcing every market into one short window.  A
+# frame shorter than 150 bars is unknown and therefore fails closed; when the
+# venue/history store has it, 420 bars supplies the required >350 view.
+SPOT_ANALYSIS_WINDOWS = (150, 210, 280, 350, 420)
+
+
+def spot_analysis_windows(frame_length: int) -> tuple[int, ...]:
+    """Available Spot windows, including the exact tail when it is between bins."""
+    try:
+        n = int(frame_length)
+    except (TypeError, ValueError):
+        return ()
+    if n < SPOT_ANALYSIS_WINDOWS[0]:
+        return ()
+    out = [w for w in SPOT_ANALYSIS_WINDOWS if w <= n]
+    capped = min(n, SPOT_ANALYSIS_WINDOWS[-1])
+    if capped not in out:
+        out.append(capped)
+    return tuple(sorted(set(out)))
+
+
+# Compatibility name for read-only diagnostics.  Runtime selection is adaptive
+# through ``spot_analysis_windows``; no fixed per-timeframe short lookback is
+# permitted by the public geometry contract.
+SPOT_LOOKBACK = {tf: SPOT_ANALYSIS_WINDOWS[-1] for tf in SPOT_TFS}
 
 _FA = {"CHANNEL_FLAT": "کانال افقی", "BROADENING": "گوهٔ پهن‌شونده",
        "BROADENING_WEDGE_ASC": "کانال پهن‌شوندهٔ صعودی",
@@ -57,118 +80,244 @@ def _pivot_gate(res, brk):
         return dict(brk, status="INVALIDATED", gate_note=f"شکست {brk['edge']} = ابطال الگو")
     return brk
 
-def _shape_name(res, frame: Optional[pd.DataFrame] = None) -> str:
-    """نام هندسیِ واقعیِ الگو از خودِ دو ضلع (اسپات، فایل خودش).
+def _canonical_spot_slug(res) -> str:
+    """Map detector-internal names to the exact public eleven-family law.
 
-    دسته‌بندِ عمومی گاهی «موازی/پهن‌شونده» می‌گوید در حالی که دو ضلع دارند به هم
-    می‌رسند (همان «پترن غلط»). اینجا نسبتِ فاصلهٔ دو ضلع در ابتدا و انتهای الگو
-    حساب می‌شود: نزدیک‌شونده = گوه/مثلث، دورشونده = پهن‌شونده، ثابت = کانال.
+    This mapping is Spot-owned.  No alias is written back to the shared
+    pattern libraries and no futures detector sees it.
     """
     try:
-        # One vocabulary/classifier must feed detector, message and chart.  The
-        # pole is information that a naked line pair cannot recover, so keep a
-        # detector-confirmed flag/pennant; classify every other two-edge shape
-        # through the canonical fourteen-pattern registry.
-        from analysis.pattern_law import (
-            canonical_pattern_slug, classify_pair, pair_metrics,
-        )
-        _raw = canonical_pattern_slug(str(getattr(res, "slug", "") or ""))
-        if _raw in {"FLAG", "PENNANT"}:
-            return _raw
-        if frame is not None and len(frame) >= 2:
-            _metrics = pair_metrics(res.upper, res.lower, len(frame) - 1, frame)
-            _shared = canonical_pattern_slug(classify_pair(_metrics))
-            if _shared:
-                return _shared
-            # Some historical fitter slugs encode a same-direction expanding
-            # channel.  The canonical law intentionally has only one public
-            # expanding family, so preserve that detector identity instead of
-            # leaking the retired CHANNEL_*_BROAD name to messages/charts.
-            if _raw:
-                return _raw
+        from analysis.geometry_contract import canonical_family
+        raw = str(getattr(res, "slug", "") or "").upper()
+        direct = canonical_family(raw)
+        if direct:
+            return direct
+        aliases = {
+            "RECTANGLE_BULL": "RECTANGLE_BULLISH",
+            "RECTANGLE_BEAR": "RECTANGLE_BEARISH",
+            "CHANNEL_ASCENDING_BROAD": "BROADENING_ASCENDING",
+            "BROADENING_WEDGE_ASC": "BROADENING_ASCENDING",
+            "CHANNEL_DESCENDING_BROAD": "BROADENING_DESCENDING",
+            "BROADENING_WEDGE_DESC": "BROADENING_DESCENDING",
+        }
+        if raw in aliases:
+            return aliases[raw]
+        if raw == "CHANNEL_FLAT":
+            direction = str(getattr(getattr(res, "leg", None), "direction", "") or "").upper()
+            if direction == vg.UP:
+                return "RECTANGLE_BULLISH"
+            if direction == vg.DOWN:
+                return "RECTANGLE_BEARISH"
+            return ""
+        if raw == "BROADENING":
+            centre = (float(res.upper.slope) + float(res.lower.slope)) / 2.0
+            if centre > 1e-8:
+                return "BROADENING_ASCENDING"
+            if centre < -1e-8:
+                return "BROADENING_DESCENDING"
+        return ""
     except Exception:
-        pass
+        return ""
+
+
+def _standard_wick_anchor(line, frame: pd.DataFrame) -> bool:
+    """Every defining anchor must equal that candle's standard wick tip.
+
+    ``viva_geometry`` may demote a demonstrably abnormal spike to its body for
+    generic consumers.  Spot is stricter: such a point is not a public anchor;
+    the candidate is skipped rather than drawing a body-anchored/floating line.
+    """
     try:
-        import math
-        u, lo = res.upper, res.lower
-        if u is None or lo is None:
-            return res.slug
-        x0, x1 = int(res.x0), int(res.x1)
-        g0 = math.log(max(u.price_at(x0), 1e-12)) - math.log(max(lo.price_at(x0), 1e-12))
-        g1 = math.log(max(u.price_at(x1), 1e-12)) - math.log(max(lo.price_at(x1), 1e-12))
-        if g0 <= 0 or g1 <= 0:
-            return res.slug
-        ratio = g1 / g0
-        both_down = float(u.slope) < 0 and float(lo.slope) < 0
-        both_up = float(u.slope) > 0 and float(lo.slope) > 0
-        if ratio <= 0.85:                      # نزدیک‌شونده
-            if both_down:
-                return "WEDGE_FALLING"
-            if both_up:
-                return "WEDGE_RISING"
-            return "TRIANGLE_SYMMETRICAL"
-        if ratio >= 1.18:                      # دورشونده = واقعاً پهن‌شونده
-            # The no-frame helper is retained for legacy diagnostics; public
-            # detector/message/chart paths pass the frame above and therefore
-            # emit only the canonical fourteen-pattern vocabulary.
-            return res.slug if "BROAD" in res.slug.upper() else (
-                "CHANNEL_DESCENDING_BROAD" if both_down else
-                "CHANNEL_ASCENDING_BROAD" if both_up else "BROADENING")
-        if both_down:                          # موازی
-            return "CHANNEL_DESCENDING"
-        if both_up:
-            return "CHANNEL_ASCENDING"
-        return "CHANNEL_FLAT"
+        anchors = tuple(getattr(line, "anchor_points", ()) or ())
+        if len(anchors) < 2:
+            return False
+        high_side = str(getattr(line, "side", "") or "").lower() == "upper"
+        col = "high" if high_side else "low"
+        n = len(frame)
+        for idx, price in anchors:
+            i = int(idx)
+            if not 0 <= i < n:
+                return False
+            wick = float(frame[col].iloc[i])
+            if not math.isclose(float(price), wick, rel_tol=1e-8,
+                                abs_tol=max(1e-10, abs(wick) * 1e-10)):
+                return False
+        return True
     except Exception:
-        return res.slug
+        return False
+
+
+def _spot_pattern_contract(res, frame: pd.DataFrame) -> tuple[bool, str, float]:
+    """Detector-side 11-family, 3+2, wick and edge-balance contract."""
+    slug = _canonical_spot_slug(res)
+    if not slug:
+        return False, "NON_CANONICAL_SPOT_FAMILY", 0.0
+    try:
+        upper, lower = res.upper, res.lower
+        if upper is None or lower is None:
+            return False, "PATTERN_REQUIRES_TWO_COMPLETE_EDGES", 0.0
+        tu = sorted({int(x) for x in (upper.touches or ())})
+        tl = sorted({int(x) for x in (lower.touches or ())})
+        if min(len(tu), len(tl)) < 2 or max(len(tu), len(tl)) < 3:
+            return False, "PATTERN_TOUCH_LAW_3_PLUS_2", 0.0
+        if not (_standard_wick_anchor(upper, frame)
+                and _standard_wick_anchor(lower, frame)):
+            return False, "ANCHOR_NOT_STANDARD_WICK_TIP", 0.0
+        spans = (max(tu) - min(tu), max(tl) - min(tl))
+        if min(spans) <= 0 or min(spans) / max(spans) < 0.50:
+            return False, "EDGE_EVIDENCE_SPAN_IMBALANCE", 0.0
+        union = max(max(tu), max(tl)) - min(min(tu), min(tl))
+        weak = min(len(tu), len(tl))
+        total = len(tu) + len(tl)
+        balance = min(spans) / max(spans)
+        recency = min(max(tu), max(tl)) / max(1, len(frame) - 1)
+        quality = (100.0 * weak + 18.0 * total + 0.35 * min(union, 420)
+                   + 35.0 * balance + 25.0 * recency
+                   + float(getattr(res, "score", 0.0) or 0.0))
+        return True, slug, float(quality)
+    except Exception:
+        return False, "SPOT_GEOMETRY_MALFORMED", 0.0
+
+
+def _shape_name(res, frame: Optional[pd.DataFrame] = None) -> str:
+    """One public name: exactly the canonical Spot family selected above."""
+    _ = frame
+    return _canonical_spot_slug(res)
 
 
 def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
-    """بهترین پترن اسپات + اولویت کانال (R99q، یادداشت دستی ویوا روی ENA).
+    """Best valid member of the eleven-family law across adaptive windows.
 
-    روی چارتِ ENA، ویوا با دست دو خط «نزولی/نزولی» کشی: ضلع بالا روی سقف‌های
-    ماژور و ضلع پایین موازی‌اش — یعنی ساختار عملیاتی = کانال/ترندِ نزولی، نه ضلع
-    افقی. اگر کاندیدِ کانال تا ۳ امتیاز به صدر نزدیک باشد، کانال می‌برد
-    (کانال = هر دو ضلع هم‌جهت؛ قانون خودش «ترند ماژور»). موتور فقط همین‌جای
-    اسپات است — سراغ انجین‌های دیگر نمی‌رود (§5: جراحی در فایل خودِ ستاپ).
+    Every fit keeps the exact defining wick pair and the strict same-side pivot
+    envelope.  Invalid 2+2/half/imbalanced geometries never participate in
+    ranking, so a high legacy score cannot force a public shape.
     """
-    # 2026-10-29 exact-anchor correction.  The former Spot-only Theil–Sen
-    # cluster fit replaced the candidate wick-pair equation with a median line
-    # that usually touched none of its defining pivots.  Spot now keeps the
-    # exact detector pair and applies a strict same-side pivot envelope; nearby
-    # tolerance touches score the edge but never move it.  Perp calibration is
-    # deliberately untouched.
-    two = vg.fit_patterns(df, lookback=lookback, robust=False,
-                          exact_anchors=True, strict_envelope=True,
-                          principal_strength_ranking=True)
-    # The supported public vocabulary is the calibrated fourteen.  Legacy
-    # double-top/H&S/cup pivot-only families were explicitly retired; letting
-    # one of them win here made the adapter return no complete structure even
-    # when a strong two-edge pattern ranked immediately behind it.
-    allp = sorted(two, key=lambda r: -r.score)
-    if not allp:
+    if df is None or len(df) < SPOT_ANALYSIS_WINDOWS[0]:
         return None
-    top = allp[0]
-    try:
-        for r in allp:
-            _up, _lo = float(r.upper.slope), float(r.lower.slope)
-            if (r.slug.upper().startswith("CHANNEL")
-                    and r.score >= top.score - 4.0          # پنجرهٔ نزدیک (ENA: 3.1)
-                    and _up * _lo > 0                        # هر دو ضلع هم‌جهت = کانال واقعی
-                    and abs(_up - _lo) < 0.012               # موازی‌مانند، نه پهن‌شونده
-                    and len(r.upper.touches) >= 2 and len(r.lower.touches) >= 2):
-                return r
-    except Exception:
-        pass
-    return top
+    windows = ((min(int(lookback), len(df)),) if lookback is not None
+               else spot_analysis_windows(len(df)))
+    candidates = []
+    seen = set()
+    for window in windows:
+        if int(window) < SPOT_ANALYSIS_WINDOWS[0]:
+            continue
+        try:
+            fitted = vg.fit_patterns(
+                df, lookback=int(window), max_results=18, robust=False,
+                exact_anchors=True, strict_envelope=True,
+                principal_strength_ranking=True)
+        except Exception:
+            continue
+        for res in fitted:
+            ok, slug_or_reason, quality = _spot_pattern_contract(res, df)
+            if not ok:
+                continue
+            try:
+                identity = (slug_or_reason,
+                            tuple(res.upper.anchor_points or ()),
+                            tuple(res.lower.anchor_points or ()))
+            except Exception:
+                identity = (slug_or_reason, id(res))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            res.slug = slug_or_reason
+            res.meta = dict(res.meta or {})
+            res.meta.update({
+                "spot_analysis_window": int(window),
+                "spot_geometry_quality": float(quality),
+                "spot_touch_law": "3_PLUS_2",
+                "spot_edge_span_ratio_min": 0.50,
+                "spot_standard_wick_anchors": True,
+                "spot_strict_extension_envelope": True,
+            })
+            candidates.append((float(quality), res))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def best_single_trendline(df: pd.DataFrame, tf: str,
+                          lookback: Optional[int] = None) -> Optional[Dict]:
+    """Real 3-touch single-line fallback after all eleven patterns fail.
+
+    It reuses Spot's exact-pair/strict-envelope fitter but never creates an
+    opposite edge.  Standard wick-tip anchors are mandatory; a body-demoted
+    outlier is skipped rather than painted as a public line.
+    """
+    if tf not in SPOT_TFS or df is None or len(df) < SPOT_ANALYSIS_WINDOWS[0]:
+        return None
+    windows = ((min(int(lookback), len(df)),) if lookback is not None
+               else spot_analysis_windows(len(df)))
+    best = None
+    seen = set()
+    for window in windows:
+        if int(window) < SPOT_ANALYSIS_WINDOWS[0]:
+            continue
+        offset = len(df) - int(window)
+        view = df.tail(int(window)).reset_index(drop=True)
+        try:
+            logged = vg.log_ohlc(view)
+            atr = vg.atr_log(logged)
+            pivots = vg.zigzag_pivots(
+                logged, atr, spikes=vg.spike_mask(logged, atr),
+                confirmed_only=True)
+        except Exception:
+            continue
+        for side in ("upper", "lower"):
+            try:
+                lines = vg._side_lines(  # Spot-owned use of the shared fitter
+                    logged, pivots, side, atr, len(view), max_cand=18,
+                    robust=False, exact_anchors=True, strict_envelope=True)
+            except Exception:
+                lines = []
+            for local_line in lines:
+                try:
+                    line = vg._shift(local_line, offset)
+                    touches = sorted({int(x) for x in (line.touches or ())})
+                    if len(touches) < 3:
+                        continue
+                    span = max(touches) - min(touches)
+                    if span < 24 or not _standard_wick_anchor(line, df):
+                        continue
+                    identity = (side, tuple(line.anchor_points or ()))
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    log10_slope = float(line.slope) / math.log(10.0)
+                    if abs(log10_slope) <= 1e-6:
+                        slug = "STATIC_HORIZONTAL"
+                    elif float(line.slope) > 0:
+                        slug = "DYNAMIC_ASCENDING"
+                    else:
+                        slug = "DYNAMIC_DESCENDING"
+                    last = max(touches)
+                    recency = last / max(1, len(df) - 1)
+                    quality = (120.0 * len(touches) + 0.55 * min(span, 420)
+                               + 30.0 * recency)
+                    item = {
+                        "engine": "SPOT", "tf": tf, "kind": "single_line",
+                        "slug": slug, "name_slug": slug, "line": line,
+                        "side": "HIGH" if side == "upper" else "LOW",
+                        "x0": min(touches), "x1": max(touches),
+                        "analysis_window": int(window),
+                        "geometry_quality": float(quality),
+                        "touch_count": len(touches),
+                        "standard_wick_anchors": True,
+                        "strict_extension_envelope": True,
+                    }
+                    if best is None or quality > best[0]:
+                        best = (quality, item)
+                except Exception:
+                    continue
+    return best[1] if best else None
 
 
 def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Optional[Dict]:
     """خروجی کامل برای رندر و کارت اسپات؛ هندسه از هستهٔ واحد، بدون کشف دوم."""
     if tf not in SPOT_TFS:
         raise ValueError(f"TF اسپات نامعتبر: {tf} — مجاز: {SPOT_TFS}")
-    if lookback is None:
-        lookback = SPOT_LOOKBACK.get(tf)
     res = best_pattern(df, tf, lookback)
     if res is None:
         return None
@@ -207,6 +356,8 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
         "breakout": brk, "direction": direction,
         "level": level, "target": target, "view": view, "atr": atr,
         "actionable_long": actionable, "alert": alert,
+        "analysis_window": int((res.meta or {}).get("spot_analysis_window") or 0),
+        "geometry_quality": float((res.meta or {}).get("spot_geometry_quality") or 0.0),
         "roles": res.outlook,
     }
 

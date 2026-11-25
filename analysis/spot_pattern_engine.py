@@ -37,6 +37,18 @@ from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, FixedLocat
 from analysis.render_contract import projection_solid_end
 
 
+SPOT_MASTER_LOGO_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)),
+    "assets", "vivasignals-logo-master.png")
+
+
+def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float, float, float, float]:
+    """CryptoCove rectangle: ten candle columns, no internal primitives."""
+    start = float(max(0, int(n) - 1))
+    end = start + 10.0
+    return start, end, float(entry), float(target)
+
+
 def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
     pat_upper = str(pat_type or "").upper()
     mapping = {
@@ -78,8 +90,7 @@ def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
     return pat_upper.replace("_", " ").title() or "Macro Structure"
 
 
-_SPOT_BOX_TF_MULT = {"4h": 1.25, "8h": 1.35, "12h": 1.50,
-                     "1d": 1.75, "3d": 2.50, "1w": 3.00}
+_SPOT_BOX_TF_MULT = {"4h": 1.25, "1d": 1.75, "3d": 2.50, "1w": 3.00}
 
 
 def _spot_box_target(upper_level: float, tf: str, ceiling=None) -> float:
@@ -111,13 +122,16 @@ def _spot_future_bars(n: int) -> int:
     return max(8, min(24, max(n, 0) // 6))
 
 
-def _spot_engine_line_frame(line_info: dict, start_idx: int):
-    """10-11 (G1): the ENGINE's calibrated line re-expressed in render-frame
-    coordinates. Detection fits live in GLOBAL x (the full df); the chart
-    draws a TRIMMED frame starting at start_idx, so y(xf) = f(xf + start_idx).
-    Returns (log_slope, log_intercept_frame, x0_frame) or None when the line
-    carries no usable detector fit; the caller then draws no line.
-    Pure (unit-tested)."""
+def _spot_engine_line_frame(line_info: dict, start_idx: int, frame_ts=None):
+    """Translate the detector equation into the visible frame without refit.
+
+    Spot detection commonly receives a tail view (for example 300 rows) while
+    the renderer receives the deeper 460-row bundle.  Numeric indices therefore
+    have different origins.  The immutable anchor timestamp supplies the exact
+    translation: slope is unchanged and intercept is rebased through the
+    detector's own wick-tip point.  Falling back to ``start_idx`` is retained
+    only for legacy commands with no absolute timestamp.
+    """
     try:
         li = line_info or {}
         s_idx = int(start_idx)
@@ -126,6 +140,23 @@ def _spot_engine_line_frame(line_info: dict, start_idx: int):
                 and li.get("log_intercept") is not None):
             s = float(li.get("log_slope"))
             c = float(li.get("log_intercept"))
+            points = [p for p in (li.get("points") or []) if isinstance(p, dict)]
+            if points and frame_ts is not None:
+                # Map one defining point at a time so an out-of-frame first
+                # anchor can never be paired with the second anchor's x/price.
+                for point in points:
+                    mapped_x, mapped_y = _spot_map_pivots(
+                        [point], list(frame_ts))
+                    if not mapped_x or not mapped_y:
+                        continue
+                    src_idx = int(point.get("index"))
+                    render_idx = int(mapped_x[0])
+                    anchor_price = float(mapped_y[0])
+                    # Exact coordinate translation, not a fit: the detector's
+                    # own slope and defining anchor remain unchanged.
+                    c_frame = math.log10(anchor_price) - s * render_idx
+                    x0f = render_idx + (int(li.get("x0", src_idx)) - src_idx)
+                    return (s, c_frame, x0f)
             return (s, c + s * s_idx, x0f)
         if li.get("slope") is not None and li.get("intercept") is not None:
             s = float(li.get("slope"))
@@ -219,7 +250,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     """
     symbol = str(getattr(candidate, 'symbol', '') or 'UNKNOWN').upper()
     tf = str((getattr(candidate, 'metadata', None) or {}).get('chart_view_tf')
-             or getattr(candidate, 'trigger_timeframe', '8h') or '8h').lower()
+             or getattr(candidate, 'trigger_timeframe', '4h') or '4h').lower()
 
     if len(df) < 25:
         return b''
@@ -264,12 +295,21 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                 # Prepend 10-15 bars for context around pattern origin
                 start_idx = max(0, first_pt_idx - 14)
 
-    # If start_idx leaves too few bars, ensure at least 45 bars; if too many, clamp to 180 max
+    # Adaptive CryptoCove framing: preserve the detector's selected 150–420
+    # window (plus fourteen context bars).  The old hard 200-bar clamp cut the
+    # first major pivots off 1d/3d/1w structures and left lines entering from
+    # mid-air.
     n_total = len(df_clean)
-    if (n_total - start_idx) < 45:
-        start_idx = max(0, n_total - 65)
-    elif (n_total - start_idx) > 220:
-        start_idx = max(0, n_total - 200)
+    try:
+        _analysis_window = int((primary_pat or {}).get("spot_analysis_window")
+                               or md.get("spot_analysis_window") or 350)
+    except Exception:
+        _analysis_window = 350
+    _analysis_window = max(150, min(420, _analysis_window))
+    if (n_total - start_idx) < 75:
+        start_idx = max(0, n_total - min(n_total, 150))
+    elif (n_total - start_idx) > _analysis_window + 14:
+        start_idx = max(0, n_total - (_analysis_window + 14))
 
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
@@ -302,7 +342,9 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     ax.grid(False)
 
     # 4. Draw Official Viva Signals Watermark in Center
-    logo_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'assets', 'vivasignals-logo.png')
+    # One 1540px RGBA master feeds both watermark and corner mark.  Matplotlib
+    # downsamples it with Lanczos; the final encoder keeps RGB/RGBA true-colour.
+    logo_path = SPOT_MASTER_LOGO_PATH
     if os.path.isfile(logo_path):
         try:
             mark_ax = ax.inset_axes([0.255, 0.20, 0.49, 0.62], transform=ax.transAxes, zorder=1)
@@ -342,7 +384,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             x_pts, y_pts = _spot_map_pivots(pts, list(frame['ts_dt']))
             slope_l = ic_l = None
             x_start = None
-            _eng73 = _spot_engine_line_frame(line_info, start_idx)
+            _eng73 = _spot_engine_line_frame(
+                line_info, start_idx, frame_ts=list(frame['ts_dt']))
             if _eng73 is not None:
                 slope_l, ic_l, _x0f73 = _eng73
                 # An off-frame equation may begin at its earliest visible real
@@ -387,6 +430,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         except Exception:
             pass
         print("VIVA_TRACE spot_render_geometry: NO_VALID_GEOMETRY")
+        plt.close(fig)
+        return b""
 
     # 7. Measured Move Box or Breakdown Marker
     # Only draw bullish target box if it is actually a bullish setup or confirmation!
@@ -421,17 +466,16 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         delta_p = target_price - upper_level
         pct_gain = (delta_p / max(1e-6, upper_level)) * 100.0
 
-        bx0 = n - 1
-        bx1 = n + future - 4   # 10-11: box spans the future tail (24→n+20, as before)
+        bx0, bx1, box_bottom, box_top = _spot_plain_box_geometry(
+            n, upper_level, target_price)
         bw = bx1 - bx0
-        ax.hlines(upper_level, bx0, bx1, colors='#1F2328', linewidth=1.4, zorder=6)
-        rect_box = patches.Rectangle((bx0, upper_level), bw, target_price - upper_level,
+        # Plain CryptoCove box: its border is the only line.  No midline,
+        # direction arrow or text is legal inside the rectangle.
+        rect_box = patches.Rectangle((bx0, box_bottom), bw, box_top - box_bottom,
                                      facecolor='#A8D49B', edgecolor='#388E3C',
                                      linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(rect_box)
         arrow_x = bx0 + bw * 0.5
-        ax.annotate('', xy=(arrow_x, target_price), xytext=(arrow_x, upper_level),
-                    arrowprops=dict(arrowstyle='->', color='#1F2328', lw=1.5, mutation_scale=12), zorder=7)
         ticks = int(round(delta_p * 1000)) if delta_p < 10 else int(round(delta_p))
         label_text = f'{delta_p:.4g} (+{pct_gain:.2f}%) {ticks:,}'
         # 10-12 (his GEO rule: candles must NEVER squash): near boxes
@@ -465,30 +509,29 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _bot73s = 0.0
         _pattern_h = max(1e-9, y_max_data - y_min_data)
         _target_dn = _bot73s if _bot73s > 0 else (_floor73 - _pattern_h)
-        if _target_dn >= _floor73:
-            _target_dn = _floor73 - _pattern_h
+        if _target_dn >= _floor73 or _target_dn <= 0:
+            _mult_dn = max(1.10, float(_SPOT_BOX_TF_MULT.get(tf, 1.25)))
+            _target_dn = _floor73 / _mult_dn
+        _target_dn = max(_floor73 * 0.05, min(_target_dn, _floor73 * 0.995))
         _delta_dn = _floor73 - _target_dn
         _pct_dn = (_delta_dn / max(1e-6, _floor73)) * 100.0
 
-        _bx0 = n - 1
-        _bx1 = n + future - 4
+        _bx0, _bx1, _box_bottom, _box_top = _spot_plain_box_geometry(
+            n, _target_dn, _floor73)
         _bw = _bx1 - _bx0
-        ax.hlines(_floor73, _bx0, _bx1, colors='#1F2328', linewidth=1.4, zorder=6)
-        _rect_dn = patches.Rectangle((_bx0, _target_dn), _bw, _floor73 - _target_dn,
+        _rect_dn = patches.Rectangle((_bx0, _box_bottom), _bw,
+                                     _box_top - _box_bottom,
                                      facecolor='#F2B8B5', edgecolor='#C62828',
                                      linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(_rect_dn)
         _ax_dn = _bx0 + _bw * 0.5
-        ax.annotate('', xy=(_ax_dn, _target_dn), xytext=(_ax_dn, _floor73),
-                    arrowprops=dict(arrowstyle='->', color='#C62828', lw=1.5,
-                                    mutation_scale=12), zorder=7)
         _ticks_dn = int(round(_delta_dn * 1000)) if _delta_dn < 10 else int(round(_delta_dn))
-        ax.text(_ax_dn, _target_dn * 0.982,
+        ax.text(_ax_dn, _target_dn * 0.975,
                 f'{_delta_dn:.4g} (-{_pct_dn:.2f}%) {_ticks_dn:,}',
                 color='#C62828', fontsize=9.2, fontweight='bold', ha='center',
                 va='top', zorder=8)
         y_max = y_max_data * 1.05
-        y_min = min(y_min_data, _target_dn) * 0.96
+        y_min = min(y_min_data * 0.96, _target_dn * 0.90)
     else:
         # For a warning state: no invented target box.
         y_max = y_max_data * 1.05
@@ -530,8 +573,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # 9. Tehran Live Clock & Time Axis
     try:
         tehran_now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%d %b %Y • %H:%M")
-        ax.text(n - 1, y_min * 1.012, f'LIVE: {tehran_now} (Tehran)',
-                color='#FFFFFF', fontsize=8.5, fontweight='bold', ha='right', va='bottom',
+        ax.text(0, y_min * 1.012, f'LIVE: {tehran_now} (Tehran)',
+                color='#FFFFFF', fontsize=8.5, fontweight='bold', ha='left', va='bottom',
                 bbox=dict(boxstyle='round,pad=0.2', facecolor='#1F2328', edgecolor='#1F2328', alpha=0.95),
                 zorder=9)
     except Exception:

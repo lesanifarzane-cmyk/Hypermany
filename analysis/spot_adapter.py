@@ -1,54 +1,253 @@
-"""Dedicated Spot engine → immutable render-command adapter.
+"""Dedicated Spot detector → immutable public render-command adapter.
 
-Spot alerts, confirmations, fingerprints and charts must all describe the same
-complete two-edge structure.  This module is the only bridge from
-``analysis.engine_spot`` objects to the renderer's serializable command shape;
-it never invokes the generic setup pattern detector.
+The order is non-negotiable:
+
+1. an exact member of the eleven canonical two-edge families;
+2. only when none survives, one real three-touch trendline;
+3. otherwise silence.
+
+This module validates detector evidence but never repairs, refits, snaps or
+manufactures an opposite edge.  The same accepted command owns alert,
+confirmation, fingerprint and chart geometry.
 """
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
 import math
 from typing import Dict, Optional
 
+import pandas as pd
 
-_BROAD_NAMES = {
-    "CHANNEL_ASCENDING_BROAD", "CHANNEL_DESCENDING_BROAD",
-    "BROADENING_CHANNEL", "BROADENING_WEDGE_RISING",
-    "BROADENING_WEDGE_FALLING", "BROADENING",
-}
-_RECT_NAMES = {"RANGE", "RECTANGLE", "RECTANGLE_BULL", "RECTANGLE_BEAR"}
+from analysis.geometry_contract import (
+    CANONICAL_PATTERN_FAMILIES,
+    CANONICAL_SINGLE_LINE_TYPES,
+    canonical_family,
+)
+
+SPOT_CANONICAL_PATTERN_FAMILIES = tuple(CANONICAL_PATTERN_FAMILIES)
+SPOT_CANONICAL_SINGLE_LINE_TYPES = tuple(CANONICAL_SINGLE_LINE_TYPES)
 
 
-def _canonical_slug(analysis: dict, frame) -> Optional[str]:
-    """Resolve one of the exact fourteen canonical geometries."""
-    try:
-        from analysis.pattern_law import canonical_pattern_slug
-        # engine_spot owns this immutable identity.  Reclassifying the pair in
-        # the adapter allowed chart and message to name one structure two ways.
-        declared = canonical_pattern_slug(
-            str(analysis.get("name_slug") or analysis.get("slug") or "")
-        )
-        if declared:
-            return declared
-    except Exception:
-        pass
+@dataclass(frozen=True)
+class SpotGeometryVerdict:
+    allowed: bool
+    reason: str
+    details: Dict[str, object] = field(default_factory=dict)
 
-    name = str(analysis.get("name_slug") or "").upper()
-    raw = str(analysis.get("slug") or "").upper()
-    for value in (name, raw):
-        if value in _BROAD_NAMES or "BROAD" in value:
-            return "BROADENING"
-        if value in _RECT_NAMES or value.startswith("RECTANGLE"):
-            return "RECTANGLE"
-        try:
-            from analysis.pattern_law import canonical_pattern_slug
-            canonical = canonical_pattern_slug(value)
-            if canonical:
-                return canonical
-        except Exception:
-            pass
+
+def _deny(reason: str, **details) -> SpotGeometryVerdict:
+    return SpotGeometryVerdict(False, str(reason), dict(details))
+
+
+def _allow(**details) -> SpotGeometryVerdict:
+    return SpotGeometryVerdict(True, "OK", dict(details))
+
+
+def _canonical_slug(analysis: dict, frame=None) -> Optional[str]:
+    """Resolve exactly one public eleven-family slug; no legacy vocabulary."""
+    _ = frame
+    if not isinstance(analysis, dict):
+        return None
+    for raw in (analysis.get("name_slug"), analysis.get("slug")):
+        canonical = canonical_family(str(raw or ""))
+        if canonical:
+            return canonical
     return None
+
+
+def _line_price(line: dict, x: float) -> Optional[float]:
+    try:
+        if (line.get("log_fit") and line.get("log_slope") is not None
+                and line.get("log_intercept") is not None):
+            return float(10.0 ** (float(line["log_slope"]) * float(x)
+                                  + float(line["log_intercept"])))
+        if line.get("slope") is not None and line.get("intercept") is not None:
+            value = float(line["slope"]) * float(x) + float(line["intercept"])
+            return value if math.isfinite(value) and value > 0 else None
+    except Exception:
+        return None
+    return None
+
+
+def _point_index(point: dict, frame: pd.DataFrame) -> Optional[int]:
+    try:
+        if point.get("index") is not None:
+            idx = int(point["index"])
+            return idx if 0 <= idx < len(frame) else None
+        raw = point.get("timestamp") or point.get("ts")
+        if raw is None or "timestamp" not in frame.columns:
+            return None
+        want = pd.Timestamp(raw)
+        times = pd.to_datetime(frame["timestamp"], utc=True)
+        if want.tzinfo is None:
+            want = want.tz_localize("UTC")
+        else:
+            want = want.tz_convert("UTC")
+        hits = times[times == want]
+        return int(hits.index[0]) if len(hits) else None
+    except Exception:
+        return None
+
+
+def _validated_line(line: dict, frame: pd.DataFrame) -> SpotGeometryVerdict:
+    if not isinstance(line, dict):
+        return _deny("LINE_EVIDENCE_MALFORMED")
+    side = str(line.get("side") or "").upper()
+    if side not in {"HIGH", "LOW"}:
+        return _deny("LINE_SIDE_UNKNOWN")
+    try:
+        touches = sorted({int(i) for i in (line.get("touch_indices") or [])
+                          if 0 <= int(i) < len(frame)})
+        declared = int(line.get("touch_count") or 0)
+        points = list(line.get("points") or [])
+    except (TypeError, ValueError):
+        return _deny("LINE_EVIDENCE_MALFORMED")
+    if declared != len(touches):
+        return _deny("TOUCH_EVIDENCE_COUNT_MISMATCH")
+    if not line.get("exact_anchor_pair") or len(points) != 2:
+        return _deny("DEFINING_ANCHOR_PAIR_MISSING")
+    wick_col = "high" if side == "HIGH" else "low"
+    anchor_indices = []
+    for point in points:
+        if not isinstance(point, dict):
+            return _deny("DEFINING_ANCHOR_MALFORMED")
+        idx = _point_index(point, frame)
+        if idx is None:
+            return _deny("DEFINING_ANCHOR_OUT_OF_FRAME")
+        try:
+            price = float(point.get("price"))
+            wick = float(frame[wick_col].iloc[idx])
+        except Exception:
+            return _deny("DEFINING_ANCHOR_PRICE_MISSING")
+        tolerance = max(1e-10, abs(wick) * 1e-10)
+        if not math.isclose(price, wick, rel_tol=1e-8, abs_tol=tolerance):
+            return _deny("ANCHOR_NOT_STANDARD_WICK_TIP", side=side, index=idx)
+        equation = _line_price(line, idx)
+        if equation is None or not math.isclose(
+                equation, price, rel_tol=1e-7,
+                abs_tol=max(1e-9, abs(price) * 1e-8)):
+            return _deny("DEFINING_ANCHOR_OFF_EQUATION", side=side, index=idx)
+        anchor_indices.append(idx)
+    if len(set(anchor_indices)) != 2:
+        return _deny("DEFINING_ANCHORS_NOT_INDEPENDENT")
+    if not set(anchor_indices).issubset(set(touches)):
+        return _deny("DEFINING_ANCHORS_NOT_COUNTED_AS_TOUCHES")
+    return _allow(side=side, touches=tuple(touches),
+                  evidence_span=max(touches) - min(touches) if touches else 0)
+
+
+def _confirmed_pivot_indices(values, *, high_side: bool, k: int = 3):
+    out = []
+    vals = [float(x) for x in values]
+    for i in range(k, len(vals) - k):
+        peers = vals[i - k:i] + vals[i + 1:i + k + 1]
+        if high_side:
+            if vals[i] >= max(peers) and any(vals[i] > x for x in peers):
+                out.append(i)
+        elif vals[i] <= min(peers) and any(vals[i] < x for x in peers):
+            out.append(i)
+    return out
+
+
+def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
+                           touches: tuple[int, ...]) -> bool:
+    """Reject a line that cuts a later confirmed same-side pivot.
+
+    A currently sustained breakout tail is lifecycle evidence and is excluded;
+    historical crossings are not.  This mirrors the detector's strict envelope
+    and independently protects persisted/legacy commands at publication time.
+    """
+    try:
+        side = str(line.get("side") or "").upper()
+        high_side = side == "HIGH"
+        values = frame["high" if high_side else "low"].astype(float).tolist()
+        closes = frame["close"].astype(float).tolist()
+        start = min(touches)
+        tail_cut = len(frame)
+        while tail_cut > start + 1:
+            i = tail_cut - 1
+            level = _line_price(line, i)
+            if level is None:
+                return False
+            outside = closes[i] > level if high_side else closes[i] < level
+            if not outside:
+                break
+            tail_cut -= 1
+        for idx in _confirmed_pivot_indices(values, high_side=high_side):
+            if idx < start or idx >= tail_cut:
+                continue
+            level = _line_price(line, idx)
+            if level is None:
+                return False
+            eps = max(1e-10, abs(level) * 1e-9)
+            if high_side and values[idx] > level + eps:
+                return False
+            if not high_side and values[idx] < level - eps:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def validate_spot_public_geometry(pattern: dict,
+                                  frame: pd.DataFrame) -> SpotGeometryVerdict:
+    """Non-bypassable public Spot geometry gate.
+
+    Named patterns require two complete opposite edges with 3+2 touches and
+    comparable evidence spans.  A single line requires three touches and no
+    synthetic opposite side.  Both paths require exact standard wick anchors
+    and a strict extension-pivot envelope.
+    """
+    if not isinstance(pattern, dict) or frame is None or len(frame) < 2:
+        return _deny("SPOT_GEOMETRY_MISSING")
+    slug = str(pattern.get("law_slug") or pattern.get("type") or "").upper()
+    lines = list(pattern.get("lines") or [])
+    is_family = slug in SPOT_CANONICAL_PATTERN_FAMILIES
+    is_single = slug in SPOT_CANONICAL_SINGLE_LINE_TYPES
+    if not (is_family or is_single):
+        return _deny("NON_CANONICAL_SPOT_FAMILY")
+    if is_family and len(lines) != 2:
+        return _deny("PATTERN_REQUIRES_TWO_COMPLETE_EDGES")
+    if is_single and len(lines) != 1:
+        return _deny("SINGLE_LINE_MUST_HAVE_ONE_EDGE")
+
+    evidence = []
+    for line in lines:
+        verdict = _validated_line(line, frame)
+        if not verdict.allowed:
+            return verdict
+        evidence.append(verdict.details)
+
+    if is_family:
+        sides = {str(item.get("side") or "") for item in evidence}
+        if sides != {"HIGH", "LOW"}:
+            return _deny("PATTERN_REQUIRES_OPPOSITE_EDGES")
+        counts = [len(item.get("touches") or ()) for item in evidence]
+        if min(counts) < 2 or max(counts) < 3:
+            return _deny("PATTERN_TOUCH_LAW_3_PLUS_2")
+        spans = [int(item.get("evidence_span") or 0) for item in evidence]
+        if min(spans) <= 0 or min(spans) / max(spans) < 0.50:
+            return _deny("EDGE_EVIDENCE_SPAN_IMBALANCE")
+    else:
+        touches = tuple(evidence[0].get("touches") or ())
+        if len(touches) < 3:
+            return _deny("SINGLE_LINE_REQUIRES_3_TOUCHES")
+        slope = float(lines[0].get("log_slope")
+                      if lines[0].get("log_slope") is not None
+                      else lines[0].get("slope") or 0.0)
+        if slug == "DYNAMIC_ASCENDING" and slope <= 0:
+            return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
+        if slug == "DYNAMIC_DESCENDING" and slope >= 0:
+            return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
+        if slug == "STATIC_HORIZONTAL" and abs(slope) > 1e-6:
+            return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
+
+    for line, item in zip(lines, evidence):
+        if not _extension_envelope_ok(
+                line, frame, tuple(item.get("touches") or ())):
+            return _deny("EXTENSION_PIVOT_IGNORED")
+    return _allow(slug=slug, kind="PATTERN" if is_family else "SINGLE_LINE")
 
 
 def _line_command(line, frame, side: str, x1: int) -> Optional[dict]:
@@ -64,23 +263,21 @@ def _line_command(line, frame, side: str, x1: int) -> Optional[dict]:
             for i, price in (getattr(line, "anchor_points", ()) or ())
             if 0 <= int(i) < n and float(price) > 0
         ]
-        if len(detector_anchors) < 2:
-            # No synthetic/projection anchors in Spot: the exact detector pair
-            # is part of the public geometry contract.
+        if len(detector_anchors) != 2:
             return None
-        # Only the defining pair receives anchor markers.  Tolerance-near
-        # touches stay counted as evidence but are never drawn as if the
-        # equation passed through their wick.
         detector_anchors = sorted(detector_anchors, key=lambda pair: pair[0])
-        anchors = [detector_anchors[0], detector_anchors[-1]]
-        exact_pair = True
         points = []
-        for idx, detector_price in anchors:
+        wick_col = "high" if str(side).upper() == "HIGH" else "low"
+        for idx, detector_price in detector_anchors:
+            wick = float(frame[wick_col].iloc[idx])
+            if not math.isclose(detector_price, wick, rel_tol=1e-8,
+                                abs_tol=max(1e-10, abs(wick) * 1e-10)):
+                return None
             ts = frame["timestamp"].iloc[idx] if "timestamp" in frame.columns else frame.index[idx]
             points.append({
                 "ts": str(ts), "timestamp": str(ts), "index": int(idx),
-                "price": float(detector_price),
-                "anchor_role": "DEFINING",
+                "price": float(detector_price), "anchor_role": "DEFINING",
+                "anchor_basis": "STANDARD_WICK_TIP",
             })
         log_slope = float(line.slope) / math.log(10.0)
         log_intercept = float(line.intercept) / math.log(10.0)
@@ -99,15 +296,16 @@ def _line_command(line, frame, side: str, x1: int) -> Optional[dict]:
             "points": points,
             "touch_count": len(touches),
             "touch_indices": touches,
-            "exact_anchor_pair": bool(exact_pair),
+            "exact_anchor_pair": True,
             "spot_dedicated_line": True,
+            "strict_extension_envelope": True,
         }
     except Exception:
         return None
 
 
 def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
-    """Convert one dedicated-engine result into one complete frozen command."""
+    """Convert one dedicated eleven-family result into one frozen command."""
     if not isinstance(analysis, dict) or frame is None or len(frame) < 2:
         return None
     slug = _canonical_slug(analysis, frame)
@@ -127,61 +325,99 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     else:
         state = "INSIDE"
     if slug in {"WEDGE_FALLING", "WEDGE_RISING", "TRIANGLE_SYMMETRICAL",
-                "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING",
-                "PENNANT_BULL", "PENNANT_BEAR"}:
+                "TRIANGLE_ASCENDING", "TRIANGLE_DESCENDING"}:
         shape = "converging"
-    elif slug == "BROADENING":
+    elif slug.startswith("BROADENING_"):
         shape = "diverging"
+    elif slug.startswith("RECTANGLE_"):
+        shape = "box"
     else:
         shape = "parallel"
     result = analysis.get("result")
     score = float(getattr(result, "score", 0.0) or 0.0)
-    cmd = {
-        "type": slug,
-        "law_slug": slug,
-        "shape": shape,
-        "lines": [upper, lower],
-        "law_valid": True,
-        "spot_complete_structure": True,
-        "spot_dedicated_engine": True,
-        "geometry_owner": "SPOT_ENGINE",
-        "engine_geometry": True,
-        "trade_geometry": True,
-        "select_state": state,
-        "break_state": state,
+    command = {
+        "type": slug, "law_slug": slug, "shape": shape,
+        "lines": [upper, lower], "law_valid": True,
+        "spot_complete_structure": True, "spot_dedicated_engine": True,
+        "geometry_owner": "SPOT_ENGINE", "engine_geometry": True,
+        "trade_geometry": True, "select_state": state, "break_state": state,
         "spot_breakout": copy.deepcopy(analysis.get("breakout") or {}),
         "spot_raw_slug": str(analysis.get("slug") or ""),
-        "spot_name_slug": str(analysis.get("name_slug") or ""),
+        "spot_name_slug": slug,
         "spot_direction": str(analysis.get("direction") or ""),
         "pattern_tf": str(analysis.get("tf") or "").lower(),
-        "x0": x0,
-        "x1": x1,
-        "score": score,
-        "touches": int(upper.get("touch_count", 0)) + int(lower.get("touch_count", 0)),
+        "x0": x0, "x1": x1, "score": score,
+        "touches": int(upper["touch_count"]) + int(lower["touch_count"]),
+        "spot_analysis_window": int(analysis.get("analysis_window") or 0),
+        "spot_geometry_quality": float(analysis.get("geometry_quality") or 0.0),
     }
     target = analysis.get("target")
     try:
         if target is not None and float(target) > 0:
-            cmd["target_price"] = float(target)
+            command["target_price"] = float(target)
     except (TypeError, ValueError):
         pass
-    return cmd
+    verdict = validate_spot_public_geometry(command, frame)
+    if not verdict.allowed:
+        return None
+    command["spot_geometry_contract"] = "ELEVEN_3_PLUS_2_WICK_V1"
+    return command
+
+
+def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
+    """Convert the real three-touch fallback without inventing a second edge."""
+    if not isinstance(analysis, dict) or frame is None or len(frame) < 2:
+        return None
+    slug = str(analysis.get("slug") or "").upper()
+    if slug not in SPOT_CANONICAL_SINGLE_LINE_TYPES:
+        return None
+    side = str(analysis.get("side") or "HIGH").upper()
+    line = _line_command(analysis.get("line"), frame, side,
+                         int(analysis.get("x1") or (len(frame) - 1)))
+    if not line:
+        return None
+    command = {
+        "type": slug, "law_slug": slug, "shape": "single", "lines": [line],
+        "law_valid": True, "spot_complete_structure": True,
+        "spot_dedicated_engine": True, "geometry_owner": "SPOT_ENGINE",
+        "engine_geometry": True, "trade_geometry": True,
+        "select_state": "INSIDE", "break_state": "INSIDE",
+        "pattern_tf": str(analysis.get("tf") or "").lower(),
+        "x0": int(analysis.get("x0") or 0),
+        "x1": int(analysis.get("x1") or (len(frame) - 1)),
+        "score": float(analysis.get("geometry_quality") or 0.0),
+        "touches": int(line.get("touch_count") or 0),
+        "spot_analysis_window": int(analysis.get("analysis_window") or 0),
+        "spot_geometry_quality": float(analysis.get("geometry_quality") or 0.0),
+        "spot_geometry_contract": "SINGLE_3_TOUCH_WICK_V1",
+    }
+    verdict = validate_spot_public_geometry(command, frame)
+    return command if verdict.allowed else None
 
 
 def detect_spot_principal(frame, tf: str) -> Optional[dict]:
-    """Run the dedicated Spot engine once and return its principal command."""
-    if frame is None or len(frame) < 60:
+    """Eleven patterns first, one real line second, otherwise no geometry."""
+    if frame is None or len(frame) < 150:
         return None
+    from analysis import engine_spot
     try:
-        from analysis.engine_spot import analyze
-        result = analyze(frame, str(tf or "").lower())
-        return analysis_to_render_pattern(result, frame) if result else None
+        analysis = engine_spot.analyze(frame, str(tf or "").lower())
     except Exception as exc:
-        print(f"Spot dedicated adapter skipped {str(tf).upper()}: {exc}")
-        return None
+        print(f"Spot eleven-family detector skipped {str(tf).upper()}: {exc}")
+        analysis = None
+    if analysis:
+        command = analysis_to_render_pattern(analysis, frame)
+        if command is not None:
+            return command
+    try:
+        single = engine_spot.best_single_trendline(frame, str(tf or "").lower())
+    except Exception as exc:
+        print(f"Spot single-line fallback skipped {str(tf).upper()}: {exc}")
+        single = None
+    return single_line_to_render_pattern(single, frame) if single else None
 
 
 def detect_spot_patterns(frame, tf: str) -> list:
-    """List-shaped compatibility view: zero or one principal complete shape."""
+    """List-shaped compatibility view: zero or one immutable public geometry."""
     pattern = detect_spot_principal(frame, tf)
     return [pattern] if isinstance(pattern, dict) else []

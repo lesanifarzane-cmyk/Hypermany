@@ -1,0 +1,209 @@
+{
+  "contract": "SPOT_QUALITY_VISUAL_FIXTURES_V1",
+  "count": 20,
+  "acceptance": {
+    "reference_count": 5,
+    "rejected_current_count": 12,
+    "channel_evidence_count": 3,
+    "geometry": "11 canonical patterns first; real single trendline second; otherwise silence",
+    "touch_law": "two-edge max>=3 and min>=2; single>=3; exact confirmed wick pivots",
+    "timeframes": [
+      "4h",
+      "1d",
+      "3d",
+      "1w"
+    ],
+    "analysis_windows": [
+      150,
+      210,
+      280,
+      350,
+      420
+    ],
+    "box": "plain 9-10 candle rectangle; no arrow, midline or internal text",
+    "logo": "assets/vivasignals-logo-master.png; true-colour only",
+    "quantity": "quality first; 5-10 new charts/day or fewer acceptable"
+  },
+  "files": [
+    {
+      "file": "IMG_20261125_234718_291.jpg",
+      "role": "rejected_current",
+      "label": "BNBUSDT 1D rejected current output",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "f69f0d94c527d62bfccb86bc414f704ded995ae0fdb6e6310a43d7d4a66a1109"
+    },
+    {
+      "file": "IMG_20261125_234857_659.jpg",
+      "role": "rejected_current",
+      "label": "BTWUSDT 12H rejected timeframe/output",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "6a83de91e9a0f33c089dabc7db9861994a745be618bab4fa3c026c824717bbae"
+    },
+    {
+      "file": "IMG_20261125_234953_827.jpg",
+      "role": "rejected_current",
+      "label": "BTWUSDT 8H rejected timeframe/output",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "b075300c18ab97dc3bda73e6015bbf011f987baa13f8d12390e22d44a179bb0e"
+    },
+    {
+      "file": "IMG_20261125_235331_230.jpg",
+      "role": "rejected_current",
+      "label": "MOODENGUSDT 8H rejected timeframe/output",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "1d12003bd585eab257fb8a891c419a88441b539454c51b37a253f681111fd003"
+    },
+    {
+      "file": "IMG_20261125_235505_604.jpg",
+      "role": "rejected_current",
+      "label": "AGTUSDT 4H rejected floating/forced geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "aedf3d7fd23c593da425b8c67a3bebf65180a235e45835e0e18e7e7ebef2d1d5"
+    },
+    {
+      "file": "IMG_20261125_235803_035.jpg",
+      "role": "rejected_current",
+      "label": "PORTALUSDT 12H rejected timeframe/output",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "3a4e13e1935d0ed7f88e17ead24f3225941a855e8ef3d69bbbf051481873b2ae"
+    },
+    {
+      "file": "IMG_20261125_235831_176.jpg",
+      "role": "rejected_current",
+      "label": "TAOUSDT 1D rejected short/unbalanced geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "c9958bf48be2fbd443610e1a240ed39a64e727511d9cc73ac049c38e41ac50bf"
+    },
+    {
+      "file": "IMG_20261126_000022_178.jpg",
+      "role": "rejected_current",
+      "label": "DODOUSDT 12H rejected timeframe/geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "d0c4a08b4ff8bbca585e1a1da5c1e66bd0bccfc067a0ae567a6d6e896134c26c"
+    },
+    {
+      "file": "IMG_20261126_000119_022.jpg",
+      "role": "rejected_current",
+      "label": "SHIBUSDT 1D rejected geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "8c884c28b9a6ad0d06d8959c677156b633a913c7c63963b9b21e0f0b6a35b698"
+    },
+    {
+      "file": "IMG_20261126_000229_585.jpg",
+      "role": "rejected_current",
+      "label": "SPXUSDT 1D rejected geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "fe74e80d6e4b3798114eca0031b4816d08bc8fd1b818f0e930d99209fb6ed5d3"
+    },
+    {
+      "file": "IMG_20261126_000259_155.jpg",
+      "role": "rejected_current",
+      "label": "ZROUSDT 4H rejected geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "ff39aff07af0ce2e07a71f8eeba53845961fe4275b33655b9a85fbfd91f39b5a"
+    },
+    {
+      "file": "IMG_20261126_000427_139.jpg",
+      "role": "rejected_current",
+      "label": "ICNTUSDT 3D rejected short/unbalanced geometry",
+      "width": 2304,
+      "height": 1296,
+      "mode": "RGB",
+      "sha256": "1c41d7b7fd98dfd7d8a0797dc8a08f5580ea182607e94c93fa33ffd4557b2d10"
+    },
+    {
+      "file": "IMG_20261126_003842_769.jpg",
+      "role": "cryptocove_reference",
+      "label": "CryptoCove HYPEUSDT 1D visual reference",
+      "width": 1280,
+      "height": 671,
+      "mode": "RGB",
+      "sha256": "4b07c5c6ccfa3a3aad04c43850a58b2d714c5291643082cd9b767fab2d0eefb8"
+    },
+    {
+      "file": "IMG_20261126_003856_775.jpg",
+      "role": "cryptocove_reference",
+      "label": "CryptoCove descending-channel 1D visual reference",
+      "width": 1280,
+      "height": 671,
+      "mode": "RGB",
+      "sha256": "de1bad2ce7457ee190a4f78403eab153de0b113f89f460b047d72015065d8a68"
+    },
+    {
+      "file": "IMG_20261126_003910_591.jpg",
+      "role": "cryptocove_reference",
+      "label": "CryptoCove XRPUSDT 1W visual reference",
+      "width": 1280,
+      "height": 671,
+      "mode": "RGB",
+      "sha256": "45bea1fc6ee37fe09474a420d833f7b94a967dfeed95ccf1f28400ffa9791467"
+    },
+    {
+      "file": "IMG_20261126_003938_568.jpg",
+      "role": "cryptocove_reference",
+      "label": "CryptoCove SOLUSDT 1W visual reference",
+      "width": 1280,
+      "height": 671,
+      "mode": "RGB",
+      "sha256": "00181d1d9650c6d3b4db89c1a708b8b3869fa08eafff68fa54ae3781721c63be"
+    },
+    {
+      "file": "IMG_20261126_003951_568.jpg",
+      "role": "cryptocove_reference",
+      "label": "CryptoCove BTCUSDT 1W visual reference",
+      "width": 1280,
+      "height": 671,
+      "mode": "RGB",
+      "sha256": "9dcfbcad2a3b73469f7aaac35684b0860d4eb70762e35cc8ce7ef79ebc8ea9fa"
+    },
+    {
+      "file": "Screenshot_20261125_235407_Telegram.png",
+      "role": "channel_evidence",
+      "label": "Spot channel repetition/volume evidence 1",
+      "width": 1440,
+      "height": 3200,
+      "mode": "RGB",
+      "sha256": "629f411585530f70a0bef7ab893ba5718673180211a351caecb88bf52f687c06"
+    },
+    {
+      "file": "Screenshot_20261125_235427_Telegram.png",
+      "role": "channel_evidence",
+      "label": "Spot channel repetition/volume evidence 2",
+      "width": 1440,
+      "height": 3200,
+      "mode": "RGB",
+      "sha256": "1d088816af0beb12889c97b07cca1b32d2eb51abdbfd715d0c61abbb6b5cd3b1"
+    },
+    {
+      "file": "Screenshot_20261126_000041_Telegram.png",
+      "role": "channel_evidence",
+      "label": "Spot channel PORTAL 8H evidence",
+      "width": 1440,
+      "height": 3200,
+      "mode": "RGB",
+      "sha256": "08a3d2d6d141a0a73bcd6b49c88103719fc0e09d03ec6954ac65e50677f7953f"
+    }
+  ]
+}

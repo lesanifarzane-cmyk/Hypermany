@@ -52,8 +52,7 @@ def _lw_edge_slot(edge: dict, slot: str, now: float):
 
 
 def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
-    """10-12 journey: the ticker's warning as a ladder-grade item so it rides
-    the SAME chain/numbering/replace machinery."""
+    """Ticker warning payload; geometry remains detector-owned or is absent."""
     try:
         lvl = float((entry or {}).get("level") or 0.0)
         px = float(price or 0.0)
@@ -195,8 +194,8 @@ def run_once(force: bool = False) -> int:
     """Evaluate every watched edge against the live ticker. Returns alerts sent."""
     import time as _t
     now = _t.time()
-    # 10-12: the ticker IS the spot lane's real-time — it respects the spot
-    # flag (no ghost-edge flood while spot is off).
+    # The ticker is real-time, but it may only follow one of the four legal
+    # Spot trigger lanes and must respect the Spot enable flag.
     if str(os.getenv("SPOT_ENGINE_ENABLED", "1")).strip().lower() not in {"1", "true", "on", "yes"}:
         return 0
     if not force and now - float(_LAST_RUN.get("ts") or 0.0) < _MIN_INTERVAL:
@@ -218,6 +217,9 @@ def run_once(force: bool = False) -> int:
     _muted73 = 0
     for key, entry in sorted(state.items()):
         market = str((entry or {}).get("market") or "SPOT").upper()
+        if market == "SPOT" and str((entry or {}).get("tf") or "").lower() not in {
+                "4h", "1d", "3d", "1w"}:
+            continue
         if market not in prices:
             try:
                 prices[market] = _ticker_prices(market)
@@ -286,26 +288,14 @@ def run_once(force: bool = False) -> int:
                 except Exception:
                     _shape73 = None
                 _titem73 = _lw_touch_item(entry, price, _patt73 or "EDGE", _shape73)
-                _tchart73 = None
-                if _shape73:
-                    try:
-                        from data.fetcher import get_market_bundle as _gmb73
-                        from analysis.candle_counts import fetch_limits as _fl73
-                        from analysis.spot_engine import build_spot_alert_candidate as _bsac73
-                        from bot.messages_v7 import generate_chart as _gc73
-                        _bun73 = _gmb73(str(entry.get("symbol") or "").upper(), (str(entry.get("tf") or "").lower(),), limits=_fl73())
-                        _frm73 = (_bun73.get(str(entry.get("tf") or "").lower()) if _bun73 else None)
-                        if _frm73 is not None:
-                            _tcand73 = _bsac73(_titem73)
-                            _tchart73 = _gc73(_frm73, _tcand73, confirmed=False)
-                    except Exception as _r73exc:
-                        print(f"line watch s1 render skipped: {_r73exc}")
-                        _tchart73 = None
+                # Quality contract: confirmations have first claim on the hard
+                # ten-chart budget.  Ticker warnings are text-only; the normal
+                # closed-frame pass may later publish detector-owned geometry.
                 from bot.messages_v7 import send_spot_alert as _ssa73
-                if _ssa73(_titem73, _tchart73):
+                if _ssa73(_titem73, None):
                     entry["j1"] = now
                     _sent73 += 1
-                    print(f"LINE_WATCH s1 {'chart' if _tchart73 else 'text'} {entry.get('symbol')}|{entry.get('tf')}")
+                    print(f"LINE_WATCH s1 text {entry.get('symbol')}|{entry.get('tf')}")
                 else:
                     print("line watch s1 send failed (pending expires in 10 min)")
             elif _slot73 == "s2":

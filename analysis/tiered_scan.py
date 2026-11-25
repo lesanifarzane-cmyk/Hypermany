@@ -530,7 +530,7 @@ def _spot_aggregate_stamp(bundle, tfs) -> tuple:
 
 
 def spot_unchanged_skip(symbol: str, bundle,
-                         tfs=("4h", "8h", "12h", "1d", "3d", "1w")) -> bool:
+                         tfs=("4h", "1d", "3d", "1w")) -> bool:
     """Pure aggregate check; never acknowledges work before it finishes.
 
     The old implementation wrote its stamp *before* detection/publication.  A
@@ -549,7 +549,7 @@ def spot_unchanged_skip(symbol: str, bundle,
 
 
 def spot_unchanged_mark(symbol: str, bundle,
-                        tfs=("4h", "8h", "12h", "1d", "3d", "1w")) -> bool:
+                        tfs=("4h", "1d", "3d", "1w")) -> bool:
     """Commit the aggregate receipt after the whole symbol/pass succeeds."""
     try:
         stamp = _spot_aggregate_stamp(bundle, tfs)
@@ -569,15 +569,14 @@ def spot_unchanged_mark(symbol: str, bundle,
 # ببری که این مشکل و مصرف ریلوی بهینه و اصلاح بشه»)
 #
 # A pattern can only CHANGE when one of its candles closes, so an hourly pass
-# over the top-200 symbols does NOT need to re-fit 6 frames × 200 symbols: it
+# over the top-200 symbols does NOT need to re-fit 4 frames × 200 symbols: it
 # only needs the frames whose newest CLOSED candle is new. The stamps are per
 # (symbol, TF) in durable KV and are written only after a TF has actually been
 # processed, so a crash mid-pass can never eat a bar.
-#   * 4h → 6 closes/day · 8h → 3 · 12h → 2 · 1d → 1 · 3d → ⅓ · 1w → 1/7
-#   * naive hourly deep pass = 6 frames/symbol/hour
-#   * gated = ≈0.52 frames/symbol/hour  → ~11× less engine work
+#   * 4h → 6 closes/day · 1d → 1 · 3d → ⅓ · 1w → 1/7
+#   * retired 8h/12h frames cannot create a hidden receipt or scan lane
 # ══════════════════════════════════════════════════════════════════════
-SPOT_GATE_TFS = ("4h", "8h", "12h", "1d", "3d", "1w")
+SPOT_GATE_TFS = ("4h", "1d", "3d", "1w")
 
 
 def spot_bar_ts(bundle, tf) -> str:

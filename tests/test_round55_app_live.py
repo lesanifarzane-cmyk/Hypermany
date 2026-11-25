@@ -226,12 +226,14 @@ def test_spot_pass_runs_offloop_single_flight():
     assert src.count("_SPOT_THREAD = [None]") == 1
 
 
-def test_multi_tf_breaks_publish_per_tf_one_position():
-    """10-11: one position per trigger TF; new geometry of the same family
-    gets its own stamp, while a terminally closed shape remains retired."""
+def test_multi_tf_breaks_publish_one_symbol_owner():
+    """Quality contract: one symbol owns one TF/family chain across windows and
+    rounds; terminally closed exact geometry remains retired."""
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
     assert "def _spot_candidate_stamp_key(candidate)" in src
     assert "md.get('spot_pattern_id')" in src
     assert "_spot_candidate_pattern_retired(cand)" in src
-    assert "for cand in pending:   # 10-11: ONE position per (symbol, trigger-TF)" in src
+    assert "for cand in pending:   # 10-11: ONE position per symbol across all TFs" in src
     assert "_spot_tf_position_open(cand.symbol, cand.trigger_timeframe)" in src
+    assert "_spot_symbol_position_open(cand.symbol)" in src
+    assert "_spot_geometry_owner_allows(" in src

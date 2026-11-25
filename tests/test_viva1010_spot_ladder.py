@@ -77,8 +77,6 @@ def test_spot_box_target_ceiling_first_tf_fallback():
     assert box(100.0, "4h", 180.0) == 180.0     # structural ceiling wins
     assert box(100.0, "1d", 100.2) == 175.0     # dust → 1d fallback 1.75x
     assert box(100.0, "4h", 0) == 125.0
-    assert box(100.0, "8h", None) == 135.0
-    assert box(100.0, "12h", None) == 150.0
     assert box(100.0, "3d", None) == 250.0
     assert box(100.0, "1w", None) == 300.0
 

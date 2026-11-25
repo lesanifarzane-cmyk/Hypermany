@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "43c2474854afc43e60383af9910d19dec85841de",
-  "nonce": 6,
-  "note": "Railway throughput repair: eliminate the 384-key cyclic tape eviction, stop loading weekly deep history for futures 1d bundles, move closed-candle TTLs onto the canonical tape, retain the top-200 daily cache, and collect transient RSS before emergency cache eviction. No symbol, timeframe, cadence, detector, or publication rule changes."
+  "base_sha": "117178a135377aa90cc86501c8bc0c317ae8f62d",
+  "nonce": 7,
+  "note": "Spot-only quality release: retire 8h/12h triggers, compare adaptive 150-420 candle windows, require detector-owned wick-tip 3+2 canonical geometry or a real three-touch single line, publish only one cross-TF symbol owner, cap new charts at ten per day with confirmation priority, and render fail-closed through the single true-color CryptoCove path. Futures, TLBREAK, score floors, and cadence are unchanged."
 }
