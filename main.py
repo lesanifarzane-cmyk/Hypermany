@@ -125,12 +125,13 @@ def _resident_memory_mb() -> float:
 
 
 def _release_transient_memory(lane: str = "") -> Dict[str, float]:
-    """Collect pass-local frames and return free glibc arenas to Railway.
+    """Release pass-local arenas before sacrificing useful market history.
 
-    pandas/numpy objects are released by reference counting, but glibc can keep
-    their arenas in RSS. On a 1 GiB cgroup that retained high-water memory is
-    enough to kill the next scan even though Python no longer owns the frames.
-    ``malloc_trim`` is Linux/glibc-only and therefore strictly best-effort.
+    The previous guard inspected the *high-water* RSS first and immediately
+    cut the 500-key discovery working set to 128 tapes. A sequential next pass
+    then cold-fetched every symbol again. We now collect/``malloc_trim`` first,
+    inspect the settled RSS, and evict caches only above a real soft boundary;
+    an emergency second tier still protects the 1-GiB cgroup.
     """
     before = _resident_memory_mb()
     collected = 0
@@ -138,54 +139,92 @@ def _release_transient_memory(lane: str = "") -> Dict[str, float]:
     cache_removed = 0
     tape_removed = 0
     history_removed = 0
-    try:
-        pressure_mb = float(os.getenv("RAM_GUARD_TRIM_MB", "640") or 640)
-    except (TypeError, ValueError):
-        pressure_mb = 640.0
-    if before >= pressure_mb:
+
+    def _collect_once() -> None:
+        nonlocal collected, trimmed
+        try:
+            import gc
+            collected += int(gc.collect())
+        except Exception:
+            pass
+        try:
+            import ctypes
+            trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+            if trim is not None:
+                trim.argtypes = [ctypes.c_size_t]
+                trim.restype = ctypes.c_int
+                trimmed = bool(trim(0)) or trimmed
+        except Exception:
+            pass
+
+    def _evict(cache_keep: int, tape_keep: int, history_keep: int) -> None:
+        nonlocal cache_removed, tape_removed, history_removed
         try:
             from data.fetcher import trim_market_cache
             cache_stats = trim_market_cache(
-                max_cache_entries=max(16, int(os.getenv(
-                    "RAM_GUARD_ROUTE_CACHE_KEEP", "80") or 80)),
-                max_tapes=max(32, int(os.getenv(
-                    "RAM_GUARD_TAPE_KEEP", "128") or 128)),
+                max_cache_entries=max(0, int(cache_keep)),
+                max_tapes=max(0, int(tape_keep)),
             )
-            cache_removed = int(cache_stats.get("cache_removed", 0) or 0)
-            tape_removed = int(cache_stats.get("tape_removed", 0) or 0)
+            cache_removed += int(cache_stats.get("cache_removed", 0) or 0)
+            tape_removed += int(cache_stats.get("tape_removed", 0) or 0)
         except Exception:
             pass
         try:
             from data.history_store import trim_history_memory
             history_stats = trim_history_memory(max_symbols=max(
-                8, int(os.getenv("RAM_GUARD_HISTORY_KEEP", "48") or 48)))
-            history_removed = int(history_stats.get("removed", 0) or 0)
+                0, int(history_keep)))
+            history_removed += int(history_stats.get("removed", 0) or 0)
         except Exception:
             pass
+
+    def _keep(name: str, default: int, floor: int) -> int:
+        try:
+            return max(floor, int(os.getenv(name, str(default)) or default))
+        except (TypeError, ValueError):
+            return max(floor, int(default))
+
     try:
-        import gc
-        collected = int(gc.collect())
-    except Exception:
-        pass
+        pressure_mb = float(os.getenv("RAM_GUARD_TRIM_MB", "780") or 780)
+    except (TypeError, ValueError):
+        pressure_mb = 780.0
     try:
-        import ctypes
-        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
-        if trim is not None:
-            trim.argtypes = [ctypes.c_size_t]
-            trim.restype = ctypes.c_int
-            trimmed = bool(trim(0))
-    except Exception:
-        pass
+        emergency_mb = float(os.getenv("RAM_GUARD_EMERGENCY_MB", "860") or 860)
+    except (TypeError, ValueError):
+        emergency_mb = 860.0
+
+    _collect_once()
+    settled = _resident_memory_mb()
+    if settled >= pressure_mb:
+        # Preserve the normal 100×5 discovery tapes and a top-200 daily-history
+        # set. Route DataFrames are disabled by default, so 64 entries are ample
+        # for ticker/instrument metadata and explicit legacy opt-ins.
+        _evict(
+            _keep("RAM_GUARD_ROUTE_CACHE_KEEP", 64, 16),
+            _keep("RAM_GUARD_TAPE_KEEP", 560, 32),
+            _keep("RAM_GUARD_HISTORY_KEEP", 224, 8),
+        )
+        _collect_once()
+    after_soft = _resident_memory_mb()
+    emergency = False
+    if after_soft >= emergency_mb:
+        emergency = True
+        _evict(
+            _keep("RAM_GUARD_EMERGENCY_ROUTE_KEEP", 24, 8),
+            _keep("RAM_GUARD_EMERGENCY_TAPE_KEEP", 256, 32),
+            _keep("RAM_GUARD_EMERGENCY_HISTORY_KEEP", 64, 8),
+        )
+        _collect_once()
     after = _resident_memory_mb()
     print(
         f"RAM_GUARD lane={str(lane or 'unknown')} "
-        f"rss_before_mb={before:.1f} rss_after_mb={after:.1f} "
-        f"gc={collected} trim={int(trimmed)} "
-        f"cache_drop={cache_removed} tape_drop={tape_removed} "
-        f"history_drop={history_removed}"
+        f"rss_before_mb={before:.1f} rss_settled_mb={settled:.1f} "
+        f"rss_after_mb={after:.1f} gc={collected} trim={int(trimmed)} "
+        f"emergency={int(emergency)} cache_drop={cache_removed} "
+        f"tape_drop={tape_removed} history_drop={history_removed}"
     )
-    return {"before_mb": before, "after_mb": after,
+    return {"before_mb": before, "settled_mb": settled, "after_mb": after,
             "collected": float(collected), "trimmed": float(trimmed),
+            "emergency": float(emergency),
             "cache_removed": float(cache_removed),
             "tape_removed": float(tape_removed),
             "history_removed": float(history_removed)}
@@ -470,6 +509,16 @@ def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
 def run_discovery_scan() -> Dict[str, int]:
     """Find educational setups; never writes unconfirmed rows to Supabase."""
     started = time.monotonic()
+    try:
+        from data.fetcher import cost_counters as _cost_snapshot
+        _market_cost_before = _cost_snapshot()
+    except Exception:
+        _market_cost_before = {}
+    try:
+        from data.history_store import history_cost_counters as _hist_snapshot
+        _history_cost_before = _hist_snapshot()
+    except Exception:
+        _history_cost_before = {}
     symbols, metrics = UNIVERSE.get()
     # Load only the lightweight active-book projection ONCE. Production had
     # 635 live/private rows averaging ~24 KB each; rebuilding every full nested
@@ -1367,14 +1416,32 @@ def run_discovery_scan() -> Dict[str, int]:
             print("  polarity-recovers: " + ", ".join(f"{k}:{n}" for k, n in sorted(rec.items())))
     except Exception as _e:
         print(f"polarity-rejects diagnostic unavailable: {_e}")
-    try:   # round-68 TAPE: one cost line per pass — Railway-log proof of savings
-        from data.fetcher import cost_counters as _cc68
-        _c68 = _cc68()
-        print(f"  tape-cost venue_req={_c68.get('kline_calls',0)} "
-              f"route_hits={_c68.get('kline_cache_hits',0)} "
-              f"tape_serves={_c68.get('tape_serves',0)} "
-              f"tape_syncs={_c68.get('tape_syncs',0)} "
-              f"candles_dl={_c68.get('candles_downloaded',0)}")
+    try:   # one per-pass cost line — cumulative totals hid LRU regressions
+        from data.fetcher import cost_delta as _cd68, market_cache_stats as _mcs68
+        _c68 = _cd68(_market_cost_before)
+        _m68 = _mcs68()
+        try:
+            from data.history_store import history_cost_counters as _hc68
+            _hnow68 = _hc68()
+            _h68 = {k: int(v or 0) - int(_history_cost_before.get(k, 0) or 0)
+                    for k, v in _hnow68.items()}
+        except Exception:
+            _h68 = {}
+        stats["venue_req"] = _c68.get("kline_calls", 0)
+        stats["cold_tapes"] = _c68.get("tape_cold_fetches", 0)
+        stats["candles_dl"] = _c68.get("candles_downloaded", 0)
+        stats["tape_evictions"] = _c68.get("tape_evictions", 0)
+        print(f"  tape-cost pass venue_req={_c68.get('kline_calls',0)} "
+              f"cache_hits={_c68.get('kline_cache_hits',0)} "
+              f"cold={_c68.get('tape_cold_fetches',0)} "
+              f"growth={_c68.get('tape_growth_fetches',0)} "
+              f"small_sync={_c68.get('tape_small_syncs',0)} "
+              f"evict={_c68.get('tape_evictions',0)} "
+              f"candles_dl={_c68.get('candles_downloaded',0)} "
+              f"resident={_m68.get('tapes',0)}/{_m68.get('tape_cap',0)} "
+              f"route_frames={_m68.get('route_entries',0)} "
+              f"deep_mem_hit={_h68.get('memory_hits',0)} "
+              f"deep_kv={_h68.get('kv_loads',0)}")
     except Exception:
         pass
     # ── R99q15 ADAPTIVE DEEP CADENCE (his 10-16 verbatim: «هر ۶۰ دقیقه نیازه که
@@ -1661,6 +1728,30 @@ def _spot_sym_tf_stamped(symbol: str, tf: str) -> bool:
         return False
 
 
+def _spot_receipt_snapshot(bundle):
+    """Keep only six timestamps for the deferred Spot transaction receipt.
+
+    The former batch retained every 300–2,000-row derived frame for every
+    symbol until publication ended, duplicating the whole Spot pass's live
+    working set. Receipt writers read only the last timestamp.
+    """
+    try:
+        from data.fetcher import MarketBundle
+        frames = {}
+        for tf in ("4h", "8h", "12h", "1d", "3d", "1w"):
+            try:
+                frame = bundle.get(tf)
+                frames[tf] = (pd.DataFrame({"timestamp": [frame["timestamp"].iloc[-1]]})
+                              if frame is not None and len(frame) else None)
+            except Exception:
+                frames[tf] = None
+        return MarketBundle(
+            symbol=str(getattr(bundle, "symbol", "") or "").upper(),
+            frames=frames, ticker={})
+    except Exception:
+        return bundle   # fail-open: preserve the old receipt contract
+
+
 def _commit_spot_receipts(batch, failed_symbols, *, global_failure: bool = False) -> Dict[str, int]:
     """Commit successful symbols only after a complete Spot publication pass."""
     result = {"marked": 0, "deferred": 0, "mark_errors": 0}
@@ -1711,6 +1802,16 @@ def run_spot_scan() -> Dict[str, int]:
     """One full spot pass: 4h/8h short · 12h/1d mid · 3d/1w long."""
     stats: Dict[str, int] = {"symbols": 0, "found": 0, "published": 0,
                              "alerts": 0, "errors": 0}
+    try:
+        from data.fetcher import cost_counters as _spot_cost_snapshot
+        _spot_market_cost_before = _spot_cost_snapshot()
+    except Exception:
+        _spot_market_cost_before = {}
+    try:
+        from data.history_store import history_cost_counters as _spot_hist_snapshot
+        _spot_history_cost_before = _spot_hist_snapshot()
+    except Exception:
+        _spot_history_cost_before = {}
     if not _spot_enabled():
         _spot_status_write("disabled", stats)
         return stats
@@ -1793,7 +1894,22 @@ def run_spot_scan() -> Dict[str, int]:
     _tfs_due = []
     pending = []
     ladder = []          # round 16: TOUCH / NEAR_BREAK / BREAK_DOWN warnings
-    bundles = {}         # one fetched bundle per symbol; charts reuse it
+    # Retain full bundles only for an artifact candidate/alert or an already
+    # open Spot position. Deferred receipts carry timestamp-only snapshots.
+    bundles = {}
+    try:
+        from analysis.spot_engine import spot_positions_open as _spot_open_for_hits
+        _spot_hit_symbols = {
+            str((row or {}).get("symbol") or "").upper()
+            for row in (_spot_open_for_hits() or {}).values()
+            if isinstance(row, dict) and not row.get("closed")
+        }
+        _spot_hit_registry_known = True
+    except Exception:
+        # If the registry was temporarily unreadable, retain all bundles so a
+        # later successful hit read cannot lose its frame.
+        _spot_hit_symbols = set()
+        _spot_hit_registry_known = False
     # Closed-bar receipts are a transaction boundary. They are committed only
     # after detection *and* all publication attempts finish; a crash anywhere
     # before that deliberately replays the pass (downstream sends are idempotent).
@@ -1801,6 +1917,9 @@ def run_spot_scan() -> Dict[str, int]:
     _spot_failed_symbols = set()
     _spot_global_receipt_failure = False
     for _spot_index, symbol in enumerate(symbols, start=1):
+        bundle = None
+        _pending_before = len(pending)
+        _ladder_before = len(ladder)
         try:
             bundle = get_market_bundle(
                 symbol, tuple(SPOT_TRIGGERS),
@@ -1812,7 +1931,6 @@ def run_spot_scan() -> Dict[str, int]:
                 # from the one-time history store, not per-scan downloads.
                 # R64 (his 10-02 «۲۵۰ تا ۳۵۰ کندل … هم اسپات»): the ONE map.
                 limits=__import__("analysis.candle_counts", fromlist=["fetch_limits"]).fetch_limits())
-            bundles[symbol.upper()] = bundle
             # Do not use the legacy aggregate pre-stamp here.  The per-TF gate
             # below is crash-safe and its receipts are committed as one batch at
             # the successful end of this pass.
@@ -1930,13 +2048,24 @@ def run_spot_scan() -> Dict[str, int]:
             try:
                 if _tfs_due:
                     _spot_mark_batch.append(
-                        (symbol, bundle, tuple(_tfs_due), _tier15))
+                        (symbol, _spot_receipt_snapshot(bundle),
+                         tuple(_tfs_due), _tier15))
             except Exception:
                 pass
         except Exception as exc:
             _spot_failed_symbols.add(str(symbol).upper())
             stats["errors"] += 1
             print(f"spot scan warning {symbol}: {exc}")
+        finally:
+            try:
+                _needs_artifact = (len(pending) > _pending_before
+                                   or len(ladder) > _ladder_before)
+                _needs_hit_frame = (not _spot_hit_registry_known
+                                    or str(symbol).upper() in _spot_hit_symbols)
+                if bundle is not None and (_needs_artifact or _needs_hit_frame):
+                    bundles[str(symbol).upper()] = bundle
+            except Exception:
+                pass
         if _spot_index % 10 == 0:
             _release_if_memory_pressure("spot-pressure")
     # strongest path first — the daily budget only ever spends on the best
@@ -2307,6 +2436,20 @@ def run_spot_scan() -> Dict[str, int]:
     stats["spot_failed_symbols"] = len([s for s in _spot_failed_symbols if s])
 
     stats["dur_s"] = round(time.monotonic() - started, 1)
+    try:
+        from data.fetcher import cost_delta as _spot_cost_delta, market_cache_stats as _spot_mcs
+        _scost = _spot_cost_delta(_spot_market_cost_before)
+        _scache = _spot_mcs()
+        from data.history_store import history_cost_counters as _spot_hc
+        _shnow = _spot_hc()
+        _shist = {k: int(v or 0) - int(_spot_history_cost_before.get(k, 0) or 0)
+                  for k, v in _shnow.items()}
+        # Persist the same per-pass evidence printed below into spot_lane_status.
+        stats["venue_req"] = _scost.get("kline_calls", 0)
+        stats["cold_tapes"] = _scost.get("tape_cold_fetches", 0)
+        stats["candles_dl"] = _scost.get("candles_downloaded", 0)
+    except Exception:
+        _scost, _scache, _shist = {}, {}, {}
     if _blocking_failures:
         _spot_status_write("retry_pending", stats)
     elif (stats["found"] and not stats["published"] and not stats.get("alerts")
@@ -2325,7 +2468,13 @@ def run_spot_scan() -> Dict[str, int]:
           f"up_dup_skip={stats.get('up_dup_skip', 0)} "
           f"journey_skip={stats.get('journey_skip', 0)} "
           f"send_fail={stats.get('send_fail', 0)} chart_fail={stats.get('chart_fail', 0)} "
-          f"errors={stats['errors']}")
+          f"errors={stats['errors']} • venue_req={_scost.get('kline_calls',0)} "
+          f"cold={_scost.get('tape_cold_fetches',0)} "
+          f"small_sync={_scost.get('tape_small_syncs',0)} "
+          f"candles_dl={_scost.get('candles_downloaded',0)} "
+          f"resident={_scache.get('tapes',0)}/{_scache.get('tape_cap',0)} "
+          f"deep_mem_hit={_shist.get('memory_hits',0)} "
+          f"deep_kv={_shist.get('kv_loads',0)}")
     return stats
 
 

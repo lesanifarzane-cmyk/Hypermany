@@ -171,16 +171,33 @@ def get_contract_details(force: bool = False) -> Dict[str, Dict]:
 
 
 def get_contract_symbols(force: bool = False) -> set:
-    """Cached set of tradeable perpetual symbols (e.g. {'BTC_USDT', ...})."""
-    details = get_contract_details(force=force)
-    if details:
-        return {to_ourbit_symbol(symbol) for symbol in details if to_ourbit_symbol(symbol)}
-    return set(_CONTRACT_SYMBOLS or set())
+    """Cached tradeable raw symbols (e.g. ``BTC_USDT``), returned by value.
+
+    Do not rebuild this set through ``get_contract_details`` on every candle
+    request: that historical path copied the full catalogue and every nested
+    contract dict hundreds of times per discovery pass.
+    """
+    with _CONTRACT_LOCK:
+        fresh = (_CONTRACT_SYMBOLS is not None
+                 and time.monotonic() - _CONTRACT_FETCHED_AT < 6 * 3600)
+    if force or not fresh:
+        get_contract_details(force=force)
+    with _CONTRACT_LOCK:
+        return set(_CONTRACT_SYMBOLS or set())
 
 
 def ourbit_listed(symbol: str) -> bool:
+    """O(1) membership check against the six-hour contract snapshot."""
     ob = to_ourbit_symbol(symbol)
-    return bool(ob) and ob in get_contract_symbols()
+    if not ob:
+        return False
+    with _CONTRACT_LOCK:
+        fresh = (_CONTRACT_SYMBOLS is not None
+                 and time.monotonic() - _CONTRACT_FETCHED_AT < 6 * 3600)
+    if not fresh:
+        get_contract_details()
+    with _CONTRACT_LOCK:
+        return ob in (_CONTRACT_SYMBOLS or set())
 
 
 def _parse_klines(data: Dict) -> Optional[pd.DataFrame]:

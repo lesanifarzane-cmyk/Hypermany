@@ -25,14 +25,23 @@ import pandas as pd
 _KV_PREFIX = "deephist:daily:"
 _MEMORY: Dict[str, tuple] = {}      # symbol -> (monotonic_at, frame)
 _MEMORY_LOCK = threading.RLock()
-_MEMORY_TTL = 600.0                 # seconds; the kv read is the expensive part
+# Closed daily history changes only at the UTC day boundary. Six hours avoids
+# reloading ~2,000-row Supabase JSON blobs on every 15-minute Spot pass; the
+# freshness check below invalidates yesterday's snapshot at the next boundary.
+_MEMORY_TTL = 6 * 3600.0
+_MEMORY_STALE_GRACE = 600.0         # provider delay/retry window around 00:00 UTC
 _MAX_ROWS = 2200                    # ~6 years of dailies — plenty for 1w×210
 try:
     import os as _os
+    # Spot's production composition is ~100 symbols today; 256 leaves room for
+    # the configured top-200 contract without cyclic LRU thrash.
     _MEMORY_MAX_SYMBOLS = max(
-        16, int(_os.getenv("DEEP_HISTORY_MEMORY_SYMBOLS", "96") or 96))
+        16, int(_os.getenv("DEEP_HISTORY_MEMORY_SYMBOLS", "256") or 256))
 except (TypeError, ValueError):
-    _MEMORY_MAX_SYMBOLS = 96
+    _MEMORY_MAX_SYMBOLS = 256
+
+_HISTORY_COST = {"memory_hits": 0, "kv_loads": 0, "deep_fetches": 0,
+                 "tail_refreshes": 0, "memory_evictions": 0}
 
 
 def _row_to_list(frame: pd.DataFrame) -> list:
@@ -95,6 +104,25 @@ def _deep_enough(symbol: str, frame: Optional[pd.DataFrame], need: int) -> bool:
         len(frame) >= need or bool(_COMPLETE.get(symbol.upper(), False)))
 
 
+def _daily_history_current(frame: Optional[pd.DataFrame]) -> bool:
+    """Whether the newest expected *closed* UTC daily bar is present."""
+    try:
+        if frame is None or frame.empty:
+            return False
+        now = pd.Timestamp.utcnow().tz_localize(None)
+        expected_open = now.floor("D") - pd.Timedelta(days=1)
+        latest = pd.Timestamp(frame["timestamp"].iloc[-1])
+        if latest.tzinfo is not None:
+            latest = latest.tz_convert("UTC").tz_localize(None)
+        return latest >= expected_open
+    except Exception:
+        return False
+
+
+def history_cost_counters() -> dict:
+    return dict(_HISTORY_COST)
+
+
 def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
     """The daily tape with ≥`need` bars: fetched deep ONCE, tail-refreshed
     after that. Returns None only when even the direct fetch fails — the
@@ -102,10 +130,21 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
     symbol = str(symbol or "").upper()
     need = max(200, int(need or 200))
     import time as _t
-    hit = _MEMORY.get(symbol)
-    if hit and _t.monotonic() - hit[0] < _MEMORY_TTL and _deep_enough(symbol, hit[1], need):
-        return hit[1].tail(need).reset_index(drop=True)
+    with _MEMORY_LOCK:
+        hit = _MEMORY.get(symbol)
+    if hit:
+        age = _t.monotonic() - float(hit[0] or 0.0)
+        # Current daily history lives for six hours. If the provider has not
+        # exposed the just-closed midnight bar yet, retry after ten minutes
+        # rather than pinning a stale day for the full TTL.
+        reusable = (age < _MEMORY_TTL and _deep_enough(symbol, hit[1], need)
+                    and (_daily_history_current(hit[1])
+                         or age < _MEMORY_STALE_GRACE))
+        if reusable:
+            _HISTORY_COST["memory_hits"] += 1
+            return hit[1].tail(need).reset_index(drop=True)
 
+    _HISTORY_COST["kv_loads"] += 1
     frame = _load(symbol)
     fetched_full = False
     if not _deep_enough(symbol, frame, need):
@@ -113,6 +152,7 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
         try:
             from data.fetcher import get_klines_paginated
             _ask = max(need + 220, 1500)
+            _HISTORY_COST["deep_fetches"] += 1
             _deep = get_klines_paginated(symbol, "1d", _ask, closed_only=True)
             if _deep is not None and len(_deep) > 0:
                 frame = _deep
@@ -128,6 +168,7 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
             last = pd.Timestamp(frame["timestamp"].iloc[-1])
             gap_bars = max(1, int((pd.Timestamp.utcnow().tz_localize(None)
                                    - last).total_seconds() // 86400))
+            _HISTORY_COST["tail_refreshes"] += 1
             tail = get_klines(symbol, "1d", min(30, gap_bars + 4),
                               closed_only=True, use_cache=False)
             if tail is not None and len(tail):
@@ -151,7 +192,8 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
                 for old_symbol in sorted(
                         _MEMORY, key=lambda key: _MEMORY[key][0])[
                         :len(_MEMORY) - _MEMORY_MAX_SYMBOLS]:
-                    _MEMORY.pop(old_symbol, None)
+                    if _MEMORY.pop(old_symbol, None) is not None:
+                        _HISTORY_COST["memory_evictions"] += 1
     except Exception:
         pass
     return out
@@ -167,5 +209,6 @@ def trim_history_memory(max_symbols: int = 48) -> dict:
                     :len(_MEMORY) - keep]:
                 if _MEMORY.pop(symbol, None) is not None:
                     removed += 1
+                    _HISTORY_COST["memory_evictions"] += 1
         left = len(_MEMORY)
     return {"removed": removed, "left": left}

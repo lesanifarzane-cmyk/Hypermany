@@ -123,8 +123,18 @@ def _aggregate_daily(frame: pd.DataFrame, k: int) -> Optional[pd.DataFrame]:
         print(f"aggregate warning: {exc}")
         return None
 
-_COST = {"kline_calls": 0, "kline_cache_hits": 0, "tape_serves": 0,
-         "tape_syncs": 0, "candles_downloaded": 0}
+_COST = {
+    "kline_calls": 0,
+    "kline_cache_hits": 0,
+    "tape_serves": 0,
+    "tape_syncs": 0,
+    "tape_cold_fetches": 0,
+    "tape_growth_fetches": 0,
+    "tape_small_syncs": 0,
+    "tape_evictions": 0,
+    "route_cache_evictions": 0,
+    "candles_downloaded": 0,
+}
 
 
 # ── Round-68 TAPE CACHE (Viva 10-11, verbatim: «اول ۳۰۰ تا بگیر نگه‌دار …
@@ -144,21 +154,45 @@ _TAPE: Dict[Tuple[str, str, str], pd.DataFrame] = {}
 _TAPE_LIVE: Dict[Tuple[str, str, str], pd.DataFrame] = {}   # last forming row
 _TAPE_SYNCED_AT: Dict[Tuple[str, str, str], float] = {}
 _TAPE_TOUCHED_AT: Dict[Tuple[str, str, str], float] = {}
+# Refresh deadlines belong to the canonical tape, not to a second DataFrame
+# cache.  Closed and forming candles have different clocks: a closed 4h bar is
+# immutable until the next 4h boundary, while a forming row may be re-read on
+# the short live-cache cadence.
+_TAPE_CLOSED_REFRESH_AT: Dict[Tuple[str, str, str], float] = {}
+_TAPE_LIVE_REFRESH_AT: Dict[Tuple[str, str, str], float] = {}
+# A successful full-window response shorter than requested usually reached the
+# listing date. Remember it for several hours so young coins are not downloaded
+# in full every pass, then re-probe: a one-off partial venue response must not
+# freeze a shallow tape for the lifetime of the process.
+_TAPE_HISTORY_COMPLETE: Dict[Tuple[str, str, str], float] = {}
+try:
+    _TAPE_SHORT_HISTORY_RECHECK_SECONDS = max(
+        300.0, float(os.getenv("MARKET_SHORT_HISTORY_RECHECK_SECONDS", "21600") or 21600))
+except (TypeError, ValueError):
+    _TAPE_SHORT_HISTORY_RECHECK_SECONDS = 21600.0
 _TAPE_MAX_BARS = 1000
 try:
-    # A 1 GiB Railway container cannot retain the old 500 canonical frames
-    # plus 400 deep-copied route frames while discovery/Spot/monitor are live.
-    # Configurable for larger plans; the production-safe default keeps useful
-    # cross-pass locality without letting pandas caches own the cgroup.
+    # Production's normal discovery working set is 100 symbols × five direct
+    # bases (5m/15m/1h/4h/1d), plus a small monitor/urgent-confirm margin.  A
+    # cap below that set creates a cyclic LRU scan: every pass evicts the keys
+    # needed later in the same next pass and all 500 tapes become cold again.
+    # 640 retains that working set; removing duplicate route-frame storage
+    # below makes it cheaper than the previous 384+192 two-cache topology.
     _TAPE_MAX_TAPES = max(
-        32, int(os.getenv("MARKET_TAPE_MAX_TAPES", "384") or 384))
+        32, int(os.getenv("MARKET_TAPE_MAX_TAPES", "640") or 640))
 except (TypeError, ValueError):
-    _TAPE_MAX_TAPES = 384
+    _TAPE_MAX_TAPES = 640
 try:
     _CACHE_MAX_ENTRIES = max(
-        16, int(os.getenv("MARKET_ROUTE_CACHE_MAX_ENTRIES", "192") or 192))
+        16, int(os.getenv("MARKET_ROUTE_CACHE_MAX_ENTRIES", "96") or 96))
 except (TypeError, ValueError):
-    _CACHE_MAX_ENTRIES = 192
+    _CACHE_MAX_ENTRIES = 96
+# Legacy opt-in only. The canonical tape already returns an isolated copy and
+# now owns candle-boundary refresh deadlines; caching another deep copy per
+# (symbol, TF, limit) wastes RAM and thrashes under a 500-key sequential pass.
+_ROUTE_FRAME_CACHE_ENABLED = str(
+    os.getenv("MARKET_ROUTE_FRAME_CACHE_ENABLED", "0") or "0"
+).strip().lower() in {"1", "true", "on", "yes"}
 _TAPE_COLD_MIN_BARS = 300
 _TAPE_SYNC_BARS = 3
 _TAPE_SYNC_MIN_SECONDS = 10.0
@@ -179,11 +213,16 @@ def _tape_route(symbol: str) -> str:
 
 
 def _venue_tail(symbol: str, interval: str, limit: int, closed_only: bool,
-                end_ms: Optional[int] = None) -> Optional[pd.DataFrame]:
+                end_ms: Optional[int] = None,
+                route: Optional[str] = None) -> Optional[pd.DataFrame]:
     """ONE fresh venue fetch, bypassing every TTL cache (the tape owns
-    freshness). Ourbit first, Bybit fallback — the old precedence, kept."""
-    global _COST
-    route = _tape_route(symbol)
+    freshness). Ourbit first, Bybit fallback — the old precedence, kept.
+
+    ``route`` lets a tape pass its already-resolved venue. Previously every
+    request rebuilt/copied the complete Ourbit contract catalogue twice: once
+    for the tape key and again here.
+    """
+    route = str(route or _tape_route(symbol))
     venues = (route,) if route == "bybit" else (route, "bybit")
     for venue in venues:
         try:
@@ -246,26 +285,39 @@ def _tape_merge(tape: Optional[pd.DataFrame],
         return tape if tape is not None else fetched_closed
 
 
+def _drop_tape_key(key: Tuple[str, str, str]) -> bool:
+    """Drop all state owned by one tape. Caller must hold ``_TAPE_LOCK``."""
+    removed = _TAPE.pop(key, None) is not None
+    _TAPE_LIVE.pop(key, None)
+    _TAPE_SYNCED_AT.pop(key, None)
+    _TAPE_TOUCHED_AT.pop(key, None)
+    _TAPE_CLOSED_REFRESH_AT.pop(key, None)
+    _TAPE_LIVE_REFRESH_AT.pop(key, None)
+    _TAPE_HISTORY_COMPLETE.pop(key, None)
+    return removed
+
+
 def _tape_touch(key: Tuple[str, str, str]) -> None:
     with _TAPE_LOCK:
         _TAPE_TOUCHED_AT[key] = time.monotonic()
         if len(_TAPE) > _TAPE_MAX_TAPES:
-            for _k in sorted(_TAPE_TOUCHED_AT,
+            overflow = len(_TAPE) - _TAPE_MAX_TAPES
+            for _k in sorted(_TAPE,
                              key=lambda k: _TAPE_TOUCHED_AT.get(k, 0)
-                             )[:len(_TAPE) - _TAPE_MAX_TAPES]:
-                _TAPE.pop(_k, None)
-                _TAPE_LIVE.pop(_k, None)
-                _TAPE_SYNCED_AT.pop(_k, None)
-                _TAPE_TOUCHED_AT.pop(_k, None)
+                             )[:overflow]:
+                if _drop_tape_key(_k):
+                    _COST["tape_evictions"] += 1
 
 
 def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
                 fresh: bool) -> Optional[pd.DataFrame]:
-    """Serve `limit` bars from the canonical tape (syncing first).
+    """Serve ``limit`` bars from the canonical tape, syncing only when due.
 
-    fresh=True (use_cache=False callers: the monitor lanes) always syncs;
-    otherwise a sync runs at most once per _TAPE_SYNC_MIN_SECONDS."""
-    global _COST
+    ``fresh=True`` (``use_cache=False`` monitor callers) always performs a
+    small venue sync. Cache callers obey the actual candle boundary for closed
+    data and the short live-row TTL for forming data. This replaces the former
+    deep-copied route cache without weakening freshness.
+    """
     sym = str(symbol).upper()
     iv = str(interval).lower()
     want = max(1, int(limit))
@@ -275,18 +327,37 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
     with _TAPE_LOCK:
         tape = _TAPE.get(key)
         last_sync = _TAPE_SYNCED_AT.get(key, 0.0)
+        old_closed_due = _TAPE_CLOSED_REFRESH_AT.get(key, 0.0)
+        old_live_due = _TAPE_LIVE_REFRESH_AT.get(key, 0.0)
+        complete_until = float(_TAPE_HISTORY_COMPLETE.get(key, 0.0) or 0.0)
+        history_complete = complete_until > now
+        if complete_until and not history_complete:
+            _TAPE_HISTORY_COMPLETE.pop(key, None)
     have = 0 if tape is None or tape.empty else len(tape)
-    need_full = have <= 0 or (have < min(want, _TAPE_MAX_BARS))
-    do_sync = fresh or need_full or (now - last_sync >= _TAPE_SYNC_MIN_SECONDS)
+    need_full = have <= 0 or (
+        have < min(want, _TAPE_MAX_BARS) and not history_complete)
+    refresh_due = old_closed_due if closed_only else old_live_due
+    do_sync = bool(fresh or need_full or now >= refresh_due)
     live_row = None
 
-    def _sync_small():
-        # One ≤3-bar sync: merge newly closed, capture the forming bar,
-        # backfill anything missed while no lane called. Returns True when
-        # the venue answered.
-        global _COST
-        _ok = False
-        fetched = _venue_tail(sym, iv, _TAPE_SYNC_BARS, False)
+    def _mark_closed_refresh() -> None:
+        with _TAPE_LOCK:
+            _TAPE_CLOSED_REFRESH_AT[key] = (
+                time.monotonic() + float(closed_candle_ttl(iv)))
+
+    def _mark_live_refresh() -> None:
+        try:
+            ttl = max(5.0, float(_SETTINGS.bybit_cache_seconds or 45))
+        except Exception:
+            ttl = 45.0
+        with _TAPE_LOCK:
+            _TAPE_LIVE_REFRESH_AT[key] = time.monotonic() + ttl
+
+    def _sync_small() -> bool:
+        # One ≤3-bar sync: merge newly closed, capture the forming bar, and
+        # backfill anything missed while no lane called.
+        fetched = _venue_tail(
+            sym, iv, _TAPE_SYNC_BARS, False, route=route)
         if fetched is None or fetched.empty:
             return False
         f = fetched.reset_index(drop=True)
@@ -299,7 +370,7 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
                 _prev_new = None
             # Backfill FIRST (a 15-min discovery gap is 3× 5m bars): bridging
             # the hole before merging the sync rows keeps the disjoint-rule
-            # (cold restart) for genuinely unbridgeable (>1000-bar) gaps.
+            # for genuinely unbridgeable (>1000-bar) gaps.
             try:
                 if _prev_new is not None:
                     _tf_sec = float(_TF_SECONDS.get(iv, 300)) or 300.0
@@ -308,7 +379,8 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
                                          / _tf_sec)) - 1
                     if _missing > 0:
                         _bf = _venue_tail(
-                            sym, iv, min(_TAPE_MAX_BARS, _missing + 3), True)
+                            sym, iv, min(_TAPE_MAX_BARS, _missing + 3), True,
+                            route=route)
                         if _bf is not None and not _bf.empty:
                             with _TAPE_LOCK:
                                 _TAPE[key] = _tape_merge(_TAPE.get(key), _bf)
@@ -316,44 +388,69 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
                 pass
             with _TAPE_LOCK:
                 _TAPE[key] = _tape_merge(_TAPE.get(key), f.iloc[:-1])
-            _ok = True
         with _TAPE_LOCK:
             _TAPE_LIVE[key] = f.iloc[[-1]].reset_index(drop=True)
-        return _ok
+        _mark_closed_refresh()
+        _mark_live_refresh()
+        _COST["tape_small_syncs"] += 1
+        return True
 
-    def _fetch_full(n):
-        fetched = _venue_tail(sym, iv, min(_TAPE_MAX_BARS, max(1, int(n))), True)
-        if fetched is not None and not fetched.empty:
-            with _TAPE_LOCK:
-                _TAPE[key] = _tape_merge(_TAPE.get(key), fetched)
-            return True
-        return False
+    def _fetch_full(n: int, *, growth: bool = False) -> bool:
+        ask = min(_TAPE_MAX_BARS, max(1, int(n)))
+        fetched = _venue_tail(sym, iv, ask, True, route=route)
+        if fetched is None or fetched.empty:
+            return False
+        with _TAPE_LOCK:
+            _TAPE[key] = _tape_merge(_TAPE.get(key), fetched)
+            if len(fetched) < ask:
+                _TAPE_HISTORY_COMPLETE[key] = (
+                    time.monotonic() + _TAPE_SHORT_HISTORY_RECHECK_SECONDS)
+            else:
+                _TAPE_HISTORY_COMPLETE.pop(key, None)
+        _mark_closed_refresh()
+        _COST["tape_growth_fetches" if growth else "tape_cold_fetches"] += 1
+        return True
 
     if do_sync:
+        # A short provisional deadline lets another cache caller reuse an
+        # existing tape while this fetch is in flight. A failed fetch restores
+        # the old deadline so the next lane can retry promptly.
         with _TAPE_LOCK:
-            _TAPE_SYNCED_AT[key] = now   # claim: concurrent lanes skip us
+            _TAPE_SYNCED_AT[key] = now
+            if closed_only:
+                _TAPE_CLOSED_REFRESH_AT[key] = now + _TAPE_SYNC_MIN_SECONDS
+            else:
+                _TAPE_LIVE_REFRESH_AT[key] = now + _TAPE_SYNC_MIN_SECONDS
+        answered = False
         try:
             if have <= 0:
                 # Cold: ONE full fetch (≥300 bars, his «اول ۳۰۰ تا بگیر»).
-                _fetch_full(max(want, _TAPE_COLD_MIN_BARS))
+                answered = _fetch_full(max(want, _TAPE_COLD_MIN_BARS))
                 if not closed_only:
-                    _sync_small()   # capture the forming bar too
-            elif have < min(want, _TAPE_MAX_BARS):
-                # Growth: one full-window fetch brings the older bars
-                # (overlap discarded by the merge); live follows if needed.
-                _fetch_full(want)
+                    answered = _sync_small() or answered
+            elif have < min(want, _TAPE_MAX_BARS) and not history_complete:
+                # Growth: one full-window fetch brings the older bars.
+                answered = _fetch_full(want, growth=True)
                 if not closed_only:
-                    _sync_small()
+                    answered = _sync_small() or answered
             else:
-                _sync_small()
-            with _TAPE_LOCK:
-                tape = _TAPE.get(key)
+                answered = _sync_small()
             _COST["tape_syncs"] += 1
         except Exception as exc:
             print(f"tape sync warning {sym} {iv}: {exc}")
+            answered = False
+        if not answered:
             with _TAPE_LOCK:
-                _TAPE_SYNCED_AT[key] = last_sync   # failed: next lane retries
-                tape = _TAPE.get(key)
+                _TAPE_SYNCED_AT[key] = last_sync
+                if closed_only:
+                    _TAPE_CLOSED_REFRESH_AT[key] = old_closed_due
+                else:
+                    _TAPE_LIVE_REFRESH_AT[key] = old_live_due
+    else:
+        # This is the canonical replacement for a route-frame cache hit: no
+        # venue call and no duplicate resident DataFrame.
+        _COST["kline_cache_hits"] += 1
+
     with _TAPE_LOCK:
         tape = _TAPE.get(key)
         if live_row is None:
@@ -363,6 +460,8 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
     _tape_touch(key)
     _COST["tape_serves"] += 1
     try:
+        # Detectors receive an isolated frame. Mutating a returned bundle can
+        # never rewrite the canonical tape used by another setup/lane.
         closed_all = tape.tail(want).reset_index(drop=True).copy(deep=True)
         if closed_only or live_row is None or live_row.empty:
             return closed_all
@@ -399,7 +498,30 @@ def closed_candle_ttl(interval: str, cap: Optional[int] = None) -> int:
 
 
 def cost_counters() -> dict:
+    """Cumulative process-local market-data counters (returned by value)."""
     return dict(_COST)
+
+
+def cost_delta(before: Optional[Dict[str, int]] = None) -> dict:
+    """Difference from a prior :func:`cost_counters` snapshot."""
+    prior = dict(before or {})
+    return {key: int(value or 0) - int(prior.get(key, 0) or 0)
+            for key, value in _COST.items()}
+
+
+def market_cache_stats() -> dict:
+    """Cheap cache-cardinality diagnostics; never walks DataFrame payloads."""
+    with _CACHE_LOCK:
+        route_entries = sum(1 for key in _CACHE
+                            if isinstance(key, tuple) and key and key[0] == "route")
+        cache_entries = len(_CACHE)
+    with _TAPE_LOCK:
+        tape_entries = len(_TAPE)
+        complete_entries = len(_TAPE_HISTORY_COMPLETE)
+    return {"tapes": tape_entries, "tape_cap": int(_TAPE_MAX_TAPES),
+            "history_complete_tapes": complete_entries,
+            "cache_entries": cache_entries, "route_entries": route_entries,
+            "cache_cap": int(_CACHE_MAX_ENTRIES)}
 
 
 def _throttle() -> None:
@@ -436,7 +558,8 @@ def _cache_set(key: Tuple, value, ttl: int) -> None:
         if len(_CACHE) > _CACHE_MAX_ENTRIES:
             for _k in sorted(_CACHE, key=lambda k: _CACHE[k][0])[
                     :len(_CACHE) - _CACHE_MAX_ENTRIES]:
-                _CACHE.pop(_k, None)
+                if _CACHE.pop(_k, None) is not None:
+                    _COST["route_cache_evictions"] += 1
 
 
 def clear_market_cache() -> None:
@@ -447,6 +570,9 @@ def clear_market_cache() -> None:
         _TAPE_LIVE.clear()
         _TAPE_SYNCED_AT.clear()
         _TAPE_TOUCHED_AT.clear()
+        _TAPE_CLOSED_REFRESH_AT.clear()
+        _TAPE_LIVE_REFRESH_AT.clear()
+        _TAPE_HISTORY_COMPLETE.clear()
 
 
 def trim_market_cache(max_cache_entries: Optional[int] = None,
@@ -479,11 +605,9 @@ def trim_market_cache(max_cache_entries: Optional[int] = None,
             oldest = sorted(
                 _TAPE, key=lambda item: _TAPE_TOUCHED_AT.get(item, 0))[:overflow]
             for key in oldest:
-                if _TAPE.pop(key, None) is not None:
+                if _drop_tape_key(key):
                     tape_removed += 1
-                _TAPE_LIVE.pop(key, None)
-                _TAPE_SYNCED_AT.pop(key, None)
-                _TAPE_TOUCHED_AT.pop(key, None)
+                    _COST["tape_evictions"] += 1
         tape_left = len(_TAPE)
     return {"cache_removed": cache_removed, "cache_left": cache_left,
             "tape_removed": tape_removed, "tape_left": tape_left}
@@ -555,7 +679,6 @@ def get_klines(
     Round-68: the live path is served from the canonical per-symbol/TF tape
     (cold-fetch once, then ≤3-bar syncs); historical end_ms pages still go
     direct to the venue, exactly as before."""
-    global _COST
     # ── 3d / 1w exist only as AGGREGATES of the daily tape (round 15 spot).
     # The 1d leg now rides the tape too: no more 900-bar downloads.
     _iv = str(interval).lower()
@@ -572,14 +695,15 @@ def get_klines(
         return _venue_history(symbol, interval, limit, closed_only, end_ms)
     _route_key = ("route", str(symbol).upper(), str(interval).lower(),
                   int(limit), bool(closed_only))
-    if use_cache:
+    if use_cache and _ROUTE_FRAME_CACHE_ENABLED:
         cached = _cache_get(_route_key)
         if cached is not None and not cached.empty:
             _COST["kline_cache_hits"] += 1
             return cached
     frame = _tape_serve(symbol, interval, limit, closed_only=closed_only,
                         fresh=not use_cache)
-    if frame is not None and not frame.empty and use_cache:
+    if (frame is not None and not frame.empty and use_cache
+            and _ROUTE_FRAME_CACHE_ENABLED):
         _cache_set(_route_key, frame,
                    closed_candle_ttl(interval) if closed_only
                    else _SETTINGS.bybit_cache_seconds)
@@ -874,9 +998,14 @@ def get_market_bundle(
     # r52 (Viva 09-28): 3d→300 and 1w→210 candles need 906/1477 daily bars —
     # beyond a single venue call, so anything deep rides the ONE-TIME
     # history store (fetch deep once, tail-refresh after; Railway cost law).
-    daily_need = int(limits.get("1d", 200))
-    daily_need = max(daily_need, int(limits.get("3d", 300)) * 3 + 6)
-    daily_need = max(daily_need, int(limits.get("1w", 210)) * 7 + 7)
+    daily_need = int(limits.get("1d", 200)) if "1d" in requested else 0
+    # Only long-frame Spot callers need the durable ~2,000-row daily history.
+    # The former unconditional defaults made a futures bundle requesting just
+    # 1d load/deserialize the full 1w history for every one of 100 symbols.
+    if "3d" in requested:
+        daily_need = max(daily_need, int(limits.get("3d", 300)) * 3 + 6)
+    if "1w" in requested:
+        daily_need = max(daily_need, int(limits.get("1w", 210)) * 7 + 7)
     daily = None
     if need_1d:
         if daily_need > 900:

@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "c62ae3c4fd8711cb778e295285150986023dec9b",
-  "nonce": 5,
-  "note": "One low-cost batch: publish real PINWALL geometry plus detector-owned structural initial stops; no percentage corridor, clamp, or fallback for setup-owned futures plans."
+  "base_sha": "43c2474854afc43e60383af9910d19dec85841de",
+  "nonce": 6,
+  "note": "Railway throughput repair: eliminate the 384-key cyclic tape eviction, stop loading weekly deep history for futures 1d bundles, move closed-candle TTLs onto the canonical tape, retain the top-200 daily cache, and collect transient RSS before emergency cache eviction. No symbol, timeframe, cadence, detector, or publication rule changes."
 }
