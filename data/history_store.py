@@ -18,13 +18,21 @@ the scan must never die because history persistence hiccuped.
 from __future__ import annotations
 
 from typing import Dict, Optional
+import threading
 
 import pandas as pd
 
 _KV_PREFIX = "deephist:daily:"
 _MEMORY: Dict[str, tuple] = {}      # symbol -> (monotonic_at, frame)
+_MEMORY_LOCK = threading.RLock()
 _MEMORY_TTL = 600.0                 # seconds; the kv read is the expensive part
 _MAX_ROWS = 2200                    # ~6 years of dailies — plenty for 1w×210
+try:
+    import os as _os
+    _MEMORY_MAX_SYMBOLS = max(
+        16, int(_os.getenv("DEEP_HISTORY_MEMORY_SYMBOLS", "96") or 96))
+except (TypeError, ValueError):
+    _MEMORY_MAX_SYMBOLS = 96
 
 
 def _row_to_list(frame: pd.DataFrame) -> list:
@@ -137,7 +145,27 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
         _save(symbol, frame)
     out = frame.tail(need).reset_index(drop=True)
     try:
-        _MEMORY[symbol] = (_t.monotonic(), frame)
+        with _MEMORY_LOCK:
+            _MEMORY[symbol] = (_t.monotonic(), frame)
+            if len(_MEMORY) > _MEMORY_MAX_SYMBOLS:
+                for old_symbol in sorted(
+                        _MEMORY, key=lambda key: _MEMORY[key][0])[
+                        :len(_MEMORY) - _MEMORY_MAX_SYMBOLS]:
+                    _MEMORY.pop(old_symbol, None)
     except Exception:
         pass
     return out
+
+
+def trim_history_memory(max_symbols: int = 48) -> dict:
+    """Drop oldest deserialized deep histories; durable KV rows stay intact."""
+    keep = max(0, int(max_symbols or 0))
+    removed = 0
+    with _MEMORY_LOCK:
+        if len(_MEMORY) > keep:
+            for symbol in sorted(_MEMORY, key=lambda key: _MEMORY[key][0])[
+                    :len(_MEMORY) - keep]:
+                if _MEMORY.pop(symbol, None) is not None:
+                    removed += 1
+        left = len(_MEMORY)
+    return {"removed": removed, "left": left}

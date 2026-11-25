@@ -145,7 +145,20 @@ _TAPE_LIVE: Dict[Tuple[str, str, str], pd.DataFrame] = {}   # last forming row
 _TAPE_SYNCED_AT: Dict[Tuple[str, str, str], float] = {}
 _TAPE_TOUCHED_AT: Dict[Tuple[str, str, str], float] = {}
 _TAPE_MAX_BARS = 1000
-_TAPE_MAX_TAPES = 500
+try:
+    # A 1 GiB Railway container cannot retain the old 500 canonical frames
+    # plus 400 deep-copied route frames while discovery/Spot/monitor are live.
+    # Configurable for larger plans; the production-safe default keeps useful
+    # cross-pass locality without letting pandas caches own the cgroup.
+    _TAPE_MAX_TAPES = max(
+        32, int(os.getenv("MARKET_TAPE_MAX_TAPES", "384") or 384))
+except (TypeError, ValueError):
+    _TAPE_MAX_TAPES = 384
+try:
+    _CACHE_MAX_ENTRIES = max(
+        16, int(os.getenv("MARKET_ROUTE_CACHE_MAX_ENTRIES", "192") or 192))
+except (TypeError, ValueError):
+    _CACHE_MAX_ENTRIES = 192
 _TAPE_COLD_MIN_BARS = 300
 _TAPE_SYNC_BARS = 3
 _TAPE_SYNC_MIN_SECONDS = 10.0
@@ -420,8 +433,9 @@ def _cache_set(key: Tuple, value, ttl: int) -> None:
     stored = value.copy(deep=True) if isinstance(value, pd.DataFrame) else value
     with _CACHE_LOCK:
         _CACHE[key] = (time.monotonic() + ttl, stored)
-        if len(_CACHE) > 400:   # Railway RAM guard (Viva 09-16): hard cap
-            for _k in sorted(_CACHE, key=lambda k: _CACHE[k][0])[:len(_CACHE) - 400]:
+        if len(_CACHE) > _CACHE_MAX_ENTRIES:
+            for _k in sorted(_CACHE, key=lambda k: _CACHE[k][0])[
+                    :len(_CACHE) - _CACHE_MAX_ENTRIES]:
                 _CACHE.pop(_k, None)
 
 
@@ -433,6 +447,46 @@ def clear_market_cache() -> None:
         _TAPE_LIVE.clear()
         _TAPE_SYNCED_AT.clear()
         _TAPE_TOUCHED_AT.clear()
+
+
+def trim_market_cache(max_cache_entries: Optional[int] = None,
+                      max_tapes: Optional[int] = None) -> dict:
+    """Evict expired/LRU market frames under process-memory pressure.
+
+    This never mutates a frame already handed to a detector. It only drops
+    cache ownership, so the next request honestly refetches/syncs that tape.
+    """
+    now = time.monotonic()
+    cache_keep = max(0, int(
+        _CACHE_MAX_ENTRIES if max_cache_entries is None else max_cache_entries))
+    tape_keep = max(0, int(_TAPE_MAX_TAPES if max_tapes is None else max_tapes))
+    cache_removed = 0
+    tape_removed = 0
+    with _CACHE_LOCK:
+        expired = [key for key, item in _CACHE.items() if item[0] <= now]
+        for key in expired:
+            if _CACHE.pop(key, None) is not None:
+                cache_removed += 1
+        overflow = max(0, len(_CACHE) - cache_keep)
+        if overflow:
+            for key in sorted(_CACHE, key=lambda item: _CACHE[item][0])[:overflow]:
+                if _CACHE.pop(key, None) is not None:
+                    cache_removed += 1
+        cache_left = len(_CACHE)
+    with _TAPE_LOCK:
+        overflow = max(0, len(_TAPE) - tape_keep)
+        if overflow:
+            oldest = sorted(
+                _TAPE, key=lambda item: _TAPE_TOUCHED_AT.get(item, 0))[:overflow]
+            for key in oldest:
+                if _TAPE.pop(key, None) is not None:
+                    tape_removed += 1
+                _TAPE_LIVE.pop(key, None)
+                _TAPE_SYNCED_AT.pop(key, None)
+                _TAPE_TOUCHED_AT.pop(key, None)
+        tape_left = len(_TAPE)
+    return {"cache_removed": cache_removed, "cache_left": cache_left,
+            "tape_removed": tape_removed, "tape_left": tape_left}
 
 
 _BYBIT_BLOCKED_UNTIL: float = 0.0

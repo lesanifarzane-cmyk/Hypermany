@@ -757,14 +757,8 @@ def get_candidate(signal_id: str) -> Optional[SignalCandidate]:
         return None
 
 
-def get_active_candidates() -> List[SignalCandidate]:
-    """Return active chains without re-downloading their 30 KB payloads.
-
-    The cache contains serialized JSON, not mutable candidate objects, so a
-    caller cannot accidentally alter another thread's state.  All writes in
-    this module update it synchronously; the periodic durable reconciliation is
-    only a safety net for manual SQL or a future second process.
-    """
+def _active_payload_snapshot() -> List[str]:
+    """Return an ordered immutable snapshot of cached active/recovery JSON."""
     global _ACTIVE_CACHE_NAMESPACE, _ACTIVE_CACHE_LOADED_AT, _ACTIVE_CACHE_ROWS
     namespace = _active_cache_namespace()
     now_mono = time.monotonic()
@@ -793,15 +787,74 @@ def get_active_candidates() -> List[SignalCandidate]:
                 str(row["signal_id"]): (str(row["created_at"] or ""), row["payload"])
                 for row in rows
             }
-        payloads = [
-            payload for _, payload in sorted(_ACTIVE_CACHE_ROWS.values(), key=lambda item: item[0])
+        return [
+            payload for _, payload in sorted(
+                _ACTIVE_CACHE_ROWS.values(), key=lambda item: item[0])
         ]
+
+
+def _monitorable_candidates(payloads) -> List[SignalCandidate]:
     candidates = [SignalCandidate.from_json(payload) for payload in payloads]
     return [
         candidate for candidate in candidates
         if (str(candidate.status or "").upper() in _ACTIVE_MONITOR_STATES
             or _candidate_needs_publication(candidate))
     ]
+
+
+def get_active_candidates() -> List[SignalCandidate]:
+    """Return active chains without re-downloading their 30 KB payloads.
+
+    The cache contains serialized JSON, not mutable candidate objects, so a
+    caller cannot accidentally alter another thread's state.  All writes in
+    this module update it synchronously; the periodic durable reconciliation is
+    only a safety net for manual SQL or a future second process.
+    """
+    return _monitorable_candidates(_active_payload_snapshot())
+
+
+def get_active_candidate_book() -> List[dict]:
+    """Lightweight active-book projection for discovery/slot scheduling.
+
+    Heavy lanes need only symbol/setup/status—not each row's 24–50 KB geometry
+    payload. One small projection query per deep pass avoids materializing the
+    entire monitor book merely to build a set and four counters.
+    """
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT signal_id, symbol, setup_code, status, trigger_tf, created_at
+            FROM signal_candidates
+            WHERE status IN ('EDUCATIONAL', 'APPROACHING', 'QUALITY_HOLD')
+            ORDER BY created_at
+            """
+        ).fetchall()
+    return [
+        {"signal_id": str(row["signal_id"] or ""),
+         "symbol": str(row["symbol"] or ""),
+         "setup_code": str(row["setup_code"] or ""),
+         "status": str(row["status"] or ""),
+         "trigger_tf": str(row["trigger_tf"] or ""),
+         "created_at": str(row["created_at"] or "")}
+        for row in rows
+    ]
+
+
+def iter_active_candidate_batches(batch_size: int = 64):
+    """Yield monitorable candidates in bounded-memory, creation-order batches.
+
+    Production accumulated 635 active/private rows averaging ~24 KB serialized;
+    materializing all of their nested metadata plus a second fingerprint copy
+    during every 10-second monitor pass was a major part of the 1 GiB crash.
+    The JSON cache remains immutable and complete, while only one batch is
+    expanded into Python objects at a time.
+    """
+    size = max(1, int(batch_size or 64))
+    payloads = _active_payload_snapshot()
+    for start in range(0, len(payloads), size):
+        batch = _monitorable_candidates(payloads[start:start + size])
+        if batch:
+            yield batch
 
 
 def open_chains_for(symbol: str, setup_code: str, trigger_tf: str | None = None) -> List[SignalCandidate]:

@@ -62,6 +62,7 @@ from database.candidate_store import (
     recent_lineage_zone,
     same_alert_lineage,
     cleanup_candidates,
+    get_active_candidate_book,
     get_active_candidates,
     init_candidate_store,
     update_candidate,
@@ -105,6 +106,114 @@ _SCHEDULED_MONITOR_THREAD = [None]
 _TELEGRAM_RETENTION_THREAD = [None]
 _DATA_RETENTION_THREAD = [None]
 _SINGLEFLIGHT_LOCK = threading.Lock()
+# Railway production currently has a hard 1 GiB memory limit. Discovery and
+# Spot each build hundreds of pandas frames; running both at once repeatedly
+# drove RSS to 0.99 GiB, exhausted all 10 restart attempts and crashed the
+# deployment. They keep independent clocks/single-flight slots, but their
+# memory-heavy bodies are serialized through this one process-local gate.
+_HEAVY_SCAN_LOCK = threading.Lock()
+
+
+def _resident_memory_mb() -> float:
+    """Current RSS on Linux, best-effort and dependency-free."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as stream:
+            resident_pages = int(stream.read().split()[1])
+        return resident_pages * int(os.sysconf("SC_PAGE_SIZE")) / (1024.0 ** 2)
+    except Exception:
+        return 0.0
+
+
+def _release_transient_memory(lane: str = "") -> Dict[str, float]:
+    """Collect pass-local frames and return free glibc arenas to Railway.
+
+    pandas/numpy objects are released by reference counting, but glibc can keep
+    their arenas in RSS. On a 1 GiB cgroup that retained high-water memory is
+    enough to kill the next scan even though Python no longer owns the frames.
+    ``malloc_trim`` is Linux/glibc-only and therefore strictly best-effort.
+    """
+    before = _resident_memory_mb()
+    collected = 0
+    trimmed = False
+    cache_removed = 0
+    tape_removed = 0
+    history_removed = 0
+    try:
+        pressure_mb = float(os.getenv("RAM_GUARD_TRIM_MB", "640") or 640)
+    except (TypeError, ValueError):
+        pressure_mb = 640.0
+    if before >= pressure_mb:
+        try:
+            from data.fetcher import trim_market_cache
+            cache_stats = trim_market_cache(
+                max_cache_entries=max(16, int(os.getenv(
+                    "RAM_GUARD_ROUTE_CACHE_KEEP", "80") or 80)),
+                max_tapes=max(32, int(os.getenv(
+                    "RAM_GUARD_TAPE_KEEP", "128") or 128)),
+            )
+            cache_removed = int(cache_stats.get("cache_removed", 0) or 0)
+            tape_removed = int(cache_stats.get("tape_removed", 0) or 0)
+        except Exception:
+            pass
+        try:
+            from data.history_store import trim_history_memory
+            history_stats = trim_history_memory(max_symbols=max(
+                8, int(os.getenv("RAM_GUARD_HISTORY_KEEP", "48") or 48)))
+            history_removed = int(history_stats.get("removed", 0) or 0)
+        except Exception:
+            pass
+    try:
+        import gc
+        collected = int(gc.collect())
+    except Exception:
+        pass
+    try:
+        import ctypes
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim is not None:
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+            trimmed = bool(trim(0))
+    except Exception:
+        pass
+    after = _resident_memory_mb()
+    print(
+        f"RAM_GUARD lane={str(lane or 'unknown')} "
+        f"rss_before_mb={before:.1f} rss_after_mb={after:.1f} "
+        f"gc={collected} trim={int(trimmed)} "
+        f"cache_drop={cache_removed} tape_drop={tape_removed} "
+        f"history_drop={history_removed}"
+    )
+    return {"before_mb": before, "after_mb": after,
+            "collected": float(collected), "trimmed": float(trimmed),
+            "cache_removed": float(cache_removed),
+            "tape_removed": float(tape_removed),
+            "history_removed": float(history_removed)}
+
+
+def _release_if_memory_pressure(lane: str) -> bool:
+    """Run the expensive collector only near the cgroup safety boundary."""
+    try:
+        threshold = float(os.getenv("RAM_GUARD_PRESSURE_MB", "700") or 700)
+    except (TypeError, ValueError):
+        threshold = 700.0
+    if _resident_memory_mb() < threshold:
+        return False
+    _release_transient_memory(lane)
+    return True
+
+
+def _run_heavy_lane(name: str, target):
+    """Run one memory-heavy lane at a time, then release transient RSS."""
+    wait_started = time.monotonic()
+    with _HEAVY_SCAN_LOCK:
+        waited = time.monotonic() - wait_started
+        if waited >= 0.05:
+            print(f"RAM_GUARD lane={name} waited_s={waited:.1f}")
+        try:
+            return target()
+        finally:
+            _release_transient_memory(name)
 
 
 def _start_singleflight(slot: list, name: str, target) -> Optional[threading.Thread]:
@@ -362,27 +471,35 @@ def run_discovery_scan() -> Dict[str, int]:
     """Find educational setups; never writes unconfirmed rows to Supabase."""
     started = time.monotonic()
     symbols, metrics = UNIVERSE.get()
-    # Viva's priority rule: symbols with an open alert get scanned FIRST (in
-    # the order their alerts were issued) so follow-up scenarios on them
-    # surface before anything else.
+    # Load only the lightweight active-book projection ONCE. Production had
+    # 635 live/private rows averaging ~24 KB each; rebuilding every full nested
+    # candidate merely to collect symbols/counters inflated one discovery pass
+    # until the 1 GiB Railway cgroup killed it.
+    _open_syms: set = set()
+    _scan_open_by_setup: Dict[str, int] = {}
     try:
+        _active_book = get_active_candidate_book() or []
         active_symbols = []
-        for candidate in get_active_candidates():
-            if candidate.setup_code == "PINVAL":
+        for row in _active_book:
+            symbol = str(row.get("symbol") or "").upper()
+            setup = str(row.get("setup_code") or "").upper()
+            status = str(row.get("status") or "").upper()
+            if symbol:
+                _open_syms.add(symbol)
+            if status in {"EDUCATIONAL", "APPROACHING"} and setup:
+                _scan_open_by_setup[setup] = int(
+                    _scan_open_by_setup.get(setup, 0) or 0) + 1
+            if setup == "PINVAL":
                 continue
-            if candidate.symbol in symbols and candidate.symbol not in active_symbols:
-                active_symbols.append(candidate.symbol)
+            if symbol in symbols and symbol not in active_symbols:
+                active_symbols.append(symbol)
         if active_symbols:
             symbols = active_symbols + [s for s in symbols if s not in active_symbols]
     except Exception:
-        pass
+        _scan_open_by_setup = {}
+    finally:
+        _active_book = []
     stats = {"symbols": len(symbols), "detected": 0, "new": 0, "errors": 0}
-    _open_syms: set = set()
-    try:
-        for _c in get_active_candidates():
-            _open_syms.add(_c.symbol)
-    except Exception:
-        pass
     # Viva 2026-09-11 («یهو ۱۰۰۰ تا هشدار میاد»): one scan cycle may open only a
     # bounded number of NEW detailed alerts; everything beyond that defers to
     # the next scan instead of flooding the channels in a single burst.
@@ -531,6 +648,7 @@ def run_discovery_scan() -> Dict[str, int]:
             if _symbol_may_skip(symbol, bundle, _open_syms):
                 stats["skipped_unchanged"] = stats.get("skipped_unchanged", 0) + 1
                 if index % 10 == 0:
+                    _release_if_memory_pressure("discovery-pressure")
                     print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
                 continue
             _LAST_FULL_SCAN_AT[symbol] = time.monotonic()
@@ -923,14 +1041,9 @@ def run_discovery_scan() -> Dict[str, int]:
                     # ستاپ‌ها رو بردارررر»): the 25/day TOTAL budget no longer
                     # gates anything — only the setup's own slots remain.
                     from analysis import tiered_scan as _tier99j
-                    try:
-                        _open99j = _tier99j.count_open_by_setup(
-                            get_active_candidates() or [])
-                    except Exception:
-                        _open99j = {}
                     if not _tier99j.concurrent_ok_for_setup(
                             str(getattr(candidate, "setup_code", "") or ""),
-                            _open99j):
+                            _scan_open_by_setup):
                         stats["tier_cap_skip"] = stats.get("tier_cap_skip", 0) + 1
                         _t(candidate)["tier_deferred"] = _t(candidate).get("tier_deferred", 0) + 1
                         continue
@@ -996,6 +1109,13 @@ def run_discovery_scan() -> Dict[str, int]:
                     continue  # fail closed; never publish an unreserved code
                 for prior in supersede_alert_lineage(candidate):
                     try:
+                        _prior_setup = str(getattr(prior, "setup_code", "") or "").upper()
+                        if _prior_setup:
+                            _scan_open_by_setup[_prior_setup] = max(
+                                0, int(_scan_open_by_setup.get(_prior_setup, 0) or 0) - 1)
+                    except Exception:
+                        pass
+                    try:
                         release_symbol_lock(prior.symbol, prior.signal_id)
                     except Exception:
                         pass
@@ -1011,6 +1131,10 @@ def run_discovery_scan() -> Dict[str, int]:
                     except Exception:
                         pass
                     continue
+                _new_setup = str(getattr(candidate, "setup_code", "") or "").upper()
+                if _new_setup:
+                    _scan_open_by_setup[_new_setup] = int(
+                        _scan_open_by_setup.get(_new_setup, 0) or 0) + 1
                 # Advisory is asynchronous and isolated: a Gemini timeout can
                 # never block detection, confirmation, risk or Telegram send.
                 try:
@@ -1059,6 +1183,7 @@ def run_discovery_scan() -> Dict[str, int]:
                 except Exception:
                     pass
             if index % 10 == 0:
+                _release_if_memory_pressure("discovery-pressure")
                 print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
         except Exception as exc:
             stats["errors"] += 1
@@ -1117,8 +1242,7 @@ def run_discovery_scan() -> Dict[str, int]:
             _streams = "?"
         try:
             from analysis import tiered_scan as _tier99s
-            _by99 = _tier99s.count_open_by_setup(
-                get_active_candidates() or [])
+            _by99 = dict(_scan_open_by_setup)
             _slots99 = {str(_k): {"open": int(_v),
                                   "cap": int(_tier99s.setup_cap(_k))}
                         for _k, _v in _by99.items()}
@@ -1676,7 +1800,7 @@ def run_spot_scan() -> Dict[str, int]:
     _spot_mark_batch = []
     _spot_failed_symbols = set()
     _spot_global_receipt_failure = False
-    for symbol in symbols:
+    for _spot_index, symbol in enumerate(symbols, start=1):
         try:
             bundle = get_market_bundle(
                 symbol, tuple(SPOT_TRIGGERS),
@@ -1813,9 +1937,12 @@ def run_spot_scan() -> Dict[str, int]:
             _spot_failed_symbols.add(str(symbol).upper())
             stats["errors"] += 1
             print(f"spot scan warning {symbol}: {exc}")
+        if _spot_index % 10 == 0:
+            _release_if_memory_pressure("spot-pressure")
     # strongest path first — the daily budget only ever spends on the best
     pending.sort(key=lambda c: float(((c.metadata or {}).get("target_ladder") or {})
                                      .get("path_pct") or 0.0), reverse=True)
+    _spot_open_by_setup = None
     for cand in pending:   # 10-11: ONE position per (symbol, trigger-TF)
         if _spot_candidate_pattern_retired(cand):
             stats["retired_geometry_skip"] = stats.get("retired_geometry_skip", 0) + 1
@@ -1832,16 +1959,23 @@ def run_spot_scan() -> Dict[str, int]:
             # R99n (Viva 10-15): spot owns its own 30 slots (was choked by
             # the same global pool as futures).
             from analysis import tiered_scan as _tier99
-            try:
-                _open99 = _tier99.count_open_by_setup(
-                    get_active_candidates() or [])
-            except Exception:
-                _open99 = {}
+            if _spot_open_by_setup is None:
+                try:
+                    _spot_open_by_setup = {}
+                    for _row99 in (get_active_candidate_book() or []):
+                        _status99 = str(_row99.get("status") or "").upper()
+                        _setup99 = str(_row99.get("setup_code") or "").upper()
+                        if (_status99 in {"EDUCATIONAL", "APPROACHING"}
+                                and _setup99):
+                            _spot_open_by_setup[_setup99] = int(
+                                _spot_open_by_setup.get(_setup99, 0) or 0) + 1
+                except Exception:
+                    _spot_open_by_setup = {}
             # R99q: the daily TOTAL budget is retired (his «گیت خشک‌کننده») —
             # spot obeys only its own concurrent slots.
             if not _tier99.concurrent_ok_for_setup(
                     str(getattr(cand, "setup_code", "") or "SPOT"),
-                    _open99):
+                    _spot_open_by_setup):
                 stats["tier_cap_skip"] = stats.get("tier_cap_skip", 0) + 1
                 continue
             # R99q28 (his 10-19, verbatim: «سهمیه اسپات کلا باید باز باشه .. 
@@ -1949,6 +2083,11 @@ def run_spot_scan() -> Dict[str, int]:
                     reply_to=int(_alert_kv.get("mid") or 0))
                 if _pub_mid:
                     stats["published"] += 1
+                    if _spot_open_by_setup is not None:
+                        _published_setup = str(
+                            getattr(cand, "setup_code", "") or "SPOT").upper()
+                        _spot_open_by_setup[_published_setup] = int(
+                            _spot_open_by_setup.get(_published_setup, 0) or 0) + 1
                     try:  # R99q28: spot is unlimited by his 10-19 law, so it
                         # does not burn the shared weekly wallet either.
                         from analysis import tiered_scan as _tier99w
@@ -2885,13 +3024,18 @@ def _confirmation_stale_minutes(candidate, closed_df) -> Optional[int]:
         return None
 
 
-def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]]:
+def _candidate_market_frames(
+        candidates, frames=None,
+) -> Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]]:
     """One Bybit request per active symbol/TF for monitor and confirmation.
 
     Confirmation now runs on the candidate's finer `confirm_tf` (1m scalp /
     5m swing) when present, so a valid retest is confirmed inside minutes;
-    charts keep using the trigger TF (see `_chart_frame`)."""
-    frames: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
+    charts keep using the trigger TF (see `_chart_frame`). ``frames`` is a
+    pass-local shared map used by bounded candidate batches, never a global.
+    """
+    if frames is None:
+        frames = {}
     for candidate in candidates:
         # R62-ARENA (audit C7): every chain listens ONE step below its TRIGGER
         # TF (1h←15m, 4h←1h …) — old chains re-pointed from pattern-keyed TFs.
@@ -2908,6 +3052,16 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
                 continue   # Viva 09-17 cost ruling: fetch only near candle close
             key = (candidate.symbol, tf)
             if key in frames:
+                # A prior bounded batch fetched this exact frame. Reuse it and
+                # stamp this candidate too, otherwise the next 10-second cycle
+                # would refetch merely because the candidate lived later in the
+                # creation-order stream.
+                try:
+                    _shared_closed = frames[key][1]
+                    _SEEN_CLOSED[(str(candidate.signal_id), str(tf))] = \
+                        _bar_key63(_shared_closed["timestamp"].iloc[-1])
+                except Exception:
+                    pass
                 continue
             # R63 RAILWAY DIET (audit W5 + «مصرف Railway خیلی بالا رفته»): the
             # window spans several monitor cycles; once THIS chain has already
@@ -2985,18 +3139,21 @@ def _expected_closed_bar(tf: str) -> str:
 
 
 def _candidate_persist_fingerprint(candidate) -> str:
-    """Canonical lifecycle payload, excluding the SQL compare-and-swap token.
+    """Digest the canonical lifecycle payload, excluding the SQL CAS token.
 
-    ``update_candidate`` increments ``lifecycle_version`` itself.  Treating that
+    ``update_candidate`` increments ``lifecycle_version`` itself. Treating that
     mechanical token as a business mutation made one legitimate write trigger a
-    second write at the end of the same monitor pass.  Every actual candidate
-    field and metadata value remains in this fingerprint.
+    second write at the end of the same monitor pass. The old fingerprint kept
+    a second ~24–50 KB JSON copy for every active candidate (635 in the crash
+    incident); a SHA-256 digest preserves exact change detection in 64 bytes.
     """
     try:
+        import hashlib
         payload = candidate.to_dict()
         payload.pop("lifecycle_version", None)
-        return json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                          separators=(",", ":"), default=str)
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     except Exception:
         return ""
 
@@ -3110,9 +3267,15 @@ def _release_private_score10_hold(candidate) -> bool:
         return False
 
 
-def monitor_candidates() -> Dict[str, int]:
-    """Approaching → closed-candle confirmation → confirmed persistence."""
-    candidates = get_active_candidates()
+def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]:
+    """Approaching → closed-candle confirmation → confirmed persistence.
+
+    ``candidates``/``shared_frames`` let the production loop expand the durable
+    book in bounded batches. Calls without arguments retain the historical API
+    used by tests, commands and one-shot maintenance.
+    """
+    candidates = (get_active_candidates() if candidates is None
+                  else list(candidates or []))
     # Supabase egress/transaction guard (2026-10-22): this loop runs every 10s.
     # It used to rewrite every ~30 KB candidate and its lock even when not one
     # byte changed: measured totals were 3,226,798 candidate UPDATEs and
@@ -3186,7 +3349,9 @@ def monitor_candidates() -> Dict[str, int]:
     if not candidates:
         return stats
 
-    frames = _candidate_market_frames(candidates)
+    frames = (_candidate_market_frames(candidates)
+              if shared_frames is None
+              else _candidate_market_frames(candidates, shared_frames))
     prices = _live_price_map()
     # ── Viva 09-21/22: every cycle, a confirmed plan is re-frozen/re-applied so
     # no absorb, update or restart can slide its entry/stop/ladder.
@@ -3934,6 +4099,47 @@ def monitor_candidates() -> Dict[str, int]:
     return stats
 
 
+def _merge_monitor_stats(total: Dict, part: Dict) -> Dict:
+    """Merge one bounded monitor batch without losing reject diagnostics."""
+    for key, value in (part or {}).items():
+        if isinstance(value, dict):
+            bucket = total.setdefault(key, {})
+            for subkey, count in value.items():
+                try:
+                    bucket[subkey] = int(bucket.get(subkey, 0) or 0) + int(count or 0)
+                except Exception:
+                    bucket[subkey] = count
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            total[key] = total.get(key, 0) + value
+        else:
+            total[key] = value
+    return total
+
+
+def _monitor_candidates_batched() -> Dict[str, int]:
+    """Production monitor with bounded candidate-object expansion.
+
+    Market frames are shared only for this pass, preserving the old one-fetch
+    per symbol/TF law while avoiding a 635-object metadata/fingerprint peak.
+    """
+    try:
+        from database.candidate_store import iter_active_candidate_batches
+        size = max(16, min(256, int(
+            os.getenv("CANDIDATE_MONITOR_BATCH_SIZE", "64") or 64)))
+    except Exception:
+        return monitor_candidates()
+    total: Dict = {"active": 0, "approaching": 0,
+                   "confirmed": 0, "cancelled": 0}
+    shared_frames: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
+    for batch in iter_active_candidate_batches(size):
+        _merge_monitor_stats(
+            total, monitor_candidates(batch, shared_frames=shared_frames))
+        del batch
+    shared_frames.clear()
+    _release_if_memory_pressure("candidate-monitor-pressure")
+    return total
+
+
 _EXECUTION_PUBLISH_LOCK = threading.Lock()
 _CANDIDATE_MONITOR_LOCK = threading.Lock()
 
@@ -4421,7 +4627,7 @@ def run_monitor_cycle() -> None:
         pass
     try:
         with _CANDIDATE_MONITOR_LOCK:
-            stats = monitor_candidates()
+            stats = _monitor_candidates_batched()
         if stats["active"] or trade_events:
             print(
                 f"Monitor • candidates={stats['active']} approaching={stats['approaching']} "
@@ -4500,7 +4706,7 @@ def _candidate_monitor_loop() -> None:
         started = time.monotonic()
         try:
             with _CANDIDATE_MONITOR_LOCK:
-                _stats67 = monitor_candidates()
+                _stats67 = _monitor_candidates_batched()
             _idle_ticks = 0 if int((_stats67 or {}).get("active") or 0) else _idle_ticks + 1
         except Exception as exc:
             print(f"Realtime candidate monitor error: {exc}")
@@ -4644,8 +4850,8 @@ def main() -> None:
 
     now = datetime.now(timezone.utc)
     # The scheduler owns clocks only; every potentially long lane has an
-    # independent single-flight worker.  This is what lets Spot start two
-    # minutes after boot even when the startup discovery is still scanning.
+    # independent single-flight worker. Discovery/Spot keep independent due
+    # clocks, while their memory-heavy bodies share the 1-GiB safety gate.
     _hb = {"next": 0.0, "loops": 0, "scans": 0, "monitors": 0,
            "spot_runs": 0, "last_scan": None, "last_monitor": None,
            "stats": {}, "mon_stats": {}, "spot_stats": {}}
@@ -4673,7 +4879,8 @@ def main() -> None:
 
         def _job():
             try:
-                _hb["stats"] = dict(run_discovery_scan() or {})
+                _hb["stats"] = dict(
+                    _run_heavy_lane("discovery", run_discovery_scan) or {})
                 _hb["last_scan_finished"] = datetime.now(timezone.utc).strftime("%H:%M")
             except Exception as exc:
                 _hb["stats"] = {"errors": 1, "last_error": str(exc)[:240]}
@@ -4711,7 +4918,8 @@ def main() -> None:
     def _launch_spot() -> bool:
         def _job():
             try:
-                _hb["spot_stats"] = dict(run_spot_scan() or {})
+                _hb["spot_stats"] = dict(
+                    _run_heavy_lane("spot", run_spot_scan) or {})
             except Exception as exc:
                 _hb["spot_stats"] = {"errors": 1, "last_error": str(exc)[:240]}
                 print(f"spot pass thread failed: {exc}")
@@ -4748,7 +4956,7 @@ def main() -> None:
     _data_retention_interval = 24.0 * 3600.0
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
-        f"spot independent in 2m • monitor every {SETTINGS.monitor_minutes} minutes"
+        f"spot clock in 2m (RAM-serialized) • monitor every {SETTINGS.monitor_minutes} minutes"
     )
 
     # Heartbeat is durable proof that the scheduler keeps ticking even while
@@ -4764,7 +4972,8 @@ def main() -> None:
         if now >= next_scan:
             _launch_discovery("scheduled")
             next_scan = _next_aligned_scan(datetime.now(timezone.utc))
-        # ── spot lane on its own cadence (never blocks the futures scan).
+        # ── Spot keeps its own due clock/single-flight slot. Its heavy body is
+        # RAM-serialized with discovery; scheduler/monitor/exits never block.
         # r56 RAILWAY OPTIMISATION (his «بهینه‌سازی ریلوی فراموش نشه»): the
         # pass takes ~8.5 min (24 symbols × 6 TFs) and used to run INLINE in
         # this loop — every monitor/confirm cycle stalled for it («ستاپ‌ها
