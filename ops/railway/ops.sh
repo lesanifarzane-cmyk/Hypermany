@@ -38,6 +38,10 @@ case "$ACTION" in
     ;;
   usage)
     python3 "$HERE/rw_api.py" usage
+    if [ -f "$HERE/cost_diag.py" ]; then
+      echo
+      python3 "$HERE/cost_diag.py"
+    fi
     ;;
   runtime-audit)
     # Read-only, allowlisted scanner controls only. Secret/chat/database values
