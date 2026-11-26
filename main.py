@@ -1019,6 +1019,7 @@ def run_discovery_scan() -> Dict[str, int]:
                 if previous and str(previous.status or "").upper() == "QUALITY_HOLD":
                     try:
                         absorb_update_into_chain(previous, candidate)
+                        _mark_quality_hold_dirty(previous.signal_id)
                         stats["score10_hold_refreshed"] = int(
                             stats.get("score10_hold_refreshed", 0)) + 1
                         _t(candidate)["score10_hold_refreshed"] = \
@@ -1040,8 +1041,10 @@ def run_discovery_scan() -> Dict[str, int]:
                     # Internal-only by explicit user choice: no public code,
                     # Telegram post, publication quota or concurrent public seat.
                     candidate.status = "QUALITY_HOLD"
+                    _backfill_quality_hold_expiry(candidate)
                     try:
                         if add_candidate(candidate):
+                            _mark_quality_hold_dirty(candidate.signal_id)
                             stats["score10_private_hold"] = int(
                                 stats.get("score10_private_hold", 0)) + 1
                             _t(candidate)["score10_private_hold"] = \
@@ -3390,7 +3393,18 @@ def _candidate_market_frames(
         confirm_tf = candidate.metadata.get("confirm_tf") or candidate.trigger_timeframe
         from analysis.setups_v7 import confirm_late_tf as _late_tf
         _late = _late_tf(candidate.trigger_timeframe)
-        for tf in {confirm_tf, candidate.trigger_timeframe, _late} - {None}:
+        _private_hold = (
+            str(getattr(candidate, "status", "") or "").upper() == "QUALITY_HOLD"
+            and int(getattr(candidate, "score", 0) or 0) < 10
+            and not bool((candidate.metadata or {}).get("technical_confirmation_complete"))
+        )
+        # A score-8/9 private holder cannot publish or confirm. Its own trigger
+        # close is sufficient for expiry/invalidation and detector refresh;
+        # fetching confirm+late subframes would turn one private row into three
+        # network lanes with no possible public side effect.
+        _monitor_tfs = ({candidate.trigger_timeframe} if _private_hold
+                        else {confirm_tf, candidate.trigger_timeframe, _late})
+        for tf in _monitor_tfs - {None}:
             if not _tf_fetch_window(tf):
                 continue   # Viva 09-17 cost ruling: fetch only near candle close
             key = (candidate.symbol, tf)
@@ -3457,6 +3471,44 @@ def _candidate_market_frames(
 
 # R63 (W5): (signal_id, tf) → newest CLOSED bar already evaluated.
 _SEEN_CLOSED: Dict[Tuple[str, str], str] = {}
+
+# Private score-window rows do not need a ten-second market evaluation.  A new
+# detector write is checked promptly; otherwise the lane runs once per newly
+# closed 15-minute candle (the smallest public trigger frame) in bounded object
+# batches. This keeps the score-upgrade path responsive without walking the
+# 500+ row private backlog sixty times per ten minutes.
+_QUALITY_HOLD_DIRTY_IDS = set()
+_QUALITY_HOLD_DIRTY_LOCK = threading.Lock()
+_QUALITY_HOLD_SWEEP_BAR = ""
+
+
+def _mark_quality_hold_dirty(signal_id: str) -> None:
+    sid = str(signal_id or "")
+    if not sid:
+        return
+    with _QUALITY_HOLD_DIRTY_LOCK:
+        _QUALITY_HOLD_DIRTY_IDS.add(sid)
+
+
+def _take_quality_hold_dirty_ids() -> set:
+    with _QUALITY_HOLD_DIRTY_LOCK:
+        pending = set(_QUALITY_HOLD_DIRTY_IDS)
+        _QUALITY_HOLD_DIRTY_IDS.clear()
+    return pending
+
+
+def _quality_hold_candle_sweep_due() -> bool:
+    """Exactly one private-book sweep for each newly closed 15m bar."""
+    global _QUALITY_HOLD_SWEEP_BAR
+    key = _expected_closed_bar("15m")
+    if not key:
+        return False
+    if key == _QUALITY_HOLD_SWEEP_BAR:
+        return False
+    # Observe the key even outside the short fetch window. The next bar gets a
+    # fresh chance; this avoids retrying the same private book every ten seconds.
+    _QUALITY_HOLD_SWEEP_BAR = key
+    return bool(_tf_fetch_window("15m"))
 
 
 def _bar_key63(ts) -> str:
@@ -3530,6 +3582,114 @@ def _candidate_has_public_chain(candidate) -> bool:
         "confirmation_chart_message_id", "confirmation_photo_message_id",
         "confirmation_message_sent", "confirmation_chart_sent",
     ))
+
+
+def _backfill_quality_hold_expiry(candidate, now: Optional[datetime] = None) -> bool:
+    """Give legacy private rows the ordinary trigger/style hygiene deadline.
+
+    Some ALBROX holders were created with an empty expiry and therefore became
+    immortal. The deadline is derived from ``created_at``—never from the repair
+    time—so deploying this fix cannot grant a stale row a brand-new lifetime.
+    """
+    if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
+        return False
+    if str(getattr(candidate, "expires_at", "") or "").strip():
+        return False
+    clock = now or datetime.now(timezone.utc)
+    try:
+        created = datetime.fromisoformat(
+            str(getattr(candidate, "created_at", "") or "").replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        created = created.astimezone(timezone.utc)
+        if created > clock + timedelta(minutes=5):
+            created = clock
+    except Exception:
+        created = clock
+    try:
+        from analysis.setups_v7 import expiry_hours_for
+        hours = max(1, int(expiry_hours_for(
+            getattr(candidate, "style", ""),
+            getattr(candidate, "trigger_timeframe", ""))))
+    except Exception:
+        hours = 96
+    candidate.expires_at = (created + timedelta(hours=hours)).isoformat(
+        timespec="seconds")
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    md["expiry_backfilled_at"] = clock.isoformat(timespec="seconds")
+    md["expiry_backfilled_from_created_at"] = True
+    md["expiry_backfilled_hours"] = int(hours)
+    candidate.metadata = md
+    return True
+
+
+def _retire_terminal_publication(candidate, fingerprints=None) -> bool:
+    """Close an operator-owned terminal publication without replaying it."""
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    if not md.get("publication_terminal"):
+        return False
+    if str(getattr(candidate, "status", "") or "").upper() == "PUBLICATION_FAILED":
+        return False
+    candidate.status = "PUBLICATION_FAILED"
+    md["runtime_retired_reason"] = "PUBLICATION_TERMINAL"
+    md.setdefault("runtime_retired_at",
+                  datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    md["manual_publication_reconciliation_required"] = True
+    candidate.metadata = md
+    try:
+        if fingerprints is None:
+            changed = bool(update_candidate(candidate))
+        else:
+            changed = bool(_persist_candidate_transition(candidate, fingerprints))
+    except Exception as exc:
+        print(f"PUBLICATION_TERMINAL_RETIRE_ERROR | "
+              f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+        return False
+    if changed:
+        try:
+            release_symbol_lock(candidate.symbol, candidate.signal_id)
+        except Exception as exc:
+            print(f"PUBLICATION_TERMINAL_LOCK_RELEASE_ERROR | "
+                  f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+    return changed
+
+
+def _retire_private_runtime_backlog() -> Dict[str, int]:
+    """One boot pass: terminal publications + immortal/expired private holds."""
+    stats = {"examined": 0, "publication_terminal": 0,
+             "expiry_backfilled": 0, "expired_quality_hold": 0}
+    try:
+        candidates = list(get_active_candidates())
+    except Exception as exc:
+        print(f"runtime backlog hygiene read skipped: {exc}")
+        return stats
+    fingerprints = {
+        str(candidate.signal_id): _candidate_persist_fingerprint(candidate)
+        for candidate in candidates
+    }
+    now = datetime.now(timezone.utc)
+    for candidate in candidates:
+        stats["examined"] += 1
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        if md.get("publication_terminal"):
+            if _retire_terminal_publication(candidate, fingerprints):
+                stats["publication_terminal"] += 1
+            continue
+        if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
+            continue
+        repaired = _backfill_quality_hold_expiry(candidate, now)
+        if repaired:
+            stats["expiry_backfilled"] += 1
+        if is_expired(candidate):
+            candidate.status = "EXPIRED"
+            candidate.metadata["runtime_retired_reason"] = "QUALITY_HOLD_EXPIRED"
+            candidate.metadata["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["expired_quality_hold"] += 1
+            continue
+        if repaired:
+            _persist_candidate_transition(candidate, fingerprints)
+    return stats
 
 
 # Confirmation publication is a durable transaction, but a failed Telegram or
@@ -3643,6 +3803,16 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
     monitorable = []
     for candidate in candidates:
         _md_pub = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        # A terminal Telegram outcome is immutable operator evidence. Retire the
+        # runtime row before any price/candle work while preserving its payload
+        # for manual reconciliation and audit.
+        if _md_pub.get("publication_terminal"):
+            if _retire_terminal_publication(candidate, _persisted_payload):
+                stats["publish_terminal_retired"] = int(
+                    stats.get("publish_terminal_retired", 0)) + 1
+            stats["publish_terminal"] = int(stats.get("publish_terminal", 0)) + 1
+            continue
+        _expiry_repaired = _backfill_quality_hold_expiry(candidate)
         _awaiting_owner = bool(
             _md_pub.get("technical_confirmation_complete")
             and not _md_pub.get("confirmation_sent"))
@@ -3651,23 +3821,32 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
         # because status=CONFIRMED fell out of the active query and then expiry
         # could retire it before any owner receipt existed.
         if _awaiting_owner or not is_expired(candidate):
+            if _expiry_repaired:
+                _persist_candidate_transition(candidate, _persisted_payload)
             monitorable.append(candidate)
             continue
+        _had_public_chain = _candidate_has_public_chain(candidate)
         candidate.status = "EXPIRED"
+        candidate.metadata["runtime_retired_reason"] = "CANDIDATE_EXPIRED"
+        candidate.metadata["runtime_retired_at"] = \
+            datetime.now(timezone.utc).isoformat(timespec="seconds")
         _persist_candidate_transition(candidate, _persisted_payload)
         try:
             cancel_staged_confirmation(candidate.signal_id)
             release_symbol_lock(candidate.symbol, candidate.signal_id)
         except Exception as exc:
             print(f"Could not release staged symbol {candidate.signal_id}: {exc}")
-        send_candidate_cancelled(
-            candidate, "زمان اعتبار Setup به پایان رسید و تأیید ورود تشکیل نشد.")
-        try:
-            from bot.messages_v7 import send_verdict_reply
-            send_verdict_reply(candidate, None,
-                               "مهلت ستاپ تمام شد؛ کندل تأییدکننده شکل نگرفت.")
-        except Exception:
-            pass
+        # Private QUALITY_HOLD rows never had Telegram artifacts; retiring one
+        # must not manufacture a cancellation package.
+        if _had_public_chain:
+            send_candidate_cancelled(
+                candidate, "زمان اعتبار Setup به پایان رسید و تأیید ورود تشکیل نشد.")
+            try:
+                from bot.messages_v7 import send_verdict_reply
+                send_verdict_reply(candidate, None,
+                                   "مهلت ستاپ تمام شد؛ کندل تأییدکننده شکل نگرفت.")
+            except Exception:
+                pass
         stats["cancelled"] += 1
     candidates = monitorable
     if not candidates:
@@ -4460,24 +4639,75 @@ def _merge_monitor_stats(total: Dict, part: Dict) -> Dict:
 
 
 def _monitor_candidates_batched() -> Dict[str, int]:
-    """Production monitor with bounded candidate-object expansion.
+    """Production monitor with a fast public lane and candle-driven holds.
 
-    Market frames are shared only for this pass, preserving the old one-fetch
-    per symbol/TF law while avoiding a 635-object metadata/fingerprint peak.
+    Public/recovery chains retain the ten-second cadence. ``QUALITY_HOLD`` is a
+    private score-window backlog: detector writes are checked promptly, while
+    unchanged rows are expanded only once per newly closed 15m trigger candle.
+    Market frames remain shared across every bounded batch in this pass.
     """
     try:
-        from database.candidate_store import iter_active_candidate_batches
+        import inspect
+        from database.candidate_store import (get_candidate,
+                                              iter_active_candidate_batches)
         size = max(16, min(256, int(
             os.getenv("CANDIDATE_MONITOR_BATCH_SIZE", "64") or 64)))
+        supports_filters = "include_statuses" in inspect.signature(
+            iter_active_candidate_batches).parameters
     except Exception:
         return monitor_candidates()
     total: Dict = {"active": 0, "approaching": 0,
-                   "confirmed": 0, "cancelled": 0}
+                   "confirmed": 0, "cancelled": 0,
+                   "quality_hold_sweep": 0, "quality_hold_dirty": 0}
     shared_frames: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
-    for batch in iter_active_candidate_batches(size):
-        _merge_monitor_stats(
-            total, monitor_candidates(batch, shared_frames=shared_frames))
-        del batch
+
+    def _run_batches(batches) -> None:
+        for batch in batches:
+            if not batch:
+                continue
+            _merge_monitor_stats(
+                total, monitor_candidates(batch, shared_frames=shared_frames))
+            del batch
+
+    if supports_filters:
+        public_batches = iter_active_candidate_batches(
+            size, exclude_statuses={"QUALITY_HOLD"})
+    else:
+        # Backward-compatible test/maintenance shim. The historical iterator
+        # already returns every lane, so do not run a second private sweep.
+        public_batches = iter_active_candidate_batches(size)
+    _run_batches(public_batches)
+
+    if supports_filters:
+        full_private_sweep = _quality_hold_candle_sweep_due()
+        if full_private_sweep:
+            private_batches = iter_active_candidate_batches(
+                size, include_statuses={"QUALITY_HOLD"})
+            for batch in private_batches:
+                total["quality_hold_sweep"] += len(batch)
+                _merge_monitor_stats(
+                    total, monitor_candidates(batch, shared_frames=shared_frames))
+                del batch
+            # A full sweep necessarily covered every dirty holder in the cache.
+            _take_quality_hold_dirty_ids()
+        else:
+            dirty_ids = _take_quality_hold_dirty_ids()
+            dirty = []
+            for signal_id in sorted(dirty_ids):
+                try:
+                    candidate = get_candidate(signal_id)
+                except Exception:
+                    candidate = None
+                if (candidate is not None
+                        and str(getattr(candidate, "status", "") or "").upper()
+                            == "QUALITY_HOLD"):
+                    dirty.append(candidate)
+            total["quality_hold_dirty"] = len(dirty)
+            for start in range(0, len(dirty), size):
+                _merge_monitor_stats(
+                    total, monitor_candidates(
+                        dirty[start:start + size], shared_frames=shared_frames))
+
     shared_frames.clear()
     _release_if_memory_pressure("candidate-monitor-pressure")
     return total
@@ -4485,6 +4715,9 @@ def _monitor_candidates_batched() -> Dict[str, int]:
 
 _EXECUTION_PUBLISH_LOCK = threading.Lock()
 _CANDIDATE_MONITOR_LOCK = threading.Lock()
+_LATEST_CANDIDATE_MONITOR_STATS: Dict = {
+    "active": 0, "approaching": 0, "confirmed": 0, "cancelled": 0,
+}
 
 
 def _telegram_retention_job() -> None:
@@ -5011,41 +5244,52 @@ def _spot_urgent_recheck() -> int:
         return 0
 
 
-def run_monitor_cycle() -> None:
+def run_monitor_cycle() -> Dict:
+    """Scheduled trade/Spot maintenance; candidate ownership is elsewhere.
+
+    The dedicated ten-second candidate thread is the sole full-book owner.
+    Historically this scheduled lane invoked the same 635-row monitor again
+    every three minutes, duplicating candle/network/DB work. It now consumes an
+    in-process stats snapshot only and cannot call ``_monitor_candidates_batched``.
+    """
     try:
         trade_events = monitor_confirmed_results()
     except Exception as exc:
         print(f"Confirmed trade monitor error: {exc}")
         trade_events = 0
-    try:   # r58: pinned near-break symbols confirm within the 5-min cycle
-        _spot_urgent_recheck()
+    try:   # r58: pinned near-break symbols confirm within the scheduled cycle
+        spot_published = int(_spot_urgent_recheck() or 0)
+    except Exception:
+        spot_published = 0
+    stats = dict(_LATEST_CANDIDATE_MONITOR_STATS or {})
+    if int(stats.get("active", 0) or 0) or trade_events or spot_published:
+        print(
+            f"Monitor • candidates={int(stats.get('active', 0) or 0)} "
+            f"approaching={int(stats.get('approaching', 0) or 0)} "
+            f"confirmed={int(stats.get('confirmed', 0) or 0)} "
+            f"cancelled={int(stats.get('cancelled', 0) or 0)} "
+            f"trade_events={trade_events} spot={spot_published} "
+            f"rejects={stats.get('rejects', {})}"
+        )
+    try:  # Viva 2026-09-14: live proof of the watch/heartbeat machine
+        from datetime import timezone as _tz
+        from database.bot_kv import set_json as _skv
+        _skv("monitor_summary", {
+            "when": datetime.now(_tz.utc).isoformat(timespec="seconds"),
+            "active": int(stats.get("active", 0) or 0),
+            "live_break": int(stats.get("live_break", 0) or 0),
+            "heartbeat": int(stats.get("heartbeat", 0) or 0),
+            "confirmed": int(stats.get("confirmed", 0) or 0),
+            "cancelled": int(stats.get("cancelled", 0) or 0),
+            "quality_hold_sweep": int(stats.get("quality_hold_sweep", 0) or 0),
+            "quality_hold_dirty": int(stats.get("quality_hold_dirty", 0) or 0),
+            "rejects": stats.get("rejects", {}),
+        })
     except Exception:
         pass
-    try:
-        with _CANDIDATE_MONITOR_LOCK:
-            stats = _monitor_candidates_batched()
-        if stats["active"] or trade_events:
-            print(
-                f"Monitor • candidates={stats['active']} approaching={stats['approaching']} "
-                f"confirmed={stats['confirmed']} cancelled={stats['cancelled']} trade_events={trade_events} "
-                f"rejects={stats.get('rejects', {})}"
-            )
-        try:  # Viva 2026-09-14: live proof of the watch/heartbeat machine
-            from datetime import timezone as _tz
-            from database.bot_kv import set_json as _skv
-            _skv("monitor_summary", {
-                "when": datetime.now(_tz.utc).isoformat(timespec="seconds"),
-                "active": int(stats.get("active", 0)),
-                "live_break": int(stats.get("live_break", 0)),
-                "heartbeat": int(stats.get("heartbeat", 0)),
-                "confirmed": int(stats.get("confirmed", 0)),
-                "cancelled": int(stats.get("cancelled", 0)),
-                "rejects": stats.get("rejects", {}),
-            })
-        except Exception:
-            pass
-    except Exception as exc:
-        print(f"Candidate monitor cycle error: {exc}")
+    return {"trade_events": int(trade_events or 0),
+            "spot_published": int(spot_published or 0),
+            "candidate_snapshot": stats}
 
 
 def _next_aligned(now: datetime, interval: int, offset: int) -> datetime:
@@ -5095,6 +5339,7 @@ def _candidate_monitor_loop() -> None:
     (default 20s). The instant any chain exists the cadence snaps back to
     the full 10s; a confirmation waits for CLOSED candles anyway, and
     discovery (not this loop) mints candidates, so no alert can be delayed."""
+    global _LATEST_CANDIDATE_MONITOR_STATS
     interval = max(5, int(SETTINGS.candidate_monitor_seconds))
     idle_interval = max(interval, int(os.getenv("CANDIDATE_MONITOR_IDLE_SECONDS", "20") or 20))
     _idle_ticks = 0
@@ -5103,6 +5348,7 @@ def _candidate_monitor_loop() -> None:
         try:
             with _CANDIDATE_MONITOR_LOCK:
                 _stats67 = _monitor_candidates_batched()
+            _LATEST_CANDIDATE_MONITOR_STATS = dict(_stats67 or {})
             _idle_ticks = 0 if int((_stats67 or {}).get("active") or 0) else _idle_ticks + 1
         except Exception as exc:
             print(f"Realtime candidate monitor error: {exc}")
@@ -5193,7 +5439,15 @@ def main() -> None:
     # scenarios flow again. Loud-but-never-fatal like every boot step.
     try:
         from database.candidate_store import retire_open_duplicate_chains as _rd99p
-        _rd99p()
+        _duplicate_retired = int(_rd99p() or 0)
+        _runtime_hygiene = _retire_private_runtime_backlog()
+        print(
+            "🧹 Runtime backlog hygiene: "
+            f"duplicates={_duplicate_retired} "
+            f"terminal={_runtime_hygiene['publication_terminal']} "
+            f"quality_expired={_runtime_hygiene['expired_quality_hold']} "
+            f"expiry_backfilled={_runtime_hygiene['expiry_backfilled']}"
+        )
     except Exception as _rd99p_exc:
         print(f"⚠️ Boot hygiene skipped: {_rd99p_exc}")
     # Viva 2026-09-11: deploy heartbeat — the DB becomes proof-of-life, so we

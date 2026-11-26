@@ -101,9 +101,13 @@ def _candidate_needs_publication(candidate: SignalCandidate) -> bool:
     status string—owns recovery. Terminal invalidations remain excluded.
     """
     status = str(getattr(candidate, "status", "") or "").upper()
-    if status in {"CANCELLED", "EXPIRED", "SUPERSEDED", "INVALIDATED"}:
+    if status in {"CANCELLED", "EXPIRED", "SUPERSEDED", "INVALIDATED",
+                  "PUBLICATION_FAILED"}:
         return False
     md = dict(getattr(candidate, "metadata", {}) or {})
+    # Terminal publication metadata deliberately remains recoverable here until
+    # the runtime owner atomically transitions the row to PUBLICATION_FAILED.
+    # That pre-market transition is retryable after a CAS race and never sends.
     if not md.get("technical_confirmation_complete"):
         return False
     staged = bool(md.get("persistence_staged") or md.get("publication_pending")
@@ -802,6 +806,21 @@ def _monitorable_candidates(payloads) -> List[SignalCandidate]:
     ]
 
 
+def _payload_status_hint(payload: str) -> str:
+    """Read the top-level status without expanding a 24–50 KB candidate.
+
+    ``SignalCandidate.to_json`` preserves dataclass field order and writes the
+    top-level status before metadata.  The conservative fallback is an empty
+    hint, which makes the caller decode normally rather than dropping a row.
+    """
+    try:
+        import re
+        match = re.search(r'"status"\s*:\s*"([^"\\]+)"', str(payload)[:4096])
+        return str(match.group(1) or "").upper() if match else ""
+    except Exception:
+        return ""
+
+
 def get_active_candidates() -> List[SignalCandidate]:
     """Return active chains without re-downloading their 30 KB payloads.
 
@@ -840,21 +859,44 @@ def get_active_candidate_book() -> List[dict]:
     ]
 
 
-def iter_active_candidate_batches(batch_size: int = 64):
+def iter_active_candidate_batches(
+    batch_size: int = 64,
+    *,
+    include_statuses=None,
+    exclude_statuses=None,
+):
     """Yield monitorable candidates in bounded-memory, creation-order batches.
 
     Production accumulated 635 active/private rows averaging ~24 KB serialized;
     materializing all of their nested metadata plus a second fingerprint copy
     during every 10-second monitor pass was a major part of the 1 GiB crash.
     The JSON cache remains immutable and complete, while only one batch is
-    expanded into Python objects at a time.
+    expanded into Python objects at a time. Optional status filters use the
+    top-level JSON hint *before* object expansion; an unreadable hint fails open.
     """
     size = max(1, int(batch_size or 64))
-    payloads = _active_payload_snapshot()
-    for start in range(0, len(payloads), size):
-        batch = _monitorable_candidates(payloads[start:start + size])
-        if batch:
-            yield batch
+    wanted = ({str(value or "").upper() for value in include_statuses}
+              if include_statuses is not None else None)
+    blocked = {str(value or "").upper() for value in (exclude_statuses or ())}
+    batch: List[SignalCandidate] = []
+    for payload in _active_payload_snapshot():
+        hint = _payload_status_hint(payload)
+        if wanted is not None and hint and hint not in wanted:
+            continue
+        if hint and hint in blocked:
+            continue
+        for candidate in _monitorable_candidates((payload,)):
+            status = str(candidate.status or "").upper()
+            if wanted is not None and status not in wanted:
+                continue
+            if status in blocked:
+                continue
+            batch.append(candidate)
+            if len(batch) >= size:
+                yield batch
+                batch = []
+    if batch:
+        yield batch
 
 
 def open_chains_for(symbol: str, setup_code: str, trigger_tf: str | None = None) -> List[SignalCandidate]:
@@ -1303,7 +1345,9 @@ def retire_open_duplicate_chains() -> int:
             _rows = conn.execute(
                 "SELECT signal_id, symbol, setup_code, trigger_tf, direction,"
                 " created_at, payload FROM signal_candidates "
-                "WHERE status IN ('EDUCATIONAL','APPROACHING') AND expires_at>?",
+                "WHERE status IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD') "
+                "AND (expires_at>? OR (status='QUALITY_HOLD' "
+                "AND COALESCE(expires_at,'')=''))",
                 (_now,)).fetchall()
         _dicts = []
         for _r in _rows:

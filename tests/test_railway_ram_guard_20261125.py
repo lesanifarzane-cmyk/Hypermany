@@ -104,8 +104,10 @@ def test_shared_monitor_frame_is_fetched_once_across_batches(monkeypatch):
     shared = {}
     main._candidate_market_frames([first], shared)
     main._candidate_market_frames([second], shared)
-    assert len(calls) == 2  # trigger 15m + confirm 5m, once each, not four
-    assert (second.signal_id, "5m") in main._SEEN_CLOSED
+    # Private score-9 holders cannot publish/confirm: only their own trigger
+    # frame is legal. The second batch reuses it rather than fetching 15m twice.
+    assert len(calls) == 1
+    assert (second.signal_id, "5m") not in main._SEEN_CLOSED
     assert (second.signal_id, "15m") in main._SEEN_CLOSED
 
 
