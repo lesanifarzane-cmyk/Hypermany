@@ -49,8 +49,8 @@ def _candidate(tf="15m", anchor_min_ago=20.0, entry_min_ago=20.0):
     cand.metadata = {
         "tool_anchor_ts": str(now - pd.Timedelta(minutes=anchor_min_ago)),
         "tool_entry_ts": str(now - pd.Timedelta(minutes=entry_min_ago)),
-        "target_ladder": {"targets": [106.0, 110.0, 113.0, 116.0, 119.0],
-                          "weights": [40, 30, 30, 0, 0], "hit_index": 0},
+        "target_ladder": {"targets": [104.0, 108.5, 113.0],
+                          "weights": [60, 20, 20], "hit_index": 0},
     }
     return cand
 
@@ -76,9 +76,9 @@ class ViewPlanTests(unittest.TestCase):
     def test_inside_tool_stays_on_trigger_tf(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        frame = self._frame_after_entry(_NOW_REF, bars=10, price=101.0)
+        frame = self._frame_after_entry(_NOW_REF, bars=4, price=101.0)
         view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=150), frame=frame)
+            cand, now=_NOW_REF + pd.Timedelta(minutes=60), frame=frame)
         self.assertEqual(view, "15m")
         self.assertEqual(escaped, 0)
         self.assertEqual(note, "")
@@ -86,29 +86,30 @@ class ViewPlanTests(unittest.TestCase):
     def test_one_candle_past_the_tool_edge_is_enough(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        rows = []  # 45 candles after entry: the tool edge is 42 bars out
-        for i in range(45):
+        rows = []  # fifth candle center is past the immutable 4.5-bar edge
+        for i in range(5):
             _t = _NOW_REF + pd.Timedelta(minutes=15 * (i + 1))
             rows.append({"timestamp": _t, "open": 101.0, "high": 101.3,
                          "low": 100.8, "close": 101.0, "volume": 1000})
         frame = pd.DataFrame(rows)
         view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 46), frame=frame)
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 6), frame=frame)
         self.assertEqual(view, "1h")
         self.assertGreaterEqual(escaped, 1)
         self.assertIn("پس از خروج", note)
         self.assertIn("تایم فریم ۱ ساعته", note)
         self.assertIn("جابه‌جا نشده", note)
 
-    def test_exactly_42_candles_is_still_the_trigger_tf(self):
+    def test_four_candles_are_still_inside_the_4_5_bar_tool(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
+        inside_bars = int(TOOL_FORWARD_BARS)
         rows = [{"timestamp": _NOW_REF + pd.Timedelta(minutes=15 * (i + 1)),
                  "open": 101.0, "high": 101.3, "low": 100.8, "close": 101.0,
-                 "volume": 1000} for i in range(TOOL_FORWARD_BARS)]
+                 "volume": 1000} for i in range(inside_bars)]
         frame = pd.DataFrame(rows)
         view, escaped, _note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * (TOOL_FORWARD_BARS + 1)),
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * inside_bars),
             frame=frame)
         self.assertEqual((view, escaped), ("15m", 0))
 
@@ -116,10 +117,12 @@ class ViewPlanTests(unittest.TestCase):
         """A stop-out candle is OUTSIDE the tool price band → higher TF."""
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        frame = self._frame_after_entry(_NOW_REF, bars=6, price=101.0)
-        frame.loc[frame.index[-1], "close"] = 97.4   # through the 98.0 stop
+        frame = self._frame_after_entry(_NOW_REF, bars=2, price=101.0)
+        # BLUR-class regression: the wick crosses the stop while close remains
+        # inside. A close-only escape detector missed this real stop candle.
+        frame.loc[frame.index[-1], "low"] = 97.4
         view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 7), frame=frame)
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 3), frame=frame)
         self.assertEqual(view, "1h")
         self.assertGreaterEqual(escaped, 1)
         self.assertTrue(note)
@@ -127,9 +130,9 @@ class ViewPlanTests(unittest.TestCase):
     def test_above_the_top_pill_steps_up(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        frame = self._frame_after_entry(_NOW_REF, bars=5, price=120.0)  # > 119
+        frame = self._frame_after_entry(_NOW_REF, bars=2, price=120.0)  # > TP3
         view, _escaped, _note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 6), frame=frame)
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 3), frame=frame)
         self.assertEqual(view, "1h")
 
     def test_very_old_tool_still_steps_exactly_once_to_1h(self):
@@ -153,14 +156,13 @@ class ViewPlanTests(unittest.TestCase):
         self.assertEqual(view, "1d")
         self.assertEqual(note, "")
 
-    def test_no_tape_falls_back_to_the_clock(self):
-        """No frame available: the clock alone decides (never stalls)."""
+    def test_no_tape_cannot_invent_an_escape_from_the_clock(self):
+        """No candle evidence means no authorized timeframe step-up."""
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        view, escaped, _note = _lifecycle_view_plan(
+        view, escaped, note = _lifecycle_view_plan(
             cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 50), frame=None)
-        self.assertEqual(view, "1h")
-        self.assertGreaterEqual(escaped, 1)
+        self.assertEqual((view, escaped, note), ("15m", 0, ""))
 
     def test_missing_anchors_fail_safe_to_trigger_tf(self):
         cand = _candidate()

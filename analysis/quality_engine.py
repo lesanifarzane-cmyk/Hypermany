@@ -419,7 +419,8 @@ CONFIRMED_SNAPSHOT_KEYS = (
     "geometry_owner", "selected_pattern_pid", "pattern_pid",
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
     "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price",
-    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "pattern_type",
+    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "tool_geometry_schema",
+    "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
 )
@@ -447,11 +448,20 @@ def _ladder_is_canonical(ladder: dict, entry: float, direction: str) -> bool:
         weights = [float(x) for x in (ladder.get("weights") or [])]
         if len(targets) != 3 or len(weights) != 3 or entry <= 0:
             return False
-        if abs(sum(weights) - 100.0) > 1e-6 or any(x <= 0 for x in weights):
+        expected_weights = (60.0, 20.0, 20.0)
+        if (abs(sum(weights) - 100.0) > 1e-6 or any(x <= 0 for x in weights)
+                or any(abs(a - b) > 1e-9
+                       for a, b in zip(weights, expected_weights))):
             return False
         if str(direction or "").upper() == "LONG":
-            return entry < targets[0] < targets[1] < targets[2]
-        return entry > targets[0] > targets[1] > targets[2]
+            side_ok = entry < targets[0] < targets[1] < targets[2]
+        else:
+            side_ok = entry > targets[0] > targets[1] > targets[2]
+        steps = [targets[0] - entry,
+                 targets[1] - targets[0],
+                 targets[2] - targets[1]]
+        tolerance = max(abs(targets[-1] - entry), abs(entry), 1.0) * 1e-9
+        return bool(side_ok and max(steps) - min(steps) <= tolerance)
     except Exception:
         return False
 
@@ -493,6 +503,16 @@ def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) ->
         ladder["targets"] = [float(x) for x in snap.get("targets") or []]
     if snap and not force_rebuild and snap.get("weights"):
         ladder["weights"] = [float(x) for x in snap.get("weights") or []]
+    if snap and not force_rebuild and ladder.get("targets"):
+        try:
+            # In historical rows scalar ``tp2`` sometimes meant the middle leg
+            # while targets[-1] was the real final path boundary. Preserve that
+            # frozen final boundary when repairing into equal thirds.
+            _frozen_targets = [float(x) for x in ladder.get("targets") or []]
+            candidate.tp1 = _frozen_targets[0]
+            candidate.tp2 = _frozen_targets[-1]
+        except Exception:
+            pass
     _reward_r = ladder_final_reward_r(
         ladder, entry=entry, stop=float(getattr(candidate, "sl", 0) or 0))
     # A complete public READY/confirmed snapshot is immutable and is assessed by
@@ -601,6 +621,14 @@ def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRME
         requested == SNAPSHOT_PHASE_CONFIRMED
         and (ready_source is not None or md.get("entry_rebased")
              or (isinstance(local_base, dict) and local_base.get("valid"))))
+    # Freeze both horizontal tool anchors with the decision.  The right edge is
+    # derived once from the entry timestamp and trigger timeframe; no chart is
+    # allowed to rebuild it in front of a later live candle.
+    _market = str(md.get("market") or getattr(candidate, "market", "") or "").upper()
+    if not md.get("is_spot") and _market != "SPOT":
+        from analysis.position_tool import ensure_tool_time_anchors
+        ensure_tool_time_anchors(candidate)
+
     # Stop, scalar TPs and the three-stage ladder must agree before any bytes or
     # rows are frozen.  A final first-close/LocalBase package always rebuilds the
     # ladder so stale READY targets cannot survive merely because they remained
@@ -653,11 +681,22 @@ def apply_confirmed_snapshot(candidate) -> bool:
     """Re-impose the frozen decision after any absorb/update. True when applied."""
     md = candidate.metadata or {}
     snap = md.get("confirmed_snapshot")
-    if isinstance(snap, dict) and (not snap.get("targets") or not snap.get("weights")):
+    _snap_plan_ok = False
+    if isinstance(snap, dict):
         try:
-            # Repair only incomplete legacy snapshots. A complete READY plan may
-            # already be public and therefore remains immutable; all newly
-            # frozen plans enter through canonicalize_confirmation_plan above.
+            _snap_plan_ok = _ladder_is_canonical(
+                {"targets": snap.get("targets") or [],
+                 "weights": snap.get("weights") or []},
+                float(snap.get("entry") or getattr(candidate, "planned_entry", 0) or 0),
+                str(snap.get("direction") or getattr(candidate, "direction", "")))
+        except Exception:
+            _snap_plan_ok = False
+    if isinstance(snap, dict) and not _snap_plan_ok:
+        try:
+            # Deterministic schema repair: every legacy two-target or unequal-
+            # segment snapshot is rebuilt into the shared equal-third contract.
+            # This does not use later market data; it derives solely from the
+            # snapshot's frozen entry/stop/final-plan inputs.
             canonicalize_confirmation_plan(candidate)
             md = candidate.metadata or {}
             snap = md.get("confirmed_snapshot")
@@ -701,6 +740,21 @@ def apply_confirmed_snapshot(candidate) -> bool:
                      or md.get("technical_confirmation_complete")
                      or md.get("confirmation_sent"))):
             candidate.confirmed_at = copy.deepcopy(snap["confirmed_at"])
+
+        # Deterministic legacy backfill: old snapshots froze only the left tool
+        # timestamp. Add the missing right timestamp from that same frozen left
+        # edge + trigger TF—never from the current candle or wall clock.
+        _market = str(md.get("market") or getattr(candidate, "market", "") or "").upper()
+        if not md.get("is_spot") and _market != "SPOT":
+            from analysis.position_tool import ensure_tool_time_anchors
+            candidate.metadata = md
+            ensure_tool_time_anchors(candidate)
+            md = candidate.metadata
+            for key in ("tool_entry_ts", "tool_right_ts", "tool_geometry_schema"):
+                if key in md and key not in snap:
+                    snap[key] = copy.deepcopy(md[key])
+            md["confirmed_snapshot"] = snap
+
         # Do not stamp wall-clock time here. This function runs every monitor
         # tick; a changing ``snapshot_reapplied_at`` forced a full ~30 KB CAS
         # UPDATE even when every protected value was already identical.  The

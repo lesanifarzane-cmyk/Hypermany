@@ -31,6 +31,8 @@ import pandas as pd
 import requests
 
 from analysis.models import SignalCandidate
+from analysis.position_tool import (TOOL_FORWARD_BARS, tool_time_anchors,
+                                    tool_timestamp)
 from analysis.render_contract import (
     PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end,
 )
@@ -475,9 +477,9 @@ LIFECYCLE_VIEW_LADDER = {
     "4h": ["1d"],
     "1d": [],
 }
-# The tool's own drawn right edge: the confirmed chart paints 42 blank bars
-# ahead of the entry candle, so that margin IS the edge candles walk out of.
-TOOL_FORWARD_BARS = 42
+# The tool's right edge is owned by analysis.position_tool.  It is persisted as
+# ``tool_right_ts`` at freeze time; this imported legacy name remains public for
+# lifecycle/tests, but no renderer may rebuild it from the newest candle count.
 
 LIFECYCLE_MAX_VIEW_BARS = 110      # tool origin must stay on the 150-bar canvas
 
@@ -2746,11 +2748,14 @@ def _frame_with_live_candle(df: pd.DataFrame, candidate: SignalCandidate) -> tup
 
 
 def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
-    """Return the immutable three-leg plan used by charts and trade tables.
+    """Return the one canonical equal-third TP1/TP2/TP3 display plan.
 
-    A final/READY snapshot outranks mutable metadata.  This is intentionally
-    read-only: confirmation construction owns plan repair; the painter merely
-    consumes the same targets/weights that DB and lifecycle already froze.
+    A final/READY snapshot outranks mutable metadata.  A declared but malformed
+    plan fails closed; the painter must never silently show two labels or draw a
+    ladder that differs from execution.  Only old/manual candidates with no
+    declared plan receive the deterministic scalar fallback, where ``tp2`` is
+    the historical final-target field and the entry→final path is split into
+    three equal price segments.
     """
     md = getattr(candidate, "metadata", None)
     md = md if isinstance(md, dict) else {}
@@ -2758,18 +2763,163 @@ def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
     ladder = md.get("target_ladder")
     snap = snap if isinstance(snap, dict) else {}
     ladder = ladder if isinstance(ladder, dict) else {}
-    for source in (snap, ladder):
+    entry = float(getattr(candidate, "planned_entry", 0) or 0)
+    direction = str(getattr(candidate, "direction", "") or "").upper()
+
+    def _canonical(source: dict) -> tuple:
         try:
             targets = [float(x) for x in (source.get("targets") or [])]
             weights = [float(x) for x in (source.get("weights") or [])]
-            if len(targets) == 3 and len(weights) == 3:
-                return targets, weights
+            if len(targets) != 3 or len(weights) != 3 or entry <= 0:
+                return (), ()
+            if any(abs(a - b) > 1e-9 for a, b in zip(weights, EXIT_WEIGHTS)):
+                return (), ()
+            if direction == "LONG":
+                side_ok = entry < targets[0] < targets[1] < targets[2]
+            else:
+                side_ok = entry > targets[0] > targets[1] > targets[2] > 0
+            steps = [targets[0] - entry,
+                     targets[1] - targets[0],
+                     targets[2] - targets[1]]
+            tol = max(abs(targets[-1] - entry), abs(entry), 1.0) * 1e-9
+            if not side_ok or max(steps) - min(steps) > tol:
+                return (), ()
+            return targets, weights
         except Exception:
-            continue
+            return (), ()
+
+    declared = False
+    for source in (snap, ladder):
+        declared = declared or bool(source.get("targets") or source.get("weights"))
+        targets, weights = _canonical(source)
+        if targets:
+            return list(targets), list(weights)
+    if declared:
+        return [], []
+
     try:
-        return [float(candidate.tp1), float(candidate.tp2)], []
+        final = float(getattr(candidate, "tp2", 0) or 0)
+        if entry <= 0 or final <= 0:
+            return [], []
+        if ((direction == "LONG" and final <= entry)
+                or (direction != "LONG" and final >= entry)):
+            return [], []
+        step = (final - entry) / 3.0
+        return [entry + step, entry + 2.0 * step, final], list(EXIT_WEIGHTS)
     except Exception:
         return [], []
+
+
+_RENDER_PLAN_METADATA_KEYS = (
+    "target_ladder", "confirmed_snapshot", "entry_snapshot",
+    "tool_entry_ts", "tool_right_ts", "tool_geometry_schema",
+    "original_sl", "publish_original_sl", "spot_stop", "spot_target",
+)
+_RENDER_PLAN_FIELDS = (
+    "entry_zone_bottom", "entry_zone_top", "planned_entry", "sl", "tp1", "tp2",
+    "trigger_timeframe",
+)
+
+
+def _capture_render_plan(candidate: SignalCandidate) -> dict:
+    """Detach the executable plan before the pattern-geometry lock runs.
+
+    ``render_identity`` predates the READY→CONFIRMED plan owner and historically
+    contains alert-time scalar TPs/ladder fields.  It may restore pattern lines,
+    but it may never overwrite the newer canonical execution snapshot.
+    """
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    return {
+        "fields": {key: copy.deepcopy(getattr(candidate, key, None))
+                   for key in _RENDER_PLAN_FIELDS},
+        "metadata": {key: (key in md, copy.deepcopy(md.get(key)))
+                     for key in _RENDER_PLAN_METADATA_KEYS},
+    }
+
+
+def _restore_render_plan(candidate: SignalCandidate, guard: dict) -> None:
+    """Reassert the caller's plan after restoring immutable pattern geometry."""
+    for key, value in (guard.get("fields") or {}).items():
+        try:
+            setattr(candidate, key, copy.deepcopy(value))
+        except Exception:
+            pass
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    for key, item in (guard.get("metadata") or {}).items():
+        present, value = item
+        if present:
+            md[key] = copy.deepcopy(value)
+        else:
+            md.pop(key, None)
+    candidate.metadata = md
+
+
+def _initial_tool_stop(candidate: SignalCandidate) -> float:
+    """The frozen first stop that owns the red slab (never a trailing stop)."""
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    snap = md.get("confirmed_snapshot")
+    snap = snap if isinstance(snap, dict) else {}
+    for value in (snap.get("sl"), md.get("original_sl"),
+                  md.get("publish_original_sl"), getattr(candidate, "sl", 0)):
+        try:
+            price = float(value or 0)
+            if price > 0:
+                return price
+        except Exception:
+            continue
+    return 0.0
+
+
+def _timeline_x(index, ts_value, fallback: float) -> float:
+    """Project one timestamp onto a candle axis without clamping to LIVE.
+
+    Inside the tape we interpolate between the surrounding candle timestamps;
+    outside it we extrapolate by the observed median interval.  Consequently a
+    future right anchor remains in the blank strip at confirmation, and later
+    candles actually pass through that same absolute time region.
+    """
+    stamp = tool_timestamp(ts_value)
+    if stamp is None:
+        return float(fallback)
+    try:
+        idx = pd.DatetimeIndex(pd.to_datetime(index, utc=True, errors="coerce"))
+        idx = idx[~idx.isna()].tz_convert("UTC").tz_localize(None)
+        if not len(idx):
+            return float(fallback)
+        if len(idx) == 1:
+            return float(fallback)
+        nanos = idx.asi8
+        positive = np.diff(nanos)
+        positive = positive[positive > 0]
+        step_ns = float(np.median(positive)) if len(positive) else 1.0
+        target = float(stamp.value)
+        pos = int(np.searchsorted(nanos, int(stamp.value), side="left"))
+        if pos <= 0:
+            return (target - float(nanos[0])) / step_ns
+        if pos >= len(nanos):
+            return float(len(nanos) - 1) + (target - float(nanos[-1])) / step_ns
+        if int(nanos[pos]) == int(stamp.value):
+            return float(pos)
+        lo, hi = float(nanos[pos - 1]), float(nanos[pos])
+        if hi <= lo:
+            return float(pos)
+        return float(pos - 1) + (target - lo) / (hi - lo)
+    except Exception:
+        return float(fallback)
+
+
+def _position_tool_x_bounds(candidate: SignalCandidate, index) -> tuple[float, float]:
+    """Project the tool's two immutable time anchors onto ``index``."""
+    count = len(index)
+    left_ts, right_ts = tool_time_anchors(candidate, persist=False)
+    left = _timeline_x(index, left_ts, float(count))
+    right = _timeline_x(index, right_ts, left + float(TOOL_FORWARD_BARS))
+    if not (math.isfinite(left) and math.isfinite(right) and right > left):
+        return float(count), float(count) + float(TOOL_FORWARD_BARS)
+    return float(left), float(right)
 
 
 def _render_plan_fingerprint(candidate: SignalCandidate) -> str:
@@ -3934,6 +4084,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # a code stamps its drawn geometry; every later chart of the SAME code
         # restores it (a later scan's re-fit can no longer extend a line or add
         # a zone). G1: a chain with trade lines paints ONLY the traded edges.
+        _plan_guard63 = _capture_render_plan(candidate)
         try:
             from analysis.snapshot_lock import lock_render_geometry as _lock63
             _lock_res37 = _lock63(candidate, frame=frame)
@@ -3941,6 +4092,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 print(f"[q37] lock={_lock_res37} sid={candidate.signal_id}")
         except Exception as _l63:
             print(f"R63 snapshot-lock warning: {_l63}")
+        finally:
+            # render_identity owns pattern/zone equations only. It may contain
+            # legacy alert-time trade fields, but READY/CONFIRMED execution
+            # state always wins after geometry restoration.
+            _restore_render_plan(candidate, _plan_guard63)
         market_colors = _make_market_colors(
             mpf, str(getattr(candidate, "setup_code", "") or ""))
         style = mpf.make_mpf_style(
@@ -4055,6 +4211,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         _right_slots: List[float] = []
         _right_texts: List[Any] = []
         _right_specs: list = []      # (level, label, color) → pills built AFTER ylim finalize
+        _tool_label_x = None         # fixed right anchor; never follows LIVE
         _vol_ax = axes[2]
         try:
             for _va in axes[2:]:
@@ -5815,59 +5972,46 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # the TP1-vs-entry-label collision he flagged on ATOM/XLM/BCH.)
 
         if _cfm73 and not _is_spot:
-            # Viva 09-20 time-axis law: the LONG/SHORT position tool starts at
-            # the REAL fill candle (fallback: the confirmation candle) and
-            # extends to the live edge. It is never re-anchored to «the last
-            # candle» on every render — that was the sliding he rejected.
-            _entry_ts = ((candidate.metadata or {}).get("tool_entry_ts")
-                         or getattr(candidate, "confirmed_at", "")
-                         or (candidate.metadata or {}).get("tool_anchor_ts"))
-            # ── R99q38j (his 10-21, twice: «ابزار لانگ و شورت در ابتدای تایید
-            # باید به کندل لایو لنگر بشه» + «حدود ۳ دهم درصد مانده به اینتری به
-            # کندل لایو لنگر میشه»). No fill timestamp → the tool starts ON the
-            # live candle of the confirmation card (it used to float 20 bars
-            # back into the tape); the dashed connector to the entry still
-            # shows where the trade is, so nothing is lost.
-            tool_start = int(_anchored_x(_entry_ts, max(0, count)))
-            tool_start = max(0, min(tool_start, count))
-            tool_end = count + 4.5
-            # Viva 09-22: «اون فلش سبزِ کوچولو رو روی کندل‌ها و ابزار ننویس» —
-            # the entry triangle and LONG/SHORT position label are gone. The
-            # chart keeps only clean price lines/fills; direction remains in
-            # the Telegram text and metadata, not over the candles.
-            # ── R99q38f (his 10-21: «نواحی پهن‌تر از عرض ۱ سانتی‌متر نباید
-            # ببینم»): the risk/reward slabs ran up to 20 bars back and hosed
-            # the tape with two giant translucent rectangles. They are compact
-            # chips at the live edge now (≤14 % of the panel); the entry /
-            # stop / TP LINES and the ledger still describe the whole trade.
-            tool_start = int(_zone_left_edge(tool_end, tool_start, span=count))
-            ax.fill_between(
-                [tool_start, tool_end],
-                candidate.planned_entry,
-                candidate.tp2,
-                color=CHART_THEME["tp1"],
-                alpha=0.085,
-                zorder=1,
-            )
-            ax.fill_between(
-                [tool_start, tool_end],
-                candidate.planned_entry,
-                candidate.sl,
-                color=CHART_THEME["invalidation"],
-                alpha=0.095,
-                zorder=1,
-            )
+            # Two immutable TIME anchors own the position tool.  The old painter
+            # rebuilt ``count + 4.5`` on every render and then moved the left
+            # edge with the zone-width clamp, so the whole tool ran away from
+            # the candles.  Projecting persisted timestamps makes later candles
+            # enter and eventually leave the original rectangle instead.
+            tool_start, tool_end = _position_tool_x_bounds(candidate, frame.index)
+            _tool_label_x = float(tool_end) + 0.35
+
             ladder = (candidate.metadata or {}).get("target_ladder") or {}
             ladder_targets, ladder_weights = _render_ladder_plan(candidate)
-            ladder_weights = list(ladder_weights or EXIT_WEIGHTS)
+            if len(ladder_targets) != 3 or len(ladder_weights) != 3:
+                raise ValueError("position tool requires canonical TP1/TP2/TP3")
+            _tool_entry = float(candidate.planned_entry)
+            _tool_stop = _initial_tool_stop(candidate)
+            if _tool_stop <= 0:
+                raise ValueError("position tool requires frozen initial stop")
+
+            # The profit slab is three explicit, equal price sections.  It is
+            # drawn from the same immutable ladder that execution/lifecycle use;
+            # candidate.tp2 is never a private renderer boundary again.
+            _profit_edges = [_tool_entry, *[float(x) for x in ladder_targets]]
+            _profit_alphas = (0.060, 0.078, 0.096)
+            for _seg, (_lo_tp, _hi_tp) in enumerate(
+                    zip(_profit_edges[:-1], _profit_edges[1:])):
+                ax.fill_between(
+                    [tool_start, tool_end], _lo_tp, _hi_tp,
+                    color=(CHART_THEME["tp1"] if _seg == 0 else CHART_THEME["tp2"]),
+                    alpha=_profit_alphas[_seg], zorder=1,
+                )
+            ax.fill_between(
+                [tool_start, tool_end], _tool_entry, _tool_stop,
+                color=CHART_THEME["invalidation"], alpha=0.095, zorder=1,
+            )
+
             _chart_hit = int(ladder.get("hit_index")
                              or (candidate.metadata or {}).get("hit_index") or 0)
             _chart_trailing = float((candidate.metadata or {}).get("current_trailing_sl") or 0)
-            _chart_protected = bool(_chart_hit > 0 and _chart_trailing > 0)
             levels = ([] if (candidate.metadata or {}).get("update_event") else [
-                (candidate.planned_entry, "ENTRY", CHART_THEME["entry"]),
-                (candidate.sl, "TRAILING STOP" if _chart_protected else "FIRST STOP",
-                 CHART_THEME["invalidation"]),
+                (_tool_entry, "ENTRY", CHART_THEME["entry"]),
+                (_tool_stop, "FIRST STOP", CHART_THEME["invalidation"]),
             ])
             _tpg = (candidate.metadata or {}).get("tp_gates") or {}
             _tp_locked = set(_tpg.get("locked") or [])
@@ -5879,9 +6023,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 [(idx, float(level)) for idx, level in enumerate(ladder_targets)],
                 key=lambda item: item[1], reverse=(str(candidate.direction).upper() == "SHORT"))
             for _rank, (_idx, level) in enumerate(_display_targets, start=1):
-                label = str(_rank)
+                label = f"TP{_rank}"
                 levels.append((float(level), label,
-                               CHART_THEME["tp1"] if (_rank <= 3 and _rank < len(ladder_targets)) else CHART_THEME["tp2"]))
+                               CHART_THEME["tp1"] if _rank == 1 else CHART_THEME["tp2"]))
             # Viva 09-23/24 night (13-chart audit): ONE pill per level. The old
             # 3%-merge produced mega-chips («TP4 INFO … · TP5 INFO …») that
             # spilled over the price axis, and near-level pills overlapped.
@@ -5895,7 +6039,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             hit_index = int(ladder.get("hit_index") or (candidate.metadata or {}).get("hit_index") or 0)
             trailing_sl = float((candidate.metadata or {}).get("current_trailing_sl") or 0)
             if (hit_index > 0 and trailing_sl > 0
-                    and abs(trailing_sl - float(candidate.sl or 0)) > _tol):
+                    and abs(trailing_sl - _tool_stop) > _tol):
                 _tags.append((trailing_sl, "SL", CHART_THEME["liquidity"]))
             _groups: list = []
             for level, label, color in _tags:
@@ -5919,7 +6063,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # tool to its number/value on the price axis — the old
                     # solid bars boxed the candles in.
                     _is_sl9 = str(label) == "SL"
-                    ax.hlines(level, tool_start, count + 4.9, color=color,
+                    ax.hlines(level, tool_start, tool_end, color=color,
                               linewidth=1.25 if _is_sl9 else 1.0,
                               linestyle=(0, (3, 2)), alpha=0.55,
                               zorder=9 if _is_sl9 else 8)
@@ -5928,17 +6072,21 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # confirmation message) — no big labels over candles/tool.
                 # r32 (Viva 09-26, «ابزار لانگ فقط شماره داشته باشه …
                 # لیبل‌های اطراف ابزار لانگ و شورت رو بردار»): the column next
-                # to the tool carries ONLY the numeric TP ranks; ENTRY/
-                # FIRST STOP/SL/LIVE/analysis labels are gone from the panel —
-                # their VALUES light on the price axis in their own colour,
-                # and the words live in the bottom-right ledger.
-                if all(str(_lb).isdigit() for _lb, _pc, _c in _items):
+                # The owner now requires the three sections to be named
+                # explicitly: TP1 / TP2 / TP3. ENTRY/FIRST STOP remain in the
+                # ledger/axis while the TP pills stay attached to the frozen
+                # right edge of the position tool.
+                def _is_tp_rank(_value) -> bool:
+                    _text = str(_value)
+                    return _text.startswith("TP") and _text[2:].isdigit()
+                if all(_is_tp_rank(_lb) for _lb, _pc, _c in _items):
                     _right_specs.append((
                         float(_lvl),
                         "  ·  ".join(str(_lb) for _lb, _pc, _c in _items),
                         _items[-1][2]))
                 for _lb, _pc, _c in _items:
-                    if (str(_lb).isdigit() or str(_lb) in ("SL", "ENTRY", "FIRST STOP")):
+                    if (_is_tp_rank(_lb)
+                            or str(_lb) in ("SL", "ENTRY", "FIRST STOP")):
                         _axis_tags.append((float(_pc), _price(_pc), _c))
             # R99q38g: the live price lights on the axis in every card (the
             # dark TV tag), placed last so the allocator never hides it.
@@ -6936,7 +7084,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # deterministic pass now GUARANTEES the gap on every chart
             _relayout_pills(_rows2, _lo2 + _b2, _hi2 - _b2, 0.036 * _sp2)
             for _y2, _lab2, _col2 in _rows2:
-                _right_texts.append(_level_tag(ax, count + 4.85, _y2, _lab2, _col2))
+                _pill_x2 = (float(_tool_label_x) if _tool_label_x is not None
+                            else float(count) + 4.85)
+                _right_texts.append(_level_tag(ax, _pill_x2, _y2, _lab2, _col2))
             # Viva 09-24: TP/SL VALUES as TV-style tags ON the price ladder,
             # coloured by their own line — never a big label over the candles.
             if _axis_tags:
@@ -7321,7 +7471,14 @@ def _final_stop_guard(candidate: SignalCandidate) -> SignalCandidate:
         guarded.metadata = copy.deepcopy(getattr(candidate, "metadata", {}) or {})
     try:
         from analysis.trade_management import apply_initial_stop_policy
-        return apply_initial_stop_policy(guarded)
+        guarded = apply_initial_stop_policy(guarded)
+        # A READY/CONFIRMED snapshot outranks the generic display safety net.
+        # Re-clamping its frozen initial stop produced a red slab at one price
+        # and a ledger/note at another (the BLUR-class split-brain defect).
+        if isinstance((guarded.metadata or {}).get("confirmed_snapshot"), dict):
+            from analysis.quality_engine import apply_confirmed_snapshot
+            apply_confirmed_snapshot(guarded)
+        return guarded
     except Exception:
         return guarded
 
@@ -10685,16 +10842,15 @@ def _event_ts(value) -> Optional[pd.Timestamp]:
 
 
 def _tool_band(candidate: SignalCandidate) -> tuple[float, float]:
-    """(bottom, top) of the DRAWN long/short tool — exactly what the chart
-    paints: the red box down to the stop, the green box up to the final
-    target, plus every drawn TP pill. Price inside this band = «داخل ابزار»."""
-    md = candidate.metadata or {}
-    ladder = md.get("target_ladder") or {}
-    targets = [float(t) for t in (ladder.get("targets") or []) if float(t or 0) > 0]
+    """(bottom, top) of the immutable drawn Long/Short tool.
+
+    The band uses the frozen initial stop and the exact canonical TP3—not a
+    mutable trailing stop or the legacy scalar TP pair.
+    """
+    targets, _weights = _render_ladder_plan(candidate)
     entry = float(getattr(candidate, "planned_entry", 0) or 0)
-    sl = float(getattr(candidate, "sl", 0) or 0)
-    tp2 = float(getattr(candidate, "tp2", 0) or 0)
-    levels = [x for x in [entry, tp2, *targets] if x > 0]
+    sl = _initial_tool_stop(candidate)
+    levels = [x for x in [entry, *targets] if float(x or 0) > 0]
     if not levels:
         return 0.0, 0.0
     if str(getattr(candidate, "direction", "LONG")).upper() == "LONG":
@@ -10704,40 +10860,21 @@ def _tool_band(candidate: SignalCandidate) -> tuple[float, float]:
 
 def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
                  now: Optional[pd.Timestamp] = None) -> int:
-    """How many CLOSED candles have left the drawn tool region.
+    """Count CLOSED candles that have left the exact drawn tool rectangle.
 
-    Viva 09-20 (clarified): the 40 bars were only an example — the count is
-    whatever the tool's own geometry produces. A candle is OUTSIDE when it
-    printed past the tool's right edge (TOOL_FORWARD_BARS forward bars from
-    the entry candle, the same margin the confirmed chart paints) or when its
-    close sits beyond the tool's price band (above the top pill for a long /
-    below it for a short, or through the stop on the other side). Zero = the
-    price is still inside the long/short tool → trigger TF everywhere.
+    Escape is evidence-based: a candle center lies after the persisted right
+    timestamp, or its high/low wick crosses the frozen price band.  A close-only
+    check missed real stop wicks (including the BLUR reference), while a wall-
+    clock fallback stepped up without any candle proof.  ``now`` remains only
+    for API compatibility and never authorizes a timeframe change.
     """
-    md = candidate.metadata or {}
+    _ = now
     band_lo, band_hi = _tool_band(candidate)
-    entry = _event_ts(md.get("tool_entry_ts")) \
-        or _event_ts(getattr(candidate, "confirmed_at", "")) \
-        or _event_ts(getattr(candidate, "created_at", ""))
-    if entry is None:
+    entry, right = tool_time_anchors(candidate, persist=False)
+    if entry is None or right is None:
         return 0
-    right = _event_ts(md.get("tool_right_ts"))
-    if right is None:
-        try:
-            from database.repository_v7 import TF_MINUTES
-            _m = float(TF_MINUTES.get(str(candidate.trigger_timeframe or "15m").lower(),
-                                      TF_MINUTES.get("15m")) or 15)
-        except Exception:
-            _m = 15.0
-        right = entry + pd.Timedelta(minutes=_m * TOOL_FORWARD_BARS)
     if frame is None or getattr(frame, "empty", True):
-        # no tape to measure: fall back to the clock alone (never stalls)
-        if now is None:
-            return 0
-        _m = max((right - entry).total_seconds() / 60.0 / TOOL_FORWARD_BARS, 1e-9)
-        bars = int(((now - entry).total_seconds() / 60.0) // _m)
-        return max(0, bars - TOOL_FORWARD_BARS)
-    _tol = 0.0005 * max(abs(band_hi), abs(band_lo), 1e-9)
+        return 0
     out = 0
     for _, row in frame.iterrows():
         ts = _event_ts(row.get("timestamp"))
@@ -10748,8 +10885,12 @@ def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
             continue
         if band_hi <= 0:
             continue
-        _close = float(row.get("close") or 0)
-        if _close > band_hi + _tol or _close < band_lo - _tol:
+        try:
+            high = float(row.get("high") or row.get("close") or 0)
+            low = float(row.get("low") or row.get("close") or 0)
+        except Exception:
+            continue
+        if high > band_hi or low < band_lo:
             out += 1
     return out
 

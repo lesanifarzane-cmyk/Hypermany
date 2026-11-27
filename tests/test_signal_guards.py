@@ -1445,17 +1445,13 @@ def test_chart_pills_match_ladder_exits(monkeypatch):
         assert m7.generate_chart(frame, c, confirmed=True)
     finally:
         m7._level_tag = orig
-    # Round-22 law: ONE pill per level (the old 3%-merge produced mega-chips).
-    # r40 (Viva 09-26): TP4/TP5 removed — the tool tags are the bare numbers
-    # 1..3 (one each, no big TP labels over the candles).
+    # One explicit TP1/TP2/TP3 pill per level at the fixed tool edge; TP4/TP5
+    # and the old anonymous numeric ranks are both gone.
     joined = " | ".join(tags)
-    # r32 (Viva 09-26): the tool column carries ONLY the bare numbers —
-    # ENTRY/FIRST STOP words moved to the price axis + bottom-right ledger.
     assert "ENTRY" not in joined and "FIRST STOP" not in joined
     for i in range(1, 4):
-        assert str(i) in tags, (i, joined)
-    assert tags.count("1") == 1
-    assert not any(t.startswith("TP") for t in tags), joined  # no big TP labels
+        assert f"TP{i}" in tags, (i, joined)
+        assert tags.count(f"TP{i}") == 1
 
 
 def _s6_frame_and_candidate(direction="LONG"):

@@ -162,11 +162,17 @@ def test_render_still_works_with_converging_pair(monkeypatch):
     cand.symbol = "LITUSDT"
     cand.entry_zone_bottom = 1.24
     cand.entry_zone_top = 1.28
+    cand.direction = "SHORT"
+    cand.bias = "BEARISH"
     cand.planned_entry = 1.26
     cand.sl = 1.30
-    cand.tp1 = 1.22
+    cand.tp1 = 1.2333333333333334
     cand.tp2 = 1.18
     cand.trigger_timeframe = "15m"
+    cand.metadata["target_ladder"] = {
+        "targets": [1.2333333333333334, 1.2066666666666666, 1.18],
+        "weights": [60, 20, 20], "hit_index": 0,
+    }
     cand.metadata["viva_upper_points"] = [
         {"timestamp": str(ts[10]), "price": float(up[10])},
         {"timestamp": str(ts[100]), "price": float(up[100])}]

@@ -113,9 +113,9 @@ def test_wedge_upper_break_confirms_long_and_never_short():
     assert cand2.metadata.get("last_reject_code") == "BREAK_SIDE_MISMATCH"
 
 
-# ── Round-24: the numeric tool — «ابزار لانگ و شورت در ۵ ستاپ فقط با
-#    tp1 تا tp5 مشخص بشه» (no big labels over candles/tool) ─────────────────
-def test_tool_pills_are_bare_numbers_with_axis_values(monkeypatch):
+# ── Superseding position-tool law: the three equal profit sections are named
+#    explicitly TP1 / TP2 / TP3 at the immutable tool edge. ─────────────────
+def test_tool_pills_are_explicit_tp1_tp2_tp3_with_axis_values(monkeypatch):
     # r32: no network — a real live candle would spike the frame range and
     # blow up the pill-grouping tolerance on this synthetic 100-tape.
     import data.fetcher as _f
@@ -157,14 +157,13 @@ def test_tool_pills_are_bare_numbers_with_axis_values(monkeypatch):
     finally:
         m7._level_tag = orig
     joined = " | ".join(tags)
-    # bare numbers 1..3 (r40: TP4/TP5 removed; near-identical levels may
-    # share one pill — the r22 _tol grouping); NO big TPxx labels on the tool.
+    # Exactly three named sections; TP4/TP5 and anonymous ranks are gone.
     for i in range(1, 4):
-        assert str(i) in joined, (i, joined)
-    assert not any(t.strip().startswith("TP") for t in tags), joined
-    # r32 (Viva 09-26, «لیبل‌های اطراف ابزار رو بردار»): ENTRY/FIRST STOP
-    # pills are GONE from the tool column — numbers only; their values live
-    # on the price axis + the bottom-right ledger.
+        assert f"TP{i}" in tags, (i, joined)
+        assert tags.count(f"TP{i}") == 1
+    assert "TP4" not in joined and "TP5" not in joined
+    # ENTRY/FIRST STOP pills stay out of the tool column; their values live on
+    # the price axis + bottom-right ledger.
     assert "ENTRY" not in joined and "FIRST STOP" not in joined
 
 

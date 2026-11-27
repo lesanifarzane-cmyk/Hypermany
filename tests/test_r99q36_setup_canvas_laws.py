@@ -126,15 +126,20 @@ def setup_canvas(tmp_path_factory):
     df = _tape()
     lo = float(df["low"].tail(60).min())
     hi = float(df["high"].tail(60).max())
+    entry = lo * 1.002
+    final = hi * 1.08
+    step = (final - entry) / 3.0
+    targets = [entry + step, entry + 2.0 * step, final]
     c = SignalCandidate(
         signal_id="q36", symbol="BTCUSDT", style="PINWALL", setup_code="PINVAL",
         setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
         status="CONFIRMED", entry_zone_bottom=lo, entry_zone_top=lo * 1.004,
-        planned_entry=lo * 1.002, sl=lo * 0.95, tp1=hi, tp2=hi * 1.04,
+        planned_entry=entry, sl=lo * 0.95, tp1=targets[0], tp2=targets[-1],
         rr_tp1=1.2, rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",
         market={"asset_class": "CRYPTO", "venue": "BYBIT"},
         metadata={"market": "FUTURES", "engine": "SWING", "public_code": "Q36-1",
-                  "target_ladder": {"targets": [hi, hi * 1.04, hi * 1.08]}})
+                  "target_ladder": {"targets": targets,
+                                    "weights": [60, 20, 20]}})
     png = generate_chart(df, c, confirmed=True)
     assert isinstance(png, (bytes, bytearray)) and len(png) > 20_000
     out = str(tmp_path_factory.mktemp("q36") / "setup.png")
@@ -263,15 +268,20 @@ def test_same_id_same_geometry_through_every_path(monkeypatch):
     hi = float(df["high"].tail(60).max())
 
     def _cand():
+        entry = hi
+        final = lo * 0.97
+        step = (final - entry) / 3.0
+        targets = [entry + step, entry + 2.0 * step, final]
         return SignalCandidate(
             signal_id="onegeom", symbol="BTCUSDT", style="SWING", setup_code="TECHCLASSIC",
             setup_name="TECHCLASSIC", strategy_fa="f", direction="SHORT", score=8,
             status="READY", entry_zone_bottom=hi, entry_zone_top=hi * 1.002,
-            planned_entry=hi, sl=hi * 1.01, tp1=lo * 1.01, tp2=lo * 0.99,
+            planned_entry=entry, sl=hi * 1.01, tp1=targets[0], tp2=targets[-1],
             rr_tp1=1.2, rr_tp2=2.0, bias="SHORT", trigger_timeframe="4h",
             market={"asset_class": "CRYPTO", "venue": "BYBIT"},
             metadata={"market": "FUTURES", "engine": "SWING", "public_code": "ONE-1",
-                      "target_ladder": {"targets": [lo * 1.01, lo * 0.99, lo * 0.97]}})
+                      "target_ladder": {"targets": targets,
+                                        "weights": [60, 20, 20]}})
 
     for conf, pre in ((False, False), (False, True), (True, False)):
         assert M.generate_chart(df, _cand(), confirmed=conf, preconfirm_tool=pre)
