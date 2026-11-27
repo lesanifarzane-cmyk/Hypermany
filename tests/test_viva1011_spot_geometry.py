@@ -36,10 +36,10 @@ def test_engine_linear_line_log_linearized():
     assert F({}, 0) is None
 
 
-def test_future_bars_scale():
+def test_future_bars_scale_and_never_clips_the_readable_target_strip():
     from analysis.spot_pattern_engine import _spot_future_bars as B
-    assert B(45) == 8 and B(20) == 8 and B(0) == 8
-    assert B(144) == 24 and B(200) == 24
+    assert B(45) == 18 and B(20) == 18 and B(0) == 18
+    assert B(144) == 24 and B(200) == 26
     assert B(120) == 20                        # proportional middle
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import io
 import math
+from functools import lru_cache
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -37,49 +38,153 @@ from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, FixedLocat
 from analysis.render_contract import projection_solid_end
 
 
+# The clean transparent 4× mark is the approved chart asset.  The older
+# ``logo-master`` source contains its generator signature in a corner and made
+# the small Telegram header look dirty after downsampling.
 SPOT_MASTER_LOGO_PATH = os.path.join(
     os.path.dirname(os.path.dirname(__file__)),
-    "assets", "vivasignals-logo-master.png")
+    "assets", "vivasignals-logo@4x.png")
 
-# Header geometry is measured from the actual right price-axis boundary.  The
-# logo must sit beside the author/brand line, never over the price scale, with
-# at least two physical centimetres of clear space from that axis.
+# ASTER/APT reference contract: the logo owns the far top-right corner and the
+# author/brand line ends immediately before it.  A former two-centimetre shift
+# moved the whole credit block into the middle of the chart header.
 SPOT_PRICE_AXIS_RIGHT = 0.955
-SPOT_HEADER_AXIS_GAP_CM = 2.0
-SPOT_HEADER_LOGO_WIDTH = 0.030
+SPOT_HEADER_RIGHT = 0.982
+SPOT_HEADER_AXIS_GAP_CM = 0.0  # retained as a compatibility name; no forced gap
+SPOT_HEADER_LOGO_WIDTH = 0.035
+SPOT_HEADER_LOGO_HEIGHT = 0.062
 SPOT_HEADER_TEXT_GAP = 0.008
+
+
+@lru_cache(maxsize=1)
+def _spot_logo_image():
+    return mpimg.imread(SPOT_MASTER_LOGO_PATH)
 
 
 def _spot_header_credit_positions(fig_width_inches: float) -> tuple[float, float]:
     """Return ``(logo_left, brand_text_right)`` in figure coordinates."""
-    width = max(float(fig_width_inches), 1e-9)
-    axis_gap = (SPOT_HEADER_AXIS_GAP_CM / 2.54) / width
-    logo_right = SPOT_PRICE_AXIS_RIGHT - axis_gap
-    logo_left = logo_right - SPOT_HEADER_LOGO_WIDTH
+    del fig_width_inches  # layout is figure-normalized and aspect-calibrated
+    logo_left = SPOT_HEADER_RIGHT - SPOT_HEADER_LOGO_WIDTH
     brand_right = logo_left - SPOT_HEADER_TEXT_GAP
     return float(logo_left), float(brand_right)
 
 
 def _spot_draw_live_time_tag(fig, price_ax, volume_ax, n: int, text: str):
-    """Attach Tehran live time to the bottom time axis under the newest bar."""
-    axis = volume_ax if volume_ax is not None else price_ax
-    y_axis = -0.34 if volume_ax is not None else -0.13
-    return axis.text(
-        max(0, int(n) - 1), y_axis, str(text),
-        transform=axis.get_xaxis_transform(),
-        color='#FFFFFF', fontsize=8.5, fontweight='bold',
-        ha='right', va='top', clip_on=False,
-        bbox=dict(boxstyle='round,pad=0.2', facecolor='#1F2328',
-                  edgecolor='#1F2328', alpha=0.95),
+    """Draw the beige Tehran stamp below and aligned to the newest candle."""
+    del volume_ax
+    try:
+        pixel_x = price_ax.transData.transform(
+            (max(0, int(n) - 1), float(price_ax.get_ylim()[0])))[0]
+        figure_x = float(fig.transFigure.inverted().transform((pixel_x, 0))[0])
+        figure_x = max(0.62, min(0.91, figure_x))
+    except Exception:
+        figure_x = 0.826
+    clean = str(text or "").replace("LIVE:", "").replace("(Tehran)", "").strip()
+    return fig.text(
+        figure_x, 0.052, f" {clean} ",
+        color='#1F2328', fontsize=8.2,
+        ha='right', va='center', clip_on=False,
+        bbox=dict(boxstyle='round,pad=0.26', facecolor='#FFFDF2',
+                  edgecolor='#B9B29F', linewidth=0.7),
         zorder=20,
     )
 
 
+def _spot_target_box_bars(n: int) -> int:
+    """Readable CryptoCove strip: at least 16 bars and about 9% of the tape."""
+    return max(16, min(24, int(math.ceil(max(0, int(n)) * 0.09))))
+
+
 def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float, float, float, float]:
-    """CryptoCove rectangle: ten candle columns, no internal primitives."""
+    """Plain CryptoCove rectangle with no arrow, midline or internal text."""
     start = float(max(0, int(n) - 1))
-    end = start + 10.0
+    end = start + float(_spot_target_box_bars(n))
     return start, end, float(entry), float(target)
+
+
+def _spot_price_label(value: float) -> str:
+    v = float(value)
+    if v >= 1000:
+        return f"{v:,.2f}"
+    if v >= 10:
+        return f"{v:,.3f}".rstrip("0").rstrip(".")
+    if v >= 0.1:
+        return f"{v:.4f}".rstrip("0").rstrip(".")
+    if v >= 0.01:
+        return f"{v:.5f}".rstrip("0").rstrip(".")
+    return f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def _spot_trade_rows(candidate, confirmed: bool) -> tuple[str, list[tuple[str, float, str]]]:
+    """Immutable confirmed trade ladder for the ASTER-style corner card."""
+    status = str(getattr(candidate, "status", "") or "").upper()
+    if not (bool(confirmed) or status.split(".")[-1] == "CONFIRMED"):
+        return "", []
+    md = getattr(candidate, "metadata", None) or {}
+    direction = str(getattr(candidate, "direction", "LONG") or "LONG").upper()
+    is_short = "SHORT" in direction or direction in {"DOWN", "BEAR", "BEARISH", "SELL"}
+    tag = "SHORT" if is_short else "LONG"
+
+    def positive(value) -> float:
+        try:
+            out = float(value or 0.0)
+            return out if math.isfinite(out) and out > 0 else 0.0
+        except Exception:
+            return 0.0
+
+    rows: list[tuple[str, float, str]] = []
+    entry = positive(getattr(candidate, "planned_entry", 0.0))
+    stop = positive(getattr(candidate, "sl", 0.0))
+    if entry:
+        rows.append(("ENTRY", entry, "#26A69A"))
+    if stop:
+        rows.append(("STOP", stop, "#EF5350"))
+
+    ladder = md.get("target_ladder") if isinstance(md.get("target_ladder"), dict) else {}
+    targets = [positive(value) for value in (ladder.get("targets") or [])]
+    targets = [value for value in targets if value]
+    if not targets:
+        first = positive(getattr(candidate, "tp1", 0.0))
+        final = positive(getattr(candidate, "tp2", 0.0))
+        if first:
+            rows.append(("TP1", first, "#2E7D32"))
+        if final and abs(final - first) > max(1e-12, final * 1e-10):
+            rows.append(("TP3", final, "#2E7D32"))
+        return tag, rows
+    for index, value in enumerate(targets[:3], start=1):
+        rows.append((f"TP{index}", value, "#2E7D32"))
+    return tag, rows
+
+
+def _spot_draw_trade_card(fig, candidate, confirmed: bool):
+    """One compact card in the empty future strip opposite the histogram."""
+    tag, rows = _spot_trade_rows(candidate, confirmed)
+    if not rows:
+        return None
+    row_h = 0.0215
+    box_x, box_w, box_y = 0.875, 0.086, 0.102
+    box_h = row_h * len(rows) + 0.020
+    card = patches.Rectangle(
+        (box_x, box_y), box_w, box_h,
+        transform=fig.transFigure, facecolor="#FFFFFF",
+        edgecolor="#D8D2C2", linewidth=0.9, alpha=0.94, zorder=13)
+    fig.patches.append(card)
+    fig.text(box_x + 0.009, box_y + box_h - 0.012,
+             f"TRADE  ·  {tag}", fontsize=7.6, fontweight="bold",
+             color="#4A4640", ha="left", va="center", zorder=14)
+    for row_index, (label, value, color) in enumerate(rows):
+        yy = box_y + box_h - 0.028 - row_index * row_h
+        fig.patches.append(patches.Rectangle(
+            (box_x + 0.007, yy - 0.0082), 0.008, 0.0164,
+            transform=fig.transFigure, facecolor=color,
+            edgecolor="none", zorder=14))
+        fig.text(box_x + 0.020, yy, label, fontsize=7.8,
+                 fontweight="bold", color=color, ha="left",
+                 va="center", zorder=14)
+        fig.text(box_x + box_w - 0.008, yy, _spot_price_label(value),
+                 fontsize=8.2, fontweight="bold", color="#1F2328",
+                 ha="right", va="center", zorder=14)
+    return card
 
 
 def _spot_render_start(frame: pd.DataFrame, pattern: dict,
@@ -232,14 +337,12 @@ def _spot_box_target(upper_level: float, tf: str, ceiling=None) -> float:
 
 
 def _spot_future_bars(n: int) -> int:
-    """10-11 (geometry pass): the projection tail scales with the visible
-    frame so candles always fill the panel — small frames stop drowning in
-    empty future, big frames keep the refs' ~10% tail. Pure (unit-tested)."""
+    """Projection tail with room for the target strip and confirmed trade card."""
     try:
         n = int(n)
     except Exception:
         n = 0
-    return max(8, min(24, max(n, 0) // 6))
+    return max(18, min(26, max(n, 0) // 6))
 
 
 def _spot_engine_line_frame(line_info: dict, start_idx: int, frame_ts=None):
@@ -376,9 +479,9 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         return b''
 
     md = getattr(candidate, 'metadata', {}) or {}
+    _spot_venue = str(md.get('exchange') or md.get('spot_exchange') or 'OURBIT').upper()
     rp_list = md.get('render_patterns') or []
     stage = str(md.get('spot_alert_stage') or getattr(candidate, 'status', '') or '').upper()
-    side = str(md.get('spot_alert_side') or getattr(candidate, 'direction', 'LONG') or 'LONG').upper()
     raw_pat_type = str(md.get('pattern_type') or '')
 
     # 1. Identify active pattern from candidate
@@ -429,7 +532,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # R99q28 (his 10-19: «کیفیت کل چارتهای اسپات به شدت پایینه و باید بالا بره»)
     # 180 dpi → 220, and every image drawn below uses lanczos resampling.
     fig, ax = plt.subplots(figsize=(16, 9), dpi=220)
-    plt.subplots_adjust(left=0.022, right=0.955, top=0.925, bottom=0.16)
+    fig.patch.set_facecolor("#FFFFFF")
+    # Reference layout: three-line header, full-width gradient panel, and a
+    # compact footer band. Volume and the trade card live inside the panel.
+    plt.subplots_adjust(left=0.016, right=SPOT_PRICE_AXIS_RIGHT,
+                        top=0.898, bottom=0.084)
 
     # Authentic Lemon-to-Sky Vertical Gradient
     top_rgb = np.array([253, 244, 159]) / 255.0  # #FDF49F
@@ -451,7 +558,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             mark_ax = ax.inset_axes([0.255, 0.20, 0.49, 0.62], transform=ax.transAxes, zorder=1)
             # R99q28 (his 10-19: «کیفیت لوگوهام در چارتهای اسپات بشدت پایینه»):
             # lanczos instead of the default nearest-neighbour downsample.
-            mark_ax.imshow(mpimg.imread(logo_path), alpha=0.070,
+            mark_ax.imshow(_spot_logo_image(), alpha=0.070,
                            interpolation='lanczos', resample=True)
             mark_ax.set_axis_off()
             mark_ax.patch.set_alpha(0)
@@ -579,8 +686,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                                      linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(rect_box)
         arrow_x = bx0 + bw * 0.5
-        ticks = int(round(delta_p * 1000)) if delta_p < 10 else int(round(delta_p))
-        label_text = f'{delta_p:.4g} (+{pct_gain:.2f}%) {ticks:,}'
+        label_text = f'{delta_p:.4g} (+{pct_gain:.2f}%)'
         # 10-12 (his GEO rule: candles must NEVER squash): near boxes
         # (top within 1.35x data top) still fit whole (refs unchanged);
         # far boxes run off-canvas (auto-clipped) with the % label pinned
@@ -628,9 +734,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                                      linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(_rect_dn)
         _ax_dn = _bx0 + _bw * 0.5
-        _ticks_dn = int(round(_delta_dn * 1000)) if _delta_dn < 10 else int(round(_delta_dn))
         ax.text(_ax_dn, _target_dn * 0.975,
-                f'{_delta_dn:.4g} (-{_pct_dn:.2f}%) {_ticks_dn:,}',
+                f'{_delta_dn:.4g} (-{_pct_dn:.2f}%)',
                 color='#C62828', fontsize=9.2, fontweight='bold', ha='center',
                 va='top', zorder=8)
         y_max = y_max_data * 1.05
@@ -643,25 +748,28 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     ax.set_ylim(y_min, y_max)
     ax.set_xlim(-1.0, n + future)
 
-    # 7b. Volume histogram (TradingView-like, R99f thin R99h) — fail-soft.
-    _vx = None
+    # 7b. Integrated volume histogram — one continuous chart, no second pane.
+    _vx = None  # compatibility handle used by the time-tag helper/tests
     try:
-        _vol = frame['volume'].astype(float).values if 'volume' in frame.columns else None
+        _vol = frame['volume'].astype(float).replace(
+            [np.inf, -np.inf], np.nan).fillna(0).values if 'volume' in frame.columns else None
     except Exception:
         _vol = None
     if _vol is not None and len(_vol) == n:
         try:
-            _vx = fig.add_axes([0.022, 0.075, 0.933, 0.062], zorder=1)
-            _vcol = ['#1f9d55' if closes[i] >= opens[i] else '#d23f5c' for i in range(n)]
-            _vx.bar(range(n), _vol, color=_vcol, width=0.55, alpha=0.55, zorder=2)
-            _vx.set_xlim(-1.0, n + future)
-            _vx.set_ylim(0, max(float(_vol.max()) * 1.45, 1e-9))
-            _vx.set_yticks([])
-            _vx.set_xticks([])
-            for _sp in ('top', 'left', 'right'):
-                _vx.spines[_sp].set_visible(False)
-            _vx.spines['bottom'].set_color('#8A857D')
-            _vx.tick_params(colors='#4A4640')
+            _positive = _vol[_vol > 0]
+            if len(_positive):
+                _cap = max(float(np.nanpercentile(_positive, 98)), 1e-12)
+                _log_lo, _log_hi = math.log10(y_min), math.log10(y_max)
+                _vbase_log = _log_lo + (_log_hi - _log_lo) * 0.012
+                _vroom_log = (_log_hi - _log_lo) * 0.125
+                _vratio = np.minimum(_vol, _cap) / _cap
+                _vbase = 10.0 ** _vbase_log
+                _vheight = np.power(10.0, _vbase_log + _vratio * _vroom_log) - _vbase
+                _vcol = ['#16A34A' if closes[i] >= opens[i] else '#DC2626'
+                         for i in range(n)]
+                ax.bar(range(n), _vheight, bottom=_vbase, color=_vcol,
+                       width=0.66, alpha=0.28, edgecolor='none', zorder=2)
         except Exception:
             pass
 
@@ -682,48 +790,64 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     except Exception:
         pass
 
-    # 10. Header — R99q28 brand block per his 10-19 law:
-    #     «سمت راست بالا انتهای چارت لوگو کوچک با کیفیت .. و مقابلش متن زیر
-    #      VAHID LESANI - VIVA SIGNALS PRO .. از پایین سمت راست لوگو کوچک
-    #      برداشته بشه».
-    #     So: symbol/title top-LEFT (untouched), mark + full brand top-RIGHT,
-    #     and the old bottom-right badge is GONE.
-    sub_title = f'{stage.replace("_", " ")} • {pat_title} • Log Scale'
-    fig.text(0.022, 0.955, f'{symbol}  •  {tf.upper()}  •  SPOTBREAK',
-             fontsize=15, fontweight='bold', color='#1F2328')
-    fig.text(0.022, 0.930, sub_title, fontsize=10.5, color='#4A4640')
+    # 10. Reference header: information at the far top-left, approved logo in
+    # the far top-right, and the full author line immediately before it.
+    sub_title = f'{stage.replace("_", " ")}  •  {pat_title}  •  LOG SCALE'
+    fig.text(0.016, 0.972, f'{symbol}  •  {tf.upper()}  •  SPOTBREAK',
+             fontsize=14.2, fontweight='bold', color='#1F2328',
+             ha='left', va='center')
+    fig.text(0.016, 0.948, sub_title, fontsize=9.8, color='#4A4640',
+             ha='left', va='center')
+    try:
+        _change = float(closes[-1] - opens[-1])
+        _change_pct = (_change / max(abs(float(opens[-1])), 1e-12)) * 100.0
+        _ohlc = (
+            f'O {_spot_price_label(opens[-1])}   H {_spot_price_label(highs[-1])}   '
+            f'L {_spot_price_label(lows[-1])}   C {_spot_price_label(closes[-1])}   '
+            f'{_change:+.4g} ({_change_pct:+.2f}%)  •  {_spot_venue} SPOT')
+        fig.text(0.016, 0.927, _ohlc, fontsize=8.2,
+                 fontweight='bold', color=c_up if _change >= 0 else c_dn,
+                 ha='left', va='center')
+    except Exception:
+        pass
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
-    _brand_y = 0.949
+    _brand_y = 0.968
     _logo_left, _brand_right = _spot_header_credit_positions(fig.get_figwidth())
     if os.path.isfile(logo_path):
         try:
             _lg_ax = fig.add_axes(
-                [_logo_left, 0.916, SPOT_HEADER_LOGO_WIDTH, 0.040], zorder=10)
-            _lg_ax.imshow(mpimg.imread(logo_path), alpha=1.0,
+                [_logo_left, 0.929, SPOT_HEADER_LOGO_WIDTH,
+                 SPOT_HEADER_LOGO_HEIGHT], zorder=10)
+            _lg_ax.imshow(_spot_logo_image(), alpha=1.0,
                           interpolation='lanczos', resample=True)
             _lg_ax.axis('off')
             _lg_ax.patch.set_alpha(0)
-            fig.text(_brand_right, _brand_y, BRAND,
-                     fontsize=11.0, fontweight='bold',
-                     color='#1F2328', ha='right', va='center')
         except Exception:
-            fig.text(_brand_right, _brand_y, BRAND,
-                     fontsize=11.0, fontweight='bold',
-                     color='#1F2328', ha='right', va='center')
-    else:
-        fig.text(_brand_right, _brand_y, BRAND,
-                 fontsize=11.0, fontweight='bold',
-                 color='#1F2328', ha='right', va='center')
+            pass
+    fig.text(_brand_right, _brand_y, BRAND,
+             fontsize=10.4, fontweight='bold', color='#1F2328',
+             ha='right', va='center')
 
-    # 11. Unique ID bottom-LEFT, deliberately BELOW the volume pane's tick
-    # labels so it can never sit on the time-axis numbers (his law).
+    # Confirmed alerts receive one ASTER-style card fed by the immutable
+    # target ladder; warning/setup charts intentionally remain uncluttered.
+    try:
+        _spot_draw_trade_card(fig, candidate, confirmed)
+    except Exception:
+        pass
+
+    # 11. Bottom-left provenance block, fully outside the gradient panel.
     try:
         _md_id = getattr(candidate, 'metadata', None) or {}
         _uid = str(_md_id.get('public_code') or getattr(candidate, 'signal_id', '') or '')
         if _uid:
-            fig.text(0.022, 0.030, f'ID  {_uid}', fontsize=9.0, fontweight='bold',
-                     color='#4A4640', ha='left', va='center', zorder=12)
+            fig.text(0.016, 0.047, f'ID  {_uid}', fontsize=8.6,
+                     fontweight='bold', color='#4A4640', ha='left',
+                     va='center', zorder=12)
+        fig.text(0.016, 0.023,
+                 f'{symbol}  •  VIVA  •  SPOT  •  {_spot_venue} SPOT',
+                 fontsize=7.9, color='#4A4640', ha='left', va='center',
+                 zorder=12)
     except Exception:
         pass
 

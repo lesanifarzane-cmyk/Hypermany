@@ -16,9 +16,6 @@ publication, while `tools/render_spot_cryptocove.py` remains legacy-only.
 """
 import os
 
-import numpy as np
-import pandas as pd
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPOT = open(os.path.join(ROOT, "tools", "render_spot_cryptocove.py"),
             encoding="utf-8").read()
@@ -198,5 +195,5 @@ def test_the_unique_id_is_drawn_and_sits_clear_of_the_time_axis():
     # (or signal ID) and keeps it below the volume/time labels.
     assert "_md_id.get('public_code')" in QUALITY
     assert "getattr(candidate, 'signal_id'" in QUALITY
-    assert "fig.text(0.022, 0.030" in QUALITY
+    assert "fig.text(0.016, 0.047" in QUALITY
     assert "_render_spot_quality(df, candidate" in MSG

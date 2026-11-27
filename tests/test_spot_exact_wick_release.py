@@ -145,19 +145,25 @@ def test_renderer_keeps_anchors_with_125_bar_floor_and_no_maximum_cap():
     assert visible(420, [264, 407, 361, 386]) == 172
 
 
-def test_live_time_tag_is_on_time_axis_at_newest_bar_not_inside_left_panel():
+def test_live_time_tag_is_a_clean_footer_stamp_not_inside_price_or_volume_axes():
     import matplotlib.pyplot as plt
     from analysis import spot_pattern_engine as renderer
 
     source = open(renderer.__file__, encoding="utf-8").read()
     assert "ax.text(0, y_min" not in source
-    assert "_live_tag_left" in source
     fig, price_ax = plt.subplots()
     volume_ax = fig.add_axes([0.1, 0.1, 0.8, 0.1])
+    price_ax.set_xlim(-1, 118)
+    newest_x = fig.transFigure.inverted().transform(
+        (price_ax.transData.transform((99, price_ax.get_ylim()[0]))[0], 0))[0]
     artist = renderer._spot_draw_live_time_tag(
-        fig, price_ax, volume_ax, 100, "LIVE TEST")
-    assert artist.axes is volume_ax
-    assert artist.get_position() == (99, -0.34)
+        fig, price_ax, volume_ax, 100,
+        "LIVE: 27 Nov 2026 • 18:01 (Tehran)")
+    assert artist.axes is None
+    assert artist.get_transform() is fig.transFigure
+    assert artist.get_position() == (newest_x, 0.052)
+    assert artist.get_text().strip() == "27 Nov 2026 • 18:01"
+    assert "LIVE" not in artist.get_text()
     assert artist.get_ha() == "right"
     assert artist.get_clip_on() is False
     plt.close(fig)

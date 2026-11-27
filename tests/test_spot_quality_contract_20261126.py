@@ -288,15 +288,59 @@ def test_public_spot_chart_path_uses_quality_renderer_without_redetection():
     assert "SINGLE_3_TOUCH_WICK_V1" in branch and 'return b""' in branch
 
 
-def test_spot_renderer_uses_master_logo_and_plain_ten_bar_box():
+def test_spot_renderer_uses_clean_high_res_logo_and_readable_plain_box():
     from analysis import spot_pattern_engine as renderer
     logo = Path(getattr(renderer, "SPOT_MASTER_LOGO_PATH", ""))
-    assert logo.name == "vivasignals-logo-master.png"
+    assert logo.name == "vivasignals-logo@4x.png"
     assert logo.is_file()
     geom = getattr(renderer, "_spot_plain_box_geometry", None)
     assert callable(geom)
     box = geom(200, 100.0, 125.0)
-    assert box[1] - box[0] in (9, 10)
+    assert 16 <= box[1] - box[0] <= 24
+    assert box[2:] == (100.0, 125.0)
+    assert renderer._spot_plain_box_geometry(100, 100.0, 125.0)[1] - \
+        renderer._spot_plain_box_geometry(100, 100.0, 125.0)[0] >= 16
+
+
+def test_confirmed_position_card_uses_canonical_three_target_ladder():
+    from types import SimpleNamespace
+    from analysis.spot_pattern_engine import _spot_trade_rows
+
+    candidate = SimpleNamespace(
+        status="CONFIRMED", direction="LONG", planned_entry=100.0, sl=94.0,
+        tp1=108.0, tp2=130.0,
+        metadata={"target_ladder": {"targets": [108.0, 116.0, 130.0]}},
+    )
+    side, rows = _spot_trade_rows(candidate, confirmed=False)
+    assert side == "LONG"
+    assert [(label, value) for label, value, _ in rows] == [
+        ("ENTRY", 100.0), ("STOP", 94.0),
+        ("TP1", 108.0), ("TP2", 116.0), ("TP3", 130.0),
+    ]
+
+
+def test_position_card_is_hidden_before_confirmation_and_fallback_does_not_invent_tp2():
+    from types import SimpleNamespace
+    from analysis.spot_pattern_engine import _spot_trade_rows
+
+    candidate = SimpleNamespace(
+        status="TOUCH", direction="SHORT", planned_entry=100.0, sl=106.0,
+        tp1=92.0, tp2=80.0, metadata={},
+    )
+    assert _spot_trade_rows(candidate, confirmed=False) == ("", [])
+    side, rows = _spot_trade_rows(candidate, confirmed=True)
+    assert side == "SHORT"
+    assert [(label, value) for label, value, _ in rows] == [
+        ("ENTRY", 100.0), ("STOP", 106.0),
+        ("TP1", 92.0), ("TP3", 80.0),
+    ]
+
+
+def test_volume_is_integrated_into_main_chart_not_a_detached_axes_panel():
+    from analysis import spot_pattern_engine as renderer
+    source = Path(renderer.__file__).read_text(encoding="utf-8")
+    assert "_vx = fig.add_axes" not in source
+    assert "ax.bar(range(n), _vheight, bottom=_vbase" in source
 
 
 def test_renderer_rebases_detector_indices_by_absolute_anchor_time_not_window_origin():
