@@ -3,9 +3,12 @@
 
 One canonical closed tape per (route, symbol, TF): cold-fetch once, then
 ≤3-bar syncs; every limit slices the same tape (no more per-limit
-re-downloads); monitor lanes (use_cache=False) always sync; venue failure
-serves the last good tape instead of blinding the lane.
+re-downloads); monitor lanes (use_cache=False) sync at most once per canonical
+symbol/TF in ten seconds; venue failure serves the last good tape instead of
+blinding the lane.
 """
+from concurrent.futures import ThreadPoolExecutor
+
 import pandas as pd
 import pytest
 
@@ -73,9 +76,22 @@ def test_cold_once_then_every_limit_slices_without_refetch(venue):
     assert venue.calls[0]["limit"] >= 300   # cold holds ≥300, his number
 
 
+def test_concurrent_cold_requests_are_single_flight(venue):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(
+            lambda _n: fetcher.get_klines(
+                "ONEUSDT", "15m", 300, closed_only=True, use_cache=False),
+            range(8),
+        ))
+    assert all(row is not None and len(row) == 300 for row in rows)
+    assert len(venue.calls) == 1
+
+
 def test_sync_appends_new_close_and_caps_at_1000(venue):
     fetcher.get_klines("BBBUSDT", "15m", 300, closed_only=True, use_cache=False)
     venue.roll(2)
+    with fetcher._TAPE_LOCK:
+        fetcher._TAPE_SYNCED_AT[("bybit", "BBBUSDT", "15m")] -= 11
     out = fetcher.get_klines("BBBUSDT", "15m", 300, closed_only=True, use_cache=False)
     assert pd.Timestamp(out["timestamp"].iloc[-1]) == pd.Timestamp(
         venue.frame["timestamp"].iloc[-2])   # newest CLOSED bar arrived
@@ -97,15 +113,22 @@ def test_live_row_anchors_the_forming_candle(venue):
     assert out["timestamp"].is_unique         # no dup timestamps, ever
 
 
-def test_use_cache_false_always_syncs_but_true_throttles(venue):
+def test_use_cache_false_coalesces_bursts_but_resyncs_after_ten_seconds(venue):
     fetcher.get_klines("EEEUSDT", "15m", 300, closed_only=True, use_cache=False)
     n1 = len(venue.calls)
+    before = fetcher.cost_counters()["tape_fresh_coalesced"]
     fetcher.get_klines("EEEUSDT", "15m", 300, closed_only=True, use_cache=False)
-    assert len(venue.calls) == n1 + 1        # monitor lanes: always fresh
-    # Same data, shallower limits, cache path: sync at most once per 10s.
+    assert len(venue.calls) == n1            # same burst: one canonical sync
+    assert fetcher.cost_counters()["tape_fresh_coalesced"] == before + 1
+    key = ("bybit", "EEEUSDT", "15m")
+    with fetcher._TAPE_LOCK:
+        fetcher._TAPE_SYNCED_AT[key] -= fetcher._TAPE_SYNC_MIN_SECONDS + 1
+    fetcher.get_klines("EEEUSDT", "15m", 300, closed_only=True, use_cache=False)
+    assert len(venue.calls) == n1 + 1        # ten-second monitor freshness kept
+    # Same data, shallower limits, cache path obeys the closed-candle deadline.
     fetcher.get_klines("EEEUSDT", "15m", 299, closed_only=True, use_cache=True)
     fetcher.get_klines("EEEUSDT", "15m", 140, closed_only=True, use_cache=True)
-    assert len(venue.calls) == n1 + 1        # throttled: zero new venue hit
+    assert len(venue.calls) == n1 + 1
     # Growth past the tape depth costs ONE full-window fetch, once.
     g = fetcher.get_klines("EEEUSDT", "15m", 350, closed_only=True, use_cache=True)
     assert len(g) == 350 and len(venue.calls) == n1 + 2
@@ -116,6 +139,8 @@ def test_use_cache_false_always_syncs_but_true_throttles(venue):
 def test_gap_backfills_instead_of_gapping(venue):
     fetcher.get_klines("FFFUSDT", "15m", 300, closed_only=True, use_cache=False)
     venue.roll(10)   # nobody called for 10 bars — the 3-bar sync can't span it
+    with fetcher._TAPE_LOCK:
+        fetcher._TAPE_SYNCED_AT[("bybit", "FFFUSDT", "15m")] -= 11
     out = fetcher.get_klines("FFFUSDT", "15m", 300, closed_only=True, use_cache=False)
     assert len(out) == 300
     diffs = pd.to_datetime(out["timestamp"]).diff().dropna().unique()

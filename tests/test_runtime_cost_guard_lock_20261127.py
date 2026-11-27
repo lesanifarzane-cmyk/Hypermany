@@ -90,6 +90,77 @@ def test_kline_alarm_uses_normalized_fifteen_minute_window(monkeypatch):
     assert recovered["normalized_kline_calls_15m"] == 100.0
 
 
+def test_cache_thrash_alarm_covers_evictions_and_repeated_cold_fetches(monkeypatch):
+    import runtime_cost_guard as guard
+
+    guard._reset_for_tests()
+    monkeypatch.setenv("RUNTIME_COST_GUARD_TAPE_EVICTION_15M_MAX", "4")
+    monkeypatch.setenv("RUNTIME_COST_GUARD_COLD_FETCH_15M_MAX", "384")
+    guard.observe_runtime_metrics(
+        0, tape_cold_fetches=0, tape_evictions=0,
+        quality_hold_count=500, now_mono=0.0)
+    breach = guard.observe_runtime_metrics(
+        100, tape_cold_fetches=500, tape_evictions=10,
+        quality_hold_count=500, tape_entries=640, tape_cap=640,
+        now_mono=900.0)
+    recovered = guard.observe_runtime_metrics(
+        150, tape_cold_fetches=510, tape_evictions=10,
+        quality_hold_count=505, tape_entries=750, tape_cap=896,
+        now_mono=1800.0)
+
+    assert breach["status"] == "breach"
+    assert "TAPE_EVICTION_RATE_ABOVE_GUARD" in breach["reasons"]
+    assert "COLD_FETCH_RATE_ABOVE_GUARD" in breach["reasons"]
+    assert breach["normalized_tape_evictions_15m"] == 10.0
+    assert recovered["status"] == "ok"
+    assert recovered["normalized_cold_fetches_15m"] == 10.0
+
+
+def test_quality_hold_absolute_and_growth_alarms(monkeypatch):
+    import runtime_cost_guard as guard
+
+    guard._reset_for_tests()
+    monkeypatch.setenv("RUNTIME_COST_GUARD_QUALITY_HOLD_MAX", "700")
+    monkeypatch.setenv(
+        "RUNTIME_COST_GUARD_QUALITY_HOLD_GROWTH_15M_MAX", "48")
+    guard.observe_runtime_metrics(
+        0, tape_cold_fetches=0, tape_evictions=0,
+        quality_hold_count=500, now_mono=10.0)
+    growth = guard.observe_runtime_metrics(
+        100, tape_cold_fetches=0, tape_evictions=0,
+        quality_hold_count=560, now_mono=910.0)
+    assert growth["status"] == "breach"
+    assert growth["normalized_quality_hold_growth_15m"] == 60.0
+    assert "QUALITY_HOLD_GROWTH_ABOVE_GUARD" in growth["reasons"]
+
+    guard._reset_for_tests()
+    absolute = guard.observe_runtime_metrics(
+        0, quality_hold_count=701, now_mono=10.0)
+    assert absolute["status"] == "breach"
+    assert "QUALITY_HOLD_COUNT_ABOVE_GUARD" in absolute["reasons"]
+
+
+def test_active_status_count_is_payload_hint_only(monkeypatch):
+    from database import candidate_store
+
+    monkeypatch.setattr(candidate_store, "_active_payload_snapshot", lambda: [
+        '{"status":"QUALITY_HOLD","metadata":{"blob":"x"}}',
+        '{"status":"QUALITY_HOLD","metadata":{"blob":"y"}}',
+        '{"status":"EDUCATIONAL","metadata":{"blob":"z"}}',
+    ])
+    assert candidate_store.active_candidate_status_counts() == {
+        "QUALITY_HOLD": 2, "EDUCATIONAL": 1, "TOTAL": 3,
+    }
+
+
+def test_default_tape_cap_covers_measured_multilane_working_set():
+    from data import fetcher
+
+    # The containment observation had 751 distinct keys. This fails CI if a
+    # future edit restores the old cyclic 640-entry cap.
+    assert fetcher._TAPE_MAX_TAPES >= 800
+
+
 def test_cost_guard_is_exposed_only_on_bounded_diagnostic_health():
     import runtime_http
 

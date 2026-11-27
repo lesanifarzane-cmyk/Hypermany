@@ -859,6 +859,22 @@ def get_active_candidate_book() -> List[dict]:
     ]
 
 
+def active_candidate_status_counts() -> dict:
+    """Count cached active rows by status without decoding heavy payloads.
+
+    Runtime cost telemetry calls this every heartbeat. Reading the top-level
+    status hint from the immutable active snapshot is bounded and avoids a new
+    SQL query or expansion of hundreds of 24–50 KB candidate objects.
+    """
+    counts: dict = {}
+    for payload in _active_payload_snapshot():
+        status = _payload_status_hint(payload) or "UNKNOWN"
+        counts[status] = int(counts.get(status, 0) or 0) + 1
+    counts["TOTAL"] = sum(
+        int(value or 0) for key, value in counts.items() if key != "TOTAL")
+    return counts
+
+
 def iter_active_candidate_batches(
     batch_size: int = 64,
     *,

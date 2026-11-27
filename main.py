@@ -1439,6 +1439,7 @@ def run_discovery_scan() -> Dict[str, int]:
               f"cold={_c68.get('tape_cold_fetches',0)} "
               f"growth={_c68.get('tape_growth_fetches',0)} "
               f"small_sync={_c68.get('tape_small_syncs',0)} "
+              f"fresh_coalesced={_c68.get('tape_fresh_coalesced',0)} "
               f"evict={_c68.get('tape_evictions',0)} "
               f"candles_dl={_c68.get('candles_downloaded',0)} "
               f"resident={_m68.get('tapes',0)}/{_m68.get('tape_cap',0)} "
@@ -4642,22 +4643,32 @@ def _publish_runtime_cost_guard(verdict: dict) -> None:
     """Emit and persist one bounded cost verdict; never break scanning."""
     try:
         state = {key: value for key, value in dict(verdict or {}).items()
-                 if key not in {"alert_due", "state_changed"}}
+                 if key not in {"alert_due", "state_changed", "new_sample"}}
         if verdict.get("alert_due"):
             print(
                 "🚨 RUNTIME_COST_GUARD • "
-                f"reason={state.get('reason')} "
-                f"kline_15m={state.get('normalized_kline_calls_15m')} "
-                f"limit={state.get('threshold_kline_calls_15m')} "
+                f"reasons={','.join(state.get('reasons') or [state.get('reason')])} "
+                f"kline_15m={state.get('normalized_kline_calls_15m')}"
+                f"/{state.get('threshold_kline_calls_15m')} "
+                f"cold_15m={state.get('normalized_cold_fetches_15m')}"
+                f"/{state.get('threshold_cold_fetches_15m')} "
+                f"evict_15m={state.get('normalized_tape_evictions_15m')}"
+                f"/{state.get('threshold_tape_evictions_15m')} "
+                f"quality_hold={state.get('quality_hold_count')} "
+                f"growth_15m={state.get('normalized_quality_hold_growth_15m')} "
+                f"tapes={state.get('tape_entries')}/{state.get('tape_cap')} "
                 f"owner={state.get('last_owner_thread') or '-'}"
             )
         elif verdict.get("state_changed") and state.get("status") == "ok":
             print(
                 "✅ RUNTIME_COST_GUARD recovered • "
                 f"kline_15m={state.get('normalized_kline_calls_15m')} "
-                f"limit={state.get('threshold_kline_calls_15m')}"
+                f"cold_15m={state.get('normalized_cold_fetches_15m')} "
+                f"evict_15m={state.get('normalized_tape_evictions_15m')} "
+                f"quality_hold={state.get('quality_hold_count')}"
             )
-        if verdict.get("sample_complete") or state.get("owner_violations"):
+        if (verdict.get("new_sample") or verdict.get("alert_due")
+                or verdict.get("state_changed") or state.get("owner_violations")):
             from database.bot_kv import set_json
             set_json("runtime_cost_guard", state)
     except Exception as exc:
@@ -5301,6 +5312,8 @@ def run_monitor_cycle() -> Dict:
     if int(stats.get("active", 0) or 0) or trade_events or spot_published:
         print(
             f"Monitor • candidates={int(stats.get('active', 0) or 0)} "
+            f"quality_hold={int(stats.get('quality_hold_count', 0) or 0)} "
+            f"book={int(stats.get('active_book_count', 0) or 0)} "
             f"approaching={int(stats.get('approaching', 0) or 0)} "
             f"confirmed={int(stats.get('confirmed', 0) or 0)} "
             f"cancelled={int(stats.get('cancelled', 0) or 0)} "
@@ -5319,6 +5332,8 @@ def run_monitor_cycle() -> Dict:
             "cancelled": int(stats.get("cancelled", 0) or 0),
             "quality_hold_sweep": int(stats.get("quality_hold_sweep", 0) or 0),
             "quality_hold_dirty": int(stats.get("quality_hold_dirty", 0) or 0),
+            "quality_hold_count": int(stats.get("quality_hold_count", 0) or 0),
+            "active_book_count": int(stats.get("active_book_count", 0) or 0),
             "rejects": stats.get("rejects", {}),
         })
     except Exception:
@@ -5384,7 +5399,16 @@ def _candidate_monitor_loop() -> None:
         try:
             with _CANDIDATE_MONITOR_LOCK:
                 _stats67 = _monitor_candidates_batched()
-            _LATEST_CANDIDATE_MONITOR_STATS = dict(_stats67 or {})
+            _stats67 = dict(_stats67 or {})
+            try:
+                from database.candidate_store import active_candidate_status_counts
+                _book67 = active_candidate_status_counts()
+                _stats67["quality_hold_count"] = int(
+                    _book67.get("QUALITY_HOLD", 0) or 0)
+                _stats67["active_book_count"] = int(_book67.get("TOTAL", 0) or 0)
+            except Exception:
+                pass
+            _LATEST_CANDIDATE_MONITOR_STATS = dict(_stats67)
             _idle_ticks = 0 if int((_stats67 or {}).get("active") or 0) else _idle_ticks + 1
         except Exception as exc:
             print(f"Realtime candidate monitor error: {exc}")
@@ -5686,15 +5710,32 @@ def main() -> None:
                 "spot_stats": _hb["spot_stats"],
             })
             try:
-                from data.fetcher import cost_counters as _cc
+                from data.fetcher import (cost_counters as _cc,
+                                          market_cache_stats as _mcs)
                 _c = _cc()
+                _cache = _mcs()
                 print(f"📉 COST · kline calls={_c['kline_calls']} "
-                      f"(cache hits={_c['kline_cache_hits']}) • "
+                      f"(cache hits={_c['kline_cache_hits']} "
+                      f"fresh_coalesced={_c.get('tape_fresh_coalesced', 0)}) • "
                       f"last scan skipped_unchanged={_hb['stats'].get('skipped_unchanged', 0)}"
                       f"/{_hb['stats'].get('symbols', 0)}")
-                from runtime_cost_guard import observe_kline_calls
-                _publish_runtime_cost_guard(
-                    observe_kline_calls(int(_c.get("kline_calls", 0) or 0)))
+                _qhold = _LATEST_CANDIDATE_MONITOR_STATS.get(
+                    "quality_hold_count")
+                if _qhold is None:
+                    try:
+                        from database.candidate_store import active_candidate_status_counts
+                        _qhold = active_candidate_status_counts().get("QUALITY_HOLD", 0)
+                    except Exception:
+                        _qhold = None
+                from runtime_cost_guard import observe_runtime_metrics
+                _publish_runtime_cost_guard(observe_runtime_metrics(
+                    int(_c.get("kline_calls", 0) or 0),
+                    tape_cold_fetches=int(_c.get("tape_cold_fetches", 0) or 0),
+                    tape_evictions=int(_c.get("tape_evictions", 0) or 0),
+                    quality_hold_count=_qhold,
+                    tape_entries=int(_cache.get("tapes", 0) or 0),
+                    tape_cap=int(_cache.get("tape_cap", 0) or 0),
+                ))
             except Exception:
                 pass
             print(f"   last discovery={_hb['last_scan']} {_hb['stats']} • "

@@ -131,6 +131,7 @@ _COST = {
     "tape_cold_fetches": 0,
     "tape_growth_fetches": 0,
     "tape_small_syncs": 0,
+    "tape_fresh_coalesced": 0,
     "tape_evictions": 0,
     "route_cache_evictions": 0,
     "candles_downloaded": 0,
@@ -145,11 +146,16 @@ _COST = {
 # All lanes (spot, futures discovery, candidate monitor, trade monitor,
 # pre-break, charts) call get_klines, so all of them inherit this
 # transparently — no caller changes. Freshness law: use_cache=False (the
-# monitor lanes) ALWAYS syncs; use_cache=True syncs at most once per
-# _TAPE_SYNC_MIN_SECONDS. Merge law: first-write-wins per timestamp, so
-# geometry the detector already read can never shift under it, even when a
-# sync falls back to the other venue.
+# monitor lanes) requests a fresh sync, but concurrent/repeated requests for
+# the same symbol/TF are single-flighted and coalesced inside a ten-second
+# window. This preserves the monitor's ten-second freshness contract without
+# downloading the same three rows once per candidate/style. use_cache=True
+# obeys the candle/live refresh deadline. Merge law: first-write-wins per
+# timestamp, so geometry the detector already read cannot shift mid-pass.
 _TAPE_LOCK = threading.Lock()
+# Fixed stripes prevent unbounded per-symbol lock growth. The lock covers the
+# check+network+merge transaction for one key; unrelated keys remain parallel.
+_TAPE_SYNC_LOCKS = tuple(threading.Lock() for _ in range(128))
 _TAPE: Dict[Tuple[str, str, str], pd.DataFrame] = {}
 _TAPE_LIVE: Dict[Tuple[str, str, str], pd.DataFrame] = {}   # last forming row
 _TAPE_SYNCED_AT: Dict[Tuple[str, str, str], float] = {}
@@ -172,16 +178,16 @@ except (TypeError, ValueError):
     _TAPE_SHORT_HISTORY_RECHECK_SECONDS = 21600.0
 _TAPE_MAX_BARS = 1000
 try:
-    # Production's normal discovery working set is 100 symbols × five direct
-    # bases (5m/15m/1h/4h/1d), plus a small monitor/urgent-confirm margin.  A
-    # cap below that set creates a cyclic LRU scan: every pass evicts the keys
-    # needed later in the same next pass and all 500 tapes become cold again.
-    # 640 retains that working set; removing duplicate route-frame storage
-    # below makes it cheaper than the previous 384+192 two-cache topology.
+    # Production's measured working set is larger than the nominal 100×5
+    # discovery bases: monitor lower-TFs and the four-frame Spot lane brought
+    # it to 751 distinct tapes on the 2026-11-27 containment deploy. A 640 cap
+    # therefore evicted 111 keys during the first pass and guaranteed cold
+    # refetches on the next one. 896 retains that measured set plus bounded
+    # headroom; the RAM guard still trims it only under real settled pressure.
     _TAPE_MAX_TAPES = max(
-        32, int(os.getenv("MARKET_TAPE_MAX_TAPES", "640") or 640))
+        32, int(os.getenv("MARKET_TAPE_MAX_TAPES", "896") or 896))
 except (TypeError, ValueError):
-    _TAPE_MAX_TAPES = 640
+    _TAPE_MAX_TAPES = 896
 try:
     _CACHE_MAX_ENTRIES = max(
         16, int(os.getenv("MARKET_ROUTE_CACHE_MAX_ENTRIES", "96") or 96))
@@ -311,17 +317,31 @@ def _tape_touch(key: Tuple[str, str, str]) -> None:
 
 def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
                 fresh: bool) -> Optional[pd.DataFrame]:
-    """Serve ``limit`` bars from the canonical tape, syncing only when due.
+    """Single-flight one canonical tape transaction per symbol/timeframe."""
+    sym = str(symbol).upper()
+    iv = str(interval).lower()
+    route = _tape_route(sym)
+    key = (route, sym, iv)
+    lock = _TAPE_SYNC_LOCKS[hash(key) % len(_TAPE_SYNC_LOCKS)]
+    with lock:
+        return _tape_serve_serialized(
+            sym, iv, limit, closed_only, fresh, route=route)
 
-    ``fresh=True`` (``use_cache=False`` monitor callers) always performs a
-    small venue sync. Cache callers obey the actual candle boundary for closed
-    data and the short live-row TTL for forming data. This replaces the former
-    deep-copied route cache without weakening freshness.
+
+def _tape_serve_serialized(symbol: str, interval: str, limit: int,
+                           closed_only: bool, fresh: bool, *,
+                           route: str) -> Optional[pd.DataFrame]:
+    """Serve ``limit`` bars, coalescing repeated fresh requests for ten seconds.
+
+    Candidate/discovery lanes can ask for the same lower timeframe several
+    times in one pass. The first request performs the tiny venue sync; later
+    requests inside ``_TAPE_SYNC_MIN_SECONDS`` reuse that exact canonical tape.
+    Closed-cache callers continue to obey the actual candle boundary.
     """
     sym = str(symbol).upper()
     iv = str(interval).lower()
     want = max(1, int(limit))
-    route = _tape_route(sym)
+    route = str(route or _tape_route(sym))
     key = (route, sym, iv)
     now = time.monotonic()
     with _TAPE_LOCK:
@@ -337,7 +357,13 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
     need_full = have <= 0 or (
         have < min(want, _TAPE_MAX_BARS) and not history_complete)
     refresh_due = old_closed_due if closed_only else old_live_due
-    do_sync = bool(fresh or need_full or now >= refresh_due)
+    # ``fresh`` means no older than the monitor contract, not "one network
+    # request for every caller". The serialized re-check here coalesces a burst
+    # of candidates/styles while still allowing one fresh sync every 10s.
+    fresh_due = now - float(last_sync or 0.0) >= _TAPE_SYNC_MIN_SECONDS
+    do_sync = bool(need_full or now >= refresh_due or (fresh and fresh_due))
+    if fresh and not do_sync and have > 0:
+        _COST["tape_fresh_coalesced"] += 1
     live_row = None
 
     def _mark_closed_refresh() -> None:
