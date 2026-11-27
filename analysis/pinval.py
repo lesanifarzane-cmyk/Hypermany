@@ -29,8 +29,8 @@ PINVAL_ENGINES = {
                       "notes": "pin close + own polarity; instant on trigger"},
     "trailing": {"entry": "analysis.pinval.pinval_trailing_check", "status": "wired",
                  "notes": "live beyond stop => STOPPED; 5% runner alarm"},
-    "tohom": {"entry": "analysis.pinval.pinval_tohom_fired", "status": "wired",
-              "notes": "early-confirm hook on the shared TOHOM evaluator"},
+    "tohom": {"entry": "analysis.pinval.pinval_tohom_confirmation", "status": "wired",
+              "notes": "setup-owned early confirmation on PINVAL's pin extreme; no foreign zone fallback"},
     "entry_rules": {"entry": "analysis.pinval.pinval_entry_check", "status": "wired",
                     "separate": True,
                     "notes": "SEPARATE; own polarity may delay, foreign veto refused"},
@@ -38,6 +38,7 @@ PINVAL_ENGINES = {
 
 PINVAL_ENTRY_RULES = {
     "own_polarity_gate": True,
+    "own_polarity_admission_guard": True,
                   # R99j (r40 09-26): this lane IS legacy PINWALL -
                   # users see it under the display name PINWALL.
                   "legacy_display_name": "PINWALL",
@@ -50,6 +51,43 @@ PINVAL_ENTRY_RULES = {
     "zones_may_draw": False,
     "zones_may_gate": False,
 }
+
+
+# PINVAL polarity admission v1 (2026-11-27 surgical replay).
+# These are not score bands and not foreign trend filters.  They are two exact
+# setup-owned location contracts whose resolved paper outcomes were 2W/16L
+# together (15m LONG/SUPPLY_FLIP 1W/10L; 4h SHORT/AT_SUPPLY 1W/6L), with
+# -45.89 percentage points of recorded PnL.  Even if every unresolved row had
+# become a win, the combined cohort would still be only 11W/16L.  Neighbouring
+# PINVAL polarity/TF/direction combinations are deliberately untouched.
+_PINVAL_POLARITY_ADMISSION_BLOCKS = {
+    ("15m", "LONG", "SUPPLY_FLIP"): "PINVAL_ADMISSION_15M_LONG_SUPPLY_FLIP",
+    ("4h", "SHORT", "AT_SUPPLY"): "PINVAL_ADMISSION_4H_SHORT_AT_SUPPLY",
+}
+
+
+def pinval_admission_decision(trigger_tf: str, direction: str,
+                              polarity_reason: str) -> dict:
+    """Return PINVAL's detector-admission verdict for one polarity cohort.
+
+    The guard is intentionally tiny and reversible.
+    ``PINVAL_POLARITY_ADMISSION_GUARD=0`` disables only this v1 cohort filter; the underlying
+    polarity engine and every already-persisted/public chain keep running.
+    """
+    import os
+
+    enabled = str(os.getenv("PINVAL_POLARITY_ADMISSION_GUARD", "1") or "1").strip().lower() \
+        not in {"0", "false", "no", "off"}
+    key = (str(trigger_tf or "").lower(), str(direction or "").upper(),
+           str(polarity_reason or "").upper())
+    code = _PINVAL_POLARITY_ADMISSION_BLOCKS.get(key, "") if enabled else ""
+    return {
+        "allowed": not bool(code),
+        "code": code,
+        "policy": "PINVAL_POLARITY_ADMISSION_V1",
+        "key": key,
+        "enabled": enabled,
+    }
 
 
 def get_pinval_engine(name):
@@ -255,25 +293,38 @@ def pinval_trailing_check(*, entry, stop, live, direction="LONG", trail=None,
     return {"state": "HEALTHY", "alarms": alarms, "reasons": reasons}
 
 
-def pinval_tohom_fired(candidate, lower_closed_df=None, **kw):
-    """PINVAL OWNS the zone lanes (his 10-20: «نواحی رو به پین‌وال بسپری»).
+def pinval_tohom_confirmation(candidate, lower_closed_df=None, **kw):
+    """PINVAL-owned early confirmation, preserving the proven pin-edge law.
 
-    A zone is reacted to, not broken. The engine judges the candidate by
-    PINVAL's own anatomy first (touch + rejection + volume, no break needed)
-    and only then lets the generic edge engine try — never twice, never a
-    veto in either direction.
+    Detection already proves the important authorising zone and its polarity.
+    Confirmation therefore belongs to the pin's own extreme (``pin_high`` for
+    LONG, ``pin_low`` for SHORT), exactly like the normal one-close path.  The
+    dormant ``tohom_policy`` zone judge is intentionally not used here: it read
+    ``entry_zone_*`` (the pin candle's body) rather than the detector-owned
+    ``pin_authorizing_zone`` and its generic fallback was the real production
+    path anyway.  Routing through this home makes ownership explicit without
+    changing the successful lower-TF evidence contract.
     """
+    from analysis.tohom import evaluate_tohom_confirmation as _evaluate
+
+    ok, candidate, reason = _evaluate(candidate, lower_closed_df, **kw)
+    if ok:
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        md["tohom_owner"] = "PINVAL"
+        md["tohom_policy"] = "PINVAL_PIN_EDGE_V1"
+        md["tohom_foreign_fallback"] = False
+        candidate.metadata = md
+    return ok, candidate, reason
+
+
+def pinval_tohom_fired(candidate, lower_closed_df=None, **kw):
+    """Boolean compatibility view over :func:`pinval_tohom_confirmation`."""
     try:
-        from analysis.tohom_policy import confirm_by_policy as _cbp
-        _ok, _c, _reason = _cbp(candidate, lower_closed_df, **kw)
-        return bool(_ok)
+        ok, _candidate, _reason = pinval_tohom_confirmation(
+            candidate, lower_closed_df, **kw)
+        return bool(ok)
     except Exception:
-        try:
-            from analysis.tohom import evaluate_tohom_confirmation as _ev
-            _ok, _c, _reason = _ev(candidate, lower_closed_df, **kw)
-            return bool(_ok)
-        except Exception:
-            return False
+        return False
 
 
 # ── R99q14 PRE-BREAK EARLY ALERT — PINVAL's OWN pin lines (Viva 10-15: the first

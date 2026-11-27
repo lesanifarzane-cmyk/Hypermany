@@ -94,6 +94,13 @@ def drain_polarity_recovers() -> dict:
     return out
 
 
+def drain_pinval_admission_rejects() -> dict:
+    """Return and clear setup-owned admission rejects for one scan pulse."""
+    out = dict(PINVAL_ADMISSION_REJECTS)
+    PINVAL_ADMISSION_REJECTS.clear()
+    return out
+
+
 def _find_1234(df, direction: str) -> Optional[dict]:
     ph, pl = pivots(df, 3, 3)
     atr_now = atr_sma_value(df, 14)
@@ -1086,6 +1093,10 @@ SETUP_NAMES["PINVAL"] = "Valid Pinbar in Important Zone (alert)"
 # shape (a long pin at the top of a channel / a short at the bottom).
 # A visible ledger, never a silent drop.
 PINVAL_LOCATION_BLOCKS: List[str] = []
+# Setup-owned cohort admission counters. They are diagnostics only and are
+# incremented before candidate construction, so rejected noise never consumes a
+# public identity, semantic reservation or monitor slot.
+PINVAL_ADMISSION_REJECTS: dict[str, int] = {}
 SETUP_NAMES_FA["PINVAL"] = "پین‌بار معتبر در ناحیه مهم"
 
 # PinWall/PINWALLQ primary trigger ladder.
@@ -1525,6 +1536,18 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     continue
             else:
                 zone_kind = polarity.zone_kind
+
+            # PINVAL owns its admission after polarity has identified the exact
+            # location contract.  This is deliberately before candidate/public
+            # identity construction: blocked cohorts remain detector noise, not
+            # QUALITY_HOLD rows, licence seats or Telegram ghosts.
+            from analysis.pinval import pinval_admission_decision as _pin_admit
+            _admission = _pin_admit(tf, direction, polarity.reason)
+            if not _admission["allowed"]:
+                _acode = str(_admission["code"])
+                PINVAL_ADMISSION_REJECTS[_acode] = int(
+                    PINVAL_ADMISSION_REJECTS.get(_acode, 0)) + 1
+                continue
         else:
             zone = legacy_zone
             in_zone = legacy_in_zone
@@ -1789,6 +1812,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
         if polarity_on and polarity is not None:
             active = polarity.active_zone
             candidate.metadata.update({
+                "pin_admission_policy": str(_admission["policy"]),
+                "pin_admission_allowed": True,
+                "pin_admission_guard_enabled": bool(_admission["enabled"]),
+                "pin_admission_key": "/".join(str(v) for v in _admission["key"]),
                 "pin_polarity_recovered": bool(polarity_recovered),
                 "pin_polarity_reason": polarity.reason,
                 "pin_polarity_reason_fa": polarity.reason_fa,

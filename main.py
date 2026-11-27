@@ -1417,6 +1417,10 @@ def run_discovery_scan() -> Dict[str, int]:
         rec = _exp.drain_polarity_recovers()
         if rec:
             print("  polarity-recovers: " + ", ".join(f"{k}:{n}" for k, n in sorted(rec.items())))
+        admission = _exp.drain_pinval_admission_rejects()
+        if admission:
+            print("  pinval-admission-rejects: "
+                  + ", ".join(f"{k}:{n}" for k, n in sorted(admission.items())))
     except Exception as _e:
         print(f"polarity-rejects diagnostic unavailable: {_e}")
     try:   # one per-pass cost line — cumulative totals hid LRU regressions
@@ -3296,8 +3300,17 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
         # reject-code changes and every successful confirmation remain durable.
         _missing = object()
         _prior_sub_bar = md.get("tohom_last_sub_bar", _missing)
+        # PINVAL confirmation is routed through its discipline home.  The home
+        # preserves the proven pin-extreme TOHOM verdict but stamps explicit
+        # ownership; the dormant generic zone-policy fallback is not allowed to
+        # become production implicitly. Neighbour setups retain byte-for-byte
+        # use of the shared evaluator until their own ordered surgeries.
+        _tohom_evaluator = evaluate_tohom_confirmation
+        if str(getattr(candidate, "setup_code", "") or "").upper() == "PINVAL":
+            from analysis.pinval import pinval_tohom_confirmation
+            _tohom_evaluator = pinval_tohom_confirmation
         try:
-            ok, candidate, why = evaluate_tohom_confirmation(
+            ok, candidate, why = _tohom_evaluator(
                 candidate, closed_sub, sub_tf=sub)
         except Exception:
             if _prior_sub_bar is _missing:
