@@ -67,6 +67,13 @@ def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
         rule = str(_info73.get("rule_fa") or "")
     except Exception:
         pass
+    geometry_id = str((entry or {}).get("geometry_id") or "").strip().lower()
+    if not geometry_id and shape:
+        try:
+            from analysis.spot_engine import spot_pattern_fingerprint as _spf73
+            geometry_id = _spf73(shape)
+        except Exception:
+            geometry_id = ""
     import time as _t73
     return {
         "symbol": str((entry or {}).get("symbol") or "").upper(),
@@ -76,13 +83,15 @@ def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
         "distance_pct": dist, "vol_ratio": 0.0,
         "close": px, "edge": lvl,
         "pattern_commands": [shape] if shape else [],
+        "spot_pattern_id": geometry_id,
         "detected_at": _t73.strftime("%Y-%m-%dT%H:%M:%S", _t73.gmtime()),
         "_journey_slot": "s1",
     }
 
 
 def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
-           stage: str = "", market: str = "SPOT", pattern: str = "") -> None:
+           stage: str = "", market: str = "SPOT", pattern: str = "",
+           geometry_id: str = "") -> None:
     """Register/refresh one watched edge (reads+writes its own KV entry)."""
     if not symbol or not tf or not level or level <= 0:
         return
@@ -93,16 +102,27 @@ def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
         key = f"{str(symbol).upper()}|{str(tf).lower()}|{str(side).upper()}"
         prev = state.get(key) or {}
         _pl73 = float(prev.get("level") or 0.0)
-        _reset73 = (_pl73 > 0 and abs(float(level) - _pl73) / _pl73 > 0.005)
+        _gid73 = str(geometry_id or "").strip().lower()
+        _old_gid73 = str(prev.get("geometry_id") or "").strip().lower()
+        _geometry_reset73 = bool(_gid73 and _old_gid73 != _gid73)
+        _reset73 = (_geometry_reset73
+                    or (_pl73 > 0 and abs(float(level) - _pl73) / _pl73 > 0.005))
         state[key] = {
             "symbol": str(symbol).upper(), "tf": str(tf).lower(),
             "market": str(market or "SPOT").upper(),
             "level": float(level), "side": str(side or "HIGH").upper(),
             "stage": str(stage or ""), "ts": _t.time(),
             "pattern": str(pattern or prev.get("pattern") or ""),
-            "last_state": str(prev.get("last_state") or ""),
-            "last_alert_ts": float(prev.get("last_alert_ts") or 0.0),
-            "last_alert_kind": str(prev.get("last_alert_kind") or ""),
+            "geometry_id": _gid73 or _old_gid73,
+            # A replacement shape is a new state machine even when its edge is
+            # numerically close to the previous one.  Keeping the old side or
+            # alert cooldown would silently suppress that new geometry's first
+            # legitimate touch/break.
+            "last_state": "" if _geometry_reset73 else str(prev.get("last_state") or ""),
+            "last_alert_ts": (0.0 if _geometry_reset73
+                              else float(prev.get("last_alert_ts") or 0.0)),
+            "last_alert_kind": ("" if _geometry_reset73
+                                else str(prev.get("last_alert_kind") or "")),
             "j1": 0.0 if _reset73 else float(prev.get("j1") or 0.0),
             "j1p": 0.0 if _reset73 else float(prev.get("j1p") or 0.0),
             "j2": 0.0 if _reset73 else float(prev.get("j2") or 0.0),
@@ -259,10 +279,17 @@ def run_once(force: bool = False) -> int:
                 except Exception:
                     _patt73 = ""
             from bot.messages_v7 import _spot_ladder_chain_key as _ck73
-            from analysis.spot_engine import _spot_journey_slot as _js73
+            from analysis.spot_engine import (
+                _spot_journey_slot as _js73,
+                spot_chain_bind_geometry as _sbg73,
+            )
             from database.bot_kv import get_json as _g73j, set_json as _s73j
             _ckey73 = _ck73(str(entry.get("symbol") or ""), str(entry.get("tf") or ""), _patt73 or "EDGE")
             _jm73 = _g73j(_ckey73, {}) or {}
+            _jm73, _rotated73 = _sbg73(
+                _jm73, str(entry.get("geometry_id") or ""))
+            if _rotated73:
+                _s73j(_ckey73, _jm73)
             _slot73 = None
             if _kind73 == "TOUCH":
                 if _js73(_jm73, "s1", now) == "s1" and _lw_edge_slot(entry, "s1", now) == "s1":

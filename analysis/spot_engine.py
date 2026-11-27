@@ -624,6 +624,36 @@ def spot_pattern_fingerprint(pattern: dict) -> str:
         return ""
 
 
+def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str):
+    """Bind one public journey to one immutable detector geometry.
+
+    The physical KV key remains ``spot_chain|SYMBOL|TF`` to preserve the
+    one-position/one-timeframe spam guard.  A genuinely different fingerprint,
+    however, must start with no reply target, no old chart slots and no reused
+    public code.  Legacy occupied rows without a fingerprint are also rotated:
+    attaching to an unverifiable old chart is less safe than starting clean.
+
+    Returns ``(metadata, rotated)`` and never mutates the caller's mapping.
+    Callers with no fingerprint retain legacy behaviour for rolling-deploy
+    compatibility; every current detector-owned Spot item carries one.
+    """
+    meta = dict(chain_meta or {})
+    incoming = str(geometry_id or "").strip().lower()
+    if not incoming:
+        return meta, False
+    stored = str(meta.get("geometry_id") or "").strip().lower()
+    occupied = any(meta.get(key) for key in (
+        "code", "mid", "first", "head", "last", "last_text", "alert",
+        "confirm", "charts", "chart_stages", "n",
+        "s1", "s2", "s3", "s4", "h1", "h2", "h3",
+        "s1p", "s2p", "s3p", "s4p", "h1p", "h2p", "h3p",
+    ))
+    if (stored and stored != incoming) or (not stored and occupied):
+        return {"geometry_id": incoming}, True
+    meta["geometry_id"] = incoming
+    return meta, False
+
+
 def spot_pattern_is_retired(symbol: str, tf: str, fingerprint: str) -> bool:
     """True after a Spot position on this exact geometry has terminally closed."""
     try:
@@ -1282,12 +1312,16 @@ def build_spot_candidate(item: dict):
     # unique id the three pre-break charts carried — the old builder minted a
     # FRESH VIVA-SPOT-Y code for it, so the confirm read as a different signal
     # and its numbered replies never attached to the alert's chart.
+    _item_pid15 = str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
+        (item.get("pattern_commands") or [{}])[0])).strip().lower()
     _one_id15 = ""
     try:
         from database.bot_kv import get_json as _g15
         _m15 = _g15(f"spot_chain|{str(item.get('symbol') or '').upper()}"
                     f"|{str(tf or '').upper()}", {}) or {}
-        _one_id15 = str(_m15.get("code") or "").strip()
+        _bound15, _rotated15 = spot_chain_bind_geometry(_m15, _item_pid15)
+        if not _rotated15 and str(_bound15.get("geometry_id") or "") == _item_pid15:
+            _one_id15 = str(_bound15.get("code") or "").strip()
     except Exception:
         _one_id15 = ""
     meta = {
@@ -1297,8 +1331,7 @@ def build_spot_candidate(item: dict):
         "spot_chain_one_id": bool(_one_id15),
         "atr": float(item.get("atr") or 0.0),
         "pattern_type": str(item.get("pattern") or ""),
-        "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
-            (item.get("pattern_commands") or [{}])[0])),
+        "spot_pattern_id": _item_pid15,
         "spot_horizon": str(item.get("horizon") or ""),
         "pattern_state_label": str(item.get("label") or ""),
         "pattern_rule_fa": str(item.get("rule_fa") or ""),

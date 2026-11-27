@@ -9026,10 +9026,22 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
     _fa = {"tp1": "هدف اول", "tp2": "هدف دوم", "tp3": "هدف سوم"}.get(kind, kind)
     # chain ledger (same key the ladder + confirm use)
     _n, _reply, _last_text, _meta = 1, 0, 0, {}
+    _hit_geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
     try:
         from database.bot_kv import get_json as _g, set_json as _s
         _key = f"spot_chain|{sym.upper()}|{tf}"
         _meta = dict(_g(_key, {}) or {})
+        from analysis.spot_engine import spot_chain_bind_geometry as _sbg_hit
+        _meta, _hit_rotated = _sbg_hit(_meta, _hit_geometry)
+        _hit_dirty = _hit_rotated
+        if str(_meta.get("code") or "") not in {"", code}:
+            _meta = {"geometry_id": _hit_geometry, "code": code}
+            _hit_dirty = True
+        elif code and not _meta.get("code"):
+            _meta["code"] = code
+            _hit_dirty = True
+        if _hit_dirty:
+            _s(_key, _meta)
         _n = int(_meta.get("n") or 0) + 1
         _reply = int(_meta.get("mid") or 0) or int(_meta.get("head") or 0)
         _last_text = int(_meta.get("last_text") or 0)
@@ -9081,7 +9093,11 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
                 from database.bot_kv import get_json as _g2, set_json as _s2
                 _key = f"spot_chain|{sym.upper()}|{tf}"
                 _m2 = dict(_g2(_key, {}) or {})
-                if _m2.get("code"):
+                _same_hit_geometry = (
+                    (not _hit_geometry or
+                     str(_m2.get("geometry_id") or "").lower() == _hit_geometry)
+                    and str(_m2.get("code") or "") == code)
+                if _m2.get("code") and _same_hit_geometry:
                     _slot_ok = bool(slot) and str(slot)[1:].isdigit()
                     _slot_was_new = bool(_slot_ok and not _m2.get(str(slot)))
                     if _slot_ok:
@@ -9178,9 +9194,10 @@ def _spot_ladder_chain_key(sym: str, tf: str, pattern: str = "") -> str:
     (TRIANGLE→CHANNEL→RANGE→EDGE…) used to mint FRESH s1/s2 slots per name
     and the 2000/day flood survived the 10-12 journey law. `pattern` stays
     in the signature (every caller passes it) but no longer splits the
-    journey: one code, one reply-chain, one s1+s2 per (symbol, TF) per
-    5-day chain. Ladder sender, chain law and ticker gate still share this
-    one builder, so all three always address the same journey."""
+    journey key. Its stored geometry fingerprint is the second lock: a true
+    geometry replacement clears every reply target before a new code is born.
+    Ladder sender, chain law and ticker gate still share this one builder, so
+    all three always address the same current journey."""
     _ = pattern  # kept for caller compatibility; the journey is TF-wide
     return f"spot_chain|{str(sym or '')}|{str(tf or '').upper()}"
 
@@ -9208,6 +9225,13 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     signal_id = str(signal_id or item.get("_artifact_signal_id") or "")
     artifact_stage = str(artifact_stage or "spot_" +
                          str(item.get("_journey_slot") or stage).lower())
+    _geometry64 = str(item.get("spot_pattern_id") or "").strip().lower()
+    if not _geometry64 and (item.get("pattern_commands") or []):
+        try:
+            from analysis.spot_engine import spot_pattern_fingerprint as _spf64
+            _geometry64 = _spf64((item.get("pattern_commands") or [{}])[0])
+        except Exception:
+            _geometry64 = ""
     had_chart = bool(chart or file_id)
 
     # ── R64.2 SPOT CHAIN LAW (his 10-03, verbatim spec): ONE durable unique
@@ -9222,11 +9246,16 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
         from database.bot_kv import get_json as _gj64, set_json as _sj64
         _ck64 = _spot_ladder_chain_key(sym, tf, str(item.get('pattern') or ''))
         _meta64 = _gj64(_ck64) or {}
+        from analysis.spot_engine import spot_chain_bind_geometry as _sbg64
+        _meta64, _rotated64 = _sbg64(_meta64, _geometry64)
+        _geometry64 = _geometry64 or str(_meta64.get("geometry_id") or "")
+        if _rotated64:
+            print(f"SPOT geometry rotation {sym}|{tf}: old reply chain detached")
         if not _meta64.get("code") or (time.time() - float(_meta64.get("ts") or 0)) > 5 * 86400:
             from analysis.models import generate_viva_public_code as _gpc64
             _meta64 = {"code": _gpc64("SPOT"), "ts": time.time(), "mid": 0,
                        "first": 0, "head": 0, "last_text": 0, "n": 0,
-                       "chart_stages": []}
+                       "chart_stages": [], "geometry_id": _geometry64}
         _key_stage64 = str(stage).upper() in {"TOUCH", "NEAR_BREAK", "BREAK_UP",
                                               "BREAK_DOWN", "CONFIRM", "FINAL"}
         # ── 10-10 (his chain law): updates quote the FIRST charted alert
@@ -9256,6 +9285,7 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
             print(f"SPOT terminal suppress {sym}|{tf}|{item['chain_code']} before prepare")
             return False
         _sj64(_ck64, {"code": _meta64["code"], "ts": time.time(),
+                      "geometry_id": _geometry64,
                       "mid": int(_meta64.get("mid") or 0),
                       "first": _firstmid64, "head": _head64,
                       "last_text": _last_text64, "n": int(_meta64.get("n") or 0),
@@ -9368,16 +9398,25 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
         if mid:
             try:
                 from database.bot_kv import set_json
-                set_json(_spot_alert_mid_key(sym, tf, str(item.get("pattern") or "")),
-                         {"mid": mid, "at": time.time()})   # R62: `_time` was undefined → the spot alert mid was never stored
                 if item.get("chain_code") and item.get("_chain_kv64"):
                     pass
                 # keep the chain's reply target at its NEWEST message
                 from database.bot_kv import get_json as _gj64b, set_json as _sj64b
                 _ck64b = _spot_ladder_chain_key(sym, tf, str(item.get('pattern') or ''))
                 _m64b = _gj64b(_ck64b) or {}
-                if _m64b.get("code"):
+                _same_geometry64 = (not _geometry64 or
+                                    str(_m64b.get("geometry_id") or "").lower()
+                                    == _geometry64)
+                _same_code64 = (str(_m64b.get("code") or "")
+                                == str(item.get("chain_code") or ""))
+                if _m64b.get("code") and _same_geometry64 and _same_code64:
+                    set_json(_spot_alert_mid_key(
+                        sym, tf, str(item.get("pattern") or ""), _geometry64),
+                        {"mid": mid, "at": time.time(),
+                         "geometry_id": _geometry64,
+                         "code": str(_m64b.get("code") or "")})
                     _m64b.update({"mid": mid, "ts": time.time(), "n": _n64,
+                                  "geometry_id": _geometry64,
                                   "head": int(_m64b.get("head") or 0) or mid})
                     _js73 = str(item.get("_journey_slot") or "")
                     # R99q15 SEVEN-CHART JOURNEY: any claimed slot is recorded
@@ -9445,8 +9484,12 @@ def _setup_announce_channel(setup_code: str) -> str:
     return ""
 
 
-def _spot_alert_mid_key(symbol: str, tf: str, pattern: str) -> str:
-    return f"spot_alert_mid|{str(symbol or '').upper()}|{str(tf or '').lower()}|{str(pattern or '').upper()}"
+def _spot_alert_mid_key(symbol: str, tf: str, pattern: str,
+                        geometry_id: str = "") -> str:
+    base = (f"spot_alert_mid|{str(symbol or '').upper()}|"
+            f"{str(tf or '').lower()}|{str(pattern or '').upper()}")
+    fingerprint = str(geometry_id or "").strip().lower()
+    return f"{base}|{fingerprint}" if fingerprint else base
 
 
 def _spot_chain_key(code: str) -> str:

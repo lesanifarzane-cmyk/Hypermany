@@ -1247,13 +1247,28 @@ def test_r99q15_journey_claims_seven_chart_slots_and_never_more(monkeypatch):
 def test_r99q15_the_confirmation_is_chart_four_of_the_same_id():
     """«چارت چهارم همراه پیام تایید ورود به پوزیشن میاد» — with the SAME code."""
     import database.bot_kv as kv
-    mem = {"spot_chain|UNIUSDT|30M": {"code": "VIVA-SPOT-Y123456", "charts": 3}}
+    from analysis.spot_engine import build_spot_candidate, spot_pattern_fingerprint
+    shape = {
+        "type": "WEDGE_FALLING", "shape": "converging",
+        "lines": [
+            {"side": "HIGH", "points": [
+                {"ts": "2026-11-01", "price": 7.60},
+                {"ts": "2026-11-20", "price": 7.42}]},
+            {"side": "LOW", "points": [
+                {"ts": "2026-11-02", "price": 7.10},
+                {"ts": "2026-11-19", "price": 7.30}]},
+        ],
+    }
+    fingerprint = spot_pattern_fingerprint(shape)
+    mem = {"spot_chain|UNIUSDT|30M": {
+        "code": "VIVA-SPOT-Y123456", "charts": 3,
+        "geometry_id": fingerprint}}
     kv.get_json = lambda k, d=None: mem.get(k, d)
     kv.set_json = lambda k, v: mem.__setitem__(k, v)
-    from analysis.spot_engine import build_spot_candidate
     base = {"symbol": "UNIUSDT", "tf": "30m", "entry": 7.391, "sl": 7.225,
             "targets": [7.492, 7.593, 7.694], "atr": 0.05,
-            "pattern": "WEDGE_FALLING", "weights": [0.4, 0.3, 0.3]}
+            "pattern": "WEDGE_FALLING", "weights": [0.4, 0.3, 0.3],
+            "pattern_commands": [shape], "spot_pattern_id": fingerprint}
     c = build_spot_candidate(dict(base))
     assert c.metadata["public_code"] == "VIVA-SPOT-Y123456"
     assert c.metadata["spot_chain_one_id"] is True
