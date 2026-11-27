@@ -4,9 +4,10 @@
 دقیق ذخیره بکنه برای نمادهای مورد نظرمون که اسکن‌های بعدی روی قیمت لایو در
 اسکن‌های فعلی دیگه دیده میشه و مصرف ریلوی کنترل بشه».
 
-The spot CryptoCove lanes now render 12h/1d×210, 3d×300 and 1w×210 candles.
-1w×210 needs ~1480 DAILY bars and 3d×300 needs ~910 — far beyond a single
-venue call, and re-downloading them every scan would burn Railway credits.
+The Spot detector now keeps up to 420 complete weekly bars for macro geometry.
+That needs about 2,940 DAILY bars (plus boundary context), while 3d×420 needs
+about 1,270 — far beyond a single venue call. Re-downloading them every scan
+would burn Railway credits.
 So the DAILY tape is fetched ONCE per symbol (paginated), stored durably in
 bot_kv (Supabase Postgres in prod / SQLite in dev), and every later scan only
 pulls the small closed tail since the last save and merges it. 8h/12h stay
@@ -30,7 +31,7 @@ _MEMORY_LOCK = threading.RLock()
 # freshness check below invalidates yesterday's snapshot at the next boundary.
 _MEMORY_TTL = 6 * 3600.0
 _MEMORY_STALE_GRACE = 600.0         # provider delay/retry window around 00:00 UTC
-_MAX_ROWS = 2200                    # ~6 years of dailies — plenty for 1w×210
+_MAX_ROWS = 3200                    # 420 complete Monday weeks + boundary context
 try:
     import os as _os
     # Spot's production composition is ~100 symbols today; 256 leaves room for

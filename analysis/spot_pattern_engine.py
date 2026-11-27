@@ -41,12 +41,132 @@ SPOT_MASTER_LOGO_PATH = os.path.join(
     os.path.dirname(os.path.dirname(__file__)),
     "assets", "vivasignals-logo-master.png")
 
+# Header geometry is measured from the actual right price-axis boundary.  The
+# logo must sit beside the author/brand line, never over the price scale, with
+# at least two physical centimetres of clear space from that axis.
+SPOT_PRICE_AXIS_RIGHT = 0.955
+SPOT_HEADER_AXIS_GAP_CM = 2.0
+SPOT_HEADER_LOGO_WIDTH = 0.030
+SPOT_HEADER_TEXT_GAP = 0.008
+
+
+def _spot_header_credit_positions(fig_width_inches: float) -> tuple[float, float]:
+    """Return ``(logo_left, brand_text_right)`` in figure coordinates."""
+    width = max(float(fig_width_inches), 1e-9)
+    axis_gap = (SPOT_HEADER_AXIS_GAP_CM / 2.54) / width
+    logo_right = SPOT_PRICE_AXIS_RIGHT - axis_gap
+    logo_left = logo_right - SPOT_HEADER_LOGO_WIDTH
+    brand_right = logo_left - SPOT_HEADER_TEXT_GAP
+    return float(logo_left), float(brand_right)
+
+
+def _spot_draw_live_time_tag(fig, price_ax, volume_ax, n: int, text: str):
+    """Attach Tehran live time to the bottom time axis under the newest bar."""
+    axis = volume_ax if volume_ax is not None else price_ax
+    y_axis = -0.34 if volume_ax is not None else -0.13
+    return axis.text(
+        max(0, int(n) - 1), y_axis, str(text),
+        transform=axis.get_xaxis_transform(),
+        color='#FFFFFF', fontsize=8.5, fontweight='bold',
+        ha='right', va='top', clip_on=False,
+        bbox=dict(boxstyle='round,pad=0.2', facecolor='#1F2328',
+                  edgecolor='#1F2328', alpha=0.95),
+        zorder=20,
+    )
+
 
 def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float, float, float, float]:
     """CryptoCove rectangle: ten candle columns, no internal primitives."""
     start = float(max(0, int(n) - 1))
     end = start + 10.0
     return start, end, float(entry), float(target)
+
+
+def _spot_render_start(frame: pd.DataFrame, pattern: dict,
+                       minimum_bars: int = 125,
+                       context_fraction: float = 0.10) -> int:
+    """Geometry-owned display start with a density floor and no fixed cap.
+
+    Every defining anchor stays visible.  Left context is ten percent of the
+    remaining tape (at least fourteen bars), which gives macro structures room
+    without forcing a local 150-bar winner to render its entire search tape.
+    ``minimum_bars`` is a *floor* on visible density, never a maximum.
+    """
+    try:
+        n = int(len(frame))
+        if n <= 0:
+            return 0
+        floor = max(1, min(n, int(minimum_bars or 125)))
+        times = (pd.to_datetime(frame["timestamp"], utc=True)
+                 if "timestamp" in frame.columns else None)
+        anchors = []
+        try:
+            _pattern_x0 = int((pattern or {}).get("x0"))
+            if 0 <= _pattern_x0 < n:
+                anchors.append(_pattern_x0)
+        except (TypeError, ValueError):
+            pass
+        for line in list((pattern or {}).get("lines") or []):
+            # Keep every real evidence contact visible.  ``points`` are only
+            # the immutable defining pair; a valid third/fourth contact can be
+            # earlier and must not disappear merely because a later exact pair
+            # defines the same equation.
+            try:
+                _line_x0 = int(line.get("x0"))
+                if 0 <= _line_x0 < n:
+                    anchors.append(_line_x0)
+            except (TypeError, ValueError):
+                pass
+            for raw_idx in (line.get("touch_indices") or []):
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < n:
+                    anchors.append(idx)
+            for point in (line.get("points") or []):
+                if not isinstance(point, dict):
+                    continue
+                mapped = None
+                raw_ts = point.get("timestamp") or point.get("ts")
+                if raw_ts is not None and times is not None:
+                    want = pd.Timestamp(raw_ts)
+                    want = (want.tz_localize("UTC") if want.tzinfo is None
+                            else want.tz_convert("UTC"))
+                    hits = times[times == want]
+                    if len(hits):
+                        mapped = int(hits.index[0])
+                if mapped is None and point.get("index") is not None:
+                    idx = int(point["index"])
+                    if 0 <= idx < n:
+                        mapped = idx
+                if mapped is not None:
+                    anchors.append(mapped)
+        if not anchors:
+            return max(0, n - floor)
+        earliest = min(anchors)
+        context = max(14, int(math.ceil(
+            max(0.0, float(context_fraction)) * (n - earliest))))
+        geometry_start = max(0, earliest - context)
+        return min(geometry_start, max(0, n - floor))
+    except Exception:
+        return max(0, len(frame) - min(len(frame), 125))
+
+
+def _spot_minimum_visible_bars(tf: str) -> int:
+    """Display density floor by the user's four Spot horizons.
+
+    Daily is deliberately local enough to show an early-October structure near
+    live; 3d/1w still expand automatically to every macro evidence contact.
+    The values are floors, never caps.
+    """
+    return {"4h": 125, "1d": 75, "3d": 125, "1w": 100}.get(
+        str(tf or "").lower(), 125)
+
+
+def _spot_context_fraction(tf: str) -> float:
+    """Pre-pattern context without drowning the 3-day reference in old bars."""
+    return 0.03 if str(tf or "").lower() == "3d" else 0.10
 
 
 def _map_pattern_title(pat_type: str, pat_name_fa: str = "") -> str:
@@ -267,50 +387,31 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     pat_type_str = primary_pat.get('type') or raw_pat_type or 'SPOTBREAK'
     pat_title = _map_pattern_title(pat_type_str, pat_name_fa)
 
-    # 2. Determine frame start based on pattern anchor points (Live Market Focus)
-    all_points = []
-    if primary_pat and 'lines' in primary_pat:
-        for l in primary_pat['lines']:
-            all_points.extend(l.get('points', []))
-
+    # 2. Validate immutable geometry on the complete tape, then choose display
+    # density.  Cropping may never repair, refit or authorize a command.
     df_clean = df.copy().reset_index(drop=True)
     df_clean['ts_dt'] = pd.to_datetime(df_clean['timestamp'])
-
-    start_idx = 0
-    if all_points:
-        # 10-11 (G6): only IN-FRAME pivots anchor the zoom — a stale pivot
-        # (e.g. a snapshot-locked ts the frame has moved past) must not
-        # stretch the window; the zoom follows the visible pattern.
+    _geometry_contract = str((primary_pat or {}).get("spot_geometry_contract") or "")
+    _strict_public = _geometry_contract in {
+        "ELEVEN_3_PLUS_2_WICK_V1", "SINGLE_3_TOUCH_WICK_V1",
+    }
+    if _strict_public:
         try:
-            _t0s = pd.to_datetime(df_clean['ts_dt'].iloc[0])
-            _t1s = pd.to_datetime(df_clean['ts_dt'].iloc[-1])
-            _bar73 = abs((_t1s - _t0s).total_seconds()) / max(1, len(df_clean) - 1)
-            earliest_pts = _spot_earliest_inframe(all_points, _t0s, _t1s, _bar73)
+            from analysis.spot_adapter import validate_spot_public_geometry
+            _verdict = validate_spot_public_geometry(primary_pat, df_clean)
         except Exception:
-            earliest_pts = None
-        if earliest_pts is not None:
-            matches = df_clean.index[df_clean['ts_dt'] <= earliest_pts]
-            if len(matches) > 0:
-                first_pt_idx = matches[-1]
-                # Prepend 10-15 bars for context around pattern origin
-                start_idx = max(0, first_pt_idx - 14)
+            _verdict = None
+        if _verdict is None or not _verdict.allowed:
+            _reason = str(getattr(_verdict, "reason", "") or
+                          "SPOT_RENDER_GEOMETRY_REVALIDATION_FAILED")
+            print(f"VIVA_TRACE spot_render_geometry: {_reason}")
+            return b""
 
-    # Adaptive CryptoCove framing: preserve the detector's selected 150–420
-    # window (plus fourteen context bars).  The old hard 200-bar clamp cut the
-    # first major pivots off 1d/3d/1w structures and left lines entering from
-    # mid-air.
     n_total = len(df_clean)
-    try:
-        _analysis_window = int((primary_pat or {}).get("spot_analysis_window")
-                               or md.get("spot_analysis_window") or 350)
-    except Exception:
-        _analysis_window = 350
-    _analysis_window = max(150, min(420, _analysis_window))
-    if (n_total - start_idx) < 75:
-        start_idx = max(0, n_total - min(n_total, 150))
-    elif (n_total - start_idx) > _analysis_window + 14:
-        start_idx = max(0, n_total - (_analysis_window + 14))
-
+    start_idx = _spot_render_start(
+        df_clean, primary_pat or {},
+        minimum_bars=_spot_minimum_visible_bars(tf),
+        context_fraction=_spot_context_fraction(tf))
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
     if n < 20:
@@ -416,9 +517,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             # Pivot-selection circles are intentionally absent on SPOT.
             drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
 
-    # No detector-owned line means no pattern line.  The renderer records a
-    # stable diagnostic instead of creating an adaptive substitute.
-    if not drawn_lines:
+    # No detector-owned line means no pattern line.  A strict two-edge command
+    # is indivisible: never publish a half-channel/triangle under its full name.
+    _expected_lines = len((primary_pat or {}).get("lines") or [])
+    if (not drawn_lines
+            or (_strict_public and len(drawn_lines) != _expected_lines)):
         try:
             from analysis.decision_trace import trace_gate as _trace_gate
             _trace_gate(
@@ -570,13 +673,12 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             bbox=dict(boxstyle='square,pad=0.25', facecolor='#1F2328', edgecolor='#D5D0C5', lw=0.9),
             zorder=9)
 
-    # 9. Tehran Live Clock & Time Axis
+    # 9. Tehran Live Clock — a tag on the bottom TIME AXIS under the newest
+    # candle.  It must never be painted at x=0 inside the price panel.
     try:
         tehran_now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%d %b %Y • %H:%M")
-        ax.text(0, y_min * 1.012, f'LIVE: {tehran_now} (Tehran)',
-                color='#FFFFFF', fontsize=8.5, fontweight='bold', ha='left', va='bottom',
-                bbox=dict(boxstyle='round,pad=0.2', facecolor='#1F2328', edgecolor='#1F2328', alpha=0.95),
-                zorder=9)
+        _spot_draw_live_time_tag(
+            fig, ax, _vx, n, f'LIVE: {tehran_now} (Tehran)')
     except Exception:
         pass
 
@@ -593,26 +695,24 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
     _brand_y = 0.949
-    # Keep spot and setup canvases consistent: translate the complete logo +
-    # brand/name group a physical 2 cm left, without resizing either element.
-    _brand_shift_cm = 2.0
-    _brand_shift_x = (_brand_shift_cm / 2.54) / float(fig.get_figwidth())
+    _logo_left, _brand_right = _spot_header_credit_positions(fig.get_figwidth())
     if os.path.isfile(logo_path):
         try:
-            _lg_ax = fig.add_axes([0.958 - _brand_shift_x, 0.916, 0.030, 0.040], zorder=10)
+            _lg_ax = fig.add_axes(
+                [_logo_left, 0.916, SPOT_HEADER_LOGO_WIDTH, 0.040], zorder=10)
             _lg_ax.imshow(mpimg.imread(logo_path), alpha=1.0,
                           interpolation='lanczos', resample=True)
             _lg_ax.axis('off')
             _lg_ax.patch.set_alpha(0)
-            fig.text(0.940 - _brand_shift_x, _brand_y, BRAND,
+            fig.text(_brand_right, _brand_y, BRAND,
                      fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
         except Exception:
-            fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
+            fig.text(_brand_right, _brand_y, BRAND,
                      fontsize=11.0, fontweight='bold',
                      color='#1F2328', ha='right', va='center')
     else:
-        fig.text(0.955 - _brand_shift_x, _brand_y, BRAND,
+        fig.text(_brand_right, _brand_y, BRAND,
                  fontsize=11.0, fontweight='bold',
                  color='#1F2328', ha='right', va='center')
 
@@ -639,6 +739,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
     step = max(15, n // 6)
     pos_list = list(range(5, n, step))
+    # Reserve the rightmost part of the time axis for the LIVE Tehran tag.  Its
+    # width is fixed in pixels, so the equivalent bar span scales with the
+    # current frame; no date label may sit behind that tag.
+    _live_tag_left = float(n - 1) - 0.18 * float(n + future)
+    pos_list = [p for p in pos_list if float(p) < _live_tag_left]
     labels = [pd.to_datetime(timestamps[p]).strftime('%b %d') for p in pos_list]
     ax.set_xticks(pos_list)
     if _vx is not None:

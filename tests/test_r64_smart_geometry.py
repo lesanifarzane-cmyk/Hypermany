@@ -154,14 +154,15 @@ def test_candle_counts_single_source():
     assert candle_count("1D") == 300 and fetch_limits(["4h"]) == {"4h": 340}
 
 
-def test_spot_scan_window_is_the_chart_window():
+def test_spot_history_budget_is_independent_from_chart_crop():
     src = open(os.path.join(ROOT, "analysis", "spot_engine.py"), encoding="utf-8").read()
-    assert src.count("d = d.tail(_spot_count(tf)).reset_index(drop=True)") == 2
+    assert "def _spot_analysis_frame" in src
+    assert "d = _spot_analysis_frame" in src
     from analysis.spot_engine import _spot_count
-    # Spot alone now carries the adaptive 350+ quality window; the shared
-    # futures candle-count table above remains unchanged.
-    assert _spot_count("4h") == 420 and _spot_count("1d") == 420
-    assert _spot_count("3d") == 420 and _spot_count("1w") == 360
+    # Spot alone carries deeper macro history; shared futures candle counts and
+    # the later geometry-owned render crop remain independent.
+    assert _spot_count("4h") == 420 and _spot_count("1d") == 800
+    assert _spot_count("3d") == 420 and _spot_count("1w") == 420
 
 
 def test_bundle_1h_2h_ride_direct_1h_tape(monkeypatch):

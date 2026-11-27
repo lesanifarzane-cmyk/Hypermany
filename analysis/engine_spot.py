@@ -20,9 +20,40 @@ SPOT_TFS = ["4h", "1d", "3d", "1w"]
 
 # Adaptive analysis depths.  The detector compares current structure at
 # multiple scales instead of forcing every market into one short window.  A
-# frame shorter than 150 bars is unknown and therefore fails closed; when the
-# venue/history store has it, 420 bars supplies the required >350 view.
-SPOT_ANALYSIS_WINDOWS = (150, 210, 280, 350, 420)
+# frame shorter than 150 bars is unknown and therefore fails closed.  Deep
+# daily/macro histories add 560/700/800-bar views.  Eight hundred daily bars
+# retain the requested October-2024 context at the frozen November-2026 edge;
+# rendering remains independent of search depth.
+SPOT_ANALYSIS_WINDOWS = (150, 210, 280, 350, 420, 560, 700, 800)
+
+# A public Spot rail is defined by standard wick tips at radius two.  Radius
+# three erased the clean INJ weekly/live high and made the detector structurally
+# unable to recover the supplied reference.  The 0.60-ATR local / 0.80-ATR
+# aggregated-macro contact bands only count independent standard pivots around
+# an immutable exact-pair equation; defining anchors remain zero-tolerance.
+SPOT_PIVOT_RADIUS = 2
+SPOT_TOUCH_TOLERANCE_ATR = 0.60
+SPOT_MACRO_TOUCH_TOLERANCE_ATR = 0.80
+SPOT_SIDE_CANDIDATE_LIMIT = 10
+
+
+def spot_touch_tolerance_atr(tf: str) -> float:
+    """Aggregation-aware contact band; defining wick anchors remain exact."""
+    return (SPOT_MACRO_TOUCH_TOLERANCE_ATR
+            if str(tf or "").lower() in {"3d", "1w"}
+            else SPOT_TOUCH_TOLERANCE_ATR)
+
+# Selection is live-edge first, then structure.  Distance is bucketed rather
+# than minimized candle-by-candle so a tiny late stub cannot beat a broader
+# 3+2 rail for being a few tenths of ATR nearer.  On 4h/1d, an enormous stale
+# opposite edge is also placed in a lower compactness band; 3d/1w intentionally
+# retain their wide macro envelopes.
+SPOT_ACTIVE_EDGE_BAND_ATR = 3.0
+SPOT_COMPACT_WIDTH_BAND_ATR = 8.0
+# Local horizons have a reference-sized evidence span: roughly eighteen days
+# on 4h and seven weeks on daily.  Prefer proximity to that span rather than
+# blindly rewarding the oldest rail; macro 3d/1w continues to reward breadth.
+SPOT_LOCAL_EVIDENCE_TARGET_BARS = {"4h": 110, "1d": 50}
 
 
 def spot_analysis_windows(frame_length: int) -> tuple[int, ...]:
@@ -147,7 +178,95 @@ def _standard_wick_anchor(line, frame: pd.DataFrame) -> bool:
         return False
 
 
-def _spot_pattern_contract(res, frame: pd.DataFrame) -> tuple[bool, str, float]:
+def _spot_standard_pivots(logged, atr: float):
+    """Spot-owned, standard-wick pivot census used by fit and both gates."""
+    return vg.zigzag_pivots(
+        logged, atr, k=SPOT_PIVOT_RADIUS,
+        spikes=vg.spike_mask(logged, atr), confirmed_only=True,
+        standard_wick_tips_only=True)
+
+
+def _public_extension_envelope(
+        line, frame: pd.DataFrame, analysis_window: int = 0,
+        touch_tolerance_atr: float = SPOT_TOUCH_TOLERANCE_ATR) -> bool:
+    """Replay exact-wick pivots and breakout-tail semantics on the fit window.
+
+    This is a real recomputation, not a trusted metadata stamp.  The defining
+    line start, adaptive tail and ATR-qualified confirmed pivots are rebuilt
+    from OHLC, so ranking can skip a candidate the independent publication
+    gate would reject without weakening the envelope contract.
+    """
+    try:
+        side = str(getattr(line, "side", "") or "").lower()
+        if side not in {"upper", "lower"}:
+            return False
+        high_side = side == "upper"
+        n = len(frame)
+        window = min(n, max(7, int(analysis_window or n)))
+        offset = n - window
+        view = frame.tail(window).reset_index(drop=True)
+        logged = vg.log_ohlc(view)
+        atr = float(vg.atr_log(logged))
+        pivots = _spot_standard_pivots(logged, atr)
+        same_side = [p for p in pivots
+                     if p.get("kind") == ("H" if high_side else "L")]
+        pivot_indices = {int(p["index"]) + offset for p in same_side}
+        anchors = {int(i) for i, _ in (getattr(line, "anchor_points", ()) or ())}
+        touches = {int(i) for i in (getattr(line, "touches", ()) or ())}
+        if len(anchors) != 2 or not anchors.issubset(pivot_indices):
+            return False
+        if not touches or not touches.issubset(pivot_indices):
+            return False
+        # Recount every declared contact from OHLC.  A touch may be within the
+        # public 0.60-ATR band, but the two defining anchors were already
+        # checked above for exact equality to their standard wick tips.
+        wick_key = "high" if high_side else "low"
+        for idx in touches:
+            local = int(idx) - offset
+            if not 0 <= local < len(view):
+                return False
+            wick_log = float(logged[wick_key][local])
+            line_log = float(line.at(idx))
+            eps = max(1e-12, 1e-10 * max(abs(wick_log), abs(line_log), 1.0))
+            if (abs(wick_log - line_log)
+                    > float(touch_tolerance_atr) * atr + eps):
+                return False
+
+        start = max(offset, int(getattr(line, "first_index", offset) or offset))
+        if start != max(offset, min(touches)):
+            return False
+        tail_cut = n
+        while tail_cut > start + 1:
+            idx = tail_cut - 1
+            local = idx - offset
+            line_log = float(line.at(idx))
+            close_log = float(logged["close"][local])
+            outside = (close_log > line_log + vg.CLOSE_VIOL_ATR * atr
+                       if high_side else
+                       close_log < line_log - vg.CLOSE_VIOL_ATR * atr)
+            if not outside:
+                break
+            tail_cut -= 1
+        for point in same_side:
+            idx = int(point["index"]) + offset
+            if idx < start or idx >= tail_cut:
+                continue
+            pivot_log = float(point["price"])
+            line_log = float(line.at(idx))
+            eps = max(1e-12, 1e-10 * max(abs(pivot_log), abs(line_log), 1.0))
+            if high_side and pivot_log > line_log + eps:
+                return False
+            if not high_side and pivot_log < line_log - eps:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _spot_pattern_contract(
+        res, frame: pd.DataFrame, analysis_window: int = 0,
+        touch_tolerance_atr: float = SPOT_TOUCH_TOLERANCE_ATR
+) -> tuple[bool, str, float]:
     """Detector-side 11-family, 3+2, wick and edge-balance contract."""
     slug = _canonical_spot_slug(res)
     if not slug:
@@ -163,6 +282,11 @@ def _spot_pattern_contract(res, frame: pd.DataFrame) -> tuple[bool, str, float]:
         if not (_standard_wick_anchor(upper, frame)
                 and _standard_wick_anchor(lower, frame)):
             return False, "ANCHOR_NOT_STANDARD_WICK_TIP", 0.0
+        if not (_public_extension_envelope(
+                    upper, frame, analysis_window, touch_tolerance_atr)
+                and _public_extension_envelope(
+                    lower, frame, analysis_window, touch_tolerance_atr)):
+            return False, "EXTENSION_PIVOT_IGNORED", 0.0
         spans = (max(tu) - min(tu), max(tl) - min(tl))
         if min(spans) <= 0 or min(spans) / max(spans) < 0.50:
             return False, "EDGE_EVIDENCE_SPAN_IMBALANCE", 0.0
@@ -171,7 +295,10 @@ def _spot_pattern_contract(res, frame: pd.DataFrame) -> tuple[bool, str, float]:
         total = len(tu) + len(tl)
         balance = min(spans) / max(spans)
         recency = min(max(tu), max(tl)) / max(1, len(frame) - 1)
-        quality = (100.0 * weak + 18.0 * total + 0.35 * min(union, 420)
+        # Deep 560/700-bar candidates must receive credit for their complete
+        # evidence span; retaining the former 420 cap made a short rectangle
+        # outrank the source-faithful INJ/1d macro triangle by 5.5 points.
+        quality = (100.0 * weak + 18.0 * total + 0.35 * union
                    + 35.0 * balance + 25.0 * recency
                    + float(getattr(res, "score", 0.0) or 0.0))
         return True, slug, float(quality)
@@ -185,12 +312,41 @@ def _shape_name(res, frame: Optional[pd.DataFrame] = None) -> str:
     return _canonical_spot_slug(res)
 
 
+def _spot_live_selection_rank(tf: str, *, upper_distance_atr: float,
+                              live_width_atr: float, live_supported: bool,
+                              evidence_union: int,
+                              evidence_quality: float) -> tuple:
+    """Rank a valid geometry by the actionable live edge, then real evidence.
+
+    Spot is LONG-only, so the actionable edge is the upper rail.  Distances are
+    grouped into 3-ATR bands.  Short/mid views then prefer a reference-sized
+    local span and demote an opposite edge more than eight ATR away; this stops
+    an older daily rail from beating the early-October structure merely because
+    it is older.  Macro 3d/1w structures retain their honest wide envelopes and
+    reward breadth.
+    """
+    distance = max(0.0, float(upper_distance_atr))
+    width = max(0.0, float(live_width_atr))
+    proximity_band = int(math.floor(distance / SPOT_ACTIVE_EDGE_BAND_ATR))
+    supported = 1 if bool(live_supported) else 0
+    local_tf = str(tf or "").lower()
+    if local_tf in SPOT_LOCAL_EVIDENCE_TARGET_BARS:
+        width_band = int(math.floor(width / SPOT_COMPACT_WIDTH_BAND_ATR))
+        target_span = int(SPOT_LOCAL_EVIDENCE_TARGET_BARS[local_tf])
+        span_error = abs(int(evidence_union) - target_span)
+        return (-proximity_band, supported, -width_band, -span_error,
+                float(evidence_quality), -distance)
+    return (-proximity_band, supported, float(evidence_quality),
+            int(evidence_union), -distance)
+
+
 def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
     """Best valid member of the eleven-family law across adaptive windows.
 
-    Every fit keeps the exact defining wick pair and the strict same-side pivot
-    envelope.  Invalid 2+2/half/imbalanced geometries never participate in
-    ranking, so a high legacy score cannot force a public shape.
+    Every fit keeps an exact standard-wick defining pair and independently
+    replays the 3+2 envelope.  Selection then asks which actionable upper rail
+    price is interacting with now; full width is not misused as a staleness
+    proxy for legitimate weekly/3-day macro structures.
     """
     if df is None or len(df) < SPOT_ANALYSIS_WINDOWS[0]:
         return None
@@ -198,26 +354,66 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                else spot_analysis_windows(len(df)))
     candidates = []
     seen = set()
+    touch_tolerance = spot_touch_tolerance_atr(tf)
+    try:
+        logged_frame = vg.log_ohlc(df)
+        frame_atr = max(float(vg.atr_log(logged_frame)), 1e-12)
+        live_log = float(logged_frame["close"][-1])
+    except Exception:
+        return None
+    last = len(df) - 1
     for window in windows:
         if int(window) < SPOT_ANALYSIS_WINDOWS[0]:
             continue
         try:
             fitted = vg.fit_patterns(
-                df, lookback=int(window), max_results=18, robust=False,
+                df, lookback=int(window), max_results=100, robust=False,
                 exact_anchors=True, strict_envelope=True,
-                principal_strength_ranking=True)
+                principal_strength_ranking=True,
+                standard_wick_tips_only=True,
+                pivot_radius=SPOT_PIVOT_RADIUS,
+                touch_tolerance_atr=touch_tolerance,
+                side_candidate_limit=SPOT_SIDE_CANDIDATE_LIMIT,
+                start_at_first_touch=True)
         except Exception:
             continue
         for res in fitted:
-            ok, slug_or_reason, quality = _spot_pattern_contract(res, df)
+            ok, slug_or_reason, evidence_quality = _spot_pattern_contract(
+                res, df, analysis_window=int(window),
+                touch_tolerance_atr=touch_tolerance)
             if not ok:
                 continue
             try:
+                tu = sorted({int(x) for x in (res.upper.touches or ())})
+                tl = sorted({int(x) for x in (res.lower.touches or ())})
+                weak_latest = min(max(tu), max(tl))
+                weak_age = max(0, last - weak_latest)
+                active_age = max(0, last - max(tu))
+                upper_log = float(res.upper.at(last))
+                lower_log = float(res.lower.at(last))
+                upper_distance_atr = abs(live_log - upper_log) / frame_atr
+                live_width_atr = max(0.0, upper_log - lower_log) / frame_atr
+                inside = bool(lower_log <= live_log <= upper_log)
+                # A fresh upside break remains eligible; a structure whose
+                # lower premise is already materially broken is demoted.
+                live_supported = bool(
+                    live_log >= lower_log - vg.CLOSE_VIOL_ATR * frame_atr)
+                union = max(max(tu), max(tl)) - min(min(tu), min(tl))
+                rank = _spot_live_selection_rank(
+                    tf, upper_distance_atr=upper_distance_atr,
+                    live_width_atr=live_width_atr,
+                    live_supported=live_supported,
+                    evidence_union=union,
+                    evidence_quality=evidence_quality)
+                # Comparable reporting/cross-TF score.  Internal selection uses
+                # the auditable tuple above, never this lossy scalar.
+                quality = (float(evidence_quality)
+                           - 50.0 * float(upper_distance_atr))
                 identity = (slug_or_reason,
                             tuple(res.upper.anchor_points or ()),
                             tuple(res.lower.anchor_points or ()))
             except Exception:
-                identity = (slug_or_reason, id(res))
+                continue
             if identity in seen:
                 continue
             seen.add(identity)
@@ -226,12 +422,26 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
             res.meta.update({
                 "spot_analysis_window": int(window),
                 "spot_geometry_quality": float(quality),
+                "spot_evidence_quality": float(evidence_quality),
+                "spot_weak_edge_age_bars": int(weak_age),
+                "spot_active_edge_age_bars": int(active_age),
+                "spot_active_edge_distance_atr": float(upper_distance_atr),
+                "spot_live_width_atr": float(live_width_atr),
+                "spot_inside_envelope": bool(inside),
+                "spot_live_supported": bool(live_supported),
+                "spot_evidence_union_bars": int(union),
+                "spot_selection_rank": list(rank),
+                "spot_selection_law": (
+                    "UPPER_LIVE_3ATR_BAND_THEN_SUPPORTED_THEN_"
+                    "REFERENCE_SPAN_LOCAL_OR_EVIDENCE_MACRO_V3"),
                 "spot_touch_law": "3_PLUS_2",
                 "spot_edge_span_ratio_min": 0.50,
                 "spot_standard_wick_anchors": True,
+                "spot_pivot_radius": SPOT_PIVOT_RADIUS,
+                "spot_touch_tolerance_atr": float(touch_tolerance),
                 "spot_strict_extension_envelope": True,
             })
-            candidates.append((float(quality), res))
+            candidates.append((rank, res))
     if not candidates:
         return None
     candidates.sort(key=lambda pair: pair[0], reverse=True)
@@ -252,6 +462,7 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
                else spot_analysis_windows(len(df)))
     best = None
     seen = set()
+    touch_tolerance = spot_touch_tolerance_atr(tf)
     for window in windows:
         if int(window) < SPOT_ANALYSIS_WINDOWS[0]:
             continue
@@ -260,16 +471,17 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
         try:
             logged = vg.log_ohlc(view)
             atr = vg.atr_log(logged)
-            pivots = vg.zigzag_pivots(
-                logged, atr, spikes=vg.spike_mask(logged, atr),
-                confirmed_only=True)
+            pivots = _spot_standard_pivots(logged, atr)
         except Exception:
             continue
         for side in ("upper", "lower"):
             try:
                 lines = vg._side_lines(  # Spot-owned use of the shared fitter
-                    logged, pivots, side, atr, len(view), max_cand=18,
-                    robust=False, exact_anchors=True, strict_envelope=True)
+                    logged, pivots, side, atr, len(view),
+                    max_cand=max(18, SPOT_SIDE_CANDIDATE_LIMIT),
+                    robust=False, exact_anchors=True, strict_envelope=True,
+                    touch_tolerance_atr=touch_tolerance,
+                    start_at_first_touch=True)
             except Exception:
                 lines = []
             for local_line in lines:
@@ -279,7 +491,10 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
                     if len(touches) < 3:
                         continue
                     span = max(touches) - min(touches)
-                    if span < 24 or not _standard_wick_anchor(line, df):
+                    if (span < 24 or not _standard_wick_anchor(line, df)
+                            or not _public_extension_envelope(
+                                line, df, analysis_window=int(window),
+                                touch_tolerance_atr=touch_tolerance)):
                         continue
                     identity = (side, tuple(line.anchor_points or ()))
                     if identity in seen:
@@ -305,6 +520,8 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
                         "geometry_quality": float(quality),
                         "touch_count": len(touches),
                         "standard_wick_anchors": True,
+                        "pivot_radius": SPOT_PIVOT_RADIUS,
+                        "touch_tolerance_atr": float(touch_tolerance),
                         "strict_extension_envelope": True,
                     }
                     if best is None or quality > best[0]:
@@ -358,6 +575,21 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
         "actionable_long": actionable, "alert": alert,
         "analysis_window": int((res.meta or {}).get("spot_analysis_window") or 0),
         "geometry_quality": float((res.meta or {}).get("spot_geometry_quality") or 0.0),
+        "evidence_quality": float((res.meta or {}).get("spot_evidence_quality") or 0.0),
+        "weak_edge_age_bars": int((res.meta or {}).get("spot_weak_edge_age_bars") or 0),
+        "active_edge_age_bars": int((res.meta or {}).get("spot_active_edge_age_bars") or 0),
+        "active_edge_distance_atr": float(
+            (res.meta or {}).get("spot_active_edge_distance_atr") or 0.0),
+        "live_width_atr": float((res.meta or {}).get("spot_live_width_atr") or 0.0),
+        "inside_envelope": bool((res.meta or {}).get("spot_inside_envelope")),
+        "live_supported": bool((res.meta or {}).get("spot_live_supported")),
+        "evidence_union_bars": int(
+            (res.meta or {}).get("spot_evidence_union_bars") or 0),
+        "pivot_radius": int(
+            (res.meta or {}).get("spot_pivot_radius") or SPOT_PIVOT_RADIUS),
+        "touch_tolerance_atr": float(
+            (res.meta or {}).get("spot_touch_tolerance_atr")
+            or spot_touch_tolerance_atr(tf)),
         "roles": res.outlook,
     }
 

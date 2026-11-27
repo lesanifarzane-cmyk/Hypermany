@@ -164,6 +164,9 @@ def test_update_events_only_on_majors():
                           "high": base + 0.1, "low": base - 0.1, "volume": vol})
     frame.loc[frame.index[-1], "close"] = base[-1] + 2.0   # 1.33→ big body vs ATR 0.2
     frame.loc[frame.index[-1], "open"] = base[-1]
+    # Keep the synthetic candle exchange-valid; all-four-price sanitation now
+    # correctly drops a close above its declared high.
+    frame.loc[frame.index[-1], "high"] = base[-1] + 2.1
     evs = scan_spot_update_events("TESTUSDT", {"4h": frame})
     kinds = {e["kind"] for e in evs}
     assert "vol" in kinds and "disp" in kinds

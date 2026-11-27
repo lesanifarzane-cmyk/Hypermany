@@ -62,15 +62,24 @@ def test_setups_show_the_full_brand_line_top_right():
     assert "VAHID LESANI — VIVA SIGNALS PRO" in MSG
 
 
-def test_complete_author_credit_group_moves_two_physical_cm_left_everywhere():
-    # 2026-10-27: translate logo + adjacent name/brand as one group; sizes and
-    # their internal gap are deliberately untouched on setup and spot canvases.
+def test_complete_author_credit_group_keeps_two_cm_clear_of_price_axis():
+    # Setup retains its established group shift. Spot is measured from the
+    # actual 0.955 price-axis boundary: logo right edge must remain at least two
+    # physical centimetres away, with the author/brand text directly beside it.
     assert "_credit_shift_cm = 2.0" in MSG
     assert "_right36 = 0.9955 - _credit_shift_x" in MSG
-    assert "_brand_shift_cm = 2.0" in SPOT
-    assert "0.958 - _brand_shift_x" in SPOT       # logo
-    assert "0.940 - _brand_shift_x" in SPOT       # adjacent text
-    assert "0.030, 0.040" in SPOT                 # logo dimensions unchanged
+    from analysis.spot_pattern_engine import (
+        SPOT_HEADER_AXIS_GAP_CM,
+        SPOT_HEADER_LOGO_WIDTH,
+        SPOT_PRICE_AXIS_RIGHT,
+        _spot_header_credit_positions,
+    )
+    logo_left, brand_right = _spot_header_credit_positions(16.0)
+    actual_gap = SPOT_PRICE_AXIS_RIGHT - (logo_left + SPOT_HEADER_LOGO_WIDTH)
+    required_gap = (SPOT_HEADER_AXIS_GAP_CM / 2.54) / 16.0
+    assert actual_gap >= required_gap - 1e-12
+    assert brand_right < logo_left
+    assert "0.030, 0.040" not in SPOT  # dimensions now use the named width constant
 
 
 def test_setups_dropped_the_bottom_right_footer_logo():

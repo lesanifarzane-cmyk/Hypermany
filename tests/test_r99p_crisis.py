@@ -199,11 +199,12 @@ def test_r99q_spot_major_pivot_window():
     """Spot compares adaptive major-pivot windows from 150 through >350 while
     leaving the shared/futures geometry liveness law intact."""
     from analysis import engine_spot as es
-    assert es.SPOT_ANALYSIS_WINDOWS == (150, 210, 280, 350, 420)
+    assert es.SPOT_ANALYSIS_WINDOWS == (
+        150, 210, 280, 350, 420, 560, 700, 800)
     assert set(es.SPOT_LOOKBACK) == {"4h", "1d", "3d", "1w"}
-    assert set(es.SPOT_LOOKBACK.values()) == {420}
+    assert set(es.SPOT_LOOKBACK.values()) == {800}
     assert es.spot_analysis_windows(145) == ()
-    assert es.spot_analysis_windows(500)[-1] == 420
+    assert es.spot_analysis_windows(500)[-1] == 500
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _vg = open(os.path.join(_root, "analysis", "viva_geometry.py"),
                encoding="utf-8").read()

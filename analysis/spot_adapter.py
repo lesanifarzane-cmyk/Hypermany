@@ -150,14 +150,9 @@ def _confirmed_pivot_indices(values, *, high_side: bool, k: int = 3):
     return out
 
 
-def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
-                           touches: tuple[int, ...]) -> bool:
-    """Reject a line that cuts a later confirmed same-side pivot.
-
-    A currently sustained breakout tail is lifecycle evidence and is excluded;
-    historical crossings are not.  This mirrors the detector's strict envelope
-    and independently protects persisted/legacy commands at publication time.
-    """
+def _legacy_extension_envelope_ok(line: dict, frame: pd.DataFrame,
+                                  touches: tuple[int, ...]) -> bool:
+    """Conservative audit for old commands that declare no fit window."""
     try:
         side = str(line.get("side") or "").upper()
         high_side = side == "HIGH"
@@ -166,11 +161,11 @@ def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
         start = min(touches)
         tail_cut = len(frame)
         while tail_cut > start + 1:
-            i = tail_cut - 1
-            level = _line_price(line, i)
+            idx = tail_cut - 1
+            level = _line_price(line, idx)
             if level is None:
                 return False
-            outside = closes[i] > level if high_side else closes[i] < level
+            outside = closes[idx] > level if high_side else closes[idx] < level
             if not outside:
                 break
             tail_cut -= 1
@@ -184,6 +179,99 @@ def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
             if high_side and values[idx] > level + eps:
                 return False
             if not high_side and values[idx] < level - eps:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
+                           touches: tuple[int, ...],
+                           analysis_window: int = 0,
+                           touch_tolerance_atr: float = 0.60) -> bool:
+    """Independently replay the declared exact-wick fit window.
+
+    The adapter does not trust ``strict_extension_envelope`` or any other stamp.
+    It rebuilds ATR-qualified confirmed pivots from OHLC, verifies every claimed
+    touch/defining anchor belongs to that set, then applies the same sustained
+    breakout-tail semantics before checking the line envelope.
+    """
+    try:
+        from analysis import viva_geometry as vg
+        from analysis import engine_spot as spot_engine
+
+        side = str(line.get("side") or "").upper()
+        if side not in {"HIGH", "LOW"}:
+            return False
+        high_side = side == "HIGH"
+        n = len(frame)
+        window = min(n, max(7, int(analysis_window or n)))
+        offset = n - window
+        view = frame.tail(window).reset_index(drop=True)
+        logged = vg.log_ohlc(view)
+        atr = float(vg.atr_log(logged))
+        pivots = vg.zigzag_pivots(
+            logged, atr, k=spot_engine.SPOT_PIVOT_RADIUS,
+            spikes=vg.spike_mask(logged, atr), confirmed_only=True,
+            standard_wick_tips_only=True)
+        same_side = [p for p in pivots
+                     if p.get("kind") == ("H" if high_side else "L")]
+        pivot_indices = {int(p["index"]) + offset for p in same_side}
+        anchors = {
+            int(point.get("index")) for point in (line.get("points") or [])
+            if isinstance(point, dict) and point.get("index") is not None
+        }
+        claimed = {int(i) for i in touches}
+        if len(anchors) != 2 or not anchors.issubset(pivot_indices):
+            return False
+        if not claimed or not claimed.issubset(pivot_indices):
+            return False
+        wick_key = "high" if high_side else "low"
+        for idx in claimed:
+            local = int(idx) - offset
+            if not 0 <= local < len(view):
+                return False
+            wick_log = float(logged[wick_key][local])
+            level = _line_price(line, idx)
+            if level is None or level <= 0:
+                return False
+            line_log = math.log(level)
+            eps = max(1e-12, 1e-10 * max(abs(wick_log), abs(line_log), 1.0))
+            if (abs(wick_log - line_log)
+                    > float(touch_tolerance_atr) * atr + eps):
+                return False
+
+        start = max(offset, int(line.get("x0") or offset))
+        if start != max(offset, min(claimed)):
+            return False
+        tail_cut = n
+        while tail_cut > start + 1:
+            idx = tail_cut - 1
+            local = idx - offset
+            level = _line_price(line, idx)
+            if level is None or level <= 0:
+                return False
+            line_log = math.log(level)
+            close_log = float(logged["close"][local])
+            outside = (close_log > line_log + vg.CLOSE_VIOL_ATR * atr
+                       if high_side else
+                       close_log < line_log - vg.CLOSE_VIOL_ATR * atr)
+            if not outside:
+                break
+            tail_cut -= 1
+        for point in same_side:
+            idx = int(point["index"]) + offset
+            if idx < start or idx >= tail_cut:
+                continue
+            level = _line_price(line, idx)
+            if level is None or level <= 0:
+                return False
+            pivot_log = float(point["price"])
+            line_log = math.log(level)
+            eps = max(1e-12, 1e-10 * max(abs(pivot_log), abs(line_log), 1.0))
+            if high_side and pivot_log > line_log + eps:
+                return False
+            if not high_side and pivot_log < line_log - eps:
                 return False
         return True
     except Exception:
@@ -243,9 +331,32 @@ def validate_spot_public_geometry(pattern: dict,
         if slug == "STATIC_HORIZONTAL" and abs(slope) > 1e-6:
             return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
 
+    try:
+        analysis_window = int(pattern.get("spot_analysis_window") or 0)
+    except (TypeError, ValueError):
+        analysis_window = 0
+    try:
+        from analysis import engine_spot as spot_engine
+        pattern_tf = str(pattern.get("pattern_tf") or "").lower()
+        touch_tolerance = float(
+            spot_engine.spot_touch_tolerance_atr(pattern_tf))
+        declared_tolerance = pattern.get("spot_touch_tolerance_atr")
+        if (declared_tolerance is not None
+                and not math.isclose(float(declared_tolerance), touch_tolerance,
+                                     rel_tol=0.0, abs_tol=1e-12)):
+            return _deny("SPOT_TOUCH_TOLERANCE_MISMATCH")
+    except Exception:
+        return _deny("SPOT_TOUCH_TOLERANCE_UNKNOWN")
     for line, item in zip(lines, evidence):
-        if not _extension_envelope_ok(
-                line, frame, tuple(item.get("touches") or ())):
+        touches = tuple(item.get("touches") or ())
+        envelope_ok = (
+            _extension_envelope_ok(
+                line, frame, touches, analysis_window=analysis_window,
+                touch_tolerance_atr=touch_tolerance)
+            if analysis_window > 0 else
+            _legacy_extension_envelope_ok(line, frame, touches)
+        )
+        if not envelope_ok:
             return _deny("EXTENSION_PIVOT_IGNORED")
     return _allow(slug=slug, kind="PATTERN" if is_family else "SINGLE_LINE")
 
@@ -350,6 +461,20 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
         "touches": int(upper["touch_count"]) + int(lower["touch_count"]),
         "spot_analysis_window": int(analysis.get("analysis_window") or 0),
         "spot_geometry_quality": float(analysis.get("geometry_quality") or 0.0),
+        "spot_evidence_quality": float(analysis.get("evidence_quality") or 0.0),
+        "spot_weak_edge_age_bars": int(analysis.get("weak_edge_age_bars") or 0),
+        "spot_active_edge_age_bars": int(
+            analysis.get("active_edge_age_bars") or 0),
+        "spot_active_edge_distance_atr": float(
+            analysis.get("active_edge_distance_atr") or 0.0),
+        "spot_live_width_atr": float(analysis.get("live_width_atr") or 0.0),
+        "spot_inside_envelope": bool(analysis.get("inside_envelope")),
+        "spot_live_supported": bool(analysis.get("live_supported")),
+        "spot_evidence_union_bars": int(
+            analysis.get("evidence_union_bars") or 0),
+        "spot_pivot_radius": int(analysis.get("pivot_radius") or 2),
+        "spot_touch_tolerance_atr": float(
+            analysis.get("touch_tolerance_atr") or 0.60),
     }
     target = analysis.get("target")
     try:
@@ -389,6 +514,9 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
         "touches": int(line.get("touch_count") or 0),
         "spot_analysis_window": int(analysis.get("analysis_window") or 0),
         "spot_geometry_quality": float(analysis.get("geometry_quality") or 0.0),
+        "spot_pivot_radius": int(analysis.get("pivot_radius") or 2),
+        "spot_touch_tolerance_atr": float(
+            analysis.get("touch_tolerance_atr") or 0.60),
         "spot_geometry_contract": "SINGLE_3_TOUCH_WICK_V1",
     }
     verdict = validate_spot_public_geometry(command, frame)

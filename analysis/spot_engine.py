@@ -28,6 +28,7 @@ from typing import Dict, List, Optional
 import os
 import hashlib
 import json
+import math
 import pandas as pd
 
 # Spot-only quality contract: synthetic 8h/12h trigger views are retired.
@@ -255,10 +256,10 @@ def spot_fetch_limits() -> dict:
     """Spot-only deep history budget; futures candle depths stay untouched."""
     from analysis.candle_counts import fetch_limits
     limits = fetch_limits(SPOT_TRIGGERS)
-    # 4h/1d can carry the full adaptive maximum directly.  3d keeps it through
-    # the durable daily history; 1w uses 360 complete weeks (>350) to avoid an
-    # unnecessary 3,000-row daily tail for every symbol.
-    limits.update({"4h": 460, "1d": 460, "3d": 420, "1w": 360})
+    # Eight hundred daily bars preserve the requested October-2024 context at
+    # the frozen November-2026 edge.  Derived 3d/1w frames ride the one-time
+    # durable daily store, so this does not paginate on every scan.
+    limits.update({"4h": 420, "1d": 800, "3d": 420, "1w": 420})
     return limits
 
 
@@ -511,25 +512,55 @@ def confirm_frame_break(d: pd.DataFrame, cf: Optional[pd.DataFrame], pat: dict,
 
 
 def _spot_count(tf: str) -> int:
-    """Spot-only adaptive detector depth; global/futures counts stay unchanged."""
-    return {"4h": 420, "1d": 420, "3d": 420, "1w": 360}.get(
+    """Maximum sane history supplied to the adaptive Spot detector.
+
+    Daily structures need 800 bars to preserve October-2024 context at the
+    frozen November-2026 edge.  Intraday, 3-day and weekly paths stay capped at
+    420; the renderer crops from winning geometry rather than this ceiling.
+    """
+    return {"4h": 420, "1d": 800, "3d": 420, "1w": 420}.get(
         str(tf or "").lower(), 420)
 
 
+def _spot_analysis_frame(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    """Keep every available sane candle up to the Spot history budget.
+
+    ``engine_spot`` compares adaptive tails and returns the window chosen by
+    pivot geometry.  This function only enforces a memory/venue ceiling; it
+    does not impose a detector lookback or a render crop.
+    """
+    d = _sane_ohlcv(df.reset_index(drop=True))
+    cap = max(_spot_count(tf), 1)
+    return d.tail(cap).reset_index(drop=True) if len(d) > cap else d.reset_index(drop=True)
+
+
 def _sane_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
-    """r57 (the WLD 3d blank chart): corrupt near-zero placeholder candles
-    (OHLC ≈ 1e-9 with real volume) pass every >0 filter, draw invisible
-    zero-height candles and crush the price axis. Rows beyond a median band
-    are dead data — dropped before ANY scan or render touches them."""
+    """Drop corrupt Spot candles before detection *and* rendering.
+
+    Checking only ``close`` let a real incident through: an otherwise normal
+    INJ candle carried ``low=0.1`` and collapsed the logarithmic chart axis.
+    All four prices must therefore be finite, positive and inside the same
+    conservative median band.  Ordinary exchange rounding is retained with a
+    0.1% OHLC-order tolerance; values are never clipped or rewritten.
+    """
     try:
         d = df.copy()
-        med = float(pd.Series(d["close"]).astype(float).median() or 0.0)
-        if med > 0:
-            d = d[(d["close"].astype(float) > 0.02 * med)
-                  & (d["close"].astype(float) < 50.0 * med)]
-        return d if len(d) else df
+        cols = ("open", "high", "low", "close")
+        px = d.loc[:, cols].apply(pd.to_numeric, errors="coerce")
+        med = float(px["close"].median() or 0.0)
+        if not math.isfinite(med) or med <= 0:
+            return d.iloc[0:0].copy()
+        finite = px.apply(lambda col: col.map(math.isfinite)).all(axis=1)
+        band = ((px > 0.02 * med) & (px < 50.0 * med)).all(axis=1)
+        # Some venues round OHLC fields independently.  A one-tick mismatch is
+        # harmless; a placeholder tail many orders away is not.
+        tol = 0.001
+        high_ok = px["high"] * (1.0 + tol) >= px[["open", "close", "low"]].max(axis=1)
+        low_ok = px["low"] * (1.0 - tol) <= px[["open", "close", "high"]].min(axis=1)
+        good = finite & band & high_ok & low_ok
+        return d.loc[good].copy()
     except Exception:
-        return df
+        return df.iloc[0:0].copy()
 
 
 def _mtf_bias_fa(frames: Dict[str, pd.DataFrame]) -> List[str]:
@@ -620,10 +651,7 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
         if df is None or len(df) < 45:
             continue
         try:
-            d = _sane_ohlcv(df.reset_index(drop=True))
-            # R64 CANDLE-COUNT LAW: detect on EXACTLY the candles the chart
-            # shows (1d used to scan ~1,480 bars under a 210-bar picture).
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)
+            d = _spot_analysis_frame(df, tf)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -938,8 +966,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     sub_df = frames.get(sub_tf)
     if pat_df is None or sub_df is None or len(pat_df) < 45 or len(sub_df) < 25:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(
-        _spot_count(want_tf)).reset_index(drop=True)
+    d = _spot_analysis_frame(pat_df, want_tf)
     atr = _atr(d)
     if atr <= 0 or len(d) < 45:
         return out
@@ -1074,7 +1101,7 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         from analysis.confirm_r62 import valid_break_candle, frame_minutes
     except Exception:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(_spot_count(want_tf)).reset_index(drop=True)
+    d = _spot_analysis_frame(pat_df, want_tf)
     atr = _atr(d)
     if atr <= 0 or len(d) < 45:
         return out
@@ -1381,7 +1408,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
         if not _confirm_fresh(cf):
             continue
         try:
-            d = _sane_ohlcv(d.reset_index(drop=True)).tail(_spot_count(tf)).reset_index(drop=True)
+            d = _spot_analysis_frame(d, tf)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -1642,8 +1669,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
         if df is None or len(df) < 45:
             continue
         try:
-            d = _sane_ohlcv(df.reset_index(drop=True))
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)   # R64: chart ≡ scan window
+            d = _spot_analysis_frame(df, tf)
             atr = _atr(d)
             if atr <= 0 or not _fresh(d, tf):
                 continue

@@ -138,14 +138,14 @@ def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch)
         with pytest.raises(ValueError, match="TF اسپات نامعتبر"):
             analyze_spot(frame, tf)
 
-    # The remaining legal 1d fixture still reaches a canonical detector result,
-    # but its old extensions cut independently confirmed same-side pivots. The
-    # public adapter must reject it rather than repair/refit either edge.
+    # The remaining legal 1d fixture reaches the canonical live-edge winner.
+    # The publication gate must independently replay its declared adaptive
+    # window and accept the same exact-wick envelope without trusting a stamp.
     frame = pd.read_csv(
         _FIXTURES / "spot" / "spot_SHIBUSDT_1d_production_frame.csv",
         parse_dates=["timestamp"])
     raw = analyze_spot(frame, "1d")
-    assert raw is not None and raw["name_slug"] == "TRIANGLE_ASCENDING"
+    assert raw is not None and raw["name_slug"] == "CHANNEL_DESCENDING"
 
     real_validate = spot_adapter.validate_spot_public_geometry
     captured = {}
@@ -168,8 +168,10 @@ def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch)
                 line_y(line, int(point["index"])), rel=1e-9)
 
     verdict = real_validate(captured["command"], frame)
-    assert not verdict.allowed and verdict.reason == "EXTENSION_PIVOT_IGNORED"
-    assert spot_adapter.detect_spot_patterns(frame, "1d") == []
+    assert verdict.allowed and verdict.reason == "OK"
+    published = spot_adapter.detect_spot_patterns(frame, "1d")
+    assert len(published) == 1
+    assert published[0]["law_slug"] == "CHANNEL_DESCENDING"
 
 
 def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_policy():
