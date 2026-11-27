@@ -1375,13 +1375,22 @@ def monitor_confirmed_trades() -> List[Dict]:
         timeframe = monitor_tf_for(trade_tf)
         key = (symbol, timeframe)
         if key not in by_symbol_tf:
-            by_symbol_tf[key] = get_klines(symbol, timeframe, 300, closed_only=True, use_cache=False)
+            # The lifecycle lane consumes CLOSED candles only.  ``use_cache=False``
+            # forced one venue sync per symbol/TF on every three-minute scheduler
+            # tick even though 5m/15m candles had not changed (156 pending trades
+            # produced hundreds of redundant calls per guard window).  The
+            # canonical tape's closed-candle deadline expires at the real candle
+            # boundary, so this still reads the first newly closed bar on the
+            # next scheduler tick while reusing immutable bars between closes.
+            by_symbol_tf[key] = get_klines(
+                symbol, timeframe, 300, closed_only=True, use_cache=True)
         frame = by_symbol_tf[key]
         if (frame is None or frame.empty) and timeframe != trade_tf:
             timeframe = trade_tf
             key = (symbol, timeframe)
             if key not in by_symbol_tf:
-                by_symbol_tf[key] = get_klines(symbol, timeframe, 300, closed_only=True, use_cache=False)
+                by_symbol_tf[key] = get_klines(
+                    symbol, timeframe, 300, closed_only=True, use_cache=True)
             frame = by_symbol_tf[key]
         if frame is None or frame.empty:
             continue
