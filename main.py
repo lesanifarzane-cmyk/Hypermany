@@ -4638,6 +4638,32 @@ def _merge_monitor_stats(total: Dict, part: Dict) -> Dict:
     return total
 
 
+def _publish_runtime_cost_guard(verdict: dict) -> None:
+    """Emit and persist one bounded cost verdict; never break scanning."""
+    try:
+        state = {key: value for key, value in dict(verdict or {}).items()
+                 if key not in {"alert_due", "state_changed"}}
+        if verdict.get("alert_due"):
+            print(
+                "🚨 RUNTIME_COST_GUARD • "
+                f"reason={state.get('reason')} "
+                f"kline_15m={state.get('normalized_kline_calls_15m')} "
+                f"limit={state.get('threshold_kline_calls_15m')} "
+                f"owner={state.get('last_owner_thread') or '-'}"
+            )
+        elif verdict.get("state_changed") and state.get("status") == "ok":
+            print(
+                "✅ RUNTIME_COST_GUARD recovered • "
+                f"kline_15m={state.get('normalized_kline_calls_15m')} "
+                f"limit={state.get('threshold_kline_calls_15m')}"
+            )
+        if verdict.get("sample_complete") or state.get("owner_violations"):
+            from database.bot_kv import set_json
+            set_json("runtime_cost_guard", state)
+    except Exception as exc:
+        print(f"runtime cost guard publish warning: {exc}")
+
+
 def _monitor_candidates_batched() -> Dict[str, int]:
     """Production monitor with a fast public lane and candle-driven holds.
 
@@ -4646,6 +4672,16 @@ def _monitor_candidates_batched() -> Dict[str, int]:
     unchanged rows are expanded only once per newly closed 15m trigger candle.
     Market frames remain shared across every bounded batch in this pass.
     """
+    # Runtime circuit lock: even if a future refactor adds another call site,
+    # a scheduler/retention thread cannot become a second full-book owner. CI
+    # also enforces the single call-site invariant through an AST test.
+    from runtime_cost_guard import (candidate_book_owner_allowed,
+                                    register_candidate_owner_violation)
+    if not candidate_book_owner_allowed():
+        verdict = register_candidate_owner_violation()
+        _publish_runtime_cost_guard(verdict)
+        return {"active": 0, "approaching": 0, "confirmed": 0,
+                "cancelled": 0, "cost_guard_blocked": 1}
     try:
         import inspect
         from database.candidate_store import (get_candidate,
@@ -5656,6 +5692,9 @@ def main() -> None:
                       f"(cache hits={_c['kline_cache_hits']}) • "
                       f"last scan skipped_unchanged={_hb['stats'].get('skipped_unchanged', 0)}"
                       f"/{_hb['stats'].get('symbols', 0)}")
+                from runtime_cost_guard import observe_kline_calls
+                _publish_runtime_cost_guard(
+                    observe_kline_calls(int(_c.get("kline_calls", 0) or 0)))
             except Exception:
                 pass
             print(f"   last discovery={_hb['last_scan']} {_hb['stats']} • "

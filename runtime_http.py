@@ -69,6 +69,11 @@ def health():
     status, payload = _health_core()
     diag: dict = {}
     try:
+        from runtime_cost_guard import snapshot as _cost_guard_snapshot
+        diag["runtime_cost_guard"] = _cost_guard_snapshot()
+    except Exception as exc:
+        diag["runtime_cost_guard"] = {"status": "unknown", "error": str(exc)[:80]}
+    try:
         from database.bot_kv import get_json
 
         heartbeat = get_json("scanner_heartbeat", {}) or {}
