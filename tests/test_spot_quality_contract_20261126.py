@@ -128,6 +128,36 @@ def test_adaptive_windows_reach_beyond_350_without_falling_below_150():
     assert choose(500)[-1] > 350
 
 
+def test_weekly_path_accepts_roughly_two_years_without_weakening_other_tfs():
+    choose = engine_spot.spot_analysis_windows
+    assert engine_spot.spot_min_analysis_bars("1w") == 90
+    assert engine_spot.spot_min_analysis_bars("3d") == 150
+    assert choose(89, "1w") == ()
+    assert choose(122, "1w") == (90, 120, 122)
+    assert choose(122, "1d") == ()
+    assert choose(122) == ()  # one-argument compatibility stays conservative
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "tf"),
+    [
+        ("ourbit_APTUSDT_1w.csv", "1w"),
+        ("ourbit_SANDUSDT_3d.csv", "3d"),
+        ("ourbit_APTUSDT_1d.csv", "1d"),
+    ],
+)
+def test_real_weekly_three_day_and_daily_tapes_reach_public_geometry(
+        relative_path, tf):
+    root = Path(__file__).parents[1]
+    frame = pd.read_csv(root / "experiments" / "ourbit_tapes" / relative_path)
+    command = spot_adapter.detect_spot_principal(frame, tf)
+    assert command is not None, f"{tf} path was silently closed"
+    assert command["pattern_tf"] == tf
+    assert len(command["lines"]) in (1, 2)
+    verdict = spot_adapter.validate_spot_public_geometry(command, frame)
+    assert verdict.allowed, verdict.reason
+
+
 def test_exact_eleven_pattern_vocabulary_and_three_plus_two_is_accepted():
     families = tuple(getattr(spot_adapter, "SPOT_CANONICAL_PATTERN_FAMILIES", ()))
     assert len(families) == 11
@@ -336,11 +366,81 @@ def test_position_card_is_hidden_before_confirmation_and_fallback_does_not_inven
     ]
 
 
-def test_volume_is_integrated_into_main_chart_not_a_detached_axes_panel():
+def test_confirmed_box_height_reaches_the_same_immutable_tp3_as_the_card():
+    from types import SimpleNamespace
+    from analysis.spot_pattern_engine import (
+        _spot_geometry_measured_target,
+        _spot_long_box_ceiling, _spot_short_box_floor)
+
+    geometry = {"lines": [
+        {"side": "HIGH", "slope": 0.0, "intercept": 120.0,
+         "x0": 10, "x1": 90},
+        {"side": "LOW", "slope": 0.0, "intercept": 100.0,
+         "x0": 20, "x1": 90},
+    ]}
+    assert _spot_geometry_measured_target(geometry, 120.0, "LONG") == 140.0
+    assert _spot_geometry_measured_target(geometry, 100.0, "SHORT") == 80.0
+
+    long = SimpleNamespace(
+        status="CONFIRMED", tp1=110.0, tp2=140.0,
+        metadata={"spot_box_top": 106.0,
+                  "target_ladder": {"targets": [112.0, 125.0, 140.0]}},
+    )
+    assert _spot_long_box_ceiling(
+        long.metadata, {"target_price": 130.0}, long, False, 100.0) == 140.0
+
+    # Before confirmation the private ladder cannot leak into the warning;
+    # detector-owned measured geometry still prevents a tiny nearby-pivot box.
+    long.status = "TOUCH"
+    assert _spot_long_box_ceiling(
+        long.metadata, {"target_price": 130.0}, long, False, 100.0) == 130.0
+
+    short = SimpleNamespace(
+        status="CONFIRMED", tp1=91.0, tp2=72.0,
+        metadata={"spot_box_bottom": 94.0,
+                  "target_ladder": {"targets": [91.0, 82.0, 72.0]}},
+    )
+    assert _spot_short_box_floor(
+        short.metadata, {"target_price": 80.0}, short, False, 100.0) == 72.0
+
+
+def test_target_envelope_shows_what_fits_and_never_squashes_candles_below_60pct():
+    from analysis.spot_pattern_engine import _spot_target_view_bound
+
+    lower, clipped = _spot_target_view_bound(90.0, 110.0, 10.0, "SHORT")
+    assert clipped is True
+    padded_low, padded_high = 90.0 * 0.96, 110.0 * 1.05
+    visible_fraction = math.log(padded_high / padded_low) / \
+        math.log(padded_high / lower)
+    assert visible_fraction == pytest.approx(0.60)
+
+    # The real 3-day scale is already broad; its honest red destination fits in
+    # full and must not be hidden by an arbitrary fixed multiplier.
+    lower, clipped = _spot_target_view_bound(0.034, 1.0, 0.009, "SHORT")
+    assert clipped is False
+    assert lower == pytest.approx(0.009 * 0.90)
+
+
+def test_trade_card_fits_beside_volume_and_below_the_price_panel():
+    from analysis import spot_pattern_engine as renderer
+    card_height = (5 * renderer.SPOT_TRADE_CARD_ROW_HEIGHT + 0.022)
+    assert renderer.SPOT_TRADE_CARD_X + renderer.SPOT_TRADE_CARD_WIDTH == \
+        pytest.approx(renderer.SPOT_PRICE_AXIS_RIGHT)
+    assert renderer.SPOT_TRADE_CARD_Y >= renderer.SPOT_VOLUME_PANEL_BOUNDS[1]
+    assert renderer.SPOT_TRADE_CARD_Y + card_height < \
+        renderer.SPOT_PRICE_PANEL_BOTTOM
+
+
+def test_volume_owns_an_independent_lower_panel_aligned_with_price():
     from analysis import spot_pattern_engine as renderer
     source = Path(renderer.__file__).read_text(encoding="utf-8")
-    assert "_vx = fig.add_axes" not in source
-    assert "ax.bar(range(n), _vheight, bottom=_vbase" in source
+    left, bottom, width, height = renderer.SPOT_VOLUME_PANEL_BOUNDS
+    assert left == pytest.approx(0.016)
+    assert left + width == pytest.approx(renderer.SPOT_PRICE_AXIS_RIGHT)
+    assert bottom + height < renderer.SPOT_PRICE_PANEL_BOTTOM
+    assert "_vx = fig.add_axes(SPOT_VOLUME_PANEL_BOUNDS" in source
+    assert "_vx.bar(range(n), np.minimum(_vol, _cap)" in source
+    assert "ax.bar(range(n), _vheight, bottom=_vbase" not in source
 
 
 def test_renderer_rebases_detector_indices_by_absolute_anchor_time_not_window_origin():

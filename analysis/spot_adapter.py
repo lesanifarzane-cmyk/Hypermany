@@ -525,9 +525,9 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
 
 def detect_spot_principal(frame, tf: str) -> Optional[dict]:
     """Eleven patterns first, one real line second, otherwise no geometry."""
-    if frame is None or len(frame) < 150:
-        return None
     from analysis import engine_spot
+    if frame is None or len(frame) < engine_spot.spot_min_analysis_bars(tf):
+        return None
     try:
         analysis = engine_spot.analyze(frame, str(tf or "").lower())
     except Exception as exc:

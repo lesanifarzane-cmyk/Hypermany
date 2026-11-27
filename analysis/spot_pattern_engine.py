@@ -55,6 +55,17 @@ SPOT_HEADER_LOGO_WIDTH = 0.035
 SPOT_HEADER_LOGO_HEIGHT = 0.062
 SPOT_HEADER_TEXT_GAP = 0.008
 
+# The DYDX/ASTER composition keeps price, volume and provenance in three
+# distinct vertical bands.  The lower histogram shares the price panel's x
+# geometry, while its empty future strip is reserved for the position card.
+SPOT_PRICE_PANEL_BOTTOM = 0.205
+SPOT_VOLUME_PANEL_BOUNDS = (0.016, 0.086,
+                            SPOT_PRICE_AXIS_RIGHT - 0.016, 0.096)
+SPOT_TRADE_CARD_WIDTH = 0.086
+SPOT_TRADE_CARD_X = SPOT_PRICE_AXIS_RIGHT - SPOT_TRADE_CARD_WIDTH
+SPOT_TRADE_CARD_Y = 0.086
+SPOT_TRADE_CARD_ROW_HEIGHT = 0.0172
+
 
 @lru_cache(maxsize=1)
 def _spot_logo_image():
@@ -102,6 +113,29 @@ def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float
     return start, end, float(entry), float(target)
 
 
+def _spot_target_view_bound(data_low: float, data_high: float,
+                            target: float, direction: str) -> tuple[float, bool]:
+    """Fit an honest target while preserving >=60% of the log-price canvas.
+
+    A wide historical tape can often show even a far target in full without
+    shrinking its candles; a narrow tape clips only the off-canvas remainder.
+    The former fixed 1.28 multiplier needlessly hid the 3-day red rectangle on
+    already-wide macro charts.
+    """
+    lo = max(float(data_low) * 0.96, 1e-12)
+    hi = max(float(data_high) * 1.05, lo * (1.0 + 1e-9))
+    raw_target = max(float(target), 1e-12)
+    data_span = max(math.log(hi / lo), 1e-9)
+    max_total_span = data_span / 0.60
+    if str(direction or "").upper() in {"DOWN", "SHORT", "BEAR"}:
+        wanted = min(lo, raw_target * 0.90)
+        floor = hi / math.exp(max_total_span)
+        return max(wanted, floor), bool(wanted < floor)
+    wanted = max(hi, raw_target * 1.07)
+    ceiling = lo * math.exp(max_total_span)
+    return min(wanted, ceiling), bool(wanted > ceiling)
+
+
 def _spot_price_label(value: float) -> str:
     v = float(value)
     if v >= 1000:
@@ -115,37 +149,152 @@ def _spot_price_label(value: float) -> str:
     return f"{v:.6f}".rstrip("0").rstrip(".")
 
 
+def _spot_positive_price(value) -> float:
+    try:
+        out = float(value or 0.0)
+        return out if math.isfinite(out) and out > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _spot_confirmed(candidate, confirmed: bool) -> bool:
+    status = str(getattr(candidate, "status", "") or "").upper()
+    return bool(confirmed) or status.split(".")[-1] == "CONFIRMED"
+
+
+def _spot_command_price(line: dict, x: float) -> float:
+    try:
+        if (line.get("log_fit") and line.get("log_slope") is not None
+                and line.get("log_intercept") is not None):
+            return _spot_positive_price(
+                10.0 ** (float(line["log_slope"]) * float(x)
+                         + float(line["log_intercept"])))
+        if line.get("slope") is not None and line.get("intercept") is not None:
+            return _spot_positive_price(
+                float(line["slope"]) * float(x) + float(line["intercept"]))
+    except Exception:
+        pass
+    return 0.0
+
+
+def _spot_geometry_measured_target(pattern: dict, reference_level: float,
+                                   direction: str) -> float:
+    """Plain measured move from the exact two-edge command at its live end."""
+    try:
+        lines = [line for line in ((pattern or {}).get("lines") or [])
+                 if isinstance(line, dict)]
+        highs = [line for line in lines
+                 if str(line.get("side") or "").upper() == "HIGH"]
+        lows = [line for line in lines
+                if str(line.get("side") or "").upper() == "LOW"]
+        if not highs or not lows:
+            return 0.0
+        all_lines = highs + lows
+        overlap_start = max(float(line.get("x0") or 0.0) for line in all_lines)
+        overlap_end = min(float(line.get("x1") or overlap_start)
+                          for line in all_lines)
+        x = max(overlap_start, overlap_end)
+        high = max(_spot_command_price(line, x) for line in highs)
+        low_values = [_spot_command_price(line, x) for line in lows]
+        low_values = [value for value in low_values if value > 0]
+        low = min(low_values) if low_values else 0.0
+        if not (high > low > 0):
+            return 0.0
+        width = high - low
+        ref = _spot_positive_price(reference_level)
+        if ref <= 0:
+            return 0.0
+        if str(direction or "").upper() in {"DOWN", "SHORT", "BEAR"}:
+            arithmetic = ref - width
+            if arithmetic > ref * 0.05:
+                return arithmetic
+            # A linear move can cross zero on a broad log chart.  Its ratio
+            # mirror remains positive and is capped only against absurd data.
+            ratio = min(4.0, max(1.005, high / low))
+            return ref / ratio
+        return ref + width
+    except Exception:
+        return 0.0
+
+
+def _spot_long_box_ceiling(md: dict, pattern: dict, candidate,
+                           confirmed: bool, upper_level: float) -> float:
+    """Furthest honest bullish destination carried by this exact geometry.
+
+    The old renderer stopped at the nearest overhead pivot, which produced the
+    tiny DYDX-style square even when the detector measured a full move and the
+    confirmed card carried TP3 much higher.  Geometry target and confirmed TP3
+    are immutable inputs, not invented visual padding; the rectangle now ends
+    at their furthest valid level so its height agrees with the position card.
+    """
+    values = [
+        _spot_positive_price((md or {}).get("spot_box_top")),
+        _spot_positive_price((md or {}).get("spot_box_target")),
+        _spot_positive_price((pattern or {}).get("target_price")),
+        _spot_geometry_measured_target(
+            pattern or {}, upper_level, "LONG"),
+    ]
+    if _spot_confirmed(candidate, confirmed):
+        ladder = ((md or {}).get("target_ladder")
+                  if isinstance((md or {}).get("target_ladder"), dict) else {})
+        values.extend(_spot_positive_price(value)
+                      for value in (ladder.get("targets") or []))
+        values.extend((
+            _spot_positive_price(getattr(candidate, "tp1", 0.0)),
+            _spot_positive_price(getattr(candidate, "tp2", 0.0)),
+        ))
+    valid = [value for value in values
+             if value > float(upper_level) * 1.005]
+    return max(valid) if valid else 0.0
+
+
+def _spot_short_box_floor(md: dict, pattern: dict, candidate,
+                          confirmed: bool, lower_level: float) -> float:
+    """Mirror of the bullish resolver for a real bearish measured move."""
+    values = [
+        _spot_positive_price((md or {}).get("spot_box_bottom")),
+        _spot_positive_price((md or {}).get("spot_box_target")),
+        _spot_positive_price((pattern or {}).get("target_price")),
+        _spot_geometry_measured_target(
+            pattern or {}, lower_level, "SHORT"),
+    ]
+    if _spot_confirmed(candidate, confirmed):
+        ladder = ((md or {}).get("target_ladder")
+                  if isinstance((md or {}).get("target_ladder"), dict) else {})
+        values.extend(_spot_positive_price(value)
+                      for value in (ladder.get("targets") or []))
+        values.extend((
+            _spot_positive_price(getattr(candidate, "tp1", 0.0)),
+            _spot_positive_price(getattr(candidate, "tp2", 0.0)),
+        ))
+    valid = [value for value in values
+             if 0 < value < float(lower_level) * 0.995]
+    return min(valid) if valid else 0.0
+
+
 def _spot_trade_rows(candidate, confirmed: bool) -> tuple[str, list[tuple[str, float, str]]]:
     """Immutable confirmed trade ladder for the ASTER-style corner card."""
-    status = str(getattr(candidate, "status", "") or "").upper()
-    if not (bool(confirmed) or status.split(".")[-1] == "CONFIRMED"):
+    if not _spot_confirmed(candidate, confirmed):
         return "", []
     md = getattr(candidate, "metadata", None) or {}
     direction = str(getattr(candidate, "direction", "LONG") or "LONG").upper()
     is_short = "SHORT" in direction or direction in {"DOWN", "BEAR", "BEARISH", "SELL"}
     tag = "SHORT" if is_short else "LONG"
 
-    def positive(value) -> float:
-        try:
-            out = float(value or 0.0)
-            return out if math.isfinite(out) and out > 0 else 0.0
-        except Exception:
-            return 0.0
-
     rows: list[tuple[str, float, str]] = []
-    entry = positive(getattr(candidate, "planned_entry", 0.0))
-    stop = positive(getattr(candidate, "sl", 0.0))
+    entry = _spot_positive_price(getattr(candidate, "planned_entry", 0.0))
+    stop = _spot_positive_price(getattr(candidate, "sl", 0.0))
     if entry:
         rows.append(("ENTRY", entry, "#26A69A"))
     if stop:
         rows.append(("STOP", stop, "#EF5350"))
 
     ladder = md.get("target_ladder") if isinstance(md.get("target_ladder"), dict) else {}
-    targets = [positive(value) for value in (ladder.get("targets") or [])]
+    targets = [_spot_positive_price(value) for value in (ladder.get("targets") or [])]
     targets = [value for value in targets if value]
     if not targets:
-        first = positive(getattr(candidate, "tp1", 0.0))
-        final = positive(getattr(candidate, "tp2", 0.0))
+        first = _spot_positive_price(getattr(candidate, "tp1", 0.0))
+        final = _spot_positive_price(getattr(candidate, "tp2", 0.0))
         if first:
             rows.append(("TP1", first, "#2E7D32"))
         if final and abs(final - first) > max(1e-12, final * 1e-10):
@@ -157,25 +306,26 @@ def _spot_trade_rows(candidate, confirmed: bool) -> tuple[str, list[tuple[str, f
 
 
 def _spot_draw_trade_card(fig, candidate, confirmed: bool):
-    """One compact card in the empty future strip opposite the histogram."""
+    """One compact card in the lower-right future strip, beside volume."""
     tag, rows = _spot_trade_rows(candidate, confirmed)
     if not rows:
         return None
-    row_h = 0.0215
-    box_x, box_w, box_y = 0.875, 0.086, 0.102
-    box_h = row_h * len(rows) + 0.020
+    row_h = SPOT_TRADE_CARD_ROW_HEIGHT
+    box_x, box_w, box_y = (SPOT_TRADE_CARD_X, SPOT_TRADE_CARD_WIDTH,
+                           SPOT_TRADE_CARD_Y)
+    box_h = row_h * len(rows) + 0.022
     card = patches.Rectangle(
         (box_x, box_y), box_w, box_h,
         transform=fig.transFigure, facecolor="#FFFFFF",
-        edgecolor="#D8D2C2", linewidth=0.9, alpha=0.94, zorder=13)
+        edgecolor="#D8D2C2", linewidth=0.9, alpha=0.96, zorder=13)
     fig.patches.append(card)
-    fig.text(box_x + 0.009, box_y + box_h - 0.012,
+    fig.text(box_x + 0.009, box_y + box_h - 0.011,
              f"TRADE  ·  {tag}", fontsize=7.6, fontweight="bold",
              color="#4A4640", ha="left", va="center", zorder=14)
     for row_index, (label, value, color) in enumerate(rows):
-        yy = box_y + box_h - 0.028 - row_index * row_h
+        yy = box_y + box_h - 0.027 - row_index * row_h
         fig.patches.append(patches.Rectangle(
-            (box_x + 0.007, yy - 0.0082), 0.008, 0.0164,
+            (box_x + 0.007, yy - 0.0065), 0.008, 0.013,
             transform=fig.transFigure, facecolor=color,
             edgecolor="none", zorder=14))
         fig.text(box_x + 0.020, yy, label, fontsize=7.8,
@@ -533,10 +683,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # 180 dpi → 220, and every image drawn below uses lanczos resampling.
     fig, ax = plt.subplots(figsize=(16, 9), dpi=220)
     fig.patch.set_facecolor("#FFFFFF")
-    # Reference layout: three-line header, full-width gradient panel, and a
-    # compact footer band. Volume and the trade card live inside the panel.
+    # Reference layout: three-line header, a dedicated price panel, then an
+    # independent volume pane and provenance footer.  This prevents volume from
+    # tinting/covering candles and gives the confirmed trade card a fixed home.
     plt.subplots_adjust(left=0.016, right=SPOT_PRICE_AXIS_RIGHT,
-                        top=0.898, bottom=0.084)
+                        top=0.898, bottom=SPOT_PRICE_PANEL_BOTTOM)
 
     # Authentic Lemon-to-Sky Vertical Gradient
     top_rgb = np.array([253, 244, 159]) / 255.0  # #FDF49F
@@ -658,12 +809,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             if up_cand:
                 upper_level = float(10.0 ** (up_cand[0]['slope'] * (n - 1) + up_cand[0]['intercept']))
         
-        # 10-10: ceiling-first box (the alert builder's md value wins;
-        # confirms recompute from the visible frame; virgin air → TF size).
-        try:
-            _ceil73s = float(md.get("spot_box_top") or 0.0)
-        except Exception:
-            _ceil73s = 0.0
+        # Use the furthest destination already owned by this exact geometry.
+        # This reconciles the measured rectangle with confirmed TP3 and stops a
+        # nearby minor pivot from collapsing the box into a tiny square.
+        _ceil73s = _spot_long_box_ceiling(
+            md, primary_pat or {}, candidate, confirmed, upper_level)
         if not (_ceil73s > upper_level * 1.005):
             try:
                 from analysis.spot_engine import _structural_high_above as _sha73
@@ -687,18 +837,17 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         ax.add_patch(rect_box)
         arrow_x = bx0 + bw * 0.5
         label_text = f'{delta_p:.4g} (+{pct_gain:.2f}%)'
-        # 10-12 (his GEO rule: candles must NEVER squash): near boxes
-        # (top within 1.35x data top) still fit whole (refs unchanged);
-        # far boxes run off-canvas (auto-clipped) with the % label pinned
-        # at the top edge.
-        _clip73b = bool(target_price > y_max_data * 1.35)
-        _cap73b = y_max_data * 1.07 * 1.28
+        # Fit the whole move when the tape is already broad enough; otherwise
+        # clip only the off-canvas remainder while preserving >=60% of the
+        # logarithmic panel for real candles.
+        _cap73b, _clip73b = _spot_target_view_bound(
+            y_min_data, y_max_data, target_price, "LONG")
         # his 10-19 law: the label sits ABOVE the box, tight to its top edge.
         _ly73b = _cap73b * 0.995 if _clip73b else target_price * 1.006
         ax.text(arrow_x, _ly73b, label_text,
                 color='#1F2328', fontsize=9.2, fontweight='bold', ha='center',
                 va='top' if _clip73b else 'bottom', zorder=8)
-        y_max = _cap73b if _clip73b else max(y_max_data, target_price) * 1.07
+        y_max = _cap73b
         y_min = y_min_data * 0.96
     elif is_breakdown and (confirmed or 'BREAK_DOWN' in stage or 'TOUCH' in stage
                            or 'NEAR_BREAK' in stage):
@@ -712,10 +861,8 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             if _dn_cand:
                 _floor73 = float(10.0 ** (_dn_cand[0]['slope'] * (n - 1)
                                           + _dn_cand[0]['intercept']))
-        try:
-            _bot73s = float(md.get("spot_box_bottom") or 0.0)
-        except Exception:
-            _bot73s = 0.0
+        _bot73s = _spot_short_box_floor(
+            md, primary_pat or {}, candidate, confirmed, _floor73)
         _pattern_h = max(1e-9, y_max_data - y_min_data)
         _target_dn = _bot73s if _bot73s > 0 else (_floor73 - _pattern_h)
         if _target_dn >= _floor73 or _target_dn <= 0:
@@ -734,12 +881,18 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                                      linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(_rect_dn)
         _ax_dn = _bx0 + _bw * 0.5
-        ax.text(_ax_dn, _target_dn * 0.975,
+        # The same log-envelope guard mirrors the bullish side.  A wide macro
+        # tape can show this entire red box; only a genuinely overlong move is
+        # clipped, without ever squashing candles below the 60% floor.
+        _cap_dn, _clip_dn = _spot_target_view_bound(
+            y_min_data, y_max_data, _target_dn, "SHORT")
+        _label_dn = _cap_dn * 1.008 if _clip_dn else _target_dn * 0.975
+        ax.text(_ax_dn, _label_dn,
                 f'{_delta_dn:.4g} (-{_pct_dn:.2f}%)',
                 color='#C62828', fontsize=9.2, fontweight='bold', ha='center',
-                va='top', zorder=8)
+                va='bottom' if _clip_dn else 'top', zorder=8)
         y_max = y_max_data * 1.05
-        y_min = min(y_min_data * 0.96, _target_dn * 0.90)
+        y_min = _cap_dn
     else:
         # For a warning state: no invented target box.
         y_max = y_max_data * 1.05
@@ -748,8 +901,10 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     ax.set_ylim(y_min, y_max)
     ax.set_xlim(-1.0, n + future)
 
-    # 7b. Integrated volume histogram — one continuous chart, no second pane.
-    _vx = None  # compatibility handle used by the time-tag helper/tests
+    # 7b. Dedicated lower volume pane.  It shares the exact x-limits of price,
+    # but never paints behind candles; the blank projected tail at right is the
+    # confirmed position card's reserved column.
+    _vx = None
     try:
         _vol = frame['volume'].astype(float).replace(
             [np.inf, -np.inf], np.nan).fillna(0).values if 'volume' in frame.columns else None
@@ -757,21 +912,26 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         _vol = None
     if _vol is not None and len(_vol) == n:
         try:
+            _vx = fig.add_axes(SPOT_VOLUME_PANEL_BOUNDS, zorder=1)
+            _vx.set_facecolor('#FFFFFF')
             _positive = _vol[_vol > 0]
-            if len(_positive):
-                _cap = max(float(np.nanpercentile(_positive, 98)), 1e-12)
-                _log_lo, _log_hi = math.log10(y_min), math.log10(y_max)
-                _vbase_log = _log_lo + (_log_hi - _log_lo) * 0.012
-                _vroom_log = (_log_hi - _log_lo) * 0.125
-                _vratio = np.minimum(_vol, _cap) / _cap
-                _vbase = 10.0 ** _vbase_log
-                _vheight = np.power(10.0, _vbase_log + _vratio * _vroom_log) - _vbase
-                _vcol = ['#16A34A' if closes[i] >= opens[i] else '#DC2626'
-                         for i in range(n)]
-                ax.bar(range(n), _vheight, bottom=_vbase, color=_vcol,
-                       width=0.66, alpha=0.28, edgecolor='none', zorder=2)
+            _cap = (max(float(np.nanpercentile(_positive, 98)), 1e-12)
+                    if len(_positive) else 1.0)
+            _vcol = ['#16A34A' if closes[i] >= opens[i] else '#DC2626'
+                     for i in range(n)]
+            _vx.bar(range(n), np.minimum(_vol, _cap), color=_vcol,
+                    width=0.66, alpha=0.58, edgecolor='none', zorder=2)
+            _vx.set_xlim(-1.0, n + future)
+            _vx.set_ylim(0.0, _cap * 1.15)
+            _vx.set_yticks([])
+            _vx.set_xticks([])
+            _vx.grid(False)
+            for _sp in ('top', 'left', 'right'):
+                _vx.spines[_sp].set_visible(False)
+            _vx.spines['bottom'].set_color('#8A857D')
+            _vx.tick_params(axis='x', colors='#4A4640', length=3, pad=3)
         except Exception:
-            pass
+            _vx = None
 
     # 8. Live Price Guide & Single Distinct Live Price Pill on Axis
     ax.axhline(live_price, color='#1F2328', linestyle=':', linewidth=1.1, alpha=0.60, zorder=6)

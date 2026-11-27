@@ -18,13 +18,21 @@ from analysis import viva_geometry as vg
 # timeframes anymore.  Keep this list independent from every futures profile.
 SPOT_TFS = ["4h", "1d", "3d", "1w"]
 
-# Adaptive analysis depths.  The detector compares current structure at
-# multiple scales instead of forcing every market into one short window.  A
-# frame shorter than 150 bars is unknown and therefore fails closed.  Deep
-# daily/macro histories add 560/700/800-bar views.  Eight hundred daily bars
-# retain the requested October-2024 context at the frozen November-2026 edge;
-# rendering remains independent of search depth.
+# Adaptive analysis depths.  Local/3-day structures still need at least 150
+# candles.  Weekly is different: the durable daily store currently gives most
+# established altcoins about 114–143 complete Monday weeks, and the former
+# universal 150-bar floor silently disabled their entire 1w path.  Ninety
+# weekly candles is still roughly 21 months and remains behind the exact-wick,
+# 3+2-touch, balanced-span and strict-extension public gates below.
 SPOT_ANALYSIS_WINDOWS = (150, 210, 280, 350, 420, 560, 700, 800)
+SPOT_WEEKLY_ANALYSIS_WINDOWS = (90, 120, 150, 210, 280, 350, 420)
+
+
+def spot_min_analysis_bars(tf: str = "") -> int:
+    """Smallest honest detector tape for one Spot timeframe."""
+    return (SPOT_WEEKLY_ANALYSIS_WINDOWS[0]
+            if str(tf or "").lower() == "1w"
+            else SPOT_ANALYSIS_WINDOWS[0])
 
 # A public Spot rail is defined by standard wick tips at radius two.  Radius
 # three erased the clean INJ weekly/live high and made the detector structurally
@@ -56,16 +64,24 @@ SPOT_COMPACT_WIDTH_BAND_ATR = 8.0
 SPOT_LOCAL_EVIDENCE_TARGET_BARS = {"4h": 110, "1d": 50}
 
 
-def spot_analysis_windows(frame_length: int) -> tuple[int, ...]:
-    """Available Spot windows, including the exact tail when it is between bins."""
+def spot_analysis_windows(frame_length: int, tf: str = "") -> tuple[int, ...]:
+    """Available Spot windows, including the exact tail between named bins.
+
+    The optional timeframe keeps the historical one-argument contract intact:
+    callers that do not identify a timeframe retain the conservative 150-bar
+    floor; only the explicit weekly lane receives the 90/120-bar macro views.
+    """
     try:
         n = int(frame_length)
     except (TypeError, ValueError):
         return ()
-    if n < SPOT_ANALYSIS_WINDOWS[0]:
+    windows = (SPOT_WEEKLY_ANALYSIS_WINDOWS
+               if str(tf or "").lower() == "1w"
+               else SPOT_ANALYSIS_WINDOWS)
+    if n < windows[0]:
         return ()
-    out = [w for w in SPOT_ANALYSIS_WINDOWS if w <= n]
-    capped = min(n, SPOT_ANALYSIS_WINDOWS[-1])
+    out = [w for w in windows if w <= n]
+    capped = min(n, windows[-1])
     if capped not in out:
         out.append(capped)
     return tuple(sorted(set(out)))
@@ -348,10 +364,11 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
     price is interacting with now; full width is not misused as a staleness
     proxy for legitimate weekly/3-day macro structures.
     """
-    if df is None or len(df) < SPOT_ANALYSIS_WINDOWS[0]:
+    minimum = spot_min_analysis_bars(tf)
+    if df is None or len(df) < minimum:
         return None
     windows = ((min(int(lookback), len(df)),) if lookback is not None
-               else spot_analysis_windows(len(df)))
+               else spot_analysis_windows(len(df), tf))
     candidates = []
     seen = set()
     touch_tolerance = spot_touch_tolerance_atr(tf)
@@ -363,7 +380,7 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
         return None
     last = len(df) - 1
     for window in windows:
-        if int(window) < SPOT_ANALYSIS_WINDOWS[0]:
+        if int(window) < minimum:
             continue
         try:
             fitted = vg.fit_patterns(
@@ -456,15 +473,16 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
     opposite edge.  Standard wick-tip anchors are mandatory; a body-demoted
     outlier is skipped rather than painted as a public line.
     """
-    if tf not in SPOT_TFS or df is None or len(df) < SPOT_ANALYSIS_WINDOWS[0]:
+    minimum = spot_min_analysis_bars(tf)
+    if tf not in SPOT_TFS or df is None or len(df) < minimum:
         return None
     windows = ((min(int(lookback), len(df)),) if lookback is not None
-               else spot_analysis_windows(len(df)))
+               else spot_analysis_windows(len(df), tf))
     best = None
     seen = set()
     touch_tolerance = spot_touch_tolerance_atr(tf)
     for window in windows:
-        if int(window) < SPOT_ANALYSIS_WINDOWS[0]:
+        if int(window) < minimum:
             continue
         offset = len(df) - int(window)
         view = df.tail(int(window)).reset_index(drop=True)
