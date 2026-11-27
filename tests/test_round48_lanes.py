@@ -35,9 +35,19 @@ def test_swing_engine_scans_four_streams_with_profiles():
     assert '("1h", ("1d", "4h", "1h"))' in part and '("4h", ("1d", "4h", "4h"))' in part
 
 
-def test_pintval_swing_lane_covers_four_tfs():
-    src = open(os.path.join(REPO, "analysis", "setups_experimental.py"), encoding="utf-8").read()
-    assert '"SWING": ("30m", "1h", "2h", "4h")' in src
+def test_pintval_trigger_contract_retires_30m_and_2h():
+    # The shared Swing engine still knows how to derive all four historical
+    # streams, while the setup-specific production contract now licences only
+    # PinWall's measured lanes. Archived 30m/2h fixtures remain replayable in
+    # explicit audits; they are not live trigger lanes.
+    from analysis.setup_timeframes import setup_trigger_enabled, setup_trigger_tfs
+
+    assert setup_trigger_tfs("PINVAL") == ("15m", "1h", "4h")
+    assert setup_trigger_enabled("PINVAL", "15m") is True
+    assert setup_trigger_enabled("PINVAL", "1h") is True
+    assert setup_trigger_enabled("PINVAL", "4h") is True
+    assert setup_trigger_enabled("PINVAL", "30m") is False
+    assert setup_trigger_enabled("PINVAL", "2h") is False
 
 
 def test_bundle_and_stamps_carry_new_frames():

@@ -1137,16 +1137,20 @@ def test_r99q14_pinval_chains_use_principal_detector_geometry_not_point_refits()
     assert "len(_fits9) < 2" not in _src
 
 
-# ── R99q15 (his 10-16 four questions) ───────────────────────────────────────
-def test_r99q15_every_setup_watches_every_trigger_frame():
-    """«مهم‌ترین قسمت اینه که همه چارت‌ها در تایم‌فریم‌های همه ستاپ‌ها قبل از
-    شکست تشخیص داده بشن» — the early lane answers on the FULL trigger grid
-    (15m/30m/1h/2h/4h) for EVERY setup, env-overridable per setup."""
+# ── R99q15 + 2026-11-27 timeframe surgery ───────────────────────────────────
+def test_r99q15_prebreak_obeys_each_setups_surgical_trigger_contract():
+    """The early lane still covers every LEGAL trigger before its break, but a
+    retired low-quality frame cannot return through pre-break or an env widen."""
     import os as _os
     import analysis.prebreak_lane as pb
-    _grid = ("15m", "30m", "1h", "2h", "4h")
-    for _setup in ("TECHCLASSIC", "ALBROX", "PINVAL", "PINWALLQ", "TLBREAK"):
-        assert pb.setup_tfs(_setup) == _grid, _setup
+    expected = {
+        "TECHCLASSIC": ("15m", "1h", "4h"),
+        "PINVAL": ("15m", "1h", "4h"),
+        "ALBROX": ("30m", "1h", "2h", "4h"),
+        "TLBREAK": ("30m", "1h", "4h"),
+    }
+    for _setup, _legal in expected.items():
+        assert pb.setup_tfs(_setup) == _legal, _setup
         assert _os.getenv(f"VIVA_PREBREAK_TFS_{_setup}") is None
         _os.environ[f"VIVA_PREBREAK_TFS_{_setup}"] = "1h,4h"
         try:
@@ -1155,11 +1159,12 @@ def test_r99q15_every_setup_watches_every_trigger_frame():
             _os.environ.pop(f"VIVA_PREBREAK_TFS_{_setup}", None)
     _os.environ["VIVA_PREBREAK_TFS"] = "30m,1h"
     try:
-        assert pb.setup_tfs("PINVAL") == ("30m", "1h")
+        # 30m is retired for PINVAL, so the global selector can only narrow to 1h.
+        assert pb.setup_tfs("PINVAL") == ("1h",)
     finally:
         _os.environ.pop("VIVA_PREBREAK_TFS", None)
-    # the lane actually walks the grid for every provider
-    assert all(pb.SETUP_TFS[_s] == _grid for _s in pb.SETUP_TFS)
+    assert pb.setup_tfs("PINWALLQ") == ()  # compatibility name, no live lane
+    assert pb.SETUP_TFS == expected
 
 
 def test_r99q15_watches_run_first_on_their_own_budget():

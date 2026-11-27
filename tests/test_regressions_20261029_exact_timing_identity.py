@@ -228,6 +228,8 @@ def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(m
     import dataclasses
 
     import analysis.setups_experimental as setups
+    import analysis.setup_timeframes as setup_timeframes
+    import analysis.setups_v7 as setups_v7
     import data.fetcher as fetcher
     from config import get_settings
     from data.fetcher import MarketBundle
@@ -267,6 +269,11 @@ def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(m
     monkeypatch.setattr(setups, "generate_viva_public_code",
                         lambda *_a, **_k: "VIVA-PINWALL-REPLAY")
     monkeypatch.setattr(fetcher, "get_klines", local_klines)
+    # Geometry regression includes archived 30m/2h examples. The production
+    # scanner retires those triggers, but the setup-owned detector must remain
+    # replayable when an audit explicitly supplies that historical profile.
+    monkeypatch.setattr(setup_timeframes, "setup_trigger_enabled",
+                        lambda _setup, _tf: True)
 
     for code, (symbol, tf, style, trigger_name, context_tf, context_name,
                zone_kind, zone_bias, expected_pattern) in cases.items():
@@ -274,9 +281,13 @@ def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(m
         context = pd.read_csv(pin / context_name, parse_dates=["timestamp"])
         holder["trigger"] = trigger
         holder["frames"] = {tf: trigger, context_tf: context}
-        candidate = setups.detect_pinbar_zone(
-            MarketBundle(symbol, dict(holder["frames"]), {}), style,
-        )
+        setups_v7.PROFILE_OVERRIDE[style] = (context_tf, context_tf, tf)
+        try:
+            candidate = setups.detect_pinbar_zone(
+                MarketBundle(symbol, dict(holder["frames"]), {}), style,
+            )
+        finally:
+            setups_v7.PROFILE_OVERRIDE.pop(style, None)
         assert candidate is not None, code
         md = candidate.metadata
         assert md["stop_owner"] == "PINVAL_DETECTOR", code

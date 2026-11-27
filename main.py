@@ -3656,9 +3656,15 @@ def _retire_terminal_publication(candidate, fingerprints=None) -> bool:
 
 
 def _retire_private_runtime_backlog() -> Dict[str, int]:
-    """One boot pass: terminal publications + immortal/expired private holds."""
+    """One boot pass: terminal publications + immortal/expired private holds.
+
+    Never-public QUALITY_HOLD rows on a surgically retired trigger frame are
+    closed here. Existing public EDUCATIONAL/APPROACHING chains are deliberately
+    untouched and continue to confirmation on their original evidence.
+    """
     stats = {"examined": 0, "publication_terminal": 0,
-             "expiry_backfilled": 0, "expired_quality_hold": 0}
+             "expiry_backfilled": 0, "expired_quality_hold": 0,
+             "disabled_tf_quality_hold": 0}
     try:
         candidates = list(get_active_candidates())
     except Exception as exc:
@@ -3677,6 +3683,24 @@ def _retire_private_runtime_backlog() -> Dict[str, int]:
                 stats["publication_terminal"] += 1
             continue
         if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
+            continue
+        try:
+            from analysis.setup_timeframes import setup_trigger_enabled
+            _setup_tf_live = setup_trigger_enabled(
+                str(getattr(candidate, "setup_code", "") or ""),
+                str(getattr(candidate, "trigger_timeframe", "") or ""))
+        except Exception:
+            _setup_tf_live = True
+        if not _setup_tf_live:
+            candidate.status = "EXPIRED"
+            _retired_md = (candidate.metadata
+                           if isinstance(candidate.metadata, dict) else {})
+            _retired_md["runtime_retired_reason"] = \
+                "QUALITY_HOLD_TRIGGER_TIMEFRAME_RETIRED"
+            _retired_md["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            candidate.metadata = _retired_md
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["disabled_tf_quality_hold"] += 1
             continue
         repaired = _backfill_quality_hold_expiry(candidate, now)
         if repaired:
@@ -5506,6 +5530,7 @@ def main() -> None:
             f"duplicates={_duplicate_retired} "
             f"terminal={_runtime_hygiene['publication_terminal']} "
             f"quality_expired={_runtime_hygiene['expired_quality_hold']} "
+            f"disabled_tf={_runtime_hygiene['disabled_tf_quality_hold']} "
             f"expiry_backfilled={_runtime_hygiene['expiry_backfilled']}"
         )
     except Exception as _rd99p_exc:

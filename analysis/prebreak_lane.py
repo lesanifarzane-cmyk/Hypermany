@@ -48,43 +48,41 @@ PROVIDERS: Dict[str, tuple] = {
     "TLBREAK": ("analysis.tlbreak", "tlbreak_prebreak"),
 }
 
-# ── R99q15 ONE GRID LAW (Viva 10-16, verbatim: «مهم‌ترین قسمت اینه که همه
-# چارت‌ها در تایم‌فریم های همه ستاپ ها قبل از شکست تشخیص داده بشن تا با شکست و
-# کلوز سریع تایید بشه»): EVERY setup answers on EVERY trigger frame of the
-# weekly-licence law (15m/30m/1h/2h/4h — the 1d is BIAS only in futures, R99q7).
-# The old per-setup subsets made a 2h ALBROX edge or a 4h PINVAL pin invisible
-# to the early lane, so those charts only ever spoke AFTER the break.
-# Tunable per setup: VIVA_PREBREAK_TFS_<SETUP>="15m,30m,1h" (csv), and the whole
-# grid with VIVA_PREBREAK_TFS. Never a fetch of its own — the scan bundle feeds
-# every frame (derived ones included).
-_DEFAULT_SETUP_TFS = ("15m", "30m", "1h", "2h", "4h")
+# ── 2026-11-27 setup-specific trigger surgery.  Pre-break must watch the
+# exact same frames as NEW detection; otherwise a retired lane could still mint
+# a WATCH and recreate its candidate load through the side door.  Environment
+# selectors may NARROW a setup's legal frames, never re-enable a retired frame.
+# No fetch is added here—the discovery bundle still feeds every retained frame.
+from analysis.setup_timeframes import setup_trigger_tfs as _legal_setup_tfs
 
 
-def _grid_tfs() -> tuple:
-    _raw = str(os.getenv("VIVA_PREBREAK_TFS", "") or "").strip()
-    if _raw:
-        _tfs = tuple(x.strip().lower() for x in _raw.split(",") if x.strip())
-        if _tfs:
-            return _tfs
-    return _DEFAULT_SETUP_TFS
+def _requested_tfs(raw: str) -> tuple:
+    return tuple(dict.fromkeys(
+        x.strip().lower() for x in str(raw or "").split(",") if x.strip()))
 
 
 def setup_tfs(setup) -> tuple:
-    """The trigger frames this setup is watched on (env-overridable)."""
+    """Legal pre-break frames, optionally narrowed by an environment selector."""
     _code = str(setup or "").strip().upper()
+    _base = tuple(_legal_setup_tfs(_code))
+    if not _base:
+        return ()
     try:
         _raw = str(os.getenv(f"VIVA_PREBREAK_TFS_{_code}", "") or "").strip()
+        if not _raw:
+            _raw = str(os.getenv("VIVA_PREBREAK_TFS", "") or "").strip()
         if _raw:
-            _tfs = tuple(x.strip().lower() for x in _raw.split(",") if x.strip())
-            if _tfs:
-                return _tfs
+            _wanted = set(_requested_tfs(_raw))
+            _narrowed = tuple(tf for tf in _base if tf in _wanted)
+            if _narrowed:
+                return _narrowed
     except Exception:
         pass
-    return _grid_tfs()
+    return _base
 
 
-# kept for callers that still read the table (it always mirrors the law grid)
-SETUP_TFS: Dict[str, tuple] = {_k: _DEFAULT_SETUP_TFS for _k in PROVIDERS}
+# Compatibility table for callers that inspect the lane contract.
+SETUP_TFS: Dict[str, tuple] = {_k: tuple(_legal_setup_tfs(_k)) for _k in PROVIDERS}
 
 
 def _env_float(name: str, default: float) -> float:

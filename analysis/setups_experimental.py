@@ -1091,12 +1091,13 @@ SETUP_NAMES_FA["PINVAL"] = "پین‌بار معتبر در ناحیه مهم"
 # PinWall/PINWALLQ primary trigger ladder.
 # DAYTRADE uses 30m as the primary trigger: it gives the zone/close more
 # structure and materially reduces the 15m noise that was dominating the feed.
-# 15m remains available to the other setup families (TLBREAK/TECHCLASSIC etc.);
-# this change is deliberately local to the PinWall family.
-# r48 (Viva 09-27): the SWING pin lane scans the same four trigger TFs the
-# other futures setups use (30m/1h/2h/4h) — one engine, four lanes.
-PINVAL_TF_BY_STYLE = {"SWING": ("30m", "1h", "2h", "4h"),
-                      "DAYTRADE": ("15m", "30m"), "SCALP": ("5m",)}
+# 2026-11-27 surgical contract: PinWall keeps its productive 15m/1h/4h
+# triggers and retires recent-negative 30m plus weak 2h.  The Swing engine
+# already invokes each profile independently, so the detector must evaluate
+# only that invocation's trigger (the old inner four-TF loop multiplied the
+# same PinWall work across every outer profile).
+PINVAL_TF_BY_STYLE = {"SWING": ("1h", "4h"),
+                      "DAYTRADE": ("15m",), "SCALP": ()}
 
 
 def _unmitigated_fvg_edge(df, direction: str, atr_v: float, lookback: int = 60):
@@ -1345,10 +1346,15 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
     if not getattr(settings, "pinv_enabled", True):
         return None
     ctx_tf, _middle_tf, _trigger_tf = timeframe_profile(style)
+    from analysis.setup_timeframes import setup_trigger_enabled
+    if not setup_trigger_enabled("PINVAL", _trigger_tf):
+        return None
     if not _ensure_frames(bundle, (ctx_tf,)):
         return None
     best = None
-    for tf in PINVAL_TF_BY_STYLE.get(style, ("15m",)):
+    # One outer profile owns one PinWall trigger.  Never loop all Swing frames
+    # again inside each profile (that was 4×4 duplicate detector work/symbol).
+    for tf in (str(_trigger_tf).lower(),):
         df = bundle.get(tf)
         if df is None or len(df) < 40:
             continue

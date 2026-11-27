@@ -1830,7 +1830,18 @@ def _fatal_side_stop(frame, direction: str, entry: float, buffer: float) -> Opti
 
 def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
     candidates: List[SignalCandidate] = []
+    # 2026-11-27 per-setup timeframe surgery.  The outer Swing engine visits
+    # 30m/1h/2h/4h profiles separately; each setup now runs only on the frames
+    # justified by its own production record, never on a blindly shared grid.
+    # Unknown/legacy detectors fail open and retain their historical behaviour.
+    try:
+        _active_trigger_tf = str(timeframe_profile(style)[2] or "").lower()
+    except Exception:
+        _active_trigger_tf = ""
+    from analysis.setup_timeframes import detector_trigger_enabled
     for detector in _active_detectors():
+        if not detector_trigger_enabled(detector, _active_trigger_tf):
+            continue
         if getattr(detector, "__module__", "").endswith("setups_experimental") and not _experimental_symbol_allowed(detector.__name__, bundle.symbol):
             continue
         try:
