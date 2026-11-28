@@ -719,11 +719,18 @@ def tlbreak_prebreak(df, tf: str, symbol: str = "", bundle=None,
             continue
         try:
             _pts = [{"ts": str(df["timestamp"].iloc[int(w.first["index"])]),
-                     "price": float(w.first["price"])},
+                     "price": float(w.first["price"]),
+                     "index": int(w.first["index"])},
                     {"ts": str(df["timestamp"].iloc[int(w.last["index"])]),
-                     "price": float(w.last["price"])}]
+                     "price": float(w.last["price"]),
+                     "index": int(w.last["index"])}]
         except Exception:
             _pts = []
+        _checked_ts = ""
+        try:
+            _checked_ts = str(df["timestamp"].iloc[-1])
+        except Exception:
+            _checked_ts = ""
         out.append({
             "setup": "TLBREAK",
             "setup_name": "VIVA-TLBREAK",
@@ -743,6 +750,20 @@ def tlbreak_prebreak(df, tf: str, symbol: str = "", bundle=None,
             "score": 6,
             "atr": atr_v,
             "state": "EDGE_NEAR",
+            # Publication may substitute this native two-pivot evidence for the
+            # generic score-8 WATCH floor, but never for activation/confirm=10.
+            # The downstream adapter revalidates every scalar/point/stop; these
+            # labels are audit provenance, not trusted booleans.
+            "tlbreak_watch_evidence": {
+                "schema": "TLBREAK_TWO_PIVOT_PREBREAK_V1",
+                "owner": "TLBREAK_DETECTOR",
+                "defining_pivots": 2,
+                "slope": float(getattr(w, "slope", 0.0) or 0.0),
+                "edge_unbroken": True,
+                "checked_bar_ts": _checked_ts,
+                "checked_index": int(n - 1),
+                "provider_score": 6,
+            },
             "note_fa": (f"ترندلاین { 'بالایی' if _side == 'upper' else 'پایینی' } دو پیوتی معتبر "
                         f"و قیمت درون الگو به آن نزدیک شده ({edge:g}) — بریک هنوز تأیید نشده."),
         })

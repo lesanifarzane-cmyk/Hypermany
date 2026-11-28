@@ -13,6 +13,11 @@ from functools import lru_cache
 
 _LOGGER = logging.getLogger(__name__)
 
+# Product law: at most two simultaneously confirmed pre-TP1 positions for one
+# (symbol, trigger timeframe, setup). Discovery/pre-confirm chains own separate
+# seats and must never be counted against this execution boundary.
+CONFIRMED_POSITION_CAP = 2
+
 
 def env_int(
     name: str,
@@ -274,9 +279,10 @@ class Settings:
     # Paper/test mode must never drop a technically-confirmed signal because
     # a portfolio allocation cap is full. Turn on explicitly for live execution.
     portfolio_guard_enabled: bool = False
-    # Paper-research capacity per symbol/trigger. Correlated samples are tagged
-    # separately in analytics and do not imply live portfolio sizing.
-    max_signals_per_symbol_trigger: int = 3
+    # Confirmed-position capacity per (symbol, trigger, setup). This is an
+    # execution boundary only; public watches and pre-confirm chains are not
+    # consumed by it.
+    max_signals_per_symbol_trigger: int = CONFIRMED_POSITION_CAP
     max_open_trades: int = 5
     max_correlated_trades: int = 2
     daily_loss_limit_percent: float = 3.0
@@ -432,7 +438,10 @@ class Settings:
             max_risk_percent=_float("MAX_RISK_PERCENT", cls.max_risk_percent),
             max_margin_percent=_float("MAX_MARGIN_PERCENT", cls.max_margin_percent),
             portfolio_guard_enabled=_bool("PORTFOLIO_GUARD_ENABLED", cls.portfolio_guard_enabled),
-            max_signals_per_symbol_trigger=_int("MAX_SIGNALS_PER_SYMBOL_TRIGGER", cls.max_signals_per_symbol_trigger),
+            max_signals_per_symbol_trigger=max(
+                1, min(CONFIRMED_POSITION_CAP,
+                       _int("MAX_SIGNALS_PER_SYMBOL_TRIGGER",
+                            cls.max_signals_per_symbol_trigger))),
             max_open_trades=_int("MAX_OPEN_TRADES", cls.max_open_trades),
             max_correlated_trades=_int("MAX_CORRELATED_TRADES", cls.max_correlated_trades),
             daily_loss_limit_percent=_float("DAILY_LOSS_LIMIT_PERCENT", cls.daily_loss_limit_percent),

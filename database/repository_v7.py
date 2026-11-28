@@ -19,7 +19,7 @@ from analysis.risk import build_money_management
 from analysis.trade_management import (build_ladder, advance_ladder, entry_touched,
                                        band_trailing, smart_exit_scan, reentry_setup)
 from analysis.execution_integrity_r29 import trailing_from_ladder
-from config import get_settings
+from config import CONFIRMED_POSITION_CAP, get_settings
 from data.fetcher import get_klines
 from database import db as legacy_db
 
@@ -62,6 +62,16 @@ def vol_atr_n_for(trade_tf: str, monitor_tf: str) -> float:
     return VOL_STOP_ATR_N * math.sqrt(tm / mm)
 
 SETTINGS = get_settings()
+
+# Never let a stale environment/default widen the execution law.  A lower
+# emergency override remains conservative; the hard product maximum is two.
+def _confirmed_position_cap() -> int:
+    try:
+        configured = int(SETTINGS.max_signals_per_symbol_trigger)
+    except Exception:
+        configured = CONFIRMED_POSITION_CAP
+    return max(1, min(configured, CONFIRMED_POSITION_CAP))
+
 
 SIGNAL_COLUMNS = {
     "setup_code": "TEXT DEFAULT ''",
@@ -389,7 +399,7 @@ def has_unresolved_symbol(symbol: str, exclude_signal_id: str = "", trigger_tf: 
             tuple(params),
         )
         count = int((cursor.fetchone() or [0])[0] or 0)
-        return count >= max(1, int(getattr(SETTINGS, "max_signals_per_symbol_trigger", 3)))
+        return count >= _confirmed_position_cap()
 
 
 def hold_staged_confirmation(signal_id: str, reason: str = "") -> None:
@@ -548,10 +558,13 @@ def portfolio_guard(candidate: SignalCandidate) -> Tuple[bool, str]:
 
 def has_open_pre_tp1_signal(symbol: str, trigger_timeframe: str,
                             setup_code: str | None = None) -> bool:
-    """Paper-test capacity: allow up to N concurrent signals per
-    (symbol, trigger, SETUP) — Viva 2026-09-13: an open ALBROX position may
-    never freeze PINVAL's licences on the same symbol/trigger. Without an
-    explicit setup the old symbol+trigger counting stays available."""
+    """Execution capacity: at most two confirmed pre-TP1 positions per key.
+
+    The key is (symbol, trigger, SETUP): an open ALBROX position never consumes
+    PINVAL's seats. Public watches, approaching/ready chains and staged but
+    unpublished confirmations do not count because this query requires both a
+    confirmed row and its committed confirmation receipt.
+    """
     p = legacy_db._ph()
     truth = "TRUE" if legacy_db.USE_POSTGRES else "1"
     _setup = str(setup_code or "").upper()
@@ -572,7 +585,7 @@ def has_open_pre_tp1_signal(symbol: str, trigger_timeframe: str,
                 (str(symbol).upper(), str(trigger_timeframe).lower(), SETTINGS.strategy_version),
             )
         count = int((cursor.fetchone() or [0])[0] or 0)
-    return count >= max(1, int(getattr(SETTINGS, "max_signals_per_symbol_trigger", 3)))
+    return count >= _confirmed_position_cap()
 
 
 def last_confirmed_entry(symbol: str, trigger_timeframe: str, setup_code: str,
@@ -608,7 +621,7 @@ def recent_geometry_duplicate(symbol: str, direction: str, entry, sl, tp1,
     symbol+direction re-firing with (almost) identical entry/stop/target is the
     SAME trigger re-announced — whatever timeframe or scan cycle produced it.
     Only price moving to a genuinely new zone yields different geometry and is
-    allowed even while an earlier signal is still open (max-3 capacity aside).
+    allowed even while an earlier signal is still open (two-confirmed capacity aside).
     History counts: the check spans open AND closed signals in the window."""
     try:
         entry, sl = float(entry), float(sl)
@@ -687,15 +700,14 @@ def save_confirmed_signal(candidate: SignalCandidate) -> bool:
     if confirmed_exists(candidate.signal_id):
         return False
     # The discovery check is not sufficient under retries/races. Enforce the
-    # three-position paper capacity again at the persistence boundary — but on
-    # the SAME key as the licence law: (symbol, trigger, setup). Viva
-    # 2026-09-13: five setups × three licences must remain POSSIBLE to hold
-    # confirmed concurrently; a setup-blind cap here made it impossible.
+    # two-confirmed-position capacity again at the persistence boundary on the
+    # SAME key: (symbol, trigger, setup). A setup-blind cap here would make one
+    # setup incorrectly consume another setup's execution seats.
     if has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,
                                candidate.setup_code):
         raise RuntimeError(
-            f"Paper capacity reached for {candidate.symbol}/{candidate.trigger_timeframe}/"
-            f"{candidate.setup_code}: max={SETTINGS.max_signals_per_symbol_trigger}"
+            f"Confirmed position capacity reached for {candidate.symbol}/{candidate.trigger_timeframe}/"
+            f"{candidate.setup_code}: max={_confirmed_position_cap()}"
         )
     # Second line of defense (discovery already filters this): identical
     # points re-confirmed via a manual/alternate path are refused here too.

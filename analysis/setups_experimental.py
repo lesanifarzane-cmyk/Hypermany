@@ -1252,9 +1252,13 @@ def _channel_zone_geometry(df: pd.DataFrame) -> tuple:
         from analysis.viva_tlbreak import fit_validated_line, load_config
         from analysis.pattern_engine import classify_shape
         from analysis.render_kit import _law_stamp
-        cfg = _dc.replace(load_config(), pivot_left=3, pivot_right=3, min_touches=2,
+        # PINVAL location geometry is trade authority, not a render preview.
+        # It therefore obeys the same native law as association: 3 contacts on
+        # every owned rail and no historical/broken line. The former 2-touch +
+        # require_alive=False clone bypassed associate_pin_pattern entirely.
+        cfg = _dc.replace(load_config(), pivot_left=3, pivot_right=3, min_touches=3,
                           touch_tolerance_atr=0.20, max_fit_residual_atr=0.45,
-                          require_alive=False)
+                          require_alive=True)
         d = df.copy()
         if "timestamp" not in d.columns:
             d["timestamp"] = d.index
@@ -1262,7 +1266,11 @@ def _channel_zone_geometry(df: pd.DataFrame) -> tuple:
         n = len(d) - 1
         up = fit_validated_line(d, "HIGH", cfg)
         lo = fit_validated_line(d, "LOW", cfg)
-        if up is None or lo is None:
+        if (up is None or lo is None
+                or int(getattr(up, "touch_count", 0) or 0) < 3
+                or int(getattr(lo, "touch_count", 0) or 0) < 3
+                or getattr(up, "break_index", None) is not None
+                or getattr(lo, "break_index", None) is not None):
             return None, "", 0.0, 0.0, None
         hi = float(up.price_at(n))
         low = float(lo.price_at(n))
@@ -1289,7 +1297,11 @@ def _channel_zone_geometry(df: pd.DataFrame) -> tuple:
                     "log_fit": bool(getattr(ln, "log_fit", False)),
                     "log_slope": float(getattr(ln, "log_slope", 0.0) or 0.0),
                     "log_intercept": float(getattr(ln, "log_intercept", 0.0) or 0.0),
-                    "x0": min(idxs), "x1": n, "points": pts}
+                    "x0": min(idxs), "x1": n, "points": pts,
+                    "touch_evidence": list(pts),
+                    "touch_count": int(getattr(ln, "touch_count", len(pts)) or 0),
+                    "break_x": None, "validated_edge": True,
+                    "pinval_native_alive": True}
 
         upper, lower = _line(up, "HIGH"), _line(lo, "LOW")
         if upper is None or lower is None:

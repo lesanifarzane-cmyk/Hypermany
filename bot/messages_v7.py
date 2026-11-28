@@ -10198,7 +10198,8 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
                 pass
             try:
                 from analysis.quality_engine import freeze_confirmed_snapshot
-                freeze_confirmed_snapshot(candidate, phase="READY")
+                freeze_confirmed_snapshot(
+                    candidate, phase="READY", new_position_tool=True)
             except Exception as exc:
                 print(f"Stage-B freeze failed {candidate.signal_id}: {exc}")
                 return False
@@ -10393,7 +10394,7 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
         try:
             if not (candidate.metadata or {}).get("confirmed_snapshot"):
                 from analysis.quality_engine import freeze_confirmed_snapshot
-                freeze_confirmed_snapshot(candidate)
+                freeze_confirmed_snapshot(candidate, new_position_tool=True)
         except Exception as exc:
             print(f"Confirmation snapshot freeze failed {candidate.signal_id}: {exc}")
             return False

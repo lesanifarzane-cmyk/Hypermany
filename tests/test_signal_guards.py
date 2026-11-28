@@ -936,10 +936,12 @@ def test_two_percent_licence_distance_law():
             pass
 
 
-def test_paper_capacity_mirrors_the_licence_key():
-    """Viva 2026-09-13 «باید امکان‌اش وجود داشته باشد»: the persistence
-    boundary may not be stricter than the licence law — 3 open pre-TP1 per
-    (symbol, trigger, SETUP), never 3 across all setups of one trigger."""
+def test_confirmed_capacity_mirrors_key_without_consuming_watch_seats():
+    """The cap is two CONFIRMED positions per (symbol, trigger, setup).
+
+    Discovery/public WATCH/READY chains are deliberately absent from this
+    boundary and may continue while both execution seats are occupied.
+    """
     import io as _io
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
@@ -949,6 +951,11 @@ def test_paper_capacity_mirrors_the_licence_key():
     assert "has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,\n" in seg or \
            "candidate.setup_code)" in seg.split("has_open_pre_tp1_signal")[1][:200]
     assert src.count("has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe):") == 0
+    main = _io.open(root / "main.py", encoding="utf-8").read()
+    assert "if has_open_pre_tp1_signal(candidate.symbol" not in main
+    assert "_score10_private_hold" not in main
+    assert "CONFIRMED_POSITION_CAP = 2" in _io.open(
+        root / "config.py", encoding="utf-8").read()
 
 
 def test_four_stream_ladder():

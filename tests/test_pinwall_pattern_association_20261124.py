@@ -15,6 +15,8 @@ import pytest
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pinwall_pattern_20261123"
+JCT_FIXTURES = (Path(__file__).resolve().parent / "fixtures" /
+                "pinval_contact_recovery_20261128")
 
 
 def _frame(n: int = 60) -> pd.DataFrame:
@@ -141,6 +143,58 @@ def test_frozen_production_replay_recovers_gt_line_but_invents_nothing_for_xrp_b
             len(got["lines"][0].get("touch_evidence") or []),
         ) >= 3
         assert got["pin_association_touch_atr"] <= 0.75
+
+
+def test_frozen_jct_misses_stay_misses_because_nearby_lines_are_broken():
+    """The two reported JCT pins may not revive historical geometry."""
+    from analysis.candle_counts import render_count
+    from analysis.pinval import associate_pin_pattern
+
+    cases = [
+        ("JCTUSDT_15m_to_2026-11-28_0030.csv", "15m", "LONG",
+         0.001555, 0.001578, 1.82142857e-05),
+        ("JCTUSDT_1h_to_2026-11-27_2200.csv", "1h", "LONG",
+         0.001545, 0.001583, 3.59285714e-05),
+    ]
+    for fixture, tf, direction, pin_low, pin_high, atr_value in cases:
+        full = pd.read_csv(JCT_FIXTURES / fixture)
+        frame = full.tail(render_count(tf, 200)).reset_index(drop=True)
+        got = associate_pin_pattern(
+            frame, pin_index=len(frame) - 1, direction=direction,
+            pin_low=pin_low, pin_high=pin_high, atr_value=atr_value,
+        )
+        assert got is None, fixture
+
+
+def test_upstream_pin_location_geometry_rejects_two_contact_and_broken_rails(monkeypatch):
+    """Close the detector-side bypass that ran before strict association."""
+    import analysis.viva_tlbreak as viva
+    from analysis.setups_experimental import _channel_zone_geometry
+
+    frame = _frame(80)
+
+    def line(side: str, *, touches: int, broken: bool):
+        level = 101.0 if side == "HIGH" else 99.0
+        return SimpleNamespace(
+            side=side, slope=0.0, intercept=level, log_fit=False,
+            log_slope=0.0, log_intercept=0.0,
+            touch_count=touches, break_index=(70 if broken else None),
+            points=tuple({"index": idx, "price": level}
+                         for idx in ([8, 38, 68] if touches >= 3 else [8, 68])),
+            price_at=lambda _idx, _level=level: _level,
+        )
+
+    monkeypatch.setattr(
+        viva, "fit_validated_line",
+        lambda _df, side, _cfg: line(side, touches=2, broken=False),
+    )
+    assert _channel_zone_geometry(frame) == (None, "", 0.0, 0.0, None)
+
+    monkeypatch.setattr(
+        viva, "fit_validated_line",
+        lambda _df, side, _cfg: line(side, touches=3, broken=True),
+    )
+    assert _channel_zone_geometry(frame) == (None, "", 0.0, 0.0, None)
 
 
 def test_recovered_trendline_reaches_the_principal_renderer_without_refit():

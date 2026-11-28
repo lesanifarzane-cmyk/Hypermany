@@ -1,10 +1,12 @@
 """Non-bypassable quality policy for public signal publications.
 
-A detector may keep lower-scored rows for diagnostics, but no signal/watch/
-confirmation carrying a score below 8 may cross a Telegram publication
-boundary. From 22:00 through 12:00 Asia/Tehran, new Spot/setup position stages
-require score 10; TP/stop/closed lifecycle delivery remains unconditional in
-time. The floors are product law, not tunable deployment thresholds.
+A detector may keep lower-scored rows for diagnostics. Public quality starts at
+score 8, except TLBREAK's initial WATCH where revalidated native two-pivot +
+owned-stop evidence replaces (never inflates) that numeric floor. From 22:00
+through 12:00 Asia/Tehran, score 8/9 may publish only the initial public WATCH;
+every approach/ready/activation/confirmation boundary remains fail-closed at
+10. TP/stop/closed lifecycle delivery remains unconditional in time. The floors
+are product law, not tunable deployment thresholds.
 """
 from __future__ import annotations
 
@@ -20,13 +22,16 @@ PUBLICATION_MIN_SCORE = 8.0
 SCORE10_WINDOW_MIN_SCORE = 10.0
 SCORE10_WINDOW_TZ = "Asia/Tehran"
 
-# Only stages that can introduce/activate a new position belong to the
-# 22:00–12:00 score-10 law.  TP/stop/closed/verdict traffic is deliberately
-# absent: an already-public position must always be managed, at every hour.
+# Initial alert/spot-watch is the public WATCH lane and stays on the ordinary
+# score-8 floor.  Only stages that can approach, arm or activate a position
+# belong to the 22:00–12:00 score-10 law. TP/stop/closed/verdict traffic is
+# deliberately absent: an already-public position must always be managed.
+_PUBLIC_WATCH_STAGES = frozenset({
+    "alert", "spot_watch", "techclassic_preview",
+})
 _SCORE10_POSITION_STAGES = frozenset({
-    "alert", "approach", "approaching", "ready", "confirmation",
-    "confirmed", "confirmation_announce", "spot_watch",
-    "techclassic_preview",
+    "approach", "approaching", "ready", "confirmation", "confirmed",
+    "confirmation_announce",
 })
 _PUBLIC_RECEIPT_KEYS = frozenset({
     "education_message_id", "education_chart_message_id",
@@ -68,6 +73,148 @@ def publication_score(subject: Any) -> float | None:
 def _metadata(subject: Any) -> dict:
     value = _field(subject, "metadata", {})
     return value if isinstance(value, dict) else {}
+
+
+_TLBREAK_WATCH_EVIDENCE_SCHEMA = "TLBREAK_TWO_PIVOT_PREBREAK_V1"
+_TLBREAK_WATCH_ADAPTER_SCHEMA = "TLBREAK_NATIVE_WATCH_PUBLICATION_V1"
+_TLBREAK_NATIVE_MIN_SCORE = 6.0
+_TLBREAK_NATIVE_MAX_DISTANCE_ATR = 2.40
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _tlbreak_native_watch_chain(subject: Any) -> bool:
+    """Identify the namespaced chain; this may only make policy stricter."""
+    md = _metadata(subject)
+    adapter = md.get("publication_score_adapter")
+    return bool(
+        str(_field(subject, "setup_code", "") or "").upper() == "TLBREAK"
+        and md.get("prebreak") is True
+        and isinstance(adapter, dict)
+        and adapter.get("schema") == _TLBREAK_WATCH_ADAPTER_SCHEMA
+    )
+
+
+def tlbreak_native_watch_evidence(subject: Any) -> tuple[bool, str]:
+    """Revalidate the native evidence that may replace score 8 for a WATCH.
+
+    This is deliberately independent of the provider's approval booleans. The
+    exact two anchors, approaching slope, unbroken frozen close and setup-owned
+    structural stop must all agree with the candidate's public price fields.
+    It never authorizes approach/READY/confirmation, whose floor remains 10.
+    """
+    md = _metadata(subject)
+    if not _tlbreak_native_watch_chain(subject):
+        return False, "NOT_TLBREAK_NATIVE_WATCH"
+    evidence = md.get("tlbreak_watch_evidence")
+    if not isinstance(evidence, dict) \
+            or evidence.get("schema") != _TLBREAK_WATCH_EVIDENCE_SCHEMA \
+            or evidence.get("owner") != "TLBREAK_DETECTOR":
+        return False, "EVIDENCE_SCHEMA_OR_OWNER"
+    if str(md.get("alert_stage") or "").upper() != "PREBREAK" \
+            or str(md.get("viva_state") or "").upper() != "S0_WATCH":
+        return False, "NOT_PREBREAK_S0"
+
+    score = publication_score(subject)
+    if score is None or score < _TLBREAK_NATIVE_MIN_SCORE:
+        return False, "DETECTOR_SCORE_BELOW_NATIVE_FLOOR"
+    atr = _finite_float(evidence.get("atr"))
+    edge = _finite_float(evidence.get("edge"))
+    close = _finite_float(evidence.get("checked_close"))
+    distance = _finite_float(evidence.get("distance_atr"))
+    if atr is None or atr <= 0 or edge is None or edge <= 0 or close is None:
+        return False, "NONFINITE_EDGE_ATR_CLOSE"
+    if distance is None or distance < 0 or distance > _TLBREAK_NATIVE_MAX_DISTANCE_ATR:
+        return False, "DISTANCE_OUTSIDE_NATIVE_WATCH_BAND"
+    if evidence.get("edge_unbroken") is not True \
+            or not str(evidence.get("checked_bar_ts") or ""):
+        return False, "UNBROKEN_FRAME_PROOF_MISSING"
+
+    direction = str(_field(subject, "direction", "") or "").upper()
+    side = str(md.get("prebreak_side") or "").lower()
+    if (direction, side) not in {("LONG", "upper"), ("SHORT", "lower")}:
+        return False, "SIDE_DIRECTION_MISMATCH"
+    if side == "upper" and close > edge + 0.10 * atr:
+        return False, "FROZEN_CLOSE_ALREADY_ABOVE_EDGE"
+    if side == "lower" and close < edge - 0.10 * atr:
+        return False, "FROZEN_CLOSE_ALREADY_BELOW_EDGE"
+
+    entry = _finite_float(_field(subject, "planned_entry", None))
+    edge_md = _finite_float(md.get("prebreak_edge"))
+    stop_entry = _finite_float(md.get("detector_stop_entry"))
+    if entry is None or edge_md is None or stop_entry is None:
+        return False, "ENTRY_EDGE_MISSING"
+    price_eps = max(1e-12, abs(edge) * 1e-8)
+    if max(abs(entry - edge), abs(edge_md - edge), abs(stop_entry - edge)) > price_eps:
+        return False, "ENTRY_EDGE_DIVERGENCE"
+
+    points = md.get("viva_watch_points")
+    if not isinstance(points, list) or len(points) != 2 \
+            or int(md.get("viva_touch_count") or 0) != 2 \
+            or int(evidence.get("defining_pivots") or 0) != 2:
+        return False, "NOT_EXACT_TWO_PIVOT_EVIDENCE"
+    anchors = []
+    for point in points:
+        if not isinstance(point, dict):
+            return False, "MALFORMED_PIVOT"
+        ts = str(point.get("ts") or point.get("timestamp") or "")
+        price = _finite_float(point.get("price"))
+        try:
+            index = int(point.get("index"))
+        except (TypeError, ValueError):
+            return False, "MALFORMED_PIVOT_INDEX"
+        if not ts or price is None or price <= 0 or index < 0:
+            return False, "MALFORMED_PIVOT"
+        anchors.append((ts, price, index))
+    if anchors[0][0] == anchors[1][0] or anchors[0][2] >= anchors[1][2]:
+        return False, "DUPLICATE_OR_REVERSED_PIVOTS"
+
+    line_geo = md.get("line_geo") if isinstance(md.get("line_geo"), dict) else {}
+    slope = _finite_float(line_geo.get("b"))
+    evidence_slope = _finite_float(evidence.get("slope"))
+    if slope is None or evidence_slope is None \
+            or abs(slope - evidence_slope) > max(1e-12, abs(slope) * 1e-8):
+        return False, "SLOPE_EVIDENCE_DIVERGENCE"
+    pair_slope = ((anchors[1][1] - anchors[0][1]) /
+                  float(anchors[1][2] - anchors[0][2]))
+    try:
+        checked_index = int(evidence.get("checked_index"))
+    except (TypeError, ValueError):
+        return False, "CHECKED_INDEX_MISSING"
+    projected_edge = anchors[0][1] + pair_slope * (checked_index - anchors[0][2])
+    if (checked_index < anchors[1][2]
+            or abs(pair_slope - slope) > max(1e-12, abs(slope) * 1e-8)
+            or abs(projected_edge - edge) > price_eps):
+        return False, "PIVOT_EQUATION_DIVERGENCE"
+    if (direction == "LONG" and slope >= 0) or (direction == "SHORT" and slope <= 0):
+        return False, "LINE_NOT_APPROACHING_PRICE"
+
+    gates = _field(subject, "mandatory_gates", {})
+    if not isinstance(gates, dict) or gates.get("pattern_validated") is not True:
+        return False, "PATTERN_GATE_MISSING"
+    stop = _finite_float(_field(subject, "sl", None))
+    detector_stop = _finite_float(md.get("detector_stop"))
+    anchor = _finite_float(md.get("stop_anchor"))
+    if stop is None or detector_stop is None or anchor is None:
+        return False, "OWNED_STOP_MISSING"
+    if md.get("stop_owner_locked") is not True \
+            or str(md.get("stop_owner") or "") != "TLBREAK_DETECTOR" \
+            or not str(md.get("stop_owner_policy") or "").startswith("TLBREAK_") \
+            or str(md.get("stop_contract_version") or "") != "SETUP_OWNED_V1":
+        return False, "OWNED_STOP_CONTRACT_INVALID"
+    if abs(stop - detector_stop) > max(1e-12, abs(stop) * 1e-8):
+        return False, "STOP_FIELD_DIVERGENCE"
+    if direction == "LONG" and not (0 < stop < anchor <= edge):
+        return False, "LONG_STOP_NOT_BEHIND_STRUCTURE"
+    if direction == "SHORT" and not (stop > anchor >= edge > 0):
+        return False, "SHORT_STOP_NOT_BEHIND_STRUCTURE"
+    return True, "TLBREAK_NATIVE_WATCH_EVIDENCE_VALID"
 
 
 def _enabled(value: str | None, default: bool = True) -> bool:
@@ -132,17 +279,22 @@ def score10_window_active(now: datetime | None = None) -> bool:
 
 def score10_hold_required(subject: Any, *, stage: str = "",
                           now: datetime | None = None) -> bool:
-    """Whether this position-publication boundary currently requires score 10.
+    """Whether this activation/position boundary currently requires score 10.
 
-    A row first detected below 10 inside the restricted window carries a
-    durable ``score10_window_hold`` marker.  The marker keeps it internal after
-    noon as requested: it may publish later only if its real score upgrades to
-    10, never merely because the clock crossed 12:00.
+    A score-8/9 initial watch may be public during the restricted window, but
+    it carries ``score10_watch_only``.  That durable marker prevents noon from
+    activating stale quality: only a genuine upgrade to 10 may arm/confirm it.
+    ``score10_window_hold`` remains supported for pre-cutover private rows.
     """
     stage_name = str(stage or "unknown").strip().lower()
     if stage_name not in _SCORE10_POSITION_STAGES:
         return False
-    return bool(_metadata(subject).get("score10_window_hold")) \
+    md = _metadata(subject)
+    # Native two-pivot evidence substitutes only for TLBREAK's WATCH score; it
+    # can never substitute for a position. This floor is clock-independent.
+    if _tlbreak_native_watch_chain(subject):
+        return True
+    return bool(md.get("score10_watch_only") or md.get("score10_window_hold")) \
         or score10_window_active(now)
 
 
@@ -163,8 +315,10 @@ def publication_decision(subject: Any, *, stage: str = "",
     # An internal score-window hold has no public chain to update or close.
     # Lifecycle messages remain unrestricted for positions that *do* have a
     # public receipt, exactly as the user selected.
-    if md.get("score10_window_hold") and stage_name not in _SCORE10_POSITION_STAGES \
-            and not _has_public_receipt(subject):
+    if (md.get("score10_window_hold")
+            and stage_name not in _SCORE10_POSITION_STAGES
+            and not _has_public_receipt(subject)
+            and (score is None or score < SCORE10_WINDOW_MIN_SCORE)):
         return PublicationDecision(
             False, score, SCORE10_WINDOW_MIN_SCORE,
             "PRIVATE_SCORE10_HOLD_HAS_NO_PUBLIC_CHAIN", stage_name, sid)
@@ -176,7 +330,25 @@ def publication_decision(subject: Any, *, stage: str = "",
         return PublicationDecision(
             False, None, minimum, "SCORE_MISSING", stage_name, sid)
     if score < minimum:
-        reason = ("SCORE10_HOLD_BELOW_REQUIRED"
+        if _tlbreak_native_watch_chain(subject) \
+                and minimum == PUBLICATION_MIN_SCORE:
+            native_ok, native_reason = tlbreak_native_watch_evidence(subject)
+            # Before a receipt, only the initial WATCH may use the adapter.
+            # Afterwards its non-position updates/verdicts may close the public
+            # chain; approach/READY/confirmation never reach this branch at 8.
+            if native_ok and (stage_name == "alert" or _has_public_receipt(subject)):
+                return PublicationDecision(
+                    True, score, minimum,
+                    "TLBREAK_NATIVE_WATCH_EVIDENCE_SUBSTITUTION",
+                    stage_name, sid)
+            if stage_name == "alert":
+                return PublicationDecision(
+                    False, score, minimum,
+                    f"TLBREAK_NATIVE_WATCH_EVIDENCE_INVALID:{native_reason}",
+                    stage_name, sid)
+        reason = ("SCORE10_WATCH_ONLY_BELOW_REQUIRED"
+                  if md.get("score10_watch_only")
+                  else "SCORE10_HOLD_BELOW_REQUIRED"
                   if md.get("score10_window_hold")
                   else "SCORE_BELOW_SCORE10_WINDOW"
                   if minimum == SCORE10_WINDOW_MIN_SCORE

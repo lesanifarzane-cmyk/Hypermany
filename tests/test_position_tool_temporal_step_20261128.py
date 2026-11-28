@@ -12,7 +12,8 @@ import pandas as pd
 import pytest
 
 from analysis.models import SignalCandidate
-from analysis.position_tool import (ensure_tool_time_anchors, tool_time_anchors,
+from analysis.position_tool import (NEW_TOOL_FORWARD_BARS, TOOL_FORWARD_BARS,
+                                    ensure_tool_time_anchors, tool_time_anchors,
                                     tool_width_bars)
 from bot.messages_v7 import (_lifecycle_chart_frame, _lifecycle_view_plan,
                              _position_tool_x_bounds)
@@ -54,6 +55,32 @@ def _closed_frame(*hours: int, high: float = 102.0, low: float = 99.0):
          "volume": 1000.0}
         for hour in hours
     ])
+
+
+def test_new_tool_mint_is_ten_candles_while_legacy_backfill_stays_four_and_half():
+    from analysis.quality_engine import freeze_confirmed_snapshot
+
+    def unanchored():
+        candidate = _candidate(width=10)
+        for key in ("tool_width_bars", "tool_width_origin", "tool_entry_ts",
+                    "tool_anchor_ts", "tool_right_ts", "tool_confirmation_ts",
+                    "tool_geometry_schema", "confirmed_snapshot"):
+            candidate.metadata.pop(key, None)
+        return candidate
+
+    new_tool = unanchored()
+    entry_before = new_tool.planned_entry
+    snap = freeze_confirmed_snapshot(new_tool, new_position_tool=True)
+    assert snap["tool_width_bars"] == pytest.approx(NEW_TOOL_FORWARD_BARS)
+    assert snap["tool_width_origin"] == "NEW_POSITION_10_CANDLES"
+    assert tool_width_bars(new_tool) == pytest.approx(10.0)
+    assert new_tool.planned_entry == pytest.approx(entry_before)
+
+    legacy = unanchored()
+    legacy_snap = freeze_confirmed_snapshot(legacy)
+    assert legacy_snap["tool_width_bars"] == pytest.approx(TOOL_FORWARD_BARS)
+    assert "tool_width_origin" not in legacy_snap
+    assert tool_width_bars(legacy) == pytest.approx(4.5)
 
 
 def test_confirmation_minute_anchors_base_bucket_and_keeps_exact_entry():

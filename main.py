@@ -75,8 +75,6 @@ from database.repository_v7 import (
     acquire_symbol_lock,
     cancel_staged_confirmation,
     hold_staged_confirmation,
-    has_unresolved_symbol,
-    has_open_pre_tp1_signal,
     last_confirmed_entry,
     init_v7_schema,
     is_confirmation_published,
@@ -744,8 +742,22 @@ def run_discovery_scan() -> Dict[str, int]:
                 if _tombstone_hit(candidate):
                     _t(candidate)["dup"] += 1
                     continue
-                if candidate.score < SETTINGS.educational_min_score:
+                # The public boundary owns quality admission. Generic setups
+                # still require score 8; TLBREAK alone may replace that WATCH
+                # score with its revalidated native two-pivot+stop evidence.
+                try:
+                    from analysis.publication_policy import publication_decision
+                    _initial_quality = publication_decision(candidate, stage="alert")
+                except Exception as _quality_exc:
+                    _t(candidate)["publication_policy_error"] = \
+                        _t(candidate).get("publication_policy_error", 0) + 1
+                    print(f"INITIAL_PUBLICATION_POLICY_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {_quality_exc}")
+                    continue
+                if not _initial_quality.allowed:
                     _t(candidate)["low_score"] += 1
+                    _t(candidate)["publication_block"] = \
+                        _t(candidate).get("publication_block", 0) + 1
                     continue
                 # ── Viva 09-23: the mobile-app CONTROL gate (master pause +
                 # per-setup switches from bot_kv['webapp_control']). Fail-open:
@@ -792,28 +804,27 @@ def run_discovery_scan() -> Dict[str, int]:
                     candidate.metadata["publish_score"] = int(candidate.score or 0)
                 except Exception:
                     pass
-                # 22:00–12:00 Asia/Tehran law: score-8/9 detections remain a
-                # private monitored row and may never leak merely because noon
-                # arrives.  A later genuine score-10 upgrade can release the
-                # same scenario immediately; TP/stop/closed traffic is outside
-                # this policy.  Geometry/capacity/dedupe checks below still run.
-                _score10_private_hold = False
+                # 22:00–12:00 Asia/Tehran law: an admitted score<10 detection
+                # may publish its INITIAL WATCH, but it may never approach, arm,
+                # confirm or become a position below 10. This also covers the
+                # score-6 TLBREAK native-evidence adapter. The durable marker
+                # prevents noon alone from activating a stale public watch.
                 try:
-                    from analysis.publication_policy import publication_decision
-                    _score10_decision = publication_decision(candidate, stage="alert")
-                    if (not _score10_decision.allowed
-                            and _score10_decision.reason == "SCORE_BELOW_SCORE10_WINDOW"):
-                        candidate.metadata["score10_window_hold"] = True
-                        candidate.metadata["score10_window_hold_reason"] = \
-                            _score10_decision.reason
+                    from analysis.publication_policy import score10_window_active
+                    _watch_score = float(getattr(candidate, "score", 0) or 0)
+                    if (score10_window_active() and _watch_score < 10.0
+                            and _initial_quality.allowed):
+                        candidate.metadata["score10_watch_only"] = True
+                        candidate.metadata["score10_watch_only_reason"] = \
+                            "QUIET_WINDOW_PUBLIC_WATCH_ONLY"
                         candidate.metadata["score10_window_tz"] = "Asia/Tehran"
-                        candidate.metadata["score10_window_hold_started_at"] = \
-                            datetime.now(timezone.utc).isoformat(timespec="seconds")
-                        _score10_private_hold = True
+                        candidate.metadata.setdefault(
+                            "score10_watch_only_started_at",
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 except Exception as _score10_exc:
-                    # Fail closed only for a proven policy decision.  A policy
-                    # import/runtime fault is observable and leaves the legacy
-                    # score>=8 boundary in control rather than killing scans.
+                    # Every activation boundary independently rechecks score10.
+                    # Keep this audit fault visible without killing the admitted
+                    # initial watch.
                     print(f"SCORE10_WINDOW_POLICY_ERROR | "
                           f"{getattr(candidate, 'signal_id', '?')} | {_score10_exc}")
                 # ── R64.5 OPEN-ZONE LAW (his 10-03, ALBROX K884147 vs K948189,
@@ -999,18 +1010,10 @@ def run_discovery_scan() -> Dict[str, int]:
                     if _dead_saved and not _dead_gate_recently_alerted(candidate):
                         _educate(candidate, _chart_frame(candidate, bundle))
                     continue
-                # Paper research permits several independent positions on a
-                # symbol/trigger. Capacity is counted in confirmed positions;
-                # it must never cause symbol-wide deletion of alerts.
-                if has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,
-                                                  candidate.setup_code):
-                    stats["suppressed_pre_tp1"] = stats.get("suppressed_pre_tp1", 0) + 1
-                    _t(candidate)["suppressed_pre_tp1"] += 1
-                    # A capacity-rejected detector row is neither persisted nor
-                    # monitored.  Publishing it created an untracked Telegram
-                    # package and an orphan public-code reservation, so it now
-                    # stays internal until a real slot exists.
-                    continue
+                # Execution capacity is intentionally NOT checked here. Public
+                # watches and pre-confirmation ready chains consume no confirmed
+                # seat; the confirmation persistence boundary is the sole place
+                # where a third (symbol, trigger, setup) position may be refused.
                 previous = find_similar(candidate)
                 # A private score-window holder owns this semantic scenario but
                 # no Telegram identity.  Refresh it in place so a detector-side
@@ -1037,30 +1040,9 @@ def run_discovery_scan() -> Dict[str, int]:
                 if previous and not is_material_update(previous, candidate):
                     _t(candidate)["dup"] += 1
                     continue  # identical state: leave the visible alert alone
-                if _score10_private_hold:
-                    # Internal-only by explicit user choice: no public code,
-                    # Telegram post, publication quota or concurrent public seat.
-                    candidate.status = "QUALITY_HOLD"
-                    _backfill_quality_hold_expiry(candidate)
-                    try:
-                        if add_candidate(candidate):
-                            _mark_quality_hold_dirty(candidate.signal_id)
-                            stats["score10_private_hold"] = int(
-                                stats.get("score10_private_hold", 0)) + 1
-                            _t(candidate)["score10_private_hold"] = \
-                                _t(candidate).get("score10_private_hold", 0) + 1
-                            print(f"SCORE10_WINDOW_HOLD | {candidate.setup_code} | "
-                                  f"{candidate.symbol} | score={candidate.score} | "
-                                  f"{candidate.signal_id}")
-                        else:
-                            _t(candidate)["dup"] += 1
-                    except Exception as _hold_store_exc:
-                        stats["errors"] += 1
-                        _t(candidate)["score10_hold_error"] = \
-                            _t(candidate).get("score10_hold_error", 0) + 1
-                        print(f"SCORE10_HOLD_STORE_ERROR | "
-                              f"{candidate.signal_id} | {_hold_store_exc}")
-                    continue
+                # New quiet-window rows continue as public WATCH chains. The
+                # QUALITY_HOLD branch is intentionally retired; legacy holders
+                # above remain refreshable/releasable after a genuine score 10.
                 # Delete Telegram posts only for a proven update of this same
                 # scenario lineage. Same-symbol / same-trigger setups can be
                 # independent and must remain visible.
@@ -3895,9 +3877,11 @@ def _clear_confirmation_publication_retry(candidate) -> None:
 
 
 def _release_private_score10_hold(candidate) -> bool:
-    """Attach public identity only after a private holder genuinely reaches 10."""
+    """Attach public identity only after a legacy private holder reaches 10."""
     if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
         return True
+    if float(getattr(candidate, "score", 0) or 0) < 10.0:
+        return False
     try:
         from analysis.publication_policy import publication_decision
         decision = publication_decision(candidate, stage="alert")
@@ -4411,7 +4395,7 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                         # fresh score-10 close owns the confirmation clock.
                         _existing_snap["confirmed_at"] = str(candidate.confirmed_at)
                     from analysis.quality_engine import freeze_confirmed_snapshot
-                    freeze_confirmed_snapshot(candidate)
+                    freeze_confirmed_snapshot(candidate, new_position_tool=True)
                 except Exception as _snap_exc:
                     print(f"snapshot freeze skipped: {_snap_exc}")
                 try:
@@ -4666,9 +4650,11 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                         candidate.metadata["confirmation_sent"] = True
                         candidate.metadata.pop("publication_pending", None)
                         _clear_confirmation_publication_retry(candidate)
-                        if candidate.metadata.pop("score10_window_hold", None):
+                        if any((candidate.metadata.pop("score10_window_hold", None),
+                                candidate.metadata.pop("score10_watch_only", None))):
                             candidate.metadata["score10_window_completed_at"] = \
                                 datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        candidate.metadata.pop("score10_watch_only_reason", None)
                         candidate.metadata.pop("score10_confirmation_hold_reason", None)
                         candidate.metadata.pop("score10_confirmation_hold_score", None)
                         # 10-10 PHOTO-FOLLOWUP: text-first fallback published the
@@ -4712,9 +4698,11 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                             candidate.metadata["confirmation_sent"] = True
                             candidate.metadata.pop("publication_pending", None)
                             _clear_confirmation_publication_retry(candidate)
-                            if candidate.metadata.pop("score10_window_hold", None):
+                            if any((candidate.metadata.pop("score10_window_hold", None),
+                                    candidate.metadata.pop("score10_watch_only", None))):
                                 candidate.metadata["score10_window_completed_at"] = \
                                     datetime.now(timezone.utc).isoformat(timespec="seconds")
+                            candidate.metadata.pop("score10_watch_only_reason", None)
                             candidate.metadata.pop("score10_confirmation_hold_reason", None)
                             candidate.metadata.pop("score10_confirmation_hold_score", None)
                             try:

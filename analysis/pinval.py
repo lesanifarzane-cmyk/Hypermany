@@ -401,6 +401,42 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                 except Exception:
                     return 0
 
+            def _alive(line):
+                """Native close-envelope proof; missing break metadata cannot bypass it."""
+                try:
+                    side = str(line.get("side") or "").upper()
+                    if side not in {"HIGH", "LOW"}:
+                        return False
+                    anchor_indices = []
+                    for point in (line.get("points") or []):
+                        if isinstance(point, dict) and point.get("index") is not None:
+                            anchor_indices.append(int(point["index"]))
+                    if len(anchor_indices) < 2:
+                        return False
+                    start = max(anchor_indices)
+                    # A serialized break that occurs *after* the immutable
+                    # defining pair is authoritative. A break_x older than a
+                    # later defining pivot is stale serializer metadata (the
+                    # strict envelope may have repaired/re-anchored the line);
+                    # in that case the close scan below re-proves life from the
+                    # newer anchor instead of accepting or rejecting by label.
+                    raw_break = line.get("break_x")
+                    if raw_break not in (None, "") and int(raw_break) > start:
+                        return False
+                    if start >= idx:
+                        return True
+                    closes = df["close"].astype(float).reset_index(drop=True)
+                    for bar in range(start + 1, min(idx, len(closes) - 1) + 1):
+                        projected = float(line_y(line, bar))
+                        close_at = float(closes.iloc[bar])
+                        if side == "HIGH" and close_at > projected + 0.35 * atr_v:
+                            return False
+                        if side == "LOW" and close_at < projected - 0.35 * atr_v:
+                            return False
+                    return True
+                except Exception:
+                    return False
+
             if is_trendline:
                 # A real one-rail trendline is valid PINWALL structure too. It
                 # was previously discarded solely because this association
@@ -413,7 +449,8 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                 eligible = [line for line in lines
                             if str(line.get("side") or "").upper() == wanted_side
                             and len(line.get("points") or []) >= 2
-                            and _touches(line) >= 3]
+                            and _touches(line) >= 3
+                            and _alive(line)]
                 if not eligible:
                     continue
                 line = max(eligible, key=_touches)
@@ -440,7 +477,8 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                 continue
             # Named patterns remain stricter: both detector-owned rails need at
             # least three contacts. A 2+2 pair is not promoted for appearance.
-            if min(_touches(lines[0]), _touches(lines[1])) < 3:
+            if (min(_touches(lines[0]), _touches(lines[1])) < 3
+                    or not _alive(lines[0]) or not _alive(lines[1])):
                 continue
             vals = [float(line_y(line, idx)) for line in lines[:2]]
             lo_edge, hi_edge = min(vals), max(vals)

@@ -15,10 +15,11 @@ from typing import Optional, Tuple
 import pandas as pd
 
 # Historical tools were accepted with a 4.5-trigger-candle width.  Keep that as
-# the deterministic fallback for rows that predate an explicit width.  The
-# clarified law is not "always 4.5"; it is "preserve whichever candle count the
-# accepted tool owns".
+# the deterministic fallback for rows that predate an explicit width.  New
+# confirmation packages are initialized at exactly ten candles; they carry the
+# width explicitly, so a legacy backfill can never be stretched by the cutover.
 TOOL_FORWARD_BARS = 4.5
+NEW_TOOL_FORWARD_BARS = 10.0
 TOOL_GEOMETRY_SCHEMA = "CONFIRMATION_BUCKET_CANDLE_COUNT_V2"
 
 _TF_MINUTES = {
@@ -189,5 +190,31 @@ def tool_time_anchors(candidate, *, persist: bool = False,
 
 def ensure_tool_time_anchors(candidate) -> Tuple[
         Optional[pd.Timestamp], Optional[pd.Timestamp]]:
-    """Persist confirmation bucket, right edge and candle-count width."""
+    """Backfill/persist anchors without changing a legacy tool's width."""
+    return tool_time_anchors(candidate, persist=True)
+
+
+def initialize_new_tool_time_anchors(candidate) -> Tuple[
+        Optional[pd.Timestamp], Optional[pd.Timestamp]]:
+    """Initialize a newly accepted futures tool at exactly ten candles.
+
+    Existing explicit widths and complete historical timestamp pairs always
+    win.  Only a package that owns neither form of frozen width is initialized
+    with the post-cutover ten-candle law.  Price fields are deliberately never
+    read or written here.
+    """
+    md = _metadata(candidate)
+    explicit = 0.0
+    try:
+        explicit = float(md.get("tool_width_bars") or 0.0)
+    except Exception:
+        explicit = 0.0
+    has_explicit = math.isfinite(explicit) and explicit > 0.0
+    left = tool_timestamp(md.get("tool_entry_ts"))
+    right = tool_timestamp(md.get("tool_right_ts"))
+    has_frozen_pair = left is not None and right is not None and right > left
+    if not has_explicit and not has_frozen_pair:
+        md["tool_width_bars"] = float(NEW_TOOL_FORWARD_BARS)
+        md["tool_width_origin"] = "NEW_POSITION_10_CANDLES"
+        candidate.metadata = md
     return tool_time_anchors(candidate, persist=True)

@@ -29,7 +29,7 @@ def test_policy_fails_closed_for_missing_invalid_and_sub_eight_scores():
         assert publication_decision(subject, stage="alert").allowed is False
 
 
-def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monkeypatch):
+def test_tehran_quiet_window_allows_watch_but_requires_ten_for_activation(monkeypatch):
     from analysis.publication_policy import (
         publication_decision, score10_window_active,
     )
@@ -47,23 +47,35 @@ def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monke
     assert score10_window_active(morning) is True
     assert score10_window_active(noon) is False
 
-    blocked = publication_decision({"score": 9}, stage="confirmation", now=start)
-    assert blocked.allowed is False
-    assert blocked.minimum == 10
-    assert blocked.reason == "SCORE_BELOW_SCORE10_WINDOW"
+    # Score 8/9 may publish only the initial public WATCH.
+    assert publication_decision({"score": 9}, stage="alert", now=start).allowed
+    assert publication_decision({"score": 9}, stage="spot_watch", now=morning).allowed
+    for stage in ("approach", "ready", "confirmation"):
+        blocked = publication_decision({"score": 9}, stage=stage, now=start)
+        assert blocked.allowed is False
+        assert blocked.minimum == 10
+        assert blocked.reason == "SCORE_BELOW_SCORE10_WINDOW"
     assert publication_decision({"score": 10}, stage="confirmation", now=start).allowed
-    assert not publication_decision({"score": 9}, stage="spot_watch", now=morning).allowed
 
     # Position-management traffic always gets through the time law.
     assert publication_decision({"score": 8}, stage="tp1", now=morning).allowed
     assert publication_decision({"score": 8}, stage="verdict", now=morning).allowed
 
-    # A lower score first seen at night remains internal after noon; the clock
-    # alone may not release a stale message. A real upgrade to 10 may release it.
+    # A public score-8/9 watch does not activate merely because noon arrives.
+    # Its durable watch-only marker requires a genuine score-10 upgrade.
+    watched = {"score": 9, "metadata": {"score10_watch_only": True}}
+    after_noon = publication_decision(watched, stage="ready", now=noon)
+    assert after_noon.allowed is False
+    assert after_noon.minimum == 10
+    assert after_noon.reason == "SCORE10_WATCH_ONLY_BELOW_REQUIRED"
+    watched["score"] = 10
+    assert publication_decision(watched, stage="ready", now=noon).allowed
+
+    # Pre-cutover private holders remain recoverable only after a real upgrade.
     held = {"score": 9, "metadata": {"score10_window_hold": True}}
     held_after_noon = publication_decision(held, stage="alert", now=noon)
     assert held_after_noon.allowed is False
-    assert held_after_noon.reason == "SCORE10_HOLD_BELOW_REQUIRED"
+    assert held_after_noon.reason == "PRIVATE_SCORE10_HOLD_HAS_NO_PUBLIC_CHAIN"
     held["score"] = 10
     assert publication_decision(held, stage="alert", now=noon).allowed
 

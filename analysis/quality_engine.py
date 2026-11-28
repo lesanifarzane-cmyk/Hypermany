@@ -420,7 +420,7 @@ CONFIRMED_SNAPSHOT_KEYS = (
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
     "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price",
     "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "tool_confirmation_ts",
-    "tool_width_bars", "tool_geometry_schema",
+    "tool_width_bars", "tool_width_origin", "tool_geometry_schema",
     "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
@@ -577,15 +577,17 @@ def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) ->
     return copy.deepcopy(dict(md.get("target_ladder") or {}))
 
 
-def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRMED) -> dict:
+def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRMED,
+                              new_position_tool: bool = False) -> dict:
     """Freeze READY evidence or the final executable confirmation package.
 
     Stage B owns an immutable *pre-confirmation* artifact, but it must not steal
     the confirmation event's Entry or prevent the latest causal LocalBase from
     setting Stop.  Its snapshot is therefore marked ``READY`` and may transition
-    exactly once to ``CONFIRMED``.  Legacy/unmarked snapshots are treated as
-    final forever.  The final phase remains fully immutable across absorbs,
-    retries and lifecycle updates.
+    exactly once to ``CONFIRMED``. ``new_position_tool=True`` is set only by the
+    live mint boundary and persists the post-cutover ten-candle width; repair or
+    legacy backfill callers omit it and retain the 4.5-candle fallback. The final
+    phase remains fully immutable across absorbs, retries and lifecycle updates.
     """
     requested = str(phase or SNAPSHOT_PHASE_CONFIRMED).strip().upper()
     if requested not in {SNAPSHOT_PHASE_READY, SNAPSHOT_PHASE_CONFIRMED}:
@@ -632,8 +634,12 @@ def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRME
     # allowed to rebuild it in front of a later live candle.
     _market = str(md.get("market") or getattr(candidate, "market", "") or "").upper()
     if not md.get("is_spot") and _market != "SPOT":
-        from analysis.position_tool import ensure_tool_time_anchors
-        ensure_tool_time_anchors(candidate)
+        if new_position_tool:
+            from analysis.position_tool import initialize_new_tool_time_anchors
+            initialize_new_tool_time_anchors(candidate)
+        else:
+            from analysis.position_tool import ensure_tool_time_anchors
+            ensure_tool_time_anchors(candidate)
 
     # Stop, scalar TPs and the three-stage ladder must agree before any bytes or
     # rows are frozen.  A final first-close/LocalBase package always rebuilds the

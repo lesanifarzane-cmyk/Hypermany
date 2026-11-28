@@ -557,6 +557,27 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
     except Exception:
         _ts = ""
     _sgn = 1.0 if _dir == "LONG" else -1.0
+    _native_edge_unbroken = False
+    _native_checked_close = 0.0
+    if _setup == "TLBREAK":
+        # The score adapter is legal only when this exact frozen frame proves
+        # the detector edge is still unbroken. Provider labels alone are never
+        # trusted: recheck both the two-close lane rule and the latest close.
+        try:
+            _native_checked_close = float(frame["close"].iloc[-1])
+            _native_edge_unbroken = not edge_broken(ev, frame)
+            if _side == "upper":
+                _native_edge_unbroken = bool(
+                    _native_edge_unbroken
+                    and _native_checked_close <= _edge + 0.10 * _atr)
+            else:
+                _native_edge_unbroken = bool(
+                    _native_edge_unbroken
+                    and _native_checked_close >= _edge - 0.10 * _atr)
+        except Exception:
+            _native_edge_unbroken = False
+        if not _native_edge_unbroken:
+            raise ValueError("TLBREAK native WATCH evidence is missing or already broken")
     _stop_contract = _watch_stop_contract(ev, frame)
     if not _stop_contract:
         raise ValueError(f"{_setup} pre-break watch has no valid owned stop anchor")
@@ -632,6 +653,32 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         "stop_buffer": float(_stop_contract["buffer"]),
         "stop_contract_version": "SETUP_OWNED_V1",
     })
+    if _setup == "TLBREAK":
+        _native = dict(ev.get("tlbreak_watch_evidence") or {})
+        _native.update({
+            "schema": "TLBREAK_TWO_PIVOT_PREBREAK_V1",
+            "owner": "TLBREAK_DETECTOR",
+            "edge_unbroken": bool(_native_edge_unbroken),
+            "checked_close": float(_native_checked_close),
+            "checked_bar_ts": str(_ts or _native.get("checked_bar_ts") or ""),
+            "edge": float(_edge),
+            "distance_atr": float(ev.get("distance_atr") or 0.0),
+            "atr": float(_atr),
+            "defining_pivots": len(list(ev.get("trendline_points") or [])),
+            "provider_score": float(ev.get("score") or 0.0),
+            "stop_policy": str(_stop_contract["policy"]),
+            "stop_anchor": float(_stop_contract["anchor"]),
+            "stop": float(_stop_contract["stop"]),
+        })
+        md["tlbreak_watch_evidence"] = _native
+        md["publication_score_adapter"] = {
+            "schema": "TLBREAK_NATIVE_WATCH_PUBLICATION_V1",
+            "applies_to": "PUBLIC_WATCH_ONLY",
+            "generic_floor_replaced": 8.0,
+            "activation_confirmation_floor": 10.0,
+            "detector_score": float(ev.get("score") or 0.0),
+            "evidence_schema": _native["schema"],
+        }
     # One pre-break identifier owns exactly one detached geometry command. For
     # PINVAL/PINWALLQ this is the strong native pattern associated with the pin
     # when one exists; otherwise it remains the pin's own one-line evidence.
@@ -676,6 +723,19 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         md["pin_high"] = float(ev.get("pin_high") or 0.0)
         md["pin_low"] = float(ev.get("pin_low") or 0.0)
     cand.metadata = md
+    if _setup == "TLBREAK":
+        # Geometry publication consumes the same exact two provider pivots. No
+        # fitter/render fallback may replace them at the Telegram boundary.
+        try:
+            from analysis.tlbreak import lock_tlbreak_display_pattern
+            _patterns = list(md.get("render_patterns") or [])
+            if not _patterns or not isinstance(_patterns[0], dict):
+                raise ValueError("native two-pivot render command missing")
+            lock_tlbreak_display_pattern(
+                cand, _patterns[0], owner="TLBREAK_DETECTOR",
+                reason="native_two_pivot_prebreak_watch")
+        except Exception as exc:
+            raise ValueError(f"TLBREAK native WATCH geometry invalid: {exc}") from exc
     return cand
 
 def enabled() -> bool:
