@@ -32,7 +32,7 @@ import requests
 
 from analysis.models import SignalCandidate
 from analysis.position_tool import (TOOL_FORWARD_BARS, tool_time_anchors,
-                                    tool_timestamp)
+                                    tool_timestamp, tool_width_bars)
 from analysis.render_contract import (
     PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end,
 )
@@ -454,32 +454,14 @@ _TF_FA = {"1d": "روزانه", "4h": "۴ ساعته", "2h": "۲ ساعته", "1
           "30m": "۳۰ دقیقه", "15m": "۱۵ دقیقه", "5m": "۵ دقیقه",
           "3m": "۳ دقیقه", "1m": "۱ دقیقه"}
 
-# ── Viva 09-20 time-axis law (verbatim ruling + his 09-20 clarification) ──
-# «اگر قیمت و کندل‌ها قبل از تی‌پی یا استاپ از ابزار خارج شدند، در زمان
-# تی‌پی‌ها و چارت‌های لایو اجازه دارند حرکت قیمت را در تایم‌فریم‌های بالاتر
-# نشان بدهند و در یکی دو خط توضیح بدهند» + «اون ۴۰ کندل رو بعنوان مثال
-# گفتم .. اگر تعداد کندل‌ها به هر تعدادی رسید که از ابزار خارج شد، با یک
-# تایم بالاتر …؛ تا وقتی قیمت داخل ابزار لانگ/شورت است در همان تایم تریگر».
-# So: NO magic count. The tool keeps its drawn region (its own right edge in
-# time + its own price band); the moment candles/price leave that region —
-# ANY number of them — every message that carries a LIVE chart shows the same
-# anchored tool on one higher TF with a short Persian note.
-LIFECYCLE_VIEW_LADDER = {
-    # Product display ladder. Escape uses only index zero—exactly one product
-    # step, never an age/canvas-based jump to a later item.
-    "1m": ["3m", "5m", "15m", "1h", "4h"],
-    "3m": ["5m", "15m", "1h", "4h"],
-    "5m": ["15m", "1h", "4h"],
-    "15m": ["1h", "4h", "1d"],
-    "30m": ["1h", "4h", "1d"],
-    "1h": ["4h", "1d"],
-    "2h": ["4h", "1d"],
-    "4h": ["1d"],
-    "1d": [],
-}
-# The tool's right edge is owned by analysis.position_tool.  It is persisted as
-# ``tool_right_ts`` at freeze time; this imported legacy name remains public for
-# lifecycle/tests, but no renderer may rebuild it from the newest candle count.
+# ── Clarified futures position-tool time law (2026-11-28) ────────────────
+# TP/Stop price contact inside the horizontal tool is NOT an escape.  Only the
+# first fully closed trigger candle outside the frozen right-time boundary may
+# authorize one display change while the position is still open: 1H → 2H.
+# There is no second/third rung and no fallback to 4H.  The renderer preserves
+# the tool's candle-column count on 2H; analysis.position_tool owns that count.
+LIFECYCLE_VIEW_LADDER = {"1h": ["2h"]}
+POSITION_TOOL_TIME_STEP_SETUPS = {"TECHCLASSIC", "ALBROX", "TLBREAK", "PINVAL"}
 
 LIFECYCLE_MAX_VIEW_BARS = 110      # tool origin must stay on the 150-bar canvas
 
@@ -2812,7 +2794,8 @@ def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
 
 _RENDER_PLAN_METADATA_KEYS = (
     "target_ladder", "confirmed_snapshot", "entry_snapshot",
-    "tool_entry_ts", "tool_right_ts", "tool_geometry_schema",
+    "tool_entry_ts", "tool_right_ts", "tool_confirmation_ts",
+    "tool_width_bars", "tool_geometry_schema",
     "original_sl", "publish_original_sl", "spot_stop", "spot_target",
 )
 _RENDER_PLAN_FIELDS = (
@@ -2912,13 +2895,26 @@ def _timeline_x(index, ts_value, fallback: float) -> float:
 
 
 def _position_tool_x_bounds(candidate: SignalCandidate, index) -> tuple[float, float]:
-    """Project the tool's two immutable time anchors onto ``index``."""
+    """Project confirmation bucket + preserved candle count onto ``index``.
+
+    Candle x coordinates are centers.  Starting half a column before the
+    confirmation bucket keeps that entire starting candle inside the tool (the
+    edge attaches at the boundary with the prior candle).  Width is then added
+    in display-candle columns, so ten 1H columns remain ten columns on 2H.
+    """
     count = len(index)
-    left_ts, right_ts = tool_time_anchors(candidate, persist=False)
-    left = _timeline_x(index, left_ts, float(count))
-    right = _timeline_x(index, right_ts, left + float(TOOL_FORWARD_BARS))
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    view = str(md.get("chart_view_tf")
+               or getattr(candidate, "trigger_timeframe", "15m") or "15m").lower()
+    left_ts, _right_ts = tool_time_anchors(
+        candidate, persist=False, display_tf=view)
+    width = float(tool_width_bars(candidate))
+    center = _timeline_x(index, left_ts, float(count))
+    left = float(center) - 0.5
+    right = left + width
     if not (math.isfinite(left) and math.isfinite(right) and right > left):
-        return float(count), float(count) + float(TOOL_FORWARD_BARS)
+        left = float(count) - 0.5
+        return left, left + float(TOOL_FORWARD_BARS)
     return float(left), float(right)
 
 
@@ -10195,7 +10191,9 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
                     candidate.metadata["live_price"] = float(frame["close"].iloc[-1])
                 if (not candidate.metadata.get("tool_entry_ts")
                         and "timestamp" in frame.columns):
-                    candidate.metadata["tool_entry_ts"] = str(frame["timestamp"].iloc[-1])
+                    candidate.metadata["tool_entry_ts"] = str(
+                        getattr(candidate, "confirmed_at", "")
+                        or frame["timestamp"].iloc[-1])
             except Exception:
                 pass
             try:
@@ -10387,7 +10385,9 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
             if "close" in frame.columns:
                 candidate.metadata["live_price"] = float(frame["close"].iloc[-1])
             if not candidate.metadata.get("tool_entry_ts") and "timestamp" in frame.columns:
-                candidate.metadata["tool_entry_ts"] = str(frame["timestamp"].iloc[-1])
+                candidate.metadata["tool_entry_ts"] = str(
+                    getattr(candidate, "confirmed_at", "")
+                    or frame["timestamp"].iloc[-1])
         except Exception:
             pass
         try:
@@ -10858,98 +10858,140 @@ def _tool_band(candidate: SignalCandidate) -> tuple[float, float]:
     return (min(levels), max([entry, sl] if sl > 0 else [entry]))
 
 
-def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
-                 now: Optional[pd.Timestamp] = None) -> int:
-    """Count CLOSED candles that have left the exact drawn tool rectangle.
+def _is_spot_position_tool(candidate: SignalCandidate) -> bool:
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    market = str(md.get("market") or getattr(candidate, "market", "") or "").upper()
+    return bool(md.get("is_spot") or market == "SPOT")
 
-    Escape is evidence-based: a candle center lies after the persisted right
-    timestamp, or its high/low wick crosses the frozen price band.  A close-only
-    check missed real stop wicks (including the BLUR reference), while a wall-
-    clock fallback stepped up without any candle proof.  ``now`` remains only
-    for API compatibility and never authorizes a timeframe change.
-    """
-    _ = now
-    band_lo, band_hi = _tool_band(candidate)
-    entry, right = tool_time_anchors(candidate, persist=False)
-    if entry is None or right is None:
-        return 0
-    if frame is None or getattr(frame, "empty", True):
+
+def _target_event(candidate: SignalCandidate) -> str:
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    return str(md.get("target_event") or "").strip().upper()
+
+
+def _position_open_after_event(candidate: SignalCandidate) -> bool:
+    """Whether executable weight remains open after the represented event."""
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    event = _target_event(candidate)
+    if event in {"STOP", "TRAIL_STOP", "CLOSED", "LADDER_COMPLETE", "NO_FILL"}:
+        return False
+    if str(getattr(candidate, "status", "") or "").upper() in {
+            "CLOSED", "CANCELLED", "VOID", "EXPIRED"}:
+        return False
+    ladder = md.get("target_ladder") if isinstance(md.get("target_ladder"), dict) else {}
+    if ladder.get("closed"):
+        return False
+    targets = list(ladder.get("targets") or [])
+    weights = [float(value) for value in (ladder.get("weights") or [])]
+    hit = int(ladder.get("hit_index") or md.get("hit_index") or 0)
+    if targets and hit >= len(targets):
+        return False
+    if weights and sum(weights[:max(0, hit)]) >= 100.0 - 1e-9:
+        return False
+    return True
+
+
+def _temporal_escape_count(candidate: SignalCandidate,
+                           frame: Optional[pd.DataFrame], *,
+                           cutoff: Optional[pd.Timestamp] = None,
+                           strict_cutoff: bool = False) -> int:
+    """Count closed trigger candles whose OPEN is at/after the right boundary."""
+    _left, right = tool_time_anchors(candidate, persist=False)
+    if right is None or frame is None or getattr(frame, "empty", True):
         return 0
     out = 0
     for _, row in frame.iterrows():
         ts = _event_ts(row.get("timestamp"))
-        if ts is None or ts <= entry:
+        if ts is None or ts < right:
             continue
-        if ts > right:
-            out += 1
-            continue
-        if band_hi <= 0:
-            continue
-        try:
-            high = float(row.get("high") or row.get("close") or 0)
-            low = float(row.get("low") or row.get("close") or 0)
-        except Exception:
-            continue
-        if high > band_hi or low < band_lo:
-            out += 1
+        if cutoff is not None:
+            if strict_cutoff and ts >= cutoff:
+                continue
+            if not strict_cutoff and ts > cutoff:
+                continue
+        out += 1
     return out
 
 
-def _pick_view_tf(candidate: SignalCandidate, now: Optional[pd.Timestamp] = None) -> str:
-    """Return exactly ONE display-TF step above the immutable trigger TF.
+def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
+                 now: Optional[pd.Timestamp] = None) -> int:
+    """Count temporal escapes on a CLOSED trigger tape.
 
-    Age/canvas pressure may never skip 15m→4h or otherwise stretch the tool.
-    If the next TF is unavailable, the caller honestly stays on the trigger
-    tape; it does not try a second, higher fallback.
+    Price is intentionally absent: TP, initial-stop and trailing-stop wicks
+    inside the horizontal span never authorize a timeframe change.  ``now`` is
+    API compatibility only; without candle evidence the answer is always zero.
+    Event charts are capped at their own market candle so a delayed render
+    cannot retroactively move an in-span TP/Stop to 2H.
     """
-    _ = now  # API compatibility; age must not influence the one-step law.
+    _ = now
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    event_at = _event_ts(md.get("target_event_at"))
+    return _temporal_escape_count(candidate, frame, cutoff=event_at)
+
+
+def _pick_view_tf(candidate: SignalCandidate, now: Optional[pd.Timestamp] = None) -> str:
+    """Return the sole authorized display transition: 1H → 2H."""
+    _ = now  # age never influences the one-step law
     base = str(candidate.trigger_timeframe or "15m").lower()
     ladder = LIFECYCLE_VIEW_LADDER.get(base) or []
     return str(ladder[0]) if ladder else base
 
 
 def _escape_note(base: str, view: str, escaped: int) -> str:
-    """His ordered one/two-line explanation — in the MESSAGE, never on the chart."""
-    # r45 (Viva 09-26, «توی پرانتز ... تایم تریگر رو»): the explanation now
-    # carries the trigger TF in parentheses, mirroring the chart-title stamp
-    # «1H (TRIG 15M)» — message and picture say the same thing.
+    """Short message explanation; never painted over chart candles."""
     return (
-        f"🕒 پس از خروج {_fa_num(int(escaped))} کندل از ابزار، این پوزیشن در "
-        f"تایم فریم {_TF_FA.get(view, view.upper())} نمایش داده شده است "
-        f"(تایم تریگر: {_TF_FA.get(base, base.upper())}).\n"
-        "ابزار روی محور زمان جابه‌جا نشده؛ ورود، استاپ و TPها روی همان زمان و "
-        "قیمت اولیه‌اند و حرکت قیمت روی همان ابزار دیده می‌شود."
+        f"🕒 پس از بسته‌شدن {_fa_num(int(escaped))} کندل بیرون لبهٔ زمانی ابزار، "
+        f"این پوزیشن در تایم فریم {_TF_FA.get(view, view.upper())} نمایش داده "
+        f"شده است (تایم تریگر: {_TF_FA.get(base, base.upper())}).\n"
+        "ابزار از کندلِ شامل دقیقهٔ تأیید شروع می‌شود و تعداد کندل‌های عرض آن "
+        "حفظ شده؛ قیمت دقیق ورود، استاپ اولیه و TPها جابه‌جا نشده‌اند."
     )
 
 
 def _lifecycle_view_plan(candidate: SignalCandidate,
                          now: Optional[pd.Timestamp] = None,
                          frame: Optional[pd.DataFrame] = None) -> tuple[str, int, str]:
-    """Pick the display TF for every render that carries a LIVE chart.
+    """Return ``(view_tf, escaped_closed_candles, note_fa)``.
 
-    Viva 09-20 (final form): while the price is still INSIDE the long/short
-    tool — and in every analysis/update before confirmation — the tape stays
-    on the position's own trigger TF. The moment ANY candle has left the
-    tool, the same anchored tool is re-rendered one TF higher with the
-    ordered short note. Returns (view_tf, escaped_candles, note_fa).
+    This policy belongs only to futures TECHCLASSIC/ALBROX/TLBREAK/PINVAL tools.
+    It is temporal-only and has one possible transition (1H→2H).  A terminal
+    event on the first outside candle stays on Trigger TF because the position
+    did not remain open after that candle.  If an earlier outside candle closed
+    while it was still open, later final artifacts retain the authorized 2H
+    view.  A missing tape never falls back to the wall clock.
     """
     from database.repository_v7 import TF_MINUTES
     base = str(candidate.trigger_timeframe or "15m").lower()
     if base not in TF_MINUTES:
         return str(candidate.trigger_timeframe or "15m"), 0, ""
+    setup = str(getattr(candidate, "setup_code", "") or "").upper()
+    if (_is_spot_position_tool(candidate)
+            or setup not in POSITION_TOOL_TIME_STEP_SETUPS
+            or base not in LIFECYCLE_VIEW_LADDER):
+        return base, 0, ""
     try:
         escaped = int(_tool_escape(candidate, frame, now=now))
     except Exception:
         escaped = 0
-    # Viva 10-10 (his refined law — RETIRES the 09-22 span-based step-up):
-    # ONLY a candle leaving the long/short tool may step the render one TF
-    # up. A wide-but-inside tool is the normal tape, never a reason to change
-    # TF — the snapshot lock keeps the warned pattern on every render.
     if escaped < 1:
         return base, 0, ""
+
+    if not _position_open_after_event(candidate):
+        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        event_at = _event_ts(md.get("target_event_at"))
+        # Closed/terminal rows may use 2H only when at least one *earlier*
+        # outside candle had already closed while the position was still open.
+        if event_at is None:
+            return base, 0, ""
+        prior = _temporal_escape_count(
+            candidate, frame, cutoff=event_at, strict_cutoff=True)
+        if prior < 1:
+            return base, 0, ""
+        escaped = int(prior)
+
     view = _pick_view_tf(candidate, now=now)
     if view == base:
-        return base, escaped, ""
+        return base, 0, ""
     return view, escaped, _escape_note(base, view, escaped)
 
 
@@ -10958,9 +11000,9 @@ def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
                            allow_higher_tf: bool = False) -> Optional[pd.DataFrame]:
     """Fetch the stage tape without changing the signal's native timeframe.
 
-    The trigger timeframe remains native while candles are inside the tool.
-    TP, stop and final artifacts may display the same frozen tool exactly one
-    adjacent TF higher only after a real time/price escape.
+    The fetched trigger tape includes its forming last candle for the picture;
+    only the closed prefix may authorize the sole temporal 1H→2H display step.
+    TP/Stop price contact never authorizes that step.
     """
     from data.fetcher import get_klines
     from database.repository_v7 import TF_MINUTES
@@ -10982,7 +11024,13 @@ def _lifecycle_chart_frame(candidate: SignalCandidate, levels: list[float],
         candidate.metadata["chart_view_note"] = ""
         candidate.metadata["chart_tf_scale"] = 1.0
         return frame
-    view, escaped, note = _lifecycle_view_plan(candidate, now=now, frame=frame)
+    # get_klines(..., closed_only=False) deliberately includes the currently
+    # forming row.  It remains visible in the chart but can never be the
+    # "first fully closed candle" that changes the display timeframe.
+    closed_tape = (frame.iloc[:-1].copy() if len(frame) > 1
+                   else frame.iloc[0:0].copy())
+    view, escaped, note = _lifecycle_view_plan(
+        candidate, now=now, frame=closed_tape)
     if view != base:
         _stepped = None
         try:
@@ -11301,7 +11349,7 @@ def _event_chart_candidate(event: dict) -> SignalCandidate:
             entry_zone_top=entry, planned_entry=entry, sl=sl, tp1=tp1, tp2=tp2,
             rr_tp1=rr1, rr_tp2=rr2, bias="BULLISH" if direction == "LONG" else "BEARISH",
             trigger_timeframe=str(event.get("trigger_timeframe") or ("5m" if str(event.get("style")) == "SCALP" else "15m")),
-            metadata={},
+            confirmed_at=str(event.get("confirmed_at") or ""), metadata={},
         )
     cand.metadata = dict(cand.metadata or {})
     _snapshot = cand.metadata.get("confirmed_snapshot")
@@ -11337,6 +11385,7 @@ def _event_chart_candidate(event: dict) -> SignalCandidate:
     lifecycle_ladder["hit_index"] = int(event.get("hit_index") or 0)
     cand.metadata.update({
         "target_event": str(event.get("event") or ""),
+        "target_event_at": str(event.get("event_at") or ""),
         "public_code": event.get("public_code") or cand.metadata.get("public_code") or cand.signal_id,
         "target_ladder": lifecycle_ladder,
         "original_sl": float(original_stop or sl),
@@ -11348,9 +11397,13 @@ def _event_chart_candidate(event: dict) -> SignalCandidate:
     # audit/ledger context, but can no longer masquerade as the active stop.
     if protected_stop and current_stop > 0:
         cand.sl = float(current_stop)
+    # Time geometry belongs to the candle bucket containing confirmation—not
+    # the later fill minute.  Entry *price* remains the exact executable value.
+    if event.get("confirmed_at") and not cand.metadata.get("tool_confirmation_ts"):
+        cand.metadata["tool_confirmation_ts"] = str(event.get("confirmed_at"))
     if not cand.metadata.get("tool_entry_ts"):
-        cand.metadata["tool_entry_ts"] = str(event.get("entry_filled_at")
-                                               or event.get("confirmed_at") or "")
+        cand.metadata["tool_entry_ts"] = str(event.get("confirmed_at")
+                                               or event.get("entry_filled_at") or "")
     if not cand.metadata.get("tool_anchor_ts"):
         cand.metadata["tool_anchor_ts"] = str(event.get("confirmed_at")
                                               or event.get("entry_filled_at") or "")

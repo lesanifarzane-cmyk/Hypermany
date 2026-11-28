@@ -95,42 +95,45 @@ class V7ModelTests(unittest.TestCase):
         self.assertEqual(candidate.metadata["chart_view_tf"], "15m")
         self.assertEqual(candidate.metadata["chart_view_note"], "")
 
-    def test_only_final_chart_steps_up_once_candles_left_the_tool(self):
-        """Non-final lifecycle stages stay native; the final-result preservation
-        view alone may move one timeframe higher after candles leave the tool."""
+    def test_opted_final_chart_uses_the_single_1h_to_2h_temporal_step(self):
         from unittest.mock import patch
         from bot.messages_v7 import _lifecycle_chart_frame
         candidate = make_candidate("CONFIRMED", 8)
-        candidate.trigger_timeframe = "15m"
-        entry = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+        candidate.setup_code = "TECHCLASSIC"
+        candidate.trigger_timeframe = "1h"
+        entry = datetime.now(timezone.utc).replace(
+            tzinfo=None, minute=0, second=0, microsecond=0)
         candidate.confirmed_at = entry.isoformat(sep=" ")
-        candidate.metadata["tool_anchor_ts"] = str(entry - timedelta(minutes=55 * 15))
-        candidate.metadata["tool_entry_ts"] = str(entry)
-        candidate.metadata["target_ladder"] = {
-            "targets": [106.0, 110.0, 113.0, 116.0, 119.0],
-            "weights": [40, 30, 30, 0, 0], "hit_index": 1}
-        rows = [{"timestamp": entry + timedelta(minutes=15 * (i + 1)),
+        candidate.metadata.update({
+            "market": "FUTURES",
+            "tool_anchor_ts": str(entry - timedelta(hours=55)),
+            "tool_entry_ts": str(entry),
+            "target_ladder": {
+                "targets": [106.0, 110.0, 114.0],
+                "weights": [60, 20, 20], "hit_index": 1, "closed": False},
+        })
+        rows = [{"timestamp": entry + timedelta(hours=i + 1),
                  "open": 101.0, "high": 101.4, "low": 100.7, "close": 101.0,
                  "volume": 1000} for i in range(55)]
-        narrow = pd.DataFrame(rows)
-        hourly = pd.DataFrame({
-            "timestamp": pd.date_range("2026-09-20 00:00", periods=40, freq="1h"),
+        hourly = pd.DataFrame(rows)
+        two_hour = pd.DataFrame({
+            "timestamp": pd.date_range(entry - timedelta(hours=78), periods=40,
+                                       freq="2h"),
             "open": [101.0] * 40, "high": [101.4] * 40, "low": [100.7] * 40,
             "close": [101.0] * 40, "volume": [4000] * 40})
         with patch("data.fetcher.get_klines",
-                   side_effect=lambda _s, tf, *_a, **_k: hourly if tf == "1h" else narrow):
-            native = _lifecycle_chart_frame(
-                candidate, [], now=entry + timedelta(minutes=15 * 56))
-            self.assertIs(native, narrow)
-            self.assertEqual(candidate.metadata["chart_view_tf"], "15m")
+                   side_effect=lambda _s, tf, *_a, **_k: two_hour if tf == "2h" else hourly):
+            native = _lifecycle_chart_frame(candidate, [], now=entry + timedelta(hours=56))
+            self.assertIs(native, hourly)
+            self.assertEqual(candidate.metadata["chart_view_tf"], "1h")
             frame = _lifecycle_chart_frame(
-                candidate, [], now=entry + timedelta(minutes=15 * 56),
+                candidate, [], now=entry + timedelta(hours=56),
                 allow_higher_tf=True)
-        self.assertIs(frame, hourly)
-        self.assertEqual(candidate.metadata["chart_view_tf"], "1h")
-        self.assertEqual(candidate.metadata["chart_tf_scale"], 0.25)
+        self.assertIs(frame, two_hour)
+        self.assertEqual(candidate.metadata["chart_view_tf"], "2h")
+        self.assertEqual(candidate.metadata["chart_tf_scale"], 0.5)
         self.assertIn("نمایش داده شده است", candidate.metadata["chart_view_note"])
-        self.assertIn("۱ ساعته", candidate.metadata["chart_view_note"])
+        self.assertIn("۲ ساعته", candidate.metadata["chart_view_note"])
 
     def test_branded_confirmed_chart_is_a_full_resolution_png(self):
         """The aspect stays and the source remains high resolution, while the

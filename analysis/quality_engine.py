@@ -419,7 +419,8 @@ CONFIRMED_SNAPSHOT_KEYS = (
     "geometry_owner", "selected_pattern_pid", "pattern_pid",
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
     "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price",
-    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "tool_geometry_schema",
+    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "tool_confirmation_ts",
+    "tool_width_bars", "tool_geometry_schema",
     "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
@@ -615,6 +616,11 @@ def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRME
     if ready_source is not None:
         md.pop("confirmed_snapshot", None)
         md["ready_snapshot_promoted_from"] = str(ready_source.get("frozen_at") or "")
+        # READY may have been drawn before a confirmation minute existed.  At
+        # the sole READY→CONFIRMED transition, hand temporal ownership to the
+        # real confirmation; after this persist it is immutable again.
+        if getattr(candidate, "confirmed_at", ""):
+            md["tool_confirmation_ts"] = str(candidate.confirmed_at)
 
     local_base = md.get("local_base_stop") or {}
     force_rebuild = bool(
@@ -750,8 +756,14 @@ def apply_confirmed_snapshot(candidate) -> bool:
             candidate.metadata = md
             ensure_tool_time_anchors(candidate)
             md = candidate.metadata
-            for key in ("tool_entry_ts", "tool_right_ts", "tool_geometry_schema"):
-                if key in md and key not in snap:
+            # Geometry V2 is an intentional deterministic migration of old
+            # snapshots: confirmation bucket + candle-count width replace the
+            # former absolute-duration projection.  Overwrite these temporal
+            # fields in the snapshot itself so the next re-apply cannot revive
+            # V1; Entry/Stop/TP price fields remain untouched.
+            for key in ("tool_entry_ts", "tool_right_ts", "tool_confirmation_ts",
+                        "tool_width_bars", "tool_geometry_schema"):
+                if key in md:
                     snap[key] = copy.deepcopy(md[key])
             md["confirmed_snapshot"] = snap
 

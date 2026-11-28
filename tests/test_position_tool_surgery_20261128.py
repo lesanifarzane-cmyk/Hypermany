@@ -1,9 +1,10 @@
 """Regression proof for the shared futures Long/Short tool surgery.
 
 Reference incident: BLURUSDT · 2H · SWING · LONG · TECHCLASSIC · T725899.
-The renderer used the newest candle count for both horizontal edges, painted
-profit from the legacy scalar TP field, and detected price escape from close
-only.  These tests lock the repaired cross-setup contract.
+The renderer used the newest candle count for both horizontal edges and painted
+profit from the legacy scalar TP field.  The later temporal clarification also
+forbids price-only escape and any 2H→4H step.  These tests lock the shared
+cross-setup contract.
 """
 from __future__ import annotations
 
@@ -159,37 +160,41 @@ def test_tool_coordinates_do_not_follow_a_later_last_candle_for_any_setup():
         cand = _blur(setup)
         x0_initial, x1_initial = _position_tool_x_bounds(cand, initial_index)
         x0_later, x1_later = _position_tool_x_bounds(cand, later_index)
-        assert (x0_initial, x1_initial) == pytest.approx((150.0, 154.5))
-        # Same absolute timestamps on an extended tape: no count-relative slide.
-        assert (x0_later, x1_later) == pytest.approx((150.0, 154.5))
+        # Candle coordinates are centers; -0.5 puts the left boundary before
+        # the confirmation bucket so that starting candle is wholly enclosed.
+        assert (x0_initial, x1_initial) == pytest.approx((149.5, 154.0))
+        # The anchored bucket does not follow an extended tape.
+        assert (x0_later, x1_later) == pytest.approx((149.5, 154.0))
         assert x1_later - x0_later == pytest.approx(TOOL_FORWARD_BARS)
 
 
-def test_one_tf_step_projects_the_same_timestamps_without_redesign():
+def test_display_projection_preserves_candle_count_instead_of_absolute_duration():
     cand = _blur()
     ensure_tool_time_anchors(cand)
+    cand.metadata["chart_view_tf"] = "4h"  # projection primitive is generic
     index_4h = pd.date_range(start="2026-11-13 04:00:00", periods=100, freq="4h")
     x0, x1 = _position_tool_x_bounds(cand, index_4h)
-    assert x1 - x0 == pytest.approx(2.25)  # same nine hours, now on 4H bars
+    # The accepted 4.5-candle width remains 4.5 display columns; it does not
+    # shrink to 2.25 merely because 4H is twice the native 2H duration.
+    assert x1 - x0 == pytest.approx(TOOL_FORWARD_BARS)
     left, right = tool_time_anchors(cand)
     assert (left, right) == (ENTRY_TS, RIGHT_TS)
 
 
-def test_blur_stop_wick_steps_exactly_one_tf_even_when_close_is_inside():
+def test_blur_stop_wick_inside_time_span_never_changes_timeframe():
     cand = _blur()
     frame = pd.DataFrame([
         _row(ENTRY_TS + pd.Timedelta(hours=2)),
-        # Before the right edge; only the wick traverses the frozen first stop.
+        # Before the right edge; the wick traverses the frozen first stop.
         _row(ENTRY_TS + pd.Timedelta(hours=4), close=0.00705,
              high=0.00730, low=0.00670),
     ])
-    view, escaped, note = _lifecycle_view_plan(cand, frame=frame)
-    assert view == "4h"  # 2H → exactly one adjacent product timeframe
-    assert escaped == 1
-    assert note
+    # Price contact is an execution result, not a temporal escape.  Moreover,
+    # the clarified ladder contains no 2H→4H transition at all.
+    assert _lifecycle_view_plan(cand, frame=frame) == ("2h", 0, "")
 
 
-def test_candles_enter_then_leave_the_fixed_time_rectangle():
+def test_2h_trigger_has_no_third_timeframe_even_after_time_edge():
     cand = _blur()
     inside = pd.DataFrame([
         _row(ENTRY_TS + pd.Timedelta(hours=2 * i)) for i in range(1, 5)
@@ -200,8 +205,7 @@ def test_candles_enter_then_leave_the_fixed_time_rectangle():
         inside,
         pd.DataFrame([_row(ENTRY_TS + pd.Timedelta(hours=10))]),
     ], ignore_index=True)
-    view, escaped, _note = _lifecycle_view_plan(cand, frame=outside)
-    assert view == "4h" and escaped == 1
+    assert _lifecycle_view_plan(cand, frame=outside) == ("2h", 0, "")
 
 
 def test_no_candle_evidence_means_no_clock_only_step_up():
