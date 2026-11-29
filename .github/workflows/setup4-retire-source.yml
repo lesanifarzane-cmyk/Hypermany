@@ -19,7 +19,7 @@ jobs:
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       SETUP4_RETIRE_CONFIRM: ${{ inputs.confirmation }}
-      SETUP4_RETIRE_PROOF: ${{ runner.temp }}/source-retirement-proof.json
+      SETUP4_RETIRE_PROOF: /tmp/source-retirement-proof.json
     steps:
       - uses: actions/checkout@v4
       - name: validate exact source identity and irreversibly retire it
@@ -33,6 +33,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: setup4-source-retirement-proof
-          path: ${{ runner.temp }}/source-retirement-proof.json
+          path: /tmp/source-retirement-proof.json
           retention-days: 30
           if-no-files-found: error
