@@ -64,6 +64,10 @@ SNAPSHOT_KEYS = (
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
     "pin_zone_locked", "pin_setup_owned_zones",
     "pin_render_contract_locked",
+    # PINVAL/PINWALL confirmation must restore the complete detector-owned
+    # contract atomically.  Freezing only zone keys allowed a later scan to
+    # replace/remove the pattern while the authorising zone stayed old.
+    "pinval_render_contract", "pinval_detected_pattern",
     # Canonical v2 identity and immutable tool coordinates.
     "pattern_instance_id", "pattern_identity_version", "pattern_identity_status",
     "pattern_type", "tl_pattern", "viva_pattern", "law_slug", "law_state",

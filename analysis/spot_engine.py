@@ -47,6 +47,19 @@ try:
 except Exception:
     SPOT_NEW_CHART_DAILY_CAP = 10
 
+# Two seats inside the same hard daily ceiling are protected for the explicit
+# long-window Macro owner.  LIVE keeps every unused seat: the full-pass
+# scheduler attempts Macro first, then lets LIVE borrow an unused reservation.
+try:
+    _macro_reserve_default = int(os.getenv(
+        "SPOT_MACRO_CHART_DAILY_RESERVE", "2") or 2)
+except Exception:
+    _macro_reserve_default = 2
+SPOT_MACRO_CHART_DAILY_RESERVE = (
+    max(1, min(_macro_reserve_default, SPOT_NEW_CHART_DAILY_CAP - 1))
+    if SPOT_NEW_CHART_DAILY_CAP > 1 else 0
+)
+
 # ── ROUND 16 DECOUPLING (Viva 09-22, verbatim: «هیچ ارتباطی بین ستاپ‌های
 # فیوچرز و اسپات نباید وجود داشته باشه»): the spot engine must never share a
 # setup identity with the futures five — the previous phase wrongly stamped
@@ -361,27 +374,76 @@ def _spot_budget_day() -> str:
         return datetime.now(timezone.utc).date().isoformat()
 
 
-def spot_chart_budget_available() -> bool:
-    """Read-only hard chart ceiling.  Storage uncertainty fails closed."""
+def _spot_budget_counts(raw) -> dict:
+    """Normalize the legacy integer or the lane-aware daily receipt."""
+    try:
+        if isinstance(raw, dict):
+            live = max(0, int(raw.get("live") or 0))
+            macro = max(0, int(raw.get("macro") or 0))
+            total = max(live + macro, int(raw.get("total") or 0))
+            # Unclassified legacy increments remain LIVE for reservation
+            # accounting; no historical chart is silently forgotten.
+            if total > live + macro:
+                live += total - live - macro
+            return {"total": min(total, SPOT_NEW_CHART_DAILY_CAP),
+                    "live": min(live, SPOT_NEW_CHART_DAILY_CAP),
+                    "macro": min(macro, SPOT_NEW_CHART_DAILY_CAP)}
+        total = max(0, int(raw or 0))
+        total = min(total, SPOT_NEW_CHART_DAILY_CAP)
+        return {"total": total, "live": total, "macro": 0}
+    except Exception:
+        return {"total": SPOT_NEW_CHART_DAILY_CAP,
+                "live": SPOT_NEW_CHART_DAILY_CAP, "macro": 0}
+
+
+def _spot_budget_lane(value: str) -> str:
+    return "MACRO" if str(value or "").upper() == "MACRO" else "LIVE"
+
+
+def spot_chart_budget_available(lane: str = "", *,
+                                allow_reserved_live: bool = False) -> bool:
+    """Read-only hard chart ceiling with Macro starvation protection.
+
+    Explicit LIVE callers stop before the unfilled Macro reservation.  The full
+    Spot pass processes reserved Macro work first and may then set
+    ``allow_reserved_live`` so no unused seat is lost.  A legacy caller that
+    omits ``lane`` keeps the old total-only semantics.
+    """
     try:
         from database.bot_kv import get_json
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
-        return int(state.get(_spot_budget_day()) or 0) < SPOT_NEW_CHART_DAILY_CAP
+        counts = _spot_budget_counts(state.get(_spot_budget_day()))
+        if counts["total"] >= SPOT_NEW_CHART_DAILY_CAP:
+            return False
+        if not str(lane or "").strip():
+            return True
+        owner = _spot_budget_lane(lane)
+        if owner == "MACRO" or allow_reserved_live:
+            return True
+        unfilled_macro = max(
+            0, SPOT_MACRO_CHART_DAILY_RESERVE - counts["macro"])
+        return counts["total"] < SPOT_NEW_CHART_DAILY_CAP - unfilled_macro
     except Exception:
         return False
 
 
-def spot_chart_budget_commit() -> int:
-    """Increment only after a successful chart send and return today's count."""
+def spot_chart_budget_commit(lane: str = "LIVE") -> int:
+    """Increment only after a successful chart send and return today's total."""
     try:
         from database.bot_kv import get_json, set_json
         day = _spot_budget_day()
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
-        state = {k: int(v or 0) for k, v in state.items() if str(k) >= day}
-        state[day] = min(SPOT_NEW_CHART_DAILY_CAP,
-                         int(state.get(day) or 0) + 1)
+        # Keep only today/future keys without coercing the new nested receipts.
+        state = {str(k): v for k, v in state.items() if str(k) >= day}
+        counts = _spot_budget_counts(state.get(day))
+        if counts["total"] < SPOT_NEW_CHART_DAILY_CAP:
+            owner = _spot_budget_lane(lane).lower()
+            counts[owner] = int(counts.get(owner) or 0) + 1
+            counts["total"] = int(counts.get("total") or 0) + 1
+        counts["schema"] = "LANE_RESERVED_V1"
+        state[day] = counts
         set_json("spot_quality_chart_budget", state)
-        return int(state[day])
+        return int(counts["total"])
     except Exception:
         return SPOT_NEW_CHART_DAILY_CAP
 
@@ -391,28 +453,52 @@ def spot_chart_budget_slots_left() -> int:
     try:
         from database.bot_kv import get_json
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
-        used = max(0, int(state.get(_spot_budget_day()) or 0))
+        used = _spot_budget_counts(state.get(_spot_budget_day()))["total"]
         return max(0, SPOT_NEW_CHART_DAILY_CAP - used)
     except Exception:
         return 0
 
 
+def _spot_item_is_macro(item) -> bool:
+    if isinstance(item, dict):
+        pattern = _item_pattern(item)
+        return bool(item.get("spot_macro")
+                    or str(item.get("spot_lane") or "").upper() == "MACRO"
+                    or pattern.get("spot_macro")
+                    or str(pattern.get("spot_lane") or "").upper() == "MACRO")
+    md = getattr(item, "metadata", None) or {}
+    return bool(md.get("spot_macro")
+                or str(md.get("spot_lane") or "").upper() == "MACRO")
+
+
+def prioritize_spot_macro_items(items: List) -> List:
+    """Put the best reserved Macro work first, then every LIVE item.
+
+    Remaining Macro rows follow LIVE, so the reservation prevents starvation
+    without allowing long-window discovery to crowd out the near-price lane.
+    No item is dropped here; the daily-cap helper remains the sole ceiling.
+    """
+    ranked = sorted(list(items or []), key=spot_geometry_quality, reverse=True)
+    macro = [item for item in ranked if _spot_item_is_macro(item)]
+    live = [item for item in ranked if not _spot_item_is_macro(item)]
+    reserve = min(SPOT_MACRO_CHART_DAILY_RESERVE, len(macro))
+    return macro[:reserve] + live + macro[reserve:]
+
+
 def prioritize_spot_chart_items(confirmations: List, warnings: List,
                                 slots: Optional[int] = None) -> List:
-    """Daily-cap scheduler: confirmations consume slots before warnings.
-
-    Each lane remains geometry-ranked; this helper only establishes the
-    cross-lane publication order required by the quality contract.
-    """
+    """Daily-cap scheduler: Macro-safe confirmations precede warnings."""
     if slots is None:
         slots = spot_chart_budget_slots_left()
     try:
         room = max(0, min(SPOT_NEW_CHART_DAILY_CAP, int(slots)))
     except Exception:
         room = 0
-    ordered = (select_best_spot_timeframe(list(confirmations or []))
-               + select_best_spot_timeframe(list(warnings or [])))
-    return ordered[:room]
+    confirmations_ranked = prioritize_spot_macro_items(
+        select_best_spot_timeframe(list(confirmations or [])))
+    warnings_ranked = prioritize_spot_macro_items(
+        select_best_spot_timeframe(list(warnings or [])))
+    return (confirmations_ranked + warnings_ranked)[:room]
 
 
 def _frac_index_at(d: pd.DataFrame, when) -> Optional[float]:

@@ -3,7 +3,7 @@
 A futures tool is anchored to the trigger-timeframe candle bucket containing
 confirmation.  Its horizontal width is stored as a *number of candles*, not as
 an absolute duration to be reused on every display timeframe.  Therefore a
-10-candle 1H tool remains 10 candle columns when it is rendered once on 2H.
+12-candle 1H tool remains 12 candle columns when it is rendered once on 2H.
 Price geometry (Entry, initial stop and TP ladder) is deliberately outside this
 module and is never changed by temporal projection.
 """
@@ -16,10 +16,11 @@ import pandas as pd
 
 # Historical tools were accepted with a 4.5-trigger-candle width.  Keep that as
 # the deterministic fallback for rows that predate an explicit width.  New
-# confirmation packages are initialized at exactly ten candles; they carry the
-# width explicitly, so a legacy backfill can never be stretched by the cutover.
+# confirmation packages are initialized at exactly twelve candles; they carry
+# the width explicitly, so legacy 4.5/10-candle rows can never be stretched by
+# the cutover.
 TOOL_FORWARD_BARS = 4.5
-NEW_TOOL_FORWARD_BARS = 10.0
+NEW_TOOL_FORWARD_BARS = 12.0
 TOOL_GEOMETRY_SCHEMA = "CONFIRMATION_BUCKET_CANDLE_COUNT_V2"
 
 _TF_MINUTES = {
@@ -153,9 +154,9 @@ def tool_time_anchors(candidate, *, persist: bool = False,
 
     The left boundary is the candle bucket containing the exact confirmation
     minute.  The right boundary is rebuilt from the *stored candle count* for
-    the requested display timeframe.  This is intentional: a 10-candle 1H tool
-    has ten 2H columns after the single authorized step, rather than shrinking
-    to five columns merely because its old absolute duration was ten hours.
+    the requested display timeframe.  This is intentional: a 12-candle 1H tool
+    has twelve 2H columns after the single authorized step, rather than shrinking
+    to six columns merely because its native absolute duration was twelve hours.
 
     ``persist=True`` stores the native trigger-frame anchors plus the exact
     confirmation timestamp and width.  It never touches Entry or any price.
@@ -196,11 +197,11 @@ def ensure_tool_time_anchors(candidate) -> Tuple[
 
 def initialize_new_tool_time_anchors(candidate) -> Tuple[
         Optional[pd.Timestamp], Optional[pd.Timestamp]]:
-    """Initialize a newly accepted futures tool at exactly ten candles.
+    """Initialize a newly accepted futures tool at exactly twelve candles.
 
     Existing explicit widths and complete historical timestamp pairs always
     win.  Only a package that owns neither form of frozen width is initialized
-    with the post-cutover ten-candle law.  Price fields are deliberately never
+    with the post-cutover twelve-candle law.  Price fields are deliberately never
     read or written here.
     """
     md = _metadata(candidate)
@@ -215,6 +216,6 @@ def initialize_new_tool_time_anchors(candidate) -> Tuple[
     has_frozen_pair = left is not None and right is not None and right > left
     if not has_explicit and not has_frozen_pair:
         md["tool_width_bars"] = float(NEW_TOOL_FORWARD_BARS)
-        md["tool_width_origin"] = "NEW_POSITION_10_CANDLES"
+        md["tool_width_origin"] = "NEW_POSITION_12_CANDLES"
         candidate.metadata = md
     return tool_time_anchors(candidate, persist=True)

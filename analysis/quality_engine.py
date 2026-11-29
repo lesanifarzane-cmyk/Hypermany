@@ -418,6 +418,8 @@ CONFIRMED_SNAPSHOT_KEYS = (
     "tlbreak_display_owner", "owned_pattern", "principal_geometry_locked",
     "geometry_owner", "selected_pattern_pid", "pattern_pid",
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
+    "pin_zone_locked", "pin_setup_owned_zones", "pin_render_contract_locked",
+    "pinval_render_contract", "pinval_detected_pattern",
     "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price",
     "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "tool_confirmation_ts",
     "tool_width_bars", "tool_width_origin", "tool_geometry_schema",
@@ -585,8 +587,9 @@ def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRME
     the confirmation event's Entry or prevent the latest causal LocalBase from
     setting Stop.  Its snapshot is therefore marked ``READY`` and may transition
     exactly once to ``CONFIRMED``. ``new_position_tool=True`` is set only by the
-    live mint boundary and persists the post-cutover ten-candle width; repair or
-    legacy backfill callers omit it and retain the 4.5-candle fallback. The final
+    live mint boundary and persists the post-cutover twelve-candle width; repair
+    or legacy backfill callers omit it and retain their frozen width (or the
+    4.5-candle fallback). The final
     phase remains fully immutable across absorbs, retries and lifecycle updates.
     """
     requested = str(phase or SNAPSHOT_PHASE_CONFIRMED).strip().upper()

@@ -57,7 +57,7 @@ def _closed_frame(*hours: int, high: float = 102.0, low: float = 99.0):
     ])
 
 
-def test_new_tool_mint_is_ten_candles_while_legacy_backfill_stays_four_and_half():
+def test_new_tool_mint_is_twelve_candles_while_legacy_backfill_stays_four_and_half():
     from analysis.quality_engine import freeze_confirmed_snapshot
 
     def unanchored():
@@ -72,8 +72,8 @@ def test_new_tool_mint_is_ten_candles_while_legacy_backfill_stays_four_and_half(
     entry_before = new_tool.planned_entry
     snap = freeze_confirmed_snapshot(new_tool, new_position_tool=True)
     assert snap["tool_width_bars"] == pytest.approx(NEW_TOOL_FORWARD_BARS)
-    assert snap["tool_width_origin"] == "NEW_POSITION_10_CANDLES"
-    assert tool_width_bars(new_tool) == pytest.approx(10.0)
+    assert snap["tool_width_origin"] == "NEW_POSITION_12_CANDLES"
+    assert tool_width_bars(new_tool) == pytest.approx(12.0)
     assert new_tool.planned_entry == pytest.approx(entry_before)
 
     legacy = unanchored()

@@ -343,11 +343,16 @@ def _darken_hex(color: str, factor: float = 0.84) -> str:
 
 def _setup_pattern_line_style(setup_code: str, side: str, base_color: str,
                               base_width: float = 2.0) -> tuple[str, float]:
-    """Per-setup paint style only; geometry and detection stay untouched."""
+    """Uniform setup paint; geometry and detection stay untouched.
+
+    ALBROX remains detector/geometry-owned, but no longer invents a darker or
+    thicker visual dialect.  Both rails use the caller's base hue and the
+    canonical 2.20 stroke.
+    """
     _ = side
-    if str(setup_code or "").upper() == "ALBROX":
-        return _darken_hex(base_color, 0.84), max(float(base_width), 2.25)
-    return base_color, float(base_width)
+    _ = setup_code
+    _ = base_width
+    return base_color, 2.20
 
 
 def _suppress_mini_pattern_rails(pattern: dict, principal_only: bool) -> bool:
@@ -1453,6 +1458,28 @@ def _stage_record(signal_id: str, stage: str) -> dict:
         return dict(get_artifact(signal_id, stage) or {})
     except Exception:
         return {}
+
+
+def _stage_publication_price(candidate_or_sid, stage: str) -> tuple[float, bool]:
+    """Return ``(price, artifact_exists)`` from one immutable stage receipt.
+
+    Once a chart artifact exists, its youngest closed-candle price is the sole
+    caption price owner.  A legacy receipt without that additive field fails
+    visibly as unknown; it must not fall through to an unrelated send-time
+    ticker and recreate the chart/caption mismatch.
+    """
+    sid = (str(candidate_or_sid.signal_id)
+           if hasattr(candidate_or_sid, "signal_id") else str(candidate_or_sid or ""))
+    record = _stage_record(sid, stage)
+    if not record:
+        return 0.0, False
+    snapshot = record.get("publication_snapshot")
+    try:
+        value = float((snapshot or {}).get("live_price")
+                      or record.get("frame_last_close") or 0.0)
+        return (value if value > 0 else 0.0), True
+    except Exception:
+        return 0.0, True
 
 
 def _stage_file_id(signal_id: str, stage: str) -> str:
@@ -3374,8 +3401,8 @@ def _r62_tool_fit_lookback(df: pd.DataFrame, candidate, lookback: int,
 
 # ── R99q14: which SETUP owns this chart, and how many candles does its own
 # engine ask for? (his law: «بر اساس انتخاب پترن در زوم درست» — the pattern
-# selection decides the zoom, each setup by its own rule, floored at 120.)
-_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 120)
+# selection decides the zoom, each setup by its own rule, floored at 90.)
+_SETUP_CANDLE_MIN = int(str(os.getenv("VIVA_SETUP_CANDLE_MIN", "") or "").strip() or 90)
 _SETUP_COUNT_FN = {
     "TECHCLASSIC": ("analysis.techclassic", "tc_candles_for"),
     "ALBROX": ("analysis.albrox", "albrox_candles_for"),
@@ -3416,7 +3443,7 @@ def _setup_pattern_span(candidate) -> int:
 
 def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
     """The chart window (bars) for a SETUP chart: the owning engine's own count
-    for this TF and pattern span, floored at VIVA_SETUP_CANDLE_MIN (120), and
+    for this TF and pattern span, floored at VIVA_SETUP_CANDLE_MIN (90), and
     never thinner than the pattern's own origin needs (his «هندسه باید دیده
     بشه» law). SPOT is not routed here (own R99q12 law)."""
     _base = int(base or 300)
@@ -3449,7 +3476,13 @@ def _setup_chart_count(candidate, chart_tf: str, base: int, frame=None) -> int:
         pass
     if frame is not None and len(frame):
         _want = min(_want, len(frame))
-    return max(60, min(max(_base, _want), 600))
+    # Open-ceiling framing: the selected structure and available context own
+    # the picture.  The former 600-bar clamp could amputate an old major pivot.
+    _floor = 90
+    _want_open = max(_floor, _want, _base)
+    if frame is not None and len(frame) and _want_open > len(frame):
+        _want_open = len(frame)
+    return max(_floor, _want_open)
 
 
 def _smart_y_window(c_lo: float, c_hi: float, atr: float,
@@ -9656,6 +9689,25 @@ def _setup_announce_channel(setup_code: str) -> str:
     return ""
 
 
+def _candidate_announce_channel(candidate: SignalCandidate,
+                                default_chat: str = "") -> str:
+    """Route by public semantic family before falling back to storage identity.
+
+    The shared classic-pattern builder persists some genuine VIVA_TLBREAK
+    events under ``setup_code=TECHCLASSIC``.  Storage/licence identity remains
+    untouched, but the confirmed announce board must follow what the event is.
+    PINVAL rejection routes also carry the shared variant marker and therefore
+    deliberately do *not* enter this override.
+    """
+    setup = str(getattr(candidate, "setup_code", "") or "").upper()
+    md = getattr(candidate, "metadata", None) or {}
+    semantic = str(md.get("strategy_variant") or md.get("semantic_setup")
+                   or "").upper()
+    if setup == "TECHCLASSIC" and semantic == "VIVA_TLBREAK":
+        return CHAT_ID_SWING_MID or ""
+    return str(default_chat or "") or _setup_announce_channel(setup)
+
+
 def _spot_alert_mid_key(symbol: str, tf: str, pattern: str,
                         geometry_id: str = "", lane: str = "LIVE") -> str:
     base = (f"spot_alert_mid|{str(symbol or '').upper()}|"
@@ -9702,8 +9754,12 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
     if not _publication_score_gate(candidate, "confirmation_announce"):
         return 0
     code = _public_code(candidate)
-    chat = str(chat_override or "") or _setup_announce_channel(
+    # Keep the setup-only route as the explicit baseline; the candidate-aware
+    # resolver may override it only for a proven semantic family mismatch.
+    _setup_chat = _setup_announce_channel(
         str(getattr(candidate, "setup_code", "") or ""))
+    chat = (str(chat_override or "")
+            or _candidate_announce_channel(candidate, default_chat=_setup_chat))
     if not chat or not code:
         # ── R99q32b ROUTING DIAGNOSTIC (his 10-20: «چندین سیگنال تایید شده
         # داریم اما به کانال‌های مخصوص نمیاد»). A silent `return 0` made this
@@ -10004,12 +10060,20 @@ def _telegram_message_link(chat_id: str, message_id: int) -> str:
     return ""
 
 
-def _confirmed_chart_caption(candidate: SignalCandidate) -> str:
+def _confirmed_chart_caption(candidate: SignalCandidate,
+                             publication_stage: str = "confirmation") -> str:
     mm = build_money_management(candidate)
     style_fa = {"DAYTRADE": "DAYTRADE", "SWING": "SWING", "SCALP": "SCALP",
                 "GRAND": "SWING"}.get(candidate.style.upper(), candidate.style)
     badge, _ = _setup_badge(candidate)
     advisory = _fa_advisory(str((candidate.metadata or {}).get("gemini_advisory") or "").strip())
+    # One publication, one market snapshot.  The chart artifact owns the price;
+    # only direct/unit callers with no artifact at all retain the old ticker
+    # fallback.  Resolve once so even that compatibility path probes once.
+    _snapshot_live, _has_artifact = _stage_publication_price(
+        candidate, publication_stage)
+    _caption_live = (_snapshot_live if _has_artifact
+                     else float(_live_price_for_message(candidate) or 0.0))
     rows = [
         f"🏷 <b>{_e(badge)}</b>",
         f"✅ <b>سیگنال تأییدشده</b> • {_e(candidate.setup_code)}"
@@ -10026,7 +10090,7 @@ def _confirmed_chart_caption(candidate: SignalCandidate) -> str:
         f"🛑 First Stop: <b>{_price(candidate.sl)}</b>",
         *([f"🎯 PinWall Entry 2: <b>{_price(float((candidate.metadata or {}).get('pinwall_entry2')))}</b>"] if candidate.setup_code in {"PINVAL","PINWALLQ"} and float((candidate.metadata or {}).get("pinwall_entry2") or 0) > 0 else []),
         *([f"↔️ فاصله با بازار در لحظهٔ تأیید: {_e(candidate.metadata.get('confirm_live_drift_fa'))}"] if (candidate.metadata or {}).get("confirm_live_drift_fa") else []),
-        f"📈 Live Price: <b>{_price(_live_price_for_message(candidate)) if _live_price_for_message(candidate) > 0 else 'نامعلوم (تیکر در دسترس نبود)'}</b>",
+        f"📈 Live Price: <b>{_price(_caption_live) if _caption_live > 0 else 'نامعلوم (اسنپ‌شات چارت در دسترس نبود)'}</b>",
         *[f"🏁 TP{i+1}: {_price(level)} • {weight:.0f}%" for i, (level, weight) in enumerate(zip((candidate.metadata.get('target_ladder') or {}).get('targets', [candidate.tp1, candidate.tp2]), (candidate.metadata.get('target_ladder') or {}).get('weights', EXIT_WEIGHTS)))],
         # Viva 09-20 (third time, verbatim): «فرمول ریسک به ریوارد ... اصلا
         # اهمیت نداره» → shown as a read-out only, never as a criterion.
@@ -10475,7 +10539,7 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
     announce_expected = setup in {
         "PINVAL", "PINWALLQ", "PINWALL", "ALBROX", "TLBREAK", "TECHCLASSIC"
     }
-    announce_chat = _setup_announce_channel(setup)
+    announce_chat = _candidate_announce_channel(candidate)
     if announce_expected and not announce_chat:
         print(f"Confirmed publication pending {candidate.signal_id}: "
               f"required setup-only channel is not configured for {setup}")

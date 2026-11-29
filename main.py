@@ -1826,7 +1826,12 @@ def _spot_hit_pass(bundles: dict) -> int:
                 _chart15, _file15 = None, ""
                 try:
                     from analysis.spot_engine import spot_chart_budget_available
-                    _chart_budget15 = bool(_slot15 and spot_chart_budget_available())
+                    _owner15 = _spot_lane(_pos.get("spot_lane"))
+                    # This lifecycle pass runs after Macro/LIVE admissions in
+                    # the full scan, so an unused reservation may be borrowed.
+                    _chart_budget15 = bool(
+                        _slot15 and spot_chart_budget_available(
+                            _owner15, allow_reserved_live=True))
                 except Exception:
                     _chart_budget15 = False
                 _cand15 = _shc(_pos)
@@ -1847,7 +1852,7 @@ def _spot_hit_pass(bundles: dict) -> int:
                     if _chart15 or _file15:
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
-                            spot_chart_budget_commit()
+                            spot_chart_budget_commit(_owner15)
                         except Exception:
                             pass
                     _pos_after = _spc(_code, str(_hit15.get("kind") or ""), int(_mid15))
@@ -2085,8 +2090,8 @@ def run_spot_scan() -> Dict[str, int]:
         return stats
     try:
         from analysis.spot_engine import (
-            select_best_spot_timeframe, spot_fetch_limits,
-            spot_geometry_quality, spot_signals_for, SPOT_TRIGGERS)
+            prioritize_spot_macro_items, select_best_spot_timeframe,
+            spot_fetch_limits, spot_signals_for, SPOT_TRIGGERS)
         from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
@@ -2358,10 +2363,10 @@ def run_spot_scan() -> Dict[str, int]:
             _release_if_memory_pressure("spot-pressure")
     # One timeframe owns each symbol.  Geometry evidence — never target path —
     # decides which candidate reaches publication.
-    pending = select_best_spot_timeframe(pending)
-    ladder = select_best_spot_timeframe(ladder)
-    pending.sort(key=spot_geometry_quality, reverse=True)
-    ladder.sort(key=spot_geometry_quality, reverse=True)
+    pending = prioritize_spot_macro_items(
+        select_best_spot_timeframe(pending))
+    ladder = prioritize_spot_macro_items(
+        select_best_spot_timeframe(ladder))
     _spot_open_by_setup = None
     for cand in pending:   # 10-11: ONE position per symbol across all TFs
         # The legacy law above governs LIVE; explicit MACRO owners are isolated
@@ -2488,7 +2493,11 @@ def run_spot_scan() -> Dict[str, int]:
             continue
         try:
             from analysis.spot_engine import spot_chart_budget_available
-            if not spot_chart_budget_available():
+            # Macro candidates were moved to the head of the full-pass queue.
+            # Once that reservation has been attempted, LIVE may borrow every
+            # unused seat while the total cap remains exactly unchanged.
+            if not spot_chart_budget_available(
+                    _cand_lane, allow_reserved_live=True):
                 stats["daily_chart_cap_skip"] = stats.get("daily_chart_cap_skip", 0) + 1
                 continue
         except Exception:
@@ -2531,7 +2540,7 @@ def run_spot_scan() -> Dict[str, int]:
                 if _pub_mid:
                     try:
                         from analysis.spot_engine import spot_chart_budget_commit
-                        spot_chart_budget_commit()
+                        spot_chart_budget_commit(_cand_lane)
                     except Exception:
                         pass
                     _spot_symbol_position_commit(
@@ -2734,7 +2743,10 @@ def run_spot_scan() -> Dict[str, int]:
                     continue
                 try:
                     from analysis.spot_engine import spot_chart_budget_available
-                    if not spot_chart_budget_available():
+                    # Macro alerts lead this full-pass queue; after they have
+                    # had first claim, LIVE may borrow any unused reservation.
+                    if not spot_chart_budget_available(
+                            _lane73s, allow_reserved_live=True):
                         stats["daily_chart_cap_skip"] = \
                             stats.get("daily_chart_cap_skip", 0) + 1
                         continue
@@ -2767,7 +2779,7 @@ def run_spot_scan() -> Dict[str, int]:
                     spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
                     try:
                         from analysis.spot_engine import spot_chart_budget_commit
-                        spot_chart_budget_commit()
+                        spot_chart_budget_commit(_lane73s)
                     except Exception:
                         pass
                     _spot_geometry_owner_commit(
@@ -5405,7 +5417,9 @@ def _spot_urgent_recheck() -> int:
                         continue
                     try:
                         from analysis.spot_engine import spot_chart_budget_available
-                        if not spot_chart_budget_available():
+                        # The five-minute urgent LIVE lane may not consume the
+                        # seats protected for long-window Macro discovery.
+                        if not spot_chart_budget_available(_uc_lane58):
                             continue
                     except Exception:
                         continue
@@ -5439,7 +5453,7 @@ def _spot_urgent_recheck() -> int:
                             _uc_lane58)
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
-                            spot_chart_budget_commit()
+                            spot_chart_budget_commit(_uc_lane58)
                         except Exception:
                             pass
                         published += 1
@@ -5500,7 +5514,7 @@ def _spot_urgent_recheck() -> int:
                         continue
                     try:
                         from analysis.spot_engine import spot_chart_budget_available
-                        if not spot_chart_budget_available():
+                        if not spot_chart_budget_available(_cand_lane58):
                             continue
                     except Exception:
                         continue
@@ -5534,7 +5548,7 @@ def _spot_urgent_recheck() -> int:
                             _cand_lane58)
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
-                            spot_chart_budget_commit()
+                            spot_chart_budget_commit(_cand_lane58)
                         except Exception:
                             pass
                         published += 1

@@ -16,6 +16,7 @@ import base64
 import gzip
 import hashlib
 import json
+import math
 import threading
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -107,6 +108,22 @@ def _frame_stamp(frame) -> str:
         return ts.isoformat()
     except Exception:
         return ""
+
+
+def _frame_last_close(frame) -> float:
+    """Exact price represented by the lifecycle chart's youngest candle.
+
+    This value is part of the immutable publication receipt.  Captions read it
+    back from the same receipt instead of probing an independent venue ticker
+    seconds later (the TAOUSDT chart/caption split-brain regression).
+    """
+    try:
+        if frame is None or getattr(frame, "empty", True) or "close" not in frame.columns:
+            return 0.0
+        value = float(frame["close"].iloc[-1])
+        return value if math.isfinite(value) and value > 0 else 0.0
+    except Exception:
+        return 0.0
 
 
 def _trim_to_stamp(frame, stamp: str):
@@ -279,6 +296,13 @@ def render_once(signal_id: str, stage: str, frame,
                 return None, "", record
 
         frame_sha = _frame_hash(frozen)
+        frame_last_close = _frame_last_close(frozen)
+        publication_snapshot = {
+            "schema": "CLOSED_STAGE_FRAME_PRICE_V1",
+            "live_price": frame_last_close,
+            "frame_last_ts": stamp,
+            "chart_tf": str(chart_tf or record.get("chart_tf") or "").lower(),
+        }
         evidence_sha = _stable_hash(evidence or {})
         expected_frame = str(record.get("frame_sha256") or "")
         expected_evidence = str(record.get("evidence_sha256") or "")
@@ -331,6 +355,8 @@ def render_once(signal_id: str, stage: str, frame,
                 "frame_sha256": frame_sha,
                 "evidence_sha256": evidence_sha,
                 "chart_tf": str(chart_tf or "").lower(),
+                "frame_last_close": frame_last_close,
+                "publication_snapshot": publication_snapshot,
                 "frame_policy": "CLOSED_ONLY_PERSISTED_V1",
                 "frame_snapshot_gzip": snapshot,
                 "reserved_at": datetime.now(timezone.utc).isoformat(),
@@ -351,6 +377,14 @@ def render_once(signal_id: str, stage: str, frame,
             if snapshot and not record.get("frame_snapshot_gzip"):
                 record["frame_snapshot_gzip"] = snapshot
                 record["frame_policy"] = "CLOSED_ONLY_PERSISTED_V1"
+                changed = True
+            # Safe additive upgrade: these values are derived from the already
+            # reserved/persisted frame, never from a newer ticker or wall clock.
+            if frame_last_close > 0 and not record.get("frame_last_close"):
+                record["frame_last_close"] = frame_last_close
+                changed = True
+            if frame_last_close > 0 and not record.get("publication_snapshot"):
+                record["publication_snapshot"] = publication_snapshot
                 changed = True
             if recovered:
                 record["recovered_at"] = datetime.now(timezone.utc).isoformat()

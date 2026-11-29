@@ -102,8 +102,13 @@ def _spot_draw_live_time_tag(fig, price_ax, volume_ax, n: int, text: str):
 
 
 def _spot_target_box_bars(n: int) -> int:
-    """Readable CryptoCove strip: at least 16 bars and about 9% of the tape."""
-    return max(16, min(24, int(math.ceil(max(0, int(n)) * 0.09))))
+    """Exact CryptoCove measured-move width: sixteen candle columns.
+
+    The detector window may grow for macro geometry, but target-box width is a
+    visual contract and must not stretch with that history depth.
+    """
+    _ = n
+    return 16
 
 
 def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float, float, float, float]:
