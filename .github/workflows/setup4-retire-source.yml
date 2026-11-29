@@ -1,0 +1,38 @@
+name: setup4-retire-source
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Exact irreversible guard"
+        required: true
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: setup4-retire-source
+  cancel-in-progress: false
+jobs:
+  retire:
+    if: github.ref_name == 'release' && inputs.confirmation == 'RETIRE-OLD-RAILWAY-FOR-SETUP4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      SETUP4_RETIRE_CONFIRM: ${{ inputs.confirmation }}
+      SETUP4_RETIRE_PROOF: ${{ runner.temp }}/source-retirement-proof.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: validate exact source identity and irreversibly retire it
+        run: |
+          set -euo pipefail
+          [ -n "$RAILWAY_API_TOKEN" ] || { echo "::error::missing account token"; exit 2; }
+          echo "::add-mask::$RAILWAY_API_TOKEN"
+          python ops/railway/setup4_retire_source_account.py
+      - name: upload sanitized retirement proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup4-source-retirement-proof
+          path: ${{ runner.temp }}/source-retirement-proof.json
+          retention-days: 30
+          if-no-files-found: error
