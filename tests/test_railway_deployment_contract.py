@@ -81,7 +81,8 @@ def test_only_current_setup4_explicit_local_source_deploy_workflow_is_active():
     assert 'project.get("name") != project_name' in workflow
     assert "Railway project ID does not resolve to Setup 4" in workflow
     assert "https://setup-4-production.up.railway.app/healthz" in workflow
-    assert "railway up . --project" in workflow
+    assert "railway up --project" in workflow
+    assert "railway up ." not in workflow
     assert "serviceInstanceDeployV2" not in workflow
     assert "destination account still has a GitHub provider authorization" in workflow
     assert "destination service is still connected to a GitHub repository" in workflow
@@ -96,7 +97,8 @@ def test_generic_ops_path_cannot_bypass_release_only_deployment():
     assert "railway up" not in script
     explicit = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
     assert "if: github.ref_name == 'release'" in explicit
-    assert "railway up . --project" in explicit
+    assert "railway up --project" in explicit
+    assert "railway up ." not in explicit
     assert "serviceInstanceDeployV2" not in explicit
 
 
