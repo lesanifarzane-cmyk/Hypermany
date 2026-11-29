@@ -78,7 +78,8 @@ jobs:
           set -euo pipefail
           STAMP=$(date -u +%Y%m%dT%H%M%SZ)
           mkdir -p "$RUNNER_TEMP/setup4-out"
-          (cd "$WORK/stage" && find . -type f -print0 | sort -z | xargs -0 sha256sum > reports/SHA256SUMS)
+          (cd "$WORK/stage" && find . -type f ! -path './reports/SHA256SUMS' -print0 \
+            | sort -z | xargs -0 sha256sum > reports/SHA256SUMS)
           tar -C "$WORK" -czf "$RUNNER_TEMP/setup4-$STAMP.tar.gz" stage
           gpg --batch --yes --pinentry-mode loopback \
             --passphrase "$BACKUP_PASSPHRASE" --symmetric --cipher-algo AES256 \
