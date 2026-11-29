@@ -1,55 +1,68 @@
-# عملیات امن Railway — mon.setup
+# عملیات امن Railway — Setup 4
 
-وضعیت فعال این repository:
+وضعیت فعال این repository پس از مهاجرت:
 
-- GitHub: `lesanifarzane-cmyk/mon.setup`
-- Railway project/service: `mon.setup`
-- production branch: `release`
-- sandbox service: `mon.setup-sandbox`
+- GitHub: `lesanifarzane-cmyk/Setup-4` (private)
+- Railway project/service: `Setup 4`
+- environment: `production`
+- branch: `release`
+- domain: `setup-4-production.up.railway.app`
+- روش deploy: source upload محلی با Railway CLI؛ بدون GitHub provider/repository source/trigger
 
-حساب و project قدیمی Railway حذف شده‌اند. workflowها و helperهای دارای ID یا نام
-حساب قدیمی از شاخهٔ فعال حذف شده‌اند و فقط در تاریخچهٔ Git باقی می‌مانند.
+حساب و project مبدأ `mon.setup` حذف شده‌اند. اسکریپت‌های
+`setup4_migration_backup.py` و `setup4_retire_source_account.py` فقط قراردادهای
+هویت‌بستهٔ تاریخیِ مبدأ هستند و نباید برای مقصد استفاده شوند.
 
 ## متغیرها
 
 production دقیقاً ۸۴ variable کاربر دارد. نام کلیدها در
-`env_mon_setup.manifest.json` ثبت شده، اما هیچ مقدار محرمانه‌ای در repository
-وجود ندارد. مقادیر از recovery archive تأییدشده مستقیماً با
+`env_mon_setup.manifest.json` ثبت شده است (نام فایل برای سازگاری تاریخی حفظ شده)،
+اما metadata همان manifest اکنون به `Setup 4` اشاره می‌کند و هیچ مقدار محرمانه‌ای
+در repository وجود ندارد. مقادیر از recovery archive تأییدشده مستقیماً با
 `variableCollectionUpsert(..., skipDeploys=true)` بازیابی شدند.
 
 GitHub Actions secrets فعال:
 
-- `RAILWAY_API_TOKEN`: account token حساب جدید؛ برای resolver، deploy صریح و mutation ثابت cadence.
-- `RAILWAY_TOKEN`: project token محدود production؛ برای access/backup.
+- `RAILWAY_API_TOKEN`: account token حساب مقصد؛ برای resolver، identity proof و queryهای deploy.
+- `RAILWAY_TOKEN`: project token محدود production؛ برای source upload و عملیات read-only.
 - `BACKUP_PASSPHRASE`: کلید مستقل archiveهای backup.
+
+GitHub Actions variables فعال:
+
+- `RAILWAY_PROJECT_ID`
+- `RAILWAY_ENVIRONMENT_ID`
+- `RAILWAY_SERVICE_ID`
+- `RAILWAY_PROJECT_NAME=Setup 4`
+
+مقدار tokenها هرگز نباید در repository، artifact بدون رمز، log یا پاسخ منتشر شود.
 
 ## تغییر محافظت‌شدهٔ cadence عمیق
 
-تنها mutation فعالِ متغیرها یک عملیات ثابت و غیرعمومی است:
-`set-deep-cadence-15`. این مسیر فقط روی شاخهٔ `release` و با تأیید دقیق
-`SET-DEEP-CADENCE-15` اجرا می‌شود، هویت `mon.setup/production` و مجموعهٔ کامل
-۸۴ کلید کاربر را پیش از نوشتن بررسی می‌کند (و ۱۱ کلید runtime تزریق‌شدهٔ Railway
-را با allowlist دقیق، نه wildcard، جداگانه می‌شناسد)، فقط `TIER_DEEP_MINUTES` و
-`TIER_SPOT_DEEP_MINUTES` را با `skipDeploys=true` روی ۱۵ می‌گذارد، و سپس ثابت
-می‌کند مقدارهای نامرتبط و شناسهٔ deployment فعال تغییر نکرده‌اند.
+تنها mutation فعالِ متغیرها عملیات ثابت `set-deep-cadence-15` است. این مسیر فقط
+روی شاخهٔ `release` و با تأیید دقیق `SET-DEEP-CADENCE-15` اجرا می‌شود، هویت
+`Setup 4/production` و مجموعهٔ کامل ۸۴ کلید کاربر را پیش از نوشتن بررسی می‌کند،
+فقط `TIER_DEEP_MINUTES` و `TIER_SPOT_DEEP_MINUTES` را با `skipDeploys=true` روی
+۱۵ می‌گذارد، و سپس ثابت می‌کند مقدارهای نامرتبط و شناسهٔ deployment فعال تغییر
+نکرده‌اند.
 
 ## قانون deploy
 
-- push معمولی deployment ایجاد نمی‌کند؛ فقط تغییر صریح فایل
-  `ops/railway/deploy-request.json` می‌تواند مسیر درخواست production را فعال کند
-  و `base_sha` آن باید دقیقاً parent همان commit درخواست باشد تا درخواست یک‌بارمصرف بماند.
+- push معمولی deployment ایجاد نمی‌کند.
 - `.github/workflows/railway-deploy.yml` فقط روی ref `release` و با تأیید دقیق
-  `DEPLOY` کار می‌کند، تا ایجاد tag موفق CI برای **همان SHA** منتظر می‌ماند، سپس
-  یک `serviceInstanceDeployV2` اجرا می‌کند و موفقیت Railway، commit hash،
-  `/healthz` و cadence مؤثر ۱۵/۱۵ را پیش از ثبت proof tag بررسی می‌کند.
-- `.github/workflows/railway-ops.yml` deploy ندارد؛ access/usage/backup/runtime-audit و توقفِ محافظت‌شدهٔ sandbox را دارد.
-- `stop-sandbox` فقط با تأیید دقیق `STOP-MON-SETUP-SANDBOX` اجرا می‌شود، شناسهٔ سرویس را از inventory احرازشده resolve می‌کند، تفاوت آن را با ID تولید چک می‌کند و فقط deployment سرویس `mon.setup-sandbox` را با `railway down` برمی‌دارد؛ خود سرویس/تنظیمات برای redeploy بعدی باقی می‌ماند.
-- اتصال اولیهٔ source فقط پس از تأیید GitHub OAuth حساب جدید انجام می‌شود.
+  `DEPLOY` کار می‌کند و تا ایجاد tag موفق CI برای همان SHA منتظر می‌ماند.
+- preflight باید هویت دقیق `Setup 4/production`، دامنه، ۸۴ variable، نبود GitHub
+  provider، نبود repository source و نبود deployment trigger را ثابت کند.
+- deploy از checkout دقیق همان SHA با `railway up` و project token انجام می‌شود؛
+  بنابراین مقصد برای build به اتصال GitHub نیاز ندارد.
+- workflow تنها یک upload/deployment می‌فرستد و سپس Railway success، boot SHA،
+  cadence مؤثر ۱۵/۱۵، دامنهٔ عمومی، حذف results surface و اتصال durable database
+  را پیش از ثبت proof tag بررسی می‌کند.
+- `.github/workflows/railway-ops.yml` deploy ندارد؛ فقط access/usage/backup،
+  runtime-audit و cadence ثابت را ارائه می‌دهد. مقصد sandbox ندارد.
 
 ## تنظیمات runtime
 
-`railway.json` منبع تنظیمات build/start/health است. lifecycle production و
-sandbox با یک replica، probe سبک `/healthz`، timeout 120 و policy
-`ON_FAILURE` با 10 retry تعریف شده است؛ `/health` برای diagnostics دستی باقی است.
-هر دو health surface شناسهٔ boot و فقط دو کنترل غیرمحرمانهٔ cadence عمیق را برای
-اثبات runtime منتشر می‌کنند.
+`railway.json` منبع تنظیمات build/start/health است. production با یک replica،
+probe سبک `/healthz`، timeout 120 و policy `ON_FAILURE` با 10 retry تعریف شده است.
+`/health` برای diagnostics دستی باقی است و فقط verdict غیرمحرمانهٔ اتصال database
+را منتشر می‌کند؛ URL، credential، host، driver error و نتیجهٔ query منتشر نمی‌شوند.

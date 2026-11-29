@@ -9163,6 +9163,9 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
         return 0
     sym = str(pos.get("symbol") or "")
     tf = str(pos.get("tf") or "").upper()
+    _hit_lane = ("MACRO" if pos.get("spot_macro")
+                 or str(pos.get("spot_lane") or "").upper() == "MACRO"
+                 else "LIVE")
     code = str(pos.get("code") or "")
     kind = str(hit.get("kind") or "tp1")
     _lvl = float(hit.get("level") or 0.0)
@@ -9182,7 +9185,8 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
     _hit_geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
     try:
         from database.bot_kv import get_json as _g, set_json as _s
-        _key = f"spot_chain|{sym.upper()}|{tf}"
+        _key = (f"spot_chain|{sym.upper()}|{tf}"
+                + ("|MACRO" if _hit_lane == "MACRO" else ""))
         _meta = dict(_g(_key, {}) or {})
         from analysis.spot_engine import spot_chain_bind_geometry as _sbg_hit
         _meta, _hit_rotated = _sbg_hit(_meta, _hit_geometry)
@@ -9244,7 +9248,8 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
         if mid:
             try:
                 from database.bot_kv import get_json as _g2, set_json as _s2
-                _key = f"spot_chain|{sym.upper()}|{tf}"
+                _key = (f"spot_chain|{sym.upper()}|{tf}"
+                        + ("|MACRO" if _hit_lane == "MACRO" else ""))
                 _m2 = dict(_g2(_key, {}) or {})
                 _same_hit_geometry = (
                     (not _hit_geometry or
@@ -9329,6 +9334,7 @@ def send_spot_event(event: dict, chart: Optional[bytes] = None) -> bool:
 
 
 _SPOT_ALERT_TITLE = {
+    "MACRO_INSIDE": "🧭 ساختار ماکرو فعال داخل الگو",
     "TOUCH": "🖐 برخورد اولیه به الگو",
     "NEAR_BREAK": "⏳ نزدیک شدن به شکست",
     # R99q22 (his conditions 3/4): price is back at the broken edge — the
@@ -9341,7 +9347,8 @@ _SPOT_ALERT_TITLE = {
 _SPOT_DIV73 = "💲✳️✳️✳️✳️✳️✳️✳️💲"
 
 
-def _spot_ladder_chain_key(sym: str, tf: str, pattern: str = "") -> str:
+def _spot_ladder_chain_key(sym: str, tf: str, pattern: str = "",
+                           lane: str = "LIVE") -> str:
     """10-11 spam surgery (his «هر تایم تریگر اجازه صدور یک پوزیشن»): THE
     journey is per (symbol, trigger-TF) — pattern/kind flip-flops
     (TRIANGLE→CHANNEL→RANGE→EDGE…) used to mint FRESH s1/s2 slots per name
@@ -9352,7 +9359,8 @@ def _spot_ladder_chain_key(sym: str, tf: str, pattern: str = "") -> str:
     Ladder sender, chain law and ticker gate still share this one builder, so
     all three always address the same current journey."""
     _ = pattern  # kept for caller compatibility; the journey is TF-wide
-    return f"spot_chain|{str(sym or '')}|{str(tf or '').upper()}"
+    return (f"spot_chain|{str(sym or '')}|{str(tf or '').upper()}"
+            + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
 
 
 def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
@@ -9374,6 +9382,9 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     dist = abs(float(item.get("distance_pct") or 0.0))
     sym = str(item.get("symbol") or "")
     tf = str(item.get("tf") or "").upper()
+    _lane64 = ("MACRO" if item.get("spot_macro")
+               or str(item.get("spot_lane") or "").upper() == "MACRO"
+               else "LIVE")
     fa = str(item.get("pattern_fa") or "")
     signal_id = str(signal_id or item.get("_artifact_signal_id") or "")
     artifact_stage = str(artifact_stage or "spot_" +
@@ -9397,7 +9408,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     _last_text64 = 0
     try:
         from database.bot_kv import get_json as _gj64, set_json as _sj64
-        _ck64 = _spot_ladder_chain_key(sym, tf, str(item.get('pattern') or ''))
+        _ck64 = _spot_ladder_chain_key(
+            sym, tf, str(item.get('pattern') or ''), _lane64)
         _meta64 = _gj64(_ck64) or {}
         from analysis.spot_engine import spot_chain_bind_geometry as _sbg64
         _meta64, _rotated64 = _sbg64(_meta64, _geometry64)
@@ -9409,7 +9421,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
             _meta64 = {"code": _gpc64("SPOT"), "ts": time.time(), "mid": 0,
                        "first": 0, "head": 0, "last_text": 0, "n": 0,
                        "chart_stages": [], "geometry_id": _geometry64}
-        _key_stage64 = str(stage).upper() in {"TOUCH", "NEAR_BREAK", "BREAK_UP",
+        _key_stage64 = str(stage).upper() in {"MACRO_INSIDE", "TOUCH",
+                                              "NEAR_BREAK", "BREAK_UP",
                                               "BREAK_DOWN", "CONFIRM", "FINAL"}
         # ── 10-10 (his chain law): updates quote the FIRST charted alert
         # (fallback: chain head); each stage charts ONCE per chain; every
@@ -9460,6 +9473,10 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     if stage == "BREAK_DOWN":
         analysis_line = ("کلوز معتبر زیر ضلع پایین الگو ثبت شد؛ شرط صعودیِ الگو نقض شده — "
                          "فقط هشدار تحلیلی، سیگنال نیست.")
+    elif stage == "MACRO_INSIDE":
+        analysis_line = (f"ساختار بلندمدت مستقل هنوز داخل مرزهای الگوست؛ ضلع "
+                         f"{'بالا' if side == 'HIGH' else 'پایین'} نزدیک‌تر است (≈ {dist:.2f}٪). "
+                         "این شناسایی ماکرو سیگنال ورود نیست؛ لمس، شکست و تأیید جداگانه دنبال می‌شوند.")
     elif stage == "NEAR_BREAK":
         analysis_line = (f"چسبیده به ضلع {'بالا' if side == 'HIGH' else 'پایین'} الگو (≈ {dist:.2f}%) — "
                          "الگو نشان‌دهندهٔ احتمال شکست است؛ تأیید فقط با کلوز معتبر آن‌طرفِ ضلع.")
@@ -9555,7 +9572,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
                     pass
                 # keep the chain's reply target at its NEWEST message
                 from database.bot_kv import get_json as _gj64b, set_json as _sj64b
-                _ck64b = _spot_ladder_chain_key(sym, tf, str(item.get('pattern') or ''))
+                _ck64b = _spot_ladder_chain_key(
+                    sym, tf, str(item.get('pattern') or ''), _lane64)
                 _m64b = _gj64b(_ck64b) or {}
                 _same_geometry64 = (not _geometry64 or
                                     str(_m64b.get("geometry_id") or "").lower()
@@ -9564,7 +9582,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
                                 == str(item.get("chain_code") or ""))
                 if _m64b.get("code") and _same_geometry64 and _same_code64:
                     set_json(_spot_alert_mid_key(
-                        sym, tf, str(item.get("pattern") or ""), _geometry64),
+                        sym, tf, str(item.get("pattern") or ""),
+                        _geometry64, _lane64),
                         {"mid": mid, "at": time.time(),
                          "geometry_id": _geometry64,
                          "code": str(_m64b.get("code") or "")})
@@ -9638,11 +9657,12 @@ def _setup_announce_channel(setup_code: str) -> str:
 
 
 def _spot_alert_mid_key(symbol: str, tf: str, pattern: str,
-                        geometry_id: str = "") -> str:
+                        geometry_id: str = "", lane: str = "LIVE") -> str:
     base = (f"spot_alert_mid|{str(symbol or '').upper()}|"
             f"{str(tf or '').lower()}|{str(pattern or '').upper()}")
     fingerprint = str(geometry_id or "").strip().lower()
-    return f"{base}|{fingerprint}" if fingerprint else base
+    key = f"{base}|{fingerprint}" if fingerprint else base
+    return key + ("|MACRO" if str(lane or "").upper() == "MACRO" else "")
 
 
 def _spot_chain_key(code: str) -> str:

@@ -84,6 +84,9 @@ def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
         "close": px, "edge": lvl,
         "pattern_commands": [shape] if shape else [],
         "spot_pattern_id": geometry_id,
+        "spot_lane": ("MACRO" if str((entry or {}).get("spot_lane") or "").upper()
+                      == "MACRO" else "LIVE"),
+        "spot_macro": str((entry or {}).get("spot_lane") or "").upper() == "MACRO",
         "detected_at": _t73.strftime("%Y-%m-%dT%H:%M:%S", _t73.gmtime()),
         "_journey_slot": "s1",
     }
@@ -91,7 +94,7 @@ def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
 
 def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
            stage: str = "", market: str = "SPOT", pattern: str = "",
-           geometry_id: str = "") -> None:
+           geometry_id: str = "", spot_lane: str = "LIVE") -> None:
     """Register/refresh one watched edge (reads+writes its own KV entry)."""
     if not symbol or not tf or not level or level <= 0:
         return
@@ -99,7 +102,9 @@ def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
         from database.bot_kv import get_json as _g, set_json as _s
         import time as _t
         state = _g(_KV_KEY, {}) or {}
-        key = f"{str(symbol).upper()}|{str(tf).lower()}|{str(side).upper()}"
+        lane = "MACRO" if str(spot_lane or "").upper() == "MACRO" else "LIVE"
+        key = (f"{str(symbol).upper()}|{str(tf).lower()}|{str(side).upper()}"
+               + ("|MACRO" if lane == "MACRO" else ""))
         prev = state.get(key) or {}
         _pl73 = float(prev.get("level") or 0.0)
         _gid73 = str(geometry_id or "").strip().lower()
@@ -113,6 +118,7 @@ def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
             "level": float(level), "side": str(side or "HIGH").upper(),
             "stage": str(stage or ""), "ts": _t.time(),
             "pattern": str(pattern or prev.get("pattern") or ""),
+            "spot_lane": lane,
             "geometry_id": _gid73 or _old_gid73,
             # A replacement shape is a new state machine even when its edge is
             # numerically close to the previous one.  Keeping the old side or
@@ -268,12 +274,16 @@ def run_once(force: bool = False) -> int:
         # laws are untouched; only the 2000/day flood dies here.
         try:
             _kind73 = str(event.get("kind") or "")
+            _lane73 = ("MACRO" if str(entry.get("spot_lane") or "").upper()
+                       == "MACRO" else "LIVE")
             _patt73 = str(entry.get("pattern") or "")
             if not _patt73:
                 try:
                     from database.bot_kv import get_json as _g73p
                     _pins73 = _g73p("spot_urgent_watch", {}) or {}
-                    _pk73 = f"{str(entry.get('symbol') or '').upper()}|{str(entry.get('tf') or '')}"
+                    _pk73 = (f"{str(entry.get('symbol') or '').upper()}|"
+                             f"{str(entry.get('tf') or '')}"
+                             + ("|MACRO" if _lane73 == "MACRO" else ""))
                     _pin73 = _pins73.get(_pk73) or _pins73.get(_pk73.upper()) or {}
                     _patt73 = str((_pin73.get("shape") or {}).get("type") or "")
                 except Exception:
@@ -284,7 +294,9 @@ def run_once(force: bool = False) -> int:
                 spot_chain_bind_geometry as _sbg73,
             )
             from database.bot_kv import get_json as _g73j, set_json as _s73j
-            _ckey73 = _ck73(str(entry.get("symbol") or ""), str(entry.get("tf") or ""), _patt73 or "EDGE")
+            _ckey73 = _ck73(
+                str(entry.get("symbol") or ""), str(entry.get("tf") or ""),
+                _patt73 or "EDGE", _lane73)
             _jm73 = _g73j(_ckey73, {}) or {}
             _jm73, _rotated73 = _sbg73(
                 _jm73, str(entry.get("geometry_id") or ""))
@@ -309,7 +321,9 @@ def run_once(force: bool = False) -> int:
                 try:
                     from database.bot_kv import get_json as _g73s
                     _pins73b = _g73s("spot_urgent_watch", {}) or {}
-                    _pk73b = f"{str(entry.get('symbol') or '').upper()}|{str(entry.get('tf') or '')}"
+                    _pk73b = (f"{str(entry.get('symbol') or '').upper()}|"
+                              f"{str(entry.get('tf') or '')}"
+                              + ("|MACRO" if _lane73 == "MACRO" else ""))
                     _pin73b = _pins73b.get(_pk73b) or _pins73b.get(_pk73b.upper()) or {}
                     _shape73 = (_pin73b.get("shape") or None)
                 except Exception:

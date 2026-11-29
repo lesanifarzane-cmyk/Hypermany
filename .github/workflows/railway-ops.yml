@@ -10,8 +10,8 @@ on:
     paths: ["ops/railway/request.json"]
   workflow_dispatch:
     inputs:
-      action: {description: "access | usage | backup | runtime-audit | set-deep-cadence-15 | stop-sandbox (deploy is separate)", default: access}
-      confirmation: {description: "Exact guard: SET-DEEP-CADENCE-15 or STOP-MON-SETUP-SANDBOX", default: ""}
+      action: {description: "access | usage | backup | runtime-audit | set-deep-cadence-15 (deploy is separate)", default: access}
+      confirmation: {description: "Exact guard for cadence: SET-DEEP-CADENCE-15", default: ""}
 permissions:
   contents: read
 concurrency: {group: railway-ops, cancel-in-progress: false}
@@ -27,6 +27,9 @@ jobs:
     env:
       RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_PROJECT_NAME: ${{ vars.RAILWAY_PROJECT_NAME }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
     steps:
       - uses: actions/checkout@v4
@@ -43,15 +46,9 @@ jobs:
             S=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('service',''))")
             C=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('confirmation',''))")
           fi
-          case "$A" in access|usage|backup|runtime-audit|set-deep-cadence-15|stop-sandbox) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
-          echo "RAILWAY_STOP_CONFIRM=" >> "$GITHUB_ENV"
+          case "$A" in access|usage|backup|runtime-audit|set-deep-cadence-15) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
           echo "RAILWAY_CADENCE_CONFIRM=" >> "$GITHUB_ENV"
-          if [ "$A" = "stop-sandbox" ]; then
-            [ "$C" = "STOP-MON-SETUP-SANDBOX" ] || {
-              echo "::error::stop-sandbox requires exact confirmation STOP-MON-SETUP-SANDBOX"; exit 2;
-            }
-            echo "RAILWAY_STOP_CONFIRM=STOP-MON-SETUP-SANDBOX" >> "$GITHUB_ENV"
-          elif [ "$A" = "set-deep-cadence-15" ]; then
+          if [ "$A" = "set-deep-cadence-15" ]; then
             [ "$GITHUB_REF_NAME" = "release" ] || {
               echo "::error::set-deep-cadence-15 is release-branch only"; exit 2;
             }
@@ -127,7 +124,7 @@ jobs:
           fi
           git config user.name "Arena Railway Ops"
           git config user.email "agent@arena.ai"
-          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=Setup 4/production
           result=$OPS_RESULT
           $proof
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

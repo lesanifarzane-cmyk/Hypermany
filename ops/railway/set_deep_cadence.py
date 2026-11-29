@@ -19,9 +19,9 @@ if str(_ROOT) not in sys.path:
 
 from ops.railway import rw_api
 
-EXPECTED_PROJECT = "mon.setup"
+EXPECTED_PROJECT = "Setup 4"
 EXPECTED_ENVIRONMENT = "production"
-EXPECTED_SERVICE = "mon.setup"
+EXPECTED_SERVICE = "Setup 4"
 CONFIRMATION = "SET-DEEP-CADENCE-15"
 UPDATES = {
     "TIER_DEEP_MINUTES": "15",
@@ -41,7 +41,7 @@ RAILWAY_INJECTED_KEYS = {
     "RAILWAY_PROJECT_NAME",
     "RAILWAY_PUBLIC_DOMAIN",
     "RAILWAY_SERVICE_ID",
-    "RAILWAY_SERVICE_MON_SETUP_URL",
+    "RAILWAY_SERVICE_SETUP_4_URL",
     "RAILWAY_SERVICE_NAME",
     "RAILWAY_STATIC_URL",
 }
@@ -106,7 +106,7 @@ def _resolve_exact_target() -> tuple[str, str, str]:
     data, errors = rw_api.gql(query, {"id": project_id}, account=True)
     project = _must(data, errors, "target inventory").get("project") or {}
     if project.get("name") != EXPECTED_PROJECT:
-        raise SystemExit("refusing cadence update: project is not mon.setup")
+        raise SystemExit("refusing cadence update: project is not Setup 4")
     environments = [edge.get("node") or {}
                     for edge in (project.get("environments") or {}).get("edges") or []]
     matches = [env for env in environments
@@ -119,7 +119,7 @@ def _resolve_exact_target() -> tuple[str, str, str]:
     matches = [service for service in services
                if service.get("name") == EXPECTED_SERVICE]
     if len(matches) != 1 or not matches[0].get("id"):
-        raise SystemExit("refusing cadence update: mon.setup service did not resolve uniquely")
+        raise SystemExit("refusing cadence update: Setup 4 service did not resolve uniquely")
     return str(project_id), str(environment_id), str(matches[0]["id"])
 
 
@@ -194,7 +194,7 @@ def main() -> int:
     if deployment_after.get("id") != deployment_before.get("id"):
         raise SystemExit("post-write proof failed: skipDeploys did not preserve deployment id")
     _emit_proof_outputs(str(deployment_after.get("id") or ""), "updated")
-    print("validated target: mon.setup/production")
+    print("validated target: Setup 4/production")
     print("TIER_DEEP_MINUTES: 60/15-compatible prior -> 15")
     print("TIER_SPOT_DEEP_MINUTES: 60/15-compatible prior -> 15")
     print("84 user variables and exact Railway runtime keys preserved; "

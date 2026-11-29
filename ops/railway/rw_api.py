@@ -78,8 +78,8 @@ def ids(environment_name=""):
         return explicit_pid, explicit_eid
 
     # Project-token mode gives the linked project/environment directly.  An
-    # explicit environment name (notably stop-sandbox) is resolved from the
-    # authenticated project's inventory rather than accidentally reusing the
+    # An explicit environment name is resolved from the authenticated project's
+    # inventory rather than accidentally reusing the token's default environment.
     # token's production environment.
     d, e = gql("query { projectToken { projectId environmentId } }")
     token = (d or {}).get("projectToken") or {}

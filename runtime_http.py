@@ -74,6 +74,20 @@ def health():
     except Exception as exc:
         diag["runtime_cost_guard"] = {"status": "unknown", "error": str(exc)[:80]}
     try:
+        from database.candidate_store import _connection, _use_pg
+
+        durable = bool(_use_pg())
+        with _connection() as connection:
+            probe = connection.execute("SELECT 1 AS ok").fetchone()
+        diag["database"] = {
+            "status": "ok" if probe is not None else "error",
+            "durable": durable,
+        }
+    except Exception:
+        # Public diagnostics expose only the bounded verdict, never a URL,
+        # credential, driver message, host, or query result.
+        diag["database"] = {"status": "error", "durable": False}
+    try:
         from database.bot_kv import get_json
 
         heartbeat = get_json("scanner_heartbeat", {}) or {}

@@ -78,12 +78,13 @@ def is_terminal(symbol: str, tf: str, code: str) -> bool:
         return False
 
 
-def current_chain_code(symbol: str, tf: str) -> str:
-    """Resolve the code currently owning ``spot_chain|SYMBOL|TF`` freshly."""
+def current_chain_code(symbol: str, tf: str, lane: str = "LIVE") -> str:
+    """Resolve the code owning one LIVE or explicit MACRO journey freshly."""
     sym, frame = _symbol(symbol), _tf(tf)
     if not sym or not frame:
         return ""
-    key = f"spot_chain|{sym}|{frame}"
+    key = (f"spot_chain|{sym}|{frame}"
+           + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
     try:
         from database.bot_kv import get_json, get_json_fresh
 
@@ -96,7 +97,8 @@ def current_chain_code(symbol: str, tf: str) -> str:
 
 
 def current_chain_is_terminal(symbol: str, tf: str,
-                              code: Optional[str] = None) -> bool:
-    """True only when the current/exact public code has a terminal marker."""
-    public_code = _code(code or current_chain_code(symbol, tf))
+                              code: Optional[str] = None,
+                              lane: str = "LIVE") -> bool:
+    """True only when this lane's current/exact public code is terminal."""
+    public_code = _code(code or current_chain_code(symbol, tf, lane))
     return bool(public_code and is_terminal(symbol, tf, public_code))

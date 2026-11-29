@@ -29,11 +29,15 @@ jobs:
       contents: write
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
       RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
       RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
       RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+      EXPECTED_PROJECT_NAME: Setup 4
+      EXPECTED_SERVICE_NAME: Setup 4
       COMMIT_SHA: ${{ github.sha }}
-      PRODUCTION_HEALTH_URL: https://monsetup-production.up.railway.app/healthz
+      PRODUCTION_DOMAIN: setup-4-production.up.railway.app
+      PRODUCTION_HEALTH_URL: https://setup-4-production.up.railway.app/healthz
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,7 +81,7 @@ jobs:
           fi
           git config user.name "Arena Railway Deploy"
           git config user.email "agent@arena.ai"
-          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=Setup 4/production
           result=started
           commit=$GITHUB_SHA
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -100,18 +104,21 @@ jobs:
           echo "::error::CI proof did not appear for $GITHUB_SHA"
           exit 1
 
-      - name: resolve mon.setup, deploy once, and wait for Railway success
-        id: railway
+      - name: validate exact disconnected Setup 4 destination
+        id: preflight
         run: |
-          set -o pipefail
-          set +e
-          python3 - <<'PY' 2>&1 | tee /tmp/railway-deploy.log
-          import json, os, time, urllib.error, urllib.request
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          from pathlib import Path
 
           API = "https://backboard.railway.com/graphql/v2"
           token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
           if not token:
               raise SystemExit("RAILWAY_API_TOKEN secret is not set")
+
+          def edges(connection):
+              return [(edge or {}).get("node") or {}
+                      for edge in ((connection or {}).get("edges") or [])]
 
           def gql(query, variables=None):
               request = urllib.request.Request(
@@ -121,7 +128,7 @@ jobs:
                   headers={
                       "Authorization": "Bearer " + token,
                       "Content-Type": "application/json",
-                      "User-Agent": "mon-setup-ops/3.0",
+                      "User-Agent": "setup4-release/1.0",
                   },
               )
               try:
@@ -130,102 +137,223 @@ jobs:
               except urllib.error.HTTPError as exc:
                   raise RuntimeError(f"Railway API HTTP {exc.code}") from None
               if body.get("errors"):
-                  messages = [str((e or {}).get("message") or "GraphQL error")[:200]
-                              for e in body["errors"][:3]]
+                  messages = [str((error or {}).get("message") or "GraphQL error")[:200]
+                              for error in body["errors"][:3]]
                   raise RuntimeError(" | ".join(messages))
               return body.get("data") or {}
 
           project_id = os.environ.get("RAILWAY_PROJECT_ID", "").strip()
           environment_id = os.environ.get("RAILWAY_ENVIRONMENT_ID", "").strip()
           service_id = os.environ.get("RAILWAY_SERVICE_ID", "").strip()
-          if not all((project_id, environment_id, service_id)):
-              raise SystemExit("Railway resource ID variables are not set")
+          project_name = os.environ.get("EXPECTED_PROJECT_NAME", "").strip()
+          service_name = os.environ.get("EXPECTED_SERVICE_NAME", "").strip()
+          expected_domain = os.environ.get("PRODUCTION_DOMAIN", "").strip()
+          if not all((project_id, environment_id, service_id,
+                      project_name, service_name, expected_domain)):
+              raise SystemExit("Railway identity variables are not complete")
+
+          me = gql("query{me{providerAuths{edges{node{id provider isAuthEnabled}}}}}")
+          auths = edges((me.get("me") or {}).get("providerAuths"))
+          github_auths = [auth for auth in auths
+                          if str(auth.get("provider") or "").lower() == "github"]
+          if github_auths:
+              raise SystemExit("destination account still has a GitHub provider authorization")
+
           project = gql(
               "query($id:String!){project(id:$id){id name "
               "environments{edges{node{id name}}} services{edges{node{id name}}}}}",
               {"id": project_id},
-          )["project"]
-          if project.get("name") != "mon.setup":
-              raise SystemExit("Railway project ID does not resolve to mon.setup")
-          environments = {e["node"]["id"]: e["node"]["name"]
-                          for e in project["environments"]["edges"]}
-          services = {e["node"]["id"]: e["node"]["name"]
-                      for e in project["services"]["edges"]}
+          ).get("project") or {}
+          if project.get("id") != project_id or project.get("name") != project_name:
+              raise SystemExit("Railway project ID does not resolve to Setup 4")
+          environments = {node.get("id"): node.get("name")
+                          for node in edges(project.get("environments"))}
+          services = {node.get("id"): node.get("name")
+                      for node in edges(project.get("services"))}
           if environments.get(environment_id) != "production":
               raise SystemExit("Railway environment ID is not production")
-          if services.get(service_id) != "mon.setup":
-              raise SystemExit("Railway service ID is not mon.setup")
+          if services.get(service_id) != service_name:
+              raise SystemExit("Railway service ID does not resolve to Setup 4")
 
           instance_query = (
               "query($environmentId:String!,$serviceId:String!){serviceInstance("
-              "environmentId:$environmentId,serviceId:$serviceId)"
-              "{latestDeployment{id status createdAt meta}}}"
+              "environmentId:$environmentId,serviceId:$serviceId){source{repo image}"
+              "domains{serviceDomains{id domain} customDomains{id domain}}"
+              "latestDeployment{id status createdAt meta}}}"
           )
-          variables = {"environmentId": environment_id, "serviceId": service_id}
-          instance = gql(instance_query, variables)["serviceInstance"]
+          target = {"environmentId": environment_id, "serviceId": service_id}
+          instance = gql(instance_query, target).get("serviceInstance") or {}
+          source = instance.get("source") or {}
+          if str(source.get("repo") or "").strip():
+              raise SystemExit("destination service is still connected to a GitHub repository")
+          domains = instance.get("domains") or {}
+          domain_names = {str(node.get("domain") or "")
+                          for node in (list(domains.get("serviceDomains") or [])
+                                       + list(domains.get("customDomains") or []))}
+          if expected_domain not in domain_names:
+              raise SystemExit("the exact Setup 4 production domain is not attached")
+
+          trigger_data = gql(
+              "query($p:String!,$e:String!,$s:String!){deploymentTriggers("
+              "projectId:$p,environmentId:$e,serviceId:$s,first:100)"
+              "{edges{node{id provider repository branch}}}}",
+              {"p": project_id, "e": environment_id, "s": service_id},
+          )
+          triggers = edges(trigger_data.get("deploymentTriggers"))
+          if triggers:
+              raise SystemExit("destination service still has a deployment trigger")
+
+          values = gql(
+              "query($p:String!,$e:String!,$s:String){variables("
+              "projectId:$p,environmentId:$e,serviceId:$s,unrendered:true)}",
+              {"p": project_id, "e": environment_id, "s": service_id},
+          ).get("variables")
+          manifest = json.loads(Path(
+              "ops/railway/env_mon_setup.manifest.json").read_text(encoding="utf-8"))
+          expected_keys = set(manifest.get("keys") or [])
+          if not isinstance(values, dict) or set(values) != expected_keys \
+                  or len(expected_keys) != 84:
+              raise SystemExit("destination variables do not match the exact 84-key manifest")
+          for key in manifest.get("protected_value_keys") or []:
+              if not str(values.get(key) or ""):
+                  raise SystemExit("a protected destination variable is empty")
+
           latest = instance.get("latestDeployment") or {}
           old_id = str(latest.get("id") or "")
-          print("latest deployment:", latest.get("status", "none"), latest.get("createdAt", ""))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"old_deployment_id={old_id}\n")
+              handle.write(f"initial_status={latest.get('status') or 'NONE'}\n")
+          print(json.dumps({
+              "target": "Setup 4/production",
+              "mode": os.environ.get("CONFIRM") or "inspect",
+              "github_provider_authorizations": 0,
+              "repository_source": None,
+              "deployment_triggers": 0,
+              "user_variables": len(values),
+              "domain": expected_domain,
+              "latest_status": latest.get("status") or "NONE",
+          }, sort_keys=True))
+          PY
 
-          if os.environ.get("CONFIRM") != "DEPLOY":
-              print("inspect-only; type DEPLOY to send one explicit deployment mutation")
-              raise SystemExit(0)
+      - name: install Railway CLI for a local-source release
+        if: steps.request.outputs.confirm == 'DEPLOY'
+        run: npm install --global @railway/cli >/dev/null && railway --version
 
-          commit_sha = os.environ["COMMIT_SHA"]
-          deployment_id = str(gql(
-              "mutation($serviceId:String!,$environmentId:String!,$commitSha:String!){"
-              "serviceInstanceDeployV2(serviceId:$serviceId,environmentId:$environmentId,"
-              "commitSha:$commitSha)}",
-              {
-                  "serviceId": service_id,
-                  "environmentId": environment_id,
-                  "commitSha": commit_sha,
-              },
-          )["serviceInstanceDeployV2"])
-          if not deployment_id:
-              raise SystemExit("Railway did not return a deployment id")
-          print("one release deployment accepted:", deployment_id)
+      - name: upload this exact checkout once without a GitHub provider
+        id: upload
+        if: steps.request.outputs.confirm == 'DEPLOY'
+        run: |
+          set -o pipefail
+          set +e
+          [ "$(git rev-parse HEAD)" = "$COMMIT_SHA" ] || {
+            echo "::error::checkout does not match requested release SHA"; exit 2;
+          }
+          # Local-source Railway deploys do not always inject a Git commit SHA.
+          # The immutable checkout fingerprint is therefore embedded in the
+          # uploaded tree and becomes runtime_http's safe fallback proof.
+          printf '%s\n' "${COMMIT_SHA:0:12}" > BUILD_INFO
+          (
+            unset RAILWAY_API_TOKEN
+            railway up . --project "$RAILWAY_PROJECT_ID" \
+              --environment "$RAILWAY_ENVIRONMENT_ID" \
+              --service "$RAILWAY_SERVICE_ID" --detach \
+              --message "Setup 4 release $COMMIT_SHA"
+          ) 2>&1 | tee /tmp/railway-up.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            err=$(tail -n 12 /tmp/railway-up.log | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-1200)
+            echo "railway_error=$err" >> "$GITHUB_OUTPUT"
+            exit "$rc"
+          fi
 
-          terminal_failures = {"FAILED", "CRASHED", "REMOVED"}
-          seen = False
-          deadline = time.monotonic() + 20 * 60
-          final = {}
+      - name: wait for the one local-source deployment to succeed
+        id: railway
+        if: steps.request.outputs.confirm == 'DEPLOY'
+        env:
+          OLD_DEPLOYMENT_ID: ${{ steps.preflight.outputs.old_deployment_id }}
+        run: |
+          set -o pipefail
+          set +e
+          python3 - <<'PY' 2>&1 | tee /tmp/railway-deploy.log
+          import json, os, time, urllib.error, urllib.request
+
+          API = "https://backboard.railway.com/graphql/v2"
+          token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
+
+          def edges(connection):
+              return [(edge or {}).get("node") or {}
+                      for edge in ((connection or {}).get("edges") or [])]
+
+          def gql(query, variables=None):
+              request = urllib.request.Request(
+                  API,
+                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+                  method="POST",
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Content-Type": "application/json",
+                      "User-Agent": "setup4-release/1.0",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      body = json.loads(response.read())
+              except urllib.error.HTTPError as exc:
+                  raise RuntimeError(f"Railway API HTTP {exc.code}") from None
+              if body.get("errors"):
+                  raise RuntimeError(" | ".join(
+                      str((error or {}).get("message") or "GraphQL error")[:200]
+                      for error in body["errors"][:3]))
+              return body.get("data") or {}
+
+          environment_id = os.environ["RAILWAY_ENVIRONMENT_ID"]
+          service_id = os.environ["RAILWAY_SERVICE_ID"]
+          project_id = os.environ["RAILWAY_PROJECT_ID"]
+          old_id = os.environ.get("OLD_DEPLOYMENT_ID", "")
+          target = {"environmentId": environment_id, "serviceId": service_id}
+          query = (
+              "query($environmentId:String!,$serviceId:String!){serviceInstance("
+              "environmentId:$environmentId,serviceId:$serviceId){source{repo image}"
+              "latestDeployment{id status createdAt meta}}}"
+          )
+          terminal_failures = {"FAILED", "CRASHED", "REMOVED", "CANCELED"}
+          deployment_id = ""
+          deadline = time.monotonic() + 25 * 60
           while time.monotonic() < deadline:
-              current = (gql(instance_query, variables)["serviceInstance"]
-                         .get("latestDeployment") or {})
+              instance = gql(query, target).get("serviceInstance") or {}
+              current = instance.get("latestDeployment") or {}
               current_id = str(current.get("id") or "")
               status = str(current.get("status") or "").upper()
-              if current_id == deployment_id:
-                  seen = True
+              if current_id and current_id != old_id:
+                  if not deployment_id:
+                      deployment_id = current_id
+                      print("one local-source deployment accepted:", deployment_id)
+                  elif current_id != deployment_id:
+                      raise SystemExit("the requested deployment was superseded")
                   print("deployment status:", status)
                   if status == "SUCCESS":
-                      final = current
+                      if str((instance.get("source") or {}).get("repo") or "").strip():
+                          raise SystemExit("GitHub repository source reappeared after deployment")
                       break
                   if status in terminal_failures:
                       raise SystemExit(f"Railway deployment ended as {status}")
-              elif seen or (current_id and current_id != old_id):
-                  raise SystemExit("the requested deployment was superseded before success")
               time.sleep(12)
           else:
               raise SystemExit("timed out waiting for Railway deployment success")
 
-          meta = final.get("meta") or {}
-          if isinstance(meta, str):
-              try:
-                  meta = json.loads(meta)
-              except Exception:
-                  meta = {}
-          deployed_sha = str((meta or {}).get("commitHash") or "")
-          if not deployed_sha or deployed_sha.lower() != commit_sha.lower():
-              raise SystemExit(
-                  f"deployment commit proof mismatch: expected {commit_sha[:12]}, "
-                  f"got {deployed_sha[:12] or 'empty'}")
-
-          output = os.environ.get("GITHUB_OUTPUT", "")
-          with open(output, "a", encoding="utf-8") as handle:
+          trigger_data = gql(
+              "query($p:String!,$e:String!,$s:String!){deploymentTriggers("
+              "projectId:$p,environmentId:$e,serviceId:$s,first:100)"
+              "{edges{node{id provider repository branch}}}}",
+              {"p": project_id, "e": environment_id, "s": service_id},
+          )
+          if edges(trigger_data.get("deploymentTriggers")):
+              raise SystemExit("a deployment trigger appeared after local-source deploy")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"deployment_id={deployment_id}\n")
               handle.write("railway_status=SUCCESS\n")
-              handle.write(f"railway_commit={deployed_sha}\n")
+              handle.write(f"railway_commit={os.environ['COMMIT_SHA']}\n")
           PY
           rc=${PIPESTATUS[0]}
           set -e
@@ -299,16 +427,59 @@ jobs:
           raise SystemExit("public runtime proof timed out; last=" + last)
           PY
 
+      - name: verify application database connectivity through bounded diagnostics
+        id: database
+        if: steps.request.outputs.confirm == 'DEPLOY'
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+
+          expected = os.environ["COMMIT_SHA"][:12].lower()
+          url = os.environ["PRODUCTION_HEALTH_URL"].rsplit("/healthz", 1)[0] + "/health"
+          deadline = time.monotonic() + 6 * 60
+          last = "no response"
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=25) as response:
+                      body = json.loads(response.read())
+                  database = ((body.get("diag") or {}).get("database") or {})
+                  if (response.status == 200
+                          and str(body.get("boot_sha") or "").lower() == expected
+                          and database.get("status") == "ok"
+                          and database.get("durable") is True):
+                      print("database proof:", json.dumps(database, sort_keys=True))
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                          handle.write("database_read=ok\n")
+                          handle.write("database_durable=true\n")
+                      raise SystemExit(0)
+                  last = json.dumps({
+                      "http": response.status,
+                      "boot_sha": body.get("boot_sha"),
+                      "database": database,
+                  }, sort_keys=True)
+              except Exception as exc:
+                  last = f"{type(exc).__name__}: {str(exc)[:180]}"
+              print("waiting for database-backed diagnostics:", last)
+              time.sleep(10)
+          safe_last = str(last).replace("\r", " ").replace("\n", " ")[:900]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"database_error={safe_last}\n")
+          raise SystemExit("database connectivity proof timed out; last=" + last)
+          PY
+
       - name: publish immutable production deploy proof tag
         if: steps.request.outputs.confirm == 'DEPLOY'
         env:
           DEPLOYMENT_ID: ${{ steps.railway.outputs.deployment_id }}
           BOOT_SHA: ${{ steps.runtime.outputs.boot_sha }}
           RESULTS_PANEL: ${{ steps.runtime.outputs.results_panel }}
+          DATABASE_READ: ${{ steps.database.outputs.database_read }}
+          DATABASE_DURABLE: ${{ steps.database.outputs.database_durable }}
         run: |
           set -euo pipefail
           [ -n "$DEPLOYMENT_ID" ] && [ "$BOOT_SHA" = "${GITHUB_SHA:0:12}" ] \
-            && [ "$RESULTS_PANEL" = "removed" ] || {
+            && [ "$RESULTS_PANEL" = "removed" ] \
+            && [ "$DATABASE_READ" = "ok" ] && [ "$DATABASE_DURABLE" = "true" ] || {
             echo "::error::deploy proof inputs are incomplete"; exit 1;
           }
           tag="deploy/production-${GITHUB_SHA}"
@@ -318,13 +489,18 @@ jobs:
           fi
           git config user.name "Arena Railway Deploy"
           git config user.email "agent@arena.ai"
-          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=Setup 4/production
           deployment_id=$DEPLOYMENT_ID
           railway_status=SUCCESS
+          source=local-cli
+          github_provider_authorizations=0
+          deployment_triggers=0
           commit=$GITHUB_SHA
           public_boot_sha=$BOOT_SHA
           tier_deep_minutes=15
           tier_spot_deep_minutes=15
+          database_read=$DATABASE_READ
+          database_durable=$DATABASE_DURABLE
           results_panel=removed
           results_routes_http=404
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -334,10 +510,14 @@ jobs:
         if: failure() && steps.request.outputs.confirm == 'DEPLOY'
         env:
           CI_GATE_OUTCOME: ${{ steps.ci_gate.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
           RAILWAY_OUTCOME: ${{ steps.railway.outcome }}
           RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
-          RAILWAY_ERROR: ${{ steps.railway.outputs.railway_error }}
+          DATABASE_OUTCOME: ${{ steps.database.outcome }}
+          RAILWAY_ERROR: ${{ steps.railway.outputs.railway_error || steps.upload.outputs.railway_error }}
           RUNTIME_ERROR: ${{ steps.runtime.outputs.runtime_error }}
+          DATABASE_ERROR: ${{ steps.database.outputs.database_error }}
         run: |
           set -euo pipefail
           tag="deploy/production-failed-${GITHUB_SHA}"
@@ -347,12 +527,16 @@ jobs:
           fi
           git config user.name "Arena Railway Deploy"
           git config user.email "agent@arena.ai"
-          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=Setup 4/production
           result=failed
           ci_gate=$CI_GATE_OUTCOME
+          preflight=$PREFLIGHT_OUTCOME
+          upload=$UPLOAD_OUTCOME
           railway=$RAILWAY_OUTCOME
           railway_error=$RAILWAY_ERROR
           runtime=$RUNTIME_OUTCOME
           runtime_error=$RUNTIME_ERROR
+          database=$DATABASE_OUTCOME
+          database_error=$DATABASE_ERROR
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           git push origin "refs/tags/$tag"

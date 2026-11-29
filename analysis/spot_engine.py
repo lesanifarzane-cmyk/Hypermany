@@ -94,7 +94,15 @@ def _spot_principal_patterns(df: pd.DataFrame, tf: str) -> list:
     """
     try:
         from analysis.spot_adapter import detect_spot_patterns
-        return detect_spot_patterns(df, str(tf or "").lower())
+        try:
+            return detect_spot_patterns(
+                df, str(tf or "").lower(), include_macro=True)
+        except TypeError as exc:
+            # Rolling-test/rolling-deploy compatibility for old two-argument
+            # adapter shims. Real adapter defects are not hidden.
+            if "include_macro" not in str(exc):
+                raise
+            return detect_spot_patterns(df, str(tf or "").lower())
     except Exception as exc:
         print(f"Spot principal geometry skipped {str(tf).upper()}: {exc}")
         return []
@@ -303,35 +311,46 @@ def spot_geometry_quality(item) -> float:
 
 
 def select_best_spot_timeframe(items: List) -> List:
-    """One strongest geometry per symbol across 4h/1d/3d/1w.
+    """Keep the existing best live lane plus one macro owner per macro TF.
 
-    This is applied to confirmations and warnings.  A longer projected target
-    or a different timeframe can never outrank better pivot evidence.
+    Macro 1d/3d/1w structures are additive: even a same-symbol daily macro may
+    not replace the ordinary daily/near-live geometry.  Within each lane,
+    geometry evidence—not projected target distance—still decides the winner.
     """
     best: Dict[str, tuple] = {}
     for item in list(items or []):
         if isinstance(item, dict):
             symbol = str(item.get("symbol") or "").upper()
             stage = str(item.get("stage") or "")
+            tf = str(item.get("tf") or "").lower()
+            pattern = _item_pattern(item)
+            is_macro = bool(item.get("spot_macro") or pattern.get("spot_macro"))
         else:
             symbol = str(getattr(item, "symbol", "") or "").upper()
-            stage = str((getattr(item, "metadata", None) or {}).get(
-                "spot_alert_stage") or getattr(item, "status", "") or "")
+            metadata = getattr(item, "metadata", None) or {}
+            stage = str(metadata.get("spot_alert_stage")
+                        or getattr(item, "status", "") or "")
+            tf = str(getattr(item, "trigger_timeframe", "") or "").lower()
+            is_macro = bool(metadata.get("spot_macro"))
         if not symbol:
             continue
+        owner = (f"{symbol}|MACRO|{tf}" if is_macro
+                 else f"{symbol}|LIVE")
         quality = spot_geometry_quality(item)
         rank = int(STAGE_RANK.get(stage.upper(), 0)) if "STAGE_RANK" in globals() else 0
-        current = best.get(symbol)
+        current = best.get(owner)
         if current is None or (quality, rank) > (current[0], current[1]):
-            best[symbol] = (quality, rank, item)
+            best[owner] = (quality, rank, item)
     return [entry[2] for entry in sorted(
         best.values(), key=lambda entry: (entry[0], entry[1]), reverse=True)]
 
 
 def spot_symbol_owner_key(symbol: str, tf: str = "", window: str = "") -> str:
-    """Cross-timeframe owner key; tf/window intentionally cannot mint a new ID."""
-    _ = tf, window
-    return f"SPOT_SYMBOL_OWNER|{str(symbol or '').upper()}"
+    """Owner key: live stays cross-TF; an explicit macro TF is independent."""
+    sym = str(symbol or "").upper()
+    if str(window or "").upper() == "MACRO":
+        return f"SPOT_SYMBOL_OWNER|{sym}|MACRO|{str(tf or '').upper()}"
+    return f"SPOT_SYMBOL_OWNER|{sym}"
 
 
 def _spot_budget_day() -> str:
@@ -1312,13 +1331,20 @@ def build_spot_candidate(item: dict):
     # unique id the three pre-break charts carried — the old builder minted a
     # FRESH VIVA-SPOT-Y code for it, so the confirm read as a different signal
     # and its numbered replies never attached to the alert's chart.
+    _pattern15 = (item.get("pattern_commands") or [{}])[0]
     _item_pid15 = str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
-        (item.get("pattern_commands") or [{}])[0])).strip().lower()
+        _pattern15)).strip().lower()
+    _macro15 = bool(item.get("spot_macro") or _pattern15.get("spot_macro"))
+    _lane15 = "MACRO" if _macro15 else "LIVE"
+    _macro_window15 = int(item.get("spot_macro_window")
+                          or _pattern15.get("spot_macro_window") or 0)
     _one_id15 = ""
     try:
         from database.bot_kv import get_json as _g15
-        _m15 = _g15(f"spot_chain|{str(item.get('symbol') or '').upper()}"
-                    f"|{str(tf or '').upper()}", {}) or {}
+        _chain_key15 = (f"spot_chain|{str(item.get('symbol') or '').upper()}"
+                        f"|{str(tf or '').upper()}"
+                        + ("|MACRO" if _macro15 else ""))
+        _m15 = _g15(_chain_key15, {}) or {}
         _bound15, _rotated15 = spot_chain_bind_geometry(_m15, _item_pid15)
         if not _rotated15 and str(_bound15.get("geometry_id") or "") == _item_pid15:
             _one_id15 = str(_bound15.get("code") or "").strip()
@@ -1332,6 +1358,9 @@ def build_spot_candidate(item: dict):
         "atr": float(item.get("atr") or 0.0),
         "pattern_type": str(item.get("pattern") or ""),
         "spot_pattern_id": _item_pid15,
+        "spot_macro": _macro15,
+        "spot_lane": _lane15,
+        "spot_macro_window": _macro_window15,
         "spot_horizon": str(item.get("horizon") or ""),
         "pattern_state_label": str(item.get("label") or ""),
         "pattern_rule_fa": str(item.get("rule_fa") or ""),
@@ -1538,14 +1567,15 @@ def spot_signals_for(symbol: str, bundle) -> List:
 # R99q22: RETEST (his conditions 3/4 — price back at the broken edge for the
 # break-even pullback) sits between «نزدیک شدن به شکست» and the break itself:
 # it is a real entry the lanes may take, ranked above a plain near-break.
-STAGE_RANK = {"TOUCH": 1, "NEAR_BREAK": 2, "RETEST": 3, "BREAK_DOWN": 3,
-              "BREAK_UP": 4, "CONFIRM": 5}
+STAGE_RANK = {"MACRO_INSIDE": 0, "TOUCH": 1, "NEAR_BREAK": 2,
+              "RETEST": 3, "BREAK_DOWN": 3, "BREAK_UP": 4, "CONFIRM": 5}
 _ALERT_TTL_H = 24 * 10                      # ladder state lives ten days
 # 10-10: DOWN refires max 1/day per sig (genuine re-breaks warn again — DOWN
 # has no confirm lane). UP stays never-refire: the confirm lane owns every UP
 # event, the ladder must not echo it.
-_STAGE_COOLDOWN_H = {"TOUCH": 24.0, "NEAR_BREAK": 12.0, "RETEST": 6.0,
-                      "BREAK_DOWN": 24.0, "BREAK_UP": 0.0}
+_STAGE_COOLDOWN_H = {"MACRO_INSIDE": 24.0 * 7, "TOUCH": 24.0,
+                     "NEAR_BREAK": 12.0, "RETEST": 6.0,
+                     "BREAK_DOWN": 24.0, "BREAK_UP": 0.0}
 
 
 def _edges_at(pat: dict, n: int) -> tuple:
@@ -1633,6 +1663,22 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     if lower is not None and abs(l - lower) <= eps_wick and (c - lower) > near:
         return {"stage": "TOUCH", "side": "LOW", "edge": float(lower),
                 "gap": float(c - lower)}
+    # Macro structures are intentionally allowed to speak while price is still
+    # inside.  This is a distinct initial lifecycle stage, not a fake TOUCH and
+    # not confirmation.  Subsequent real TOUCH/BREAK/CONFIRM stages outrank it.
+    if pat.get("spot_macro"):
+        inside_upper = upper is None or c <= upper
+        inside_lower = lower is None or c >= lower
+        if inside_upper and inside_lower:
+            choices = []
+            if upper is not None:
+                choices.append((abs(upper - c), "HIGH", upper))
+            if lower is not None:
+                choices.append((abs(c - lower), "LOW", lower))
+            if choices:
+                gap, side, edge = min(choices, key=lambda row: row[0])
+                return {"stage": "MACRO_INSIDE", "side": side,
+                        "edge": float(edge), "gap": float(gap)}
     return None
 
 
@@ -1730,7 +1776,8 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     _gate21 = _nbgo21()
                 except Exception:
                     _gate21 = True
-                if _gate21 and pat.get("near_break") is False:
+                if (_gate21 and pat.get("near_break") is False
+                        and not pat.get("spot_macro")):
                     continue
                 hit = _stage_for_pattern(pat, d, atr, n)
                 if not hit:
@@ -1777,6 +1824,9 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     "box_bottom": (float(box_target) if box_target and box_target < close else 0.0),
                     "pattern_commands": [pat], "sig": sig,
                     "spot_pattern_id": _spot_pid,
+                    "spot_macro": bool(pat.get("spot_macro")),
+                    "spot_lane": ("MACRO" if pat.get("spot_macro") else "LIVE"),
+                    "spot_macro_window": int(pat.get("spot_macro_window") or 0),
                     "bar_ts": str(d["timestamp"].iloc[-1]),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 })
@@ -1972,7 +2022,9 @@ def _spot_break_lock_key(item: dict) -> str:
     sym = str(item.get("symbol") or "").upper()
     tf = str(item.get("tf") or "")
     side = "UP" if str(item.get("stage") or "") == "BREAK_UP" else "DOWN"
-    return f"spot_break_lock|{sym}|{tf}|{side}"
+    lane = "|MACRO" if (item.get("spot_macro")
+                              or str(item.get("spot_lane") or "").upper() == "MACRO") else ""
+    return f"spot_break_lock|{sym}|{tf}|{side}{lane}"
 
 
 def spot_break_lock_check(item: dict) -> bool:
@@ -2080,6 +2132,8 @@ def build_spot_alert_candidate(item: dict):
     # non-trade display semantics for protection/exit guidance.
     trade_direction="LONG"
     kind = str(item.get("pattern") or "")
+    _alert_pattern = (item.get("pattern_commands") or [{}])[0]
+    _alert_macro = bool(item.get("spot_macro") or _alert_pattern.get("spot_macro"))
     meta = {
         "market": "SPOT", "engine": "SPOT", "log_scale": True,
         "spot_trade_direction": trade_direction,
@@ -2089,6 +2143,10 @@ def build_spot_alert_candidate(item: dict):
         "spot_box_bottom": target if 0 < target < close else 0.0,
         "spot_alert_stage": stage,
         "spot_alert_side": str(item.get("side") or ""),
+        "spot_macro": _alert_macro,
+        "spot_lane": "MACRO" if _alert_macro else "LIVE",
+        "spot_macro_window": int(item.get("spot_macro_window")
+                                 or _alert_pattern.get("spot_macro_window") or 0),
         "atr": atr, "pattern_type": kind,
         "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
             (item.get("pattern_commands") or [{}])[0])),
@@ -2208,6 +2266,11 @@ def spot_position_open(candidate, targets, confirm_mid: int = 0) -> dict:
             "alert": int(md.get("spot_alert_mid") or 0),
             "pattern": str(md.get("pattern_type") or ""),
             "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
+            "spot_macro": bool(md.get("spot_macro")),
+            "spot_lane": ("MACRO" if md.get("spot_macro")
+                          or str(md.get("spot_lane") or "").upper() == "MACRO"
+                          else "LIVE"),
+            "spot_macro_window": int(md.get("spot_macro_window") or 0),
             "render_patterns": list(md.get("render_patterns") or []),
             "render_zones": list(md.get("render_zones") or []),
             "tool_entry_ts": str(md.get("tool_entry_ts") or
@@ -2306,6 +2369,9 @@ def spot_hit_candidate(pos: dict):
         md = {"market": "SPOT", "engine": "SPOT", "log_scale": True,
               "spot_measured_box": True, "public_code": str(pos.get("code") or ""),
               "pattern_type": str(pos.get("pattern") or ""),
+              "spot_macro": bool(pos.get("spot_macro")),
+              "spot_lane": str(pos.get("spot_lane") or "LIVE").upper(),
+              "spot_macro_window": int(pos.get("spot_macro_window") or 0),
               "render_patterns": list(pos.get("render_patterns") or []),
               "render_zones": list(pos.get("render_zones") or []),
               "tool_entry_ts": str(pos.get("tool_entry_ts") or "")}

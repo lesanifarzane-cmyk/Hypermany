@@ -107,6 +107,24 @@ def _validated_line(line: dict, frame: pd.DataFrame) -> SpotGeometryVerdict:
         return _deny("TOUCH_EVIDENCE_COUNT_MISMATCH")
     if not line.get("exact_anchor_pair") or len(points) != 2:
         return _deny("DEFINING_ANCHOR_PAIR_MISSING")
+    try:
+        body_indices = {int(i) for i in (line.get("body_anchor_indices") or [])}
+        live_indices = {int(i) for i in (line.get("live_contact_indices") or [])}
+    except (TypeError, ValueError):
+        return _deny("BODY_ANCHOR_EVIDENCE_MALFORMED")
+    if not live_indices.issubset(set(touches)):
+        return _deny("LIVE_CONTACT_NOT_COUNTED")
+    if body_indices and side != "HIGH":
+        return _deny("BODY_ANCHOR_ONLY_ALLOWED_ON_UPPER")
+    point_indices = {_point_index(point, frame) for point in points
+                     if isinstance(point, dict)}
+    if None in point_indices or not body_indices.issubset(point_indices):
+        return _deny("BODY_ANCHOR_NOT_DEFINING")
+    if body_indices or live_indices:
+        from analysis import viva_geometry as vg
+        from analysis import engine_spot
+        logged = vg.log_ohlc(frame)
+        frame_atr = max(float(vg.atr_log(logged)), 1e-12)
     wick_col = "high" if side == "HIGH" else "low"
     anchor_indices = []
     for point in points:
@@ -117,12 +135,25 @@ def _validated_line(line: dict, frame: pd.DataFrame) -> SpotGeometryVerdict:
             return _deny("DEFINING_ANCHOR_OUT_OF_FRAME")
         try:
             price = float(point.get("price"))
-            wick = float(frame[wick_col].iloc[idx])
+            evidence_price = float(frame[wick_col].iloc[idx])
+            if idx in body_indices:
+                body_top = max(float(frame["open"].iloc[idx]),
+                               float(frame["close"].iloc[idx]))
+                wick_atr = (math.log(float(frame["high"].iloc[idx]))
+                            - math.log(body_top)) / frame_atr
+                if wick_atr < engine_spot.SPOT_SEVERE_UPPER_WICK_ATR:
+                    return _deny("BODY_ANCHOR_WICK_NOT_SEVERE", side=side,
+                                 index=idx)
+                evidence_price = body_top
         except Exception:
             return _deny("DEFINING_ANCHOR_PRICE_MISSING")
-        tolerance = max(1e-10, abs(wick) * 1e-10)
-        if not math.isclose(price, wick, rel_tol=1e-8, abs_tol=tolerance):
-            return _deny("ANCHOR_NOT_STANDARD_WICK_TIP", side=side, index=idx)
+        tolerance = max(1e-10, abs(evidence_price) * 1e-10)
+        if not math.isclose(price, evidence_price, rel_tol=1e-8,
+                            abs_tol=tolerance):
+            return _deny(
+                "ANCHOR_NOT_SEVERE_BODY_TOP" if idx in body_indices
+                else "ANCHOR_NOT_STANDARD_WICK_TIP",
+                side=side, index=idx)
         equation = _line_price(line, idx)
         if equation is None or not math.isclose(
                 equation, price, rel_tol=1e-7,
@@ -133,6 +164,16 @@ def _validated_line(line: dict, frame: pd.DataFrame) -> SpotGeometryVerdict:
         return _deny("DEFINING_ANCHORS_NOT_INDEPENDENT")
     if not set(anchor_indices).issubset(set(touches)):
         return _deny("DEFINING_ANCHORS_NOT_COUNTED_AS_TOUCHES")
+    for idx in live_indices:
+        if idx < len(frame) - 1 - engine_spot.SPOT_ALIVE_CONTACT_MAX_AGE:
+            return _deny("LIVE_CONTACT_TOO_OLD", side=side, index=idx)
+        level = _line_price(line, idx)
+        if level is None or level <= 0:
+            return _deny("LIVE_CONTACT_OFF_EQUATION", side=side, index=idx)
+        live_wick = float(frame[wick_col].iloc[idx])
+        if (abs(math.log(live_wick) - math.log(level))
+                > engine_spot.SPOT_ALIVE_CONTACT_ATR * frame_atr):
+            return _deny("LIVE_CONTACT_OUTSIDE_075_ATR", side=side, index=idx)
     return _allow(side=side, touches=tuple(touches),
                   evidence_span=max(touches) - min(touches) if touches else 0)
 
@@ -204,10 +245,18 @@ def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
         if side not in {"HIGH", "LOW"}:
             return False
         high_side = side == "HIGH"
-        n = len(frame)
+        body_indices = {int(i) for i in
+                        (line.get("body_anchor_indices") or [])}
+        live_indices = {int(i) for i in
+                        (line.get("live_contact_indices") or [])}
+        if body_indices and not high_side:
+            return False
+        source_frame = (spot_engine.spot_upper_body_adjusted_frame(frame)
+                        if body_indices else frame)
+        n = len(source_frame)
         window = min(n, max(7, int(analysis_window or n)))
         offset = n - window
-        view = frame.tail(window).reset_index(drop=True)
+        view = source_frame.tail(window).reset_index(drop=True)
         logged = vg.log_ohlc(view)
         atr = float(vg.atr_log(logged))
         pivots = vg.zigzag_pivots(
@@ -224,7 +273,8 @@ def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
         claimed = {int(i) for i in touches}
         if len(anchors) != 2 or not anchors.issubset(pivot_indices):
             return False
-        if not claimed or not claimed.issubset(pivot_indices):
+        if (not claimed or not live_indices.issubset(claimed)
+                or not (claimed - live_indices).issubset(pivot_indices)):
             return False
         wick_key = "high" if high_side else "low"
         for idx in claimed:
@@ -237,8 +287,9 @@ def _extension_envelope_ok(line: dict, frame: pd.DataFrame,
                 return False
             line_log = math.log(level)
             eps = max(1e-12, 1e-10 * max(abs(wick_log), abs(line_log), 1.0))
-            if (abs(wick_log - line_log)
-                    > float(touch_tolerance_atr) * atr + eps):
+            band = (spot_engine.SPOT_ALIVE_CONTACT_ATR if idx in live_indices
+                    else float(touch_tolerance_atr))
+            if abs(wick_log - line_log) > band * atr + eps:
                 return False
 
         start = max(offset, int(line.get("x0") or offset))
@@ -361,7 +412,8 @@ def validate_spot_public_geometry(pattern: dict,
     return _allow(slug=slug, kind="PATTERN" if is_family else "SINGLE_LINE")
 
 
-def _line_command(line, frame, side: str, x1: int) -> Optional[dict]:
+def _line_command(line, frame, side: str, x1: int, *,
+                  body_anchor_indices=(), live_contact_indices=()) -> Optional[dict]:
     if line is None or frame is None or len(frame) < 2:
         return None
     try:
@@ -379,16 +431,39 @@ def _line_command(line, frame, side: str, x1: int) -> Optional[dict]:
         detector_anchors = sorted(detector_anchors, key=lambda pair: pair[0])
         points = []
         wick_col = "high" if str(side).upper() == "HIGH" else "low"
+        body_indices = {int(i) for i in (body_anchor_indices or ())}
+        live_indices = {int(i) for i in (live_contact_indices or ())}
+        if not live_indices.issubset(set(touches)):
+            return None
+        if body_indices and str(side).upper() != "HIGH":
+            return None
+        if not body_indices.issubset({idx for idx, _ in detector_anchors}):
+            return None
+        if body_indices:
+            from analysis import viva_geometry as vg
+            from analysis import engine_spot
+            logged = vg.log_ohlc(frame)
+            frame_atr = max(float(vg.atr_log(logged)), 1e-12)
         for idx, detector_price in detector_anchors:
-            wick = float(frame[wick_col].iloc[idx])
-            if not math.isclose(detector_price, wick, rel_tol=1e-8,
-                                abs_tol=max(1e-10, abs(wick) * 1e-10)):
+            basis = "STANDARD_WICK_TIP"
+            evidence_price = float(frame[wick_col].iloc[idx])
+            if idx in body_indices:
+                body_top = max(float(frame["open"].iloc[idx]),
+                               float(frame["close"].iloc[idx]))
+                wick_atr = (math.log(float(frame["high"].iloc[idx]))
+                            - math.log(body_top)) / frame_atr
+                if wick_atr < engine_spot.SPOT_SEVERE_UPPER_WICK_ATR:
+                    return None
+                evidence_price = body_top
+                basis = "SEVERE_SPIKE_BODY_TOP"
+            if not math.isclose(detector_price, evidence_price, rel_tol=1e-8,
+                                abs_tol=max(1e-10, abs(evidence_price) * 1e-10)):
                 return None
             ts = frame["timestamp"].iloc[idx] if "timestamp" in frame.columns else frame.index[idx]
             points.append({
                 "ts": str(ts), "timestamp": str(ts), "index": int(idx),
                 "price": float(detector_price), "anchor_role": "DEFINING",
-                "anchor_basis": "STANDARD_WICK_TIP",
+                "anchor_basis": basis,
             })
         log_slope = float(line.slope) / math.log(10.0)
         log_intercept = float(line.intercept) / math.log(10.0)
@@ -409,6 +484,9 @@ def _line_command(line, frame, side: str, x1: int) -> Optional[dict]:
             "touch_indices": touches,
             "exact_anchor_pair": True,
             "spot_dedicated_line": True,
+            "body_anchor_indices": sorted(body_indices),
+            "body_adjusted_upper": bool(body_indices),
+            "live_contact_indices": sorted(live_indices),
             "strict_extension_envelope": True,
         }
     except Exception:
@@ -497,8 +575,11 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     if slug not in SPOT_CANONICAL_SINGLE_LINE_TYPES:
         return None
     side = str(analysis.get("side") or "HIGH").upper()
-    line = _line_command(analysis.get("line"), frame, side,
-                         int(analysis.get("x1") or (len(frame) - 1)))
+    line = _line_command(
+        analysis.get("line"), frame, side,
+        int(analysis.get("x1") or (len(frame) - 1)),
+        body_anchor_indices=analysis.get("body_anchor_indices") or (),
+        live_contact_indices=analysis.get("live_contact_indices") or ())
     if not line:
         return None
     command = {
@@ -517,7 +598,13 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
         "spot_pivot_radius": int(analysis.get("pivot_radius") or 2),
         "spot_touch_tolerance_atr": float(
             analysis.get("touch_tolerance_atr") or 0.60),
-        "spot_geometry_contract": "SINGLE_3_TOUCH_WICK_V1",
+        "spot_pair_reject_reason": str(
+            analysis.get("pair_reject_reason") or ""),
+        "spot_body_adjusted_upper": bool(
+            analysis.get("body_adjusted_upper")),
+        "spot_geometry_contract": (
+            "SINGLE_3_TOUCH_BODY_V1" if analysis.get("body_adjusted_upper")
+            else "SINGLE_3_TOUCH_WICK_V1"),
     }
     verdict = validate_spot_public_geometry(command, frame)
     return command if verdict.allowed else None
@@ -534,7 +621,10 @@ def detect_spot_principal(frame, tf: str) -> Optional[dict]:
         print(f"Spot eleven-family detector skipped {str(tf).upper()}: {exc}")
         analysis = None
     if analysis:
-        command = analysis_to_render_pattern(analysis, frame)
+        if str(analysis.get("kind") or "") == "single_line":
+            command = single_line_to_render_pattern(analysis, frame)
+        else:
+            command = analysis_to_render_pattern(analysis, frame)
         if command is not None:
             return command
     try:
@@ -545,7 +635,93 @@ def detect_spot_principal(frame, tf: str) -> Optional[dict]:
     return single_line_to_render_pattern(single, frame) if single else None
 
 
-def detect_spot_patterns(frame, tf: str) -> list:
-    """List-shaped compatibility view: zero or one immutable public geometry."""
+def _spot_command_is_inside(command: dict, frame) -> bool:
+    """Price has not closed beyond any detector-owned side at the live bar."""
+    try:
+        from analysis.render_kit import line_y
+        lines = list(command.get("lines") or [])
+        if not lines:
+            return False
+        n = len(frame) - 1
+        close = float(frame["close"].iloc[-1])
+        highs = [float(line_y(line, n)) for line in lines
+                 if str(line.get("side") or "").upper() != "LOW"]
+        lows = [float(line_y(line, n)) for line in lines
+                if str(line.get("side") or "").upper() == "LOW"]
+        if highs and close > max(highs):
+            return False
+        if lows and close < min(lows):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def detect_spot_macro_patterns(frame, tf: str, *, exclude=()) -> list:
+    """One additional inside macro structure for 1d/3d/1w.
+
+    The ordinary principal detector remains untouched.  Macro discovery asks
+    the same detector for explicit long windows, re-runs the same independent
+    public-geometry validator, requires a broad evidence span, and returns at
+    most one distinct geometry for the timeframe.
+    """
+    from analysis import engine_spot
+    lane = str(tf or "").lower()
+    if lane not in {"1d", "3d", "1w"} or frame is None:
+        return []
+    excluded = {str(value or "") for value in (exclude or ()) if value}
+    min_window = {"1d": 350, "3d": 210, "1w": 90}[lane]
+    candidates = []
+    seen = set(excluded)
+    for window in engine_spot.spot_analysis_windows(len(frame), lane):
+        if int(window) < min_window:
+            continue
+        try:
+            analysis = engine_spot.analyze(frame, lane, lookback=int(window))
+            if not analysis:
+                continue
+            command = (single_line_to_render_pattern(analysis, frame)
+                       if str(analysis.get("kind") or "") == "single_line"
+                       else analysis_to_render_pattern(analysis, frame))
+            if not command or not _spot_command_is_inside(command, frame):
+                continue
+            from analysis.spot_engine import spot_pattern_fingerprint
+            fingerprint = spot_pattern_fingerprint(command)
+            if not fingerprint or fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            touches = sorted({
+                int(idx) for line in (command.get("lines") or [])
+                for idx in (line.get("touch_indices") or [])})
+            span = (max(touches) - min(touches)) if len(touches) >= 2 else 0
+            if span < max(60, int(window * 0.20)):
+                continue
+            command.update({
+                "spot_macro": True,
+                "spot_lane": "MACRO",
+                "spot_macro_window": int(window),
+                "spot_macro_evidence_span": int(span),
+            })
+            rank = (span, int(window),
+                    float(command.get("spot_geometry_quality") or 0.0))
+            candidates.append((rank, command))
+        except Exception as exc:
+            print(f"Spot macro detector skipped {lane.upper()}-{window}: {exc}")
+    if not candidates:
+        return []
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return [candidates[0][1]]
+
+
+def detect_spot_patterns(frame, tf: str, *, include_macro: bool = False) -> list:
+    """Principal geometry, plus one distinct inside macro when requested."""
     pattern = detect_spot_principal(frame, tf)
-    return [pattern] if isinstance(pattern, dict) else []
+    out = [pattern] if isinstance(pattern, dict) else []
+    if include_macro:
+        try:
+            from analysis.spot_engine import spot_pattern_fingerprint
+            excluded = [spot_pattern_fingerprint(pattern)] if pattern else []
+        except Exception:
+            excluded = []
+        out.extend(detect_spot_macro_patterns(frame, tf, exclude=excluded))
+    return out

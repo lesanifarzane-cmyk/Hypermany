@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from typing import Dict, List, Optional
+from dataclasses import replace
 
 import math
 import pandas as pd
@@ -62,6 +63,21 @@ SPOT_COMPACT_WIDTH_BAND_ATR = 8.0
 # on 4h and seven weeks on daily.  Prefer proximity to that span rather than
 # blindly rewarding the oldest rail; macro 3d/1w continues to reward breadth.
 SPOT_LOCAL_EVIDENCE_TARGET_BARS = {"4h": 110, "1d": 50}
+
+# A two-edge name is legal only when both rails describe the same market
+# episode.  The old span-ratio check compared lengths but never checked whether
+# those lengths overlapped in time; PIPPIN and NES therefore paired a current
+# upper resistance with an unrelated, much older/later lower rail.  A severe
+# outlier wick is a second, distinct reason to refuse a two-edge name: Spot may
+# recover its active upper rail from detector-owned body evidence, but may not
+# use that wick to manufacture a wedge/channel.
+SPOT_PAIR_MIN_OVERLAP_RATIO = 0.20
+SPOT_SEVERE_UPPER_WICK_ATR = 3.0
+SPOT_SINGLE_MIN_CONTACTS = 3
+SPOT_SINGLE_MIN_SPAN_BARS = 24
+SPOT_CONTACT_CLUSTER_GAP = 5
+SPOT_ALIVE_CONTACT_ATR = 0.75
+SPOT_ALIVE_CONTACT_MAX_AGE = 2
 
 
 def spot_analysis_windows(frame_length: int, tf: str = "") -> tuple[int, ...]:
@@ -200,6 +216,125 @@ def _spot_standard_pivots(logged, atr: float):
         logged, atr, k=SPOT_PIVOT_RADIUS,
         spikes=vg.spike_mask(logged, atr), confirmed_only=True,
         standard_wick_tips_only=True)
+
+
+def spot_upper_body_adjusted_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Detector-owned upper-envelope tape with abnormal upper wicks demoted.
+
+    This is *not* a renderer repair.  It is used only after a canonical pair is
+    rejected because a severe defining upper wick distorted its family.  Every
+    demoted candle must be classified by ``viva_geometry.spike_mask`` and must
+    have an upper (not lower) wick; its immutable evidence price is the body
+    top.  Normal candles and every lower price remain untouched.
+    """
+    out = frame.copy().reset_index(drop=True)
+    try:
+        logged = vg.log_ohlc(out)
+        atr = float(vg.atr_log(logged))
+        mask = vg.spike_mask(logged, atr)
+        for idx, flagged in enumerate(mask):
+            if not bool(flagged):
+                continue
+            # Once the *upper* family was proven to be owned by a severe wick,
+            # every volatility-spike candle is evaluated on the same body-top
+            # basis.  Mixing one body anchor with neighbouring spike wicks is
+            # precisely what moved BMT's first evidence point by one candle.
+            out.at[idx, "high"] = max(float(out["open"].iloc[idx]),
+                                      float(out["close"].iloc[idx]))
+        return out
+    except Exception:
+        return frame.copy().reset_index(drop=True)
+
+
+def _spot_severe_upper_anchor_indices(line, frame: pd.DataFrame) -> tuple[int, ...]:
+    """Severe (>3 ATR) defining upper-wick anchors that require body evidence."""
+    try:
+        logged = vg.log_ohlc(frame)
+        atr = max(float(vg.atr_log(logged)), 1e-12)
+        out = []
+        for idx, _price in (getattr(line, "anchor_points", ()) or ()):
+            i = int(idx)
+            if not 0 <= i < len(frame):
+                continue
+            body_top = max(float(frame["open"].iloc[i]),
+                           float(frame["close"].iloc[i]))
+            wick_atr = (math.log(float(frame["high"].iloc[i]))
+                        - math.log(body_top)) / atr
+            if wick_atr >= SPOT_SEVERE_UPPER_WICK_ATR:
+                out.append(i)
+        return tuple(sorted(set(out)))
+    except Exception:
+        return ()
+
+
+def _spot_line_contact_clusters(line, frame: pd.DataFrame, tf: str,
+                                analysis_window: int = 0) -> tuple[int, ...]:
+    """Independent evidence contacts on one immutable upper equation.
+
+    Two exact confirmed pivots still define the equation.  Additional
+    *confirmed pivots* within the detector's unchanged ATR band may certify the
+    required third touch.  Nearby pivots are clustered so a multi-day press is
+    never counted candle-by-candle.  This preserves PIPPIN's repeated upper
+    interaction without admitting a two-contact rail.
+    """
+    try:
+        n = len(frame)
+        window = min(n, max(7, int(analysis_window or n)))
+        offset = n - window
+        view = frame.tail(window).reset_index(drop=True)
+        logged = vg.log_ohlc(view)
+        atr = max(float(vg.atr_log(logged)), 1e-12)
+        tolerance = float(spot_touch_tolerance_atr(tf)) * atr
+        pivots = _spot_standard_pivots(logged, atr)
+        pivot_indices = sorted(
+            int(point["index"]) + offset for point in pivots
+            if point.get("kind") == "H")
+        start = max(offset, int(getattr(line, "first_index", 0) or 0))
+        hits = []
+        for idx in pivot_indices:
+            if idx < start:
+                continue
+            local = idx - offset
+            distance = abs(float(logged["high"][local]) - float(line.at(idx)))
+            if distance <= tolerance:
+                hits.append((idx, distance))
+        if not hits:
+            return ()
+        groups = []
+        current = [hits[0]]
+        for hit in hits[1:]:
+            if int(hit[0]) - int(current[-1][0]) < SPOT_CONTACT_CLUSTER_GAP:
+                current.append(hit)
+            else:
+                groups.append(current)
+                current = [hit]
+        groups.append(current)
+        representatives = [min(group, key=lambda pair: pair[1])[0]
+                           for group in groups]
+        # Defining/confirmed contacts are never lost merely because a nearby
+        # candle happened to be a few basis points closer to the equation.
+        representatives.extend(int(i) for i in (getattr(line, "touches", ()) or ()))
+        # The live interaction is itself an independent third contact only in
+        # the immutable 0.75-ATR alive band and only in the last three candles.
+        # It may supplement two historical pivots; it never replaces either
+        # defining anchor and never admits a remote two-contact line.
+        live_hits = []
+        for idx in range(max(start, n - 1 - SPOT_ALIVE_CONTACT_MAX_AGE), n):
+            local = idx - offset
+            if not 0 <= local < len(logged["high"]):
+                continue
+            distance = abs(float(logged["high"][local]) - float(line.at(idx)))
+            if distance <= SPOT_ALIVE_CONTACT_ATR * atr:
+                live_hits.append((idx, distance))
+        if live_hits:
+            live_idx = min(live_hits, key=lambda pair: pair[1])[0]
+            if all(abs(live_idx - idx) >= SPOT_CONTACT_CLUSTER_GAP
+                   for idx in representatives):
+                representatives.append(live_idx)
+        return tuple(sorted(set(representatives)))
+    except Exception:
+        return tuple(sorted(set(int(i) for i in
+                                (getattr(line, "touches", ()) or ()))))
 
 
 def _public_extension_envelope(
@@ -465,6 +600,275 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
     return candidates[0][1]
 
 
+def _spot_selected_pair_reject_reason(result, frame: pd.DataFrame) -> str:
+    """Post-selection defect that permits retaining only the chosen upper rail."""
+    try:
+        upper = tuple(sorted(set(int(i) for i in result.upper.touches)))
+        lower = tuple(sorted(set(int(i) for i in result.lower.touches)))
+        upper_span = max(upper) - min(upper)
+        lower_span = max(lower) - min(lower)
+        overlap = max(0, min(max(upper), max(lower))
+                      - max(min(upper), min(lower)))
+        if overlap / max(1, min(upper_span, lower_span)) \
+                < SPOT_PAIR_MIN_OVERLAP_RATIO:
+            return "PATTERN_EDGES_TEMPORALLY_DISJOINT"
+        if _spot_severe_upper_anchor_indices(result.upper, frame):
+            return "UPPER_SPIKE_REQUIRES_BODY_SINGLE_RAIL"
+    except Exception:
+        return ""
+    return ""
+
+
+def selected_active_upper_trendline(result, df: pd.DataFrame,
+                                    tf: str) -> Optional[Dict]:
+    """Keep the selected pattern's upper evidence; never substitute a rail.
+
+    PIPPIN/NES exercise the temporal-pair defect and retain their exact chosen
+    upper equations.  BMT exercises the severe-wick defect and refits only the
+    selected upper side on the independently reproducible spike/body tape.
+    """
+    reason = _spot_selected_pair_reject_reason(result, df)
+    if not reason:
+        return None
+    window = int((getattr(result, "meta", {}) or {}).get(
+        "spot_analysis_window") or len(df))
+    touch_tolerance = spot_touch_tolerance_atr(tf)
+    body_indices: tuple[int, ...] = ()
+    evidence_frame = df
+    line = result.upper
+    if reason == "UPPER_SPIKE_REQUIRES_BODY_SINGLE_RAIL":
+        evidence_frame = spot_upper_body_adjusted_frame(df)
+        raw_anchor_indices = tuple(int(i) for i, _ in
+                                   (result.upper.anchor_points or ()))
+        severe = _spot_severe_upper_anchor_indices(result.upper, df)
+        try:
+            view = evidence_frame.tail(window).reset_index(drop=True)
+            offset = len(df) - len(view)
+            logged = vg.log_ohlc(view)
+            atr = float(vg.atr_log(logged))
+            pivots = _spot_standard_pivots(logged, atr)
+            fitted = vg._side_lines(
+                logged, pivots, "upper", atr, len(view), max_cand=100,
+                robust=False, exact_anchors=True, strict_envelope=True,
+                touch_tolerance_atr=touch_tolerance,
+                start_at_first_touch=True)
+            shifted = [vg._shift(candidate, offset) for candidate in fitted]
+            exact = [candidate for candidate in shifted
+                     if tuple(int(i) for i, _ in candidate.anchor_points)
+                     == raw_anchor_indices]
+            if not exact:
+                return None
+            line = exact[0]
+            body_indices = tuple(i for i, _ in line.anchor_points if i in severe)
+            if not body_indices:
+                return None
+        except Exception:
+            return None
+
+    contacts = _spot_line_contact_clusters(
+        line, evidence_frame, tf, analysis_window=window)
+    if (len(contacts) < SPOT_SINGLE_MIN_CONTACTS
+            or max(contacts) - min(contacts) < SPOT_SINGLE_MIN_SPAN_BARS):
+        return None
+    live_contacts = tuple(
+        i for i in contacts
+        if i >= len(df) - 1 - SPOT_ALIVE_CONTACT_MAX_AGE)
+    pivot_contacts = tuple(i for i in contacts if i not in set(live_contacts))
+    line = replace(line, touches=contacts, first_index=min(contacts))
+    envelope_line = replace(line, touches=pivot_contacts)
+    if (len(pivot_contacts) < 2
+            or not _standard_wick_anchor(line, evidence_frame)
+            or not _public_extension_envelope(
+                envelope_line, evidence_frame, window, touch_tolerance)):
+        return None
+    logged = vg.log_ohlc(df)
+    atr = max(float(vg.atr_log(logged)), 1e-12)
+    at_live = float(line.at(len(df) - 1))
+    distance = min(abs(float(logged["close"][-1]) - at_live),
+                   abs(float(logged["high"][-1]) - at_live)) / atr
+    if distance > SPOT_ACTIVE_EDGE_BAND_ATR:
+        return None
+    log10_slope = float(line.slope) / math.log(10.0)
+    slug = ("STATIC_HORIZONTAL" if abs(log10_slope) <= 1e-6
+            else "DYNAMIC_ASCENDING" if line.slope > 0
+            else "DYNAMIC_DESCENDING")
+    span = max(contacts) - min(contacts)
+    quality = (140.0 * len(contacts) + 0.65 * min(span, 420)
+               + 35.0 / (1.0 + distance))
+    return {
+        "engine": "SPOT", "tf": tf, "kind": "single_line",
+        "slug": slug, "name_slug": slug, "line": line, "side": "HIGH",
+        "x0": min(contacts), "x1": max(contacts),
+        "analysis_window": window, "geometry_quality": float(quality),
+        "touch_count": len(contacts), "touch_indices": list(contacts),
+        "live_contact_indices": list(live_contacts),
+        "confirmed_pivot_touch_indices": list(pivot_contacts),
+        "body_anchor_indices": list(body_indices),
+        "body_adjusted_upper": bool(body_indices),
+        "pair_reject_reason": reason,
+        "standard_wick_anchors": not bool(body_indices),
+        "pivot_radius": SPOT_PIVOT_RADIUS,
+        "touch_tolerance_atr": float(touch_tolerance),
+        "strict_extension_envelope": True,
+    }
+
+
+def best_active_upper_trendline(df: pd.DataFrame, tf: str,
+                                lookback: Optional[int] = None) -> Optional[Dict]:
+    """Downgrade an incoherent two-edge family to its valid active upper rail.
+
+    Only two explicit pair failures are recoverable: temporally disjoint edges,
+    or a severe upper-wick anchor that requires the detector's body-adjusted
+    envelope.  Every recovered rail still needs two exact defining pivots,
+    three independent evidence contacts, a 24-bar span, a strict extension
+    envelope, and a live edge within three ATR.  No lower edge is invented and
+    no unrelated generic line is substituted.
+    """
+    minimum = spot_min_analysis_bars(tf)
+    if tf not in SPOT_TFS or df is None or len(df) < minimum:
+        return None
+    windows = ((min(int(lookback), len(df)),) if lookback is not None
+               else spot_analysis_windows(len(df), tf))
+    touch_tolerance = spot_touch_tolerance_atr(tf)
+    recoverable = {
+        "PATTERN_EDGES_TEMPORALLY_DISJOINT",
+        "UPPER_SPIKE_REQUIRES_BODY_SINGLE_RAIL",
+    }
+    try:
+        logged_full = vg.log_ohlc(df)
+        frame_atr = max(float(vg.atr_log(logged_full)), 1e-12)
+        live_close = float(logged_full["close"][-1])
+        live_high = float(logged_full["high"][-1])
+    except Exception:
+        return None
+    adjusted_full = None
+    candidates = []
+    seen = set()
+    for window in windows:
+        if int(window) < minimum:
+            continue
+        try:
+            fitted = vg.fit_patterns(
+                df, lookback=int(window), max_results=100, robust=False,
+                exact_anchors=True, strict_envelope=True,
+                principal_strength_ranking=True,
+                standard_wick_tips_only=True,
+                pivot_radius=SPOT_PIVOT_RADIUS,
+                touch_tolerance_atr=touch_tolerance,
+                side_candidate_limit=SPOT_SIDE_CANDIDATE_LIMIT,
+                start_at_first_touch=True)
+        except Exception:
+            continue
+        for result in fitted:
+            ok, reason, _quality = _spot_pattern_contract(
+                result, df, analysis_window=int(window),
+                touch_tolerance_atr=touch_tolerance)
+            if ok or reason not in recoverable:
+                continue
+            source_lines = []
+            evidence_frame = df
+            if reason == "UPPER_SPIKE_REQUIRES_BODY_SINGLE_RAIL":
+                if adjusted_full is None:
+                    adjusted_full = spot_upper_body_adjusted_frame(df)
+                evidence_frame = adjusted_full
+                offset = len(df) - int(window)
+                view = adjusted_full.tail(int(window)).reset_index(drop=True)
+                try:
+                    logged = vg.log_ohlc(view)
+                    atr = float(vg.atr_log(logged))
+                    pivots = _spot_standard_pivots(logged, atr)
+                    local_lines = vg._side_lines(
+                        logged, pivots, "upper", atr, len(view),
+                        max_cand=max(18, SPOT_SIDE_CANDIDATE_LIMIT),
+                        robust=False, exact_anchors=True, strict_envelope=True,
+                        touch_tolerance_atr=touch_tolerance,
+                        start_at_first_touch=True)
+                    source_lines = [vg._shift(line, offset) for line in local_lines]
+                except Exception:
+                    source_lines = []
+            else:
+                source_lines = [getattr(result, "upper", None)]
+
+            for line in source_lines:
+                if line is None:
+                    continue
+                try:
+                    anchors = tuple(getattr(line, "anchor_points", ()) or ())
+                    confirmed = tuple(sorted(set(int(i) for i in
+                                                 (getattr(line, "touches", ()) or ()))))
+                    if len(anchors) != 2 or len(confirmed) < 2:
+                        continue
+                    if not (_standard_wick_anchor(line, evidence_frame)
+                            and _public_extension_envelope(
+                                line, evidence_frame, int(window), touch_tolerance)):
+                        continue
+                    body_anchor_indices = tuple(
+                        int(i) for i, price in anchors
+                        if not math.isclose(
+                            float(price), float(df["high"].iloc[int(i)]),
+                            rel_tol=1e-8,
+                            abs_tol=max(1e-10,
+                                        abs(float(df["high"].iloc[int(i)])) * 1e-10)))
+                    if body_anchor_indices:
+                        severe = set(_spot_severe_upper_anchor_indices(
+                            getattr(result, "upper", None), df))
+                        if not set(body_anchor_indices).issubset(severe):
+                            continue
+                    contacts = _spot_line_contact_clusters(line, evidence_frame, tf)
+                    if len(contacts) < SPOT_SINGLE_MIN_CONTACTS:
+                        continue
+                    span = max(contacts) - min(contacts)
+                    if span < SPOT_SINGLE_MIN_SPAN_BARS:
+                        continue
+                    at_live = float(line.at(len(df) - 1))
+                    distance = min(abs(live_close - at_live),
+                                   abs(live_high - at_live)) / frame_atr
+                    if distance > SPOT_ACTIVE_EDGE_BAND_ATR:
+                        continue
+                    identity = (tuple((int(i), round(float(p), 12))
+                                      for i, p in anchors), body_anchor_indices)
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    log10_slope = float(line.slope) / math.log(10.0)
+                    slug = ("STATIC_HORIZONTAL" if abs(log10_slope) <= 1e-6
+                            else "DYNAMIC_ASCENDING" if line.slope > 0
+                            else "DYNAMIC_DESCENDING")
+                    target_span = int(SPOT_LOCAL_EVIDENCE_TARGET_BARS.get(
+                        str(tf or "").lower(), max(24, span)))
+                    span_error = abs(span - target_span)
+                    quality = (140.0 * len(contacts) + 0.65 * min(span, 420)
+                               + 35.0 / (1.0 + distance))
+                    rank = (-int(math.floor(distance / SPOT_ACTIVE_EDGE_BAND_ATR)),
+                            -span_error, len(contacts), quality, -distance)
+                    candidates.append((rank, {
+                        "engine": "SPOT", "tf": tf,
+                        "kind": "single_line", "slug": slug,
+                        "name_slug": slug, "line": line, "side": "HIGH",
+                        "x0": min(contacts), "x1": max(contacts),
+                        "analysis_window": int(window),
+                        "geometry_quality": float(quality),
+                        "touch_count": len(contacts),
+                        "touch_indices": list(contacts),
+                        "confirmed_pivot_touch_indices": list(confirmed),
+                        "supplemental_contact_indices": [
+                            i for i in contacts if i not in set(confirmed)],
+                        "body_anchor_indices": list(body_anchor_indices),
+                        "body_adjusted_upper": bool(body_anchor_indices),
+                        "pair_reject_reason": reason,
+                        "standard_wick_anchors": not bool(body_anchor_indices),
+                        "pivot_radius": SPOT_PIVOT_RADIUS,
+                        "touch_tolerance_atr": float(touch_tolerance),
+                        "strict_extension_envelope": True,
+                    }))
+                except Exception:
+                    continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
 def best_single_trendline(df: pd.DataFrame, tf: str,
                           lookback: Optional[int] = None) -> Optional[Dict]:
     """Real 3-touch single-line fallback after all eleven patterns fail.
@@ -556,6 +960,12 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
     res = best_pattern(df, tf, lookback)
     if res is None:
         return None
+    # Once selection has identified the principal family, do not let an
+    # incoherent lower edge relabel it and do not continue scanning for another
+    # prettier pair.  Preserve only this detector-selected upper evidence.
+    upper_only = selected_active_upper_trendline(res, df, tf)
+    if upper_only is not None:
+        return upper_only
     L = vg.log_ohlc(df)
     atr = vg.atr_log(L)
     brk = _pivot_gate(res, vg.breakout_lifecycle(df, res, atr))

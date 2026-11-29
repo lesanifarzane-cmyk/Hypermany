@@ -10,8 +10,8 @@ def test_authoritative_manifest_has_exactly_84_unique_keys():
     manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = manifest["keys"]
     assert manifest["schema_version"] == 2
-    assert manifest["project"] == manifest["service"] == "mon.setup"
-    assert manifest["repository"] == "lesanifarzane-cmyk/mon.setup"
+    assert manifest["project"] == manifest["service"] == "Setup 4"
+    assert manifest["repository"] == "lesanifarzane-cmyk/Setup-4"
     assert manifest["user_managed_variable_count"] == 84
     assert manifest["reference_nonsecret_count"] == 80
     assert manifest["secret_values_in_repository"] is False
@@ -60,12 +60,14 @@ def test_chart_renderer_dependencies_are_complete_in_a_clean_railway_venv():
     assert "matplotlib>=3.7.0,<3.11" in requirements
 
 
-def test_legacy_bootstrap_payload_is_not_in_the_active_tree():
+def test_legacy_bootstrap_and_completed_migration_jobs_are_not_active():
     assert not (OPS / "env_zaramonad1.json.enc").exists()
     assert not (ROOT / ".github/workflows/railway-bootstrap.yml").exists()
+    assert not (ROOT / ".github/workflows/setup4-migration-backup.yml").exists()
+    assert not (ROOT / ".github/workflows/setup4-retire-source.yml").exists()
 
 
-def test_only_current_mon_setup_explicit_deploy_workflow_is_active():
+def test_only_current_setup4_explicit_local_source_deploy_workflow_is_active():
     for name in (
         "railway-approved-deploy-2026-11-07-pattern-selection.yml",
         "railway-approved-deploy-20261027.yml",
@@ -76,9 +78,14 @@ def test_only_current_mon_setup_explicit_deploy_workflow_is_active():
     assert "vars.RAILWAY_PROJECT_ID" in workflow
     assert "vars.RAILWAY_ENVIRONMENT_ID" in workflow
     assert "vars.RAILWAY_SERVICE_ID" in workflow
-    assert 'project.get("name") != "mon.setup"' in workflow
-    assert "Railway project ID does not resolve to mon.setup" in workflow
-    assert "serviceInstanceDeployV2" in workflow
+    assert 'project.get("name") != project_name' in workflow
+    assert "Railway project ID does not resolve to Setup 4" in workflow
+    assert "https://setup-4-production.up.railway.app/healthz" in workflow
+    assert "railway up . --project" in workflow
+    assert "serviceInstanceDeployV2" not in workflow
+    assert "destination account still has a GitHub provider authorization" in workflow
+    assert "destination service is still connected to a GitHub repository" in workflow
+    assert "destination service still has a deployment trigger" in workflow
     assert "Zaramonad1" not in workflow
 
 
@@ -89,7 +96,8 @@ def test_generic_ops_path_cannot_bypass_release_only_deployment():
     assert "railway up" not in script
     explicit = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
     assert "if: github.ref_name == 'release'" in explicit
-    assert "serviceInstanceDeployV2" in explicit
+    assert "railway up . --project" in explicit
+    assert "serviceInstanceDeployV2" not in explicit
 
 
 def test_deep_cadence_mutation_is_specific_identity_bound_and_non_deploying():
@@ -97,15 +105,15 @@ def test_deep_cadence_mutation_is_specific_identity_bound_and_non_deploying():
     script = (OPS / "set_deep_cadence.py").read_text()
     assert "set-deep-cadence-15 requires exact confirmation SET-DEEP-CADENCE-15" in workflow
     assert 'GITHUB_REF_NAME" = "release"' in workflow
-    assert 'EXPECTED_PROJECT = "mon.setup"' in script
+    assert 'EXPECTED_PROJECT = "Setup 4"' in script
     assert 'EXPECTED_ENVIRONMENT = "production"' in script
-    assert 'EXPECTED_SERVICE = "mon.setup"' in script
+    assert 'EXPECTED_SERVICE = "Setup 4"' in script
     assert script.count('"TIER_DEEP_MINUTES": "15"') == 1
     assert script.count('"TIER_SPOT_DEEP_MINUTES": "15"') == 1
     assert '"replace": False' in script
     assert '"skipDeploys": True' in script
     assert "set(after) != set(before) or len(after) != len(before)" in script
-    assert '"RAILWAY_SERVICE_MON_SETUP_URL"' in script
+    assert '"RAILWAY_SERVICE_SETUP_4_URL"' in script
     assert 'startswith("RAILWAY_")' not in script  # no broad prefix exemption
     assert 'deployment_after.get("id") != deployment_before.get("id")' in script
     assert "serviceInstanceDeploy" not in script
@@ -176,6 +184,10 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     assert "ci/release-${GITHUB_SHA}" in deploy_workflow
     assert "runtime_controls" in deploy_workflow
     assert "tier_deep_minutes" in deploy_workflow
+    assert "database_read=ok" in deploy_workflow
+    assert "database_durable=true" in deploy_workflow
+    assert "source=local-cli" in deploy_workflow
+    assert "github_provider_authorizations=0" in deploy_workflow
     assert "results_panel=removed" in deploy_workflow
     assert 'for path in ("/", "/api/summary", "/api/signals"' in deploy_workflow
     assert "deploy/production-${GITHUB_SHA}" in deploy_workflow
@@ -188,21 +200,18 @@ def test_backup_scopes_pg_dump_to_the_app_owned_public_schema():
     assert 'pg_dump "$DBURL" --no-owner --no-privileges -Fc' not in script
 
 
-def test_sandbox_stop_is_exact_identity_bound_and_cannot_target_production():
+def test_migrated_ops_has_no_nonexistent_sandbox_or_generic_deploy_path():
     workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
     script = (OPS / "ops.sh").read_text()
-    assert "STOP-MON-SETUP-SANDBOX" in workflow
-    assert "stop-sandbox requires exact confirmation" in workflow
-    assert '"trail_stop"' not in workflow  # unrelated runtime controls stay out
-    assert 'access sandbox' in script
-    assert 'environment_name" = "sandbox"' in script
-    assert '^- mon\\.setup-sandbox  id=' in script
-    assert '^- mon\\.setup  id=' in script
-    assert '[ "$sandbox_id" != "$production_id" ]' in script
-    assert 'sandbox already has no deployment; nothing to stop' in script
-    assert 'railway down --service "$sandbox_id" --environment "$environment_id" --yes' in script
-    assert 'railway down --service "$production_id"' not in script
-    assert 'railway down --service "mon.setup"' not in script
+    assert "stop-sandbox" not in workflow
+    assert "STOP-MON-SETUP-SANDBOX" not in workflow
+    assert "stop-sandbox)" not in script
+    assert "railway down" not in script
+    assert "railway up" not in script
+    # Service names containing spaces must survive inventory parsing intact.
+    assert "sed -n 's/^- \\(.*\\)  id=.*/\\1/p'" in script
+    assert script.count("while IFS= read -r s; do") == 3
+    assert script.count("done < <(services)") == 3
 
 
 def test_account_inspector_resolves_workspace_project_and_exact_environment(monkeypatch):
@@ -212,7 +221,7 @@ def test_account_inspector_resolves_workspace_project_and_exact_environment(monk
     monkeypatch.delenv("RAILWAY_TOKEN", raising=False)
     monkeypatch.delenv("RAILWAY_PROJECT_ID", raising=False)
     monkeypatch.delenv("RAILWAY_ENVIRONMENT_ID", raising=False)
-    monkeypatch.setenv("RAILWAY_PROJECT_NAME", "mon.setup")
+    monkeypatch.setenv("RAILWAY_PROJECT_NAME", "Setup 4")
 
     def fake_gql(query, variables=None, account=False):
         if "projectToken" in query:
@@ -221,7 +230,7 @@ def test_account_inspector_resolves_workspace_project_and_exact_environment(monk
         assert "me { workspaces" in query
         return {
             "me": {"workspaces": [{"projects": {"edges": [{"node": {
-                "id": "project-1", "name": "mon.setup",
+                "id": "project-1", "name": "Setup 4",
                 "environments": {"edges": [
                     {"node": {"id": "env-prod", "name": "production"}},
                     {"node": {"id": "env-sandbox", "name": "sandbox"}},
@@ -250,7 +259,7 @@ def test_named_environment_uses_account_scope_when_both_tokens_exist(monkeypatch
                 "projectId": "project-1", "environmentId": "env-prod"}}, []
         assert account is True
         return {"project": {
-            "id": "project-1", "name": "mon.setup",
+            "id": "project-1", "name": "Setup 4",
             "environments": {"edges": [
                 {"node": {"id": "env-prod", "name": "production"}},
                 {"node": {"id": "env-sandbox", "name": "sandbox"}},

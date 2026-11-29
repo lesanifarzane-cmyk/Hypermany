@@ -1495,7 +1495,17 @@ def _spot_tf_position_hours() -> float:
         return 24.0
 
 
-def _spot_tf_position_open(symbol: str, tf: str) -> bool:
+def _spot_lane(value: str = "") -> str:
+    """Normalize ownership to the legacy LIVE lane or an explicit MACRO lane."""
+    return "MACRO" if str(value or "").strip().upper() == "MACRO" else "LIVE"
+
+
+def _spot_tf_position_key(symbol: str, tf: str, lane: str = "LIVE") -> str:
+    base = f"{str(symbol or '').upper()}|{str(tf or '').upper()}"
+    return base + ("|MACRO" if _spot_lane(lane) == "MACRO" else "")
+
+
+def _spot_tf_position_open(symbol: str, tf: str, lane: str = "LIVE") -> bool:
     """10-11 spam surgery (his one-position-per-trigger-TF law): True when
     this (symbol, trigger-TF) already published a spot POSITION inside the
     window -- a second confirm (ANY pattern) is then a dup. Read-only;
@@ -1504,14 +1514,13 @@ def _spot_tf_position_open(symbol: str, tf: str) -> bool:
         from database.bot_kv import get_json as _g
         import time as _t
         data = _g("spot_tf_position", {}) or {}
-        ts = float(data.get(
-            f"{str(symbol or '').upper()}|{str(tf or '').upper()}") or 0)
+        ts = float(data.get(_spot_tf_position_key(symbol, tf, lane)) or 0)
         return bool(ts and _t.time() - ts < _spot_tf_position_hours() * 3600.0)
     except Exception:
         return False
 
 
-def _spot_tf_position_commit(symbol: str, tf: str) -> None:
+def _spot_tf_position_commit(symbol: str, tf: str, lane: str = "LIVE") -> None:
     """Stamp the (symbol, TF) position -- call ONLY after a successful
     publish (handoff law: never store a dedup marker before success)."""
     try:
@@ -1519,17 +1528,17 @@ def _spot_tf_position_commit(symbol: str, tf: str) -> None:
         import time as _t
         data = {k: v for k, v in (_g("spot_tf_position", {}) or {}).items()
                 if _t.time() - float(v or 0) < 10 * 24 * 3600.0}
-        data[f"{str(symbol or '').upper()}|{str(tf or '').upper()}"] = _t.time()
+        data[_spot_tf_position_key(symbol, tf, lane)] = _t.time()
         _s("spot_tf_position", data)
     except Exception:
         pass
 
 
-def _spot_tf_position_clear(symbol: str, tf: str) -> None:
+def _spot_tf_position_clear(symbol: str, tf: str, lane: str = "LIVE") -> None:
     """Release the one-position-per-TF marker after that Spot trade is terminal."""
     try:
         from database.bot_kv import get_json as _g, set_json as _s
-        key = f"{str(symbol or '').upper()}|{str(tf or '').upper()}"
+        key = _spot_tf_position_key(symbol, tf, lane)
         data = dict(_g("spot_tf_position", {}) or {})
         data.pop(key, None)
         _s("spot_tf_position", data)
@@ -1545,28 +1554,45 @@ def _spot_symbol_owner_hours() -> float:
         return 6.0
 
 
-def _spot_symbol_position_open(symbol: str) -> bool:
-    """Cross-TF/cross-window duplicate guard for one Spot market event."""
+def _spot_symbol_position_open(symbol: str, tf: str = "",
+                               lane: str = "LIVE") -> bool:
+    """Duplicate guard within one ownership lane.
+
+    LIVE remains one cross-timeframe owner per symbol.  A MACRO owner is
+    independent per 1d/3d/1w timeframe, so a durable structure cannot suppress
+    (or be suppressed by) the ordinary near-live setup of the same symbol.
+    """
     sym = str(symbol or "").upper()
+    owner_lane = _spot_lane(lane)
+    owner_tf = str(tf or "").lower()
     if not sym:
         return False
     try:
         from analysis.spot_engine import spot_positions_open, spot_symbol_owner_key
         for row in (spot_positions_open() or {}).values():
-            if (isinstance(row, dict) and not row.get("closed")
-                    and str(row.get("symbol") or "").upper() == sym):
+            if not isinstance(row, dict) or row.get("closed"):
+                continue
+            if str(row.get("symbol") or "").upper() != sym:
+                continue
+            row_lane = _spot_lane(row.get("spot_lane")
+                                  or ("MACRO" if row.get("spot_macro") else "LIVE"))
+            if row_lane != owner_lane:
+                continue
+            if owner_lane == "LIVE" or str(row.get("tf") or "").lower() == owner_tf:
                 return True
         from database.bot_kv import get_json
         marker = get_json("spot_symbol_owner", {}) or {}
-        ts = float(marker.get(spot_symbol_owner_key(sym)) or 0.0)
+        key = spot_symbol_owner_key(sym, owner_tf, owner_lane)
+        ts = float(marker.get(key) or 0.0)
         return bool(ts and time.time() - ts < _spot_symbol_owner_hours() * 3600.0)
     except Exception:
         # A dedupe-store fault must not manufacture a fresh public identity.
         return True
 
 
-def _spot_symbol_position_commit(symbol: str) -> None:
-    """Commit the cross-TF owner only after Telegram accepted the chart."""
+def _spot_symbol_position_commit(symbol: str, tf: str = "",
+                                 lane: str = "LIVE") -> None:
+    """Commit this live/macro owner only after Telegram accepted the chart."""
     try:
         from analysis.spot_engine import spot_symbol_owner_key
         from database.bot_kv import get_json, set_json
@@ -1574,25 +1600,27 @@ def _spot_symbol_position_commit(symbol: str) -> None:
         state = {k: float(v or 0) for k, v in
                  (get_json("spot_symbol_owner", {}) or {}).items()
                  if now - float(v or 0) < 10 * 24 * 3600.0}
-        state[spot_symbol_owner_key(symbol)] = now
+        state[spot_symbol_owner_key(symbol, tf, _spot_lane(lane))] = now
         set_json("spot_symbol_owner", state)
     except Exception:
         pass
 
 
-def _spot_symbol_position_clear(symbol: str) -> None:
+def _spot_symbol_position_clear(symbol: str, tf: str = "",
+                                lane: str = "LIVE") -> None:
     try:
         from analysis.spot_engine import spot_symbol_owner_key
         from database.bot_kv import get_json, set_json
         state = dict(get_json("spot_symbol_owner", {}) or {})
-        state.pop(spot_symbol_owner_key(symbol), None)
+        state.pop(spot_symbol_owner_key(symbol, tf, _spot_lane(lane)), None)
         set_json("spot_symbol_owner", state)
     except Exception:
         pass
 
 
 def _spot_geometry_owner_allows(symbol: str, tf: str, pattern: str,
-                                geometry_id: str = "") -> bool:
+                                geometry_id: str = "",
+                                spot_lane: str = "LIVE") -> bool:
     """Keep one warning/confirmation chain on one exact frozen geometry."""
     sym = str(symbol or "").upper()
     lane = str(tf or "").lower()
@@ -1604,14 +1632,18 @@ def _spot_geometry_owner_allows(symbol: str, tf: str, pattern: str,
         from analysis.spot_engine import spot_symbol_owner_key
         from database.bot_kv import get_json
         state = dict(get_json("spot_geometry_owner", {}) or {})
-        owner = state.get(spot_symbol_owner_key(sym))
+        owner_lane = _spot_lane(spot_lane)
+        owner_key = spot_symbol_owner_key(sym, lane, owner_lane)
+        owner = state.get(owner_key)
         if not owner:
             # A ticker-first warning can create the journey a few seconds
             # before the closed-frame publisher commits the owner map. Treat a
             # fresh fingerprinted chain as the provisional owner so a refit
             # cannot rotate it during that handoff window.
             if fingerprint:
-                chain = get_json(f"spot_chain|{sym}|{lane.upper()}", {}) or {}
+                chain_key = (f"spot_chain|{sym}|{lane.upper()}"
+                             + ("|MACRO" if owner_lane == "MACRO" else ""))
+                chain = get_json(chain_key, {}) or {}
                 chain_age = time.time() - float(chain.get("ts") or 0.0)
                 occupied = bool(chain.get("code") or chain.get("mid"))
                 chain_fingerprint = str(
@@ -1645,7 +1677,8 @@ def _spot_geometry_owner_allows(symbol: str, tf: str, pattern: str,
 
 
 def _spot_geometry_owner_commit(symbol: str, tf: str, pattern: str,
-                                geometry_id: str = "") -> bool:
+                                geometry_id: str = "",
+                                spot_lane: str = "LIVE") -> bool:
     """Claim a symbol only after Telegram accepted this exact geometry."""
     sym = str(symbol or "").upper()
     lane = str(tf or "").lower()
@@ -1664,7 +1697,7 @@ def _spot_geometry_owner_commit(symbol: str, tf: str, pattern: str,
             if isinstance(value, dict)
             and now - float(value.get("ts") or 0.0) < ttl
         }
-        key = spot_symbol_owner_key(sym)
+        key = spot_symbol_owner_key(sym, lane, _spot_lane(spot_lane))
         current = state.get(key)
         stored_fingerprint = ""
         if current:
@@ -1685,23 +1718,38 @@ def _spot_geometry_owner_commit(symbol: str, tf: str, pattern: str,
         return False
 
 
-def _spot_geometry_owner_clear(symbol: str) -> None:
+def _spot_geometry_owner_clear(symbol: str, tf: str = "",
+                               spot_lane: str = "LIVE") -> None:
     try:
         from analysis.spot_engine import spot_symbol_owner_key
         from database.bot_kv import get_json, set_json
         state = dict(get_json("spot_geometry_owner", {}) or {})
-        state.pop(spot_symbol_owner_key(symbol), None)
+        state.pop(spot_symbol_owner_key(symbol, tf, _spot_lane(spot_lane)), None)
         set_json("spot_geometry_owner", state)
     except Exception:
         pass
 
 
+def _spot_candidate_owner_lane(candidate) -> str:
+    md = getattr(candidate, "metadata", None) or {}
+    return _spot_lane(md.get("spot_lane")
+                      or ("MACRO" if md.get("spot_macro") else "LIVE"))
+
+
+def _spot_item_owner_lane(item: dict) -> str:
+    return _spot_lane((item or {}).get("spot_lane")
+                      or ("MACRO" if (item or {}).get("spot_macro") else "LIVE"))
+
+
 def _spot_candidate_stamp_key(candidate) -> str:
     md = getattr(candidate, "metadata", None) or {}
+    lane_suffix = ("|MACRO" if _spot_lane(md.get("spot_lane")
+                                           or ("MACRO" if md.get("spot_macro") else "LIVE"))
+                   == "MACRO" else "")
     return (f"spot|{str(getattr(candidate, 'symbol', '') or '').upper()}|"
             f"{str(getattr(candidate, 'trigger_timeframe', '') or '').upper()}|"
             f"{str(md.get('pattern_type') or '').upper()}|"
-            f"{str(md.get('spot_pattern_id') or 'legacy')}")
+            f"{str(md.get('spot_pattern_id') or 'legacy')}{lane_suffix}")
 
 
 def _spot_candidate_pattern_retired(candidate) -> bool:
@@ -1758,7 +1806,9 @@ def _spot_hit_pass(bundles: dict) -> int:
                 if not _hit15:
                     continue
                 _key15 = (f"spot_chain|{str(_pos.get('symbol') or '').upper()}"
-                          f"|{str(_pos.get('tf') or '').upper()}")
+                          f"|{str(_pos.get('tf') or '').upper()}"
+                          + ("|MACRO" if _spot_lane(_pos.get("spot_lane"))
+                             == "MACRO" else ""))
                 _m15 = dict(_g15(_key15, {}) or {})
                 from analysis.spot_engine import spot_chain_bind_geometry as _sbg15
                 _pid15 = str(_pos.get("spot_pattern_id") or "").strip().lower()
@@ -1822,7 +1872,8 @@ def _spot_hit_pass(bundles: dict) -> int:
 
 def _spot_journey_book(symbol: str, tf: str, slot: str = "", chart: bool = False,
                        mid: int = 0, alert_mid: int = 0,
-                       geometry_id: str = "", public_code: str = "") -> dict:
+                       geometry_id: str = "", public_code: str = "",
+                       spot_lane: str = "LIVE") -> dict:
     """R99q15 SEVEN-CHART JOURNEY ledger (his 10-16 law, verbatim: «چارت چهارم
     همراه پیام تایید ورود به پوزیشن میاد و بعد ۳ تا هیت شدن یعنی هر شناسه از
     لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً بیشتر نشه»).
@@ -1835,7 +1886,8 @@ def _spot_journey_book(symbol: str, tf: str, slot: str = "", chart: bool = False
     try:
         from database.bot_kv import get_json as _g, set_json as _s
         import time as _t
-        key = f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
+        key = (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
+               + ("|MACRO" if _spot_lane(spot_lane) == "MACRO" else ""))
         m = dict(_g(key, {}) or {})
         from analysis.spot_engine import spot_chain_bind_geometry as _sbg
         fingerprint = str(geometry_id or "").strip().lower()
@@ -1882,7 +1934,8 @@ def _spot_confirm_book(cand, mid: int, alert_mid: int = 0) -> None:
         slot="s4", chart=True, mid=int(mid or 0),
         alert_mid=int(alert_mid or 0),
         geometry_id=str(md.get("spot_pattern_id") or ""),
-        public_code=expected_code)
+        public_code=expected_code,
+        spot_lane=_spot_candidate_owner_lane(cand))
     if not book or str(book.get("code") or "") != expected_code:
         print("spot confirmation ledger rejected stale geometry/code")
         return
@@ -1904,7 +1957,8 @@ def _spot_update_events_enabled() -> bool:
     return str(os.getenv("SPOT_UPDATE_EVENTS_ENABLED", "0") or "0").strip() == "1"
 
 
-def _spot_sym_tf_stamped(symbol: str, tf: str) -> bool:
+def _spot_sym_tf_stamped(symbol: str, tf: str,
+                         spot_lane: str = "LIVE") -> bool:
     """10-10: True when ANY pattern of this (symbol, tf) holds a fresh spot
     confirm stamp — the ladder's BREAK_UP is then a dup of a published
     CONFIRM chart (kindless + case-proof on purpose)."""
@@ -1915,8 +1969,14 @@ def _spot_sym_tf_stamped(symbol: str, tf: str) -> bool:
         now = _t.time()
         want = f"spot|{str(symbol or '').upper()}|{str(tf or '').upper()}|"
         data = _g("spot_published", {}) or {}
+        want_macro = _spot_lane(spot_lane) == "MACRO"
         for k, v in data.items():
-            if str(k).upper().startswith(want) and now - float(v) < window_h * 3600.0:
+            key_text = str(k).upper()
+            if not key_text.startswith(want):
+                continue
+            if key_text.endswith("|MACRO") != want_macro:
+                continue
+            if now - float(v) < window_h * 3600.0:
                 return True
         return False
     except Exception:
@@ -1983,7 +2043,8 @@ def _spot_status_write(reason: str, stats: Optional[Dict[str, int]] = None) -> N
 
 
 def _spot_alert_mid_kv(symbol: str, tf: str, pattern: str,
-                       geometry_id: str = "", public_code: str = "") -> dict:
+                       geometry_id: str = "", public_code: str = "",
+                       spot_lane: str = "LIVE") -> dict:
     """Return a warning target only for the exact geometry and public id."""
     try:
         from database.bot_kv import get_json
@@ -1992,6 +2053,8 @@ def _spot_alert_mid_kv(symbol: str, tf: str, pattern: str,
                f"{str(tf or '').lower()}|{str(pattern or '').upper()}")
         if fingerprint:
             key += f"|{fingerprint}"
+        if _spot_lane(spot_lane) == "MACRO":
+            key += "|MACRO"
         value = get_json(key, {}) or {}
         if fingerprint and str(value.get("geometry_id") or "").lower() != fingerprint:
             return {}
@@ -2151,7 +2214,7 @@ def run_spot_scan() -> Dict[str, int]:
                 try:
                     from database.bot_kv import get_json as _g15
                     _w15 = _g15("spot_urgent_watch", {}) or {}
-                    _pins15 = [str(k).partition("|")[2] for k in _w15
+                    _pins15 = [(str(k).split("|") + [""])[1] for k in _w15
                                if str(k).startswith(f"{symbol.upper()}|")]
                 except Exception:
                     _pins15 = []
@@ -2211,21 +2274,24 @@ def run_spot_scan() -> Dict[str, int]:
                     if str(_i58.get("stage")) not in ("NEAR_BREAK", "TOUCH", "BREAK_DOWN", "BREAK_UP"):
                         continue
                     _pid58 = str(_i58.get("spot_pattern_id") or "").strip().lower()
-                    if _spot_symbol_position_open(symbol):
+                    _lane58 = _spot_item_owner_lane(_i58)
+                    _tf58 = str(_i58.get("tf") or "")
+                    if _spot_symbol_position_open(symbol, _tf58, _lane58):
                         stats["pin_symbol_owner_skip"] = \
                             stats.get("pin_symbol_owner_skip", 0) + 1
                         continue
                     if not _spot_geometry_owner_allows(
-                            symbol, str(_i58.get("tf") or ""),
-                            str(_i58.get("pattern") or ""), _pid58):
+                            symbol, _tf58,
+                            str(_i58.get("pattern") or ""), _pid58, _lane58):
                         stats["pin_geometry_owner_skip"] = \
                             stats.get("pin_geometry_owner_skip", 0) + 1
                         continue
-                    _k58 = f"{symbol}|{str(_i58.get('tf') or '')}"
+                    _k58 = (f"{symbol}|{_tf58}"
+                            + ("|MACRO" if _lane58 == "MACRO" else ""))
                     _pin58[_k58] = {
                         "ts": _time.time(), "stage": str(_i58.get("stage") or ""),
                         "shape": (_i58.get("pattern_commands") or [None])[0],
-                        "geometry_id": _pid58,
+                        "geometry_id": _pid58, "spot_lane": _lane58,
                         "level": float(_i58.get("edge") or 0.0) or None,
                         "side": str(_i58.get("side") or "")}
                 if _pin58:
@@ -2234,7 +2300,7 @@ def run_spot_scan() -> Dict[str, int]:
                     _w58 = {
                         k: v for k, v in (_g58("spot_urgent_watch", {}) or {}).items()
                         if _now58 - float((v or {}).get("ts", 0))
-                           < _pin_ttl_sec(str(k).partition("|")[2])
+                           < _pin_ttl_sec((str(k).split("|") + [""])[1])
                     }
                     _w58.update(_pin58)
                     _s58("spot_urgent_watch", _w58)
@@ -2244,14 +2310,17 @@ def run_spot_scan() -> Dict[str, int]:
                     try:
                         from analysis.line_watch import upsert as _lwu
                         for _k58, _v58 in _pin58.items():
-                            _sym58, _, _tf58 = _k58.partition("|")
+                            _parts58 = str(_k58).split("|")
+                            _sym58 = _parts58[0] if _parts58 else ""
+                            _tf58 = _parts58[1] if len(_parts58) > 1 else ""
                             if _v58.get("level"):
                                 _lwu(_sym58, _tf58,
                                      level=float(_v58["level"]),
                                      side=str(_v58.get("side") or "HIGH"),
                                      stage=str(_v58.get("stage") or ""),
                                      pattern=str((_v58.get("shape") or {}).get("type") or ""),
-                                     geometry_id=str(_v58.get("geometry_id") or ""))
+                                     geometry_id=str(_v58.get("geometry_id") or ""),
+                                     spot_lane=str(_v58.get("spot_lane") or "LIVE"))
                     except Exception as _lw58:
                         print(f"line watch pin warning {symbol}: {_lw58}")
             except Exception as exc:
@@ -2295,13 +2364,19 @@ def run_spot_scan() -> Dict[str, int]:
     ladder.sort(key=spot_geometry_quality, reverse=True)
     _spot_open_by_setup = None
     for cand in pending:   # 10-11: ONE position per symbol across all TFs
+        # The legacy law above governs LIVE; explicit MACRO owners are isolated
+        # per 1d/3d/1w timeframe and therefore do not suppress the LIVE owner.
+        # Audit-compatible LIVE forms: _spot_tf_position_open(cand.symbol, cand.trigger_timeframe)
+        # and _spot_symbol_position_open(cand.symbol); calls below add the lane.
+        _cand_lane = _spot_candidate_owner_lane(cand)
         if _spot_candidate_pattern_retired(cand):
             stats["retired_geometry_skip"] = stats.get("retired_geometry_skip", 0) + 1
             continue
         if not _spot_geometry_owner_allows(
                 cand.symbol, cand.trigger_timeframe,
                 str((cand.metadata or {}).get("pattern_type") or ""),
-                str((cand.metadata or {}).get("spot_pattern_id") or "")):
+                str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                _cand_lane):
             stats["geometry_owner_skip"] = stats.get("geometry_owner_skip", 0) + 1
             continue
         key = _spot_candidate_stamp_key(cand)
@@ -2309,10 +2384,10 @@ def run_spot_scan() -> Dict[str, int]:
         if _spot_stamp(key, window, commit=False):
             stats["stamp_skip"] = stats.get("stamp_skip", 0) + 1
             continue
-        if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe):
+        if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe, _cand_lane):
             stats["tf_position_skip"] = stats.get("tf_position_skip", 0) + 1
             continue
-        if _spot_symbol_position_open(cand.symbol):
+        if _spot_symbol_position_open(cand.symbol, cand.trigger_timeframe, _cand_lane):
             stats["symbol_owner_skip"] = stats.get("symbol_owner_skip", 0) + 1
             continue
         try:
@@ -2447,7 +2522,8 @@ def run_spot_scan() -> Dict[str, int]:
                     str((cand.metadata or {}).get("pattern_type") or ""),
                     str((cand.metadata or {}).get("spot_pattern_id") or ""),
                     str((cand.metadata or {}).get("public_code")
-                        or getattr(cand, "signal_id", "") or ""))
+                        or getattr(cand, "signal_id", "") or ""),
+                    _cand_lane)
                 _pub_mid = tf_channel_publish_confirmed(
                     cand, chart=chart, file_id=file_id,
                     chat_override=CHAT_ID_SPOT,
@@ -2458,11 +2534,13 @@ def run_spot_scan() -> Dict[str, int]:
                         spot_chart_budget_commit()
                     except Exception:
                         pass
-                    _spot_symbol_position_commit(cand.symbol)
+                    _spot_symbol_position_commit(
+                        cand.symbol, cand.trigger_timeframe, _cand_lane)
                     _spot_geometry_owner_commit(
                         cand.symbol, cand.trigger_timeframe,
                         str((cand.metadata or {}).get("pattern_type") or ""),
-                        str((cand.metadata or {}).get("spot_pattern_id") or ""))
+                        str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                        _cand_lane)
                     stats["published"] += 1
                     if _spot_open_by_setup is not None:
                         _published_setup = str(
@@ -2481,7 +2559,8 @@ def run_spot_scan() -> Dict[str, int]:
                     except Exception:
                         pass
                     _spot_stamp(key, window)      # marker ONLY after success
-                    _spot_tf_position_commit(cand.symbol, cand.trigger_timeframe)
+                    _spot_tf_position_commit(
+                        cand.symbol, cand.trigger_timeframe, _cand_lane)
                     try:
                         from analysis import tiered_scan as _tier99b
                         _tier99b.daily_count_incr("spot")
@@ -2519,7 +2598,8 @@ def run_spot_scan() -> Dict[str, int]:
     # signal budget, but they carry their own daily cap and their own dedup.
     # Order: strongest stage first so the cap never eats a BREAK_DOWN to feed
     # a TOUCH.
-    _stage_rank = {"BREAK_UP": 4, "BREAK_DOWN": 3, "NEAR_BREAK": 2, "TOUCH": 1}
+    _stage_rank = {"BREAK_UP": 4, "BREAK_DOWN": 3, "NEAR_BREAK": 2,
+                   "TOUCH": 1, "MACRO_INSIDE": 0}
     ladder.sort(key=lambda it: _stage_rank.get(str(it.get("stage") or ""), 0),
                 reverse=True)
     try:
@@ -2531,13 +2611,15 @@ def run_spot_scan() -> Dict[str, int]:
         for aitem in ladder:   # r56: no budget — cooldown stamps are the layer
             try:
                 _stage73s = str(aitem.get('stage') or '').upper()
+                _lane73s = _spot_item_owner_lane(aitem)
                 # Public journey terminal guard (fresh DB read): geometric alert
                 # signatures may keep changing after confirmation, but the
                 # symbol|TF|code chain is closed and may emit no later warning.
                 try:
                     from analysis.spot_terminal import current_chain_is_terminal as _spot_term
                     if _spot_term(str(aitem.get('symbol') or ''),
-                                  str(aitem.get('tf') or '')):
+                                  str(aitem.get('tf') or ''),
+                                  lane=_lane73s):
                         stats["terminal_warning_skip"] = \
                             stats.get("terminal_warning_skip", 0) + 1
                         continue
@@ -2547,11 +2629,14 @@ def run_spot_scan() -> Dict[str, int]:
                         str(aitem.get("symbol") or ""),
                         str(aitem.get("tf") or ""),
                         str(aitem.get("pattern") or ""),
-                        str(aitem.get("spot_pattern_id") or "")):
+                        str(aitem.get("spot_pattern_id") or ""),
+                        _lane73s):
                     stats["geometry_owner_warning_skip"] = \
                         stats.get("geometry_owner_warning_skip", 0) + 1
                     continue
-                if _spot_symbol_position_open(str(aitem.get("symbol") or "")):
+                if _spot_symbol_position_open(
+                        str(aitem.get("symbol") or ""),
+                        str(aitem.get("tf") or ""), _lane73s):
                     stats["symbol_owner_warning_skip"] = \
                         stats.get("symbol_owner_warning_skip", 0) + 1
                     continue
@@ -2560,7 +2645,7 @@ def run_spot_scan() -> Dict[str, int]:
                 # owns the event (DOWN has no confirm lane: never skipped).
                 if _stage73s == 'BREAK_UP' and _spot_sym_tf_stamped(
                         str(aitem.get('symbol') or ''),
-                        str(aitem.get('tf') or '')):
+                        str(aitem.get('tf') or ''), _lane73s):
                     stats["up_dup_skip"] = stats.get("up_dup_skip", 0) + 1
                     continue
                 # ── 10-10 (i): kindless BREAK lock — KIND/bucket flip-flops
@@ -2603,7 +2688,10 @@ def run_spot_scan() -> Dict[str, int]:
                         spot_chain_bind_geometry as _sbg73,
                     )
                     import time as _t73
-                    _ckey73 = _ck73(str(aitem.get('symbol') or ''), str(aitem.get('tf') or ''), str(aitem.get('pattern') or ''))
+                    _ckey73 = _ck73(
+                        str(aitem.get('symbol') or ''),
+                        str(aitem.get('tf') or ''),
+                        str(aitem.get('pattern') or ''), _lane73s)
                     _jm73 = _gj73(_ckey73, {}) or {}
                     _jm73, _rotated73 = _sbg73(
                         _jm73, str(aitem.get("spot_pattern_id") or ""))
@@ -2686,7 +2774,8 @@ def run_spot_scan() -> Dict[str, int]:
                         str(aitem.get("symbol") or ""),
                         str(aitem.get("tf") or ""),
                         str(aitem.get("pattern") or ""),
-                        str(aitem.get("spot_pattern_id") or ""))
+                        str(aitem.get("spot_pattern_id") or ""),
+                        _lane73s)
                     stats["alerts"] = stats.get("alerts", 0) + 1
                 else:
                     _spot_failed_symbols.add(str(cand.symbol).upper())
@@ -5083,35 +5172,43 @@ def _release_terminal_spot_event(event: dict) -> None:
             pos = spot_position_close(
                 code, str(event.get("close_reason") or event.get("reason")
                           or event.get("event") or "CLOSED")) or {}
-        _spot_tf_position_clear(symbol, tf)
-        _spot_symbol_position_clear(symbol)
-        _spot_geometry_owner_clear(symbol)
+        owner_lane = _spot_lane((pos or {}).get("spot_lane")
+                                or (event or {}).get("spot_lane"))
+        _spot_tf_position_clear(symbol, tf, owner_lane)
+        _spot_symbol_position_clear(symbol, tf, owner_lane)
+        _spot_geometry_owner_clear(symbol, tf, owner_lane)
         # A resolved journey may not lend its id/chart counter to the next
         # pattern. Reset only when this terminal event owns the current chain.
         try:
             from database.bot_kv import get_json as _g, set_json as _s
-            chain_key = f"spot_chain|{symbol}|{tf}"
+            chain_key = (f"spot_chain|{symbol}|{tf}"
+                         + ("|MACRO" if owner_lane == "MACRO" else ""))
             chain = dict(_g(chain_key, {}) or {})
             if code and str(chain.get("code") or "") == code:
                 _s(chain_key, {})
             pattern = str(pos.get("pattern") or "").upper()
             if pattern:
                 alert_key = f"spot_alert_mid|{symbol}|{tf.lower()}|{pattern}"
+                lane_suffix = "|MACRO" if owner_lane == "MACRO" else ""
                 # Clear both the rolling-deploy legacy key and this position's
                 # exact fingerprinted reply target. Other geometries are left
                 # untouched and cannot be orphaned by this terminal event.
-                _s(alert_key, {})
+                _s(alert_key + lane_suffix, {})
                 fingerprint = str(pos.get("spot_pattern_id") or "").strip().lower()
                 if fingerprint:
-                    _s(f"{alert_key}|{fingerprint}", {})
-            watch_key = f"{symbol}|{tf.lower()}"
+                    _s(f"{alert_key}|{fingerprint}{lane_suffix}", {})
+            watch_key = (f"{symbol}|{tf.lower()}"
+                         + ("|MACRO" if owner_lane == "MACRO" else ""))
             watch = dict(_g("spot_urgent_watch", {}) or {})
             if watch.pop(watch_key, None) is not None:
                 _s("spot_urgent_watch", watch)
             lw_prefix = f"{symbol}|{tf.lower()}|"
             lw_state = dict(_g("line_watch", {}) or {})
-            lw_state = {k: v for k, v in lw_state.items()
-                        if not str(k).startswith(lw_prefix)}
+            lw_state = {
+                k: v for k, v in lw_state.items()
+                if not (str(k).startswith(lw_prefix)
+                        and _spot_lane((v or {}).get("spot_lane")) == owner_lane)
+            }
             _s("line_watch", lw_state)
         except Exception:
             pass
@@ -5199,7 +5296,8 @@ def _spot_urgent_recheck() -> int:
         # 1h — the confirm lane slept through every slow break).
         _watch_raw = dict(_g("spot_urgent_watch", {}) or {})
         watch = {k: v for k, v in _watch_raw.items()
-                 if _t.time() - float((v or {}).get("ts", 0)) < _pin_ttl_sec(k.partition("|")[2])}
+                 if _t.time() - float((v or {}).get("ts", 0))
+                 < _pin_ttl_sec((str(k).split("|") + [""])[1])}
         # The old code filtered only its local copy: the 388 KB stale registry
         # remained in Supabase and was rewritten wholesale by every spot pass.
         if len(watch) != len(_watch_raw):
@@ -5216,7 +5314,11 @@ def _spot_urgent_recheck() -> int:
         from data.fetcher import get_market_bundle
         published = 0
         for key58 in syms:
-            symbol, _, _want_tf = key58.partition("|")
+            _parts58 = str(key58).split("|")
+            symbol = _parts58[0] if _parts58 else ""
+            _want_tf = _parts58[1] if len(_parts58) > 1 else ""
+            _pin_lane58 = _spot_lane(_parts58[2] if len(_parts58) > 2 else
+                                     (watch.get(key58) or {}).get("spot_lane"))
             if _want_tf and _want_tf not in SPOT_TRIGGERS:
                 # Drain persisted 8h/12h pins from older deployments. They may
                 # not fetch, confirm, mint an ID, or render after retirement.
@@ -5284,18 +5386,22 @@ def _spot_urgent_recheck() -> int:
                         pass
                     if _spot_candidate_pattern_retired(_uc58):
                         continue
+                    _uc_lane58 = _spot_candidate_owner_lane(_uc58)
                     if not _spot_geometry_owner_allows(
                             _uc58.symbol, _uc58.trigger_timeframe,
                             str((_uc58.metadata or {}).get("pattern_type") or ""),
-                            str((_uc58.metadata or {}).get("spot_pattern_id") or "")):
+                            str((_uc58.metadata or {}).get("spot_pattern_id") or ""),
+                            _uc_lane58):
                         continue
                     key = _spot_candidate_stamp_key(_uc58)
                     window = 72.0 if str(_uc58.trigger_timeframe) == "3d" else 36.0
                     if _spot_stamp(key, window, commit=False):
                         continue
-                    if _spot_tf_position_open(_uc58.symbol, _uc58.trigger_timeframe):
-                        continue   # 10-11: one position per (symbol, TF)
-                    if _spot_symbol_position_open(_uc58.symbol):
+                    if _spot_tf_position_open(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58):
+                        continue
+                    if _spot_symbol_position_open(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58):
                         continue
                     try:
                         from analysis.spot_engine import spot_chart_budget_available
@@ -5314,19 +5420,23 @@ def _spot_urgent_recheck() -> int:
                         str((_uc58.metadata or {}).get("pattern_type") or ""),
                         str((_uc58.metadata or {}).get("spot_pattern_id") or ""),
                         str((_uc58.metadata or {}).get("public_code")
-                            or getattr(_uc58, "signal_id", "") or ""))
+                            or getattr(_uc58, "signal_id", "") or ""),
+                        _uc_lane58)
                     mid = tf_channel_publish_confirmed(
                         _uc58, chart=chart, file_id=file_id,
                         chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
-                        _spot_tf_position_commit(_uc58.symbol, _uc58.trigger_timeframe)
-                        _spot_symbol_position_commit(_uc58.symbol)
+                        _spot_tf_position_commit(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58)
+                        _spot_symbol_position_commit(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58)
                         _spot_geometry_owner_commit(
                             _uc58.symbol, _uc58.trigger_timeframe,
                             str((_uc58.metadata or {}).get("pattern_type") or ""),
-                            str((_uc58.metadata or {}).get("spot_pattern_id") or ""))
+                            str((_uc58.metadata or {}).get("spot_pattern_id") or ""),
+                            _uc_lane58)
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
                             spot_chart_budget_commit()
@@ -5371,18 +5481,22 @@ def _spot_urgent_recheck() -> int:
                 for cand in spot_signals_for(symbol, bundle):
                     if _spot_candidate_pattern_retired(cand):
                         continue
+                    _cand_lane58 = _spot_candidate_owner_lane(cand)
                     if not _spot_geometry_owner_allows(
                             cand.symbol, cand.trigger_timeframe,
                             str((cand.metadata or {}).get("pattern_type") or ""),
-                            str((cand.metadata or {}).get("spot_pattern_id") or "")):
+                            str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                            _cand_lane58):
                         continue
                     key = _spot_candidate_stamp_key(cand)
                     window = 72.0 if str(cand.trigger_timeframe) == "3d" else 36.0
                     if _spot_stamp(key, window, commit=False):
                         continue
-                    if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe):
-                        continue   # 10-11: one position per (symbol, TF)
-                    if _spot_symbol_position_open(cand.symbol):
+                    if _spot_tf_position_open(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58):
+                        continue
+                    if _spot_symbol_position_open(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58):
                         continue
                     try:
                         from analysis.spot_engine import spot_chart_budget_available
@@ -5401,19 +5515,23 @@ def _spot_urgent_recheck() -> int:
                         str((cand.metadata or {}).get("pattern_type") or ""),
                         str((cand.metadata or {}).get("spot_pattern_id") or ""),
                         str((cand.metadata or {}).get("public_code")
-                            or getattr(cand, "signal_id", "") or ""))
+                            or getattr(cand, "signal_id", "") or ""),
+                        _cand_lane58)
                     mid = tf_channel_publish_confirmed(
                         cand, chart=chart, file_id=file_id,
                         chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
-                        _spot_tf_position_commit(cand.symbol, cand.trigger_timeframe)
-                        _spot_symbol_position_commit(cand.symbol)
+                        _spot_tf_position_commit(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58)
+                        _spot_symbol_position_commit(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58)
                         _spot_geometry_owner_commit(
                             cand.symbol, cand.trigger_timeframe,
                             str((cand.metadata or {}).get("pattern_type") or ""),
-                            str((cand.metadata or {}).get("spot_pattern_id") or ""))
+                            str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                            _cand_lane58)
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
                             spot_chart_budget_commit()

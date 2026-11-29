@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "project": "mon.setup",
-  "service": "mon.setup",
-  "repository": "lesanifarzane-cmyk/mon.setup",
+  "project": "Setup 4",
+  "service": "Setup 4",
+  "repository": "lesanifarzane-cmyk/Setup-4",
   "branch": "release",
   "user_managed_variable_count": 84,
   "protected_value_keys": [
