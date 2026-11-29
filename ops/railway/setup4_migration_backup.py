@@ -69,7 +69,7 @@ def variables(project_id: str, environment_id: str,
     extra = ",unrendered:true" if unrendered else ""
     query = (
         f"query($p:String!,$e:String!,{service_decl}){{variables("
-        "projectId:$p,environmentId:$e,serviceId:$s" + extra + ")} }"
+        "projectId:$p,environmentId:$e,serviceId:$s" + extra + ")}"
     )
     result = gql(query, {"p": project_id, "e": environment_id,
                          "s": service_id}).get("variables")
