@@ -1224,23 +1224,26 @@ def test_r99q15_mplfinance_and_evictions_did_not_regress_the_ladder():
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# R99q15b — his 10-16 laws (seven-chart spot journey, one unique id, adaptive
+# R99q15b / Domino V2 — eight-stage Spot journey, one unique id, adaptive
 # deep cadence, per-TF spot gate, the headless/apex chart laws)
 # ══════════════════════════════════════════════════════════════════════════
-def test_r99q15_journey_claims_seven_chart_slots_and_never_more(monkeypatch):
-    """«هر شناسه از لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً بیشتر نشه»."""
+def test_spot_domino_claims_eight_required_chart_slots_and_never_more():
+    """Live break and closed break are distinct chart stages in Domino V2."""
     from analysis import spot_engine as SE
-    monkeypatch.delenv("VIVA_SPOT_CHAIN_CHARTS", raising=False)
-    assert SE.spot_chain_chart_cap() == 7
+    assert SE.spot_chain_chart_cap() == 8
     meta = {}
-    for slot in ("s1", "s2", "s3", "s4", "h1", "h2", "h3"):
+    for slot in SE.SPOT_JOURNEY_SLOTS:
         assert SE._spot_journey_slot(meta, slot, 1000.0) == slot
     assert SE._spot_journey_slot(meta, "s5", 1000.0) is None
-    assert SE._spot_journey_slot({"charts": 7}, "s1", 1000.0) is None
-    # a taken slot is spent, a fresh pending claim blocks reuse for 10 minutes
-    assert SE._spot_journey_slot({"s2": 55}, "s2", 1000.0) is None
-    assert SE._spot_journey_slot({"s3p": 999.0}, "s3", 1000.0) is None
-    assert SE._spot_journey_slot({"s3p": 100.0}, "s3", 1000.0) == "s3"
+    assert SE._spot_journey_slot({"charts": 8}, "initial", 1000.0) is None
+    # A taken slot is spent; a fresh pending claim blocks reuse for 10 minutes.
+    assert SE._spot_journey_slot({"touch": 55}, "touch", 1000.0) is None
+    assert SE._spot_journey_slot(
+        {"pending": {"break_close": {"at": 999.0}}},
+        "break_close", 1000.0) is None
+    assert SE._spot_journey_slot(
+        {"pending": {"break_close": {"at": 100.0}}},
+        "break_close", 1000.0) == "break_close"
     assert SE.spot_chain_chart_commit({"charts": 1})["charts"] == 2
 
 

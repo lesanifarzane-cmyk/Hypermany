@@ -152,10 +152,12 @@ def test_spot_quality_gate_runs_before_artifact_reservation():
     confirm_gate = spot_body.index('_spot_score_decision(cand, stage="confirmation_announce")')
     confirmation_render = spot_body.index(
         '_stage_chart(cand, "confirmation", frame, confirmed=True)')
-    alert_gate = spot_body.index('_alert_score_decision(cand, stage="spot_watch")')
-    alert_render = spot_body.index('chart, file_id = _stage_chart(\n                            cand, f"spot_')
+    alert_gate = spot_body.index(
+        '_alert_score_decision(\n                        candidate, stage="spot_watch")')
+    alert_publish = spot_body.index(
+        '_spot_publish_domino_alert_stage(\n                        aitem, bundles, stage_name)')
     assert confirm_gate < confirmation_render
-    assert alert_gate < alert_render
+    assert alert_gate < alert_publish
 
 
 def test_spot_aggregate_receipt_is_explicit_two_phase(monkeypatch):

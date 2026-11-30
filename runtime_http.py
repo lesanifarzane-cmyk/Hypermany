@@ -11,7 +11,7 @@ import time
 
 from flask import Flask, jsonify
 
-from config import get_settings
+from config import CONFIRMED_POSITION_CAP, get_settings
 
 
 SETTINGS = get_settings()
@@ -52,6 +52,18 @@ def _health_core() -> tuple[str, dict]:
         "runtime_controls": {
             "tier_deep_minutes": _safe_minutes("TIER_DEEP_MINUTES"),
             "tier_spot_deep_minutes": _safe_minutes("TIER_SPOT_DEEP_MINUTES"),
+        },
+        # Public proof of the two different capacities: three WATCH journeys
+        # may unfold, but at most two confirmed pre-TP1 positions can survive
+        # the repository boundary. A stale env value of three is clamped.
+        "execution_contract": {
+            "preconfirm_chains_per_symbol_setup_tf": int(
+                getattr(SETTINGS, "preconfirm_chains_per_symbol_setup_tf", 3)),
+            "confirmed_positions_per_symbol_trigger_setup": CONFIRMED_POSITION_CAP,
+            "effective_global_confirmed_position_cap": min(
+                _safe_minutes("VIVA_MAX_CONCURRENT_POSITIONS",
+                              CONFIRMED_POSITION_CAP),
+                CONFIRMED_POSITION_CAP),
         },
     }
 

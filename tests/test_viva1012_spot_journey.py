@@ -1,8 +1,6 @@
-"""10-12 spot journey law (his final spec): each chain charts at most twice
-(s1 first warning incl. ticker-instant, s2 first break), the break text
-upgrades to chart, a divider separates every spot post, and the ticker
-respects the spot flag. Detection (pins/recheck/confirms) is untouched —
-only the 2000/day notification flood dies.
+"""Spot Domino V2: eight chart-required semantic stages, one chain key,
+chart→predecessor and explanation→own-chart reply edges. The ticker respects
+the Spot flag and joins the same geometry-bound ledger.
 
   J1  _spot_journey_slot table (chain side).
   J2  _lw_edge_slot table (edge side, kindless).
@@ -25,23 +23,16 @@ def _uniq(prefix="J12"):
 
 # ── J1 ────────────────────────────────────────────────────────────────
 def test_chain_slot_table():
-    from analysis.spot_engine import _spot_journey_slot as S
+    from analysis.spot_engine import SPOT_JOURNEY_SLOTS, _spot_journey_slot as S
     now = time.time()
-    assert S({}, "s1", now) == "s1"
-    assert S({"s1": 5}, "s1", now) is None
-    assert S({"s1p": now}, "s1", now) is None            # fresh pending blocks
-    assert S({"s1p": now - 700}, "s1", now) == "s1"      # stale pending frees
-    assert S({}, "s2", now) == "s2"
-    assert S({"s2": 9}, "s2", now) is None
-    # R99q15 (his 10-16 «۷ چارت نهایتاً»): the journey grew from s1+s2 to the
-    # full seven-slot table — s3 the break, s4 the confirmation, h1…h3 the hits
-    assert S({}, "s3", now) == "s3"
-    assert S({}, "s4", now) == "s4"
-    assert S({}, "h1", now) == "h1"
-    assert S({}, "h3", now) == "h3"
+    for stage in SPOT_JOURNEY_SLOTS:
+        assert S({}, stage, now) == stage
+    assert S({"initial": 5}, "initial", now) is None
+    assert S({"pending": {"touch": {"at": now}}}, "touch", now) is None
+    assert S({"pending": {"touch": {"at": now - 700}}}, "touch", now) == "touch"
     assert S({}, "s5", now) is None
-    assert S({"charts": 7}, "s1", now) is None             # the 7-chart cap
-    assert S(None, "s1", now) == "s1"
+    assert S({"charts": 8}, "initial", now) is None
+    assert S(None, "initial", now) == "initial"
 
 
 # ── J2 ────────────────────────────────────────────────────────────────
@@ -115,33 +106,29 @@ def _item(sym, stage, slot=None):
     return it
 
 
-def test_chain_key_unity_divider_and_slot_persist():
+def test_chain_key_unity_divider_and_stage_persist():
     import bot.messages_v7 as M
-    calls = {"msgs": [], "photos": [], "dels": []}
-    orig = _mock_tg(M, calls)
-    try:
-        sym = _uniq("K12")
-        m1 = M.send_spot_alert(_item(sym, "TOUCH", "s1"), chart=b"png-1")
-        assert m1
-        want = M._spot_ladder_chain_key(sym, "4h", "TRIANGLE")
-        # 10-11 law: the journey is per (symbol, TF) — kind flip-flops no
-        # longer mint fresh slots (his «هر تایم تریگر یک پوزیشن»).
-        assert want == f"spot_chain|{sym}|4H"
-        meta = KV.get_json(want, {})
-        assert meta.get("s1") == m1 and meta.get("n") == 1
-        assert calls["photos"][0]["reply"] is None
-        assert calls["photos"][0]["text"].startswith("📊 چارت")
-        assert calls["msgs"][0]["text"].split("\n")[0] == M._SPOT_DIV73
-        # s2 text then s2 chart-upgrade: text replaced, slot = chart-text mid
-        m2 = M.send_spot_alert(_item(sym, "BREAK_DOWN", "s2"), chart=None)
-        assert calls["msgs"][1]["text"].split("\n")[0] == M._SPOT_DIV73
-        m3 = M.send_spot_alert(_item(sym, "BREAK_DOWN", "s2"),
-                               chart=b"png-2")
-        assert calls["dels"] == [m2]
-        meta2 = KV.get_json(want, {})
-        assert meta2.get("s2") == m3 and meta2.get("last_text") == 0
-    finally:
-        _restore_tg(M, orig)
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_chain_snapshot,
+    )
+    sym = _uniq("K12")
+    want = M._spot_ladder_chain_key(sym, "4h", "TRIANGLE")
+    assert want == f"spot_chain|{sym}|4H"
+    first = spot_chain_claim_stage(sym, "4h", "LIVE", "geo-k12", "initial")
+    assert first["acquired"] and first["reply_to"] == 0
+    spot_chain_commit_stage(
+        sym, "4h", "LIVE", "geo-k12", "initial", first["code"],
+        token=first["token"], photo_mid=901, text_mid=902)
+    touch = spot_chain_claim_stage(
+        sym, "4h", "LIVE", "geo-k12", "touch", public_code=first["code"])
+    assert touch["acquired"] and touch["reply_to"] == 902
+    spot_chain_commit_stage(
+        sym, "4h", "LIVE", "geo-k12", "touch", first["code"],
+        token=touch["token"], photo_mid=903, text_mid=904)
+    meta = spot_chain_snapshot(sym, "4h", "LIVE")
+    assert meta["initial"] == 902 and meta["touch"] == 904
+    assert meta["stage_sequence"] == ["initial", "touch"]
+    assert M._SPOT_DIV73.startswith("💲")
 
 
 # ── J8 ────────────────────────────────────────────────────────────────

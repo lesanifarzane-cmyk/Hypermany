@@ -429,8 +429,25 @@ _CHART_STRUCTURE_LINES = os.getenv("CHART_STRUCTURE_LINES", "on").strip().lower(
 def _e(value) -> str:
     return html.escape(str(value), quote=False)
 
+
+def _ascii_digits(value) -> str:
+    """Return text with every Unicode decimal digit normalized to ASCII."""
+    import unicodedata as _ud
+    out = []
+    for char in str(value or ""):
+        try:
+            out.append(str(_ud.decimal(char)))
+        except (TypeError, ValueError):
+            out.append(char)
+    return "".join(out)
+
+
 def _public_code(candidate: SignalCandidate) -> str:
-    return str((candidate.metadata or {}).get("public_code") or candidate.signal_id)
+    # Public identifiers are machine tokens even inside Persian cards.  Never
+    # let an RTL translation pass turn their six digits into Persian numerals.
+    return _ascii_digits((candidate.metadata or {}).get("public_code")
+                         or candidate.signal_id)
+
 
 def _iran_time(candidate: SignalCandidate) -> str:
     try:
@@ -1535,7 +1552,8 @@ def _stage_evidence(candidate, stage: str) -> dict:
 
 
 def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
-                 preconfirm_tool: bool = False) -> tuple:
+                 preconfirm_tool: bool = False,
+                 live_snapshot: bool = False) -> tuple:
     """Render the live tape once for this stage, then reuse its frozen artifact.
 
     The caller supplies the market frame available at first publication.  Do
@@ -1560,10 +1578,12 @@ def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
                     or any(abs(float(a) - float(b)) > 1e-9
                            for a, b in zip(_weights, (60.0, 20.0, 20.0)))):
                 raise ValueError("immutable chart requires canonical 3-target 60/20/20 plan")
-        # Lifecycle artifacts may never reserve the mutable last venue bucket.
-        # The frozen tape is also rendered with network/live-candle enrichment
-        # disabled, so retries cannot smuggle a different candle into the PNG.
-        _closed = closed_stage_frame(frame, _tf)
+        # Closed analytical stages drop the mutable venue bucket.  A ticker
+        # break-watch is different: the event *is* that live snapshot.  Its
+        # caller freezes a copy with the observed ticker price and asks us to
+        # persist that exact one-off frame; render_once then makes retries
+        # immutable just like every closed stage.
+        _closed = frame.copy(deep=True) if live_snapshot else closed_stage_frame(frame, _tf)
         return render_once(
             str(candidate.signal_id), stage, _closed,
             lambda frozen: generate_chart(frozen, candidate, confirmed=confirmed,
@@ -7984,6 +8004,7 @@ def _fa_guard(text: str) -> str:
 def _chart_label(symbol: str = "", code: str = "", title_fa: str = "") -> str:
     """ONE-line Persian label for a chart photo bubble (Viva 2026-09-16: the
     readable text must NEVER ride as a photo caption again)."""
+    code = _ascii_digits(code)
     parts = [p for p in (f"📊 چارت {_e(symbol)}" if symbol else "📊 چارت",
                          f"<code>{_e(code)}</code>" if code else "",
                          _fa_guard(title_fa))]
@@ -8055,7 +8076,8 @@ class _package:
 
 def _post_chart_then_text(chart, text: str, target, reply_to=None,
                           reply_markup=None, label: str = "", file_id: str = "",
-                          required_chart: bool = False) -> tuple:
+                          required_chart: bool = False,
+                          spot_domino: bool = False) -> tuple:
     """Viva 2026-09-16 (verbatim ruling): «پیام مختصر رو بصورت کپشن نذار؛ اول
     عکس چارت، بلافاصله پیام مختصر، تا پیام چندپاره و نصفه نشه» — the chart goes
     up as its own photo bubble carrying ONLY a one-line Persian label, then
@@ -8070,18 +8092,24 @@ def _post_chart_then_text(chart, text: str, target, reply_to=None,
     with _chat_send_lock(target):
         photo_mid = 0
         chart_required = bool(required_chart or file_id or chart)
+        photo_parent = int(reply_to or 0) or None if spot_domino else None
         if file_id:
-            # Photo bubble is deliberately standalone: no reply edge, no URL
-            # button.  The immediately-following text owns the lifecycle chain
-            # and every link/markup (the user's Telegram contract).
-            photo_mid = int(_send_photo_file_id(file_id, target, label=label) or 0)
+            photo_mid = int(_send_photo_file_id(
+                file_id, target, label=label,
+                **({"reply_to_message_id": photo_parent} if photo_parent else {})) or 0)
         elif chart:
-            photo_mid = int(send_photo(chart, label or "📊 چارت", target) or 0)
+            photo_mid = int(send_photo(
+                chart, label or "📊 چارت", target,
+                **({"reply_to_message_id": photo_parent} if photo_parent else {})) or 0)
         # Required-chart publication is all-or-nothing.  A failed photo can no
         # longer leak a text-only signal card into any destination.
         if chart_required and not photo_mid:
             return 0, 0
-        _text_kw = {"reply_to_message_id": int(reply_to or 0) or None}
+        # Spot's domino has two explicit edges: chart → predecessor, then its
+        # explanation → that chart.  Other lanes retain their historical rule
+        # where the text itself quotes the predecessor.
+        text_parent = photo_mid if spot_domino and photo_mid else int(reply_to or 0)
+        _text_kw = {"reply_to_message_id": int(text_parent or 0) or None}
         if reply_markup is not None:
             _text_kw["reply_markup"] = reply_markup
         text_mid = int(send_message(text, target, **_text_kw) or 0)
@@ -8099,7 +8127,8 @@ def _post_chart_then_text(chart, text: str, target, reply_to=None,
 def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
                                 chart, text: str, target, *, reply_to=None,
                                 reply_markup=None, label: str = "",
-                                file_id: str = "") -> tuple:
+                                file_id: str = "",
+                                spot_domino: bool = False) -> tuple:
     """Atomically claim and deliver one immutable stage/destination package.
 
     The database reservation is semantic (not display-ID based), stage-aware and
@@ -8206,12 +8235,15 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         # worker can now only observe SENDING and must fail closed.
         if not mark_sending(claim):
             return 0, 0
+        photo_parent = (int(reply_to or 0) or None) if spot_domino else None
         if file_id:
             photo_mid = int(_send_photo_file_id(
-                file_id, chat, label=label) or 0)
+                file_id, chat, label=label,
+                **({"reply_to_message_id": photo_parent} if photo_parent else {})) or 0)
         else:
             photo_mid = int(send_photo(
-                chart, label or "📊 چارت", chat) or 0)
+                chart, label or "📊 چارت", chat,
+                **({"reply_to_message_id": photo_parent} if photo_parent else {})) or 0)
         if not photo_mid:
             _rollback_external([], "photo send returned no receipt")
             return 0, 0
@@ -8234,11 +8266,12 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
                 _rollback_external([photo_mid], "photo file identity binding failed")
                 return 0, 0
 
-        # The photo is visually adjacent but structurally neutral.  The text is
-        # the durable chain node: it quotes the lifecycle parent and alone owns
-        # buttons/links.  This prevents Telegram from attaching navigation to an
-        # image while preserving the exact READY→CONFIRMED→hit reply ladder.
-        _text_kw = {"reply_to_message_id": int(reply_to or 0) or None}
+        # For Spot, the photo quotes the previous stage and the explanation
+        # quotes this photo.  The explanation remains the durable stage node,
+        # so the next photo can continue the domino without detaching its text.
+        # Other products retain the historical text→predecessor relation.
+        text_parent = photo_mid if spot_domino else int(reply_to or 0)
+        _text_kw = {"reply_to_message_id": int(text_parent or 0) or None}
         if reply_markup is not None:
             _text_kw["reply_markup"] = reply_markup
         text_mid = int(send_message(text, chat, **_text_kw) or 0)
@@ -9059,7 +9092,8 @@ def _tf_channel_text(candidate: SignalCandidate, result_line: str) -> str:
                 "1w": "هفتگی"}.get(str(candidate.trigger_timeframe or "").lower(),
                                    str(candidate.trigger_timeframe or ""))
     _dir_fa32 = "صعودی" if str(direction) == "LONG" else "نزولی"
-    head = (f"✅ <b>سیگنال تأییدشده</b>   🆔 <code>{_e(_public_code(candidate))}</code>\n\n"
+    _code_placeholder = "__VIVA_PUBLIC_CODE__"
+    head = (f"✅ <b>سیگنال تأییدشده</b>   🆔 <code>{_code_placeholder}</code>\n\n"
             f"{_spot_tag}"
             f"🏦 نماد <b>{_e(candidate.symbol)}</b> • تایم {_e(_tf_fa32)} • "
             f"{_e(str(candidate.style or ''))} • {arrow.replace('LONG', _dir_fa32).replace('SHORT', _dir_fa32)}\n"
@@ -9068,6 +9102,9 @@ def _tf_channel_text(candidate: SignalCandidate, result_line: str) -> str:
             f"⛔️ استاپ: <b>{_price(candidate.sl)}</b>{_spot_kill}"
             + ("\n<i>استاپ روی سقفِ همین تایم‌فریم تنظیم شده است.</i>" if stops else "")
             + "\n\n🎯 <b>اهداف</b>\n").translate(_FA_D)
+    # Restore the machine identifier *after* the Persian number pass.  Every
+    # six-digit Spot id therefore remains ASCII even inside an RTL card.
+    head = head.replace(_code_placeholder, _e(_public_code(candidate)))
     rows = []
     # R99q32c: «• TP1: <b>…</b> · 2.37٪ …» opened with Latin and closed with
     # «٪» — the exact bidi sandwich he photographed. The row now opens with a
@@ -9179,201 +9216,137 @@ def _spot_event_candidate(event: dict):
 
 def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
                   slot: str = "", path_pct: float = 0.0,
-                  file_id: str = "") -> int:
-    """R99q15 SPOT HIT (charts five…seven of the unique id, his 10-16 law).
+                  file_id: str = "", chain_claim: Optional[dict] = None) -> int:
+    """Publish one chart-required Spot target in the strict hit domino.
 
-    A TP1/TP2/TP3 hit of an open spot position is a NUMBERED reply to the
-    chain's newest chart of the SAME code. It carries its own chart when the
-    journey ledger still has an h-slot (the 7-chart cap), otherwise it is a
-    text-only reply — «بقیه آپدیت‌ها بدون چارت فقط متن شماره‌گذاری میشن».
+    Hit 1 replies to the initial alert, hit 2 to hit 1, and hit 3 to hit 2.
+    Confirmation/current-head are deliberately never fallback parents.
     """
     chat = str(CHAT_ID_SPOT or "")
     if not chat:
         return 0
-    from analysis.spot_engine import spot_hit_candidate
-    hit_candidate = spot_hit_candidate(pos)
-    if not _publication_score_gate(hit_candidate, str(hit.get("kind") or "spot_hit")):
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_hit_candidate,
+    )
+    candidate = spot_hit_candidate(pos)
+    kind = str(hit.get("kind") or "tp1").lower()
+    if not _publication_score_gate(candidate, kind):
         return 0
-    sym = str(pos.get("symbol") or "")
+    try:
+        index = max(1, min(3, int(hit.get("index") or kind[-1:] or 1)))
+    except Exception:
+        index = 1
+    stage = f"h{index}"
+    sym = str(pos.get("symbol") or "").upper()
     tf = str(pos.get("tf") or "").upper()
-    _hit_lane = ("MACRO" if pos.get("spot_macro")
-                 or str(pos.get("spot_lane") or "").upper() == "MACRO"
-                 else "LIVE")
-    code = str(pos.get("code") or "")
-    kind = str(hit.get("kind") or "tp1")
-    _lvl = float(hit.get("level") or 0.0)
-    _px = float(hit.get("price") or 0.0)
-    _entry = float(pos.get("entry") or 0.0)
-    _gain = float(hit.get("gain_pct") or 0.0)
-    try:
-        _hit_index = max(1, min(3, int(hit.get("index") or kind[-1:] or 1)))
-    except Exception:
-        _hit_index = 1
-    _weights = list(pos.get("weights") or EXIT_WEIGHTS)
-    _exit_weight = float(_weights[_hit_index - 1] if len(_weights) >= _hit_index
-                         else EXIT_WEIGHTS[_hit_index - 1])
-    _fa = {"tp1": "هدف اول", "tp2": "هدف دوم", "tp3": "هدف سوم"}.get(kind, kind)
-    # chain ledger (same key the ladder + confirm use)
-    _n, _reply, _last_text, _meta = 1, 0, 0, {}
-    _hit_geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
-    try:
-        from database.bot_kv import get_json as _g, set_json as _s
-        _key = (f"spot_chain|{sym.upper()}|{tf}"
-                + ("|MACRO" if _hit_lane == "MACRO" else ""))
-        _meta = dict(_g(_key, {}) or {})
-        from analysis.spot_engine import spot_chain_bind_geometry as _sbg_hit
-        _meta, _hit_rotated = _sbg_hit(_meta, _hit_geometry)
-        _hit_dirty = _hit_rotated
-        if str(_meta.get("code") or "") not in {"", code}:
-            _meta = {"geometry_id": _hit_geometry, "code": code}
-            _hit_dirty = True
-        elif code and not _meta.get("code"):
-            _meta["code"] = code
-            _hit_dirty = True
-        if _hit_dirty:
-            _s(_key, _meta)
-        _n = int(_meta.get("n") or 0) + 1
-        _reply = int(_meta.get("mid") or 0) or int(_meta.get("head") or 0)
-        _last_text = int(_meta.get("last_text") or 0)
-    except Exception:
-        pass
-    lines = [
+    lane = ("MACRO" if pos.get("spot_macro")
+            or str(pos.get("spot_lane") or "").upper() == "MACRO"
+            else "LIVE")
+    geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
+    code = _ascii_digits(pos.get("code") or "")
+    claim = dict(chain_claim or {})
+    if str(claim.get("stage") or "") != stage:
+        claim = spot_chain_claim_stage(
+            sym, tf, lane, geometry, stage, public_code=code)
+    if claim.get("committed"):
+        return int(claim.get("message_id") or 0)
+    if not claim.get("acquired"):
+        print(f"SPOT hit claim blocked {code}/{stage}: {claim.get('reason')}")
+        return 0
+    if not chart and not file_id:
+        # No chart means no public hit.  The caller may release this reservation
+        # before any Telegram request and retry after the artifact is available.
+        return 0
+    code = _ascii_digits(claim.get("code") or code)
+    if not code:
+        return 0
+    candidate.signal_id = code
+    candidate.metadata = dict(candidate.metadata or {})
+    candidate.metadata["public_code"] = code
+    candidate.metadata["spot_domino_stage"] = stage
+
+    level = float(hit.get("level") or 0.0)
+    price = float(hit.get("price") or 0.0)
+    entry = float(pos.get("entry") or 0.0)
+    gain = float(hit.get("gain_pct") or 0.0)
+    weights = list(pos.get("weights") or EXIT_WEIGHTS)
+    exit_weight = float(weights[index - 1] if len(weights) >= index
+                        else EXIT_WEIGHTS[index - 1])
+    fa = {1: "هدف اول", 2: "هدف دوم", 3: "هدف سوم"}[index]
+    number = int((claim.get("meta") or {}).get("n") or 0) + 1
+    text = "\n".join([
         _SPOT_DIV73,
         "🪙 <b>VIVA-SPOT-MON</b>",
-        f"🎯 <b>هیت {_fa}</b> <code>#{_n}</code>",
-        f"<code>{_e(sym)}/USDT · {_e(tf)} · {_e('اسپات')}</code>",
-        "",
-        f"سطح هدف: <code>{_price(_lvl)}</code> · قیمت لایو: <code>{_price(_px)}</code>",
-        f"خروج این پله: <b>{_exit_weight:.0f}٪</b> · قرارداد کل: <code>60/20/20</code>",
-        (f"سود از ورود <code>{_price(_entry)}</code> ≈ <b>{_gain:.2f}٪</b>"
+        f"🎯 <b>هیت {fa}</b> <code>#{number}</code>",
+        f"<code>{_e(sym)}/USDT · {_e(tf)} · اسپات</code>", "",
+        f"سطح هدف: <code>{_price(level)}</code> · قیمت لایو: <code>{_price(price)}</code>",
+        f"خروج این پله: <b>{exit_weight:.0f}٪</b> · قرارداد کل: <code>60/20/20</code>",
+        (f"سود از ورود <code>{_price(entry)}</code> ≈ <b>{gain:.2f}٪</b>"
          + (f" · مسیر پیموده‌شده {path_pct:.0f}٪" if path_pct else "")),
-    ]
-    if code:
-        lines += ["", "━━━━━━━━━━━━━━━━━━", f"🆔 <code>{_e(code)}</code>"]
-    text = "\n".join(lines)
+        "", "━━━━━━━━━━━━━━━━━━", f"🆔 <code>{_e(code)}</code>",
+    ])
     try:
-        kwargs = {}
-        try:
-            import inspect as _insp
-            _names = set(_insp.signature(send_photo).parameters) | set(
-                _insp.signature(send_message).parameters)
-            if "reply_to" in _names:
-                kwargs = {"reply_to": _reply}
-            elif "reply_to_message_id" in _names:
-                kwargs = {"reply_to_message_id": _reply}
-        except Exception:
-            kwargs = {}
-        had_chart = bool(chart or file_id)
-        if had_chart and code:
-            _photo_mid, mid = _post_stage_chart_then_text(
-                code, kind, "spot", chart, text, chat,
-                reply_to=_reply or None,
-                label=_chart_label(symbol=sym, code=code, title_fa=f"هیت {_fa}"),
-                file_id=file_id)
-            mid = int(mid or 0)
-        else:
-            mid = int(send_message(text, chat, **kwargs) or 0)
-        if mid and _last_text:
-            try:
-                delete_message(chat, _last_text)
-            except Exception:
-                pass
-        if mid:
-            try:
-                from database.bot_kv import get_json as _g2, set_json as _s2
-                _key = (f"spot_chain|{sym.upper()}|{tf}"
-                        + ("|MACRO" if _hit_lane == "MACRO" else ""))
-                _m2 = dict(_g2(_key, {}) or {})
-                _same_hit_geometry = (
-                    (not _hit_geometry or
-                     str(_m2.get("geometry_id") or "").lower() == _hit_geometry)
-                    and str(_m2.get("code") or "") == code)
-                if _m2.get("code") and _same_hit_geometry:
-                    _slot_ok = bool(slot) and str(slot)[1:].isdigit()
-                    _slot_was_new = bool(_slot_ok and not _m2.get(str(slot)))
-                    if _slot_ok:
-                        _m2[str(slot)] = mid
-                    if had_chart:
-                        if _slot_was_new or not _slot_ok:
-                            _m2["charts"] = int(_m2.get("charts") or 0) + 1
-                        _m2["last_text"] = 0
-                    else:
-                        _m2["last_text"] = mid
-                    _m2.update({"mid": mid, "n": _n, "ts": time.time(),
-                                "head": int(_m2.get("head") or 0) or mid,
-                                "last": int(mid)})
-                    _s2(_key, _m2)
-            except Exception:
-                pass
-        return mid
+        photo_mid, text_mid = _post_stage_chart_then_text(
+            code, kind, "spot", chart, text, chat,
+            reply_to=int(claim.get("reply_to") or 0) or None,
+            label=_chart_label(symbol=sym, code=code, title_fa=f"هیت {fa}"),
+            file_id=file_id, spot_domino=True)
+        photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
+        if not photo_mid or not text_mid:
+            return 0
+        committed = spot_chain_commit_stage(
+            sym, tf, lane, geometry, stage, code,
+            token=str(claim.get("token") or ""),
+            photo_mid=photo_mid, text_mid=text_mid)
+        return text_mid if committed else 0
     except Exception as exc:
         print(f"spot hit send error {sym}: {exc}")
         return 0
 
-
 def send_spot_event(event: dict, chart: Optional[bytes] = None) -> bool:
-    """r57 (Viva: «الکی آپدیت نده — فقط شکست هر جهت، برخورد به هردو جهت،
-    بالارفتن حجم، دایرکشنِ پرحجم‌تر …»): the ONLY spot update post. Compact
-    event card, reply-chained to the lane's newest message. r58: the update
-    rides a LIVE chart of its own TF (rendered from the current tape)."""
-    chat = str(CHAT_ID_SPOT or "")
-    if not chat:
+    """Route a relevant Spot event into its geometry's main chart domino.
+
+    The retired ``spot_event_chain`` namespace detached touch/break text from
+    the real alert and confirmation.  Only lifecycle events are accepted here,
+    and a chart is mandatory; volume/displacement chatter remains suppressed.
+    """
+    if not chart:
         return False
-    event_candidate = _spot_event_candidate(event)
-    if not _publication_score_gate(event_candidate, "spot_event"):
+    kind = str(event.get("stage") or event.get("kind") or "").upper()
+    aliases = {
+        "TOUCH_HIGH": "TOUCH", "TOUCH_LOW": "TOUCH", "TOUCH": "TOUCH",
+        "NEAR_BREAK": "NEAR_BREAK", "BREAK_UP": "BREAK_UP",
+        "BREAK_DOWN": "BREAK_DOWN",
+    }
+    stage = aliases.get(kind)
+    if not stage:
         return False
-    sym = str(event.get("symbol") or "")
-    tf = str(event.get("tf") or "").upper()
-    text = "\n".join([
-        f"🪙 <b>VIVA-SPOT-MON</b>",
-        f"⚡ <b>رویداد مهم اسپوت</b>",
-        f"<code>{_e(sym)}/USDT · {_e(tf)}</code>",
-        "",
-        _e(f"• {event.get('text_fa') or ''}"),
-        _e(f"• قیمت لحظه‌ای: {_price(float(event.get('close') or 0))}"),
-        "",
-        "⚠️ رویدادِ تحلیلی است، سیگنال ورود نیست — تأیید همان قانونِ همیشگی: کلوز معتبر.",
-        "📌 <b>VIVAMON-Labs-Pro</b>",
-    ])
-    try:
-        mid = 0
-        _reply = 0
-        try:
-            from database.bot_kv import get_json as _gj
-            _reply = int((_gj(f"spot_event_chain|{sym}|{tf}", {}) or {}).get("last") or 0)
-        except Exception:
-            _reply = 0
-        if chart:
-            # Photo stays standalone; the text alone carries the event chain.
-            # If the image package cannot complete, preserve the old text-only
-            # fail-open behaviour so an operational warning is never lost.
-            _photo_mid, mid = _post_chart_then_text(
-                chart, text, chat, reply_to=_reply or None,
-                label=_chart_label(symbol=sym, title_fa="رویداد مهم اسپات"))
-            mid = int(mid or 0) or int(send_message(
-                text, chat, reply_to_message_id=_reply or None) or 0)
-        else:
-            mid = int(send_message(text, chat, reply_to_message_id=_reply or None) or 0)
-        if mid:
-            try:
-                from database.bot_kv import set_json as _sj
-                _sj(f"spot_event_chain|{sym}|{tf}", {"last": mid})  # بعدی با قبلی
-            except Exception:
-                pass
-        return bool(mid)
-    except Exception as exc:
-        print(f"spot event send error {sym}: {exc}")
-        return False
+    item = dict(event or {})
+    item.update({
+        "stage": stage,
+        "symbol": str(event.get("symbol") or "").upper(),
+        "tf": str(event.get("tf") or "").lower(),
+        "pattern": str(event.get("pattern") or "EDGE"),
+        "pattern_fa": str(event.get("pattern_fa") or "لبهٔ ساختاری"),
+        "rule_fa": str(event.get("rule_fa") or event.get("text_fa") or ""),
+        "distance_pct": float(event.get("distance_pct") or 0.0),
+        "spot_pattern_id": str(event.get("spot_pattern_id")
+                               or event.get("geometry_id") or ""),
+        "_event_source": str(event.get("_event_source") or "live"),
+    })
+    return bool(send_spot_alert(item, chart))
 
 
 _SPOT_ALERT_TITLE = {
+    "INITIAL": "🧭 هشدار ابتدایی و شناسایی الگو",
     "MACRO_INSIDE": "🧭 ساختار ماکرو فعال داخل الگو",
     "TOUCH": "🖐 برخورد اولیه به الگو",
-    "NEAR_BREAK": "⏳ نزدیک شدن به شکست",
+    "NEAR_BREAK": "⏳ در حال شکست / نزدیک ضلع",
     # R99q22 (his conditions 3/4): price is back at the broken edge — the
     # break-even pullback he described («پولبک زده به نزدیکی محل شکست»).
     "RETEST": "🔁 ریتست لبهٔ شکسته (پولبک به بریک‌ایون)",
-    "BREAK_DOWN": "💥 هشدار شکست نزولی",
+    "BREAK_UP": "✅ شکست کامل و کلوز بالای الگو",
+    "BREAK_DOWN": "💥 شکست کامل و کلوز زیر الگو",
 }
 
 
@@ -9398,272 +9371,176 @@ def _spot_ladder_chain_key(sym: str, tf: str, pattern: str = "",
 
 def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
                     file_id: str = "", signal_id: str = "",
-                    artifact_stage: str = "") -> bool:
-    """Round 16 — the spot ladder's warning post: analysis only, never a trade
-    signal («بقیه فقط هشدار ها و تحلیل های مختصر بشه»). The ONE confirmation
-    stays the valid close above the shape's upper side, published through the
-    normal confirmed path."""
+                    artifact_stage: str = "") -> int:
+    """Publish one required, charted node of the Spot domino.
+
+    No Spot lifecycle event has a text-only fallback.  The caller may reserve a
+    stage before rendering via ``item['_domino_claim']``; manual/legacy callers
+    are reserved here atomically.  The chart replies to the exact predecessor
+    and the explanation replies to that chart.
+    """
     chat = str(CHAT_ID_SPOT or "")
-    if not chat:
+    if not chat or (not chart and not file_id):
         return False
-    from analysis.spot_engine import build_spot_alert_candidate
+    from analysis.spot_engine import (
+        build_spot_alert_candidate, spot_chain_claim_stage,
+        spot_chain_commit_stage, spot_domino_stage,
+    )
     alert_candidate = build_spot_alert_candidate(item)
     if not _publication_score_gate(alert_candidate, "spot_watch"):
         return False
-    stage = str(item.get("stage") or "TOUCH")
-    side = str(item.get("side") or "HIGH")
-    dist = abs(float(item.get("distance_pct") or 0.0))
-    sym = str(item.get("symbol") or "")
+
+    raw_stage = str(item.get("stage") or "INITIAL").upper()
+    side = str(item.get("side") or "HIGH").upper()
+    sym = str(item.get("symbol") or "").upper()
     tf = str(item.get("tf") or "").upper()
-    _lane64 = ("MACRO" if item.get("spot_macro")
-               or str(item.get("spot_lane") or "").upper() == "MACRO"
-               else "LIVE")
-    fa = str(item.get("pattern_fa") or "")
-    signal_id = str(signal_id or item.get("_artifact_signal_id") or "")
-    artifact_stage = str(artifact_stage or "spot_" +
-                         str(item.get("_journey_slot") or stage).lower())
-    _geometry64 = str(item.get("spot_pattern_id") or "").strip().lower()
-    if not _geometry64 and (item.get("pattern_commands") or []):
+    lane = ("MACRO" if item.get("spot_macro")
+            or str(item.get("spot_lane") or "").upper() == "MACRO"
+            else "LIVE")
+    domino_stage = str(item.get("_domino_stage")
+                       or spot_domino_stage(item)).lower()
+    # Semantic stage owns the public wording.  In particular, a ticker
+    # BREAK_UP/BREAK_DOWN is still only ``break_watch`` until a candle closes.
+    if domino_stage == "initial" and raw_stage != "MACRO_INSIDE":
+        raw_stage = "INITIAL"
+    elif domino_stage == "touch":
+        raw_stage = "TOUCH"
+    elif domino_stage == "break_watch":
+        raw_stage = "NEAR_BREAK"
+    elif domino_stage == "break_close" and raw_stage not in {"BREAK_UP", "BREAK_DOWN"}:
+        raw_stage = "BREAK_UP"
+    geometry = str(item.get("spot_pattern_id") or "").strip().lower()
+    if not geometry and (item.get("pattern_commands") or []):
         try:
-            from analysis.spot_engine import spot_pattern_fingerprint as _spf64
-            _geometry64 = _spf64((item.get("pattern_commands") or [{}])[0])
+            from analysis.spot_engine import spot_pattern_fingerprint
+            geometry = spot_pattern_fingerprint((item.get("pattern_commands") or [{}])[0])
         except Exception:
-            _geometry64 = ""
-    had_chart = bool(chart or file_id)
+            geometry = ""
 
-    # ── R64.2 SPOT CHAIN LAW (his 10-03, verbatim spec): ONE durable unique
-    # code VIVA-SPOT-Y###### per (symbol, tf, pattern) chain; the FIRST post
-    # and the key stages (touch / break / confirm / final target) carry a
-    # chart; EVERY other update REPLIES to the chain's newest message with NO
-    # new chart («چیزی بهم نمیریزه ... اما چارت اضافی هم رندر نمیشه»).
-    _reply64 = 0
-    _n64 = 1
-    _last_text64 = 0
+    claim = dict(item.get("_domino_claim") or {})
+    if (str(claim.get("stage") or "") != domino_stage
+            or str(claim.get("geometry_id") or "").lower() not in {"", geometry}):
+        claim = {}
+    if not claim:
+        claim = spot_chain_claim_stage(
+            sym, tf, lane, geometry, domino_stage,
+            public_code=str(signal_id or item.get("chain_code") or ""))
+    if claim.get("committed"):
+        return int(claim.get("message_id") or 0)
+    if not claim.get("acquired"):
+        print(f"SPOT domino claim blocked {sym}|{tf}|{domino_stage}: "
+              f"{claim.get('reason')}")
+        return 0
+
+    code = _ascii_digits(claim.get("code") or signal_id or item.get("chain_code") or "")
+    if not code:
+        return 0
+    signal_id = code
+    item["chain_code"] = code
+    item["_domino_stage"] = domino_stage
+    alert_candidate.signal_id = code
+    alert_candidate.metadata = dict(alert_candidate.metadata or {})
+    alert_candidate.metadata["public_code"] = code
+    alert_candidate.metadata["spot_domino_stage"] = domino_stage
+
+    # A confirmation closes the public journey.  Recheck immediately before
+    # Telegram so a stale warning cannot race a committed confirmation.
     try:
-        from database.bot_kv import get_json as _gj64, set_json as _sj64
-        _ck64 = _spot_ladder_chain_key(
-            sym, tf, str(item.get('pattern') or ''), _lane64)
-        _meta64 = _gj64(_ck64) or {}
-        from analysis.spot_engine import spot_chain_bind_geometry as _sbg64
-        _meta64, _rotated64 = _sbg64(_meta64, _geometry64)
-        _geometry64 = _geometry64 or str(_meta64.get("geometry_id") or "")
-        if _rotated64:
-            print(f"SPOT geometry rotation {sym}|{tf}: old reply chain detached")
-        if not _meta64.get("code") or (time.time() - float(_meta64.get("ts") or 0)) > 5 * 86400:
-            from analysis.models import generate_viva_public_code as _gpc64
-            _meta64 = {"code": _gpc64("SPOT"), "ts": time.time(), "mid": 0,
-                       "first": 0, "head": 0, "last_text": 0, "n": 0,
-                       "chart_stages": [], "geometry_id": _geometry64}
-        _key_stage64 = str(stage).upper() in {"MACRO_INSIDE", "TOUCH",
-                                              "NEAR_BREAK", "BREAK_UP",
-                                              "BREAK_DOWN", "CONFIRM", "FINAL"}
-        # ── 10-10 (his chain law): updates quote the FIRST charted alert
-        # (fallback: chain head); each stage charts ONCE per chain; every
-        # post is numbered; chartless updates REPLACE the previous text.
-        _firstmid64 = int(_meta64.get("first") or 0)
-        _head64 = int(_meta64.get("head") or 0)
-        _last_text64 = int(_meta64.get("last_text") or 0)
-        _n64 = int(_meta64.get("n") or 0) + 1
-        _charted64 = list(_meta64.get("chart_stages") or [])
-        _first64 = not _head64
-        _reply64 = 0 if _first64 else (_firstmid64 or _head64)
-        if not (_first64 or _key_stage64):
-            chart = None                    # reply-only update: no new chart
-            file_id = ""
-        if ((chart or file_id) and str(stage).upper() in _charted64
-                and not signal_id):
-            print(f"SPOT chart-once: {sym}|{tf} {stage} already charted → text-only")
-            chart = None
-            file_id = ""
-        item["chain_code"] = str(_meta64.get("code") or "")
-        # A confirmation closes the PUBLIC journey, not merely one geometric
-        # signature.  Read the immutable marker freshly before spending render/
-        # send work; a second check runs at the external-send boundary below.
-        from analysis.spot_terminal import current_chain_is_terminal as _term64
-        if _term64(sym, tf, item["chain_code"]):
-            print(f"SPOT terminal suppress {sym}|{tf}|{item['chain_code']} before prepare")
-            return False
-        _sj64(_ck64, {"code": _meta64["code"], "ts": time.time(),
-                      "geometry_id": _geometry64,
-                      "mid": int(_meta64.get("mid") or 0),
-                      "first": _firstmid64, "head": _head64,
-                      "last_text": _last_text64, "n": int(_meta64.get("n") or 0),
-                      "chart_stages": _charted64})
-    except Exception:
-        item.setdefault("chain_code", "")
+        from analysis.spot_terminal import current_chain_is_terminal
+        if current_chain_is_terminal(sym, tf, code):
+            print(f"SPOT terminal suppress {sym}|{tf}|{code} at send")
+            return 0
+    except Exception as exc:
+        print(f"spot terminal pre-send check degraded {sym}|{tf}: {exc}")
 
-    # ── Viva 09-22: honest REASON lines in his own style («دلایل جهت لانگ
-    # اعلام بشه … مثلا بگه این الگو نشان‌دهنده حرکت صعودی ممکن است بزودی بریک
-    # شود … حجم معاملات …») — pattern meaning + the volume witness. Free data
-    # only, never a gate, never an order-book claim.
+    try:
+        dist = abs(float(item.get("distance_pct") or 0.0))
+    except Exception:
+        dist = 0.0
     try:
         vr = float(item.get("vol_ratio") or 0.0)
     except Exception:
         vr = 0.0
-    # r42 (Viva 09-26, «اسپات هم طبق قالب و فرمت پیامهای مختصر فیوچرز بیاد»):
-    # geometry + meaning merge into ONE analysis line; the volume/on-chain
-    # witnesses stay one-liners (he approved: «اگر بیاد خیلی خوبه»).
-    if stage == "BREAK_DOWN":
-        analysis_line = ("کلوز معتبر زیر ضلع پایین الگو ثبت شد؛ شرط صعودیِ الگو نقض شده — "
-                         "فقط هشدار تحلیلی، سیگنال نیست.")
-    elif stage == "MACRO_INSIDE":
-        analysis_line = (f"ساختار بلندمدت مستقل هنوز داخل مرزهای الگوست؛ ضلع "
-                         f"{'بالا' if side == 'HIGH' else 'پایین'} نزدیک‌تر است (≈ {dist:.2f}٪). "
-                         "این شناسایی ماکرو سیگنال ورود نیست؛ لمس، شکست و تأیید جداگانه دنبال می‌شوند.")
-    elif stage == "NEAR_BREAK":
-        analysis_line = (f"چسبیده به ضلع {'بالا' if side == 'HIGH' else 'پایین'} الگو (≈ {dist:.2f}%) — "
-                         "الگو نشان‌دهندهٔ احتمال شکست است؛ تأیید فقط با کلوز معتبر آن‌طرفِ ضلع.")
+    fa = str(item.get("pattern_fa") or "")
+    if raw_stage == "INITIAL":
+        analysis_line = (
+            "هندسهٔ معتبر برای نخستین بار در این زنجیره شناسایی شد؛ از این پیام "
+            "به بعد برخورد، شکست، کلوز و تأیید هرکدام به مرحلهٔ قبل متصل می‌شوند.")
+    elif raw_stage == "MACRO_INSIDE":
+        analysis_line = (
+            f"ساختار بلندمدت مستقل هنوز داخل مرزهای الگوست؛ ضلع "
+            f"{'بالا' if side == 'HIGH' else 'پایین'} نزدیک‌تر است (≈ {dist:.2f}٪). "
+            "این شناسایی ماکرو سیگنال ورود نیست.")
+    elif raw_stage == "NEAR_BREAK":
+        analysis_line = (
+            f"قیمت در فاز فشار/شکستِ ضلع {'بالا' if side == 'HIGH' else 'پایین'} "
+            f"است (≈ {dist:.2f}٪)؛ کلوز معتبر در پیام مستقل بعدی ثبت می‌شود.")
+    elif raw_stage in {"BREAK_UP", "BREAK_DOWN"}:
+        direction = "بالای" if raw_stage == "BREAK_UP" else "زیر"
+        analysis_line = (
+            f"شکست کامل با کلوز معتبر {direction} ضلع الگو ثبت شد؛ این مرحله "
+            "از هشدارِ درحال‌شکست جداست و والدِ مستقیم تأیید خواهد بود.")
+    elif raw_stage == "RETEST":
+        analysis_line = "قیمت به لبهٔ شکسته برگشته و ریتست ساختاری ثبت شده است."
     else:
-        analysis_line = (f"برخورد اولیه به ضلع {'بالا' if side == 'HIGH' else 'پایین'} الگو (≈ {dist:.2f}%) — "
-                         "نشان‌دهندهٔ حرکت صعودی بالقوه؛ فشردگی به سمت ضلع رصد می‌شود.")
-    had_chart = bool(chart or file_id)
+        analysis_line = (
+            f"برخورد به ضلع {'بالا' if side == 'HIGH' else 'پایین'} الگو "
+            f"(≈ {dist:.2f}٪) ثبت شد و مستقیماً به هشدار ابتدایی متصل است.")
+
+    number = int((claim.get("meta") or {}).get("n") or 0) + 1
     lines = [
         _SPOT_DIV73,
-        f"🪙 <b>VIVA-SPOT-MON</b>",
-        f"<b>{_e(_SPOT_ALERT_TITLE.get(stage, '🪙 هشدار اسپات'))}</b> <code>#{_n64}</code>",
+        "🪙 <b>VIVA-SPOT-MON</b>",
+        f"<b>{_e(_SPOT_ALERT_TITLE.get(raw_stage, '🪙 هشدار اسپات'))}</b> "
+        f"<code>#{number}</code>",
         f"<code>{_e(sym)}/USDT · {_e(tf)} · {_e(fa)}</code>",
-        "",
-        _e(analysis_line),
+        "", _e(analysis_line),
     ]
     if vr >= 1.2:
-        lines.append(f"📊 حجم کندل ≈ {vr:.1f}× میانگین ۲۰کندله — همسو با فشار خرید.")
+        lines.append(f"📊 حجم کندل ≈ {vr:.1f}× میانگین ۲۰کندله.")
     elif 0 < vr < 0.8:
-        lines.append(f"📉 حجم کندل ≈ {vr:.1f}× میانگین ۲۰کندله — شکستِ بدون حجم کم‌اعتبارتر است.")
+        lines.append(f"📉 حجم کندل ≈ {vr:.1f}× میانگین ۲۰کندله؛ شکست کم‌حجم ضعیف‌تر است.")
     rule = str(item.get("rule_fa") or "").strip()
     if rule:
         lines += ["", f"📘 {_e(rule)}"]
-    lines += ["",
-              "⚠️ هشدار تحلیلی اسپات — تأیید معامله فقط صعودی است (کلوز معتبر بالای الگو).",
-              "📌 <b>VIVAMON-Labs-Pro</b>"]
-    if item.get("chain_code"):
-        lines += ["", "━━━━━━━━━━━━━━━━━━", f"🆔 {item['chain_code']}"]
+    lines += [
+        "", "⚠️ هشدار تحلیلی اسپات — تأیید معامله فقط با کلوز معتبر صعودی است.",
+        "📌 <b>VIVAMON-Labs-Pro</b>", "", "━━━━━━━━━━━━━━━━━━",
+        f"🆔 <code>{_e(code)}</code>",
+    ]
     text = "\n".join(lines)
-    # Final cross-worker recheck immediately before the Telegram request.  This
-    # is intentionally after chart/text materialization: a confirmation that
-    # won the race while this warning was being prepared must still suppress it.
+    stage_artifact = str(artifact_stage or f"spot_{domino_stage}")
     try:
-        from analysis.spot_terminal import current_chain_is_terminal as _term_send64
-        if _term_send64(sym, tf, str(item.get("chain_code") or "")):
-            print(f"SPOT terminal suppress {sym}|{tf}|{item.get('chain_code')} at send")
-            return False
-    except Exception as _term_exc64:
-        print(f"spot terminal pre-send check degraded {sym}|{tf}: {_term_exc64}")
-    try:
-        # r57: the ladder warning's mid is STORED — the future confirmation of
-        # this exact (symbol, tf, pattern) replies to it, and every later
-        # update replies to the newest message (the chain law).
-        import inspect as _insp64
-        _rt64 = int(item.get("_reply_to") or _reply64)
-        _kw64 = {}
-        if _rt64:
-            _names = set(_insp64.signature(send_photo).parameters) \
-                | set(_insp64.signature(send_message).parameters)
-            if "reply_to" in _names:
-                _kw64 = {"reply_to": _rt64}
-            elif "reply_to_message_id" in _names:
-                _kw64 = {"reply_to_message_id": _rt64}
-        mid = 0
-        if chart or file_id:
-            # Every journey stage owns one immutable artifact.  Retries and any
-            # future mirror reuse its Telegram file id; no direct rerender/send.
-            if signal_id:
-                _photo_mid, mid = _post_stage_chart_then_text(
-                    signal_id, artifact_stage, "spot", chart, text, chat,
-                    reply_to=_rt64 or None,
-                    label=_chart_label(symbol=sym, code=str(item.get("chain_code") or ""),
-                                       title_fa=_SPOT_ALERT_TITLE.get(stage, "هشدار اسپات")),
-                    file_id=file_id)
-                mid = int(mid or 0)
-            else:  # rolling-deploy compatibility for legacy/manual callers
-                _legacy_photo, mid = _post_chart_then_text(
-                    chart, text, chat, reply_to=_rt64 or None,
-                    label=_chart_label(symbol=sym,
-                                       code=str(item.get("chain_code") or ""),
-                                       title_fa=_SPOT_ALERT_TITLE.get(stage, "هشدار اسپات")),
-                    file_id=file_id)
-                mid = int(mid or 0)
-            # 10-12: a charted upgrade REPLACES a pending text update —
-            # only the last update remains (his journey law).
-            if mid and _last_text64:
-                try:
-                    delete_message(chat, _last_text64)
-                except Exception as _del73c:
-                    print(f"SPOT chart-upgrade delete skipped: {_del73c}")
-        else:
-            # ── 10-10: chartless updates REPLACE the previous text. A dead
-            # delete never blocks the new post (48h Telegram limit).
-            if _last_text64:
-                try:
-                    delete_message(chat, _last_text64)
-                except Exception as _del73:
-                    print(f"SPOT text-replace delete skipped: {_del73}")
-            mid = int(send_message(text, chat, **_kw64) or 0)
-        if mid:
-            try:
-                from database.bot_kv import set_json
-                if item.get("chain_code") and item.get("_chain_kv64"):
-                    pass
-                # keep the chain's reply target at its NEWEST message
-                from database.bot_kv import get_json as _gj64b, set_json as _sj64b
-                _ck64b = _spot_ladder_chain_key(
-                    sym, tf, str(item.get('pattern') or ''), _lane64)
-                _m64b = _gj64b(_ck64b) or {}
-                _same_geometry64 = (not _geometry64 or
-                                    str(_m64b.get("geometry_id") or "").lower()
-                                    == _geometry64)
-                _same_code64 = (str(_m64b.get("code") or "")
-                                == str(item.get("chain_code") or ""))
-                if _m64b.get("code") and _same_geometry64 and _same_code64:
-                    set_json(_spot_alert_mid_key(
-                        sym, tf, str(item.get("pattern") or ""),
-                        _geometry64, _lane64),
-                        {"mid": mid, "at": time.time(),
-                         "geometry_id": _geometry64,
-                         "code": str(_m64b.get("code") or "")})
-                    _m64b.update({"mid": mid, "ts": time.time(), "n": _n64,
-                                  "geometry_id": _geometry64,
-                                  "head": int(_m64b.get("head") or 0) or mid})
-                    _js73 = str(item.get("_journey_slot") or "")
-                    # R99q15 SEVEN-CHART JOURNEY: any claimed slot is recorded
-                    # (s1 recognition / s2 touch / s3 break / h1…h3 hits) and
-                    # every posted CHART increments the chain's chart counter —
-                    # the ledger that enforces «۷ چارت نهایتاً» per unique id.
-                    try:
-                        from analysis.spot_engine import (SPOT_JOURNEY_SLOTS as _SJS15,
-                                                          spot_chain_chart_cap as _CAP15)
-                        _slot_was_new = bool(_js73 in _SJS15 and not _m64b.get(_js73))
-                        if _js73 in _SJS15:
-                            _m64b[_js73] = mid
-                        if had_chart and (_slot_was_new or not _js73):
-                            _m64b["charts"] = int(_m64b.get("charts") or 0) + 1
-                        if int(_m64b.get("charts") or 0) > _CAP15():
-                            _m64b["charts"] = _CAP15()
-                    except Exception:
-                        _slot_was_new = bool(
-                            _js73 in ("s1", "s2", "s3", "s4", "h1", "h2", "h3")
-                            and not _m64b.get(_js73))
-                        if _js73 in ("s1", "s2", "s3", "s4", "h1", "h2", "h3"):
-                            _m64b[_js73] = mid
-                        if had_chart and (_slot_was_new or not _js73):
-                            _m64b["charts"] = int(_m64b.get("charts") or 0) + 1
-                    if had_chart:
-                        _m64b["first"] = int(_m64b.get("first") or 0) or mid
-                        _m64b["last_text"] = 0   # consumed by the chart upgrade
-                        _cs73 = list(_m64b.get("chart_stages") or [])
-                        _st73 = str(stage).upper()
-                        if _st73 and _st73 not in _cs73:
-                            _cs73.append(_st73)
-                        _m64b["chart_stages"] = _cs73
-                    else:
-                        _m64b["last_text"] = mid
-                    _sj64b(_ck64b, _m64b)
-            except Exception:
-                pass
-        return mid
+        photo_mid, text_mid = _post_stage_chart_then_text(
+            signal_id, stage_artifact, "spot", chart, text, chat,
+            reply_to=int(claim.get("reply_to") or 0) or None,
+            label=_chart_label(
+                symbol=sym, code=code,
+                title_fa=_SPOT_ALERT_TITLE.get(raw_stage, "هشدار اسپات")),
+            file_id=file_id, spot_domino=True)
+        photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
+        if not photo_mid or not text_mid:
+            return 0
+        committed = spot_chain_commit_stage(
+            sym, tf, lane, geometry, domino_stage, code,
+            token=str(claim.get("token") or ""),
+            photo_mid=photo_mid, text_mid=text_mid)
+        if not committed:
+            print(f"SPOT domino ledger commit failed {code}/{domino_stage}")
+            return 0
+        try:
+            from database.bot_kv import set_json
+            set_json(_spot_alert_mid_key(
+                sym, tf, str(item.get("pattern") or ""), geometry, lane),
+                {"mid": text_mid, "at": time.time(), "geometry_id": geometry,
+                 "code": code, "stage": domino_stage,
+                 "photo_mid": photo_mid})
+        except Exception:
+            pass
+        return text_mid
     except Exception as exc:
         print(f"spot alert send error {sym}: {exc}")
         return 0
-
 
 def _setup_announce_channel(setup_code: str) -> str:
     """r53 FINAL routing law (Viva 09-28, third time — «گفتی انجام دادی اما
@@ -9754,6 +9631,17 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
     if not _publication_score_gate(candidate, "confirmation_announce"):
         return 0
     code = _public_code(candidate)
+    _is_spot_confirm = bool(
+        str(getattr(candidate, "setup_code", "") or "").upper() == "SPOTBREAK"
+        or str((getattr(candidate, "metadata", None) or {}).get("market")
+               or "").upper() == "SPOT")
+    _spot_confirm_claim = {}
+    if _is_spot_confirm:
+        md = dict(getattr(candidate, "metadata", None) or {})
+        code = _ascii_digits(code)
+        md["public_code"] = code
+        candidate.metadata = md
+        candidate.signal_id = code
     # Keep the setup-only route as the explicit baseline; the candidate-aware
     # resolver may override it only for a proven semantic family mismatch.
     _setup_chat = _setup_announce_channel(
@@ -9784,6 +9672,26 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         except Exception:
             pass
         return 0
+    if _is_spot_confirm:
+        try:
+            from analysis.spot_engine import spot_chain_claim_stage
+            md = dict(getattr(candidate, "metadata", None) or {})
+            _spot_confirm_claim = spot_chain_claim_stage(
+                getattr(candidate, "symbol", ""),
+                getattr(candidate, "trigger_timeframe", ""),
+                str(md.get("spot_lane") or ("MACRO" if md.get("spot_macro") else "LIVE")),
+                str(md.get("spot_pattern_id") or ""), "confirm",
+                public_code=code)
+            if _spot_confirm_claim.get("committed"):
+                return int(_spot_confirm_claim.get("message_id") or 0)
+            if not _spot_confirm_claim.get("acquired"):
+                print(f"SPOT confirmation claim blocked {code}: "
+                      f"{_spot_confirm_claim.get('reason')}")
+                return 0
+            reply_to = int(_spot_confirm_claim.get("reply_to") or 0)
+        except Exception as exc:
+            print(f"SPOT confirmation claim failed {code}: {exc}")
+            return 0
     if not file_id:
         file_id = _stage_file_id(str(candidate.signal_id), "confirmation")
     if not chart and not file_id:
@@ -9812,20 +9720,32 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
             candidate, "confirmation", "announce", chart, text, chat,
             label=_chart_label(symbol=candidate.symbol, code=code, title_fa="تأیید سیگنال"),
             file_id=file_id,
-            # r57: a SPOT confirmation may quote its own first warning; setup
-            # announce boards remain self-contained.
-            reply_to=int(reply_to or 0) or None)
+            reply_to=int(reply_to or 0) or None,
+            spot_domino=_is_spot_confirm)
         if not mid:
             print(f"TF-channel publish failed {code} → {chat}")
             return 0
-        # Common full/urgent Spot publication boundary: close the public
-        # (symbol, TF, code) journey atomically before any slower bookkeeping.
-        # Warning senders perform a fresh read of this marker immediately before
-        # Telegram, so a confirmed chain cannot emit a later warning (Y558770).
-        _is_spot_confirm = bool(
-            str(getattr(candidate, "setup_code", "") or "").upper() == "SPOTBREAK"
-            or str((getattr(candidate, "metadata", None) or {}).get("market") or "").upper() == "SPOT")
+        # Commit the confirmation node before closing the public journey.  Its
+        # exact predecessor is the closed-break node selected by the atomic
+        # claim above; the text id remains the parent for later bookkeeping.
         if _is_spot_confirm:
+            try:
+                from analysis.spot_engine import spot_chain_commit_stage
+                md = dict(getattr(candidate, "metadata", None) or {})
+                _lane = str(md.get("spot_lane")
+                            or ("MACRO" if md.get("spot_macro") else "LIVE"))
+                _book = spot_chain_commit_stage(
+                    getattr(candidate, "symbol", ""),
+                    getattr(candidate, "trigger_timeframe", ""), _lane,
+                    str(md.get("spot_pattern_id") or ""), "confirm", code,
+                    token=str(_spot_confirm_claim.get("token") or ""),
+                    photo_mid=int(_ph or 0), text_mid=int(mid or 0))
+                if not _book:
+                    print(f"SPOT confirmation ledger commit failed {code}")
+                    return 0
+            except Exception as _ledger_exc:
+                print(f"SPOT confirmation ledger error {code}: {_ledger_exc}")
+                return 0
             try:
                 from analysis.spot_terminal import mark_terminal as _mark_spot_terminal
                 if not _mark_spot_terminal(

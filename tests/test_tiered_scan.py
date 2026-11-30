@@ -63,8 +63,8 @@ def test_cadence_env_parsing(monkeypatch):
 def test_budget_and_caps(monkeypatch):
     monkeypatch.setenv("VIVA_MAX_SIGNALS_PER_DAY", "25")
     monkeypatch.setenv("VIVA_MAX_CONCURRENT_POSITIONS", "3")
-    assert ts.daily_cap() == 25 and ts.concurrent_cap() == 3
-    assert ts.concurrent_ok(2) is True and ts.concurrent_ok(3) is False
+    assert ts.daily_cap() == 25 and ts.concurrent_cap() == 2
+    assert ts.concurrent_ok(1) is True and ts.concurrent_ok(2) is False
     _store = {}
 
     class _KV:

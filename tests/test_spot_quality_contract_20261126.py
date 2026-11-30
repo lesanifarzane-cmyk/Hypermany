@@ -296,11 +296,13 @@ def test_daily_cap_scheduler_places_confirmations_before_warnings():
     assert schedule([confirm], [warning], slots=2) == [confirm, warning]
 
 
-def test_ticker_warning_lane_is_text_only_and_cannot_spend_chart_budget():
+def test_ticker_warning_lane_freezes_a_required_live_chart():
     source = (Path(__file__).parents[1] / "analysis" / "line_watch.py").read_text(
         encoding="utf-8")
-    assert "_ssa73(_titem73, None)" in source
-    assert "generate_chart as _gc73" not in source
+    assert "live_snapshot=True" in source
+    assert "send_spot_alert(" in source
+    assert "required_lifecycle=True" in source
+    assert "chart blocked: detector-owned shape missing" in source
     assert '"4h", "1d", "3d", "1w"' in source
 
 

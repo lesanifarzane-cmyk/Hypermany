@@ -73,11 +73,13 @@ class Settings:
     # Viva 2026-09-11 (final chain doctrine): per scan cycle only this many
     # NEW detailed alerts may be published — the rest defer to the next scan.
     education_max_per_scan: int = 16
-    # R99q (Viva 10-15, verbatim): the licence is a CONCURRENCY seat count,
-    # not a 24h publish quota — «۳ سیگنال همزمان روی یک نماد در یک تایم
-    # فریم … هر ستاپ … کلا ۱۸ سیگنال همزمان». Three live unfolding chains
-    # per (symbol, setup, trigger-TF); the seat frees when a chain resolves.
-    chains_per_symbol_setup_24h: int = 3
+    # Pre-confirm WATCH capacity (not an execution-position permission): three
+    # unfolding analyses may coexist per (symbol, setup, trigger-TF).  The old
+    # ``*_24h`` name is retained only as an environment/config compatibility
+    # alias; confirmed pre-TP1 execution is independently hard-clamped to two
+    # by CONFIRMED_POSITION_CAP at the persistence boundary.
+    preconfirm_chains_per_symbol_setup_tf: int = 3
+    chains_per_symbol_setup_24h: int = 3  # deprecated alias; never position cap
     # …and the turn-taking («نقش نوبتی») holds per chain: a detection inside
     # the ZONE of a live chain feeds that chain's UPDATE slot; a detection in
     # a new zone takes the next free seat.
@@ -335,7 +337,13 @@ class Settings:
             channel_name=os.getenv("CHANNEL_NAME", cls.channel_name),
             full_scan_minutes=_int("FULL_SCAN_MINUTES", cls.full_scan_minutes),
             education_max_per_scan=_int("EDUCATION_MAX_PER_SCAN", cls.education_max_per_scan),
-            chains_per_symbol_setup_24h=_int("CHAINS_PER_SYMBOL_SETUP_24H", cls.chains_per_symbol_setup_24h),
+            preconfirm_chains_per_symbol_setup_tf=_int(
+                "PRECONFIRM_CHAINS_PER_SYMBOL_SETUP_TF",
+                _int("CHAINS_PER_SYMBOL_SETUP_24H",
+                     cls.preconfirm_chains_per_symbol_setup_tf)),
+            chains_per_symbol_setup_24h=_int(
+                "CHAINS_PER_SYMBOL_SETUP_24H",
+                cls.chains_per_symbol_setup_24h),
             chain_slot_gate_enabled=_bool("CHAIN_SLOT_GATE_ENABLED", cls.chain_slot_gate_enabled),
             monitor_minutes=_int("MONITOR_MINUTES", cls.monitor_minutes),
             live_styles=os.getenv("LIVE_STYLES", cls.live_styles),

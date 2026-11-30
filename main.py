@@ -870,7 +870,8 @@ def run_discovery_scan() -> Dict[str, int]:
                     # seat immediately; no «سقف هشدار و تایید» exists.
                     _trig = str(candidate.trigger_timeframe or "").lower()
                     _concmax = max(1, int(getattr(
-                        SETTINGS, "chains_per_symbol_setup_24h", 3) or 3))
+                        SETTINGS, "preconfirm_chains_per_symbol_setup_tf",
+                        getattr(SETTINGS, "chains_per_symbol_setup_24h", 3)) or 3))
                     try:
                         live_chains = [
                             c for c in open_chains_for(candidate.symbol, candidate.setup_code, _trig)
@@ -1763,196 +1764,355 @@ def _spot_candidate_pattern_retired(candidate) -> bool:
         return False
 
 
-def _spot_hit_pass(bundles: dict) -> int:
-    """R99q15 SPOT HIT LANE (charts five…seven of a unique id, his 10-16 law:
-    «بعد ۳ تا هیت شدن .. هر شناسه از لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً
-    بیشتر نشه»).
+_SPOT_DOMINO_ALERT_PREFIX = {
+    "initial": ("initial",),
+    "touch": ("initial", "touch"),
+    "break_watch": ("initial", "touch", "break_watch"),
+    "break_close": ("initial", "touch", "break_watch", "break_close"),
+}
 
-    Runs inside the spot pass and spends NO extra request: the live price of
-    each open position is the last (in-progress) close of the frame the pass
-    already fetched. Each rung is claimed through the journey ledger, so a
-    position can never grow past its unique id's 7-chart budget; when the
-    budget is spent the hit still posts — as a numbered TEXT-ONLY reply.
+
+def _spot_domino_alert_prefix(stage: str) -> tuple:
+    """Required ordered chart prefix through one pre-confirmation stage."""
+    return _SPOT_DOMINO_ALERT_PREFIX.get(str(stage or "").lower(), ())
+
+
+def _spot_domino_display_stage(item: dict, domino_stage: str) -> str:
+    """Give synthetic/observed nodes truthful, unambiguous public labels."""
+    stage = str(domino_stage or "").lower()
+    raw = str((item or {}).get("stage") or "").upper()
+    if stage == "initial":
+        return "MACRO_INSIDE" if (item or {}).get("spot_macro") else "INITIAL"
+    if stage == "touch":
+        return "TOUCH"
+    if stage == "break_watch":
+        return "NEAR_BREAK"
+    if stage == "break_close":
+        return "BREAK_DOWN" if raw == "BREAK_DOWN" else "BREAK_UP"
+    return raw or "INITIAL"
+
+
+def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
+                                     domino_stage: str) -> dict:
+    """Reserve, render and publish one required Spot alert stage.
+
+    Reservation happens before rendering so every artifact is keyed by the one
+    durable public id.  A render failure releases the claim because Telegram
+    was never contacted; a send failure remains owned by the publication-state
+    machine and is not blindly replayed here.
     """
+    result = {"ok": False, "posted": False, "mid": 0, "reason": ""}
+    try:
+        from analysis.spot_engine import (
+            build_spot_alert_candidate, spot_chain_abort_stage,
+            spot_chain_claim_stage,
+        )
+        from bot.messages_v7 import _stage_chart, send_spot_alert
+        payload = dict(item or {})
+        payload["_domino_stage"] = str(domino_stage or "").lower()
+        payload["stage"] = _spot_domino_display_stage(
+            payload, payload["_domino_stage"])
+        symbol = str(payload.get("symbol") or "").upper()
+        tf = str(payload.get("tf") or "").lower()
+        lane = _spot_item_owner_lane(payload)
+        geometry = str(payload.get("spot_pattern_id") or "").strip().lower()
+        claim = spot_chain_claim_stage(
+            symbol, tf, lane, geometry, payload["_domino_stage"],
+            public_code=str(payload.get("chain_code") or ""))
+        if claim.get("committed"):
+            result.update({"ok": True, "mid": int(claim.get("message_id") or 0),
+                           "reason": "COMMITTED"})
+            return result
+        if not claim.get("acquired"):
+            result["reason"] = str(claim.get("reason") or "CLAIM_BLOCKED")
+            return result
+        payload["_domino_claim"] = claim
+        payload["chain_code"] = str(claim.get("code") or "")
+        candidate = build_spot_alert_candidate(payload)
+        candidate.signal_id = str(claim.get("code") or candidate.signal_id)
+        candidate.metadata = dict(candidate.metadata or {})
+        candidate.metadata["public_code"] = candidate.signal_id
+        candidate.metadata["spot_domino_stage"] = payload["_domino_stage"]
+        bundle = (bundles or {}).get(symbol)
+        frame = bundle.get(tf) if bundle is not None else None
+        if frame is None or not len(frame):
+            spot_chain_abort_stage(
+                symbol, tf, lane, geometry, payload["_domino_stage"],
+                str(claim.get("token") or ""))
+            result["reason"] = "FRAME_MISSING"
+            return result
+        artifact_stage = f"spot_{payload['_domino_stage']}"
+        chart, file_id = _stage_chart(
+            candidate, artifact_stage, frame, confirmed=False,
+            live_snapshot=bool(payload.get("_event_source") in {"ticker", "live"}))
+        if not chart and not file_id:
+            spot_chain_abort_stage(
+                symbol, tf, lane, geometry, payload["_domino_stage"],
+                str(claim.get("token") or ""))
+            result["reason"] = "CHART_MISSING"
+            return result
+        mid = int(send_spot_alert(
+            payload, chart, file_id=file_id, signal_id=candidate.signal_id,
+            artifact_stage=artifact_stage) or 0)
+        if not mid:
+            result["reason"] = "SEND_FAILED"
+            return result
+        try:
+            from analysis.spot_engine import spot_chart_budget_commit
+            spot_chart_budget_commit(lane, required_lifecycle=True)
+        except Exception:
+            pass
+        result.update({"ok": True, "posted": True, "mid": mid,
+                       "reason": "PUBLISHED", "code": candidate.signal_id})
+        return result
+    except Exception as exc:
+        result["reason"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+
+def _spot_adopt_current_chain_code(candidate) -> str:
+    """Adopt the durable geometry-bound Spot id after warning publication."""
+    try:
+        from analysis.spot_engine import spot_chain_snapshot
+        md = dict(getattr(candidate, "metadata", None) or {})
+        lane = _spot_candidate_owner_lane(candidate)
+        book = spot_chain_snapshot(
+            getattr(candidate, "symbol", ""),
+            getattr(candidate, "trigger_timeframe", ""), lane)
+        pid = str(md.get("spot_pattern_id") or "").lower()
+        if (str(book.get("geometry_id") or "").lower() == pid
+                and str(book.get("code") or "")):
+            md["public_code"] = str(book["code"])
+            md["spot_chain_one_id"] = True
+            candidate.metadata = md
+            candidate.signal_id = str(book["code"])
+        return str(md.get("public_code")
+                   or getattr(candidate, "signal_id", "") or "")
+    except Exception:
+        return str(getattr(candidate, "signal_id", "") or "")
+
+
+def _spot_confirmation_alert_item(candidate, frame) -> dict:
+    """Build the truthful closed-break warning that must parent confirmation."""
+    md = dict(getattr(candidate, "metadata", None) or {})
+    patterns = list(md.get("render_patterns") or md.get("pattern_commands") or [])
+    pattern = patterns[0] if patterns else {}
+    kind = str(md.get("pattern_type") or pattern.get("type") or "EDGE").upper()
+    fa = rule = ""
+    try:
+        from analysis.patterns import pattern_info
+        info = pattern_info(kind) or {}
+        fa, rule = str(info.get("fa") or ""), str(info.get("rule_fa") or "")
+    except Exception:
+        pass
+    close = float(getattr(candidate, "planned_entry", 0) or 0.0)
+    edge = float(md.get("spot_broken_level") or close)
+    atr = float(md.get("atr") or 0.0)
+    try:
+        if atr <= 0 and frame is not None and len(frame):
+            atr = float((frame["high"].astype(float) - frame["low"].astype(float))
+                        .tail(14).mean() or 0.0)
+    except Exception:
+        pass
+    return {
+        "stage": "BREAK_UP", "_event_source": "closed",
+        "symbol": str(getattr(candidate, "symbol", "") or "").upper(),
+        "tf": str(getattr(candidate, "trigger_timeframe", "") or "").lower(),
+        "side": "HIGH", "pattern": kind, "pattern_fa": fa, "rule_fa": rule,
+        "close": close, "edge": edge, "atr": atr,
+        "distance_pct": ((edge - close) / close * 100.0 if close else 0.0),
+        "vol_ratio": 0.0, "pattern_commands": patterns,
+        "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
+        "spot_macro": bool(md.get("spot_macro")),
+        "spot_lane": _spot_candidate_owner_lane(candidate),
+        "spot_macro_window": int(md.get("spot_macro_window") or 0),
+        "chain_code": str(md.get("public_code")
+                          or getattr(candidate, "signal_id", "") or ""),
+        "bar_ts": str(md.get("spot_break_bar") or md.get("confirm_bar") or ""),
+        "detected_at": str(getattr(candidate, "confirmed_at", "") or ""),
+        "sig": (f"{str(getattr(candidate, 'symbol', '') or '').upper()}|"
+                f"{str(getattr(candidate, 'trigger_timeframe', '') or '').lower()}|"
+                f"{kind}|HIGH|CONFIRM_CLOSE"),
+    }
+
+
+def _spot_ensure_confirmation_predecessor(candidate, bundle) -> bool:
+    """Materialize the exact initial→touch→watch→closed-break prefix."""
+    try:
+        tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+        frame = bundle.get(tf) if bundle is not None else None
+        if frame is None or not len(frame):
+            return False
+        item = _spot_confirmation_alert_item(candidate, frame)
+        owner_bundle = {str(item.get("symbol") or "").upper(): bundle}
+        for stage in _spot_domino_alert_prefix("break_close"):
+            outcome = _spot_publish_domino_alert_stage(
+                item, owner_bundle, stage)
+            if not outcome.get("ok"):
+                return False
+        return True
+    except Exception as exc:
+        print(f"spot confirmation predecessor warning: {exc}")
+        return False
+
+
+def _spot_hit_pass(bundles: dict) -> int:
+    """Publish TP1/TP2/TP3 as required chart nodes of the Spot domino."""
     posted = 0
     try:
-        from analysis.spot_engine import (spot_positions_open as _spo,
-                                          spot_hit_scan as _shs,
-                                          spot_position_commit as _spc,
-                                          spot_hit_candidate as _shc,
-                                          _spot_journey_slot as _js15)
-        # E1 (audit 2026-10-19): `generate_chart` was never imported in this
-        # scope — every spot TP-hit that won a journey slot died on a NameError
-        # swallowed by the `except Exception` below, so the hit message was
-        # silently dropped. Bound here, once, for the whole pass.
-        from bot.messages_v7 import send_spot_hit as _ssh15, _stage_chart as _sc15
-        from database.bot_kv import get_json as _g15, set_json as _s15
-        import time as _t15
-        _open = _spo()
-        if not _open:
-            return 0
-        for _code, _pos in list(_open.items()):
+        from analysis.spot_engine import (
+            spot_chain_abort_stage, spot_chain_claim_stage,
+            spot_hit_candidate, spot_hit_scan, spot_position_commit,
+            spot_positions_open,
+        )
+        from bot.messages_v7 import _stage_chart, send_spot_hit
+        for code, pos in list((spot_positions_open() or {}).items()):
             try:
-                if _pos.get("closed"):
+                if not isinstance(pos, dict) or pos.get("closed"):
                     continue
-                _b = bundles.get(str(_pos.get("symbol") or "").upper())
-                if _b is None:
+                symbol = str(pos.get("symbol") or "").upper()
+                tf = str(pos.get("tf") or "").lower()
+                bundle = (bundles or {}).get(symbol)
+                frame = bundle.get(tf) if bundle is not None else None
+                if frame is None or not len(frame):
                     continue
-                _frame = _b.get(str(_pos.get("tf") or ""))
-                if _frame is None or not len(_frame):
+                price = float(frame["close"].iloc[-1])
+                hit = spot_hit_scan(pos, price)
+                if not hit:
                     continue
-                _price15 = float(_frame["close"].iloc[-1])
-                _hit15 = _shs(_pos, _price15)
-                if not _hit15:
+                index = max(1, min(3, int(hit.get("index") or 1)))
+                stage = f"h{index}"
+                lane = _spot_lane(pos.get("spot_lane")
+                                  or ("MACRO" if pos.get("spot_macro") else "LIVE"))
+                geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
+                claim = spot_chain_claim_stage(
+                    symbol, tf, lane, geometry, stage,
+                    public_code=str(pos.get("code") or code))
+                chart, file_id = None, ""
+                if claim.get("acquired"):
+                    candidate = spot_hit_candidate(pos)
+                    candidate.signal_id = str(claim.get("code") or code)
+                    candidate.metadata = dict(candidate.metadata or {})
+                    candidate.metadata["public_code"] = candidate.signal_id
+                    candidate.metadata["spot_domino_stage"] = stage
+                    chart, file_id = _stage_chart(
+                        candidate, str(hit.get("kind") or f"tp{index}"),
+                        frame, confirmed=True)
+                    if not chart and not file_id:
+                        spot_chain_abort_stage(
+                            symbol, tf, lane, geometry, stage,
+                            str(claim.get("token") or ""))
+                        print(f"spot hit artifact unavailable {code}/{stage} — deferred")
+                        continue
+                elif not claim.get("committed"):
+                    print(f"spot hit claim blocked {code}/{stage}: {claim.get('reason')}")
                     continue
-                _key15 = (f"spot_chain|{str(_pos.get('symbol') or '').upper()}"
-                          f"|{str(_pos.get('tf') or '').upper()}"
-                          + ("|MACRO" if _spot_lane(_pos.get("spot_lane"))
-                             == "MACRO" else ""))
-                _m15 = dict(_g15(_key15, {}) or {})
-                from analysis.spot_engine import spot_chain_bind_geometry as _sbg15
-                _pid15 = str(_pos.get("spot_pattern_id") or "").strip().lower()
-                _m15, _rot15 = _sbg15(_m15, _pid15)
-                _dirty15 = _rot15
-                if str(_m15.get("code") or "") not in {"", str(_code)}:
-                    _m15 = {"geometry_id": _pid15, "code": str(_code)}
-                    _dirty15 = True
-                elif not _m15.get("code"):
-                    _m15["code"] = str(_code)
-                    _dirty15 = True
-                if _dirty15:
-                    _s15(_key15, _m15)
-                _slot15 = _js15(_m15, f"h{int(_hit15.get('index') or 1)}", _t15.time())
-                _chart15, _file15 = None, ""
-                try:
-                    from analysis.spot_engine import spot_chart_budget_available
-                    _owner15 = _spot_lane(_pos.get("spot_lane"))
-                    # This lifecycle pass runs after Macro/LIVE admissions in
-                    # the full scan, so an unused reservation may be borrowed.
-                    _chart_budget15 = bool(
-                        _slot15 and spot_chart_budget_available(
-                            _owner15, allow_reserved_live=True))
-                except Exception:
-                    _chart_budget15 = False
-                _cand15 = _shc(_pos)
-                if _cand15 is not None and _chart_budget15:
-                    _chart15, _file15 = _sc15(
-                        _cand15, str(_hit15.get("kind") or "tp1"),
-                        _frame, confirmed=True)
-                # At the hard daily ceiling, lifecycle hits continue as a
-                # numbered text reply; no extra image is rendered or uploaded.
-                if _chart_budget15 and not _chart15 and not _file15:
-                    # Legacy/no-longer-valid geometry cannot produce a chart,
-                    # but lifecycle accounting still continues as text-only.
-                    print(f"spot hit artifact unavailable {_code}/{_hit15.get('kind')} — text only")
-                _mid15 = _ssh15(
-                    _pos, _hit15, chart=_chart15, file_id=_file15,
-                    slot=str(_slot15 or ""))
-                if _mid15:
-                    if _chart15 or _file15:
-                        try:
-                            from analysis.spot_engine import spot_chart_budget_commit
-                            spot_chart_budget_commit(_owner15)
-                        except Exception:
-                            pass
-                    _pos_after = _spc(_code, str(_hit15.get("kind") or ""), int(_mid15))
-                    posted += 1
-                    print(f"🪙 spot hit {_hit15.get('kind')} {_pos.get('symbol')} "
-                          f"{_pos.get('tf')} slot={_slot15 or 'text-only'} mid={_mid15}")
-                    if str((_pos_after or {}).get("closed") or "").upper() == "ALL_TARGETS":
-                        _release_terminal_spot_event({
-                            "event": "CLOSED", "source": "SPOTBREAK",
-                            "public_code": str(_pos.get("code") or _code),
-                            "symbol": str(_pos.get("symbol") or ""),
-                            "trigger_timeframe": str(_pos.get("tf") or ""),
-                            "close_reason": "ALL_TARGETS",
-                        })
-            except Exception as _he15:
-                print(f"spot hit skip {_code}: {_he15}")
+                mid = int(send_spot_hit(
+                    pos, hit, chart=chart, file_id=file_id,
+                    slot=stage, chain_claim=claim) or 0)
+                if not mid:
+                    continue
+                if chart or file_id:
+                    try:
+                        from analysis.spot_engine import spot_chart_budget_commit
+                        spot_chart_budget_commit(lane, required_lifecycle=True)
+                    except Exception:
+                        pass
+                pos_after = spot_position_commit(
+                    code, str(hit.get("kind") or ""), mid)
+                posted += 1
+                print(f"🪙 spot hit {hit.get('kind')} {symbol} {tf} "
+                      f"stage={stage} mid={mid}")
+                if str((pos_after or {}).get("closed") or "").upper() == "ALL_TARGETS":
+                    _release_terminal_spot_event({
+                        "event": "CLOSED", "source": "SPOTBREAK",
+                        "public_code": str(pos.get("code") or code),
+                        "symbol": symbol, "trigger_timeframe": tf,
+                        "close_reason": "ALL_TARGETS",
+                    })
+            except Exception as exc:
+                print(f"spot hit skip {code}: {exc}")
         return posted
-    except Exception as _e15:
-        print(f"spot hit lane skipped: {_e15}")
+    except Exception as exc:
+        print(f"spot hit lane skipped: {exc}")
         return posted
-
 
 def _spot_journey_book(symbol: str, tf: str, slot: str = "", chart: bool = False,
                        mid: int = 0, alert_mid: int = 0,
                        geometry_id: str = "", public_code: str = "",
                        spot_lane: str = "LIVE") -> dict:
-    """R99q15 SEVEN-CHART JOURNEY ledger (his 10-16 law, verbatim: «چارت چهارم
-    همراه پیام تایید ورود به پوزیشن میاد و بعد ۳ تا هیت شدن یعنی هر شناسه از
-    لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً بیشتر نشه»).
+    """Deprecated flat-ledger adapter, retained atomically for old receipts.
 
-    One unique id owns: s1 recognition → s2 touch → s3 break → s4 confirmation
-    → h1/h2/h3 hits = at most 7 charts; every other update is a numbered
-    TEXT-ONLY reply. The ledger lives in `spot_chain|SYM|TF`, the same key the
-    ladder sender and the number counter already use.
+    Runtime V2 publication uses ``spot_chain_claim_stage/commit_stage`` with
+    photo+text ids.  This adapter only adopts legacy s1…s4 records during a
+    rolling deployment and may never clobber a newer public code.
     """
     try:
-        from database.bot_kv import get_json as _g, set_json as _s
         import time as _t
+        from analysis.spot_engine import spot_chain_bind_geometry
+        from database.bot_kv import mutate_json
         key = (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
                + ("|MACRO" if _spot_lane(spot_lane) == "MACRO" else ""))
-        m = dict(_g(key, {}) or {})
-        from analysis.spot_engine import spot_chain_bind_geometry as _sbg
         fingerprint = str(geometry_id or "").strip().lower()
         code = str(public_code or "").strip()
-        m, _ = _sbg(m, fingerprint)
-        if code and m.get("code") and str(m.get("code")) != code:
-            # Same geometry but a different live public id means another worker
-            # advanced the journey after this candidate was built. Never let a
-            # stale confirmation overwrite that newer ledger.
-            return {}
-        if code and not m.get("code"):
-            m["code"] = code
-        if not m.get("code"):
-            return {}
-        if slot and mid:
-            m[str(slot)] = int(mid)
-        if chart:
-            m["charts"] = int(m.get("charts") or 0) + 1
-        if mid:
-            _mid = int(mid)
-            m["mid"] = _mid
-            m["head"] = int(m.get("head") or 0) or _mid
-            m["n"] = int(m.get("n") or 0) + 1
-            if str(slot) == "s4":
-                m["confirm"] = _mid
-            else:
-                m["last"] = _mid
-        if alert_mid:
-            m["alert"] = int(alert_mid)
-        m["ts"] = _t.time()
-        _s(key, m)
-        return m
+        conflict = {"value": False}
+
+        def _update(raw):
+            meta, _ = spot_chain_bind_geometry(dict(raw or {}), fingerprint)
+            if code and meta.get("code") and str(meta.get("code")) != code:
+                conflict["value"] = True
+                return meta
+            if code and not meta.get("code"):
+                meta["code"] = code
+            if not meta.get("code"):
+                conflict["value"] = True
+                return meta
+            if slot and mid:
+                meta[str(slot)] = int(mid)
+            if chart:
+                meta["charts"] = int(meta.get("charts") or 0) + 1
+            if mid:
+                value = int(mid)
+                meta["mid"] = value
+                meta["head"] = int(meta.get("head") or 0) or value
+                meta["n"] = int(meta.get("n") or 0) + 1
+                if str(slot) in {"s4", "confirm"}:
+                    meta["confirm"] = value
+                else:
+                    meta["last"] = value
+            if alert_mid:
+                meta["alert"] = int(alert_mid)
+            meta["ts"] = _t.time()
+            return meta
+
+        stored = dict(mutate_json(key, _update, {}) or {})
+        return {} if conflict["value"] else stored
     except Exception:
         return {}
 
 
 def _spot_confirm_book(cand, mid: int, alert_mid: int = 0) -> None:
-    """Chart #4 = the confirmation of the SAME unique id and geometry."""
-    md = getattr(cand, "metadata", None) or {}
+    """Open hit monitoring only after the V2 confirmation node is durable."""
+    md = dict(getattr(cand, "metadata", None) or {})
     expected_code = str(md.get("public_code")
                         or getattr(cand, "signal_id", "") or "")
-    book = _spot_journey_book(
-        getattr(cand, "symbol", ""), getattr(cand, "trigger_timeframe", ""),
-        slot="s4", chart=True, mid=int(mid or 0),
-        alert_mid=int(alert_mid or 0),
-        geometry_id=str(md.get("spot_pattern_id") or ""),
-        public_code=expected_code,
-        spot_lane=_spot_candidate_owner_lane(cand))
-    if not book or str(book.get("code") or "") != expected_code:
-        print("spot confirmation ledger rejected stale geometry/code")
-        return
-    # the position is now OPEN: the hit lane (h1/h2/h3) needs its ladder
+    lane = _spot_candidate_owner_lane(cand)
     try:
-        from analysis.spot_engine import spot_position_open as _spo65
-        _lad = (md.get("target_ladder") or {}).get("targets") or []
-        if _lad:
-            _spo65(cand, [float(x) for x in _lad], int(mid or 0))
-    except Exception as _spe65:
-        print(f"spot position store skipped: {_spe65}")
-
+        from analysis.spot_engine import (
+            spot_chain_snapshot, spot_chain_stage_mid, spot_position_open,
+        )
+        book = spot_chain_snapshot(
+            getattr(cand, "symbol", ""),
+            getattr(cand, "trigger_timeframe", ""), lane)
+        if (str(book.get("code") or "") != expected_code
+                or int(spot_chain_stage_mid(book, "confirm") or 0) != int(mid or 0)):
+            print("spot confirmation ledger rejected stale geometry/code")
+            return
+        targets = (md.get("target_ladder") or {}).get("targets") or []
+        if targets:
+            spot_position_open(cand, [float(x) for x in targets], int(mid or 0))
+    except Exception as exc:
+        print(f"spot position store skipped: {exc}")
 
 def _spot_update_events_enabled() -> bool:
     """10-11 (his kill-useless-updates law): the r57 update events
@@ -2367,6 +2527,107 @@ def run_spot_scan() -> Dict[str, int]:
         select_best_spot_timeframe(pending))
     ladder = prioritize_spot_macro_items(
         select_best_spot_timeframe(ladder))
+    # ── SPOT DOMINO V2: warnings run BEFORE confirmations so a close and its
+    # confirmation can never invert.  Every observed stage is chart-required;
+    # there is no budget gate for required lifecycle charts, and the first
+    # observed item also bootstraps the chain's initial chart.
+    try:
+        from analysis.spot_engine import (
+            build_spot_alert_candidate, spot_alert_check, spot_alert_commit,
+            spot_break_lock_check, spot_break_lock_commit, spot_domino_stage,
+        )
+        for aitem in ladder:
+            try:
+                raw_stage = str(aitem.get("stage") or "").upper()
+                lane = _spot_item_owner_lane(aitem)
+                symbol = str(aitem.get("symbol") or "").upper()
+                tf = str(aitem.get("tf") or "")
+                try:
+                    from analysis.spot_terminal import current_chain_is_terminal
+                    if current_chain_is_terminal(symbol, tf, lane=lane):
+                        stats["terminal_warning_skip"] = \
+                            stats.get("terminal_warning_skip", 0) + 1
+                        continue
+                except Exception:
+                    pass
+                if not _spot_geometry_owner_allows(
+                        symbol, tf, str(aitem.get("pattern") or ""),
+                        str(aitem.get("spot_pattern_id") or ""), lane):
+                    stats["geometry_owner_warning_skip"] = \
+                        stats.get("geometry_owner_warning_skip", 0) + 1
+                    continue
+                if _spot_symbol_position_open(symbol, tf, lane):
+                    stats["symbol_owner_warning_skip"] = \
+                        stats.get("symbol_owner_warning_skip", 0) + 1
+                    continue
+                if raw_stage == "BREAK_UP" and _spot_sym_tf_stamped(symbol, tf, lane):
+                    stats["up_dup_skip"] = stats.get("up_dup_skip", 0) + 1
+                    continue
+                if not spot_break_lock_check(aitem) or not spot_alert_check(aitem):
+                    continue
+
+                candidate = build_spot_alert_candidate(aitem)
+                try:
+                    from analysis.publication_policy import (
+                        geometry_publication_decision as _alert_geometry_decision,
+                        publication_decision as _alert_score_decision,
+                    )
+                    score_gate = _alert_score_decision(
+                        candidate, stage="spot_watch")
+                    geometry_gate = _alert_geometry_decision(
+                        candidate, stage="spot_watch")
+                    if not score_gate.allowed or not geometry_gate.allowed:
+                        stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
+                        reason = (score_gate.reason if not score_gate.allowed
+                                  else geometry_gate.reason)
+                        reasons = stats.setdefault("quality_gate_reasons", {})
+                        reasons[reason] = int(reasons.get(reason, 0)) + 1
+                        continue
+                except Exception as exc:
+                    _spot_failed_symbols.add(symbol)
+                    stats["errors"] += 1
+                    print(f"spot alert publication gate warning {symbol}: {exc}")
+                    continue
+
+                actual_stage = spot_domino_stage(aitem)
+                plan = _spot_domino_alert_prefix(actual_stage)
+                complete = bool(plan)
+                for stage_name in plan:
+                    outcome = _spot_publish_domino_alert_stage(
+                        aitem, bundles, stage_name)
+                    if not outcome.get("ok"):
+                        complete = False
+                        reason = str(outcome.get("reason") or "UNKNOWN")
+                        stats["domino_deferred"] = stats.get("domino_deferred", 0) + 1
+                        if reason in {"FRAME_MISSING", "CHART_MISSING", "SEND_FAILED"} \
+                                or reason.startswith(("RuntimeError", "ValueError")):
+                            _spot_failed_symbols.add(symbol)
+                            if reason == "CHART_MISSING":
+                                stats["chart_fail"] = stats.get("chart_fail", 0) + 1
+                            elif reason == "SEND_FAILED":
+                                stats["alert_send_fail"] = \
+                                    stats.get("alert_send_fail", 0) + 1
+                        print(f"spot domino deferred {symbol}|{tf}|{stage_name}: {reason}")
+                        break
+                    if outcome.get("posted"):
+                        stats["alerts"] = stats.get("alerts", 0) + 1
+                if not complete:
+                    continue
+                spot_alert_commit(aitem)
+                if raw_stage in {"BREAK_UP", "BREAK_DOWN"}:
+                    spot_break_lock_commit(aitem)
+                _spot_geometry_owner_commit(
+                    symbol, tf, str(aitem.get("pattern") or ""),
+                    str(aitem.get("spot_pattern_id") or ""), lane)
+            except Exception as exc:
+                _spot_failed_symbols.add(str(aitem.get("symbol") or "").upper())
+                stats["errors"] += 1
+                print(f"spot alert warning {aitem.get('symbol')}: {exc}")
+    except ImportError as exc:
+        _spot_global_receipt_failure = True
+        stats["errors"] += 1
+        print(f"spot ladder import failed: {exc}")
+
     _spot_open_by_setup = None
     for cand in pending:   # 10-11: ONE position per symbol across all TFs
         # The legacy law above governs LIVE; explicit MACRO owners are isolated
@@ -2374,6 +2635,23 @@ def run_spot_scan() -> Dict[str, int]:
         # Audit-compatible LIVE forms: _spot_tf_position_open(cand.symbol, cand.trigger_timeframe)
         # and _spot_symbol_position_open(cand.symbol); calls below add the lane.
         _cand_lane = _spot_candidate_owner_lane(cand)
+        # Warnings are published first in this pass.  A candidate was built
+        # earlier during detection, so adopt the chain's now-durable one id
+        # before rendering/claiming confirmation.
+        try:
+            from analysis.spot_engine import spot_chain_snapshot
+            _md_chain = dict(getattr(cand, "metadata", None) or {})
+            _book_chain = spot_chain_snapshot(
+                cand.symbol, cand.trigger_timeframe, _cand_lane)
+            _pid_chain = str(_md_chain.get("spot_pattern_id") or "").lower()
+            if (str(_book_chain.get("geometry_id") or "").lower() == _pid_chain
+                    and str(_book_chain.get("code") or "")):
+                _md_chain["public_code"] = str(_book_chain["code"])
+                _md_chain["spot_chain_one_id"] = True
+                cand.metadata = _md_chain
+                cand.signal_id = str(_book_chain["code"])
+        except Exception:
+            pass
         if _spot_candidate_pattern_retired(cand):
             stats["retired_geometry_skip"] = stats.get("retired_geometry_skip", 0) + 1
             continue
@@ -2493,15 +2771,16 @@ def run_spot_scan() -> Dict[str, int]:
             continue
         try:
             from analysis.spot_engine import spot_chart_budget_available
-            # Macro candidates were moved to the head of the full-pass queue.
-            # Once that reservation has been attempted, LIVE may borrow every
-            # unused seat while the total cap remains exactly unchanged.
+            # Confirmation is a required domino node; the optional ten-chart
+            # discovery pool may never starve it (or Macro work).
             if not spot_chart_budget_available(
-                    _cand_lane, allow_reserved_live=True):
-                stats["daily_chart_cap_skip"] = stats.get("daily_chart_cap_skip", 0) + 1
+                    _cand_lane, required_lifecycle=True):
+                stats["required_chart_guard_error"] = \
+                    stats.get("required_chart_guard_error", 0) + 1
                 continue
         except Exception:
-            stats["daily_chart_cap_skip"] = stats.get("daily_chart_cap_skip", 0) + 1
+            stats["required_chart_guard_error"] = \
+                stats.get("required_chart_guard_error", 0) + 1
             continue
         # R65 SNAPSHOT AT DETECTION (spot): the shape/trend is frozen the
         # moment its chain is born, so the confirmation or the rejection is
@@ -2515,6 +2794,11 @@ def run_spot_scan() -> Dict[str, int]:
             _bundle_for_chart = bundles.get(cand.symbol.upper())
             frame = (_bundle_for_chart.get(cand.trigger_timeframe)
                      if _bundle_for_chart is not None else None)
+            if not _spot_ensure_confirmation_predecessor(
+                    cand, _bundle_for_chart):
+                stats["confirmation_chain_deferred"] = \
+                    stats.get("confirmation_chain_deferred", 0) + 1
+                continue
             chart, file_id = (_stage_chart(cand, "confirmation", frame, confirmed=True)
                               if frame is not None else (None, ""))
             if not chart and not file_id:
@@ -2540,7 +2824,8 @@ def run_spot_scan() -> Dict[str, int]:
                 if _pub_mid:
                     try:
                         from analysis.spot_engine import spot_chart_budget_commit
-                        spot_chart_budget_commit(_cand_lane)
+                        spot_chart_budget_commit(
+                            _cand_lane, required_lifecycle=True)
                     except Exception:
                         pass
                     _spot_symbol_position_commit(
@@ -2603,205 +2888,8 @@ def run_spot_scan() -> Dict[str, int]:
             stats["errors"] += 1
             stats["last_error"] = f"{type(exc).__name__}: {exc}"[:160]
             print(f"spot publish warning {cand.symbol}: {exc}")
-    # ── round 16: the ladder — warnings are analysis, they never spend the
-    # signal budget, but they carry their own daily cap and their own dedup.
-    # Order: strongest stage first so the cap never eats a BREAK_DOWN to feed
-    # a TOUCH.
-    _stage_rank = {"BREAK_UP": 4, "BREAK_DOWN": 3, "NEAR_BREAK": 2,
-                   "TOUCH": 1, "MACRO_INSIDE": 0}
-    ladder.sort(key=lambda it: _stage_rank.get(str(it.get("stage") or ""), 0),
-                reverse=True)
-    try:
-        from bot.messages_v7 import send_spot_alert as _send_spot_alert
-        from analysis.spot_engine import (spot_alert_check, spot_alert_commit,
-                                          build_spot_alert_candidate,
-                                          spot_break_lock_check,
-                                          spot_break_lock_commit)
-        for aitem in ladder:   # r56: no budget — cooldown stamps are the layer
-            try:
-                _stage73s = str(aitem.get('stage') or '').upper()
-                _lane73s = _spot_item_owner_lane(aitem)
-                # Public journey terminal guard (fresh DB read): geometric alert
-                # signatures may keep changing after confirmation, but the
-                # symbol|TF|code chain is closed and may emit no later warning.
-                try:
-                    from analysis.spot_terminal import current_chain_is_terminal as _spot_term
-                    if _spot_term(str(aitem.get('symbol') or ''),
-                                  str(aitem.get('tf') or ''),
-                                  lane=_lane73s):
-                        stats["terminal_warning_skip"] = \
-                            stats.get("terminal_warning_skip", 0) + 1
-                        continue
-                except Exception:
-                    pass
-                if not _spot_geometry_owner_allows(
-                        str(aitem.get("symbol") or ""),
-                        str(aitem.get("tf") or ""),
-                        str(aitem.get("pattern") or ""),
-                        str(aitem.get("spot_pattern_id") or ""),
-                        _lane73s):
-                    stats["geometry_owner_warning_skip"] = \
-                        stats.get("geometry_owner_warning_skip", 0) + 1
-                    continue
-                if _spot_symbol_position_open(
-                        str(aitem.get("symbol") or ""),
-                        str(aitem.get("tf") or ""), _lane73s):
-                    stats["symbol_owner_warning_skip"] = \
-                        stats.get("symbol_owner_warning_skip", 0) + 1
-                    continue
-                # ── 10-10 (ii): BREAK_UP is a dup when the confirm lane
-                # already published this (symbol, tf) — the CONFIRM chart
-                # owns the event (DOWN has no confirm lane: never skipped).
-                if _stage73s == 'BREAK_UP' and _spot_sym_tf_stamped(
-                        str(aitem.get('symbol') or ''),
-                        str(aitem.get('tf') or ''), _lane73s):
-                    stats["up_dup_skip"] = stats.get("up_dup_skip", 0) + 1
-                    continue
-                # ── 10-10 (i): kindless BREAK lock — KIND/bucket flip-flops
-                # collapse to one warning per sym|tf|side per 1xTF.
-                if not spot_break_lock_check(aitem):
-                    stats["break_lock_skip"] = stats.get("break_lock_skip", 0) + 1
-                    continue
-                if not spot_alert_check(aitem):
-                    continue
-                cand = build_spot_alert_candidate(aitem)
-                try:
-                    from analysis.publication_policy import (
-                        geometry_publication_decision as _alert_geometry_decision,
-                        publication_decision as _alert_score_decision,
-                    )
-                    _alert_score = _alert_score_decision(cand, stage="spot_watch")
-                    _alert_geometry = _alert_geometry_decision(cand, stage="spot_watch")
-                    if not _alert_score.allowed or not _alert_geometry.allowed:
-                        stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
-                        _reason = (_alert_score.reason if not _alert_score.allowed
-                                   else _alert_geometry.reason)
-                        _reasons = stats.setdefault("quality_gate_reasons", {})
-                        _reasons[_reason] = int(_reasons.get(_reason, 0)) + 1
-                        continue
-                except Exception as _gate_exc:
-                    _spot_failed_symbols.add(str(cand.symbol).upper())
-                    stats["errors"] += 1
-                    print(f"spot alert publication gate warning {cand.symbol}: {_gate_exc}")
-                    continue
-                # ── 10-12 journey: each chain charts at most twice — s1 the
-                # first warning (TOUCH/NEAR/BREAK alike), s2 the first break
-                # after it. Every other ladder send is SKIPPED (no per-scan
-                # chartless texts — his final law).
-                _slot73 = None
-                try:
-                    from database.bot_kv import get_json as _gj73, set_json as _sj73
-                    from bot.messages_v7 import _spot_ladder_chain_key as _ck73
-                    from analysis.spot_engine import (
-                        _spot_journey_slot as _js73f,
-                        spot_chain_bind_geometry as _sbg73,
-                    )
-                    import time as _t73
-                    _ckey73 = _ck73(
-                        str(aitem.get('symbol') or ''),
-                        str(aitem.get('tf') or ''),
-                        str(aitem.get('pattern') or ''), _lane73s)
-                    _jm73 = _gj73(_ckey73, {}) or {}
-                    _jm73, _rotated73 = _sbg73(
-                        _jm73, str(aitem.get("spot_pattern_id") or ""))
-                    if _rotated73:
-                        _sj73(_ckey73, _jm73)
-                        stats["geometry_chain_rotated"] = \
-                            stats.get("geometry_chain_rotated", 0) + 1
-                    _now73 = _t73.time()
-                    # R99q15 SEVEN-CHART JOURNEY (his 10-16 law): the FIRST
-                    # warning of a chain is the recognition chart (s1), a later
-                    # press to either side is the touch chart (s2) and the break
-                    # is the third (s3); the confirmation claims s4 and the three
-                    # hits claim h1…h3 — seven charts for one unique id, and
-                    # never more (spot_engine.spot_chain_chart_cap).
-                    _want73 = []
-                    if not int(_jm73.get("charts") or 0):
-                        _want73 = ["s1"]
-                    elif _stage73s in ("BREAK_UP", "BREAK_DOWN"):
-                        _want73 = ["s3"]
-                    else:
-                        _want73 = ["s2"]
-                    if not int(_jm73.get("s1") or 0):
-                        _want73 = ["s1"] + [x for x in _want73 if x != "s1"]
-                    _slot73 = None
-                    for _w73 in _want73:
-                        _slot73 = _js73f(_jm73, _w73, _now73)
-                        if _slot73 is not None:
-                            break
-                    if _slot73 is not None:
-                        _jm73[f"{_slot73}p"] = _now73
-                        _sj73(_ckey73, _jm73)
-                        aitem["_journey_slot"] = _slot73
-                        aitem["_artifact_signal_id"] = str(
-                            _jm73.get("code") or getattr(cand, "signal_id", ""))
-                except Exception as _je73:
-                    print(f"spot journey claim skipped ({_je73})")
-                    _slot73 = None
-                if _slot73 is None:
-                    stats["journey_skip"] = stats.get("journey_skip", 0) + 1
-                    continue
-                try:
-                    from analysis.spot_engine import spot_chart_budget_available
-                    # Macro alerts lead this full-pass queue; after they have
-                    # had first claim, LIVE may borrow any unused reservation.
-                    if not spot_chart_budget_available(
-                            _lane73s, allow_reserved_live=True):
-                        stats["daily_chart_cap_skip"] = \
-                            stats.get("daily_chart_cap_skip", 0) + 1
-                        continue
-                except Exception:
-                    stats["daily_chart_cap_skip"] = \
-                        stats.get("daily_chart_cap_skip", 0) + 1
-                    continue
-                chart, file_id = None, ""
-                if _slot73 is not None:
-                    _bundle_for_alert = bundles.get(cand.symbol.upper())
-                    frame = (_bundle_for_alert.get(cand.trigger_timeframe)
-                             if _bundle_for_alert is not None else None)
-                    if frame is not None:
-                        cand.signal_id = str(aitem.get("_artifact_signal_id")
-                                             or cand.signal_id)
-                        chart, file_id = _stage_chart(
-                            cand, f"spot_{str(_slot73).lower()}", frame,
-                            confirmed=False)
-                if chart is None and not file_id:
-                    # journey slots are charted — a failed render burns
-                    # nothing (the pending claim expires in 10 min).
-                    _spot_failed_symbols.add(str(cand.symbol).upper())
-                    stats["chart_fail"] = stats.get("chart_fail", 0) + 1
-                    continue
-                if _send_spot_alert(
-                        aitem, chart, file_id=file_id,
-                        signal_id=str(aitem.get("_artifact_signal_id") or cand.signal_id),
-                        artifact_stage=f"spot_{str(_slot73).lower()}"):
-                    spot_alert_commit(aitem)      # marker only AFTER the send
-                    spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
-                    try:
-                        from analysis.spot_engine import spot_chart_budget_commit
-                        spot_chart_budget_commit(_lane73s)
-                    except Exception:
-                        pass
-                    _spot_geometry_owner_commit(
-                        str(aitem.get("symbol") or ""),
-                        str(aitem.get("tf") or ""),
-                        str(aitem.get("pattern") or ""),
-                        str(aitem.get("spot_pattern_id") or ""),
-                        _lane73s)
-                    stats["alerts"] = stats.get("alerts", 0) + 1
-                else:
-                    _spot_failed_symbols.add(str(cand.symbol).upper())
-                    stats["alert_send_fail"] = stats.get("alert_send_fail", 0) + 1
-            except Exception as exc:
-                _spot_failed_symbols.add(str(aitem.get("symbol") or "").upper())
-                stats["errors"] += 1
-                print(f"spot alert warning {aitem.get('symbol')}: {exc}")
-    except ImportError as exc:
-        _spot_global_receipt_failure = True
-        stats["errors"] += 1
-        print(f"spot ladder import failed: {exc}")
-    # ── R99q15 SPOT HIT LANE (charts five…seven of each unique id, his 10-16
-    # law). Rides the frames this pass already holds — zero extra requests.
+    # ── SPOT HIT DOMINO: h1/h2/h3 are required chart nodes and ride the
+    # frames this pass already holds — zero extra requests.
     try:
         stats["hits_posted"] = _spot_hit_pass(bundles)
     except Exception as _hp15:
@@ -5399,6 +5487,7 @@ def _spot_urgent_recheck() -> int:
                     if _spot_candidate_pattern_retired(_uc58):
                         continue
                     _uc_lane58 = _spot_candidate_owner_lane(_uc58)
+                    _spot_adopt_current_chain_code(_uc58)
                     if not _spot_geometry_owner_allows(
                             _uc58.symbol, _uc58.trigger_timeframe,
                             str((_uc58.metadata or {}).get("pattern_type") or ""),
@@ -5417,13 +5506,16 @@ def _spot_urgent_recheck() -> int:
                         continue
                     try:
                         from analysis.spot_engine import spot_chart_budget_available
-                        # The five-minute urgent LIVE lane may not consume the
-                        # seats protected for long-window Macro discovery.
-                        if not spot_chart_budget_available(_uc_lane58):
+                        # Urgent confirmation is a required domino stage; it
+                        # cannot consume or be blocked by the optional pool.
+                        if not spot_chart_budget_available(
+                                _uc_lane58, required_lifecycle=True):
                             continue
                     except Exception:
                         continue
                     _frame58 = bundle.get(_uc58.trigger_timeframe)
+                    if not _spot_ensure_confirmation_predecessor(_uc58, bundle):
+                        continue
                     chart, file_id = (_stage_chart(
                         _uc58, "confirmation", _frame58, confirmed=True)
                         if _frame58 is not None else (None, ""))
@@ -5453,7 +5545,8 @@ def _spot_urgent_recheck() -> int:
                             _uc_lane58)
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
-                            spot_chart_budget_commit(_uc_lane58)
+                            spot_chart_budget_commit(
+                                _uc_lane58, required_lifecycle=True)
                         except Exception:
                             pass
                         published += 1
@@ -5472,10 +5565,10 @@ def _spot_urgent_recheck() -> int:
                             pass
                         _spot_confirm_book(_uc58, mid,
                                            alert_mid=int(_alert_kv.get("mid") or 0))
-                # R64.4 THE SPOT CHART ECONOMY (Viva 10-03: «آپدیت‌ها هنوز همگی
-                # با چارت لایو میان و مصرف بشدت بالا بردن»): generic r57 update
-                # events are TEXT-ONLY replies; charts render only at the
-                # chain's key stages (alert / confirm / TP / stop / result).
+                # Generic volume/displacement chatter stays disabled.  Even if
+                # an operator enables this legacy scanner, send_spot_event now
+                # rejects chartless posts and routes only geometry-bound
+                # touch/break events into the main Spot domino.
                 try:
                     # 10-11: OFF by default (his kill-useless-updates law +
                     # r51 update-event law) -- Railway may opt back in via
@@ -5496,6 +5589,7 @@ def _spot_urgent_recheck() -> int:
                     if _spot_candidate_pattern_retired(cand):
                         continue
                     _cand_lane58 = _spot_candidate_owner_lane(cand)
+                    _spot_adopt_current_chain_code(cand)
                     if not _spot_geometry_owner_allows(
                             cand.symbol, cand.trigger_timeframe,
                             str((cand.metadata or {}).get("pattern_type") or ""),
@@ -5514,11 +5608,14 @@ def _spot_urgent_recheck() -> int:
                         continue
                     try:
                         from analysis.spot_engine import spot_chart_budget_available
-                        if not spot_chart_budget_available(_cand_lane58):
+                        if not spot_chart_budget_available(
+                                _cand_lane58, required_lifecycle=True):
                             continue
                     except Exception:
                         continue
                     frame = bundle.get(cand.trigger_timeframe)
+                    if not _spot_ensure_confirmation_predecessor(cand, bundle):
+                        continue
                     chart, file_id = (_stage_chart(
                         cand, "confirmation", frame, confirmed=True)
                         if frame is not None else (None, ""))
@@ -5548,7 +5645,8 @@ def _spot_urgent_recheck() -> int:
                             _cand_lane58)
                         try:
                             from analysis.spot_engine import spot_chart_budget_commit
-                            spot_chart_budget_commit(_cand_lane58)
+                            spot_chart_budget_commit(
+                                _cand_lane58, required_lifecycle=True)
                         except Exception:
                             pass
                         published += 1

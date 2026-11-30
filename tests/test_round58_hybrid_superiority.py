@@ -181,44 +181,35 @@ def test_spot_event_candidate_is_spot_and_lawful():
     assert c.planned_entry == 0.5407                 # anchored on the LIVE close
 
 
-def test_send_spot_event_uses_photo_with_chart():
-    from unittest import mock
+def test_send_spot_event_routes_chart_into_main_domino(monkeypatch):
     import bot.messages_v7 as M
     ev = {"symbol": "NEAR", "tf": "4h", "kind": "touch_high",
-          "text_fa": "برخورد به سقف ساختاری", "close": 2.0}
+          "text_fa": "برخورد به سقف ساختاری", "close": 2.0,
+          "geometry_id": "geo-near"}
     captured = {}
-    with mock.patch.object(M, "CHAT_ID_SPOT", "@spot"), \
-         mock.patch.object(M, "send_photo",
-                           lambda img, cap, chat, reply_to_message_id=None,
-                           reply_markup=None, caption_limit=1000:
-                           captured.update(img=img, cap=cap, chat=chat,
-                                           photo_reply=reply_to_message_id,
-                                           photo_markup=reply_markup) or 777), \
-         mock.patch.object(M, "send_message",
-                           lambda text, chat, reply_to_message_id=None,
-                           reply_markup=None:
-                           captured.update(text=text, text_chat=chat,
-                                           text_reply=reply_to_message_id,
-                                           text_markup=reply_markup) or 778), \
-         mock.patch("database.bot_kv.get_json", return_value={"last": 55}), \
-         mock.patch("database.bot_kv.set_json") as sj:
-        assert M.send_spot_event(ev, chart=b"\x89PNG-fake") is True
-    assert captured["img"].startswith(b"\x89PNG")
-    assert "رویداد مهم اسپات" in captured["cap"]
-    assert captured["photo_reply"] is None and captured["photo_markup"] is None
-    assert captured["text_reply"] == 55               # text owns the reply chain
-    sj.assert_called_once()                            # chain updated to text mid 778
-    assert sj.call_args.args[1]["last"] == 778
+
+    def alert(item, chart, **kwargs):
+        captured.update(item=item, chart=chart)
+        return 778
+
+    monkeypatch.setattr(M, "send_spot_alert", alert)
+    assert M.send_spot_event(ev, chart=b"\x89PNG-fake") is True
+    assert captured["chart"].startswith(b"\x89PNG")
+    assert captured["item"]["stage"] == "TOUCH"
+    assert captured["item"]["spot_pattern_id"] == "geo-near"
+    assert captured["item"]["_event_source"] == "live"
+    assert M.send_spot_event(ev, chart=None) is False
 
 
-def test_main_renders_update_chart_from_same_bundle():
-    """R64.4 REVERSED by Viva 10-03 («آپدیت‌ها هنوز همگی با چارت لایو میان و
-    مصرف بشدت بالا بردن») — the r57 generic update events are TEXT-ONLY
-    replies; charts render only at a chain's key stages."""
+def test_legacy_update_scanner_cannot_publish_chartless_spot_events():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    # 10-11: window widened past the env-gate lines (block is OFF by
-    # default now); the text-only law itself still holds.
-    seg = src.split("R64.4 THE SPOT CHART ECONOMY")[1][:1300]
+    seg = src.split("Generic volume/displacement chatter stays disabled")[1][:1300]
     assert "_spot_update_events_enabled" in seg
     assert "send_spot_event(_ev57)" in seg
     assert "generate_chart" not in seg and "_chart57" not in seg
+    sender = open(os.path.join(ROOT, "bot", "messages_v7.py"),
+                  encoding="utf-8").read()
+    event_body = sender.split("def send_spot_event(", 1)[1].split("\ndef ", 1)[0]
+    assert "if not chart:" in event_body
+    assert "return False" in event_body
+    assert "send_spot_alert(item, chart" in event_body

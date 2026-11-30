@@ -401,14 +401,18 @@ def _spot_budget_lane(value: str) -> str:
 
 
 def spot_chart_budget_available(lane: str = "", *,
-                                allow_reserved_live: bool = False) -> bool:
-    """Read-only hard chart ceiling with Macro starvation protection.
+                                allow_reserved_live: bool = False,
+                                required_lifecycle: bool = False) -> bool:
+    """Admission for optional charts; required Spot lifecycle charts never starve.
 
-    Explicit LIVE callers stop before the unfilled Macro reservation.  The full
-    Spot pass processes reserved Macro work first and may then set
-    ``allow_reserved_live`` so no unused seat is lost.  A legacy caller that
-    omits ``lane`` keeps the old total-only semantics.
+    The old ten-chart pool silently dropped Macro initials, closed breaks and TP
+    charts after the first ten images of the Tehran day.  A required domino
+    stage is now an integrity obligation, not an optional visual: callers mark
+    it ``required_lifecycle=True`` and bypass this *optional discovery* pool.
+    The bounded pool remains available for any future non-lifecycle artwork.
     """
+    if required_lifecycle:
+        return True
     try:
         from database.bot_kv import get_json
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
@@ -427,13 +431,25 @@ def spot_chart_budget_available(lane: str = "", *,
         return False
 
 
-def spot_chart_budget_commit(lane: str = "LIVE") -> int:
-    """Increment only after a successful chart send and return today's total."""
+def spot_chart_budget_commit(lane: str = "LIVE", *,
+                             required_lifecycle: bool = False) -> int:
+    """Record a sent chart; required receipts are uncapped and auditable."""
     try:
         from database.bot_kv import get_json, set_json
         day = _spot_budget_day()
+        if required_lifecycle:
+            state = dict(get_json("spot_required_chart_receipts", {}) or {})
+            state = {str(k): v for k, v in state.items() if str(k) >= day}
+            counts = dict(state.get(day) or {})
+            owner = _spot_budget_lane(lane).lower()
+            counts[owner] = int(counts.get(owner) or 0) + 1
+            counts["total"] = int(counts.get("total") or 0) + 1
+            counts["schema"] = "REQUIRED_LIFECYCLE_UNCAPPED_V1"
+            state[day] = counts
+            set_json("spot_required_chart_receipts", state)
+            return int(counts["total"])
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
-        # Keep only today/future keys without coercing the new nested receipts.
+        # Keep only today/future keys without coercing the lane-aware receipts.
         state = {str(k): v for k, v in state.items() if str(k) >= day}
         counts = _spot_budget_counts(state.get(day))
         if counts["total"] < SPOT_NEW_CHART_DAILY_CAP:
@@ -445,7 +461,7 @@ def spot_chart_budget_commit(lane: str = "LIVE") -> int:
         set_json("spot_quality_chart_budget", state)
         return int(counts["total"])
     except Exception:
-        return SPOT_NEW_CHART_DAILY_CAP
+        return 0 if required_lifecycle else SPOT_NEW_CHART_DAILY_CAP
 
 
 def spot_chart_budget_slots_left() -> int:
@@ -749,8 +765,11 @@ def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str):
     stored = str(meta.get("geometry_id") or "").strip().lower()
     occupied = any(meta.get(key) for key in (
         "code", "mid", "first", "head", "last", "last_text", "alert",
-        "confirm", "charts", "chart_stages", "n",
+        "confirm", "charts", "chart_stages", "n", "nodes", "pending",
+        "stage_sequence", "domino_schema",
+        "initial", "touch", "break_watch", "break_close",
         "s1", "s2", "s3", "s4", "h1", "h2", "h3",
+        "initialp", "touchp", "break_watchp", "break_closep", "confirmp",
         "s1p", "s2p", "s3p", "s4p", "h1p", "h2p", "h3p",
     ))
     if (stored and stored != incoming) or (not stored and occupied):
@@ -2154,46 +2173,313 @@ def spot_break_lock_commit(item: dict) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# R99q15 SEVEN-CHART JOURNEY (Viva 10-16, verbatim): «قبل از تایید ۳ چارت داریم
-# شناسایی پترن میشه هشدار ابتدایی .. برخورد به هر سمت پترن یا ترندلاین میشه
-# دومین .. بریک میشه سومین .. دیگه آپدیت‌ها بدون چارت فقط متن شماره‌گذاری میشن به
-# آخرین چارت اون شناسه یکتا .. و چارت چهارم همراه پیام تایید ورود به پوزیشن میاد و
-# بعد ۳ تا هیت شدن یعنی هر شناسه از لحظه شناسایی تا پایان مسیر ۷ چارت نهایتا
-# بیشتر نشه»
-#   s1 = pattern recognised      → the initial alert
-#   s2 = touch to either side    → second chart
-#   s3 = the break               → third chart
-#   s4 = CONFIRMATION with entry → fourth chart (the confirm lane claims it)
-#   h1/h2/h3 = TP1/TP2/TP3 hits  → charts five, six, seven
-# Every other update is a numbered TEXT-ONLY reply to the chain's newest chart.
+# SPOT DOMINO V2 — every meaningful stage owns a chart package and one exact
+# predecessor.  The former seven-slot model merged the live/in-progress break
+# with the *closed* break; that made confirmation quote an arbitrary head and
+# forced some updates to become chartless text.  The two break states are now
+# independent, so one journey has eight honest chart stages:
+#
+#   initial → touch → break_watch → break_close → confirm
+#   initial → h1 → h2 → h3
+#
+# A package itself is a two-edge Telegram link: its photo replies to the prior
+# stage's text, and its explanation replies to its own photo.  Thus walking the
+# reply graph always reaches both the exact chart and the exact predecessor.
+# Legacy s1…s4 rows remain readable while new commits also mirror those aliases.
 # ═══════════════════════════════════════════════════════════════════════════
-SPOT_JOURNEY_SLOTS = ("s1", "s2", "s3", "s4", "h1", "h2", "h3")
+SPOT_DOMINO_SCHEMA = "SPOT_DOMINO_V2"
+SPOT_JOURNEY_SLOTS = (
+    "initial", "touch", "break_watch", "break_close", "confirm",
+    "h1", "h2", "h3",
+)
+_SPOT_STAGE_ALIASES = {
+    "initial": ("initial", "s1"),
+    "touch": ("touch", "s2"),
+    "break_watch": ("break_watch",),
+    "break_close": ("break_close", "s3"),
+    "confirm": ("confirm", "s4"),
+    "h1": ("h1",), "h2": ("h2",), "h3": ("h3",),
+}
+_SPOT_STAGE_LEGACY = {
+    "initial": "s1", "touch": "s2", "break_close": "s3",
+    "confirm": "s4", "h1": "h1", "h2": "h2", "h3": "h3",
+}
+_SPOT_STAGE_PARENTS = {
+    "initial": (),
+    "touch": ("initial",),
+    "break_watch": ("touch",),
+    "break_close": ("break_watch",),
+    "confirm": ("break_close",),
+    # The hit ladder is deliberately independent from confirmation: the first
+    # hit quotes the first warning, then each hit quotes the preceding hit.
+    "h1": ("initial",), "h2": ("h1",), "h3": ("h2",),
+}
 
 
 def spot_chain_chart_cap() -> int:
-    """Hard cap of CHARTS per unique spot chain (7 unless Railway says otherwise)."""
+    """Exact required chart count for one complete Spot domino (eight)."""
+    return len(SPOT_JOURNEY_SLOTS)
+
+
+def _spot_chain_kv_key(symbol: str, tf: str, lane: str = "LIVE") -> str:
+    return (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
+            + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
+
+
+def _ascii_public_code(value: str) -> str:
+    """Normalize every Unicode decimal digit in a public id to ASCII."""
+    import unicodedata as _ud
+    out = []
+    for char in str(value or ""):
+        try:
+            out.append(str(_ud.decimal(char)))
+        except (TypeError, ValueError):
+            out.append(char)
+    return "".join(out)
+
+
+def spot_domino_stage(item: dict, *, source: str = "") -> str:
+    """Map one detector/ticker event to its semantic domino stage."""
+    raw = str((item or {}).get("stage") or "INITIAL").strip().upper()
+    origin = str(source or (item or {}).get("_event_source") or "closed").lower()
+    if raw in {"INITIAL", "MACRO_INSIDE"}:
+        return "initial"
+    if raw in {"TOUCH", "RETEST"}:
+        return "touch"
+    if raw == "NEAR_BREAK":
+        return "break_watch"
+    if raw in {"BREAK_UP", "BREAK_DOWN"}:
+        return "break_watch" if origin in {"ticker", "live", "intrabar"} else "break_close"
+    if raw in {"CONFIRM", "CONFIRMATION"}:
+        return "confirm"
+    if raw in {"TP1", "H1"}:
+        return "h1"
+    if raw in {"TP2", "H2"}:
+        return "h2"
+    if raw in {"TP3", "H3"}:
+        return "h3"
+    return "initial"
+
+
+def spot_chain_stage_mid(chain_meta: dict, stage: str) -> int:
+    """Read one committed stage text id from V2 or its legacy alias."""
     try:
-        import os as _os
-        return max(4, int(str(_os.getenv("VIVA_SPOT_CHAIN_CHARTS", "") or 7)))
+        meta = chain_meta or {}
+        node = (meta.get("nodes") or {}).get(str(stage)) or {}
+        mid = int((node or {}).get("text") or 0)
+        if mid:
+            return mid
+        for key in _SPOT_STAGE_ALIASES.get(str(stage), (str(stage),)):
+            mid = int(meta.get(key) or 0)
+            if mid:
+                return mid
+        if stage == "initial":
+            return int(meta.get("first") or meta.get("head") or 0)
     except Exception:
-        return 7
+        pass
+    return 0
+
+
+def spot_chain_predecessor(chain_meta: dict, stage: str) -> int:
+    """Return the one exact parent; no stage may skip a domino node."""
+    for parent in _SPOT_STAGE_PARENTS.get(str(stage), ()):
+        mid = spot_chain_stage_mid(chain_meta, parent)
+        if mid:
+            return mid
+    return 0
+
+
+def spot_chain_snapshot(symbol: str, tf: str, lane: str = "LIVE") -> dict:
+    try:
+        from database.bot_kv import get_json_fresh
+        return dict(get_json_fresh(_spot_chain_kv_key(symbol, tf, lane), {}) or {})
+    except Exception:
+        return {}
+
+
+def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
+                           geometry_id: str, stage: str, *,
+                           public_code: str = "", now: float = None) -> dict:
+    """Atomically reserve one semantic Spot stage and return its predecessor.
+
+    The unique pending token is persisted before render/send.  Only the worker
+    that reads its own token back may contact Telegram.  Hit stages fail closed
+    when their mandatory parent is absent, guaranteeing initial←h1←h2←h3.
+    """
+    import time as _time
+    import uuid as _uuid
+    from database.bot_kv import mutate_json
+
+    stage = str(stage or "").lower()
+    if stage not in SPOT_JOURNEY_SLOTS:
+        return {"acquired": False, "reason": "INVALID_STAGE", "stage": stage}
+    stamp = float(now if now is not None else _time.time())
+    token = _uuid.uuid4().hex
+    geometry = str(geometry_id or "").strip().lower()
+    proposed = _ascii_public_code(public_code or _next_spot_public_code())
+    key = _spot_chain_kv_key(symbol, tf, lane)
+
+    def _claim(raw):
+        meta, _rotated = spot_chain_bind_geometry(dict(raw or {}), geometry)
+        existing_code = _ascii_public_code(meta.get("code") or "")
+        if existing_code and public_code and existing_code != _ascii_public_code(public_code):
+            meta["claim_conflict"] = "PUBLIC_CODE_MISMATCH"
+            return meta
+        if not existing_code:
+            existing_code = proposed
+        meta["code"] = existing_code
+        meta["geometry_id"] = geometry or str(meta.get("geometry_id") or "")
+        meta["domino_schema"] = SPOT_DOMINO_SCHEMA
+        if spot_chain_stage_mid(meta, stage):
+            return meta
+        pending = dict(meta.get("pending") or {})
+        prior = dict(pending.get(stage) or {})
+        if prior and stamp - float(prior.get("at") or 0.0) <= 600.0:
+            return meta
+        if int(meta.get("charts") or 0) >= spot_chain_chart_cap():
+            meta["claim_conflict"] = "CHART_CAP_REACHED"
+            return meta
+        parent = spot_chain_predecessor(meta, stage)
+        # Every non-initial node needs its one exact predecessor.  This is
+        # intentionally stricter than a generic "latest head" chain: touch,
+        # live break, closed break and confirmation may never jump over one
+        # another, while hits follow the independent initial→h1→h2→h3 branch.
+        if stage != "initial" and not parent:
+            meta["claim_conflict"] = ("HIT_PREDECESSOR_MISSING"
+                                      if stage in {"h1", "h2", "h3"}
+                                      else "PREDECESSOR_MISSING")
+            return meta
+        pending[stage] = {"token": token, "at": stamp}
+        meta["pending"] = pending
+        meta.pop("claim_conflict", None)
+        return meta
+
+    stored = mutate_json(key, _claim, {}) or {}
+    code = _ascii_public_code(stored.get("code") or "")
+    committed_mid = spot_chain_stage_mid(stored, stage)
+    pending = (stored.get("pending") or {}).get(stage) or {}
+    acquired = bool(str(pending.get("token") or "") == token and not committed_mid)
+    return {
+        "acquired": acquired,
+        "committed": bool(committed_mid),
+        "message_id": int(committed_mid or 0),
+        "reason": ("ACQUIRED" if acquired else
+                   "COMMITTED" if committed_mid else
+                   str(stored.get("claim_conflict") or "BUSY")),
+        "key": key, "stage": stage, "token": token if acquired else "",
+        "code": code, "geometry_id": str(stored.get("geometry_id") or ""),
+        "reply_to": int(spot_chain_predecessor(stored, stage) or 0),
+        "meta": dict(stored),
+    }
+
+
+def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
+                            geometry_id: str, stage: str, public_code: str,
+                            *, token: str = "", photo_mid: int = 0,
+                            text_mid: int = 0) -> dict:
+    """Commit one delivered chart/text pair without clobbering sibling stages."""
+    import time as _time
+    from database.bot_kv import mutate_json
+
+    stage = str(stage or "").lower()
+    if stage not in SPOT_JOURNEY_SLOTS or int(photo_mid or 0) <= 0 or int(text_mid or 0) <= 0:
+        return {}
+    geometry = str(geometry_id or "").strip().lower()
+    code = _ascii_public_code(public_code)
+    key = _spot_chain_kv_key(symbol, tf, lane)
+
+    def _commit(raw):
+        meta, rotated = spot_chain_bind_geometry(dict(raw or {}), geometry)
+        if rotated or _ascii_public_code(meta.get("code") or "") != code:
+            meta["commit_conflict"] = "CHAIN_IDENTITY_CHANGED"
+            return meta
+        pending = dict(meta.get("pending") or {})
+        claim = dict(pending.get(stage) or {})
+        existing = spot_chain_stage_mid(meta, stage)
+        if existing:
+            return meta
+        if token and str(claim.get("token") or "") != str(token):
+            meta["commit_conflict"] = "CLAIM_TOKEN_CHANGED"
+            return meta
+        old_charts = int(meta.get("charts") or 0)
+        nodes = dict(meta.get("nodes") or {})
+        nodes[stage] = {"photo": int(photo_mid), "text": int(text_mid),
+                        "at": _time.time()}
+        meta["nodes"] = nodes
+        meta[stage] = int(text_mid)
+        legacy = _SPOT_STAGE_LEGACY.get(stage)
+        if legacy:
+            meta[legacy] = int(text_mid)
+        pending.pop(stage, None)
+        meta["pending"] = pending
+        sequence = [str(x) for x in (meta.get("stage_sequence") or [])]
+        if stage not in sequence:
+            sequence.append(stage)
+        meta["stage_sequence"] = sequence
+        chart_nodes = sum(
+            1 for name in SPOT_JOURNEY_SLOTS
+            if int(((nodes.get(name) or {}).get("photo") or 0)) > 0)
+        meta["charts"] = min(
+            spot_chain_chart_cap(), max(chart_nodes, old_charts + 1))
+        meta["code"] = code
+        meta["geometry_id"] = geometry or str(meta.get("geometry_id") or "")
+        meta["domino_schema"] = SPOT_DOMINO_SCHEMA
+        meta["mid"] = int(text_mid)
+        meta["last"] = int(text_mid)
+        meta["head"] = int(meta.get("head") or 0) or int(text_mid)
+        meta["first"] = (spot_chain_stage_mid(meta, "initial")
+                         or int(meta.get("first") or 0))
+        meta["n"] = int(meta.get("n") or 0) + 1
+        meta["ts"] = _time.time()
+        if stage == "confirm":
+            meta["confirm"] = int(text_mid)
+        if stage == "initial":
+            meta["alert"] = int(text_mid)
+        meta.pop("commit_conflict", None)
+        return meta
+
+    stored = mutate_json(key, _commit, {}) or {}
+    return dict(stored) if spot_chain_stage_mid(stored, stage) == int(text_mid) else {}
+
+
+def spot_chain_abort_stage(symbol: str, tf: str, lane: str,
+                           geometry_id: str, stage: str, token: str) -> bool:
+    """Release a reservation only when no Telegram request was attempted."""
+    from database.bot_kv import mutate_json
+    key = _spot_chain_kv_key(symbol, tf, lane)
+    geometry = str(geometry_id or "").strip().lower()
+
+    def _abort(raw):
+        meta = dict(raw or {})
+        if geometry and str(meta.get("geometry_id") or "").lower() != geometry:
+            return meta
+        pending = dict(meta.get("pending") or {})
+        claim = dict(pending.get(str(stage)) or {})
+        if str(claim.get("token") or "") == str(token or ""):
+            pending.pop(str(stage), None)
+            meta["pending"] = pending
+        return meta
+
+    stored = mutate_json(key, _abort, {}) or {}
+    return str((((stored.get("pending") or {}).get(str(stage)) or {}).get("token") or "")) != str(token or "")
 
 
 def _spot_journey_slot(chain_meta: dict, slot: str, now: float):
-    """The chain-side slot ledger: may this chain claim slot s1…s4/h1…h3?
-
-    Pending claims older than 10 min are stale (crashed claimer) and reusable.
-    The TOTAL number of charts of one unique id never exceeds
-    `spot_chain_chart_cap()` (7) — his 10-16 law. Pure (unit-tested)."""
+    """Pure compatibility claim check for V2 stages and legacy s1…s4 names."""
+    legacy_to_v2 = {"s1": "initial", "s2": "touch", "s3": "break_close",
+                    "s4": "confirm"}
+    stage = legacy_to_v2.get(str(slot), str(slot))
     try:
-        if slot not in SPOT_JOURNEY_SLOTS:
+        if stage not in SPOT_JOURNEY_SLOTS:
             return None
-        m = chain_meta or {}
-        if int(m.get(slot) or 0):
+        meta = chain_meta or {}
+        if spot_chain_stage_mid(meta, stage):
             return None
-        if float(m.get(f"{slot}p") or 0.0) and now - float(m.get(f"{slot}p")) <= 600.0:
+        pending = (meta.get("pending") or {}).get(stage) or {}
+        pending_at = float(pending.get("at") or meta.get(f"{slot}p") or 0.0)
+        if pending_at and float(now) - pending_at <= 600.0:
             return None
-        if int(m.get("charts") or 0) >= spot_chain_chart_cap():
+        if int(meta.get("charts") or 0) >= spot_chain_chart_cap():
             return None
         return slot
     except Exception:
@@ -2302,13 +2588,10 @@ def spot_chain_chart_commit(chain_meta: dict) -> dict:
     return m
 
 # ═══════════════════════════════════════════════════════════════════════════
-# R99q15 SPOT HIT LANE (his 10-16 law, verbatim: «و چارت چهارم همراه پیام تایید
-# ورود به پوزیشن میاد و بعد ۳ تا هیت شدن یعنی هر شناسه از لحظه شناسایی تا پایان
-# مسیر ۷ چارت نهایتاً بیشتر نشه»). The confirmation OPENS a spot position; the
-# three ladder hits (TP1…TP3, h1…h3) are the next — and last — three charts of
-# the SAME unique id. Nothing here touches the detection engines: it only
-# records what chart #4 published, judges the live price against the ladder, and
-# lets the sender claim h1/h2/h3 through the same 7-chart ledger.
+# SPOT HIT LANE. Confirmation opens a Spot position; TP1…TP3 then claim the
+# required h1→h2→h3 chart nodes of the same immutable public id. Nothing here
+# changes detection: it records the confirmed ladder and evaluates live prices;
+# the sender enforces the explicit initial→h1→h2→h3 reply branch.
 # ═══════════════════════════════════════════════════════════════════════════
 SPOT_POSITIONS_KEY = "spot_positions"
 

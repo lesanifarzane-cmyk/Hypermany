@@ -51,7 +51,6 @@ def test_garbage_fails_open():
     assert _ts.concurrent_ok_for_setup("PINVAL", None) is True
 
 
-def test_global_gate_untouched():
-    # The old global gate still exists (behaviour preserved for any caller).
-    assert _ts.concurrent_ok(2) is True
-    assert _ts.concurrent_ok(3) is False
+def test_global_gate_is_hard_clamped_to_two_confirmed_positions():
+    assert _ts.concurrent_ok(1) is True
+    assert _ts.concurrent_ok(2) is False

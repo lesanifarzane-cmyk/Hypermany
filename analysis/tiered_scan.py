@@ -456,8 +456,16 @@ def daily_cap() -> int:
 
 
 def concurrent_cap() -> int:
-    """Max concurrent open chains (quality law §13; default 3)."""
-    return max(1, _int_env("VIVA_MAX_CONCURRENT_POSITIONS", 3))
+    """Effective confirmed-position cap; env values can only tighten two.
+
+    ``VIVA_MAX_CONCURRENT_POSITIONS=3`` survived as a stale deployment value
+    after the product permission became two.  It may no longer widen execution:
+    the same hard constant used by repository persistence is applied here.
+    """
+    from config import CONFIRMED_POSITION_CAP
+    requested = _int_env("VIVA_MAX_CONCURRENT_POSITIONS",
+                         CONFIRMED_POSITION_CAP)
+    return max(1, min(requested, CONFIRMED_POSITION_CAP))
 
 
 def guard_band_pct() -> float:

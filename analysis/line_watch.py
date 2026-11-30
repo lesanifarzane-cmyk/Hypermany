@@ -11,8 +11,9 @@ structural edge ONCE (main.py pin writer). A monitor-cycle task then evaluates
 those edges against the TICKER price — ONE public-ticker request per market
 covers EVERY symbol — so a 1d/3d/1w edge break is spoken within seconds of the
 cross, not at the next candle close, and the candle klines are still fetched
-only on their closed-candle TTL. This lane is an ANALYTIC heads-up (reply
-text, no chart, never a signal): the confirm laws stay untouched.
+only on their closed-candle TTL. This lane is an ANALYTIC heads-up (never a
+signal), but every published touch/in-progress break freezes its own live chart
+and enters the main Spot domino; the confirm laws stay untouched.
 
 Fail-open everywhere: any KV/network problem only skips a cycle.
 """
@@ -268,91 +269,119 @@ def run_once(force: bool = False) -> int:
         sent += 1
         print(f"LINE_WATCH | {entry.get('symbol')} | {entry.get('tf')} | "
               f"{event['kind']} | px={price:.6g} lvl={float(entry['level']):.6g}")
-        # ── 10-12 journey: the ticker is detection-hot but notification-
-        # capped — s1 (first touch, WITH CHART, instant) + s2 (break heads-up
-        # text, upgraded to chart by the closed candle). Pins/recheck/confirm
-        # laws are untouched; only the 2000/day flood dies here.
+        # SPOT DOMINO V2: a ticker cross is the in-progress break, never the
+        # closed-break stage.  It publishes only with a frozen live chart and
+        # joins the same symbol/TF/geometry chain as closed scans.
         try:
-            _kind73 = str(event.get("kind") or "")
-            _lane73 = ("MACRO" if str(entry.get("spot_lane") or "").upper()
-                       == "MACRO" else "LIVE")
-            _patt73 = str(entry.get("pattern") or "")
-            if not _patt73:
-                try:
-                    from database.bot_kv import get_json as _g73p
-                    _pins73 = _g73p("spot_urgent_watch", {}) or {}
-                    _pk73 = (f"{str(entry.get('symbol') or '').upper()}|"
-                             f"{str(entry.get('tf') or '')}"
-                             + ("|MACRO" if _lane73 == "MACRO" else ""))
-                    _pin73 = _pins73.get(_pk73) or _pins73.get(_pk73.upper()) or {}
-                    _patt73 = str((_pin73.get("shape") or {}).get("type") or "")
-                except Exception:
-                    _patt73 = ""
-            from bot.messages_v7 import _spot_ladder_chain_key as _ck73
-            from analysis.spot_engine import (
-                _spot_journey_slot as _js73,
-                spot_chain_bind_geometry as _sbg73,
-            )
-            from database.bot_kv import get_json as _g73j, set_json as _s73j
-            _ckey73 = _ck73(
-                str(entry.get("symbol") or ""), str(entry.get("tf") or ""),
-                _patt73 or "EDGE", _lane73)
-            _jm73 = _g73j(_ckey73, {}) or {}
-            _jm73, _rotated73 = _sbg73(
-                _jm73, str(entry.get("geometry_id") or ""))
-            if _rotated73:
-                _s73j(_ckey73, _jm73)
-            _slot73 = None
-            if _kind73 == "TOUCH":
-                if _js73(_jm73, "s1", now) == "s1" and _lw_edge_slot(entry, "s1", now) == "s1":
-                    _slot73 = "s1"
-            elif _kind73 in ("BREAK_UP", "BREAK_DOWN"):
-                if not int(_jm73.get("s1") or 0) and not float(_jm73.get("s1p") or 0.0):
-                    _slot73 = None   # break-before-warn: the ladder owns it
-                elif _js73(_jm73, "s2", now) == "s2" and _lw_edge_slot(entry, "s2", now) == "s2":
-                    _slot73 = "s2"
-            if _slot73 is None:
+            kind = str(event.get("kind") or "").upper()
+            lane = ("MACRO" if str(entry.get("spot_lane") or "").upper()
+                    == "MACRO" else "LIVE")
+            pattern = str(entry.get("pattern") or "")
+            shape = None
+            try:
+                from database.bot_kv import get_json as _pin_get
+                pins = _pin_get("spot_urgent_watch", {}) or {}
+                pin_key = (f"{str(entry.get('symbol') or '').upper()}|"
+                           f"{str(entry.get('tf') or '')}"
+                           + ("|MACRO" if lane == "MACRO" else ""))
+                pin = pins.get(pin_key) or pins.get(pin_key.upper()) or {}
+                shape = pin.get("shape") or None
+                pattern = pattern or str((shape or {}).get("type") or "")
+            except Exception:
+                shape = None
+            if not shape:
                 _muted73 += 1
-            elif _slot73 == "s1":
-                _jm73["s1p"] = now
-                _s73j(_ckey73, _jm73)
-                entry["j1p"] = now
-                _shape73 = None
-                try:
-                    from database.bot_kv import get_json as _g73s
-                    _pins73b = _g73s("spot_urgent_watch", {}) or {}
-                    _pk73b = (f"{str(entry.get('symbol') or '').upper()}|"
-                              f"{str(entry.get('tf') or '')}"
-                              + ("|MACRO" if _lane73 == "MACRO" else ""))
-                    _pin73b = _pins73b.get(_pk73b) or _pins73b.get(_pk73b.upper()) or {}
-                    _shape73 = (_pin73b.get("shape") or None)
-                except Exception:
-                    _shape73 = None
-                _titem73 = _lw_touch_item(entry, price, _patt73 or "EDGE", _shape73)
-                # Quality contract: confirmations have first claim on the hard
-                # ten-chart budget.  Ticker warnings are text-only; the normal
-                # closed-frame pass may later publish detector-owned geometry.
-                from bot.messages_v7 import send_spot_alert as _ssa73
-                if _ssa73(_titem73, None):
+                print("line watch chart blocked: detector-owned shape missing")
+                continue
+
+            item = _lw_touch_item(entry, price, pattern or "EDGE", shape)
+            item.update({"stage": kind, "_event_source": "ticker"})
+            from analysis.spot_engine import (
+                build_spot_alert_candidate, spot_chain_abort_stage,
+                spot_chain_claim_stage, spot_chart_budget_commit,
+                spot_domino_stage, spot_fetch_limits,
+            )
+            stage = spot_domino_stage(item, source="ticker")
+            # A live cross is explicitly the in-progress break package; never
+            # label it as the later closed-break node merely because the ticker
+            # event's directional kind is BREAK_UP/BREAK_DOWN.
+            if stage == "break_watch":
+                item["stage"] = "NEAR_BREAK"
+            claim = spot_chain_claim_stage(
+                item["symbol"], item["tf"], lane,
+                str(item.get("spot_pattern_id") or ""), stage)
+            if claim.get("committed"):
+                continue
+            if not claim.get("acquired"):
+                _muted73 += 1
+                print(f"line watch {stage} deferred: {claim.get('reason')}")
+                continue
+
+            from data.fetcher import get_market_bundle
+            bundle = get_market_bundle(
+                item["symbol"], (str(item["tf"]).lower(),),
+                limits=spot_fetch_limits())
+            frame = bundle.get(str(item["tf"]).lower())
+            if frame is None or not len(frame):
+                spot_chain_abort_stage(
+                    item["symbol"], item["tf"], lane,
+                    str(item.get("spot_pattern_id") or ""), stage,
+                    str(claim.get("token") or ""))
+                _muted73 += 1
+                continue
+            live = frame.copy(deep=True)
+            last = live.index[-1]
+            live.loc[last, "close"] = float(price)
+            live.loc[last, "high"] = max(float(live.loc[last, "high"]), float(price))
+            live.loc[last, "low"] = min(float(live.loc[last, "low"]), float(price))
+            try:
+                item["atr"] = float(
+                    (live["high"].astype(float) - live["low"].astype(float))
+                    .tail(14).mean() or 0.0)
+            except Exception:
+                item["atr"] = 0.0
+            item["_domino_stage"] = stage
+            item["_domino_claim"] = claim
+            item["chain_code"] = str(claim.get("code") or "")
+            candidate = build_spot_alert_candidate(item)
+            candidate.signal_id = str(claim.get("code") or candidate.signal_id)
+            candidate.metadata = dict(candidate.metadata or {})
+            candidate.metadata.update({
+                "public_code": candidate.signal_id,
+                "spot_domino_stage": stage,
+                "spot_live_snapshot": True,
+                "spot_live_price": float(price),
+            })
+            from bot.messages_v7 import _stage_chart, send_spot_alert
+            artifact_stage = f"spot_{stage}"
+            chart, file_id = _stage_chart(
+                candidate, artifact_stage, live, confirmed=False,
+                live_snapshot=True)
+            if not chart and not file_id:
+                spot_chain_abort_stage(
+                    item["symbol"], item["tf"], lane,
+                    str(item.get("spot_pattern_id") or ""), stage,
+                    str(claim.get("token") or ""))
+                _muted73 += 1
+                print(f"line watch {stage} chart failed")
+                continue
+            mid = int(send_spot_alert(
+                item, chart, file_id=file_id,
+                signal_id=candidate.signal_id,
+                artifact_stage=artifact_stage) or 0)
+            if mid:
+                spot_chart_budget_commit(lane, required_lifecycle=True)
+                _sent73 += 1
+                if stage == "touch":
                     entry["j1"] = now
-                    _sent73 += 1
-                    print(f"LINE_WATCH s1 text {entry.get('symbol')}|{entry.get('tf')}")
-                else:
-                    print("line watch s1 send failed (pending expires in 10 min)")
-            elif _slot73 == "s2":
-                _jm73["s2p"] = now
-                _s73j(_ckey73, _jm73)
-                entry["j2p"] = now
-                _bitem73 = _lw_touch_item(entry, price, _patt73 or "EDGE", None)
-                _bitem73.update({"stage": _kind73, "_journey_slot": "s2"})
-                from bot.messages_v7 import send_spot_alert as _ssa73b
-                if _ssa73b(_bitem73, None):
+                elif stage == "break_watch":
                     entry["j2"] = now
-                    _sent73 += 1
-                    print(f"LINE_WATCH s2 text {entry.get('symbol')}|{entry.get('tf')}|{_kind73}")
-                else:
-                    print("line watch s2 send failed (pending expires in 10 min)")
+                print(f"LINE_WATCH {stage} chart {item['symbol']}|{item['tf']} mid={mid}")
+            else:
+                _muted73 += 1
+                print(f"line watch {stage} send failed")
         except Exception as exc:
+            _muted73 += 1
             print(f"line watch send warning: {exc}")
     if changed:
         try:
@@ -361,4 +390,4 @@ def run_once(force: bool = False) -> int:
             pass
     if sent or _muted73:
         print(f"LINE_WATCH pass: events={sent} sent={_sent73} muted={_muted73}")
-    return sent
+    return _sent73

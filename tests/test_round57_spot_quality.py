@@ -134,13 +134,14 @@ def test_3d_targets_are_never_one_sun():
 
 
 # ── 4. the reply-chain law ─────────────────────────────────────────────────
-def test_spot_confirm_replies_to_first_warning():
+def test_spot_confirm_replies_to_closed_break_domino_node():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    assert "reply_to=int(_alert_kv.get(\"mid\") or 0))" in src
-    assert "_spot_alert_mid_kv(" in src
+    assert "_spot_ensure_confirmation_predecessor" in src
+    assert '"break_close"' in src
     src2 = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert "spot_alert_mid|" in src2                      # the warning stores its mid
-    assert 'reply_to=int(reply_to or 0) or None)' in src2  # publish passes it
+    assert "spot_chain_claim_stage(" in src2
+    assert '"confirm"' in src2
+    assert "spot_domino=_is_spot_confirm" in src2
     assert '_sc57.get("last") or _sc57.get("confirm")' in src2  # updates → newest
 
 

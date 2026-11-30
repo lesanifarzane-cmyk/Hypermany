@@ -13,8 +13,17 @@ def _memory_kv(monkeypatch, initial=None):
     memory = dict(initial or {})
     monkeypatch.setattr(kv, "get_json",
                         lambda key, default=None: memory.get(key, default))
+    monkeypatch.setattr(kv, "get_json_fresh",
+                        lambda key, default=None: memory.get(key, default))
     monkeypatch.setattr(kv, "set_json",
                         lambda key, value: memory.__setitem__(key, value))
+
+    def mutate(key, updater, default=None):
+        value = updater(memory.get(key, default))
+        memory[key] = value
+        return value
+
+    monkeypatch.setattr(kv, "mutate_json", mutate)
     return memory
 
 
@@ -161,101 +170,55 @@ def test_alert_reply_target_is_namespaced_and_validated_by_geometry(monkeypatch)
 
 
 @pytest.mark.parametrize("stored_geometry", ["geometry-a", None])
-def test_sender_detaches_mismatched_or_legacy_reply_target(
-        monkeypatch, stored_geometry):
-    import bot.messages_v7 as messages
-    import analysis.spot_terminal as terminal
+def test_chain_binder_detaches_mismatched_or_legacy_reply_target(stored_geometry):
+    from analysis.spot_engine import spot_chain_bind_geometry
 
-    key = "spot_chain|ETHUSDT|4H"
     old_chain = {
         "code": "VIVA-SPOT-Y111111", "ts": time.time(),
-        "mid": 44, "first": 44, "head": 44, "last_text": 0, "n": 1,
-        "s1": 44, "charts": 1, "chart_stages": ["TOUCH"],
+        "mid": 44, "first": 44, "head": 44, "n": 1,
+        "s1": 44, "charts": 1,
     }
     if stored_geometry:
         old_chain["geometry_id"] = stored_geometry
-    memory = _memory_kv(monkeypatch, {key: old_chain})
-    calls = []
+    rotated, changed = spot_chain_bind_geometry(old_chain, "geometry-b")
+    assert changed is True
+    assert rotated == {"geometry_id": "geometry-b"}
 
-    def fake_chart(*args, **kwargs):
-        calls.append(kwargs)
-        return 501, 502
+def test_stage_commit_does_not_overwrite_a_concurrently_replaced_code(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv("CANDIDATE_DB_BACKEND", "sqlite")
+    monkeypatch.setenv("CANDIDATE_DB_PATH", str(tmp_path / "replace.db"))
+    from database import bot_kv
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage,
+    )
+    bot_kv._reset_cache()
+    claim = spot_chain_claim_stage(
+        "ETHUSDT", "4h", "LIVE", "geometry-a", "initial",
+        public_code="VIVA-SPOT-Y111111")
+    assert claim["acquired"]
 
-    monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
-    monkeypatch.setattr(messages, "_publication_score_gate",
-                        lambda *args, **kwargs: True)
-    monkeypatch.setattr(messages, "_post_chart_then_text", fake_chart)
-    monkeypatch.setattr(terminal, "current_chain_is_terminal",
-                        lambda *args, **kwargs: False)
+    def replace(raw):
+        value = dict(raw or {})
+        value["code"] = "VIVA-SPOT-Y999999"
+        value["pending"] = {}
+        return value
 
-    item = _item("geometry-b")
-    item["_journey_slot"] = "s1"
-    mid = messages.send_spot_alert(item, chart=b"png")
-    assert mid == 502
-    assert calls and calls[0].get("reply_to") is None
-    assert memory[key]["geometry_id"] == "geometry-b"
-    assert memory[key]["code"] != "VIVA-SPOT-Y111111"
-    assert memory[key]["first"] == 502 and memory[key]["s1"] == 502
-    alert_key = messages._spot_alert_mid_key(
-        "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-b")
-    assert memory[alert_key]["code"] == memory[key]["code"]
+    bot_kv.mutate_json(claim["key"], replace, {})
+    assert spot_chain_commit_stage(
+        "ETHUSDT", "4h", "LIVE", "geometry-a", "initial",
+        "VIVA-SPOT-Y111111", token=claim["token"],
+        photo_mid=501, text_mid=502) == {}
+    final = bot_kv.get_json_fresh(claim["key"], {})
+    assert final["code"] == "VIVA-SPOT-Y999999"
+    assert not final.get("initial")
 
-
-def test_sender_does_not_update_a_concurrently_replaced_public_code(monkeypatch):
-    import bot.messages_v7 as messages
-    import analysis.spot_terminal as terminal
-
-    key = "spot_chain|ETHUSDT|4H"
-    alert_key = messages._spot_alert_mid_key(
-        "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
-    memory = _memory_kv(monkeypatch, {
-        key: {"code": "VIVA-SPOT-Y111111", "geometry_id": "geometry-a",
-              "ts": time.time(), "mid": 44, "first": 44, "head": 44,
-              "n": 1, "s1": 44, "charts": 1},
-        alert_key: {"mid": 44, "geometry_id": "geometry-a",
-                    "code": "VIVA-SPOT-Y111111"},
-    })
-
-    def replace_during_send(*args, **kwargs):
-        memory[key] = {
-            "code": "VIVA-SPOT-Y999999", "geometry_id": "geometry-a",
-            "ts": time.time(), "mid": 777, "first": 777, "head": 777,
-            "n": 5, "s1": 777, "charts": 1,
-        }
-        return 501, 502
-
-    monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
-    monkeypatch.setattr(messages, "_publication_score_gate",
-                        lambda *args, **kwargs: True)
-    monkeypatch.setattr(messages, "_post_chart_then_text", replace_during_send)
-    monkeypatch.setattr(terminal, "current_chain_is_terminal",
-                        lambda *args, **kwargs: False)
-
-    item = _item("geometry-a")
-    item["_journey_slot"] = "s2"
-    assert messages.send_spot_alert(item, chart=b"png") == 502
-    assert memory[key]["code"] == "VIVA-SPOT-Y999999"
-    assert memory[key]["mid"] == 777 and memory[key]["s1"] == 777
-    assert "s2" not in memory[key]
-    assert memory[alert_key]["mid"] == 44
-    assert memory[alert_key]["code"] == "VIVA-SPOT-Y111111"
-
-
-def test_hit_sender_creates_an_exact_identity_when_chain_is_missing(monkeypatch):
+def test_hit_sender_rejects_missing_initial_chain_and_missing_chart(monkeypatch):
     import bot.messages_v7 as messages
 
-    key = "spot_chain|ETHUSDT|4H"
-    memory = _memory_kv(monkeypatch)
-    replies = []
-
-    def fake_message(text, chat, **kwargs):
-        replies.append(kwargs)
-        return 601
-
     monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
     monkeypatch.setattr(messages, "_publication_score_gate",
                         lambda *args, **kwargs: True)
-    monkeypatch.setattr(messages, "send_message", fake_message)
     pos = {
         "symbol": "ETHUSDT", "tf": "4h", "code": "VIVA-SPOT-Y111111",
         "spot_pattern_id": "geometry-a", "entry": 100.0, "stop": 95.0,
@@ -264,12 +227,7 @@ def test_hit_sender_creates_an_exact_identity_when_chain_is_missing(monkeypatch)
     }
     hit = {"kind": "tp1", "index": 1, "level": 105.0,
            "price": 105.0, "gain_pct": 5.0}
-    assert messages.send_spot_hit(pos, hit) == 601
-    assert replies
-    assert memory[key]["geometry_id"] == "geometry-a"
-    assert memory[key]["code"] == "VIVA-SPOT-Y111111"
-    assert memory[key]["mid"] == 601
-
+    assert messages.send_spot_hit(pos, hit) == 0
 
 def test_line_watch_geometry_change_resets_edge_journey_even_if_level_is_near(monkeypatch):
     from analysis import line_watch
