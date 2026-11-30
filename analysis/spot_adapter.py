@@ -28,6 +28,15 @@ from analysis.geometry_contract import (
 SPOT_CANONICAL_PATTERN_FAMILIES = tuple(CANONICAL_PATTERN_FAMILIES)
 SPOT_CANONICAL_SINGLE_LINE_TYPES = tuple(CANONICAL_SINGLE_LINE_TYPES)
 
+# One shared publication allowlist for adapter, renderer and Telegram wiring.
+# Keep the detector-owned severe-spike body rail public: it is validated with
+# the same fail-closed replay as wick rails and must not disappear downstream.
+SPOT_PUBLIC_GEOMETRY_CONTRACTS = frozenset({
+    "ELEVEN_3_PLUS_2_WICK_V1",
+    "SINGLE_3_TOUCH_WICK_V1",
+    "SINGLE_3_TOUCH_BODY_V1",
+})
+
 
 @dataclass(frozen=True)
 class SpotGeometryVerdict:

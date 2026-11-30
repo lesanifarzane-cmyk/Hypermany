@@ -16,8 +16,9 @@ SPOT = open(os.path.join(ROOT, "analysis", "spot_pattern_engine.py"), encoding="
 MSG = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
 
 
-def test_spot_resolution_went_up():
-    assert "dpi=220" in SPOT
+def test_spot_resolution_matches_the_safe_2304_by_1296_reference():
+    assert 'dpi=chart_render_dpi("SPOT_CHART_DPI")' in SPOT
+    assert "dpi=220" not in SPOT
     assert "dpi=180" not in SPOT
 
 
@@ -77,7 +78,9 @@ def test_spot_logo_owns_far_top_right_and_author_credit_sits_before_it():
     logo_right = logo_left + SPOT_HEADER_LOGO_WIDTH
     assert abs(logo_right - SPOT_HEADER_RIGHT) < 1e-12
     assert SPOT_HEADER_RIGHT > 0.97
-    assert logo_right > SPOT_PRICE_AXIS_RIGHT
+    # Ref.png's gradient reaches x=0.9955; the header mark remains safely
+    # inside it at x=0.982 instead of clipping against the canvas edge.
+    assert logo_right < SPOT_PRICE_AXIS_RIGHT
     assert brand_right < logo_left
     assert "SPOT_HEADER_LOGO_HEIGHT" in SPOT
 

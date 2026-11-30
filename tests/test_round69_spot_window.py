@@ -80,6 +80,31 @@ def test_spot_chart_keeps_short_frames_untouched(monkeypatch):
     assert seen["n"] == 120   # new listing: detection used all 120 too
 
 
+def test_detector_owned_body_rail_reaches_the_public_spot_renderer(monkeypatch):
+    """A validated severe-spike body anchor is a public single rail, not a
+    downstream allowlist casualty."""
+    import bot.messages_v7 as M
+
+    seen = {}
+
+    def fake_render(df, candidate, confirmed=False):
+        seen["contract"] = candidate.metadata["render_patterns"][0][
+            "spot_geometry_contract"]
+        return b"PNG" * 400
+
+    monkeypatch.setattr(
+        "analysis.spot_pattern_engine.render_cryptocove_spot_chart", fake_render)
+    monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
+    monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
+    monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
+    candidate = _cand(spot=True)
+    candidate.metadata["render_patterns"][0]["spot_geometry_contract"] = \
+        "SINGLE_3_TOUCH_BODY_V1"
+
+    assert M.generate_chart(_df(180), candidate, confirmed=False) == b"PNG" * 400
+    assert seen["contract"] == "SINGLE_3_TOUCH_BODY_V1"
+
+
 def test_futures_chart_frame_untouched(monkeypatch):
     import bot.messages_v7 as M
     seen = {}

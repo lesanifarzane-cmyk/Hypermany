@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
+from PIL import Image
 import pytest
 
 from analysis import engine_spot, line_watch, spot_adapter, spot_engine
@@ -75,6 +78,29 @@ def test_bmt_severe_opening_wick_uses_detector_owned_body_anchor_only():
     assert body_point["price"] < float(frame["high"].iloc[115])
     verdict = spot_adapter.validate_spot_public_geometry(command, frame)
     assert verdict.allowed, verdict.reason
+
+
+def test_bmt_body_rail_survives_the_real_public_renderer(monkeypatch):
+    from analysis.spot_pattern_engine import render_cryptocove_spot_chart
+
+    monkeypatch.delenv("SPOT_CHART_DPI", raising=False)
+    frame = _fixture("BMTUSDT_1d_through_20261127.csv")
+    command = spot_adapter.detect_spot_principal(frame, "1d")
+    assert command["spot_geometry_contract"] == "SINGLE_3_TOUCH_BODY_V1"
+    candidate = SimpleNamespace(
+        symbol="BMTUSDT", trigger_timeframe="1d", status="NEAR_BREAK",
+        direction="LONG", signal_id="VIVA-SPOT-BMT-BODY-RAIL",
+        metadata={
+            "chart_view_tf": "1d", "exchange": "OURBIT",
+            "render_patterns": [command], "pattern_type": command["type"],
+            "spot_alert_stage": "NEAR_BREAK",
+            "public_code": "VIVA-SPOT-BMT-BODY-RAIL",
+        },
+    )
+    png = render_cryptocove_spot_chart(frame, candidate, confirmed=False)
+    assert len(png) > 1_000
+    with Image.open(BytesIO(png)) as image:
+        assert image.size == (2304, 1296)
 
 
 def test_live_selection_and_macro_selection_have_independent_owners():

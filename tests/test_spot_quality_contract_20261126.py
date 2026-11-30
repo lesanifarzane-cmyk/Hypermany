@@ -314,8 +314,15 @@ def test_public_spot_chart_path_uses_quality_renderer_without_redetection():
     assert "tools.render_spot_cryptocove" not in branch
     assert "engine_spot.analyze" not in branch
     assert "len(_commands) != 1" in branch
-    assert "ELEVEN_3_PLUS_2_WICK_V1" in branch
-    assert "SINGLE_3_TOUCH_WICK_V1" in branch and 'return b""' in branch
+    assert "SPOT_PUBLIC_GEOMETRY_CONTRACTS" in branch
+    assert 'return b""' in branch
+
+    from analysis.spot_adapter import SPOT_PUBLIC_GEOMETRY_CONTRACTS
+    assert SPOT_PUBLIC_GEOMETRY_CONTRACTS == {
+        "ELEVEN_3_PLUS_2_WICK_V1",
+        "SINGLE_3_TOUCH_WICK_V1",
+        "SINGLE_3_TOUCH_BODY_V1",
+    }
 
 
 def test_spot_renderer_uses_clean_high_res_logo_and_readable_plain_box():
@@ -421,26 +428,36 @@ def test_target_envelope_shows_what_fits_and_never_squashes_candles_below_60pct(
     assert lower == pytest.approx(0.009 * 0.90)
 
 
-def test_trade_card_fits_beside_volume_and_below_the_price_panel():
+def test_trade_card_fits_inside_future_strip_opposite_integrated_volume():
     from analysis import spot_pattern_engine as renderer
     card_height = (5 * renderer.SPOT_TRADE_CARD_ROW_HEIGHT + 0.022)
     assert renderer.SPOT_TRADE_CARD_X + renderer.SPOT_TRADE_CARD_WIDTH == \
         pytest.approx(renderer.SPOT_PRICE_AXIS_RIGHT)
-    assert renderer.SPOT_TRADE_CARD_Y >= renderer.SPOT_VOLUME_PANEL_BOUNDS[1]
-    assert renderer.SPOT_TRADE_CARD_Y + card_height < \
-        renderer.SPOT_PRICE_PANEL_BOTTOM
+    assert renderer.SPOT_TRADE_CARD_Y > renderer.SPOT_PRICE_PANEL_BOTTOM
+    assert renderer.SPOT_TRADE_CARD_Y + card_height < 0.25
 
 
-def test_volume_owns_an_independent_lower_panel_aligned_with_price():
+def test_ref_price_panel_and_integrated_volume_match_the_locked_apt_layout(monkeypatch):
     from analysis import spot_pattern_engine as renderer
+    from analysis.render_contract import chart_render_dpi
+
+    monkeypatch.delenv("SPOT_CHART_DPI", raising=False)
     source = Path(renderer.__file__).read_text(encoding="utf-8")
-    left, bottom, width, height = renderer.SPOT_VOLUME_PANEL_BOUNDS
-    assert left == pytest.approx(0.016)
-    assert left + width == pytest.approx(renderer.SPOT_PRICE_AXIS_RIGHT)
-    assert bottom + height < renderer.SPOT_PRICE_PANEL_BOTTOM
-    assert "_vx = fig.add_axes(SPOT_VOLUME_PANEL_BOUNDS" in source
-    assert "_vx.bar(range(n), np.minimum(_vol, _cap)" in source
-    assert "ax.bar(range(n), _vheight, bottom=_vbase" not in source
+    # Ref.png is 2304×1296. Its measured gradient bounds are
+    # x=37..2294, y=132..1187 (inclusive, allowing raster rounding).
+    assert chart_render_dpi("SPOT_CHART_DPI") == 144
+    assert renderer.SPOT_PRICE_AXIS_RIGHT == pytest.approx(0.9955)
+    assert renderer.SPOT_PRICE_PANEL_BOTTOM == pytest.approx(0.084)
+    assert renderer.SPOT_PRICE_LABEL_PAD_POINTS == pytest.approx(-34.0)
+    assert renderer.SPOT_LIVE_PILL_AXES_X == pytest.approx(0.968)
+    assert round(16 * 144) == 2304 and round(9 * 144) == 1296
+    assert round(0.016 * 2304) == 37
+    assert round(renderer.SPOT_PRICE_AXIS_RIGHT * 2304) == 2294
+    assert round((1.0 - 0.898) * 1296) == 132
+    assert round((1.0 - renderer.SPOT_PRICE_PANEL_BOTTOM) * 1296) == 1187
+    assert "_vx = fig.add_axes" not in source
+    assert "ax.bar(range(n), _vheight, bottom=_vbase" in source
+    assert "_vroom_log = (_log_hi - _log_lo) * 0.088" in source
 
 
 def test_renderer_rebases_detector_indices_by_absolute_anchor_time_not_window_origin():

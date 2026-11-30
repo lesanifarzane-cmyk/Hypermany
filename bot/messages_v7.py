@@ -3966,11 +3966,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         try:
             from analysis.spot_pattern_engine import (
                 render_cryptocove_spot_chart as _render_spot_quality)
+            from analysis.spot_adapter import SPOT_PUBLIC_GEOMETRY_CONTRACTS
             _commands = list((candidate.metadata or {}).get("render_patterns") or [])
-            _contracts = {"ELEVEN_3_PLUS_2_WICK_V1", "SINGLE_3_TOUCH_WICK_V1"}
             if (len(_commands) != 1
                     or str((_commands[0] or {}).get("spot_geometry_contract")
-                           or "") not in _contracts):
+                           or "") not in SPOT_PUBLIC_GEOMETRY_CONTRACTS):
                 return b""
             _spot_png = _render_spot_quality(df, candidate, confirmed=_cfm73)
             if _spot_png and len(_spot_png) > 1000:

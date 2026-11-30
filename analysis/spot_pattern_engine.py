@@ -35,7 +35,8 @@ import matplotlib.patches as patches
 import matplotlib.image as mpimg
 from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, FixedLocator
 
-from analysis.render_contract import projection_solid_end
+from analysis.render_contract import chart_render_dpi, projection_solid_end
+from analysis.spot_adapter import SPOT_PUBLIC_GEOMETRY_CONTRACTS
 
 
 # The clean transparent 4× mark is the approved chart asset.  The older
@@ -45,25 +46,25 @@ SPOT_MASTER_LOGO_PATH = os.path.join(
     os.path.dirname(os.path.dirname(__file__)),
     "assets", "vivasignals-logo@4x.png")
 
-# ASTER/APT reference contract: the logo owns the far top-right corner and the
-# author/brand line ends immediately before it.  A former two-centimetre shift
-# moved the whole credit block into the middle of the chart header.
-SPOT_PRICE_AXIS_RIGHT = 0.955
+# APT reference contract measured directly from Ref.png (2304×1296):
+# gradient panel x=37..2294 and y=132..1187.  These normalized edges reproduce
+# that exact price-panel footprint; the right-side price labels remain inside
+# the gradient instead of stealing chart width.
+SPOT_PRICE_AXIS_RIGHT = 0.9955
+SPOT_PRICE_PANEL_BOTTOM = 0.084
 SPOT_HEADER_RIGHT = 0.982
 SPOT_HEADER_AXIS_GAP_CM = 0.0  # retained as a compatibility name; no forced gap
 SPOT_HEADER_LOGO_WIDTH = 0.035
 SPOT_HEADER_LOGO_HEIGHT = 0.062
 SPOT_HEADER_TEXT_GAP = 0.008
+SPOT_PRICE_LABEL_PAD_POINTS = -34.0
+SPOT_LIVE_PILL_AXES_X = 0.968
 
-# The DYDX/ASTER composition keeps price, volume and provenance in three
-# distinct vertical bands.  The lower histogram shares the price panel's x
-# geometry, while its empty future strip is reserved for the position card.
-SPOT_PRICE_PANEL_BOTTOM = 0.205
-SPOT_VOLUME_PANEL_BOUNDS = (0.016, 0.086,
-                            SPOT_PRICE_AXIS_RIGHT - 0.016, 0.096)
+# Confirmed position details occupy the empty future strip inside the same
+# gradient panel, opposite the integrated volume histogram.
 SPOT_TRADE_CARD_WIDTH = 0.086
 SPOT_TRADE_CARD_X = SPOT_PRICE_AXIS_RIGHT - SPOT_TRADE_CARD_WIDTH
-SPOT_TRADE_CARD_Y = 0.086
+SPOT_TRADE_CARD_Y = 0.102
 SPOT_TRADE_CARD_ROW_HEIGHT = 0.0172
 
 
@@ -650,9 +651,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     df_clean = df.copy().reset_index(drop=True)
     df_clean['ts_dt'] = pd.to_datetime(df_clean['timestamp'])
     _geometry_contract = str((primary_pat or {}).get("spot_geometry_contract") or "")
-    _strict_public = _geometry_contract in {
-        "ELEVEN_3_PLUS_2_WICK_V1", "SINGLE_3_TOUCH_WICK_V1",
-    }
+    _strict_public = _geometry_contract in SPOT_PUBLIC_GEOMETRY_CONTRACTS
     if _strict_public:
         try:
             from analysis.spot_adapter import validate_spot_public_geometry
@@ -683,14 +682,13 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     timestamps = frame['ts_dt'].values
     live_price = float(closes[-1])
 
-    # 3. Canvas setup with maximum width (Tight left/right margins)
-    # R99q28 (his 10-19: «کیفیت کل چارتهای اسپات به شدت پایینه و باید بالا بره»)
-    # 180 dpi → 220, and every image drawn below uses lanczos resampling.
-    fig, ax = plt.subplots(figsize=(16, 9), dpi=220)
+    # 3. Canvas setup.  The shared 144-DPI ceiling yields the reference's exact
+    # 2304×1296 source image without the former 3520×1980 Railway memory spike.
+    fig, ax = plt.subplots(
+        figsize=(16, 9), dpi=chart_render_dpi("SPOT_CHART_DPI"))
     fig.patch.set_facecolor("#FFFFFF")
-    # Reference layout: three-line header, a dedicated price panel, then an
-    # independent volume pane and provenance footer.  This prevents volume from
-    # tinting/covering candles and gives the confirmed trade card a fixed home.
+    # Ref.png layout: three-line header, one near-full-width gradient price
+    # panel, integrated volume at its floor, then the compact provenance band.
     plt.subplots_adjust(left=0.016, right=SPOT_PRICE_AXIS_RIGHT,
                         top=0.898, bottom=SPOT_PRICE_PANEL_BOTTOM)
 
@@ -906,10 +904,12 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     ax.set_ylim(y_min, y_max)
     ax.set_xlim(-1.0, n + future)
 
-    # 7b. Dedicated lower volume pane.  It shares the exact x-limits of price,
-    # but never paints behind candles; the blank projected tail at right is the
-    # confirmed position card's reserved column.
-    _vx = None
+    # 7b. Ref.png volume law: the translucent histogram is integrated into the
+    # floor of the gradient price panel.  There is no detached white subplot.
+    # Heights are computed in log-price space so they are stable on every price
+    # scale; the 98th-percentile cap stops one bad volume print flattening all
+    # other bars.
+    _vx = None  # compatibility handle used by the time-tag/axis code
     try:
         _vol = frame['volume'].astype(float).replace(
             [np.inf, -np.inf], np.nan).fillna(0).values if 'volume' in frame.columns else None
@@ -917,34 +917,35 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         _vol = None
     if _vol is not None and len(_vol) == n:
         try:
-            _vx = fig.add_axes(SPOT_VOLUME_PANEL_BOUNDS, zorder=1)
-            _vx.set_facecolor('#FFFFFF')
             _positive = _vol[_vol > 0]
-            _cap = (max(float(np.nanpercentile(_positive, 98)), 1e-12)
-                    if len(_positive) else 1.0)
-            _vcol = ['#16A34A' if closes[i] >= opens[i] else '#DC2626'
-                     for i in range(n)]
-            _vx.bar(range(n), np.minimum(_vol, _cap), color=_vcol,
-                    width=0.66, alpha=0.58, edgecolor='none', zorder=2)
-            _vx.set_xlim(-1.0, n + future)
-            _vx.set_ylim(0.0, _cap * 1.15)
-            _vx.set_yticks([])
-            _vx.set_xticks([])
-            _vx.grid(False)
-            for _sp in ('top', 'left', 'right'):
-                _vx.spines[_sp].set_visible(False)
-            _vx.spines['bottom'].set_color('#8A857D')
-            _vx.tick_params(axis='x', colors='#4A4640', length=3, pad=3)
+            if len(_positive):
+                _cap = max(float(np.nanpercentile(_positive, 98)), 1e-12)
+                _log_lo, _log_hi = math.log10(y_min), math.log10(y_max)
+                _vbase_log = _log_lo + (_log_hi - _log_lo) * 0.012
+                _vroom_log = (_log_hi - _log_lo) * 0.088
+                _vratio = np.minimum(_vol, _cap) / _cap
+                _vbase = 10.0 ** _vbase_log
+                _vheight = np.power(
+                    10.0, _vbase_log + _vratio * _vroom_log) - _vbase
+                _vcol = ['#16A34A' if closes[i] >= opens[i] else '#DC2626'
+                         for i in range(n)]
+                ax.bar(range(n), _vheight, bottom=_vbase, color=_vcol,
+                       width=0.66, alpha=0.28, edgecolor='none', zorder=2)
         except Exception:
-            _vx = None
+            pass
 
     # 8. Live Price Guide & Single Distinct Live Price Pill on Axis
     ax.axhline(live_price, color='#1F2328', linestyle=':', linewidth=1.1, alpha=0.60, zorder=6)
     fmt_live = f'{live_price:,.4g}' if live_price < 10 else f'{live_price:,.2f}'
-    ax.text(n + future - 0.2, live_price, f' {fmt_live} ',
-            color='#FFFFFF', fontsize=9.5, fontweight='bold', va='center', ha='left',
-            bbox=dict(boxstyle='square,pad=0.25', facecolor='#1F2328', edgecolor='#D5D0C5', lw=0.9),
-            zorder=9)
+    # Ref.png keeps the live pill fully inside the full-width gradient, just
+    # left of the inset price ladder.  Axis/data blended coordinates preserve
+    # that location on every candle count and future-strip width.
+    ax.text(SPOT_LIVE_PILL_AXES_X, live_price, f' {fmt_live} ',
+            transform=ax.get_yaxis_transform(),
+            color='#FFFFFF', fontsize=9.5, fontweight='bold', va='center',
+            ha='right', clip_on=False,
+            bbox=dict(boxstyle='square,pad=0.25', facecolor='#1F2328',
+                      edgecolor='#D5D0C5', lw=0.9), zorder=9)
 
     # 9. Tehran Live Clock — a tag on the bottom TIME AXIS under the newest
     # candle.  It must never be painted at x=0 inside the price panel.
@@ -1021,7 +1022,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     ax.spines['left'].set_visible(False)
     ax.spines['right'].set_color('#8A857D')
     ax.spines['bottom'].set_color('#8A857D')
-    ax.tick_params(colors='#4A4640', labelsize=9.5)
+    ax.tick_params(axis='x', colors='#4A4640', labelsize=9.5)
+    # The price ladder is inset into the gradient exactly like Ref.png; a
+    # full-width panel cannot leave these labels outside the canvas.
+    ax.tick_params(axis='y', colors='#4A4640', labelsize=9.5,
+                   direction='in', pad=SPOT_PRICE_LABEL_PAD_POINTS)
     ax.yaxis.tick_right()
     # R99q28 his law: NO gridlines behind the candles, here or anywhere else.
     ax.grid(False)
