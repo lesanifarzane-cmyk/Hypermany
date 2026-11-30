@@ -21,6 +21,7 @@ from typing import Dict, Optional, Tuple
 import pandas as pd
 
 from analysis.models import SignalCandidate
+from analysis.pattern_engine import candidate_pattern_doctrine_eligibility
 from analysis.quality_engine import (
     approach_stage,
     evaluate_confirmation,
@@ -53,7 +54,8 @@ from bot.messages_v7 import (
 )
 from config import env_int, get_settings
 from data.fetcher import get_klines, get_market_bundle
-from data.universe import UNIVERSE
+from data.universe import (UNIVERSE, eligible_crypto_symbols,
+                           universe_market_eligibility)
 from database.candidate_store import (
     add_candidate,
     absorb_update_into_chain,
@@ -518,6 +520,18 @@ def run_discovery_scan() -> Dict[str, int]:
     except Exception:
         _history_cost_before = {}
     symbols, metrics = UNIVERSE.get()
+    # Non-bypassable pre-fetch boundary: a venue suffix/rank cannot spend a
+    # scanner seat. Every crypto symbol must carry independent native proof and
+    # the CRYPTO role; the three explicit macro roles remain futures-only and
+    # are admitted by universe_market_eligibility below when needed.
+    _raw_symbols = list(symbols)
+    symbols = [
+        symbol for symbol in _raw_symbols
+        if universe_market_eligibility(symbol, metrics.get(symbol, {}))[0]
+    ]
+    _universe_blocked = len(_raw_symbols) - len(symbols)
+    if _universe_blocked:
+        print(f"UNIVERSE_PRE_SCAN_BLOCK | count={_universe_blocked}")
     # Load only the lightweight active-book projection ONCE. Production had
     # 635 live/private rows averaging ~24 KB each; rebuilding every full nested
     # candidate merely to collect symbols/counters inflated one discovery pass
@@ -546,7 +560,8 @@ def run_discovery_scan() -> Dict[str, int]:
         _scan_open_by_setup = {}
     finally:
         _active_book = []
-    stats = {"symbols": len(symbols), "detected": 0, "new": 0, "errors": 0}
+    stats = {"symbols": len(symbols), "detected": 0, "new": 0, "errors": 0,
+             "universe_blocked": _universe_blocked}
     # Viva 2026-09-11 («یهو ۱۰۰۰ تا هشدار میاد»): one scan cycle may open only a
     # bounded number of NEW detailed alerts; everything beyond that defers to
     # the next scan instead of flooding the channels in a single burst.
@@ -736,6 +751,17 @@ def run_discovery_scan() -> Dict[str, int]:
                 _candidate_in_funnel = candidate
                 _t(candidate)["seen"] += 1
                 _candidate_terminal_before = _funnel_terminal_count(_t(candidate))
+                _eligible, _eligibility_reason = universe_market_eligibility(
+                    candidate.symbol, getattr(candidate, "market", {}) or {})
+                if not _eligible:
+                    _t(candidate)["universe_blocked"] = \
+                        _t(candidate).get("universe_blocked", 0) + 1
+                    stats["universe_candidate_blocked"] = \
+                        stats.get("universe_candidate_blocked", 0) + 1
+                    print(f"CANDIDATE_UNIVERSE_BLOCK | "
+                          f"{getattr(candidate, 'signal_id', '?')} | "
+                          f"{candidate.symbol} | {_eligibility_reason}")
+                    continue
                 # r30 anti-flood: this exact scenario was cancelled/expired
                 # recently — do NOT resurrect it as a «new» chain (the LTC
                 # invalidate→re-find→invalidate loop flooded 113 msgs/20min).
@@ -2273,10 +2299,9 @@ def run_spot_scan() -> Dict[str, int]:
         print(f"spot lightweight universe fallback: {exc}")
         symbols, _metrics = UNIVERSE.peek()
     # The shared production universe deliberately reserves GOLD/SILVER/OIL
-    # seats. Spot remains native-crypto only; filter from taxonomy metadata.
-    symbols = [symbol for symbol in symbols
-               if str((_metrics.get(symbol) or {}).get("asset_class")
-                      or "CRYPTO").upper() == "CRYPTO"]
+    # seats. Spot is native-crypto only: class, role and independent proof must
+    # all agree. A suffix/default asset class can never admit XAL-like wrappers.
+    symbols = eligible_crypto_symbols(symbols, _metrics)
     # R99q15 (his 10-16: «هر ۶۰ دقیقه … بین ۲۰۰ کوین برتر اول مارکت کپ بجز
     # استیبل‌کوین ها و توکنیزه ها»): the spot deep pass now covers the TOP-200
     # by default — affordable because the per-TF closed-bar gate below stops
@@ -2358,6 +2383,7 @@ def run_spot_scan() -> Dict[str, int]:
         try:
             bundle = get_market_bundle(
                 symbol, tuple(SPOT_TRIGGERS),
+                ticker=_metrics.get(symbol, {}),
                 # r50 CryptoCove counts: the chart must HAVE as many candles
                 # as it renders (1w:140 needs ~985 daily bars — inside the
                 # venue's 1000-bar single call, per the round-15 aggregator).
@@ -3957,7 +3983,8 @@ def _retire_private_runtime_backlog() -> Dict[str, int]:
     """
     stats = {"examined": 0, "publication_terminal": 0,
              "expiry_backfilled": 0, "expired_quality_hold": 0,
-             "disabled_tf_quality_hold": 0}
+             "disabled_tf_quality_hold": 0, "universe_retired": 0,
+             "doctrine_retired": 0}
     try:
         candidates = list(get_active_candidates())
     except Exception as exc:
@@ -3971,6 +3998,46 @@ def _retire_private_runtime_backlog() -> Dict[str, int]:
     for candidate in candidates:
         stats["examined"] += 1
         md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        eligible, eligibility_reason = universe_market_eligibility(
+            getattr(candidate, "symbol", ""),
+            getattr(candidate, "market", {}) or {})
+        if not eligible:
+            candidate.status = "CANCELLED"
+            md["runtime_retired_reason"] = "UNIVERSE_ELIGIBILITY_REJECTED"
+            md["universe_eligibility_reason"] = eligibility_reason
+            md["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            candidate.metadata = md
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["universe_retired"] += 1
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception:
+                pass
+            continue
+        doctrine_ok, doctrine_reason = \
+            candidate_pattern_doctrine_eligibility(candidate)
+        if not doctrine_ok:
+            candidate.status = "CANCELLED"
+            md["runtime_retired_reason"] = "PATTERN_DOCTRINE_REJECTED"
+            md["pattern_doctrine_reason"] = doctrine_reason
+            md["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            candidate.metadata = md
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["doctrine_retired"] += 1
+            if _candidate_has_public_chain(candidate):
+                try:
+                    purge_candidate_alert_posts(candidate)
+                    purge_pro_watch_post(candidate)
+                except Exception as exc:
+                    print(f"DOCTRINE_RETIRE_PURGE_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception:
+                pass
+            continue
         if md.get("publication_terminal"):
             if _retire_terminal_publication(candidate, fingerprints):
                 stats["publication_terminal"] += 1
@@ -4123,6 +4190,59 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
     monitorable = []
     for candidate in candidates:
         _md_pub = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        _eligible, _eligibility_reason = universe_market_eligibility(
+            getattr(candidate, "symbol", ""),
+            getattr(candidate, "market", {}) or {})
+        if not _eligible:
+            # No further candle fetch, TOHOM, READY or Telegram side effect is
+            # legal for an invalid underlying. Persist a terminal audit reason
+            # and release every staged/portfolio ownership record.
+            candidate.status = "CANCELLED"
+            _md_pub["runtime_retired_reason"] = "UNIVERSE_ELIGIBILITY_REJECTED"
+            _md_pub["universe_eligibility_reason"] = _eligibility_reason
+            _md_pub["runtime_retired_at"] = \
+                datetime.now(timezone.utc).isoformat(timespec="seconds")
+            candidate.metadata = _md_pub
+            _persist_candidate_transition(candidate, _persisted_payload)
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception as exc:
+                print(f"UNIVERSE_RETIRE_RELEASE_ERROR | "
+                      f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            stats["universe_retired"] = int(stats.get("universe_retired", 0)) + 1
+            print(f"RUNTIME_UNIVERSE_RETIRE | "
+                  f"{getattr(candidate, 'signal_id', '?')} | "
+                  f"{getattr(candidate, 'symbol', '?')} | {_eligibility_reason}")
+            continue
+        _doctrine_ok, _doctrine_reason = \
+            candidate_pattern_doctrine_eligibility(candidate)
+        if not _doctrine_ok:
+            candidate.status = "CANCELLED"
+            _md_pub["runtime_retired_reason"] = "PATTERN_DOCTRINE_REJECTED"
+            _md_pub["pattern_doctrine_reason"] = _doctrine_reason
+            _md_pub["runtime_retired_at"] = \
+                datetime.now(timezone.utc).isoformat(timespec="seconds")
+            candidate.metadata = _md_pub
+            _persist_candidate_transition(candidate, _persisted_payload)
+            if _candidate_has_public_chain(candidate):
+                try:
+                    purge_candidate_alert_posts(candidate)
+                    purge_pro_watch_post(candidate)
+                except Exception as exc:
+                    print(f"DOCTRINE_RETIRE_PURGE_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception as exc:
+                print(f"DOCTRINE_RETIRE_RELEASE_ERROR | "
+                      f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            stats["doctrine_retired"] = int(stats.get("doctrine_retired", 0)) + 1
+            print(f"RUNTIME_DOCTRINE_RETIRE | "
+                  f"{getattr(candidate, 'signal_id', '?')} | "
+                  f"{getattr(candidate, 'symbol', '?')} | {_doctrine_reason}")
+            continue
         # A terminal Telegram outcome is immutable operator evidence. Retire the
         # runtime row before any price/candle work while preserving its payload
         # for manual reconciliation and audit.

@@ -674,12 +674,26 @@ def save_confirmed_signal(candidate: SignalCandidate) -> bool:
     # are never independent positions.  Discovery normally cannot see them, but
     # this second defense also blocks pre-deploy READY rows and direct/manual
     # confirmation paths without touching any setup detector.
-    from data.universe import excluded_macro_alias
+    from data.universe import (excluded_macro_alias,
+                               universe_market_eligibility)
     canonical_symbol = excluded_macro_alias(candidate.symbol)
     if canonical_symbol:
         raise ValueError(
             f"Excluded macro alias {candidate.symbol}; selected contract is "
             f"{canonical_symbol}"
+        )
+    universe_ok, universe_reason = universe_market_eligibility(
+        candidate.symbol, getattr(candidate, "market", {}) or {})
+    if not universe_ok:
+        raise ValueError(
+            f"Universe eligibility failed for {candidate.symbol}: "
+            f"{universe_reason}"
+        )
+    from analysis.pattern_engine import candidate_pattern_doctrine_eligibility
+    doctrine_ok, doctrine_reason = candidate_pattern_doctrine_eligibility(candidate)
+    if not doctrine_ok:
+        raise ValueError(
+            f"Pattern doctrine failed for {candidate.symbol}: {doctrine_reason}"
         )
     # One plan must feed the immutable snapshot, SQL scalars and target_state.
     # Do this before any eligibility/duplicate checks so those checks inspect

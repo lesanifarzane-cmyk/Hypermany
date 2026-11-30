@@ -62,6 +62,41 @@ OURBIT_EXCLUDED_MACRO_ALIASES = {
     "OILUSDT": "BRENTOILUSDT", "WTIUSDT": "BRENTOILUSDT",
     "XBRUSDT": "BRENTOILUSDT", "XTIUSDT": "BRENTOILUSDT",
 }
+OURBIT_MACRO_ROLE_BY_SYMBOL = {
+    symbol: role
+    for role, symbols in OURBIT_MACRO_SEATS.items()
+    for symbol in symbols
+}
+
+# Venue suffixes are not taxonomy. Explicit catalogue plates always outrank a
+# coincidentally crypto-looking base code and also outrank an independent
+# symbol collision (for example a future crypto token named XAL).
+_METAL_CONCEPT_MARKERS = ("TRADE_ZONE_METAL", "TRADE_ZONE_METALS")
+_COMMODITY_CONCEPT_MARKERS = (
+    "TRADE_ZONE_COMMODIT", "TRADE_ZONE_ENERGY",
+)
+_FOREX_CONCEPT_MARKERS = ("TRADE_ZONE_FOREX",)
+_EQUITY_CONCEPT_MARKERS = (
+    "TRADE_ZONE_STOCK", "TRADE_ZONE_HK_STOCK", "TRADE_ZONE_TW_STOCK",
+    "TRADE_ZONE_INDIAN_STOCK", "TRADE_ZONE_SEMICONDUCTOR",
+)
+_TRADFI_CONCEPT_MARKERS = (
+    "TRADE_ZONE_ETF", "TRADE_ZONE_PREIPO", "TRADE_ZONE_PRIVATE_TECHNOLOGY",
+    "TRADE_ZONE_STOCK_INDICES",
+)
+# A direct crypto venue in Ourbit's index composition is independent evidence
+# of the underlying, unlike a USDT suffix or Ourbit turnover rank. ``*CIP``
+# synthetic/index labels are intentionally not in this exact-match set.
+_DIRECT_CRYPTO_INDEX_ORIGINS = frozenset({
+    "BINANCE", "BYBIT", "OKX", "GATEIO", "MEXC", "BITGET", "KUCOIN",
+    "COINBASE", "KRAKEN", "HUOBI", "BINGX", "HYPERLIQUID", "WEEX",
+    "LIGHTER",
+})
+CRYPTO_ELIGIBILITY_PROOFS = frozenset({
+    "INDEPENDENT_CRYPTO_WHITELIST",
+    "EXTERNAL_CRYPTO_EXCHANGE_INDEX",
+})
+UNIVERSE_ELIGIBILITY_SCHEMA = "OURBIT_NATIVE_ROLE_V1"
 
 
 def excluded_macro_alias(symbol: str) -> str:
@@ -84,23 +119,27 @@ def _asset_class(instrument: Dict) -> str:
     if (
         (base in FIAT_CODES and quote in FIAT_CODES and base not in STABLECOINS)
         or any(symbol.startswith(pair) for pair in FOREX_PAIR_CODES)
+        or any(marker in descriptor for marker in _FOREX_CONCEPT_MARKERS)
     ):
         return "FOREX"
-    if base in METAL_CODES or any(marker in symbol for marker in METAL_CODES):
+    if (base in METAL_CODES or any(marker in symbol for marker in METAL_CODES)
+            or any(marker in descriptor for marker in _METAL_CONCEPT_MARKERS)):
         return "METAL"
-    if any(marker in symbol or marker in descriptor for marker in COMMODITY_MARKERS):
+    if (any(marker in symbol or marker in descriptor for marker in COMMODITY_MARKERS)
+            or any(marker in descriptor for marker in _COMMODITY_CONCEPT_MARKERS)):
         return "COMMODITY"
     if (
         "STOCK" in descriptor
         or "EQUITY" in descriptor
         or "XSTOCK" in descriptor
-        or "OB_TRADE_ZONE_STOCK" in descriptor
+        or any(marker in descriptor for marker in _EQUITY_CONCEPT_MARKERS)
         or base in MAJOR_EQUITY_CODES
         or any(symbol.startswith(code + "USDT") for code in MAJOR_EQUITY_CODES)
     ):
         return "EQUITY"
     if ("TRADFI" in descriptor or "RWA" in descriptor
-            or "OB_TRADE_ZONE_ETF" in descriptor or " ETF" in f" {descriptor}"):
+            or any(marker in descriptor for marker in _TRADFI_CONCEPT_MARKERS)
+            or " ETF" in f" {descriptor}"):
         return "TRADFI"
     return "CRYPTO"
 
@@ -112,9 +151,143 @@ def _float(value, default=0.0) -> float:
         return default
 
 
+def _normalized_symbol(symbol: str) -> str:
+    return str(symbol or "").replace("_", "").replace("-", "").upper()
+
+
+def _base_for_symbol(symbol: str, market: Optional[Dict] = None) -> str:
+    facts = market if isinstance(market, dict) else {}
+    explicit = str(facts.get("baseCoin") or facts.get("base_coin") or "").upper()
+    if explicit:
+        return explicit
+    normalized = _normalized_symbol(symbol)
+    for quote in ("USDT", "USDC", "USD"):
+        if normalized.endswith(quote):
+            return normalized[:-len(quote)]
+    return normalized
+
+
+def _whitelist_identity(base: str, whitelist) -> str:
+    """Map a venue multiplier contract (1000PEPE) to its native asset proof."""
+    value = str(base or "").upper()
+    allowed = {str(item or "").upper() for item in (whitelist or set()) if item}
+    if value in allowed:
+        return value
+    for prefix in ("1000000", "100000", "10000", "1000"):
+        if value.startswith(prefix) and value[len(prefix):] in allowed:
+            return value[len(prefix):]
+    return ""
+
+
+def _native_crypto_contract_proof(symbol: str, detail: Optional[Dict],
+                                  whitelist=None) -> Tuple[str, str]:
+    """Return ``(native_base, proof_method)`` for a catalogue contract.
+
+    CoinGecko market-cap membership remains one proof, but it is no longer a
+    completeness gate: newly listed native coins can prove themselves through
+    a direct external crypto exchange in Ourbit's index composition. Explicit
+    metal/commodity/equity/ETF/forex taxonomy is evaluated first and always
+    wins, so XAL cannot pass even if a colliding crypto symbol exists elsewhere.
+    """
+    if not isinstance(detail, dict) or not detail:
+        return "", ""
+    base = _base_for_symbol(symbol, detail)
+    if (not base or base in STABLECOINS or base in TOKENIZED_NONCRYPTO_BASES
+            or _asset_class(detail) != "CRYPTO"):
+        return "", ""
+    identity = _whitelist_identity(base, whitelist)
+    if identity:
+        return identity, "INDEPENDENT_CRYPTO_WHITELIST"
+    origins = {
+        str(origin or "").strip().upper()
+        for origin in (detail.get("indexOrigin") or [])
+        if str(origin or "").strip()
+    }
+    if origins & _DIRECT_CRYPTO_INDEX_ORIGINS:
+        return base, "EXTERNAL_CRYPTO_EXCHANGE_INDEX"
+    return "", ""
+
+
+def universe_market_eligibility(symbol: str, market: Optional[Dict] = None) \
+        -> Tuple[bool, str]:
+    """Pure final role/native-underlying gate for candidates and publication.
+
+    New rows carry ``native_crypto=True`` from an independent market-cap or
+    external-exchange proof and an exact ``universe_role``. Legacy rows may use
+    the static independent fallback whitelist, but an explicit false/non-crypto
+    fact always wins. The only non-crypto exceptions are the three canonical
+    macro symbols.
+    """
+    normalized = _normalized_symbol(symbol)
+    facts = market if isinstance(market, dict) else {}
+    if not normalized:
+        return False, "SYMBOL_MISSING"
+    alias = excluded_macro_alias(normalized)
+    if alias:
+        return False, f"EXCLUDED_MACRO_ALIAS:{alias}"
+
+    role = str(facts.get("universe_role") or "").upper()
+    asset = str(facts.get("asset_class") or "").upper()
+    expected_macro = OURBIT_MACRO_ROLE_BY_SYMBOL.get(normalized)
+    if expected_macro:
+        if role and role != expected_macro:
+            return False, f"MACRO_ROLE_MISMATCH:{role}!={expected_macro}"
+        expected_asset = "COMMODITY" if expected_macro == "OIL" else "METAL"
+        if asset and asset != expected_asset:
+            return False, f"MACRO_ASSET_MISMATCH:{asset}!={expected_asset}"
+        return True, f"EXPLICIT_MACRO_SEAT:{expected_macro}"
+
+    if role and role != "CRYPTO":
+        return False, f"NONCRYPTO_ROLE:{role}"
+    if asset and asset != "CRYPTO":
+        return False, f"NONCRYPTO_ASSET_CLASS:{asset}"
+    native_value = facts.get("native_crypto")
+    native_false = (native_value is False or
+                    str(native_value).strip().lower() in {"false", "0", "no"})
+    native_true = (native_value is True or
+                   str(native_value).strip().lower() in {"true", "1", "yes"})
+    if native_false:
+        return False, "NATIVE_CRYPTO_FALSE"
+    if native_true:
+        schema = str(facts.get("eligibility_schema") or "")
+        proof = str(facts.get("eligibility_proof") or "")
+        if (schema == UNIVERSE_ELIGIBILITY_SCHEMA
+                and proof in CRYPTO_ELIGIBILITY_PROOFS):
+            return True, "STAMPED_NATIVE_CRYPTO"
+
+    # Persisted pre-schema rows can still prove an established crypto without a
+    # network request. Unknown symbols fail closed; a USDT suffix or an
+    # unowned ``native_crypto=true`` field is no proof.
+    try:
+        from data.marketcap import fallback_crypto_bases
+        base = _base_for_symbol(normalized, facts)
+        if _whitelist_identity(base, fallback_crypto_bases()):
+            return True, "STATIC_NATIVE_CRYPTO_WHITELIST"
+    except Exception:
+        pass
+    if native_true:
+        return False, "NATIVE_CRYPTO_STAMP_UNVERIFIED"
+    return False, "NATIVE_CRYPTO_PROOF_MISSING"
+
+
+def eligible_crypto_symbols(symbols: List[str], metrics: Dict[str, Dict]) -> List[str]:
+    """Return only strict crypto-role seats; used by both futures and Spot."""
+    out: List[str] = []
+    for raw in symbols or []:
+        symbol = _normalized_symbol(raw)
+        facts = dict((metrics or {}).get(symbol) or {})
+        allowed, _reason = universe_market_eligibility(symbol, facts)
+        if (allowed and str(facts.get("universe_role") or "").upper() == "CRYPTO"
+                and str(facts.get("asset_class") or "").upper() == "CRYPTO"
+                and facts.get("native_crypto") is True):
+            out.append(symbol)
+    return out
+
+
 def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
                              max_symbols: int = 100,
-                             hot_rows: Optional[List[Dict]] = None) -> List[Dict]:
+                             hot_rows: Optional[List[Dict]] = None,
+                             native_crypto_bases=None) -> List[Dict]:
     """Choose official Hot/Trending crypto first, then the three exact macros.
 
     ``rows`` is the complete venue-turnover order; ``hot_rows`` is the official
@@ -125,9 +298,10 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
     continuity fallback, never a lane interleaved with the owner's chosen trend
     report.
 
-    Taxonomy is applied *before* a row gets a seat.  A tokenized stock, ETF,
-    forex/RWA wrapper, stablecoin or alternate macro alias can never consume a
-    crypto seat or create a duplicate position on the same underlying market.
+    Taxonomy and independent native-crypto proof are applied *before* a row
+    gets a seat. A tokenized stock, ETF, forex/RWA/commodity wrapper, unknown
+    underlying, stablecoin or alternate macro alias can never consume a crypto
+    seat or create a duplicate position on the same underlying market.
     """
     limit = max(0, int(max_symbols or 0))
     if not limit:
@@ -181,17 +355,14 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
                 "hot_is_featured": item["hot_is_featured"],
             })
 
+    whitelist = {str(base or "").upper() for base in (native_crypto_bases or set())
+                 if base}
+
     def _native_crypto(item: Dict) -> bool:
         symbol = str(item.get("symbol") or "").upper()
-        base = symbol.removesuffix("USDT").removesuffix("USDC")
-        detail = details.get(symbol) or {
-            "symbol": symbol, "baseCoin": base, "quoteCoin": "USDT",
-        }
-        return bool(
-            symbol and base not in STABLECOINS
-            and base not in TOKENIZED_NONCRYPTO_BASES
-            and _asset_class(detail) == "CRYPTO"
-        )
+        identity, proof = _native_crypto_contract_proof(
+            symbol, details.get(symbol), whitelist)
+        return bool(identity and proof)
 
     turnover_crypto = [dict(item) for item in normalized if _native_crypto(item)]
     trending_crypto = [dict(item) for item in hot_normalized if _native_crypto(item)]
@@ -213,7 +384,15 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
                 merged.update({key: value for key, value in item.items()
                                if key.startswith("hot_") or key == "trending_rank"})
                 item = merged
+            detail = details[symbol]
+            identity, proof = _native_crypto_contract_proof(
+                symbol, detail, whitelist)
             item["universe_role"] = "CRYPTO"
+            item["asset_class"] = "CRYPTO"
+            item["native_crypto"] = True
+            item["native_crypto_base"] = identity
+            item["eligibility_schema"] = UNIVERSE_ELIGIBILITY_SCHEMA
+            item["eligibility_proof"] = proof
             item["selection_lane"] = lane_name
             item["selection_source"] = (
                 "OURBIT_HOT_TRENDING" if lane_name == "HOT"
@@ -231,8 +410,16 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
             item = by_symbol.get(symbol) or hot_by_symbol.get(symbol)
             if item is None or symbol in used:
                 continue
+            detail = details.get(symbol)
+            expected_asset = "COMMODITY" if role == "OIL" else "METAL"
+            if not isinstance(detail, dict) or _asset_class(detail) != expected_asset:
+                continue
             selected = dict(item)
             selected["universe_role"] = role
+            selected["asset_class"] = expected_asset
+            selected["native_crypto"] = False
+            selected["eligibility_schema"] = UNIVERSE_ELIGIBILITY_SCHEMA
+            selected["eligibility_proof"] = "EXPLICIT_MACRO_SEAT"
             selected["selection_source"] = "OURBIT_EXPLICIT_MACRO"
             macros.append(selected)
             used.add(symbol)
@@ -258,11 +445,13 @@ def current_ourbit_composition(max_symbols: int = 100) -> Tuple[List[str], Dict[
     enforces the exact taxonomy/seat contract.  This helper performs no candle
     downloads and normally returns from the shared venue caches.
     """
+    from data.marketcap import top_crypto_bases
     from data.ourbit import (get_contract_details, get_ourbit_hot_contracts,
                             get_ourbit_tickers, rank_ourbit_futures)
 
     ticker_rows = list(get_ourbit_tickers() or [])
     details = dict(get_contract_details() or {})
+    native_bases = top_crypto_bases(250)
     try:
         hot_rows = list(get_ourbit_hot_contracts(100) or [])
     except Exception as exc:
@@ -272,7 +461,8 @@ def current_ourbit_composition(max_symbols: int = 100) -> Tuple[List[str], Dict[
         raise RuntimeError("Ourbit ticker catalogue is unavailable")
     ranked = rank_ourbit_futures(ticker_rows, limit=max(300, len(ticker_rows)))
     selected = compose_ourbit_priority(
-        ranked, details, max_symbols=max_symbols, hot_rows=hot_rows)
+        ranked, details, max_symbols=max_symbols, hot_rows=hot_rows,
+        native_crypto_bases=native_bases)
     if not selected:
         raise RuntimeError("Ourbit production composition is empty")
     metrics: Dict[str, Dict] = {}
@@ -288,6 +478,10 @@ def current_ourbit_composition(max_symbols: int = 100) -> Tuple[List[str], Dict[
         }
         item["asset_class"] = _asset_class(detail)
         item["venue"] = "OURBIT"
+        eligible, reason = universe_market_eligibility(symbol, item)
+        if not eligible:
+            print(f"UNIVERSE_FINAL_BLOCK | {symbol} | {reason}")
+            continue
         metrics[symbol] = item
         symbols.append(symbol)
     return symbols, metrics
@@ -355,7 +549,7 @@ class DynamicUniverse:
         # Native-crypto whitelist is independent of execution venue volume.
         # It removes tokenized equities/RWA wrappers even when they look liquid.
         from data.marketcap import top_crypto_bases
-        crypto_whitelist = top_crypto_bases(100)
+        crypto_whitelist = top_crypto_bases(250)
         instruments = {str(i.get("symbol", "")).upper(): i for i in get_instruments() or [] if i.get("symbol")}
         bybit_tickers = {str(t.get("symbol", "")): t for t in (get_tickers(use_cache=False) or [])}
         ourbit_rows = {}
@@ -396,6 +590,10 @@ class DynamicUniverse:
                 return None
             spread_pct = ((ask - bid) / ((ask + bid) / 2) * 100) if bid > 0 and ask > bid else 999
             leverage_filter = instrument.get("leverageFilter") or {}
+            asset = _asset_class(instrument)
+            base = _base_for_symbol(symbol, instrument)
+            identity = _whitelist_identity(base, crypto_whitelist)
+            native = bool(asset == "CRYPTO" and identity)
             return {
                 "venue": "BYBIT",
                 "last_price": last,
@@ -404,7 +602,13 @@ class DynamicUniverse:
                 "funding_rate": _float(ticker.get("fundingRate")),
                 "open_interest": _float(ticker.get("openInterestValue")),
                 "max_leverage": _float(leverage_filter.get("maxLeverage"), 20.0),
-                "asset_class": _asset_class(instrument),
+                "asset_class": asset,
+                "universe_role": "CRYPTO" if native else "",
+                "native_crypto": native,
+                "native_crypto_base": identity,
+                "eligibility_schema": UNIVERSE_ELIGIBILITY_SCHEMA,
+                "eligibility_proof": ("INDEPENDENT_CRYPTO_WHITELIST"
+                                      if native else ""),
             }
 
         rows: List[Dict] = []
@@ -430,10 +634,18 @@ class DynamicUniverse:
                 return
             spread_value = float(spread or 0.0)
             movement = float(venue_row.get("price_change_24h") or 0.0)
-            rows.append({
+            asset = str(venue_row.get("asset_class") or "").upper()
+            identity = _whitelist_identity(base, crypto_whitelist)
+            role = str(venue_row.get("universe_role") or
+                       OURBIT_MACRO_ROLE_BY_SYMBOL.get(symbol) or
+                       ("CRYPTO" if asset == "CRYPTO" and identity else "")).upper()
+            native = (venue_row.get("native_crypto") is True
+                      if "native_crypto" in venue_row
+                      else bool(role == "CRYPTO" and asset == "CRYPTO" and identity))
+            row = {
                 "symbol": symbol,
                 "venue": venue_row["venue"],
-                "asset_class": venue_row.get("asset_class", "CRYPTO"),
+                "asset_class": asset,
                 "display_name": symbol,
                 "turnover24h": float(global_turnover),
                 "trading_day_turnover": 0.0,
@@ -460,17 +672,27 @@ class DynamicUniverse:
                 "hot_is_featured": bool(venue_row.get("hot_is_featured")),
                 "selection_lane": str(venue_row.get("selection_lane") or ""),
                 "selection_source": str(venue_row.get("selection_source") or ""),
-                "universe_role": str(venue_row.get("universe_role") or ""),
+                "universe_role": role,
                 "universe_seat": int(venue_row.get("universe_seat") or 0),
-                # Persist provenance into every candidate/signal market_json so
-                # results can be audited by Hot/Trending vs turnover vs fallback.
-                "eligibility_source": (
-                    str(venue_row.get("selection_source") or "OURBIT_TURNOVER")
-                    if ourbit_rank else
-                    "NATIVE_MARKETCAP" if venue_row.get("asset_class", "CRYPTO") == "CRYPTO"
-                    else "ALLOWED_NONCRYPTO"),
-                "native_crypto": bool(venue_row.get("asset_class", "CRYPTO") == "CRYPTO" and base in crypto_whitelist),
-            })
+                "eligibility_schema": str(venue_row.get("eligibility_schema")
+                                          or UNIVERSE_ELIGIBILITY_SCHEMA),
+                "eligibility_proof": str(venue_row.get("eligibility_proof") or
+                                         ("INDEPENDENT_CRYPTO_WHITELIST"
+                                          if native else "EXPLICIT_MACRO_SEAT"
+                                          if role in {"GOLD", "SILVER", "OIL"}
+                                          else "")),
+                "eligibility_source": str(
+                    venue_row.get("selection_source") or
+                    ("NATIVE_MARKETCAP" if native else "EXPLICIT_MACRO")),
+                "native_crypto": bool(native),
+                "native_crypto_base": str(venue_row.get("native_crypto_base")
+                                          or identity or ""),
+            }
+            eligible, reason = universe_market_eligibility(symbol, row)
+            if not eligible:
+                print(f"UNIVERSE_SEAT_BLOCK | {symbol} | {reason}")
+                return
+            rows.append(row)
             seen.add(symbol)
 
         # 1) Ourbit production composition: 97 native crypto seats selected by
@@ -482,7 +704,8 @@ class DynamicUniverse:
         ourbit_priority = compose_ourbit_priority(
             _ranked_all, ourbit_details,
             max_symbols=int(SETTINGS.watchlist_max_symbols or 100),
-            hot_rows=ourbit_hot_rows)
+            hot_rows=ourbit_hot_rows,
+            native_crypto_bases=crypto_whitelist)
         for ob in ourbit_priority:
             symbol = str(ob.get("symbol") or "").upper()
             if not symbol:
@@ -512,8 +735,12 @@ class DynamicUniverse:
                 "selection_lane": str(ob.get("selection_lane") or ""),
                 "selection_source": str(ob.get("selection_source") or
                                         "OURBIT_TURNOVER"),
-                "universe_role": str(ob.get("universe_role") or "CRYPTO"),
+                "universe_role": str(ob.get("universe_role") or ""),
                 "universe_seat": int(ob.get("universe_seat") or 0),
+                "native_crypto": ob.get("native_crypto") is True,
+                "native_crypto_base": str(ob.get("native_crypto_base") or ""),
+                "eligibility_schema": str(ob.get("eligibility_schema") or ""),
+                "eligibility_proof": str(ob.get("eligibility_proof") or ""),
             }
             _append(
                 symbol, float(ob.get("turnover24h") or 0), venue_row,
@@ -537,6 +764,11 @@ class DynamicUniverse:
             venue_row = None
             ob = ourbit_rows.get(symbol)
             if ob and ob.get("last_price"):
+                detail = ourbit_details.get(symbol) or {}
+                asset = _asset_class(detail) if detail else "UNKNOWN"
+                identity, proof = _native_crypto_contract_proof(
+                    symbol, detail, crypto_whitelist)
+                native = bool(identity and proof)
                 venue_row = {
                     "venue": "OURBIT",
                     "last_price": float(ob["last_price"]),
@@ -547,7 +779,12 @@ class DynamicUniverse:
                     "funding_rate": float(ob.get("funding_rate") or 0),
                     "open_interest": float(ob.get("open_interest") or 0),
                     "max_leverage": 20.0,
-                    "asset_class": _asset_class({"symbol": symbol, "baseCoin": symbol[:-4], "quoteCoin": "USDT"}),
+                    "asset_class": asset,
+                    "universe_role": "CRYPTO" if native else "",
+                    "native_crypto": native,
+                    "native_crypto_base": identity,
+                    "eligibility_schema": UNIVERSE_ELIGIBILITY_SCHEMA,
+                    "eligibility_proof": proof if native else "",
                 }
             if venue_row is None:
                 venue_row = _bybit_row(symbol)

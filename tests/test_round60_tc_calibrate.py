@@ -122,14 +122,25 @@ def test_tc_break_candidate_drops_htf_alignment_gate(monkeypatch):
     try:
         from test_pattern_engine import _wedge_frames, _Bundle
         pattern, trigger = _wedge_frames()
+        # The shared fixture is a descending triangle. Its legal nature is the
+        # LOWER/SHORT edge; move only the final trigger candle through that
+        # fitted edge rather than reviving the retired counter-break path.
+        stf, _refine, ttf = __import__("analysis.setups_v7", fromlist=["timeframe_profile"]).timeframe_profile("DAYTRADE")
+        p2 = pattern.tail(pe._FIT_WINDOW.get(stf, 140)).reset_index(drop=True)
+        from test_pattern_engine import _pattern_line
+        line = float(_pattern_line(p2, "LOWER").price_at(len(p2) - 1))
+        atr_p = float((p2["high"] - p2["low"]).tail(14).mean())
+        trigger = trigger.copy()
+        trigger.loc[trigger.index[-1], "open"] = line + 0.2 * atr_p
+        trigger.loc[trigger.index[-1], "close"] = line - 1.1 * atr_p
+        trigger.loc[trigger.index[-1], "high"] = line + 0.25 * atr_p
+        trigger.loc[trigger.index[-1], "low"] = line - 1.15 * atr_p
         bundle = _Bundle({"4h": pattern, "1h": pattern, "15m": trigger})
         # detect_technoclassic's _ensure_frames fetches live frames for the
         # synthetic symbol, so exercise the builder directly — it is exactly
         # where the r60 gate/contract changes live.
-        stf, _refine, ttf = __import__("analysis.setups_v7", fromlist=["timeframe_profile"]).timeframe_profile("DAYTRADE")
-        p2 = pattern.tail(pe._FIT_WINDOW.get(stf, 140)).reset_index(drop=True)
         events = [e for e in pe.scan_edges(p2, trigger, stf) if e["state"] in (pe.STATE_BREAK, pe.STATE_FADE)]
-        assert events, "wedge fixture must emit a break/fade event"
+        assert events, "legal lower-edge break fixture must emit an event"
         ev = next(e for e in events if e["state"] == pe.STATE_BREAK)
         cand = pe._build_candidate(bundle, "DAYTRADE", ev, p2, trigger, stf, ttf, pe._fit_cfg())
         if cand is None:
@@ -137,8 +148,8 @@ def test_tc_break_candidate_drops_htf_alignment_gate(monkeypatch):
         assert cand.setup_code == "TECHCLASSIC"
         assert "htf_alignment" not in cand.mandatory_gates          # r60: context = score only
         assert cand.metadata.get("strategy_variant") == "VIVA_TLBREAK"   # unchanged contract
-        assert cand.metadata.get("break_direction") == "UP"         # fixture = break-up LONG
-        assert cand.direction == "LONG"
+        assert cand.metadata.get("break_direction") == "DOWN"       # legal lower break
+        assert cand.direction == "SHORT"
     finally:
         monkeypatch.delenv("TECHCLASSIC_ENABLED", raising=False)
         monkeypatch.delenv("TECHCLASSIC_FADE_SIGNALS", raising=False)

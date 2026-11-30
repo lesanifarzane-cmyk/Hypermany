@@ -32,10 +32,10 @@ def test_spot_candles_are_green_and_red():
     assert "c_dn = '#DC2626'" in SPOT
 
 
-def test_the_trendline_is_thinner_and_solid_for_six_bars_past_live():
+def test_the_trendline_uses_the_shared_weight_and_is_solid_six_bars_past_live():
     assert "projection_solid_end(float(n - 1), _terminal)" in SPOT
-    assert "linewidth=1.5" in SPOT          # pattern line
-    assert "linewidth=2.0" not in SPOT      # the old fat stroke is gone
+    assert "linewidth=STRUCTURE_LINE_WIDTH" in SPOT
+    assert "STRUCTURE_LINE_WIDTH" in MSG
 
 
 def test_the_logo_is_resampled_high_quality():

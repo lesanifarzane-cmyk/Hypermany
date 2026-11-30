@@ -137,6 +137,10 @@ def _candidate(signal_id: str, status: str, setup: str, tf: str) -> SignalCandid
         rr_tp2=3.0,
         bias="BULLISH",
         trigger_timeframe=tf,
+        market={"asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                "native_crypto": True,
+                "eligibility_schema": "OURBIT_NATIVE_ROLE_V1",
+                "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
         metadata={},
         expires_at="2099-01-01T00:00:00+00:00",
     )

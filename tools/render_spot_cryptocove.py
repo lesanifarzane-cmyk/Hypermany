@@ -5,8 +5,9 @@
 قوانینِ زوم/هندسه/دیزاین (از رفرنس‌های خودش + یادداشت‌های ۱۰-۱۵):
 1. زوم از پیوت اولِ همان الگو (داخل چارت، نه ۲۰۰ کندل قبل): چند کندل کانتکست
    چپ + ادامهٔ تصویرِ خط تا ته قاب؛ تعداد کندل کم = کندل‌های درشت (رفرنس‌ها).
-2. خطوط فقط هندسهٔ تأییدشدهٔ انجین: ضلع ورود مشکیِ توپر، ضلع مقابل نازک
-   نقطه‌چین؛ دایره‌های توخالی روی همهٔ پیوت‌های همان خط (refs).
+2. خطوط فقط هندسهٔ تأییدشدهٔ انجین: همهٔ اضلاع با وزن ساختاری واحد؛ ضلع ورود
+   توپر و ضلع مقابل/پروجکشن فقط با dash/alpha متمایز می‌شود؛ دایره‌های توخالی
+   روی همهٔ پیوت‌های همان خط (refs).
 3. باکس هدف فقط برای شکست صعودی (اسپات لانگ است)؛ شکست نزولی = بدون باکس
    (دقیقاً رفرنس praised ETHFI: BREAK DOWN بدون هیچ باکسی).
 4. هیستوگرام ولوم کم‌رنگ در پایین پنل (یادداشت خودش: «هیستوگرام ولوم کجاست؟»).
@@ -39,7 +40,9 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 from analysis import viva_geometry as vg
-from analysis.render_contract import chart_render_dpi, projection_solid_end
+from analysis.render_contract import (
+    STRUCTURE_LINE_WIDTH, chart_render_dpi, projection_solid_end,
+)
 
 GREEN, RED = "#26A69A", "#EF5350"
 INK = "#1F2328"
@@ -679,8 +682,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         if ln is None:
             continue
         is_entry = (side.upper() == entry_edge)
-        # رفرنس‌ها: هر دو ضلع از پیوت اول تا آخرین تاچِ خودشان «توپر» هستند
-        # (ضلع ورود پررنگ‌تر) و فقط ادامهٔ تصویر به آینده نقطه‌چین می‌شود.
+        # هر دو ضلع از پیوت اول تا آخرین تاچِ خودشان توپر و هم‌وزن هستند؛
+        # نقش ورود/مقابل فقط با alpha و ادامهٔ آینده فقط با dash متمایز می‌شود.
         _first_i = max(int(getattr(ln, "first_index", x_from)), x_from)
         _last_t = max(list(getattr(ln, "touches", ()) or [n - 1]) or [n - 1])
         # R99q30 (his 10-20: «پترن کج و داغون بی هویت»): the solid part must
@@ -700,12 +703,12 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
             _span_end = min(_projection_terminal, float(_first_i + 1))
         xs = np.array([float(_first_i), float(_span_end)], dtype=float)
         ax.plot(xs, [ln.price_at(x) for x in xs], color=INK,
-                lw=2.55 if is_entry else 2.0,
+                lw=STRUCTURE_LINE_WIDTH,
                 alpha=1.0 if is_entry else 0.92, zorder=6, solid_capstyle="round")
         if _projection_terminal > _span_end:  # dashed only strictly after LIVE+6
             xs_p = np.array([_span_end, _projection_terminal], dtype=float)
             ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
-                    lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
+                    lw=STRUCTURE_LINE_WIDTH, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
         nk = a["neckline"]
@@ -713,12 +716,13 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         _nterminal = float(x_to - 1)
         _nsolid = projection_solid_end(float(n - 1), _nterminal)
         xs = np.array([_nx0, _nsolid], dtype=float)
-        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.6,
-                zorder=6, solid_capstyle="round")
+        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK,
+                lw=STRUCTURE_LINE_WIDTH, zorder=6, solid_capstyle="round")
         if _nterminal > _nsolid:
             xs_p = np.array([_nsolid, _nterminal], dtype=float)
-            ax.plot(xs_p, [nk.price_at(x) for x in xs_p], color=INK, lw=0.75,
-                    ls=(0, (6, 4)), alpha=0.40, zorder=6)
+            ax.plot(xs_p, [nk.price_at(x) for x in xs_p], color=INK,
+                    lw=STRUCTURE_LINE_WIDTH, ls=(0, (6, 4)), alpha=0.40,
+                    zorder=6)
 
     # ── 5b) SPOT RENDERS NO ZONES ─────────────────────────────────────────
     # His 10-21, verbatim: «آقا اسپات نباید نواحی رو رندر بگیره.. نواحی فقط

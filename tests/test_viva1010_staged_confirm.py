@@ -33,7 +33,11 @@ def _cand(**kw):
              trigger_timeframe="15m",
              evidence=[_EV("pin", "t", "d", True, 2)],
              confirmations=[], warnings=[], mandatory_gates={"rr": True},
-             market={"turnover24h": 1e9, "spread_pct": 0.02, "tick_size": 0.01},
+             market={"turnover24h": 1e9, "spread_pct": 0.02, "tick_size": 0.01,
+                     "asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                     "native_crypto": True,
+                     "eligibility_schema": "OURBIT_NATIVE_ROLE_V1",
+                     "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
              metadata={"atr": 1.0, "public_code": "STG-1", "touched": True},
              created_at=now, confirmed_at=now)
     d.update(kw)

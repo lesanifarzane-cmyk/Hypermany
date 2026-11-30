@@ -34,7 +34,8 @@ from analysis.models import SignalCandidate
 from analysis.position_tool import (TOOL_FORWARD_BARS, tool_time_anchors,
                                     tool_timestamp, tool_width_bars)
 from analysis.render_contract import (
-    PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end,
+    PROJECTION_SOLID_FORWARD_BARS, STRUCTURE_LINE_WIDTH, chart_render_dpi,
+    projection_solid_end,
 )
 from analysis.risk import build_money_management
 from analysis.trade_management import EXIT_WEIGHTS, build_ladder
@@ -46,9 +47,11 @@ TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 
 def _publication_score_gate(subject, stage: str) -> bool:
     """Fail closed before public side effects on score, symbol or geometry."""
+    from analysis.pattern_engine import candidate_pattern_doctrine_eligibility
     from analysis.publication_policy import (geometry_publication_decision,
                                              publication_decision)
-    from data.universe import excluded_macro_alias
+    from data.universe import (excluded_macro_alias,
+                               universe_market_eligibility)
 
     symbol = str(getattr(subject, "symbol", "")
                  or (subject.get("symbol") if isinstance(subject, dict) else "") or "")
@@ -60,6 +63,35 @@ def _publication_score_gate(subject, stage: str) -> bool:
             f"alias={symbol} | selected={canonical_symbol}"
         )
         return False
+    # Setup creation/advancement must prove the underlying. Exit, result and
+    # cancellation receipts stay deliverable for already-public legacy chains.
+    _universe_stages = {
+        "alert", "update", "approach", "approaching", "ready",
+        "confirmation", "confirmed", "confirmation_announce", "spot_watch",
+        "techclassic_preview",
+    }
+    if str(stage or "").lower() in _universe_stages:
+        market = (getattr(subject, "market", None)
+                  if not isinstance(subject, dict) else subject.get("market"))
+        eligible, reason = universe_market_eligibility(symbol, market or {})
+        if not eligible:
+            sid = (getattr(subject, "signal_id", "")
+                   if not isinstance(subject, dict) else subject.get("signal_id"))
+            print(
+                "PUBLICATION_UNIVERSE_BLOCK | "
+                f"{sid or '?'} | {stage} | symbol={symbol or '?'} | {reason}"
+            )
+            return False
+        doctrine_ok, doctrine_reason = \
+            candidate_pattern_doctrine_eligibility(subject)
+        if not doctrine_ok:
+            sid = (getattr(subject, "signal_id", "")
+                   if not isinstance(subject, dict) else subject.get("signal_id"))
+            print(
+                "PUBLICATION_DOCTRINE_BLOCK | "
+                f"{sid or '?'} | {stage} | {doctrine_reason}"
+            )
+            return False
     decision = publication_decision(subject, stage=stage)
     if not decision.allowed:
         print(
@@ -346,13 +378,13 @@ def _setup_pattern_line_style(setup_code: str, side: str, base_color: str,
     """Uniform setup paint; geometry and detection stay untouched.
 
     ALBROX remains detector/geometry-owned, but no longer invents a darker or
-    thicker visual dialect.  Both rails use the caller's base hue and the
-    canonical 2.20 stroke.
+    thicker visual dialect. Both rails and every other setup/Spot structure use
+    the renderer-neutral canonical stroke.
     """
     _ = side
     _ = setup_code
     _ = base_width
-    return base_color, 2.20
+    return base_color, STRUCTURE_LINE_WIDTH
 
 
 def _suppress_mini_pattern_rails(pattern: dict, principal_only: bool) -> bool:
@@ -2008,6 +2040,90 @@ def _select_render_zones(zones, live_price: float, per_side: int = 2) -> list:
     selected = (sorted(above, key=_importance)[:limit]
                 + sorted(below, key=_importance)[:limit])
     return sorted(selected, key=_importance)
+
+
+def _position_tool_y_window(current_lo: float, current_hi: float,
+                            candle_lo: float, candle_hi: float,
+                            tool_levels, direction: str,
+                            *, log_space: bool = False) -> tuple[float, float]:
+    """Fit the complete tool and park candles away from its profit side.
+
+    LONG candles stay in the lower 60% so TP1/2/3 have real canvas above;
+    SHORT candles stay in the upper 60%. The visible candle block itself is
+    capped at 58% of the pane. Unlike the retired smart-zoom growth cap, no
+    canonical stop or target is clipped—CASHCAT's TP2/TP3-in-the-sky defect.
+    """
+    required = [candle_lo, candle_hi, *(tool_levels or [])]
+    try:
+        required = [float(v) for v in required
+                    if math.isfinite(float(v)) and float(v) > 0]
+        if len(required) < 4:
+            return float(current_lo), float(current_hi)
+        c0, c1 = sorted((float(candle_lo), float(candle_hi)))
+        if not (c1 > c0 > 0):
+            return float(current_lo), float(current_hi)
+        if log_space:
+            tx = math.log
+            un = math.exp
+        else:
+            tx = float
+            un = float
+        cur_lo, cur_hi = tx(float(current_lo)), tx(float(current_hi))
+        req_lo = min(tx(v) for v in required)
+        req_hi = max(tx(v) for v in required)
+        c_lo_t, c_hi_t = tx(c0), tx(c1)
+        side = str(direction or "").upper()
+
+        # Idempotence is part of immutable chart geometry: if a frozen window
+        # already contains the full tool with the required air/placement, reuse
+        # it exactly instead of adding padding again on READY/confirmed reruns.
+        cur_span = max(cur_hi - cur_lo, 1e-12)
+        cur_block_share = (c_hi_t - c_lo_t) / cur_span
+        full_inside = (req_lo >= cur_lo + 0.012 * cur_span
+                       and req_hi <= cur_hi - 0.020 * cur_span)
+        positioned = (
+            (side == "LONG" and (c_hi_t - cur_lo) / cur_span <= 0.60)
+            or (side == "SHORT" and (cur_hi - c_lo_t) / cur_span <= 0.60)
+            or side not in {"LONG", "SHORT"}
+        )
+        if full_inside and cur_block_share <= 0.58 and positioned:
+            return float(current_lo), float(current_hi)
+
+        lo, hi = min(cur_lo, req_lo), max(cur_hi, req_hi)
+        raw_span = max(req_hi - req_lo, c_hi_t - c_lo_t, 1e-12)
+        # Leave a visible border around the entire immutable tool. More air is
+        # deliberately placed on the profit side, where the three sections live.
+        if side == "LONG":
+            lo = min(lo, req_lo - 0.025 * raw_span)
+            hi = max(hi, req_hi + 0.050 * raw_span)
+        elif side == "SHORT":
+            lo = min(lo, req_lo - 0.050 * raw_span)
+            hi = max(hi, req_hi + 0.025 * raw_span)
+        else:
+            lo = min(lo, req_lo - 0.035 * raw_span)
+            hi = max(hi, req_hi + 0.035 * raw_span)
+
+        # Whole candle block ≤58% of pane. Expand only toward the tool-profit
+        # side so LONG candles move down and SHORT candles move up.
+        pane = max(hi - lo, 1e-12)
+        block = max(c_hi_t - c_lo_t, 1e-12)
+        need = block / 0.58
+        if need > pane:
+            if side == "SHORT":
+                lo = hi - need
+            else:
+                hi = lo + need
+
+        # Position law: the candle edge facing profit may not cross 60% of the
+        # pane. This is stronger than the generic 72% candle-height guard.
+        pane = max(hi - lo, 1e-12)
+        if side == "LONG" and (c_hi_t - lo) / pane > 0.60:
+            hi = lo + (c_hi_t - lo) / 0.60
+        elif side == "SHORT" and (hi - c_lo_t) / pane > 0.60:
+            lo = hi - (hi - c_lo_t) / 0.60
+        return float(un(lo)), float(un(hi))
+    except Exception:
+        return float(current_lo), float(current_hi)
 
 
 def _enforce_block_share(ax, px_lo: float, px_hi: float,
@@ -5194,10 +5310,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                 float(_pat["hi"]), color=_cTop9,
                                 alpha=0.05, linewidth=0, zorder=1)
                 ax.plot([_range_start, zone_end], [float(_pat["hi"])] * 2,
-                        color=_cTop9, linewidth=1.3 if _rgfar9 else 0.9,
+                        color=_cTop9, linewidth=STRUCTURE_LINE_WIDTH,
                         alpha=0.55 if _rgfar9 else 0.8, zorder=2)
                 ax.plot([_range_start, zone_end], [float(_pat["lo"])] * 2,
-                        color=_cBot9, linewidth=1.3 if _rgfar9 else 0.9,
+                        color=_cBot9, linewidth=STRUCTURE_LINE_WIDTH,
                         alpha=0.55 if _rgfar9 else 0.8, zorder=2)
                 _mid8 = (float(_pat["lo"]) + float(_pat["hi"])) / 2
                 # R64.6 (his 10-03 AVAX/NEAR: a lone dashed line floating
@@ -5207,7 +5323,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 if not _spot_clean35:
                     ax.hlines(_mid8, _range_start, zone_end,
                               colors=_cTop9, linestyles="--",
-                              linewidth=0.7, alpha=0.55, zorder=2)
+                              linewidth=STRUCTURE_LINE_WIDTH, alpha=0.55,
+                              zorder=2)
                 # R67 (Viva 10-03: «یک الگوی مستطیل داریم چرا رسم نشده؟؟») —
                 # a range the setup just BROKE out of is named RECTANGLE with
                 # its continuation bias; an intact range stays RANGE.
@@ -5248,7 +5365,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _bear63 = str(_pat.get("type") or "").upper() in ("DOUBLE_TOP", "HEAD_SHOULDERS")
                     _c63 = CHART_THEME["supply"] if _bear63 else CHART_THEME["demand"]
                     if len(_xs63) >= 3 and all(math.isfinite(v) for v in _xs63 + _ys63):
-                        ax.plot(_xs63, _ys63, color=_c63, linewidth=1.1, alpha=0.85, zorder=6)
+                        ax.plot(_xs63, _ys63, color=_c63,
+                                linewidth=STRUCTURE_LINE_WIDTH, alpha=0.85, zorder=6)
                         _draw_techclassic_pivot_circles(
                             ax, candidate, _xs63, _ys63, s=22, facecolors="none",
                             edgecolors=_c63, linewidths=1.0, zorder=7)
@@ -5261,10 +5379,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                          else projection_solid_end(float(count) - 1.0,
                                                                    _xterm63))
                             ax.hlines(_nk63, _xn0, _xsolid63, colors=_c63,
-                                      linestyles="-", linewidth=1.2, alpha=0.9, zorder=6)
+                                      linestyles="-", linewidth=STRUCTURE_LINE_WIDTH,
+                                      alpha=0.9, zorder=6)
                             if _xterm63 > _xsolid63:
                                 ax.hlines(_nk63, _xsolid63, _xterm63, colors=_c63,
-                                          linestyles="--", linewidth=0.9,
+                                          linestyles="--",
+                                          linewidth=STRUCTURE_LINE_WIDTH,
                                           alpha=0.7, zorder=6)
                         _lab63 = str(_pat.get("type") or "").replace("_", " ")
                         _hi63 = max(range(len(_ys63)), key=lambda k: _ys63[k]) if _bear63 \
@@ -5664,9 +5784,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # read as two different drawings. The weight is now a property
                 # of the PATTERN: both sides identical, de-emphasis only via
                 # alpha (the far/child hierarchy still exists, per shape).
-                _pat.setdefault("_lw36", 1.3 if _faint_major8 else (
-                    1.2 if _pat.get("child") else
-                    (2.45 if _target_pattern_chart else _setup_lw8)))
+                _pat["_lw36"] = STRUCTURE_LINE_WIDTH
                 _lw8 = float(_pat["_lw36"])
                 _al8 = 0.55 if _faint_major8 else (
                     0.60 if _pat.get("child") else 0.95)
@@ -5703,8 +5821,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xsB, _ysB = _line_xy(_ln, _xend8, _xe)
                     ax.plot(_xsB, _ysB,
                             color=_col8,
-                            linewidth=(max(0.75, _lw8 * 0.42) if _target_pattern_chart
-                                       else _lw8 * 0.7),
+                            linewidth=STRUCTURE_LINE_WIDTH,
                             alpha=(0.38 if _target_pattern_chart else _al8 * 0.75),
                             zorder=6, linestyle=(0, (6, 4)),
                             solid_capstyle="butt")
@@ -5712,7 +5829,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _xsC, _ysC = _line_xy(_ln, _xend8, _xe)
                     ax.plot(_xsC, _ysC,
                             color=_col8,
-                            linewidth=(0.80 if _target_pattern_chart else 1.3),
+                            linewidth=STRUCTURE_LINE_WIDTH,
                             alpha=(0.40 if _target_pattern_chart else 0.85),
                             zorder=6, linestyle=(0, (5, 3)),
                             solid_capstyle="butt")
@@ -5895,22 +6012,21 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 if xb > xa:
                     slope = (pb - pa) / (xb - xa)
                     x_end = count + future - 0.5
-                    # Solid structural edges stay visually dominant; the
-                    # projected/dashed tails remain deliberately light and
-                    # thin (especially on TLBREAK) so they read as extensions.
+                    # Solid and projected portions share the same canonical
+                    # structure weight; dashes/alpha alone identify projection.
                     _tl_target = str(getattr(candidate, "setup_code", "") or "").upper() \
                         in {"TLBREAK", "TECHCLASSIC"}
                     _xlv9 = projection_solid_end(float(count) - 1.0, x_end)
                     ax.plot([xa, _xlv9], [pa, pa + slope * (_xlv9 - xa)],
                             color=CHART_THEME["trend"],
-                            linewidth=2.45 if _tl_target else 1.65,
+                            linewidth=STRUCTURE_LINE_WIDTH,
                             alpha=0.98 if _tl_target else 0.92, zorder=8,
                             solid_capstyle="round", antialiased=True)
                     if count < x_end - 0.6:
                         ax.plot([_xlv9, x_end],
                                 [pa + slope * (_xlv9 - xa), pa + slope * (x_end - xa)],
                                 color=CHART_THEME["trend"],
-                                linewidth=0.82 if _tl_target else 1.15,
+                                linewidth=STRUCTURE_LINE_WIDTH,
                                 alpha=0.38 if _tl_target else 0.7,
                                 zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
                                 antialiased=True)
@@ -5919,14 +6035,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                                             x_end))
                     ax.plot([xanc, _xla9], [p_anc, p_anc + slope * (_xla9 - xanc)],
                             color=CHART_THEME["trend"],
-                            linewidth=2.0 if _tl_target else 1.35,
+                            linewidth=STRUCTURE_LINE_WIDTH,
                             alpha=0.86 if _tl_target else 0.75, zorder=8,
                             solid_capstyle="round", antialiased=True)
                     if _xla9 < x_end - 0.6:
                         ax.plot([_xla9, x_end],
                                 [p_anc + slope * (_xla9 - xanc), p_anc + slope * (x_end - xanc)],
                                 color=CHART_THEME["trend"],
-                                linewidth=0.72 if _tl_target else 1.0,
+                                linewidth=STRUCTURE_LINE_WIDTH,
                                 alpha=0.32 if _tl_target else 0.55,
                                 zorder=7, linestyle=(0, (6, 4)), solid_capstyle="butt",
                                 antialiased=True)
@@ -6561,9 +6677,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # is alpha + a thinner projection dash, never recoloring.
                     _col9 = color
                     _refit99q17 = "REFIT" in str(label)
-                    _lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)
+                    _lw9 = STRUCTURE_LINE_WIDTH
+                    _al9 = 0.72 if _far9 else 0.95
                     if _refit99q17:
-                        _lw9, _al9 = 1.15, 0.5      # context, not a trade line
+                        _al9 = 0.5      # context, not a trade line
 
                     # ── R99q20 EDGE-HEAD AT THE WINDOW EDGE (his 10-16: «حتی اگر
                     # از بالا وارد می‌شه از گوشهٔ بالای سمت چپ وارد بشه تا اون
@@ -6611,7 +6728,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         # ahead of LIVE (apex > count) — the dash then has a head
                         # at LIVE and a tail AT the apex.
                         ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)],
-                                color=_col9, linewidth=2.0 if not _far9 else 1.0,
+                                color=_col9, linewidth=STRUCTURE_LINE_WIDTH,
                                 alpha=.95 if not _far9 else 0.5, zorder=6,
                                 linestyle=(0, (5, 3)), solid_capstyle="butt")
                     try:
@@ -6647,11 +6764,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _bl_term = float(count + future - .5)
                     _bl_solid = projection_solid_end(float(count) - 1.0, _bl_term)
                     ax.hlines(float(line), max(0, count - 45), _bl_solid,
-                              color=CHART_THEME["structure"], linewidth=1.15,
+                              color=CHART_THEME["structure"],
+                              linewidth=STRUCTURE_LINE_WIDTH,
                               linestyles="-", zorder=6)
                     if _bl_term > _bl_solid:
                         ax.hlines(float(line), _bl_solid, _bl_term,
-                                  color=CHART_THEME["structure"], linewidth=0.8,
+                                  color=CHART_THEME["structure"],
+                                  linewidth=STRUCTURE_LINE_WIDTH,
                                   linestyles=(0, (5, 3)), alpha=0.55, zorder=6)
                     notes.append((f"BREAK LINE  {_price(float(line))}", CHART_THEME["structure"]))
                 zone = md.get("viva_retest_zone")
@@ -6787,11 +6906,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _xtermw = float(count + future - .5)
                         _xsolidw = projection_solid_end(float(count) - 1.0, _xtermw)
                         ax.plot([xs[0], _xsolidw], [_fyw(xs[0]), _fyw(_xsolidw)],
-                                color=CHART_THEME["liquidity"], linewidth=1.25,
+                                color=CHART_THEME["liquidity"],
+                                linewidth=STRUCTURE_LINE_WIDTH,
                                 linestyle="-", alpha=.85, zorder=6)
                         if _xtermw > _xsolidw:
                             ax.plot([_xsolidw, _xtermw], [_fyw(_xsolidw), _fyw(_xtermw)],
-                                    color=CHART_THEME["liquidity"], linewidth=0.85,
+                                    color=CHART_THEME["liquidity"],
+                                    linewidth=STRUCTURE_LINE_WIDTH,
                                     linestyle=(0, (3, 3)), alpha=.55, zorder=6)
                         _draw_techclassic_pivot_circles(
                             ax, candidate, xs, ys, s=22,
@@ -7059,6 +7180,57 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _yhi = float(_vf["high"].max())
                 _yr = max(_yhi - _ylo, 1e-9)
                 ax.set_ylim(_ylo - 0.20 * _yr, _yhi + 0.20 * _yr)
+
+        # ── TOOL-SIDE VERTICAL FRAMING (CASHCAT 1H, 11-30) ───────────────
+        # The generic smart window could clip distant TP2/TP3 and leave a tall,
+        # narrow half-tool. Every card of a declared position shares its full
+        # immutable stop + three-target window (analysis/READY/confirmed stay
+        # pixel-identical). LONG candles park low; SHORT candles park high.
+        _declared_tool_y = bool(
+            (candidate.metadata or {}).get("target_ladder")
+            or (candidate.metadata or {}).get("confirmed_snapshot"))
+        if _declared_tool_y and not _is_spot:
+            try:
+                _old_y0, _old_y1 = [float(v) for v in ax.get_ylim()]
+                _xl_tool = ax.get_xlim()
+                _vis_tool = frame.iloc[
+                    max(0, int(math.floor(float(_xl_tool[0])))):
+                    min(len(frame), int(math.ceil(float(_xl_tool[1]))) + 1)
+                ]
+                if _vis_tool.empty:
+                    _vis_tool = frame.tail(60)
+                _tool_targets_y, _tool_weights_y = _render_ladder_plan(candidate)
+                if len(_tool_targets_y) != 3 or len(_tool_weights_y) != 3:
+                    raise ValueError("vertical tool frame requires canonical three targets")
+                _tool_levels_y = [
+                    float(_initial_tool_stop(candidate)),
+                    float(candidate.planned_entry),
+                    *[float(v) for v in _tool_targets_y],
+                ]
+                _new_y0, _new_y1 = _position_tool_y_window(
+                    _old_y0, _old_y1,
+                    float(_vis_tool["low"].min()),
+                    float(_vis_tool["high"].max()),
+                    _tool_levels_y, str(candidate.direction),
+                    log_space=str(ax.get_yscale()).lower() == "log",
+                )
+                ax.set_ylim(_new_y0, _new_y1)
+                if (abs(_new_y0 - _old_y0) > 1e-12
+                        or abs(_new_y1 - _old_y1) > 1e-12):
+                    _md_tool_y = (candidate.metadata
+                                  if isinstance(candidate.metadata, dict) else {})
+                    _md_tool_y["chart_zoom_frozen"] = [float(_new_y0), float(_new_y1)]
+                    _md_tool_y["tool_vertical_frame"] = "PROFIT_SIDE_60_FULL_TOOL_V1"
+                    candidate.metadata = _md_tool_y
+                    if not os.getenv("VIVA_NO_FREEZE_WRITE"):
+                        try:
+                            from database.bot_kv import set_json as _sj_tool_y
+                            _sj_tool_y(f"zoom_freeze:{candidate.signal_id}",
+                                       [float(_new_y0), float(_new_y1)])
+                        except Exception:
+                            pass
+            except Exception as _tool_y_exc:
+                print(f"position-tool vertical framing skipped: {_tool_y_exc}")
 
         # ── FINAL pill materialization (Viva 09-23/24): with the y-limits now
         # FINAL, allocate the label column and draw every pill — then widen
@@ -11729,6 +11901,7 @@ def _technoclassic_preview_candidate(ev: dict):
         bias="BULLISH" if direction == "LONG" else "BEARISH",
         trigger_timeframe=str(ev.get("pattern_tf") or "4h"),
         mandatory_gates={"technoclassic_preview_only": False},
+        market=dict(ev.get("market") or {}),
         metadata={
             "strategy_variant": "VIVA_TLBREAK",
             "public_code": "",  # registry-reserved in send_technoclassic_preview

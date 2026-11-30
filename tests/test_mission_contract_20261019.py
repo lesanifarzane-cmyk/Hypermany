@@ -114,14 +114,22 @@ def test_scan_universe_reserves_three_exact_macro_seats(monkeypatch):
     from data import marketcap, ourbit, ranking, universe as u
 
     rows = _ourbit_rows()
+    details = {
+        f"C{i:03d}USDT": {"symbol": f"C{i:03d}_USDT",
+                           "baseCoin": f"C{i:03d}", "quoteCoin": "USDT"}
+        for i in range(120)
+    }
+    native_bases = {f"C{i:03d}" for i in range(120)}
     monkeypatch.setattr(ourbit, "get_ourbit_tickers", lambda use_cache=True: copy.deepcopy(rows))
-    monkeypatch.setattr(ourbit, "get_contract_details", lambda force=False: {})
+    monkeypatch.setattr(ourbit, "get_contract_details",
+                        lambda force=False: copy.deepcopy(details))
     monkeypatch.setattr(ourbit, "get_ourbit_hot_contracts",
                         lambda limit=100, use_cache=True: [])
     monkeypatch.setattr(ourbit, "ourbit_listed", lambda symbol: True)
     monkeypatch.setattr(ranking, "get_global_ranking", lambda: {})
     monkeypatch.setattr(ranking, "get_ranked_symbols", lambda: [])
-    monkeypatch.setattr(marketcap, "top_crypto_bases", lambda limit=100: set())
+    monkeypatch.setattr(marketcap, "top_crypto_bases",
+                        lambda limit=100: set(native_bases))
     monkeypatch.setattr(u, "get_instruments", lambda: [])
     monkeypatch.setattr(u, "get_tickers", lambda use_cache=False: [])
     monkeypatch.setattr(u, "get_klines", lambda *args, **kwargs: None)

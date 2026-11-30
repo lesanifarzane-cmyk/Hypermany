@@ -24,8 +24,11 @@ def _candidate(setup, metadata, score=9):
     metadata = dict(metadata)
     metadata.setdefault("geometry_publication_required", True)
     return SimpleNamespace(
-        signal_id=f"GEOMETRY-{setup}", setup_code=setup,
-        score=score, metadata=metadata,
+        signal_id=f"GEOMETRY-{setup}", symbol="BTCUSDT", setup_code=setup,
+        score=score,
+        market={"asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                "native_crypto": True},
+        metadata=metadata,
     )
 
 

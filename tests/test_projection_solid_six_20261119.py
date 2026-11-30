@@ -14,6 +14,7 @@ from matplotlib.axes import Axes
 
 from analysis.render_contract import (
     PROJECTION_SOLID_FORWARD_BARS,
+    STRUCTURE_LINE_WIDTH,
     projection_solid_end,
 )
 
@@ -111,8 +112,10 @@ def test_real_spot_canvas_splits_solid_and_dashed_at_live_plus_six(monkeypatch):
     with Image.open(io.BytesIO(png)) as image:
         assert image.size == (16 * 144, 9 * 144)  # safe, still 2304×1296
 
-    owned_solids = [c for c in calls if c["style"] == "-" and c["width"] in (2.55, 2.0)]
-    owned_dashes = [c for c in calls if c["style"] != "-" and c["width"] in (0.82, 0.72)]
+    owned_solids = [c for c in calls
+                    if c["style"] == "-" and c["width"] == STRUCTURE_LINE_WIDTH]
+    owned_dashes = [c for c in calls
+                    if c["style"] != "-" and c["width"] == STRUCTURE_LINE_WIDTH]
     assert len(owned_solids) == 2 and len(owned_dashes) == 2
     assert all(c["x"][-1] == pytest.approx(expected) for c in owned_solids)
     assert all(c["x"][0] == pytest.approx(expected) for c in owned_dashes)
@@ -123,4 +126,5 @@ def test_spot_and_setup_import_the_same_contract_module():
     setup = open("bot/messages_v7.py", encoding="utf-8").read()
     spot = open("tools/render_spot_cryptocove.py", encoding="utf-8").read()
     assert "from analysis.render_contract import (" in setup
-    assert "from analysis.render_contract import chart_render_dpi, projection_solid_end" in spot
+    assert "from analysis.render_contract import (" in spot
+    assert "STRUCTURE_LINE_WIDTH, chart_render_dpi, projection_solid_end" in spot

@@ -55,7 +55,8 @@ def test_the_entry_band_starts_at_the_live_candle():
 
 # ── 3) solid six bars past live, then dashed ─────────────────────────────
 def test_both_edge_paths_run_solid_past_the_live_bar():
-    assert "PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end" in MSG
+    assert "PROJECTION_SOLID_FORWARD_BARS, STRUCTURE_LINE_WIDTH, chart_render_dpi" in MSG
+    assert "projection_solid_end" in MSG
     assert "else projection_solid_end(float(count) - 1.0, float(_xe)))" in MSG
     assert "_solid_to36 = projection_solid_end(float(count) - 1.0, x_edge)" in MSG
     assert "ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)]," in MSG
@@ -91,10 +92,11 @@ def test_the_guard_opens_a_too_tall_block_to_seventy_two_percent():
     assert lo < 1.0 and hi > 3.0                            # air, never a crop
 
 
-# ── 5) one weight per pattern ────────────────────────────────────────────
-def test_a_pattern_owns_one_line_weight_for_both_sides():
-    assert '_pat.setdefault("_lw36", 1.3 if _faint_major8 else (' in MSG
+# ── 5) one weight per pattern and setup family ───────────────────────────
+def test_a_pattern_owns_the_shared_line_weight_for_both_sides():
+    assert '_pat["_lw36"] = STRUCTURE_LINE_WIDTH' in MSG
     assert '_lw8 = float(_pat["_lw36"])' in MSG
+    assert 'linewidth=2.45 if _tl_target else 1.65' not in MSG
 
 
 # ── 6) the real setups canvas, measured ───────────────────────────────────

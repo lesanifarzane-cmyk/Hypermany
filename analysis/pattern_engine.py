@@ -64,10 +64,9 @@ STATE_FADE = "REJECTION_FADE"
 # never be created or confirmed. Internal کف→سقف / سقف→کف candidates stay
 # legal ONLY in parallel channels (the is_parallel fade gate below) —
 # channels and rectangles, exactly as he defined.
-# Viva Law (rounds 21/24/25 + r54, verbatim «رایزینگ وج ماهیت نزولی داره …»):
-# ONE-NATURE shapes trade their NATURE ONLY — the opposite edge carries NO
-# rule (a wrong-side close is a VIOLATION warn, or a counter-doctrine trade
-# through the r54 gates, never a bare signal). Continuation shapes
+# Viva Law (rounds 21/24/25, final doctrine): ONE-NATURE shapes trade their
+# NATURE ONLY. The opposite edge carries NO setup rule and can never mint or
+# confirm a candidate, even if it closed through the line. Continuation shapes
 # (symmetrical triangle, flat channels, range, trendline, HORIZONTAL_SR,
 # broadening) stay two-sided («از هر طرف بشکنه و کلوز بده سیگنال تایید میشه»).
 # The 10-06 «Universal Breakout Direction» override that made every shape
@@ -150,21 +149,20 @@ def _counter_support_factors(bundle, direction: str, trigger_df):
 
 def _counter_doctrine_gate(pattern: str, direction: str, is_break: bool,
                            bundle, trigger_df):
-    """Pure r54 gate: returns (allowed, factors, doctrine_direction).
+    """Defense-in-depth doctrine gate.
 
-    * counter BREAK (the opposite side closed through its line): allowed by
-      the (a)/(b) paths — the one-close law / TOHOM confirm on that edge.
-    * counter FADE (rejection-based, no break): allowed ONLY with at least
-      one supporting factor — the (c) path — which the confirm message must
-      display; otherwise the candidate is never minted."""
+    Breaks against a one-nature pattern are always illegal. A supported
+    rejection/fade can remain contextual for parallel-channel logic, but it is
+    not allowed to turn an opposite-edge close into a breakout setup.
+    """
     doctrine = _DOCTRINE_DIRECTION.get(str(pattern or "").upper())
     if not doctrine or str(direction).upper() == doctrine:
         return True, [], doctrine
     factors = _counter_support_factors(bundle, direction, trigger_df)
     if is_break:
-        return True, factors, doctrine
+        return False, factors, doctrine
     return bool(factors), factors, doctrine
-# patterns whose ONLY valid break is their nature side; the other side warns
+# patterns whose ONLY valid break is their nature side; the other side is silent
 def alert_lineage_key(setup: str, symbol: str, trigger_tf: str, pattern_tf: str,
                       side, direction: str, points, is_break: bool = True) -> str:
     """R31.7 (cherry-pick r29e): stable identity of one edge scenario across
@@ -194,6 +192,75 @@ _ONE_NATURE = frozenset((
     "FLAG_BULL", "FLAG_BEAR", "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
     "HEAD_SHOULDERS", "INV_HEAD_SHOULDERS", "DOUBLE_TOP", "DOUBLE_BOTTOM",
 ))
+
+
+def _doctrine_break_direction(pattern: str, side: str) -> str:
+    """Return the only legal direction for ``pattern`` on ``side``.
+
+    An empty value is a hard veto for a known one-nature shape. Keeping this
+    decision in one helper prevents the fitted-edge and detector-owned native
+    lifecycle paths from drifting apart again.
+    """
+    kind = str(pattern or "").upper()
+    edge = "upper" if str(side or "").upper() in {"UPPER", "HIGH", "UP"} \
+        else "lower" if str(side or "").upper() in {"LOWER", "LOW", "DOWN"} \
+        else ""
+    if kind not in _ONE_NATURE or not _EDGE_RULES.get(kind):
+        return ""
+    return str(_EDGE_RULES[kind].get(edge) or "").upper()
+
+
+def pattern_break_doctrine_eligibility(pattern: str, side: str,
+                                        direction: str) -> tuple[bool, str]:
+    """Pure fail-closed break doctrine shared by every lifecycle boundary."""
+    kind = str(pattern or "").upper()
+    rules = _EDGE_RULES.get(kind) or {}
+    if kind not in _ONE_NATURE or not rules:
+        return True, "TWO_SIDED_OR_UNSCOPED_PATTERN"
+    edge = "upper" if str(side or "").upper() in {"UPPER", "HIGH", "UP"} \
+        else "lower" if str(side or "").upper() in {"LOWER", "LOW", "DOWN"} \
+        else ""
+    expected = str(rules.get(edge) or "").upper()
+    if not expected:
+        legal_edge = next(iter(rules)).upper()
+        return False, f"WRONG_PATTERN_BREAK_EDGE:{kind}:{edge.upper() or 'MISSING'}!={legal_edge}"
+    actual = str(direction or "").upper()
+    if actual != expected:
+        return False, f"WRONG_PATTERN_BREAK_DIRECTION:{kind}:{actual or 'MISSING'}!={expected}"
+    return True, f"DOCTRINE_BREAK:{kind}:{edge.upper()}:{expected}"
+
+
+def candidate_pattern_doctrine_eligibility(candidate) -> tuple[bool, str]:
+    """Validate persisted/new candidate facts, including pre-fix active rows.
+
+    Rejection/fade rows are not breakout rows. Everything else that cites a
+    one-nature pattern and an observed break edge must obey the same rule used
+    by the detector. This retires historical CASHCAT-style rising-wedge
+    UPPER/LONG tools instead of letting the monitor keep advancing them.
+    """
+    if isinstance(candidate, dict):
+        md = candidate.get("metadata")
+        direction_value = candidate.get("direction")
+    else:
+        md = getattr(candidate, "metadata", None)
+        direction_value = getattr(candidate, "direction", "")
+    md = md if isinstance(md, dict) else {}
+    tech = md.get("technoclassic")
+    tech = tech if isinstance(tech, dict) else {}
+    if str(tech.get("kind") or "").lower() in {"fade", "rejection"}:
+        return True, "CONTEXTUAL_FADE"
+    owned = md.get("owned_pattern")
+    owned = owned if isinstance(owned, dict) else {}
+    kind = str(md.get("law_slug") or md.get("viva_pattern")
+               or md.get("pattern_type") or owned.get("law_slug")
+               or owned.get("type") or tech.get("pattern") or "").upper()
+    if kind not in _ONE_NATURE or not _EDGE_RULES.get(kind):
+        return True, "TWO_SIDED_OR_UNSCOPED_PATTERN"
+    side = str(md.get("observed_break_edge") or md.get("break_edge")
+               or tech.get("side") or owned.get("break_side") or "")
+    direction = str(direction_value or md.get("trade_direction") or "")
+    return pattern_break_doctrine_eligibility(kind, side, direction)
+
 
 from analysis.patterns16 import PATTERN16_LIBRARY as _P16_LIB
 
@@ -696,30 +763,16 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         if not _line_alive(line, n):
             continue
         direction = rules.get(side)
-        _nat = _NATURAL_EDGE.get(pattern)
-        _counter54 = bool(_nat and _nat != side)
+        # Final one-nature doctrine: an opposite edge is analysis context, not
+        # a setup. Do not create a READY/BREAK event that a later lifecycle
+        # stage could accidentally promote (the old r54 counter path).
         if not direction:
-            # R99q (Viva 10-15, verbatim: «اون ۲۴.۹ برای اسپات بود نه ستاپ‌ها …
-            # ورود به پوزیشن و تایید بعد از شکست پترن‌ها یا ترندلاین‌ها در جهت
-            # شکسته»): the PERP setups no longer emit any «هشدار نقض». A
-            # one-nature shape is crossed both ways intraday; the alert storm
-            # the 09-24 spot sheet spawned is not a setup law. The trade book
-            # is the r54 rule below — a wrong-side CLOSE-break runs the normal
-            # counter machinery; a live-only wick cross stays SILENT.
-            if str(pattern).upper() not in _ONE_NATURE:
-                continue
-            _ln9 = float(line.price_at(n))
-            _cc54 = (last_close > _ln9) if side == "upper" else (last_close < _ln9)
-            if not _cc54:
-                continue
-            # r54: a wrong-side CLOSE-cross falls through to the normal break
-            # machinery below with the counter direction (SHORT via the lower
-            # line of a falling wedge / LONG via the upper line of a
-            # descending triangle).
-        if direction is None:
-            # close-cross confirmed above — promote to the counter direction
-            _counter54 = True
-            direction = "LONG" if side == "upper" else "SHORT"
+            continue
+        _doctrine_ok, _doctrine_reason = pattern_break_doctrine_eligibility(
+            str(pattern), side, str(direction))
+        if not _doctrine_ok:
+            continue
+        _counter54 = False
         line_now = float(line.price_at(n))
         if side == "upper":
             dist = (line_now - live) / atr_p
@@ -800,9 +853,12 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
             struct_note = (f"میله‌ی پرچم: حرکتِ {abs(_fp)}×ATRِ بلافاصله قبل از "
                            "فشردگی — شکست در جهتِ میله ادامه‌دهنده است (ادواردز/مجی)")
         # A relabelled shape owns its own edge rule; never retain direction
-        # calculated before the structural/flag overlay.
-        _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)
-        if pattern in {"FLAG_BULL", "FLAG_BEAR"} and not _canonical_direction:
+        # calculated before the structural/flag overlay. This veto applies to
+        # every one-nature family, not only flags.
+        _kind_after = str(pattern).upper()
+        _canonical_direction = _EDGE_RULES.get(_kind_after, {}).get(side)
+        if (_kind_after in _ONE_NATURE and _EDGE_RULES.get(_kind_after)
+                and not _canonical_direction):
             continue
         direction = (_canonical_direction or direction).upper()
         target = line_now + height if direction == "LONG" else line_now - height
@@ -1325,7 +1381,19 @@ def _native_classic_shape_events(frame: pd.DataFrame, pattern_tf: str) -> tuple:
         if state not in ("FRESH_BREAK", "RETEST_BE") or break_direction not in ("UP", "DOWN"):
             return True, []
         direction = "LONG" if break_direction == "UP" else "SHORT"
-        side = "upper" if break_side in ("UPPER", "HIGH", "UP") else "lower"
+        side = "upper" if break_direction == "UP" else "lower"
+        declared_side = ("upper" if break_side in ("UPPER", "HIGH", "UP")
+                         else "lower" if break_side in ("LOWER", "LOW", "DOWN")
+                         else "")
+        # The detector's direction and side must identify the same physical
+        # edge. More importantly, a one-nature native shape may only complete
+        # on its doctrinal edge (ascending triangle=UPPER, descending=LOWER).
+        if declared_side and declared_side != side:
+            return True, []
+        _doctrine_ok, _doctrine_reason = pattern_break_doctrine_eligibility(
+            kind, side, direction)
+        if not _doctrine_ok:
+            return True, []
         edge = None
         upper = None
         lower = None
@@ -1791,10 +1859,17 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         return None
     fade = ev.get("fade") or {}
     direction = (ev["direction"] if is_break else str(fade.get("direction") or ev["direction"])).upper()
-    # ── r54 DOCTRINE GATE (Viva 09-28, LIT falling-wedge short): a trade
-    # against the pattern's own nature exists only via the opposite-side
-    # close-break / TOHOM, or with stated supporting judgment; a counter
-    # FADE with zero support is never minted.
+    # Final lifecycle boundary: source detectors are not trusted to enforce
+    # doctrine. An injected/stale native event on the wrong edge of a known
+    # one-nature shape dies here before risk geometry or candidate creation.
+    _event_kind = str(ev.get("pattern") or "").upper()
+    if is_break:
+        _doctrine_ok, _doctrine_reason = pattern_break_doctrine_eligibility(
+            _event_kind, str(ev.get("side") or ""), direction)
+        if not _doctrine_ok:
+            return None
+    # Contextual counter-fade gate. Counter BREAKS are unconditionally denied;
+    # a parallel-channel rejection still needs explicit supporting evidence.
     try:
         _ok54, _factors54, _doc54 = _counter_doctrine_gate(
             str(ev.get("pattern") or ""), direction, bool(is_break), bundle, trig)
@@ -2698,6 +2773,7 @@ def send_prebreak_alerts(bundle) -> Dict[str, int]:
         pdf = pdf.tail(_FIT_WINDOW.get(pattern_tf, 140)).reset_index(drop=True)
         for ev in evaluate_prebreak(str(bundle.symbol), pdf, trig, pattern_tf,
                                     live_price=(live if live > 0 else None)):
+            ev["market"] = dict(getattr(bundle, "ticker", None) or {})
             if ev.get("warn_only"):
                 # R99q: the perp engines never emit warn-only events any more
                 # (see evaluate_prebreak) — a legacy shape, if it ever slips

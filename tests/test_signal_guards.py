@@ -113,6 +113,10 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         monkeypatch.setattr(M, "edit_text_message", _edit_text)
 
         ev = {"symbol": "GTTSTUSDT", "pattern_tf": "4h", "state": "EDGE_NEAR",
+              "market": {"asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                         "native_crypto": True,
+                         "eligibility_schema": "OURBIT_NATIVE_ROLE_V1",
+                         "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
               "pattern": "CHANNEL_DESCENDING", "pattern_fa": "کانال نزولی",
               "side": "lower", "direction": "SHORT", "line_price": 65.0, "live": 65.1,
               "distance_atr": 0.15, "touches": 3, "structure_score": 8,
@@ -947,7 +951,7 @@ def test_confirmed_capacity_mirrors_key_without_consuming_watch_seats():
     root = Path(__file__).resolve().parent.parent
     src = _io.open(root / "database" / "repository_v7.py", encoding="utf-8").read()
     i = src.index("def save_confirmed_signal(")
-    seg = src[i:i + 2600]
+    seg = src[i:i + 3600]
     assert "has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,\n" in seg or \
            "candidate.setup_code)" in seg.split("has_open_pre_tp1_signal")[1][:200]
     assert src.count("has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe):") == 0

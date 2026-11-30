@@ -142,7 +142,8 @@ def test_far_faint_paint_key():
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _mv = open(os.path.join(_root, "bot", "messages_v7.py"),
                encoding="utf-8").read()
-    assert _mv.count("far_faint99p") >= 3  # setter + width + alpha
+    assert _mv.count("far_faint99p") >= 2  # setter + alpha hierarchy
+    assert '_pat["_lw36"] = STRUCTURE_LINE_WIDTH' in _mv
 
 
 def test_albrox_zoom_pure():
@@ -1383,8 +1384,9 @@ def test_r99q17_edge_identity_law_no_duplicated_trendline():
     assert "_tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame[\"close\"].iloc[-1]))" in _src
     assert "if _covered9(key, _y_now9, _y_prev9):" in _src
     assert "_y_prev9 = (10 ** (slope * max(0, count - 60) + intercept))" in _src
-    # A headless immutable edge may be demoted to context, but no synthetic
-    # REFIT partner is generated in the renderer.
-    assert "_lw9, _al9 = 1.15, 0.5" in _src
+    # A headless immutable edge may be demoted by alpha, but every setup keeps
+    # the same structure weight and no synthetic REFIT partner is generated.
+    assert "_lw9 = STRUCTURE_LINE_WIDTH" in _src
+    assert "_al9 = 0.5" in _src
     assert "_y61" not in _src
     assert "len(_fits9) < 2" not in _src

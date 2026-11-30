@@ -35,7 +35,9 @@ import matplotlib.patches as patches
 import matplotlib.image as mpimg
 from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, FixedLocator
 
-from analysis.render_contract import chart_render_dpi, projection_solid_end
+from analysis.render_contract import (
+    STRUCTURE_LINE_WIDTH, chart_render_dpi, projection_solid_end,
+)
 from analysis.spot_adapter import SPOT_PUBLIC_GEOMETRY_CONTRACTS
 
 
@@ -767,12 +769,14 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _solid_end = projection_solid_end(float(n - 1), _terminal)
             xs_solid = np.linspace(x_start, _solid_end, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
-            ax.plot(xs_solid, ys_solid, color='#1F2328', linewidth=1.5, zorder=5)
+            ax.plot(xs_solid, ys_solid, color='#1F2328',
+                    linewidth=STRUCTURE_LINE_WIDTH, zorder=5)
 
             if _solid_end < _terminal:
                 xs_proj = np.linspace(_solid_end, _terminal, 40)
                 ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
-                ax.plot(xs_proj, ys_proj, color='#1F2328', linewidth=1.15,
+                ax.plot(xs_proj, ys_proj, color='#1F2328',
+                        linewidth=STRUCTURE_LINE_WIDTH,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
             # Pivot-selection circles are intentionally absent on SPOT.

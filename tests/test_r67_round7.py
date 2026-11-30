@@ -281,7 +281,8 @@ def test_far_edges_keep_their_hue_never_gray():
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
     assert 'CHART_THEME.get("muted", color) if _far9' not in src, "FAR still grays the edge"
-    assert "_lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)" in src
+    assert "_lw9 = STRUCTURE_LINE_WIDTH" in src
+    assert "_al9 = 0.72 if _far9 else 0.95" in src
 
 
 def test_renderer_has_no_refit_partner_path():

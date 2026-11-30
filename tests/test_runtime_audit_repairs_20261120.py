@@ -118,7 +118,10 @@ def test_official_trending_precedes_turnover_fallback_without_tokenized_assets()
         details[symbol] = {"symbol": symbol, "baseCoin": base,
                            "quoteCoin": "USDT", "conceptPlate": plate}
 
-    selected = compose_ourbit_priority(rows, details, 100, hot_rows=hot)
+    native_bases = {f"C{index:03d}" for index in range(220)} | {"JCT"}
+    selected = compose_ourbit_priority(
+        rows, details, 100, hot_rows=hot,
+        native_crypto_bases=native_bases)
     selected_by_symbol = {item["symbol"]: item for item in selected}
     assert len(selected) == 100
     assert "JCTUSDT" in selected_by_symbol
@@ -162,7 +165,9 @@ def test_macro_seats_are_exact_and_never_use_gold_silver_or_oil_aliases():
         details[symbol] = {"symbol": symbol, "baseCoin": base,
                            "quoteCoin": "USDT", "conceptPlate": plate}
 
-    selected = compose_ourbit_priority(rows, details, 100, hot_rows=rows[:100])
+    selected = compose_ourbit_priority(
+        rows, details, 100, hot_rows=rows[:100],
+        native_crypto_bases={f"C{index:03d}" for index in range(110)})
     symbols = {item["symbol"] for item in selected}
     assert {"XAUUSDT", "SILVERUSDT", "BRENTOILUSDT"} <= symbols
     assert not {"XAUTUSDT", "PAXGUSDT", "XAGUSDT", "OILUSDT"}.intersection(symbols)

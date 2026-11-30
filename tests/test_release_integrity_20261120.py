@@ -447,7 +447,9 @@ def test_ourbit_composition_is_97_crypto_plus_three_macro_seats():
         details[symbol] = {"symbol": symbol, "baseCoin": base,
                            "quoteCoin": "USDT", "conceptPlate": plate}
 
-    selected = compose_ourbit_priority(rows, details, 100)
+    native_bases = {f"C{i:03d}" for i in range(110)}
+    selected = compose_ourbit_priority(
+        rows, details, 100, native_crypto_bases=native_bases)
     roles = [item["universe_role"] for item in selected]
     assert len(selected) == 100
     assert roles.count("CRYPTO") == 97

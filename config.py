@@ -311,7 +311,10 @@ class Settings:
     watchlist_max_spread_percent: float = 0.25
     watchlist_min_listing_days: int = 14
     # Current product universe: global liquid crypto plus oil/gold/silver only.
-    watchlist_allowed_asset_classes: str = "CRYPTO,METAL,COMMODITY"
+    # Generic scanner lanes are native crypto only. The exact XAU/SILVER/BRENT
+    # macro seats are admitted by their explicit universe roles, never by this
+    # broad class switch.
+    watchlist_allowed_asset_classes: str = "CRYPTO"
     watchlist_max_forex_symbols: int = 0
     watchlist_max_tradfi_symbols: int = 15
     scalp_min_turnover_usd: float = 20_000_000.0
