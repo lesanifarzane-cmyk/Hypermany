@@ -54,11 +54,16 @@ SPOT_MASTER_LOGO_PATH = os.path.join(
 # the gradient instead of stealing chart width.
 SPOT_PRICE_AXIS_RIGHT = 0.9955
 SPOT_PRICE_PANEL_BOTTOM = 0.084
-SPOT_HEADER_RIGHT = 0.982
+# Owner 2026-12-02: «کیفیت لوگو باید درست بشه و بالا بره» — the whole credit
+# block (mark + brand line) moves ~2 cm in from the right edge and the mark is
+# drawn bigger and sharper: 2 cm on the 40 cm canvas is 0.05 of the width.
+SPOT_HEADER_RIGHT = 0.926
 SPOT_HEADER_AXIS_GAP_CM = 0.0  # retained as a compatibility name; no forced gap
-SPOT_HEADER_LOGO_WIDTH = 0.035
-SPOT_HEADER_LOGO_HEIGHT = 0.062
-SPOT_HEADER_TEXT_GAP = 0.008
+SPOT_HEADER_LOGO_WIDTH = 0.042
+SPOT_HEADER_LOGO_HEIGHT = 0.078
+SPOT_HEADER_LOGO_Y = 0.917
+SPOT_HEADER_LOGO_MAX_PX = 220   # real-pixel ceiling for the downscale
+SPOT_HEADER_TEXT_GAP = 0.015
 SPOT_PRICE_LABEL_PAD_POINTS = -34.0
 SPOT_LIVE_PILL_AXES_X = 0.968
 
@@ -70,9 +75,53 @@ SPOT_TRADE_CARD_Y = 0.102
 SPOT_TRADE_CARD_ROW_HEIGHT = 0.0172
 
 
+SPOT_LOGO_MASTER_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)),
+    "assets", "vivasignals-logo-master.png")
+
+
 @lru_cache(maxsize=1)
 def _spot_logo_image():
-    return mpimg.imread(SPOT_MASTER_LOGO_PATH)
+    """Header mark at the highest real resolution the canvas can show.
+
+    Owner 2026-12-02 («کیفیت لوگو باید درست بشه و بالا بره»): the @4x asset is
+    downsampled *once*, with PIL Lanczos in two steps, to the exact pixel box it
+    will occupy (≈97 px) and the result is what matplotlib imshow receives — so
+    the backend never resamples it again. A light unsharp pass restores the gold
+    micro-contrast that any downscale loses. Falls back to the approved @4x file.
+    """
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageEnhance, ImageFilter
+        source = SPOT_LOGO_MASTER_PATH if os.path.isfile(SPOT_LOGO_MASTER_PATH) \
+            else SPOT_MASTER_LOGO_PATH
+        src = Image.open(source).convert("RGBA")
+        box = src.split()[3].getbbox()
+        if box:
+            src = src.crop(box)
+        dpi = chart_render_dpi("SPOT_CHART_DPI")
+        tw = max(8, int(round(SPOT_HEADER_LOGO_WIDTH * 16.0 * dpi)))
+        th = max(8, int(round(SPOT_HEADER_LOGO_HEIGHT * 9.0 * dpi)))
+        cap = SPOT_HEADER_LOGO_MAX_PX
+        scale = min(tw / src.width, th / src.height, cap / max(src.width, src.height))
+        new = (max(1, int(round(src.width * scale))),
+               max(1, int(round(src.height * scale))))
+        mark = src
+        while mark.width > 2 * new[0] and mark.height > 2 * new[1]:
+            mark = mark.resize((max(new[0], mark.width // 2),
+                                max(new[1], mark.height // 2)), Image.LANCZOS)
+        mark = mark.resize(new, Image.LANCZOS)
+        rgb = mark.convert("RGB").filter(
+            ImageFilter.UnsharpMask(radius=1.2, percent=140, threshold=2))
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+        rgb = ImageEnhance.Color(rgb).enhance(1.05)
+        mark = Image.merge("RGBA", (*rgb.split(), mark.split()[3]))
+        buf = BytesIO()
+        mark.save(buf, format="PNG")
+        buf.seek(0)
+        return mpimg.imread(buf)
+    except Exception:
+        return mpimg.imread(SPOT_MASTER_LOGO_PATH)
 
 
 def _spot_header_credit_positions(fig_width_inches: float) -> tuple[float, float]:
@@ -1037,7 +1086,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     if os.path.isfile(logo_path):
         try:
             _lg_ax = fig.add_axes(
-                [_logo_left, 0.929, SPOT_HEADER_LOGO_WIDTH,
+                [_logo_left, SPOT_HEADER_LOGO_Y, SPOT_HEADER_LOGO_WIDTH,
                  SPOT_HEADER_LOGO_HEIGHT], zorder=10)
             _lg_ax.imshow(_spot_logo_image(), alpha=1.0,
                           interpolation='lanczos', resample=True)

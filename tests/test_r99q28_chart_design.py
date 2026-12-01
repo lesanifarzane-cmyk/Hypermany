@@ -64,8 +64,8 @@ def test_setups_show_the_full_brand_line_top_right():
 
 
 def test_spot_logo_owns_far_top_right_and_author_credit_sits_before_it():
-    # Setup keeps its established shift. Spot follows the accepted ASTER/APT
-    # reference instead: the small mark is at the actual far-right endpoint.
+    # Setup keeps its established shift; Spot now carries the SAME physical
+    # shift (owner 2026-12-02: «دوسانت از منتهی الیه چارت به سمت چپ بکش»).
     assert "_credit_shift_cm = 2.0" in MSG
     assert "_right36 = 0.9955 - _credit_shift_x" in MSG
     from analysis.spot_pattern_engine import (
@@ -74,13 +74,14 @@ def test_spot_logo_owns_far_top_right_and_author_credit_sits_before_it():
         SPOT_PRICE_AXIS_RIGHT,
         _spot_header_credit_positions,
     )
+    assert 0.90 < SPOT_HEADER_RIGHT < 0.97, "spot credit shifted 2 cm off the edge"
     logo_left, brand_right = _spot_header_credit_positions(16.0)
     logo_right = logo_left + SPOT_HEADER_LOGO_WIDTH
     assert abs(logo_right - SPOT_HEADER_RIGHT) < 1e-12
-    assert SPOT_HEADER_RIGHT > 0.97
-    # Ref.png's gradient reaches x=0.9955; the header mark remains safely
-    # inside it at x=0.982 instead of clipping against the canvas edge.
+    # Ref.png's gradient reaches x=0.9955; after the 2 cm shift the credit block
+    # ends at 0.926, still well inside the gradient and never on the ladder.
     assert logo_right < SPOT_PRICE_AXIS_RIGHT
+    assert logo_right <= 0.9955 - (2.0 / 2.54) / 16.0 + 1e-9
     assert brand_right < logo_left
     assert "SPOT_HEADER_LOGO_HEIGHT" in SPOT
 

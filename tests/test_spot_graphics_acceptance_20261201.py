@@ -139,3 +139,39 @@ def test_spot_render_remains_truecolour_at_reference_resolution():
         assert image.size == (2304, 1296)
         assert image.mode in {"RGB", "RGBA"}
         assert image.mode != "P"
+
+
+def test_logo_pipeline_feeds_matplotlib_a_prescaled_high_res_mark():
+    """Owner 2026-12-02 «کیفیت لوگو باید درست بشه و بالا بره»: the header mark is
+    Lanczos-downscaled ONCE in PIL to its real pixel box (master asset, not the
+    lossy @4x crop) and matplotlib only places it — so the gold ridges stop
+    turning to mush at 97 px."""
+    import analysis.spot_pattern_engine as engine
+
+    engine._spot_logo_image.cache_clear()
+    mark = engine._spot_logo_image()
+    height, width = int(mark.shape[0]), int(mark.shape[1])
+    assert width >= 96 and height >= 96, (width, height)      # bigger than before
+    assert width <= engine.SPOT_HEADER_LOGO_MAX_PX
+    assert height <= engine.SPOT_HEADER_LOGO_MAX_PX
+    # a pristine pre-scaled bitmap carries high-frequency detail; a soft one does not
+    grey = np.asarray(mark[..., :3], dtype=float) @ np.array([0.299, 0.587, 0.114])
+    # mpimg hands matplotlib floats in 0..1; a soft mark averages well under 0.005
+    assert float(np.abs(np.diff(grey, axis=1)).mean()) > 0.02
+
+    frame = _frame()
+    png = engine.render_cryptocove_spot_chart(
+        frame, _candidate(frame, "RECTANGLE_BULLISH"), confirmed=False)
+    assert len(png) > 1_000
+
+
+def test_the_credit_block_keeps_its_two_centimetre_inset():
+    from analysis.spot_pattern_engine import (
+        SPOT_HEADER_LOGO_WIDTH, SPOT_HEADER_RIGHT, SPOT_HEADER_TEXT_GAP,
+        _spot_header_credit_positions,
+    )
+
+    logo_left, brand_right = _spot_header_credit_positions(16.0)
+    assert abs((logo_left + SPOT_HEADER_LOGO_WIDTH) - SPOT_HEADER_RIGHT) < 1e-12
+    assert brand_right < logo_left - SPOT_HEADER_TEXT_GAP / 2.0
+    assert 0.90 < SPOT_HEADER_RIGHT < 0.95
