@@ -177,8 +177,9 @@ def test_detector_enabled_builds_or_cleanly_skips(tmp_path, monkeypatch):
         assert cand.direction == "LONG"
         assert cand.score >= 6 and cand.score <= 10
         md = cand.metadata
-        assert md["strategy_variant"] == "VIVA_TLBREAK"
-        assert md["public_code"].startswith("VIVA-TECHCLASSIC-")
+        assert md["strategy_variant"] == "TECHCLASSIC_NATIVE"
+        assert md["public_family"] == "TECE"
+        assert md["public_code"].startswith("VIVA-TECE-T")
         assert md["public_setup_owner"] == "TECHCLASSIC"
         assert md["viva_state"] == "S2_BREAKOUT_CLOSED"
         assert md["viva_retest_window_bars"] == 32  # DAYTRADE window

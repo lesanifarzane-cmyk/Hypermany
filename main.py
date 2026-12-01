@@ -1818,6 +1818,30 @@ def _spot_domino_display_stage(item: dict, domino_stage: str) -> str:
     return raw or "INITIAL"
 
 
+def _spot_atomic_chart_frame(candidate, frame, *, price: float = 0.0,
+                             observed_at: str = "", event: str = "SPOT_STAGE",
+                             source: str = "SPOT_FRAME_SNAPSHOT"):
+    """Materialize one Spot quote that owns candle, tags, card and receipt."""
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    try:
+        quote = float(price or frame["close"].iloc[-1])
+    except Exception:
+        return None
+    clock = str(observed_at or datetime.now(timezone.utc).isoformat())
+    try:
+        from bot.messages_v7 import _materialize_lifecycle_event_snapshot
+        return _materialize_lifecycle_event_snapshot(
+            candidate, frame, {
+                "event": str(event or "SPOT_STAGE"),
+                "event_at": clock,
+                "live_price": quote,
+                "price_source": str(source or "SPOT_FRAME_SNAPSHOT"),
+            })
+    except Exception:
+        return None
+
+
 def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
                                      domino_stage: str) -> dict:
     """Reserve, render and publish one required Spot alert stage.
@@ -1833,7 +1857,9 @@ def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
             build_spot_alert_candidate, spot_chain_abort_stage,
             spot_chain_claim_stage,
         )
-        from bot.messages_v7 import _stage_chart, send_spot_alert
+        from bot.messages_v7 import (
+            _publication_score_gate, _stage_chart, send_spot_alert,
+        )
         payload = dict(item or {})
         payload["_domino_stage"] = str(domino_stage or "").lower()
         payload["stage"] = _spot_domino_display_stage(
@@ -1842,6 +1868,14 @@ def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
         tf = str(payload.get("tf") or "").lower()
         lane = _spot_item_owner_lane(payload)
         geometry = str(payload.get("spot_pattern_id") or "").strip().lower()
+        # The complete public boundary (universe + score + geometry) must run
+        # before a durable claim and before a 2304×1296 render.  Production
+        # evidence showed 86 policy vetoes being labelled SEND_FAILED, leaving
+        # 86 pending initial claims and replaying 63 symbols every Spot pass.
+        candidate = build_spot_alert_candidate(payload)
+        if not _publication_score_gate(candidate, "spot_watch"):
+            result["reason"] = "POLICY_BLOCKED"
+            return result
         claim = spot_chain_claim_stage(
             symbol, tf, lane, geometry, payload["_domino_stage"],
             public_code=str(payload.get("chain_code") or ""))
@@ -1854,7 +1888,6 @@ def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
             return result
         payload["_domino_claim"] = claim
         payload["chain_code"] = str(claim.get("code") or "")
-        candidate = build_spot_alert_candidate(payload)
         candidate.signal_id = str(claim.get("code") or candidate.signal_id)
         candidate.metadata = dict(candidate.metadata or {})
         candidate.metadata["public_code"] = candidate.signal_id
@@ -1867,10 +1900,25 @@ def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
                 str(claim.get("token") or ""))
             result["reason"] = "FRAME_MISSING"
             return result
+        ticker_event = bool(payload.get("_event_source") in {"ticker", "live"})
+        frame = _spot_atomic_chart_frame(
+            candidate, frame,
+            price=float(payload.get("close") or 0.0),
+            observed_at=str(payload.get("detected_at") or ""),
+            event=str(payload.get("stage") or "SPOT_STAGE"),
+            source=("SPOT_REALTIME_TICKER" if ticker_event
+                    else "SPOT_DETECTION_SNAPSHOT"),
+        )
+        if frame is None:
+            spot_chain_abort_stage(
+                symbol, tf, lane, geometry, payload["_domino_stage"],
+                str(claim.get("token") or ""))
+            result["reason"] = "ATOMIC_SNAPSHOT_MISSING"
+            return result
         artifact_stage = f"spot_{payload['_domino_stage']}"
         chart, file_id = _stage_chart(
             candidate, artifact_stage, frame, confirmed=False,
-            live_snapshot=bool(payload.get("_event_source") in {"ticker", "live"}))
+            live_snapshot=True)
         if not chart and not file_id:
             spot_chain_abort_stage(
                 symbol, tf, lane, geometry, payload["_domino_stage"],
@@ -1946,6 +1994,7 @@ def _spot_confirmation_alert_item(candidate, frame) -> dict:
         "tf": str(getattr(candidate, "trigger_timeframe", "") or "").lower(),
         "side": "HIGH", "pattern": kind, "pattern_fa": fa, "rule_fa": rule,
         "close": close, "edge": edge, "atr": atr,
+        "market": dict(getattr(candidate, "market", None) or {}),
         "distance_pct": ((edge - close) / close * 100.0 if close else 0.0),
         "vol_ratio": 0.0, "pattern_commands": patterns,
         "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
@@ -2021,9 +2070,16 @@ def _spot_hit_pass(bundles: dict) -> int:
                     candidate.metadata = dict(candidate.metadata or {})
                     candidate.metadata["public_code"] = candidate.signal_id
                     candidate.metadata["spot_domino_stage"] = stage
-                    chart, file_id = _stage_chart(
+                    hit_frame = _spot_atomic_chart_frame(
+                        candidate, frame,
+                        price=float(hit.get("price") or price),
+                        event=str(hit.get("kind") or f"tp{index}"),
+                        source="SPOT_HIT_FRAME_SNAPSHOT",
+                    )
+                    chart, file_id = (_stage_chart(
                         candidate, str(hit.get("kind") or f"tp{index}"),
-                        frame, confirmed=True)
+                        hit_frame, confirmed=True, live_snapshot=True)
+                        if hit_frame is not None else (None, ""))
                     if not chart and not file_id:
                         spot_chain_abort_stage(
                             symbol, tf, lane, geometry, stage,
@@ -2448,6 +2504,13 @@ def run_spot_scan() -> Dict[str, int]:
             try:
                 from analysis.spot_engine import scan_spot_alerts
                 _items58 = scan_spot_alerts(symbol, _view15)
+                # Preserve the independently verified Ourbit universe contract
+                # through the render-only warning path.  Dropping these facts
+                # made newly listed native coins fail the final boundary only
+                # after an expensive chart/chain reservation.
+                _market58 = dict(_metrics.get(symbol, {}) or {})
+                for _item58 in _items58:
+                    _item58["market"] = dict(_market58)
                 ladder.extend(_items58)
                 # pin per SYMBOL|TF so the recheck scans one TF, not six
                 import time as _time      # R62: `_time` was undefined → spot pins never saved
@@ -2483,6 +2546,7 @@ def run_spot_scan() -> Dict[str, int]:
                         "ts": _time.time(), "stage": str(_i58.get("stage") or ""),
                         "shape": (_i58.get("pattern_commands") or [None])[0],
                         "geometry_id": _pid58, "spot_lane": _lane58,
+                        "market_facts": dict(_i58.get("market") or _market58),
                         "level": float(_i58.get("edge") or 0.0) or None,
                         "side": str(_i58.get("side") or "")}
                 if _pin58:
@@ -2511,7 +2575,8 @@ def run_spot_scan() -> Dict[str, int]:
                                      stage=str(_v58.get("stage") or ""),
                                      pattern=str((_v58.get("shape") or {}).get("type") or ""),
                                      geometry_id=str(_v58.get("geometry_id") or ""),
-                                     spot_lane=str(_v58.get("spot_lane") or "LIVE"))
+                                     spot_lane=str(_v58.get("spot_lane") or "LIVE"),
+                                     market_facts=dict(_v58.get("market_facts") or {}))
                     except Exception as _lw58:
                         print(f"line watch pin warning {symbol}: {_lw58}")
             except Exception as exc:
@@ -2625,11 +2690,21 @@ def run_spot_scan() -> Dict[str, int]:
                         complete = False
                         reason = str(outcome.get("reason") or "UNKNOWN")
                         stats["domino_deferred"] = stats.get("domino_deferred", 0) + 1
-                        if reason in {"FRAME_MISSING", "CHART_MISSING", "SEND_FAILED"} \
+                        if reason == "POLICY_BLOCKED":
+                            stats["quality_gate_skip"] = \
+                                stats.get("quality_gate_skip", 0) + 1
+                            reasons = stats.setdefault("quality_gate_reasons", {})
+                            reasons["SPOT_WARNING_POLICY_BLOCKED"] = \
+                                int(reasons.get("SPOT_WARNING_POLICY_BLOCKED", 0)) + 1
+                        if reason in {"FRAME_MISSING", "ATOMIC_SNAPSHOT_MISSING",
+                                      "CHART_MISSING", "SEND_FAILED"} \
                                 or reason.startswith(("RuntimeError", "ValueError")):
                             _spot_failed_symbols.add(symbol)
                             if reason == "CHART_MISSING":
                                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
+                            elif reason == "ATOMIC_SNAPSHOT_MISSING":
+                                stats["atomic_snapshot_fail"] = \
+                                    stats.get("atomic_snapshot_fail", 0) + 1
                             elif reason == "SEND_FAILED":
                                 stats["alert_send_fail"] = \
                                     stats.get("alert_send_fail", 0) + 1
@@ -2796,6 +2871,19 @@ def run_spot_scan() -> Dict[str, int]:
             print(f"spot publication gate warning {cand.symbol}: {_gate_exc}")
             continue
         try:
+            from bot.messages_v7 import _publication_score_gate
+            if not _publication_score_gate(cand, "confirmation_announce"):
+                stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
+                _reasons = stats.setdefault("quality_gate_reasons", {})
+                _reasons["FINAL_PUBLICATION_BOUNDARY"] = \
+                    int(_reasons.get("FINAL_PUBLICATION_BOUNDARY", 0)) + 1
+                continue
+        except Exception as _gate_exc:
+            _spot_failed_symbols.add(str(cand.symbol).upper())
+            stats["errors"] += 1
+            print(f"spot final publication gate warning {cand.symbol}: {_gate_exc}")
+            continue
+        try:
             from analysis.spot_engine import spot_chart_budget_available
             # Confirmation is a required domino node; the optional ten-chart
             # discovery pool may never starve it (or Macro work).
@@ -2825,8 +2913,13 @@ def run_spot_scan() -> Dict[str, int]:
                 stats["confirmation_chain_deferred"] = \
                     stats.get("confirmation_chain_deferred", 0) + 1
                 continue
-            chart, file_id = (_stage_chart(cand, "confirmation", frame, confirmed=True)
-                              if frame is not None else (None, ""))
+            confirm_frame = _spot_atomic_chart_frame(
+                cand, frame, event="SPOT_CONFIRM",
+                source="SPOT_CONFIRMATION_SNAPSHOT")
+            chart, file_id = (_stage_chart(
+                cand, "confirmation", confirm_frame, confirmed=True,
+                live_snapshot=True)
+                if confirm_frame is not None else (None, ""))
             if not chart and not file_id:
                 _spot_failed_symbols.add(str(cand.symbol).upper())
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
@@ -5469,20 +5562,26 @@ def run_realtime_execution_cycle() -> int:
         from data.fetcher import get_tickers
         from database.realtime_monitor import monitor_realtime_prices
         prices = {}
+        price_source = ""
         try:
             for row in get_ourbit_tickers(use_cache=False):
                 if float(row.get("last_price") or 0) > 0:
                     prices[str(row.get("symbol") or "").upper()] = float(row["last_price"])
+            if prices:
+                price_source = "OURBIT_REALTIME_TICKER"
         except Exception as exc:
             print(f"Realtime Ourbit ticker warning: {exc}")
         if not prices:
             for row in get_tickers(use_cache=False):
                 if float(row.get("lastPrice") or 0) > 0:
                     prices[str(row.get("symbol") or "").upper()] = float(row["lastPrice"])
+            if prices:
+                price_source = "FALLBACK_REALTIME_TICKER"
         if not prices:
             return 0
         with _EXECUTION_PUBLISH_LOCK:
-            events = monitor_realtime_prices(prices)
+            events = monitor_realtime_prices(
+                prices, price_source=price_source or "REALTIME_VENUE_TICKER")
             return _publish_trade_events(events)
     except Exception as exc:
         print(f"Realtime execution monitor error: {exc}")
@@ -5575,6 +5674,7 @@ def _spot_urgent_recheck() -> int:
             try:
                 bundle = get_market_bundle(
                     symbol, _tfs58,
+                    ticker=dict(_pin_entry58.get("market_facts") or {}),
                     limits=spot_fetch_limits())
                 _urgent58 = []
                 if _want_tf:
@@ -5593,6 +5693,9 @@ def _spot_urgent_recheck() -> int:
                         print(f"spot tohom confirm warning {symbol}: {_t58}")
                 for _u58item in _urgent58:
                     try:
+                        _u58item["market"] = dict(
+                            _pin_entry58.get("market_facts")
+                            or getattr(bundle, "ticker", None) or {})
                         _uc58 = build_spot_candidate(_u58item)
                     except Exception as _ub58:
                         print(f"spot urgent candidate warning {symbol}: {_ub58}")
@@ -5625,6 +5728,14 @@ def _spot_urgent_recheck() -> int:
                             _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58):
                         continue
                     try:
+                        from bot.messages_v7 import _publication_score_gate
+                        if not _publication_score_gate(
+                                _uc58, "confirmation_announce"):
+                            continue
+                    except Exception as _gate58:
+                        print(f"spot urgent publication gate warning {symbol}: {_gate58}")
+                        continue
+                    try:
                         from analysis.spot_engine import spot_chart_budget_available
                         # Urgent confirmation is a required domino stage; it
                         # cannot consume or be blocked by the optional pool.
@@ -5636,9 +5747,13 @@ def _spot_urgent_recheck() -> int:
                     _frame58 = bundle.get(_uc58.trigger_timeframe)
                     if not _spot_ensure_confirmation_predecessor(_uc58, bundle):
                         continue
+                    _confirm_frame58 = _spot_atomic_chart_frame(
+                        _uc58, _frame58, event="SPOT_CONFIRM",
+                        source="SPOT_CONFIRMATION_SNAPSHOT")
                     chart, file_id = (_stage_chart(
-                        _uc58, "confirmation", _frame58, confirmed=True)
-                        if _frame58 is not None else (None, ""))
+                        _uc58, "confirmation", _confirm_frame58, confirmed=True,
+                        live_snapshot=True)
+                        if _confirm_frame58 is not None else (None, ""))
                     if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
@@ -5727,6 +5842,14 @@ def _spot_urgent_recheck() -> int:
                             cand.symbol, cand.trigger_timeframe, _cand_lane58):
                         continue
                     try:
+                        from bot.messages_v7 import _publication_score_gate
+                        if not _publication_score_gate(
+                                cand, "confirmation_announce"):
+                            continue
+                    except Exception as _gate58:
+                        print(f"spot urgent publication gate warning {symbol}: {_gate58}")
+                        continue
+                    try:
                         from analysis.spot_engine import spot_chart_budget_available
                         if not spot_chart_budget_available(
                                 _cand_lane58, required_lifecycle=True):
@@ -5736,9 +5859,13 @@ def _spot_urgent_recheck() -> int:
                     frame = bundle.get(cand.trigger_timeframe)
                     if not _spot_ensure_confirmation_predecessor(cand, bundle):
                         continue
+                    _confirm_frame58 = _spot_atomic_chart_frame(
+                        cand, frame, event="SPOT_CONFIRM",
+                        source="SPOT_CONFIRMATION_SNAPSHOT")
                     chart, file_id = (_stage_chart(
-                        cand, "confirmation", frame, confirmed=True)
-                        if frame is not None else (None, ""))
+                        cand, "confirmation", _confirm_frame58, confirmed=True,
+                        live_snapshot=True)
+                        if _confirm_frame58 is not None else (None, ""))
                     if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(

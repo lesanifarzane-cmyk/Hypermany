@@ -7,9 +7,10 @@ There is no root page, strategy table, signal feed, or results API.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, make_response
 
 from config import CONFIRMED_POSITION_CAP, get_settings
 
@@ -29,12 +30,28 @@ if not _BOOT_SHA:
         _BOOT_SHA = "unknown"
 _BOOT_AT = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
+# ``/health`` is public only for bounded release diagnostics.  Without a
+# cache, an internet scanner could turn every GET into one PostgreSQL probe and
+# two KV reads.  The lightweight Railway liveness path remains uncached and
+# constant-time; deep diagnostics are sampled at most once per minute no matter
+# how many requests reach the public domain.
+_DIAG_CACHE_LOCK = threading.RLock()
+_DIAG_CACHE = {"at": 0.0, "value": None, "refreshes": 0, "hits": 0}
+
 
 def _safe_minutes(name: str, default: int = 15) -> int:
     try:
         return max(1, int(str(os.getenv(name, default) or default).strip()))
     except (TypeError, ValueError):
         return default
+
+
+def _diag_cache_seconds() -> int:
+    try:
+        return max(15, min(300, int(str(os.getenv(
+            "HEALTH_DIAG_CACHE_SECONDS", "60") or "60").strip())))
+    except (TypeError, ValueError):
+        return 60
 
 
 def _health_core() -> tuple[str, dict]:
@@ -75,10 +92,8 @@ def healthz():
     return jsonify(payload), (200 if status == "ok" else 503)
 
 
-@app.route("/health")
-def health():
-    """Bounded scheduler diagnostics; never expose trading results or signals."""
-    status, payload = _health_core()
+def _fresh_diagnostics() -> dict:
+    """One bounded deep sample; callers must go through the TTL cache below."""
     diag: dict = {}
     try:
         from runtime_cost_guard import snapshot as _cost_guard_snapshot
@@ -131,8 +146,41 @@ def health():
     except Exception as exc:
         # Diagnostics are fail-open. Railway liveness depends only on the core.
         diag["scheduler"] = {"error": str(exc)[:120]}
+    return diag
+
+
+def _cached_diagnostics() -> tuple[dict, bool]:
+    now = time.monotonic()
+    with _DIAG_CACHE_LOCK:
+        cached = _DIAG_CACHE.get("value")
+        if cached is not None and now - float(_DIAG_CACHE.get("at") or 0) \
+                < _diag_cache_seconds():
+            _DIAG_CACHE["hits"] = int(_DIAG_CACHE.get("hits") or 0) + 1
+            return dict(cached), True
+        fresh = _fresh_diagnostics()
+        _DIAG_CACHE.update({
+            "at": now,
+            "value": dict(fresh),
+            "refreshes": int(_DIAG_CACHE.get("refreshes") or 0) + 1,
+        })
+        return fresh, False
+
+
+@app.route("/health")
+def health():
+    """Bounded scheduler diagnostics; never expose trading results or signals."""
+    status, payload = _health_core()
+    diag, cache_hit = _cached_diagnostics()
     payload["diag"] = diag
-    return jsonify(payload), (200 if status == "ok" else 503)
+    payload["http_cost_guard"] = {
+        "deep_diag_cache_seconds": _diag_cache_seconds(),
+        "deep_diag_cache_hit": cache_hit,
+        "deep_diag_refreshes": int(_DIAG_CACHE.get("refreshes") or 0),
+    }
+    response = make_response(jsonify(payload), 200 if status == "ok" else 503)
+    response.headers["Cache-Control"] = "public, max-age=15, stale-if-error=60"
+    response.headers["X-Viva-Health-Cache"] = "HIT" if cache_hit else "MISS"
+    return response
 
 
 if __name__ == "__main__":

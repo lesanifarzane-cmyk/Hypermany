@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from analysis.models import SignalCandidate, iso_now
+from analysis.setup_identity import (canonicalize_candidate_identity,
+                                     identity_contract)
 
 # Supabase egress guard (2026-10-22): an active payload is ~30 KB and the
 # 10-second confirmation loop used to download every active payload afresh on
@@ -621,6 +623,11 @@ def add_candidate(candidate: SignalCandidate) -> bool:
     """
     from analysis.semantic_identity import reservation_key
 
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        candidate.metadata["identity_block_reason"] = identity_reason
+        return False
     now = iso_now()
     payload = candidate.to_json()
     scenario = reservation_key(candidate)
@@ -695,6 +702,11 @@ def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -
     advance it.  This prevents a slow monitor worker from writing an old status
     or old snapshot over a newer confirmation/terminal transition.
     """
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        candidate.metadata["identity_block_reason"] = identity_reason
+        return False
     if status:
         candidate.status = status
     try:

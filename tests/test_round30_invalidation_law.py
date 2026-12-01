@@ -108,7 +108,7 @@ def test_final_result_message_uses_the_final_stage_artifact():
     src = open(os.path.join(REPO, "bot", "messages_v7.py"), encoding="utf-8").read()
     seg = src[src.index("def send_trade_close_event"):]
     seg = seg[:seg.index("\ndef ", 1)]
-    assert '_stage_file_id(sid, "final")' in seg
+    assert '_stage_file_id(sid, "final", event)' in seg
     assert '_stage_chart(candidate, "final"' in seg
     assert "allow_higher_tf=True" in seg  # sole authorized TF step-up case
     assert "generate_chart(" not in seg   # stage owner, never ad-hoc rendering

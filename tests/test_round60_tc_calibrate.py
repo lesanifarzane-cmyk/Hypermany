@@ -147,7 +147,9 @@ def test_tc_break_candidate_drops_htf_alignment_gate(monkeypatch):
             pytest.skip("wedge fixture did not build a candidate in this env")
         assert cand.setup_code == "TECHCLASSIC"
         assert "htf_alignment" not in cand.mandatory_gates          # r60: context = score only
-        assert cand.metadata.get("strategy_variant") == "VIVA_TLBREAK"   # unchanged contract
+        assert cand.metadata.get("strategy_variant") == "TECHCLASSIC_NATIVE"
+        assert cand.metadata.get("public_family") == "TECE"
+        assert cand.metadata.get("viva_state_machine_contract") == "CLASSIC_EDGE_V1"
         assert cand.metadata.get("break_direction") == "DOWN"       # legal lower break
         assert cand.direction == "SHORT"
     finally:

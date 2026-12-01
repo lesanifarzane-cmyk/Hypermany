@@ -10,23 +10,23 @@ import pytest
 REPO = __import__("os").path.dirname(__import__("os").path.dirname(__import__("os").path.abspath(__file__)))  # R62: CI-portable (was a hard-coded sandbox path → 20 red tests on GitHub)
 
 
-# ── 1. the family code spells TECHCLASSIC (PYTH T676953 screenshot) ──────
-def test_public_code_spells_techclassic():
+# ── 1. the requested public family is TECE; internal owner stays TECHCLASSIC ──
+def test_public_code_spells_tece():
     from analysis.models import generate_viva_public_code
     for _ in range(20):
         code = generate_viva_public_code("TECHCLASSIC", "SWING")
-        assert code.startswith("VIVA-TECHCLASSIC-"), code
-        assert "TECLASSIC-" not in code.replace("TECHCLASSIC-", "")
+        assert code.startswith("VIVA-TECE-T"), code
 
 
 # ── 2. every chart clock is TEHRAN, never UTC ─────────────────────────────
 def test_chart_clocks_are_tehran():
     src = open(f"{REPO}/bot/messages_v7.py", encoding="utf-8").read()
     assert '_tk = _tk.tz_convert("Asia/Tehran")' in src            # axis ticks
-    # r37: LIVE-STAMP-NOW enforced for real — the clock is the Tehran render
-    # moment, not the candle bucket (bucket stamps froze on 12h/3d/1w spot).
-    assert ('_live_clock = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%H:%M")' in src
-            and '_live_stamp = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%m-%d %H:%M")' in src)
+    # Immutable lifecycle charts use the same persisted event instant as their
+    # synthetic live candle and price tag, never a later send/render wall time.
+    assert '"chart_snapshot_at") or "")' in src
+    assert '_clock = _clock.tz_convert("Asia/Tehran")' in src
+    assert '_live_stamp = _clock.strftime("%m-%d %H:%M")' in src
     assert '.strftime("%m-%d %H:%M UTC")' not in src
     assert '.strftime("%H:%M UTC")' not in src
 

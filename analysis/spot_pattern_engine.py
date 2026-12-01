@@ -84,7 +84,7 @@ def _spot_header_credit_positions(fig_width_inches: float) -> tuple[float, float
 
 
 def _spot_draw_live_time_tag(fig, price_ax, volume_ax, n: int, text: str):
-    """Draw the beige Tehran stamp below and aligned to the newest candle."""
+    """Draw the black Tehran tag on the time axis at the newest candle."""
     del volume_ax
     try:
         pixel_x = price_ax.transData.transform(
@@ -96,10 +96,10 @@ def _spot_draw_live_time_tag(fig, price_ax, volume_ax, n: int, text: str):
     clean = str(text or "").replace("LIVE:", "").replace("(Tehran)", "").strip()
     return fig.text(
         figure_x, 0.052, f" {clean} ",
-        color='#1F2328', fontsize=8.2,
+        color='#FFFFFF', fontsize=8.2, fontweight='bold',
         ha='right', va='center', clip_on=False,
-        bbox=dict(boxstyle='round,pad=0.26', facecolor='#FFFDF2',
-                  edgecolor='#B9B29F', linewidth=0.7),
+        bbox=dict(boxstyle='round,pad=0.26', facecolor='#000000',
+                  edgecolor='none', linewidth=0.0),
         zorder=20,
     )
 
@@ -741,6 +741,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # the engine validated. Legacy lines without fit keys remain absent.
     future = _spot_future_bars(n)
     drawn_lines = []
+    _rectangle_pattern = "RECTANGLE" in str(pat_type_str or "").upper()
     if primary_pat and 'lines' in primary_pat:
         for line_info in primary_pat['lines']:
             pts = line_info.get('points', []) or []
@@ -769,18 +770,55 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _solid_end = projection_solid_end(float(n - 1), _terminal)
             xs_solid = np.linspace(x_start, _solid_end, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
-            ax.plot(xs_solid, ys_solid, color='#1F2328',
-                    linewidth=STRUCTURE_LINE_WIDTH, zorder=5)
+            # Rectangle is the sole filled pattern family: soft pink/red and
+            # explicitly borderless.  Wedge/triangle/channel retain their
+            # existing solid+projected edge treatment unchanged.
+            if not _rectangle_pattern:
+                ax.plot(xs_solid, ys_solid, color='#1F2328',
+                        linewidth=STRUCTURE_LINE_WIDTH, zorder=5)
 
-            if _solid_end < _terminal:
-                xs_proj = np.linspace(_solid_end, _terminal, 40)
-                ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
-                ax.plot(xs_proj, ys_proj, color='#1F2328',
-                        linewidth=STRUCTURE_LINE_WIDTH,
-                        linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
+                if _solid_end < _terminal:
+                    xs_proj = np.linspace(_solid_end, _terminal, 40)
+                    ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
+                    ax.plot(xs_proj, ys_proj, color='#1F2328',
+                            linewidth=STRUCTURE_LINE_WIDTH,
+                            linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
             # Pivot-selection circles are intentionally absent on SPOT.
-            drawn_lines.append({'slope': float(slope_l), 'intercept': float(ic_l), 'side': line_info.get('side')})
+            drawn_lines.append({
+                'slope': float(slope_l), 'intercept': float(ic_l),
+                'side': line_info.get('side'), 'x_start': float(x_start),
+                'terminal': float(_terminal),
+            })
+
+    if _rectangle_pattern and len(drawn_lines) >= 2:
+        try:
+            _rect_high = next(
+                line for line in drawn_lines
+                if str(line.get('side') or '').upper() == 'HIGH')
+            _rect_low = next(
+                line for line in drawn_lines
+                if str(line.get('side') or '').upper() == 'LOW')
+            _rect_x0 = max(float(_rect_high['x_start']),
+                           float(_rect_low['x_start']))
+            _rect_x1 = min(float(_rect_high['terminal']),
+                           float(_rect_low['terminal']))
+            _rect_xs = np.linspace(_rect_x0, _rect_x1, 180)
+            _rect_ya = 10.0 ** (
+                float(_rect_high['slope']) * _rect_xs
+                + float(_rect_high['intercept']))
+            _rect_yb = 10.0 ** (
+                float(_rect_low['slope']) * _rect_xs
+                + float(_rect_low['intercept']))
+            ax.fill_between(
+                _rect_xs, np.minimum(_rect_ya, _rect_yb),
+                np.maximum(_rect_ya, _rect_yb),
+                facecolor='#F3A6B6', edgecolor='none', linewidth=0.0,
+                alpha=0.26, zorder=2.35,
+            )
+        except Exception as _rect_exc:
+            print(f"Spot rectangle fill skipped: {_rect_exc}")
+            drawn_lines = []
 
     # No detector-owned line means no pattern line.  A strict two-edge command
     # is indivisible: never publish a half-channel/triangle under its full name.
@@ -939,7 +977,7 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             pass
 
     # 8. Live Price Guide & Single Distinct Live Price Pill on Axis
-    ax.axhline(live_price, color='#1F2328', linestyle=':', linewidth=1.1, alpha=0.60, zorder=6)
+    ax.axhline(live_price, color='#000000', linestyle=':', linewidth=1.1, alpha=0.60, zorder=6)
     fmt_live = f'{live_price:,.4g}' if live_price < 10 else f'{live_price:,.2f}'
     # Ref.png keeps the live pill fully inside the full-width gradient, just
     # left of the inset price ladder.  Axis/data blended coordinates preserve
@@ -948,13 +986,25 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             transform=ax.get_yaxis_transform(),
             color='#FFFFFF', fontsize=9.5, fontweight='bold', va='center',
             ha='right', clip_on=False,
-            bbox=dict(boxstyle='square,pad=0.25', facecolor='#1F2328',
-                      edgecolor='#D5D0C5', lw=0.9), zorder=9)
+            bbox=dict(boxstyle='square,pad=0.25', facecolor='#000000',
+                      edgecolor='none', lw=0.0), zorder=9)
 
     # 9. Tehran Live Clock — a tag on the bottom TIME AXIS under the newest
     # candle.  It must never be painted at x=0 inside the price panel.
     try:
-        tehran_now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%d %b %Y • %H:%M")
+        # Lifecycle Spot artifacts use the exact durable event quote clock.
+        # Render wall time is allowed only when no atomic snapshot is present.
+        _snapshot_at = str((candidate.metadata or {}).get(
+            "chart_snapshot_at") or "")
+        if _snapshot_at:
+            _clock = pd.Timestamp(_snapshot_at)
+            _clock = (_clock.tz_localize("UTC") if _clock.tzinfo is None
+                      else _clock.tz_convert("UTC"))
+            tehran_now = _clock.tz_convert("Asia/Tehran").strftime(
+                "%d %b %Y • %H:%M")
+        else:
+            tehran_now = datetime.now(ZoneInfo("Asia/Tehran")).strftime(
+                "%d %b %Y • %H:%M")
         _spot_draw_live_time_tag(
             fig, ax, _vx, n, f'LIVE: {tehran_now} (Tehran)')
     except Exception:

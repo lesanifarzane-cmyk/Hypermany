@@ -483,7 +483,8 @@ def _geometry_contract_declared(metadata: dict, setup_code: str) -> bool:
     )
     if code == "TLBREAK":
         return bool(has_geometry_payload
-                    or md.get("strategy_variant") == "VIVA_TLBREAK"
+                    or str(md.get("strategy_variant") or "").upper()
+                       in {"VIVA_TLBREAK", "TLBREAK_NATIVE"}
                     or md.get("tlbreak_owned")
                     or md.get("tlbreak_display_locked")
                     or md.get("geometry_publication_blocked"))

@@ -2276,8 +2276,17 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                               f"دفع از ضلعِ کانالِ موازی در {structure_tf} — کمک‌تأییدِ قانون آلفونسو؛ "
                               f"ورودِ بازگشتی فقط با کندلِ دفع/تأییدِ تایم‌پایین"))
     stage = "S2_BREAKOUT" if is_break else "S3_RETEST"
+    from analysis.setup_identity import (native_strategy_variant,
+                                         public_board_name,
+                                         public_setup_name)
+    _setup_owner = str(setup_code or "TECHCLASSIC").upper()
     candidate.metadata.update({
-        "strategy_variant": "VIVA_TLBREAK",
+        "strategy_variant": native_strategy_variant(_setup_owner),
+        "public_family": public_setup_name(_setup_owner),
+        "public_board": public_board_name(_setup_owner),
+        # Shared behavior is explicit and private; it can no longer masquerade
+        # as the public/storage identity of TECHCLASSIC, ALBROX or TLBREAK.
+        "viva_state_machine_contract": "CLASSIC_EDGE_V1",
         "tc_clean": True,
         "technoclassic": {"kind": "break" if is_break else "fade", "pattern": ev["pattern"],
                           "pattern_tf": structure_tf, "side": ev["side"],

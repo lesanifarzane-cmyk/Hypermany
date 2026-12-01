@@ -109,18 +109,18 @@ def test_confirmed_caption_uses_artifact_price_once_and_never_reprobes_ticker(mo
     assert probes["n"] == 0
 
 
-def test_semantic_viva_tlbreak_routes_to_mid_even_under_techclassic_identity(monkeypatch):
+def test_shared_legacy_variant_cannot_move_techclassic_to_tlbreak_board(monkeypatch):
     import bot.messages_v7 as messages
 
     monkeypatch.setattr(messages, "CHAT_ID_SWING_SHORT", "short")
     monkeypatch.setattr(messages, "CHAT_ID_SWING_MID", "mid")
     monkeypatch.setattr(messages, "CHAT_ID_SWING_LONG", "long")
-    semantic_tl = _candidate(
+    legacy_shared = _candidate(
         setup="TECHCLASSIC", metadata={"strategy_variant": "VIVA_TLBREAK"})
-    ordinary_tc = _candidate(
+    native_tc = _candidate(
         setup="TECHCLASSIC", metadata={"strategy_variant": "TECHCLASSIC_NATIVE"})
-    assert messages._candidate_announce_channel(semantic_tl) == "mid"
-    assert messages._candidate_announce_channel(ordinary_tc) == "long"
+    assert messages._candidate_announce_channel(legacy_shared) == "long"
+    assert messages._candidate_announce_channel(native_tc) == "long"
     assert messages._setup_announce_channel("TLBREAK") == "mid"
 
 
@@ -160,8 +160,7 @@ def test_spot_target_box_is_exactly_sixteen_candles_at_every_zoom(bars):
     assert (bottom, top) == (100.0, 125.0)
 
 
-def test_macro_budget_reserve_prevents_live_urgent_flow_from_consuming_every_slot(
-        monkeypatch):
+def test_live_and_macro_budgets_are_two_independent_full_wallets(monkeypatch):
     from analysis import spot_engine
     from database import bot_kv
 
@@ -170,22 +169,27 @@ def test_macro_budget_reserve_prevents_live_urgent_flow_from_consuming_every_slo
                         lambda key, default=None: store.get(key, default))
     monkeypatch.setattr(bot_kv, "set_json",
                         lambda key, value: store.__setitem__(key, value) or True)
-    cap = spot_engine.SPOT_NEW_CHART_DAILY_CAP
-    reserve = spot_engine.SPOT_MACRO_CHART_DAILY_RESERVE
-    assert 1 <= reserve < cap
+    live_cap = spot_engine.SPOT_LIVE_CHART_DAILY_CAP
+    macro_cap = spot_engine.SPOT_MACRO_CHART_DAILY_CAP
+    assert 1 <= live_cap <= 10
+    assert 1 <= macro_cap <= 10
 
-    for _ in range(cap - reserve):
+    for _ in range(live_cap):
         assert spot_engine.spot_chart_budget_available("LIVE")
         spot_engine.spot_chart_budget_commit("LIVE")
     assert not spot_engine.spot_chart_budget_available("LIVE")
     assert spot_engine.spot_chart_budget_available("MACRO")
-    for _ in range(reserve):
+    assert spot_engine.spot_chart_budget_slots_left("LIVE") == 0
+    assert spot_engine.spot_chart_budget_slots_left("MACRO") == macro_cap
+
+    for _ in range(macro_cap):
+        assert spot_engine.spot_chart_budget_available("MACRO")
         spot_engine.spot_chart_budget_commit("MACRO")
     assert not spot_engine.spot_chart_budget_available("MACRO")
     assert spot_engine.spot_chart_budget_slots_left() == 0
 
 
-def test_macro_scheduler_guarantees_reserved_seats_without_dropping_live_items():
+def test_macro_scheduler_keeps_both_complete_lanes_and_separate_allowances():
     from analysis import spot_engine
 
     def item(symbol, quality, macro=False):
@@ -199,11 +203,16 @@ def test_macro_scheduler_guarantees_reserved_seats_without_dropping_live_items()
     live = [item(f"LIVE{i}", 100.0 - i) for i in range(5)]
     macro = [item(f"MACRO{i}", 20.0 - i, True) for i in range(3)]
     ordered = spot_engine.prioritize_spot_macro_items(live + macro)
-    reserve = spot_engine.SPOT_MACRO_CHART_DAILY_RESERVE
-    assert all(row["spot_macro"] for row in ordered[:reserve])
+    assert all(row["spot_macro"] for row in ordered[:len(macro)])
     assert set(map(id, ordered)) == set(map(id, live + macro))
-    assert [row["symbol"] for row in ordered[reserve:reserve + len(live)]] == \
+    assert [row["symbol"] for row in ordered[len(macro):]] == \
         [row["symbol"] for row in live]
+
+    # A scalar preview allowance applies once to EACH owner, not to a shared
+    # pool: one LIVE and one MACRO survive even when slots=1.
+    scheduled = spot_engine.prioritize_spot_chart_items(
+        [live[0], macro[0]], [], slots=1)
+    assert set(map(id, scheduled)) == {id(live[0]), id(macro[0])}
 
 
 def test_pinwall_zone_only_and_native_pattern_ownership_survive_confirmation_restore():

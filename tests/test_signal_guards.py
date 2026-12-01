@@ -164,7 +164,7 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         # the preview body is the FINAL-WARNING skeleton, registry-unique
         # T-code kept at the tail.
         import re as _re
-        assert _re.fullmatch(r"VIVA-TECHCLASSIC-T\d{6}", code), code
+        assert _re.fullmatch(r"VIVA-TECE-T\d{6}", code), code
         _hdr = cap.split("\n")
         assert _hdr[0] == "🏷 <b>VIVA __ TecnoClasic</b>"
         assert _hdr[1] == M.VIVA_SEP and "<code>" in cap
@@ -451,11 +451,11 @@ def test_viva_exact_format_detailed_and_compact():
                   for i, (k, t) in enumerate(zip(_keys, _titles))]
     msg = M.build_educational_message(c)
     lines = [ln for ln in msg.split("\n")]
-    assert lines[0].startswith("🏷 <b>VIVA-TLBREAK</b>")
+    assert lines[0].startswith("🏷 <b>VIVA-Alborox-TLB</b>")
     nonempty = [ln for ln in lines if ln.strip()]
     assert nonempty[1].startswith("🆔 <code>")          # id right under the badge
     assert lines[1].startswith("🆔 <code>") and lines[2].startswith("━")  # id directly under badge, separator next
-    assert "🎯 ستاپ: <b>VIVA-TLBREAK</b> |" in msg
+    assert "🎯 ستاپ: <b>VIVA-Alborox-TLB</b> |" in msg
     assert "📚 <b>تحلیل آموزشی | ستاپ در حال بررسی</b>" in msg
     assert "⛔ <b>این پیام تأیید ورود نیست</b>" in msg
     _sym_ln = msg.split("🪙")[1].split("\n")[0]
@@ -470,7 +470,8 @@ def test_viva_exact_format_detailed_and_compact():
         assert f"<b>{title}</b>" in msg, title
 
     cap = M._compact_alert_caption(c)
-    assert cap.split("\n")[0].startswith("🏷 <b>VIVA ✦ TLBREAK</b>")
+    assert cap.split("\n")[0].startswith(
+        "🏷 <b>VIVA ✦ Alborox-TLB · TLBREAK</b>")
     assert "🪙 <b>BTCUSDT</b>  •  SWING  •  15M" in cap
     assert "⭐ امتیاز فعلی: 6/10\n🆔 <code>" in cap or "🆔" in cap.split("⭐ امتیاز فعلی")[1][:60]
     assert "اولین کلوزِ معتبر" in cap and "۱۵ دقیقه" in cap  # 09-13 confirmation law, Persian TF
@@ -483,16 +484,15 @@ def test_viva_exact_format_detailed_and_compact():
 
 
 def test_teclassic_public_code_family():
-    """«VIVA-TECHCLASSIC-T000000» — the zeros become unique digits; own letter for
-    TechnoClassic, K stays for the rest."""
+    """Requested public names change; stable internal setup codes do not."""
     import re
     from analysis.models import generate_viva_public_code
     tc = generate_viva_public_code("TECHCLASSIC", "SWING")
-    assert re.fullmatch(r"VIVA-TECHCLASSIC-T\d{6}", tc), tc
+    assert re.fullmatch(r"VIVA-TECE-T\d{6}", tc), tc
     digits = tc.rsplit("T", 1)[1]
     assert len(set(digits)) >= 2          # never a uniform block
     tlb = generate_viva_public_code("TLBREAK", "SWING")
-    assert re.fullmatch(r"VIVA-TLBREAK-K\d{6}", tlb), tlb
+    assert re.fullmatch(r"VIVA-ALBOROX-TLB-K\d{6}", tlb), tlb
 
 
 def test_s6_fast_confirm_survives_later_ticks():

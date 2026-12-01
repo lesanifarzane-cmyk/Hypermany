@@ -144,8 +144,9 @@ def test_every_live_setup_has_its_own_sticker():
 
 def test_setup_names_carry_both_brand_and_persian():
     from bot.messages_v7 import _setup_display
-    assert "PINWALL QUALITY" in _setup_display("PINWALLQ")
+    assert "Pinval" in _setup_display("PINWALLQ")
     assert "پین‌وال" in _setup_display("PINWALLQ")
+    assert "Alborox-TLB" in _setup_display("TLBREAK")
     assert "شکست خط روند" in _setup_display("TLBREAK")
 
 

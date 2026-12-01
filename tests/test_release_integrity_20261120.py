@@ -150,13 +150,15 @@ def test_spot_quality_gate_runs_before_artifact_reservation():
     source = open("main.py", encoding="utf-8").read()
     spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]
     confirm_gate = spot_body.index('_spot_score_decision(cand, stage="confirmation_announce")')
+    confirmation_snapshot = spot_body.index(
+        'confirm_frame = _spot_atomic_chart_frame(')
     confirmation_render = spot_body.index(
-        '_stage_chart(cand, "confirmation", frame, confirmed=True)')
+        'cand, "confirmation", confirm_frame, confirmed=True')
     alert_gate = spot_body.index(
         '_alert_score_decision(\n                        candidate, stage="spot_watch")')
     alert_publish = spot_body.index(
         '_spot_publish_domino_alert_stage(\n                        aitem, bundles, stage_name)')
-    assert confirm_gate < confirmation_render
+    assert confirm_gate < confirmation_snapshot < confirmation_render
     assert alert_gate < alert_publish
 
 

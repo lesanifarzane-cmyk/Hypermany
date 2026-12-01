@@ -109,13 +109,14 @@ def test_spot_box_top_owns_zoom_room():
     assert "if _is_spot:\n                    _sbt28" in src
 
 
-# ── 6. the live clock is the Tehran render moment ────────────────────────
-def test_live_stamp_is_now_tehran():
+# ── 6. lifecycle live clock is the durable quote instant in Tehran ───────
+def test_live_stamp_is_atomic_event_clock_in_tehran():
     src = _src()
-    assert '_live_clock = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%H:%M")' in src
-    assert '_live_stamp = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%m-%d %H:%M")' in src
-    # the bucket-stamp implementation is gone for good
-    assert '_lt.tz_convert("Asia/Tehran").strftime("%m-%d %H:%M")' not in src
+    assert '"chart_snapshot_at") or "")' in src
+    assert '_clock = _clock.tz_convert("Asia/Tehran")' in src
+    assert '_live_stamp = _clock.strftime("%m-%d %H:%M")' in src
+    # A separate in-panel wall clock can no longer disagree with the tag.
+    assert '_live_clock = datetime.now(ZoneInfo("Asia/Tehran"))' not in src
 
 
 def test_synthetic_live_candle_only_for_aggregate_tfs():

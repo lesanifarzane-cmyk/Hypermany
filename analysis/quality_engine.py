@@ -2021,7 +2021,9 @@ def evaluate_confirmation(
     # ALBROX lane-A (same variant) keeps its exact old path.
     _tlbreak_inner = _is_internal and str(
         getattr(candidate, "setup_code", "") or "").upper() == "TLBREAK"
-    if candidate.metadata.get("strategy_variant") == "VIVA_TLBREAK" and not _tlbreak_inner:
+    from analysis.setup_identity import uses_viva_state_machine
+    _viva_machine = uses_viva_state_machine(candidate.metadata)
+    if _viva_machine and not _tlbreak_inner:
         from analysis.viva_tlbreak import advance_live_state
         atr_state = float(candidate.metadata.get("atr", 0) or 0)
         if atr_state <= 0:
@@ -2145,7 +2147,7 @@ def evaluate_confirmation(
     )
     alt_only = False
     if not trigger_valid and str(candidate.metadata.get("viva_state") or "") == "S6_CONFIRMED" \
-            and candidate.metadata.get("strategy_variant") == "VIVA_TLBREAK":
+            and _viva_machine:
         trigger_valid = True  # the valid close that set S6 was the trigger
     if not trigger_valid and candidate.metadata.get("tl_fast_break"):
         trigger_valid = True
@@ -2553,7 +2555,7 @@ def evaluate_confirmation(
             from analysis.trigger_patterns import describe as describe_alt_trigger
             trigger_type = describe_alt_trigger(alt, candidate.direction)
         elif str(candidate.metadata.get("viva_state") or "") == "S6_CONFIRMED" \
-                and candidate.metadata.get("strategy_variant") == "VIVA_TLBREAK":
+                and _viva_machine:
             trigger_type = "کلوز معتبرِ سازندهٔ S6 (Retest→Rejection→BOS)"
         else:
             trigger_type = "اولین کلوز معتبر پشت خط/لبه (بدون پولبک)"

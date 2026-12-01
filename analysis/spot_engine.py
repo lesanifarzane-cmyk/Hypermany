@@ -38,27 +38,27 @@ SPOT_LONG_TFS = ("3d", "1w")
 SPOT_TRIGGERS = SPOT_SHORT_TFS + SPOT_MID_TFS + SPOT_LONG_TFS
 SPOT_SETUPS = ("TLBREAK", "TECHCLASSIC")
 
-# Quality beats quantity.  This is a hard default ceiling for newly rendered
-# Spot charts (confirmations are processed before warnings).  An operator may
-# lower it, never raise it above the user's accepted ten-per-day boundary.
-try:
-    SPOT_NEW_CHART_DAILY_CAP = max(
-        1, min(10, int(os.getenv("SPOT_NEW_CHART_DAILY_CAP", "10") or 10)))
-except Exception:
-    SPOT_NEW_CHART_DAILY_CAP = 10
+# Quality beats quantity, but LIVE (4h/1d) and MACRO (1d/3d/1w) are two
+# independent products.  Each owns its own hard daily optional-artwork budget;
+# spending one lane can never consume, reserve, lend, or borrow the other lane's
+# seats.  Required Domino lifecycle charts bypass both optional budgets below.
+def _spot_optional_chart_cap(env_name: str, fallback: int = 10) -> int:
+    try:
+        return max(1, min(10, int(os.getenv(env_name, str(fallback)) or fallback)))
+    except Exception:
+        return int(fallback)
 
-# Two seats inside the same hard daily ceiling are protected for the explicit
-# long-window Macro owner.  LIVE keeps every unused seat: the full-pass
-# scheduler attempts Macro first, then lets LIVE borrow an unused reservation.
-try:
-    _macro_reserve_default = int(os.getenv(
-        "SPOT_MACRO_CHART_DAILY_RESERVE", "2") or 2)
-except Exception:
-    _macro_reserve_default = 2
-SPOT_MACRO_CHART_DAILY_RESERVE = (
-    max(1, min(_macro_reserve_default, SPOT_NEW_CHART_DAILY_CAP - 1))
-    if SPOT_NEW_CHART_DAILY_CAP > 1 else 0
+
+# Backward-compatible name: it now means the LIVE lane ceiling only.
+SPOT_NEW_CHART_DAILY_CAP = _spot_optional_chart_cap(
+    "SPOT_LIVE_CHART_DAILY_CAP",
+    _spot_optional_chart_cap("SPOT_NEW_CHART_DAILY_CAP", 10),
 )
+SPOT_LIVE_CHART_DAILY_CAP = SPOT_NEW_CHART_DAILY_CAP
+SPOT_MACRO_CHART_DAILY_CAP = _spot_optional_chart_cap(
+    "SPOT_MACRO_CHART_DAILY_CAP", 10)
+# Compatibility export for old imports; there is no shared pool/reservation.
+SPOT_MACRO_CHART_DAILY_RESERVE = SPOT_MACRO_CHART_DAILY_CAP
 
 # ── ROUND 16 DECOUPLING (Viva 09-22, verbatim: «هیچ ارتباطی بین ستاپ‌های
 # فیوچرز و اسپات نباید وجود داشته باشه»): the spot engine must never share a
@@ -375,102 +375,107 @@ def _spot_budget_day() -> str:
 
 
 def _spot_budget_counts(raw) -> dict:
-    """Normalize the legacy integer or the lane-aware daily receipt."""
+    """Normalize legacy receipts into two independent lane counters.
+
+    A pre-isolation integer had no lane identity, so it is conservatively
+    attributed to LIVE only.  It must never make MACRO look spent.
+    """
     try:
         if isinstance(raw, dict):
-            live = max(0, int(raw.get("live") or 0))
-            macro = max(0, int(raw.get("macro") or 0))
-            total = max(live + macro, int(raw.get("total") or 0))
-            # Unclassified legacy increments remain LIVE for reservation
-            # accounting; no historical chart is silently forgotten.
-            if total > live + macro:
-                live += total - live - macro
-            return {"total": min(total, SPOT_NEW_CHART_DAILY_CAP),
-                    "live": min(live, SPOT_NEW_CHART_DAILY_CAP),
-                    "macro": min(macro, SPOT_NEW_CHART_DAILY_CAP)}
-        total = max(0, int(raw or 0))
-        total = min(total, SPOT_NEW_CHART_DAILY_CAP)
-        return {"total": total, "live": total, "macro": 0}
+            live = max(0, min(int(raw.get("live") or 0),
+                              SPOT_LIVE_CHART_DAILY_CAP))
+            macro = max(0, min(int(raw.get("macro") or 0),
+                               SPOT_MACRO_CHART_DAILY_CAP))
+            legacy_total = max(0, int(raw.get("total") or 0))
+            if legacy_total > live + macro:
+                live = min(SPOT_LIVE_CHART_DAILY_CAP,
+                           live + legacy_total - live - macro)
+            return {"total": live + macro, "live": live, "macro": macro}
+        live = max(0, min(int(raw or 0), SPOT_LIVE_CHART_DAILY_CAP))
+        return {"total": live, "live": live, "macro": 0}
     except Exception:
-        return {"total": SPOT_NEW_CHART_DAILY_CAP,
-                "live": SPOT_NEW_CHART_DAILY_CAP, "macro": 0}
+        # Corrupt accounting fails closed within each lane, never across lanes.
+        return {"total": (SPOT_LIVE_CHART_DAILY_CAP
+                          + SPOT_MACRO_CHART_DAILY_CAP),
+                "live": SPOT_LIVE_CHART_DAILY_CAP,
+                "macro": SPOT_MACRO_CHART_DAILY_CAP}
 
 
 def _spot_budget_lane(value: str) -> str:
     return "MACRO" if str(value or "").upper() == "MACRO" else "LIVE"
 
 
-def spot_chart_budget_available(lane: str = "", *,
+def _spot_budget_lane_cap(value: str) -> int:
+    return (SPOT_MACRO_CHART_DAILY_CAP
+            if _spot_budget_lane(value) == "MACRO"
+            else SPOT_LIVE_CHART_DAILY_CAP)
+
+
+def spot_chart_budget_available(lane: str = "LIVE", *,
                                 allow_reserved_live: bool = False,
                                 required_lifecycle: bool = False) -> bool:
-    """Admission for optional charts; required Spot lifecycle charts never starve.
+    """Admission for optional art, isolated by LIVE/MACRO owner.
 
-    The old ten-chart pool silently dropped Macro initials, closed breaks and TP
-    charts after the first ten images of the Tehran day.  A required domino
-    stage is now an integrity obligation, not an optional visual: callers mark
-    it ``required_lifecycle=True`` and bypass this *optional discovery* pool.
-    The bounded pool remains available for any future non-lifecycle artwork.
+    ``allow_reserved_live`` remains only for call compatibility and has no
+    effect: there is no shared pool to borrow from.  Required Domino lifecycle
+    nodes are integrity obligations and always bypass optional-art ceilings.
     """
+    del allow_reserved_live
     if required_lifecycle:
         return True
     try:
         from database.bot_kv import get_json
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
         counts = _spot_budget_counts(state.get(_spot_budget_day()))
-        if counts["total"] >= SPOT_NEW_CHART_DAILY_CAP:
-            return False
-        if not str(lane or "").strip():
-            return True
-        owner = _spot_budget_lane(lane)
-        if owner == "MACRO" or allow_reserved_live:
-            return True
-        unfilled_macro = max(
-            0, SPOT_MACRO_CHART_DAILY_RESERVE - counts["macro"])
-        return counts["total"] < SPOT_NEW_CHART_DAILY_CAP - unfilled_macro
+        owner = _spot_budget_lane(lane).lower()
+        return int(counts[owner]) < _spot_budget_lane_cap(lane)
     except Exception:
         return False
 
 
 def spot_chart_budget_commit(lane: str = "LIVE", *,
                              required_lifecycle: bool = False) -> int:
-    """Record a sent chart; required receipts are uncapped and auditable."""
+    """Record a sent chart without ever spending the opposite lane."""
     try:
         from database.bot_kv import get_json, set_json
         day = _spot_budget_day()
+        owner = _spot_budget_lane(lane).lower()
         if required_lifecycle:
             state = dict(get_json("spot_required_chart_receipts", {}) or {})
             state = {str(k): v for k, v in state.items() if str(k) >= day}
             counts = dict(state.get(day) or {})
-            owner = _spot_budget_lane(lane).lower()
             counts[owner] = int(counts.get(owner) or 0) + 1
-            counts["total"] = int(counts.get("total") or 0) + 1
-            counts["schema"] = "REQUIRED_LIFECYCLE_UNCAPPED_V1"
+            counts["total"] = int(counts.get("live") or 0) + int(
+                counts.get("macro") or 0)
+            counts["schema"] = "REQUIRED_LIFECYCLE_UNCAPPED_V2"
             state[day] = counts
             set_json("spot_required_chart_receipts", state)
             return int(counts["total"])
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
-        # Keep only today/future keys without coercing the lane-aware receipts.
         state = {str(k): v for k, v in state.items() if str(k) >= day}
         counts = _spot_budget_counts(state.get(day))
-        if counts["total"] < SPOT_NEW_CHART_DAILY_CAP:
-            owner = _spot_budget_lane(lane).lower()
-            counts[owner] = int(counts.get(owner) or 0) + 1
-            counts["total"] = int(counts.get("total") or 0) + 1
-        counts["schema"] = "LANE_RESERVED_V1"
+        if int(counts[owner]) < _spot_budget_lane_cap(lane):
+            counts[owner] = int(counts[owner]) + 1
+        counts["total"] = int(counts["live"]) + int(counts["macro"])
+        counts["schema"] = "LANE_ISOLATED_V2"
         state[day] = counts
         set_json("spot_quality_chart_budget", state)
         return int(counts["total"])
     except Exception:
-        return 0 if required_lifecycle else SPOT_NEW_CHART_DAILY_CAP
+        return 0 if required_lifecycle else _spot_budget_lane_cap(lane)
 
 
-def spot_chart_budget_slots_left() -> int:
-    """Conservative remaining slots for ordering confirmations before warnings."""
+def spot_chart_budget_slots_left(lane: str = "") -> int:
+    """Remaining optional slots; no lane can reduce the other's result."""
     try:
         from database.bot_kv import get_json
         state = dict(get_json("spot_quality_chart_budget", {}) or {})
-        used = _spot_budget_counts(state.get(_spot_budget_day()))["total"]
-        return max(0, SPOT_NEW_CHART_DAILY_CAP - used)
+        counts = _spot_budget_counts(state.get(_spot_budget_day()))
+        if str(lane or "").strip():
+            owner = _spot_budget_lane(lane).lower()
+            return max(0, _spot_budget_lane_cap(lane) - int(counts[owner]))
+        return (max(0, SPOT_LIVE_CHART_DAILY_CAP - int(counts["live"]))
+                + max(0, SPOT_MACRO_CHART_DAILY_CAP - int(counts["macro"])))
     except Exception:
         return 0
 
@@ -488,33 +493,47 @@ def _spot_item_is_macro(item) -> bool:
 
 
 def prioritize_spot_macro_items(items: List) -> List:
-    """Put the best reserved Macro work first, then every LIVE item.
+    """Rank both owners without dropping or borrowing across them.
 
-    Remaining Macro rows follow LIVE, so the reservation prevents starvation
-    without allowing long-window discovery to crowd out the near-price lane.
-    No item is dropped here; the daily-cap helper remains the sole ceiling.
+    Macro work is attempted first for latency only; LIVE remains present in full
+    and has its own admission counter, so this ordering can never spend a LIVE
+    seat or suppress its 4h/1d work.
     """
     ranked = sorted(list(items or []), key=spot_geometry_quality, reverse=True)
     macro = [item for item in ranked if _spot_item_is_macro(item)]
     live = [item for item in ranked if not _spot_item_is_macro(item)]
-    reserve = min(SPOT_MACRO_CHART_DAILY_RESERVE, len(macro))
-    return macro[:reserve] + live + macro[reserve:]
+    return macro + live
 
 
 def prioritize_spot_chart_items(confirmations: List, warnings: List,
                                 slots: Optional[int] = None) -> List:
-    """Daily-cap scheduler: Macro-safe confirmations precede warnings."""
-    if slots is None:
-        slots = spot_chart_budget_slots_left()
-    try:
-        room = max(0, min(SPOT_NEW_CHART_DAILY_CAP, int(slots)))
-    except Exception:
-        room = 0
+    """Confirmation-first scheduler with independent LIVE/MACRO allowances.
+
+    A scalar ``slots`` is interpreted per lane for backward-compatible tests;
+    production reads each lane's own remaining count.  Thus a full LIVE wallet
+    can never trim a MACRO item (and vice versa).
+    """
     confirmations_ranked = prioritize_spot_macro_items(
         select_best_spot_timeframe(list(confirmations or [])))
     warnings_ranked = prioritize_spot_macro_items(
         select_best_spot_timeframe(list(warnings or [])))
-    return (confirmations_ranked + warnings_ranked)[:room]
+    ordered = confirmations_ranked + warnings_ranked
+    if slots is None:
+        rooms = {"LIVE": spot_chart_budget_slots_left("LIVE"),
+                 "MACRO": spot_chart_budget_slots_left("MACRO")}
+    else:
+        try:
+            room = max(0, int(slots))
+        except Exception:
+            room = 0
+        rooms = {"LIVE": min(SPOT_LIVE_CHART_DAILY_CAP, room),
+                 "MACRO": min(SPOT_MACRO_CHART_DAILY_CAP, room)}
+    selected_ids = set()
+    for owner in ("LIVE", "MACRO"):
+        owned = [item for item in ordered
+                 if ("MACRO" if _spot_item_is_macro(item) else "LIVE") == owner]
+        selected_ids.update(id(item) for item in owned[:rooms[owner]])
+    return [item for item in ordered if id(item) in selected_ids]
 
 
 def _frac_index_at(d: pd.DataFrame, when) -> Optional[float]:
@@ -745,18 +764,22 @@ def spot_pattern_fingerprint(pattern: dict) -> str:
         return ""
 
 
-def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str):
+def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str,
+                             incoming_stage: str = ""):
     """Bind one public journey to one immutable detector geometry.
 
+    Geometry may rotate only when the incoming detector state can own the
+    *initial* node of a new public journey.  Later stages (touch/live break/
+    closed break) are never allowed to erase a healthy predecessor merely
+    because the rolling detector window produced a slightly different shape
+    fingerprint.  They stay bound to the current chain until a fresh initial
+    warning starts the replacement journey.
+
     The physical KV key remains ``spot_chain|SYMBOL|TF`` to preserve the
-    one-position/one-timeframe spam guard.  A genuinely different fingerprint,
-    however, must start with no reply target, no old chart slots and no reused
-    public code.  Legacy occupied rows without a fingerprint are also rotated:
-    attaching to an unverifiable old chart is less safe than starting clean.
+    one-position/one-timeframe spam guard.  Legacy callers that omit a stage
+    retain the strict historical rotation rule for rolling-deploy safety.
 
     Returns ``(metadata, rotated)`` and never mutates the caller's mapping.
-    Callers with no fingerprint retain legacy behaviour for rolling-deploy
-    compatibility; every current detector-owned Spot item carries one.
     """
     meta = dict(chain_meta or {})
     incoming = str(geometry_id or "").strip().lower()
@@ -772,8 +795,18 @@ def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str):
         "initialp", "touchp", "break_watchp", "break_closep", "confirmp",
         "s1p", "s2p", "s3p", "s4p", "h1p", "h2p", "h3p",
     ))
-    if (stored and stored != incoming) or (not stored and occupied):
+    mismatch = ((stored and stored != incoming) or
+                (not stored and occupied))
+    stage = str(incoming_stage or "").strip().upper()
+    starts_new_journey = stage in {"NEAR", "NEAR_BREAK", "INITIAL", "S1"}
+    if mismatch and (not stage or starts_new_journey):
         return {"geometry_id": incoming}, True
+    if mismatch:
+        # Preserve predecessor and public identity for an in-flight journey.
+        # The caller's item is rebound to this stored fingerprint below.
+        meta["incoming_geometry_id"] = incoming
+        meta["geometry_rebind_stage"] = stage
+        return meta, False
     meta["geometry_id"] = incoming
     return meta, False
 
@@ -1462,6 +1495,12 @@ def build_spot_candidate(item: dict):
         "spot_chain_one_id": bool(_one_id15),
         "atr": float(item.get("atr") or 0.0),
         "pattern_type": str(item.get("pattern") or ""),
+        # Confirmed Spot trades are born only from the valid close above the
+        # detector's upper edge. Persist that doctrine fact so the final
+        # publication boundary can distinguish a legal LONG from an unscoped
+        # historical row.
+        "observed_break_edge": "HIGH",
+        "break_edge": "HIGH",
         "spot_pattern_id": _item_pid15,
         "spot_macro": _macro15,
         "spot_lane": _lane15,
@@ -1525,6 +1564,7 @@ def build_spot_candidate(item: dict):
         trigger_timeframe=tf, mandatory_gates={"zone": True},
         created_at=str(item.get("detected_at") or ""),
         confirmed_at=str(item.get("detected_at") or ""),
+        market=dict(item.get("market") or {}),
         metadata=meta,
     )
     return cand
@@ -1554,6 +1594,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
     # were DUE). The pattern frame is due only at its own bucket boundary, so
     # a view without it must borrow it from the full bundle instead of skipping.
     _full = getattr(frames, "_b", None) or frames
+    _market_facts = dict(getattr(_full, "ticker", None) or {})
 
     def _get(tf):
         try:
@@ -1640,6 +1681,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
                     "long_frame_confirm": True,
                     "pattern_commands": [pat],
                     "spot_pattern_id": spot_pattern_fingerprint(pat),
+                    "market": dict(_market_facts),
                     "atr": float(atr),
                     "mtf_fa": _mtf_bias_fa(frames),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1652,9 +1694,19 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
 
 
 def spot_signals_for(symbol: str, bundle) -> List:
-    """Convenience: frames → confirmed spot candidates (LONG, bullish only)."""
+    """Convenience: frames → confirmed spot candidates (LONG, bullish only).
+
+    The universe seat already carries an independently verified Ourbit-native
+    market contract.  Preserve it through detection instead of rebuilding a
+    candidate with an empty ``market`` mapping that fails the final publication
+    boundary for every newly listed (non-static-whitelist) coin.
+    """
     frames = {tf: bundle.get(tf) for tf in SPOT_TRIGGERS}
-    return [build_spot_candidate(_it) for _it in scan_spot_symbol(symbol, frames)]
+    market = dict(getattr(bundle, "ticker", None) or {})
+    items = list(scan_spot_symbol(symbol, frames))
+    for item in items:
+        item["market"] = dict(market)
+    return [build_spot_candidate(item) for item in items]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2320,7 +2372,8 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
     key = _spot_chain_kv_key(symbol, tf, lane)
 
     def _claim(raw):
-        meta, _rotated = spot_chain_bind_geometry(dict(raw or {}), geometry)
+        meta, _rotated = spot_chain_bind_geometry(
+            dict(raw or {}), geometry, stage)
         existing_code = _ascii_public_code(meta.get("code") or "")
         if existing_code and public_code and existing_code != _ascii_public_code(public_code):
             meta["claim_conflict"] = "PUBLIC_CODE_MISMATCH"
@@ -2328,7 +2381,11 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
         if not existing_code:
             existing_code = proposed
         meta["code"] = existing_code
-        meta["geometry_id"] = geometry or str(meta.get("geometry_id") or "")
+        # A later-stage item can be rebound to the current journey when its
+        # rolling detector fingerprint drifted.  Never overwrite the geometry
+        # that owns the already-published predecessor nodes.
+        if not meta.get("geometry_id"):
+            meta["geometry_id"] = geometry
         meta["domino_schema"] = SPOT_DOMINO_SCHEMA
         if spot_chain_stage_mid(meta, stage):
             return meta
@@ -2389,7 +2446,8 @@ def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
     key = _spot_chain_kv_key(symbol, tf, lane)
 
     def _commit(raw):
-        meta, rotated = spot_chain_bind_geometry(dict(raw or {}), geometry)
+        meta, rotated = spot_chain_bind_geometry(
+            dict(raw or {}), geometry, stage)
         if rotated or _ascii_public_code(meta.get("code") or "") != code:
             meta["commit_conflict"] = "CHAIN_IDENTITY_CHANGED"
             return meta
@@ -2520,6 +2578,9 @@ def build_spot_alert_candidate(item: dict):
         "spot_macro_window": int(item.get("spot_macro_window")
                                  or _alert_pattern.get("spot_macro_window") or 0),
         "atr": atr, "pattern_type": kind,
+        "observed_break_edge": str(item.get("side") or ""),
+        "break_edge": str(item.get("side") or ""),
+        "spot_watch_only": True,
         "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
             (item.get("pattern_commands") or [{}])[0])),
         "pattern_state_label": str(item.get("pattern_fa") or ""),
@@ -2574,6 +2635,7 @@ def build_spot_alert_candidate(item: dict):
         rr_tp1=0.0, rr_tp2=0.0, bias=("BEAR" if bearish else "BULL"),
         trigger_timeframe=tf, mandatory_gates={},
         created_at=str(item.get("detected_at") or ""), confirmed_at="",
+        market=dict(item.get("market") or {}),
         metadata=meta,
     )
 

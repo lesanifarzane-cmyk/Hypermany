@@ -222,10 +222,13 @@ def test_required_lifecycle_bypasses_optional_chart_cap(isolated_kv):
 
     day = spot_engine._spot_budget_day()
     isolated_kv.set_json("spot_quality_chart_budget", {
-        day: {"total": spot_engine.SPOT_NEW_CHART_DAILY_CAP,
-              "live": spot_engine.SPOT_NEW_CHART_DAILY_CAP, "macro": 0},
+        day: {"total": (spot_engine.SPOT_LIVE_CHART_DAILY_CAP
+                        + spot_engine.SPOT_MACRO_CHART_DAILY_CAP),
+              "live": spot_engine.SPOT_LIVE_CHART_DAILY_CAP,
+              "macro": spot_engine.SPOT_MACRO_CHART_DAILY_CAP},
     })
     assert not spot_engine.spot_chart_budget_available("MACRO")
+    assert not spot_engine.spot_chart_budget_available("LIVE")
     assert spot_engine.spot_chart_budget_available(
         "MACRO", required_lifecycle=True)
     assert spot_engine.spot_chart_budget_commit(

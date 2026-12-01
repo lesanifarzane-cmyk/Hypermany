@@ -120,7 +120,8 @@ def unify_trade_geometry(md: Dict[str, Any]) -> bool:
             md["render_patterns"] = [_clone(owned)]
             md["render_patterns_trade"] = [_clone(owned)]
         return False
-    if str(md.get("strategy_variant") or "").upper() != "VIVA_TLBREAK":
+    from analysis.setup_identity import uses_viva_state_machine
+    if not uses_viva_state_machine(md):
         if md.get("render_patterns") or md.get("render_zones"):
             md["render_geometry_source"] = "DETECTOR"
         return False

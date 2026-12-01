@@ -443,7 +443,11 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
                     print(f"TLBREAK engine stamp warning: {_e23x}")
             except Exception:
                 pass
-            candidate.metadata.update({"strategy_variant":"VIVA_TLBREAK","viva_state":"S0_WATCH","viva_pattern":"TWO_PIVOT_WATCH","viva_watch_line":line_price,"viva_touch_count":2,"viva_watch_points":[dict(watch.first),dict(watch.last)],"public_code":generate_viva_public_code("TLBREAK", style),
+            candidate.metadata.update({"strategy_variant":"TLBREAK_NATIVE",
+                                       "public_family": "Alborox-TLB",
+                                       "public_board": "Alborox-TLB",
+                                       "viva_state_machine_contract": "TLBREAK_EDGE_V1",
+                                       "viva_state":"S0_WATCH","viva_pattern":"TWO_PIVOT_WATCH","viva_watch_line":line_price,"viva_touch_count":2,"viva_watch_points":[dict(watch.first),dict(watch.last)],"public_code":generate_viva_public_code("TLBREAK", style),
                                        "confirm_tf": confirm_timeframe_for_pattern(structure_tf, style, trigger_tf),
                                        "touched": False})
             try:
@@ -589,7 +593,10 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
         except Exception:
             pass
         candidate.metadata.update({
-            "strategy_variant": "VIVA_TLBREAK",
+            "strategy_variant": "TLBREAK_NATIVE",
+            "public_family": "Alborox-TLB",
+            "public_board": "Alborox-TLB",
+            "viva_state_machine_contract": "TLBREAK_EDGE_V1",
             # r60.6: TLBREAK breaks carry the same direction contract — the
             # counter-trend touch-veto may never eat a validated break
             # («همه این ۳ ستاپها جهت شکست رو تایید بکنن»).
@@ -810,7 +817,12 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
                                 str(refine_tf), "rejection", direction,
                                 [dict(p) for p in _identity_pair], is_break=False)
         cand.metadata.update({
-            "strategy_variant": "VIVA_TLBREAK", "rejection_scalp": True,
+            "strategy_variant": ("PINVAL_NATIVE" if _ct1009
+                                 else "TLBREAK_NATIVE"),
+            "public_family": ("Pinval" if _ct1009 else "Alborox-TLB"),
+            "public_board": ("Pinval" if _ct1009 else "Alborox-TLB"),
+            "viva_state_machine_contract": "TLBREAK_REJECTION_V1",
+            "rejection_scalp": True,
             "tohom_required": True, "scalp": True,
             "viva_break_line": lvl, "viva_breakout_line": lvl,
             "tl_rejection_line": lvl, "atr": atr_t, "touched": True,
@@ -1059,7 +1071,11 @@ def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[Sign
             "tl_pattern": pattern,
             "pattern_type": pattern,
             "tl_pattern_fa": pattern_fa,
-            "strategy_variant": "VIVA_TLBREAK" if viva_mode else "LEGACY_TLBREAK",
+            "strategy_variant": ("TLBREAK_NATIVE"
+                                 if viva_mode else "LEGACY_TLBREAK"),
+            "public_family": "Alborox-TLB",
+            "public_board": "Alborox-TLB",
+            "viva_state_machine_contract": ("TLBREAK_EDGE_V1" if viva_mode else ""),
             "tl_fit_error_atr": float(fit.get("fit_error_atr", 0) or 0),
         })
         return candidate

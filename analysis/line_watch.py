@@ -83,6 +83,7 @@ def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
         "pattern": str(pattern or ""), "pattern_fa": fa, "rule_fa": rule,
         "distance_pct": dist, "vol_ratio": 0.0,
         "close": px, "edge": lvl,
+        "market": dict((entry or {}).get("market_facts") or {}),
         "pattern_commands": [shape] if shape else [],
         "spot_pattern_id": geometry_id,
         "spot_lane": ("MACRO" if str((entry or {}).get("spot_lane") or "").upper()
@@ -95,7 +96,8 @@ def _lw_touch_item(entry: dict, price: float, pattern: str, shape) -> dict:
 
 def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
            stage: str = "", market: str = "SPOT", pattern: str = "",
-           geometry_id: str = "", spot_lane: str = "LIVE") -> None:
+           geometry_id: str = "", spot_lane: str = "LIVE",
+           market_facts: Optional[Dict] = None) -> None:
     """Register/refresh one watched edge (reads+writes its own KV entry)."""
     if not symbol or not tf or not level or level <= 0:
         return
@@ -120,6 +122,7 @@ def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
             "stage": str(stage or ""), "ts": _t.time(),
             "pattern": str(pattern or prev.get("pattern") or ""),
             "spot_lane": lane,
+            "market_facts": dict(market_facts or prev.get("market_facts") or {}),
             "geometry_id": _gid73 or _old_gid73,
             # A replacement shape is a new state machine even when its edge is
             # numerically close to the previous one.  Keeping the old side or
@@ -307,6 +310,15 @@ def run_once(force: bool = False) -> int:
             # event's directional kind is BREAK_UP/BREAK_DOWN.
             if stage == "break_watch":
                 item["stage"] = "NEAR_BREAK"
+            # Full policy preflight precedes the durable chain claim and kline
+            # fetch. A universe/doctrine veto is not a Telegram failure and may
+            # not create a ten-minute pending token or a replay loop.
+            candidate = build_spot_alert_candidate(item)
+            from bot.messages_v7 import _publication_score_gate
+            if not _publication_score_gate(candidate, "spot_watch"):
+                _muted73 += 1
+                print(f"line watch {stage} policy blocked before claim")
+                continue
             claim = spot_chain_claim_stage(
                 item["symbol"], item["tf"], lane,
                 str(item.get("spot_pattern_id") or ""), stage)
@@ -320,6 +332,7 @@ def run_once(force: bool = False) -> int:
             from data.fetcher import get_market_bundle
             bundle = get_market_bundle(
                 item["symbol"], (str(item["tf"]).lower(),),
+                ticker=dict(item.get("market") or {}),
                 limits=spot_fetch_limits())
             frame = bundle.get(str(item["tf"]).lower())
             if frame is None or not len(frame):
@@ -343,7 +356,6 @@ def run_once(force: bool = False) -> int:
             item["_domino_stage"] = stage
             item["_domino_claim"] = claim
             item["chain_code"] = str(claim.get("code") or "")
-            candidate = build_spot_alert_candidate(item)
             candidate.signal_id = str(claim.get("code") or candidate.signal_id)
             candidate.metadata = dict(candidate.metadata or {})
             candidate.metadata.update({
@@ -352,10 +364,32 @@ def run_once(force: bool = False) -> int:
                 "spot_live_snapshot": True,
                 "spot_live_price": float(price),
             })
-            from bot.messages_v7 import _stage_chart, send_spot_alert
+            from bot.messages_v7 import (
+                _materialize_lifecycle_event_snapshot, _stage_chart,
+                send_spot_alert,
+            )
+            # One ticker observation owns the synthetic candle, black price
+            # tag, Tehran time tag and durable artifact receipt.  Merely
+            # overwriting a venue bucket's close leaves its old bucket time and
+            # recreates the lifecycle split-brain fixed for setup events.
+            atomic = _materialize_lifecycle_event_snapshot(
+                candidate, frame, {
+                    "event": str(item.get("stage") or stage).upper(),
+                    "event_at": str(item.get("detected_at") or ""),
+                    "live_price": float(price),
+                    "price_source": "SPOT_REALTIME_TICKER",
+                })
+            if atomic is None:
+                spot_chain_abort_stage(
+                    item["symbol"], item["tf"], lane,
+                    str(item.get("spot_pattern_id") or ""), stage,
+                    str(claim.get("token") or ""))
+                _muted73 += 1
+                print(f"line watch {stage} atomic snapshot failed")
+                continue
             artifact_stage = f"spot_{stage}"
             chart, file_id = _stage_chart(
-                candidate, artifact_stage, live, confirmed=False,
+                candidate, artifact_stage, atomic, confirmed=False,
                 live_snapshot=True)
             if not chart and not file_id:
                 spot_chain_abort_stage(

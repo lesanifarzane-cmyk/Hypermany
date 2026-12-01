@@ -15,6 +15,8 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
 from analysis.models import SignalCandidate, generate_viva_public_code
+from analysis.setup_identity import (canonicalize_candidate_identity,
+                                     identity_contract)
 from analysis.risk import build_money_management
 from analysis.trade_management import (build_ladder, advance_ladder, entry_touched,
                                        band_trailing, smart_exit_scan, reentry_setup)
@@ -670,6 +672,10 @@ def recent_geometry_duplicate(symbol: str, direction: str, entry, sl, tp1,
 
 
 def save_confirmed_signal(candidate: SignalCandidate) -> bool:
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        raise ValueError(f"Setup identity contract failed: {identity_reason}")
     # Canonical-market boundary: aliases of the three selected macro contracts
     # are never independent positions.  Discovery normally cannot see them, but
     # this second defense also blocks pre-deploy READY rows and direct/manual
@@ -979,6 +985,10 @@ def reserve_public_code(candidate: SignalCandidate) -> str:
     message is published. The signal id has a UNIQUE constraint too, making
     retries/restarts return its original code.
     """
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        raise ValueError(f"Setup identity contract failed: {identity_reason}")
     p = legacy_db._ph()
     signal_id = str(candidate.signal_id)
     with legacy_db.db_cursor() as cursor:
@@ -1665,7 +1675,9 @@ def monitor_confirmed_trades() -> List[Dict]:
                         "confirmation_sent": True, "pro_message_id": int(pro_message_id or 0), "public_code": public_code,
                         "entry": float(entry), "sl": float(ladder["current_sl"]), "original_sl": float(original_sl),
                         "leverage": int(leverage or 1), "margin": float(margin or 0), "live_price": float(candle["close"]),
-                        "event_at": str(candle["close_time"] if "close_time" in candle else candle["timestamp"]), "trigger_timeframe": str(trigger_timeframe or ""), "monitor_tf": str(timeframe), "targets": list(ladder["targets"]), "hit_index": int(ladder["hit_index"]), "last_tp_message_id": int(ladder.get("last_tp_message_id") or 0),
+                        "event_at": str(candle["close_time"] if "close_time" in candle else candle["timestamp"]),
+                        "price_source": "MONITOR_CLOSED_CANDLE",
+                        "trigger_timeframe": str(trigger_timeframe or ""), "monitor_tf": str(timeframe), "targets": list(ladder["targets"]), "hit_index": int(ladder["hit_index"]), "last_tp_message_id": int(ladder.get("last_tp_message_id") or 0),
                     })
                     notional = float(margin or 0) * int(leverage or 1)
                     risk_pct_move = abs(float(entry) - float(original_sl)) / float(entry) * 100
@@ -1726,6 +1738,7 @@ def monitor_confirmed_trades() -> List[Dict]:
                         "targets":list(ladder["targets"]),"hit_index":int(ladder["hit_index"]),
                         "event_at":str(latest_checked or confirmed_at),"trigger_timeframe":str(trigger_timeframe or ""),
                         "live_price":float(candle["close"]),
+                        "price_source": "MONITOR_CLOSED_CANDLE",
                         "trailing_used": bool(int(ladder.get("hit_index") or 0) > 0
                                               and abs(float(ladder.get("current_sl") or 0) - float(original_sl)) > 1e-9),
                         "close_reason": str(ladder.get("close_reason") or ""),
@@ -1844,6 +1857,7 @@ def monitor_confirmed_trades() -> List[Dict]:
                     "trigger_timeframe": str(trigger_timeframe or ""), "original_sl": float(original_sl),
                     "entry": float(entry), "leverage": int(leverage or 1), "margin": float(margin or 0),
                     "live_price": float(candle.close) if "candle" in locals() else float(entry),
+                    "price_source": "MONITOR_CLOSED_CANDLE",
                     # HOT-1 (Viva audit 09-15): `resolved_at` never existed — the
                     # NameError here committed the CLOSED row but killed the
                     # event, so the result message never reached any channel.

@@ -245,7 +245,7 @@ def test_all_protected_exit_cards_replace_first_stop_with_trailing_stop(monkeypa
         return 501, 502
 
     monkeypatch.setattr(messages, "_post_stage_chart_then_text", post)
-    monkeypatch.setattr(messages, "_stage_file_id", lambda _sid, _stage: "FILE-ID")
+    monkeypatch.setattr(messages, "_stage_file_id", lambda _sid, _stage, _event=None: "FILE-ID")
     monkeypatch.setattr(messages, "_stage_delivered", lambda *args, **kwargs: True)
     monkeypatch.setattr(messages, "_published_lifecycle_event", lambda _event: True)
     monkeypatch.setattr(messages, "_final_lifecycle_anchor", lambda _event: 400)

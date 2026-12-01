@@ -72,7 +72,8 @@ def _inferred_owner(subject: Any, md: Dict[str, Any]) -> tuple[str, str]:
         return "PINVAL_DETECTOR", policy
 
     if setup == "TLBREAK" and (
-            str(md.get("strategy_variant") or "").upper() == "VIVA_TLBREAK"
+            str(md.get("strategy_variant") or "").upper()
+            in {"VIVA_TLBREAK", "TLBREAK_NATIVE"}
             or md.get("tlbreak_owned") or md.get("viva_stop_anchor") is not None):
         if md.get("rejection_scalp"):
             policy = "TLBREAK_REJECTION_WICK"
