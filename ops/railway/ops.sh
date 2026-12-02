@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # R62-ARENA Railway ops — access | usage | backup | runtime-audit |
-# set-deep-cadence-15
+# set-deep-cadence-15 | stop-sandbox
 # Deploys are intentionally excluded; use the release-only guarded workflow.
-# The migrated destination has one exact production service named Setup 4 and
-# no GitHub provider, repository source, deployment trigger, or sandbox.
+# stop-sandbox removes only the deployment whose authenticated inventory maps
+# to the exact service name mon.setup-sandbox; production is identity-guarded.
 # Runs in GitHub Actions (.github/workflows/railway-ops.yml) or locally:
 #   export RAILWAY_TOKEN=<project token>   # never commit it
 #   bash ops/railway/ops.sh access
@@ -23,31 +23,31 @@ if [ "$ACTION" != "set-deep-cadence-15" ]; then
   railway --version
 fi
 
-services() {
-  python3 "$HERE/rw_api.py" access \
-    | sed -n 's/^- \(.*\)  id=.*/\1/p'
-}
+services() { python3 "$HERE/rw_api.py" access | sed -n 's/^- \([^ ]*\)  id=.*/\1/p'; }
 
 case "$ACTION" in
   access)
     python3 "$HERE/rw_api.py" access
     echo; echo "== variable NAMES per service (values never printed)"
-    while IFS= read -r s; do
-      [ -n "$s" ] || continue
+    for s in $(services); do
       echo "- $s:"
       railway variables --service "$s" --json 2>/dev/null \
         | python3 -c 'import json,sys; d=json.load(sys.stdin); print("   ", " · ".join(sorted(d)))' \
         || echo "    (cannot read variables of $s)"
-    done < <(services)
+    done
     ;;
   usage)
     python3 "$HERE/rw_api.py" usage
+    if [ -f "$HERE/cost_diag.py" ]; then
+      echo
+      python3 "$HERE/cost_diag.py"
+    fi
     ;;
   runtime-audit)
     # Read-only, allowlisted scanner controls only. Secret/chat/database values
     # are never selected and therefore can never reach the job log.
-    while IFS= read -r s; do
-      [ "$s" = "Setup 4" ] || continue
+    for s in $(services); do
+      [ "$s" = "mon.setup" ] || continue
       tmp="$(mktemp)"
       railway variables --service "$s" --json > "$tmp" 2>/dev/null
       python3 - "$tmp" <<'PY'
@@ -78,19 +78,57 @@ keys = [
  "OUTBOX_RETRY_BASE_SECONDS", "OUTBOX_RETRY_MAX_SECONDS",
  "OUTBOX_RETRY_MAX_ATTEMPTS"
 ]
-print("== SAFE RUNTIME CONTROL VALUES: Setup 4/production")
+print("== SAFE RUNTIME CONTROL VALUES: mon.setup/production")
 for k in keys:
     print(f"{k}={d[k] if k in d else '<unset -> code default>'}")
 PY
       rm -f "$tmp"
-    done < <(services)
+    done
     ;;
   set-deep-cadence-15)
     # Deliberately specific: not a generic variable editor. The Python guard
-    # resolves Setup 4/production, verifies the complete 84-key name set,
+    # resolves mon.setup/production, verifies the complete 84-key name set,
     # changes only the two cadence keys with skipDeploys=true, then proves that
     # unrelated values and the active deployment identity did not move.
     python3 "$HERE/set_deep_cadence.py"
+    ;;
+  stop-sandbox)
+    # Destructive but reversible: remove the active sandbox deployment while
+    # retaining the service/config for a later explicit redeploy.  Never accept
+    # a caller-supplied service name or ID at this boundary.
+    : "${RAILWAY_STOP_CONFIRM:?RAILWAY_STOP_CONFIRM is required}"
+    [ "$RAILWAY_STOP_CONFIRM" = "STOP-MON-SETUP-SANDBOX" ] || {
+      echo "refusing stop: confirmation must be STOP-MON-SETUP-SANDBOX"; exit 2;
+    }
+    # Resolve the SANDBOX environment explicitly.  The default inspector target
+    # is production; reusing that ID here previously made the command point at
+    # the wrong environment even though the service-name guard looked correct.
+    inventory="$(python3 "$HERE/rw_api.py" access sandbox)"
+    sandbox_id="$(sed -n 's/^- mon\.setup-sandbox  id=\([^ ]*\).*/\1/p' <<<"$inventory")"
+    production_id="$(sed -n 's/^- mon\.setup  id=\([^ ]*\).*/\1/p' <<<"$inventory")"
+    environment_id="$(sed -n 's/^environment_id=//p' <<<"$inventory" | head -1)"
+    environment_name="$(sed -n 's/^environment_name=//p' <<<"$inventory" | head -1)"
+    sandbox_deployment_id="$(sed -n '/^- mon\.setup-sandbox  id=/{n;s/.*deployment_id=//p;q;}' <<<"$inventory")"
+    [ "$(grep -c '^- mon\.setup-sandbox  id=' <<<"$inventory")" -eq 1 ] || {
+      echo "refusing stop: exact sandbox service did not resolve uniquely"; exit 3;
+    }
+    [ "$(grep -c '^- mon\.setup  id=' <<<"$inventory")" -eq 1 ] || {
+      echo "refusing stop: production identity did not resolve uniquely"; exit 3;
+    }
+    [ -n "$sandbox_id" ] && [ -n "$production_id" ] \
+      && [ -n "$environment_id" ] && [ "$environment_name" = "sandbox" ] \
+      && [ "$sandbox_id" != "$production_id" ] || {
+      echo "refusing stop: service/environment identity guard failed"; exit 3;
+    }
+    echo "validated target: mon.setup-sandbox id=$sandbox_id environment=$environment_name/$environment_id"
+    echo "protected production: mon.setup id=$production_id"
+    if [ -z "$sandbox_deployment_id" ] || [ "$sandbox_deployment_id" = "None" ]; then
+      echo "sandbox already has no deployment; nothing to stop"
+      exit 0
+    fi
+    echo "validated sandbox deployment: $sandbox_deployment_id"
+    railway down --service "$sandbox_id" --environment "$environment_id" --yes
+    echo "sandbox deployment removed; mon.setup production was not targeted"
     ;;
   backup)
     : "${BACKUP_PASSPHRASE:?BACKUP_PASSPHRASE secret is required for backup}"
@@ -99,8 +137,7 @@ PY
     WORK="$(mktemp -d)"; OUT="${BACKUP_OUT:-$PWD/backup-out}"; mkdir -p "$OUT"
     echo "== project snapshot"; python3 "$HERE/rw_api.py" access > "$WORK/project.txt" || true
     DBURL=""
-    while IFS= read -r s; do
-      [ -n "$s" ] || continue
+    for s in $(services); do
       railway variables --service "$s" --json > "$WORK/vars-$s.json" 2>/dev/null || continue
       # mask every value before anything else can echo it
       python3 - "$WORK/vars-$s.json" <<'PY' | while read -r v; do mask "$v"; done
@@ -114,7 +151,7 @@ PY
         if [ -n "$v" ] && [ -z "$DBURL" ] && ! grep -q "railway.internal" <<<"$v"; then DBURL="$v"; echo "db source: $s/$k"; fi
       done
       echo "vars saved (encrypted later): $s ($(python3 -c "import json;print(len(json.load(open('$WORK/vars-$s.json'))))" ) keys)"
-    done < <(services)
+    done
     if [ -n "$DBURL" ]; then
       mask "$DBURL"
       if ! command -v pg_dump >/dev/null || [ "$(pg_dump --version | grep -oE '[0-9]+' | head -1)" -lt 17 ]; then
