@@ -491,8 +491,32 @@ def _closed_stamp(bundle) -> tuple:
     return tuple(out)
 
 
+def _fastest_scan_tf_seconds() -> float:
+    """Seconds of the fastest timeframe this pass actually analyses.
+
+    Discovery hands the bundle 1d/4h/2h/1h/30m/15m/5m. A symbol whose entire
+    detection stack closed no new candle cannot yield a new candidate, however
+    often the clock fires — so the skip window is one bar of the fastest TF,
+    not a fixed 15 minutes.
+    """
+    try:
+        from data.fetcher import _TF_SECONDS as _TFS
+        return float(_TFS.get("5m", 300) or 300.0)
+    except Exception:
+        return 300.0
+
+
 def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
-    """True when this symbol has no new closed candle and no open chain."""
+    """True when this symbol has no new closed candle and no open chain.
+
+    Pure duplicate-work guard (owner 2026-12-02 «هرجا هدر رفتن و مصرف بیهوده
+    داریم جلوش رو بگیر»): if not one detection timeframe produced a new CLOSED
+    candle since the last analysis AND the last analysis already ran inside this
+    bar, re-running the same detectors over the same candles can only reproduce
+    the same answer. A symbol with an open chain, a symbol whose frames moved,
+    and every first-seen symbol are always analysed — so nothing can be missed,
+    only repeated work is dropped.
+    """
     try:
         stamp = _closed_stamp(bundle)
         prev = _LAST_CLOSED_STAMPS.get(symbol)
@@ -501,7 +525,9 @@ def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
             return False
         if symbol in open_symbols:
             return False
-        return (time.monotonic() - _LAST_FULL_SCAN_AT.get(symbol, 0.0)) < _UNCHANGED_RETRY_SECONDS
+        _bar = _fastest_scan_tf_seconds()
+        _window = min(float(_UNCHANGED_RETRY_SECONDS), max(120.0, _bar))
+        return (time.monotonic() - _LAST_FULL_SCAN_AT.get(symbol, 0.0)) < _window
     except Exception:
         return False
 
@@ -693,9 +719,29 @@ def run_discovery_scan() -> Dict[str, int]:
         f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC] "
         f"Discovery scan started for {len(symbols)} dynamic symbols"
     )
+    # Closed-bar moat: the first symbol syncs normally, the rest of the pass
+    # waits out a candle boundary that is only seconds away instead of buying a
+    # bar twice (see data.fetcher._pair_boundary_gate).
+    try:
+        from data.fetcher import set_tape_pass as _set_tape_pass
+        _set_tape_pass(("1d", "4h", "2h", "1h", "30m", "15m", "5m"))
+    except Exception:
+        pass
     for index, symbol in enumerate(symbols, start=1):
         if _SHUTDOWN:
             break
+        if index == 2:
+            # One boundary wait per pass, between symbols, on THIS thread only:
+            # the remaining ~98 symbols then read the candle that just closed
+            # instead of the one that is about to be replaced.
+            try:
+                from data.fetcher import wait_for_pass_boundary as _wait_boundary
+                _waited = _wait_boundary()
+                if _waited:
+                    print(f"  boundary wait {_waited:.0f}s — rest of the pass "
+                          f"reads the fresh candle once")
+            except Exception:
+                pass
         _candidate_in_funnel = None
         _candidate_terminal_before = 0
         try:
@@ -1453,6 +1499,7 @@ def run_discovery_scan() -> Dict[str, int]:
               f"growth={_c68.get('tape_growth_fetches',0)} "
               f"small_sync={_c68.get('tape_small_syncs',0)} "
               f"fresh_coalesced={_c68.get('tape_fresh_coalesced',0)} "
+              f"idle_skip={_c68.get('tape_idle_skips',0)} "
               f"evict={_c68.get('tape_evictions',0)} "
               f"candles_dl={_c68.get('candles_downloaded',0)} "
               f"resident={_m68.get('tapes',0)}/{_m68.get('tape_cap',0)} "
@@ -1475,6 +1522,11 @@ def run_discovery_scan() -> Dict[str, int]:
         print(f"  deep-cadence: good_finds={_good} interval_now={_deep_min15()}m")
     except Exception as _e15:
         print(f"deep-cadence mark skipped: {_e15}")
+    try:
+        from data.fetcher import set_tape_pass as _clear_tape_pass
+        _clear_tape_pass(())
+    except Exception:
+        pass
     return stats
 
 
@@ -2404,6 +2456,11 @@ def run_spot_scan() -> Dict[str, int]:
         print(f"spot flow order skipped: {_oc_exc}")
     symbols = list(symbols)[:limit]
     stats["symbols"] = len(symbols)
+    try:
+        from data.fetcher import set_tape_pass as _set_tape_pass_spot
+        _set_tape_pass_spot(("4h", "1d", "3d", "1w"))
+    except Exception:
+        pass
     if _flow_note:
         print(f"Spot lane order (context only, never a gate){_flow_note}")
     started = time.monotonic()
@@ -3076,6 +3133,26 @@ def run_spot_scan() -> Dict[str, int]:
           f"resident={_scache.get('tapes',0)}/{_scache.get('tape_cap',0)} "
           f"deep_mem_hit={_shist.get('memory_hits',0)} "
           f"deep_kv={_shist.get('kv_loads',0)}")
+    # A deep lane is the only place real spend happens; the 5-minute scheduler
+    # line reports the *loop*, so without this the operator sees 0/0 while the
+    # pass itself bought thousands of candles. Report the lane's own delta.
+    try:
+        from data.fetcher import cost_delta as _spot_cost_delta
+        _sd = _spot_cost_delta(_spot_market_cost_before)
+        try:
+            from data.fetcher import set_tape_pass as _clear_tape_pass_spot
+            _clear_tape_pass_spot(())
+        except Exception:
+            pass
+        print(f"📉 SPOT COST · kline calls={_sd.get('kline_calls', 0)} "
+              f"cache hits={_sd.get('kline_cache_hits', 0)} "
+              f"coalesced={_sd.get('tape_fresh_coalesced', 0)} "
+              f"idle_skip={_sd.get('tape_idle_skips', 0)} "
+              f"cold={_sd.get('tape_cold_fetches', 0)} "
+              f"small_sync={_sd.get('tape_small_syncs', 0)} "
+              f"candles={_sd.get('candles_downloaded', 0)}")
+    except Exception:
+        pass
     return stats
 
 
@@ -6345,7 +6422,8 @@ def main() -> None:
                 _cache = _mcs()
                 print(f"📉 COST · kline calls={_c['kline_calls']} "
                       f"(cache hits={_c['kline_cache_hits']} "
-                      f"fresh_coalesced={_c.get('tape_fresh_coalesced', 0)}) • "
+                      f"fresh_coalesced={_c.get('tape_fresh_coalesced', 0)} "
+                      f"idle_skip={_c.get('tape_idle_skips', 0)}) • "
                       f"last scan skipped_unchanged={_hb['stats'].get('skipped_unchanged', 0)}"
                       f"/{_hb['stats'].get('symbols', 0)}")
                 _qhold = _LATEST_CANDIDATE_MONITOR_STATS.get(

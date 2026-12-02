@@ -132,6 +132,8 @@ _COST = {
     "tape_growth_fetches": 0,
     "tape_small_syncs": 0,
     "tape_fresh_coalesced": 0,
+    "tape_idle_skips": 0,
+    "tape_boundary_waits": 0,
     "tape_evictions": 0,
     "route_cache_evictions": 0,
     "candles_downloaded": 0,
@@ -315,6 +317,24 @@ def _tape_touch(key: Tuple[str, str, str]) -> None:
                     _COST["tape_evictions"] += 1
 
 
+_TAPE_PASS_IVS: Tuple[str, ...] = ()
+
+
+def set_tape_pass(intervals=()) -> None:
+    """Declare the timeframe set of the pass that is about to run.
+
+    The first symbol synchronises normally; the rest of the pass then waits for
+    the shared candle boundary once (≤4 min) instead of buying a bar that is
+    about to be replaced. Cleared with ``set_tape_pass(())`` at pass end.
+    """
+    global _TAPE_PASS_IVS
+    try:
+        _TAPE_PASS_IVS = tuple(dict.fromkeys(
+            str(tf).lower() for tf in (intervals or ()) if str(tf).strip()))
+    except Exception:
+        _TAPE_PASS_IVS = ()
+
+
 def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
                 fresh: bool) -> Optional[pd.DataFrame]:
     """Single-flight one canonical tape transaction per symbol/timeframe."""
@@ -326,6 +346,49 @@ def _tape_serve(symbol: str, interval: str, limit: int, closed_only: bool,
     with lock:
         return _tape_serve_serialized(
             sym, iv, limit, closed_only, fresh, route=route)
+
+
+# ── Closed-bar moat (owner 2026-12-02: «هرجا هدر رفتن و مصرف بیهوده داریم
+# جلوش رو بگیر»). A closed-only caller cannot learn anything new until the next
+# candle of ITS timeframe closes. A pass that starts 40 seconds before the
+# boundary used to pay for every symbol mid-bar and then pay AGAIN for the same
+# symbols seconds later. Waiting out the last sliver of the bar converts that
+# double download into one — the pass geometry is identical, only the start is
+# nudged by at most _TAPE_BOUNDARY_WAIT_MAX seconds.
+_TAPE_BOUNDARY_WAIT_MIN = float(os.getenv("TAPE_BOUNDARY_WAIT_MIN", "100") or 100)
+_TAPE_BOUNDARY_WAIT_MAX = float(os.getenv("TAPE_BOUNDARY_WAIT_MAX", "240") or 240)
+
+
+def _seconds_to_boundary(interval: str) -> float:
+    """Seconds until the next close of ``interval`` (≤ the bar itself)."""
+    try:
+        sec = float(_TF_SECONDS.get(str(interval).lower(), 300)) or 300.0
+        return sec - (time.time() % sec)
+    except Exception:
+        return 0.0
+
+
+def wait_for_pass_boundary() -> float:
+    """Let the CURRENT deep pass wait out a candle boundary that is imminent.
+
+    Only the lane thread calls this (never the tape lock, never the realtime
+    monitor), and only between symbols, so a confirmation lane is never stalled.
+    Returns the seconds slept (0 when the boundary is not close enough).
+    """
+    try:
+        waits = [_seconds_to_boundary(iv) for iv in (_TAPE_PASS_IVS or ())]
+        waits = [w for w in waits if w > 0]
+        if not waits:
+            return 0.0
+        remaining = min(waits)
+        if not (_TAPE_BOUNDARY_WAIT_MIN < remaining <= _TAPE_BOUNDARY_WAIT_MAX):
+            return 0.0
+        time.sleep(remaining + 1.0)
+        with _TAPE_LOCK:
+            _COST["tape_boundary_waits"] += 1
+        return remaining + 1.0
+    except Exception:
+        return 0.0
 
 
 def _tape_serve_serialized(symbol: str, interval: str, limit: int,
