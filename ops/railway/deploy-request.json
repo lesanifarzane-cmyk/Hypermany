@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6bc25e24f338af7f696c682753b21629980a2c49",
-  "nonce": 13,
-  "note": "Spot band law enforced on the DRAWN span (both rails across one conformed span, 10-15% of the panel at the narrow end, <=38%+2% at the wide end), renderer refuses a non-conforming band, one geometry per symbol/lane/timeframe restores the 4h short-term charts, identical rejections logged once instead of 37 times. Header alignment from fc655a4 included. No confirmation-cadence change."
+  "base_sha": "6b1c52b459644cd25c2f34cc09dd6434f30ac43f",
+  "nonce": 14,
+  "note": "Step 2 of the 2026-12-03 spot work: macro reference contract. Two-rail charts must now bound the price (>=85% of closes inside, excursion <=5% of the panel, measured on the rendered crop) and the macro lane must be >=90% inside; the band-conform search now judges the panel the chart actually draws and may follow the rails to their convergence, bounded to 30% of the fitted span. No confirmation-cadence change."
 }
