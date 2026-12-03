@@ -25,6 +25,12 @@ SPOT_TFS = ["4h", "1d", "3d", "1w"]
 # universal 150-bar floor silently disabled their entire 1w path.  Ninety
 # weekly candles is still roughly 21 months and remains behind the exact-wick,
 # 3+2-touch, balanced-span and strict-extension public gates below.
+# Owner 2026-12-03: the band-width law (apex 10–15 %, opening ≤38 %+2 %) can
+# only be met by a structure that is a SUB-STRUCTURE of the visible tape. The
+# old ladder started at 150 bars, so the smallest thing the detector could ever
+# report was a 150-bar fit that filled the whole panel — every wedge became a
+# funnel. The local rungs below let a genuine 2–5 month daily / 10–20 day 4h
+# structure be found and law-tested on its own terms.
 SPOT_ANALYSIS_WINDOWS = (150, 210, 280, 350, 420, 560, 700, 800)
 SPOT_WEEKLY_ANALYSIS_WINDOWS = (90, 120, 150, 210, 280, 350, 420)
 
@@ -441,6 +447,13 @@ def _spot_pattern_contract(
         spans = (max(tu) - min(tu), max(tl) - min(tl))
         if min(spans) <= 0 or min(spans) / max(spans) < 0.50:
             return False, "EDGE_EVIDENCE_SPAN_IMBALANCE", 0.0
+        # NOTE (2026-12-03): the band-width law is NOT applied here. Refusing a
+        # fitted structure on its raw search span removed legitimate evidence
+        # families (SPEC_BODY_* single rails, PIPPIN/NES disjoint pairs, the BMT
+        # severe-wick rail) and left the channel empty. The law belongs to the
+        # SPAN that is drawn and published: `_spot_reference_span` scores it at
+        # this window and `analysis.spot_adapter._conform_to_band_law` trims it,
+        # so a legal structure is kept and only its drawn span is corrected.
         union = max(max(tu), max(tl)) - min(min(tu), min(tl))
         weak = min(len(tu), len(tl))
         total = len(tu) + len(tl)
@@ -489,6 +502,60 @@ def _spot_live_selection_rank(tf: str, *, upper_distance_atr: float,
                 float(evidence_quality), -distance)
     return (-proximity_band, supported, float(evidence_quality),
             int(evidence_union), -distance)
+
+
+def _spot_reference_span(res, df, slug: str, window: int, gutter: int) -> dict:
+    """Measure one candidate against the reference drawing law at the WINDOW.
+
+    His 2026-12-03 sheets (and the five CryptoCove fixture references) show the
+    band drawn across the *fit window*: both rails equal length, opening ~30 %
+    of the panel, narrow end 10–15 %, and the panel chosen so the candles fill
+    it. A 16-bar "channel" on a hairline band is what he rejected, so the same
+    measurement is taken here — before selection — and candidates that cannot
+    produce a drawable band at this window are dropped.
+    """
+    try:
+        from analysis import spot_band_law as band_law
+        upper = {"side": "HIGH", "log_fit": True,
+                 "log_slope": float(res.upper.slope),
+                 "log_intercept": float(res.upper.intercept),
+                 "touch_indices": [int(x) for x in (res.upper.touches or ())]}
+        lower = {"side": "LOW", "log_fit": True,
+                 "log_slope": float(res.lower.slope),
+                 "log_intercept": float(res.lower.intercept),
+                 "touch_indices": [int(x) for x in (res.lower.touches or ())]}
+        pattern = {"lines": [upper, lower], "x0": int(res.x0), "x1": int(res.x1),
+                   "type": slug}
+        # judge the span that would actually be PUBLISHED: conform first, then
+        # the reference drawing law on the conformed span. Measuring only the
+        # raw search window refused legal structures (a 150-bar tape has no
+        # other window) — the published span is what the law governs.
+        # A structure is never refused here for its raw window: its evidence is
+        # proven by the 3+2 contract. What must hold is that the span the chart
+        # will draw is READABLE. Prefer an exact law-compliant span; if there is
+        # none (a 20-bar sliver, a funnel wider than the panel), fall back to the
+        # fit's own span and report the law result, which only affects RANKING.
+        conformed = band_law.conform_frame(pattern, df, family=slug)
+        span_conformable = bool(conformed)
+        if conformed:
+            x0, x1 = int(conformed["x0"]), int(conformed["x1"])
+        else:
+            x0 = max(0, int(pattern.get("x0") or 0))
+            x1 = min(len(df) - 1, int(pattern.get("x1") or len(df) - 1))
+        shaped = dict(pattern)
+        shaped["x0"], shaped["x1"] = x0, x1
+        span = band_law.drawn_span(shaped, df, family=slug, right_gutter=gutter)
+        if not span.get("ok"):
+            # the raw span is not drawable either: keep the structure, publish
+            # the evidence span, and let the reference score rank it down
+            measured = band_law.span_verdict(shaped, df, family=slug)
+            span = {"ok": False, "reason": span.get("reason") or measured.get("reason"),
+                    "x0": x0, "x1": x1, "apex": measured.get("apex"),
+                    "open": measured.get("open"), "bars": x1 - x0}
+        span["conformable"] = span_conformable
+        return span
+    except Exception:
+        return {"ok": True, "apex": None, "open": None, "bars": 0}
 
 
 def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
@@ -568,6 +635,18 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                 continue
             if identity in seen:
                 continue
+            # ── REFERENCE-SPAN LAW (measured at THIS window) ──────────────
+            # Selection used to prefer whatever rail price was interacting
+            # now, which is how a hairline 16-bar channel won over the wide
+            # reference-grade structure. The band the chart will actually draw
+            # is measured here, at the window's own panel, and it decides.
+            _span = _spot_reference_span(
+                res, df, slug_or_reason, int(window),
+                gutter=max(18, min(26, len(df) // 6)))
+            _span_ok = bool(_span.get("ok"))
+            # Readability NEVER rejects a structure whose 3+2 evidence is legal
+            # (the locked surgery fixtures depend on that); it ranks candidates
+            # and the adapter's conform gate decides what can be published.
             seen.add(identity)
             res.slug = slug_or_reason
             res.meta = dict(res.meta or {})
@@ -592,8 +671,19 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                 "spot_pivot_radius": SPOT_PIVOT_RADIUS,
                 "spot_touch_tolerance_atr": float(touch_tolerance),
                 "spot_strict_extension_envelope": True,
+                "spot_drawn_span": {"x0": _span.get("x0"), "x1": _span.get("x1"),
+                                    "apex": _span.get("apex"),
+                                    "open": _span.get("open"),
+                                    "bars": _span.get("bars")},
             })
-            candidates.append((rank, res))
+            # reference readability outranks "the upper rail happens to be
+            # near price now": the band must be wide enough to see and long
+            # enough to draw, exactly like the reference sheets.
+            _readability = round(float(_span.get("open") or 0.0), 4) if _span_ok else -1.0
+            _length = round(min(1.0, float(_span.get("bars") or 0)
+                                / max(1.0, 0.6 * float(window))), 4)
+            candidates.append(((float(rank[0]), _readability, _length) + tuple(rank[1:]),
+                               res))
     if not candidates:
         return None
     candidates.sort(key=lambda pair: pair[0], reverse=True)

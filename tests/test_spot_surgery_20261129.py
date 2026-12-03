@@ -125,8 +125,19 @@ def test_live_selection_and_macro_selection_have_independent_owners():
     }
     chosen = spot_engine.select_best_spot_timeframe([
         live_weak, live_strong, macro_1d_weak, macro_1d_strong, macro_3d])
+    # 2026-12-03 owner order («چارت‌های کوتاه مدت کجا رفتند؟»): the short 4h lane
+    # is its own product, so a symbol may publish one geometry per TIMEFRAME on
+    # the live lane instead of one geometry for the whole lane. The two 1d
+    # geometries (live and macro) still compete and the stronger macro wins, and
+    # the 4h live geometry is no longer silently replaced by the 1d one.
+    # live 4h survives, the daily live seat goes to the stronger daily geometry
+    # (live_strong and macro_1d_strong share only their tf, not their lane, so
+    # both daily rows are present) and the 3d macro keeps its own seat
     assert set(map(id, chosen)) == {
-        id(live_strong), id(macro_1d_strong), id(macro_3d)}
+        id(live_weak), id(live_strong), id(macro_1d_strong), id(macro_3d)}
+    # one seat per (symbol, lane, timeframe): the daily live and daily macro
+    # geometries stay independent, and no lane can win twice on one timeframe
+    assert len({(it["tf"], bool(it.get("spot_macro"))) for it in chosen}) == 4
 
 
 def test_macro_discovery_uses_long_windows_and_returns_one_distinct_inside_shape(

@@ -57,6 +57,10 @@ SPOT_PRICE_PANEL_BOTTOM = 0.084
 # Owner 2026-12-02: «کیفیت لوگو باید درست بشه و بالا بره» — the whole credit
 # block (mark + brand line) moves ~2 cm in from the right edge and the mark is
 # drawn bigger and sharper: 2 cm on the 40 cm canvas is 0.05 of the width.
+# one trace line per (symbol, tf, reason) per process: the 2026-12-02 log showed
+# the SAME rejection printed 37 times, which is pure log/CPU churn.
+_BAND_LAW_TRACED: set = set()
+
 SPOT_HEADER_RIGHT = 0.926
 SPOT_HEADER_AXIS_GAP_CM = 0.0  # retained as a compatibility name; no forced gap
 SPOT_HEADER_LOGO_WIDTH = 0.042
@@ -722,6 +726,58 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         context_fraction=_spot_context_fraction(tf))
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
+    # ── BAND-WIDTH LAW, measured on the panel the chart actually draws ──────
+    # Owner 2026-12-03: the published band must be 10–15 % of the panel at the
+    # apex and at most 38 % (+2 %) at the opening. The detector conforms the
+    # span to that law; this second, independent measurement is made against
+    # the VISIBLE window (candles, not the whole tape), so a structure that only
+    # obeyed the law on data the chart never shows cannot be published.
+    _band = None
+    try:
+        from analysis import spot_band_law as _band_law
+        _vis_panel = 0.0
+        try:
+            _vis_panel = math.log(float(frame["high"].max()) / float(frame["low"].min()))
+        except Exception:
+            _vis_panel = 0.0
+        _band = _band_law.measure(primary_pat or {}, df_clean, panel=_vis_panel)
+    except Exception:
+        # measuring must never break the render path; an unmeasurable band is
+        # treated as "not applicable", never as an implicit pass of the law
+        _band = None
+    try:
+        # Only a command that carries the eleven-family contract stamp can be
+        # PUBLISHED (validate_spot_public_geometry requires it), so the band law
+        # is enforced on exactly that population. Legacy/unstamped commands are
+        # regression harnesses and keep their previous render path.
+        if _strict_public and _band and _band.get("applicable", True) \
+                and not _band.get("ok", True):
+            _reason = str(_band.get("reason") or "BAND_LAW")
+            _key = (str(getattr(candidate, "symbol", "") or "").upper(),
+                    str(tf or ""), _reason)
+            if _key not in _BAND_LAW_TRACED:
+                _BAND_LAW_TRACED.add(_key)
+                if len(_BAND_LAW_TRACED) > 512:
+                    _BAND_LAW_TRACED.clear()
+                try:
+                    from analysis.decision_trace import trace_gate as _trace_band
+                    _trace_band(
+                        "spot_render_band_law", decision="REJECT",
+                        reason_code=_reason, setup_code="SPOT",
+                        symbol=str(getattr(candidate, "symbol", "") or ""),
+                        trigger_tf=str(tf or ""),
+                        input_values={"apex": _band.get("apex"),
+                                      "open": _band.get("open"),
+                                      "panel_log": _band.get("panel_log")})
+                except Exception:
+                    pass
+                print(f"VIVA_TRACE spot_render_band_law: {_reason} "
+                      f"{str(getattr(candidate, 'symbol', '') or '')}")
+            # no figure exists yet at this point; nothing to close, and a
+            # NameError here must never silently re-enable the render
+            return b""
+    except Exception:
+        pass
     if n < 20:
         frame = df_clean.tail(min(n_total, 60)).copy().reset_index(drop=True)
         n = len(frame)
@@ -789,6 +845,21 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     # drawn re-expressed in frame coords — the renderer never refits what
     # the engine validated. Legacy lines without fit keys remain absent.
     future = _spot_future_bars(n)
+    # ── ONE DRAWN SPAN FOR BOTH RAILS ──────────────────────────────────────
+    # His 2026-12-03 sheets: both rails cover the same section and stop while
+    # the band is still readable. Drawing each rail from its own first pivot to
+    # the panel edge is what produced the fan-through-the-target-box geometry.
+    _band_span = None
+    if primary_pat and len(list(primary_pat.get("lines") or [])) >= 2:
+        try:
+            from analysis import spot_band_law as _bl
+            _span_verdict = _bl.drawn_span(
+                primary_pat, df_clean, family=str(pat_type_str or ""),
+                right_gutter=int(future))
+            if _span_verdict.get("ok"):
+                _band_span = _span_verdict
+        except Exception:
+            _band_span = None
     drawn_lines = []
     _rectangle_pattern = "RECTANGLE" in str(pat_type_str or "").upper()
     if primary_pat and 'lines' in primary_pat:
@@ -815,7 +886,19 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             if slope_l is None or x_start is None:
                 continue
             # Shared setup/spot law: solid through LIVE+6, then optional dash.
+            # The shared contract is a MAXIMUM: a two-rail pattern is drawn
+            # inside the span the law allows, so the projection never runs into
+            # the measured-move box or out to the panel edge.
             _terminal = float(n + future - 4)
+            if _band_span is not None:
+                # the span is measured on the TAPE; the drawn coordinates are
+                # frame-relative (frame starts at start_idx)
+                _sx0 = float(_band_span["x0"]) - float(start_idx)
+                _sx1 = float(_band_span["x1"]) - float(start_idx)
+                _terminal = min(_terminal, _sx1)
+                x_start = max(float(x_start), _sx0)
+                if _terminal - x_start < 2.0:
+                    continue
             _solid_end = projection_solid_end(float(n - 1), _terminal)
             xs_solid = np.linspace(x_start, _solid_end, 120)
             ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)

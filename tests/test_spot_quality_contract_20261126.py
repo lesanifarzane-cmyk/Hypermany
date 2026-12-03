@@ -243,7 +243,11 @@ def test_best_timeframe_selection_uses_geometry_quality_not_target_path():
         "symbol": "BTCUSDT", "tf": "1d", "path_pct": 5.0,
         "pattern_commands": [_pattern((5, 20, 35, 50, 75), (10, 30, 55, 70))],
     }
-    assert choose([weak_long_path, strong_short_path]) == [strong_short_path]
+    # geometry quality still decides WHICH geometry wins per timeframe, but the
+    # 4h and 1d lanes are separate products (2026-12-03): the short-timeframe
+    # chart is no longer replaced by the daily one.
+    chosen = choose([weak_long_path, strong_short_path])
+    assert set(row["tf"] for row in chosen) == {"4h", "1d"}
 
 
 def test_same_symbol_owner_is_cross_timeframe_and_cross_window():

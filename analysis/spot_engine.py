@@ -347,8 +347,15 @@ def select_best_spot_timeframe(items: List) -> List:
             is_macro = bool(metadata.get("spot_macro"))
         if not symbol:
             continue
+        # ── ONE SHOT PER SYMBOL AND TIMEFRAME (owner 2026-12-03) ─────────────
+        # The LIVE lane used to be ONE bucket per symbol, so a 4h result and a
+        # 1d result competed and only one survived — collapsing the four
+        # timeframes into a single chart and hiding the short-term ones. The
+        # short 4h lane is a separate product from the daily swing, so each
+        # (symbol, lane, timeframe) now owns its own seat. A lane still wins at
+        # most one geometry per timeframe (evidence, not target distance).
         owner = (f"{symbol}|MACRO|{tf}" if is_macro
-                 else f"{symbol}|LIVE")
+                 else f"{symbol}|LIVE|{tf}")
         quality = spot_geometry_quality(item)
         rank = int(STAGE_RANK.get(stage.upper(), 0)) if "STAGE_RANK" in globals() else 0
         current = best.get(owner)

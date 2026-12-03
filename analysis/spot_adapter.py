@@ -502,6 +502,61 @@ def _line_command(line, frame, side: str, x1: int, *,
         return None
 
 
+def _conform_to_band_law(analysis: dict, command: dict, frame) -> Optional[dict]:
+    """Trim the published span until the drawn band obeys the width law.
+
+    Owner 2026-12-03 («چطور این مزخرفات رو می‌فرسته؟»): the fitter's window
+    fills the panel, so the band it describes could be a 0.1-ATR sliver or a
+    55 %-of-panel funnel. The equations are kept exactly; only the SPAN that is
+    drawn, measured and published is reduced to the widest section that still
+    satisfies apex 10–15 % / opening ≤38 %+2 %. Pivots outside the kept span
+    stop counting as touches, so the 3+2 evidence law is re-proven on the same
+    span the chart shows.
+    """
+    try:
+        from analysis import spot_band_law as _bl
+        family = str(command.get("law_slug") or command.get("type") or "")
+        shaped = {"lines": [
+            {"side": str(line.get("side") or "").upper(),
+             "log_fit": line.get("log_fit"), "log_slope": line.get("log_slope"),
+             "log_intercept": line.get("log_intercept"),
+             "slope": line.get("slope"), "intercept": line.get("intercept"),
+             "x1": line.get("x1"),
+             "touch_indices": list(line.get("touch_indices") or ())}
+            for line in (command.get("lines") or [])],
+            "x0": int(command.get("x0") or 0), "x1": int(command.get("x1") or 0),
+            "type": command.get("type")}
+        _gutter = max(int(round(len(frame) * 0.14)), 12)
+        try:
+            from analysis.spot_pattern_engine import _spot_future_bars
+            _gutter = int(_spot_future_bars(len(frame)))
+        except Exception:
+            pass
+        conformed = _bl.conform_frame(shaped, frame, family=family,
+                                      gutter=_gutter)
+        if not conformed:
+            return None
+        keep = conformed["measure"]
+        touches = keep.get("touches") or [[], []]
+        if min(len(touch_side) for touch_side in touches) < 2 \
+                or max(len(touch_side) for touch_side in touches) < 3:
+            return None
+        # draw + report the trimmed span, keep every equation untouched
+        for line, kept in zip(command["lines"], touches):
+            line["x1"] = int(conformed["x1"])
+            line["touch_indices"] = sorted(int(i) for i in kept)
+            line["touch_count"] = len(line["touch_indices"])
+        command["x0"] = int(conformed["x0"])
+        command["x1"] = int(conformed["x1"])
+        command["touches"] = int(sum(len(t) for t in touches))
+        command["spot_band_law"] = {
+            "apex": keep.get("apex"), "open": keep.get("open"),
+            "panel_log": keep.get("panel_log"), "bars": keep.get("bars")}
+        return command
+    except Exception:
+        return None
+
+
 def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     """Convert one dedicated eleven-family result into one frozen command."""
     if not isinstance(analysis, dict) or frame is None or len(frame) < 2:
@@ -573,7 +628,27 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     if not verdict.allowed:
         return None
     command["spot_geometry_contract"] = "ELEVEN_3_PLUS_2_WICK_V1"
-    return command
+    # ── THE DRAWN BAND MUST OBEY THE LAW ─────────────────────────────────────
+    # Owner 2026-12-03: a two-rail pattern is published only on the span where
+    # the band is 10–15 % of the panel at the narrow end and ≤38 % (+2 %) at the
+    # wide end. If no such span carries 2+ contacts on BOTH rails, this is not a
+    # reference-grade pattern — the caller falls through to a single real
+    # trendline instead of publishing a funnel or a hairline.
+    conformed = _conform_to_band_law(analysis, command, frame)
+    if conformed is None:
+        try:
+            from analysis.decision_trace import trace_gate
+            trace_gate("spot_band_conform", decision="REJECT",
+                       reason_code="BAND_NOT_CONFORMABLE", setup_code="SPOT",
+                       symbol=str(analysis.get("symbol") or ""),
+                       trigger_tf=str(analysis.get("tf") or ""),
+                       input_values={"type": str(command.get("type") or ""),
+                                     "x0": command.get("x0"),
+                                     "x1": command.get("x1")})
+        except Exception:
+            pass
+        return None
+    return conformed
 
 
 def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
