@@ -1164,7 +1164,9 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         pass
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
-    _brand_y = 0.968
+    # Align the text centre with the approved mark's left tip.  The tip sits at
+    # the vertical midpoint of its axes, so this is exactly Y + H / 2.
+    _brand_y = SPOT_HEADER_LOGO_Y + SPOT_HEADER_LOGO_HEIGHT / 2.0
     _logo_left, _brand_right = _spot_header_credit_positions(fig.get_figwidth())
     if os.path.isfile(logo_path):
         try:
