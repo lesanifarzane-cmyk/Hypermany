@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "00901f2c0cecb3dbb7b9fdcaab55cef10d707d8c",
-  "nonce": 12,
-  "note": "Runtime cost pass: duplicate-work guard now actually fires (per-bar window), closed-bar moat for deep passes, per-lane cost deltas so spend is visible. No detection, geometry or confirmation cadence changed."
+  "base_sha": "fc655a4f89b7ad8236381c13068e8000ed85e774",
+  "nonce": 13,
+  "note": "Owner-approved Spot header alignment only: brand centre now matches the approved @4x logo's left tip. Full suite 2153 passed, 5 skipped; no geometry, lifecycle, cadence, or cost path changed."
 }
