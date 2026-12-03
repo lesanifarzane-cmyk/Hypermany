@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6b1c52b459644cd25c2f34cc09dd6434f30ac43f",
-  "nonce": 14,
-  "note": "Step 2 of the 2026-12-03 spot work: macro reference contract. Two-rail charts must now bound the price (>=85% of closes inside, excursion <=5% of the panel, measured on the rendered crop) and the macro lane must be >=90% inside; the band-conform search now judges the panel the chart actually draws and may follow the rails to their convergence, bounded to 30% of the fitted span. No confirmation-cadence change."
+  "base_sha": "20b85ba463ca4455e91596407d59da0ef8dc50ac",
+  "nonce": 15,
+  "note": "Header-only fix requested by the owner: brand line placed exactly on the logo left tip (tip measured from the asset), and the header mark de-muddied (transparent pixels de-veiled + one-step Lanczos with a tight unsharp mask). No geometry, detector or layout change."
 }
