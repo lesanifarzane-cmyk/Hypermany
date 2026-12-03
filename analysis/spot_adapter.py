@@ -527,13 +527,25 @@ def _conform_to_band_law(analysis: dict, command: dict, frame) -> Optional[dict]
             "x0": int(command.get("x0") or 0), "x1": int(command.get("x1") or 0),
             "type": command.get("type")}
         _gutter = max(int(round(len(frame) * 0.14)), 12)
+        _panel = 0.0
         try:
-            from analysis.spot_pattern_engine import _spot_future_bars
+            from analysis.spot_pattern_engine import (
+                _spot_future_bars, _spot_render_start,
+                _spot_minimum_visible_bars, _spot_context_fraction)
             _gutter = int(_spot_future_bars(len(frame)))
+            # the height the RENDERER will show for this structure: the same
+            # crop function, so the law is judged on the panel the chart draws
+            _tf = str(command.get("pattern_tf") or "")
+            _start = _spot_render_start(
+                frame, shaped,
+                minimum_bars=_spot_minimum_visible_bars(_tf),
+                context_fraction=_spot_context_fraction(_tf))
+            _seg = frame.iloc[_start:]
+            _panel = math.log(float(_seg["high"].max()) / float(_seg["low"].min()))
         except Exception:
-            pass
+            _panel = 0.0
         conformed = _bl.conform_frame(shaped, frame, family=family,
-                                      gutter=_gutter)
+                                      gutter=_gutter, panel=_panel)
         if not conformed:
             return None
         keep = conformed["measure"]
@@ -635,6 +647,45 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     # reference-grade pattern — the caller falls through to a single real
     # trendline instead of publishing a funnel or a hairline.
     conformed = _conform_to_band_law(analysis, command, frame)
+    if conformed is not None and len(conformed.get("lines") or []) >= 2:
+        # ── CONTAINMENT IS PART OF PUBLICATION, NOT ONLY OF MACRO ────────────
+        # Two lines that do not bound the price are exactly the complaint
+        # («اینها کوچک‌ترین ارتباطی به رفرنس‌ها دارند؟»). Measured on the panel
+        # the chart draws: >= 85 % of closes inside the band and no excursion
+        # deeper than 5 % of the panel, or the two-rail chart is not published
+        # and the caller falls back to one real trendline.
+        from analysis import spot_band_law as _bl2
+        _panel_hold = 0.0
+        try:
+            from analysis.spot_pattern_engine import (
+                _spot_render_start, _spot_minimum_visible_bars,
+                _spot_context_fraction)
+            _tf_hold = str(command.get("pattern_tf") or "")
+            _start_hold = _spot_render_start(
+                frame, conformed,
+                minimum_bars=_spot_minimum_visible_bars(_tf_hold),
+                context_fraction=_spot_context_fraction(_tf_hold))
+            _panel_hold = _bl2.panel_for(conformed, frame, start_idx=_start_hold)
+        except Exception:
+            _panel_hold = 0.0
+        _hold2 = _bl2.containment(conformed, frame, panel=_panel_hold)
+        if _hold2.get("inside_ratio") is not None and not _hold2.get("ok"):
+            try:
+                from analysis.decision_trace import trace_gate as _tg2
+                _tg2("spot_band_containment", decision="REJECT",
+                     reason_code=str(_hold2.get("reason") or "BAND_CONTAINMENT"),
+                     setup_code="SPOT",
+                     symbol=str(analysis.get("symbol") or ""),
+                     trigger_tf=str(analysis.get("tf") or ""),
+                     input_values={"type": str(command.get("type") or ""),
+                                   "inside": _hold2.get("inside_ratio"),
+                                   "excursion": _hold2.get("max_excursion")})
+            except Exception:
+                pass
+            return None
+        conformed["spot_band_containment"] = {
+            "inside_ratio": _hold2.get("inside_ratio"),
+            "max_excursion": _hold2.get("max_excursion")}
     if conformed is None:
         try:
             from analysis.decision_trace import trace_gate
@@ -780,14 +831,40 @@ def detect_spot_macro_patterns(frame, tf: str, *, exclude=()) -> list:
             span = (max(touches) - min(touches)) if len(touches) >= 2 else 0
             if span < max(60, int(window * 0.20)):
                 continue
+            # ── MACRO REFERENCE CONTRACT (owner 2026-12-03) ──────────────────
+            # A macro structure has to be the WHOLE structure: the band must
+            # bound price across the drawn span, and that span must be long
+            # enough to belong to the macro library rather than to a local
+            # swing. Measured on the references (CryptoCove 1W/1D): >= 93 %
+            # of closes inside the band, excursions <= 5 % of the panel.
+            from analysis import spot_band_law as _bl
+            if len(command.get("lines") or []) >= 2:
+                _band = command.get("spot_band_law") or {}
+                _hold = _bl.containment(command, frame)
+                # fail-open ONLY when the band cannot be measured at all (a
+                # legacy/synthetic command with no equations). A measured band
+                # that does not contain price is refused.
+                if _hold.get("inside_ratio") is not None:
+                    if not _hold.get("ok"):
+                        continue
+                    if float(_hold.get("inside_ratio") or 0.0) < 0.90:
+                        continue
+                command["spot_macro_containment"] = {
+                    "inside_ratio": _hold.get("inside_ratio"),
+                    "max_excursion": _hold.get("max_excursion")}
+                rank = (float(_hold.get("inside_ratio") or 0.0),
+                        float(_band.get("bars") or 0) / max(1.0, float(window)),
+                        int(window))
+            else:
+                # a single rail carries no band: rank it strictly below every
+                # real macro structure, but keep it as the honest fallback
+                rank = (0.0, 0.0, int(window))
             command.update({
                 "spot_macro": True,
                 "spot_lane": "MACRO",
                 "spot_macro_window": int(window),
                 "spot_macro_evidence_span": int(span),
             })
-            rank = (span, int(window),
-                    float(command.get("spot_geometry_quality") or 0.0))
             candidates.append((rank, command))
         except Exception as exc:
             print(f"Spot macro detector skipped {lane.upper()}-{window}: {exc}")

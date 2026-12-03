@@ -183,3 +183,84 @@ def test_identical_rejection_is_logged_once_not_thirty_seven_times(capsys):
              if "spot_band_conform" in ln]
     assert 1 <= len(lines) <= 3          # first line + at most the 25th repeat
     assert "repeats" in lines[-1]
+
+
+# ── MACRO REFERENCE CONTRACT (step 2, same owner law) ───────────────────────
+
+def test_containment_flags_two_lines_that_do_not_bound_the_price():
+    """A thin band pinned at the top of the panel leaves price far below it."""
+    frame = _frame(200)
+    x0, x1 = 40, 180
+    hi = float(frame["high"].max())
+    upper = _line("HIGH", hi * 0.98, hi * 0.98, x0, x1, touches=(x0, x1))
+    lower = _line("LOW", hi * 0.86, hi * 0.86, x0, x1, touches=(x0, x1))
+    pattern = {"type": "CHANNEL_ASCENDING", "lines": [upper, lower],
+               "x0": x0, "x1": x1}
+    verdict = band_law.containment(pattern, frame)
+    assert verdict["inside_ratio"] is not None
+    assert verdict["ok"] is False
+    assert verdict["reason"].startswith("BAND_")
+
+
+def test_containment_accepts_a_band_price_lives_inside():
+    frame = _frame(200)
+    x0, x1 = 40, 180
+    lo = float(frame["low"].min())
+    hi = float(frame["high"].max())
+    upper = _line("HIGH", hi * 1.01, hi * 1.01, x0, x1, touches=(x0, x1))
+    lower = _line("LOW", lo * 0.99, lo * 0.99, x0, x1, touches=(x0, x1))
+    pattern = {"type": "CHANNEL_ASCENDING", "lines": [upper, lower],
+               "x0": x0, "x1": x1}
+    verdict = band_law.containment(pattern, frame)
+    assert verdict["ok"], verdict["reason"]
+    assert verdict["inside_ratio"] >= 0.85
+
+
+def test_containment_constants_match_the_reference_sheets():
+    # references measured 0.93–1.00 inside, excursions under 5 % of the panel
+    assert band_law.CONTAIN_MIN == 0.85
+    assert band_law.CONTAIN_MAX_EXCURSION == 0.05
+
+
+def test_panel_is_the_chart_crop_not_the_whole_tape():
+    frame = _frame(400)
+    whole = band_law.panel_for(frame, frame, start_idx=0)
+    cropped = band_law.panel_for(frame, frame, start_idx=300)
+    assert cropped > 0
+    assert cropped <= whole + 1e-9
+
+
+def test_macro_discovery_refuses_a_structure_that_does_not_contain_price():
+    """The macro lane may not publish two lines drawn near the chart."""
+    from types import SimpleNamespace
+    from analysis import spot_adapter
+
+    frame = _frame(400)
+    x0, x1 = 60, 360
+    mid = float(frame["close"].iloc[x0])
+
+    def command(analysis):
+        return {
+            "type": "CHANNEL_ASCENDING", "law_slug": "CHANNEL_ASCENDING",
+            "shape": "parallel", "spot_analysis_window": 350,
+            "spot_geometry_quality": 1.0, "pattern_tf": "1d",
+            "x0": x0, "x1": x1,
+            "lines": [
+                _line("HIGH", mid * math.exp(1.20 * 0.10),
+                      mid * math.exp(1.20 * 0.10), x0, x1, touches=(x0, x1)),
+                _line("LOW", mid / math.exp(1.20 * 0.10),
+                      mid / math.exp(1.20 * 0.10), x0, x1, touches=(x0, x1)),
+            ],
+        }
+
+    monkey = pytest.MonkeyPatch()
+    try:
+        monkey.setattr(spot_adapter, "analysis_to_render_pattern", command)
+        monkey.setattr(spot_adapter, "_spot_command_is_inside",
+                       lambda _c, _f: True)
+        from analysis import engine_spot, spot_engine
+        monkey.setattr(engine_spot, "analyze", lambda *_a, **_k: {"kind": "two_line"})
+        monkey.setattr(spot_engine, "spot_pattern_fingerprint", lambda item: "fp")
+        assert spot_adapter.detect_spot_macro_patterns(frame, "1d") == []
+    finally:
+        monkey.undo()

@@ -103,6 +103,24 @@ def panel_log_height(frame, pattern: dict, *, to_frame_end: bool = False) -> flo
         return 0.0
 
 
+def panel_for(pattern: dict, frame, *, start_idx: int = 0) -> float:
+    """Log height of the panel the chart DRAWS for this structure.
+
+    One definition, used by every caller: the frame cropped at ``start_idx`` (the
+    renderer's own crop) through the live bar. Measuring a structure against the
+    whole tape instead made honest bands look panel-wide on long tapes.
+    """
+    try:
+        seg = frame.iloc[max(0, int(start_idx or 0)):]
+        hi = float(seg["high"].max())
+        lo = float(seg["low"].min())
+        if hi <= 0 or lo <= 0 or hi <= lo:
+            return 0.0
+        return math.log(hi / lo)
+    except Exception:
+        return 0.0
+
+
 def width_profile(pattern: dict, bars: int, panel_log: float) -> Optional[list]:
     """Band width as a fraction of the panel at each sampled bar."""
     got = line_prices(pattern, bars)
@@ -347,7 +365,7 @@ def _eq_int(pattern: dict, side: str) -> float:
 
 def conform(pattern: dict, frame, *, family: str = "",
             keep_x0: Optional[int] = None, keep_x1: Optional[int] = None,
-            gutter: int = 0) -> dict:
+            gutter: int = 0, panel: Optional[float] = None) -> dict:
     """Trim a drawn band to the span the reference drawing allows.
 
     The search is over spans inside ``keep_x0..keep_x1`` (the fit's own evidence
@@ -386,10 +404,52 @@ def conform(pattern: dict, frame, *, family: str = "",
         # measured-move box), never the pattern's own evidence span. Clipping
         # evidence at `bars - 1 - gutter` silently deleted the live contact that
         # proves the second rail, which is how a legal channel stop conforming.
+        # ── the rails may be drawn on to their convergence ────────────────
+        # The reference sheets draw both rails to where the band reaches the
+        # apex band (10–15 % of the panel), which is usually AFTER the last
+        # touch. Stopping the search at the last contact is why a legal triangle
+        # on NAORISUSDT read 27 % wide at its own narrow end. Extend the allowed
+        # window along the direction in which the band narrows — never past the
+        # frame, never past the box gutter, never inventing evidence.
+        try:
+            _eq_x = _equations(pattern)
+            if _eq_x:
+                (mu, bu), (ml, bl) = _eq_x
+                dm = mu - ml
+                if abs(dm) > 1e-12:
+                    _pan = float(panel) if panel and float(panel) > 0 else \
+                        panel_log_height(frame, {"x0": fit_x0, "x1": fit_x1},
+                                         to_frame_end=True)
+                    if _pan > 0:
+                        _target = APEX_MAX * _pan
+                        _cands = [v for v in ((_target - (bu - bl)) / dm,
+                                              (-_target - (bu - bl)) / dm)
+                                  if math.isfinite(v)]
+                        if _cands:
+                            _apex_bar = min(_cands, key=lambda v: abs(v - fit_x1))
+                            _ext = int(math.ceil(_apex_bar)) + 3
+                            # never extrapolate far past the evidence: a band
+                            # built mostly on invented bars contains nothing
+                            # (measured: BERAUSDT 1d, inside 11 %, excursion
+                            # 203 % of the panel). 30 % of the fitted span is
+                            # the ceiling for drawing on to the apex.
+                            _slack = max(8, int(0.30 * max(1, fit_x1 - fit_x0)))
+                            if _ext > fit_x1 and _ext <= min(bars - 1,
+                                                             fit_x1 + _slack):
+                                fit_x1 = _ext
+                            elif _ext < fit_x0 and _ext >= max(0, fit_x0 - _slack):
+                                fit_x0 = _ext
+        except Exception:
+            pass
         if fit_x1 - fit_x0 < _MIN_BARS:
             return base
-        panel_log = panel_log_height(
-            frame, {"x0": fit_x0, "x1": fit_x1}, to_frame_end=True)
+        # ``panel`` is the height the CHART will show (the renderer's own crop:
+        # the structure plus its left context), passed in by the caller. Falling
+        # back to the whole tape would judge a 40-bar structure against two years
+        # of range and refuse every honest band on a long tape.
+        panel_log = (float(panel) if panel and float(panel) > 0
+                     else panel_log_height(frame, {"x0": fit_x0, "x1": fit_x1},
+                                           to_frame_end=True))
         if panel_log <= 0:
             return base
         fam = str(family or (pattern or {}).get("type") or "")
@@ -442,14 +502,14 @@ def conform(pattern: dict, frame, *, family: str = "",
 
 
 def conform_frame(pattern: dict, frame, *, family: str = "",
-                  gutter: int = 0) -> Optional[dict]:
+                  gutter: int = 0, panel: Optional[float] = None) -> Optional[dict]:
     """``conform`` plus the trimmed pattern/x1 the pipeline can publish.
 
     Returns {"x0", "x1", "lines", "measure"} where every line keeps its
     equation and only its drawn end moves, so the chart, the entry edge and the
     target box all describe the same, law-compliant structure.
     """
-    verdict = conform(pattern, frame, family=family, gutter=gutter)
+    verdict = conform(pattern, frame, family=family, gutter=gutter, panel=panel)
     if not verdict.get("ok"):
         return None
     try:
@@ -659,6 +719,75 @@ def drawn_span(pattern: dict, frame, *, family: str = "",
         if ok and out["open"] < max(0.15, 1.6 * float(apex_target or APEX_TARGET)):
             out.update({"ok": False, "reason": f"BAND_TOO_SHALLOW "
                         f"({out['open']:.1%} at the wide end)"})
+        return out
+    except Exception:
+        return out
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CONTAINMENT — does the structure actually BOUND the price?
+# ═══════════════════════════════════════════════════════════════════════════
+# Width alone is not enough. The reference sheets (CryptoCove XRP 1W / HYPE 1D)
+# show price living INSIDE the band for essentially the whole drawn span, with
+# only wick tips poking out. Several rejected charts had a legal-looking width
+# on paper while price spent most of the span above the upper rail or below the
+# lower one — two lines drawn near a chart, not a structure containing it.
+#
+# Measured over the drawn span, on closes (wicks are allowed to overshoot):
+#   * >= CONTAIN_MIN of closes inside the band  (references: ~0.93–1.00)
+#   * the deepest excursion <= CONTAIN_MAX_EXCURSION of the panel
+CONTAIN_MIN = 0.85
+CONTAIN_MAX_EXCURSION = 0.05
+
+
+def containment(pattern: dict, frame, *, x0: Optional[int] = None,
+                x1: Optional[int] = None, panel: Optional[float] = None) -> dict:
+    """Share of closes inside the drawn band, plus the deepest excursion."""
+    out = {"ok": True, "applicable": True, "reason": "", "inside_ratio": None,
+           "max_excursion": None, "bars": 0, "panel_log": 0.0}
+    try:
+        bars = len(frame)
+        got = line_prices(pattern, bars)
+        if not got:
+            return out
+        upper = next(l for l in (pattern.get("lines") or [])
+                     if str(l.get("side") or "").upper() == "HIGH")
+        lower = next(l for l in (pattern.get("lines") or [])
+                     if str(l.get("side") or "").upper() == "LOW")
+        first = max(0, int(pattern.get("x0") if x0 is None else x0))
+        last = min(bars - 1, int(pattern.get("x1") if x1 is None else x1))
+        if last - first < 8:
+            return out
+        panel_log = (float(panel) if panel and float(panel) > 0
+                     else panel_log_height(frame, {"x0": first, "x1": last},
+                                           to_frame_end=True))
+        if panel_log <= 0:
+            return out
+        closes = frame["close"].astype(float).to_numpy()[first:last + 1]
+        inside = 0
+        worst = 0.0
+        for offset, price in enumerate(closes):
+            x = first + offset
+            up = _line_price(upper, x)
+            lo = _line_price(lower, x)
+            if not up or not lo or up <= 0 or lo <= 0 or price <= 0:
+                continue
+            if lo <= price <= up:
+                inside += 1
+                continue
+            gap = (math.log(price / up) if price > up else math.log(lo / price))
+            worst = max(worst, abs(gap) / panel_log)
+        total = max(1, last - first + 1)
+        ratio = inside / float(total)
+        out.update({"inside_ratio": round(ratio, 4),
+                    "max_excursion": round(worst, 4),
+                    "bars": last - first, "panel_log": round(panel_log, 6)})
+        if ratio < CONTAIN_MIN:
+            out.update(ok=False,
+                       reason=f"BAND_DOES_NOT_CONTAIN_PRICE ({ratio:.0%} inside)")
+        elif worst > CONTAIN_MAX_EXCURSION:
+            out.update(ok=False,
+                       reason=f"BAND_EXCURSION_TOO_DEEP ({worst:.1%} of panel)")
         return out
     except Exception:
         return out
