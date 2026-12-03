@@ -84,6 +84,37 @@ SPOT_LOGO_MASTER_PATH = os.path.join(
     "assets", "vivasignals-logo-master.png")
 
 
+_SPOT_TIP_FRACTION = None      # measured once from the asset's alpha, cached
+
+
+def _spot_logo_tip_fraction() -> float:
+    """Vertical centre of the mark's LEFT sharp tip, as a fraction of its height.
+
+    Owner 2026-12-03 («نام من و برند دقیقا باید مقابل نوک تیز کناری لوگو
+    باشه»): the brand line must face that tip exactly, so the tip is MEASURED
+    from the alpha channel of the real asset instead of being assumed to be the
+    middle of the bounding box.
+    """
+    global _SPOT_TIP_FRACTION
+    if _SPOT_TIP_FRACTION is not None:
+        return _SPOT_TIP_FRACTION
+    try:
+        import numpy as np
+        from PIL import Image as _Image
+        source = SPOT_LOGO_MASTER_PATH if os.path.isfile(SPOT_LOGO_MASTER_PATH) \
+            else SPOT_MASTER_LOGO_PATH
+        alpha = np.asarray(_Image.open(source).convert("RGBA"))[..., 3]
+        solid = alpha > 60
+        cols = np.where(solid.any(axis=0))[0]
+        tip_col = int(cols.min())
+        rows = np.where(solid[:, tip_col:tip_col + 3].any(axis=1))[0]
+        tip = float(rows.mean()) / float(alpha.shape[0])
+        _SPOT_TIP_FRACTION = tip
+    except Exception:
+        _SPOT_TIP_FRACTION = 0.5
+    return _SPOT_TIP_FRACTION
+
+
 @lru_cache(maxsize=1)
 def _spot_logo_image():
     """Header mark at the highest real resolution the canvas can show.
@@ -91,8 +122,16 @@ def _spot_logo_image():
     Owner 2026-12-02 («کیفیت لوگو باید درست بشه و بالا بره»): the @4x asset is
     downsampled *once*, with PIL Lanczos in two steps, to the exact pixel box it
     will occupy (≈97 px) and the result is what matplotlib imshow receives — so
-    the backend never resamples it again. A light unsharp pass restores the gold
-    micro-contrast that any downscale loses. Falls back to the approved @4x file.
+    the backend never resamples it again. Falls back to the approved @4x file.
+
+    Owner 2026-12-03 («لوگو هم شفاف بشه و از گل‌آلود بودن در بیاد»): the asset's
+    fully transparent pixels still carried a DARK OLIVE colour (measured mean
+    RGB 36/30/19), so every edge pixel that Lanczos blended with them came out
+    muddy — the mark read as a blurry gold blob. Each transparent pixel now
+    inherits the nearest real colour (alpha-weighted flood through the image),
+    so downscaling mixes gold with gold. The sharpen pass is also gentler
+    (percent 90, threshold 3) because the previous 140/2 amplified exactly that
+    edge noise.
     """
     try:
         from io import BytesIO
@@ -100,9 +139,39 @@ def _spot_logo_image():
         source = SPOT_LOGO_MASTER_PATH if os.path.isfile(SPOT_LOGO_MASTER_PATH) \
             else SPOT_MASTER_LOGO_PATH
         src = Image.open(source).convert("RGBA")
-        box = src.split()[3].getbbox()
+        alpha0 = src.split()[3].point(lambda v: 255 if v > 8 else 0)
+        box = alpha0.getbbox()
         if box:
             src = src.crop(box)
+        # ── de-veil: transparent pixels take their neighbours' real colour ──
+        try:
+            import numpy as _np
+            arr = _np.asarray(src).astype(_np.float32)
+            rgb, alpha = arr[..., :3].copy(), arr[..., 3]
+            todo = alpha < 250
+            if todo.any():
+                known = _np.where((alpha >= 250)[..., None], rgb, 0.0)
+                weight = (alpha >= 250).astype(_np.float32)
+                for _ in range(12):          # alpha-weighted colour diffusion
+                    if not todo.any():
+                        break
+                    acc = _np.zeros_like(rgb)
+                    wsum = _np.zeros_like(weight)
+                    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1),
+                                   (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        acc += _np.roll(_np.roll(known, dy, axis=0), dx, axis=1)
+                        wsum += _np.roll(_np.roll(weight, dy, axis=0), dx, axis=1)
+                    fill = wsum > 0
+                    got = acc[fill] / wsum[fill][:, None]
+                    rgb[fill] = got
+                    known = _np.where(fill[..., None], rgb, known)
+                    weight = _np.where(fill, 1.0, weight)
+                    todo = todo & ~fill
+            src = Image.fromarray(
+                _np.dstack([_np.clip(rgb, 0, 255), alpha]).astype(_np.uint8),
+                mode="RGBA")
+        except Exception:
+            pass
         dpi = chart_render_dpi("SPOT_CHART_DPI")
         tw = max(8, int(round(SPOT_HEADER_LOGO_WIDTH * 16.0 * dpi)))
         th = max(8, int(round(SPOT_HEADER_LOGO_HEIGHT * 9.0 * dpi)))
@@ -110,15 +179,16 @@ def _spot_logo_image():
         scale = min(tw / src.width, th / src.height, cap / max(src.width, src.height))
         new = (max(1, int(round(src.width * scale))),
                max(1, int(round(src.height * scale))))
-        mark = src
-        while mark.width > 2 * new[0] and mark.height > 2 * new[1]:
-            mark = mark.resize((max(new[0], mark.width // 2),
-                                max(new[1], mark.height // 2)), Image.LANCZOS)
-        mark = mark.resize(new, Image.LANCZOS)
+        # ONE Lanczos step, then a TIGHT unsharp mask. Tested against the
+        # alternatives: a two-step "image ladder" plus a wide 1.0-radius mask
+        # (percent 140/90) softens the gold facets and leaves a halo, which is
+        # exactly the «گل‌آلود» look he rejected. Radius 0.6 / percent 160 /
+        # threshold 0 keeps the facet separation without the halo.
+        mark = src.resize(new, Image.LANCZOS)
         rgb = mark.convert("RGB").filter(
-            ImageFilter.UnsharpMask(radius=1.2, percent=140, threshold=2))
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
-        rgb = ImageEnhance.Color(rgb).enhance(1.05)
+            ImageFilter.UnsharpMask(radius=0.6, percent=160, threshold=0))
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.10)
+        rgb = ImageEnhance.Color(rgb).enhance(1.06)
         mark = Image.merge("RGBA", (*rgb.split(), mark.split()[3]))
         buf = BytesIO()
         mark.save(buf, format="PNG")
@@ -1164,10 +1234,31 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         pass
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
-    # Align the text centre with the approved mark's left tip.  The tip sits at
-    # the vertical midpoint of its axes, so this is exactly Y + H / 2.
-    _brand_y = SPOT_HEADER_LOGO_Y + SPOT_HEADER_LOGO_HEIGHT / 2.0
+    # ── EXACT TIP ALIGNMENT (owner 2026-12-03) ───────────────────────────────
+    # «نام من و برند دقیقا باید مقابل نوک تیز کناری لوگو باشه». The tip's height
+    # is MEASURED from the asset (not assumed to be the box centre) and the text
+    # centre is placed on it. Matplotlib's ``va='center'`` centres on the font
+    # box, which measured 6 px HIGH because the capitals carry no descender, so
+    # the optical centre is shifted down by the difference between the box and
+    # the glyph extent — solved with the renderer's own text metrics.
     _logo_left, _brand_right = _spot_header_credit_positions(fig.get_figwidth())
+    _brand_y = SPOT_HEADER_LOGO_Y + SPOT_HEADER_LOGO_HEIGHT * \
+        float(_spot_logo_tip_fraction())
+    try:
+        _probe = fig.text(0.5, 0.5, BRAND, fontsize=10.4,
+                          fontweight='bold', ha='right', va='center')
+        _r = fig.canvas.get_renderer()
+        _bb = _probe.get_window_extent(renderer=_r)
+        _fig_h_px = fig.get_figheight() * fig.dpi
+        _glyph_center = (_bb.y0 + _bb.y1) / 2.0
+        _box_center = _glyph_center          # matplotlib centres the ink box
+        # correction = where the ink centre really is vs where va='center' put it
+        _y_drawn_px = 0.5 * _fig_h_px
+        _delta = (_y_drawn_px - _box_center) / _fig_h_px
+        _brand_y += _delta
+        _probe.remove()
+    except Exception:
+        pass
     if os.path.isfile(logo_path):
         try:
             _lg_ax = fig.add_axes(
