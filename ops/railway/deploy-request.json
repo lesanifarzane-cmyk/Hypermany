@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "fc655a4f89b7ad8236381c13068e8000ed85e774",
+  "base_sha": "6bc25e24f338af7f696c682753b21629980a2c49",
   "nonce": 13,
-  "note": "Owner-approved Spot header alignment only: brand centre now matches the approved @4x logo's left tip. Full suite 2153 passed, 5 skipped; no geometry, lifecycle, cadence, or cost path changed."
+  "note": "Spot band law enforced on the DRAWN span (both rails across one conformed span, 10-15% of the panel at the narrow end, <=38%+2% at the wide end), renderer refuses a non-conforming band, one geometry per symbol/lane/timeframe restores the 4h short-term charts, identical rejections logged once instead of 37 times. Header alignment from fc655a4 included. No confirmation-cadence change."
 }
