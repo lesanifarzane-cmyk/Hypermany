@@ -428,15 +428,15 @@ def test_r99q7_week_wallet_spends_and_resets():
     assert _snap[_setup]["used"] == 3 + _cap and _snap[_setup]["left"] == 0
 
 
-def test_r99q7_gates_are_wired_in_main():
-    """Both publish lanes consult the wallet, and the futures lane refuses a
-    1d trigger (bias-only law)."""
+def test_r99q7_wallet_is_now_spot_only_but_trigger_grid_survives():
+    """The futures weekly wallet is retired; Spot and the bias-only grid remain."""
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _mn = open(os.path.join(_root, "main.py"), encoding="utf-8").read()
-    assert _mn.count("weekly_licence_ok(") == 2          # futures + spot
-    assert _mn.count("weekly_licence_incr(") == 2
+    assert _mn.count("weekly_licence_ok(") == 1          # unchanged Spot lane
+    assert _mn.count("weekly_licence_incr(") == 1
     assert "not in _tier99j.SETUP_TRIGGER_TFS" in _mn   # bias-only refusal
-    assert '"licence": _lic99' in _mn                   # DB-readable wallet
+    assert '"licence": _lic99' in _mn                   # legacy/Spot diagnostics
+    assert "_candidate_cadence_reservation = reserve_publication(" in _mn
 
 
 def test_r99q7_all_four_engines_own_their_frame():

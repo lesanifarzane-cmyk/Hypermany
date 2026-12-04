@@ -455,7 +455,7 @@ _FUNNEL_TERMINAL_KEYS = (
     "score10_private_hold", "score10_hold_refreshed",
     "score10_hold_error", "reservation_failed", "funnel_exception",
     "tier_deferred", "bias_only_skip", "weekly_deferred",
-    "session_deferred", "weekly_pace_deferred",
+    "session_deferred", "weekly_pace_deferred", "hourly_cadence_deferred",
 )
 
 
@@ -534,6 +534,96 @@ def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
         return (time.monotonic() - _LAST_FULL_SCAN_AT.get(symbol, 0.0)) < _window
     except Exception:
         return False
+
+
+def _score10_cadence_bypass(candidate) -> bool:
+    """Only the canonical finite publication score can bypass hourly cadence."""
+    try:
+        from analysis.publication_policy import publication_score
+        score = publication_score(candidate)
+        return score is not None and score >= 10.0
+    except Exception:
+        return False
+
+
+def _has_cadence_public_receipt(candidate, publication_kind: str) -> bool:
+    """Whether an attempted package produced any user-visible Telegram owner.
+
+    A multi-destination sender can return false after Main succeeded but a
+    required mirror failed. That publication has already spent its slot; its
+    retry must resume idempotently rather than release capacity to a sixth
+    signal in the same hour.
+    """
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    kind = str(publication_kind or "").strip().lower()
+    if kind == "alert":
+        keys = (
+            "education_message_id", "education_chart_message_id",
+            "alerts_short_message_id", "education_separator_message_id",
+            "pro_separator_message_id",
+        )
+    elif kind == "confirmation":
+        keys = (
+            "confirmation_chart_message_id", "confirmation_photo_message_id",
+            "confirmation_message_sent", "confirmation_chart_sent",
+        )
+    else:
+        return False
+    return any(bool(md.get(key)) for key in keys)
+
+
+def _settle_publication_cadence(candidate, publication_kind: str,
+                                reservation, sent: bool) -> bool:
+    """Commit a real/partial publication; release a receipt-free failure."""
+    try:
+        from analysis.publication_cadence import (commit_publication,
+                                                  release_publication)
+        if bool(sent) or _has_cadence_public_receipt(candidate, publication_kind):
+            committed = commit_publication(candidate, reservation)
+            if not committed:
+                print(f"PUBLICATION_CADENCE_COMMIT_PENDING | "
+                      f"{getattr(candidate, 'signal_id', '?')} | "
+                      f"{publication_kind}")
+            return bool(committed)
+        released = release_publication(candidate, reservation)
+        if not released and not getattr(reservation, "bypassed", False):
+            print(f"PUBLICATION_CADENCE_RELEASE_PENDING | "
+                  f"{getattr(candidate, 'signal_id', '?')} | "
+                  f"{publication_kind}")
+        return False
+    except Exception as exc:
+        print(f"PUBLICATION_CADENCE_SETTLE_ERROR | "
+              f"{getattr(candidate, 'signal_id', '?')} | "
+              f"{publication_kind} | {exc}")
+        return False
+
+
+def _send_confirmed_with_cadence(candidate, chart_df) -> bool:
+    """Apply the atomic confirmation book at the final Telegram boundary."""
+    try:
+        from analysis.publication_cadence import reserve_publication
+        reservation = reserve_publication(candidate, "confirmation")
+    except Exception as exc:
+        candidate.metadata["publication_cadence_last_reason"] = "STORAGE_ERROR"
+        print(f"PUBLICATION_CADENCE_RESERVE_ERROR | "
+              f"{getattr(candidate, 'signal_id', '?')} | confirmation | {exc}")
+        return False
+    candidate.metadata["publication_cadence_last_reason"] = reservation.reason
+    if not reservation.allowed:
+        print(f"PUBLICATION_CADENCE_BLOCK | "
+              f"{getattr(candidate, 'setup_code', '?')} | confirmation | "
+              f"{reservation.reason} | {getattr(candidate, 'signal_id', '?')}")
+        return False
+    try:
+        sent = bool(send_confirmed(candidate, chart_df))
+    except Exception:
+        _settle_publication_cadence(
+            candidate, "confirmation", reservation, False)
+        raise
+    _settle_publication_cadence(
+        candidate, "confirmation", reservation, sent)
+    return sent
 
 
 def run_discovery_scan() -> Dict[str, int]:
@@ -621,14 +711,13 @@ def run_discovery_scan() -> Dict[str, int]:
 
     def _budget_ok(cand, relaxed: bool = False) -> bool:
         _sc = str(getattr(cand, "setup_code", "") or "").upper()
-        # ── R99q31h FAIR SHARE (his 10-20: the `budget` gate was throttling
-        # PINVAL — funnel `PINVAL seen=66 ready_new=4 budget=58`). The per-setup
-        # share was a hard wall: a family with 60 ready candidates posted 4 and
-        # the remaining 56 were counted and DROPPED, never retried. In the
-        # end-of-cycle retry pass (relaxed=True) the cap doubles, so leftover
-        # cycle budget flows to whichever family still has demand. Volume is
-        # unchanged in the sweep and still bounded by the hourly cap (10 per
-        # setup per clock hour) and the weekly wallet above it.
+        # Score 10 is exceptional by product law: neither the five-slot hourly
+        # book nor this process-local burst smoother may delay it. Quality,
+        # ownership, duplicate and persistence gates still run normally.
+        if _score10_cadence_bypass(cand):
+            return True
+        # The scan budget is only an in-process anti-burst/fair-share smoother.
+        # Durable publication volume is owned solely by publication_cadence.
         _cap = _per_setup_cap * 2 if relaxed else _per_setup_cap
         if _setup_used.get(_sc, 0) >= _cap:
             return False
@@ -640,42 +729,84 @@ def run_discovery_scan() -> Dict[str, int]:
         _md9 = getattr(cand, "metadata", None) or {}
         _is_watch = str(_md9.get("viva_state") or "").upper().startswith("S0_WATCH")
         _sc9 = str(getattr(cand, "setup_code", "") or "").upper()
-        if not _is_watch and not _budget_ok(cand, relaxed):
-            stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
-            return False
-        _b9 = _watch_budget if _is_watch else _edu_budget
-        if _is_watch and _b9["left"] <= 0:
-            stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
-            return False
-        if not _is_watch:
-            _setup_used[_sc9] = _setup_used.get(_sc9, 0) + 1
-            if _edu_budget["left"] <= 0:
-                _b9 = _break_reserve
-        _b9["left"] -= 1
-        # ── r60.2 send-idempotency (his duplicate-post reports: INJ×2, OKB×2,
-        # LINK 1d×2, ALGO PINVAL K795612×2 within one minute): two lanes can
-        # carry the SAME candidate id (main scan + pinned mini-pass) and each
-        # posts its own message. ONE Telegram post per signal id, ever — the
-        # guard is set only AFTER a successful send, so budget-deferred
-        # candidates still retry on the next pass.
+        _exceptional9 = _score10_cadence_bypass(cand)
+
+        # r60.2 send idempotency runs before either budget. A retry that already
+        # owns a complete alert is a no-op and must not consume another slot.
         _post_key = ""
         try:
-            from database.bot_kv import get_json as _gj60
+            from database.bot_kv import get_json_fresh as _gj60
             import time as _t60
             _post_key = f"posted|{str(getattr(cand, 'signal_id', '') or '')}"
             _prev = _gj60(_post_key, {}) or {}
             if float(_prev.get("ts") or 0) > _t60.time() - 36 * 3600:
                 stats["dup_send_blocked"] = stats.get("dup_send_blocked", 0) + 1
-                return True   # already posted — treat as success, no second post
+                # Discovery may have pre-reserved immediately before entering
+                # this helper. The durable posted marker proves this is a no-op,
+                # so that fresh pending token must not consume an hourly slot.
+                try:
+                    from analysis.publication_cadence import (
+                        release_publication, reserve_publication)
+                    _dup_res9 = reserve_publication(cand, "alert")
+                    if (_dup_res9.allowed
+                            and _dup_res9.reason not in {
+                                "ALREADY_COMMITTED",
+                                "SCORE10_BYPASS_COMMITTED",
+                            }):
+                        release_publication(cand, _dup_res9)
+                except Exception:
+                    pass
+                return True
         except Exception:
             _post_key = ""
-        _sent = send_educational_setup(cand, frame)
+
+        if not _exceptional9:
+            if not _is_watch and not _budget_ok(cand, relaxed):
+                stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
+                return False
+            _b9 = _watch_budget if _is_watch else _edu_budget
+            if _is_watch and _b9["left"] <= 0:
+                stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
+                return False
+            if not _is_watch:
+                _setup_used[_sc9] = _setup_used.get(_sc9, 0) + 1
+                if _edu_budget["left"] <= 0:
+                    _b9 = _break_reserve
+            _b9["left"] -= 1
+
+        # Exact cross-worker boundary: reserve atomically immediately before the
+        # Telegram package. Alert and confirmation own separate five-slot books.
+        try:
+            from analysis.publication_cadence import reserve_publication
+            _cadence9 = reserve_publication(cand, "alert")
+        except Exception as _cadence_exc9:
+            print(f"PUBLICATION_CADENCE_RESERVE_ERROR | "
+                  f"{getattr(cand, 'signal_id', '?')} | alert | {_cadence_exc9}")
+            return False
+        if not _cadence9.allowed:
+            stats["hourly_cadence_deferred"] = int(
+                stats.get("hourly_cadence_deferred", 0)) + 1
+            try:
+                _t(cand)["hourly_cadence_deferred"] = int(
+                    _t(cand).get("hourly_cadence_deferred", 0)) + 1
+            except Exception:
+                pass
+            print(f"PUBLICATION_CADENCE_BLOCK | {_sc9} | alert | "
+                  f"{_cadence9.reason} | {getattr(cand, 'signal_id', '?')}")
+            return False
+
+        try:
+            _sent = send_educational_setup(cand, frame)
+        except Exception:
+            _settle_publication_cadence(cand, "alert", _cadence9, False)
+            raise
         if _sent and _post_key:
             try:
                 from database.bot_kv import set_json as _sj60
                 _sj60(_post_key, {"ts": _t60.time()})
             except Exception:
                 pass
+        _settle_publication_cadence(cand, "alert", _cadence9, bool(_sent))
         if _sent:
             # R64.5: the zone now belongs to this chain — register it so no
             # follow-up detection of the same zone opens a second alert.
@@ -701,24 +832,11 @@ def run_discovery_scan() -> Dict[str, int]:
             "control_gated": 0, "freshness_error": 0,
             "score10_private_hold": 0, "score10_hold_refreshed": 0,
             "score10_hold_error": 0, "reservation_failed": 0,
-            "funnel_exception": 0,
+            "hourly_cadence_deferred": 0, "funnel_exception": 0,
         })
-    # ── R99q28 SESSION GATE (his 10-19 «بقیه اوقات بین سشن ها کلا اسکن قطع
-    # بشه .. از ۱۵ دقیقه قبل از هر سشن اسکن پیدا کردن موقعیت رو اعمال بکنه»):
-    # discovery only looks for NEW positions inside a session window. The
-    # monitor loop is a different function and keeps confirming, hitting and
-    # stopping exactly as before — nothing open is ever abandoned.
-    try:
-        from analysis import tiered_scan as _tsess
-        if not _tsess.in_scan_window():
-            _nxt = _tsess.next_session()
-            print(f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC] "
-                  f"Discovery paused between sessions — next: {_nxt[0]} "
-                  f"in {_nxt[1]} min (VIVA_SESSION_SCAN_GATE=0 to disable)")
-            stats["session_scan_paused"] = stats.get("session_scan_paused", 0) + 1
-            return stats
-    except Exception:
-        pass
+    # Discovery no longer closes between trading sessions. Quality/ownership
+    # filters decide what is publishable; the atomic hourly cadence below is
+    # the only time-shaped publication quota for futures setup alerts.
     print(
         f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC] "
         f"Discovery scan started for {len(symbols)} dynamic symbols"
@@ -747,6 +865,7 @@ def run_discovery_scan() -> Dict[str, int]:
             except Exception:
                 pass
         _candidate_in_funnel = None
+        _candidate_cadence_reservation = None
         _candidate_terminal_before = 0
         try:
             # r48 (Viva 09-27): the futures discovery bundle carries the two
@@ -799,6 +918,7 @@ def run_discovery_scan() -> Dict[str, int]:
             stats["detected"] += len(candidates)
             for candidate in candidates:
                 _candidate_in_funnel = candidate
+                _candidate_cadence_reservation = None
                 _t(candidate)["seen"] += 1
                 _candidate_terminal_before = _funnel_terminal_count(_t(candidate))
                 _eligible, _eligibility_reason = universe_market_eligibility(
@@ -1127,7 +1247,9 @@ def run_discovery_scan() -> Dict[str, int]:
                 # lineage is superseded — a deferred replacement used to delete
                 # the live chain's posts and then never publish its successor.
                 _is_watch62 = str((candidate.metadata or {}).get("viva_state") or "").upper().startswith("S0_WATCH")
-                if (not _is_watch62 and not _budget_ok(candidate)) or (_is_watch62 and _watch_budget["left"] <= 0):
+                if (not _score10_cadence_bypass(candidate)
+                        and ((not _is_watch62 and not _budget_ok(candidate))
+                             or (_is_watch62 and _watch_budget["left"] <= 0))):
                     stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
                     _t(candidate)["budget_deferred"] = _t(candidate).get("budget_deferred", 0) + 1
                     # ── R99q31h: the same rule the educate path already follows
@@ -1140,17 +1262,10 @@ def run_discovery_scan() -> Dict[str, int]:
                     except Exception as _de31:
                         print(f"deferral queue warning {getattr(candidate, 'signal_id', '?')}: {_de31}")
                     continue  # not persisted; next scan retries when budget frees
-                # R99j TIER DAILY CAP (futures): the R99c cap never counted --
-                # nothing incremented the counter, so daily_budget_ok() was
-                # always True. Gate here (BEFORE add_candidate: a persisted
-                # row without a post is a GHOST chain) + incr after _educate.
-                # Not persisted; next scan retries when budget frees. Fail-open.
+                # Keep concurrency ownership and the futures trigger grid. The
+                # retired weekly wallet, session licence and legacy hourly pace
+                # no longer participate in futures publication.
                 try:
-                    # R99n (Viva 10-15): per-setup slots — EACH setup owns 30
-                    # concurrent chains; the global first-come pool is retired.
-                    # R99q (Viva 10-15, verbatim «گیت خشک‌کننده سیگنال‌های
-                    # ستاپ‌ها رو بردارررر»): the 25/day TOTAL budget no longer
-                    # gates anything — only the setup's own slots remain.
                     from analysis import tiered_scan as _tier99j
                     if not _tier99j.concurrent_ok_for_setup(
                             str(getattr(candidate, "setup_code", "") or ""),
@@ -1158,64 +1273,46 @@ def run_discovery_scan() -> Dict[str, int]:
                         stats["tier_cap_skip"] = stats.get("tier_cap_skip", 0) + 1
                         _t(candidate)["tier_deferred"] = _t(candidate).get("tier_deferred", 0) + 1
                         continue
-                    # R99q7 (Viva 10-15 «قانون موقت جدید»): the daily frame is
-                    # BIAS ONLY in futures — it is never a setup trigger
-                    # («روزانه هم در اسپات داریم ... فقط جهت دیدن بایاس چک
-                    # می‌کنیم»). The 1d chart still prices the bias score.
                     _trig7 = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
                     if _trig7 not in _tier99j.SETUP_TRIGGER_TFS:
                         stats["bias_only_skip"] = stats.get("bias_only_skip", 0) + 1
                         _t(candidate)["bias_only_skip"] = _t(candidate).get("bias_only_skip", 0) + 1
                         continue
-                    # R99q7 weekly licence wallet: one pool PER SETUP across the
-                    # five trigger frames, refreshed at the ISO-week start.
-                    if not _tier99j.weekly_licence_ok(
-                            str(getattr(candidate, "setup_code", "") or "")):
-                        stats["weekly_licence_skip"] = stats.get("weekly_licence_skip", 0) + 1
-                        _t(candidate)["weekly_deferred"] = _t(candidate).get("weekly_deferred", 0) + 1
-                        continue
-                    # ── R99q24 WEEKLY PACE (his 10-17 «خشک شد»): a 200-licence
-                    # wallet must LAST the week instead of being burnt in one
-                    # burst night. Today may spend the honest daily share of
-                    # what is LEFT (VIVA_WEEKLY_PACE=0 switches it off).
-                    # ── R99q28 TRADING SESSIONS (his 10-19 «سشن های معاملاتی
-                    # را مشخص بکنی ... نیویورک ۱۵ ... لندن ۱۵ ... توکیو ۱۰»):
-                    # the flat daily pace is replaced by a per-session
-                    # licence book. VIVA_SESSION_LICENCES=0 falls back to it.
-                    if not _tier99j.session_licence_ok(
-                            str(getattr(candidate, "setup_code", "") or "")):
-                        stats["session_licence_skip"] = stats.get("session_licence_skip", 0) + 1
-                        _t(candidate)["session_deferred"] = _t(candidate).get("session_deferred", 0) + 1
-                        continue
-                    # R99q28: the session book REPLACES the flat daily pace.
-                    # Stacking both meant the tighter one always won — and on
-                    # 10-19 the flat pace was already at 25/25 for every setup,
-                    # so the funnel read ready_new=0 and pace=<everything> even
-                    # with the sessions switched on.
-                    # ── R99q30 (his 10-20). The TWO quota gates that were
-                    # meant to protect the wallet became the drought: the
-                    # session book and the flat weekly pace stacked, so the
-                    # tighter one always won, and the funnel read
-                    # pace=<every candidate>, ready_new=0, on every scan.
-                    # The cadence he asked for replaces BOTH sub-gates:
-                    # at most VIVA_HOURLY_CAP (10) alerts per setup per clock
-                    # hour. The weekly wallet above stays the outer bound, so
-                    # nothing about the 200-licence ceiling changes.
-                    if not _tier99j.hourly_pace_ok(
-                            str(getattr(candidate, "setup_code", "") or "")):
-                        stats["weekly_pace_skip"] = stats.get("weekly_pace_skip", 0) + 1
-                        _t(candidate)["weekly_pace_deferred"] = _t(candidate).get("weekly_pace_deferred", 0) + 1
-                        continue
                 except Exception:
                     pass
+
+                # Reserve the exact cross-worker slot BEFORE superseding an old
+                # lineage or minting public identity. A full book therefore
+                # cannot delete/replace a visible chain and leave a ghost.
+                try:
+                    from analysis.publication_cadence import reserve_publication
+                    _candidate_cadence_reservation = reserve_publication(
+                        candidate, "alert")
+                except Exception as _cadence_reserve_exc:
+                    _candidate_cadence_reservation = None
+                    print(f"PUBLICATION_CADENCE_RESERVE_ERROR | "
+                          f"{candidate.signal_id} | alert | {_cadence_reserve_exc}")
+                if (_candidate_cadence_reservation is None
+                        or not _candidate_cadence_reservation.allowed):
+                    stats["hourly_cadence_deferred"] = int(
+                        stats.get("hourly_cadence_deferred", 0)) + 1
+                    _t(candidate)["hourly_cadence_deferred"] = int(
+                        _t(candidate).get("hourly_cadence_deferred", 0)) + 1
+                    continue
+
                 # Every gate has passed and this candidate is about to acquire
-                # durable/public state.  Reserve exactly once at that boundary.
+                # durable/public state. Reserve public identity exactly once.
                 try:
                     reserve_public_code(candidate)
                 except Exception as exc:
                     stats["errors"] += 1
                     _t(candidate)["reservation_failed"] = \
                         _t(candidate).get("reservation_failed", 0) + 1
+                    try:
+                        from analysis.publication_cadence import release_publication
+                        release_publication(candidate, _candidate_cadence_reservation)
+                    except Exception:
+                        pass
                     print(f"Public-code reservation failed {candidate.signal_id}: {exc}")
                     continue  # fail closed; never publish an unreserved code
                 for prior in supersede_alert_lineage(candidate):
@@ -1239,6 +1336,11 @@ def run_discovery_scan() -> Dict[str, int]:
                     _t(candidate)["dup"] += 1
                     try:
                         release_unattached_public_code(candidate.signal_id)
+                    except Exception:
+                        pass
+                    try:
+                        from analysis.publication_cadence import release_publication
+                        release_publication(candidate, _candidate_cadence_reservation)
                     except Exception:
                         pass
                     continue
@@ -1274,25 +1376,9 @@ def run_discovery_scan() -> Dict[str, int]:
                     continue
                 stats["new"] += 1
                 _t(candidate)["ready_new"] += 1
-                try:  # R99j: the missing half of the tiered cap -- count it
-                    from analysis import tiered_scan as _tier99j2
-                    _tier99j2.daily_count_incr("futures")
-                except Exception:
-                    pass
-                try:  # R99q7: spend ONE weekly licence for this setup
-                    from analysis import tiered_scan as _tier99j3
-                    _tier99j3.weekly_licence_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                    _tier99j3.daily_setup_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                    # R99q30: and ONE slot in the current clock hour
-                    _tier99j3.hourly_pace_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                    # R99q28: and ONE session licence (fail-open)
-                    _tier99j3.session_licence_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                except Exception:
-                    pass
+                # Quota accounting is already atomically committed by
+                # _educate(). Legacy weekly/daily/session/hourly books are not
+                # spent by futures publications anymore.
             if index % 10 == 0:
                 _release_if_memory_pressure("discovery-pressure")
                 print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
@@ -1310,6 +1396,11 @@ def run_discovery_scan() -> Dict[str, int]:
                             _failed_tally.get("funnel_exception", 0) + 1
                 except Exception:
                     pass
+            if (_candidate_in_funnel is not None
+                    and _candidate_cadence_reservation is not None):
+                _settle_publication_cadence(
+                    _candidate_in_funnel, "alert",
+                    _candidate_cadence_reservation, False)
             print(f"Discovery error {symbol}: {exc}")
     # ── R99q15 DEFERRED-EDUCATION RETRY (see the deferral above): every chain
     # the cycle budget could not post gets ONE more chance with the freed
@@ -1322,19 +1413,8 @@ def run_discovery_scan() -> Dict[str, int]:
             if _educate(_dc, _dfr, relaxed=True):
                 stats["edu_retry_posted"] = stats.get("edu_retry_posted", 0) + 1
                 stats["new"] += 1
-                # ── R99q31h: a RETRY posts for real, so it must SPEND for real.
-                # The retry pass used to publish without touching the quota
-                # book — no weekly licence, no daily set counter, no hourly
-                # pace, no session slot. Those alerts were invisible to the
-                # cadence that is supposed to bound them, so the hourly cap
-                # could be exceeded through the back door. Same accounting as
-                # the sweep, fail-open.
-                try:
-                    from analysis import tiered_scan as _tier31h
-                    _tier31h.spend_publish_licence(
-                        str(getattr(_dc, "setup_code", "") or ""), "futures")
-                except Exception as _ac31h:
-                    print(f"retry accounting warning {getattr(_dc, 'signal_id', '?')}: {_ac31h}")
+                # _educate owns the same atomic reservation/commit boundary in
+                # both the first pass and retry pass; no back-door spend exists.
                 continue
         except Exception as _dr_exc:
             print(f"deferred education retry error {getattr(_dc, 'signal_id', '?')}: {_dr_exc}")
@@ -1357,8 +1437,8 @@ def run_discovery_scan() -> Dict[str, int]:
             _slots99 = {str(_k): {"open": int(_v),
                                   "cap": int(_tier99s.setup_cap(_k))}
                         for _k, _v in _by99.items()}
-            # R99q7: the weekly wallet must be readable from the DB summary
-            # («چند از ۲۰۰ مجوز این هفته خرج شد؟» without log diving).
+            # Legacy/Spot wallet remains readable for diagnostics. Futures
+            # publication no longer consults or spends this book.
             _lic99 = _tier99s.weekly_licence_snapshot(
                 list(_slots99.keys()) + ["PINVAL", "ALBROX", "TLBREAK",
                                          "TECHCLASSIC", "SPOT"])
@@ -5190,6 +5270,11 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                         candidate.metadata["confirmation_sent"] = True
                         candidate.metadata.pop("publication_pending", None)
                         _clear_confirmation_publication_retry(candidate)
+                        try:
+                            from analysis.publication_cadence import forget_publication_reservation
+                            forget_publication_reservation(candidate, "confirmation")
+                        except Exception:
+                            pass
                         if any((candidate.metadata.pop("score10_window_hold", None),
                                 candidate.metadata.pop("score10_watch_only", None))):
                             candidate.metadata["score10_window_completed_at"] = \
@@ -5209,7 +5294,10 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                                 print(f"Confirmed photo followup hook skipped {candidate.signal_id}: {_ph72_exc}")
                     elif not gate_lookup_ok:
                         pass  # Fail closed; never republish while DB state is unknown.
-                    elif send_confirmed(candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1]):
+                    elif _send_confirmed_with_cadence(
+                            candidate,
+                            (frames.get((candidate.symbol, candidate.trigger_timeframe))
+                             or (None, closed, None))[1]):
                         # send_confirmed sets durable component receipts in metadata;
                         # result monitoring remains disarmed until this DB update commits.
                         candidate.status = "APPROACHING"
@@ -5238,6 +5326,11 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                             candidate.metadata["confirmation_sent"] = True
                             candidate.metadata.pop("publication_pending", None)
                             _clear_confirmation_publication_retry(candidate)
+                            try:
+                                from analysis.publication_cadence import forget_publication_reservation
+                                forget_publication_reservation(candidate, "confirmation")
+                            except Exception:
+                                pass
                             if any((candidate.metadata.pop("score10_window_hold", None),
                                     candidate.metadata.pop("score10_watch_only", None))):
                                 candidate.metadata["score10_window_completed_at"] = \
@@ -5266,8 +5359,16 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                                 "(manual reconciliation required; no blind replay)"
                             )
                         else:
+                            _cadence_reason = str(candidate.metadata.get(
+                                "publication_cadence_last_reason") or "")
+                            _retry_error = ("hourly publication cadence full"
+                                            if _cadence_reason == "HOURLY_NORMAL_CAP"
+                                            else "confirmation package incomplete")
+                            if _cadence_reason == "HOURLY_NORMAL_CAP":
+                                stats["hourly_cadence_deferred"] = int(
+                                    stats.get("hourly_cadence_deferred", 0)) + 1
                             delay = _defer_confirmation_publication(
-                                candidate, "confirmation package incomplete")
+                                candidate, _retry_error)
                             stats["publish_retry"] = stats.get("publish_retry", 0) + 1
                             print(
                                 f"CONFIRM_PUBLISH_FAILED | {candidate.symbol} | "

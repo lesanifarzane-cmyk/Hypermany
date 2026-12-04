@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "64414b20c59e79dba59e2b45285b69b35faa0977",
-  "nonce": 19,
-  "note": "Owner-approved visual repair R2: rasterize the setup @4x logo exactly once to its final 81px opaque white-composited box before Agg, enforce an independent 16-column box terminus plus real axis/label guard measured on the production-equivalent canvas, and keep log-fit pattern terminals straight in display space. Detector, lifecycle, routing, one-render, results, and Spot strategy behavior remain unchanged. Deploy only after exact-SHA CI proof."
+  "base_sha": "ab9027da7ff290cf6accd4bc7bad0bbec2402d0f",
+  "nonce": 20,
+  "note": "Owner-approved futures cadence replacement: retire session scan, weekly wallet, session licence, and legacy hourly gate from futures publication; atomically allow five normal publications per setup, UTC clock hour, and publication kind (alert/confirmation), with canonical score >=10 outside the count. Preserve quality, duplicate/idempotency, ownership, persistence, risk/reward, routing, Stage A/B policy, setup-specific confirmation copy, lifecycle delivery, and unchanged Spot behavior. Deploy only after exact-SHA CI proof."
 }

@@ -215,6 +215,7 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
             ("ephemeral_zrefine", "zrefine:%", cache_cutoff),
             ("ephemeral_tc_mints", "TCMINT|%", cache_cutoff),
             ("old_tier_hour_counters", "tier_hour_setup:%", counter_cutoff),
+            ("old_publication_hour_counters", "publication_hour_v1:%", counter_cutoff),
             ("old_tier_day_counters", "tier_day_%", app_cutoff),
             ("old_session_counters", "tier_session_count:%", app_cutoff),
         ]

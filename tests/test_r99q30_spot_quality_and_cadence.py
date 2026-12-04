@@ -24,6 +24,8 @@ QUALITY = open(os.path.join(ROOT, "analysis", "spot_pattern_engine.py"),
 MSG = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
 TIER = open(os.path.join(ROOT, "analysis", "tiered_scan.py"),
             encoding="utf-8").read()
+CADENCE = open(os.path.join(ROOT, "analysis", "publication_cadence.py"),
+               encoding="utf-8").read()
 MAIN = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
 
 
@@ -125,47 +127,29 @@ def test_the_candidate_supplies_the_immutable_quality_chart():
     assert "engine_spot.analyze" not in branch
 
 
-# ── hourly cadence (his «باید ساعتی کنیم») ────────────────────────────────
-def test_the_hourly_cap_exists_and_defaults_to_ten():
-    assert 'os.getenv("VIVA_HOURLY_CAP", "10")' in TIER
+# ── hourly cadence (superseding five-slot contract) ───────────────────────
+def test_the_hourly_cap_is_fixed_at_five_and_uses_atomic_mutation():
+    assert "NORMAL_PUBLICATIONS_PER_HOUR = 5" in CADENCE
+    assert "mutate_json" in CADENCE
+    assert 'frozenset({"alert", "confirmation"})' in CADENCE
+    assert "publication_score(subject)" in CADENCE
+    assert "score >= SCORE10_BYPASS" in CADENCE
+
+
+def test_the_scan_retires_stacked_legacy_quotas():
+    assert "reserve_publication(cand, \"alert\")" in MAIN
+    assert "reserve_publication(candidate, \"confirmation\")" in MAIN
+    assert "_tier99j.hourly_pace_ok(" not in MAIN
+    assert "_tier99j.session_licence_ok(" not in MAIN
+    assert "_tier99j.weekly_licence_ok(" not in MAIN
+
+
+def test_the_old_ten_slot_helper_is_not_a_futures_publication_boundary():
+    # Kept as backward-compatible historical API, but production futures has no
+    # call site. Spot remains outside this surgery.
     assert "def hourly_pace_ok(" in TIER
-    assert "def hourly_pace_incr(" in TIER
-
-
-def test_the_scan_gate_is_the_hourly_cap_not_the_stacked_pace():
-    assert "_tier99j.hourly_pace_ok(" in MAIN
-    # the stacked gate that produced pace=92 / ready_new=0 is retired
-    assert "if not _tier99j.sessions_enabled():" not in MAIN
-    assert "_tier99j3.hourly_pace_incr(" in MAIN
-
-
-def test_hourly_cap_behaves():
-    from analysis import tiered_scan as t
-    seen = {}
-
-    class _KV:
-        def get_json(self, k, d=None):
-            return seen.get(k, d)
-
-        def set_json(self, k, v):
-            seen[k] = v
-            return True
-
-    old = t._kv
-    t._kv = lambda: _KV()
-    try:
-        os.environ.pop("VIVA_HOURLY_CAP", None)
-        assert t.hourly_cap() == 10
-        code = "ZZTEST"
-        for i in range(10):
-            assert t.hourly_pace_ok(code) is True
-            t.hourly_pace_incr(code)
-        assert t.hourly_pace_ok(code) is False        # the 11th waits
-        os.environ["VIVA_HOURLY_CAP"] = "0"
-        assert t.hourly_pace_ok(code) is True         # kill switch
-    finally:
-        os.environ.pop("VIVA_HOURLY_CAP", None)
-        t._kv = old
+    assert "hourly_pace_ok(" not in MAIN
+    assert "hourly_pace_incr(" not in MAIN
 
 
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────

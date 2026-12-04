@@ -1,10 +1,8 @@
-"""R99q28 — trading-session licences (Viva 10-19).
+"""Historical R99q28 session helpers plus their production retirement.
 
-«سشن های معاملاتی رو مشخص بکنی ... نیویورک ۱۵ مجوز، لندن ۱۵، توکیو ۱۰ ... بقیه
- اوقات بین سشن ها کلا اسکن قطع بشه .. از ۱۵ دقیقه قبل از هر سشن»
-
-The weekly wallet stays the outer ceiling; sessions shape the day. Everything
-here is fail-open and switchable.
+The helper module remains backward-compatible for diagnostics. Futures
+publication no longer consults its scan window or licence book: the atomic
+five-per-setup hourly cadence supersedes both, while Spot stays untouched.
 """
 import os
 import sys
@@ -101,30 +99,24 @@ def test_a_kv_failure_never_silences_the_bot(monkeypatch):
     assert ts.session_licence_ok("TLBREAK", _at(3)) is True
 
 
-def test_main_wires_both_lanes_and_spot_is_unlimited():
+def test_main_retires_session_gates_and_keeps_spot_policy_untouched():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    assert "session_licence_ok(" in src
-    assert "session_licence_incr(" in src
-    assert "in_scan_window()" in src
+    assert "session_licence_ok(" not in src
+    assert "session_licence_incr(" not in src
+    assert "in_scan_window()" not in src
     assert "VIVA_SPOT_UNLIMITED" in src
+    # The only surviving weekly wallet call belongs to the unchanged Spot lane.
+    assert src.count("weekly_licence_ok(") == 1
 
 
-def test_the_futures_quota_is_the_hourly_cap_not_a_stacked_pace():
-    """10-19 evidence: every setup had already spent its flat 25 by 07:00, so
-    `weekly_pace_ok` was False for the rest of the day. R99q28 guarded the pace
-    behind the session book — and 10-20 proved that was not enough either: the
-    funnel still read `pace=92 ready_new=0` on every scan. R99q30 therefore
-    REPLACES both sub-gates with the cadence he asked for («باید ساعتی کنیم»):
-    at most VIVA_HOURLY_CAP alerts per setup per clock hour, with the weekly
-    wallet kept as the outer bound."""
+def test_futures_uses_the_atomic_five_slot_cadence_in_both_publication_paths():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    i = src.index("session_licence_ok(")
-    j = src.index("hourly_pace_ok(", i)
-    between = src[i:j]
-    assert "session_licence_ok(" in between
-    assert "if not _tier99j.sessions_enabled():" not in src, (
-        "the stacked sessions+pace pair is retired")
-    assert "_tier99j.hourly_pace_ok(" in src
+    assert "_candidate_cadence_reservation = reserve_publication(" in src
+    assert "candidate, \"alert\")" in src
+    assert "_send_confirmed_with_cadence(" in src
+    assert "reserve_publication(candidate, \"confirmation\")" in src
+    assert "_tier99j.hourly_pace_ok(" not in src
+    assert "_tier99j.weekly_licence_ok(" not in src
 
 
 def test_sessions_enabled_is_public():

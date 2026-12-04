@@ -13,11 +13,10 @@ AGG_MAP here is the single source of truth, and aggregate_frame() is the
 pure, tested reference implementation (epoch-aligned buckets, COMPLETE
 buckets only — a forming bar must never pretend to be closed).
 
-Quality law (§13): at most VIVA_MAX_SIGNALS_PER_DAY new publishes/day
-(counted per lane, capped on the TOTAL) and VIVA_MAX_CONCURRENT_POSITIONS
-open chains. Confirms of already-alerted chains are NEVER gated — the cap
-only trims NEW mints. Per-setup score floors land with each setup's own
-completion (starting TECHCLASSIC).
+Historical quota helpers remain here for backward compatibility and the
+unchanged Spot lane. Futures initial alerts and confirmations no longer use the
+weekly/session/legacy-hourly books; ``analysis.publication_cadence`` owns their
+atomic five-per-setup/hour/kind publication boundary.
 """
 from __future__ import annotations
 
