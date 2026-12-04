@@ -110,6 +110,16 @@ SPOT_LOGO_MASTER_PATH = os.path.join(
 _SPOT_TIP_FRACTION = None      # measured once from the asset's alpha, cached
 
 
+def _spot_watermark_image():
+    """Load the native approved raster for the large centre watermark.
+
+    Deliberately not cached: the full-resolution array is needed only while one
+    serialized chart is rendered and can be released with its closed figure.
+    The small header mark has its own cached, output-sized pipeline below.
+    """
+    return mpimg.imread(SPOT_MASTER_LOGO_PATH)
+
+
 def _spot_logo_tip_fraction() -> float:
     """Vertical centre of the mark's LEFT sharp tip, as a fraction of its height.
 
@@ -1257,15 +1267,16 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     ax.grid(False)
 
     # 4. Draw Official Viva Signals Watermark in Center
-    # One 1540px RGBA master feeds both watermark and corner mark.  Matplotlib
-    # downsamples it with Lanczos; the final encoder keeps RGB/RGBA true-colour.
+    # The large watermark must use the native 1096×1148 approved asset.  Reusing
+    # `_spot_logo_image()` here enlarged a ~97 px HEADER raster by roughly 7×,
+    # which produced the reported dotted/jagged diagonals.  This restores the
+    # historically healthy full-resolution watermark while leaving the current
+    # small Spot header mark and every other chart element untouched.
     logo_path = SPOT_MASTER_LOGO_PATH
     if os.path.isfile(logo_path):
         try:
             mark_ax = ax.inset_axes([0.255, 0.20, 0.49, 0.62], transform=ax.transAxes, zorder=1)
-            # R99q28 (his 10-19: «کیفیت لوگوهام در چارتهای اسپات بشدت پایینه»):
-            # lanczos instead of the default nearest-neighbour downsample.
-            mark_ax.imshow(_spot_logo_image(), alpha=0.070,
+            mark_ax.imshow(_spot_watermark_image(), alpha=0.070,
                            interpolation='lanczos', resample=True)
             mark_ax.set_axis_off()
             mark_ax.patch.set_alpha(0)

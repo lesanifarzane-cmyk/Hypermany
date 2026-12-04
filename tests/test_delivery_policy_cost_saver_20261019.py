@@ -165,18 +165,21 @@ def test_tp_and_stop_are_one_text_only_main_receipt(monkeypatch):
         ("tp1", "execution"), ("stop", "execution")]
 
 
-def test_setup_confirmation_integration_uses_main_receipts_not_old_formatter(monkeypatch):
+def test_setup_confirmation_copies_photo_but_keeps_legacy_formatter(monkeypatch):
     import bot.messages_v7 as M
 
     monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
     candidate = _candidate("PINVAL")
     captured = {}
+    formatter_calls = []
     monkeypatch.setattr(M, "_publication_score_gate", lambda *a, **k: True)
     monkeypatch.setattr(M, "_candidate_announce_channel", lambda *a, **k: "-200")
     monkeypatch.setattr(M, "_setup_announce_channel", lambda *a, **k: "-200")
     monkeypatch.setattr(M, "_stage_file_id", lambda *a, **k: "TG-FILE")
-    monkeypatch.setattr(M, "_tf_channel_text",
-                        lambda *a, **k: pytest.fail("old announce formatter ran"))
+    monkeypatch.setattr(
+        M, "_tf_channel_text",
+        lambda owner, result: formatter_calls.append((owner.setup_code, result))
+        or "LEGACY SETUP CONFIRMED CARD")
     monkeypatch.setattr(M, "_chain_by_code_get", lambda *a, **k: {})
     monkeypatch.setattr(M, "_setup_chain_set_by_code", lambda *a, **k: None)
 
@@ -189,13 +192,15 @@ def test_setup_confirmation_integration_uses_main_receipts_not_old_formatter(mon
     assert M.tf_channel_publish_confirmed(
         candidate, file_id="TG-FILE", source_chat="-100",
         source_photo_mid=301, source_text_mid=302) == 502
-    assert captured["text"] == ""
+    assert formatter_calls and formatter_calls[0][0] == "PINVAL"
+    assert captured["text"] == "LEGACY SETUP CONFIRMED CARD"
     assert captured["copy_from_chat"] == "-100"
     assert captured["copy_from_message_id"] == 301
-    assert captured["copy_from_text_message_id"] == 302
+    # Main text supplies only the link identity; it is never copied as content.
+    assert captured["copy_from_text_message_id"] == 0
 
 
-def test_confirmation_destination_copies_main_photo_and_text(monkeypatch):
+def test_confirmation_destination_copies_photo_and_sends_setup_text(monkeypatch):
     import bot.messages_v7 as M
     import bot.stage_artifacts as artifacts
     import database.publication_state as state
@@ -220,24 +225,24 @@ def test_confirmation_destination_copies_main_photo_and_text(monkeypatch):
         copies.append(("photo", src_chat, src_mid, dst, kw.get("label"))) or 501)
     monkeypatch.setattr(
         M, "_copy_telegram_message",
-        lambda src_chat, src_mid, dst, **kw:
-        copies.append(("text", src_chat, src_mid, dst, kw.get("audit_kind"))) or 502)
+        lambda *a, **k: pytest.fail("Main Confirmed text was copied"))
     monkeypatch.setattr(M, "_send_photo_file_id",
                         lambda *a, **k: pytest.fail("sendPhoto file_id path used"))
     monkeypatch.setattr(M, "send_photo",
                         lambda *a, **k: pytest.fail("PNG upload path used"))
-    monkeypatch.setattr(M, "send_message",
-                        lambda *a, **k: pytest.fail("text was reformatted/sent"))
+    sent_text = []
+    monkeypatch.setattr(
+        M, "send_message",
+        lambda text, dst, **kw: sent_text.append((text, dst)) or 502)
 
     assert M._post_stage_chart_then_text(
-        "viva-copy-1", "confirmation", "announce", None, "unused", "-200",
+        "viva-copy-1", "confirmation", "announce", None,
+        "LEGACY SETUP CONFIRMED CARD", "-200",
         file_id="TG-FILE", copy_from_chat="-100",
-        copy_from_message_id=301, copy_from_text_message_id=302,
+        copy_from_message_id=301, copy_from_text_message_id=0,
     ) == (501, 502)
-    assert copies == [
-        ("photo", "-100", 301, "-200", ""),
-        ("text", "-100", 302, "-200", "text-copy"),
-    ]
+    assert copies == [("photo", "-100", 301, "-200", "")]
+    assert sent_text == [("LEGACY SETUP CONFIRMED CARD", "-200")]
 
 
 def test_outbox_requires_main_only_for_targeted_tp(monkeypatch):

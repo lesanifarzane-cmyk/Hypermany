@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "973c8095df32456e61f20aeea6d401cbb5593013",
-  "nonce": 17,
-  "note": "CI follow-up for the owner-approved Spot restore + Futures COST_SAVER_V1 release. The only release change is a full-history Actions checkout so immutable recovery/allowlist tests can read their reviewed historical SHAs; runtime source and delivery policy are unchanged from 973c809. Re-run guarded production deployment after exact-SHA CI proof."
+  "base_sha": "434870c414b5d51ba417bcc85f14b83b982d157c",
+  "nonce": 18,
+  "note": "Owner-approved 4 Dec visual regression repair: restore native-resolution Spot centre watermark, make setup header-logo preprocessing match final export DPI and Spot alpha compositing, guarantee the setup live-to-axis/box future-space contract, and preserve legacy setup-specific Confirmed text while reusing only Main's rendered photo. Deploy only after exact-SHA CI proof."
 }

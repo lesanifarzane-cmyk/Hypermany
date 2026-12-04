@@ -72,6 +72,7 @@ SPOT_RENDERER_CHANGED = {
 SPOT_RENDERER_ADDED = {
     "_spot_candle_view_bounds", "_spot_final_viewport_plan",
     "_spot_logo_tip_fraction", "_spot_prepare_render_lines",
+    "_spot_watermark_image",
     "_spot_projection_display_x", "_spot_public_composition_metrics",
     "spot_public_spacing_plan",
 }

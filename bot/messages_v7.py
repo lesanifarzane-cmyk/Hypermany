@@ -391,6 +391,36 @@ SETUP_PANEL_LEFT = 0.014
 SETUP_PANEL_RIGHT = 0.9390
 SETUP_PANEL_W = SETUP_PANEL_RIGHT - SETUP_PANEL_LEFT
 
+# Owner 2026-12-04: the live candle must stay at least eighteen candle-widths
+# left of the price axis and setup boxes must own sixteen clear future columns.
+# Two guard columns keep a box edge/label off the in-panel price ladder.
+SETUP_LIVE_AXIS_MIN_CANDLE_WIDTHS = 18
+SETUP_BOX_FUTURE_COLUMNS = 16
+SETUP_BOX_AXIS_GUARD_COLUMNS = 2
+
+
+def _setup_future_space_bars(count: int, frozen_pad: int = 0) -> int:
+    """Return a setup future strip that cannot violate the 18/16-column law.
+
+    The proportional rule still prevents a deep-history chart from receiving a
+    visually tiny strip.  A legacy per-id freeze may retain a larger pad, but a
+    smaller historical value is upgraded without changing any detector data.
+    """
+    try:
+        n = max(0, int(count or 0))
+    except (TypeError, ValueError):
+        n = 0
+    try:
+        frozen = max(0, int(frozen_pad or 0))
+    except (TypeError, ValueError):
+        frozen = 0
+    minimum = max(
+        SETUP_LIVE_AXIS_MIN_CANDLE_WIDTHS,
+        SETUP_BOX_FUTURE_COLUMNS + SETUP_BOX_AXIS_GUARD_COLUMNS,
+    )
+    return max(minimum, frozen, int(round(0.093 * float(n))))
+
+
 CHART_THEME = {
     key: os.getenv(f"CHART_{key.upper()}_COLOR", default)
     for key, default in _BASE.items()
@@ -2415,8 +2445,13 @@ def _add_author_credit(fig) -> bool:
         _right36 = 0.9955 - _credit_shift_x
         _lh = 0.058
         if os.path.isfile(CHART_LOGO_PATH) or os.path.isfile(CHART_LOGO_MASTER_PATH):
+            # The figure is created at matplotlib's interactive DPI but exported
+            # at CHART_DPI.  Sizing from ``fig.dpi`` made a ~49 px mark that the
+            # PNG encoder enlarged to ~71 px, producing the reported dark halo.
+            # Preprocess directly to the final raster box, exactly as Spot does.
+            _output_dpi = chart_render_dpi("CHART_DPI")
             _target_h_px = int(round(
-                _lh * float(fig.get_figheight()) * float(fig.dpi)))
+                _lh * float(fig.get_figheight()) * float(_output_dpi)))
             _lim = _setup_logo_image(_target_h_px)
             _lw = _lh * (float(_lim.shape[1]) / float(_lim.shape[0])) \
                 * (float(fig.get_figheight()) / float(fig.get_figwidth()))
@@ -2428,9 +2463,9 @@ def _add_author_credit(fig) -> bool:
                  va="center", zorder=24)
         if _lim is not None:
             _lax = fig.add_axes([_lx36, 0.936 - _lh / 2.0, _lw, _lh], zorder=24)
-            # The array already matches this output box; Spot's lossless export
-            # contract nevertheless keeps Lanczos enabled for backend scaling.
-            _lax.imshow(_lim, alpha=0.95, interpolation="lanczos", resample=True)
+            # The array already matches this final output box.  Full alpha and
+            # the same Lanczos compositing as Spot keep its facets/edges intact.
+            _lax.imshow(_lim, alpha=1.0, interpolation="lanczos", resample=True)
             _lax.axis("off")
         return True
     except Exception as exc:
@@ -4692,8 +4727,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # with a narrow strip on one card and a third of the panel empty on
         # the next: «یکی پر از کندل یکی تا آخر سفید». The strip is now a
         # constant FRACTION of the panel — screen space, never bar space.
+        # 2026-12-04 adds a hard floor: >=18 future columns, which also leaves
+        # sixteen clear box columns plus two price-axis guard columns.
         # Spot keeps its own window (R99q35 law, untouched).
-        future = 45 if _is_spot else max(8, int(round(0.093 * float(count))))
+        future = 45 if _is_spot else _setup_future_space_bars(count)
         # ── R99q37d (his 10-20 15:20, the proof he handed me: ONE unique id,
         # TWO charts minutes apart). q37b fixed the SIZE of the strip; this
         # fixes the WINDOW itself. The visible span (bars from the left edge
@@ -4713,8 +4750,14 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 if _fx37 and len(_fx37) == 2:
                     _nv37 = int(float(_fx37[0])); _pd37 = int(float(_fx37[1]))
                     if 20 <= _nv37 <= 600 and 3 <= _pd37 <= 90:
-                        _xfroz = (_nv37, _pd37)
-                        future = _pd37
+                        # Upgrade old 8–17-column freezes without sacrificing a
+                        # single historical candle: extend both total span and
+                        # right pad by the same delta, so the frozen left edge is
+                        # unchanged while the price axis moves right.
+                        _safe_pd37 = _setup_future_space_bars(count, _pd37)
+                        _safe_nv37 = _nv37 + max(0, _safe_pd37 - _pd37)
+                        _xfroz = (_safe_nv37, _safe_pd37)
+                        future = _safe_pd37
             except Exception:
                 _xfroz = None
         # R99o/R99p (Viva 10-15, R99i-pattern consult): TC/ALBROX own their
@@ -7559,7 +7602,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 try:
                     _x0f37, _x1f37 = ax.get_xlim()
                     _nv37b = int(round(float(_x1f37) - float(_x0f37)))
-                    _pd37b = int(round(float(_x1f37) - float(count)))
+                    _raw_pd37b = int(round(float(_x1f37) - float(count)))
+                    _pd37b = _setup_future_space_bars(count, _raw_pd37b)
+                    _nv37b += max(0, _pd37b - _raw_pd37b)
                     if 20 <= _nv37b <= 600 and 3 <= _pd37b <= 90:
                         _md37b = candidate.metadata if isinstance(candidate.metadata, dict) else {}
                         _md37b["chart_x_frozen"] = [_nv37b, _pd37b]
@@ -8589,8 +8634,8 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
     copy_source = bool(copy_from_chat and int(copy_from_message_id or 0))
     copy_text_source = bool(
         copy_from_chat and int(copy_from_text_message_id or 0))
-    if copy_text_source != copy_source:
-        mark_retryable(claim, "Telegram copy requires both source receipts")
+    if copy_text_source and not copy_source:
+        mark_retryable(claim, "Telegram text copy requires a photo source receipt")
         return 0, 0
     if not chart and not file_id and not copy_source:
         mark_retryable(claim, "required chart missing before send")
@@ -8673,8 +8718,8 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         # Other products retain the historical text→predecessor relation.
         text_parent = photo_mid if spot_domino else int(reply_to or 0)
         if copy_text_source:
-            # Copy the exact Confirmed text from Main. Telegram preserves its
-            # entities/formatting; no formatter or media upload runs here.
+            # Optional compatibility path. COST_SAVER setup confirmations do
+            # not enter it: they copy only the photo and send their legacy text.
             text_mid = int(_copy_telegram_message(
                 str(copy_from_chat), int(copy_from_text_message_id), chat,
                 reply_to_message_id=int(text_parent or 0) or None,
@@ -10226,49 +10271,47 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         return 0
     copy_chat = ""
     copy_photo_mid = 0
-    copy_text_mid = 0
+    main_text_mid = int(source_text_mid or 0)
     copy_mode = setup_confirm_copy_enabled(candidate) and not _is_spot_confirm
+    source_chain = {}
+    try:
+        source_chain = _chain_by_code_get(code) or {}
+    except Exception:
+        source_chain = {}
     if copy_mode:
+        # COST_SAVER reuses only Main's already-rendered PHOTO.  The destination
+        # text remains the historical setup-specific Confirmed card below; Main
+        # text must never replace that formatter again.
         copy_chat = str(source_chat or CHAT_ID_EXECUTION or CHAT_ID_ADMIN or "")
-        copy_photo_mid = int(source_photo_mid or 0)
-        copy_text_mid = int(source_text_mid or 0)
-        if not copy_photo_mid or not copy_text_mid:
-            try:
-                source_chain = _chain_by_code_get(code) or {}
-                copy_photo_mid = int(
-                    copy_photo_mid or source_chain.get("confirmed_photo") or 0)
-                copy_text_mid = int(
-                    copy_text_mid or source_chain.get("confirmed") or 0)
-            except Exception:
-                pass
-        if not copy_photo_mid or not copy_text_mid:
+        copy_photo_mid = int(
+            source_photo_mid or source_chain.get("confirmed_photo") or 0)
+        main_text_mid = int(
+            main_text_mid or source_chain.get("confirmed") or 0)
+        if not copy_photo_mid or not main_text_mid:
             print(f"Confirmation copy source incomplete {code}; "
                   "waiting for Main photo+text receipts")
             return 0
-        # Exact Telegram copies own the destination content. Do not spend CPU
-        # rebuilding the old setup-channel formatter or its links.
-        text = ""
-    else:
-        result_line = "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>"
-        text = _tf_channel_text(candidate, result_line)
-        # r53 link law: the legacy card links to its own Main confirmation.
-        try:
-            chain0 = _chain_by_code_get(code)
-            confirmed_mid = int((chain0 or {}).get("confirmed") or 0)
-            confirmed_link = (_telegram_message_link(
-                CHAT_ID_EXECUTION or CHAT_ID_ADMIN, confirmed_mid)
-                if confirmed_mid else "")
-            if confirmed_link:
-                stamp = (f'🔗 پیام تأیید در کانال اصلی: '
-                         f'<a href="{confirmed_link}">{_e(code)}</a>')
-                if "🔗 آخرین نتیجه:" in text:
-                    text = text.replace(
-                        "🔗 آخرین نتیجه:", stamp + "\n🔗 آخرین نتیجه:", 1)
-                else:
-                    text = text.replace(
-                        "📌 <b>VIVAMON", stamp + "\n\n📌 <b>VIVAMON", 1)
-        except Exception:
-            pass
+
+    result_line = "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>"
+    text = _tf_channel_text(candidate, result_line)
+    # r53 link law: the legacy setup card links to its own Main confirmation.
+    try:
+        confirmed_mid = int(main_text_mid or source_chain.get("confirmed") or 0)
+        confirmed_chat = str(
+            copy_chat or source_chat or CHAT_ID_EXECUTION or CHAT_ID_ADMIN or "")
+        confirmed_link = (_telegram_message_link(confirmed_chat, confirmed_mid)
+                          if confirmed_mid else "")
+        if confirmed_link:
+            stamp = (f'🔗 پیام تأیید در کانال اصلی: '
+                     f'<a href="{confirmed_link}">{_e(code)}</a>')
+            if "🔗 آخرین نتیجه:" in text:
+                text = text.replace(
+                    "🔗 آخرین نتیجه:", stamp + "\n🔗 آخرین نتیجه:", 1)
+            else:
+                text = text.replace(
+                    "📌 <b>VIVAMON", stamp + "\n\n📌 <b>VIVAMON", 1)
+    except Exception:
+        pass
     if _is_spot_confirm:
         try:
             from analysis.spot_engine import spot_chain_claim_is_active
@@ -10294,7 +10337,8 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
             spot_domino=_is_spot_confirm,
             copy_from_chat=copy_chat,
             copy_from_message_id=copy_photo_mid,
-            copy_from_text_message_id=copy_text_mid)
+            # Zero is deliberate: setup channels format their own legacy card.
+            copy_from_text_message_id=0)
         if not mid:
             print(f"TF-channel publish failed {code} → {chat}")
             return 0

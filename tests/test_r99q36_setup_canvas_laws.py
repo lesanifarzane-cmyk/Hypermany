@@ -215,10 +215,22 @@ def test_the_retest_zone_is_drawn_only_for_the_zone_family():
 # «یک آیدی یکتا در فاصلهٔ چند دقیقه دو هندسهٔ کاملاً متفاوت» — the same id
 # rendered through analysis / ready / confirmed must land on the identical
 # x-window, y-window and panel. This is the law the three levers below serve.
-def test_the_future_strip_is_a_fraction_never_a_bar_count():
-    assert ("future = 45 if _is_spot else max(8, int(round(0.093 * float(count))))"
-            in MSG)
-    assert "future = 45 if _is_spot else (18 if _cfm73 else 16)" not in MSG
+def test_the_future_strip_guarantees_live_gap_and_box_columns():
+    import bot.messages_v7 as M
+
+    for count in (20, 60, 95, 120, 145, 300, 600):
+        future = M._setup_future_space_bars(count)
+        # x-right is count+future while live is count-1.
+        assert (count + future) - (count - 1) \
+            >= M.SETUP_LIVE_AXIS_MIN_CANDLE_WIDTHS
+        # Boxes end two columns before the axis and still own sixteen columns.
+        assert future - M.SETUP_BOX_AXIS_GUARD_COLUMNS \
+            >= M.SETUP_BOX_FUTURE_COLUMNS
+    # Deep tapes retain the proportional screen-space law.
+    assert M._setup_future_space_bars(600) >= round(0.093 * 600)
+    # A legacy per-id freeze below the new floor is upgraded, never trusted.
+    assert M._setup_future_space_bars(120, 8) >= 18
+    assert "future = 45 if _is_spot else _setup_future_space_bars(count)" in MSG
 
 
 def test_the_price_window_is_frozen_per_id_not_per_message_kind():
