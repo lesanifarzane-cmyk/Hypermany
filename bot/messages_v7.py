@@ -9,7 +9,7 @@ import json
 import re
 import os
 import threading
-from functools import wraps
+from functools import lru_cache, wraps
 import time
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone
@@ -43,6 +43,13 @@ from analysis.render_contract import (
 )
 from analysis.risk import build_money_management
 from analysis.trade_management import EXIT_WEIGHTS, build_ladder
+from bot.delivery_policy import (
+    detailed_alerts_enabled, final_to_main_enabled,
+    intermediate_results_enabled, journal_enabled,
+    lifecycle_hit_charts_enabled, public_separators_enabled,
+    setup_confirm_copy_enabled, setup_status_edits_enabled, stage_a_enabled,
+    techclassic_preview_enabled,
+)
 from config import get_settings
 
 SETTINGS = get_settings()
@@ -465,7 +472,74 @@ CHART_LOGO_PATH = os.getenv(
     "CHART_LOGO_PATH",
     os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "vivasignals-logo@4x.png"),
 )
+CHART_LOGO_MASTER_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "assets", "vivasignals-logo-master.png")
 SETUP_STICKER_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "stickers")
+
+
+@lru_cache(maxsize=12)
+def _setup_logo_image(target_height_px: int):
+    """Small setup mark through the exact Spot asset/compositing pipeline.
+
+    Both chart families now use the master PNG, the same alpha crop, twelve-pass
+    neighbour de-veil, one Lanczos downsample, and the same 0.6/160 sharpen plus
+    1.10 contrast and 1.06 colour treatment. Only the final pixel box differs.
+    """
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageEnhance, ImageFilter
+
+        source = (CHART_LOGO_MASTER_PATH
+                  if os.path.isfile(CHART_LOGO_MASTER_PATH)
+                  else CHART_LOGO_PATH)
+        src = Image.open(source).convert("RGBA")
+        alpha0 = src.split()[3].point(lambda value: 255 if value > 8 else 0)
+        box = alpha0.getbbox()
+        if box:
+            src = src.crop(box)
+        try:
+            arr = np.asarray(src).astype(np.float32)
+            rgb, alpha = arr[..., :3].copy(), arr[..., 3]
+            todo = alpha < 250
+            if todo.any():
+                known = np.where((alpha >= 250)[..., None], rgb, 0.0)
+                weight = (alpha >= 250).astype(np.float32)
+                for _ in range(12):
+                    if not todo.any():
+                        break
+                    acc = np.zeros_like(rgb)
+                    wsum = np.zeros_like(weight)
+                    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1),
+                                   (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        acc += np.roll(np.roll(known, dy, axis=0), dx, axis=1)
+                        wsum += np.roll(np.roll(weight, dy, axis=0), dx, axis=1)
+                    fill = wsum > 0
+                    rgb[fill] = acc[fill] / wsum[fill][:, None]
+                    known = np.where(fill[..., None], rgb, known)
+                    weight = np.where(fill, 1.0, weight)
+                    todo &= ~fill
+            src = Image.fromarray(
+                np.dstack([np.clip(rgb, 0, 255), alpha]).astype(np.uint8),
+                mode="RGBA")
+        except Exception:
+            pass
+
+        height = max(8, min(220, int(round(target_height_px or 8))))
+        size = (max(1, int(round(src.width * height / max(1, src.height)))),
+                height)
+        mark = src.resize(size, Image.LANCZOS)
+        rgb = mark.convert("RGB").filter(
+            ImageFilter.UnsharpMask(radius=0.6, percent=160, threshold=0))
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.10)
+        rgb = ImageEnhance.Color(rgb).enhance(1.06)
+        mark = Image.merge("RGBA", (*rgb.split(), mark.split()[3]))
+        buf = BytesIO()
+        mark.save(buf, format="PNG")
+        buf.seek(0)
+        return mpimg.imread(buf)
+    except Exception as exc:
+        print(f"Setup logo preprocessing warning: {exc}")
+        return mpimg.imread(CHART_LOGO_PATH)
 
 # ── Viva 09-21: «موتور تولید زبان فارسی در چارت خرابه» — Persian drawn into a
 # figure needs a font WITH Arabic glyphs and needs shaping + bidi. Both live in
@@ -2340,8 +2414,10 @@ def _add_author_credit(fig) -> bool:
         _credit_shift_x = (_credit_shift_cm / 2.54) / float(fig.get_figwidth())
         _right36 = 0.9955 - _credit_shift_x
         _lh = 0.058
-        if os.path.isfile(CHART_LOGO_PATH):
-            _lim = mpimg.imread(CHART_LOGO_PATH)
+        if os.path.isfile(CHART_LOGO_PATH) or os.path.isfile(CHART_LOGO_MASTER_PATH):
+            _target_h_px = int(round(
+                _lh * float(fig.get_figheight()) * float(fig.dpi)))
+            _lim = _setup_logo_image(_target_h_px)
             _lw = _lh * (float(_lim.shape[1]) / float(_lim.shape[0])) \
                 * (float(fig.get_figheight()) / float(fig.get_figwidth()))
             _lx36 = _right36 - _lw
@@ -2352,9 +2428,8 @@ def _add_author_credit(fig) -> bool:
                  va="center", zorder=24)
         if _lim is not None:
             _lax = fig.add_axes([_lx36, 0.936 - _lh / 2.0, _lw, _lh], zorder=24)
-            # A 1096×1148 transparent source is reduced to ~60 output pixels.
-            # Explicit Lanczos avoids the jagged/soft header mark produced by
-            # backend-default interpolation; PNG export remains true-colour.
+            # The array already matches this output box; Spot's lossless export
+            # contract nevertheless keeps Lanczos enabled for backend scaling.
             _lax.imshow(_lim, alpha=0.95, interpolation="lanczos", resample=True)
             _lax.axis("off")
         return True
@@ -8283,6 +8358,44 @@ def _chart_label(symbol: str = "", code: str = "", title_fa: str = "") -> str:
     return _fa_guard(" • ".join(p for p in parts if p))
 
 
+def _copy_telegram_message(from_chat_id: str, from_message_id: int,
+                           chat_id: str, caption: str = "",
+                           reply_to_message_id: Optional[int] = None,
+                           audit_kind: str = "message-copy") -> Optional[int]:
+    """Copy an existing Telegram message server-side, without media transfer."""
+    if (not TOKEN or not from_chat_id or not int(from_message_id or 0)
+            or not chat_id):
+        return None
+    payload = {
+        "chat_id": str(chat_id),
+        "from_chat_id": str(from_chat_id),
+        "message_id": int(from_message_id),
+    }
+    if caption:
+        payload["caption"] = str(caption)
+        payload["parse_mode"] = "HTML"
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    result = _tg_post(
+        "https://api.telegram.org/bot" + TOKEN + "/copyMessage",
+        data=payload, timeout=20)
+    if not result:
+        return None
+    mid = int(result.get("result", {}).get("message_id") or 0) or None
+    _audit_send(audit_kind, chat_id, mid)
+    return mid
+
+
+def _copy_photo_message(from_chat_id: str, from_message_id: int,
+                        chat_id: str, label: str = "",
+                        reply_to_message_id: Optional[int] = None) -> Optional[int]:
+    """Compatibility wrapper for a server-side confirmation-photo copy."""
+    return _copy_telegram_message(
+        from_chat_id, from_message_id, chat_id, caption=label,
+        reply_to_message_id=reply_to_message_id, audit_kind="photo-copy")
+
+
 def _send_photo_file_id(file_id: str, chat_id: str, label: str = "",
                         reply_to_message_id: Optional[int] = None,
                         reply_markup: Optional[dict] = None) -> Optional[int]:
@@ -8400,7 +8513,10 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
                                 chart, text: str, target, *, reply_to=None,
                                 reply_markup=None, label: str = "",
                                 file_id: str = "",
-                                spot_domino: bool = False) -> tuple:
+                                spot_domino: bool = False,
+                                copy_from_chat: str = "",
+                                copy_from_message_id: int = 0,
+                                copy_from_text_message_id: int = 0) -> tuple:
     """Atomically claim and deliver one immutable stage/destination package.
 
     The database reservation is semantic (not display-ID based), stage-aware and
@@ -8470,7 +8586,13 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         return 0, 0
 
     file_id = str(file_id or _stage_file_id(sid, stage) or "")
-    if not chart and not file_id:
+    copy_source = bool(copy_from_chat and int(copy_from_message_id or 0))
+    copy_text_source = bool(
+        copy_from_chat and int(copy_from_text_message_id or 0))
+    if copy_text_source != copy_source:
+        mark_retryable(claim, "Telegram copy requires both source receipts")
+        return 0, 0
+    if not chart and not file_id and not copy_source:
         mark_retryable(claim, "required chart missing before send")
         print(f"Stage delivery blocked {sid}/{stage}/{role}: required chart missing")
         return 0, 0
@@ -8508,7 +8630,14 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         if not mark_sending(claim):
             return 0, 0
         photo_parent = (int(reply_to or 0) or None) if spot_domino else None
-        if file_id:
+        if copy_source:
+            photo_mid = int(_copy_photo_message(
+                str(copy_from_chat), int(copy_from_message_id), chat,
+                # Empty caption override preserves the exact main photo card.
+                label="",
+                **({"reply_to_message_id": photo_parent}
+                   if photo_parent else {})) or 0)
+        elif file_id:
             photo_mid = int(_send_photo_file_id(
                 file_id, chat, label=label,
                 **({"reply_to_message_id": photo_parent} if photo_parent else {})) or 0)
@@ -8543,10 +8672,18 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
         # so the next photo can continue the domino without detaching its text.
         # Other products retain the historical text→predecessor relation.
         text_parent = photo_mid if spot_domino else int(reply_to or 0)
-        _text_kw = {"reply_to_message_id": int(text_parent or 0) or None}
-        if reply_markup is not None:
-            _text_kw["reply_markup"] = reply_markup
-        text_mid = int(send_message(text, chat, **_text_kw) or 0)
+        if copy_text_source:
+            # Copy the exact Confirmed text from Main. Telegram preserves its
+            # entities/formatting; no formatter or media upload runs here.
+            text_mid = int(_copy_telegram_message(
+                str(copy_from_chat), int(copy_from_text_message_id), chat,
+                reply_to_message_id=int(text_parent or 0) or None,
+                audit_kind="text-copy") or 0)
+        else:
+            _text_kw = {"reply_to_message_id": int(text_parent or 0) or None}
+            if reply_markup is not None:
+                _text_kw["reply_markup"] = reply_markup
+            text_mid = int(send_message(text, chat, **_text_kw) or 0)
         if not text_mid:
             _rollback_external([photo_mid], "text send returned no receipt")
             return 0, 0
@@ -8600,9 +8737,95 @@ def _post_stage_chart_then_text(candidate_or_sid, stage: str, role: str,
     return photo_mid, text_mid
 
 
+
+def _post_stage_text_only(candidate_or_sid, stage: str, role: str,
+                          text: str, target, *, reply_to=None,
+                          reply_markup=None) -> int:
+    """At-most-once lifecycle receipt with no chart allocation or upload.
+
+    ``publication_state`` historically models a photo+text package.  A single
+    Telegram text message occupies both receipt columns with the same message
+    id; this preserves crash adoption and idempotency without a schema change or
+    a fake image.  Existing committed chart+text rows remain readable and return
+    their text receipt during a rolling migration.
+    """
+    sid = (str(candidate_or_sid.signal_id)
+           if hasattr(candidate_or_sid, "signal_id")
+           else str(candidate_or_sid or ""))
+    chat = str(target or "")
+    if not sid or not chat or not text:
+        return 0
+    from database.publication_state import (
+        claim_publication, commit_publication, mark_retryable, mark_sending,
+        mark_uncertain, record_partial,
+    )
+
+    claim = claim_publication(candidate_or_sid, stage, role, chat)
+    if claim.committed:
+        return int(claim.text_message_id or claim.photo_message_id or 0)
+    if not claim.acquired:
+        print(f"Text-stage claim blocked {sid}/{stage}/{role}/{chat}: "
+              f"{claim.outcome}:{claim.state}")
+        return 0
+    if not mark_sending(claim):
+        return 0
+
+    kwargs = {"reply_to_message_id": int(reply_to or 0) or None}
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    message_id = int(send_message(text, chat, **kwargs) or 0)
+    if not message_id:
+        # Telegram may have accepted a request whose response was lost.  Never
+        # blind-retry that unknowable external outcome.
+        mark_uncertain(claim, "text-only send returned no receipt")
+        return 0
+    try:
+        recorded = record_partial(
+            claim, photo_message_id=message_id,
+            text_message_id=message_id)
+    except Exception as exc:
+        recorded = False
+        print(f"Text-stage receipt persist failed {sid}/{stage}/{role}: {exc}")
+    if not recorded:
+        deletion = delete_message_outcome(chat, message_id)
+        if deletion.get("ok"):
+            mark_retryable(claim, "text-only receipt could not be persisted")
+        else:
+            mark_uncertain(
+                claim, "text-only receipt persist/rollback failed: "
+                + str(deletion)[:500], photo_message_id=message_id,
+                text_message_id=message_id)
+        return 0
+    try:
+        committed = commit_publication(
+            claim, photo_message_id=message_id,
+            text_message_id=message_id)
+    except Exception as exc:
+        committed = False
+        print(f"Text-stage commit failed {sid}/{stage}/{role}: {exc}")
+    if committed:
+        return message_id
+
+    # A rolling worker may have adopted the complete same-id receipt.
+    try:
+        observed = claim_publication(candidate_or_sid, stage, role, chat)
+    except Exception:
+        observed = None
+    if (getattr(observed, "committed", False)
+            and int(getattr(observed, "text_message_id", 0) or 0) == message_id):
+        return message_id
+    deletion = delete_message_outcome(chat, message_id)
+    if deletion.get("ok"):
+        mark_retryable(claim, "text-only commit lost ownership")
+    else:
+        mark_uncertain(
+            claim, "text-only commit/rollback failed: " + str(deletion)[:500],
+            photo_message_id=message_id, text_message_id=message_id)
+    return 0
+
 def _sig_mirror(code: str, kind: str, text: str, chart=None, reply_kind: str = "",
                 link: str = "", link_text: str = "", file_id: str = "",
-                signal_id: str = "", stage: str = "") -> int:
+                signal_id: str = "", stage: str = "", subject=None) -> int:
     """PROP-1 (Viva 09-16, approved — channel VIVA-MON-SIGNALS he created and
     admined the bot on): the clean journal mirror. ONLY final alert,
     Confirmed, TP1–5, stop/trail and the final result land there, each quoting
@@ -8611,7 +8834,7 @@ def _sig_mirror(code: str, kind: str, text: str, chart=None, reply_kind: str = "
     continues cross-channel via a URL button back into the main channel
     («پیام تایید شدن به پیام مختصر کانال اصلی، از اونجا به هشدار ابتدایی و
     بعد پیام مفصل»)."""
-    if not CHAT_ID_VIVA_SIGNALS or not code:
+    if not journal_enabled(subject) or not CHAT_ID_VIVA_SIGNALS or not code:
         return 0
     try:
         chain = _chain_by_code_get(code)
@@ -8799,104 +9022,118 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
     return int(mid)
 
 
-def send_educational_setup(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame]) -> bool:
+def send_educational_setup(candidate: SignalCandidate,
+                           chart_df: Optional[pd.DataFrame]) -> bool:
+    """Publish one initial chart+compact message; detailed output is reversible.
+
+    COST_SAVER_V1 deliberately leaves ``build_educational_message`` and the
+    education-channel package intact but does not call either.  The alert stage
+    is still rendered exactly once because the owner's compact/main detection
+    package requires that image.
+    """
     target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
-    # ── round 12: the clock of the candle this alert was born from, plus the
-    # past-market guard. An alert older than TWO trigger candles is not an entry
-    # alert any more (his words: «عملا من دارم گذشته مارکت رو می‌بینم و اصلا به
-    # هیچ دردی نمی‌خوره») — it goes out as an analysis note, never as a position.
     _stamp_source_candle(candidate, chart_df)
     from analysis.publication_freshness import initial_publication_freshness
-    _fresh, _fresh_ev = initial_publication_freshness(candidate, chart_df)
-    if not _fresh:
-        _late_min = int(round(float(_fresh_ev.get("late_minutes") or 0.0)))
-        candidate.metadata["stale_detection"] = _late_min
+    fresh, freshness = initial_publication_freshness(candidate, chart_df)
+    if not fresh:
+        late_minutes = int(round(float(freshness.get("late_minutes") or 0.0)))
+        candidate.metadata["stale_detection"] = late_minutes
         print(f"⏳ INITIAL_PUBLICATION_SUPPRESSED {candidate.signal_id}: "
-              f"{_fresh_ev.get('reason')} · immutable frame age "
-              f"{_fresh_ev.get('immutable_frame_age_bars')} bar(s)")
+              f"{freshness.get('reason')} · immutable frame age "
+              f"{freshness.get('immutable_frame_age_bars')} bar(s)")
         return False
-    # Preserve freshness diagnostics above, but enforce the score floor before
-    # the first separator/chart/text side effect below.
     if not _publication_score_gate(candidate, "alert"):
         return False
-    # ── R99q15 PACKAGE ATOMICITY (his 10-16 ruling, verbatim: «در کانال هشدارها
-    # چارت میاد بعدش یک پیام دیگه میاد … کاری بکن که همیشه چارت و پیامش باهم و
-    # پشت سرهم بیان»): the separator, the chart and the detailed alert are ONE
-    # package on ONE chat lock — no other lane (monitor, spot, another symbol's
-    # discovery) can post between them. Chart rendering happens INSIDE the lock
-    # too: a render that finishes after a foreign message would otherwise be
-    # exactly the reported detachment.
-    with _package(target):
-        if not candidate.metadata.get("education_separator_attempted"):
-            _sep_mid = send_signal_separator(target)
-            if _sep_mid:
-                candidate.metadata["education_separator_message_id"] = int(_sep_mid)
-            candidate.metadata["education_separator_attempted"] = True
-        chart, alert_file_id = _stage_chart(
-            candidate, "alert", chart_df, confirmed=False) if chart_df is not None else (None, "")
-        # r49: one uniform chart label; analysis lives in the following text.
-        caption = (
-            f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
-            f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n🆔 <code>{_e(_public_code(candidate))}</code>"
-        )
+
+    detail_mid = 0
+    chart, alert_file_id = None, ""
+    if detailed_alerts_enabled(candidate):
+        # Legacy/full profile retains the exact atomic package: rendering,
+        # separator, photo and long text all hold the education chat lock.
+        with _package(target):
+            if (public_separators_enabled(candidate)
+                    and not candidate.metadata.get("education_separator_attempted")):
+                separator_mid = send_signal_separator(target)
+                if separator_mid:
+                    candidate.metadata["education_separator_message_id"] = int(
+                        separator_mid)
+                candidate.metadata["education_separator_attempted"] = True
+            chart, alert_file_id = (_stage_chart(
+                candidate, "alert", chart_df, confirmed=False)
+                if chart_df is not None else (None, ""))
+            if not chart and not alert_file_id:
+                print(f"DETAILED alert blocked {candidate.signal_id}: "
+                      "required chart artifact missing")
+                return False
+            detail_label = (
+                f"📚 {_e(candidate.symbol)} • {_e(candidate.style)} • {_e(candidate.setup_code)}\n"
+                f"⛔ تأیید ورود نیست\n🕓 ایران: {_iran_time(candidate)}\n"
+                f"🆔 <code>{_e(_public_code(candidate))}</code>"
+            )
+            detail_photo_mid, detail_mid = _post_stage_chart_then_text(
+                candidate, "alert", "education", chart,
+                build_educational_message(candidate), target,
+                label=detail_label, file_id=alert_file_id)
+            if not detail_mid:
+                print(f"DETAILED alert package failed {candidate.signal_id}")
+                return False
+            alert_file_id = (alert_file_id
+                             or _stage_file_id(candidate.signal_id, "alert"))
+            _store_alert_message_id(
+                candidate, "education_chart_message_id", detail_photo_mid)
+            _store_alert_message_id(
+                candidate, "education_message_id", detail_mid)
+    else:
+        # Cost mode still needs the one compact/Main detection chart, but never
+        # enters the education destination or builds its long message.
+        chart, alert_file_id = (_stage_chart(
+            candidate, "alert", chart_df, confirmed=False)
+            if chart_df is not None else (None, ""))
         if not chart and not alert_file_id:
-            print(f"DETAILED alert blocked {candidate.signal_id}: required chart artifact missing")
+            print(f"Initial compact blocked {candidate.signal_id}: "
+                  "required chart artifact missing")
             return False
-        _photo_mid, mid = _post_stage_chart_then_text(
-            candidate, "alert", "education", chart,
-            build_educational_message(candidate), target,
-            label=caption, file_id=alert_file_id)
-        if not mid:
-            print(f"DETAILED alert package failed {candidate.signal_id}")
-            return False
-        alert_file_id = alert_file_id or _stage_file_id(candidate.signal_id, "alert")
-        _store_alert_message_id(candidate, "education_chart_message_id", _photo_mid)
-        _store_alert_message_id(candidate, "education_message_id", mid)
-    # Viva 2026-09-11 (final doctrine, verbatim): the main channel receives
-    # ONLY the final alert (and later the Confirmed which replaces it) — the
-    # education phase must never put a text-only watch post there («عالمه
-    # پیام هشدار بدون چارت اومده به کانال اصلی»). The alerts channel keeps the
-    # permanent detailed alert plus ONE compact reply carrying the same live
-    # chart — every message outside the win-rate channel ships with a chart.
+
     slot_mid = 0
     try:
-        # Viva 2026-09-13 (his own correction of the 09-12 law): the COMPACT
-        # initial alert belongs to the MAIN channel and is the live slot that
-        # every future update replaces; it carries the live chart and a button
-        # linking to this permanent detailed alert (located through the chain's
-        # unique code, so a link can never cross into another chain).
         markup = None
-        if mid:
-            link = _telegram_message_link(target, int(mid))
-            if link:
-                markup = {"inline_keyboard": [[{"text": "📚 توضیحات کامل هشدار",
-                                                "url": link}]]}
-        try:  # «بین پیام‌های کانال اصلی هم جداکننده نمیاد که قاطی بشن»
-            _c0 = _setup_chain_get(candidate)
-            if not _c0.get("pro_sep"):
-                _pro_sep_mid = send_signal_separator(CHAT_ID_EXECUTION or CHAT_ID_ADMIN)
-                if _pro_sep_mid:
-                    _c0["pro_sep"] = int(_pro_sep_mid)
-                    _c0["pro_sep_is_message"] = True
-                    candidate.metadata["pro_separator_message_id"] = int(_pro_sep_mid)
-                    _setup_chain_set(candidate, _c0)
-        except Exception:
-            pass
+        if detail_mid:
+            detail_link = _telegram_message_link(target, int(detail_mid))
+            if detail_link:
+                markup = {"inline_keyboard": [[{
+                    "text": "📚 توضیحات کامل هشدار", "url": detail_link}]]}
+
+        # Standalone separators are an extra Telegram message, so the cost
+        # profile keeps the owner's exact «one chart + one compact message».
+        if public_separators_enabled(candidate):
+            try:
+                chain0 = _setup_chain_get(candidate)
+                if not chain0.get("pro_sep"):
+                    pro_separator = send_signal_separator(
+                        CHAT_ID_EXECUTION or CHAT_ID_ADMIN)
+                    if pro_separator:
+                        chain0["pro_sep"] = int(pro_separator)
+                        chain0["pro_sep_is_message"] = True
+                        candidate.metadata["pro_separator_message_id"] = int(
+                            pro_separator)
+                        _setup_chain_set(candidate, chain0)
+            except Exception:
+                pass
+
         slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
-                                  chart=(None if alert_file_id else chart),
-                                  file_id=alert_file_id,
-                                  markup=markup, kind="compact", stage="alert")
+            chart=(None if alert_file_id else chart), file_id=alert_file_id,
+            markup=markup, kind="compact", stage="alert")
         if slot_mid:
             candidate.metadata["alerts_short_message_id"] = int(slot_mid)
         chain = _setup_chain_get(candidate)
-        if mid:
-            chain["edu"] = int(mid)
+        if detail_mid:
+            chain["edu"] = int(detail_mid)
         if slot_mid:
             chain["edu_short"] = int(slot_mid)
         _setup_chain_set(candidate, chain)
-    except Exception as exc:  # pragma: no cover - chain must never kill education
+    except Exception as exc:  # pragma: no cover - chain must never kill alert
         print(f"setup chain education warning {candidate.signal_id}: {exc}")
-    return bool(mid and slot_mid)
+    return bool(slot_mid and (detail_mid if detailed_alerts_enabled(candidate) else True))
 
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -9215,7 +9452,9 @@ def _approaching_caption(candidate: SignalCandidate, current_price: float,
 
 
 def send_approaching(candidate: SignalCandidate, current_price: float, distance_atr: float) -> bool:
-    """Publish one immutable approach-stage chart to every required channel."""
+    """Legacy Stage-A publisher; targeted futures stop before fetch/render."""
+    if not stage_a_enabled(candidate):
+        return False
     if not _publication_score_gate(candidate, "approach"):
         return False
     target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
@@ -9264,7 +9503,7 @@ def send_approaching(candidate: SignalCandidate, current_price: float, distance_
     _setup_chain_set(candidate, chain)
     _store_alert_message_id(candidate, "approaching_message_id", mid)
 
-    if CHAT_ID_VIVA_SIGNALS:
+    if journal_enabled(candidate) and CHAT_ID_VIVA_SIGNALS:
         anchor = (int(chain.get("anchor_pro") or 0)
                   or int(chain.get("slot") or 0)
                   or int(chain.get("edu_short") or 0))
@@ -9274,7 +9513,7 @@ def send_approaching(candidate: SignalCandidate, current_price: float, distance_
             _public_code(candidate), "watch_a", caption,
             None if file_id else chart, link=link,
             link_text="🔗 پیام مختصر در کانال اصلی", file_id=file_id,
-            signal_id=candidate.signal_id, stage="approach")
+            signal_id=candidate.signal_id, stage="approach", subject=candidate)
         if not mirror_mid:
             return False
     return True
@@ -9519,7 +9758,8 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
     claim = dict(chain_claim or {})
     if str(claim.get("stage") or "") != stage:
         claim = spot_chain_claim_stage(
-            sym, tf, lane, geometry, stage, public_code=code)
+            sym, tf, lane, geometry, stage, public_code=code,
+            event_at=(hit.get("detected_at") or hit.get("at")))
     if claim.get("committed"):
         return int(claim.get("message_id") or 0)
     if not claim.get("acquired"):
@@ -9644,19 +9884,18 @@ def _spot_ladder_chain_key(sym: str, tf: str, pattern: str = "",
 def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
                     file_id: str = "", signal_id: str = "",
                     artifact_stage: str = "") -> int:
-    """Publish one required, charted node of the Spot domino.
+    """Publish one charted strongest-only Spot stage.
 
-    No Spot lifecycle event has a text-only fallback.  The caller may reserve a
-    stage before rendering via ``item['_domino_claim']``; manual/legacy callers
-    are reserved here atomically.  The chart replies to the exact predecessor
-    and the explanation replies to that chart.
+    The caller may reserve a stage before rendering; a stronger concurrent
+    stage supersedes weaker unsent claims.  The chart replies to the strongest
+    real earlier receipt when one exists, and its explanation replies to it.
     """
     chat = str(CHAT_ID_SPOT or "")
     if not chat or (not chart and not file_id):
         return False
     from analysis.spot_engine import (
-        build_spot_alert_candidate, spot_chain_claim_stage,
-        spot_chain_commit_stage, spot_domino_stage,
+        build_spot_alert_candidate, spot_chain_claim_is_active,
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_domino_stage,
     )
     alert_candidate = build_spot_alert_candidate(item)
     if not _publication_score_gate(alert_candidate, "spot_watch"):
@@ -9677,7 +9916,7 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
         raw_stage = "INITIAL"
     elif domino_stage == "touch":
         raw_stage = "TOUCH"
-    elif domino_stage == "break_watch":
+    elif domino_stage == "break_watch" and raw_stage != "RETEST":
         raw_stage = "NEAR_BREAK"
     elif domino_stage == "break_close" and raw_stage not in {"BREAK_UP", "BREAK_DOWN"}:
         raw_stage = "BREAK_UP"
@@ -9696,7 +9935,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     if not claim:
         claim = spot_chain_claim_stage(
             sym, tf, lane, geometry, domino_stage,
-            public_code=str(signal_id or item.get("chain_code") or ""))
+            public_code=str(signal_id or item.get("chain_code") or ""),
+            event_at=(item.get("detected_at") or item.get("bar_ts")))
     if claim.get("committed"):
         return int(claim.get("message_id") or 0)
     if not claim.get("acquired"):
@@ -9725,6 +9965,15 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     except Exception as exc:
         print(f"spot terminal pre-send check degraded {sym}|{tf}: {exc}")
 
+    # A stronger stage may have arrived while this worker rendered the chart.
+    # Re-read the atomic token immediately before Telegram; superseded initial
+    # or touch workers must die silently instead of leaking duplicate alerts.
+    if not spot_chain_claim_is_active(
+            sym, tf, lane, geometry, domino_stage,
+            str(claim.get("token") or "")):
+        print(f"SPOT strongest-only suppress {sym}|{tf}|{domino_stage}")
+        return 0
+
     try:
         dist = abs(float(item.get("distance_pct") or 0.0))
     except Exception:
@@ -9736,8 +9985,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     fa = str(item.get("pattern_fa") or "")
     if raw_stage == "INITIAL":
         analysis_line = (
-            "هندسهٔ معتبر برای نخستین بار در این زنجیره شناسایی شد؛ از این پیام "
-            "به بعد برخورد، شکست، کلوز و تأیید هرکدام به مرحلهٔ قبل متصل می‌شوند.")
+            "هندسهٔ معتبر در مرحلهٔ ابتدایی شناسایی شد؛ اگر نخستین مشاهده در "
+            "مرحلهٔ قوی‌تری باشد، هشدارهای ضعیف‌تر بازسازی و تکرار نمی‌شوند.")
     elif raw_stage == "MACRO_INSIDE":
         analysis_line = (
             f"ساختار بلندمدت مستقل هنوز داخل مرزهای الگوست؛ ضلع "
@@ -9757,7 +10006,7 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     else:
         analysis_line = (
             f"برخورد به ضلع {'بالا' if side == 'HIGH' else 'پایین'} الگو "
-            f"(≈ {dist:.2f}٪) ثبت شد و مستقیماً به هشدار ابتدایی متصل است.")
+            f"(≈ {dist:.2f}٪) ثبت شد؛ فقط همین قوی‌ترین مرحلهٔ فعلی منتشر می‌شود.")
 
     number = int((claim.get("meta") or {}).get("n") or 0) + 1
     lines = [
@@ -9882,7 +10131,11 @@ def _spot_chain_set(code: str, data: dict) -> None:
 
 def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
                                  chat_override: str = "", file_id: str = "",
-                                 reply_to: int = 0) -> int:
+                                 reply_to: int = 0,
+                                 chain_claim: Optional[dict] = None,
+                                 source_chat: str = "",
+                                 source_photo_mid: int = 0,
+                                 source_text_mid: int = 0) -> int:
     """Post the confirmed signal into ITS SETUP's announce channel.
 
     r53: the channel is chosen by SETUP ONLY (never by trigger TF — the old
@@ -9901,7 +10154,7 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         str(getattr(candidate, "setup_code", "") or "").upper() == "SPOTBREAK"
         or str((getattr(candidate, "metadata", None) or {}).get("market")
                or "").upper() == "SPOT")
-    _spot_confirm_claim = {}
+    _spot_confirm_claim = dict(chain_claim or {})
     if _is_spot_confirm:
         md = dict(getattr(candidate, "metadata", None) or {})
         code = _ascii_digits(code)
@@ -9942,12 +10195,20 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         try:
             from analysis.spot_engine import spot_chain_claim_stage
             md = dict(getattr(candidate, "metadata", None) or {})
-            _spot_confirm_claim = spot_chain_claim_stage(
-                getattr(candidate, "symbol", ""),
-                getattr(candidate, "trigger_timeframe", ""),
-                str(md.get("spot_lane") or ("MACRO" if md.get("spot_macro") else "LIVE")),
-                str(md.get("spot_pattern_id") or ""), "confirm",
-                public_code=code)
+            _claim_geometry = str(md.get("spot_pattern_id") or "").lower()
+            if (str(_spot_confirm_claim.get("stage") or "") != "confirm"
+                    or str(_spot_confirm_claim.get("geometry_id") or "").lower()
+                    not in {"", _claim_geometry}):
+                _spot_confirm_claim = {}
+            if not _spot_confirm_claim:
+                _spot_confirm_claim = spot_chain_claim_stage(
+                    getattr(candidate, "symbol", ""),
+                    getattr(candidate, "trigger_timeframe", ""),
+                    str(md.get("spot_lane")
+                        or ("MACRO" if md.get("spot_macro") else "LIVE")),
+                    _claim_geometry, "confirm", public_code=code,
+                    event_at=(getattr(candidate, "confirmed_at", "")
+                              or getattr(candidate, "created_at", "")))
             if _spot_confirm_claim.get("committed"):
                 return int(_spot_confirm_claim.get("message_id") or 0)
             if not _spot_confirm_claim.get("acquired"):
@@ -9963,31 +10224,77 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
     if not chart and not file_id:
         print(f"TF-channel publish blocked {code} → {chat}: confirmation chart artifact missing")
         return 0
-    result_line = "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>"
-    text = _tf_channel_text(candidate, result_line)
-    # r53 link law: «لینک بشه به سیگنالهای تایید همون شناسه در کانال اصلی» —
-    # the card links to this signal's own Confirmed message in the main
-    # channel; the latest-result line keeps its behaviour untouched.
-    try:
-        _chain0 = _chain_by_code_get(code)
-        _conf_mid0 = int((_chain0 or {}).get("confirmed") or 0)
-        _conf_lnk0 = (_telegram_message_link(CHAT_ID_EXECUTION or CHAT_ID_ADMIN, _conf_mid0)
-                      if _conf_mid0 else "")
-        if _conf_lnk0:
-            _stamp53 = f'🔗 پیام تأیید در کانال اصلی: <a href="{_conf_lnk0}">{_e(code)}</a>'
-            if "🔗 آخرین نتیجه:" in text:
-                text = text.replace("🔗 آخرین نتیجه:", _stamp53 + "\n🔗 آخرین نتیجه:", 1)
-            else:
-                text = text.replace("📌 <b>VIVAMON", _stamp53 + "\n\n📌 <b>VIVAMON", 1)
-    except Exception:
-        pass
+    copy_chat = ""
+    copy_photo_mid = 0
+    copy_text_mid = 0
+    copy_mode = setup_confirm_copy_enabled(candidate) and not _is_spot_confirm
+    if copy_mode:
+        copy_chat = str(source_chat or CHAT_ID_EXECUTION or CHAT_ID_ADMIN or "")
+        copy_photo_mid = int(source_photo_mid or 0)
+        copy_text_mid = int(source_text_mid or 0)
+        if not copy_photo_mid or not copy_text_mid:
+            try:
+                source_chain = _chain_by_code_get(code) or {}
+                copy_photo_mid = int(
+                    copy_photo_mid or source_chain.get("confirmed_photo") or 0)
+                copy_text_mid = int(
+                    copy_text_mid or source_chain.get("confirmed") or 0)
+            except Exception:
+                pass
+        if not copy_photo_mid or not copy_text_mid:
+            print(f"Confirmation copy source incomplete {code}; "
+                  "waiting for Main photo+text receipts")
+            return 0
+        # Exact Telegram copies own the destination content. Do not spend CPU
+        # rebuilding the old setup-channel formatter or its links.
+        text = ""
+    else:
+        result_line = "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>"
+        text = _tf_channel_text(candidate, result_line)
+        # r53 link law: the legacy card links to its own Main confirmation.
+        try:
+            chain0 = _chain_by_code_get(code)
+            confirmed_mid = int((chain0 or {}).get("confirmed") or 0)
+            confirmed_link = (_telegram_message_link(
+                CHAT_ID_EXECUTION or CHAT_ID_ADMIN, confirmed_mid)
+                if confirmed_mid else "")
+            if confirmed_link:
+                stamp = (f'🔗 پیام تأیید در کانال اصلی: '
+                         f'<a href="{confirmed_link}">{_e(code)}</a>')
+                if "🔗 آخرین نتیجه:" in text:
+                    text = text.replace(
+                        "🔗 آخرین نتیجه:", stamp + "\n🔗 آخرین نتیجه:", 1)
+                else:
+                    text = text.replace(
+                        "📌 <b>VIVAMON", stamp + "\n\n📌 <b>VIVAMON", 1)
+        except Exception:
+            pass
+    if _is_spot_confirm:
+        try:
+            from analysis.spot_engine import spot_chain_claim_is_active
+            md = dict(getattr(candidate, "metadata", None) or {})
+            if not spot_chain_claim_is_active(
+                    getattr(candidate, "symbol", ""),
+                    getattr(candidate, "trigger_timeframe", ""),
+                    str(md.get("spot_lane")
+                        or ("MACRO" if md.get("spot_macro") else "LIVE")),
+                    str(md.get("spot_pattern_id") or ""), "confirm",
+                    str(_spot_confirm_claim.get("token") or "")):
+                print(f"SPOT confirmation token superseded {code}")
+                return 0
+        except Exception as exc:
+            print(f"SPOT confirmation token check failed {code}: {exc}")
+            return 0
     try:
         _ph, mid = _post_stage_chart_then_text(
             candidate, "confirmation", "announce", chart, text, chat,
             label=_chart_label(symbol=candidate.symbol, code=code, title_fa="تأیید سیگنال"),
             file_id=file_id,
             reply_to=int(reply_to or 0) or None,
-            spot_domino=_is_spot_confirm)
+            spot_domino=_is_spot_confirm,
+            copy_from_chat=copy_chat,
+            copy_from_message_id=copy_photo_mid,
+            copy_from_text_message_id=copy_text_mid)
         if not mid:
             print(f"TF-channel publish failed {code} → {chat}")
             return 0
@@ -10378,7 +10685,12 @@ def _live_price_for_message(candidate, chart_df=None) -> float:
 
 def send_stage_a_watch(candidate: SignalCandidate, current_price: float,
                        distance_atr: float, distance_pct: float) -> bool:
-    """Stage A is a chart-backed immutable approach event (never text-only)."""
+    """Stage A legacy publisher; COST_SAVER keeps it internal and render-free."""
+    if not stage_a_enabled(candidate):
+        md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        md["stage_a_internal_seen"] = True
+        candidate.metadata = md
+        return False
     _ = distance_pct
     ok = send_approaching(candidate, current_price, distance_atr)
     if ok:
@@ -10525,13 +10837,14 @@ def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: floa
         # confirmation chooses the numerically newest explicit preconfirm key.
         _setup_chain_set(candidate, chain)
 
-        if CHAT_ID_VIVA_SIGNALS:
+        if journal_enabled(candidate) and CHAT_ID_VIVA_SIGNALS:
             main_link = _telegram_message_link(target, int(text_mid))
             mirror_mid = _sig_mirror(
                 _public_code(candidate), "ready", caption,
                 None if file_id else chart, reply_kind="watch_a",
                 link=main_link, link_text="🔗 پیام مرحله B در کانال اصلی",
-                file_id=file_id, signal_id=candidate.signal_id, stage=stage)
+                file_id=file_id, signal_id=candidate.signal_id, stage=stage,
+                subject=candidate)
             if not mirror_mid:
                 return False
 
@@ -10708,7 +11021,7 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
     candidate.metadata["confirmation_photo_message_id"] = int(photo_mid or 0)
     candidate.metadata["confirmation_chart_sent"] = True
 
-    if CHAT_ID_VIVA_SIGNALS:
+    if journal_enabled(candidate) and CHAT_ID_VIVA_SIGNALS:
         anchor = (_latest_preconfirmation_anchor(candidate, chain)
                   or int(chain.get("anchor_pro") or 0)
                   or int(chain.get("slot") or 0)
@@ -10718,7 +11031,8 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
             _public_code(candidate), "confirmed", text,
             None if file_id else chart, reply_kind="preconfirm",
             link=main_link, link_text="🔗 پیام مختصر در کانال اصلی",
-            file_id=file_id, signal_id=candidate.signal_id, stage=stage)
+            file_id=file_id, signal_id=candidate.signal_id, stage=stage,
+            subject=candidate)
         if not mirror_mid:
             return False
 
@@ -10732,8 +11046,15 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
               f"required setup-only channel is not configured for {setup}")
         return False
     if announce_chat:
+        announce_kwargs = {"file_id": file_id}
+        if setup_confirm_copy_enabled(candidate):
+            announce_kwargs.update({
+                "source_chat": str(target),
+                "source_photo_mid": int(photo_mid or 0),
+                "source_text_mid": int(mid or 0),
+            })
         announce_mid = tf_channel_publish_confirmed(
-            candidate, None if file_id else chart, file_id=file_id)
+            candidate, None if file_id else chart, **announce_kwargs)
         if not announce_mid:
             return False
 
@@ -10946,7 +11267,9 @@ def _lifecycle_stop_state(event: dict) -> Tuple[bool, float, float]:
 
 
 def send_tp1_event(signal: dict) -> int:
-    """Mirror a TP receipt with the exact stage artifact used in Main."""
+    """Legacy results-channel TP mirror, retained for reversible full mode."""
+    if not intermediate_results_enabled(signal):
+        return 0
     event_key = str(signal.get("event") or "")
     if not event_key.startswith("TP") or not _published_lifecycle_event(signal):
         return 0
@@ -11005,7 +11328,9 @@ def send_tp1_event(signal: dict) -> int:
     return tp_mid
 
 def send_stop_event_to_results(event: dict, pro_mid: int) -> int:
-    """Mirror the stop receipt with the exact immutable stop-stage chart."""
+    """Legacy results-channel stop mirror, retained for reversible full mode."""
+    if not intermediate_results_enabled(event):
+        return 0
     kind = str(event.get("event") or "")
     if kind not in {"TRAIL_STOP", "STOP"}:
         return 0
@@ -11442,8 +11767,37 @@ def _mark_ladder_exit_sent(signal_id: str) -> None:
         pass
 
 
+
+def _final_stage_artifact(event: dict):
+    """Materialize the sole FINAL chart once, independent of its destination."""
+    sid = str(event.get("signal_id") or "")
+    file_id = _stage_file_id(sid, "final", event)
+    # A retry/mirror with an existing immutable Telegram identity must not load
+    # a candidate or fetch tape merely to resend that exact artifact.
+    if file_id:
+        return None, None, str(file_id)
+    candidate = _event_chart_candidate(event)
+    chart = None
+    if not file_id:
+        ladder = (candidate.metadata or {}).get("target_ladder") or {}
+        frame = _lifecycle_chart_frame(
+            candidate,
+            [candidate.planned_entry, candidate.sl,
+             *(ladder.get("targets") or []),
+             (candidate.metadata or {}).get("current_trailing_sl", 0)],
+            allow_higher_tf=True,
+            event=event,
+        )
+        if frame is not None:
+            chart, file_id = _stage_chart(
+                candidate, "final", frame, confirmed=True,
+                live_snapshot=True)
+    return candidate, chart, str(file_id or "")
+
 def send_trade_close_event(event: dict) -> int:
-    """Publish the one immutable FINAL-stage chart under its exact parent."""
+    """Legacy main-channel FINAL package; disabled by the cost-saver profile."""
+    if not final_to_main_enabled(event):
+        return 0
     if (str(event.get("event") or "") != "CLOSED"
             or str(event.get("result") or "") not in {"WIN", "LOSS"}
             or not _published_lifecycle_event(event)):
@@ -11502,16 +11856,15 @@ def send_trade_close_event(event: dict) -> int:
             [candidate.planned_entry, candidate.sl,
              *(ladder.get("targets") or []),
              (candidate.metadata or {}).get("current_trailing_sl", 0)],
-            allow_higher_tf=True,
-            event=event,
-        )
+            allow_higher_tf=True, event=event)
         if frame is not None:
             chart, file_id = _stage_chart(candidate, "final", frame,
                                           confirmed=True, live_snapshot=True)
     if not chart and not file_id:
         print(f"Final chart blocked {sid}: immutable artifact unavailable")
         return 0
-    view_note = str((candidate.metadata or {}).get("chart_view_note") or "")
+    view_note = str(((candidate.metadata if candidate else {}) or {}).get(
+        "chart_view_note") or "")
     if view_note:
         text = text.replace("📌 <b>VIVAMON-Labs-Pro</b>",
                             f"{view_note}\n📌 <b>VIVAMON-Labs-Pro</b>")
@@ -11526,14 +11879,14 @@ def send_trade_close_event(event: dict) -> int:
     if not mid:
         return 0
     file_id = file_id or _stage_file_id(sid, "final", event)
-    if CHAT_ID_VIVA_SIGNALS:
+    if journal_enabled(event) and CHAT_ID_VIVA_SIGNALS:
         main_link = _telegram_message_link(str(target), mid)
         mirror_mid = _sig_mirror(
             str(event.get("public_code") or ""), "result", text,
             None if file_id else chart,
             reply_kind="confirmed",
             link=main_link, link_text="🔗 همین پیام در کانال اصلی",
-            file_id=file_id, signal_id=sid, stage="final")
+            file_id=file_id, signal_id=sid, stage="final", subject=event)
         if not mirror_mid:
             return 0
     return mid
@@ -11601,7 +11954,10 @@ def send_weekly_results_digest() -> int:
     اصلی همین بمونه»."""
     text = build_weekly_results_digest()
     mid = 0
-    for chat in (CHAT_ID_RESULTS, CHAT_ID_VIVA_SIGNALS):
+    chats = [CHAT_ID_RESULTS]
+    if journal_enabled() and CHAT_ID_VIVA_SIGNALS:
+        chats.append(CHAT_ID_VIVA_SIGNALS)
+    for chat in chats:
         if chat:
             try:
                 send_signal_separator(chat)
@@ -11618,9 +11974,9 @@ def send_trade_result(event: dict) -> int:
             or not _published_lifecycle_event(event)):
         return 0
     sid = str(event.get("signal_id") or "")
-    file_id = _stage_file_id(sid, "final", event)
-    if not file_id:
-        print(f"Results final blocked {sid}: owner artifact missing/mismatched")
+    candidate, chart, file_id = _final_stage_artifact(event)
+    if not chart and not file_id:
+        print(f"Results final blocked {sid}: immutable artifact unavailable")
         return 0
     target = CHAT_ID_RESULTS or CHAT_ID_ADMIN
     emoji = "✅" if result == "WIN" else "❌"
@@ -11653,10 +12009,16 @@ def send_trade_result(event: dict) -> int:
         f"📍 نتیجه: <b>{_e(result)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n📌 <b>VIVAMON-Labs-Pro</b>"
     )
-    if not _stage_delivered(sid, "final", "results", target):
+    view_note = str(((candidate.metadata if candidate else {}) or {}).get(
+        "chart_view_note") or "")
+    if view_note:
+        text = text.replace("📌 <b>VIVAMON-Labs-Pro</b>",
+                            f"{view_note}\n📌 <b>VIVAMON-Labs-Pro</b>")
+    if (public_separators_enabled(event)
+            and not _stage_delivered(sid, "final", "results", target)):
         send_signal_separator(target)
     _photo, result_mid = _post_stage_chart_then_text(
-        sid, "final", "results", None, text, target,
+        sid, "final", "results", chart, text, target,
         label=_chart_label(symbol=str(event.get("symbol") or ""),
                            code=str(event.get("public_code") or ""),
                            title_fa="نتیجه نهایی پوزیشن"),
@@ -11664,12 +12026,13 @@ def send_trade_result(event: dict) -> int:
     result_mid = int(result_mid or 0)
     if not result_mid:
         return 0
-    try:
-        tf_channel_mark_hit(str(event.get("public_code") or ""), "final",
-                            target, result_mid, f"نتیجه نهایی {result}",
-                            stop_price=displayed_sl if trailed else 0.0)
-    except Exception as exc:
-        print(f"TF-channel final-link refresh skipped: {exc}")
+    if setup_status_edits_enabled(event):
+        try:
+            tf_channel_mark_hit(str(event.get("public_code") or ""), "final",
+                                target, result_mid, f"نتیجه نهایی {result}",
+                                stop_price=displayed_sl if trailed else 0.0)
+        except Exception as exc:
+            print(f"TF-channel final-link refresh skipped: {exc}")
     return result_mid
 
 def send_startup_message(symbol_count: int) -> bool:
@@ -11880,6 +12243,24 @@ def send_ladder_event(event: dict) -> bool:
             f"━━━━━━━━━━━━━━━━━━\n📌 <b>VIVAMON-Labs-Pro</b>"
         )
     stage = kind.lower() if kind.startswith("TP") else "stop"
+    if not lifecycle_hit_charts_enabled(event):
+        mid = _post_stage_text_only(
+            str(event.get("signal_id") or ""), stage, "execution",
+            text, target, reply_to=reply_id)
+        if mid and setup_status_edits_enabled(event):
+            try:
+                protected = bool(not kind.startswith("TP") and protected_stop)
+                tf_channel_mark_hit(
+                    str(event.get("public_code") or ""),
+                    ("trail_stop" if protected else stage),
+                    str(target), int(mid),
+                    (f"{kind} HIT" if kind.startswith("TP")
+                     else ("خروج محافظت‌شده" if protected else "خروج با استاپ")),
+                    stop_price=(displayed_sl if protected else 0.0))
+            except Exception as exc:
+                print(f"TF-channel text-only hit tick skipped: {exc}")
+        return int(mid or 0)
+
     candidate = _event_chart_candidate(event)
     ladder = (candidate.metadata or {}).get("target_ladder") or {}
     frame = _lifecycle_chart_frame(
@@ -11913,7 +12294,7 @@ def send_ladder_event(event: dict) -> bool:
         str(event.get("signal_id") or ""), stage, event)
 
     # Journal receives the exact Telegram artifact, never a second render.
-    if CHAT_ID_VIVA_SIGNALS:
+    if journal_enabled(event) and CHAT_ID_VIVA_SIGNALS:
         public_code = str(event.get("public_code") or "")
         main_link = _telegram_message_link(str(target), mid)
         if kind.startswith("TP"):
@@ -11924,13 +12305,14 @@ def send_ladder_event(event: dict) -> bool:
                 reply_kind="confirmed" if number == 1 else f"tp{number - 1}",
                 link=main_link, link_text="🔗 همین پیام در کانال اصلی",
                 file_id=file_id, signal_id=str(event.get("signal_id") or ""),
-                stage=stage)
+                stage=stage, subject=event)
         else:
             mirror_mid = _sig_mirror(
                 public_code, "stop", text, None if file_id else chart,
                 reply_kind="confirmed", link=main_link,
                 link_text="🔗 همین پیام در کانال اصلی", file_id=file_id,
-                signal_id=str(event.get("signal_id") or ""), stage=stage)
+                signal_id=str(event.get("signal_id") or ""), stage=stage,
+                subject=event)
         if not mirror_mid:
             return 0
     return mid
@@ -12008,7 +12390,8 @@ def send_trailing_note(event: dict) -> int:
         _lnk = _telegram_message_link(str(target), mid)
         _sig_mirror(str(event.get("public_code") or ""), "stop", text, None,
                     reply_kind=(f"tp{hit}" if hit else "confirmed"),
-                    link=_lnk, link_text="🔗 همین پیام در کانال اصلی")
+                    link=_lnk, link_text="🔗 همین پیام در کانال اصلی",
+                    subject=event)
     return mid
 
 
@@ -12055,7 +12438,8 @@ def send_reentry_note(event: dict) -> int:
         _lnk = _telegram_message_link(str(target), mid)
         _sig_mirror(str(event.get("public_code") or ""), "stop", text, None,
                     reply_kind=(f"tp{hit}" if hit else "confirmed"),
-                    link=_lnk, link_text="🔗 همین پیام در کانال اصلی")
+                    link=_lnk, link_text="🔗 همین پیام در کانال اصلی",
+                    subject=event)
     return mid
 
 def _technoclassic_preview_candidate(ev: dict):
@@ -12197,6 +12581,11 @@ def send_technoclassic_preview(ev: dict) -> bool:
     the permanent anchor; every later state of the same (symbol, timeframe)
     edge is ONE update message that REPLACES the previous update in place and
     replies to the anchor. Nothing is 100% before confirmation."""
+    # A standalone preview is not one of the owner's four public lifecycle
+    # artifacts (detect, READY, confirm, final).  Keep its full implementation
+    # for one-switch restoration, but stop before fetch/render in cost mode.
+    if not techclassic_preview_enabled():
+        return False
     import time as _t
     from data.fetcher import get_klines
     from database.bot_kv import get_json as _gk, set_json as _sk

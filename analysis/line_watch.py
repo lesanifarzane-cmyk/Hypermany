@@ -321,7 +321,8 @@ def run_once(force: bool = False) -> int:
                 continue
             claim = spot_chain_claim_stage(
                 item["symbol"], item["tf"], lane,
-                str(item.get("spot_pattern_id") or ""), stage)
+                str(item.get("spot_pattern_id") or ""), stage,
+                event_at=item.get("detected_at"))
             if claim.get("committed"):
                 continue
             if not claim.get("acquired"):

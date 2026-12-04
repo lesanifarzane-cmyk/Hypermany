@@ -63,7 +63,7 @@ def test_atomic_domino_has_exact_stage_parents_and_ascii_id(isolated_kv):
         "break_watch": 1002,
         "break_close": 1003,
         "confirm": 1004,
-        "h1": 1001,
+        "h1": 1005,
         "h2": 1006,
         "h3": 1007,
     }
@@ -86,7 +86,8 @@ def test_atomic_domino_has_exact_stage_parents_and_ascii_id(isolated_kv):
     assert final["code"] == "VIVA-SPOT-Y123456"
 
 
-def test_nonadjacent_lifecycle_stage_fails_closed(isolated_kv):
+def test_later_stage_can_publish_directly_and_weaker_stage_cannot_walk_back(
+        isolated_kv):
     from analysis.spot_engine import (
         spot_chain_claim_stage, spot_chain_commit_stage,
     )
@@ -99,19 +100,27 @@ def test_nonadjacent_lifecycle_stage_fails_closed(isolated_kv):
         "SOLUSDT", "1d", "MACRO", "geometry-strict", "initial",
         initial["code"], token=initial["token"],
         photo_mid=3001, text_mid=3002)
-    skipped_touch = spot_chain_claim_stage(
+
+    # Owner correction: if the current observation is already break-watch,
+    # TOUCH is obsolete and must not be backfilled first.
+    watch = spot_chain_claim_stage(
         "SOLUSDT", "1d", "MACRO", "geometry-strict", "break_watch",
         public_code=initial["code"])
-    assert skipped_touch["acquired"] is False
-    assert skipped_touch["reason"] == "PREDECESSOR_MISSING"
+    assert watch["acquired"] is True
+    assert watch["reply_to"] == 3002
+    spot_chain_commit_stage(
+        "SOLUSDT", "1d", "MACRO", "geometry-strict", "break_watch",
+        watch["code"], token=watch["token"],
+        photo_mid=3003, text_mid=3004)
+
     touch = spot_chain_claim_stage(
         "SOLUSDT", "1d", "MACRO", "geometry-strict", "touch",
         public_code=initial["code"])
-    assert touch["acquired"] is True
-    assert touch["reply_to"] == 3002
+    assert touch["acquired"] is False
+    assert touch["reason"] == "SUPERSEDED_BY_STRONGER_STAGE"
 
 
-def test_confirmation_bootstrap_materializes_all_four_predecessors(monkeypatch):
+def test_confirmation_never_backfills_obsolete_warning_stages(monkeypatch):
     import main
 
     stages = []
@@ -138,12 +147,86 @@ def test_confirmation_bootstrap_materializes_all_four_predecessors(monkeypatch):
     )
     assert main._spot_ensure_confirmation_predecessor(
         candidate, {"1d": frame}) is True
-    assert stages == [
-        ("initial", "MACRO_INSIDE"),
-        ("touch", "TOUCH"),
-        ("break_watch", "NEAR_BREAK"),
-        ("break_close", "BREAK_UP"),
-    ]
+    assert stages == []
+
+
+def test_main_plans_only_the_current_strongest_stage():
+    import main
+
+    assert main._spot_domino_alert_prefix("initial") == ("initial",)
+    assert main._spot_domino_alert_prefix("touch") == ("touch",)
+    assert main._spot_domino_alert_prefix("break_watch") == ("break_watch",)
+    assert main._spot_domino_alert_prefix("break_close") == ("break_close",)
+
+
+def test_scan_owner_selects_strongest_stage_before_geometry_quality():
+    from analysis.spot_engine import select_best_spot_timeframe
+
+    initial = _item("INITIAL")
+    watch = _item("NEAR_BREAK")
+    for row in (initial, watch):
+        row["spot_macro"] = False
+        row["spot_lane"] = "LIVE"
+        row["tf"] = "4h"
+        row["pattern_commands"][0]["spot_macro"] = False
+    initial["pattern_commands"][0]["spot_geometry_quality"] = 999.0
+    watch["pattern_commands"][0]["spot_geometry_quality"] = 1.0
+    selected = select_best_spot_timeframe([initial, watch])
+    assert selected == [watch]
+
+
+def test_stronger_pending_stage_atomically_supersedes_weaker_sender(isolated_kv):
+    from analysis.spot_engine import (
+        spot_chain_claim_is_active, spot_chain_claim_stage,
+    )
+
+    initial = spot_chain_claim_stage(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "initial",
+        public_code="VIVA-SPOT-Y777777")
+    assert initial["acquired"] is True
+    assert spot_chain_claim_is_active(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "initial",
+        initial["token"]) is True
+
+    watch = spot_chain_claim_stage(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "break_watch",
+        public_code=initial["code"])
+    assert watch["acquired"] is True
+    assert spot_chain_claim_is_active(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "initial",
+        initial["token"]) is False
+    assert spot_chain_claim_is_active(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "break_watch",
+        watch["token"]) is True
+
+
+def test_superseded_sender_never_contacts_telegram(isolated_kv, monkeypatch):
+    import bot.messages_v7 as messages
+    from analysis.spot_engine import spot_chain_claim_stage
+
+    calls = []
+    monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
+    monkeypatch.setattr(messages, "_publication_score_gate", lambda *a, **k: True)
+    monkeypatch.setattr(
+        messages, "_post_stage_chart_then_text",
+        lambda *a, **k: calls.append((a, k)) or (9001, 9002))
+
+    initial_claim = spot_chain_claim_stage(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "initial",
+        public_code="VIVA-SPOT-Y777777")
+    watch_claim = spot_chain_claim_stage(
+        "XRPUSDT", "4h", "LIVE", "geometry-strong", "break_watch",
+        public_code=initial_claim["code"])
+    assert watch_claim["acquired"] is True
+
+    stale = _item("INITIAL")
+    stale.update({
+        "symbol": "XRPUSDT", "tf": "4h", "spot_macro": False,
+        "spot_lane": "LIVE", "spot_pattern_id": "geometry-strong",
+        "_domino_stage": "initial", "_domino_claim": initial_claim,
+    })
+    assert messages.send_spot_alert(stale, b"png") == 0
+    assert calls == []
 
 
 def test_only_one_worker_can_claim_the_same_stage(isolated_kv):
@@ -284,6 +367,6 @@ def test_stale_env_three_cannot_widen_confirmed_cap(monkeypatch):
 def test_main_orders_spot_ladder_before_confirmation_loop():
     source = Path("main.py").read_text(encoding="utf-8")
     start = source.index("def run_spot_scan")
-    ladder = source.index("# ── SPOT DOMINO V2", start)
+    ladder = source.index("# Strongest-only Spot publication", start)
     confirmations = source.index("for cand in pending", start)
     assert ladder < confirmations

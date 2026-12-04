@@ -1,0 +1,335 @@
+"""Regression proof for the setup-scoped COST_SAVER_V1 delivery contract."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+
+def _candidate(setup: str = "PINVAL"):
+    from analysis.models import SignalCandidate
+
+    return SignalCandidate(
+        signal_id=f"cost-{setup.lower()}", symbol="BTCUSDT", style="DAYTRADE",
+        setup_code=setup, setup_name=setup, strategy_fa=setup,
+        direction="LONG", score=9, status="WATCH",
+        entry_zone_bottom=99.0, entry_zone_top=101.0,
+        planned_entry=100.0, sl=95.0, tp1=105.0, tp2=112.5,
+        rr_tp1=1.0, rr_tp2=2.5, bias="BULLISH",
+        trigger_timeframe="15m",
+        market={"asset_class": "CRYPTO", "venue": "BYBIT"},
+        metadata={
+            "market": "FUTURES", "engine": "SWING",
+            "public_code": f"C-{setup}",
+            "target_ladder": {
+                "entry": 100.0, "original_sl": 95.0,
+                "targets": [105.0, 108.0, 112.5],
+                "weights": [60.0, 20.0, 20.0],
+            },
+        },
+    )
+
+
+def _event(source: str = "PINVAL", kind: str = "TP1") -> dict:
+    return {
+        "event": kind, "signal_id": "viva-cost-1", "source": source,
+        "strategy_fa": source, "symbol": "BTCUSDT", "style": "DAYTRADE",
+        "direction": "LONG", "trigger_timeframe": "15m",
+        "public_code": "COST-1", "entry": 100.0, "sl": 95.0,
+        "original_sl": 95.0, "stop": 95.0,
+        "targets": [105.0, 108.0, 112.5], "weights": [60.0, 20.0, 20.0],
+        "hit_index": 1, "target_count": 3, "target": 105.0,
+        "leg_price_move_pct": 5.0, "leg_full_roi_pct": 50.0,
+        "leg_margin_roi_pct": 30.0, "leg_profit_usd": 5.0,
+        "realized_profit_usd": 5.0, "realized_margin_roi_pct": 30.0,
+        "margin": 10.0, "leverage": 10,
+        "confirmed_at": "2026-10-19T08:00:00+00:00",
+        "event_at": "2026-10-19T09:00:00+00:00",
+    }
+
+
+def test_default_profile_is_targeted_and_spot_is_unchanged(monkeypatch):
+    import bot.delivery_policy as P
+
+    # Autouse fixtures deliberately validate legacy formatters. Removing the
+    # variable here proves the actual production default rather than an opt-in.
+    monkeypatch.delenv("VIVA_DELIVERY_PROFILE", raising=False)
+    pin = _candidate("PINVAL")
+    spot = _candidate("SPOTBREAK")
+    unrelated = _candidate("LSR")
+
+    assert P.delivery_profile() == P.COST_SAVER_PROFILE
+    assert P.is_cost_saver_futures(pin) is True
+    assert P.is_cost_saver_futures(spot) is False
+    assert P.is_cost_saver_futures(unrelated) is False
+    assert P.detailed_alerts_enabled(pin) is False
+    assert P.stage_a_enabled(pin) is False
+    assert P.lifecycle_hit_charts_enabled(pin) is False
+    assert P.intermediate_results_enabled(pin) is False
+    assert P.final_to_main_enabled(pin) is False
+    assert P.journal_enabled(pin) is False
+    assert P.public_separators_enabled(pin) is False
+    assert P.setup_confirm_copy_enabled(pin) is True
+    assert P.setup_status_edits_enabled(pin) is False
+    # Spot and unknown setup families retain the exact former delivery matrix.
+    for subject in (spot, unrelated):
+        assert P.detailed_alerts_enabled(subject) is True
+        assert P.stage_a_enabled(subject) is True
+        assert P.lifecycle_hit_charts_enabled(subject) is True
+        assert P.intermediate_results_enabled(subject) is True
+        assert P.final_to_main_enabled(subject) is True
+        assert P.journal_enabled(subject) is True
+        assert P.public_separators_enabled(subject) is True
+        assert P.setup_confirm_copy_enabled(subject) is False
+        assert P.setup_status_edits_enabled(subject) is True
+
+
+def test_legacy_profile_and_independent_override_are_reversible(monkeypatch):
+    import bot.delivery_policy as P
+
+    pin = _candidate("TECHCLASSIC")
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "LEGACY_FULL")
+    assert P.detailed_alerts_enabled(pin) is True
+    assert P.lifecycle_hit_charts_enabled(pin) is True
+    assert P.final_to_main_enabled(pin) is True
+    assert P.setup_confirm_copy_enabled(pin) is False
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    monkeypatch.setenv("VIVA_RENDER_LIFECYCLE_HITS", "1")
+    assert P.lifecycle_hit_charts_enabled(pin) is True
+    assert P.intermediate_results_enabled(pin) is False
+
+
+def test_initial_targeted_alert_skips_detail_and_separator(monkeypatch):
+    import analysis.publication_freshness as freshness
+    import bot.messages_v7 as M
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    candidate = _candidate("ALBROX")
+    calls = []
+    monkeypatch.setattr(freshness, "initial_publication_freshness",
+                        lambda *a, **k: (True, {}))
+    monkeypatch.setattr(M, "_stamp_source_candle", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_publication_score_gate", lambda *a, **k: True)
+    monkeypatch.setattr(M, "_stage_chart",
+                        lambda *a, **k: calls.append("render") or (b"png", "F1"))
+    monkeypatch.setattr(M, "build_educational_message",
+                        lambda *a, **k: pytest.fail("detailed formatter ran"))
+    monkeypatch.setattr(M, "send_signal_separator",
+                        lambda *a, **k: pytest.fail("separator was sent"))
+    monkeypatch.setattr(M, "_pro_slot_post", lambda *a, **k: 22)
+    monkeypatch.setattr(M, "_setup_chain_get", lambda *a, **k: {})
+    monkeypatch.setattr(M, "_setup_chain_set", lambda *a, **k: None)
+
+    assert M.send_educational_setup(candidate, object()) is True
+    assert calls == ["render"]
+    assert "education_message_id" not in candidate.metadata
+
+
+def test_stage_a_and_tech_preview_stop_before_render_or_fetch(monkeypatch):
+    import bot.messages_v7 as M
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    candidate = _candidate("TLBREAK")
+    monkeypatch.setattr(M, "_publication_score_gate",
+                        lambda *a, **k: pytest.fail("score/fetch path entered"))
+    monkeypatch.setattr(M, "_stage_chart",
+                        lambda *a, **k: pytest.fail("Stage A rendered"))
+    assert M.send_stage_a_watch(candidate, 100.0, 0.5, 0.2) is False
+    assert candidate.metadata["stage_a_internal_seen"] is True
+    assert M.send_approaching(candidate, 100.0, 0.5) is False
+    # This function is TECHCLASSIC-only; its gate is before the get_klines import.
+    assert M.send_technoclassic_preview({"symbol": "BTCUSDT"}) is False
+
+
+def test_tp_and_stop_are_one_text_only_main_receipt(monkeypatch):
+    import bot.messages_v7 as M
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    monkeypatch.setattr(M, "_ladder_reply_id", lambda *a, **k: 41)
+    calls = []
+    monkeypatch.setattr(
+        M, "_post_stage_text_only",
+        lambda sid, stage, role, text, target, **kw:
+        calls.append((sid, stage, role, target, text)) or 77)
+    monkeypatch.setattr(M, "_event_chart_candidate",
+                        lambda *a, **k: pytest.fail("hit chart candidate built"))
+    monkeypatch.setattr(M, "_lifecycle_chart_frame",
+                        lambda *a, **k: pytest.fail("hit tape fetched"))
+    monkeypatch.setattr(M, "tf_channel_mark_hit",
+                        lambda *a, **k: pytest.fail("setup-only card edited"))
+
+    for kind in ("TP1", "STOP"):
+        event = _event("PINVAL", kind)
+        assert M.send_ladder_event(event) == 77
+    assert [(item[1], item[2]) for item in calls] == [
+        ("tp1", "execution"), ("stop", "execution")]
+
+
+def test_setup_confirmation_integration_uses_main_receipts_not_old_formatter(monkeypatch):
+    import bot.messages_v7 as M
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    candidate = _candidate("PINVAL")
+    captured = {}
+    monkeypatch.setattr(M, "_publication_score_gate", lambda *a, **k: True)
+    monkeypatch.setattr(M, "_candidate_announce_channel", lambda *a, **k: "-200")
+    monkeypatch.setattr(M, "_setup_announce_channel", lambda *a, **k: "-200")
+    monkeypatch.setattr(M, "_stage_file_id", lambda *a, **k: "TG-FILE")
+    monkeypatch.setattr(M, "_tf_channel_text",
+                        lambda *a, **k: pytest.fail("old announce formatter ran"))
+    monkeypatch.setattr(M, "_chain_by_code_get", lambda *a, **k: {})
+    monkeypatch.setattr(M, "_setup_chain_set_by_code", lambda *a, **k: None)
+
+    def post(owner, stage, role, chart, text, target, **kwargs):
+        captured.update({"stage": stage, "role": role, "text": text,
+                         "target": target, **kwargs})
+        return 501, 502
+
+    monkeypatch.setattr(M, "_post_stage_chart_then_text", post)
+    assert M.tf_channel_publish_confirmed(
+        candidate, file_id="TG-FILE", source_chat="-100",
+        source_photo_mid=301, source_text_mid=302) == 502
+    assert captured["text"] == ""
+    assert captured["copy_from_chat"] == "-100"
+    assert captured["copy_from_message_id"] == 301
+    assert captured["copy_from_text_message_id"] == 302
+
+
+def test_confirmation_destination_copies_main_photo_and_text(monkeypatch):
+    import bot.messages_v7 as M
+    import bot.stage_artifacts as artifacts
+    import database.publication_state as state
+    from database.publication_state import PublicationClaim
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    claim = PublicationClaim(
+        "ACQUIRED", "semantic", "confirmation", "announce", "-200",
+        "viva-copy-1", "viva-copy-1", token="owner", state="RESERVED")
+    monkeypatch.setattr(state, "claim_publication", lambda *a, **k: claim)
+    monkeypatch.setattr(state, "mark_sending", lambda *a, **k: True)
+    monkeypatch.setattr(state, "record_partial", lambda *a, **k: True)
+    monkeypatch.setattr(state, "commit_publication", lambda *a, **k: True)
+    monkeypatch.setattr(state, "mark_retryable", lambda *a, **k: True)
+    monkeypatch.setattr(state, "mark_uncertain", lambda *a, **k: True)
+    monkeypatch.setattr(artifacts, "get_delivery", lambda *a, **k: None)
+    monkeypatch.setattr(artifacts, "record_delivery", lambda *a, **k: None)
+    copies = []
+    monkeypatch.setattr(
+        M, "_copy_photo_message",
+        lambda src_chat, src_mid, dst, **kw:
+        copies.append(("photo", src_chat, src_mid, dst, kw.get("label"))) or 501)
+    monkeypatch.setattr(
+        M, "_copy_telegram_message",
+        lambda src_chat, src_mid, dst, **kw:
+        copies.append(("text", src_chat, src_mid, dst, kw.get("audit_kind"))) or 502)
+    monkeypatch.setattr(M, "_send_photo_file_id",
+                        lambda *a, **k: pytest.fail("sendPhoto file_id path used"))
+    monkeypatch.setattr(M, "send_photo",
+                        lambda *a, **k: pytest.fail("PNG upload path used"))
+    monkeypatch.setattr(M, "send_message",
+                        lambda *a, **k: pytest.fail("text was reformatted/sent"))
+
+    assert M._post_stage_chart_then_text(
+        "viva-copy-1", "confirmation", "announce", None, "unused", "-200",
+        file_id="TG-FILE", copy_from_chat="-100",
+        copy_from_message_id=301, copy_from_text_message_id=302,
+    ) == (501, 502)
+    assert copies == [
+        ("photo", "-100", 301, "-200", ""),
+        ("text", "-100", 302, "-200", "text-copy"),
+    ]
+
+
+def test_outbox_requires_main_only_for_targeted_tp(monkeypatch):
+    import bot.publication_outbox as outbox
+    import main as app
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    acknowledgements = []
+    monkeypatch.setattr(outbox, "enqueue", lambda events: list(events))
+    monkeypatch.setattr(outbox, "event_id",
+                        lambda event: event["signal_id"] + ":" + event["event"])
+    monkeypatch.setattr(outbox, "is_durable_event", lambda event: True)
+    monkeypatch.setattr(outbox, "acknowledge",
+                        lambda event: acknowledgements.append(event["signal_id"]))
+    monkeypatch.setattr(outbox, "fail",
+                        lambda *a, **k: pytest.fail("outbox was failed"))
+    calls = []
+    monkeypatch.setattr(app, "send_ladder_event",
+                        lambda event: calls.append(("main", event["source"])) or 31)
+    monkeypatch.setattr(app, "send_tp1_event",
+                        lambda event: pytest.fail("results TP mirror was required"))
+    monkeypatch.setattr(app, "record_telegram_event", lambda *a, **k: 31)
+    monkeypatch.setattr(app, "set_last_tp_message_id", lambda *a, **k: None)
+    monkeypatch.setattr(app, "set_first_tp_message_id", lambda *a, **k: None)
+    monkeypatch.setattr(app, "attach_results_link",
+                        lambda *a, **k: pytest.fail("results link was attached"))
+
+    event = _event("ALBROX", "TP1")
+    assert app._publish_trade_events([event]) == 1
+    assert calls == [("main", "ALBROX")]
+    assert acknowledgements == ["viva-cost-1"]
+
+
+def test_outbox_requires_results_only_for_targeted_final_but_spot_is_legacy(monkeypatch):
+    import bot.publication_outbox as outbox
+    import main as app
+
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    acknowledgements = []
+    monkeypatch.setattr(outbox, "enqueue", lambda events: list(events))
+    monkeypatch.setattr(outbox, "event_id",
+                        lambda event: event["signal_id"] + ":" + event["event"])
+    monkeypatch.setattr(outbox, "is_durable_event", lambda event: True)
+    monkeypatch.setattr(outbox, "acknowledge",
+                        lambda event: acknowledgements.append(event["signal_id"]))
+    monkeypatch.setattr(outbox, "fail",
+                        lambda *a, **k: pytest.fail("outbox was failed"))
+    calls = []
+    monkeypatch.setattr(app, "send_trade_close_event",
+                        lambda event: calls.append(("main", event["source"])) or 10)
+    monkeypatch.setattr(app, "send_trade_result",
+                        lambda event: calls.append(("results", event["source"])) or 20)
+    monkeypatch.setattr(app, "attach_results_link",
+                        lambda a, b: calls.append(("link", a, b)))
+
+    futures_final = _event("TECHCLASSIC", "CLOSED")
+    futures_final.update({"signal_id": "viva-final-futures", "result": "WIN"})
+    assert app._publish_trade_events([futures_final]) == 1
+    assert calls == [("results", "TECHCLASSIC")]
+
+    calls.clear()
+    spot_final = _event("SPOTBREAK", "CLOSED")
+    spot_final.update({"signal_id": "viva-final-spot", "result": "WIN"})
+    assert app._publish_trade_events([spot_final]) == 1
+    assert calls == [
+        ("main", "SPOTBREAK"), ("results", "SPOTBREAK"), ("link", 10, 20)]
+    assert acknowledgements == ["viva-final-futures", "viva-final-spot"]
+
+
+def test_small_logo_uses_master_alpha_safe_pipeline(monkeypatch, tmp_path):
+    from PIL import Image, ImageDraw
+    import bot.messages_v7 as M
+
+    # Transparent pixels intentionally contain black RGB, reproducing the old
+    # muddy-fringe asset. A gold ring leaves both outer and inner alpha edges.
+    image = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((24, 24, 488, 488), fill=(221, 177, 74, 255))
+    draw.ellipse((150, 150, 362, 362), fill=(0, 0, 0, 0))
+    master = tmp_path / "master.png"
+    image.save(master)
+    monkeypatch.setattr(M, "CHART_LOGO_MASTER_PATH", str(master))
+    monkeypatch.setattr(M, "CHART_LOGO_PATH", str(master))
+    M._setup_logo_image.cache_clear()
+    mark = M._setup_logo_image(60)
+    try:
+        assert mark.shape[0] == 60
+        scale = 255.0 if float(mark.max()) <= 1.0 else 1.0
+        alpha = mark[..., 3] * scale
+        edge = (alpha > 8) & (alpha < 247)
+        assert edge.any()
+        # Gold edges stay luminous instead of inheriting hidden black pixels.
+        assert float((mark[..., :3] * scale)[edge].mean()) > 70.0
+    finally:
+        M._setup_logo_image.cache_clear()

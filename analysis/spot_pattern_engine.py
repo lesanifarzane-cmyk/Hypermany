@@ -61,6 +61,16 @@ SPOT_PRICE_PANEL_BOTTOM = 0.084
 # the SAME rejection printed 37 times, which is pure log/CPU churn.
 _BAND_LAW_TRACED: set = set()
 
+# Fail-closed public composition contract.  These are measured on the exact
+# log-price panel selected for publication, before a figure is allocated:
+# - the complete visible candle cluster may occupy at most 60% of that panel;
+# - the widest two-edge separation is at most 40%, tightened to 30% for
+#   channels/rectangles.  A rejected pair is never downgraded into a single
+#   rail, because that was the production bypass behind the 3 Dec charts.
+SPOT_CANDLE_CLUSTER_MAX_FRACTION = 0.60
+SPOT_PATTERN_BAND_MAX_FRACTION = 0.40
+SPOT_CHANNEL_RECTANGLE_BAND_MAX_FRACTION = 0.30
+
 SPOT_HEADER_RIGHT = 0.926
 SPOT_HEADER_AXIS_GAP_CM = 0.0  # retained as a compatibility name; no forced gap
 SPOT_HEADER_LOGO_WIDTH = 0.042
@@ -70,6 +80,19 @@ SPOT_HEADER_LOGO_MAX_PX = 220   # real-pixel ceiling for the downscale
 SPOT_HEADER_TEXT_GAP = 0.015
 SPOT_PRICE_LABEL_PAD_POINTS = -34.0
 SPOT_LIVE_PILL_AXES_X = 0.968
+
+# Owner 2026-12-04: these are physical PNG distances, not screenshot guesses.
+# The production source is 16×9 inches at the shared 144-DPI ceiling.  The live
+# wick must sit at least 2 cm above the time axis and 2.5–3 cm left of the price
+# axis on both short-term and macro canvases.
+SPOT_FIG_WIDTH_IN = 16.0
+SPOT_FIG_HEIGHT_IN = 9.0
+SPOT_PRICE_PANEL_TOP = 0.898
+SPOT_LIVE_TIME_GAP_MIN_CM = 2.0
+SPOT_LIVE_PRICE_GAP_MIN_CM = 2.5
+SPOT_LIVE_PRICE_GAP_MAX_CM = 3.0
+SPOT_LIVE_PRICE_GAP_TARGET_CM = 2.75
+SPOT_FUTURE_DRAW_FRACTION = 0.96
 
 # Confirmed position details occupy the empty future strip inside the same
 # gradient panel, opposite the integrated volume histogram.
@@ -244,27 +267,113 @@ def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float
     return start, end, float(entry), float(target)
 
 
+def spot_public_spacing_plan(n: int, live_low: float, y_min: float,
+                             y_max: float, *, dpi: int = None) -> dict:
+    """Return x/y limits and exact production-PNG spacing diagnostics.
+
+    Pixel distances follow the same normalized panel bounds used by matplotlib.
+    Horizontal space is fixed to 2.75 cm (inside the required 2.5–3 cm band).
+    The lower log bound expands only when the live wick would otherwise sit less
+    than 2 cm above the time axis; no candle or target is cropped.
+    """
+    render_dpi = int(dpi or chart_render_dpi("SPOT_CHART_DPI"))
+    count = max(2, int(n or 0))
+    live_x = float(count - 1)
+    x_left = -1.0
+    panel_width_px = ((SPOT_PRICE_AXIS_RIGHT - 0.016)
+                      * SPOT_FIG_WIDTH_IN * render_dpi)
+    panel_height_px = ((SPOT_PRICE_PANEL_TOP - SPOT_PRICE_PANEL_BOTTOM)
+                       * SPOT_FIG_HEIGHT_IN * render_dpi)
+    price_gap_px = (SPOT_LIVE_PRICE_GAP_TARGET_CM / 2.54) * render_dpi
+    x_fraction = price_gap_px / max(panel_width_px, 1.0)
+    # fraction = (right-live)/(right-left), solved exactly for right.
+    x_right = (live_x - x_fraction * x_left) / max(1e-9, 1.0 - x_fraction)
+
+    lower = max(float(y_min), 1e-12)
+    upper = max(float(y_max), lower * (1.0 + 1e-9))
+    wick = max(float(live_low), lower * (1.0 + 1e-12))
+    min_time_px = (SPOT_LIVE_TIME_GAP_MIN_CM / 2.54) * render_dpi
+    y_fraction = min(0.49, min_time_px / max(panel_height_px, 1.0))
+    current_fraction = math.log(wick / lower) / max(math.log(upper / lower), 1e-12)
+    if current_fraction + 1e-12 < y_fraction:
+        # log(wick/lower) / log(upper/lower) = y_fraction
+        log_lower = ((math.log(wick) - y_fraction * math.log(upper))
+                     / max(1e-9, 1.0 - y_fraction))
+        lower = min(lower, math.exp(log_lower) * (1.0 - 1e-12))
+    time_fraction = math.log(wick / lower) / max(math.log(upper / lower), 1e-12)
+    time_gap_px = panel_height_px * time_fraction
+    actual_price_gap_px = panel_width_px * (
+        (x_right - live_x) / max(x_right - x_left, 1e-12))
+    return {
+        "x_left": float(x_left), "x_right": float(x_right),
+        "y_min": float(lower), "y_max": float(upper),
+        "live_x": float(live_x), "live_low": float(wick),
+        "dpi": render_dpi,
+        "png_width_px": int(round(SPOT_FIG_WIDTH_IN * render_dpi)),
+        "png_height_px": int(round(SPOT_FIG_HEIGHT_IN * render_dpi)),
+        "price_gap_px": float(actual_price_gap_px),
+        "time_gap_px": float(time_gap_px),
+        "price_gap_cm": float(actual_price_gap_px / render_dpi * 2.54),
+        "time_gap_cm": float(time_gap_px / render_dpi * 2.54),
+    }
+
+
+def _spot_projection_display_x(values, n: int, x_right: float,
+                               logical_horizon: float):
+    """Compress only future coordinates into the physical 2.75 cm strip.
+
+    Historical candle spacing is untouched.  Sixteen logical target columns and
+    projected equations retain their values, while their display coordinates
+    fit inside the owner-mandated live-to-price-axis distance.
+    """
+    scalar = np.isscalar(values)
+    xs = np.asarray([values] if scalar else values, dtype=float)
+    live = float(max(0, int(n) - 1))
+    horizon = max(1.0, float(logical_horizon))
+    display_end = live + max(0.0, float(x_right) - live) * SPOT_FUTURE_DRAW_FRACTION
+    mapped = xs.copy()
+    future_mask = mapped > live
+    mapped[future_mask] = live + np.minimum(
+        (mapped[future_mask] - live) / horizon, 1.0) * (display_end - live)
+    return float(mapped[0]) if scalar else mapped
+
+
+def _spot_candle_view_bounds(data_low: float, data_high: float,
+                             max_fraction: float = SPOT_CANDLE_CLUSTER_MAX_FRACTION
+                             ) -> tuple[float, float]:
+    """Return a log viewport where the complete visible candle block is capped.
+
+    The owner contract is a ceiling, not the historical floor: candles may use
+    at most 60% of the price panel.  Existing 5% visual margins are retained
+    when already sufficient; otherwise the viewport expands symmetrically in
+    log space.  It never crops or changes the selected candle window.
+    """
+    low = max(float(data_low), 1e-12)
+    high = max(float(data_high), low * (1.0 + 1e-9))
+    fraction = min(0.99, max(0.05, float(max_fraction)))
+    padded_low = max(low * 0.95, 1e-12)
+    padded_high = max(high * 1.05, padded_low * (1.0 + 1e-9))
+    candle_span = max(math.log(high / low), 1e-9)
+    required_span = (candle_span / fraction) * (1.0 + 1e-12)
+    if math.log(padded_high / padded_low) >= required_span:
+        return padded_low, padded_high
+    centre = 0.5 * (math.log(low) + math.log(high))
+    half = 0.5 * required_span
+    return math.exp(centre - half), math.exp(centre + half)
+
+
 def _spot_target_view_bound(data_low: float, data_high: float,
                             target: float, direction: str) -> tuple[float, bool]:
-    """Fit an honest target while preserving >=60% of the log-price canvas.
+    """Show the full target without violating the candle-block 60% ceiling.
 
-    A wide historical tape can often show even a far target in full without
-    shrinking its candles; a narrow tape clips only the off-canvas remainder.
-    The former fixed 1.28 multiplier needlessly hid the 3-day red rectangle on
-    already-wide macro charts.
+    The second return value remains for caller compatibility and is always
+    false: target clipping was the inverse of the current composition law.
     """
-    lo = max(float(data_low) * 0.96, 1e-12)
-    hi = max(float(data_high) * 1.05, lo * (1.0 + 1e-9))
+    lo, hi = _spot_candle_view_bounds(data_low, data_high)
     raw_target = max(float(target), 1e-12)
-    data_span = max(math.log(hi / lo), 1e-9)
-    max_total_span = data_span / 0.60
     if str(direction or "").upper() in {"DOWN", "SHORT", "BEAR"}:
-        wanted = min(lo, raw_target * 0.90)
-        floor = hi / math.exp(max_total_span)
-        return max(wanted, floor), bool(wanted < floor)
-    wanted = max(hi, raw_target * 1.07)
-    ceiling = lo * math.exp(max_total_span)
-    return min(wanted, ceiling), bool(wanted > ceiling)
+        return min(lo, raw_target * 0.90), False
+    return max(hi, raw_target * 1.07), False
 
 
 def _spot_price_label(value: float) -> str:
@@ -306,6 +415,147 @@ def _spot_command_price(line: dict, x: float) -> float:
     except Exception:
         pass
     return 0.0
+
+
+def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
+                                     start_idx: int = 0, *, viewport=None,
+                                     drawn_lines=None) -> dict:
+    """Measure candles and exact drawn geometry against the final log viewport.
+
+    ``viewport`` is the renderer's final ``(y_min, y_max)``.  ``drawn_lines``
+    may supply the translated detector equations through their real projected
+    terminals.  Neither path trims, refits, or converts a rejected pair into a
+    single rail.
+    """
+    result = {
+        "allowed": False, "reason": "SPOT_COMPOSITION_UNMEASURABLE",
+        "cluster_fraction": None, "band_fraction": None,
+        "cluster_cap": SPOT_CANDLE_CLUSTER_MAX_FRACTION,
+        "band_cap": SPOT_PATTERN_BAND_MAX_FRACTION,
+    }
+    try:
+        if frame is None or len(frame) < 2 or not isinstance(pattern, dict):
+            return result
+        n = int(len(frame))
+        visible_start = max(0, min(n - 2, int(start_idx or 0)))
+        visible = frame.iloc[visible_start:]
+        cluster_low = float(visible["low"].astype(float).min())
+        cluster_high = float(visible["high"].astype(float).max())
+        if not (cluster_high > cluster_low > 0):
+            return result
+
+        if viewport is None:
+            panel_low, panel_high = _spot_candle_view_bounds(
+                cluster_low, cluster_high)
+        else:
+            panel_low, panel_high = [float(value) for value in viewport]
+        if not (panel_high > panel_low > 0
+                and panel_low <= cluster_low and panel_high >= cluster_high):
+            result["reason"] = "SPOT_FINAL_VIEWPORT_DOES_NOT_CONTAIN_CANDLES"
+            return result
+        panel_log = math.log(panel_high / panel_low)
+        if not math.isfinite(panel_log) or panel_log <= 0:
+            return result
+        cluster_fraction = math.log(cluster_high / cluster_low) / panel_log
+
+        command_lines = [line for line in (pattern.get("lines") or [])
+                         if isinstance(line, dict)]
+        lines = [line for line in (drawn_lines or command_lines)
+                 if isinstance(line, dict)]
+        evidence = [int(value) for line in command_lines
+                    for value in (line.get("touch_indices") or [])
+                    if 0 <= int(value) < n]
+        x0 = int(pattern.get("x0") if pattern.get("x0") is not None
+                 else (min(evidence) if evidence else visible_start))
+        x1 = int(pattern.get("x1") if pattern.get("x1") is not None
+                 else (max(evidence) if evidence else n - 1))
+        x0 = max(visible_start, min(n - 1, x0))
+        x1 = max(x0, min(n - 1, x1))
+
+        family = str(pattern.get("law_slug") or pattern.get("type") or "").upper()
+        band_cap = (SPOT_CHANNEL_RECTANGLE_BAND_MAX_FRACTION
+                    if ("CHANNEL" in family or "RECTANGLE" in family)
+                    else SPOT_PATTERN_BAND_MAX_FRACTION)
+        band_fraction = None
+        highs = [line for line in lines
+                 if str(line.get("side") or "").upper() == "HIGH"]
+        lows = [line for line in lines
+                if str(line.get("side") or "").upper() == "LOW"]
+        if len(command_lines) >= 2 and not (highs and lows):
+            result.update({
+                "reason": "SPOT_PATTERN_PAIR_UNMEASURABLE",
+                "cluster_fraction": float(cluster_fraction),
+                "band_cap": float(band_cap), "panel_log": float(panel_log),
+            })
+            return result
+        if highs and lows:
+            if drawn_lines:
+                overlap_start = max(float(line.get("x_start", 0.0))
+                                    for line in highs + lows)
+                overlap_end = min(float(line.get("terminal", n - 1))
+                                  for line in highs + lows)
+            else:
+                overlap_start = max(
+                    [float(x0)] + [float(line.get("x0") or x0)
+                                   for line in highs + lows])
+                overlap_end = min(
+                    [float(x1)] + [float(line.get("x1")
+                                          if line.get("x1") is not None else x1)
+                                   for line in highs + lows])
+            if overlap_end <= overlap_start:
+                result.update({
+                    "reason": "SPOT_PATTERN_EDGES_DO_NOT_OVERLAP",
+                    "cluster_fraction": float(cluster_fraction),
+                    "band_cap": float(band_cap), "panel_log": float(panel_log),
+                })
+                return result
+            widest = 0.0
+            for x in np.linspace(overlap_start, overlap_end, 65):
+                if drawn_lines:
+                    upper = max(10.0 ** (float(line["slope"]) * float(x)
+                                         + float(line["intercept"]))
+                                for line in highs)
+                    lower = min(10.0 ** (float(line["slope"]) * float(x)
+                                         + float(line["intercept"]))
+                                for line in lows)
+                else:
+                    upper = max(_spot_command_price(line, float(x))
+                                for line in highs)
+                    lower_values = [_spot_command_price(line, float(x))
+                                    for line in lows]
+                    lower_values = [value for value in lower_values if value > 0]
+                    lower = min(lower_values) if lower_values else 0.0
+                if not (upper > lower > 0):
+                    result.update({
+                        "reason": "SPOT_PATTERN_EDGE_ORDER_INVALID",
+                        "cluster_fraction": float(cluster_fraction),
+                        "band_cap": float(band_cap), "panel_log": float(panel_log),
+                    })
+                    return result
+                widest = max(widest, math.log(upper / lower))
+            band_fraction = widest / panel_log
+
+        reason = "OK"
+        allowed = True
+        if cluster_fraction > SPOT_CANDLE_CLUSTER_MAX_FRACTION + 1e-9:
+            reason = "SPOT_CANDLE_CLUSTER_OVER_60_PERCENT"
+            allowed = False
+        elif band_fraction is not None and band_fraction > band_cap + 1e-9:
+            reason = "SPOT_PATTERN_BAND_OVER_LIMIT"
+            allowed = False
+        result.update({
+            "allowed": allowed, "reason": reason,
+            "cluster_fraction": float(cluster_fraction),
+            "band_fraction": (float(band_fraction)
+                              if band_fraction is not None else None),
+            "band_cap": float(band_cap), "panel_log": float(panel_log),
+            "viewport_low": float(panel_low), "viewport_high": float(panel_high),
+            "x0": int(x0), "x1": int(x1),
+        })
+        return result
+    except Exception as exc:
+        result["reason"] = f"SPOT_COMPOSITION_ERROR:{type(exc).__name__}"
+        return result
 
 
 def _spot_geometry_measured_target(pattern: dict, reference_level: float,
@@ -744,6 +994,115 @@ def _spot_is_breakdown(stage: str, direction: str = "LONG") -> bool:
         return False
 
 
+def _spot_prepare_render_lines(pattern: dict, frame: pd.DataFrame,
+                               start_idx: int, future: int) -> list[dict]:
+    """Translate immutable detector equations before allocating a figure."""
+    prepared = []
+    n = int(len(frame))
+    for line_info in (pattern.get("lines") or []):
+        if not isinstance(line_info, dict):
+            continue
+        x_pts, _ = _spot_map_pivots(
+            line_info.get("points") or [], list(frame["ts_dt"]))
+        engine_line = _spot_engine_line_frame(
+            line_info, start_idx, frame_ts=list(frame["ts_dt"]))
+        if engine_line is None:
+            continue
+        slope_l, intercept_l, _x0f73 = engine_line
+        if 0 <= _x0f73 < n:
+            x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
+        elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
+            x_start = min(x_pts)
+        else:
+            continue
+        terminal = float(n + int(future) - 4)
+        prepared.append({
+            "slope": float(slope_l), "intercept": float(intercept_l),
+            "side": line_info.get("side"), "x_start": float(x_start),
+            "terminal": terminal, "source": line_info,
+        })
+    return prepared
+
+
+def _spot_final_viewport_plan(frame: pd.DataFrame, candidate, pattern: dict,
+                              prepared_lines: list[dict], tf: str,
+                              stage: str, confirmed: bool) -> dict:
+    """Compute target geometry and final y-limits without touching matplotlib."""
+    highs = frame["high"].astype(float).values
+    lows = frame["low"].astype(float).values
+    closes = frame["close"].astype(float).values
+    n = int(len(frame))
+    data_low = float(np.min(lows))
+    data_high = float(np.max(highs))
+    live_price = float(closes[-1])
+    base_low, base_high = _spot_candle_view_bounds(data_low, data_high)
+    md = getattr(candidate, "metadata", {}) or {}
+    is_breakdown = _spot_is_breakdown(
+        stage, getattr(candidate, "direction", "LONG"))
+    target_stage = bool(
+        confirmed or "BREAK_UP" in stage or "BREAK_DOWN" in stage
+        or "TOUCH" in stage or "NEAR_BREAK" in stage)
+    plan = {
+        "mode": "warning", "is_breakdown": bool(is_breakdown),
+        "y_min": float(base_low), "y_max": float(base_high),
+        "data_low": data_low, "data_high": data_high,
+    }
+    if not target_stage:
+        return plan
+
+    if not is_breakdown:
+        upper_level = live_price * 1.05
+        upper_lines = [line for line in prepared_lines
+                       if str(line.get("side") or "").upper() == "HIGH"]
+        if upper_lines:
+            line = upper_lines[0]
+            upper_level = float(10.0 ** (
+                float(line["slope"]) * (n - 1) + float(line["intercept"])))
+        ceiling = _spot_long_box_ceiling(
+            md, pattern, candidate, confirmed, upper_level)
+        if not (ceiling > upper_level * 1.005):
+            try:
+                from analysis.spot_engine import _structural_high_above
+                structural = _structural_high_above(
+                    frame, float(frame["close"].iloc[-1])) or 0.0
+                if float(structural) > upper_level * 1.005:
+                    ceiling = float(structural) * 1.01
+            except Exception:
+                pass
+        target = _spot_box_target(upper_level, tf, ceiling)
+        upper_bound, _ = _spot_target_view_bound(
+            data_low, data_high, target, "LONG")
+        plan.update({
+            "mode": "long", "upper_level": float(upper_level),
+            "target": float(target), "y_min": float(base_low),
+            "y_max": float(upper_bound),
+        })
+        return plan
+
+    floor = live_price * 0.95
+    lower_lines = [line for line in prepared_lines
+                   if str(line.get("side") or "").upper() == "LOW"]
+    if lower_lines:
+        line = lower_lines[0]
+        floor = float(10.0 ** (
+            float(line["slope"]) * (n - 1) + float(line["intercept"])))
+    owned_floor = _spot_short_box_floor(
+        md, pattern, candidate, confirmed, floor)
+    pattern_height = max(1e-9, data_high - data_low)
+    target = owned_floor if owned_floor > 0 else (floor - pattern_height)
+    if target >= floor or target <= 0:
+        multiplier = max(1.10, float(_SPOT_BOX_TF_MULT.get(tf, 1.25)))
+        target = floor / multiplier
+    target = max(floor * 0.05, min(target, floor * 0.995))
+    lower_bound, _ = _spot_target_view_bound(
+        data_low, data_high, target, "SHORT")
+    plan.update({
+        "mode": "short", "floor": float(floor), "target": float(target),
+        "y_min": float(lower_bound), "y_max": float(base_high),
+    })
+    return plan
+
+
 def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = False) -> bytes:
     """
     Render the definitive VIVA SIGNALS PRO Spot Chart obedient to Law G1:
@@ -796,58 +1155,6 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         context_fraction=_spot_context_fraction(tf))
     frame = df_clean.iloc[start_idx:].copy().reset_index(drop=True)
     n = len(frame)
-    # ── BAND-WIDTH LAW, measured on the panel the chart actually draws ──────
-    # Owner 2026-12-03: the published band must be 10–15 % of the panel at the
-    # apex and at most 38 % (+2 %) at the opening. The detector conforms the
-    # span to that law; this second, independent measurement is made against
-    # the VISIBLE window (candles, not the whole tape), so a structure that only
-    # obeyed the law on data the chart never shows cannot be published.
-    _band = None
-    try:
-        from analysis import spot_band_law as _band_law
-        _vis_panel = 0.0
-        try:
-            _vis_panel = math.log(float(frame["high"].max()) / float(frame["low"].min()))
-        except Exception:
-            _vis_panel = 0.0
-        _band = _band_law.measure(primary_pat or {}, df_clean, panel=_vis_panel)
-    except Exception:
-        # measuring must never break the render path; an unmeasurable band is
-        # treated as "not applicable", never as an implicit pass of the law
-        _band = None
-    try:
-        # Only a command that carries the eleven-family contract stamp can be
-        # PUBLISHED (validate_spot_public_geometry requires it), so the band law
-        # is enforced on exactly that population. Legacy/unstamped commands are
-        # regression harnesses and keep their previous render path.
-        if _strict_public and _band and _band.get("applicable", True) \
-                and not _band.get("ok", True):
-            _reason = str(_band.get("reason") or "BAND_LAW")
-            _key = (str(getattr(candidate, "symbol", "") or "").upper(),
-                    str(tf or ""), _reason)
-            if _key not in _BAND_LAW_TRACED:
-                _BAND_LAW_TRACED.add(_key)
-                if len(_BAND_LAW_TRACED) > 512:
-                    _BAND_LAW_TRACED.clear()
-                try:
-                    from analysis.decision_trace import trace_gate as _trace_band
-                    _trace_band(
-                        "spot_render_band_law", decision="REJECT",
-                        reason_code=_reason, setup_code="SPOT",
-                        symbol=str(getattr(candidate, "symbol", "") or ""),
-                        trigger_tf=str(tf or ""),
-                        input_values={"apex": _band.get("apex"),
-                                      "open": _band.get("open"),
-                                      "panel_log": _band.get("panel_log")})
-                except Exception:
-                    pass
-                print(f"VIVA_TRACE spot_render_band_law: {_reason} "
-                      f"{str(getattr(candidate, 'symbol', '') or '')}")
-            # no figure exists yet at this point; nothing to close, and a
-            # NameError here must never silently re-enable the render
-            return b""
-    except Exception:
-        pass
     if n < 20:
         frame = df_clean.tail(min(n_total, 60)).copy().reset_index(drop=True)
         n = len(frame)
@@ -858,11 +1165,80 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     closes = frame['close'].astype(float).values
     timestamps = frame['ts_dt'].values
     live_price = float(closes[-1])
+    future = _spot_future_bars(n)
+    drawn_lines = _spot_prepare_render_lines(
+        primary_pat or {}, frame, start_idx, future)
+    _expected_lines = len((primary_pat or {}).get("lines") or [])
+    if (not drawn_lines
+            or (_strict_public and len(drawn_lines) != _expected_lines)):
+        try:
+            from analysis.decision_trace import trace_gate as _trace_gate
+            _trace_gate(
+                "spot_render_geometry", decision="REJECT",
+                reason_code="NO_VALID_GEOMETRY", setup_code="SPOT",
+                symbol=str(getattr(candidate, "symbol", "") or ""),
+                trigger_tf=str(tf or getattr(candidate, "trigger_timeframe", "") or ""),
+            )
+        except Exception:
+            pass
+        print("VIVA_TRACE spot_render_geometry: NO_VALID_GEOMETRY")
+        return b""
+
+    _viewport_plan = _spot_final_viewport_plan(
+        frame, candidate, primary_pat or {}, drawn_lines, tf, stage, confirmed)
+    _spacing = spot_public_spacing_plan(
+        n, float(lows[-1]), float(_viewport_plan["y_min"]),
+        float(_viewport_plan["y_max"]),
+        dpi=chart_render_dpi("SPOT_CHART_DPI"))
+    _viewport_plan["y_min"] = float(_spacing["y_min"])
+    _viewport_plan["y_max"] = float(_spacing["y_max"])
+    _logical_future_horizon = max(
+        float(_spot_target_box_bars(n)),
+        max([float(line.get("terminal", n - 1)) - float(n - 1)
+             for line in drawn_lines] or [1.0]),
+    )
+    # Final public composition gate.  It receives the exact y-limits and exact
+    # projected equations that the chart below will use, yet runs before figure
+    # allocation.  A rejected pair is suppressed, never trimmed or downgraded.
+    _composition = _spot_public_composition_metrics(
+        primary_pat or {}, df_clean, start_idx=start_idx,
+        viewport=(_viewport_plan["y_min"], _viewport_plan["y_max"]),
+        drawn_lines=drawn_lines)
+    if _strict_public and not _composition.get("allowed"):
+        _reason = str(_composition.get("reason") or
+                      "SPOT_COMPOSITION_REJECTED")
+        _key = (str(getattr(candidate, "symbol", "") or "").upper(),
+                str(tf or ""), _reason)
+        if _key not in _BAND_LAW_TRACED:
+            _BAND_LAW_TRACED.add(_key)
+            if len(_BAND_LAW_TRACED) > 512:
+                _BAND_LAW_TRACED.clear()
+            try:
+                from analysis.decision_trace import trace_gate as _trace_comp
+                _trace_comp(
+                    "spot_public_composition", decision="REJECT",
+                    reason_code=_reason, setup_code="SPOT",
+                    symbol=str(getattr(candidate, "symbol", "") or ""),
+                    trigger_tf=str(tf or ""),
+                    input_values={
+                        "cluster_fraction": _composition.get("cluster_fraction"),
+                        "cluster_cap": _composition.get("cluster_cap"),
+                        "band_fraction": _composition.get("band_fraction"),
+                        "band_cap": _composition.get("band_cap"),
+                        "viewport_low": _composition.get("viewport_low"),
+                        "viewport_high": _composition.get("viewport_high"),
+                    })
+            except Exception:
+                pass
+            print(f"VIVA_TRACE spot_public_composition: {_reason} "
+                  f"{str(getattr(candidate, 'symbol', '') or '')}")
+        return b""
 
     # 3. Canvas setup.  The shared 144-DPI ceiling yields the reference's exact
     # 2304×1296 source image without the former 3520×1980 Railway memory spike.
     fig, ax = plt.subplots(
-        figsize=(16, 9), dpi=chart_render_dpi("SPOT_CHART_DPI"))
+        figsize=(SPOT_FIG_WIDTH_IN, SPOT_FIG_HEIGHT_IN),
+        dpi=chart_render_dpi("SPOT_CHART_DPI"))
     fig.patch.set_facecolor("#FFFFFF")
     # Ref.png layout: three-line header, one near-full-width gradient price
     # panel, integrated volume at its floor, then the compact provenance band.
@@ -910,88 +1286,31 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                                  facecolor=col, edgecolor=col, linewidth=0.8, zorder=4)
         ax.add_patch(rect)
 
-    # 6. Draw EXACT pattern lines from candidate (Honest Geometry)
-    # 10-11 (G1): the ENGINE's calibrated line (log_fit keys, global x) is
-    # drawn re-expressed in frame coords — the renderer never refits what
-    # the engine validated. Legacy lines without fit keys remain absent.
-    future = _spot_future_bars(n)
-    # ── ONE DRAWN SPAN FOR BOTH RAILS ──────────────────────────────────────
-    # His 2026-12-03 sheets: both rails cover the same section and stop while
-    # the band is still readable. Drawing each rail from its own first pivot to
-    # the panel edge is what produced the fan-through-the-target-box geometry.
-    _band_span = None
-    if primary_pat and len(list(primary_pat.get("lines") or [])) >= 2:
-        try:
-            from analysis import spot_band_law as _bl
-            _span_verdict = _bl.drawn_span(
-                primary_pat, df_clean, family=str(pat_type_str or ""),
-                right_gutter=int(future))
-            if _span_verdict.get("ok"):
-                _band_span = _span_verdict
-        except Exception:
-            _band_span = None
-    drawn_lines = []
+    # 6. Draw the exact equations already translated and composition-tested
+    # above.  Rendering cannot alter the preflight geometry.
     _rectangle_pattern = "RECTANGLE" in str(pat_type_str or "").upper()
-    if primary_pat and 'lines' in primary_pat:
-        for line_info in primary_pat['lines']:
-            pts = line_info.get('points', []) or []
-            # G2: pivots map by ts; out-of-frame ones are skipped (no snap).
-            x_pts, y_pts = _spot_map_pivots(pts, list(frame['ts_dt']))
-            slope_l = ic_l = None
-            x_start = None
-            _eng73 = _spot_engine_line_frame(
-                line_info, start_idx, frame_ts=list(frame['ts_dt']))
-            if _eng73 is not None:
-                slope_l, ic_l, _x0f73 = _eng73
-                # An off-frame equation may begin at its earliest visible real
-                # pivot, but never at a fabricated x=0 border anchor.
-                if 0 <= _x0f73 < n:
-                    x_start = min([_x0f73] + x_pts) if x_pts else _x0f73
-                elif len(x_pts) >= 2 and max(x_pts) > min(x_pts):
-                    x_start = min(x_pts)
-                else:
-                    continue
-            # No calibrated engine equation means no line. The renderer may
-            # map anchors, but it may never refit legacy points on its window.
-            if slope_l is None or x_start is None:
-                continue
-            # Shared setup/spot law: solid through LIVE+6, then optional dash.
-            # The shared contract is a MAXIMUM: a two-rail pattern is drawn
-            # inside the span the law allows, so the projection never runs into
-            # the measured-move box or out to the panel edge.
-            _terminal = float(n + future - 4)
-            if _band_span is not None:
-                # the span is measured on the TAPE; the drawn coordinates are
-                # frame-relative (frame starts at start_idx)
-                _sx0 = float(_band_span["x0"]) - float(start_idx)
-                _sx1 = float(_band_span["x1"]) - float(start_idx)
-                _terminal = min(_terminal, _sx1)
-                x_start = max(float(x_start), _sx0)
-                if _terminal - x_start < 2.0:
-                    continue
-            _solid_end = projection_solid_end(float(n - 1), _terminal)
-            xs_solid = np.linspace(x_start, _solid_end, 120)
-            ys_solid = 10.0 ** (slope_l * xs_solid + ic_l)
-            # Rectangle is the sole filled pattern family: soft pink/red and
-            # explicitly borderless.  Wedge/triangle/channel retain their
-            # existing solid+projected edge treatment unchanged.
-            if not _rectangle_pattern:
-                ax.plot(xs_solid, ys_solid, color='#1F2328',
-                        linewidth=STRUCTURE_LINE_WIDTH, zorder=5)
-
-                if _solid_end < _terminal:
-                    xs_proj = np.linspace(_solid_end, _terminal, 40)
-                    ys_proj = 10.0 ** (slope_l * xs_proj + ic_l)
-                    ax.plot(xs_proj, ys_proj, color='#1F2328',
-                            linewidth=STRUCTURE_LINE_WIDTH,
-                            linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
-
-            # Pivot-selection circles are intentionally absent on SPOT.
-            drawn_lines.append({
-                'slope': float(slope_l), 'intercept': float(ic_l),
-                'side': line_info.get('side'), 'x_start': float(x_start),
-                'terminal': float(_terminal),
-            })
+    for line in drawn_lines:
+        slope_l = float(line["slope"])
+        intercept_l = float(line["intercept"])
+        x_start = float(line["x_start"])
+        _terminal = float(line["terminal"])
+        _solid_end = projection_solid_end(float(n - 1), _terminal)
+        xs_solid = np.linspace(x_start, _solid_end, 120)
+        ys_solid = 10.0 ** (slope_l * xs_solid + intercept_l)
+        _draw_xs_solid = _spot_projection_display_x(
+            xs_solid, n, _spacing["x_right"], _logical_future_horizon)
+        if not _rectangle_pattern:
+            ax.plot(_draw_xs_solid, ys_solid, color='#1F2328',
+                    linewidth=STRUCTURE_LINE_WIDTH, zorder=5)
+            if _solid_end < _terminal:
+                xs_proj = np.linspace(_solid_end, _terminal, 40)
+                ys_proj = 10.0 ** (slope_l * xs_proj + intercept_l)
+                _draw_xs_proj = _spot_projection_display_x(
+                    xs_proj, n, _spacing["x_right"],
+                    _logical_future_horizon)
+                ax.plot(_draw_xs_proj, ys_proj, color='#1F2328',
+                        linewidth=STRUCTURE_LINE_WIDTH,
+                        linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
 
     if _rectangle_pattern and len(drawn_lines) >= 2:
         try:
@@ -1012,8 +1331,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _rect_yb = 10.0 ** (
                 float(_rect_low['slope']) * _rect_xs
                 + float(_rect_low['intercept']))
+            _rect_draw_xs = _spot_projection_display_x(
+                _rect_xs, n, _spacing["x_right"],
+                _logical_future_horizon)
             ax.fill_between(
-                _rect_xs, np.minimum(_rect_ya, _rect_yb),
+                _rect_draw_xs, np.minimum(_rect_ya, _rect_yb),
                 np.maximum(_rect_ya, _rect_yb),
                 facecolor='#F3A6B6', edgecolor='none', linewidth=0.0,
                 alpha=0.26, zorder=2.35,
@@ -1041,112 +1363,57 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         plt.close(fig)
         return b""
 
-    # 7. Measured Move Box or Breakdown Marker
-    # Only draw bullish target box if it is actually a bullish setup or confirmation!
-    is_breakdown = _spot_is_breakdown(stage, getattr(candidate, "direction", "LONG"))
-    
-    y_min_data = float(np.min(lows))
-    y_max_data = float(np.max(highs))
-    
-    if not is_breakdown and (confirmed or 'BREAK_UP' in stage or 'TOUCH' in stage or 'NEAR_BREAK' in stage):
-        # Calculate target from upper line or pattern height
-        upper_level = live_price * 1.05
-        if drawn_lines:
-            up_cand = [ln for ln in drawn_lines if ln.get('side') == 'HIGH']
-            if up_cand:
-                upper_level = float(10.0 ** (up_cand[0]['slope'] * (n - 1) + up_cand[0]['intercept']))
-        
-        # Use the furthest destination already owned by this exact geometry.
-        # This reconciles the measured rectangle with confirmed TP3 and stops a
-        # nearby minor pivot from collapsing the box into a tiny square.
-        _ceil73s = _spot_long_box_ceiling(
-            md, primary_pat or {}, candidate, confirmed, upper_level)
-        if not (_ceil73s > upper_level * 1.005):
-            try:
-                from analysis.spot_engine import _structural_high_above as _sha73
-                _rc73s = _sha73(frame, float(frame["close"].iloc[-1])) or 0.0
-                if float(_rc73s) > upper_level * 1.005:
-                    _ceil73s = float(_rc73s) * 1.01  # «کمی بالاترش»
-            except Exception:
-                pass
-        target_price = _spot_box_target(upper_level, tf, _ceil73s)
+    # 7. Measured move box.  Geometry and final y-limits come from the same
+    # pre-allocation plan used by the composition gate above.
+    y_min = float(_viewport_plan["y_min"])
+    y_max = float(_viewport_plan["y_max"])
+    if _viewport_plan["mode"] == "long":
+        upper_level = float(_viewport_plan["upper_level"])
+        target_price = float(_viewport_plan["target"])
         delta_p = target_price - upper_level
         pct_gain = (delta_p / max(1e-6, upper_level)) * 100.0
-
         bx0, bx1, box_bottom, box_top = _spot_plain_box_geometry(
             n, upper_level, target_price)
-        bw = bx1 - bx0
-        # Plain CryptoCove box: its border is the only line.  No midline,
-        # direction arrow or text is legal inside the rectangle.
-        rect_box = patches.Rectangle((bx0, box_bottom), bw, box_top - box_bottom,
-                                     facecolor='#A8D49B', edgecolor='#388E3C',
-                                     linewidth=1.2, alpha=0.60, zorder=5)
+        _draw_bx0 = _spot_projection_display_x(
+            bx0, n, _spacing["x_right"], _logical_future_horizon)
+        _draw_bx1 = _spot_projection_display_x(
+            bx1, n, _spacing["x_right"], _logical_future_horizon)
+        bw = _draw_bx1 - _draw_bx0
+        rect_box = patches.Rectangle(
+            (_draw_bx0, box_bottom), bw, box_top - box_bottom,
+            facecolor='#A8D49B', edgecolor='#388E3C',
+            linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(rect_box)
-        arrow_x = bx0 + bw * 0.5
-        label_text = f'{delta_p:.4g} (+{pct_gain:.2f}%)'
-        # Fit the whole move when the tape is already broad enough; otherwise
-        # clip only the off-canvas remainder while preserving >=60% of the
-        # logarithmic panel for real candles.
-        _cap73b, _clip73b = _spot_target_view_bound(
-            y_min_data, y_max_data, target_price, "LONG")
-        # his 10-19 law: the label sits ABOVE the box, tight to its top edge.
-        _ly73b = _cap73b * 0.995 if _clip73b else target_price * 1.006
-        ax.text(arrow_x, _ly73b, label_text,
-                color='#1F2328', fontsize=9.2, fontweight='bold', ha='center',
-                va='top' if _clip73b else 'bottom', zorder=8)
-        y_max = _cap73b
-        y_min = y_min_data * 0.96
-    elif is_breakdown and (confirmed or 'BREAK_DOWN' in stage or 'TOUCH' in stage
-                           or 'NEAR_BREAK' in stage):
-        # R99q28 (his 10-19: «باکس رو طبق چارت ارسالی باید طراحی بکنی و
-        # برعکسش قرمز برای شورتها»): the mirror image of the long box — the
-        # floor line, the breakdown candle as the left edge, and the measured
-        # move hanging BELOW, in red. Same label convention above/below.
-        _floor73 = live_price * 0.95
-        if drawn_lines:
-            _dn_cand = [ln for ln in drawn_lines if ln.get('side') == 'LOW']
-            if _dn_cand:
-                _floor73 = float(10.0 ** (_dn_cand[0]['slope'] * (n - 1)
-                                          + _dn_cand[0]['intercept']))
-        _bot73s = _spot_short_box_floor(
-            md, primary_pat or {}, candidate, confirmed, _floor73)
-        _pattern_h = max(1e-9, y_max_data - y_min_data)
-        _target_dn = _bot73s if _bot73s > 0 else (_floor73 - _pattern_h)
-        if _target_dn >= _floor73 or _target_dn <= 0:
-            _mult_dn = max(1.10, float(_SPOT_BOX_TF_MULT.get(tf, 1.25)))
-            _target_dn = _floor73 / _mult_dn
-        _target_dn = max(_floor73 * 0.05, min(_target_dn, _floor73 * 0.995))
-        _delta_dn = _floor73 - _target_dn
-        _pct_dn = (_delta_dn / max(1e-6, _floor73)) * 100.0
-
-        _bx0, _bx1, _box_bottom, _box_top = _spot_plain_box_geometry(
-            n, _target_dn, _floor73)
-        _bw = _bx1 - _bx0
-        _rect_dn = patches.Rectangle((_bx0, _box_bottom), _bw,
-                                     _box_top - _box_bottom,
-                                     facecolor='#F2B8B5', edgecolor='#C62828',
-                                     linewidth=1.2, alpha=0.60, zorder=5)
-        ax.add_patch(_rect_dn)
-        _ax_dn = _bx0 + _bw * 0.5
-        # The same log-envelope guard mirrors the bullish side.  A wide macro
-        # tape can show this entire red box; only a genuinely overlong move is
-        # clipped, without ever squashing candles below the 60% floor.
-        _cap_dn, _clip_dn = _spot_target_view_bound(
-            y_min_data, y_max_data, _target_dn, "SHORT")
-        _label_dn = _cap_dn * 1.008 if _clip_dn else _target_dn * 0.975
-        ax.text(_ax_dn, _label_dn,
-                f'{_delta_dn:.4g} (-{_pct_dn:.2f}%)',
-                color='#C62828', fontsize=9.2, fontweight='bold', ha='center',
-                va='bottom' if _clip_dn else 'top', zorder=8)
-        y_max = y_max_data * 1.05
-        y_min = _cap_dn
-    else:
-        # For a warning state: no invented target box.
-        y_max = y_max_data * 1.05
-        y_min = y_min_data * 0.95
+        ax.text(
+            _draw_bx0 + bw * 0.5, target_price * 1.006,
+            f'{delta_p:.4g} (+{pct_gain:.2f}%)',
+            color='#1F2328', fontsize=9.2, fontweight='bold',
+            ha='center', va='bottom', zorder=8)
+    elif _viewport_plan["mode"] == "short":
+        floor = float(_viewport_plan["floor"])
+        target_down = float(_viewport_plan["target"])
+        delta_down = floor - target_down
+        pct_down = (delta_down / max(1e-6, floor)) * 100.0
+        bx0, bx1, box_bottom, box_top = _spot_plain_box_geometry(
+            n, target_down, floor)
+        _draw_bx0 = _spot_projection_display_x(
+            bx0, n, _spacing["x_right"], _logical_future_horizon)
+        _draw_bx1 = _spot_projection_display_x(
+            bx1, n, _spacing["x_right"], _logical_future_horizon)
+        bw = _draw_bx1 - _draw_bx0
+        rect_down = patches.Rectangle(
+            (_draw_bx0, box_bottom), bw, box_top - box_bottom,
+            facecolor='#F2B8B5', edgecolor='#C62828',
+            linewidth=1.2, alpha=0.60, zorder=5)
+        ax.add_patch(rect_down)
+        ax.text(
+            _draw_bx0 + bw * 0.5, target_down * 0.975,
+            f'{delta_down:.4g} (-{pct_down:.2f}%)',
+            color='#C62828', fontsize=9.2, fontweight='bold',
+            ha='center', va='top', zorder=8)
 
     ax.set_ylim(y_min, y_max)
-    ax.set_xlim(-1.0, n + future)
+    ax.set_xlim(float(_spacing["x_left"]), float(_spacing["x_right"]))
 
     # 7b. Ref.png volume law: the translucent histogram is integrated into the
     # floor of the gradient price panel.  There is no detached white subplot.
@@ -1234,28 +1501,20 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         pass
 
     BRAND = 'VAHID LESANI — VIVA SIGNALS PRO'
-    # ── EXACT TIP ALIGNMENT (owner 2026-12-03) ───────────────────────────────
-    # «نام من و برند دقیقا باید مقابل نوک تیز کناری لوگو باشه». The tip's height
-    # is MEASURED from the asset (not assumed to be the box centre) and the text
-    # centre is placed on it. Matplotlib's ``va='center'`` centres on the font
-    # box, which measured 6 px HIGH because the capitals carry no descender, so
-    # the optical centre is shifted down by the difference between the box and
-    # the glyph extent — solved with the renderer's own text metrics.
+    # Current approved graphic from 20b85ba: measure the real asset's sharp left
+    # tip and align the brand's optical centre to it instead of assuming 50%.
     _logo_left, _brand_right = _spot_header_credit_positions(fig.get_figwidth())
-    _brand_y = SPOT_HEADER_LOGO_Y + SPOT_HEADER_LOGO_HEIGHT * \
-        float(_spot_logo_tip_fraction())
+    _brand_y = (SPOT_HEADER_LOGO_Y + SPOT_HEADER_LOGO_HEIGHT
+                * float(_spot_logo_tip_fraction()))
     try:
         _probe = fig.text(0.5, 0.5, BRAND, fontsize=10.4,
                           fontweight='bold', ha='right', va='center')
-        _r = fig.canvas.get_renderer()
-        _bb = _probe.get_window_extent(renderer=_r)
+        _renderer = fig.canvas.get_renderer()
+        _bbox = _probe.get_window_extent(renderer=_renderer)
         _fig_h_px = fig.get_figheight() * fig.dpi
-        _glyph_center = (_bb.y0 + _bb.y1) / 2.0
-        _box_center = _glyph_center          # matplotlib centres the ink box
-        # correction = where the ink centre really is vs where va='center' put it
-        _y_drawn_px = 0.5 * _fig_h_px
-        _delta = (_y_drawn_px - _box_center) / _fig_h_px
-        _brand_y += _delta
+        _glyph_center = (_bbox.y0 + _bbox.y1) / 2.0
+        _drawn_center = 0.5 * _fig_h_px
+        _brand_y += (_drawn_center - _glyph_center) / _fig_h_px
         _probe.remove()
     except Exception:
         pass

@@ -30,6 +30,10 @@ from analysis.quality_engine import (
     scan_bundle,
 )
 from bot.commands import start_command_listener
+from bot.delivery_policy import (
+    final_to_main_enabled, intermediate_results_enabled, policy_snapshot,
+    stage_a_enabled,
+)
 from bot.messages_v7 import (
     CHAT_ID_EXECUTION,
     send_stage_a_watch,
@@ -1843,16 +1847,31 @@ def _spot_candidate_pattern_retired(candidate) -> bool:
 
 
 _SPOT_DOMINO_ALERT_PREFIX = {
+    # Strongest-only publication: when the scanner first sees a later stage,
+    # weaker unsent stages are obsolete and must never be backfilled in the
+    # same minute.  Already-published stages remain immutable receipts.
     "initial": ("initial",),
-    "touch": ("initial", "touch"),
-    "break_watch": ("initial", "touch", "break_watch"),
-    "break_close": ("initial", "touch", "break_watch", "break_close"),
+    "touch": ("touch",),
+    "break_watch": ("break_watch",),
+    "break_close": ("break_close",),
 }
 
 
 def _spot_domino_alert_prefix(stage: str) -> tuple:
-    """Required ordered chart prefix through one pre-confirmation stage."""
+    """Return only the strongest currently observed pre-confirmation stage."""
     return _SPOT_DOMINO_ALERT_PREFIX.get(str(stage or "").lower(), ())
+
+
+def _spot_warning_publication_plan(items) -> list[tuple]:
+    """Freeze the one-stage scan plan before any claim/render side effect."""
+    from analysis.spot_engine import spot_domino_stage
+
+    plan = []
+    for item in list(items or []):
+        observed = spot_domino_stage(item)
+        for stage in _spot_domino_alert_prefix(observed):
+            plan.append((item, stage))
+    return plan
 
 
 def _spot_domino_display_stage(item: dict, domino_stage: str) -> str:
@@ -1864,7 +1883,7 @@ def _spot_domino_display_stage(item: dict, domino_stage: str) -> str:
     if stage == "touch":
         return "TOUCH"
     if stage == "break_watch":
-        return "NEAR_BREAK"
+        return "RETEST" if raw == "RETEST" else "NEAR_BREAK"
     if stage == "break_close":
         return "BREAK_DOWN" if raw == "BREAK_DOWN" else "BREAK_UP"
     return raw or "INITIAL"
@@ -1930,7 +1949,8 @@ def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
             return result
         claim = spot_chain_claim_stage(
             symbol, tf, lane, geometry, payload["_domino_stage"],
-            public_code=str(payload.get("chain_code") or ""))
+            public_code=str(payload.get("chain_code") or ""),
+            event_at=(payload.get("detected_at") or payload.get("bar_ts")))
         if claim.get("committed"):
             result.update({"ok": True, "mid": int(claim.get("message_id") or 0),
                            "reason": "COMMITTED"})
@@ -2064,22 +2084,18 @@ def _spot_confirmation_alert_item(candidate, frame) -> dict:
 
 
 def _spot_ensure_confirmation_predecessor(candidate, bundle) -> bool:
-    """Materialize the exact initial→touch→watch→closed-break prefix."""
+    """Validate the confirmation frame without backfilling obsolete alerts.
+
+    A confirmation may attach to the strongest stage that was genuinely
+    published earlier, or start directly when no warning was published.  It
+    must never manufacture initial/touch/break messages retrospectively.
+    """
     try:
         tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
         frame = bundle.get(tf) if bundle is not None else None
-        if frame is None or not len(frame):
-            return False
-        item = _spot_confirmation_alert_item(candidate, frame)
-        owner_bundle = {str(item.get("symbol") or "").upper(): bundle}
-        for stage in _spot_domino_alert_prefix("break_close"):
-            outcome = _spot_publish_domino_alert_stage(
-                item, owner_bundle, stage)
-            if not outcome.get("ok"):
-                return False
-        return True
+        return bool(frame is not None and len(frame))
     except Exception as exc:
-        print(f"spot confirmation predecessor warning: {exc}")
+        print(f"spot confirmation frame warning: {exc}")
         return False
 
 
@@ -2114,7 +2130,9 @@ def _spot_hit_pass(bundles: dict) -> int:
                 geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
                 claim = spot_chain_claim_stage(
                     symbol, tf, lane, geometry, stage,
-                    public_code=str(pos.get("code") or code))
+                    public_code=str(pos.get("code") or code),
+                    event_at=(str(frame["timestamp"].iloc[-1])
+                              if "timestamp" in frame.columns else None))
                 chart, file_id = None, ""
                 if claim.get("acquired"):
                     candidate = spot_hit_candidate(pos)
@@ -2669,22 +2687,23 @@ def run_spot_scan() -> Dict[str, int]:
                 pass
         if _spot_index % 10 == 0:
             _release_if_memory_pressure("spot-pressure")
-    # One timeframe owns each symbol.  Geometry evidence — never target path —
-    # decides which candidate reaches publication.
-    pending = prioritize_spot_macro_items(
-        select_best_spot_timeframe(pending))
-    ladder = prioritize_spot_macro_items(
-        select_best_spot_timeframe(ladder))
-    # ── SPOT DOMINO V2: warnings run BEFORE confirmations so a close and its
-    # confirmation can never invert.  Every observed stage is chart-required;
-    # there is no budget gate for required lifecycle charts, and the first
-    # observed item also bootstraps the chain's initial chart.
+    # One mutually-exclusive owner seat spans warnings *and* confirmations.
+    # Arbitration finishes before any frozen-frame copy or figure allocation;
+    # geometry evidence breaks ties only after lifecycle strength.
+    from analysis.spot_engine import select_strongest_spot_scan_items
+    ladder, pending = select_strongest_spot_scan_items(ladder, pending)
+    pending = prioritize_spot_macro_items(pending)
+    ladder = prioritize_spot_macro_items(ladder)
+    # Strongest-only Spot publication: warnings run before confirmations, but
+    # one scan may publish only the strongest observed stage for a geometry.
+    # There is no budget gate for required lifecycle charts; earlier unsent
+    # stages are superseded, never backfilled as extra charts.
     try:
         from analysis.spot_engine import (
             build_spot_alert_candidate, spot_alert_check, spot_alert_commit,
             spot_break_lock_check, spot_break_lock_commit, spot_domino_stage,
         )
-        for aitem in ladder:
+        for aitem, actual_stage in _spot_warning_publication_plan(ladder):
             try:
                 raw_stage = str(aitem.get("stage") or "").upper()
                 lane = _spot_item_owner_lane(aitem)
@@ -2737,9 +2756,10 @@ def run_spot_scan() -> Dict[str, int]:
                     print(f"spot alert publication gate warning {symbol}: {exc}")
                     continue
 
-                actual_stage = spot_domino_stage(aitem)
-                plan = _spot_domino_alert_prefix(actual_stage)
-                complete = bool(plan)
+                # ``actual_stage`` came from the frozen owner-wide plan above;
+                # never recompute/backfill a weaker node after quality checks.
+                plan = (actual_stage,)
+                complete = True
                 for stage_name in plan:
                     outcome = _spot_publish_domino_alert_stage(
                         aitem, bundles, stage_name)
@@ -2970,6 +2990,31 @@ def run_spot_scan() -> Dict[str, int]:
                 stats["confirmation_chain_deferred"] = \
                     stats.get("confirmation_chain_deferred", 0) + 1
                 continue
+            # Reserve the mutually-exclusive strongest node before copying the
+            # frame or allocating matplotlib.  The sender receives this exact
+            # token and only rechecks it; it must not claim after rendering.
+            from analysis.spot_engine import (
+                spot_chain_abort_stage as _abort_confirm_claim,
+                spot_chain_claim_stage as _claim_confirm_stage,
+            )
+            _confirm_md = dict(getattr(cand, "metadata", None) or {})
+            _confirm_geometry = str(
+                _confirm_md.get("spot_pattern_id") or "").strip().lower()
+            _confirm_claim = _claim_confirm_stage(
+                cand.symbol, cand.trigger_timeframe, _cand_lane,
+                _confirm_geometry, "confirm",
+                public_code=str(_confirm_md.get("public_code")
+                                or getattr(cand, "signal_id", "") or ""),
+                event_at=(getattr(cand, "confirmed_at", "")
+                          or getattr(cand, "created_at", "")))
+            if _confirm_claim.get("committed"):
+                stats["confirmation_duplicate_skip"] = \
+                    stats.get("confirmation_duplicate_skip", 0) + 1
+                continue
+            if not _confirm_claim.get("acquired"):
+                stats["confirmation_claim_skip"] = \
+                    stats.get("confirmation_claim_skip", 0) + 1
+                continue
             confirm_frame = _spot_atomic_chart_frame(
                 cand, frame, event="SPOT_CONFIRM",
                 source="SPOT_CONFIRMATION_SNAPSHOT")
@@ -2978,6 +3023,10 @@ def run_spot_scan() -> Dict[str, int]:
                 live_snapshot=True)
                 if confirm_frame is not None else (None, ""))
             if not chart and not file_id:
+                _abort_confirm_claim(
+                    cand.symbol, cand.trigger_timeframe, _cand_lane,
+                    _confirm_geometry, "confirm",
+                    str(_confirm_claim.get("token") or ""))
                 _spot_failed_symbols.add(str(cand.symbol).upper())
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
@@ -2996,7 +3045,8 @@ def run_spot_scan() -> Dict[str, int]:
                 _pub_mid = tf_channel_publish_confirmed(
                     cand, chart=chart, file_id=file_id,
                     chat_override=CHAT_ID_SPOT,
-                    reply_to=int(_alert_kv.get("mid") or 0))
+                    reply_to=int(_alert_kv.get("mid") or 0),
+                    chain_claim=_confirm_claim)
                 if _pub_mid:
                     try:
                         from analysis.spot_engine import spot_chart_budget_commit
@@ -4646,11 +4696,22 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                 _public_stage_allowed = _release_private_score10_hold(candidate)
                 if (_public_stage_allowed and _st73 == "A"
                         and not candidate.metadata.get("stage_a_sent")):
-                    if send_stage_a_watch(candidate, current_price, _datr73, _dpct73):
-                        candidate.metadata["stage_a_sent"] = True
-                        candidate.approaching_sent = True
-                        candidate.status = "APPROACHING"
-                        stats["watch_a"] = stats.get("watch_a", 0) + 1
+                    if stage_a_enabled(candidate):
+                        if send_stage_a_watch(
+                                candidate, current_price, _datr73, _dpct73):
+                            candidate.metadata["stage_a_sent"] = True
+                            candidate.approaching_sent = True
+                            candidate.status = "APPROACHING"
+                            stats["watch_a"] = stats.get("watch_a", 0) + 1
+                    elif not candidate.metadata.get("stage_a_internal_seen"):
+                        # COST_SAVER: retain the analytical transition for
+                        # diagnostics, but allocate no frame and contact no
+                        # Telegram destination. Stage B is the one public prep.
+                        candidate.metadata["stage_a_internal_seen"] = True
+                        candidate.metadata["stage_a_internal_price"] = float(
+                            current_price or 0)
+                        stats["watch_a_internal"] = \
+                            stats.get("watch_a_internal", 0) + 1
                 if (_public_stage_allowed and _st73 == "B"
                         and not candidate.metadata.get("stage_b_sent")):
                     _bdf73 = (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1]
@@ -5410,7 +5471,12 @@ def _data_retention_job() -> None:
 
 
 def _publish_trade_events(events) -> int:
-    """Publish lifecycle events from a durable, idempotent retry outbox."""
+    """Publish lifecycle events with policy-aware required destinations.
+
+    In cost-saver mode TP/stop require one text-only Main receipt and CLOSED
+    requires one chart+message in Results.  Legacy/full mode restores the old
+    mirrors. Disabled destinations never become retry obligations.
+    """
     incoming = list(events or [])
     try:
         from bot.publication_outbox import (acknowledge, enqueue, event_id,
@@ -5484,10 +5550,11 @@ def _publish_trade_events(events) -> int:
                     set_first_tp_message_id(event["signal_id"],
                                             event["pro_event_message_id"])
                     event["first_tp_message_id"] = event["pro_event_message_id"]
-                results_mid = int(send_tp1_event(event) or 0)
-                if not results_mid:
-                    raise RuntimeError("results TP stage package incomplete")
-                attach_results_link(pro_tp_mid, results_mid)
+                if intermediate_results_enabled(event):
+                    results_mid = int(send_tp1_event(event) or 0)
+                    if not results_mid:
+                        raise RuntimeError("results TP stage package incomplete")
+                    attach_results_link(pro_tp_mid, results_mid)
                 success = True
             elif kind in {"TRAIL_STOP", "STOP"}:
                 lifecycle_mid = int(send_ladder_event(event) or 0)
@@ -5497,11 +5564,12 @@ def _publish_trade_events(events) -> int:
                     event["signal_id"], kind,
                     str(CHAT_ID_EXECUTION or ""), lifecycle_mid,
                 )
-                results_mid = int(send_stop_event_to_results(event,
-                                                             lifecycle_mid) or 0)
-                if not results_mid:
-                    raise RuntimeError("results stop stage package incomplete")
-                attach_results_link(lifecycle_mid, results_mid)
+                if intermediate_results_enabled(event):
+                    results_mid = int(send_stop_event_to_results(
+                        event, lifecycle_mid) or 0)
+                    if not results_mid:
+                        raise RuntimeError("results stop stage package incomplete")
+                    attach_results_link(lifecycle_mid, results_mid)
                 success = True
             elif kind in {"PROFIT_FLOOR", "EXIT_WARNING"}:
                 success = bool(send_trailing_note(event))
@@ -5510,13 +5578,16 @@ def _publish_trade_events(events) -> int:
             elif kind == "NO_FILL":
                 success = bool(send_no_fill_event(event))
             elif kind == "CLOSED":
-                close_mid = int(send_trade_close_event(event) or 0)
-                if not close_mid:
-                    raise RuntimeError("main final stage package incomplete")
+                close_mid = 0
+                if final_to_main_enabled(event):
+                    close_mid = int(send_trade_close_event(event) or 0)
+                    if not close_mid:
+                        raise RuntimeError("main final stage package incomplete")
                 results_mid = int(send_trade_result(event) or 0)
                 if not results_mid:
                     raise RuntimeError("results final stage package incomplete")
-                attach_results_link(close_mid, results_mid)
+                if close_mid:
+                    attach_results_link(close_mid, results_mid)
                 success = True
             else:
                 success = True
@@ -6163,6 +6234,8 @@ def main() -> None:
         signal.signal(signal.SIGINT, _request_shutdown)
     if not os.getenv("TELEGRAM_TOKEN"):
         print("WARNING: TELEGRAM_TOKEN is not set")
+    print("📦 Futures delivery policy: "
+          + json.dumps(policy_snapshot(), sort_keys=True))
 
     # ── Viva 09-21 (round-12 incident): a schema hiccup at boot used to kill the
     # scanner thread → the container restarted in a loop → detections, updates

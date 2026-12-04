@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -157,15 +158,12 @@ def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch)
     monkeypatch.setattr(spot_adapter, "validate_spot_public_geometry", capture)
     command = spot_adapter.analysis_to_render_pattern(raw, frame)
     monkeypatch.setattr(spot_adapter, "validate_spot_public_geometry", real_validate)
-    # 2026-12-03 owner law: the width law is enforced on the DRAWN span, and a
-    # span that cannot be conformed is not published. This fixture's final 20
-    # bars form a 0.155-log panel while the selected channel's rails sit ~1.0–1.15
-    # panels apart, i.e. exactly the funnel the owner rejected on 12-03. The
-    # exact-wick envelope it exercises is still replayed (the captured command is
-    # the canonical CHANNEL_DESCENDING); what changed is that the degenerate band
-    # is now refused instead of rendered.
+    # The 30 Nov adapter preserves the exact detector command.  Final viewport
+    # composition is a renderer/publication gate: it suppresses an over-wide
+    # pair without trimming it or converting it to a different single rail.
     assert captured["command"]["type"] == "CHANNEL_DESCENDING"
-    assert command is None
+    assert command is not None
+    assert len(command["lines"]) == 2
     # the envelope replay itself is unchanged and still exact
     assert max(int(line["touch_count"]) for line in captured["command"]["lines"]) >= 3
     assert min(int(line["touch_count"]) for line in captured["command"]["lines"]) >= 2
@@ -177,12 +175,23 @@ def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch)
                 line_y(line, int(point["index"])), rel=1e-9)
     verdict = real_validate(captured["command"], frame)
     assert verdict.allowed and verdict.reason == "OK"
-    # publication: the two-rail funnel is replaced by one real rail, never by a
-    # fabricated band (quality first; silence beats a degenerate pattern)
+    # Detection remains blob-exact to 30 Nov and therefore returns the pair;
+    # publication then fails closed before allocating the final chart.
     published = spot_adapter.detect_spot_patterns(frame, "1d")
     assert len(published) == 1
-    assert len(published[0]["lines"]) == 1
-    assert published[0]["law_slug"] == published[0]["type"]
+    assert len(published[0]["lines"]) == 2
+    from analysis.spot_pattern_engine import render_cryptocove_spot_chart
+    candidate = SimpleNamespace(
+        symbol="SHIBUSDT", trigger_timeframe="1d", status="INITIAL",
+        direction="LONG", signal_id="SPOT-SHIB-COMPOSITION-REPLAY",
+        metadata={
+            "chart_view_tf": "1d", "exchange": "OURBIT",
+            "render_patterns": [command], "pattern_type": command["type"],
+            "spot_alert_stage": "INITIAL",
+            "public_code": "SPOT-SHIB-COMPOSITION-REPLAY",
+        },
+    )
+    assert render_cryptocove_spot_chart(frame, candidate) == b""
 
 
 def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_policy():

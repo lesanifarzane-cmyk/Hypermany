@@ -502,73 +502,6 @@ def _line_command(line, frame, side: str, x1: int, *,
         return None
 
 
-def _conform_to_band_law(analysis: dict, command: dict, frame) -> Optional[dict]:
-    """Trim the published span until the drawn band obeys the width law.
-
-    Owner 2026-12-03 («چطور این مزخرفات رو می‌فرسته؟»): the fitter's window
-    fills the panel, so the band it describes could be a 0.1-ATR sliver or a
-    55 %-of-panel funnel. The equations are kept exactly; only the SPAN that is
-    drawn, measured and published is reduced to the widest section that still
-    satisfies apex 10–15 % / opening ≤38 %+2 %. Pivots outside the kept span
-    stop counting as touches, so the 3+2 evidence law is re-proven on the same
-    span the chart shows.
-    """
-    try:
-        from analysis import spot_band_law as _bl
-        family = str(command.get("law_slug") or command.get("type") or "")
-        shaped = {"lines": [
-            {"side": str(line.get("side") or "").upper(),
-             "log_fit": line.get("log_fit"), "log_slope": line.get("log_slope"),
-             "log_intercept": line.get("log_intercept"),
-             "slope": line.get("slope"), "intercept": line.get("intercept"),
-             "x1": line.get("x1"),
-             "touch_indices": list(line.get("touch_indices") or ())}
-            for line in (command.get("lines") or [])],
-            "x0": int(command.get("x0") or 0), "x1": int(command.get("x1") or 0),
-            "type": command.get("type")}
-        _gutter = max(int(round(len(frame) * 0.14)), 12)
-        _panel = 0.0
-        try:
-            from analysis.spot_pattern_engine import (
-                _spot_future_bars, _spot_render_start,
-                _spot_minimum_visible_bars, _spot_context_fraction)
-            _gutter = int(_spot_future_bars(len(frame)))
-            # the height the RENDERER will show for this structure: the same
-            # crop function, so the law is judged on the panel the chart draws
-            _tf = str(command.get("pattern_tf") or "")
-            _start = _spot_render_start(
-                frame, shaped,
-                minimum_bars=_spot_minimum_visible_bars(_tf),
-                context_fraction=_spot_context_fraction(_tf))
-            _seg = frame.iloc[_start:]
-            _panel = math.log(float(_seg["high"].max()) / float(_seg["low"].min()))
-        except Exception:
-            _panel = 0.0
-        conformed = _bl.conform_frame(shaped, frame, family=family,
-                                      gutter=_gutter, panel=_panel)
-        if not conformed:
-            return None
-        keep = conformed["measure"]
-        touches = keep.get("touches") or [[], []]
-        if min(len(touch_side) for touch_side in touches) < 2 \
-                or max(len(touch_side) for touch_side in touches) < 3:
-            return None
-        # draw + report the trimmed span, keep every equation untouched
-        for line, kept in zip(command["lines"], touches):
-            line["x1"] = int(conformed["x1"])
-            line["touch_indices"] = sorted(int(i) for i in kept)
-            line["touch_count"] = len(line["touch_indices"])
-        command["x0"] = int(conformed["x0"])
-        command["x1"] = int(conformed["x1"])
-        command["touches"] = int(sum(len(t) for t in touches))
-        command["spot_band_law"] = {
-            "apex": keep.get("apex"), "open": keep.get("open"),
-            "panel_log": keep.get("panel_log"), "bars": keep.get("bars")}
-        return command
-    except Exception:
-        return None
-
-
 def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     """Convert one dedicated eleven-family result into one frozen command."""
     if not isinstance(analysis, dict) or frame is None or len(frame) < 2:
@@ -640,66 +573,7 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     if not verdict.allowed:
         return None
     command["spot_geometry_contract"] = "ELEVEN_3_PLUS_2_WICK_V1"
-    # ── THE DRAWN BAND MUST OBEY THE LAW ─────────────────────────────────────
-    # Owner 2026-12-03: a two-rail pattern is published only on the span where
-    # the band is 10–15 % of the panel at the narrow end and ≤38 % (+2 %) at the
-    # wide end. If no such span carries 2+ contacts on BOTH rails, this is not a
-    # reference-grade pattern — the caller falls through to a single real
-    # trendline instead of publishing a funnel or a hairline.
-    conformed = _conform_to_band_law(analysis, command, frame)
-    if conformed is not None and len(conformed.get("lines") or []) >= 2:
-        # ── CONTAINMENT IS PART OF PUBLICATION, NOT ONLY OF MACRO ────────────
-        # Two lines that do not bound the price are exactly the complaint
-        # («اینها کوچک‌ترین ارتباطی به رفرنس‌ها دارند؟»). Measured on the panel
-        # the chart draws: >= 85 % of closes inside the band and no excursion
-        # deeper than 5 % of the panel, or the two-rail chart is not published
-        # and the caller falls back to one real trendline.
-        from analysis import spot_band_law as _bl2
-        _panel_hold = 0.0
-        try:
-            from analysis.spot_pattern_engine import (
-                _spot_render_start, _spot_minimum_visible_bars,
-                _spot_context_fraction)
-            _tf_hold = str(command.get("pattern_tf") or "")
-            _start_hold = _spot_render_start(
-                frame, conformed,
-                minimum_bars=_spot_minimum_visible_bars(_tf_hold),
-                context_fraction=_spot_context_fraction(_tf_hold))
-            _panel_hold = _bl2.panel_for(conformed, frame, start_idx=_start_hold)
-        except Exception:
-            _panel_hold = 0.0
-        _hold2 = _bl2.containment(conformed, frame, panel=_panel_hold)
-        if _hold2.get("inside_ratio") is not None and not _hold2.get("ok"):
-            try:
-                from analysis.decision_trace import trace_gate as _tg2
-                _tg2("spot_band_containment", decision="REJECT",
-                     reason_code=str(_hold2.get("reason") or "BAND_CONTAINMENT"),
-                     setup_code="SPOT",
-                     symbol=str(analysis.get("symbol") or ""),
-                     trigger_tf=str(analysis.get("tf") or ""),
-                     input_values={"type": str(command.get("type") or ""),
-                                   "inside": _hold2.get("inside_ratio"),
-                                   "excursion": _hold2.get("max_excursion")})
-            except Exception:
-                pass
-            return None
-        conformed["spot_band_containment"] = {
-            "inside_ratio": _hold2.get("inside_ratio"),
-            "max_excursion": _hold2.get("max_excursion")}
-    if conformed is None:
-        try:
-            from analysis.decision_trace import trace_gate
-            trace_gate("spot_band_conform", decision="REJECT",
-                       reason_code="BAND_NOT_CONFORMABLE", setup_code="SPOT",
-                       symbol=str(analysis.get("symbol") or ""),
-                       trigger_tf=str(analysis.get("tf") or ""),
-                       input_values={"type": str(command.get("type") or ""),
-                                     "x0": command.get("x0"),
-                                     "x1": command.get("x1")})
-        except Exception:
-            pass
-        return None
-    return conformed
+    return command
 
 
 def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
@@ -831,40 +705,14 @@ def detect_spot_macro_patterns(frame, tf: str, *, exclude=()) -> list:
             span = (max(touches) - min(touches)) if len(touches) >= 2 else 0
             if span < max(60, int(window * 0.20)):
                 continue
-            # ── MACRO REFERENCE CONTRACT (owner 2026-12-03) ──────────────────
-            # A macro structure has to be the WHOLE structure: the band must
-            # bound price across the drawn span, and that span must be long
-            # enough to belong to the macro library rather than to a local
-            # swing. Measured on the references (CryptoCove 1W/1D): >= 93 %
-            # of closes inside the band, excursions <= 5 % of the panel.
-            from analysis import spot_band_law as _bl
-            if len(command.get("lines") or []) >= 2:
-                _band = command.get("spot_band_law") or {}
-                _hold = _bl.containment(command, frame)
-                # fail-open ONLY when the band cannot be measured at all (a
-                # legacy/synthetic command with no equations). A measured band
-                # that does not contain price is refused.
-                if _hold.get("inside_ratio") is not None:
-                    if not _hold.get("ok"):
-                        continue
-                    if float(_hold.get("inside_ratio") or 0.0) < 0.90:
-                        continue
-                command["spot_macro_containment"] = {
-                    "inside_ratio": _hold.get("inside_ratio"),
-                    "max_excursion": _hold.get("max_excursion")}
-                rank = (float(_hold.get("inside_ratio") or 0.0),
-                        float(_band.get("bars") or 0) / max(1.0, float(window)),
-                        int(window))
-            else:
-                # a single rail carries no band: rank it strictly below every
-                # real macro structure, but keep it as the honest fallback
-                rank = (0.0, 0.0, int(window))
             command.update({
                 "spot_macro": True,
                 "spot_lane": "MACRO",
                 "spot_macro_window": int(window),
                 "spot_macro_evidence_span": int(span),
             })
+            rank = (span, int(window),
+                    float(command.get("spot_geometry_quality") or 0.0))
             candidates.append((rank, command))
         except Exception as exc:
             print(f"Spot macro detector skipped {lane.upper()}-{window}: {exc}")

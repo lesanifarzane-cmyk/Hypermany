@@ -327,8 +327,9 @@ def select_best_spot_timeframe(items: List) -> List:
     """Keep the existing best live lane plus one macro owner per macro TF.
 
     Macro 1d/3d/1w structures are additive: even a same-symbol daily macro may
-    not replace the ordinary daily/near-live geometry.  Within each lane,
-    geometry evidence—not projected target distance—still decides the winner.
+    not replace the ordinary daily/near-live geometry.  Within one owner seat,
+    the strongest observed lifecycle stage wins first; geometry evidence then
+    breaks ties.  Projected target distance never participates.
     """
     best: Dict[str, tuple] = {}
     for item in list(items or []):
@@ -359,10 +360,30 @@ def select_best_spot_timeframe(items: List) -> List:
         quality = spot_geometry_quality(item)
         rank = int(STAGE_RANK.get(stage.upper(), 0)) if "STAGE_RANK" in globals() else 0
         current = best.get(owner)
-        if current is None or (quality, rank) > (current[0], current[1]):
-            best[owner] = (quality, rank, item)
+        if current is None or (rank, quality) > (current[0], current[1]):
+            best[owner] = (rank, quality, item)
     return [entry[2] for entry in sorted(
         best.values(), key=lambda entry: (entry[0], entry[1]), reverse=True)]
+
+
+def select_strongest_spot_scan_items(warnings: List,
+                                      confirmations: List) -> tuple[List, List]:
+    """Arbitrate warnings and confirmations in one owner-wide pre-render pass.
+
+    The scanner historically ranked the warning and confirmation lists
+    independently.  A geometry could therefore render NEAR_BREAK and CONFIRM
+    during the same pass even though confirmation is already the stronger real
+    state.  Combining both lists here makes the owner seat mutually exclusive
+    *before* any claim, frozen-frame copy, or matplotlib allocation.
+    """
+    warning_ids = {id(item) for item in list(warnings or [])}
+    confirmation_ids = {id(item) for item in list(confirmations or [])}
+    selected = select_best_spot_timeframe(
+        list(warnings or []) + list(confirmations or []))
+    selected_warnings = [item for item in selected if id(item) in warning_ids]
+    selected_confirmations = [
+        item for item in selected if id(item) in confirmation_ids]
+    return selected_warnings, selected_confirmations
 
 
 def spot_symbol_owner_key(symbol: str, tf: str = "", window: str = "") -> str:
@@ -807,7 +828,13 @@ def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str,
     stage = str(incoming_stage or "").strip().upper()
     starts_new_journey = stage in {"NEAR", "NEAR_BREAK", "INITIAL", "S1"}
     if mismatch and (not stage or starts_new_journey):
-        return {"geometry_id": incoming}, True
+        replacement = {"geometry_id": incoming}
+        # Calendar receipts are owner-level anti-spam evidence, not geometry
+        # artwork.  Preserve them across a legitimate journey rotation so a
+        # rolling fingerprint cannot remint the same stage on the same day.
+        if isinstance(meta.get("publication_days"), dict):
+            replacement["publication_days"] = dict(meta["publication_days"])
+        return replacement, True
     if mismatch:
         # Preserve predecessor and public identity for an in-flight journey.
         # The caller's item is rebound to this stored fingerprint below.
@@ -1846,6 +1873,133 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     return None
 
 
+def _spot_pattern_formation_index(pattern: dict, last_index: int) -> Optional[int]:
+    """Return the last detector evidence contact that completed the geometry.
+
+    Foundational pivots define a pattern; they are not lifecycle TOUCH alerts.
+    Only market interaction *after* the latest defining contact can invalidate a
+    later INITIAL or TOUCH.  Legacy commands without x1/touch evidence are
+    unprovable and therefore left to the durable publication ledger.
+    """
+    evidence = []
+    lines = list((pattern or {}).get("lines") or [])
+    has_contact_evidence = False
+    for line in lines:
+        touches = []
+        live_contacts = set()
+        for raw in list(line.get("touch_indices") or []):
+            try:
+                touches.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+        for raw in list(line.get("live_contact_indices") or []):
+            try:
+                live_contacts.add(int(raw))
+            except (TypeError, ValueError):
+                continue
+        if touches:
+            has_contact_evidence = True
+            # Detector-declared live contacts are lifecycle evidence, not
+            # foundational pivots.  Excluding them keeps the formation clock at
+            # the last confirmed pivot so a later real touch remains visible.
+            evidence.extend(index for index in touches
+                            if index not in live_contacts)
+        else:
+            try:
+                if line.get("x1") is not None:
+                    evidence.append(int(line.get("x1")))
+            except (TypeError, ValueError):
+                pass
+    if not has_contact_evidence:
+        try:
+            if (pattern or {}).get("x1") is not None:
+                evidence.append(int((pattern or {}).get("x1")))
+        except (TypeError, ValueError):
+            pass
+    evidence = [index for index in evidence
+                if 0 <= int(index) < int(last_index)]
+    return max(evidence) if evidence else None
+
+
+def spot_stage_history_eligibility(pattern: dict, frame: pd.DataFrame,
+                                   atr: float, current_stage: str) -> dict:
+    """Prove that INITIAL/TOUCH/NEAR is not a retrospective backfill.
+
+    The equations are the detector's immutable rails.  We inspect only closed
+    candles after the geometry's last defining contact and before the current
+    candle.  A previous stronger market fact is never converted into a weaker
+    alert merely because that older alert was not published at the time.
+    """
+    result = {
+        "allowed": True, "reason": "OK", "history_proven": False,
+        "formation_index": None, "prior_touch": False,
+        "prior_near_break": False, "prior_break": False,
+    }
+    try:
+        if frame is None or len(frame) < 3 or float(atr) <= 0:
+            return result
+        d = frame.reset_index(drop=True)
+        current_index = len(d) - 1
+        formed = _spot_pattern_formation_index(pattern or {}, current_index)
+        result["formation_index"] = formed
+        if formed is None:
+            return result
+        result["history_proven"] = True
+        eps_break = 0.10 * float(atr)
+        eps_wick = 0.25 * float(atr)
+        near = 0.60 * float(atr)
+        for index in range(int(formed) + 1, current_index):
+            upper, lower = _edges_at(pattern or {}, index)
+            if upper is None and lower is None:
+                continue
+            row = d.iloc[index]
+            close = float(row["close"])
+            high = float(row["high"])
+            low = float(row["low"])
+            broke = bool(
+                (upper is not None and close > float(upper) + eps_break)
+                or (lower is not None and close < float(lower) - eps_break))
+            if broke:
+                result["prior_break"] = True
+                result["prior_near_break"] = True
+                result["prior_touch"] = True
+                continue
+            near_edge = bool(
+                (upper is not None and abs(close - float(upper)) <= near)
+                or (lower is not None and abs(close - float(lower)) <= near))
+            if near_edge:
+                result["prior_near_break"] = True
+                result["prior_touch"] = True
+                continue
+            touched = bool(
+                (upper is not None and high >= float(upper) - eps_wick)
+                or (lower is not None and low <= float(lower) + eps_wick))
+            if touched:
+                result["prior_touch"] = True
+
+        stage = str(current_stage or "").upper()
+        if stage in {"INITIAL", "MACRO_INSIDE"} and result["prior_touch"]:
+            result.update({"allowed": False,
+                           "reason": "INITIAL_AFTER_REAL_TOUCH"})
+        elif stage == "TOUCH":
+            if result["prior_break"] or result["prior_near_break"]:
+                result.update({"allowed": False,
+                               "reason": "TOUCH_AFTER_NEAR_OR_BREAK"})
+            elif result["prior_touch"]:
+                result.update({"allowed": False,
+                               "reason": "TOUCH_NOT_FIRST_REAL_TOUCH"})
+        elif stage == "NEAR_BREAK" and result["prior_break"]:
+            result.update({"allowed": False,
+                           "reason": "NEAR_AFTER_REAL_BREAK"})
+        return result
+    except Exception as exc:
+        # Uncertain history must never fabricate a veto.  The atomic chain and
+        # day ledger remain the final fail-closed publication boundaries.
+        result["reason"] = f"HISTORY_UNPROVEN:{type(exc).__name__}"
+        result["history_proven"] = False
+        return result
+
+
 def _structural_high_above(d: pd.DataFrame, close: float,
                            lookback: int = 90,
                            floor_idx: int = 0) -> Optional[float]:
@@ -1946,6 +2100,25 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                 hit = _stage_for_pattern(pat, d, atr, n)
                 if not hit:
                     continue
+                _history = spot_stage_history_eligibility(
+                    pat, d, atr, str(hit.get("stage") or ""))
+                if not _history.get("allowed"):
+                    try:
+                        from analysis.decision_trace import trace_gate as _trace_history
+                        _trace_history(
+                            "spot_stage_history", decision="REJECT",
+                            reason_code=str(_history.get("reason") or
+                                            "SPOT_HISTORY_REJECTED"),
+                            setup_code="SPOT", symbol=str(symbol or "").upper(),
+                            trigger_tf=str(tf or ""), input_values={
+                                "formation_index": _history.get("formation_index"),
+                                "prior_touch": _history.get("prior_touch"),
+                                "prior_near_break": _history.get("prior_near_break"),
+                                "prior_break": _history.get("prior_break"),
+                            })
+                    except Exception:
+                        pass
+                    continue
                 kind = str(pat.get("type") or "NONE").upper()
                 # 10-12: the ceiling lives in the pattern's own window —
                 # pattern start minus 14 context bars (the chart's window).
@@ -1991,6 +2164,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     "spot_macro": bool(pat.get("spot_macro")),
                     "spot_lane": ("MACRO" if pat.get("spot_macro") else "LIVE"),
                     "spot_macro_window": int(pat.get("spot_macro_window") or 0),
+                    "stage_history": dict(_history),
                     "bar_ts": str(d["timestamp"].iloc[-1]),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 })
@@ -2122,12 +2296,18 @@ def spot_alert_check(item: dict) -> bool:
         prev = state.get(str(item.get("sig") or "")) or {}
         rank = STAGE_RANK.get(str(item.get("stage") or ""), 0)
         prev_rank = STAGE_RANK.get(str(prev.get("stage") or ""), 0)
+        event_day = _spot_event_day(
+            item.get("detected_at") or item.get("bar_ts"), now)
         if not prev:
             return True
         if rank > prev_rank:
             return True
         if rank < prev_rank:
             return False                       # the ladder never walks backward
+        previous_day = str(prev.get("day") or
+                           _spot_event_day(None, float(prev.get("ts") or now)))
+        if previous_day == event_day:
+            return False                       # same-day repeat is not progression
         cd = float(_STAGE_COOLDOWN_H.get(str(item.get("stage") or ""), 24.0)) * 3600.0
         return (cd > 0.0
                 and (now - float(prev.get("ts", 0))) >= cd
@@ -2153,7 +2333,10 @@ def spot_alert_commit(item: dict) -> None:
         state[str(item.get("sig") or "")] = {
             "stage": str(item.get("stage") or ""),
             "rank": STAGE_RANK.get(str(item.get("stage") or ""), 0),
-            "ts": now, "bar": str(item.get("bar_ts") or "")}
+            "ts": now,
+            "day": _spot_event_day(
+                item.get("detected_at") or item.get("bar_ts"), now),
+            "bar": str(item.get("bar_ts") or "")}
         _s("spot_alerts", state)
     except Exception:
         pass
@@ -2232,21 +2415,14 @@ def spot_break_lock_commit(item: dict) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SPOT DOMINO V2 — every meaningful stage owns a chart package and one exact
-# predecessor.  The former seven-slot model merged the live/in-progress break
-# with the *closed* break; that made confirmation quote an arbitrary head and
-# forced some updates to become chartless text.  The two break states are now
-# independent, so one journey has eight honest chart stages:
-#
-#   initial → touch → break_watch → break_close → confirm
-#   initial → h1 → h2 → h3
-#
-# A package itself is a two-edge Telegram link: its photo replies to the prior
-# stage's text, and its explanation replies to its own photo.  Thus walking the
-# reply graph always reaches both the exact chart and the exact predecessor.
-# Legacy s1…s4 rows remain readable while new commits also mirror those aliases.
+# SPOT STRONGEST-ONLY V3.  A later observed state supersedes weaker UNSENT
+# states; it never backfills them as multiple charts in one scan.  Already sent
+# stages remain immutable receipts and a later stage may reply to the strongest
+# available earlier receipt.  This preserves one public id without forcing an
+# artificial initial→touch→watch burst when the first observation is already a
+# break.  Legacy V2/s1…s4 rows remain readable during rolling deployment.
 # ═══════════════════════════════════════════════════════════════════════════
-SPOT_DOMINO_SCHEMA = "SPOT_DOMINO_V2"
+SPOT_DOMINO_SCHEMA = "SPOT_STRONGEST_ONLY_V3"
 SPOT_JOURNEY_SLOTS = (
     "initial", "touch", "break_watch", "break_close", "confirm",
     "h1", "h2", "h3",
@@ -2263,20 +2439,30 @@ _SPOT_STAGE_LEGACY = {
     "initial": "s1", "touch": "s2", "break_close": "s3",
     "confirm": "s4", "h1": "h1", "h2": "h2", "h3": "h3",
 }
+_SPOT_WARNING_STAGES = (
+    "initial", "touch", "break_watch", "break_close", "confirm",
+)
+_SPOT_STAGE_STRENGTH = {
+    stage: index for index, stage in enumerate(_SPOT_WARNING_STAGES)
+}
+_SPOT_PUBLIC_STAGE_ORDER = {
+    stage: index for index, stage in enumerate(SPOT_JOURNEY_SLOTS)
+}
 _SPOT_STAGE_PARENTS = {
     "initial": (),
     "touch": ("initial",),
-    "break_watch": ("touch",),
-    "break_close": ("break_watch",),
-    "confirm": ("break_close",),
-    # The hit ladder is deliberately independent from confirmation: the first
-    # hit quotes the first warning, then each hit quotes the preceding hit.
-    "h1": ("initial",), "h2": ("h1",), "h3": ("h2",),
+    "break_watch": ("touch", "initial"),
+    "break_close": ("break_watch", "touch", "initial"),
+    "confirm": ("break_close", "break_watch", "touch", "initial"),
+    # Hits remain sequential.  H1 may attach to confirmation or, for a rolling
+    # legacy chain, to the strongest warning that already exists.
+    "h1": ("confirm", "break_close", "break_watch", "touch", "initial"),
+    "h2": ("h1",), "h3": ("h2",),
 }
 
 
 def spot_chain_chart_cap() -> int:
-    """Exact required chart count for one complete Spot domino (eight)."""
+    """Absolute safety cap; strongest-only chains normally use fewer charts."""
     return len(SPOT_JOURNEY_SLOTS)
 
 
@@ -2303,9 +2489,12 @@ def spot_domino_stage(item: dict, *, source: str = "") -> str:
     origin = str(source or (item or {}).get("_event_source") or "closed").lower()
     if raw in {"INITIAL", "MACRO_INSIDE"}:
         return "initial"
-    if raw in {"TOUCH", "RETEST"}:
+    if raw == "TOUCH":
         return "touch"
-    if raw == "NEAR_BREAK":
+    # RETEST is proof that a break already happened.  Publishing it through the
+    # TOUCH slot would violate the no-touch-after-break contract, so it owns the
+    # stronger in-progress-break slot while retaining its truthful public label.
+    if raw in {"NEAR_BREAK", "RETEST"}:
         return "break_watch"
     if raw in {"BREAK_UP", "BREAK_DOWN"}:
         return "break_watch" if origin in {"ticker", "live", "intrabar"} else "break_close"
@@ -2332,7 +2521,10 @@ def spot_chain_stage_mid(chain_meta: dict, stage: str) -> int:
             mid = int(meta.get(key) or 0)
             if mid:
                 return mid
-        if stage == "initial":
+        if stage == "initial" and not (meta.get("nodes") or {}):
+            # Legacy rows used ``head`` as their implicit first alert.  In the
+            # strongest-only schema a chain may legitimately begin at TOUCH or
+            # BREAK_WATCH, so its head must never fabricate an INITIAL receipt.
             return int(meta.get("first") or meta.get("head") or 0)
     except Exception:
         pass
@@ -2340,7 +2532,7 @@ def spot_chain_stage_mid(chain_meta: dict, stage: str) -> int:
 
 
 def spot_chain_predecessor(chain_meta: dict, stage: str) -> int:
-    """Return the one exact parent; no stage may skip a domino node."""
+    """Return the strongest real earlier receipt; never invent a missing node."""
     for parent in _SPOT_STAGE_PARENTS.get(str(stage), ()):
         mid = spot_chain_stage_mid(chain_meta, parent)
         if mid:
@@ -2356,14 +2548,53 @@ def spot_chain_snapshot(symbol: str, tf: str, lane: str = "LIVE") -> dict:
         return {}
 
 
+def _spot_event_day(value=None, stamp: float = None) -> str:
+    """Canonical Tehran calendar day for one observed lifecycle event."""
+    try:
+        from zoneinfo import ZoneInfo
+        if value not in (None, ""):
+            moment = pd.Timestamp(value)
+            if moment.tzinfo is None:
+                moment = moment.tz_localize("UTC")
+            else:
+                moment = moment.tz_convert("UTC")
+            return moment.tz_convert("Asia/Tehran").date().isoformat()
+        moment = datetime.fromtimestamp(
+            float(stamp if stamp is not None else datetime.now().timestamp()),
+            tz=timezone.utc)
+        return moment.astimezone(ZoneInfo("Asia/Tehran")).date().isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).date().isoformat()
+
+
+def _spot_day_high_water(meta: dict, day: str) -> int:
+    """Highest committed or pending public stage for one owner/day."""
+    rank = -1
+    try:
+        receipt = dict(((meta or {}).get("publication_days") or {}).get(day) or {})
+        rank = max(rank, int(receipt.get("rank", -1)))
+    except Exception:
+        pass
+    for name, claim in dict((meta or {}).get("pending") or {}).items():
+        try:
+            if str((claim or {}).get("day") or "") != str(day):
+                continue
+            rank = max(rank, int((claim or {}).get(
+                "rank", _SPOT_PUBLIC_STAGE_ORDER.get(str(name), -1))))
+        except Exception:
+            continue
+    return rank
+
+
 def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
                            geometry_id: str, stage: str, *,
-                           public_code: str = "", now: float = None) -> dict:
-    """Atomically reserve one semantic Spot stage and return its predecessor.
+                           public_code: str = "", now: float = None,
+                           event_at=None) -> dict:
+    """Atomically reserve the strongest observed Spot stage.
 
-    The unique pending token is persisted before render/send.  Only the worker
-    that reads its own token back may contact Telegram.  Hit stages fail closed
-    when their mandatory parent is absent, guaranteeing initial←h1←h2←h3.
+    A stronger warning supersedes weaker unsent reservations; weaker stages can
+    never walk backward over it.  The unique token is rechecked immediately
+    before Telegram.  Only sequential hit stages retain a mandatory parent.
     """
     import time as _time
     import uuid as _uuid
@@ -2373,14 +2604,17 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
     if stage not in SPOT_JOURNEY_SLOTS:
         return {"acquired": False, "reason": "INVALID_STAGE", "stage": stage}
     stamp = float(now if now is not None else _time.time())
+    event_day = _spot_event_day(event_at, stamp)
+    event_rank = int(_SPOT_PUBLIC_STAGE_ORDER.get(stage, -1))
     token = _uuid.uuid4().hex
     geometry = str(geometry_id or "").strip().lower()
     proposed = _ascii_public_code(public_code or _next_spot_public_code())
     key = _spot_chain_kv_key(symbol, tf, lane)
 
     def _claim(raw):
-        meta, _rotated = spot_chain_bind_geometry(
-            dict(raw or {}), geometry, stage)
+        before = dict(raw or {})
+        day_high_water = _spot_day_high_water(before, event_day)
+        meta, _rotated = spot_chain_bind_geometry(before, geometry, stage)
         existing_code = _ascii_public_code(meta.get("code") or "")
         if existing_code and public_code and existing_code != _ascii_public_code(public_code):
             meta["claim_conflict"] = "PUBLIC_CODE_MISMATCH"
@@ -2397,6 +2631,39 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
         if spot_chain_stage_mid(meta, stage):
             return meta
         pending = dict(meta.get("pending") or {})
+
+        if stage in _SPOT_STAGE_STRENGTH:
+            strength = _SPOT_STAGE_STRENGTH[stage]
+            # A weaker observation can never speak after a stronger warning or
+            # confirmation has already committed or is currently being sent.
+            for stronger, stronger_rank in _SPOT_STAGE_STRENGTH.items():
+                if stronger_rank <= strength:
+                    continue
+                if (spot_chain_stage_mid(meta, stronger)
+                        or (pending.get(stronger) or {}).get("token")):
+                    meta["claim_conflict"] = "SUPERSEDED_BY_STRONGER_STAGE"
+                    return meta
+            # Conversely, the stronger state atomically invalidates every
+            # weaker UNSENT reservation.  The sender rechecks its token just
+            # before Telegram, so a stale renderer cannot leak an old alert.
+            superseded = dict(meta.get("superseded") or {})
+            for weaker, weaker_rank in _SPOT_STAGE_STRENGTH.items():
+                if weaker_rank >= strength or weaker not in pending:
+                    continue
+                pending.pop(weaker, None)
+                superseded[weaker] = {"by": stage, "at": stamp}
+            if superseded:
+                meta["superseded"] = superseded
+
+        # One owner/day may speak again only for real forward progression.
+        # Stronger-stage conflicts above retain their more precise reason.  On
+        # a same-rank refit rejection, return the pre-rotation chain so its
+        # public receipt cannot be erased.
+        if day_high_water >= event_rank:
+            blocked = dict(before)
+            blocked["claim_conflict"] = "NO_DAILY_PROGRESSION"
+            return blocked
+
         prior = dict(pending.get(stage) or {})
         if prior and stamp - float(prior.get("at") or 0.0) <= 600.0:
             return meta
@@ -2404,16 +2671,16 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
             meta["claim_conflict"] = "CHART_CAP_REACHED"
             return meta
         parent = spot_chain_predecessor(meta, stage)
-        # Every non-initial node needs its one exact predecessor.  This is
-        # intentionally stricter than a generic "latest head" chain: touch,
-        # live break, closed break and confirmation may never jump over one
-        # another, while hits follow the independent initial→h1→h2→h3 branch.
-        if stage != "initial" and not parent:
-            meta["claim_conflict"] = ("HIT_PREDECESSOR_MISSING"
-                                      if stage in {"h1", "h2", "h3"}
-                                      else "PREDECESSOR_MISSING")
+        # Warning/confirmation stages may be the first real observation and do
+        # not require fabricated predecessors.  Sequential hit stages remain
+        # fail-closed because TP2/TP3 cannot exist without their actual hit.
+        if stage in {"h1", "h2", "h3"} and not parent:
+            meta["claim_conflict"] = "HIT_PREDECESSOR_MISSING"
             return meta
-        pending[stage] = {"token": token, "at": stamp}
+        pending[stage] = {
+            "token": token, "at": stamp, "day": event_day,
+            "rank": event_rank, "event_at": str(event_at or ""),
+        }
         meta["pending"] = pending
         meta.pop("claim_conflict", None)
         return meta
@@ -2423,18 +2690,56 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
     committed_mid = spot_chain_stage_mid(stored, stage)
     pending = (stored.get("pending") or {}).get(stage) or {}
     acquired = bool(str(pending.get("token") or "") == token and not committed_mid)
+    conflict = str(stored.get("claim_conflict") or "")
+    conflict_blocks_receipt = conflict in {
+        "NO_DAILY_PROGRESSION", "PUBLIC_CODE_MISMATCH",
+        "SUPERSEDED_BY_STRONGER_STAGE", "CHART_CAP_REACHED",
+    }
+    effective_committed = bool(committed_mid and not conflict_blocks_receipt)
     return {
         "acquired": acquired,
-        "committed": bool(committed_mid),
-        "message_id": int(committed_mid or 0),
+        "committed": effective_committed,
+        "message_id": int(committed_mid or 0) if effective_committed else 0,
         "reason": ("ACQUIRED" if acquired else
-                   "COMMITTED" if committed_mid else
-                   str(stored.get("claim_conflict") or "BUSY")),
+                   "COMMITTED" if effective_committed else
+                   conflict or "BUSY"),
         "key": key, "stage": stage, "token": token if acquired else "",
         "code": code, "geometry_id": str(stored.get("geometry_id") or ""),
         "reply_to": int(spot_chain_predecessor(stored, stage) or 0),
         "meta": dict(stored),
     }
+
+
+def spot_chain_claim_is_active(symbol: str, tf: str, lane: str,
+                               geometry_id: str, stage: str,
+                               token: str) -> bool:
+    """Final pre-Telegram ownership check for a reserved stage token."""
+    try:
+        stage = str(stage or "").lower()
+        if stage not in SPOT_JOURNEY_SLOTS or not str(token or ""):
+            return False
+        meta = spot_chain_snapshot(symbol, tf, lane)
+        stored_geometry = str(meta.get("geometry_id") or "").lower()
+        geometry = str(geometry_id or "").lower()
+        if geometry and stored_geometry and geometry != stored_geometry:
+            return False
+        if spot_chain_stage_mid(meta, stage):
+            return False
+        pending = dict(meta.get("pending") or {})
+        claim = dict(pending.get(stage) or {})
+        if str(claim.get("token") or "") != str(token):
+            return False
+        if stage in _SPOT_STAGE_STRENGTH:
+            strength = _SPOT_STAGE_STRENGTH[stage]
+            for stronger, stronger_rank in _SPOT_STAGE_STRENGTH.items():
+                if stronger_rank <= strength:
+                    continue
+                if (spot_chain_stage_mid(meta, stronger)
+                        or (pending.get(stronger) or {}).get("token")):
+                    return False
+        return True
+    except Exception:
+        return False
 
 
 def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
@@ -2466,11 +2771,36 @@ def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
         if token and str(claim.get("token") or "") != str(token):
             meta["commit_conflict"] = "CLAIM_TOKEN_CHANGED"
             return meta
+        if stage in _SPOT_STAGE_STRENGTH:
+            strength = _SPOT_STAGE_STRENGTH[stage]
+            for stronger, stronger_rank in _SPOT_STAGE_STRENGTH.items():
+                if stronger_rank > strength and spot_chain_stage_mid(meta, stronger):
+                    meta["commit_conflict"] = "SUPERSEDED_BY_STRONGER_STAGE"
+                    return meta
+            for weaker, weaker_rank in _SPOT_STAGE_STRENGTH.items():
+                if weaker_rank < strength:
+                    pending.pop(weaker, None)
         old_charts = int(meta.get("charts") or 0)
+        committed_at = _time.time()
+        committed_day = str(claim.get("day") or
+                            _spot_event_day(None, committed_at))
+        committed_rank = int(claim.get(
+            "rank", _SPOT_PUBLIC_STAGE_ORDER.get(stage, -1)))
         nodes = dict(meta.get("nodes") or {})
         nodes[stage] = {"photo": int(photo_mid), "text": int(text_mid),
-                        "at": _time.time()}
+                        "at": committed_at, "day": committed_day,
+                        "rank": committed_rank}
         meta["nodes"] = nodes
+        publication_days = dict(meta.get("publication_days") or {})
+        prior_day = dict(publication_days.get(committed_day) or {})
+        if committed_rank > int(prior_day.get("rank", -1)):
+            publication_days[committed_day] = {
+                "rank": committed_rank, "stage": stage,
+                "at": committed_at, "message_id": int(text_mid),
+            }
+        # ISO date keys sort chronologically; retain two weeks of proof.
+        publication_days = dict(sorted(publication_days.items())[-14:])
+        meta["publication_days"] = publication_days
         meta[stage] = int(text_mid)
         legacy = _SPOT_STAGE_LEGACY.get(stage)
         if legacy:
