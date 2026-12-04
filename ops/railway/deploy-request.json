@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6105e934f1e69a16a406bb0f855d4b49587b96e8",
-  "nonce": 16,
-  "note": "Owner-approved final release: restore the validated Spot owner/reference contract and apply the reversible COST_SAVER_V1 publication policy only to PINVAL, ALBROX, TLBREAK and TECHCLASSIC. Stage A, detailed/journal/preview/separators and hit charts are disabled before costly work; TP/stop are Main text-only; final is Results-only; setup-specific Confirmed photo+text are copied from Main with Telegram copyMessage; Spot remains legacy; setup logos use the exact Spot master/compositing pipeline."
+  "base_sha": "973c8095df32456e61f20aeea6d401cbb5593013",
+  "nonce": 17,
+  "note": "CI follow-up for the owner-approved Spot restore + Futures COST_SAVER_V1 release. The only release change is a full-history Actions checkout so immutable recovery/allowlist tests can read their reviewed historical SHAs; runtime source and delivery policy are unchanged from 973c809. Re-run guarded production deployment after exact-SHA CI proof."
 }
