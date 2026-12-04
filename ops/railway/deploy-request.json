@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "434870c414b5d51ba417bcc85f14b83b982d157c",
-  "nonce": 18,
-  "note": "Owner-approved 4 Dec visual regression repair: restore native-resolution Spot centre watermark, make setup header-logo preprocessing match final export DPI and Spot alpha compositing, guarantee the setup live-to-axis/box future-space contract, and preserve legacy setup-specific Confirmed text while reusing only Main's rendered photo. Deploy only after exact-SHA CI proof."
+  "base_sha": "64414b20c59e79dba59e2b45285b69b35faa0977",
+  "nonce": 19,
+  "note": "Owner-approved visual repair R2: rasterize the setup @4x logo exactly once to its final 81px opaque white-composited box before Agg, enforce an independent 16-column box terminus plus real axis/label guard measured on the production-equivalent canvas, and keep log-fit pattern terminals straight in display space. Detector, lifecycle, routing, one-render, results, and Spot strategy behavior remain unchanged. Deploy only after exact-SHA CI proof."
 }

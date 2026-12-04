@@ -120,7 +120,10 @@ def test_black_axis_tags_unique_ids_and_lossless_logo_pipeline_are_source_locked
     assert "ID  {_artifact_signal_id(candidate)}" in setup
     assert "f'ID  {_uid}'" in spot
     assert "vivasignals-logo@4x.png" in setup and "vivasignals-logo@4x.png" in spot
-    assert 'interpolation="lanczos", resample=True' in setup
+    # Setup is resized exactly once with Pillow before Agg; the canvas must not
+    # perform a second Lanczos/RGBA pass. Spot keeps its independent pipeline.
+    assert "mark = src.resize(size, resampling.LANCZOS)" in setup
+    assert 'interpolation="none", resample=False' in setup
     assert "interpolation='lanczos', resample=True" in spot
     assert '.convert("RGB")' in setup
 

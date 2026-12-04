@@ -421,6 +421,24 @@ def _setup_future_space_bars(count: int, frozen_pad: int = 0) -> int:
     return max(minimum, frozen, int(round(0.093 * float(n))))
 
 
+def _setup_box_right_x(count: int, axis_right: float = None) -> float:
+    """Right edge for every setup box/rail, safely before the price axis.
+
+    The newest candle is ``count-1``.  A box may use exactly sixteen candle
+    widths from that point, while at least two further columns stay completely
+    empty before the in-panel price ladder.  No painter may substitute the axis
+    right edge for this boundary.
+    """
+    n = max(1, int(count or 1))
+    live_x = float(n - 1)
+    if axis_right is None:
+        axis_right = float(n + _setup_future_space_bars(n))
+    return float(min(
+        live_x + float(SETUP_BOX_FUTURE_COLUMNS),
+        float(axis_right) - float(SETUP_BOX_AXIS_GUARD_COLUMNS),
+    ))
+
+
 CHART_THEME = {
     key: os.getenv(f"CHART_{key.upper()}_COLOR", default)
     for key, default in _BASE.items()
@@ -505,71 +523,64 @@ CHART_LOGO_PATH = os.getenv(
 CHART_LOGO_MASTER_PATH = os.path.join(
     os.path.dirname(os.path.dirname(__file__)), "assets", "vivasignals-logo-master.png")
 SETUP_STICKER_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "stickers")
+SETUP_HEADER_LOGO_HEIGHT_PX = 81
 
 
 @lru_cache(maxsize=12)
 def _setup_logo_image(target_height_px: int):
-    """Small setup mark through the exact Spot asset/compositing pipeline.
+    """Return the @4x setup mark already rasterised for its final white box.
 
-    Both chart families now use the master PNG, the same alpha crop, twelve-pass
-    neighbour de-veil, one Lanczos downsample, and the same 0.6/160 sharpen plus
-    1.10 contrast and 1.06 colour treatment. Only the final pixel box differs.
+    The source PNG carries premultiplied-looking dark RGB in semi-transparent
+    edge pixels.  Letting matplotlib shrink/blend that RGBA on the canvas turns
+    those pixels into the rejected black fringe.  Undo that edge premultiplying,
+    crop the real alpha bounds, perform exactly one Lanczos resize to the final
+    output pixels, and composite onto white *before* the image reaches Agg.
+    The returned array is opaque RGB: there is no second alpha blend, frame,
+    interpolation pass, or transparent margin on the chart canvas.
     """
     try:
-        from io import BytesIO
-        from PIL import Image, ImageEnhance, ImageFilter
+        from PIL import Image
 
-        source = (CHART_LOGO_MASTER_PATH
-                  if os.path.isfile(CHART_LOGO_MASTER_PATH)
-                  else CHART_LOGO_PATH)
-        src = Image.open(source).convert("RGBA")
-        alpha0 = src.split()[3].point(lambda value: 255 if value > 8 else 0)
-        box = alpha0.getbbox()
-        if box:
-            src = src.crop(box)
-        try:
-            arr = np.asarray(src).astype(np.float32)
-            rgb, alpha = arr[..., :3].copy(), arr[..., 3]
-            todo = alpha < 250
-            if todo.any():
-                known = np.where((alpha >= 250)[..., None], rgb, 0.0)
-                weight = (alpha >= 250).astype(np.float32)
-                for _ in range(12):
-                    if not todo.any():
-                        break
-                    acc = np.zeros_like(rgb)
-                    wsum = np.zeros_like(weight)
-                    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1),
-                                   (1, 1), (1, -1), (-1, 1), (-1, -1)):
-                        acc += np.roll(np.roll(known, dy, axis=0), dx, axis=1)
-                        wsum += np.roll(np.roll(weight, dy, axis=0), dx, axis=1)
-                    fill = wsum > 0
-                    rgb[fill] = acc[fill] / wsum[fill][:, None]
-                    known = np.where(fill[..., None], rgb, known)
-                    weight = np.where(fill, 1.0, weight)
-                    todo &= ~fill
-            src = Image.fromarray(
-                np.dstack([np.clip(rgb, 0, 255), alpha]).astype(np.uint8),
-                mode="RGBA")
-        except Exception:
-            pass
+        # The owner-approved setup source is explicitly @4x, never logo-master.
+        src = Image.open(CHART_LOGO_PATH).convert("RGBA")
+        alpha_box = src.getchannel("A").point(
+            lambda value: 255 if value > 8 else 0).getbbox()
+        if alpha_box:
+            src = src.crop(alpha_box)
+
+        # The @4x edge RGB is effectively premultiplied against black. Restore
+        # straight-alpha colour before Lanczos so partial pixels stay gold.
+        arr = np.asarray(src).astype(np.float32)
+        rgb = arr[..., :3].copy()
+        alpha = arr[..., 3].copy()
+        partial = (alpha > 0.0) & (alpha < 250.0)
+        if partial.any():
+            scale = np.maximum(alpha[partial] / 255.0, 1.0 / 255.0)
+            rgb[partial] = np.clip(rgb[partial] / scale[:, None], 0.0, 255.0)
+        src = Image.fromarray(
+            np.dstack([rgb, alpha]).astype(np.uint8), mode="RGBA")
 
         height = max(8, min(220, int(round(target_height_px or 8))))
         size = (max(1, int(round(src.width * height / max(1, src.height)))),
                 height)
-        mark = src.resize(size, Image.LANCZOS)
-        rgb = mark.convert("RGB").filter(
-            ImageFilter.UnsharpMask(radius=0.6, percent=160, threshold=0))
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.10)
-        rgb = ImageEnhance.Color(rgb).enhance(1.06)
-        mark = Image.merge("RGBA", (*rgb.split(), mark.split()[3]))
-        buf = BytesIO()
-        mark.save(buf, format="PNG")
-        buf.seek(0)
-        return mpimg.imread(buf)
+        resampling = getattr(Image, "Resampling", Image)
+        mark = src.resize(size, resampling.LANCZOS)
+
+        # Production header is white. Flatten here, not in matplotlib, so Agg
+        # receives final pixels and cannot halve/multiply the RGBA edge again.
+        white = Image.new("RGBA", mark.size, (255, 255, 255, 255))
+        white.alpha_composite(mark)
+        return np.asarray(white.convert("RGB"), dtype=np.uint8)
     except Exception as exc:
         print(f"Setup logo preprocessing warning: {exc}")
-        return mpimg.imread(CHART_LOGO_PATH)
+        try:
+            from PIL import Image
+            fallback = Image.open(CHART_LOGO_PATH).convert("RGBA")
+            white = Image.new("RGBA", fallback.size, (255, 255, 255, 255))
+            white.alpha_composite(fallback)
+            return np.asarray(white.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            return mpimg.imread(CHART_LOGO_PATH)
 
 # ── Viva 09-21: «موتور تولید زبان فارسی در چارت خرابه» — Persian drawn into a
 # figure needs a font WITH Arabic glyphs and needs shaping + bidi. Both live in
@@ -2443,18 +2454,15 @@ def _add_author_credit(fig) -> bool:
         _credit_shift_cm = 2.0
         _credit_shift_x = (_credit_shift_cm / 2.54) / float(fig.get_figwidth())
         _right36 = 0.9955 - _credit_shift_x
-        _lh = 0.058
-        if os.path.isfile(CHART_LOGO_PATH) or os.path.isfile(CHART_LOGO_MASTER_PATH):
-            # The figure is created at matplotlib's interactive DPI but exported
-            # at CHART_DPI.  Sizing from ``fig.dpi`` made a ~49 px mark that the
-            # PNG encoder enlarged to ~71 px, producing the reported dark halo.
-            # Preprocess directly to the final raster box, exactly as Spot does.
-            _output_dpi = chart_render_dpi("CHART_DPI")
-            _target_h_px = int(round(
-                _lh * float(fig.get_figheight()) * float(_output_dpi)))
-            _lim = _setup_logo_image(_target_h_px)
-            _lw = _lh * (float(_lim.shape[1]) / float(_lim.shape[0])) \
-                * (float(fig.get_figheight()) / float(fig.get_figwidth()))
+        _output_dpi = chart_render_dpi("CHART_DPI")
+        # Exact production raster contract: 81 final pixels high.  Derive both
+        # axes dimensions from OUTPUT pixels, not matplotlib's interactive DPI.
+        _lh = (float(SETUP_HEADER_LOGO_HEIGHT_PX)
+               / (float(fig.get_figheight()) * float(_output_dpi)))
+        if os.path.isfile(CHART_LOGO_PATH):
+            _lim = _setup_logo_image(SETUP_HEADER_LOGO_HEIGHT_PX)
+            _lw = (float(_lim.shape[1])
+                   / (float(fig.get_figwidth()) * float(_output_dpi)))
             _lx36 = _right36 - _lw
         else:
             _lim, _lx36 = None, _right36
@@ -2462,10 +2470,17 @@ def _add_author_credit(fig) -> bool:
                  fontweight="bold", color=CHART_THEME["text"], ha="right",
                  va="center", zorder=24)
         if _lim is not None:
-            _lax = fig.add_axes([_lx36, 0.936 - _lh / 2.0, _lw, _lh], zorder=24)
-            # The array already matches this final output box.  Full alpha and
-            # the same Lanczos compositing as Spot keep its facets/edges intact.
-            _lax.imshow(_lim, alpha=1.0, interpolation="lanczos", resample=True)
+            _lax = fig.add_axes([_lx36, 0.936 - _lh / 2.0, _lw, _lh],
+                                zorder=24, frameon=False)
+            # Final 78×81-ish opaque RGB pixels fill an equally-sized axes.
+            # No RGBA blend, backend resample, frame, padding, or margin remains.
+            _lax.imshow(_lim, interpolation="none", resample=False,
+                        aspect="auto", extent=(0.0, 1.0, 0.0, 1.0))
+            _lax.set_xlim(0.0, 1.0)
+            _lax.set_ylim(0.0, 1.0)
+            _lax.margins(0.0)
+            _lax.set_frame_on(False)
+            _lax.patch.set_visible(False)
             _lax.axis("off")
         return True
     except Exception as exc:
@@ -4946,8 +4961,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # levels are unchanged; only the painted span moved.
         zone_start = int(_anchored_x((candidate.metadata or {}).get("tool_anchor_ts"),
                                      max(0, count - 55)))
-        zone_end = count + future - 0.5  # box extends into the candle-free margin
+        # Every box/rail ends on the dedicated sixteen-column boundary, never
+        # on the price axis. The remaining columns are genuinely empty ladder
+        # guard space rather than a box painted underneath the price labels.
+        zone_end = _setup_box_right_x(count, float(count + future))
         zone_start = max(int(zone_start), int(count) - 1)
+        if zone_start >= zone_end:
+            zone_start = int(count) - 1
         # r58: an update chart is analysis, not a trade — no POI/entry band
         # (Viva: «آپدیت‌ها هم با چارت زنده» + spot no-trade-tools r37), so its
         # chip can never sit on the live candles.
@@ -5160,7 +5180,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # over the live candles. It now sits at the RIGHT end of its
                 # own box, hard against the price ladder — always in the empty
                 # strip, never on a candle.
-                ax.text(count + future * 0.88, 0.5 * (_zb9 + _zt9),
+                ax.text(zone_end - 0.35, 0.5 * (_zb9 + _zt9),
                         _lbl9, color=_t8, fontsize=6.5,
                         va="center", ha="right", fontweight="bold", zorder=12,
                         bbox={"boxstyle": "round,pad=0.24",
@@ -5590,7 +5610,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _nk63 = float(_pat.get("neckline") or 0.0)
                         if _nk63 > 0:
                             _xn0 = max(0.0, float(min(_xs63[1:-1] or _xs63)))
-                            _xterm63 = float(count + future - 0.5)
+                            _xterm63 = float(zone_end)
                             _xsolid63 = (float(count - 0.5)
                                          if str(candidate.setup_code or "").upper() == "TECHCLASSIC"
                                          else projection_solid_end(float(count) - 1.0,
@@ -5752,11 +5772,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                              * float(_ln0.get("x0") or 0.0)
                                              + float(_ln0.get("log_intercept") or 0.0)))
                         _li8 = _m8.log10(float(_anch)) - _ls8 * _x0f
-                        _y_now = 10.0 ** (_ls8 * (count + future) + _li8)
+                        _y_now = 10.0 ** (_ls8 * float(zone_end) + _li8)
                         _ln8["log_slope"] = _ls8
                         _ln8["log_intercept"] = _li8
                         _ln8["slope"] = _m8.log(10.0) * _ls8 * _y_now
-                        _ln8["intercept"] = _y_now - _ln8["slope"] * (count + future)
+                        _ln8["intercept"] = _y_now - _ln8["slope"] * float(zone_end)
                     except Exception:
                         _ln8["log_fit"] = False
                 _lns.append(_ln8)
@@ -5809,7 +5829,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                             # at the live bar — his UNI chart's apex sat LEFT of
                             # the live candle (the pair had already converged),
                             # so a [count-2 …] window found no crossing at all.
-                            _lo99, _hi99 = 0.0, float(count + future)
+                            _lo99, _hi99 = 0.0, float(zone_end)
                             _glo99 = _yy99(_a99, _lo99) - _yy99(_b99, _lo99)
                             _ghi99 = _yy99(_a99, _hi99) - _yy99(_b99, _hi99)
                             if _glo99 == 0.0:
@@ -5871,7 +5891,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         # (a) NO in-frame pivot at all, or (b) its head is off
                         # the left edge — both read as «خط بی‌سروته» when bold.
                         _ln["_headless99q15"] = True
-                _xe = count + future - 0.5
+                _xe = float(zone_end)
                 if _apex99q15 is not None and _apex99q15 > _xa - 1.0:
                     # R99q15: an edge may not run past the pattern's own apex —
                     # that is where the pattern ends (and where the old chart
@@ -6005,11 +6025,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 _lw8 = float(_pat["_lw36"])
                 _al8 = 0.55 if _faint_major8 else (
                     0.60 if _pat.get("child") else 0.95)
-                # R16 phase 3: draw the CALIBRATED geometry. A log-fitted line
-                # is a curve on a log axis, so it is painted as a polyline
-                # through its own fit — that is what makes it touch the pivots
-                # instead of hanging in the air. Linear lines keep the exact
-                # two-point segment they always had.
+                # R16 phase 3: draw calibrated detector geometry. A log fit is
+                # sampled in price-space so, once the universally logarithmic
+                # price transform is applied, every edge is a straight screen
+                # segment through its pivots (including the terminal dashes).
+                # Linear fits retain their original two-point segment.
                 _ln["x1"] = float(count)      # r59.2: paint THROUGH live
                 # Viva Anti-Vertical & Mini-Pattern Guard:
                 # A detector-locked flag is not a generic mini overlay: it is
@@ -6141,7 +6161,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _h8 = _tp8 - _bt8
                         # r37: NO panel clamp — the smart zoom now reserves room for spot_box_top
                         _bx0 = max(0, count - 1)
-                        _bx1 = min(count + future - 2, count + 35)
+                        _bx1 = min(float(zone_end), count + 35)
                         # CryptoCove horizontal baseline at breakout level
                         ax.hlines(_bt8, _bx0, _bx1, colors="#1F2328", linewidth=1.4, zorder=5)
                         # Render CryptoCove translucent green target box
@@ -6228,7 +6248,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 pa, pb = float(md["tl_a_price"]), float(md["tl_b_price"])
                 if xb > xa:
                     slope = (pb - pa) / (xb - xa)
-                    x_end = count + future - 0.5
+                    x_end = float(zone_end)
                     # Solid and projected portions share the same canonical
                     # structure weight; dashes/alpha alone identify projection.
                     _tl_target = str(getattr(candidate, "setup_code", "") or "").upper() \
@@ -6351,7 +6371,18 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # the candles.  Projecting persisted timestamps makes later candles
             # enter and eventually leave the original rectangle instead.
             tool_start, tool_end = _position_tool_x_bounds(candidate, frame.index)
-            _tool_label_x = float(tool_end) + 0.35
+            # Persisted time anchors still own the left edge/width, but no
+            # position rectangle may enter the price-ladder guard columns.
+            tool_end = min(float(tool_end), float(zone_end))
+            if tool_end <= float(tool_start):
+                # A stale persisted tool entirely to the right is no longer
+                # drawable without violating the ladder guard. Keep its time-
+                # based width, but shift that width left of the hard boundary.
+                _tool_width = max(0.5, abs(float(tool_end) - float(tool_start)))
+                tool_end = float(zone_end)
+                tool_start = max(float(count) - 1.0, tool_end - _tool_width)
+            _tool_label_x = min(float(tool_end) + 0.35,
+                                float(zone_end) + 0.35)
 
             ladder = (candidate.metadata or {}).get("target_ladder") or {}
             ladder_targets, ladder_weights = _render_ladder_plan(candidate)
@@ -6773,7 +6804,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     if _u9[2] == _l9[2] and abs(_u9[3] - _l9[3]) > 1e-12:
                         try:
                             _ax9 = (_l9[4] - _u9[4]) / (_u9[3] - _l9[3])
-                            _canvas9 = count + future - .5
+                            _canvas9 = float(zone_end)
                             if max(0.0, min(_u9[0][0], _l9[0][0])) < _ax9 < _canvas9:
                                 _apex9 = _ax9
                         except Exception:
@@ -6793,7 +6824,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _fl9 = (lambda _x: 10 ** (_l9b[3] * _x + _l9b[4])) if _l9b[2] == "log" \
                             else (lambda _x: _l9b[3] * _x + _l9b[4])
                         _lo9b, _hi9b = float(max(0.0, min(_u9b[0][0], _l9b[0][0]))), \
-                            float(count + future)
+                            float(zone_end)
                         _ga9 = _fu9(_lo9b) - _fl9(_lo9b)
                         _gb9 = _fu9(_hi9b) - _fl9(_hi9b)
                         if _ga9 == 0.0:
@@ -6827,7 +6858,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     # is inside the visible price range (major-pivot start),
                     # solid through LIVE, dashed past it to the canvas edge
                     # (r54: or to the APEX of the converging pair).
-                    x_edge = count + future - .5
+                    x_edge = float(zone_end)
                     if _apex9 is not None:
                         x_edge = min(x_edge, max(0.0, _apex9))
                     _pmin = float(frame["low"].min())
@@ -6961,7 +6992,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # through a renderer-side fallback that floats in mid-air.
                 line = md.get("viva_breakout_line") or md.get("viva_break_line")
                 if line:
-                    _bl_term = float(count + future - .5)
+                    _bl_term = float(zone_end)
                     _bl_solid = projection_solid_end(float(count) - 1.0, _bl_term)
                     ax.hlines(float(line), max(0, count - 45), _bl_solid,
                               color=CHART_THEME["structure"],
@@ -6988,7 +7019,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     "PINVAL", "PINWALL", "PINWALLQ", "ZONE", "RANGE", "ALBROX"}
                 if zone and len(zone) == 2 and _zone_fam36:
                     lo, hi = sorted(map(float, zone))
-                    ax.fill_between([max(0,count-35), count+future-.5], lo, hi, color=CHART_THEME["liquidity"], alpha=.08, zorder=1)
+                    ax.fill_between([max(0, count - 35), float(zone_end)], lo, hi,
+                                    color=CHART_THEME["liquidity"], alpha=.08, zorder=1)
                     notes.append(("RETEST ZONE", CHART_THEME["liquidity"]))
                 proj = md.get("tc_projection")
                 if proj:
@@ -7051,7 +7083,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         if md.get("tc_clean"):
                             # family style (same as TLBREAK/ALBROX previews): dashed
                             # level + small right-edge tag — no giant projection box
-                            bx1 = count + future - 0.5
+                            bx1 = float(zone_end)
                             for lvl, tag in ((p_to, "TC TARGET"),
                                              *(  [(float(md["tc_mid"]), "TC MID")] if md.get("tc_mid") else [])):
                                 if lvl <= 0:
@@ -7065,7 +7097,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                             # Viva 2026-09-11: the giant projection RECTANGLE is
                             # deleted everywhere — even a non-clean candidate now
                             # renders the tagged-level style instead of a box.
-                            bx1 = count + future - 0.5
+                            bx1 = float(zone_end)
                             ax.hlines(p_to, count - 1, bx1, color=col, linewidth=1.0,
                                       linestyles=(0, (4, 3)), zorder=6)
                             ax.text(bx1, p_to, f"TARGET  {_price(p_to)}", color="white",
@@ -7103,7 +7135,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _modew, slope, intercept = _pivot_line_fit(ax, frame, xs, ys)
                         def _fyw(_xw, _s=slope, _b=intercept, _m=_modew):
                             return 10 ** (_s * _xw + _b) if _m == "log" else _s * _xw + _b
-                        _xtermw = float(count + future - .5)
+                        _xtermw = float(zone_end)
                         _xsolidw = projection_solid_end(float(count) - 1.0, _xtermw)
                         ax.plot([xs[0], _xsolidw], [_fyw(xs[0]), _fyw(_xsolidw)],
                                 color=CHART_THEME["liquidity"],
@@ -7623,6 +7655,40 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     pass
         except Exception as exc:
             print(f"chip column clamp warning: {exc}")
+        # Final fail-closed x contract, after every text/freeze adjustment: the
+        # live candle cannot drift back toward the price axis and the dedicated
+        # box boundary must retain its empty ladder guard.
+        if not _is_spot:
+            _live_x_final = float(count - 1)
+            _min_axis_right = (_live_x_final
+                               + float(SETUP_LIVE_AXIS_MIN_CANDLE_WIDTHS))
+            for _ca in axes:
+                _left_final, _right_final = _ca.get_xlim()
+                if float(_right_final) < _min_axis_right:
+                    _ca.set_xlim(float(_left_final), _min_axis_right)
+            if float(zone_end) > float(ax.get_xlim()[1]) \
+                    - float(SETUP_BOX_AXIS_GUARD_COLUMNS):
+                raise RuntimeError("setup box entered the price-axis guard")
+
+            # Text has width in pixels, not bars. Clamp every tool pill by its
+            # measured artist bounds so one full candle column remains visibly
+            # empty before the price axis even on a frozen per-id window.
+            fig.canvas.draw()
+            _guard_renderer = fig.canvas.get_renderer()
+            _axis_right_final = float(ax.get_xlim()[1])
+            _safe_label_right = _axis_right_final - 1.0
+            _safe_label_px = float(ax.transData.transform(
+                (_safe_label_right, float(frame["close"].iloc[-1])))[0])
+            _px_per_bar = abs(float(ax.transData.transform(
+                (_safe_label_right + 1.0, float(frame["close"].iloc[-1])))[0])
+                              - _safe_label_px) or 1.0
+            for _tool_text in _right_texts:
+                _tool_bb = _tool_text.get_window_extent(_guard_renderer)
+                if float(_tool_bb.x1) > _safe_label_px:
+                    _shift_bars = (float(_tool_bb.x1) - _safe_label_px) / _px_per_bar
+                    _tx, _ty = _tool_text.get_position()
+                    _tool_text.set_position((float(_tx) - _shift_bars, _ty))
+            fig.canvas.draw()
         # r47/r48 (Viva 09-27, «حتما که لگاریتمی» + «لگاریتمی از جایی فعال
         # میشه که نیاز باشه — در تایم کوتاه که فرق نداره»): SPOT tapes always
         # render LOG; FUTURES switch to LOG only when the rendered window's

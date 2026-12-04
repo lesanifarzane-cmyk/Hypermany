@@ -312,29 +312,37 @@ def test_outbox_requires_results_only_for_targeted_final_but_spot_is_legacy(monk
     assert acknowledgements == ["viva-final-futures", "viva-final-spot"]
 
 
-def test_small_logo_uses_master_alpha_safe_pipeline(monkeypatch, tmp_path):
+def test_small_logo_uses_at4x_one_lanczos_and_white_composite(monkeypatch, tmp_path):
     from PIL import Image, ImageDraw
     import bot.messages_v7 as M
 
-    # Transparent pixels intentionally contain black RGB, reproducing the old
-    # muddy-fringe asset. A gold ring leaves both outer and inner alpha edges.
+    # Transparent pixels intentionally contain black RGB, reproducing the
+    # production @4x fringe. A gold ring exercises outer and inner alpha edges.
     image = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    draw.ellipse((24, 24, 488, 488), fill=(221, 177, 74, 255))
-    draw.ellipse((150, 150, 362, 362), fill=(0, 0, 0, 0))
+    draw.ellipse((20, 20, 492, 492), fill=(55, 44, 22, 72))
+    draw.ellipse((28, 28, 484, 484), fill=(221, 177, 74, 255))
+    draw.ellipse((142, 142, 370, 370), fill=(55, 44, 22, 72))
+    draw.ellipse((152, 152, 360, 360), fill=(0, 0, 0, 0))
+    at4x = tmp_path / "logo@4x.png"
+    image.save(at4x)
+    # A red master proves that the setup path cannot silently select it again.
     master = tmp_path / "master.png"
-    image.save(master)
+    Image.new("RGBA", (512, 512), (255, 0, 0, 255)).save(master)
+    monkeypatch.setattr(M, "CHART_LOGO_PATH", str(at4x))
     monkeypatch.setattr(M, "CHART_LOGO_MASTER_PATH", str(master))
-    monkeypatch.setattr(M, "CHART_LOGO_PATH", str(master))
     M._setup_logo_image.cache_clear()
     mark = M._setup_logo_image(60)
     try:
         assert mark.shape[0] == 60
-        scale = 255.0 if float(mark.max()) <= 1.0 else 1.0
-        alpha = mark[..., 3] * scale
-        edge = (alpha > 8) & (alpha < 247)
-        assert edge.any()
-        # Gold edges stay luminous instead of inheriting hidden black pixels.
-        assert float((mark[..., :3] * scale)[edge].mean()) > 70.0
+        assert mark.ndim == 3 and mark.shape[2] == 3  # opaque RGB before Agg
+        assert mark.dtype == np.uint8
+        assert int(mark[0, 0].min()) >= 250          # white-composited corner
+        nonwhite = np.any(mark < 248, axis=2)
+        assert nonwhite.any()
+        # No red master and no dark RGBA fringe survived into final pixels.
+        assert float(mark[..., 1][nonwhite].mean()) > 95.0
+        fringe = nonwhite & (mark.mean(axis=2) > 180.0)
+        assert fringe.any() and int(mark[fringe].min()) > 80
     finally:
         M._setup_logo_image.cache_clear()

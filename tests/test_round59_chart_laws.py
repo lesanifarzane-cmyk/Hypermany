@@ -66,7 +66,7 @@ def test_zone_far_uses_side_margin_label_no_border():
     seg = src.split("_away9 = (_zb9 > _cl9z)")[1][:2600]
     # R99q38h (his 10-21): the legend sits at the RIGHT end of its own box —
     # the old mid-strip anchor landed on the live candles.
-    assert "ax.text(count + future * 0.88" in seg   # the notes-side legend
+    assert "ax.text(zone_end - 0.35" in seg   # ends before the ladder guard
     assert "linewidth=0" in seg                     # fill only — no border
 
 
