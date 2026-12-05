@@ -119,12 +119,10 @@ def test_the_trade_strip_exists_and_is_opt_in():
     assert "_box_w30 = max(0.060, min(0.086, _room30))" in SPOT    # one small box
 
 
-def test_the_candidate_supplies_the_immutable_quality_chart():
-    branch = MSG[MSG.index("    if _is_spot:", MSG.index("def generate_chart(")):]
-    branch = branch[:branch.index("    # Always initialize chart-only price-axis tags")]
-    assert "_render_spot_quality(df, candidate, confirmed=_cfm73)" in branch
-    assert 'get("render_patterns")' in branch
-    assert "engine_spot.analyze" not in branch
+def test_the_candidate_supplies_the_strip():
+    assert "trade=_trade30 or None" in MSG
+    assert '"stop": float(getattr(candidate, "sl", 0) or 0)' in MSG
+    assert "target_ladder" in MSG
 
 
 # ── hourly cadence (superseding five-slot contract) ───────────────────────
@@ -174,10 +172,8 @@ def test_the_panel_leaves_a_column_for_the_trade_box():
 
 
 def test_the_unique_id_is_drawn_and_sits_clear_of_the_time_axis():
-    assert "f'ID  {_uid}'" in QUALITY
-    # The wired quality renderer reads the immutable candidate's public code
-    # (or signal ID) and keeps it below the volume/time labels.
-    assert "_md_id.get('public_code')" in QUALITY
-    assert "getattr(candidate, 'signal_id'" in QUALITY
-    assert "fig.text(0.016, 0.047" in QUALITY
-    assert "_render_spot_quality(df, candidate" in MSG
+    assert 'f"ID  {uid}"' in SPOT
+    # 2026-10-28 user law: footer/UID move slightly lower so they remain
+    # separated from the time-axis labels.
+    assert 'fig.text(0.020, 0.026, f"ID  {uid}"' in SPOT
+    assert 'uid=str((candidate.metadata or {}).get("public_code")' in MSG

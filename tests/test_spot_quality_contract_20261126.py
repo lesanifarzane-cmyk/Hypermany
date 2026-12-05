@@ -310,26 +310,17 @@ def test_ticker_warning_lane_freezes_a_required_live_chart():
     assert '"4h", "1d", "3d", "1w"' in source
 
 
-def test_public_spot_chart_path_uses_quality_renderer_without_redetection():
+def test_public_spot_chart_path_uses_restored_preparallel_renderer():
     source = (Path(__file__).parents[1] / "bot" / "messages_v7.py").read_text(
         encoding="utf-8")
     start = source.index("    if _is_spot:", source.index("def generate_chart("))
     end = source.index("    # Always initialize chart-only price-axis tags", start)
     branch = source[start:end]
-    assert "render_cryptocove_spot_chart as _render_spot_quality" in branch
-    assert "tools.render_spot_cryptocove" not in branch
-    assert "engine_spot.analyze" not in branch
-    assert "len(_commands) != 1" in branch
-    assert "SPOT_PUBLIC_GEOMETRY_CONTRACTS" in branch
+    assert "from tools.render_spot_cryptocove import" in branch
+    assert "render as _rs2" in branch
+    assert "_spot_alert_view(candidate, df, _tf2)" in branch
+    assert "render_cryptocove_spot_chart as _render_spot_quality" not in branch
     assert 'return b""' in branch
-
-    from analysis.spot_adapter import SPOT_PUBLIC_GEOMETRY_CONTRACTS
-    assert SPOT_PUBLIC_GEOMETRY_CONTRACTS == {
-        "ELEVEN_3_PLUS_2_WICK_V1",
-        "SINGLE_3_TOUCH_WICK_V1",
-        "SINGLE_3_TOUCH_BODY_V1",
-    }
-
 
 def test_spot_renderer_uses_clean_high_res_logo_and_readable_plain_box():
     from analysis import spot_pattern_engine as renderer

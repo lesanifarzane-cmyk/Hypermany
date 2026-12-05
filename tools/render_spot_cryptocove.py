@@ -5,9 +5,8 @@
 قوانینِ زوم/هندسه/دیزاین (از رفرنس‌های خودش + یادداشت‌های ۱۰-۱۵):
 1. زوم از پیوت اولِ همان الگو (داخل چارت، نه ۲۰۰ کندل قبل): چند کندل کانتکست
    چپ + ادامهٔ تصویرِ خط تا ته قاب؛ تعداد کندل کم = کندل‌های درشت (رفرنس‌ها).
-2. خطوط فقط هندسهٔ تأییدشدهٔ انجین: همهٔ اضلاع با وزن ساختاری واحد؛ ضلع ورود
-   توپر و ضلع مقابل/پروجکشن فقط با dash/alpha متمایز می‌شود؛ دایره‌های توخالی
-   روی همهٔ پیوت‌های همان خط (refs).
+2. خطوط فقط هندسهٔ تأییدشدهٔ انجین: ضلع ورود مشکیِ توپر، ضلع مقابل نازک
+   نقطه‌چین؛ دایره‌های توخالی روی همهٔ پیوت‌های همان خط (refs).
 3. باکس هدف فقط برای شکست صعودی (اسپات لانگ است)؛ شکست نزولی = بدون باکس
    (دقیقاً رفرنس praised ETHFI: BREAK DOWN بدون هیچ باکسی).
 4. هیستوگرام ولوم کم‌رنگ در پایین پنل (یادداشت خودش: «هیستوگرام ولوم کجاست؟»).
@@ -40,9 +39,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 from analysis import viva_geometry as vg
-from analysis.render_contract import (
-    STRUCTURE_LINE_WIDTH, chart_render_dpi, projection_solid_end,
-)
+from analysis.render_contract import chart_render_dpi, projection_solid_end
 
 GREEN, RED = "#26A69A", "#EF5350"
 INK = "#1F2328"
@@ -90,6 +87,24 @@ SPOT_ENVELOPE_TARGET = 0.72
 # targets clip honestly at the frame edge while candles retain the complement.
 SPOT_TARGET_BOX_MIN_BARS = 10
 SPOT_TARGET_BOX_MAX_PANEL_FRAC = 0.34
+
+# Latest owner correction (2026-12-06): future pattern rails stop exactly five
+# candle columns after the closed live candle.  The target box starts two
+# columns after live, so its fill can never cover the live candle/price action.
+SPOT_TREND_FUTURE_BARS = 5
+SPOT_BOX_LIVE_GAP_BARS = 2
+
+
+def spot_trend_terminal(n: int) -> float:
+    """Last legal display x for every Spot rail: closed LIVE + exactly 5."""
+    live_x = float(max(0, int(n) - 1))
+    return live_x + float(SPOT_TREND_FUTURE_BARS)
+
+
+def spot_target_box_start(n: int) -> float:
+    """First target-box x, strictly outside the live candle and price tape."""
+    live_x = float(max(0, int(n) - 1))
+    return live_x + float(SPOT_BOX_LIVE_GAP_BARS)
 
 
 def spot_spike_band(low, high, open_, close, sl, lo: float, hi: float,
@@ -682,8 +697,8 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         if ln is None:
             continue
         is_entry = (side.upper() == entry_edge)
-        # هر دو ضلع از پیوت اول تا آخرین تاچِ خودشان توپر و هم‌وزن هستند؛
-        # نقش ورود/مقابل فقط با alpha و ادامهٔ آینده فقط با dash متمایز می‌شود.
+        # رفرنس‌ها: هر دو ضلع از پیوت اول تا آخرین تاچِ خودشان «توپر» هستند
+        # (ضلع ورود پررنگ‌تر) و فقط ادامهٔ تصویر به آینده نقطه‌چین می‌شود.
         _first_i = max(int(getattr(ln, "first_index", x_from)), x_from)
         _last_t = max(list(getattr(ln, "touches", ()) or [n - 1]) or [n - 1])
         # R99q30 (his 10-20: «پترن کج و داغون بی هویت»): the solid part must
@@ -695,7 +710,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # Shared Spot/setup projection law: the live candle is x=n-1.  The
         # owned edge remains solid through LIVE+6 even when its latest defining
         # touch is old; only the remainder of the future strip is dashed.
-        _projection_terminal = float(x_to - 1)
+        _projection_terminal = spot_trend_terminal(n)
         _solid_boundary = projection_solid_end(float(n - 1), _projection_terminal)
         _span_end = min(_projection_terminal,
                         max(float(_last_t), float(_first_i + 1), _solid_boundary))
@@ -703,26 +718,25 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
             _span_end = min(_projection_terminal, float(_first_i + 1))
         xs = np.array([float(_first_i), float(_span_end)], dtype=float)
         ax.plot(xs, [ln.price_at(x) for x in xs], color=INK,
-                lw=STRUCTURE_LINE_WIDTH,
+                lw=2.55 if is_entry else 2.0,
                 alpha=1.0 if is_entry else 0.92, zorder=6, solid_capstyle="round")
         if _projection_terminal > _span_end:  # dashed only strictly after LIVE+6
             xs_p = np.array([_span_end, _projection_terminal], dtype=float)
             ax.plot(xs_p, [ln.price_at(x) for x in xs_p], color=INK,
-                    lw=STRUCTURE_LINE_WIDTH, ls=(0, (5, 4)), alpha=0.38,
+                    lw=0.82 if is_entry else 0.72, ls=(0, (5, 4)), alpha=0.38,
                     zorder=6)
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
         nk = a["neckline"]
         _nx0 = float(max(int(getattr(nk, "first_index", x_from)), x_from))
-        _nterminal = float(x_to - 1)
+        _nterminal = spot_trend_terminal(n)
         _nsolid = projection_solid_end(float(n - 1), _nterminal)
         xs = np.array([_nx0, _nsolid], dtype=float)
-        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK,
-                lw=STRUCTURE_LINE_WIDTH, zorder=6, solid_capstyle="round")
+        ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.6,
+                zorder=6, solid_capstyle="round")
         if _nterminal > _nsolid:
             xs_p = np.array([_nsolid, _nterminal], dtype=float)
-            ax.plot(xs_p, [nk.price_at(x) for x in xs_p], color=INK,
-                    lw=STRUCTURE_LINE_WIDTH, ls=(0, (6, 4)), alpha=0.40,
-                    zorder=6)
+            ax.plot(xs_p, [nk.price_at(x) for x in xs_p], color=INK, lw=0.75,
+                    ls=(0, (6, 4)), alpha=0.40, zorder=6)
 
     # ── 5b) SPOT RENDERS NO ZONES ─────────────────────────────────────────
     # His 10-21, verbatim: «آقا اسپات نباید نواحی رو رندر بگیره.. نواحی فقط
@@ -735,7 +749,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     #     لانگ = سبز با پیکان بالا؛ شکست نزولی = قرمز با پیکان پایین (قانون
     #     به‌روز ۱۰-۱۵: «برای شکست‌ها در اسپات هم باکس قرمز بذار»).
     if box_drawn:
-        bx0 = n + 1
+        bx0 = spot_target_box_start(n)
         # Six bars rendered as a needle on 4H–1W screenshots.  Keep a readable
         # ten-bar minimum, bounded by the already-empty future strip so the
         # candle tape and the ≤20% right-space contract remain untouched.
@@ -760,13 +774,16 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         except Exception:
             _lvl14 = float(level)
         _tgt14 = float(target)
-        _min_h14 = abs(_lvl14) * max(d_span * 0.35, 0.012)
+        # Keep the readability floor, but never let a volatile log span make a
+        # synthetic minimum taller than 35% of its structural edge.  In
+        # particular a bearish box must remain strictly positive on a log axis.
+        _min_h14 = abs(_lvl14) * min(max(d_span * 0.35, 0.012), 0.35)
         if up_dir:
-            lo_ = _lvl14
+            lo_ = max(_lvl14, 1e-12)
             hi_ = max(_tgt14, _lvl14 + _min_h14)          # box sits ON/above the edge
         else:
-            hi_ = _lvl14
-            lo_ = min(_tgt14, _lvl14 - _min_h14)          # box hangs UNDER the edge
+            hi_ = max(_lvl14, 1e-12)
+            lo_ = max(1e-12, min(_tgt14, _lvl14 - _min_h14))  # box hangs UNDER the edge; valid on log axis
         _fce, _ece, _tcol = (("#A8D49B", "#388E3C", "#1B5E20") if up_dir
                              else ("#F2B8B0", "#C0392B", "#8E2418"))
         ax.add_patch(Rectangle((bx0, lo_), bx1 - bx0, max(hi_ - lo_, 1e-12),

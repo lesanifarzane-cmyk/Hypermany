@@ -173,14 +173,12 @@ def test_r99q_spot_single_render_path():
                encoding="utf-8").read()
     _seg = _mv[_mv.find("if _is_spot:"):]
     _seg = _seg[:_seg.find("# Always initialize chart-only price-axis tags")]
-    # One immutable-command renderer; no second detector and no legacy visual
-    # fallback are permitted when the candidate carries no valid geometry.
-    assert "render_cryptocove_spot_chart as _render_spot_quality" in _seg
-    assert "tools.render_spot_cryptocove" not in _seg
-    assert "engine_spot.analyze" not in _seg
-    assert "len(_commands) != 1" in _seg
-    assert "spot_geometry_contract" in _seg
-    assert "return b\"\"" in _seg                       # no chart → silence
+    # R99q18: still ONE renderer — it now also brings the alert's own title
+    # helper, because the geometry drawn is the alert's own (not a 2nd engine).
+    assert ("from tools.render_spot_cryptocove import (render as _rs2,\n"
+            "                                                      pattern_title as _spt18)" in _seg)
+    assert "render_cryptocove_spot_chart" not in _seg   # old renderer off-path
+    assert "return b\"\"" in _seg
 
 
 def test_r99q_spot_renderer_design_guards():

@@ -4208,6 +4208,20 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
         _target18 = float(md.get("spot_box_target") or md.get("spot_box_top")
                           or md.get("spot_box_bottom") or 0.0)
         _dir_up18 = str(getattr(candidate, "direction", "")).upper() == "LONG"
+        # Current lifecycle records intentionally keep spot_box_target=0 until
+        # publication.  The restored pre-parallel renderer still needs the old
+        # measured-move box on an ACTUAL closed break, so derive it only from
+        # the alert-owned pair at LIVE—never by redetecting or touching candles.
+        if _status18 != "INSIDE" and not (_target18 > 0) and _up and _lo:
+            try:
+                _upper18 = float(_up.price_at(_n18))
+                _lower18 = float(_lo.price_at(_n18))
+                _height18 = abs(_upper18 - _lower18)
+                if _height18 > 0:
+                    _target18 = (_lvl18 + _height18 if _dir_up18
+                                 else max(_lvl18 * 0.05, _lvl18 - _height18))
+            except Exception:
+                _target18 = 0.0
         _target_ok18 = bool(_status18 != "INSIDE" and _target18 > 0
                             and ((_dir_up18 and _target18 > _lvl18)
                                  or ((not _dir_up18) and _target18 < _lvl18)))
@@ -4323,24 +4337,61 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         return _hit
 
     if _is_spot:
-        # One fail-closed Spot renderer. It consumes only the immutable command
-        # already accepted by spot_adapter: no second detection, no refit, no
-        # legacy fallback. Missing geometry therefore means no public chart.
+        # R99q — قانونِ تک‌رندر (Viva 10-15, verbatim: «این نشد اون… نداریم»):
+        # اسپات دقیقاً یک مسیر رندر دارد — انجین واحد (engine_spot) + رندر واحد
+        # (tools.render_spot_cryptocove، دیزاین قفل‌شدهٔ ENA). هیچ فالبکِ
+        # زنجیره‌ای وجود ندارد: یا چارتِ درست، یا پیام بدون چارت (متن هرگز
+        # قربانی نمی‌شود). رندرِ قدیمیِ spot_pattern_engine از مسیر حذف شد.
         try:
-            from analysis.spot_pattern_engine import (
-                render_cryptocove_spot_chart as _render_spot_quality)
-            from analysis.spot_adapter import SPOT_PUBLIC_GEOMETRY_CONTRACTS
-            _commands = list((candidate.metadata or {}).get("render_patterns") or [])
-            if (len(_commands) != 1
-                    or str((_commands[0] or {}).get("spot_geometry_contract")
-                           or "") not in SPOT_PUBLIC_GEOMETRY_CONTRACTS):
-                return b""
-            _spot_png = _render_spot_quality(df, candidate, confirmed=_cfm73)
-            if _spot_png and len(_spot_png) > 1000:
-                _chart_cache_set(_ck, _spot_png)
-                return _spot_png
+            from analysis import engine_spot as _es2
+            from tools.render_spot_cryptocove import (render as _rs2,
+                                                      pattern_title as _spt18)
+            _tf2 = str((candidate.metadata or {}).get("chart_view_tf")
+                       or getattr(candidate, "trigger_timeframe", "4h")).lower()
+            # R99q18: the ALERT's own geometry owns the picture (same engine that
+            # judged the stage), so title, lines, stage and zoom all agree with
+            # the message. engine_spot.analyze stays only as a fallback for a
+            # candidate that carries no render commands at all.
+            _a2 = _spot_alert_view(candidate, df, _tf2)
+            _title18 = None
+            if _a2:
+                _title18 = _spt18(_a2.get("name_slug"))
+            elif _tf2 in _es2.SPOT_TFS:
+                _a2 = _es2.analyze(df, _tf2)
+            if _a2:
+                _stage2 = str((candidate.metadata or {}).get("spot_alert_stage")
+                              or candidate.status or "")
+                # R99q30 (his 10-20): the entry/stop/target strip beside the
+                # volume histogram. Display only — the detector already ruled.
+                _trade30 = {}
+                try:
+                    _md30t = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+                    _tlad30, _tw30 = _render_ladder_plan(candidate)
+                    _trade30 = {
+                        "direction": str(getattr(candidate, "direction", "") or "LONG"),
+                        "entry": float(getattr(candidate, "planned_entry", 0) or
+                                       getattr(candidate, "entry_zone_top", 0) or 0),
+                        "stop": float(getattr(candidate, "sl", 0) or 0),
+                    }
+                    for _i30t, _v30t in enumerate(list(_tlad30)[:3]):
+                        _trade30[f"tp{_i30t + 1}"] = float(_v30t)
+                    if not _tlad30:
+                        _trade30["tp1"] = float(getattr(candidate, "tp1", 0) or 0)
+                        _trade30["tp2"] = float(getattr(candidate, "tp2", 0) or 0)
+                except Exception:
+                    _trade30 = {}
+                _spot_png = _rs2(df, _a2, None,
+                                 symbol=str(getattr(candidate, "symbol", "")),
+                                 stage=_stage2, title=(_title18 or ""),
+                                 trade=_trade30 or None,
+                                 uid=str((candidate.metadata or {}).get("public_code")
+                                         or getattr(candidate, "signal_id", "") or ""))
+                if _spot_png and len(_spot_png) > 1000:
+                    _chart_cache_set(_ck, _spot_png)
+                    return _spot_png
         except Exception as _spot_err:
-            print(f"spot quality render skipped: {_spot_err}")
+            print(f"spot single render skipped: {_spot_err}")
+        # «این نشد اون… نداریم»: نبودِ الگو/خطا → پیام متنی، هرگز رندر قدیمی.
         return b""
     # Always initialize chart-only price-axis tags before entering any render branch.
     # This is display state only and never affects setup detection or message format.

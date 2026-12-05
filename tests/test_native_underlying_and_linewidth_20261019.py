@@ -212,7 +212,8 @@ def test_market_intelligence_reports_ourbit_candles_and_bybit_as_enrichment(monk
     assert packet["volume_24h_source"] == "OURBIT"
 
 
-def test_every_public_pattern_and_trendline_uses_one_shared_width():
+
+def test_setup_and_quality_renderer_share_width_while_restored_spot_keeps_optical_weights():
     from analysis.render_contract import STRUCTURE_LINE_WIDTH
     from bot.messages_v7 import _setup_pattern_line_style
 
@@ -224,12 +225,11 @@ def test_every_public_pattern_and_trendline_uses_one_shared_width():
             STRUCTURE_LINE_WIDTH
 
     setup_source = open("bot/messages_v7.py", encoding="utf-8").read()
-    spot_source = open("analysis/spot_pattern_engine.py", encoding="utf-8").read()
-    legacy_spot_source = open("tools/render_spot_cryptocove.py",
-                              encoding="utf-8").read()
+    quality_source = open("analysis/spot_pattern_engine.py", encoding="utf-8").read()
+    restored_spot_source = open("tools/render_spot_cryptocove.py",
+                                encoding="utf-8").read()
     assert setup_source.count("linewidth=STRUCTURE_LINE_WIDTH") >= 15
-    assert spot_source.count("linewidth=STRUCTURE_LINE_WIDTH") == 2
-    assert legacy_spot_source.count("lw=STRUCTURE_LINE_WIDTH") == 4
+    assert quality_source.count("linewidth=STRUCTURE_LINE_WIDTH") == 2
     for stale in (
         "linewidth=2.45 if _tl_target else 1.65",
         "linewidth=0.82 if _tl_target else 1.15",
@@ -237,9 +237,14 @@ def test_every_public_pattern_and_trendline_uses_one_shared_width():
         "linewidth=0.72 if _tl_target else 1.0",
     ):
         assert stale not in setup_source
-    assert "linewidth=1.5, zorder=5" not in spot_source
-    assert "linewidth=1.15," not in spot_source
-    for stale in ("lw=2.55 if is_entry else 2.0",
-                  "lw=0.82 if is_entry else 0.72",
-                  "color=INK, lw=1.6", "color=INK, lw=0.75"):
-        assert stale not in legacy_spot_source
+    assert "linewidth=1.5, zorder=5" not in quality_source
+    assert "linewidth=1.15," not in quality_source
+
+    # The active Spot canvas is intentionally the pre-parallel renderer. Its
+    # entry/opposite rails keep their calibrated optical hierarchy rather than
+    # inheriting the later parallel renderer's uniform-width doctrine.
+    assert "lw=STRUCTURE_LINE_WIDTH" not in restored_spot_source
+    for restored in ("lw=2.55 if is_entry else 2.0",
+                     "lw=0.82 if is_entry else 0.72",
+                     "color=INK, lw=1.6", "color=INK, lw=0.75"):
+        assert restored in restored_spot_source
