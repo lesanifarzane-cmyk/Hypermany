@@ -117,18 +117,18 @@ def _real_card():
     return M._tf_channel_text(c, "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>")
 
 
-def test_the_real_card_uses_persian_target_rows():
+def test_the_real_card_uses_persian_labels_and_english_digits():
     card = _real_card()
-    assert "• هدف ۱: <b>" in card          # what the ticker must understand
+    assert "• هدف 1: <b>" in card          # what the ticker must understand
 
 
 def test_ticking_a_real_card_hits_the_right_row():
     import bot.messages_v7 as M
     card = _real_card()
     ticked = M._tf_channel_apply_mark(card, "tp2", "https://t.me/x/2")
-    assert "• ✅ هدف ۲: <a href=\"https://t.me/x/2\"><b>" in ticked
-    assert "• ✅ هدف ۱:" not in ticked        # only TP2 ticked
-    assert "• هدف ۱: <b>" in ticked           # TP1 untouched
+    assert "• ✅ هدف 2: <a href=\"https://t.me/x/2\"><b>" in ticked
+    assert "• ✅ هدف 1:" not in ticked        # only TP2 ticked
+    assert "• هدف 1: <b>" in ticked           # TP1 untouched
     # idempotent: a second hit never double-ticks
     assert M._tf_channel_apply_mark(ticked, "tp2", "https://t.me/x/2") == ticked
 

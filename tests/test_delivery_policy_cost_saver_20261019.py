@@ -69,7 +69,7 @@ def test_default_profile_is_targeted_and_spot_is_unchanged(monkeypatch):
     assert P.journal_enabled(pin) is False
     assert P.public_separators_enabled(pin) is False
     assert P.setup_confirm_copy_enabled(pin) is True
-    assert P.setup_status_edits_enabled(pin) is False
+    assert P.setup_status_edits_enabled(pin) is True
     # Spot and unknown setup families retain the exact former delivery matrix.
     for subject in (spot, unrelated):
         assert P.detailed_alerts_enabled(subject) is True
@@ -155,14 +155,18 @@ def test_tp_and_stop_are_one_text_only_main_receipt(monkeypatch):
                         lambda *a, **k: pytest.fail("hit chart candidate built"))
     monkeypatch.setattr(M, "_lifecycle_chart_frame",
                         lambda *a, **k: pytest.fail("hit tape fetched"))
-    monkeypatch.setattr(M, "tf_channel_mark_hit",
-                        lambda *a, **k: pytest.fail("setup-only card edited"))
+    marks = []
+    monkeypatch.setattr(
+        M, "tf_channel_mark_hit",
+        lambda *a, **k: marks.append((a, k)) or True)
 
     for kind in ("TP1", "STOP"):
         event = _event("PINVAL", kind)
         assert M.send_ladder_event(event) == 77
     assert [(item[1], item[2]) for item in calls] == [
         ("tp1", "execution"), ("stop", "execution")]
+    assert [entry[0][1] for entry in marks] == ["tp1", "stop"]
+    assert all(entry[0][3] == 77 for entry in marks)
 
 
 def test_setup_confirmation_copies_photo_but_keeps_legacy_formatter(monkeypatch):

@@ -4,9 +4,9 @@ Verbatim: «در تایم‌فریم‌های اسپات بیشترشون هم �
 پترن هم زوم خرابه هم ارتفاع ۷۲ درصد رعایت نشده ... ببین ستاپ‌ها رو خراب نکرده
 باشی». Three laws are pinned here:
 
-  1. ONE ENGINE PER PICTURE — the spot chart draws the ALERT's own render
-     commands (the geometry its message speaks about); the second engine
-     (`engine_spot.analyze`) survives only as the no-geometry fallback.
+  1. ONE ENGINE PER PICTURE — the spot chart draws the ALERT's one complete,
+     local render command; missing/incomplete geometry fails closed and is never
+     repaired by a second detector.
   2. THE BOX FOLLOWS THE STAGE — TOUCH never gets a target box; a BREAK stage
      may take the alert's own `spot_box_top`.
   3. THE 72 % ENVELOPE — a far target box can never squeeze the candle block
@@ -26,22 +26,40 @@ import bot.messages_v7 as B7                          # noqa: E402
 
 
 def _df(n=200, base=100.0, swing=1.0):
-    ts = pd.date_range("2026-01-01", periods=n, freq="12h")
+    ts = pd.date_range("2026-01-01", periods=n, freq="1D")
     px = [base * (1.0 + swing * 0.004 * math.sin(i / 7.0)) for i in range(n)]
+    lows = [p * 0.99 for p in px]
+    touches = (n - 100, n - 50, n - 10)
+    support = min(lows) * 0.995
+    for index in touches:
+        lows[index] = support
     return pd.DataFrame({"timestamp": ts,
                          "open": px, "high": [p * 1.01 for p in px],
-                         "low": [p * 0.99 for p in px], "close": px,
+                         "low": lows, "close": px,
                          "volume": [1000.0] * n})
 
 
-def _cand(stage="TOUCH", box_top=None, direction="LONG"):
-    md = {"pattern_type": "DOUBLE_BOTTOM", "spot_alert_stage": stage,
-          "spot_alert_side": "HIGH", "atr": 1.0,
-          "render_patterns": [{"type": "DOUBLE_BOTTOM", "lines": [
-              {"side": "HIGH", "log_fit": False, "slope": 0.0, "intercept": 99.0,
-               "x0": 40, "x1": 190,
-               "points": [{"ts": "2026-01-01 00:00:00", "price": 99.0},
-                          {"ts": "2026-01-20 00:00:00", "price": 99.0}]}]}]}
+def _cand(frame, stage="TOUCH", box_top=None, direction="LONG"):
+    n = len(frame)
+    touches = [n - 100, n - 50, n - 10]
+    support = float(frame["low"].iloc[touches[0]])
+    points = [{"index": index,
+               "ts": str(frame["timestamp"].iloc[index]),
+               "price": support}
+              for index in (touches[0], touches[-1])]
+    line = {
+        "side": "LOW", "log_fit": False, "slope": 0.0,
+        "intercept": support, "x0": touches[0], "x1": touches[-1],
+        "touch_indices": touches, "touch_count": len(touches),
+        "points": points, "exact_anchor_pair": True,
+    }
+    md = {"pattern_type": "STATIC_HORIZONTAL", "spot_alert_stage": stage,
+          "spot_alert_side": "HIGH", "spot_lane": "LIVE",
+          "spot_macro": False, "atr": 1.0,
+          "render_patterns": [{
+              "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
+              "shape": "single", "pattern_tf": "1d", "lines": [line],
+          }]}
     if box_top is not None:
         md["spot_box_top"] = box_top
     c = SignalCandidate(signal_id="T-STQ18", symbol="XMRUSDT", style="SWING",
@@ -50,7 +68,7 @@ def _cand(stage="TOUCH", box_top=None, direction="LONG"):
                         status="ACTIVE", entry_zone_bottom=98.0,
                         entry_zone_top=99.0, planned_entry=98.5, sl=95.0,
                         tp1=105.0, tp2=110.0, rr_tp1=1.5, rr_tp2=2.5, bias="BULL",
-                        trigger_timeframe="12h")
+                        trigger_timeframe="1d")
     c.metadata = md
     return c
 
@@ -58,40 +76,48 @@ def _cand(stage="TOUCH", box_top=None, direction="LONG"):
 def test_r99q18_spot_chart_draws_the_alerts_own_geometry():
     """Law 1: the level on the chart IS the alert's own line, not a second engine."""
     df = _df()
-    a = B7._spot_alert_view(_cand(box_top=None), df, "12h")
+    candidate = _cand(df, box_top=None)
+    a = B7._spot_alert_view(candidate, df, "1d")
     assert a, "alert-driven view must exist when the candidate carries geometry"
     n = len(df) - 1
     from analysis.render_kit import line_y
-    _cmd = _cand().metadata["render_patterns"][0]["lines"][0]
+    _cmd = candidate.metadata["render_patterns"][0]["lines"][0]
     assert abs(a["level"] - line_y(_cmd, n)) < 1e-9
-    # the chart title comes from the alert's own pattern slug
+    # the chart title comes from the alert's own canonical pattern slug
     from tools.render_spot_cryptocove import pattern_title
-    assert pattern_title(a["name_slug"]) == "Double Bottom"
-    # the zoom anchor is the alert's own first pivot — never a fixed 200-bar cut
+    assert pattern_title(a["name_slug"]) == "Static Horizontal"
+    # the zoom anchor is the alert's own first pivot — never a fixed cut
     _stamps = pd.to_datetime(df["timestamp"])
-    _first_pivot_row = int(_stamps.searchsorted(pd.Timestamp("2026-01-01 00:00:00")))
+    _first_pivot_row = int(_stamps.searchsorted(
+        pd.Timestamp(_cmd["points"][0]["ts"])))
     assert a["x0"] == min(_first_pivot_row, n) and a["x1"] == n
 
 
 def test_r99q18_touch_never_gets_a_box():
     """His box law: باکس فقط برای شکست — a TOUCH stage charts stage=INSIDE."""
-    a = B7._spot_alert_view(_cand(stage="TOUCH", box_top=110.0), _df(), "12h")
+    frame = _df()
+    a = B7._spot_alert_view(_cand(frame, stage="TOUCH", box_top=110.0),
+                            frame, "1d")
     assert a["target"] is None
     assert a["breakout"]["status"] == "INSIDE"
 
 
 def test_r99q18_break_stage_takes_the_alerts_box_top():
-    a = B7._spot_alert_view(_cand(stage="BREAK_UP", box_top=110.0), _df(), "12h")
+    frame = _df()
+    a = B7._spot_alert_view(_cand(frame, stage="BREAK_UP", box_top=110.0),
+                            frame, "1d")
     assert a["breakout"]["status"] == "BREAK_UP_CLOSED"
     assert a["target"] == pytest.approx(110.0)
 
 
-def test_r99q18_second_engine_is_only_a_fallback():
+def test_r99q18_second_engine_fallback_is_retired():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "bot", "messages_v7.py"), encoding="utf-8").read()
-    i_view = src.index("_a2 = _spot_alert_view(candidate, df, _tf2)")
-    i_eng = src.index("_a2 = _es2.analyze(df, _tf2)")
-    assert i_view < i_eng, "the alert's geometry must be tried BEFORE the engine"
+    start = src.index("    if _is_spot:", src.index("def generate_chart("))
+    stop = src.index("    # Always initialize chart-only", start)
+    spot_branch = src[start:stop]
+    assert "_spot_alert_view(candidate, df, _tf2)" in spot_branch
+    assert "_es2.analyze(" not in spot_branch
 
 
 def _ylim_spy():
@@ -131,7 +157,8 @@ def test_r99q18_envelope_guard_keeps_the_candles_at_72pct():
         d_lo, d_hi = float(df["low"].min()), float(df["high"].max())
         d_span = math.log(d_hi) - math.log(d_lo)
         target = 100.0 * math.exp(1.40 * d_span)          # box near the 1.5× ceiling
-        a = B7._spot_alert_view(_cand(stage="BREAK_UP", box_top=target), df, "12h")
+        a = B7._spot_alert_view(
+            _cand(df, stage="BREAK_UP", box_top=target), df, "1d")
         a["target"] = target
         assert a["level"] > 0
         # the RAW (pre-guard) envelope: the box stretch alone leaves < 60 %
@@ -156,7 +183,8 @@ def test_r99q18_base_spot_envelope_is_72pct():
     try:
         df = _df(n=200, base=100.0, swing=0.09)
         d_lo, d_hi = float(df["low"].min()), float(df["high"].max())
-        a = B7._spot_alert_view(_cand(stage="TOUCH", box_top=110.0), df, "12h")
+        a = B7._spot_alert_view(
+            _cand(df, stage="TOUCH", box_top=110.0), df, "1d")
         assert a["target"] is None
         RS.render(df, a, None, symbol="XMRUSDT", stage="TOUCH")
     finally:

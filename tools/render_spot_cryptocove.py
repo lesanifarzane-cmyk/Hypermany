@@ -328,26 +328,38 @@ _LOGO_CACHE: dict = {}
 
 
 def _logo_img():
-    """The brand mark at its highest available resolution.
-
-    The shipped asset is only 280×296 px — drawing it on a 240-dpi canvas
-    upscales a tiny bitmap and every edge goes soft. `assets/vivasignals-logo@4x.png`
-    is the same artwork pre-scaled (lanczos, cropped to the mark) so matplotlib
-    always has real pixels. Falls back to the 1× file.
-    """
+    """One crisp header mark, precomposited on pure white as opaque RGB."""
     try:
-        key = str(logo_path_global())
+        from PIL import Image
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        master = os.path.join(root, "assets", "vivasignals-logo-master.png")
+        at4x = os.path.join(root, "assets", "vivasignals-logo@4x.png")
+        source = master if os.path.isfile(master) else at4x
+        dpi = int(chart_render_dpi("SPOT_CHART_DPI"))
+        key = f"{source}|white-rgb|{dpi}"
         got = _LOGO_CACHE.get(key)
         if got is not None:
             return got
-        hi = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                          "assets", "vivasignals-logo@4x.png")
-        use = hi if os.path.isfile(hi) else key
-        img = mpimg.imread(use)
+        src = Image.open(source).convert("RGBA")
+        box = src.getchannel("A").getbbox()
+        if box:
+            src = src.crop(box)
+        final_h = max(32, int(round(0.062 * 9.0 * dpi)))
+        pad = max(2, int(round(final_h * 0.045)))
+        inner_h = max(8, final_h - 2 * pad)
+        inner_w = max(8, int(round(src.width * inner_h / src.height)))
+        white = Image.new("RGBA", src.size, (255, 255, 255, 255))
+        white.alpha_composite(src)
+        mark = white.convert("RGB").resize(
+            (inner_w, inner_h), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (inner_w + 2 * pad, final_h),
+                           (255, 255, 255))
+        canvas.paste(mark, (pad, pad))
+        img = np.asarray(canvas, dtype=np.uint8)
         _LOGO_CACHE[key] = img
         return img
     except Exception:
-        return mpimg.imread(logo_path_global())
+        return np.full((64, 64, 3), 255, dtype=np.uint8)
 
 
 def logo_path_global() -> str:
@@ -646,16 +658,9 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     ax.text(0.5, 0.245, "VAHID LESANI ANALYSIS", transform=ax.transAxes,
             ha="center", va="center", fontsize=34, fontweight="bold",
             color="#B9B3A5", alpha=0.42, zorder=1)
+    # The logo appears only once on the white header; no translucent centre copy.
     logo_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             "assets", "vivasignals-logo.png")
-    if os.path.isfile(logo_path):
-        try:
-            _w_ax = ax.inset_axes([0.40, 0.30, 0.20, 0.38], zorder=1)
-            _w_ax.imshow(_logo_img(), alpha=0.10, interpolation="lanczos", resample=True)
-            _w_ax.set_axis_off()
-            _w_ax.patch.set_alpha(0)
-        except Exception:
-            pass
+                             "assets", "vivasignals-logo@4x.png")
 
     # ── 3) هیستوگرام ولوم کم‌رنگ، چسبیده به کف پنل (یادداشت خودش)
     try:
@@ -878,7 +883,20 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     prev_c = c[-2] if n > 1 else c[-1]
     chg = last_c - prev_c
     chg_pct = (chg / prev_c * 100.0) if prev_c else 0.0
-    stage_lab = str(stage or _STAGE_LABEL.get(str(brk.get("status") or ""), "PUBLISH")).upper()
+    try:
+        from analysis.spot_engine import spot_public_chart_state
+        stage_lab = spot_public_chart_state({
+            "stage": str(stage or ""),
+            "_event_source": ("closed" if str(brk.get("status") or "")
+                              in {"BREAK_UP_CLOSED", "BREAK_DOWN_CLOSED"}
+                              else "live"),
+        })
+    except Exception:
+        stage_lab = ""
+    if not stage_lab:
+        stage_lab = str(_STAGE_LABEL.get(
+            str(brk.get("status") or ""), "INSIDE")).upper().replace(" ", "_")
+    stage_lab = stage_lab.replace("_", " ")
     fig.text(0.020, 0.968, f"{sym}  •  {tf.upper()}  •  SPOTBREAK",
              fontsize=16, fontweight="bold", color=INK)
     # R99q23 (his 10-17: «ویوا سیگنالز پرو رو از هر دو دیزاین ستاپ‌ها و اسپات
@@ -916,9 +934,10 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
                 * (float(fig.get_figheight()) / float(fig.get_figwidth()))
             _lx30 = _right30 - _lw30
             _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0, _lw30, _lh30], zorder=12)
-            _lax.imshow(_lim, alpha=1.0, interpolation="lanczos", resample=True)
+            _lax.imshow(_lim, alpha=1.0, interpolation="none", resample=False)
             _lax.axis("off")
-            _lax.patch.set_alpha(0)
+            _lax.set_facecolor("#FFFFFF")
+            _lax.patch.set_alpha(1.0)
             fig.text(_lx30 - 0.008, 0.958, _brand30, fontsize=11.5,
                      fontweight="bold", color=INK, ha="right", va="center")
         except Exception as _e23:

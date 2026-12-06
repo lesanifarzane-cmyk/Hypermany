@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "0390f2802978b1d5a64614085c723b5669dbf273",
-  "nonce": 21,
-  "note": "Owner-approved surgical Spot rollback: restore the active public Spot chart route and renderer to the last successful pre-parallel release behavior at 117178a while preserving the current detector, lifecycle, runtime, futures, and all non-Spot changes. Enforce target boxes strictly after LIVE, cap every Spot rail at LIVE+5, and keep bearish log-axis boxes positive. Deploy only after exact-SHA CI proof and verify the exact public boot SHA."
+  "base_sha": "cb8c8fcc5edd353ed4f429ac7e477502836cec1b",
+  "nonce": 22,
+  "note": "Owner-approved Spot local TechClassic release: keep all four public Spot timeframes (4h, 1d, 3d, 1w), retire MACRO completely, require complete recent same-episode near-LIVE detector geometry, allow one immutable physical chart per geometry with text-only progression, forbid renderer redetection/refit/fallback, restore exact TP/stop links and chart+message FINAL links on setup-confirmed cards, and render every setup-channel number with English digits. Deploy only after exact-SHA CI proof and verify the exact public boot SHA."
 }

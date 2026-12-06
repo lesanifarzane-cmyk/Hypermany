@@ -42,13 +42,18 @@ def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
     assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
-def test_the_mark_is_resampled_and_the_brand_sits_beside_it():
+def test_the_mark_is_clean_rgb_and_the_brand_sits_beside_one_header_copy():
+    import numpy as np
+    from tools import render_spot_cryptocove as renderer
+
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
-    # Header credit + chart watermark. The old third occurrence was a duplicate
-    # bottom-right logo, now deliberately removed by the one-logo contract.
-    assert SPOT.count("interpolation=\"lanczos\"") == 2
-    assert "_logo_img()" in SPOT                       # the 4× asset loader
-    assert "_lh30 = 0.062" in SPOT                    # bigger than the old 0.055
+    logo = np.asarray(renderer._logo_img())
+    assert logo.ndim == 3 and logo.shape[2] == 3
+    assert np.array_equal(logo[0, 0], [255, 255, 255])
+    assert np.array_equal(logo[-1, -1], [255, 255, 255])
+    assert SPOT.count('interpolation="none"') == 1
+    assert "_w_ax.imshow(_logo_img()" not in SPOT
+    assert "_lh30 = 0.062" in SPOT
 
 
 def test_the_credit_cannot_land_on_the_price_axis():

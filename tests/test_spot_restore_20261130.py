@@ -44,31 +44,37 @@ def _pair(high=103.0, low=97.0, family="WEDGE_FALLING") -> dict:
     }
 
 
-def test_engine_and_adapter_are_blob_exact_to_deployed_30_nov_source():
-    paths = ("analysis/engine_spot.py", "analysis/spot_adapter.py")
-    expected_blobs = (ENGINE_BLOB, ADAPTER_BLOB)
-    for path, expected_blob in zip(paths, expected_blobs):
-        working = (ROOT / path).read_bytes()
-        deployed = subprocess.check_output(
-            ["git", "show", f"{DEPLOY_SOURCE}:{path}"], cwd=ROOT)
-        actual_blob = subprocess.check_output(
+def test_local_techclassic_contract_intentionally_supersedes_30_nov_blobs():
+    from analysis import engine_spot, spot_adapter
+
+    assert spot_adapter.SPOT_LOCAL_GEOMETRY_CONTRACT == \
+        "SPOT_LOCAL_TECHCLASSIC_V1"
+    assert engine_spot.SPOT_LOCAL_EVIDENCE_TARGET_BARS == {
+        "4h": 110, "1d": 50, "3d": 45, "1w": 30}
+    for path, retired_blob in zip(
+            ("analysis/engine_spot.py", "analysis/spot_adapter.py"),
+            (ENGINE_BLOB, ADAPTER_BLOB)):
+        current = subprocess.check_output(
             ["git", "hash-object", path], cwd=ROOT, text=True).strip()
-        assert working == deployed
-        assert actual_blob == expected_blob
+        assert current != retired_blob
 
 
-def test_known_fil_and_ena_tapes_keep_the_accepted_two_edge_engine_outputs():
-    from analysis.spot_adapter import detect_spot_principal
+def test_known_fil_and_ena_tapes_keep_complete_local_two_edge_outputs():
+    from analysis.spot_adapter import (
+        detect_spot_principal, spot_local_geometry_contract,
+    )
 
-    fil = pd.read_csv(ROOT / "experiments/ourbit_tapes/ourbit_FILUSDT_3d.csv")
-    fil_command = detect_spot_principal(fil, "3d")
-    assert fil_command["type"] == "CHANNEL_DESCENDING"
-    assert len(fil_command["lines"]) == 2
-
-    ena = pd.read_csv(ROOT / "experiments/ourbit_tapes/ourbit_ENAUSDT_1d.csv")
-    ena_command = detect_spot_principal(ena, "1d")
-    assert ena_command["type"] == "WEDGE_FALLING"
-    assert len(ena_command["lines"]) == 2
+    cases = (
+        ("ourbit_FILUSDT_3d.csv", "3d", "BROADENING_ASCENDING"),
+        ("ourbit_ENAUSDT_1d.csv", "1d", "WEDGE_FALLING"),
+    )
+    for filename, tf, expected in cases:
+        frame = pd.read_csv(ROOT / "experiments" / "ourbit_tapes" / filename)
+        command = detect_spot_principal(frame, tf)
+        assert command["type"] == expected
+        assert len(command["lines"]) == 2
+        assert command["spot_macro"] is False
+        assert spot_local_geometry_contract(command, frame, tf).allowed
 
 
 def test_public_composition_accepts_only_cluster_60_and_band_40_or_less():

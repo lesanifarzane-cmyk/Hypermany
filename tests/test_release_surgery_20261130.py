@@ -160,7 +160,7 @@ def test_spot_target_box_is_exactly_sixteen_candles_at_every_zoom(bars):
     assert (bottom, top) == (100.0, 125.0)
 
 
-def test_live_and_macro_budgets_are_two_independent_full_wallets(monkeypatch):
+def test_local_budget_is_live_only_and_retired_macro_has_no_wallet(monkeypatch):
     from analysis import spot_engine
     from database import bot_kv
 
@@ -170,26 +170,22 @@ def test_live_and_macro_budgets_are_two_independent_full_wallets(monkeypatch):
     monkeypatch.setattr(bot_kv, "set_json",
                         lambda key, value: store.__setitem__(key, value) or True)
     live_cap = spot_engine.SPOT_LIVE_CHART_DAILY_CAP
-    macro_cap = spot_engine.SPOT_MACRO_CHART_DAILY_CAP
     assert 1 <= live_cap <= 10
-    assert 1 <= macro_cap <= 10
+    assert not spot_engine.spot_chart_budget_available("MACRO")
+    assert not spot_engine.spot_chart_budget_available(
+        "MACRO", required_lifecycle=True)
+    assert spot_engine.spot_chart_budget_commit("MACRO") == 0
+    assert spot_engine.spot_chart_budget_slots_left("MACRO") == 0
 
     for _ in range(live_cap):
         assert spot_engine.spot_chart_budget_available("LIVE")
         spot_engine.spot_chart_budget_commit("LIVE")
     assert not spot_engine.spot_chart_budget_available("LIVE")
-    assert spot_engine.spot_chart_budget_available("MACRO")
     assert spot_engine.spot_chart_budget_slots_left("LIVE") == 0
-    assert spot_engine.spot_chart_budget_slots_left("MACRO") == macro_cap
-
-    for _ in range(macro_cap):
-        assert spot_engine.spot_chart_budget_available("MACRO")
-        spot_engine.spot_chart_budget_commit("MACRO")
-    assert not spot_engine.spot_chart_budget_available("MACRO")
     assert spot_engine.spot_chart_budget_slots_left() == 0
 
 
-def test_macro_scheduler_keeps_both_complete_lanes_and_separate_allowances():
+def test_scheduler_discards_retired_macro_rows_before_slot_allocation():
     from analysis import spot_engine
 
     def item(symbol, quality, macro=False):
@@ -203,16 +199,13 @@ def test_macro_scheduler_keeps_both_complete_lanes_and_separate_allowances():
     live = [item(f"LIVE{i}", 100.0 - i) for i in range(5)]
     macro = [item(f"MACRO{i}", 20.0 - i, True) for i in range(3)]
     ordered = spot_engine.prioritize_spot_macro_items(live + macro)
-    assert all(row["spot_macro"] for row in ordered[:len(macro)])
-    assert set(map(id, ordered)) == set(map(id, live + macro))
-    assert [row["symbol"] for row in ordered[len(macro):]] == \
+    assert set(map(id, ordered)) == set(map(id, live))
+    assert [row["symbol"] for row in ordered] == \
         [row["symbol"] for row in live]
 
-    # A scalar preview allowance applies once to EACH owner, not to a shared
-    # pool: one LIVE and one MACRO survive even when slots=1.
     scheduled = spot_engine.prioritize_spot_chart_items(
         [live[0], macro[0]], [], slots=1)
-    assert set(map(id, scheduled)) == {id(live[0]), id(macro[0])}
+    assert scheduled == [live[0]]
 
 
 def test_pinwall_zone_only_and_native_pattern_ownership_survive_confirmation_restore():

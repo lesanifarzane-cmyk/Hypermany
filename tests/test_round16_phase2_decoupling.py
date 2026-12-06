@@ -94,8 +94,9 @@ def test_spot_confirmed_text_carries_label_and_invalidation():
     text = _tf_channel_text(cand, "🔗 آخرین نتیجه: —")
     assert "VIVA-SPOT-MON" in text
     assert "ابطال پوزیشن" in text
-    # R99q32c: Persian digits, Persian decimal separator kept as «.»
-    assert "۸.۰٪" in text or "8.0٪" in text or "۸٫۰٪" in text
+    # Owner correction 2026-10-19: setup-channel numbers are English digits.
+    assert "8.0٪" in text
+    assert not any(ch in text for ch in "۰۱۲۳۴۵۶۷۸۹")
 
 
 def test_log_wherever_it_matters_default_on():

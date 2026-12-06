@@ -149,9 +149,14 @@ def setup_confirm_copy_enabled(subject: Any = None) -> bool:
 
 
 def setup_status_edits_enabled(subject: Any = None) -> bool:
-    """Edit confirmed-only cards when TP/stop/final events later arrive."""
-    return _scoped_switch("VIVA_EDIT_SETUP_STATUS", False, subject,
-                          legacy_value=True)
+    """Keep setup-confirmed cards linked to TP/stop/final receipts.
+
+    This is an integrity obligation, not an optional delivery destination.
+    Cost profiles and stale environment switches may disable charts/mirrors,
+    but may never leave a published setup card with dead lifecycle links.
+    """
+    del subject
+    return True
 
 
 def policy_snapshot(subject: Any = None) -> dict:

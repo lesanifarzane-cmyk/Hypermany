@@ -1959,7 +1959,7 @@ def _spot_domino_display_stage(item: dict, domino_stage: str) -> str:
     stage = str(domino_stage or "").lower()
     raw = str((item or {}).get("stage") or "").upper()
     if stage == "initial":
-        return "MACRO_INSIDE" if (item or {}).get("spot_macro") else "INITIAL"
+        return "INSIDE"
     if stage == "touch":
         return "TOUCH"
     if stage == "break_watch":
@@ -2044,6 +2044,18 @@ def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
         candidate.metadata = dict(candidate.metadata or {})
         candidate.metadata["public_code"] = candidate.signal_id
         candidate.metadata["spot_domino_stage"] = payload["_domino_stage"]
+        if claim.get("chart_required") is False:
+            mid = int(send_spot_alert(
+                payload, None, signal_id=candidate.signal_id,
+                artifact_stage=f"spot_{payload['_domino_stage']}") or 0)
+            if not mid:
+                result["reason"] = "SEND_FAILED"
+                return result
+            result.update({"ok": True, "posted": True, "mid": mid,
+                           "reason": "TEXT_PROGRESSION",
+                           "code": candidate.signal_id,
+                           "chart_reused": True})
+            return result
         bundle = (bundles or {}).get(symbol)
         frame = bundle.get(tf) if bundle is not None else None
         if frame is None or not len(frame):
@@ -2215,27 +2227,28 @@ def _spot_hit_pass(bundles: dict) -> int:
                               if "timestamp" in frame.columns else None))
                 chart, file_id = None, ""
                 if claim.get("acquired"):
-                    candidate = spot_hit_candidate(pos)
-                    candidate.signal_id = str(claim.get("code") or code)
-                    candidate.metadata = dict(candidate.metadata or {})
-                    candidate.metadata["public_code"] = candidate.signal_id
-                    candidate.metadata["spot_domino_stage"] = stage
-                    hit_frame = _spot_atomic_chart_frame(
-                        candidate, frame,
-                        price=float(hit.get("price") or price),
-                        event=str(hit.get("kind") or f"tp{index}"),
-                        source="SPOT_HIT_FRAME_SNAPSHOT",
-                    )
-                    chart, file_id = (_stage_chart(
-                        candidate, str(hit.get("kind") or f"tp{index}"),
-                        hit_frame, confirmed=True, live_snapshot=True)
-                        if hit_frame is not None else (None, ""))
-                    if not chart and not file_id:
-                        spot_chain_abort_stage(
-                            symbol, tf, lane, geometry, stage,
-                            str(claim.get("token") or ""))
-                        print(f"spot hit artifact unavailable {code}/{stage} — deferred")
-                        continue
+                    if claim.get("chart_required") is not False:
+                        candidate = spot_hit_candidate(pos)
+                        candidate.signal_id = str(claim.get("code") or code)
+                        candidate.metadata = dict(candidate.metadata or {})
+                        candidate.metadata["public_code"] = candidate.signal_id
+                        candidate.metadata["spot_domino_stage"] = stage
+                        hit_frame = _spot_atomic_chart_frame(
+                            candidate, frame,
+                            price=float(hit.get("price") or price),
+                            event=str(hit.get("kind") or f"tp{index}"),
+                            source="SPOT_HIT_FRAME_SNAPSHOT",
+                        )
+                        chart, file_id = (_stage_chart(
+                            candidate, str(hit.get("kind") or f"tp{index}"),
+                            hit_frame, confirmed=True, live_snapshot=True)
+                            if hit_frame is not None else (None, ""))
+                        if not chart and not file_id:
+                            spot_chain_abort_stage(
+                                symbol, tf, lane, geometry, stage,
+                                str(claim.get("token") or ""))
+                            print(f"spot hit artifact unavailable {code}/{stage} — deferred")
+                            continue
                 elif not claim.get("committed"):
                     print(f"spot hit claim blocked {code}/{stage}: {claim.get('reason')}")
                     continue
@@ -3095,14 +3108,20 @@ def run_spot_scan() -> Dict[str, int]:
                 stats["confirmation_claim_skip"] = \
                     stats.get("confirmation_claim_skip", 0) + 1
                 continue
-            confirm_frame = _spot_atomic_chart_frame(
-                cand, frame, event="SPOT_CONFIRM",
-                source="SPOT_CONFIRMATION_SNAPSHOT")
-            chart, file_id = (_stage_chart(
-                cand, "confirmation", confirm_frame, confirmed=True,
-                live_snapshot=True)
-                if confirm_frame is not None else (None, ""))
-            if not chart and not file_id:
+            _confirm_reuses_chart = bool(
+                _confirm_claim.get("chart_required") is False
+                and int(_confirm_claim.get("reuse_photo_mid") or 0) > 0)
+            if _confirm_reuses_chart:
+                chart, file_id = None, ""
+            else:
+                confirm_frame = _spot_atomic_chart_frame(
+                    cand, frame, event="SPOT_CONFIRM",
+                    source="SPOT_CONFIRMATION_SNAPSHOT")
+                chart, file_id = (_stage_chart(
+                    cand, "confirmation", confirm_frame, confirmed=True,
+                    live_snapshot=True)
+                    if confirm_frame is not None else (None, ""))
+            if not chart and not file_id and not _confirm_reuses_chart:
                 _abort_confirm_claim(
                     cand.symbol, cand.trigger_timeframe, _cand_lane,
                     _confirm_geometry, "confirm",
@@ -3110,7 +3129,7 @@ def run_spot_scan() -> Dict[str, int]:
                 _spot_failed_symbols.add(str(cand.symbol).upper())
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
-            if chart or file_id:
+            if chart or file_id or _confirm_reuses_chart:
                 # r57 (Viva: «آپدیتهای شکست و تایید به اولین هشدار ریپلای
                 # بشه، بعدی با قبلی و همینجوری»): the spot confirm QUOTES its
                 # own first ladder warning; the returned mid becomes the
@@ -3128,12 +3147,13 @@ def run_spot_scan() -> Dict[str, int]:
                     reply_to=int(_alert_kv.get("mid") or 0),
                     chain_claim=_confirm_claim)
                 if _pub_mid:
-                    try:
-                        from analysis.spot_engine import spot_chart_budget_commit
-                        spot_chart_budget_commit(
-                            _cand_lane, required_lifecycle=True)
-                    except Exception:
-                        pass
+                    if not _confirm_reuses_chart:
+                        try:
+                            from analysis.spot_engine import spot_chart_budget_commit
+                            spot_chart_budget_commit(
+                                _cand_lane, required_lifecycle=True)
+                        except Exception:
+                            pass
                     _spot_symbol_position_commit(
                         cand.symbol, cand.trigger_timeframe, _cand_lane)
                     _spot_geometry_owner_commit(

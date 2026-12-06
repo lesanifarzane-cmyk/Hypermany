@@ -82,8 +82,10 @@ def test_break_down_needs_directional_body():
     assert s is None or s["stage"] != "BREAK_DOWN"
 
 
-def test_quiet_candle_is_silent():
-    assert _stage({"close": 80.0}) is None
+def test_quiet_candle_reports_truthful_local_inside_state():
+    state = _stage({"close": 80.0})
+    assert state["stage"] == "INSIDE"
+    assert state["side"] == "HIGH"
 
 
 # ── structural high → the CryptoCove box target (+1%) ───────────────────────

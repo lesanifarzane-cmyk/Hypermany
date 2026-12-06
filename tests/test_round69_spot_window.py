@@ -18,7 +18,7 @@ def _df(n):
                          "low": 99.0, "close": 100.5, "volume": 10.0})
 
 
-def _cand(spot=True):
+def _cand(spot=True, frame=None):
     c = SignalCandidate(
         signal_id="W69", symbol="QQQUSDT", style="SWING",
         setup_code="SPOTBREAK", setup_name="SPOTBREAK", strategy_fa="SPOT",
@@ -29,11 +29,32 @@ def _cand(spot=True):
         metadata={}, created_at="2026-10-11T00:00:00",
         expires_at="2027-10-11T00:00:00")
     if spot:
-        c.metadata = {"market": "SPOT", "is_spot": True, "chart_view_tf": "4h",
-                      "render_patterns": [{"type": "STATIC_HORIZONTAL",
-                                           "spot_geometry_contract":
-                                               "SINGLE_3_TOUCH_WICK_V1",
-                                           "lines": []}]}
+        frame = frame if frame is not None else _df(180)
+        n = len(frame)
+        touches = [n - 100, n - 50, n - 10]
+        level = float(frame["high"].iloc[touches[0]])
+        line = {
+            "side": "HIGH", "log_fit": False, "slope": 0.0,
+            "intercept": level, "x0": touches[0], "x1": touches[-1],
+            "touch_indices": touches, "touch_count": 3,
+            "points": [
+                {"index": touches[0], "price": level},
+                {"index": touches[-1], "price": level},
+            ],
+            "exact_anchor_pair": True,
+        }
+        c.metadata = {
+            "market": "SPOT", "is_spot": True, "chart_view_tf": "4h",
+            "spot_lane": "LIVE", "spot_macro": False,
+            "spot_alert_stage": "TOUCH", "spot_alert_side": "HIGH",
+            "pattern_type": "STATIC_HORIZONTAL",
+            "render_patterns": [{
+                "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
+                "shape": "single", "pattern_tf": "4h",
+                "spot_geometry_contract": "SINGLE_3_TOUCH_WICK_V1",
+                "lines": [line],
+            }],
+        }
     return c
 
 
@@ -57,7 +78,9 @@ def test_spot_chart_trims_to_scan_window_before_live_row(monkeypatch):
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
     full = _df(460)
-    out = M.generate_chart(full, _cand(spot=True), confirmed=False)
+    render_frame = full.tail(_spot_count("4h")).reset_index(drop=True)
+    out = M.generate_chart(full, _cand(spot=True, frame=render_frame),
+                           confirmed=False)
     assert out is not None
     assert seen["n"] == _spot_count("4h") == 420
     assert seen["last_ts"] == pd.Timestamp(full["timestamp"].iloc[-1])
@@ -77,14 +100,15 @@ def test_spot_chart_keeps_short_frames_untouched(monkeypatch):
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    out = M.generate_chart(_df(120), _cand(spot=True), confirmed=False)
+    frame = _df(120)
+    out = M.generate_chart(frame, _cand(spot=True, frame=frame), confirmed=False)
     assert out is not None
     assert seen["n"] == 120
 
 
 
-def test_detector_owned_body_rail_reaches_the_restored_public_spot_renderer(monkeypatch):
-    """A current detector-owned body rail survives the restored render bridge."""
+def test_detector_owned_complete_rail_reaches_public_spot_renderer(monkeypatch):
+    """A current complete detector-owned rail survives the render bridge."""
     import bot.messages_v7 as M
     seen = {}
 
@@ -98,22 +122,11 @@ def test_detector_owned_body_rail_reaches_the_restored_public_spot_renderer(monk
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    candidate = _cand(spot=True)
-    candidate.metadata.update({
-        "pattern_type": "STATIC_HORIZONTAL",
-        "spot_alert_stage": "TOUCH",
-        "spot_alert_side": "HIGH",
-        "render_patterns": [{
-            "type": "STATIC_HORIZONTAL",
-            "spot_geometry_contract": "SINGLE_3_TOUCH_BODY_V1",
-            "lines": [{"side": "HIGH", "log_fit": False, "slope": 0.0,
-                       "intercept": 100.0, "x0": 5, "x1": 170,
-                       "points": []}],
-        }],
-    })
+    frame = _df(180)
+    candidate = _cand(spot=True, frame=frame)
 
-    assert M.generate_chart(_df(180), candidate, confirmed=False) == b"PNG" * 400
-    assert seen["analysis"]["upper"].price_at(179) == 100.0
+    assert M.generate_chart(frame, candidate, confirmed=False) == b"PNG" * 400
+    assert seen["analysis"]["upper"].price_at(179) == 101.0
 
 
 def test_futures_chart_frame_untouched(monkeypatch):
@@ -160,32 +173,24 @@ def test_spot_alert_geometry_never_calls_the_second_engine(monkeypatch):
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    c = _cand(spot=True)
-    c.metadata = {**c.metadata, "pattern_type": "DOUBLE_BOTTOM",
-                  "spot_alert_stage": "TOUCH", "spot_alert_side": "HIGH",
-                  "render_patterns": [{"type": "DOUBLE_BOTTOM", "lines": [
-                      {"side": "HIGH", "log_fit": False, "slope": 0.0,
-                       "intercept": 100.0, "x0": 5, "x1": 100,
-                       "points": [{"ts": "2026-06-01 00:00:00", "price": 100.0},
-                                  {"ts": "2026-06-20 00:00:00", "price": 100.0}]}]}]}
-    assert M.generate_chart(_df(300), c, confirmed=False) is not None
-    assert seen["title"] == "Double Bottom"
-    assert seen["a"]["level"] == 100.0
+    frame = _df(300)
+    c = _cand(spot=True, frame=frame)
+    assert M.generate_chart(frame, c, confirmed=False) is not None
+    assert seen["title"] == "Static Horizontal"
+    assert seen["a"]["level"] == 101.0
 
 
 
-def test_spot_without_alert_geometry_uses_preparallel_engine_fallback(monkeypatch):
+def test_spot_without_alert_geometry_fails_closed_without_redetection(monkeypatch):
     import bot.messages_v7 as M
     seen = {}
 
-    def fake_analyze(df, tf):
-        seen["engine"] = (len(df), tf)
-        return {"tf": tf, "x0": 0, "direction": "UP",
-                "upper": None, "lower": None, "breakout": {},
-                "level": 100.0, "target": None, "name_slug": ""}
+    def fake_analyze(*args, **kwargs):
+        seen["engine"] = True
+        raise AssertionError("renderer must not redetect missing geometry")
 
-    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
-        seen["analysis"] = a
+    def fake_render(*args, **kwargs):
+        seen["render"] = True
         return b"PNG" * 400
 
     monkeypatch.setattr("analysis.engine_spot.analyze", fake_analyze)
@@ -193,9 +198,9 @@ def test_spot_without_alert_geometry_uses_preparallel_engine_fallback(monkeypatc
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    candidate = _cand(spot=True)
+    frame = _df(180)
+    candidate = _cand(spot=True, frame=frame)
     candidate.metadata["render_patterns"] = []
 
-    assert M.generate_chart(_df(180), candidate, confirmed=False) == b"PNG" * 400
-    assert seen["engine"] == (180, "4h")
-    assert seen["analysis"]["tf"] == "4h"
+    assert M.generate_chart(frame, candidate, confirmed=False) == b""
+    assert seen == {}

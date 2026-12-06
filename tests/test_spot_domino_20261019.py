@@ -35,12 +35,12 @@ def _item(stage="INITIAL"):
         "distance_pct": 1.0,
         "vol_ratio": 1.0,
         "spot_pattern_id": "geometry-domino",
-        "spot_lane": "MACRO",
-        "spot_macro": True,
+        "spot_lane": "LIVE",
+        "spot_macro": False,
         "pattern_commands": [{
             "type": "WEDGE_FALLING",
             "shape": "converging",
-            "spot_macro": True,
+            "spot_macro": False,
             "lines": [
                 {"side": "HIGH", "x0": 0, "x1": 20, "slope": -0.1,
                  "intercept": 103, "touch_indices": [0, 10, 20]},
@@ -69,20 +69,22 @@ def test_atomic_domino_has_exact_stage_parents_and_ascii_id(isolated_kv):
     }
     for index, stage in enumerate(SPOT_JOURNEY_SLOTS, start=1):
         claim = spot_chain_claim_stage(
-            "BTCUSDT", "1d", "MACRO", "geometry-domino", stage,
+            "BTCUSDT", "1d", "LIVE", "geometry-domino", stage,
             public_code="VIVA-SPOT-Y۱۲۳۴۵۶")
         assert claim["acquired"] is True
         assert claim["code"] == "VIVA-SPOT-Y123456"
         assert claim["reply_to"] == expected_parent[stage]
+        assert claim["chart_required"] is (index == 1)
         stored = spot_chain_commit_stage(
-            "BTCUSDT", "1d", "MACRO", "geometry-domino", stage,
+            "BTCUSDT", "1d", "LIVE", "geometry-domino", stage,
             claim["code"], token=claim["token"],
-            photo_mid=2000 + index, text_mid=1000 + index)
+            photo_mid=2001, text_mid=1000 + index)
         assert stored[stage] == 1000 + index
 
-    final = spot_chain_snapshot("BTCUSDT", "1d", "MACRO")
+    final = spot_chain_snapshot("BTCUSDT", "1d", "LIVE")
     assert final["stage_sequence"] == list(SPOT_JOURNEY_SLOTS)
-    assert final["charts"] == 8
+    assert final["charts"] == 1
+    assert final["visual"]["photo"] == 2001
     assert final["code"] == "VIVA-SPOT-Y123456"
 
 
@@ -93,28 +95,29 @@ def test_later_stage_can_publish_directly_and_weaker_stage_cannot_walk_back(
     )
 
     initial = spot_chain_claim_stage(
-        "SOLUSDT", "1d", "MACRO", "geometry-strict", "initial",
+        "SOLUSDT", "1d", "LIVE", "geometry-strict", "initial",
         public_code="VIVA-SPOT-Y654321")
     assert initial["acquired"]
     spot_chain_commit_stage(
-        "SOLUSDT", "1d", "MACRO", "geometry-strict", "initial",
+        "SOLUSDT", "1d", "LIVE", "geometry-strict", "initial",
         initial["code"], token=initial["token"],
         photo_mid=3001, text_mid=3002)
 
     # Owner correction: if the current observation is already break-watch,
     # TOUCH is obsolete and must not be backfilled first.
     watch = spot_chain_claim_stage(
-        "SOLUSDT", "1d", "MACRO", "geometry-strict", "break_watch",
+        "SOLUSDT", "1d", "LIVE", "geometry-strict", "break_watch",
         public_code=initial["code"])
     assert watch["acquired"] is True
     assert watch["reply_to"] == 3002
+    assert watch["chart_required"] is False
     spot_chain_commit_stage(
-        "SOLUSDT", "1d", "MACRO", "geometry-strict", "break_watch",
+        "SOLUSDT", "1d", "LIVE", "geometry-strict", "break_watch",
         watch["code"], token=watch["token"],
-        photo_mid=3003, text_mid=3004)
+        photo_mid=3001, text_mid=3004)
 
     touch = spot_chain_claim_stage(
-        "SOLUSDT", "1d", "MACRO", "geometry-strict", "touch",
+        "SOLUSDT", "1d", "LIVE", "geometry-strict", "touch",
         public_code=initial["code"])
     assert touch["acquired"] is False
     assert touch["reason"] == "SUPERSEDED_BY_STRONGER_STAGE"
@@ -142,7 +145,7 @@ def test_confirmation_never_backfills_obsolete_warning_stages(monkeypatch):
             "spot_pattern_id": "geometry-prefix",
             "pattern_type": "WEDGE_FALLING",
             "render_patterns": [{"type": "WEDGE_FALLING"}],
-            "spot_macro": True, "spot_lane": "MACRO",
+            "spot_macro": False, "spot_lane": "LIVE",
         },
     )
     assert main._spot_ensure_confirmation_predecessor(
@@ -234,7 +237,7 @@ def test_only_one_worker_can_claim_the_same_stage(isolated_kv):
 
     def claim_once(_):
         return spot_chain_claim_stage(
-            "ETHUSDT", "3d", "MACRO", "geometry-race", "initial")
+            "ETHUSDT", "3d", "LIVE", "geometry-race", "initial")
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         claims = list(pool.map(claim_once, range(12)))
@@ -268,36 +271,48 @@ def test_spot_sender_commits_initial_then_touch_to_same_chain(
     import bot.messages_v7 as messages
     from analysis.spot_engine import spot_chain_claim_stage, spot_chain_snapshot
 
-    calls = []
-    mids = iter([(701, 702), (703, 704)])
+    chart_calls = []
+    text_calls = []
 
     def package(*args, **kwargs):
-        calls.append(kwargs)
-        return next(mids)
+        chart_calls.append(kwargs)
+        return 701, 702
+
+    def text_only(owner, stage, role, text, chat, **kwargs):
+        text_calls.append({"owner": owner, "stage": stage, "role": role,
+                           "chat": chat, **kwargs})
+        return 704
 
     monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
     monkeypatch.setattr(messages, "_publication_score_gate", lambda *a, **k: True)
     monkeypatch.setattr(messages, "_post_stage_chart_then_text", package)
+    monkeypatch.setattr(messages, "_post_stage_text_only", text_only)
 
     initial = _item("INITIAL")
     c1 = spot_chain_claim_stage(
-        "BTCUSDT", "1d", "MACRO", "geometry-domino", "initial",
+        "BTCUSDT", "1d", "LIVE", "geometry-domino", "initial",
         public_code="VIVA-SPOT-Y123456")
     initial.update({"_domino_stage": "initial", "_domino_claim": c1})
     assert messages.send_spot_alert(initial, b"png") == 702
 
     touch = _item("TOUCH")
     c2 = spot_chain_claim_stage(
-        "BTCUSDT", "1d", "MACRO", "geometry-domino", "touch",
+        "BTCUSDT", "1d", "LIVE", "geometry-domino", "touch",
         public_code="VIVA-SPOT-Y123456")
+    assert c2["chart_required"] is False and c2["reuse_photo_mid"] == 701
     touch.update({"_domino_stage": "touch", "_domino_claim": c2})
-    assert messages.send_spot_alert(touch, b"png") == 704
+    assert messages.send_spot_alert(touch, None) == 704
 
-    assert calls[0]["reply_to"] is None
-    assert calls[1]["reply_to"] == 702
-    assert all(call["spot_domino"] is True for call in calls)
-    book = spot_chain_snapshot("BTCUSDT", "1d", "MACRO")
+    assert len(chart_calls) == 1
+    assert chart_calls[0]["reply_to"] is None
+    assert chart_calls[0]["spot_domino"] is True
+    assert text_calls[0]["reply_to"] == 702
+    assert text_calls[0]["stage"] == "spot_touch"
+    assert text_calls[0]["role"] == "spot"
+    book = spot_chain_snapshot("BTCUSDT", "1d", "LIVE")
     assert book["initial"] == 702 and book["touch"] == 704
+    assert book["charts"] == 1
+    assert book["nodes"]["touch"]["photo"] == 701
 
 
 def test_required_lifecycle_bypasses_optional_chart_cap(isolated_kv):
@@ -305,32 +320,33 @@ def test_required_lifecycle_bypasses_optional_chart_cap(isolated_kv):
 
     day = spot_engine._spot_budget_day()
     isolated_kv.set_json("spot_quality_chart_budget", {
-        day: {"total": (spot_engine.SPOT_LIVE_CHART_DAILY_CAP
-                        + spot_engine.SPOT_MACRO_CHART_DAILY_CAP),
+        day: {"total": spot_engine.SPOT_LIVE_CHART_DAILY_CAP,
               "live": spot_engine.SPOT_LIVE_CHART_DAILY_CAP,
-              "macro": spot_engine.SPOT_MACRO_CHART_DAILY_CAP},
+              "macro": 0},
     })
     assert not spot_engine.spot_chart_budget_available("MACRO")
+    assert not spot_engine.spot_chart_budget_available(
+        "MACRO", required_lifecycle=True)
     assert not spot_engine.spot_chart_budget_available("LIVE")
     assert spot_engine.spot_chart_budget_available(
-        "MACRO", required_lifecycle=True)
+        "LIVE", required_lifecycle=True)
     assert spot_engine.spot_chart_budget_commit(
-        "MACRO", required_lifecycle=True) == 1
+        "LIVE", required_lifecycle=True) == 1
     receipt = isolated_kv.get_json("spot_required_chart_receipts", {})
-    assert receipt[day]["macro"] == 1
+    assert receipt[day]["live"] == 1
 
 
-def test_all_macro_timeframes_survive_selection():
+def test_all_retired_macro_timeframes_are_dropped_before_selection():
     from analysis.spot_engine import select_best_spot_timeframe
 
     rows = []
     for tf in ("1d", "3d", "1w"):
         row = _item("MACRO_INSIDE")
-        row["tf"] = tf
-        row["spot_pattern_id"] = f"geo-{tf}"
+        row.update({"tf": tf, "spot_pattern_id": f"geo-{tf}",
+                    "spot_macro": True, "spot_lane": "MACRO"})
+        row["pattern_commands"][0]["spot_macro"] = True
         rows.append(row)
-    selected = select_best_spot_timeframe(rows)
-    assert {row["tf"] for row in selected} == {"1d", "3d", "1w"}
+    assert select_best_spot_timeframe(rows) == []
 
 
 def test_spot_confirmation_card_keeps_identifier_digits_ascii():

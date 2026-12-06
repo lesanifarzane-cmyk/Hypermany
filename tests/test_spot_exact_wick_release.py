@@ -111,7 +111,7 @@ def test_deep_windows_and_fetch_budget_reach_frozen_macro_contract():
     assert spot_fetch_limits() == {"4h": 420, "1d": 800, "3d": 420, "1w": 420}
 
 
-def test_local_live_rank_prefers_reference_span_but_macro_rewards_breadth():
+def test_every_timeframe_prefers_its_local_reference_span_not_macro_breadth():
     common = dict(upper_distance_atr=1.8, live_width_atr=3.0,
                   live_supported=True, evidence_quality=420.0)
     daily_reference = engine._spot_live_selection_rank(
@@ -120,11 +120,11 @@ def test_local_live_rank_prefers_reference_span_but_macro_rewards_breadth():
         "1d", evidence_union=68, **common)
     assert daily_reference > daily_stale
 
-    macro_short = engine._spot_live_selection_rank(
+    three_day_reference = engine._spot_live_selection_rank(
         "3d", evidence_union=46, **common)
-    macro_broad = engine._spot_live_selection_rank(
+    three_day_broad = engine._spot_live_selection_rank(
         "3d", evidence_union=68, **common)
-    assert macro_broad > macro_short
+    assert three_day_reference > three_day_broad
 
 
 def test_renderer_keeps_anchors_with_125_bar_floor_and_no_maximum_cap():

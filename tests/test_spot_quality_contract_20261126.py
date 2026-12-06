@@ -139,23 +139,30 @@ def test_weekly_path_accepts_roughly_two_years_without_weakening_other_tfs():
 
 
 @pytest.mark.parametrize(
-    ("relative_path", "tf"),
+    ("relative_path", "tf", "expected_local"),
     [
-        ("ourbit_APTUSDT_1w.csv", "1w"),
-        ("ourbit_SANDUSDT_3d.csv", "3d"),
-        ("ourbit_APTUSDT_1d.csv", "1d"),
+        ("ourbit_APTUSDT_1w.csv", "1w", False),
+        ("ourbit_SANDUSDT_3d.csv", "3d", False),
+        ("ourbit_APTUSDT_1d.csv", "1d", True),
     ],
 )
-def test_real_weekly_three_day_and_daily_tapes_reach_public_geometry(
-        relative_path, tf):
+def test_real_tapes_publish_only_when_current_local_geometry_survives(
+        relative_path, tf, expected_local):
     root = Path(__file__).parents[1]
     frame = pd.read_csv(root / "experiments" / "ourbit_tapes" / relative_path)
     command = spot_adapter.detect_spot_principal(frame, tf)
-    assert command is not None, f"{tf} path was silently closed"
+    if not expected_local:
+        assert command is None
+        return
+    assert command is not None
     assert command["pattern_tf"] == tf
     assert len(command["lines"]) in (1, 2)
     verdict = spot_adapter.validate_spot_public_geometry(command, frame)
     assert verdict.allowed, verdict.reason
+    local = spot_adapter.spot_local_geometry_contract(command, frame, tf)
+    assert local.allowed, local.reason
+    assert command["spot_macro"] is False
+    assert command["spot_lane"] == "LIVE"
 
 
 def test_exact_eleven_pattern_vocabulary_and_three_plus_two_is_accepted():
