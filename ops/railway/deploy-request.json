@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "0390f2802978b1d5a64614085c723b5669dbf273",
-  "nonce": 21,
-  "note": "Owner-approved surgical Spot rollback: restore the active public Spot chart route and renderer to the last successful pre-parallel release behavior at 117178a while preserving the current detector, lifecycle, runtime, futures, and all non-Spot changes. Enforce target boxes strictly after LIVE, cap every Spot rail at LIVE+5, and keep bearish log-axis boxes positive. Deploy only after exact-SHA CI proof and verify the exact public boot SHA."
+  "base_sha": "cb8c8fcc5edd353ed4f429ac7e477502836cec1b",
+  "nonce": 22,
+  "note": "Owner-approved runtime-cost/no-loss release: retire Stage B, make COST_SAVER WATCH text-only, enforce PIN/Spot geometry ownership, gate Discovery/Spot work before heavy bundle construction while forcing open chains to scan, clamp RAM guards to the live cgroup, and verify production health plus before/after telemetry after exact-SHA CI proof."
 }
