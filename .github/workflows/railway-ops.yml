@@ -10,8 +10,8 @@ on:
     paths: ["ops/railway/request.json"]
   workflow_dispatch:
     inputs:
-      action: {description: "access | usage | backup | runtime-audit | set-deep-cadence-15 (deploy is separate)", default: access}
-      confirmation: {description: "Exact guard for cadence: SET-DEEP-CADENCE-15", default: ""}
+      action: {description: "access | usage | backup | migration-backup | runtime-audit | set-deep-cadence-15 (deploy is separate)", default: access}
+      confirmation: {description: "Exact guard for protected operations", default: ""}
 permissions:
   contents: read
 concurrency: {group: railway-ops, cancel-in-progress: false}
@@ -31,6 +31,10 @@ jobs:
       RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
       RAILWAY_PROJECT_NAME: ${{ vars.RAILWAY_PROJECT_NAME }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      SETUP4_MIGRATION_PASSPHRASE: ${{ secrets.SETUP4_MIGRATION_PASSPHRASE }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+      RAILWAY_ENVIRONMENT_NAME: production
+      RAILWAY_SERVICE_NAME: Setup 4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,8 +50,17 @@ jobs:
             S=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('service',''))")
             C=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('confirmation',''))")
           fi
-          case "$A" in access|usage|backup|runtime-audit|set-deep-cadence-15) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
+          case "$A" in access|usage|backup|migration-backup|runtime-audit|set-deep-cadence-15) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
           echo "RAILWAY_CADENCE_CONFIRM=" >> "$GITHUB_ENV"
+          if [ "$A" = "migration-backup" ]; then
+            [ "$C" = "BACKUP-CURRENT-SETUP4-FOR-MIGRATION" ] || {
+              echo "::error::migration-backup requires its exact confirmation"; exit 2;
+            }
+            [ -n "$SETUP4_MIGRATION_PASSPHRASE" ] || {
+              echo "::error::SETUP4_MIGRATION_PASSPHRASE secret is missing"; exit 2;
+            }
+            echo "::add-mask::$SETUP4_MIGRATION_PASSPHRASE"
+          fi
           if [ "$A" = "set-deep-cadence-15" ]; then
             [ "$GITHUB_REF_NAME" = "release" ] || {
               echo "::error::set-deep-cadence-15 is release-branch only"; exit 2;
@@ -60,7 +73,7 @@ jobs:
           echo "action=$A" >> "$GITHUB_OUTPUT"; echo "service=$S" >> "$GITHUB_OUTPUT"
           [ -n "$RAILWAY_TOKEN$RAILWAY_API_TOKEN" ] || { echo "::error::RAILWAY_TOKEN secret is missing"; exit 1; }
       - name: install railway cli
-        if: steps.req.outputs.action != 'set-deep-cadence-15'
+        if: steps.req.outputs.action != 'set-deep-cadence-15' && steps.req.outputs.action != 'migration-backup'
         run: npm i -g @railway/cli >/dev/null && railway --version
       - name: run
         id: operation
@@ -84,6 +97,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: viva-railway-backup-encrypted
+          path: backup-out/
+          retention-days: 7
+          if-no-files-found: error
+      - name: upload identity-locked migration backup
+        if: steps.req.outputs.action == 'migration-backup'
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup4-current-secure-migration-backup
           path: backup-out/
           retention-days: 7
           if-no-files-found: error
