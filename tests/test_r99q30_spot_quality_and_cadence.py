@@ -42,13 +42,20 @@ def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
     assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
-def test_the_mark_is_resampled_and_the_brand_sits_beside_it():
+def test_the_mark_is_clean_rgb_and_the_brand_sits_beside_one_header_copy():
+    import numpy as np
+    from tools import render_spot_cryptocove as renderer
+
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
-    # Header credit + chart watermark. The old third occurrence was a duplicate
-    # bottom-right logo, now deliberately removed by the one-logo contract.
-    assert SPOT.count("interpolation=\"lanczos\"") == 2
-    assert "_logo_img()" in SPOT                       # the 4× asset loader
-    assert "_lh30 = 0.062" in SPOT                    # bigger than the old 0.055
+    logo = np.asarray(renderer._logo_img())
+    assert logo.ndim == 3 and logo.shape[2] == 3
+    assert np.array_equal(logo[0, 0], [255, 255, 255])
+    assert np.array_equal(logo[-1, -1], [255, 255, 255])
+    assert SPOT.count('interpolation="none"') == 1
+    assert "_w_ax.imshow(" not in SPOT
+    assert "opaque_header_logo_rgb" in SPOT
+    assert "_lh30 = (float(HEADER_LOGO_HEIGHT_PX)" in SPOT
+    assert 'interpolation="lanczos"' not in SPOT
 
 
 def test_the_credit_cannot_land_on_the_price_axis():
@@ -153,7 +160,8 @@ def test_the_old_ten_slot_helper_is_not_a_futures_publication_boundary():
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────
 def test_the_credit_stays_inside_the_frame():
     """His 10-20: «گوشه سمت راست بالا اسم و برند و لوگو من از کادر خارج شده»."""
-    assert "_right30 = 0.982" in SPOT
+    assert "_shift_x30 = (2.0 / 2.54) / float(fig.get_figwidth())" in SPOT
+    assert "_right30 = SPOT_PANEL_RIGHT - _shift_x30" in SPOT
     assert "_lx30 = _right30 - _lw30" in SPOT
     assert "0.990 - _lw30" not in SPOT          # the clipped placement is gone
 

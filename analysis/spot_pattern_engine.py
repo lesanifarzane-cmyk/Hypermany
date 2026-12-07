@@ -1136,7 +1136,9 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
 
     # 1. Identify active pattern from candidate
     primary_pat = rp_list[0] if rp_list else None
-    pat_name_fa = str(primary_pat.get('name_fa') or '') if primary_pat else ''
+    if not isinstance(primary_pat, dict):
+        return b''
+    pat_name_fa = str(primary_pat.get('name_fa') or '')
     pat_type_str = primary_pat.get('type') or raw_pat_type or 'SPOTBREAK'
     pat_title = _map_pattern_title(pat_type_str, pat_name_fa)
 

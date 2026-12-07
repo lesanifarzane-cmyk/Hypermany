@@ -362,6 +362,80 @@ def publication_allowed(subject: Any, *, stage: str = "",
     return publication_decision(subject, stage=stage, now=now).allowed
 
 
+# Reuse the already-calibrated closest approach band (formerly the public READY
+# threshold); this is not a new guessed timing knob.  The lifecycle stage is
+# retired, while its 0.3% / 0.15 ATR proximity becomes the confirmation release
+# boundary after closed-candle technical evidence has completed.
+CONFIRM_PRE_ENTRY_MAX_PCT = 0.003
+CONFIRM_PRE_ENTRY_MAX_ATR = 0.15
+
+
+@dataclass(frozen=True)
+class ConfirmationTimingDecision:
+    allowed: bool
+    reason: str
+    direction: str
+    entry: float | None
+    live: float | None
+    gap: float | None
+    gap_pct: float | None
+    gap_atr: float | None
+
+
+def confirmation_timing_decision(subject: Any, live_price: Any) \
+        -> ConfirmationTimingDecision:
+    """Release a chart confirmation only just before Entry, never beyond it.
+
+    Closed-candle confirmation remains a prerequisite owned by the quality
+    engine.  This function judges publication timing only: LONG must still be
+    at/below Entry; SHORT must still be at/above Entry.  A directionally valid
+    price must also be inside the established 0.3% or 0.15-ATR near band.
+    """
+    direction = str(_field(subject, "direction", "") or "").upper()
+    md = _metadata(subject)
+    snapshot = (md.get("confirmed_snapshot")
+                if isinstance(md.get("confirmed_snapshot"), dict) else {})
+    entry = _finite_float(snapshot.get("entry")
+                          or _field(subject, "planned_entry", None))
+    live = _finite_float(live_price)
+    if direction not in {"LONG", "SHORT"}:
+        return ConfirmationTimingDecision(
+            False, "DIRECTION_INVALID", direction, entry, live,
+            None, None, None)
+    if entry is None or entry <= 0:
+        return ConfirmationTimingDecision(
+            False, "ENTRY_MISSING", direction, entry, live,
+            None, None, None)
+    if live is None or live <= 0:
+        return ConfirmationTimingDecision(
+            False, "LIVE_PRICE_MISSING", direction, entry, live,
+            None, None, None)
+
+    epsilon = max(1e-12, abs(entry) * 1e-10)
+    crossed = ((direction == "LONG" and live > entry + epsilon)
+               or (direction == "SHORT" and live < entry - epsilon))
+    if crossed:
+        return ConfirmationTimingDecision(
+            False, "ENTRY_ALREADY_CROSSED", direction, entry, live,
+            0.0, 0.0, 0.0)
+
+    gap = max(0.0, entry - live if direction == "LONG" else live - entry)
+    gap_pct = gap / max(abs(live), 1e-12)
+    atr = _finite_float(md.get("atr"))
+    if atr is None or atr <= 0:
+        low = _finite_float(_field(subject, "entry_zone_bottom", None))
+        high = _finite_float(_field(subject, "entry_zone_top", None))
+        atr = ((high - low) if low is not None and high is not None and high > low
+               else entry * 0.002)
+    gap_atr = gap / atr if atr and atr > 0 else math.inf
+    near = (gap_pct <= CONFIRM_PRE_ENTRY_MAX_PCT
+            or gap_atr <= CONFIRM_PRE_ENTRY_MAX_ATR)
+    return ConfirmationTimingDecision(
+        bool(near), "" if near else "PRE_ENTRY_NOT_NEAR",
+        direction, float(entry), float(live), float(gap), float(gap_pct),
+        float(gap_atr))
+
+
 @dataclass(frozen=True)
 class RewardPublicationDecision:
     allowed: bool
@@ -493,62 +567,66 @@ def _geometry_contract_declared(metadata: dict, setup_code: str) -> bool:
                     or "albrox_actionable_geometry" in md
                     or md.get("albrox_origin") or md.get("albrox_lane"))
     if code in {"PINVAL", "PINWALL", "PINWALLQ"}:
+        # Every live detector path stamps the V2 contract before admission.
+        # Pre-contract rows with no structural payload keep their historical
+        # lifecycle semantics (terminal receipts/results may still close), but
+        # any row carrying geometry is audited so a foreign ALBROX/TLBREAK
+        # payload cannot exploit the absence of the new marker.
         return bool(has_geometry_payload
-                    or md.get("pinval_render_contract")
+                    or md.get("pinval_render_contract") == "SETUP_OWNED_NATIVE_V2"
                     or md.get("pin_render_contract_locked")
-                    or md.get("pin_routed_from")
                     or md.get("geometry_publication_blocked"))
     return False
 
 
-def _drawable_owned_pin_zone(metadata: dict) -> bool:
-    """Validate PINVAL's detector-owned zone as first-class geometry.
-
-    PINVAL is intentionally zone-first: an FVG/flip/order-block/pivot reaction
-    can mint the setup without a structural trendline.  That zone is safe to
-    publish only when the detector locked it, retained an immutable anchor and
-    copied the same zone into the renderer with explicit ownership stamps.  A
-    generic bottom/top dict is not enough and remains blocked.
-    """
-    md = metadata if isinstance(metadata, dict) else {}
-    zone = md.get("pin_authorizing_zone")
-    if not isinstance(zone, dict):
-        return False
-    if not (md.get("pin_setup_owned_zones") and md.get("pin_zone_locked")):
-        return False
+def _line_touch_count(line: Any) -> int:
+    """Count detector evidence without asking a renderer to rediscover it."""
+    if not isinstance(line, dict):
+        return 0
+    counts = []
     try:
-        bottom, top = float(zone.get("bottom")), float(zone.get("top"))
+        counts.append(int(line.get("touch_count") or 0))
     except (TypeError, ValueError):
-        return False
-    if not (math.isfinite(bottom) and math.isfinite(top)
-            and top > bottom > 0):
-        return False
-    bias = str(zone.get("bias") or md.get("pin_zone_bias") or "").upper()
-    if bias not in {"SUPPLY", "DEMAND"}:
-        return False
-    if not str(zone.get("kind") or "").strip() \
-            or not str(zone.get("source") or md.get("pin_zone_source") or "").strip():
-        return False
-    if zone.get("x0") is None and not (zone.get("ts0") or zone.get("ts")):
-        return False
+        pass
+    for key in ("touch_evidence", "touch_indices"):
+        value = line.get(key)
+        if isinstance(value, (list, tuple, set)):
+            counts.append(len(value))
+    # Older authoritative serializers stored every contact in ``points``;
+    # modern ones store only the immutable defining pair there.  Taking the
+    # maximum supports the former but never promotes a modern two-anchor line.
+    points = line.get("points")
+    if isinstance(points, (list, tuple)):
+        counts.append(len(points))
+    return max(counts or [0])
 
-    def same_owned_zone(rendered: Any) -> bool:
-        if not isinstance(rendered, dict):
-            return False
-        if not (rendered.get("setup_owned") and rendered.get("pin_authorizing")):
-            return False
-        try:
-            return (math.isclose(float(rendered.get("bottom")), bottom,
-                                 rel_tol=1e-10, abs_tol=1e-12)
-                    and math.isclose(float(rendered.get("top")), top,
-                                     rel_tol=1e-10, abs_tol=1e-12)
-                    and str(rendered.get("bias") or "").upper() == bias
-                    and str(rendered.get("source") or "")
-                    == str(zone.get("source") or md.get("pin_zone_source") or ""))
-        except (TypeError, ValueError):
-            return False
 
-    return any(same_owned_zone(item) for item in (md.get("render_zones") or []))
+def _owned_pattern_structure_ok(pattern: Any, *,
+                                require_four_touches: bool = False) -> bool:
+    """Validate native geometry without conflating setup doctrines.
+
+    PINVAL/PINWALL require an independent 4+ contact line. TLBREAK's native
+    identity is deliberately a two-pivot trendline, so detector ownership—not
+    the PIN-family contact threshold—is its authority. Named patterns always
+    keep their two real edges; no caller may synthesize a missing rail.
+    """
+    if not _drawable_pattern(pattern):
+        return False
+    lines = [line for line in (pattern.get("lines") or [])
+             if isinstance(line, dict)]
+    slug = str(pattern.get("law_slug") or pattern.get("type") or "").upper()
+    single = {"TRENDLINE", "DYNAMIC_ASCENDING", "DYNAMIC_DESCENDING",
+              "STATIC_HORIZONTAL", "HORIZONTAL_SR"}
+    if slug in single:
+        touches = _line_touch_count(lines[0]) if len(lines) == 1 else 0
+        minimum = 4 if require_four_touches else 2
+        return len(lines) == 1 and touches >= minimum
+    try:
+        from analysis.pattern_law import canonical_pattern_slug
+        named = canonical_pattern_slug(slug)
+    except Exception:
+        named = None
+    return bool(named and len(lines) >= 2)
 
 
 def _owned_geometry_ok(metadata: dict, setup_code: str) -> bool:
@@ -560,13 +638,15 @@ def _owned_geometry_ok(metadata: dict, setup_code: str) -> bool:
         pattern = md.get("tlbreak_display_pattern")
         owner = str((pattern or {}).get("geometry_owner")
                     or md.get("tlbreak_display_owner") or "").upper()
-        return _drawable_pattern(pattern) and owner.startswith("TLBREAK_")
+        return (_owned_pattern_structure_ok(pattern)
+                and owner.startswith("TLBREAK_"))
 
     if code == "ALBROX":
         pattern = md.get("owned_pattern")
         owner = str((pattern or {}).get("geometry_owner")
                     or md.get("geometry_owner") or "").upper()
-        return _drawable_pattern(pattern) and owner.startswith("ALBROX_")
+        return (_owned_pattern_structure_ok(pattern)
+                and owner.startswith("ALBROX_"))
 
     if code in {"PINVAL", "PINWALL", "PINWALLQ"}:
         pattern = (md.get("owned_pattern")
@@ -579,29 +659,25 @@ def _owned_geometry_ok(metadata: dict, setup_code: str) -> bool:
         # as PINVAL evidence.
         if owner and not owner.startswith("PINVAL_"):
             return False
-        slug = str((pattern or {}).get("law_slug")
-                   or (pattern or {}).get("type") or "").upper()
         pin_owned = bool((pattern or {}).get("pinval_owned")
                          or (pattern or {}).get("pin_association")
                          or owner.startswith("PINVAL_"))
-        if slug not in {"", "NONE", "PINBAR", "ZONE_REACTION"} \
-                and _drawable_pattern(pattern) and pin_owned:
-            return True
-        # A scalar PINBAR is candle evidence, not a line command; however the
-        # exact detector-authorising FVG/flip/order-block/pivot zone is itself
-        # drawable, setup-owned geometry and is a valid native PINVAL contract.
-        return _drawable_owned_pin_zone(md)
+        # Zone/pin-candle evidence remains useful analysis context, but it is
+        # not structural publication geometry.  A PIN family setup needs either
+        # its exact native named pattern or one independent 4+ touch TRENDLINE.
+        return bool(pin_owned and _owned_pattern_structure_ok(
+            pattern, require_four_touches=True))
 
     return True
 
 
 def geometry_publication_decision(subject: Any, *, stage: str = "") \
         -> GeometryPublicationDecision:
-    """Fail closed for chart-bearing setup publications without owned geometry.
+    """Fail closed for structural setup publications without owned geometry.
 
-    Detectors may retain zone-only or unpaintable rows for diagnostics.  They
-    may not cross a public chart boundary: suppression is safer than asking the
-    renderer to invent a replacement pattern.
+    PINVAL/PINWALL/PINWALLQ are strict even for text-only WATCH receipts because
+    PINWALL quality is carried by PINVAL in production.  Zone-only rows remain
+    internal diagnostics; no renderer may invent a replacement edge.
     """
     stage_name = str(stage or "unknown").strip().lower()
     sid = str(_field(subject, "signal_id", "") or "")

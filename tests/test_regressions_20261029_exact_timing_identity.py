@@ -139,59 +139,14 @@ def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch)
         with pytest.raises(ValueError, match="TF اسپات نامعتبر"):
             analyze_spot(frame, tf)
 
-    # The remaining legal 1d fixture reaches the canonical live-edge winner.
-    # The publication gate must independently replay its declared adaptive
-    # window and accept the same exact-wick envelope without trusting a stamp.
+    # This legal-timeframe SHIB fixture is historical but no longer local:
+    # its rails do not satisfy the near-live same-episode contract.  It must be
+    # silent at detection rather than surviving until a renderer veto.
     frame = pd.read_csv(
         _FIXTURES / "spot" / "spot_SHIBUSDT_1d_production_frame.csv",
         parse_dates=["timestamp"])
-    raw = analyze_spot(frame, "1d")
-    assert raw is not None and raw["name_slug"] == "CHANNEL_DESCENDING"
-
-    real_validate = spot_adapter.validate_spot_public_geometry
-    captured = {}
-
-    def capture(command, _frame):
-        captured["command"] = command
-        return spot_adapter.SpotGeometryVerdict(True, "OK", {})
-
-    monkeypatch.setattr(spot_adapter, "validate_spot_public_geometry", capture)
-    command = spot_adapter.analysis_to_render_pattern(raw, frame)
-    monkeypatch.setattr(spot_adapter, "validate_spot_public_geometry", real_validate)
-    # The 30 Nov adapter preserves the exact detector command.  Final viewport
-    # composition is a renderer/publication gate: it suppresses an over-wide
-    # pair without trimming it or converting it to a different single rail.
-    assert captured["command"]["type"] == "CHANNEL_DESCENDING"
-    assert command is not None
-    assert len(command["lines"]) == 2
-    # the envelope replay itself is unchanged and still exact
-    assert max(int(line["touch_count"]) for line in captured["command"]["lines"]) >= 3
-    assert min(int(line["touch_count"]) for line in captured["command"]["lines"]) >= 2
-    for line in captured["command"]["lines"]:
-        assert line["exact_anchor_pair"] is True
-        assert len(line["points"]) == 2
-        for point in line["points"]:
-            assert float(point["price"]) == pytest.approx(
-                line_y(line, int(point["index"])), rel=1e-9)
-    verdict = real_validate(captured["command"], frame)
-    assert verdict.allowed and verdict.reason == "OK"
-    # Detection remains blob-exact to 30 Nov and therefore returns the pair;
-    # publication then fails closed before allocating the final chart.
-    published = spot_adapter.detect_spot_patterns(frame, "1d")
-    assert len(published) == 1
-    assert len(published[0]["lines"]) == 2
-    from analysis.spot_pattern_engine import render_cryptocove_spot_chart
-    candidate = SimpleNamespace(
-        symbol="SHIBUSDT", trigger_timeframe="1d", status="INITIAL",
-        direction="LONG", signal_id="SPOT-SHIB-COMPOSITION-REPLAY",
-        metadata={
-            "chart_view_tf": "1d", "exchange": "OURBIT",
-            "render_patterns": [command], "pattern_type": command["type"],
-            "spot_alert_stage": "INITIAL",
-            "public_code": "SPOT-SHIB-COMPOSITION-REPLAY",
-        },
-    )
-    assert render_cryptocove_spot_chart(frame, candidate) == b""
+    assert analyze_spot(frame, "1d") is None
+    assert spot_adapter.detect_spot_patterns(frame, "1d") == []
 
 
 def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_policy():
@@ -271,13 +226,11 @@ def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(m
         "K719698": ("LINKUSDT", "4h", "SWING", "K719698_LINKUSDT_4h.csv",
                     "1d", "pin_LINKUSDT_1d_context_to_20261027_0000.csv",
                     "FLIP", "SUPPLY", None),
-        # This frozen SHORT pin has a real native HIGH trendline: three
-        # detector contacts and a 0.139877-ATR wick interaction. The old
-        # two-edge-only association discarded it even though no second rail is
-        # needed or allowed for a one-line trend.
+        # This frozen SHORT pin has only three native HIGH-line contacts. A
+        # second rail must not be invented, and >3 means it now stays internal.
         "K857666": ("ETCUSDT", "2h", "SWING", "pin_ETCUSDT_2h_to_20261028_1000.csv",
                     "1d", "pin_ETCUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "SUPPLY", "TRENDLINE"),
+                    "FVG", "SUPPLY", None),
     }
     replay_settings = dataclasses.replace(get_settings(), full_scan_minutes=10**9)
     holder = {"frames": {}}
@@ -308,43 +261,11 @@ def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(m
             )
         finally:
             setups_v7.PROFILE_OVERRIDE.pop(style, None)
-        assert candidate is not None, code
-        md = candidate.metadata
-        assert md["stop_owner"] == "PINVAL_DETECTOR", code
-        assert md["stop_owner_policy"] == "PIN_EXTREME_SWING", code
-        assert md["detector_stop"] == pytest.approx(candidate.sl), code
-        assert md["stop_anchor_kind"] == "PIN_EXTREME_AND_LAST_SWING", code
-        assert "stop_corridor" not in md, code
-        if candidate.direction == "LONG":
-            assert candidate.sl < md["stop_anchor"] < candidate.planned_entry, code
-        else:
-            assert candidate.sl > md["stop_anchor"] > candidate.planned_entry, code
-        assert md["pinval_render_contract"] == "SETUP_OWNED_NATIVE_V2"
-        assert md["pin_render_contract_locked"] is True
-        assert md["pin_setup_owned_zones"] is True
-        if expected_pattern is None:
-            assert md["render_patterns"] == [], code
-            assert md["render_line_watch"] == [], code
-            assert md["pattern_type"] == "ZONE_REACTION", code
-        else:
-            assert len(md["render_patterns"]) == 1, code
-            pattern = md["owned_pattern"]
-            assert pattern["type"] == expected_pattern
-            assert pattern["geometry_owner"] == "PINVAL_DETECTOR"
-            assert pattern["pin_association_kind"] == "SINGLE_VALIDATED_TRENDLINE"
-            assert pattern["pin_association_side"] == "HIGH"
-            assert pattern["pin_association_touch_atr"] == pytest.approx(0.139877)
-            assert len(pattern["lines"]) == 1  # never synthesize the opposite rail
-            line = pattern["lines"][0]
-            assert max(int(line.get("touch_count") or 0),
-                       len(line.get("touch_evidence") or [])) >= 3
-        assert md["render_htf_pattern"] is None
-        assert len(md["render_zones"]) == 1
-        assert md["render_zones"][0] == md["pin_authorizing_zone"] | {
-            "setup_owned": True, "pin_authorizing": True,
-        }
-        assert md["render_zones"][0]["kind"] == zone_kind
-        assert md["render_zones"][0]["bias"] == zone_bias
+        # Every frozen row is zone-only or carries only a three-contact line.
+        # Under the current PINWALL/PINVAL contract none may mint a candidate:
+        # a native named pattern or an independent 4+ contact TRENDLINE is
+        # mandatory before publication and technical confirmation.
+        assert candidate is None, code
 
 
 def test_exact_pin_frames_with_wrong_current_polarity_fail_closed(monkeypatch):

@@ -49,11 +49,11 @@ def test_every_content_line_opens_with_a_persian_letter():
     assert not bad, f"lines that do not open in Persian: {bad}"
 
 
-def test_numbers_are_persian_digits():
+def test_numbers_are_english_digits():
     txt = _text()
-    assert "۱۰۷.۵" in txt                  # entry, Persian digits
-    assert "107.5" not in txt
-    assert "۲.۳۳٪" in txt                  # TP distance
+    assert "107.5" in txt                  # entry, English digits
+    assert "2.33٪" in txt                  # TP distance
+    assert not any(ch in txt for ch in "۰۱۲۳۴۵۶۷۸۹")
 
 
 def test_no_line_ends_on_a_latin_word_or_a_bare_sign():
@@ -64,15 +64,15 @@ def test_no_line_ends_on_a_latin_word_or_a_bare_sign():
         assert not re.search(r"[A-Za-z+]\s*$", s), f"latin/sign tail: {line!r}"
 
 
-def test_the_tp_rows_are_persian_and_still_carry_their_numbers():
+def test_the_tp_rows_are_persian_led_with_english_digits():
     txt = _text()
-    for i in ("۱", "۲", "۳"):
+    for i in ("1", "2", "3"):
         assert f"• هدف {i}:" in txt
     assert "TP1" not in txt
 
 
 def test_the_header_speaks_persian_timeframe_and_direction():
     txt = _text()
-    assert "تایم ۴ ساعته" in txt
+    assert "تایم 4 ساعته" in txt
     assert "صعودی" in txt
     assert "LONG" not in txt

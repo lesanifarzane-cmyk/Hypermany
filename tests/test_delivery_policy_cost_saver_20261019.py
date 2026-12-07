@@ -62,17 +62,20 @@ def test_default_profile_is_targeted_and_spot_is_unchanged(monkeypatch):
     assert P.is_cost_saver_futures(spot) is False
     assert P.is_cost_saver_futures(unrelated) is False
     assert P.detailed_alerts_enabled(pin) is False
+    assert P.initial_alert_chart_enabled(pin) is False
     assert P.stage_a_enabled(pin) is False
+    assert P.policy_snapshot(pin)["stage_b"] is False
     assert P.lifecycle_hit_charts_enabled(pin) is False
     assert P.intermediate_results_enabled(pin) is False
     assert P.final_to_main_enabled(pin) is False
     assert P.journal_enabled(pin) is False
     assert P.public_separators_enabled(pin) is False
     assert P.setup_confirm_copy_enabled(pin) is True
-    assert P.setup_status_edits_enabled(pin) is False
+    assert P.setup_status_edits_enabled(pin) is True
     # Spot and unknown setup families retain the exact former delivery matrix.
     for subject in (spot, unrelated):
         assert P.detailed_alerts_enabled(subject) is True
+        assert P.initial_alert_chart_enabled(subject) is True
         assert P.stage_a_enabled(subject) is True
         assert P.lifecycle_hit_charts_enabled(subject) is True
         assert P.intermediate_results_enabled(subject) is True
@@ -111,17 +114,22 @@ def test_initial_targeted_alert_skips_detail_and_separator(monkeypatch):
     monkeypatch.setattr(M, "_stamp_source_candle", lambda *a, **k: None)
     monkeypatch.setattr(M, "_publication_score_gate", lambda *a, **k: True)
     monkeypatch.setattr(M, "_stage_chart",
-                        lambda *a, **k: calls.append("render") or (b"png", "F1"))
+                        lambda *a, **k: pytest.fail("initial WATCH rendered"))
     monkeypatch.setattr(M, "build_educational_message",
                         lambda *a, **k: pytest.fail("detailed formatter ran"))
     monkeypatch.setattr(M, "send_signal_separator",
                         lambda *a, **k: pytest.fail("separator was sent"))
-    monkeypatch.setattr(M, "_pro_slot_post", lambda *a, **k: 22)
+    monkeypatch.setattr(
+        M, "_pro_slot_post",
+        lambda *a, **k: calls.append(k) or 22)
     monkeypatch.setattr(M, "_setup_chain_get", lambda *a, **k: {})
     monkeypatch.setattr(M, "_setup_chain_set", lambda *a, **k: None)
 
     assert M.send_educational_setup(candidate, object()) is True
-    assert calls == ["render"]
+    assert len(calls) == 1
+    assert calls[0]["text_only"] is True
+    assert calls[0]["chart"] is None
+    assert calls[0]["file_id"] == ""
     assert "education_message_id" not in candidate.metadata
 
 
@@ -137,6 +145,8 @@ def test_stage_a_and_tech_preview_stop_before_render_or_fetch(monkeypatch):
     assert M.send_stage_a_watch(candidate, 100.0, 0.5, 0.2) is False
     assert candidate.metadata["stage_a_internal_seen"] is True
     assert M.send_approaching(candidate, 100.0, 0.5) is False
+    assert M.send_stage_b_ready(candidate, object(), 100.0, 0.1) is False
+    assert "stage_b_sent" not in candidate.metadata
     # This function is TECHCLASSIC-only; its gate is before the get_klines import.
     assert M.send_technoclassic_preview({"symbol": "BTCUSDT"}) is False
 
@@ -155,14 +165,18 @@ def test_tp_and_stop_are_one_text_only_main_receipt(monkeypatch):
                         lambda *a, **k: pytest.fail("hit chart candidate built"))
     monkeypatch.setattr(M, "_lifecycle_chart_frame",
                         lambda *a, **k: pytest.fail("hit tape fetched"))
-    monkeypatch.setattr(M, "tf_channel_mark_hit",
-                        lambda *a, **k: pytest.fail("setup-only card edited"))
+    marks = []
+    monkeypatch.setattr(
+        M, "tf_channel_mark_hit",
+        lambda *a, **k: marks.append((a, k)) or True)
 
     for kind in ("TP1", "STOP"):
         event = _event("PINVAL", kind)
         assert M.send_ladder_event(event) == 77
     assert [(item[1], item[2]) for item in calls] == [
         ("tp1", "execution"), ("stop", "execution")]
+    assert [entry[0][1] for entry in marks] == ["tp1", "stop"]
+    assert all(entry[0][3] == 77 for entry in marks)
 
 
 def test_setup_confirmation_copies_photo_but_keeps_legacy_formatter(monkeypatch):
@@ -337,12 +351,15 @@ def test_small_logo_uses_at4x_one_lanczos_and_white_composite(monkeypatch, tmp_p
         assert mark.shape[0] == 60
         assert mark.ndim == 3 and mark.shape[2] == 3  # opaque RGB before Agg
         assert mark.dtype == np.uint8
-        assert int(mark[0, 0].min()) >= 250          # white-composited corner
-        nonwhite = np.any(mark < 248, axis=2)
-        assert nonwhite.any()
-        # No red master and no dark RGBA fringe survived into final pixels.
-        assert float(mark[..., 1][nonwhite].mean()) > 95.0
-        fringe = nonwhite & (mark.mean(axis=2) > 180.0)
-        assert fringe.any() and int(mark[fringe].min()) > 80
+        source = Image.open(at4x).convert("RGBA")
+        source = source.crop(source.getchannel("A").getbbox())
+        width = round(source.width * 60 / source.height)
+        resized = source.resize((width, 60), Image.Resampling.LANCZOS)
+        white = Image.new("RGBA", resized.size, (255, 255, 255, 255))
+        white.alpha_composite(resized)
+        expected = np.asarray(white.convert("RGB"), dtype=np.uint8)
+        # Exact required order: @4x -> ONE LANCZOS -> white -> RGB. The red
+        # master, padding canvas and any post-composite resize would differ.
+        assert np.array_equal(mark, expected)
     finally:
         M._setup_logo_image.cache_clear()

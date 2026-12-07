@@ -309,7 +309,7 @@ class V7ModelTests(unittest.TestCase):
 
 
 class V7PublicationFlowTests(unittest.TestCase):
-    def test_failed_telegram_confirmation_never_arms_result_monitoring(self):
+    def test_late_confirmation_is_cancelled_before_telegram_or_result_monitoring(self):
         import main as scanner_main
 
         candidate = make_candidate("APPROACHING", 8)
@@ -334,8 +334,13 @@ class V7PublicationFlowTests(unittest.TestCase):
 
         mark_mock.assert_not_called()
         self.assertEqual(stats["confirmed"], 0)
-        self.assertEqual(candidate.status, "APPROACHING")
-        self.assertTrue(candidate.metadata["publication_pending"])
+        self.assertEqual(stats["confirmation_timing_missed"], 1)
+        self.assertEqual(candidate.status, "CANCELLED")
+        self.assertTrue(candidate.metadata["confirmation_consumed"])
+        self.assertEqual(
+            candidate.metadata["cancel_reason"],
+            "ENTRY_CROSSED_BEFORE_CONFIRMATION_PUBLICATION")
+        self.assertFalse(candidate.metadata.get("publication_pending", False))
 
 
 class V7PersistenceTests(unittest.TestCase):

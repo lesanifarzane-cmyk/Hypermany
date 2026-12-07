@@ -760,6 +760,9 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     _role9, _rolec9 = _ROLE9.get(str(pattern).upper(), ("UNKNOWN", 30))
     ev_ref9 = str(trigger_df["timestamp"].iloc[-1])
     for side, line in (("upper", upper), ("lower", lower)):
+        # TECHCLASSIC keeps its native engine calibration.  The stricter 4+
+        # standalone-line rule belongs to PINVAL/PINWALL publication ownership
+        # (analysis.publication_policy), not this unrelated detector family.
         if not _line_alive(line, n):
             continue
         direction = rules.get(side)

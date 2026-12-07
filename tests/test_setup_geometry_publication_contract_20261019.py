@@ -10,13 +10,16 @@ from types import SimpleNamespace
 import pandas as pd
 
 
-def _line(side="HIGH", price=110.0):
+def _line(side="HIGH", price=110.0, touches=4):
+    evidence = [
+        {"index": index, "ts": f"2026-10-18 {index:02d}:00:00", "price": price}
+        for index in (5, 11, 18, 25)[:touches]
+    ]
     return {
         "side": side,
-        "points": [
-            {"index": 5, "ts": "2026-10-18 05:00:00", "price": price},
-            {"index": 25, "ts": "2026-10-19 01:00:00", "price": price},
-        ],
+        "points": [evidence[0], evidence[-1]],
+        "touch_count": len(evidence),
+        "touch_evidence": evidence,
     }
 
 
@@ -44,9 +47,8 @@ def test_chart_publication_requires_setup_owned_geometry_but_results_can_close()
     assert blocked.allowed is False
     assert blocked.reason == "PINVAL_DETECTOR_GEOMETRY_MISSING"
 
-    # PINVAL is zone-first. The exact detector-authorising zone is valid native
-    # geometry when (and only when) ownership, lock, anchor and render-copy all
-    # agree; this is not a renderer fallback or an invented pattern line.
+    # Even an exact detector-authorising zone is context only. PINWALL quality
+    # rides under PINVAL, so zone-only may never cross a public boundary.
     owned_zone = {
         "kind": "FVG", "bottom": 99.0, "top": 100.0,
         "bias": "DEMAND", "source": "POLARITY_FVG",
@@ -62,15 +64,24 @@ def test_chart_publication_requires_setup_owned_geometry_but_results_can_close()
         "render_zones": [{**owned_zone, "setup_owned": True,
                            "pin_authorizing": True}],
     })
-    assert geometry_publication_decision(zone_native, stage="alert").allowed is True
+    assert geometry_publication_decision(zone_native, stage="alert").allowed is False
     # A pre-existing chain must still be able to publish its terminal receipt.
     assert geometry_publication_decision(zone_only, stage="verdict").allowed is True
     assert geometry_publication_decision(zone_only, stage="final").allowed is True
 
+    weak_pin_pattern = {
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "geometry_owner": "PINVAL_DETECTOR", "pinval_owned": True,
+        "lines": [_line("LOW", 100.0, touches=3)],
+    }
+    assert geometry_publication_decision(
+        _candidate("PINVAL", {"owned_pattern": weak_pin_pattern}),
+        stage="confirmation",
+    ).allowed is False
     pin_pattern = {
         "type": "TRENDLINE", "law_slug": "TRENDLINE",
         "geometry_owner": "PINVAL_DETECTOR", "pinval_owned": True,
-        "lines": [_line("LOW", 100.0)],
+        "lines": [_line("LOW", 100.0, touches=4)],
     }
     assert geometry_publication_decision(
         _candidate("PINVAL", {"owned_pattern": pin_pattern,
@@ -167,7 +178,7 @@ def _refine_frame():
         "close": [108.0] * n,
         "volume": [1000.0] * n,
     })
-    for idx in (5, 15, 25):
+    for idx in (5, 11, 18, 25):
         frame.loc[idx, "high"] = 110.0
     return frame
 
@@ -177,10 +188,10 @@ def _validated_upper_line():
 
     return ValidatedLine(
         side="HIGH", slope=0.0, intercept=110.0,
-        touch_count=3, fit_residual_atr=0.0,
+        touch_count=4, fit_residual_atr=0.0,
         first_index=5, last_index=25,
         points=tuple({"index": idx, "price": 110.0}
-                     for idx in (5, 15, 25)),
+                     for idx in (5, 11, 18, 25)),
         log_fit=False,
     )
 

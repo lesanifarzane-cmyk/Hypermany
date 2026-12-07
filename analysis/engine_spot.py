@@ -62,7 +62,9 @@ SPOT_COMPACT_WIDTH_BAND_ATR = 8.0
 # Local horizons have a reference-sized evidence span: roughly eighteen days
 # on 4h and seven weeks on daily.  Prefer proximity to that span rather than
 # blindly rewarding the oldest rail; macro 3d/1w continues to reward breadth.
-SPOT_LOCAL_EVIDENCE_TARGET_BARS = {"4h": 110, "1d": 50}
+SPOT_LOCAL_EVIDENCE_TARGET_BARS = {
+    "4h": 110, "1d": 50, "3d": 45, "1w": 30,
+}
 
 # A two-edge name is legal only when both rails describe the same market
 # episode.  The old span-ratio check compared lengths but never checked whether
@@ -71,9 +73,9 @@ SPOT_LOCAL_EVIDENCE_TARGET_BARS = {"4h": 110, "1d": 50}
 # outlier wick is a second, distinct reason to refuse a two-edge name: Spot may
 # recover its active upper rail from detector-owned body evidence, but may not
 # use that wick to manufacture a wedge/channel.
-SPOT_PAIR_MIN_OVERLAP_RATIO = 0.20
+SPOT_PAIR_MIN_OVERLAP_RATIO = 0.50
 SPOT_SEVERE_UPPER_WICK_ATR = 3.0
-SPOT_SINGLE_MIN_CONTACTS = 3
+SPOT_SINGLE_MIN_CONTACTS = 4
 SPOT_SINGLE_MIN_SPAN_BARS = 24
 SPOT_CONTACT_CLUSTER_GAP = 5
 SPOT_ALIVE_CONTACT_ATR = 0.75
@@ -544,13 +546,37 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                 upper_log = float(res.upper.at(last))
                 lower_log = float(res.lower.at(last))
                 upper_distance_atr = abs(live_log - upper_log) / frame_atr
-                live_width_atr = max(0.0, upper_log - lower_log) / frame_atr
-                inside = bool(lower_log <= live_log <= upper_log)
-                # A fresh upside break remains eligible; a structure whose
-                # lower premise is already materially broken is demoted.
+                lower_distance_atr = abs(live_log - lower_log) / frame_atr
+                live_width_atr = abs(upper_log - lower_log) / frame_atr
+                inside = bool(min(lower_log, upper_log) <= live_log
+                              <= max(lower_log, upper_log))
                 live_supported = bool(
                     live_log >= lower_log - vg.CLOSE_VIOL_ATR * frame_atr)
                 union = max(max(tu), max(tl)) - min(min(tu), min(tl))
+                overlap = max(0, min(max(tu), max(tl))
+                              - max(min(tu), min(tl)))
+                overlap_ratio = overlap / max(
+                    1, min(max(tu) - min(tu), max(tl) - min(tl)))
+                from analysis.spot_adapter import (
+                    SPOT_LOCAL_MAX_ACTIVE_DISTANCE_ATR,
+                    SPOT_LOCAL_MAX_EDGE_AGE,
+                    SPOT_LOCAL_MAX_EVIDENCE_SPAN,
+                    SPOT_LOCAL_MAX_RAIL_DISTANCE_ATR,
+                    SPOT_LOCAL_MAX_WIDTH_ATR,
+                )
+                lane = str(tf or "").lower()
+                if (union > int(SPOT_LOCAL_MAX_EVIDENCE_SPAN[lane])
+                        or max(weak_age, active_age)
+                        > int(SPOT_LOCAL_MAX_EDGE_AGE[lane])
+                        # Pair overlap is intentionally evaluated *after*
+                        # selection so an incoherent named pair fails closed
+                        # instead of silently downgrading to a single rail.
+                        or min(upper_distance_atr, lower_distance_atr)
+                        > SPOT_LOCAL_MAX_ACTIVE_DISTANCE_ATR
+                        or max(upper_distance_atr, lower_distance_atr)
+                        > SPOT_LOCAL_MAX_RAIL_DISTANCE_ATR
+                        or live_width_atr > SPOT_LOCAL_MAX_WIDTH_ATR):
+                    continue
                 rank = _spot_live_selection_rank(
                     tf, upper_distance_atr=upper_distance_atr,
                     live_width_atr=live_width_atr,
@@ -578,14 +604,15 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                 "spot_weak_edge_age_bars": int(weak_age),
                 "spot_active_edge_age_bars": int(active_age),
                 "spot_active_edge_distance_atr": float(upper_distance_atr),
+                "spot_opposite_edge_distance_atr": float(lower_distance_atr),
                 "spot_live_width_atr": float(live_width_atr),
+                "spot_edge_overlap_ratio": float(overlap_ratio),
+                "spot_local_geometry_contract": "SPOT_LOCAL_TECHCLASSIC_V1",
                 "spot_inside_envelope": bool(inside),
                 "spot_live_supported": bool(live_supported),
                 "spot_evidence_union_bars": int(union),
                 "spot_selection_rank": list(rank),
-                "spot_selection_law": (
-                    "UPPER_LIVE_3ATR_BAND_THEN_SUPPORTED_THEN_"
-                    "REFERENCE_SPAN_LOCAL_OR_EVIDENCE_MACRO_V3"),
+                "spot_selection_law": "LOCAL_NEAR_LIVE_SAME_EPISODE_ALL_TFS_V4",
                 "spot_touch_law": "3_PLUS_2",
                 "spot_edge_span_ratio_min": 0.50,
                 "spot_standard_wick_anchors": True,
@@ -720,7 +747,7 @@ def best_active_upper_trendline(df: pd.DataFrame, tf: str,
     Only two explicit pair failures are recoverable: temporally disjoint edges,
     or a severe upper-wick anchor that requires the detector's body-adjusted
     envelope.  Every recovered rail still needs two exact defining pivots,
-    three independent evidence contacts, a 24-bar span, a strict extension
+    more than three independent evidence contacts, a 24-bar span, a strict extension
     envelope, and a live edge within three ATR.  No lower edge is invented and
     no unrelated generic line is substituted.
     """
@@ -871,7 +898,7 @@ def best_active_upper_trendline(df: pd.DataFrame, tf: str,
 
 def best_single_trendline(df: pd.DataFrame, tf: str,
                           lookback: Optional[int] = None) -> Optional[Dict]:
-    """Real 3-touch single-line fallback after all eleven patterns fail.
+    """Real 4+ touch single-line fallback after all eleven patterns fail.
 
     It reuses Spot's exact-pair/strict-envelope fitter but never creates an
     opposite edge.  Standard wick-tip anchors are mandatory; a body-demoted
@@ -885,6 +912,17 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
     best = None
     seen = set()
     touch_tolerance = spot_touch_tolerance_atr(tf)
+    try:
+        from analysis.spot_adapter import (
+            SPOT_LOCAL_MAX_ACTIVE_DISTANCE_ATR,
+            SPOT_LOCAL_MAX_EDGE_AGE,
+            SPOT_LOCAL_MAX_EVIDENCE_SPAN,
+        )
+        logged_full = vg.log_ohlc(df)
+        full_atr = max(float(vg.atr_log(logged_full)), 1e-12)
+        live_log = float(logged_full["close"][-1])
+    except Exception:
+        return None
     for window in windows:
         if int(window) < minimum:
             continue
@@ -910,10 +948,16 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
                 try:
                     line = vg._shift(local_line, offset)
                     touches = sorted({int(x) for x in (line.touches or ())})
-                    if len(touches) < 3:
+                    if len(touches) < SPOT_SINGLE_MIN_CONTACTS:
                         continue
                     span = max(touches) - min(touches)
-                    if (span < 24 or not _standard_wick_anchor(line, df)
+                    age = len(df) - 1 - max(touches)
+                    distance = abs(float(line.at(len(df) - 1)) - live_log) / full_atr
+                    if (span < 24
+                            or span > int(SPOT_LOCAL_MAX_EVIDENCE_SPAN[tf])
+                            or age > int(SPOT_LOCAL_MAX_EDGE_AGE[tf])
+                            or distance > SPOT_LOCAL_MAX_ACTIVE_DISTANCE_ATR
+                            or not _standard_wick_anchor(line, df)
                             or not _public_extension_envelope(
                                 line, df, analysis_window=int(window),
                                 touch_tolerance_atr=touch_tolerance)):
@@ -953,19 +997,23 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
     return best[1] if best else None
 
 
-def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Optional[Dict]:
+def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None,
+            *, diagnostics: Optional[dict] = None) -> Optional[Dict]:
     """خروجی کامل برای رندر و کارت اسپات؛ هندسه از هستهٔ واحد، بدون کشف دوم."""
+    if diagnostics is not None:
+        diagnostics.clear()
     if tf not in SPOT_TFS:
         raise ValueError(f"TF اسپات نامعتبر: {tf} — مجاز: {SPOT_TFS}")
     res = best_pattern(df, tf, lookback)
     if res is None:
         return None
-    # Once selection has identified the principal family, do not let an
-    # incoherent lower edge relabel it and do not continue scanning for another
-    # prettier pair.  Preserve only this detector-selected upper evidence.
-    upper_only = selected_active_upper_trendline(res, df, tf)
-    if upper_only is not None:
-        return upper_only
+    # A named TechClassic pair is indivisible.  Disjoint rails or severe-wick
+    # corruption fail closed; renderer/detector may not downgrade or refit it.
+    pair_reject_reason = _spot_selected_pair_reject_reason(res, df)
+    if pair_reject_reason:
+        if diagnostics is not None:
+            diagnostics["selected_pair_reject_reason"] = pair_reject_reason
+        return None
     L = vg.log_ohlc(df)
     atr = vg.atr_log(L)
     brk = _pivot_gate(res, vg.breakout_lifecycle(df, res, atr))

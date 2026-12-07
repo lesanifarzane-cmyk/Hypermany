@@ -1506,9 +1506,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     # the pin actually touched.  Draw that validated native
                     # line only; never resurrect the rejected shape.
                     _edge = _owned.get("lower" if direction == "LONG" else "upper")
-                    if _edge:
+                    if (_edge and int(_edge.get("touch_count") or 0) > 3):
                         _pin_render_pattern = {
-                            "type": "TRENDLINE", "lines": [dict(_edge)],
+                            "type": "TRENDLINE", "law_slug": "TRENDLINE",
+                            "lines": [dict(_edge)],
                             "law_valid": True, "pinval_owned": True,
                         }
                 if _pin_render_pattern:
@@ -1959,6 +1960,21 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                     print(f"PINVAL engine stamp warning: {_e23x}")
         except Exception:
             pass
+        # Native geometry is an admission condition, not a renderer concern.
+        # PINWALL quality is carried by this PINVAL identity, so a zone-only pin
+        # must die here before it consumes a persisted public identity, monitor
+        # row or later technical-confirmation path.  No opposite edge is fabricated.
+        try:
+            from analysis.publication_policy import geometry_publication_decision
+            _pin_geometry = geometry_publication_decision(best, stage="alert")
+        except Exception:
+            _pin_geometry = None
+        if _pin_geometry is None or not _pin_geometry.allowed:
+            _reason = (_pin_geometry.reason if _pin_geometry is not None
+                       else "PINVAL_GEOMETRY_POLICY_ERROR")
+            PINVAL_ADMISSION_REJECTS[_reason] = int(
+                PINVAL_ADMISSION_REJECTS.get(_reason, 0)) + 1
+            return None
         # PINWALL quality is a PINVAL-owned diagnostic, never another setup
         # identity.  The four components ride on the one classic pin and may
         # mark it quality-qualified, but setup code, signal/public identity and
@@ -2218,9 +2234,20 @@ def _albrox_owned_watch_pattern(metadata: dict, frame, direction: str):
                 "x0": min(int(p.get("index")) for p in points if p.get("index") is not None),
                 "x1": n,
                 "points": points,
+                "touch_count": int(raw.get("touch_count") or 0),
+                "touch_evidence": list(raw.get("touch_evidence") or []),
+                "touch_indices": list(raw.get("touch_indices") or []),
                 "exact_anchor_pair": True,
                 "validated_edge": True,
             }
+            contacts = max(
+                int(line.get("touch_count") or 0),
+                len(line.get("touch_evidence") or []),
+                len(line.get("touch_indices") or []),
+                len(line.get("points") or []),
+            )
+            if contacts <= 3:
+                continue
             projected = float(_line_y(line, n))
             tolerance = max(1.25 * atr_v, 0.015 * max(abs(target), abs(projected), 1e-12))
             if target > 0 and abs(projected - target) > tolerance:

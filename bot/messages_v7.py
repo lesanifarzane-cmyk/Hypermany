@@ -45,6 +45,7 @@ from analysis.risk import build_money_management
 from analysis.trade_management import EXIT_WEIGHTS, build_ladder
 from bot.delivery_policy import (
     detailed_alerts_enabled, final_to_main_enabled,
+    initial_alert_chart_enabled,
     intermediate_results_enabled, journal_enabled,
     lifecycle_hit_charts_enabled, public_separators_enabled,
     setup_confirm_copy_enabled, setup_status_edits_enabled, stage_a_enabled,
@@ -528,46 +529,23 @@ SETUP_HEADER_LOGO_HEIGHT_PX = 81
 
 @lru_cache(maxsize=12)
 def _setup_logo_image(target_height_px: int):
-    """Return the @4x setup mark already rasterised for its final white box.
+    """Rasterise the owner-approved @4x mark exactly once onto white.
 
-    The source PNG carries premultiplied-looking dark RGB in semi-transparent
-    edge pixels.  Letting matplotlib shrink/blend that RGBA on the canvas turns
-    those pixels into the rejected black fringe.  Undo that edge premultiplying,
-    crop the real alpha bounds, perform exactly one Lanczos resize to the final
-    output pixels, and composite onto white *before* the image reaches Agg.
-    The returned array is opaque RGB: there is no second alpha blend, frame,
-    interpolation pass, or transparent margin on the chart canvas.
+    Contract: crop the real alpha bounds, one Lanczos resize to final pixels,
+    alpha-composite on white, then hand opaque RGB to Agg.  The master asset is
+    never substituted and no second resize/premultiplication repair is applied.
     """
     try:
         from PIL import Image
-
-        # The owner-approved setup source is explicitly @4x, never logo-master.
         src = Image.open(CHART_LOGO_PATH).convert("RGBA")
-        alpha_box = src.getchannel("A").point(
-            lambda value: 255 if value > 8 else 0).getbbox()
+        alpha_box = src.getchannel("A").getbbox()
         if alpha_box:
             src = src.crop(alpha_box)
-
-        # The @4x edge RGB is effectively premultiplied against black. Restore
-        # straight-alpha colour before Lanczos so partial pixels stay gold.
-        arr = np.asarray(src).astype(np.float32)
-        rgb = arr[..., :3].copy()
-        alpha = arr[..., 3].copy()
-        partial = (alpha > 0.0) & (alpha < 250.0)
-        if partial.any():
-            scale = np.maximum(alpha[partial] / 255.0, 1.0 / 255.0)
-            rgb[partial] = np.clip(rgb[partial] / scale[:, None], 0.0, 255.0)
-        src = Image.fromarray(
-            np.dstack([rgb, alpha]).astype(np.uint8), mode="RGBA")
-
         height = max(8, min(220, int(round(target_height_px or 8))))
         size = (max(1, int(round(src.width * height / max(1, src.height)))),
                 height)
         resampling = getattr(Image, "Resampling", Image)
         mark = src.resize(size, resampling.LANCZOS)
-
-        # Production header is white. Flatten here, not in matplotlib, so Agg
-        # receives final pixels and cannot halve/multiply the RGBA edge again.
         white = Image.new("RGBA", mark.size, (255, 255, 255, 255))
         white.alpha_composite(mark)
         return np.asarray(white.convert("RGB"), dtype=np.uint8)
@@ -576,11 +554,20 @@ def _setup_logo_image(target_height_px: int):
         try:
             from PIL import Image
             fallback = Image.open(CHART_LOGO_PATH).convert("RGBA")
+            alpha_box = fallback.getchannel("A").getbbox()
+            if alpha_box:
+                fallback = fallback.crop(alpha_box)
+            height = max(8, min(220, int(round(target_height_px or 8))))
+            width = max(1, int(round(fallback.width * height /
+                                    max(1, fallback.height))))
+            resampling = getattr(Image, "Resampling", Image)
+            fallback = fallback.resize((width, height), resampling.LANCZOS)
             white = Image.new("RGBA", fallback.size, (255, 255, 255, 255))
             white.alpha_composite(fallback)
             return np.asarray(white.convert("RGB"), dtype=np.uint8)
         except Exception:
-            return mpimg.imread(CHART_LOGO_PATH)
+            return np.full((max(8, int(target_height_px or 8)), 8, 3),
+                           255, dtype=np.uint8)
 
 # ── Viva 09-21: «موتور تولید زبان فارسی در چارت خرابه» — Persian drawn into a
 # figure needs a font WITH Arabic glyphs and needs shaping + bidi. Both live in
@@ -4110,18 +4097,29 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
     (the same lines the detection engine judged), and the stage decides whether a
     target box exists at all (his law: باکس فقط برای شکست).
 
-    Returns the renderer's `a` dict, or None when the alert carries no geometry
-    (then the legacy engine path still runs — no regression, only a fallback).
+    Returns the renderer's `a` dict, or None when the immutable command fails
+    closed.  There is no chart-time redetection or second-engine fallback.
     """
     try:
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
         rps = [p for p in (md.get("render_patterns") or []) if isinstance(p, dict)]
-        lines = []
-        for p in rps:
-            for L in (p.get("lines") or []):
-                if isinstance(L, dict):
-                    lines.append(L)
-        if not lines:
+        if (len(rps) != 1 or md.get("spot_macro")
+                or str(md.get("spot_lane") or "LIVE").upper() == "MACRO"):
+            return None
+        primary = rps[0]
+        try:
+            from analysis.spot_adapter import (
+                spot_local_geometry_contract, validate_spot_public_geometry,
+            )
+            geometry = validate_spot_public_geometry(primary, df)
+            local = spot_local_geometry_contract(primary, df, tf)
+            if not geometry.allowed or not local.allowed:
+                return None
+        except Exception:
+            return None
+        lines = [line for line in (primary.get("lines") or [])
+                 if isinstance(line, dict)]
+        if not lines or len(lines) != len(primary.get("lines") or []):
             return None
         from analysis.render_kit import line_y as _ly18
         import pandas as _pd18
@@ -4191,7 +4189,9 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
             return None
         _stage18 = str(md.get("spot_alert_stage") or "").upper()
         _side18 = str(md.get("spot_alert_side") or "").upper()
-        _status18 = {"BREAK_UP": "BREAK_UP_CLOSED", "BREAK_DOWN": "BREAK_DOWN_CLOSED",
+        _status18 = {"BREAK_UP": "BREAK_UP_CLOSED",
+                     "BREAK_DOWN": "BREAK_DOWN_CLOSED",
+                     "CLOSED_BREAK": "BREAK_UP_CLOSED",
                      "CONFIRM": "BREAK_UP_CLOSED"}.get(_stage18, "INSIDE")
         edge18 = "UPPER" if _side18 in ("HIGH", "UPPER") else (
             "LOWER" if _side18 in ("LOW", "LOWER") else
@@ -4226,11 +4226,12 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
                             and ((_dir_up18 and _target18 > _lvl18)
                                  or ((not _dir_up18) and _target18 < _lvl18)))
         _x0s = [ln.first_index for ln in (_up, _lo) if ln is not None]
+        _slug18 = str(primary.get("law_slug") or primary.get("type") or "")
         return {
             "engine": "SPOT", "tf": tf,
-            "slug": str(md.get("pattern_type") or ""),
-            "name_slug": str(md.get("pattern_type") or ""),
-            "kind": "two_line",
+            "slug": _slug18,
+            "name_slug": _slug18,
+            "kind": "single_line" if len(lines) == 1 else "two_line",
             "upper": _up, "lower": _lo, "neckline": None,
             "x0": (min(_x0s) if _x0s else 0),
             "x1": _n18,
@@ -4343,21 +4344,18 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # زنجیره‌ای وجود ندارد: یا چارتِ درست، یا پیام بدون چارت (متن هرگز
         # قربانی نمی‌شود). رندرِ قدیمیِ spot_pattern_engine از مسیر حذف شد.
         try:
-            from analysis import engine_spot as _es2
             from tools.render_spot_cryptocove import (render as _rs2,
                                                       pattern_title as _spt18)
             _tf2 = str((candidate.metadata or {}).get("chart_view_tf")
                        or getattr(candidate, "trigger_timeframe", "4h")).lower()
             # R99q18: the ALERT's own geometry owns the picture (same engine that
             # judged the stage), so title, lines, stage and zoom all agree with
-            # the message. engine_spot.analyze stays only as a fallback for a
-            # candidate that carries no render commands at all.
+            # the message. Missing/invalid commands fail closed; no chart-time
+            # detector is allowed to invent a replacement.
             _a2 = _spot_alert_view(candidate, df, _tf2)
             _title18 = None
             if _a2:
                 _title18 = _spt18(_a2.get("name_slug"))
-            elif _tf2 in _es2.SPOT_TFS:
-                _a2 = _es2.analyze(df, _tf2)
             if _a2:
                 _stage2 = str((candidate.metadata or {}).get("spot_alert_stage")
                               or candidate.status or "")
@@ -9098,7 +9096,8 @@ def _tech_aids_lines(candidate) -> list:
 
 def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
                    kind: str = "update", reply_to: Optional[int] = None,
-                   file_id: str = "", stage: str = "") -> int:
+                   file_id: str = "", stage: str = "",
+                   text_only: bool = False) -> int:
     """The ONE main-channel writer for every setup (Viva 2026-09-14 link-chain
     law, verbatim): «پیام مختصر همون کد» is the PERMANENT compact anchor —
     updates never delete or edit it; each numbered update REPLACES only the
@@ -9117,7 +9116,18 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
                    "update": "به‌روزرسانی رصد"}.get(kind, "")
     _label = _chart_label(symbol=getattr(candidate, "symbol", ""),
                           code=_public_code(candidate), title_fa=_kind_title)
-    if stage:
+    if text_only:
+        _photo_mid = 0
+        if stage:
+            mid = _post_stage_text_only(
+                candidate, stage, "execution", caption, target,
+                reply_to=int(reply_to or 0) or None, reply_markup=markup)
+        else:
+            mid = send_message(
+                caption, target,
+                reply_to_message_id=int(reply_to or 0) or None,
+                reply_markup=markup)
+    elif stage:
         _photo_mid, mid = _post_stage_chart_then_text(
             candidate, stage, "execution", chart, caption, target,
             reply_to=int(reply_to or 0) or None, reply_markup=markup,
@@ -9186,12 +9196,12 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
 
 def send_educational_setup(candidate: SignalCandidate,
                            chart_df: Optional[pd.DataFrame]) -> bool:
-    """Publish one initial chart+compact message; detailed output is reversible.
+    """Publish the initial WATCH; COST_SAVER is text-only and render-free.
 
-    COST_SAVER_V1 deliberately leaves ``build_educational_message`` and the
-    education-channel package intact but does not call either.  The alert stage
-    is still rendered exactly once because the owner's compact/main detection
-    package requires that image.
+    The first public item is an observation, not an entry package.  Under the
+    active profile it therefore sends one compact text post and allocates no
+    chart, long detail, separator or mirror.  LEGACY_FULL and the explicit
+    initial-chart override remain reversible rollback paths.
     """
     target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
     _stamp_source_candle(candidate, chart_df)
@@ -9246,15 +9256,19 @@ def send_educational_setup(candidate: SignalCandidate,
             _store_alert_message_id(
                 candidate, "education_message_id", detail_mid)
     else:
-        # Cost mode still needs the one compact/Main detection chart, but never
-        # enters the education destination or builds its long message.
-        chart, alert_file_id = (_stage_chart(
-            candidate, "alert", chart_df, confirmed=False)
-            if chart_df is not None else (None, ""))
-        if not chart and not alert_file_id:
-            print(f"Initial compact blocked {candidate.signal_id}: "
-                  "required chart artifact missing")
-            return False
+        # Active contract: WATCH is text-only.  An explicit chart override can
+        # temporarily restore the old compact image without restoring the long
+        # education package or separator.
+        if initial_alert_chart_enabled(candidate):
+            chart, alert_file_id = (_stage_chart(
+                candidate, "alert", chart_df, confirmed=False)
+                if chart_df is not None else (None, ""))
+            if not chart and not alert_file_id:
+                print(f"Initial compact blocked {candidate.signal_id}: "
+                      "required chart artifact missing")
+                return False
+        else:
+            candidate.metadata["initial_watch_text_only"] = True
 
     slot_mid = 0
     try:
@@ -9284,7 +9298,8 @@ def send_educational_setup(candidate: SignalCandidate,
 
         slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
             chart=(None if alert_file_id else chart), file_id=alert_file_id,
-            markup=markup, kind="compact", stage="alert")
+            markup=markup, kind="compact", stage="alert",
+            text_only=not bool(chart or alert_file_id))
         if slot_mid:
             candidate.metadata["alerts_short_message_id"] = int(slot_mid)
         chain = _setup_chain_get(candidate)
@@ -9859,7 +9874,13 @@ def _tf_channel_text(candidate: SignalCandidate, result_line: str) -> str:
                               + "\n".join(f"• {x}" for x in _lines35[:4]) + "\n\n")
         except Exception:
             _onchain35 = ""
-    return head + "\n".join(rows) + "\n\n" + result_line + _onchain35 + "\n📌 <b>VIVAMON-Labs-Pro</b>"
+    card = (head + "\n".join(rows) + "\n\n" + result_line + _onchain35
+            + "\n📌 <b>VIVAMON-Labs-Pro</b>")
+    # Owner correction 2026-10-19: every number in the setup-specific
+    # confirmed channels is ASCII/English again.  Keep Persian prose and RTL
+    # ordering, but normalize timeframe, score, entry, stop, TP, percentages,
+    # on-chain figures and the immutable public id at the final boundary.
+    return _ascii_digits(card)
 
 
 def _spot_event_candidate(event: dict):
@@ -9912,9 +9933,7 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
     stage = f"h{index}"
     sym = str(pos.get("symbol") or "").upper()
     tf = str(pos.get("tf") or "").upper()
-    lane = ("MACRO" if pos.get("spot_macro")
-            or str(pos.get("spot_lane") or "").upper() == "MACRO"
-            else "LIVE")
+    lane = "LIVE"
     geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
     code = _ascii_digits(pos.get("code") or "")
     claim = dict(chain_claim or {})
@@ -9927,9 +9946,8 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
     if not claim.get("acquired"):
         print(f"SPOT hit claim blocked {code}/{stage}: {claim.get('reason')}")
         return 0
-    if not chart and not file_id:
-        # No chart means no public hit.  The caller may release this reservation
-        # before any Telegram request and retry after the artifact is available.
+    if (not chart and not file_id
+            and claim.get("chart_required") is not False):
         return 0
     code = _ascii_digits(claim.get("code") or code)
     if not code:
@@ -9960,12 +9978,20 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
         "", "━━━━━━━━━━━━━━━━━━", f"🆔 <code>{_e(code)}</code>",
     ])
     try:
-        photo_mid, text_mid = _post_stage_chart_then_text(
-            code, kind, "spot", chart, text, chat,
-            reply_to=int(claim.get("reply_to") or 0) or None,
-            label=_chart_label(symbol=sym, code=code, title_fa=f"هیت {fa}"),
-            file_id=file_id, spot_domino=True)
-        photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
+        if claim.get("chart_required") is False:
+            photo_mid = int(claim.get("reuse_photo_mid") or 0)
+            text_mid = int(_post_stage_text_only(
+                code, kind, "spot", text, chat,
+                reply_to=(int(claim.get("reply_to") or 0)
+                          or int(claim.get("reuse_text_mid") or 0)
+                          or None)) or 0)
+        else:
+            photo_mid, text_mid = _post_stage_chart_then_text(
+                code, kind, "spot", chart, text, chat,
+                reply_to=int(claim.get("reply_to") or 0) or None,
+                label=_chart_label(symbol=sym, code=code, title_fa=f"هیت {fa}"),
+                file_id=file_id, spot_domino=True)
+            photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
         if not photo_mid or not text_mid:
             return 0
         committed = spot_chain_commit_stage(
@@ -10012,9 +10038,9 @@ def send_spot_event(event: dict, chart: Optional[bytes] = None) -> bool:
 
 
 _SPOT_ALERT_TITLE = {
-    "INITIAL": "🧭 هشدار ابتدایی و شناسایی الگو",
-    "MACRO_INSIDE": "🧭 ساختار ماکرو فعال داخل الگو",
-    "TOUCH": "🖐 برخورد اولیه به الگو",
+    "INSIDE": "🧭 داخل الگوی محلی معتبر",
+    "INITIAL": "🧭 داخل الگوی محلی معتبر",
+    "TOUCH": "🖐 اولین برخورد به الگو",
     "NEAR_BREAK": "⏳ در حال شکست / نزدیک ضلع",
     # R99q22 (his conditions 3/4): price is back at the broken edge — the
     # break-even pullback he described («پولبک زده به نزدیکی محل شکست»).
@@ -10052,8 +10078,16 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     stage supersedes weaker unsent claims.  The chart replies to the strongest
     real earlier receipt when one exists, and its explanation replies to it.
     """
+    if ((item or {}).get("spot_macro")
+            or str((item or {}).get("spot_lane") or "").upper() == "MACRO"):
+        print("SPOT MACRO publication suppressed: lane retired")
+        return 0
     chat = str(CHAT_ID_SPOT or "")
-    if not chat or (not chart and not file_id):
+    _claim_hint = dict((item or {}).get("_domino_claim") or {})
+    _text_only_progression = bool(
+        _claim_hint and _claim_hint.get("chart_required") is False
+        and int(_claim_hint.get("reuse_photo_mid") or 0) > 0)
+    if not chat or (not chart and not file_id and not _text_only_progression):
         return False
     from analysis.spot_engine import (
         build_spot_alert_candidate, spot_chain_claim_is_active,
@@ -10074,8 +10108,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
                        or spot_domino_stage(item)).lower()
     # Semantic stage owns the public wording.  In particular, a ticker
     # BREAK_UP/BREAK_DOWN is still only ``break_watch`` until a candle closes.
-    if domino_stage == "initial" and raw_stage != "MACRO_INSIDE":
-        raw_stage = "INITIAL"
+    if domino_stage == "initial":
+        raw_stage = "INSIDE"
     elif domino_stage == "touch":
         raw_stage = "TOUCH"
     elif domino_stage == "break_watch" and raw_stage != "RETEST":
@@ -10145,15 +10179,11 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     except Exception:
         vr = 0.0
     fa = str(item.get("pattern_fa") or "")
-    if raw_stage == "INITIAL":
+    if raw_stage in {"INSIDE", "INITIAL"}:
         analysis_line = (
-            "هندسهٔ معتبر در مرحلهٔ ابتدایی شناسایی شد؛ اگر نخستین مشاهده در "
-            "مرحلهٔ قوی‌تری باشد، هشدارهای ضعیف‌تر بازسازی و تکرار نمی‌شوند.")
-    elif raw_stage == "MACRO_INSIDE":
-        analysis_line = (
-            f"ساختار بلندمدت مستقل هنوز داخل مرزهای الگوست؛ ضلع "
+            f"هندسهٔ محلی معتبر هنوز داخل مرزهای الگوست؛ ضلع "
             f"{'بالا' if side == 'HIGH' else 'پایین'} نزدیک‌تر است (≈ {dist:.2f}٪). "
-            "این شناسایی ماکرو سیگنال ورود نیست.")
+            "این وضعیت سیگنال ورود نیست و همین هندسه فقط یک تصویر عمومی دارد.")
     elif raw_stage == "NEAR_BREAK":
         analysis_line = (
             f"قیمت در فاز فشار/شکستِ ضلع {'بالا' if side == 'HIGH' else 'پایین'} "
@@ -10194,14 +10224,22 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
     text = "\n".join(lines)
     stage_artifact = str(artifact_stage or f"spot_{domino_stage}")
     try:
-        photo_mid, text_mid = _post_stage_chart_then_text(
-            signal_id, stage_artifact, "spot", chart, text, chat,
-            reply_to=int(claim.get("reply_to") or 0) or None,
-            label=_chart_label(
-                symbol=sym, code=code,
-                title_fa=_SPOT_ALERT_TITLE.get(raw_stage, "هشدار اسپات")),
-            file_id=file_id, spot_domino=True)
-        photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
+        if claim.get("chart_required") is False:
+            photo_mid = int(claim.get("reuse_photo_mid") or 0)
+            text_mid = int(_post_stage_text_only(
+                signal_id, stage_artifact, "spot", text, chat,
+                reply_to=(int(claim.get("reply_to") or 0)
+                          or int(claim.get("reuse_text_mid") or 0)
+                          or None)) or 0)
+        else:
+            photo_mid, text_mid = _post_stage_chart_then_text(
+                signal_id, stage_artifact, "spot", chart, text, chat,
+                reply_to=int(claim.get("reply_to") or 0) or None,
+                label=_chart_label(
+                    symbol=sym, code=code,
+                    title_fa=_SPOT_ALERT_TITLE.get(raw_stage, "هشدار اسپات")),
+                file_id=file_id, spot_domino=True)
+            photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
         if not photo_mid or not text_mid:
             return 0
         committed = spot_chain_commit_stage(
@@ -10319,6 +10357,10 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
     _spot_confirm_claim = dict(chain_claim or {})
     if _is_spot_confirm:
         md = dict(getattr(candidate, "metadata", None) or {})
+        if (md.get("spot_macro")
+                or str(md.get("spot_lane") or "").upper() == "MACRO"):
+            print(f"SPOT MACRO confirmation suppressed {code}: lane retired")
+            return 0
         code = _ascii_digits(code)
         md["public_code"] = code
         candidate.metadata = md
@@ -10383,7 +10425,11 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
             return 0
     if not file_id:
         file_id = _stage_file_id(str(candidate.signal_id), "confirmation")
-    if not chart and not file_id:
+    _spot_text_only_confirm = bool(
+        _is_spot_confirm
+        and _spot_confirm_claim.get("chart_required") is False
+        and int(_spot_confirm_claim.get("reuse_photo_mid") or 0) > 0)
+    if not chart and not file_id and not _spot_text_only_confirm:
         print(f"TF-channel publish blocked {code} → {chat}: confirmation chart artifact missing")
         return 0
     copy_chat = ""
@@ -10446,16 +10492,24 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
             print(f"SPOT confirmation token check failed {code}: {exc}")
             return 0
     try:
-        _ph, mid = _post_stage_chart_then_text(
-            candidate, "confirmation", "announce", chart, text, chat,
-            label=_chart_label(symbol=candidate.symbol, code=code, title_fa="تأیید سیگنال"),
-            file_id=file_id,
-            reply_to=int(reply_to or 0) or None,
-            spot_domino=_is_spot_confirm,
-            copy_from_chat=copy_chat,
-            copy_from_message_id=copy_photo_mid,
-            # Zero is deliberate: setup channels format their own legacy card.
-            copy_from_text_message_id=0)
+        if _spot_text_only_confirm:
+            _ph = int(_spot_confirm_claim.get("reuse_photo_mid") or 0)
+            mid = int(_post_stage_text_only(
+                candidate, "confirmation", "announce", text, chat,
+                reply_to=(int(reply_to or 0)
+                          or int(_spot_confirm_claim.get(
+                              "reuse_text_mid") or 0)
+                          or None)) or 0)
+        else:
+            _ph, mid = _post_stage_chart_then_text(
+                candidate, "confirmation", "announce", chart, text, chat,
+                label=_chart_label(symbol=candidate.symbol, code=code, title_fa="تأیید سیگنال"),
+                file_id=file_id,
+                reply_to=int(reply_to or 0) or None,
+                spot_domino=_is_spot_confirm,
+                copy_from_chat=copy_chat,
+                copy_from_message_id=copy_photo_mid,
+                copy_from_text_message_id=0)
         if not mid:
             print(f"TF-channel publish failed {code} → {chat}")
             return 0
@@ -10542,6 +10596,10 @@ def _tf_channel_apply_mark(text: str, kind: str, url: str,
             _fa_i = _fa9[i] if 1 <= i <= 9 else str(i)
             variants = [
                 (f"• {mark} TP{i}:", f"• TP{i}: <b>", f"• {mark} TP{i}: "),
+                (f"• {mark} هدف {i}:", f"• هدف {i}: <b>",
+                 f"• {mark} هدف {i}: "),
+                # Rolling compatibility for cards published before the owner
+                # restored English digits on 2026-10-19.
                 (f"• {mark} هدف {_fa_i}:", f"• هدف {_fa_i}: <b>",
                  f"• {mark} هدف {_fa_i}: "),
             ]
@@ -10588,11 +10646,13 @@ def _tf_channel_apply_mark(text: str, kind: str, url: str,
 
 def tf_channel_mark_hit(code: str, kind: str, results_chat: str,
                         results_mid: int, label: str = "",
-                        stop_price: float = 0.0) -> bool:
-    """Tick the fired leg on the announce card AND point «آخرین نتیجه» at it.
+                        stop_price: float = 0.0,
+                        results_photo_mid: int = 0) -> bool:
+    """Link every fired TP/stop number and refresh the final-result section.
 
-    One Telegram edit does both, so the card a member opens mid-trade shows
-    every hit printed so far with a working link to each one.
+    TP/stop prices point to their exact hit receipts.  FINAL carries two direct
+    links under the same immutable id: its chart photo and its text message in
+    the win-rate channel.
     """
     code = str(code or "")
     if not code:
@@ -10603,22 +10663,40 @@ def tf_channel_mark_hit(code: str, kind: str, results_chat: str,
     if not chat or not mid:
         return False
     link = _telegram_message_link(results_chat, int(results_mid)) if results_mid else ""
+    photo_link = (_telegram_message_link(results_chat, int(results_photo_mid))
+                  if results_photo_mid else "")
     text = str(chain.get("tfc_text") or "")
     marks = dict(chain.get("tfc_marks") or {})
     if not text:
         return False
+    event_kind = str(kind or "").lower()
     display_kind = ("trail_stop"
-                    if str(kind).lower() == "final" and float(stop_price or 0) > 0
+                    if event_kind == "final" and float(stop_price or 0) > 0
                     else kind)
     new_text = _tf_channel_apply_mark(text, display_kind, link,
                                       stop_price=stop_price)
-    _lbl = label or (f"{str(kind).upper()} HIT" if str(kind).lower().startswith("tp")
-                     else ("خروج با استاپ" if str(kind).lower() in ("stop", "trail_stop")
+    _lbl = label or (f"{str(kind).upper()} HIT" if event_kind.startswith("tp")
+                     else ("خروج با استاپ" if event_kind in ("stop", "trail_stop")
                            else "نتیجه نهایی"))
-    line = (f'🔗 آخرین نتیجه: <a href="{link}">{_e(_lbl)}</a>' if link
-            else f"🔗 آخرین نتیجه: {_e(_lbl)}")
-    if "🔗 آخرین نتیجه:" in new_text:
-        head = new_text.split("🔗 آخرین نتیجه:")[0].rstrip()
+    if event_kind == "final":
+        public_id = _ascii_digits(code)
+        destinations = []
+        if photo_link:
+            destinations.append(
+                f'<a href="{photo_link}">چارت نهایی {_e(public_id)}</a>')
+        if link:
+            destinations.append(
+                f'<a href="{link}">پیام نتیجه {_e(public_id)}</a>')
+        line = ("🔗 نتیجه نهایی: " + " • ".join(destinations)
+                if destinations else f"🔗 نتیجه نهایی: {_e(_lbl)} · {_e(public_id)}")
+    else:
+        line = (f'🔗 آخرین نتیجه: <a href="{link}">{_e(_lbl)}</a>' if link
+                else f"🔗 آخرین نتیجه: {_e(_lbl)}")
+    marker = ("🔗 نتیجه نهایی:" if "🔗 نتیجه نهایی:" in new_text
+              else "🔗 آخرین نتیجه:" if "🔗 آخرین نتیجه:" in new_text
+              else "")
+    if marker:
+        head = new_text.split(marker)[0].rstrip()
         new_text = head + "\n" + line + "\n\n📌 <b>VIVAMON-Labs-Pro</b>"
     else:
         new_text = new_text.replace("📌 <b>VIVAMON", line + "\n\n📌 <b>VIVAMON", 1)
@@ -10871,158 +10949,18 @@ def send_stage_a_watch(candidate: SignalCandidate, current_price: float,
 
 def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: float,
                        distance_atr: float) -> bool:
-    """Publish the immutable pre-confirmation READY chart exactly once."""
-    if not _publication_score_gate(candidate, "ready"):
-        return False
-    try:
-        stage = "ready"
-        file_id = _stage_file_id(candidate.signal_id, stage)
-        chart = None
-        if not file_id:
-            frame = chart_df
-            base = str(candidate.trigger_timeframe or "").lower()
-            try:
-                seen = (str(_infer_chart_tf(frame, candidate) or "").lower()
-                        if frame is not None and not getattr(frame, "empty", True) else "")
-                if (frame is None or getattr(frame, "empty", True)
-                        or (base and seen and seen != base)):
-                    fetched = _bypass_trigger_frame(candidate)
-                    frame = fetched if fetched is not None else None
-            except Exception:
-                frame = None
-            if frame is None or getattr(frame, "empty", True):
-                print(f"Stage-B without native frame {candidate.signal_id}")
-                return False
-            # A READY artifact may not silently retain ``confirm_tf`` or an old
-            # chart_view_tf.  Fail closed unless the tape itself proves that it
-            # is the originating trigger timeframe, then stamp that native TF
-            # before snapshot/artifact evidence is hashed.
-            seen = str(_infer_chart_tf(frame, candidate) or "").lower()
-            if base and seen != base:
-                print(f"Stage-B wrong frame {candidate.signal_id}: {seen} != {base}")
-                return False
-            candidate.metadata["chart_view_tf"] = base
-            candidate.metadata["chart_tf_scale"] = 1.0
-            candidate.metadata["chart_view_note"] = ""
+    """Stage B is retired: record internal observability and perform no I/O.
 
-            # Build/freeze once, before reserving the READY artifact.  Retries
-            # apply this snapshot instead of rebuilding it from newer candles.
-            ltf_df = None
-            try:
-                from analysis.trade_management import (ltf_for_trigger,
-                                                       TP1_CAP_BY_TF)
-                from data.fetcher import get_klines
-                ltf_df = get_klines(
-                    str(candidate.symbol),
-                    ltf_for_trigger(str(candidate.trigger_timeframe or "15m")),
-                    60, closed_only=False, use_cache=True)
-            except Exception:
-                ltf_df = None
-            candidate.metadata["target_ladder"] = build_ladder(
-                candidate.planned_entry, candidate.sl, candidate.direction,
-                candidate.market, candidate.tp2, structural_tp1=candidate.tp1,
-                fee_pct=(SETTINGS.fee_rate_percent
-                         + SETTINGS.slippage_percent) * 2.0 / 100.0,
-                trigger_tf=str(candidate.trigger_timeframe or "15m"),
-                wall_level=float((candidate.metadata or {}).get("internal_wall") or 0.0),
-                ltf_df=ltf_df,
-                ltf_cap_pct=(float(TP1_CAP_BY_TF.get(
-                    str(candidate.trigger_timeframe or "15m"), 2.0))
-                    if ltf_df is not None else 0.0),
-            )
-            try:
-                if "close" in frame.columns:
-                    candidate.metadata["live_price"] = float(frame["close"].iloc[-1])
-                if (not candidate.metadata.get("tool_entry_ts")
-                        and "timestamp" in frame.columns):
-                    candidate.metadata["tool_entry_ts"] = str(
-                        getattr(candidate, "confirmed_at", "")
-                        or frame["timestamp"].iloc[-1])
-            except Exception:
-                pass
-            try:
-                from analysis.quality_engine import freeze_confirmed_snapshot
-                freeze_confirmed_snapshot(
-                    candidate, phase="READY", new_position_tool=True)
-            except Exception as exc:
-                print(f"Stage-B freeze failed {candidate.signal_id}: {exc}")
-                return False
-            chart, file_id = _stage_chart(
-                candidate, stage, frame, confirmed=False,
-                preconfirm_tool=True)
-        else:
-            try:
-                from analysis.quality_engine import apply_confirmed_snapshot
-                apply_confirmed_snapshot(candidate)
-            except Exception:
-                pass
-
-        if not _publication_reward_gate(candidate, "ready"):
-            return False
-        if not chart and not file_id:
-            print(f"Stage-B render failed {candidate.signal_id}")
-            return False
-        caption = (_approaching_caption(candidate, current_price, distance_atr,
-                                         stage="ready_b")
-                   + "\n📌 هندسه و چارت مرحله B فریز شد؛ Entry/Stop/نردبان اجرایی فقط یک‌بار "
-                     "با اولین کلوز معتبر و آخرین LocalBase در چارت مستقل Confirmed نهایی می‌شود.")
-        target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
-        chain = _setup_chain_get(candidate)
-        parent = (int(chain.get("watch_a") or 0)
-                  or int(chain.get("slot") or 0)
-                  or int(chain.get("anchor_pro") or chain.get("edu_short") or 0)) or None
-        source = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
-        source_mid = (candidate.metadata.get("education_chart_message_id")
-                      or candidate.metadata.get("education_message_id")
-                      or chain.get("edu") or 0)
-        link = _telegram_message_link(source, int(source_mid)) if source_mid else ""
-        markup = ({"inline_keyboard": [[{"text": "📚 تحلیل و چارت هشدار اولیه",
-                                          "url": link}]]}
-                  if link else None)
-        photo_mid, text_mid = _post_stage_chart_then_text(
-            candidate, stage, "execution", chart, caption, target,
-            reply_to=parent, reply_markup=markup,
-            label=_chart_label(symbol=candidate.symbol,
-                               code=_public_code(candidate),
-                               title_fa="مرحله B · آمادهٔ بررسی تأیید"),
-            file_id=file_id)
-        if not text_mid:
-            print(f"Stage-B post failed {candidate.signal_id}")
-            return False
-        file_id = file_id or _stage_file_id(candidate.signal_id, stage)
-        chain = _setup_chain_get(candidate)
-        chain["ready"] = int(text_mid)
-        chain["ready_photo"] = int(photo_mid or 0)
-        # Stage A (approach/watch_a) and Stage B (ready) are distinct immutable
-        # artifacts.  Never overwrite the Stage-A alias with a READY receipt;
-        # confirmation chooses the numerically newest explicit preconfirm key.
-        _setup_chain_set(candidate, chain)
-
-        if journal_enabled(candidate) and CHAT_ID_VIVA_SIGNALS:
-            main_link = _telegram_message_link(target, int(text_mid))
-            mirror_mid = _sig_mirror(
-                _public_code(candidate), "ready", caption,
-                None if file_id else chart, reply_kind="watch_a",
-                link=main_link, link_text="🔗 پیام مرحله B در کانال اصلی",
-                file_id=file_id, signal_id=candidate.signal_id, stage=stage,
-                subject=candidate)
-            if not mirror_mid:
-                return False
-
-        try:
-            from analysis.models import iso_now
-            candidate.metadata["stage_b_at"] = (
-                candidate.metadata.get("stage_b_at") or iso_now())
-        except Exception:
-            candidate.metadata.setdefault("stage_b_at", "")
-        candidate.metadata["stage_b_sent"] = True
-        candidate.metadata["stage_b_chart_mid"] = int(photo_mid or 0)
-        candidate.metadata["stage_b_text_mid"] = int(text_mid)
-        candidate.metadata["stage_b_file_id"] = file_id
-        return True
-    except Exception as exc:
-        print(f"Stage-B ready skipped {getattr(candidate, 'signal_id', '?')}: {exc}")
-        return False
+    READY added a second pre-entry chart after WATCH but before a valid close.
+    It had no independent trading decision, duplicated the detector geometry
+    and paid rendering/Telegram cost on every near-break chain.  Confirmation
+    now owns the sole evidence chart at the actual entry boundary.
+    """
+    del chart_df, current_price, distance_atr
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    md["stage_b_retired"] = True
+    candidate.metadata = md
+    return False
 
 
 def _latest_preconfirmation_anchor(candidate: SignalCandidate, chain: dict) -> int:
@@ -12191,7 +12129,8 @@ def send_trade_result(event: dict) -> int:
         try:
             tf_channel_mark_hit(str(event.get("public_code") or ""), "final",
                                 target, result_mid, f"نتیجه نهایی {result}",
-                                stop_price=displayed_sl if trailed else 0.0)
+                                stop_price=displayed_sl if trailed else 0.0,
+                                results_photo_mid=int(_photo or 0))
         except Exception as exc:
             print(f"TF-channel final-link refresh skipped: {exc}")
     return result_mid
@@ -12451,6 +12390,18 @@ def send_ladder_event(event: dict) -> bool:
     mid = int(text_mid or 0)
     if not mid:
         return 0
+    if setup_status_edits_enabled(event):
+        try:
+            protected = bool(not kind.startswith("TP") and protected_stop)
+            tf_channel_mark_hit(
+                str(event.get("public_code") or ""),
+                ("trail_stop" if protected else stage),
+                str(target), int(mid),
+                (f"{kind} HIT" if kind.startswith("TP")
+                 else ("خروج محافظت‌شده" if protected else "خروج با استاپ")),
+                stop_price=(displayed_sl if protected else 0.0))
+        except Exception as exc:
+            print(f"TF-channel charted hit tick skipped: {exc}")
     file_id = file_id or _stage_file_id(
         str(event.get("signal_id") or ""), stage, event)
 

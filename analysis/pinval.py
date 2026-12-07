@@ -305,8 +305,16 @@ def pinval_tohom_confirmation(candidate, lower_closed_df=None, **kw):
     path anyway.  Routing through this home makes ownership explicit without
     changing the successful lower-TF evidence contract.
     """
+    from analysis.publication_policy import geometry_publication_decision
     from analysis.tohom import evaluate_tohom_confirmation as _evaluate
 
+    geometry = geometry_publication_decision(candidate, stage="confirmation")
+    if not geometry.allowed:
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        md["last_reject_code"] = geometry.reason
+        candidate.metadata = md
+        return (False, candidate,
+                "هندسهٔ بومی PINVAL ناقص است؛ پترن یا TRENDLINE مستقل با بیش از ۳ برخورد لازم است.")
     ok, candidate, reason = _evaluate(candidate, lower_closed_df, **kw)
     if ok:
         md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
@@ -358,8 +366,8 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
     """Attach one strong native-TF shape only when the pin touches its boundary.
 
     This is association, not a generic decoration scan. A named pattern needs
-    both calibrated 3-contact rails; a native one-rail TRENDLINE needs three
-    contacts on the direction-consistent wick side. The relevant pin wick must
+    both calibrated 3-contact rails; a native one-rail TRENDLINE needs more
+    than three contacts on the direction-consistent wick side. The relevant pin wick must
     reach the calibrated 0.75 ATR edge band. Geometry is never refit, completed,
     or weakened for appearance.
     """
@@ -441,15 +449,15 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                 # A real one-rail trendline is valid PINWALL structure too. It
                 # was previously discarded solely because this association
                 # path demanded a two-edge named pattern, even when the native
-                # fitter supplied 3+ contacts on the exact wick-facing side.
+                # fitter supplied 4+ contacts on the exact wick-facing side.
                 # Keep only the direction-consistent boundary: support/LOW for
                 # LONG, resistance/HIGH for SHORT. Never complete a second rail
-                # and never accept a weak two-pivot chart stub.
+                # and never accept a weak two/three-touch chart stub.
                 wanted_side = "LOW" if str(direction).upper() == "LONG" else "HIGH"
                 eligible = [line for line in lines
                             if str(line.get("side") or "").upper() == wanted_side
                             and len(line.get("points") or []) >= 2
-                            and _touches(line) >= 3
+                            and _touches(line) > 3
                             and _alive(line)]
                 if not eligible:
                     continue
@@ -639,6 +647,8 @@ def attach_routed_tlbreak_pin_geometry(candidate, line, frame, *, direction: str
         import copy
         from analysis.tlbreak import validated_tlbreak_line_pattern
 
+        if int(getattr(line, "touch_count", 0) or 0) <= 3:
+            return False
         side = "LOW" if str(direction or "").upper() == "LONG" else "HIGH"
         pattern = validated_tlbreak_line_pattern(
             line, frame, side=side, pattern_tf=pattern_tf)
@@ -693,14 +703,13 @@ def attach_routed_tlbreak_pin_geometry(candidate, line, frame, *, direction: str
 def pinval_apply_render_contract(candidate, frame):
     """Keep only geometry that participated in this PINVAL detection.
 
-    PINVAL is zone-first.  The exact FVG/context/polarity zone that authorised
-    the pin is retained with its immutable detector-owned bias. A generic
-    post-selection scan may discover an unrelated wedge/channel on the same
-    tape, but that shape did not mint the pin and may not appear as its
-    explanation. When the pin was accepted on a validated line edge—or a
-    complete native pattern is strictly associated with its wick—the exact
-    timestamped line/pair is retained; otherwise no pattern trendline is drawn.
-    Higher-timeframe context remains prose only.
+    The exact FVG/context/polarity zone remains useful context, but it cannot
+    authorise public geometry by itself. A generic post-selection scan may
+    discover an unrelated wedge/channel on the same tape; that shape did not
+    mint the pin and may not appear as its explanation. Only a complete native
+    pattern strictly associated with the wick, or the exact independent 4+
+    touch line accepted by the detector, is retained. Higher-timeframe context
+    remains prose only.
     """
     try:
         md = getattr(candidate, "metadata", None)
@@ -742,6 +751,9 @@ def pinval_apply_render_contract(candidate, frame):
                  "ts0": ((ln.get("points") or [{}])[0].get("ts")),
                  "p0": ((ln.get("points") or [{}])[0]),
                  "p1": ((ln.get("points") or [{}])[-1]),
+                 "touch_count": int(ln.get("touch_count") or 0),
+                 "touch_evidence": list(ln.get("touch_evidence") or []),
+                 "touch_indices": list(ln.get("touch_indices") or []),
                  "break_x": ln.get("break_x")}
                 for ln in lines
             ]

@@ -767,7 +767,8 @@ def due(symbol: str) -> bool:
         return True
 
 def prebreak_candidates(bundle, *, cap: Optional[int] = None,
-                        skip_setups: Optional[Any] = None) -> List[Any]:
+                        skip_setups: Optional[Any] = None,
+                        trigger_tfs: Optional[Any] = None) -> List[Any]:
     """Mint the pre-break WATCH candidates for one symbol (the scan's own
     education lane posts them, with the chart and the standard watch budget).
 
@@ -785,6 +786,8 @@ def prebreak_candidates(bundle, *, cap: Optional[int] = None,
     if not due(symbol):
         return out
     _skip = {str(x).upper() for x in (skip_setups or ())}
+    _due_tfs = ({str(x).lower() for x in trigger_tfs}
+                if trigger_tfs is not None else None)
     _all: List[Dict[str, Any]] = []
     for setup in list(PROVIDERS.keys()):
         if len(out) >= _cap:
@@ -798,6 +801,8 @@ def prebreak_candidates(bundle, *, cap: Optional[int] = None,
             continue
         _minted: List[Dict[str, Any]] = []
         for tf in setup_tfs(setup):
+            if _due_tfs is not None and str(tf).lower() not in _due_tfs:
+                continue
             try:
                 df = bundle.get(tf)
             except Exception:

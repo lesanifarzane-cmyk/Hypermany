@@ -139,23 +139,30 @@ def test_weekly_path_accepts_roughly_two_years_without_weakening_other_tfs():
 
 
 @pytest.mark.parametrize(
-    ("relative_path", "tf"),
+    ("relative_path", "tf", "expected_local"),
     [
-        ("ourbit_APTUSDT_1w.csv", "1w"),
-        ("ourbit_SANDUSDT_3d.csv", "3d"),
-        ("ourbit_APTUSDT_1d.csv", "1d"),
+        ("ourbit_APTUSDT_1w.csv", "1w", False),
+        ("ourbit_SANDUSDT_3d.csv", "3d", False),
+        ("ourbit_APTUSDT_1d.csv", "1d", True),
     ],
 )
-def test_real_weekly_three_day_and_daily_tapes_reach_public_geometry(
-        relative_path, tf):
+def test_real_tapes_publish_only_when_current_local_geometry_survives(
+        relative_path, tf, expected_local):
     root = Path(__file__).parents[1]
     frame = pd.read_csv(root / "experiments" / "ourbit_tapes" / relative_path)
     command = spot_adapter.detect_spot_principal(frame, tf)
-    assert command is not None, f"{tf} path was silently closed"
+    if not expected_local:
+        assert command is None
+        return
+    assert command is not None
     assert command["pattern_tf"] == tf
     assert len(command["lines"]) in (1, 2)
     verdict = spot_adapter.validate_spot_public_geometry(command, frame)
     assert verdict.allowed, verdict.reason
+    local = spot_adapter.spot_local_geometry_contract(command, frame, tf)
+    assert local.allowed, local.reason
+    assert command["spot_macro"] is False
+    assert command["spot_lane"] == "LIVE"
 
 
 def test_exact_eleven_pattern_vocabulary_and_three_plus_two_is_accepted():
@@ -206,19 +213,20 @@ def test_unreasonable_edge_length_difference_fails_closed():
     assert verdict.reason == "EDGE_EVIDENCE_SPAN_IMBALANCE"
 
 
-def test_single_trendline_is_allowed_only_after_three_real_touches():
+def test_single_trendline_is_allowed_only_after_more_than_three_real_touches():
     good = {
-        "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
-        "shape": "single", "lines": [_line("HIGH", (10, 35, 70))],
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "trendline_direction": "HORIZONTAL",
+        "shape": "single", "lines": [_line("HIGH", (10, 25, 45, 70))],
         "spot_dedicated_engine": True, "geometry_owner": "SPOT_ENGINE",
         "engine_geometry": True, "trade_geometry": True, "x0": 10, "x1": 80,
     }
     verdict = _verdict(good)
     assert verdict.allowed, verdict.reason
-    bad = dict(good, lines=[_line("HIGH", (10, 70))])
+    bad = dict(good, lines=[_line("HIGH", (10, 35, 70))])
     verdict = _verdict(bad)
     assert not verdict.allowed
-    assert verdict.reason == "SINGLE_LINE_REQUIRES_3_TOUCHES"
+    assert verdict.reason == "SINGLE_LINE_REQUIRES_MORE_THAN_3_TOUCHES"
 
 
 def test_detector_order_is_eleven_patterns_then_single_line_then_silence(monkeypatch):

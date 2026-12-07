@@ -61,7 +61,16 @@ def test_real_at4x_logo_raster_is_opaque_frameless_and_has_no_dark_border():
     M._setup_logo_image.cache_clear()
     mark = M._setup_logo_image(M.SETUP_HEADER_LOGO_HEIGHT_PX)
     try:
-        assert mark.shape == (81, 78, 3)
+        # Width follows the approved @4x asset after its alpha-bounds crop;
+        # no master-logo substitution is allowed to change the aspect ratio.
+        from PIL import Image
+        source = Image.open(M.CHART_LOGO_PATH).convert("RGBA")
+        bounds = source.getchannel("A").getbbox()
+        if bounds:
+            source = source.crop(bounds)
+        expected_width = round(source.width * M.SETUP_HEADER_LOGO_HEIGHT_PX
+                               / source.height)
+        assert mark.shape == (81, expected_width, 3)
         assert mark.dtype == np.uint8
         assert int(mark[0, 0].min()) >= 250
         nonwhite = np.any(mark < 248, axis=2)

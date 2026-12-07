@@ -209,6 +209,7 @@ def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
     import pandas as pd
 
     import analysis.setups_experimental as setups
+    import analysis.pinval as pinval
     import data.fetcher as fetcher
     from config import get_settings
     from data.fetcher import MarketBundle
@@ -242,6 +243,31 @@ def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
              "bias": 7.0, "total": 67.0},
         ),
     )
+    # Keep this test focused on quality identity while satisfying the current
+    # non-negotiable PINVAL admission boundary: one detector-owned independent
+    # TRENDLINE with four real contacts.
+    contact_indices = (5, 15, 25, 35)
+    contact_price = float(trigger["low"].iloc[contact_indices[0]])
+    strong_pattern = {
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "law_valid": True, "geometry_owner": "PINVAL_NATIVE_ASSOCIATION",
+        "pinval_owned": True, "pin_association": True,
+        "lines": [{
+            "side": "LOW", "slope": 0.0, "intercept": contact_price,
+            "points": [
+                {"index": contact_indices[0], "price": contact_price},
+                {"index": contact_indices[-1], "price": contact_price},
+            ],
+            "touch_count": 4,
+            "touch_evidence": [
+                {"index": index, "price": contact_price}
+                for index in contact_indices
+            ],
+        }],
+    }
+    monkeypatch.setattr(
+        pinval, "associate_pin_pattern",
+        lambda *_args, **_kwargs: strong_pattern)
 
     candidate = setups.detect_pinbar_zone(
         MarketBundle("ETCUSDT", frames, {}), "DAYTRADE")

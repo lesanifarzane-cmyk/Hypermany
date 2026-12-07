@@ -80,7 +80,9 @@ def test_only_current_setup4_explicit_local_source_deploy_workflow_is_active():
     assert "vars.RAILWAY_SERVICE_ID" in workflow
     assert 'project.get("name") != project_name' in workflow
     assert "Railway project ID does not resolve to Setup 4" in workflow
-    assert "https://setup-4-production.up.railway.app/healthz" in workflow
+    assert "vars.RAILWAY_PRODUCTION_DOMAIN" in workflow
+    assert "https://${{ vars.RAILWAY_PRODUCTION_DOMAIN }}/healthz" in workflow
+    assert "setup-4-production.up.railway.app" not in workflow
     assert "railway up --project" in workflow
     assert "railway up ." not in workflow
     assert "serviceInstanceDeployV2" not in workflow

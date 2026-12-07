@@ -3,7 +3,7 @@
 The order is non-negotiable:
 
 1. an exact member of the eleven canonical two-edge families;
-2. only when none survives, one real three-touch trendline;
+2. only when none survives, one real trendline with more than three contacts;
 3. otherwise silence.
 
 This module validates detector evidence but never repairs, refits, snaps or
@@ -33,6 +33,10 @@ SPOT_CANONICAL_SINGLE_LINE_TYPES = tuple(CANONICAL_SINGLE_LINE_TYPES)
 # the same fail-closed replay as wick rails and must not disappear downstream.
 SPOT_PUBLIC_GEOMETRY_CONTRACTS = frozenset({
     "ELEVEN_3_PLUS_2_WICK_V1",
+    "SINGLE_4_TOUCH_WICK_V2",
+    "SINGLE_4_TOUCH_BODY_V2",
+    # Read-only rolling compatibility; current validation still rejects a
+    # command whose evidence has fewer than four contacts.
     "SINGLE_3_TOUCH_WICK_V1",
     "SINGLE_3_TOUCH_BODY_V1",
 })
@@ -343,8 +347,8 @@ def validate_spot_public_geometry(pattern: dict,
     """Non-bypassable public Spot geometry gate.
 
     Named patterns require two complete opposite edges with 3+2 touches and
-    comparable evidence spans.  A single line requires three touches and no
-    synthetic opposite side.  Both paths require exact standard wick anchors
+    comparable evidence spans.  A single TRENDLINE requires more than three
+    contacts and no synthetic opposite side. Both paths require exact anchors
     and a strict extension-pivot envelope.
     """
     if not isinstance(pattern, dict) or frame is None or len(frame) < 2:
@@ -379,8 +383,8 @@ def validate_spot_public_geometry(pattern: dict,
             return _deny("EDGE_EVIDENCE_SPAN_IMBALANCE")
     else:
         touches = tuple(evidence[0].get("touches") or ())
-        if len(touches) < 3:
-            return _deny("SINGLE_LINE_REQUIRES_3_TOUCHES")
+        if len(touches) <= 3:
+            return _deny("SINGLE_LINE_REQUIRES_MORE_THAN_3_TOUCHES")
         slope = float(lines[0].get("log_slope")
                       if lines[0].get("log_slope") is not None
                       else lines[0].get("slope") or 0.0)
@@ -390,6 +394,12 @@ def validate_spot_public_geometry(pattern: dict,
             return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
         if slug == "STATIC_HORIZONTAL" and abs(slope) > 1e-6:
             return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
+        if slug == "TRENDLINE":
+            declared = str(pattern.get("trendline_direction") or "").upper()
+            actual = ("HORIZONTAL" if abs(slope) <= 1e-6
+                      else "ASCENDING" if slope > 0 else "DESCENDING")
+            if declared and declared != actual:
+                return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
 
     try:
         analysis_window = int(pattern.get("spot_analysis_window") or 0)
@@ -419,6 +429,125 @@ def validate_spot_public_geometry(pattern: dict,
         if not envelope_ok:
             return _deny("EXTENSION_PIVOT_IGNORED")
     return _allow(slug=slug, kind="PATTERN" if is_family else "SINGLE_LINE")
+
+
+# Every public Spot timeframe is local-only.  Bar-count ceilings preserve each
+# TF cadence while forcing evidence to finish near LIVE; no broad MACRO lane.
+SPOT_LOCAL_MAX_EVIDENCE_SPAN = {
+    "4h": 180, "1d": 120, "3d": 90, "1w": 60,
+}
+SPOT_LOCAL_MAX_EDGE_AGE = {
+    "4h": 36, "1d": 24, "3d": 16, "1w": 10,
+}
+SPOT_LOCAL_MIN_EDGE_OVERLAP = 0.50
+SPOT_LOCAL_MAX_ACTIVE_DISTANCE_ATR = 3.0
+SPOT_LOCAL_MAX_RAIL_DISTANCE_ATR = 8.0
+SPOT_LOCAL_MAX_WIDTH_ATR = 8.0
+SPOT_LOCAL_GEOMETRY_CONTRACT = "SPOT_LOCAL_TECHCLASSIC_V1"
+
+
+def spot_local_geometry_contract(pattern: dict, frame: pd.DataFrame,
+                                 tf: str) -> SpotGeometryVerdict:
+    """Prove complete, recent, same-episode geometry near current price.
+
+    This gate never repairs geometry.  Stale, disjoint, wide, far, incomplete,
+    non-canonical, or MACRO commands fail closed before chart allocation.
+    """
+    if not isinstance(pattern, dict) or frame is None or len(frame) < 2:
+        return _deny("SPOT_GEOMETRY_MISSING")
+    lane = str(tf or pattern.get("pattern_tf") or "").lower()
+    if lane not in SPOT_LOCAL_MAX_EVIDENCE_SPAN:
+        return _deny("SPOT_TIMEFRAME_NOT_PUBLIC", tf=lane)
+    if (pattern.get("spot_macro")
+            or str(pattern.get("spot_lane") or "").upper() == "MACRO"):
+        return _deny("SPOT_MACRO_RETIRED")
+
+    slug = str(pattern.get("law_slug") or pattern.get("type") or "").upper()
+    lines = [line for line in (pattern.get("lines") or [])
+             if isinstance(line, dict)]
+    is_family = slug in SPOT_CANONICAL_PATTERN_FAMILIES
+    is_single = slug in SPOT_CANONICAL_SINGLE_LINE_TYPES
+    if is_family and len(lines) != 2:
+        return _deny("PATTERN_REQUIRES_TWO_COMPLETE_EDGES")
+    if is_single and len(lines) != 1:
+        return _deny("SINGLE_LINE_MUST_HAVE_ONE_EDGE")
+    if not (is_family or is_single):
+        return _deny("NON_CANONICAL_SPOT_FAMILY")
+
+    n = len(frame)
+    touch_sets, spans, latest, sides = [], [], [], []
+    for line in lines:
+        try:
+            touches = sorted({int(index) for index in
+                              (line.get("touch_indices") or [])
+                              if 0 <= int(index) < n})
+        except (TypeError, ValueError):
+            return _deny("LINE_EVIDENCE_MALFORMED")
+        minimum = 2 if is_family else 4
+        if len(touches) < minimum:
+            return _deny("PATTERN_TOUCH_LAW_3_PLUS_2" if is_family
+                         else "SINGLE_LINE_REQUIRES_MORE_THAN_3_TOUCHES")
+        touch_sets.append(touches)
+        spans.append(max(touches) - min(touches))
+        latest.append(max(touches))
+        sides.append(str(line.get("side") or "").upper())
+
+    if is_family:
+        if set(sides) != {"HIGH", "LOW"}:
+            return _deny("PATTERN_REQUIRES_OPPOSITE_EDGES")
+        if min(len(values) for values in touch_sets) < 2 \
+                or max(len(values) for values in touch_sets) < 3:
+            return _deny("PATTERN_TOUCH_LAW_3_PLUS_2")
+        overlap = max(0, min(max(values) for values in touch_sets)
+                      - max(min(values) for values in touch_sets))
+        overlap_ratio = overlap / max(1, min(spans))
+        if overlap_ratio < SPOT_LOCAL_MIN_EDGE_OVERLAP:
+            return _deny("EDGES_NOT_SAME_EPISODE",
+                         overlap_ratio=float(overlap_ratio))
+    else:
+        overlap_ratio = 1.0
+
+    union_span = (max(max(values) for values in touch_sets)
+                  - min(min(values) for values in touch_sets))
+    span_cap = int(SPOT_LOCAL_MAX_EVIDENCE_SPAN[lane])
+    if union_span > span_cap:
+        return _deny("LOCAL_EVIDENCE_TOO_LONG", span=int(union_span), cap=span_cap)
+    ages = [n - 1 - index for index in latest]
+    age_cap = int(SPOT_LOCAL_MAX_EDGE_AGE[lane])
+    if max(ages) > age_cap:
+        return _deny("LOCAL_EDGE_STALE", ages=tuple(ages), cap=age_cap)
+
+    try:
+        from analysis import viva_geometry as vg
+        logged = vg.log_ohlc(frame.reset_index(drop=True))
+        atr = max(float(vg.atr_log(logged)), 1e-12)
+        live = float(frame["close"].iloc[-1])
+        if not (math.isfinite(live) and live > 0):
+            return _deny("LIVE_PRICE_INVALID")
+        levels = [_line_price(line, n - 1) for line in lines]
+        if not levels or any(level is None or level <= 0 for level in levels):
+            return _deny("LIVE_EDGE_INVALID")
+        distances = [abs(math.log(float(level)) - math.log(live)) / atr
+                     for level in levels]
+        if (min(distances) > SPOT_LOCAL_MAX_ACTIVE_DISTANCE_ATR
+                or max(distances) > SPOT_LOCAL_MAX_RAIL_DISTANCE_ATR):
+            return _deny("GEOMETRY_TOO_FAR_FROM_LIVE",
+                         distances_atr=tuple(float(x) for x in distances))
+        width_atr = ((max(math.log(float(level)) for level in levels)
+                      - min(math.log(float(level)) for level in levels)) / atr
+                     if len(levels) > 1 else 0.0)
+        if width_atr > SPOT_LOCAL_MAX_WIDTH_ATR:
+            return _deny("GEOMETRY_TOO_WIDE_AT_LIVE", width_atr=float(width_atr))
+    except Exception:
+        return _deny("LOCAL_GEOMETRY_UNMEASURABLE")
+
+    return _allow(
+        contract=SPOT_LOCAL_GEOMETRY_CONTRACT,
+        tf=lane, evidence_span=int(union_span), edge_ages=tuple(ages),
+        overlap_ratio=float(overlap_ratio),
+        live_distances_atr=tuple(float(x) for x in distances),
+        live_width_atr=float(width_atr),
+    )
 
 
 def _line_command(line, frame, side: str, x1: int, *,
@@ -572,17 +701,29 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     verdict = validate_spot_public_geometry(command, frame)
     if not verdict.allowed:
         return None
+    local = spot_local_geometry_contract(
+        command, frame, str(command.get("pattern_tf") or ""))
+    if not local.allowed:
+        return None
     command["spot_geometry_contract"] = "ELEVEN_3_PLUS_2_WICK_V1"
+    command["spot_local_geometry_contract"] = SPOT_LOCAL_GEOMETRY_CONTRACT
+    command["spot_local_geometry_metrics"] = copy.deepcopy(local.details)
+    command["spot_lane"] = "LIVE"
+    command["spot_macro"] = False
     return command
 
 
 def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
-    """Convert the real three-touch fallback without inventing a second edge."""
+    """Convert a real 4+ contact TRENDLINE without inventing another edge."""
     if not isinstance(analysis, dict) or frame is None or len(frame) < 2:
         return None
     slug = str(analysis.get("slug") or "").upper()
     if slug not in SPOT_CANONICAL_SINGLE_LINE_TYPES:
         return None
+    direction = ({"DYNAMIC_ASCENDING": "ASCENDING",
+                  "DYNAMIC_DESCENDING": "DESCENDING",
+                  "STATIC_HORIZONTAL": "HORIZONTAL"}.get(slug)
+                 or str(analysis.get("trendline_direction") or "").upper())
     side = str(analysis.get("side") or "HIGH").upper()
     line = _line_command(
         analysis.get("line"), frame, side,
@@ -592,7 +733,9 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     if not line:
         return None
     command = {
-        "type": slug, "law_slug": slug, "shape": "single", "lines": [line],
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "trendline_direction": direction, "source_line_slug": slug,
+        "shape": "single", "lines": [line],
         "law_valid": True, "spot_complete_structure": True,
         "spot_dedicated_engine": True, "geometry_owner": "SPOT_ENGINE",
         "engine_geometry": True, "trade_geometry": True,
@@ -612,11 +755,21 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
         "spot_body_adjusted_upper": bool(
             analysis.get("body_adjusted_upper")),
         "spot_geometry_contract": (
-            "SINGLE_3_TOUCH_BODY_V1" if analysis.get("body_adjusted_upper")
-            else "SINGLE_3_TOUCH_WICK_V1"),
+            "SINGLE_4_TOUCH_BODY_V2" if analysis.get("body_adjusted_upper")
+            else "SINGLE_4_TOUCH_WICK_V2"),
     }
     verdict = validate_spot_public_geometry(command, frame)
-    return command if verdict.allowed else None
+    if not verdict.allowed:
+        return None
+    local = spot_local_geometry_contract(
+        command, frame, str(command.get("pattern_tf") or ""))
+    if not local.allowed:
+        return None
+    command["spot_local_geometry_contract"] = SPOT_LOCAL_GEOMETRY_CONTRACT
+    command["spot_local_geometry_metrics"] = copy.deepcopy(local.details)
+    command["spot_lane"] = "LIVE"
+    command["spot_macro"] = False
+    return command
 
 
 def detect_spot_principal(frame, tf: str) -> Optional[dict]:
@@ -624,18 +777,28 @@ def detect_spot_principal(frame, tf: str) -> Optional[dict]:
     from analysis import engine_spot
     if frame is None or len(frame) < engine_spot.spot_min_analysis_bars(tf):
         return None
+    diagnostics = {}
     try:
-        analysis = engine_spot.analyze(frame, str(tf or "").lower())
+        try:
+            analysis = engine_spot.analyze(
+                frame, str(tf or "").lower(), diagnostics=diagnostics)
+        except TypeError as exc:
+            # Test doubles and rolling workers may still expose the old
+            # two-argument signature; the production detector owns diagnostics.
+            if "diagnostics" not in str(exc):
+                raise
+            analysis = engine_spot.analyze(frame, str(tf or "").lower())
     except Exception as exc:
         print(f"Spot eleven-family detector skipped {str(tf).upper()}: {exc}")
         analysis = None
+    if diagnostics.get("selected_pair_reject_reason"):
+        return None
     if analysis:
         if str(analysis.get("kind") or "") == "single_line":
-            command = single_line_to_render_pattern(analysis, frame)
-        else:
-            command = analysis_to_render_pattern(analysis, frame)
-        if command is not None:
-            return command
+            return single_line_to_render_pattern(analysis, frame)
+        # A selected named pair is indivisible: local/public validation failure
+        # is silence, never permission to manufacture a single-rail fallback.
+        return analysis_to_render_pattern(analysis, frame)
     try:
         single = engine_spot.best_single_trendline(frame, str(tf or "").lower())
     except Exception as exc:
@@ -667,70 +830,16 @@ def _spot_command_is_inside(command: dict, frame) -> bool:
 
 
 def detect_spot_macro_patterns(frame, tf: str, *, exclude=()) -> list:
-    """One additional inside macro structure for 1d/3d/1w.
-
-    The ordinary principal detector remains untouched.  Macro discovery asks
-    the same detector for explicit long windows, re-runs the same independent
-    public-geometry validator, requires a broad evidence span, and returns at
-    most one distinct geometry for the timeframe.
-    """
-    from analysis import engine_spot
-    lane = str(tf or "").lower()
-    if lane not in {"1d", "3d", "1w"} or frame is None:
-        return []
-    excluded = {str(value or "") for value in (exclude or ()) if value}
-    min_window = {"1d": 350, "3d": 210, "1w": 90}[lane]
-    candidates = []
-    seen = set(excluded)
-    for window in engine_spot.spot_analysis_windows(len(frame), lane):
-        if int(window) < min_window:
-            continue
-        try:
-            analysis = engine_spot.analyze(frame, lane, lookback=int(window))
-            if not analysis:
-                continue
-            command = (single_line_to_render_pattern(analysis, frame)
-                       if str(analysis.get("kind") or "") == "single_line"
-                       else analysis_to_render_pattern(analysis, frame))
-            if not command or not _spot_command_is_inside(command, frame):
-                continue
-            from analysis.spot_engine import spot_pattern_fingerprint
-            fingerprint = spot_pattern_fingerprint(command)
-            if not fingerprint or fingerprint in seen:
-                continue
-            seen.add(fingerprint)
-            touches = sorted({
-                int(idx) for line in (command.get("lines") or [])
-                for idx in (line.get("touch_indices") or [])})
-            span = (max(touches) - min(touches)) if len(touches) >= 2 else 0
-            if span < max(60, int(window * 0.20)):
-                continue
-            command.update({
-                "spot_macro": True,
-                "spot_lane": "MACRO",
-                "spot_macro_window": int(window),
-                "spot_macro_evidence_span": int(span),
-            })
-            rank = (span, int(window),
-                    float(command.get("spot_geometry_quality") or 0.0))
-            candidates.append((rank, command))
-        except Exception as exc:
-            print(f"Spot macro detector skipped {lane.upper()}-{window}: {exc}")
-    if not candidates:
-        return []
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    return [candidates[0][1]]
+    """Retired compatibility endpoint: MACRO Spot publication is forbidden."""
+    del frame, tf, exclude
+    return []
 
 
 def detect_spot_patterns(frame, tf: str, *, include_macro: bool = False) -> list:
-    """Principal geometry, plus one distinct inside macro when requested."""
+    """Return at most one local, detector-owned Spot geometry.
+
+    ``include_macro`` remains only for rolling-call compatibility and is ignored.
+    """
+    del include_macro
     pattern = detect_spot_principal(frame, tf)
-    out = [pattern] if isinstance(pattern, dict) else []
-    if include_macro:
-        try:
-            from analysis.spot_engine import spot_pattern_fingerprint
-            excluded = [spot_pattern_fingerprint(pattern)] if pattern else []
-        except Exception:
-            excluded = []
-        out.extend(detect_spot_macro_patterns(frame, tf, exclude=excluded))
-    return out
+    return [pattern] if isinstance(pattern, dict) else []

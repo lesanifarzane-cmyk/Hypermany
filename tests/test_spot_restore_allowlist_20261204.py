@@ -52,9 +52,10 @@ SPOT_ENGINE_CHANGED = {
     "prioritize_spot_macro_items", "scan_spot_alerts",
     "scan_spot_long_frame_confirms", "select_best_spot_timeframe",
     "spot_alert_check", "spot_alert_commit", "spot_chain_bind_geometry",
-    "spot_chain_chart_cap", "spot_chart_budget_available",
+    "spot_chain_chart_cap", "spot_chain_chart_commit",
+    "spot_chart_budget_available",
     "spot_chart_budget_commit", "spot_chart_budget_slots_left",
-    "spot_signals_for",
+    "spot_signals_for", "_spot_principal_patterns", "_stage_for_pattern",
 }
 SPOT_ENGINE_ADDED = {
     "_ascii_public_code", "_spot_budget_lane_cap", "_spot_chain_kv_key",
@@ -64,6 +65,7 @@ SPOT_ENGINE_ADDED = {
     "spot_chain_claim_stage", "spot_chain_commit_stage",
     "spot_chain_predecessor", "spot_chain_snapshot", "spot_chain_stage_mid",
     "spot_domino_stage", "spot_stage_history_eligibility",
+    "_spot_chain_visual", "spot_public_chart_state",
 }
 SPOT_RENDERER_CHANGED = {
     "_spot_draw_live_time_tag", "_spot_logo_image", "_spot_target_view_bound",

@@ -586,6 +586,111 @@ def spot_unchanged_mark(symbol: str, bundle,
 SPOT_GATE_TFS = ("4h", "1d", "3d", "1w")
 
 
+def _stamp_equal(left, right) -> bool:
+    """Compare candle-open stamps independent of string/tz formatting."""
+    try:
+        import pandas as pd
+        a, b = pd.Timestamp(left), pd.Timestamp(right)
+        if a.tzinfo is not None:
+            a = a.tz_convert("UTC").tz_localize(None)
+        if b.tzinfo is not None:
+            b = b.tz_convert("UTC").tz_localize(None)
+        return bool(a == b)
+    except Exception:
+        return str(left or "") == str(right or "")
+
+
+def expected_closed_bar_stamp(tf: str, now=None) -> str:
+    """Expected newest closed candle-open stamp without loading market data.
+
+    This is deliberately only a *prefetch* decision.  The ordinary post-fetch
+    gate below still checks the venue's actual newest bar, and receipts are
+    still committed only after all work succeeds.  A clock/parser uncertainty
+    returns an empty stamp so callers fail open and fetch normally.
+    """
+    try:
+        import pandas as pd
+        stamp = pd.Timestamp(now) if now is not None else pd.Timestamp.utcnow()
+        if stamp.tzinfo is not None:
+            stamp = stamp.tz_convert("UTC").tz_localize(None)
+        tf = str(tf or "").lower()
+        seconds = {
+            "1m": 60, "3m": 180, "5m": 300, "15m": 900,
+            "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
+            "8h": 28800, "12h": 43200, "1d": 86400,
+        }.get(tf)
+        if seconds:
+            opened = stamp.floor(pd.Timedelta(seconds=seconds)) \
+                - pd.Timedelta(seconds=seconds)
+            return str(opened)
+        if tf not in {"3d", "1w"}:
+            return ""
+        # Aggregates use the same epoch groups as data.fetcher._aggregate_daily:
+        # 3d is epoch-aligned; 1w is shifted so its first candle is Monday.
+        k, shift = (3, 0) if tf == "3d" else (7, 3)
+        latest_daily = stamp.floor("D") - pd.Timedelta(days=1)
+        day_index = int(latest_daily.timestamp() // 86400)
+        group = (day_index + shift) // k
+        start = group * k - shift
+        if day_index < start + k - 1:       # current aggregate is incomplete
+            group -= 1
+            start = group * k - shift
+        return str(pd.Timestamp(start * 86400, unit="s"))
+    except Exception:
+        return ""
+
+
+def spot_due_tfs_preflight(symbol: str, tfs=SPOT_GATE_TFS,
+                            force: bool = False, pinned=(), now=None) -> list:
+    """Cheap closed-bar decision that runs *before* a deep Spot bundle.
+
+    It reads the same durable per-TF receipts as :func:`spot_due_tfs`, but
+    compares them with deterministic UTC close boundaries.  Missing receipts,
+    unknown timeframes and storage errors all fail open.  The actual venue bar
+    is checked again after fetching, so provider lag cannot be acknowledged or
+    skipped.  Higher-timeframe shapes are made due when their confirmation TF
+    closes, matching the post-fetch law exactly.
+    """
+    symbol = str(symbol or "").upper()
+    pin_set = {str(item) for item in (pinned or ())}
+    out = []
+    for tf in (tfs or ()):
+        tf = str(tf)
+        try:
+            if force or tf in pin_set:
+                out.append(tf)
+                continue
+            expected = expected_closed_bar_stamp(tf, now=now)
+            if not expected:
+                out.append(tf)              # uncertainty must never lose a bar
+                continue
+            previous = _kv().get_json(f"spot_tf_bar:{symbol}|{tf}", None)
+            if previous is None or not _stamp_equal(previous, expected):
+                out.append(tf)
+        except Exception:
+            out.append(tf)
+    try:
+        from analysis.spot_engine import SPOT_CONFIRM_TF as confirm_map
+        due = {str(item) for item in out}
+        allowed = {str(item) for item in (tfs or ())}
+        for tf, confirm_tf in confirm_map.items():
+            if tf in allowed and confirm_tf in due and tf not in due:
+                out.append(tf)
+    except Exception:
+        pass
+    return out
+
+
+def spot_fetch_tfs(due_tfs) -> tuple:
+    """Smallest Spot bundle that can process ``due_tfs`` without loss."""
+    due = {str(tf) for tf in (due_tfs or ())}
+    requested = set(due)
+    # Long-frame confirmation projects a 3d/1w rail onto the daily close.
+    if due.intersection({"3d", "1w"}):
+        requested.add("1d")
+    return tuple(tf for tf in SPOT_GATE_TFS if tf in requested)
+
+
 def spot_bar_ts(bundle, tf) -> str:
     """Newest CLOSED candle stamp of one frame ('' when unreadable)."""
     try:

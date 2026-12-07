@@ -99,7 +99,8 @@ def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
            geometry_id: str = "", spot_lane: str = "LIVE",
            market_facts: Optional[Dict] = None) -> None:
     """Register/refresh one watched edge (reads+writes its own KV entry)."""
-    if not symbol or not tf or not level or level <= 0:
+    if (not symbol or not tf or not level or level <= 0
+            or str(spot_lane or "").upper() == "MACRO"):
         return
     try:
         from database.bot_kv import get_json as _g, set_json as _s
@@ -236,8 +237,16 @@ def run_once(force: bool = False) -> int:
         state = _g(_KV_KEY, {}) or {}
     except Exception:
         return 0
-    state = {k: v for k, v in state.items()
+    fresh = {k: v for k, v in state.items()
              if now - float((v or {}).get("ts", 0)) < _TTL_SEC}
+    state = {k: v for k, v in fresh.items()
+             if str((v or {}).get("spot_lane") or "LIVE").upper() != "MACRO"
+             and not str(k).upper().endswith("|MACRO")}
+    if len(state) != len(fresh):
+        try:
+            _s(_KV_KEY, state)
+        except Exception:
+            pass
     if not state:
         return 0
     prices: Dict[str, Dict[str, float]] = {}

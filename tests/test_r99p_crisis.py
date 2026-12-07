@@ -636,6 +636,25 @@ def _confirm_cand(setup, direction="LONG", entry=100.3, tp1=100.9, tp2=104.0,
     cand.metadata.update({"atr": 0.60, "confirm_tf": "15m", "touched": True,
                           "viva_break_line": line, "viva_breakout_line": line,
                           "break_edge": "UPPER", "viva_state": "S2_BREAKOUT_CLOSED"})
+    # Timing fixtures are not geometry-bypass fixtures.  PINVAL is now strict:
+    # give it one independent detector-owned 4-contact TRENDLINE so these tests
+    # continue to isolate first-close timing rather than fail at the earlier
+    # structural publication boundary.
+    if str(setup).upper() in {"PINVAL", "PINWALL", "PINWALLQ"}:
+        cand.metadata["owned_pattern"] = {
+            "type": "TRENDLINE", "law_slug": "TRENDLINE",
+            "geometry_owner": "PINVAL_DETECTOR", "pinval_owned": True,
+            "pin_association": True,
+            "lines": [{
+                "side": "HIGH", "touch_count": 4,
+                "touch_indices": [1, 3, 5, 7],
+                "points": [
+                    {"index": 1, "price": float(line) + 0.4},
+                    {"index": 7, "price": float(line)},
+                ],
+            }],
+        }
+        cand.metadata["geometry_owner"] = "PINVAL_DETECTOR"
     if extra:
         cand.metadata.update(extra)
     return cand
@@ -1223,18 +1242,17 @@ def test_r99q15_mplfinance_and_evictions_did_not_regress_the_ladder():
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# R99q15b / Domino V2 — eight-stage Spot journey, one unique id, adaptive
-# deep cadence, per-TF spot gate, the headless/apex chart laws)
+# R99q15b / local one-chart Spot journey — eight semantic text stages may
+# progress under one id, but one geometry owns only one physical image.
 # ══════════════════════════════════════════════════════════════════════════
-def test_spot_domino_claims_eight_required_chart_slots_and_never_more():
-    """Live break and closed break are distinct chart stages in Domino V2."""
+def test_spot_domino_has_eight_text_slots_but_one_physical_chart():
     from analysis import spot_engine as SE
-    assert SE.spot_chain_chart_cap() == 8
+    assert SE.spot_chain_chart_cap() == 1
     meta = {}
     for slot in SE.SPOT_JOURNEY_SLOTS:
         assert SE._spot_journey_slot(meta, slot, 1000.0) == slot
     assert SE._spot_journey_slot(meta, "s5", 1000.0) is None
-    assert SE._spot_journey_slot({"charts": 8}, "initial", 1000.0) is None
+    assert SE._spot_journey_slot({"charts": 1}, "initial", 1000.0) is None
     # A taken slot is spent; a fresh pending claim blocks reuse for 10 minutes.
     assert SE._spot_journey_slot({"touch": 55}, "touch", 1000.0) is None
     assert SE._spot_journey_slot(
@@ -1243,7 +1261,7 @@ def test_spot_domino_claims_eight_required_chart_slots_and_never_more():
     assert SE._spot_journey_slot(
         {"pending": {"break_close": {"at": 100.0}}},
         "break_close", 1000.0) == "break_close"
-    assert SE.spot_chain_chart_commit({"charts": 1})["charts"] == 2
+    assert SE.spot_chain_chart_commit({"charts": 1})["charts"] == 1
 
 
 def test_r99q15_the_confirmation_is_chart_four_of_the_same_id():
