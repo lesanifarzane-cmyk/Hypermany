@@ -34,11 +34,12 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.image as mpimg
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 from analysis import viva_geometry as vg
+from analysis.brand_assets import (HEADER_LOGO_HEIGHT_PX,
+                                   opaque_header_logo_rgb)
 from analysis.render_contract import chart_render_dpi, projection_solid_end
 
 GREEN, RED = "#26A69A", "#EF5350"
@@ -323,43 +324,21 @@ def spot_candle_colors(is_up: bool) -> tuple:
             SPOT_UP if bool(is_up) else SPOT_DN)
 
 
-# ── R99q30 brand mark loader ────────────────────────────────────────────────
-_LOGO_CACHE: dict = {}
+# ── Shared immutable header-mark raster contract ────────────────────────────
+def _header_logo_path() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "assets", "vivasignals-logo@4x.png")
 
 
 def _logo_img():
-    """One crisp header mark, precomposited on pure white as opaque RGB."""
+    """@4x → one final-pixel LANCZOS → white composite → opaque RGB."""
     try:
-        from PIL import Image
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        master = os.path.join(root, "assets", "vivasignals-logo-master.png")
-        at4x = os.path.join(root, "assets", "vivasignals-logo@4x.png")
-        source = master if os.path.isfile(master) else at4x
-        dpi = int(chart_render_dpi("SPOT_CHART_DPI"))
-        key = f"{source}|white-rgb|{dpi}"
-        got = _LOGO_CACHE.get(key)
-        if got is not None:
-            return got
-        src = Image.open(source).convert("RGBA")
-        box = src.getchannel("A").getbbox()
-        if box:
-            src = src.crop(box)
-        final_h = max(32, int(round(0.062 * 9.0 * dpi)))
-        pad = max(2, int(round(final_h * 0.045)))
-        inner_h = max(8, final_h - 2 * pad)
-        inner_w = max(8, int(round(src.width * inner_h / src.height)))
-        white = Image.new("RGBA", src.size, (255, 255, 255, 255))
-        white.alpha_composite(src)
-        mark = white.convert("RGB").resize(
-            (inner_w, inner_h), Image.Resampling.LANCZOS)
-        canvas = Image.new("RGB", (inner_w + 2 * pad, final_h),
-                           (255, 255, 255))
-        canvas.paste(mark, (pad, pad))
-        img = np.asarray(canvas, dtype=np.uint8)
-        _LOGO_CACHE[key] = img
-        return img
+        return opaque_header_logo_rgb(
+            _header_logo_path(), HEADER_LOGO_HEIGHT_PX)
     except Exception:
-        return np.full((64, 64, 3), 255, dtype=np.uint8)
+        return np.full((HEADER_LOGO_HEIGHT_PX,
+                        HEADER_LOGO_HEIGHT_PX, 3), 255,
+                       dtype=np.uint8)
 
 
 def logo_path_global() -> str:
@@ -658,9 +637,10 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     ax.text(0.5, 0.245, "VAHID LESANI ANALYSIS", transform=ax.transAxes,
             ha="center", va="center", fontsize=34, fontweight="bold",
             color="#B9B3A5", alpha=0.42, zorder=1)
-    # The logo appears only once on the white header; no translucent centre copy.
-    logo_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             "assets", "vivasignals-logo@4x.png")
+    # One-logo contract: the graphical mark appears only once in the header.
+    # The centre carries the accepted text watermark, never a second raster or
+    # another resize/blend of the owner-approved @4x asset.
+    logo_path = _header_logo_path()
 
     # ── 3) هیستوگرام ولوم کم‌رنگ، چسبیده به کف پنل (یادداشت خودش)
     try:
@@ -925,26 +905,39 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # it clipped. The block is now measured INSIDE a safe right margin and sits
     # lower, level with the header's second line instead of over the title.
     _brand30 = "VAHID LESANI — VIVA SIGNALS PRO"
-    _lh30 = 0.062
-    _right30 = 0.982                 # hard right edge, inside the canvas
+    _output_dpi30 = float(chart_render_dpi("SPOT_CHART_DPI"))
+    _lh30 = (float(HEADER_LOGO_HEIGHT_PX)
+             / (float(fig.get_figheight()) * _output_dpi30))
+    # Move the complete text+mark group exactly 2 cm left from the price-panel
+    # right margin.  Internal spacing is unchanged and the logo tip sits on the
+    # same horizontal centreline as the brand text.
+    _shift_x30 = (2.0 / 2.54) / float(fig.get_figwidth())
+    _right30 = SPOT_PANEL_RIGHT - _shift_x30
+    _center_y30 = (0.898 + 1.0) / 2.0
     if os.path.isfile(logo_path):
         try:
             _lim = _logo_img()
-            _lw30 = _lh30 * (float(_lim.shape[1]) / float(_lim.shape[0])) \
-                * (float(fig.get_figheight()) / float(fig.get_figwidth()))
+            _lw30 = (float(_lim.shape[1])
+                     / (float(fig.get_figwidth()) * _output_dpi30))
             _lx30 = _right30 - _lw30
-            _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0, _lw30, _lh30], zorder=12)
-            _lax.imshow(_lim, alpha=1.0, interpolation="none", resample=False)
+            _lax = fig.add_axes(
+                [_lx30, _center_y30 - _lh30 / 2.0, _lw30, _lh30],
+                zorder=12, frameon=False)
+            _lax.imshow(_lim, interpolation="none", resample=False,
+                        aspect="auto", extent=(0.0, 1.0, 0.0, 1.0))
+            _lax.set_xlim(0.0, 1.0)
+            _lax.set_ylim(0.0, 1.0)
+            _lax.margins(0.0)
+            _lax.set_frame_on(False)
+            _lax.patch.set_visible(False)
             _lax.axis("off")
-            _lax.set_facecolor("#FFFFFF")
-            _lax.patch.set_alpha(1.0)
-            fig.text(_lx30 - 0.008, 0.958, _brand30, fontsize=11.5,
+            fig.text(_lx30 - 0.008, _center_y30, _brand30, fontsize=10.5,
                      fontweight="bold", color=INK, ha="right", va="center")
         except Exception as _e23:
             print(f"spot credit logo warning: {_e23}")
     else:
-        fig.text(_right30, 0.958, _brand30, fontsize=11.5, fontweight="bold",
-                 color=INK, ha="right", va="center")
+        fig.text(_right30, _center_y30, _brand30, fontsize=10.5,
+                 fontweight="bold", color=INK, ha="right", va="center")
 
     # ── 10) فوتر
     fig.text(0.020, 0.006, f"{sym}  •  VIVA  •  SPOT  •  BINANCE SPOT",

@@ -636,6 +636,25 @@ def _confirm_cand(setup, direction="LONG", entry=100.3, tp1=100.9, tp2=104.0,
     cand.metadata.update({"atr": 0.60, "confirm_tf": "15m", "touched": True,
                           "viva_break_line": line, "viva_breakout_line": line,
                           "break_edge": "UPPER", "viva_state": "S2_BREAKOUT_CLOSED"})
+    # Timing fixtures are not geometry-bypass fixtures.  PINVAL is now strict:
+    # give it one independent detector-owned 4-contact TRENDLINE so these tests
+    # continue to isolate first-close timing rather than fail at the earlier
+    # structural publication boundary.
+    if str(setup).upper() in {"PINVAL", "PINWALL", "PINWALLQ"}:
+        cand.metadata["owned_pattern"] = {
+            "type": "TRENDLINE", "law_slug": "TRENDLINE",
+            "geometry_owner": "PINVAL_DETECTOR", "pinval_owned": True,
+            "pin_association": True,
+            "lines": [{
+                "side": "HIGH", "touch_count": 4,
+                "touch_indices": [1, 3, 5, 7],
+                "points": [
+                    {"index": 1, "price": float(line) + 0.4},
+                    {"index": 7, "price": float(line)},
+                ],
+            }],
+        }
+        cand.metadata["geometry_owner"] = "PINVAL_DETECTOR"
     if extra:
         cand.metadata.update(extra)
     return cand

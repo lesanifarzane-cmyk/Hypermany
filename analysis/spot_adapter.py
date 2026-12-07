@@ -3,7 +3,7 @@
 The order is non-negotiable:
 
 1. an exact member of the eleven canonical two-edge families;
-2. only when none survives, one real three-touch trendline;
+2. only when none survives, one real trendline with more than three contacts;
 3. otherwise silence.
 
 This module validates detector evidence but never repairs, refits, snaps or
@@ -33,6 +33,10 @@ SPOT_CANONICAL_SINGLE_LINE_TYPES = tuple(CANONICAL_SINGLE_LINE_TYPES)
 # the same fail-closed replay as wick rails and must not disappear downstream.
 SPOT_PUBLIC_GEOMETRY_CONTRACTS = frozenset({
     "ELEVEN_3_PLUS_2_WICK_V1",
+    "SINGLE_4_TOUCH_WICK_V2",
+    "SINGLE_4_TOUCH_BODY_V2",
+    # Read-only rolling compatibility; current validation still rejects a
+    # command whose evidence has fewer than four contacts.
     "SINGLE_3_TOUCH_WICK_V1",
     "SINGLE_3_TOUCH_BODY_V1",
 })
@@ -343,8 +347,8 @@ def validate_spot_public_geometry(pattern: dict,
     """Non-bypassable public Spot geometry gate.
 
     Named patterns require two complete opposite edges with 3+2 touches and
-    comparable evidence spans.  A single line requires three touches and no
-    synthetic opposite side.  Both paths require exact standard wick anchors
+    comparable evidence spans.  A single TRENDLINE requires more than three
+    contacts and no synthetic opposite side. Both paths require exact anchors
     and a strict extension-pivot envelope.
     """
     if not isinstance(pattern, dict) or frame is None or len(frame) < 2:
@@ -379,8 +383,8 @@ def validate_spot_public_geometry(pattern: dict,
             return _deny("EDGE_EVIDENCE_SPAN_IMBALANCE")
     else:
         touches = tuple(evidence[0].get("touches") or ())
-        if len(touches) < 3:
-            return _deny("SINGLE_LINE_REQUIRES_3_TOUCHES")
+        if len(touches) <= 3:
+            return _deny("SINGLE_LINE_REQUIRES_MORE_THAN_3_TOUCHES")
         slope = float(lines[0].get("log_slope")
                       if lines[0].get("log_slope") is not None
                       else lines[0].get("slope") or 0.0)
@@ -390,6 +394,12 @@ def validate_spot_public_geometry(pattern: dict,
             return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
         if slug == "STATIC_HORIZONTAL" and abs(slope) > 1e-6:
             return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
+        if slug == "TRENDLINE":
+            declared = str(pattern.get("trendline_direction") or "").upper()
+            actual = ("HORIZONTAL" if abs(slope) <= 1e-6
+                      else "ASCENDING" if slope > 0 else "DESCENDING")
+            if declared and declared != actual:
+                return _deny("SINGLE_LINE_DIRECTION_MISMATCH")
 
     try:
         analysis_window = int(pattern.get("spot_analysis_window") or 0)
@@ -473,10 +483,10 @@ def spot_local_geometry_contract(pattern: dict, frame: pd.DataFrame,
                               if 0 <= int(index) < n})
         except (TypeError, ValueError):
             return _deny("LINE_EVIDENCE_MALFORMED")
-        minimum = 2 if is_family else 3
+        minimum = 2 if is_family else 4
         if len(touches) < minimum:
             return _deny("PATTERN_TOUCH_LAW_3_PLUS_2" if is_family
-                         else "SINGLE_LINE_REQUIRES_3_TOUCHES")
+                         else "SINGLE_LINE_REQUIRES_MORE_THAN_3_TOUCHES")
         touch_sets.append(touches)
         spans.append(max(touches) - min(touches))
         latest.append(max(touches))
@@ -704,12 +714,16 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
 
 
 def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
-    """Convert the real three-touch fallback without inventing a second edge."""
+    """Convert a real 4+ contact TRENDLINE without inventing another edge."""
     if not isinstance(analysis, dict) or frame is None or len(frame) < 2:
         return None
     slug = str(analysis.get("slug") or "").upper()
     if slug not in SPOT_CANONICAL_SINGLE_LINE_TYPES:
         return None
+    direction = ({"DYNAMIC_ASCENDING": "ASCENDING",
+                  "DYNAMIC_DESCENDING": "DESCENDING",
+                  "STATIC_HORIZONTAL": "HORIZONTAL"}.get(slug)
+                 or str(analysis.get("trendline_direction") or "").upper())
     side = str(analysis.get("side") or "HIGH").upper()
     line = _line_command(
         analysis.get("line"), frame, side,
@@ -719,7 +733,9 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
     if not line:
         return None
     command = {
-        "type": slug, "law_slug": slug, "shape": "single", "lines": [line],
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "trendline_direction": direction, "source_line_slug": slug,
+        "shape": "single", "lines": [line],
         "law_valid": True, "spot_complete_structure": True,
         "spot_dedicated_engine": True, "geometry_owner": "SPOT_ENGINE",
         "engine_geometry": True, "trade_geometry": True,
@@ -739,8 +755,8 @@ def single_line_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
         "spot_body_adjusted_upper": bool(
             analysis.get("body_adjusted_upper")),
         "spot_geometry_contract": (
-            "SINGLE_3_TOUCH_BODY_V1" if analysis.get("body_adjusted_upper")
-            else "SINGLE_3_TOUCH_WICK_V1"),
+            "SINGLE_4_TOUCH_BODY_V2" if analysis.get("body_adjusted_upper")
+            else "SINGLE_4_TOUCH_WICK_V2"),
     }
     verdict = validate_spot_public_geometry(command, frame)
     if not verdict.allowed:

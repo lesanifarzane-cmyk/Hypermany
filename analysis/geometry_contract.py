@@ -33,6 +33,9 @@ CANONICAL_PATTERN_FAMILIES: Tuple[str, ...] = (
 )
 
 CANONICAL_SINGLE_LINE_TYPES: Tuple[str, ...] = (
+    "TRENDLINE",
+    # Historical direction-specific identities remain readable. New Spot and
+    # setup publications use TRENDLINE plus an explicit direction attribute.
     "DYNAMIC_ASCENDING",
     "DYNAMIC_DESCENDING",
     "STATIC_HORIZONTAL",

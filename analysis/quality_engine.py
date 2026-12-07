@@ -20,7 +20,8 @@ class SwingEngine:
     name = "SWING"
     required_frames = ("1d", "4h", "1h")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
         # mid-term swing trigger streams. Viva 09-16 gave TWO (1h, 4h);
         # r48 (Viva 09-27, «۳۰ دقیقه و ۲ ساعته بعنوان تریگر جدید به ۴ ستاپ
         # فیوچرز اضافه بشه») adds 30m and 2h. The zones come from the SAME
@@ -29,10 +30,14 @@ class SwingEngine:
         # are resampled locally from the 15m/4h bases (zero extra requests).
         from analysis import setups_v7
         out: List[SignalCandidate] = []
+        allowed = ({str(tf).lower() for tf in trigger_tfs}
+                   if trigger_tfs is not None else None)
         for trig, profile in (("30m", ("2h", "1h", "30m")),
                               ("1h", ("1d", "4h", "1h")),
                               ("2h", ("1d", "4h", "2h")),
                               ("4h", ("1d", "4h", "4h"))):
+            if allowed is not None and trig not in allowed:
+                continue
             setups_v7.PROFILE_OVERRIDE["SWING"] = profile
             try:
                 out.extend(scan_setups(bundle, self.name))
@@ -46,7 +51,11 @@ class DayTradeEngine:
     name = "DAYTRADE"
     required_frames = ("4h", "1h", "15m")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
+        if trigger_tfs is not None and "15m" not in {
+                str(tf).lower() for tf in trigger_tfs}:
+            return []
         return scan_setups(bundle, self.name)
 
 
@@ -54,7 +63,11 @@ class ScalpEngine:
     name = "SCALP"
     required_frames = ("1h", "15m", "5m", "1m")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
+        if trigger_tfs is not None and "15m" not in {
+                str(tf).lower() for tf in trigger_tfs}:
+            return []
         turnover = float((bundle.ticker or {}).get("turnover24h", 0) or 0)
         spread = float((bundle.ticker or {}).get("spread_pct", 999) or 999)
         if turnover < SETTINGS.scalp_min_turnover_usd or spread > SETTINGS.scalp_max_spread_percent:
@@ -68,7 +81,11 @@ class GrandEngine:
     name = "GRAND"
     required_frames = ("1d", "4h", "1h")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
+        if trigger_tfs is not None and "1d" not in {
+                str(tf).lower() for tf in trigger_tfs}:
+            return []
         return scan_setups(bundle, self.name)
 
 
@@ -106,12 +123,29 @@ def _apply_pattern_naming(bundle: MarketBundle,
                   f"{getattr(candidate, 'signal_id', '?')}: {exc}")
 
 
-def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
-    """Run only the explicitly enabled tiers. Lower TF may still confirm a
-    DAYTRADE/SWING entry even while standalone SCALP discovery is paused."""
+def detect_bundle(bundle: MarketBundle,
+                  trigger_tfs=None) -> List[SignalCandidate]:
+    """Run detector cores only, optionally for newly closed trigger frames.
+
+    ``trigger_tfs=None`` is the historical full-scan contract.  A concrete set
+    is used by the deep-lane preflight: immutable trigger frames that have not
+    closed cannot produce a different detector result, while every newly closed
+    frame is still processed exactly once.
+    """
     candidates: List[SignalCandidate] = []
     for style in _live_styles():
-        candidates.extend(ENGINES[style].scan(bundle))
+        engine = ENGINES[style]
+        if trigger_tfs is None:
+            candidates.extend(engine.scan(bundle))
+        else:
+            candidates.extend(engine.scan(bundle, trigger_tfs=trigger_tfs))
+    return candidates
+
+
+def enrich_bundle_candidates(bundle: MarketBundle,
+                             candidates) -> List[SignalCandidate]:
+    """Apply the unchanged shared post-detector context/quality adapters."""
+    candidates = list(candidates or [])
     from analysis.setups_v7 import enrich_candidate_context
     for candidate in candidates:
         try:
@@ -275,6 +309,14 @@ def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
         print(f"[R99o] geometry consult skipped: {_e99o}")
     return candidates
 
+
+def scan_bundle(bundle: MarketBundle,
+                trigger_tfs=None) -> List[SignalCandidate]:
+    """Backward-compatible complete scan (detectors, then shared enrichment)."""
+    return enrich_bundle_candidates(
+        bundle, detect_bundle(bundle, trigger_tfs=trigger_tfs))
+
+
 def _as_utc(value: str) -> datetime:
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -320,7 +362,7 @@ def is_invalidated(candidate: SignalCandidate, current_price: float) -> bool:
 
 
 def _approach_gaps(candidate, current_price):
-    """Shared distance math for the staged watch (A/B). Returns
+    """Shared distance math for internal approach proximity. Returns
     (inside_zone, distance, distance_atr, distance_pct). Fail-safe: garbage
     in -> FAR out, never an exception."""
     try:
@@ -347,13 +389,15 @@ def approaching_entry(candidate: SignalCandidate, current_price: float) -> Tuple
 
 
 def approach_stage(candidate, current_price: float) -> Tuple[str, float, float]:
-    """10-10 STAGED WATCH (his A/B/C design): A = final-watch text at 0.5%,
-    B = chart+tools+freeze at 0.3%. Inside the zone is B (at entry: chart
-    NOW). ATR legs preserve slow/high-TF behavior (B's is half of A's).
-    Returns (stage, distance_atr, distance_pct); stage in FAR/A/B."""
+    """Internal proximity classification after retirement of public Stage B.
+
+    ``NEAR`` retains the calibrated 0.3% / 0.15 ATR measurement for timing and
+    diagnostics but owns no message, chart, artifact or chain key. ``A`` is the
+    wider 0.5% / 0.30 ATR diagnostic band. Returns FAR/A/NEAR.
+    """
     _inside, _d, distance_atr, distance_pct = _approach_gaps(candidate, current_price)
     if _inside or distance_pct <= 0.003 or distance_atr <= 0.15:
-        return "B", distance_atr, distance_pct
+        return "NEAR", distance_atr, distance_pct
     if distance_pct <= 0.005 or distance_atr <= 0.30:
         return "A", distance_atr, distance_pct
     return "FAR", distance_atr, distance_pct
@@ -1032,6 +1076,22 @@ def evaluate_confirmation(
 
     if closed_df is None or len(closed_df) < 20:
         return reject("NO_DATA", "داده کافی برای تأیید وجود ندارد.")
+
+    # PINWALL quality is carried under PINVAL in production; historical
+    # PINWALL/PINWALLQ rows also remain monitor-readable.  None may obtain a
+    # technical confirmation from a pin/zone alone: the detector must have
+    # frozen a native named pattern or one independent 4+ touch TRENDLINE.
+    if str(getattr(candidate, "setup_code", "") or "").upper() in {
+            "PINVAL", "PINWALL", "PINWALLQ"}:
+        try:
+            from analysis.publication_policy import geometry_publication_decision
+            _pin_geometry = geometry_publication_decision(
+                candidate, stage="confirmation")
+        except Exception as exc:
+            return reject("PIN_GEOMETRY_CONTRACT_ERROR", str(exc)[:240])
+        if not _pin_geometry.allowed:
+            return reject(_pin_geometry.reason,
+                          "هندسهٔ بومی پین ناقص است؛ پترن معتبر یا ترندلاین مستقل با بیش از ۳ برخورد لازم است.")
 
     # 2026-10-27 TECHCLASSIC identity boundary.  This runs before every market
     # confirmation gate and stamps a terminal invalidation: a retry, alternate

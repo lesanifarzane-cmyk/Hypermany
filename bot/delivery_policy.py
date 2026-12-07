@@ -2,8 +2,10 @@
 
 The message builders and legacy publication paths intentionally remain in the
 codebase. Production defaults to ``COST_SAVER_V1`` *only* for the four futures
-families owned by this service: PINVAL, ALBROX, TLBREAK and TECHCLASSIC. Spot
-and any unrelated/unknown setup keep legacy behaviour.
+families owned by this service: PINVAL, ALBROX, TLBREAK and TECHCLASSIC. Their
+first WATCH is text-only, Stage A/B are silent, and the evidence-bound Confirmed
+package owns the sole setup chart. Spot and any unrelated/unknown setup keep
+legacy behaviour.
 
 Setting ``VIVA_DELIVERY_PROFILE=LEGACY_FULL`` restores every former destination
 and chart stage without rebuilding message formats. Individual ``VIVA_SEND_*``
@@ -106,8 +108,19 @@ def journal_enabled(subject: Any = None) -> bool:
                           legacy_value=True)
 
 
+def initial_alert_chart_enabled(subject: Any = None) -> bool:
+    """Chart on the first compact WATCH.
+
+    COST_SAVER_V1 now keeps that WATCH text-only.  The sole setup chart is the
+    later evidence-bound confirmation; LEGACY_FULL/explicit override remains a
+    reversible rollback path.
+    """
+    return _scoped_switch("VIVA_RENDER_INITIAL_ALERT_CHART", False, subject,
+                          legacy_value=True)
+
+
 def stage_a_enabled(subject: Any = None) -> bool:
-    """Early approaching chart; Stage B remains the sole public preparation."""
+    """Early approaching chart; retired in the active compact profile."""
     return _scoped_switch("VIVA_SEND_STAGE_A", False, subject,
                           legacy_value=True)
 
@@ -166,8 +179,9 @@ def policy_snapshot(subject: Any = None) -> dict:
                           else is_cost_saver_futures(subject)),
         "detailed_alerts": detailed_alerts_enabled(subject),
         "journal": journal_enabled(subject),
+        "initial_alert_chart": initial_alert_chart_enabled(subject),
         "stage_a": stage_a_enabled(subject),
-        "stage_b": True,
+        "stage_b": False,
         "lifecycle_hit_charts": lifecycle_hit_charts_enabled(subject),
         "intermediate_results": intermediate_results_enabled(subject),
         "final_to_main": final_to_main_enabled(subject),

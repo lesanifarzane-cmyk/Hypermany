@@ -1,7 +1,7 @@
 """Surgical PINWALL pattern-association regressions (2026-11-24).
 
 The setup may publish a real native one-rail trendline when the pin wick
-actually touches its direction-consistent, 3+ contact boundary. It must never
+actually touches its direction-consistent, 4+ contact boundary. It must never
 complete a second rail, accept the opposite side, or turn remote/weak geometry
 into a cosmetic pattern.
 """
@@ -30,10 +30,11 @@ def _frame(n: int = 60) -> pd.DataFrame:
     })
 
 
-def _trendline(side: str, level: float, contacts: int = 3) -> dict:
+def _trendline(side: str, level: float, contacts: int = 4) -> dict:
     evidence = [
         {"index": 8, "ts": "2026-01-01T08:00:00", "price": level},
-        {"index": 28, "ts": "2026-01-02T04:00:00", "price": level},
+        {"index": 21, "ts": "2026-01-01T21:00:00", "price": level},
+        {"index": 34, "ts": "2026-01-02T10:00:00", "price": level},
         {"index": 48, "ts": "2026-01-03T00:00:00", "price": level},
     ][:contacts]
     return {
@@ -60,7 +61,7 @@ def test_pinwall_accepts_only_strong_direction_consistent_single_trendline():
     strong = associate_pin_pattern(
         frame, pin_index=len(frame) - 1, direction="SHORT",
         pin_low=99.4, pin_high=100.45, atr_value=1.0,
-        patterns=[_trendline("HIGH", 100.5, contacts=3)],
+        patterns=[_trendline("HIGH", 100.5, contacts=4)],
     )
     assert strong is not None
     assert strong["type"] == "TRENDLINE"
@@ -74,21 +75,21 @@ def test_pinwall_accepts_only_strong_direction_consistent_single_trendline():
     weak = associate_pin_pattern(
         frame, pin_index=len(frame) - 1, direction="SHORT",
         pin_low=99.4, pin_high=100.45, atr_value=1.0,
-        patterns=[_trendline("HIGH", 100.5, contacts=2)],
+        patterns=[_trendline("HIGH", 100.5, contacts=3)],
     )
     assert weak is None
 
     wrong_side = associate_pin_pattern(
         frame, pin_index=len(frame) - 1, direction="SHORT",
         pin_low=99.4, pin_high=100.45, atr_value=1.0,
-        patterns=[_trendline("LOW", 100.5, contacts=3)],
+        patterns=[_trendline("LOW", 100.5, contacts=4)],
     )
     assert wrong_side is None
 
     remote = associate_pin_pattern(
         frame, pin_index=len(frame) - 1, direction="SHORT",
         pin_low=99.4, pin_high=100.45, atr_value=1.0,
-        patterns=[_trendline("HIGH", 102.0, contacts=3)],
+        patterns=[_trendline("HIGH", 102.0, contacts=4)],
     )
     assert remote is None
 
@@ -141,7 +142,7 @@ def test_frozen_production_replay_recovers_gt_line_but_invents_nothing_for_xrp_b
         assert max(
             int(got["lines"][0].get("touch_count") or 0),
             len(got["lines"][0].get("touch_evidence") or []),
-        ) >= 3
+        ) >= 4
         assert got["pin_association_touch_atr"] <= 0.75
 
 
@@ -205,7 +206,7 @@ def test_recovered_trendline_reaches_the_principal_renderer_without_refit():
     associated = associate_pin_pattern(
         frame, pin_index=len(frame) - 1, direction="SHORT",
         pin_low=99.4, pin_high=100.45, atr_value=1.0,
-        patterns=[_trendline("HIGH", 100.5, contacts=3)],
+        patterns=[_trendline("HIGH", 100.5, contacts=4)],
     )
     candidate = SimpleNamespace(metadata={
         "pinval_detected_pattern": associated,

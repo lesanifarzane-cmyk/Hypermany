@@ -75,7 +75,7 @@ SPOT_LOCAL_EVIDENCE_TARGET_BARS = {
 # use that wick to manufacture a wedge/channel.
 SPOT_PAIR_MIN_OVERLAP_RATIO = 0.50
 SPOT_SEVERE_UPPER_WICK_ATR = 3.0
-SPOT_SINGLE_MIN_CONTACTS = 3
+SPOT_SINGLE_MIN_CONTACTS = 4
 SPOT_SINGLE_MIN_SPAN_BARS = 24
 SPOT_CONTACT_CLUSTER_GAP = 5
 SPOT_ALIVE_CONTACT_ATR = 0.75
@@ -747,7 +747,7 @@ def best_active_upper_trendline(df: pd.DataFrame, tf: str,
     Only two explicit pair failures are recoverable: temporally disjoint edges,
     or a severe upper-wick anchor that requires the detector's body-adjusted
     envelope.  Every recovered rail still needs two exact defining pivots,
-    three independent evidence contacts, a 24-bar span, a strict extension
+    more than three independent evidence contacts, a 24-bar span, a strict extension
     envelope, and a live edge within three ATR.  No lower edge is invented and
     no unrelated generic line is substituted.
     """
@@ -898,7 +898,7 @@ def best_active_upper_trendline(df: pd.DataFrame, tf: str,
 
 def best_single_trendline(df: pd.DataFrame, tf: str,
                           lookback: Optional[int] = None) -> Optional[Dict]:
-    """Real 3-touch single-line fallback after all eleven patterns fail.
+    """Real 4+ touch single-line fallback after all eleven patterns fail.
 
     It reuses Spot's exact-pair/strict-envelope fitter but never creates an
     opposite edge.  Standard wick-tip anchors are mandatory; a body-demoted
@@ -948,7 +948,7 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
                 try:
                     line = vg._shift(local_line, offset)
                     touches = sorted({int(x) for x in (line.touches or ())})
-                    if len(touches) < 3:
+                    if len(touches) < SPOT_SINGLE_MIN_CONTACTS:
                         continue
                     span = max(touches) - min(touches)
                     age = len(df) - 1 - max(touches)

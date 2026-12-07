@@ -31,12 +31,12 @@ def _cand(spot=True, frame=None):
     if spot:
         frame = frame if frame is not None else _df(180)
         n = len(frame)
-        touches = [n - 100, n - 50, n - 10]
+        touches = [n - 100, n - 70, n - 40, n - 10]
         level = float(frame["high"].iloc[touches[0]])
         line = {
             "side": "HIGH", "log_fit": False, "slope": 0.0,
             "intercept": level, "x0": touches[0], "x1": touches[-1],
-            "touch_indices": touches, "touch_count": 3,
+            "touch_indices": touches, "touch_count": len(touches),
             "points": [
                 {"index": touches[0], "price": level},
                 {"index": touches[-1], "price": level},
@@ -47,11 +47,12 @@ def _cand(spot=True, frame=None):
             "market": "SPOT", "is_spot": True, "chart_view_tf": "4h",
             "spot_lane": "LIVE", "spot_macro": False,
             "spot_alert_stage": "TOUCH", "spot_alert_side": "HIGH",
-            "pattern_type": "STATIC_HORIZONTAL",
+            "pattern_type": "TRENDLINE",
             "render_patterns": [{
-                "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
+                "type": "TRENDLINE", "law_slug": "TRENDLINE",
+                "trendline_direction": "HORIZONTAL",
                 "shape": "single", "pattern_tf": "4h",
-                "spot_geometry_contract": "SINGLE_3_TOUCH_WICK_V1",
+                "spot_geometry_contract": "SINGLE_4_TOUCH_WICK_V2",
                 "lines": [line],
             }],
         }
@@ -176,7 +177,7 @@ def test_spot_alert_geometry_never_calls_the_second_engine(monkeypatch):
     frame = _df(300)
     c = _cand(spot=True, frame=frame)
     assert M.generate_chart(frame, c, confirmed=False) is not None
-    assert seen["title"] == "Static Horizontal"
+    assert seen["title"] == "Major Trendline"
     assert seen["a"]["level"] == 101.0
 
 

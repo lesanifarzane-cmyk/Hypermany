@@ -226,8 +226,9 @@ def test_local_inside_is_a_real_state_and_macro_inside_is_never_emitted():
 
 def test_spot_logo_is_clean_rgb_on_white_and_centre_duplicate_is_gone():
     from tools import render_spot_cryptocove as renderer
+    from analysis.brand_assets import opaque_header_logo_rgb
 
-    renderer._LOGO_CACHE.clear()
+    opaque_header_logo_rgb.cache_clear()
     logo = np.asarray(renderer._logo_img())
     assert logo.ndim == 3 and logo.shape[2] == 3
     if logo.dtype.kind == "f":

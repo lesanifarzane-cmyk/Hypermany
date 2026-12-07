@@ -24,6 +24,8 @@ from analysis.models import SignalCandidate
 from analysis.pattern_engine import candidate_pattern_doctrine_eligibility
 from analysis.quality_engine import (
     approach_stage,
+    detect_bundle,
+    enrich_bundle_candidates,
     evaluate_confirmation,
     is_expired,
     is_invalidated,
@@ -37,7 +39,6 @@ from bot.delivery_policy import (
 from bot.messages_v7 import (
     CHAT_ID_EXECUTION,
     send_stage_a_watch,
-    send_stage_b_ready,
     send_candidate_cancelled,
     send_confirmed,
     send_educational_setup,
@@ -110,11 +111,10 @@ _SCHEDULED_MONITOR_THREAD = [None]
 _TELEGRAM_RETENTION_THREAD = [None]
 _DATA_RETENTION_THREAD = [None]
 _SINGLEFLIGHT_LOCK = threading.Lock()
-# Railway production currently has a hard 1 GiB memory limit. Discovery and
-# Spot each build hundreds of pandas frames; running both at once repeatedly
-# drove RSS to 0.99 GiB, exhausted all 10 restart attempts and crashed the
-# deployment. They keep independent clocks/single-flight slots, but their
-# memory-heavy bodies are serialized through this one process-local gate.
+# Discovery and Spot each build hundreds of pandas frames.  Their heavy bodies
+# are serialized, and the guard below derives its safety thresholds from the
+# *current cgroup limit* (the migrated service is 750,000,000 bytes, not the old
+# 1-GiB container the original constants assumed).
 _HEAVY_SCAN_LOCK = threading.Lock()
 
 
@@ -128,6 +128,41 @@ def _resident_memory_mb() -> float:
         return 0.0
 
 
+def _memory_limit_mb() -> float:
+    """Finite cgroup memory ceiling in MiB (0 when unavailable/unbounded)."""
+    for path in ("/sys/fs/cgroup/memory.max",
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = open(path, encoding="ascii").read().strip()
+            if not raw or raw.lower() == "max":
+                continue
+            value = int(raw)
+            # Kernel v1 often reports a huge sentinel when memory is unlimited.
+            if value <= 0 or value >= (1 << 60):
+                continue
+            return value / (1024.0 ** 2)
+        except Exception:
+            continue
+    return 0.0
+
+
+def _ram_guard_mb(name: str, legacy_default: float,
+                  cap_ratio: float) -> float:
+    """Read an override, but clamp stale 1-GiB values below today's cgroup.
+
+    An explicit lower value remains authoritative.  An old higher value such as
+    780/860 MiB can no longer place eviction above a 715-MiB hard kill limit.
+    """
+    try:
+        configured = float(os.getenv(name, "") or legacy_default)
+    except (TypeError, ValueError):
+        configured = float(legacy_default)
+    cap = _memory_limit_mb()
+    if cap > 0:
+        configured = min(configured, cap * float(cap_ratio))
+    return max(64.0, configured)
+
+
 def _release_transient_memory(lane: str = "") -> Dict[str, float]:
     """Release pass-local arenas before sacrificing useful market history.
 
@@ -135,7 +170,7 @@ def _release_transient_memory(lane: str = "") -> Dict[str, float]:
     cut the 500-key discovery working set to 128 tapes. A sequential next pass
     then cold-fetched every symbol again. We now collect/``malloc_trim`` first,
     inspect the settled RSS, and evict caches only above a real soft boundary;
-    an emergency second tier still protects the 1-GiB cgroup.
+    both tiers are clamped to the live cgroup ceiling.
     """
     before = _resident_memory_mb()
     collected = 0
@@ -187,14 +222,12 @@ def _release_transient_memory(lane: str = "") -> Dict[str, float]:
         except (TypeError, ValueError):
             return max(floor, int(default))
 
-    try:
-        pressure_mb = float(os.getenv("RAM_GUARD_TRIM_MB", "780") or 780)
-    except (TypeError, ValueError):
-        pressure_mb = 780.0
-    try:
-        emergency_mb = float(os.getenv("RAM_GUARD_EMERGENCY_MB", "860") or 860)
-    except (TypeError, ValueError):
-        emergency_mb = 860.0
+    # 84% / 92% leave enough room for one pandas copy and Python allocator
+    # slack below Railway's SIGKILL edge.  On the migrated 750,000,000-byte
+    # service these resolve to about 601 / 658 MiB instead of 780 / 860 MiB.
+    pressure_mb = _ram_guard_mb("RAM_GUARD_TRIM_MB", 780.0, 0.84)
+    emergency_mb = _ram_guard_mb("RAM_GUARD_EMERGENCY_MB", 860.0, 0.92)
+    cap_mb = _memory_limit_mb()
 
     _collect_once()
     settled = _resident_memory_mb()
@@ -222,11 +255,15 @@ def _release_transient_memory(lane: str = "") -> Dict[str, float]:
     print(
         f"RAM_GUARD lane={str(lane or 'unknown')} "
         f"rss_before_mb={before:.1f} rss_settled_mb={settled:.1f} "
-        f"rss_after_mb={after:.1f} gc={collected} trim={int(trimmed)} "
-        f"emergency={int(emergency)} cache_drop={cache_removed} "
-        f"tape_drop={tape_removed} history_drop={history_removed}"
+        f"rss_after_mb={after:.1f} cap_mb={cap_mb:.1f} "
+        f"soft_mb={pressure_mb:.1f} emergency_mb={emergency_mb:.1f} "
+        f"gc={collected} trim={int(trimmed)} emergency={int(emergency)} "
+        f"cache_drop={cache_removed} tape_drop={tape_removed} "
+        f"history_drop={history_removed}"
     )
     return {"before_mb": before, "settled_mb": settled, "after_mb": after,
+            "cap_mb": cap_mb, "soft_mb": pressure_mb,
+            "emergency_mb": emergency_mb,
             "collected": float(collected), "trimmed": float(trimmed),
             "emergency": float(emergency),
             "cache_removed": float(cache_removed),
@@ -236,10 +273,9 @@ def _release_transient_memory(lane: str = "") -> Dict[str, float]:
 
 def _release_if_memory_pressure(lane: str) -> bool:
     """Run the expensive collector only near the cgroup safety boundary."""
-    try:
-        threshold = float(os.getenv("RAM_GUARD_PRESSURE_MB", "700") or 700)
-    except (TypeError, ValueError):
-        threshold = 700.0
+    # ~558 MiB on the migrated service: early enough that collection can
+    # settle before the 601-MiB soft eviction tier, but not on every iteration.
+    threshold = _ram_guard_mb("RAM_GUARD_PRESSURE_MB", 700.0, 0.78)
     if _resident_memory_mb() < threshold:
         return False
     _release_transient_memory(lane)
@@ -479,6 +515,7 @@ def _reconcile_funnel_tally(tally: dict) -> dict:
 # yield a new detection — re-analysing it every 5 minutes was pure waste. The
 # guard keeps a 15-minute freshness window so a budget-deferred scenario is
 # still retried, and it never skips a symbol that has an open chain.
+_DISCOVERY_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h", "1d")
 _LAST_CLOSED_STAMPS: Dict[str, tuple] = {}
 _LAST_FULL_SCAN_AT: Dict[str, float] = {}
 _UNCHANGED_RETRY_SECONDS = 900
@@ -486,7 +523,7 @@ _UNCHANGED_RETRY_SECONDS = 900
 
 def _closed_stamp(bundle) -> tuple:
     out = []
-    for tf in ("15m", "30m", "1h", "2h", "4h", "1d"):
+    for tf in _DISCOVERY_TRIGGER_TFS:
         try:
             df = bundle.get(tf)
             out.append(str(df["timestamp"].iloc[-1]) if df is not None and len(df) else "-")
@@ -508,6 +545,122 @@ def _fastest_scan_tf_seconds() -> float:
         return float(_TFS.get("5m", 300) or 300.0)
     except Exception:
         return 300.0
+
+
+def _discovery_stamp_map(symbol: str) -> Dict[str, str]:
+    previous = _LAST_CLOSED_STAMPS.get(str(symbol or "").upper())
+    if not isinstance(previous, (tuple, list)) or \
+            len(previous) != len(_DISCOVERY_TRIGGER_TFS):
+        return {}
+    return {tf: str(previous[index] or "")
+            for index, tf in enumerate(_DISCOVERY_TRIGGER_TFS)}
+
+
+def _discovery_due_tfs(symbol: str, now=None, *, force: bool = False) -> list:
+    """Trigger bars due before bundle allocation; open chains fail open.
+
+    ``force`` preserves the pre-prefetch no-loss contract: a symbol with an
+    active lifecycle chain is always scanned, even when its closed-bar receipt
+    is unchanged.  The optimization may remove duplicate work only for symbols
+    with no open chain.
+    """
+    if force:
+        return list(_DISCOVERY_TRIGGER_TFS)
+    previous = _discovery_stamp_map(symbol)
+    if not previous:
+        return list(_DISCOVERY_TRIGGER_TFS)   # first process pass: fail open
+    out = []
+    try:
+        from analysis.tiered_scan import (expected_closed_bar_stamp,
+                                          _stamp_equal)
+        for tf in _DISCOVERY_TRIGGER_TFS:
+            expected = expected_closed_bar_stamp(tf, now=now)
+            if not expected or not _stamp_equal(previous.get(tf), expected):
+                out.append(tf)
+    except Exception:
+        return list(_DISCOVERY_TRIGGER_TFS)
+    return out
+
+
+def _discovery_detection_tfs(due_tfs) -> tuple:
+    """Smallest exact detector/context bundle for the due trigger profiles."""
+    due = {str(tf).lower() for tf in (due_tfs or ())}
+    required = set()
+    profiles = {
+        "15m": ("4h", "1h", "15m", "5m"),
+        "30m": ("2h", "1h", "30m", "15m"),
+        "1h": ("1d", "4h", "1h", "15m"),
+        "2h": ("1d", "4h", "2h", "30m"),
+        "4h": ("1d", "4h", "1h"),
+        "1d": ("1d", "4h"),
+    }
+    for tf in due:
+        required.update(profiles.get(tf, (tf,)))
+    order = ("1d", "4h", "2h", "1h", "30m", "15m", "5m")
+    return tuple(tf for tf in order if tf in required)
+
+
+def _discovery_actual_due_tfs(symbol: str, bundle, planned_tfs, *,
+                              force: bool = False) -> list:
+    """Validate venue bars; an open chain remains due on unchanged receipts."""
+    previous = _discovery_stamp_map(symbol)
+    out = []
+    try:
+        from analysis.tiered_scan import _stamp_equal
+    except Exception:
+        _stamp_equal = lambda left, right: str(left or "") == str(right or "")
+    for tf in (planned_tfs or ()):
+        try:
+            frame = bundle.get(tf)
+            actual = str(frame["timestamp"].iloc[-1]) \
+                if frame is not None and len(frame) else ""
+            if actual and (force or tf not in previous
+                           or not _stamp_equal(previous.get(tf), actual)):
+                out.append(tf)
+        except Exception:
+            continue
+    return out
+
+
+def _discovery_mark_processed(symbol: str, bundle, processed_tfs) -> None:
+    """Commit in-process receipts only after the symbol completed successfully."""
+    symbol = str(symbol or "").upper()
+    merged = _discovery_stamp_map(symbol)
+    for tf in (processed_tfs or ()):
+        try:
+            frame = bundle.get(tf)
+            if frame is not None and len(frame):
+                merged[str(tf)] = str(frame["timestamp"].iloc[-1])
+        except Exception:
+            pass
+    if merged:
+        _LAST_CLOSED_STAMPS[symbol] = tuple(
+            merged.get(tf, "-") for tf in _DISCOVERY_TRIGGER_TFS)
+        _LAST_FULL_SCAN_AT[symbol] = time.monotonic()
+
+
+def _extend_discovery_bundle(bundle, timeframes):
+    """Load optional enrichment frames only for symbols that found a core."""
+    missing = []
+    for tf in (timeframes or ()):
+        try:
+            frame = bundle.get(tf)
+        except Exception:
+            frame = None
+        if frame is None or not len(frame):
+            missing.append(tf)
+    if not missing:
+        return bundle
+    extra = get_market_bundle(
+        bundle.symbol, tuple(missing), ticker=dict(bundle.ticker or {}))
+    for tf in missing:
+        try:
+            frame = extra.get(tf)
+            if frame is not None and len(frame):
+                bundle.frames[tf] = frame
+        except Exception:
+            pass
+    return bundle
 
 
 def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
@@ -849,41 +1002,68 @@ def run_discovery_scan() -> Dict[str, int]:
         _set_tape_pass(("1d", "4h", "2h", "1h", "30m", "15m", "5m"))
     except Exception:
         pass
+    _boundary_waited = False
     for index, symbol in enumerate(symbols, start=1):
         if _SHUTDOWN:
             break
-        if index == 2:
-            # One boundary wait per pass, between symbols, on THIS thread only:
-            # the remaining ~98 symbols then read the candle that just closed
-            # instead of the one that is about to be replaced.
-            try:
-                from data.fetcher import wait_for_pass_boundary as _wait_boundary
-                _waited = _wait_boundary()
-                if _waited:
-                    print(f"  boundary wait {_waited:.0f}s — rest of the pass "
-                          f"reads the fresh candle once")
-            except Exception:
-                pass
         _candidate_in_funnel = None
         _candidate_cadence_reservation = None
         _candidate_terminal_before = 0
         try:
-            # r48 (Viva 09-27): the futures discovery bundle carries the two
-            # NEW trigger frames (30m, 2h) — derived locally, zero extra calls.
-            bundle = get_market_bundle(
-                symbol, ("1d", "4h", "2h", "1h", "30m", "15m", "5m"),
-                ticker=metrics.get(symbol, {}))
-            # ── Round-15: no new closed candle on any detection timeframe and no
-            # open chain on this symbol ⇒ nothing can be detected that the last
-            # pass did not already see. (Guarded, fail-open, 15-min window.)
-            if _symbol_may_skip(symbol, bundle, _open_syms):
-                stats["skipped_unchanged"] = stats.get("skipped_unchanged", 0) + 1
+            # No-loss prefetch gate: immutable closed bars are compared with the
+            # last successfully processed receipts *before* any pandas bundle,
+            # copy, resample or venue sync is allocated.  An active lifecycle
+            # chain keeps the old fail-open behaviour and is never optimized
+            # away merely because the closed-bar receipt is unchanged.
+            _open_chain = str(symbol or "").upper() in _open_syms
+            _planned_due = _discovery_due_tfs(symbol, force=_open_chain)
+            if not _planned_due:
+                stats["prefetch_unchanged"] = \
+                    stats.get("prefetch_unchanged", 0) + 1
                 if index % 10 == 0:
                     _release_if_memory_pressure("discovery-pressure")
                     print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
                 continue
-            _LAST_FULL_SCAN_AT[symbol] = time.monotonic()
-            candidates = scan_bundle(bundle)
+            # One boundary wait per pass, only when there is real work. Re-read
+            # the expected stamps afterwards in case the wait crossed a close.
+            if index > 1 and not _boundary_waited:
+                _boundary_waited = True
+                try:
+                    from data.fetcher import wait_for_pass_boundary as _wait_boundary
+                    _waited = _wait_boundary()
+                    if _waited:
+                        print(f"  boundary wait {_waited:.0f}s — rest of the pass "
+                              f"reads the fresh candle once")
+                        _planned_due = _discovery_due_tfs(
+                            symbol, force=_open_chain)
+                except Exception:
+                    pass
+            _fetch_tfs = _discovery_detection_tfs(_planned_due)
+            bundle = get_market_bundle(
+                symbol, _fetch_tfs, ticker=metrics.get(symbol, {}))
+            # Clock preflight is never trusted as a receipt. Provider lag is
+            # checked against the actual returned bars; unchanged data is left
+            # unmarked so the next pass retries it.
+            _actual_due = _discovery_actual_due_tfs(
+                symbol, bundle, _planned_due, force=_open_chain)
+            if not _actual_due:
+                stats["provider_lag_skip"] = \
+                    stats.get("provider_lag_skip", 0) + 1
+                continue
+            stats["trigger_tfs_scanned"] = int(
+                stats.get("trigger_tfs_scanned", 0)) + len(_actual_due)
+            _core_candidates = detect_bundle(
+                bundle, trigger_tfs=_actual_due)
+            # Shared score/context adapters retain their exact historical full
+            # bundle, but those optional frames are loaded only for the small
+            # minority of symbols whose detector actually produced a core.
+            if _core_candidates:
+                bundle = _extend_discovery_bundle(
+                    bundle,
+                    ("1d", "4h", "2h", "1h", "30m", "15m", "5m"))
+                candidates = enrich_bundle_candidates(bundle, _core_candidates)
+            else:
+                candidates = []
             # ── R99q14 PRE-BREAK EARLY-ALERT LAW (Viva 10-15, verbatim: «باید قبل
             # از اینکه قیمت به اضلاع الگوها … برسه اولین هشدار ابتدایی بده .. و
             # بعد از بریک تایید بده … در همه ستاپ‌ها یکسانه … فقط بدون هر ستاپ
@@ -895,7 +1075,7 @@ def run_discovery_scan() -> Dict[str, int]:
             try:
                 from analysis.prebreak_lane import prebreak_candidates
                 _pb14 = prebreak_candidates(
-                    bundle,
+                    bundle, trigger_tfs=_actual_due,
                     skip_setups={str(getattr(_c, "setup_code", "") or "").upper()
                                  for _c in candidates})
                 if _pb14:
@@ -1379,6 +1559,9 @@ def run_discovery_scan() -> Dict[str, int]:
                 # Quota accounting is already atomically committed by
                 # _educate(). Legacy weekly/daily/session/hourly books are not
                 # spent by futures publications anymore.
+            # Receipt commit is deliberately after detector + funnel work. A
+            # symbol-level exception above leaves the bar due for replay.
+            _discovery_mark_processed(symbol, bundle, _actual_due)
             if index % 10 == 0:
                 _release_if_memory_pressure("discovery-pressure")
                 print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
@@ -2600,50 +2783,59 @@ def run_spot_scan() -> Dict[str, int]:
     _spot_mark_batch = []
     _spot_failed_symbols = set()
     _spot_global_receipt_failure = False
+    # One cached document read per pass, not one JSON decode/search per symbol.
+    try:
+        from database.bot_kv import get_json as _spot_get_watch
+        _spot_watch_snapshot = _spot_get_watch("spot_urgent_watch", {}) or {}
+    except Exception:
+        _spot_watch_snapshot = {}
+    _spot_pins_by_symbol = {}
+    try:
+        for _watch_key in _spot_watch_snapshot:
+            _watch_parts = str(_watch_key).split("|")
+            if len(_watch_parts) >= 2 and _watch_parts[0] and _watch_parts[1]:
+                _spot_pins_by_symbol.setdefault(
+                    _watch_parts[0].upper(), set()).add(_watch_parts[1])
+    except Exception:
+        _spot_pins_by_symbol = {}
     for _spot_index, symbol in enumerate(symbols, start=1):
         bundle = None
         _pending_before = len(pending)
         _ladder_before = len(ladder)
         try:
+            # Decide due/closed bars before deserialising deep daily history or
+            # copying/resampling any frame. The post-fetch gate remains the
+            # authority, and receipts are still committed at successful end.
+            from analysis import tiered_scan as _tier15
+            _pins15 = tuple(_spot_pins_by_symbol.get(
+                str(symbol).upper(), set()))
+            _force_spot_bundle = (not _spot_hit_registry_known
+                                  or str(symbol).upper() in _spot_hit_symbols)
+            _prefetch_due = _tier15.spot_due_tfs_preflight(
+                symbol, tfs=tuple(SPOT_TRIGGERS),
+                force=_force_spot_bundle, pinned=_pins15)
+            if not _prefetch_due:
+                stats["spot_prefetch_skip"] = \
+                    stats.get("spot_prefetch_skip", 0) + 1
+                continue
+            _spot_fetch = _tier15.spot_fetch_tfs(_prefetch_due)
             bundle = get_market_bundle(
-                symbol, tuple(SPOT_TRIGGERS),
+                symbol, _spot_fetch,
                 ticker=_metrics.get(symbol, {}),
-                # r50 CryptoCove counts: the chart must HAVE as many candles
-                # as it renders (1w:140 needs ~985 daily bars — inside the
-                # venue's 1000-bar single call, per the round-15 aggregator).
-                # Spot quality surgery: only 4h/1d/3d/1w are fetched, with
-                # adaptive detector depth through 420 bars. Deep aggregate
-                # history comes from the one-time store, not per-scan downloads.
+                # Deep aggregate history is loaded only when 3d/1w is due.
                 limits=spot_fetch_limits())
-            # Do not use the legacy aggregate pre-stamp here.  The per-TF gate
-            # below is crash-safe and its receipts are committed as one batch at
-            # the successful end of this pass.
-            # ── R99q15 PER-TF CLOSED-BAR GATE (cost): only the frames whose
-            # newest CLOSED candle is new are handed to the engine this pass;
-            # frames with an open watch pin stay in as well. First pass after
-            # boot (and any unreadable stamp) scans everything — fail-open.
-            _tfs_due = list(SPOT_TRIGGERS)
-            try:
-                from analysis import tiered_scan as _tier15
-                _pins15 = []
-                try:
-                    from database.bot_kv import get_json as _g15
-                    _w15 = _g15("spot_urgent_watch", {}) or {}
-                    _pins15 = [(str(k).split("|") + [""])[1] for k in _w15
-                               if str(k).startswith(f"{symbol.upper()}|")]
-                except Exception:
-                    _pins15 = []
-                _tfs_due = _tier15.spot_due_tfs(symbol, bundle,
-                                                tfs=tuple(SPOT_TRIGGERS),
-                                                force=False,
-                                                pinned=_pins15)
-                if not _tfs_due:
-                    stats["spot_tf_gate_skip"] = stats.get("spot_tf_gate_skip", 0) + 1
-                    continue
-                stats["spot_tfs_scanned"] = stats.get("spot_tfs_scanned", 0) + len(_tfs_due)
-                _view15 = _tier15._TfSubset(bundle, _tfs_due)
-            except Exception:
-                _view15 = bundle
+            _tfs_due = _tier15.spot_due_tfs(
+                symbol, bundle, tfs=tuple(_prefetch_due),
+                force=_force_spot_bundle, pinned=_pins15)
+            if not _tfs_due:
+                # Provider has not exposed the expected bar yet. No receipt is
+                # written, so the next pass retries instead of losing the close.
+                stats["spot_provider_lag_skip"] = \
+                    stats.get("spot_provider_lag_skip", 0) + 1
+                continue
+            stats["spot_tfs_scanned"] = \
+                stats.get("spot_tfs_scanned", 0) + len(_tfs_due)
+            _view15 = _tier15._TfSubset(bundle, _tfs_due)
             for cand in spot_signals_for(symbol, _view15):
                 stats["found"] += 1
                 pending.append(cand)
@@ -3759,6 +3951,16 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
         if md.get("technical_confirmation_complete"):
             return confirmed, candidate, reason
+        _setup_code = str(getattr(candidate, "setup_code", "") or "").upper()
+        if _setup_code in {"PINVAL", "PINWALL", "PINWALLQ"}:
+            from analysis.publication_policy import geometry_publication_decision
+            _pin_geometry = geometry_publication_decision(
+                candidate, stage="confirmation")
+            if not _pin_geometry.allowed:
+                md["last_reject_code"] = _pin_geometry.reason
+                candidate.metadata = md
+                return (False, candidate,
+                        "هندسهٔ بومی پین ناقص است؛ TOHOM بدون پترن/ترندلاین معتبر تأیید نمی‌کند.")
         from analysis.tohom import evaluate_tohom_confirmation, tohom_frame_tf
         sub = tohom_frame_tf(candidate)
         if not sub:
@@ -3823,7 +4025,7 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
         # become production implicitly. Neighbour setups retain byte-for-byte
         # use of the shared evaluator until their own ordered surgeries.
         _tohom_evaluator = evaluate_tohom_confirmation
-        if str(getattr(candidate, "setup_code", "") or "").upper() == "PINVAL":
+        if _setup_code in {"PINVAL", "PINWALL", "PINWALLQ"}:
             from analysis.pinval import pinval_tohom_confirmation
             _tohom_evaluator = pinval_tohom_confirmation
         try:
@@ -4804,22 +5006,14 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                             candidate.status = "APPROACHING"
                             stats["watch_a"] = stats.get("watch_a", 0) + 1
                     elif not candidate.metadata.get("stage_a_internal_seen"):
-                        # COST_SAVER: retain the analytical transition for
-                        # diagnostics, but allocate no frame and contact no
-                        # Telegram destination. Stage B is the one public prep.
+                        # Active compact policy retains only an internal
+                        # diagnostic transition.  No pre-confirmation stage
+                        # allocates a frame or contacts Telegram.
                         candidate.metadata["stage_a_internal_seen"] = True
                         candidate.metadata["stage_a_internal_price"] = float(
                             current_price or 0)
                         stats["watch_a_internal"] = \
                             stats.get("watch_a_internal", 0) + 1
-                if (_public_stage_allowed and _st73 == "B"
-                        and not candidate.metadata.get("stage_b_sent")):
-                    _bdf73 = (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1]
-                    if send_stage_b_ready(candidate, _bdf73, current_price, _datr73):
-                        candidate.metadata["stage_b_sent"] = True
-                        candidate.approaching_sent = True
-                        candidate.status = "APPROACHING"
-                        stats["approaching"] += 1
 
             # ── 10-12 STALE-BAR PACK (F3): the F3 live-vs-entry veto judges
             # FRESH confirms only — a retry re-publishes the ORIGINAL candle's
@@ -5046,6 +5240,67 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                         candidate.metadata["activation_price"] = float(current_price)
                 except Exception:
                     pass
+
+                # Confirmation timing is a publication boundary, not a shortcut
+                # around technical evidence.  The closed-candle evaluator has
+                # already completed above; now wait until live price is inside
+                # the established near band on the PRE-entry side.  If Entry was
+                # crossed first, consume/disarm and close the watch rather than
+                # emitting a late chart from an already-missed Entry.
+                try:
+                    from analysis.publication_policy import \
+                        confirmation_timing_decision
+                    _timing = confirmation_timing_decision(
+                        candidate, current_price)
+                except Exception as _timing_exc:
+                    _timing = None
+                    candidate.metadata["confirmation_timing_error"] = \
+                        str(_timing_exc)[:240]
+                if _timing is None or not _timing.allowed:
+                    _timing_reason = (_timing.reason if _timing is not None
+                                      else "TIMING_POLICY_ERROR")
+                    candidate.metadata["confirmation_timing_hold_reason"] = \
+                        _timing_reason
+                    if _timing is not None:
+                        candidate.metadata["confirmation_timing_live"] = \
+                            _timing.live
+                        candidate.metadata["confirmation_timing_entry"] = \
+                            _timing.entry
+                        candidate.metadata["confirmation_timing_gap_pct"] = \
+                            _timing.gap_pct
+                        candidate.metadata["confirmation_timing_gap_atr"] = \
+                            _timing.gap_atr
+                    if _timing_reason == "ENTRY_ALREADY_CROSSED":
+                        candidate.metadata["confirmation_consumed"] = True
+                        candidate.metadata["confirmation_timing_missed_at"] = \
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        _r62_reset_stale(candidate)
+                        candidate.status = "CANCELLED"
+                        candidate.metadata["cancel_reason"] = \
+                            "ENTRY_CROSSED_BEFORE_CONFIRMATION_PUBLICATION"
+                        _persist_candidate_transition(candidate, _persisted_payload)
+                        try:
+                            cancel_staged_confirmation(candidate.signal_id)
+                        except Exception:
+                            pass
+                        send_candidate_cancelled(
+                            candidate,
+                            "قیمت پیش از انتشار از Entry عبور کرد؛ تأییدِ دیرهنگام صادر نشد.")
+                        stats["confirmation_timing_missed"] = int(
+                            stats.get("confirmation_timing_missed", 0)) + 1
+                        stats["cancelled"] = int(stats.get("cancelled", 0)) + 1
+                        continue
+                    candidate.status = "APPROACHING"
+                    stats["confirmation_timing_hold"] = int(
+                        stats.get("confirmation_timing_hold", 0)) + 1
+                    _persist_candidate_transition(candidate, _persisted_payload)
+                    continue
+                candidate.metadata.pop("confirmation_timing_hold_reason", None)
+                candidate.metadata["confirmation_timing_release"] = {
+                    "entry": _timing.entry, "live": _timing.live,
+                    "gap_pct": _timing.gap_pct, "gap_atr": _timing.gap_atr,
+                    "direction": _timing.direction,
+                }
             if (not confirmed and have_frames
                     and str(candidate.metadata.get("last_reject_code") or "") == "BREAK_RECLAIMED"
                     and not candidate.metadata.get("technical_confirmation_complete")):

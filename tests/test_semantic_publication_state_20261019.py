@@ -9,7 +9,7 @@ from analysis.models import SignalCandidate
 
 def _pattern(edge_shift=0.0):
     return {
-        "type": "TRENDLINE", "law_valid": True,
+        "type": "TRENDLINE", "law_slug": "TRENDLINE", "law_valid": True,
         "geometry_owner": "PINVAL_DETECTOR",
         "pinval_owned": True, "pin_association": True,
         "lines": [{
@@ -19,6 +19,11 @@ def _pattern(edge_shift=0.0):
                  "price": 109.0 + edge_shift},
                 {"ts": "2026-10-19T00:00:00+00:00", "index": 20,
                  "price": 108.0 + edge_shift},
+            ],
+            "touch_count": 4,
+            "touch_evidence": [
+                {"index": index, "price": 110.0 + edge_shift - 0.1 * index}
+                for index in (10, 13, 17, 20)
             ],
         }],
     }

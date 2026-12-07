@@ -445,7 +445,7 @@ def test_png_encoder_preserves_true_colour_instead_of_indexed_palette():
         assert image.getbands() == ("R", "G", "B")
 
 
-def test_stage_a_and_b_have_distinct_user_language_and_receipt_aliases():
+def test_stage_b_is_retired_and_performs_no_public_io(monkeypatch):
     from types import SimpleNamespace
     import bot.messages_v7 as messages
 
@@ -457,16 +457,23 @@ def test_stage_a_and_b_have_distinct_user_language_and_receipt_aliases():
         metadata={"public_code": "VIVA-TC-1"},
     )
     watch = messages._approaching_caption(candidate, 99.8, 0.2, stage="watch_a")
-    ready = messages._approaching_caption(candidate, 100.4, 0.0, stage="ready_b")
     assert "مرحله A" in watch and "مرحله B" not in watch
-    assert "مرحله B" in ready and "هنوز Confirmed" in ready
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("retired Stage B attempted public I/O")
+
+    monkeypatch.setattr(messages, "generate_chart", forbidden)
+    monkeypatch.setattr(messages, "send_message", forbidden)
+    monkeypatch.setattr(messages, "_post_stage_chart_then_text", forbidden)
+    assert messages.send_stage_b_ready(candidate, None, 100.4, 0.0) is False
+    assert candidate.metadata["stage_b_retired"] is True
 
     source = open("bot/messages_v7.py", encoding="utf-8").read()
     stage_b = source[source.index("def send_stage_b_ready"):source.index(
         "def _latest_preconfirmation_anchor")]
-    assert 'chain["ready"]' in stage_b
-    assert 'chain["approach"] = int(text_mid)' not in stage_b
-    assert '_store_alert_message_id(candidate, "approaching_message_id"' not in stage_b
+    assert 'md["stage_b_retired"] = True' in stage_b
+    assert "_post_stage_chart_then_text(" not in stage_b
+    assert "generate_chart(" not in stage_b
 
 
 def test_live_spot_renderer_has_one_hires_logo_and_no_footer_duplicate():

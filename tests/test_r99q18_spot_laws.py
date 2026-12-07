@@ -29,7 +29,7 @@ def _df(n=200, base=100.0, swing=1.0):
     ts = pd.date_range("2026-01-01", periods=n, freq="1D")
     px = [base * (1.0 + swing * 0.004 * math.sin(i / 7.0)) for i in range(n)]
     lows = [p * 0.99 for p in px]
-    touches = (n - 100, n - 50, n - 10)
+    touches = (n - 100, n - 70, n - 40, n - 10)
     support = min(lows) * 0.995
     for index in touches:
         lows[index] = support
@@ -41,7 +41,7 @@ def _df(n=200, base=100.0, swing=1.0):
 
 def _cand(frame, stage="TOUCH", box_top=None, direction="LONG"):
     n = len(frame)
-    touches = [n - 100, n - 50, n - 10]
+    touches = [n - 100, n - 70, n - 40, n - 10]
     support = float(frame["low"].iloc[touches[0]])
     points = [{"index": index,
                "ts": str(frame["timestamp"].iloc[index]),
@@ -53,12 +53,15 @@ def _cand(frame, stage="TOUCH", box_top=None, direction="LONG"):
         "touch_indices": touches, "touch_count": len(touches),
         "points": points, "exact_anchor_pair": True,
     }
-    md = {"pattern_type": "STATIC_HORIZONTAL", "spot_alert_stage": stage,
+    md = {"pattern_type": "TRENDLINE", "spot_alert_stage": stage,
           "spot_alert_side": "HIGH", "spot_lane": "LIVE",
           "spot_macro": False, "atr": 1.0,
           "render_patterns": [{
-              "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
-              "shape": "single", "pattern_tf": "1d", "lines": [line],
+              "type": "TRENDLINE", "law_slug": "TRENDLINE",
+              "trendline_direction": "HORIZONTAL",
+              "shape": "single", "pattern_tf": "1d",
+              "spot_geometry_contract": "SINGLE_4_TOUCH_WICK_V2",
+              "lines": [line],
           }]}
     if box_top is not None:
         md["spot_box_top"] = box_top
@@ -85,7 +88,7 @@ def test_r99q18_spot_chart_draws_the_alerts_own_geometry():
     assert abs(a["level"] - line_y(_cmd, n)) < 1e-9
     # the chart title comes from the alert's own canonical pattern slug
     from tools.render_spot_cryptocove import pattern_title
-    assert pattern_title(a["name_slug"]) == "Static Horizontal"
+    assert pattern_title(a["name_slug"]) == "Major Trendline"
     # the zoom anchor is the alert's own first pivot — never a fixed cut
     _stamps = pd.to_datetime(df["timestamp"])
     _first_pivot_row = int(_stamps.searchsorted(

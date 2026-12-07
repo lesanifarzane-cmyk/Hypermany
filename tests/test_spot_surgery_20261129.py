@@ -37,7 +37,8 @@ def test_supplied_visual_and_ohlcv_acceptance_fixtures_are_immutable():
     ("filename", "tf", "independent_single"),
     [
         ("PIPPINUSDT_1d_through_20261127.csv", "1d", False),
-        ("NESUSDT_4h_through_20261128.csv", "4h", True),
+        # NES's former fallback has only three contacts; >3 is now mandatory.
+        ("NESUSDT_4h_through_20261128.csv", "4h", False),
     ],
 )
 def test_invalid_named_pair_is_never_relabelled_as_its_selected_upper_rail(
@@ -49,13 +50,14 @@ def test_invalid_named_pair_is_never_relabelled_as_its_selected_upper_rail(
         return
     # NES has a separately detected, complete local single line.  It carries no
     # rejected-pair provenance and therefore is not a downgrade of that pair.
-    assert command["type"] == "DYNAMIC_DESCENDING"
+    assert command["type"] == "TRENDLINE"
+    assert command["trendline_direction"] == "DESCENDING"
     assert command["shape"] == "single"
     assert len(command["lines"]) == 1
     assert command["lines"][0]["side"] == "HIGH"
-    assert command["lines"][0]["touch_count"] >= 3
+    assert command["lines"][0]["touch_count"] >= 4
     assert command["spot_pair_reject_reason"] == ""
-    assert command["spot_geometry_contract"] == "SINGLE_3_TOUCH_WICK_V1"
+    assert command["spot_geometry_contract"] == "SINGLE_4_TOUCH_WICK_V2"
     assert command["spot_local_geometry_contract"] == \
         "SPOT_LOCAL_TECHCLASSIC_V1"
     verdict = spot_adapter.validate_spot_public_geometry(command, frame)

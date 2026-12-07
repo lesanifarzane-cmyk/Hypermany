@@ -213,19 +213,20 @@ def test_unreasonable_edge_length_difference_fails_closed():
     assert verdict.reason == "EDGE_EVIDENCE_SPAN_IMBALANCE"
 
 
-def test_single_trendline_is_allowed_only_after_three_real_touches():
+def test_single_trendline_is_allowed_only_after_more_than_three_real_touches():
     good = {
-        "type": "STATIC_HORIZONTAL", "law_slug": "STATIC_HORIZONTAL",
-        "shape": "single", "lines": [_line("HIGH", (10, 35, 70))],
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "trendline_direction": "HORIZONTAL",
+        "shape": "single", "lines": [_line("HIGH", (10, 25, 45, 70))],
         "spot_dedicated_engine": True, "geometry_owner": "SPOT_ENGINE",
         "engine_geometry": True, "trade_geometry": True, "x0": 10, "x1": 80,
     }
     verdict = _verdict(good)
     assert verdict.allowed, verdict.reason
-    bad = dict(good, lines=[_line("HIGH", (10, 70))])
+    bad = dict(good, lines=[_line("HIGH", (10, 35, 70))])
     verdict = _verdict(bad)
     assert not verdict.allowed
-    assert verdict.reason == "SINGLE_LINE_REQUIRES_3_TOUCHES"
+    assert verdict.reason == "SINGLE_LINE_REQUIRES_MORE_THAN_3_TOUCHES"
 
 
 def test_detector_order_is_eleven_patterns_then_single_line_then_silence(monkeypatch):

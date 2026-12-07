@@ -45,6 +45,7 @@ from analysis.risk import build_money_management
 from analysis.trade_management import EXIT_WEIGHTS, build_ladder
 from bot.delivery_policy import (
     detailed_alerts_enabled, final_to_main_enabled,
+    initial_alert_chart_enabled,
     intermediate_results_enabled, journal_enabled,
     lifecycle_hit_charts_enabled, public_separators_enabled,
     setup_confirm_copy_enabled, setup_status_edits_enabled, stage_a_enabled,
@@ -528,46 +529,23 @@ SETUP_HEADER_LOGO_HEIGHT_PX = 81
 
 @lru_cache(maxsize=12)
 def _setup_logo_image(target_height_px: int):
-    """Return the @4x setup mark already rasterised for its final white box.
+    """Rasterise the owner-approved @4x mark exactly once onto white.
 
-    The source PNG carries premultiplied-looking dark RGB in semi-transparent
-    edge pixels.  Letting matplotlib shrink/blend that RGBA on the canvas turns
-    those pixels into the rejected black fringe.  Undo that edge premultiplying,
-    crop the real alpha bounds, perform exactly one Lanczos resize to the final
-    output pixels, and composite onto white *before* the image reaches Agg.
-    The returned array is opaque RGB: there is no second alpha blend, frame,
-    interpolation pass, or transparent margin on the chart canvas.
+    Contract: crop the real alpha bounds, one Lanczos resize to final pixels,
+    alpha-composite on white, then hand opaque RGB to Agg.  The master asset is
+    never substituted and no second resize/premultiplication repair is applied.
     """
     try:
         from PIL import Image
-
-        # The owner-approved setup source is explicitly @4x, never logo-master.
         src = Image.open(CHART_LOGO_PATH).convert("RGBA")
-        alpha_box = src.getchannel("A").point(
-            lambda value: 255 if value > 8 else 0).getbbox()
+        alpha_box = src.getchannel("A").getbbox()
         if alpha_box:
             src = src.crop(alpha_box)
-
-        # The @4x edge RGB is effectively premultiplied against black. Restore
-        # straight-alpha colour before Lanczos so partial pixels stay gold.
-        arr = np.asarray(src).astype(np.float32)
-        rgb = arr[..., :3].copy()
-        alpha = arr[..., 3].copy()
-        partial = (alpha > 0.0) & (alpha < 250.0)
-        if partial.any():
-            scale = np.maximum(alpha[partial] / 255.0, 1.0 / 255.0)
-            rgb[partial] = np.clip(rgb[partial] / scale[:, None], 0.0, 255.0)
-        src = Image.fromarray(
-            np.dstack([rgb, alpha]).astype(np.uint8), mode="RGBA")
-
         height = max(8, min(220, int(round(target_height_px or 8))))
         size = (max(1, int(round(src.width * height / max(1, src.height)))),
                 height)
         resampling = getattr(Image, "Resampling", Image)
         mark = src.resize(size, resampling.LANCZOS)
-
-        # Production header is white. Flatten here, not in matplotlib, so Agg
-        # receives final pixels and cannot halve/multiply the RGBA edge again.
         white = Image.new("RGBA", mark.size, (255, 255, 255, 255))
         white.alpha_composite(mark)
         return np.asarray(white.convert("RGB"), dtype=np.uint8)
@@ -576,11 +554,20 @@ def _setup_logo_image(target_height_px: int):
         try:
             from PIL import Image
             fallback = Image.open(CHART_LOGO_PATH).convert("RGBA")
+            alpha_box = fallback.getchannel("A").getbbox()
+            if alpha_box:
+                fallback = fallback.crop(alpha_box)
+            height = max(8, min(220, int(round(target_height_px or 8))))
+            width = max(1, int(round(fallback.width * height /
+                                    max(1, fallback.height))))
+            resampling = getattr(Image, "Resampling", Image)
+            fallback = fallback.resize((width, height), resampling.LANCZOS)
             white = Image.new("RGBA", fallback.size, (255, 255, 255, 255))
             white.alpha_composite(fallback)
             return np.asarray(white.convert("RGB"), dtype=np.uint8)
         except Exception:
-            return mpimg.imread(CHART_LOGO_PATH)
+            return np.full((max(8, int(target_height_px or 8)), 8, 3),
+                           255, dtype=np.uint8)
 
 # ── Viva 09-21: «موتور تولید زبان فارسی در چارت خرابه» — Persian drawn into a
 # figure needs a font WITH Arabic glyphs and needs shaping + bidi. Both live in
@@ -4110,8 +4097,8 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
     (the same lines the detection engine judged), and the stage decides whether a
     target box exists at all (his law: باکس فقط برای شکست).
 
-    Returns the renderer's `a` dict, or None when the alert carries no geometry
-    (then the legacy engine path still runs — no regression, only a fallback).
+    Returns the renderer's `a` dict, or None when the immutable command fails
+    closed.  There is no chart-time redetection or second-engine fallback.
     """
     try:
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
@@ -4239,11 +4226,12 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
                             and ((_dir_up18 and _target18 > _lvl18)
                                  or ((not _dir_up18) and _target18 < _lvl18)))
         _x0s = [ln.first_index for ln in (_up, _lo) if ln is not None]
+        _slug18 = str(primary.get("law_slug") or primary.get("type") or "")
         return {
             "engine": "SPOT", "tf": tf,
-            "slug": str(md.get("pattern_type") or ""),
-            "name_slug": str(md.get("pattern_type") or ""),
-            "kind": "two_line",
+            "slug": _slug18,
+            "name_slug": _slug18,
+            "kind": "single_line" if len(lines) == 1 else "two_line",
             "upper": _up, "lower": _lo, "neckline": None,
             "x0": (min(_x0s) if _x0s else 0),
             "x1": _n18,
@@ -4362,8 +4350,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                        or getattr(candidate, "trigger_timeframe", "4h")).lower()
             # R99q18: the ALERT's own geometry owns the picture (same engine that
             # judged the stage), so title, lines, stage and zoom all agree with
-            # the message. engine_spot.analyze stays only as a fallback for a
-            # candidate that carries no render commands at all.
+            # the message. Missing/invalid commands fail closed; no chart-time
+            # detector is allowed to invent a replacement.
             _a2 = _spot_alert_view(candidate, df, _tf2)
             _title18 = None
             if _a2:
@@ -9108,7 +9096,8 @@ def _tech_aids_lines(candidate) -> list:
 
 def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
                    kind: str = "update", reply_to: Optional[int] = None,
-                   file_id: str = "", stage: str = "") -> int:
+                   file_id: str = "", stage: str = "",
+                   text_only: bool = False) -> int:
     """The ONE main-channel writer for every setup (Viva 2026-09-14 link-chain
     law, verbatim): «پیام مختصر همون کد» is the PERMANENT compact anchor —
     updates never delete or edit it; each numbered update REPLACES only the
@@ -9127,7 +9116,18 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
                    "update": "به‌روزرسانی رصد"}.get(kind, "")
     _label = _chart_label(symbol=getattr(candidate, "symbol", ""),
                           code=_public_code(candidate), title_fa=_kind_title)
-    if stage:
+    if text_only:
+        _photo_mid = 0
+        if stage:
+            mid = _post_stage_text_only(
+                candidate, stage, "execution", caption, target,
+                reply_to=int(reply_to or 0) or None, reply_markup=markup)
+        else:
+            mid = send_message(
+                caption, target,
+                reply_to_message_id=int(reply_to or 0) or None,
+                reply_markup=markup)
+    elif stage:
         _photo_mid, mid = _post_stage_chart_then_text(
             candidate, stage, "execution", chart, caption, target,
             reply_to=int(reply_to or 0) or None, reply_markup=markup,
@@ -9196,12 +9196,12 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
 
 def send_educational_setup(candidate: SignalCandidate,
                            chart_df: Optional[pd.DataFrame]) -> bool:
-    """Publish one initial chart+compact message; detailed output is reversible.
+    """Publish the initial WATCH; COST_SAVER is text-only and render-free.
 
-    COST_SAVER_V1 deliberately leaves ``build_educational_message`` and the
-    education-channel package intact but does not call either.  The alert stage
-    is still rendered exactly once because the owner's compact/main detection
-    package requires that image.
+    The first public item is an observation, not an entry package.  Under the
+    active profile it therefore sends one compact text post and allocates no
+    chart, long detail, separator or mirror.  LEGACY_FULL and the explicit
+    initial-chart override remain reversible rollback paths.
     """
     target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
     _stamp_source_candle(candidate, chart_df)
@@ -9256,15 +9256,19 @@ def send_educational_setup(candidate: SignalCandidate,
             _store_alert_message_id(
                 candidate, "education_message_id", detail_mid)
     else:
-        # Cost mode still needs the one compact/Main detection chart, but never
-        # enters the education destination or builds its long message.
-        chart, alert_file_id = (_stage_chart(
-            candidate, "alert", chart_df, confirmed=False)
-            if chart_df is not None else (None, ""))
-        if not chart and not alert_file_id:
-            print(f"Initial compact blocked {candidate.signal_id}: "
-                  "required chart artifact missing")
-            return False
+        # Active contract: WATCH is text-only.  An explicit chart override can
+        # temporarily restore the old compact image without restoring the long
+        # education package or separator.
+        if initial_alert_chart_enabled(candidate):
+            chart, alert_file_id = (_stage_chart(
+                candidate, "alert", chart_df, confirmed=False)
+                if chart_df is not None else (None, ""))
+            if not chart and not alert_file_id:
+                print(f"Initial compact blocked {candidate.signal_id}: "
+                      "required chart artifact missing")
+                return False
+        else:
+            candidate.metadata["initial_watch_text_only"] = True
 
     slot_mid = 0
     try:
@@ -9294,7 +9298,8 @@ def send_educational_setup(candidate: SignalCandidate,
 
         slot_mid = _pro_slot_post(candidate, _compact_alert_caption(candidate),
             chart=(None if alert_file_id else chart), file_id=alert_file_id,
-            markup=markup, kind="compact", stage="alert")
+            markup=markup, kind="compact", stage="alert",
+            text_only=not bool(chart or alert_file_id))
         if slot_mid:
             candidate.metadata["alerts_short_message_id"] = int(slot_mid)
         chain = _setup_chain_get(candidate)
@@ -10944,158 +10949,18 @@ def send_stage_a_watch(candidate: SignalCandidate, current_price: float,
 
 def send_stage_b_ready(candidate: SignalCandidate, chart_df, current_price: float,
                        distance_atr: float) -> bool:
-    """Publish the immutable pre-confirmation READY chart exactly once."""
-    if not _publication_score_gate(candidate, "ready"):
-        return False
-    try:
-        stage = "ready"
-        file_id = _stage_file_id(candidate.signal_id, stage)
-        chart = None
-        if not file_id:
-            frame = chart_df
-            base = str(candidate.trigger_timeframe or "").lower()
-            try:
-                seen = (str(_infer_chart_tf(frame, candidate) or "").lower()
-                        if frame is not None and not getattr(frame, "empty", True) else "")
-                if (frame is None or getattr(frame, "empty", True)
-                        or (base and seen and seen != base)):
-                    fetched = _bypass_trigger_frame(candidate)
-                    frame = fetched if fetched is not None else None
-            except Exception:
-                frame = None
-            if frame is None or getattr(frame, "empty", True):
-                print(f"Stage-B without native frame {candidate.signal_id}")
-                return False
-            # A READY artifact may not silently retain ``confirm_tf`` or an old
-            # chart_view_tf.  Fail closed unless the tape itself proves that it
-            # is the originating trigger timeframe, then stamp that native TF
-            # before snapshot/artifact evidence is hashed.
-            seen = str(_infer_chart_tf(frame, candidate) or "").lower()
-            if base and seen != base:
-                print(f"Stage-B wrong frame {candidate.signal_id}: {seen} != {base}")
-                return False
-            candidate.metadata["chart_view_tf"] = base
-            candidate.metadata["chart_tf_scale"] = 1.0
-            candidate.metadata["chart_view_note"] = ""
+    """Stage B is retired: record internal observability and perform no I/O.
 
-            # Build/freeze once, before reserving the READY artifact.  Retries
-            # apply this snapshot instead of rebuilding it from newer candles.
-            ltf_df = None
-            try:
-                from analysis.trade_management import (ltf_for_trigger,
-                                                       TP1_CAP_BY_TF)
-                from data.fetcher import get_klines
-                ltf_df = get_klines(
-                    str(candidate.symbol),
-                    ltf_for_trigger(str(candidate.trigger_timeframe or "15m")),
-                    60, closed_only=False, use_cache=True)
-            except Exception:
-                ltf_df = None
-            candidate.metadata["target_ladder"] = build_ladder(
-                candidate.planned_entry, candidate.sl, candidate.direction,
-                candidate.market, candidate.tp2, structural_tp1=candidate.tp1,
-                fee_pct=(SETTINGS.fee_rate_percent
-                         + SETTINGS.slippage_percent) * 2.0 / 100.0,
-                trigger_tf=str(candidate.trigger_timeframe or "15m"),
-                wall_level=float((candidate.metadata or {}).get("internal_wall") or 0.0),
-                ltf_df=ltf_df,
-                ltf_cap_pct=(float(TP1_CAP_BY_TF.get(
-                    str(candidate.trigger_timeframe or "15m"), 2.0))
-                    if ltf_df is not None else 0.0),
-            )
-            try:
-                if "close" in frame.columns:
-                    candidate.metadata["live_price"] = float(frame["close"].iloc[-1])
-                if (not candidate.metadata.get("tool_entry_ts")
-                        and "timestamp" in frame.columns):
-                    candidate.metadata["tool_entry_ts"] = str(
-                        getattr(candidate, "confirmed_at", "")
-                        or frame["timestamp"].iloc[-1])
-            except Exception:
-                pass
-            try:
-                from analysis.quality_engine import freeze_confirmed_snapshot
-                freeze_confirmed_snapshot(
-                    candidate, phase="READY", new_position_tool=True)
-            except Exception as exc:
-                print(f"Stage-B freeze failed {candidate.signal_id}: {exc}")
-                return False
-            chart, file_id = _stage_chart(
-                candidate, stage, frame, confirmed=False,
-                preconfirm_tool=True)
-        else:
-            try:
-                from analysis.quality_engine import apply_confirmed_snapshot
-                apply_confirmed_snapshot(candidate)
-            except Exception:
-                pass
-
-        if not _publication_reward_gate(candidate, "ready"):
-            return False
-        if not chart and not file_id:
-            print(f"Stage-B render failed {candidate.signal_id}")
-            return False
-        caption = (_approaching_caption(candidate, current_price, distance_atr,
-                                         stage="ready_b")
-                   + "\n📌 هندسه و چارت مرحله B فریز شد؛ Entry/Stop/نردبان اجرایی فقط یک‌بار "
-                     "با اولین کلوز معتبر و آخرین LocalBase در چارت مستقل Confirmed نهایی می‌شود.")
-        target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
-        chain = _setup_chain_get(candidate)
-        parent = (int(chain.get("watch_a") or 0)
-                  or int(chain.get("slot") or 0)
-                  or int(chain.get("anchor_pro") or chain.get("edu_short") or 0)) or None
-        source = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
-        source_mid = (candidate.metadata.get("education_chart_message_id")
-                      or candidate.metadata.get("education_message_id")
-                      or chain.get("edu") or 0)
-        link = _telegram_message_link(source, int(source_mid)) if source_mid else ""
-        markup = ({"inline_keyboard": [[{"text": "📚 تحلیل و چارت هشدار اولیه",
-                                          "url": link}]]}
-                  if link else None)
-        photo_mid, text_mid = _post_stage_chart_then_text(
-            candidate, stage, "execution", chart, caption, target,
-            reply_to=parent, reply_markup=markup,
-            label=_chart_label(symbol=candidate.symbol,
-                               code=_public_code(candidate),
-                               title_fa="مرحله B · آمادهٔ بررسی تأیید"),
-            file_id=file_id)
-        if not text_mid:
-            print(f"Stage-B post failed {candidate.signal_id}")
-            return False
-        file_id = file_id or _stage_file_id(candidate.signal_id, stage)
-        chain = _setup_chain_get(candidate)
-        chain["ready"] = int(text_mid)
-        chain["ready_photo"] = int(photo_mid or 0)
-        # Stage A (approach/watch_a) and Stage B (ready) are distinct immutable
-        # artifacts.  Never overwrite the Stage-A alias with a READY receipt;
-        # confirmation chooses the numerically newest explicit preconfirm key.
-        _setup_chain_set(candidate, chain)
-
-        if journal_enabled(candidate) and CHAT_ID_VIVA_SIGNALS:
-            main_link = _telegram_message_link(target, int(text_mid))
-            mirror_mid = _sig_mirror(
-                _public_code(candidate), "ready", caption,
-                None if file_id else chart, reply_kind="watch_a",
-                link=main_link, link_text="🔗 پیام مرحله B در کانال اصلی",
-                file_id=file_id, signal_id=candidate.signal_id, stage=stage,
-                subject=candidate)
-            if not mirror_mid:
-                return False
-
-        try:
-            from analysis.models import iso_now
-            candidate.metadata["stage_b_at"] = (
-                candidate.metadata.get("stage_b_at") or iso_now())
-        except Exception:
-            candidate.metadata.setdefault("stage_b_at", "")
-        candidate.metadata["stage_b_sent"] = True
-        candidate.metadata["stage_b_chart_mid"] = int(photo_mid or 0)
-        candidate.metadata["stage_b_text_mid"] = int(text_mid)
-        candidate.metadata["stage_b_file_id"] = file_id
-        return True
-    except Exception as exc:
-        print(f"Stage-B ready skipped {getattr(candidate, 'signal_id', '?')}: {exc}")
-        return False
+    READY added a second pre-entry chart after WATCH but before a valid close.
+    It had no independent trading decision, duplicated the detector geometry
+    and paid rendering/Telegram cost on every near-break chain.  Confirmation
+    now owns the sole evidence chart at the actual entry boundary.
+    """
+    del chart_df, current_price, distance_atr
+    md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+    md["stage_b_retired"] = True
+    candidate.metadata = md
+    return False
 
 
 def _latest_preconfirmation_anchor(candidate: SignalCandidate, chain: dict) -> int:

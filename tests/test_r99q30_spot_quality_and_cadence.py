@@ -52,8 +52,10 @@ def test_the_mark_is_clean_rgb_and_the_brand_sits_beside_one_header_copy():
     assert np.array_equal(logo[0, 0], [255, 255, 255])
     assert np.array_equal(logo[-1, -1], [255, 255, 255])
     assert SPOT.count('interpolation="none"') == 1
-    assert "_w_ax.imshow(_logo_img()" not in SPOT
-    assert "_lh30 = 0.062" in SPOT
+    assert "_w_ax.imshow(" not in SPOT
+    assert "opaque_header_logo_rgb" in SPOT
+    assert "_lh30 = (float(HEADER_LOGO_HEIGHT_PX)" in SPOT
+    assert 'interpolation="lanczos"' not in SPOT
 
 
 def test_the_credit_cannot_land_on_the_price_axis():
@@ -158,7 +160,8 @@ def test_the_old_ten_slot_helper_is_not_a_futures_publication_boundary():
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────
 def test_the_credit_stays_inside_the_frame():
     """His 10-20: «گوشه سمت راست بالا اسم و برند و لوگو من از کادر خارج شده»."""
-    assert "_right30 = 0.982" in SPOT
+    assert "_shift_x30 = (2.0 / 2.54) / float(fig.get_figwidth())" in SPOT
+    assert "_right30 = SPOT_PANEL_RIGHT - _shift_x30" in SPOT
     assert "_lx30 = _right30 - _lw30" in SPOT
     assert "0.990 - _lw30" not in SPOT          # the clipped placement is gone
 
