@@ -36,8 +36,8 @@ jobs:
       EXPECTED_PROJECT_NAME: Setup 4
       EXPECTED_SERVICE_NAME: Setup 4
       COMMIT_SHA: ${{ github.sha }}
-      PRODUCTION_DOMAIN: setup-4-production.up.railway.app
-      PRODUCTION_HEALTH_URL: https://setup-4-production.up.railway.app/healthz
+      PRODUCTION_DOMAIN: ${{ vars.RAILWAY_PRODUCTION_DOMAIN }}
+      PRODUCTION_HEALTH_URL: https://${{ vars.RAILWAY_PRODUCTION_DOMAIN }}/healthz
     steps:
       - uses: actions/checkout@v4
         with:
