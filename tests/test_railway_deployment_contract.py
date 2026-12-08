@@ -89,6 +89,10 @@ def test_only_current_setup4_explicit_local_source_deploy_workflow_is_active():
     assert "destination account still has a GitHub provider authorization" in workflow
     assert "destination service is still connected to a GitHub repository" in workflow
     assert "destination service still has a deployment trigger" in workflow
+    assert "serviceDomainCreate" in workflow
+    assert 'elif mode != "DEPLOY"' in workflow
+    assert "generated Railway domain was not attached exactly once" in workflow
+    assert "PRODUCTION_HEALTH_URL=https://{resolved_domain}/healthz" in workflow
     assert "Zaramonad1" not in workflow
 
 

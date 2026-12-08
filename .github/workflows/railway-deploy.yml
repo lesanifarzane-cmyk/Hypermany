@@ -190,11 +190,6 @@ jobs:
           domain_names = {str(node.get("domain") or "")
                           for node in (list(domains.get("serviceDomains") or [])
                                        + list(domains.get("customDomains") or []))}
-          if expected_domain not in domain_names:
-              attached = ",".join(sorted(domain_names)) or "<none>"
-              raise SystemExit(
-                  "the exact Setup 4 production domain is not attached; "
-                  f"attached public domains: {attached}")
 
           trigger_data = gql(
               "query($p:String!,$e:String!,$s:String!){deploymentTriggers("
@@ -221,19 +216,62 @@ jobs:
               if not str(values.get(key) or ""):
                   raise SystemExit("a protected destination variable is empty")
 
+          mode = os.environ.get("CONFIRM") or "inspect"
+          domain_created = False
+          if expected_domain in domain_names:
+              resolved_domain = expected_domain
+          elif domain_names:
+              attached = ",".join(sorted(domain_names))
+              raise SystemExit(
+                  "the exact Setup 4 production domain is not attached; "
+                  f"attached public domains: {attached}")
+          elif mode != "DEPLOY":
+              raise SystemExit(
+                  "the exact Setup 4 production domain is not attached; "
+                  "attached public domains: <none>")
+          else:
+              created = gql(
+                  "mutation($environmentId:String!,$serviceId:String!){"
+                  "serviceDomainCreate(input:{environmentId:$environmentId,"
+                  "serviceId:$serviceId}){id domain}}",
+                  target,
+              ).get("serviceDomainCreate") or {}
+              resolved_domain = str(created.get("domain") or "").strip()
+              if (not resolved_domain.endswith(".up.railway.app")
+                      or "/" in resolved_domain):
+                  raise SystemExit("Railway did not return a valid generated domain")
+              verified = gql(instance_query, target).get("serviceInstance") or {}
+              verified_domains = verified.get("domains") or {}
+              verified_names = {str(node.get("domain") or "")
+                                for node in (
+                                    list(verified_domains.get("serviceDomains") or [])
+                                    + list(verified_domains.get("customDomains") or []))}
+              if verified_names != {resolved_domain}:
+                  raise SystemExit(
+                      "generated Railway domain was not attached exactly once")
+              domain_names = verified_names
+              domain_created = True
+
           latest = instance.get("latestDeployment") or {}
           old_id = str(latest.get("id") or "")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"old_deployment_id={old_id}\n")
               handle.write(f"initial_status={latest.get('status') or 'NONE'}\n")
+              handle.write(f"production_domain={resolved_domain}\n")
+              handle.write(f"domain_created={str(domain_created).lower()}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"PRODUCTION_DOMAIN={resolved_domain}\n")
+              handle.write(
+                  f"PRODUCTION_HEALTH_URL=https://{resolved_domain}/healthz\n")
           print(json.dumps({
               "target": "Setup 4/production",
-              "mode": os.environ.get("CONFIRM") or "inspect",
+              "mode": mode,
               "github_provider_authorizations": 0,
               "repository_source": None,
               "deployment_triggers": 0,
               "user_variables": len(values),
-              "domain": expected_domain,
+              "domain": resolved_domain,
+              "domain_created": domain_created,
               "latest_status": latest.get("status") or "NONE",
           }, sort_keys=True))
           PY
