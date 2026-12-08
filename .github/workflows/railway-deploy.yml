@@ -191,7 +191,10 @@ jobs:
                           for node in (list(domains.get("serviceDomains") or [])
                                        + list(domains.get("customDomains") or []))}
           if expected_domain not in domain_names:
-              raise SystemExit("the exact Setup 4 production domain is not attached")
+              attached = ",".join(sorted(domain_names)) or "<none>"
+              raise SystemExit(
+                  "the exact Setup 4 production domain is not attached; "
+                  f"attached public domains: {attached}")
 
           trigger_data = gql(
               "query($p:String!,$e:String!,$s:String!){deploymentTriggers("
