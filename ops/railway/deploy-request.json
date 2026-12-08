@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "2528a0ec44ff4ed285d05e2e6d78ac3db28b760f",
-  "nonce": 23,
-  "note": "Owner-approved runtime-cost/no-loss release on the migrated Setup 4 production: retire Stage B, make COST_SAVER WATCH text-only, enforce PIN/Spot geometry ownership, gate Discovery/Spot work before heavy bundle construction while forcing open chains to scan, clamp RAM guards to the live cgroup, and verify exact-SHA health plus before/after telemetry."
+  "base_sha": "173dee6740af0c3fed4b9740e1914a9bd7804fef",
+  "nonce": 24,
+  "note": "Owner-approved runtime-cost/no-loss release on migrated Setup 4 production: after exact identity/source/trigger/84-variable guards, provision the currently missing single Railway domain, upload the exact CI-proven checkout, retire Stage B, make COST_SAVER WATCH text-only, gate Discovery/Spot heavy work before bundle construction while forcing open chains to scan, enforce PIN/Spot geometry ownership, and verify exact-SHA health, database durability, cadence, and before/after telemetry."
 }
