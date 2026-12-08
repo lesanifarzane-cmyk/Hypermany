@@ -315,6 +315,59 @@ def test_spot_sender_commits_initial_then_touch_to_same_chain(
     assert book["nodes"]["touch"]["photo"] == 701
 
 
+def test_spot_targets_are_text_only_even_when_chart_bytes_are_supplied(
+        isolated_kv, monkeypatch):
+    import bot.messages_v7 as messages
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_chain_snapshot,
+    )
+
+    initial = spot_chain_claim_stage(
+        "BTCUSDT", "1d", "LIVE", "geometry-target-text", "initial",
+        public_code="VIVA-SPOT-Y222222")
+    spot_chain_commit_stage(
+        "BTCUSDT", "1d", "LIVE", "geometry-target-text", "initial",
+        initial["code"], token=initial["token"],
+        photo_mid=8101, text_mid=8102)
+    h1 = spot_chain_claim_stage(
+        "BTCUSDT", "1d", "LIVE", "geometry-target-text", "h1",
+        public_code=initial["code"])
+    assert h1["acquired"] is True
+    assert h1["chart_required"] is False
+    assert h1["reuse_photo_mid"] == 8101
+
+    chart_calls, text_calls = [], []
+    monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
+    monkeypatch.setattr(messages, "_publication_score_gate", lambda *a, **k: True)
+    monkeypatch.setattr(
+        messages, "_post_stage_chart_then_text",
+        lambda *a, **k: chart_calls.append((a, k)) or (8201, 8202))
+    monkeypatch.setattr(
+        messages, "_post_stage_text_only",
+        lambda *a, **k: text_calls.append((a, k)) or 8203)
+    pos = {
+        "code": initial["code"], "symbol": "BTCUSDT", "tf": "1d",
+        "entry": 100.0, "stop": 90.0, "targets": [110.0, 120.0, 130.0],
+        "weights": [60.0, 20.0, 20.0], "hits": [],
+        "pattern": "WEDGE_FALLING", "spot_pattern_id": "geometry-target-text",
+        "spot_lane": "LIVE", "render_patterns": [],
+    }
+    hit = {"kind": "tp1", "index": 1, "level": 110.0,
+           "price": 111.0, "gain_pct": 11.0}
+
+    assert messages.send_spot_hit(
+        pos, hit, chart=b"must-be-ignored", file_id="must-be-ignored",
+        slot="h1", chain_claim=h1) == 8203
+    assert chart_calls == []
+    assert len(text_calls) == 1
+    assert text_calls[0][1]["reply_to"] == 8102
+    book = spot_chain_snapshot("BTCUSDT", "1d", "LIVE")
+    assert book["h1"] == 8203
+    assert book["charts"] == 1
+    assert book["nodes"]["h1"]["photo"] == 8101
+    assert book["nodes"]["h1"]["visual_reused"] is True
+
+
 def test_required_lifecycle_bypasses_optional_chart_cap(isolated_kv):
     from analysis import spot_engine
 

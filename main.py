@@ -2375,15 +2375,14 @@ def _spot_ensure_confirmation_predecessor(candidate, bundle) -> bool:
 
 
 def _spot_hit_pass(bundles: dict) -> int:
-    """Publish TP1/TP2/TP3 as required chart nodes of the Spot domino."""
+    """Publish TP1/TP2/TP3 as text-only nodes of the Spot domino."""
     posted = 0
     try:
         from analysis.spot_engine import (
-            spot_chain_abort_stage, spot_chain_claim_stage,
-            spot_hit_candidate, spot_hit_scan, spot_position_commit,
+            spot_chain_claim_stage, spot_hit_scan, spot_position_commit,
             spot_positions_open,
         )
-        from bot.messages_v7 import _stage_chart, send_spot_hit
+        from bot.messages_v7 import send_spot_hit
         for code, pos in list((spot_positions_open() or {}).items()):
             try:
                 if not isinstance(pos, dict) or pos.get("closed"):
@@ -2408,44 +2407,17 @@ def _spot_hit_pass(bundles: dict) -> int:
                     public_code=str(pos.get("code") or code),
                     event_at=(str(frame["timestamp"].iloc[-1])
                               if "timestamp" in frame.columns else None))
-                chart, file_id = None, ""
-                if claim.get("acquired"):
-                    if claim.get("chart_required") is not False:
-                        candidate = spot_hit_candidate(pos)
-                        candidate.signal_id = str(claim.get("code") or code)
-                        candidate.metadata = dict(candidate.metadata or {})
-                        candidate.metadata["public_code"] = candidate.signal_id
-                        candidate.metadata["spot_domino_stage"] = stage
-                        hit_frame = _spot_atomic_chart_frame(
-                            candidate, frame,
-                            price=float(hit.get("price") or price),
-                            event=str(hit.get("kind") or f"tp{index}"),
-                            source="SPOT_HIT_FRAME_SNAPSHOT",
-                        )
-                        chart, file_id = (_stage_chart(
-                            candidate, str(hit.get("kind") or f"tp{index}"),
-                            hit_frame, confirmed=True, live_snapshot=True)
-                            if hit_frame is not None else (None, ""))
-                        if not chart and not file_id:
-                            spot_chain_abort_stage(
-                                symbol, tf, lane, geometry, stage,
-                                str(claim.get("token") or ""))
-                            print(f"spot hit artifact unavailable {code}/{stage} — deferred")
-                            continue
-                elif not claim.get("committed"):
+                if not claim.get("acquired") and not claim.get("committed"):
                     print(f"spot hit claim blocked {code}/{stage}: {claim.get('reason')}")
                     continue
+                # h1→h2→h3 are ledger replies, never render/artifact work.
+                # Pass explicit empty visual inputs so a future sender change
+                # cannot accidentally revive target charts or chart budget use.
                 mid = int(send_spot_hit(
-                    pos, hit, chart=chart, file_id=file_id,
+                    pos, hit, chart=None, file_id="",
                     slot=stage, chain_claim=claim) or 0)
                 if not mid:
                     continue
-                if chart or file_id:
-                    try:
-                        from analysis.spot_engine import spot_chart_budget_commit
-                        spot_chart_budget_commit(lane, required_lifecycle=True)
-                    except Exception:
-                        pass
                 pos_after = spot_position_commit(
                     code, str(hit.get("kind") or ""), mid)
                 posted += 1

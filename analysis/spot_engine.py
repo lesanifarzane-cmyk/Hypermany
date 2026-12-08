@@ -2483,6 +2483,9 @@ _SPOT_GEOMETRY_VISUAL_STAGES = {
     "initial", "touch", "break_watch", "break_close", "confirm",
 }
 _SPOT_CHART_REUSE_STAGES = set(SPOT_JOURNEY_SLOTS)
+# TP1/TP2/TP3 are sequential ledger replies only.  Their claim may reuse the
+# existing geometry photo as thread ownership, but can never request new bytes.
+_SPOT_TEXT_ONLY_STAGES = {"h1", "h2", "h3"}
 _SPOT_VISUAL_STATE_BY_STAGE = {
     "initial": "INSIDE", "touch": "FIRST_TOUCH",
     "break_watch": "BREAKING", "break_close": "CLOSED_BREAK",
@@ -2720,7 +2723,8 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
             return meta
         visual = (_spot_chain_visual(meta)
                   if stage in _SPOT_CHART_REUSE_STAGES else {})
-        chart_required = not bool(int(visual.get("photo") or 0))
+        chart_required = (False if stage in _SPOT_TEXT_ONLY_STAGES
+                          else not bool(int(visual.get("photo") or 0)))
         if chart_required and int(meta.get("charts") or 0) >= spot_chain_chart_cap():
             meta["claim_conflict"] = "CHART_CAP_REACHED"
             return meta
@@ -3080,9 +3084,10 @@ def spot_chain_chart_commit(chain_meta: dict) -> dict:
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SPOT HIT LANE. Confirmation opens a Spot position; TP1…TP3 then claim the
-# required h1→h2→h3 chart nodes of the same immutable public id. Nothing here
-# changes detection: it records the confirmed ladder and evaluates live prices;
-# the sender enforces the explicit initial→h1→h2→h3 reply branch.
+# required h1→h2→h3 text-only nodes of the same immutable public id. Nothing
+# here changes detection: it records the confirmed ladder and evaluates live
+# prices; the sender enforces the explicit sequential reply branch without
+# allocating target charts.
 # ═══════════════════════════════════════════════════════════════════════════
 SPOT_POSITIONS_KEY = "spot_positions"
 

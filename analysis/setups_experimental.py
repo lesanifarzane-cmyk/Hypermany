@@ -1461,6 +1461,7 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
         except Exception:
             _czgeo1009 = None
             _czp1009 = None
+
         _chan_blocked, _chan_note = _pin_channel_top_blocked(df, direction, probe, _czp1009)
         if _chan_blocked and str(os.getenv("PINVAL_CHANNEL_TOP_GATE", "1") or "1").strip() \
                 not in ("0", "false", "no", "off"):
@@ -1471,6 +1472,28 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                 pass
             continue
 
+        # A direction-consistent independent TRENDLINE is a complete PINVAL
+        # location in its own right when the native association law proves 4+
+        # contacts and the wick reaches it.  This runs after the cheap channel
+        # direction veto but before two-rail location admission.  The channel
+        # fitter intentionally has no artificial opposite rail, so requiring a
+        # height first made every genuine one-rail result unreachable even
+        # though association/publication already accepted it.
+        _pin_location_pattern = None
+        try:
+            from analysis.candle_counts import render_count as _pin_rc_loc
+            from analysis.pinval import associate_pin_pattern as _pin_assoc_loc
+            _pin_loc_frame = df.tail(
+                _pin_rc_loc(str(tf or ""), 200)).reset_index(drop=True)
+            _pin_location_pattern = _pin_assoc_loc(
+                _pin_loc_frame, pin_index=len(_pin_loc_frame) - 1,
+                direction=direction, pin_low=l, pin_high=h,
+                atr_value=atr_v,
+            )
+        except Exception as _pin_loc_exc:
+            print(f"PINVAL native location association warning: {_pin_loc_exc}")
+            _pin_location_pattern = None
+
         fvg = _unmitigated_fvg_edge(df, direction, atr_v)
         in_fvg = bool(fvg) and fvg["bottom"] - 0.35 * atr_v <= probe <= fvg["top"] + 0.35 * atr_v
         # ── 10-09 PINWALL LINE/EDGE LOCATIONS (Viva: «روی کف یک ترندلاین یا
@@ -1479,24 +1502,33 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
         # once above) are important areas too — the pin/engulf EXTREME
         # touching the direction-consistent edge mints. Tolerance mirrors
         # the FVG rule (0.35 ATR). Precedence stays FVG-first below.
-        in_line = False
-        line_kind = ""
-        line_shape = ""
-        try:
-            _lh, _lk, _hi, _lo = _czp1009 or (None, "", 0.0, 0.0)
-            if _lh and _lh > 0 and _hi > _lo:
-                line_shape = str(_lk or "")
-                if direction == "LONG":
-                    in_line = abs(probe - _lo) <= 0.35 * atr_v
-                    line_kind = "TL_SUPPORT"
-                else:
-                    in_line = abs(probe - _hi) <= 0.35 * atr_v
-                    line_kind = "TL_RESIST"
-        except Exception:
-            in_line = False
+        in_line = isinstance(_pin_location_pattern, dict)
+        line_kind = ("TL_SUPPORT" if direction == "LONG" else "TL_RESIST") \
+            if in_line else ""
+        line_shape = (str(_pin_location_pattern.get("law_slug")
+                          or _pin_location_pattern.get("type") or "TRENDLINE")
+                      if in_line else "")
+        # Compatibility fallback for an already-proven complete two-rail shape.
+        # It does not help a one-rail line: that path must pass the stricter
+        # 4+ contact association above and never receives a synthetic mate.
+        if not in_line:
+            try:
+                _lh, _lk, _hi, _lo = _czp1009 or (None, "", 0.0, 0.0)
+                if _lh and _lh > 0 and _hi > _lo:
+                    line_shape = str(_lk or "")
+                    if direction == "LONG":
+                        in_line = abs(probe - _lo) <= 0.35 * atr_v
+                        line_kind = "TL_SUPPORT"
+                    else:
+                        in_line = abs(probe - _hi) <= 0.35 * atr_v
+                        line_kind = "TL_RESIST"
+            except Exception:
+                in_line = False
 
-        _pin_render_pattern = None
-        if in_line and isinstance(_czgeo1009, tuple) and len(_czgeo1009) >= 5:
+        _pin_render_pattern = (dict(_pin_location_pattern)
+                               if isinstance(_pin_location_pattern, dict) else None)
+        if (_pin_render_pattern is None and in_line
+                and isinstance(_czgeo1009, tuple) and len(_czgeo1009) >= 5):
             try:
                 _owned = _czgeo1009[4] or {}
                 if _owned.get("shape"):
@@ -1512,10 +1544,10 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                             "lines": [dict(_edge)],
                             "law_valid": True, "pinval_owned": True,
                         }
-                if _pin_render_pattern:
-                    _pin_render_pattern["pinval_owned"] = True
             except Exception:
                 _pin_render_pattern = None
+        if _pin_render_pattern:
+            _pin_render_pattern["pinval_owned"] = True
 
         polarity_on = bool(getattr(settings, "pinv_polarity_gate_enabled", False))
         polarity = None
@@ -1812,6 +1844,11 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
             "pin_shape": ("ENGULF" if _is_engulf1009 else "PINBAR"),
             "pin_line_shape": line_shape,
             "pinval_detected_pattern": _pin_render_pattern,
+            # Cost/consistency lock: location admission already ran the native
+            # association on this exact render window with indicator ATR. Do
+            # not fit the same patterns again after generic render enrichment.
+            "pin_location_association_checked": True,
+            "pin_location_association_atr": float(atr_v),
             "pin_verdict_candles": int(getattr(settings, "alert_verdict_candles", 3)),
             "context_tf": ctx_tf,
             "confirm_tf": confirm_timeframe_for_pattern(ctx_tf, style, tf),
@@ -1928,7 +1965,8 @@ def detect_pinbar_zone(bundle: MarketBundle, style: str) -> Optional[SignalCandi
                 # pin wick actually touches one of its two validated boundaries.
                 # This strict association is setup-owned; it never accepts a
                 # generic nearby pattern merely because both share the frame.
-                if not isinstance(best.metadata.get("pinval_detected_pattern"), dict):
+                if (not isinstance(best.metadata.get("pinval_detected_pattern"), dict)
+                        and not best.metadata.get("pin_location_association_checked")):
                     try:
                         from analysis.candle_counts import render_count as _pin_rc
                         from analysis.pinval import associate_pin_pattern as _pin_assoc

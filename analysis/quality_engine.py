@@ -513,6 +513,35 @@ def _ladder_is_canonical(ladder: dict, entry: float, direction: str) -> bool:
         return False
 
 
+def _sync_canonical_reward_readout(candidate, entry: float, stop: float,
+                                    targets: list[float]) -> None:
+    """Keep legacy scalar RR fields derived from the canonical price plan.
+
+    Publication and lifecycle correctly trust the frozen ladder rather than
+    these compatibility scalars, but repository/result readers still persist
+    ``rr_tp1`` and ``rr_tp2``.  Entry rebases (notably TOHOM sub-close entry)
+    used to rebuild all three targets while leaving those two fields on the
+    detector's pre-confirmation values.  Derive them from Entry/Stop/TP1/TP3
+    at the same atomic plan boundary so every representation tells one truth.
+    """
+    try:
+        risk = abs(float(entry) - float(stop))
+        values = [float(value) for value in targets]
+        if risk <= 0 or len(values) != 3:
+            return
+        rr1 = abs(values[0] - float(entry)) / risk
+        rr_final = abs(values[-1] - float(entry)) / risk
+        candidate.rr_tp1 = float(rr1)
+        candidate.rr_tp2 = float(rr_final)
+        md = (candidate.metadata
+              if isinstance(getattr(candidate, "metadata", None), dict) else {})
+        md["rr_readout"] = (
+            f"R/R (فقط گزارش): {rr1:.2f}R / {rr_final:.2f}R — مبنای تصمیم نیست")
+        candidate.metadata = md
+    except Exception:
+        pass
+
+
 def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) -> dict:
     """Make one executable plan before snapshot, DB, chart or lifecycle use.
 
@@ -609,6 +638,8 @@ def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) ->
         candidate.tp1 = targets[0]
         candidate.tp2 = targets[-1]
         md["target_ladder"] = copy.deepcopy(ladder)
+        _sync_canonical_reward_readout(
+            candidate, entry, float(getattr(candidate, "sl", 0) or 0), targets)
         if snap is not None and not force_rebuild:
             snap["entry"] = entry
             snap["sl"] = float(getattr(candidate, "sl", 0) or 0)
@@ -779,6 +810,12 @@ def apply_confirmed_snapshot(candidate) -> bool:
             ladder["weights"] = [float(x) for x in snap["weights"]]
         if ladder:
             md["target_ladder"] = ladder
+        _sync_canonical_reward_readout(
+            candidate,
+            float(getattr(candidate, "planned_entry", 0) or 0),
+            float(getattr(candidate, "sl", 0) or 0),
+            [float(x) for x in (snap.get("targets") or ladder.get("targets") or [])],
+        )
         for key in CONFIRMED_SNAPSHOT_KEYS:
             if key in snap:
                 md[key] = copy.deepcopy(snap[key])

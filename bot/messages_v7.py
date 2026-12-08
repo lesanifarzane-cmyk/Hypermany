@@ -4302,8 +4302,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     # bars for 4H) while the chart rendered the FULL bundle frame (340) —
     # G1 evaluated engine lines ~40 bars off, so steep lines flew off-chart
     # and shallow ones floated beside their pivots (probed + photographed).
-    # R64's own law, enforced: chart ≡ scan window, BEFORE the live row
-    # joins (appending first would shift every index by one).
+    # R64's own law, enforced: chart ≡ scan window. An immutable lifecycle
+    # quote is the one deliberate exception: its detector tape is still N, but
+    # the exact event quote is appended as row N+1. Trimming that frame back to
+    # N shifted every persisted geometry index and discarded detector row zero.
     _is_spot = (str((candidate.metadata or {}).get("market")
                     or getattr(candidate, "market", "") or "").upper() == "SPOT"
                 or bool((candidate.metadata or {}).get("is_spot")))
@@ -4313,8 +4315,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _tf73w = str((candidate.metadata or {}).get("chart_view_tf")
                          or getattr(candidate, "trigger_timeframe", "") or "").lower()
             _n73w = int(_sc73w(_tf73w)) if _tf73w else 300
-            if _n73w > 0 and len(df) > _n73w:
-                df = df.tail(_n73w).reset_index(drop=True)
+            _atomic73w = bool(
+                immutable_frame
+                and str((candidate.metadata or {}).get("chart_snapshot_schema") or "")
+                .startswith("ATOMIC_EVENT_QUOTE"))
+            _keep73w = _n73w + (1 if _atomic73w else 0)
+            if _n73w > 0 and len(df) > _keep73w:
+                df = df.tail(_keep73w).reset_index(drop=True)
         except Exception:
             pass
     # Ordinary interactive charts may append the venue's forming candle.  A
@@ -9911,10 +9918,11 @@ def _spot_event_candidate(event: dict):
 def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
                   slot: str = "", path_pct: float = 0.0,
                   file_id: str = "", chain_claim: Optional[dict] = None) -> int:
-    """Publish one chart-required Spot target in the strict hit domino.
+    """Publish one text-only Spot target in the strict hit domino.
 
     Hit 1 replies to the initial alert, hit 2 to hit 1, and hit 3 to hit 2.
-    Confirmation/current-head are deliberately never fallback parents.
+    Confirmation/current-head are deliberately never fallback parents. Target
+    updates reuse the chain's visual identity but never upload new chart bytes.
     """
     chat = str(CHAT_ID_SPOT or "")
     if not chat:
@@ -9978,20 +9986,15 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
         "", "━━━━━━━━━━━━━━━━━━", f"🆔 <code>{_e(code)}</code>",
     ])
     try:
-        if claim.get("chart_required") is False:
-            photo_mid = int(claim.get("reuse_photo_mid") or 0)
-            text_mid = int(_post_stage_text_only(
-                code, kind, "spot", text, chat,
-                reply_to=(int(claim.get("reply_to") or 0)
-                          or int(claim.get("reuse_text_mid") or 0)
-                          or None)) or 0)
-        else:
-            photo_mid, text_mid = _post_stage_chart_then_text(
-                code, kind, "spot", chart, text, chat,
-                reply_to=int(claim.get("reply_to") or 0) or None,
-                label=_chart_label(symbol=sym, code=code, title_fa=f"هیت {fa}"),
-                file_id=file_id, spot_domino=True)
-            photo_mid, text_mid = int(photo_mid or 0), int(text_mid or 0)
+        # Target delivery is text-only even if a stale caller supplies chart
+        # bytes or a Telegram file id. The original visual remains the chain's
+        # immutable photo owner; only the sequential text reply advances.
+        photo_mid = int(claim.get("reuse_photo_mid") or 0)
+        text_mid = int(_post_stage_text_only(
+            code, kind, "spot", text, chat,
+            reply_to=(int(claim.get("reply_to") or 0)
+                      or int(claim.get("reuse_text_mid") or 0)
+                      or None)) or 0)
         if not photo_mid or not text_mid:
             return 0
         committed = spot_chain_commit_stage(

@@ -54,6 +54,53 @@ def _trendline(side: str, level: float, contacts: int = 4) -> dict:
     }
 
 
+def _frozen_gt_full_detector_candidate(monkeypatch):
+    """Run PINVAL's real detector on the frozen GT one-rail production tape."""
+    import dataclasses
+
+    import analysis.setups_experimental as setups
+    import data.fetcher as fetcher
+    from config import get_settings
+    from data.fetcher import MarketBundle
+
+    # Keep the exact 200-bar detector tape. The fixture contains the reported
+    # 2026-11-23 06:00 bearish pin and the native fitter's five-contact HIGH
+    # trendline. Reusing it as context only supplies the detector's mandatory
+    # 60-row higher-frame input; every competing location source is disabled
+    # below, so context cannot authorize admission.
+    trigger = pd.read_csv(
+        FIXTURES / "GTUSDT_1h_2026-11-23_0600.csv",
+        parse_dates=["timestamp"],
+    ).tail(200).reset_index(drop=True)
+    frames = {"1h": trigger, "1d": trigger.copy()}
+    settings = dataclasses.replace(
+        get_settings(),
+        full_scan_minutes=10**9,
+        pinwall_quality_enabled=True,
+        pinv_polarity_gate_enabled=False,
+    )
+    monkeypatch.setattr(setups, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        fetcher, "get_klines",
+        lambda _symbol, tf, *_a, **_k: frames.get(str(tf).lower(), trigger),
+    )
+    monkeypatch.setattr(
+        setups, "generate_viva_public_code",
+        lambda setup, *_a, **_k: f"VIVA-{setup}-GT0001",
+    )
+    # No FVG/context zone and no channel tuple may rescue this candidate. The
+    # detector must call the unmocked native association and admit one rail.
+    monkeypatch.setattr(
+        setups, "_channel_zone_geometry",
+        lambda _df: (None, "", 0.0, 0.0, None),
+    )
+    monkeypatch.setattr(setups, "_unmitigated_fvg_edge", lambda *_a, **_k: None)
+    monkeypatch.setattr(setups, "_context_zone", lambda *_a, **_k: None)
+
+    return setups.detect_pinbar_zone(
+        MarketBundle("GTUSDT", frames, {}), "SWING")
+
+
 def test_pinwall_accepts_only_strong_direction_consistent_single_trendline():
     from analysis.pinval import associate_pin_pattern
 
@@ -144,6 +191,132 @@ def test_frozen_production_replay_recovers_gt_line_but_invents_nothing_for_xrp_b
             len(got["lines"][0].get("touch_evidence") or []),
         ) >= 4
         assert got["pin_association_touch_atr"] <= 0.75
+
+
+def test_frozen_gt_one_rail_reaches_full_detector_without_a_rescue_zone(monkeypatch):
+    """Regression for the detector-level blind spot, not just association."""
+    from analysis.publication_policy import geometry_publication_decision
+
+    candidate = _frozen_gt_full_detector_candidate(monkeypatch)
+
+    assert candidate is not None
+    assert candidate.setup_code == "PINVAL"
+    assert candidate.signal_id == "viva-pinv-GTUSDT-1h-2026-11-23 06:00"
+    assert candidate.direction == "SHORT"
+    assert candidate.metadata["pin_zone_kind"] == "TL_RESIST"
+    assert candidate.metadata["pin_authorizing_zone"] is None
+    pattern = candidate.metadata["pinval_detected_pattern"]
+    assert pattern["pin_association_kind"] == "SINGLE_VALIDATED_TRENDLINE"
+    assert pattern["pin_association_side"] == "HIGH"
+    assert pattern["lines"][0]["touch_count"] == 5
+    assert len(pattern["lines"]) == 1
+    assert len(candidate.metadata["owned_pattern"]["lines"]) == 1
+    assert candidate.metadata["pinval_render_contract"] == "SETUP_OWNED_NATIVE_V2"
+    assert geometry_publication_decision(
+        candidate, stage="confirmation").allowed is True
+    # Frozen detector numerics guard against a cosmetic admission-only fix.
+    assert candidate.planned_entry == pytest.approx(6.764)
+    assert candidate.sl == pytest.approx(7.052045)
+    assert candidate.tp1 == pytest.approx(6.671333333333333)
+    assert candidate.tp2 == pytest.approx(6.486)
+
+
+def test_frozen_gt_one_rail_tohom_rebuilds_entry_stop_targets_and_rr(monkeypatch):
+    """Replay detector → real TOHOM → immutable canonical execution package."""
+    import analysis.tohom as tohom
+    import main
+    from analysis.publication_policy import minimum_reward_decision
+    from analysis.quality_engine import (
+        apply_confirmed_snapshot,
+        canonicalize_confirmation_plan,
+        freeze_confirmed_snapshot,
+    )
+
+    candidate = _frozen_gt_full_detector_candidate(monkeypatch)
+    assert candidate is not None
+    canonicalize_confirmation_plan(candidate)
+    detector_stop = candidate.sl
+
+    # Twenty-six pre-alert bars establish volume history. Exactly three CLOSED
+    # post-alert 5m candles progress SHORT with rising volume and a power-candle
+    # finish beyond the pin's own 6.728 edge. The final row is forming and main
+    # must drop it before PINVAL's real TOHOM home sees the frame.
+    candidate.created_at = "2026-11-23T06:00:30+00:00"
+    candidate.confirmed_at = ""
+    candidate.status = "APPROACHING"
+    candidate.metadata.pop("technical_confirmation_complete", None)
+    rows = [{
+        "timestamp": stamp, "open": 6.77, "high": 6.78,
+        "low": 6.75, "close": 6.76, "volume": 100.0,
+    } for stamp in pd.date_range(
+        "2026-11-23 03:55:00", periods=26, freq="5min")]
+    for stamp, open_, close, volume in (
+        ("2026-11-23 06:05:00", 6.76, 6.74, 120.0),
+        ("2026-11-23 06:10:00", 6.75, 6.73, 140.0),
+        ("2026-11-23 06:15:00", 6.74, 6.72, 160.0),
+        ("2026-11-23 06:20:00", 6.72, 6.71, 170.0),  # forming
+    ):
+        rows.append({
+            "timestamp": pd.Timestamp(stamp), "open": open_,
+            "high": open_ + 0.003, "low": close - 0.003,
+            "close": close, "volume": volume,
+        })
+    live = pd.DataFrame(rows)
+    monkeypatch.setattr(main, "get_klines", lambda *_a, **_k: live)
+    monkeypatch.setattr(tohom, "tohom_frame_tf", lambda _candidate: "5m")
+    main._TOHOM_FETCH_BARS.clear()
+    main._TOHOM_CLOSED_BARS.clear()
+
+    stats = {}
+    ok, got, reason = main._r62_tohom_attempt(candidate, 0.0, stats)
+    assert ok is True and got is candidate
+    assert "تأیید زودهنگام توهم" in reason
+    assert stats == {"tohom_confirms": 1}
+    assert candidate.metadata["tohom_owner"] == "PINVAL"
+    assert candidate.metadata["tohom_policy"] == "PINVAL_PIN_EDGE_V1"
+    assert candidate.metadata["tohom_subs"] == 3
+    assert candidate.metadata["tohom_confirm_bar"] == "2026-11-23 06:15:00"
+    assert candidate.metadata["tohom_confirm_close"] == pytest.approx(6.72)
+    assert candidate.metadata["entry_source"] == "TOHOM_SUB_CLOSE"
+    assert candidate.planned_entry == pytest.approx(6.72)
+    assert candidate.sl == pytest.approx(detector_stop)
+
+    snapshot = freeze_confirmed_snapshot(candidate, new_position_tool=True)
+    ladder = candidate.metadata["target_ladder"]
+    expected_targets = [
+        6.443295833333333,
+        6.166591666666666,
+        5.8898875,
+    ]
+    assert candidate.sl == pytest.approx(7.052045)  # detector-owned, not clamped
+    assert ladder["targets"] == pytest.approx(expected_targets)
+    assert ladder["weights"] == [60.0, 20.0, 20.0]
+    assert ladder["target_r"] == pytest.approx([5 / 6, 5 / 3, 2.5])
+    assert ladder["final_reward_r"] == pytest.approx(2.5)
+    assert ladder["minimum_reward_applied"] is True
+    assert ladder["target_cap_overridden_for_min_r"] is True
+    assert candidate.tp1 == pytest.approx(expected_targets[0])
+    assert candidate.tp2 == pytest.approx(expected_targets[-1])
+    assert candidate.rr_tp1 == pytest.approx(5 / 6)
+    assert candidate.rr_tp2 == pytest.approx(2.5)
+    assert snapshot["entry"] == pytest.approx(6.72)
+    assert snapshot["sl"] == pytest.approx(7.052045)
+    assert snapshot["targets"] == pytest.approx(expected_targets)
+    assert len(snapshot["pinval_detected_pattern"]["lines"]) == 1
+    assert minimum_reward_decision(
+        candidate, stage="confirmation").allowed is True
+
+    # A later absorb/retry cannot revive detector-era RR or pre-TOHOM prices.
+    candidate.planned_entry, candidate.sl = 1.0, 2.0
+    candidate.tp1, candidate.tp2 = 3.0, 4.0
+    candidate.rr_tp1, candidate.rr_tp2 = 99.0, 199.0
+    assert apply_confirmed_snapshot(candidate) is True
+    assert candidate.planned_entry == pytest.approx(6.72)
+    assert candidate.sl == pytest.approx(7.052045)
+    assert candidate.tp1 == pytest.approx(expected_targets[0])
+    assert candidate.tp2 == pytest.approx(expected_targets[-1])
+    assert candidate.rr_tp1 == pytest.approx(5 / 6)
+    assert candidate.rr_tp2 == pytest.approx(2.5)
 
 
 def test_frozen_jct_misses_stay_misses_because_nearby_lines_are_broken():
