@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "cb8c8fcc5edd353ed4f429ac7e477502836cec1b",
-  "nonce": 22,
-  "note": "Owner-approved Spot local TechClassic release: keep all four public Spot timeframes (4h, 1d, 3d, 1w), retire MACRO completely, require complete recent same-episode near-LIVE detector geometry, allow one immutable physical chart per geometry with text-only progression, forbid renderer redetection/refit/fallback, restore exact TP/stop links and chart+message FINAL links on setup-confirmed cards, and render every setup-channel number with English digits. Deploy only after exact-SHA CI proof and verify the exact public boot SHA."
+  "base_sha": "2528a0ec44ff4ed285d05e2e6d78ac3db28b760f",
+  "nonce": 23,
+  "note": "Owner-approved runtime-cost/no-loss release on the migrated Setup 4 production: retire Stage B, make COST_SAVER WATCH text-only, enforce PIN/Spot geometry ownership, gate Discovery/Spot work before heavy bundle construction while forcing open chains to scan, clamp RAM guards to the live cgroup, and verify exact-SHA health plus before/after telemetry."
 }
