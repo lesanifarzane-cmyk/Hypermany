@@ -1,8 +1,8 @@
 """10-10 spot ladder surgery (his ENA 20x/day + chain/box laws).
 
 Covers, with zero network use:
-  T1  _best_break_per_tf — one BREAK per tf per pass (r58 for the ladder),
-      TOUCH/NEAR untouched.
+  T1  _best_break_per_tf — independently owned BREAK geometries survive on the
+      same timeframe; TOUCH/NEAR remain untouched.
   T2  spot_break_lock_check/commit — kindless BREAK suppression per
       sym|tf|side per 1xTF; other side + non-BREAK passthrough; expiry.
   T4' _STAGE_COOLDOWN_H — DOWN 24h (re-breaks warn), UP 0 (confirm owns UP).
@@ -27,17 +27,17 @@ def _mk(stage, tf, x0, x1, npts):
                                              "points": [{"a": 1}] * npts}]}]}
 
 
-def test_best_break_per_tf_keeps_strongest_break_only():
+def test_best_break_per_tf_keeps_independent_break_geometries():
     from analysis.spot_engine import _best_break_per_tf
-    items = [_mk("BREAK_DOWN", "4h", 0, 10, 2),    # weight 10*2 = 20
-             _mk("BREAK_UP", "4h", 0, 50, 4),      # weight 50*4 = 200 → wins
+    items = [_mk("BREAK_DOWN", "4h", 0, 10, 2),
+             _mk("BREAK_UP", "4h", 0, 50, 4),
              _mk("TOUCH", "4h", 0, 5, 2),
              _mk("NEAR_BREAK", "4h", 0, 6, 2),
              _mk("BREAK_DOWN", "8h", 0, 10, 2)]
     got = _best_break_per_tf(items)
     breaks4 = [i for i in got if i["tf"] == "4h"
                and str(i["stage"]).startswith("BREAK")]
-    assert len(breaks4) == 1 and breaks4[0]["stage"] == "BREAK_UP"
+    assert {item["stage"] for item in breaks4} == {"BREAK_DOWN", "BREAK_UP"}
     assert any(i["stage"] == "TOUCH" for i in got)
     assert any(i["stage"] == "NEAR_BREAK" for i in got)
     assert any(i["tf"] == "8h" for i in got)

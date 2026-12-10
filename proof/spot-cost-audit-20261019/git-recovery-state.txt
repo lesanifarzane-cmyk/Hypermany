@@ -1,0 +1,41 @@
+Git recovery state before release commit/push
+Declared release date: 2026-10-19 (Asia/Tehran)
+
+HEAD:
+cee3a1708676d0723d21f2bd11a1f4d2bb1f510b
+branch:
+arena/spot-universe-cost-audit-recovery
+
+remotes (expected empty before repair):
+
+historical commits:
+3db0844807f3d571b6380e5b87cce0d77f7acbb5 | parent=cb8c8fcc5edd353ed4f429ac7e477502836cec1b | author_date=2026-12-07T22:04:45Z | perf(runtime): stop prefetch waste without signal loss
+cee3a1708676d0723d21f2bd11a1f4d2bb1f510b | parent=3db0844807f3d571b6380e5b87cce0d77f7acbb5 | author_date=2026-12-07T22:05:26Z | ops: request production deploy of runtime cost fix
+
+local refs at cee3:
+refs/heads/arena/runtime-cost-no-loss-final2-recovered cee3a1708676d0723d21f2bd11a1f4d2bb1f510b
+refs/heads/arena/spot-universe-cost-audit-recovery cee3a1708676d0723d21f2bd11a1f4d2bb1f510b
+
+worktrees:
+worktree /home/user/setup4-spot-recovery
+HEAD 0390f2802978b1d5a64614085c723b5669dbf273
+branch refs/heads/arena/spot-quality-recovery-20261205
+
+worktree /home/user/setup4-release-final-20261019
+HEAD cee3a1708676d0723d21f2bd11a1f4d2bb1f510b
+branch refs/heads/arena/spot-universe-cost-audit-recovery
+
+worktree /tmp/pre-parallel-117
+HEAD 117178a135377aa90cc86501c8bc0c317ae8f62d
+detached
+prunable gitdir file points to non-existent location
+
+worktree /tmp/spot-local-techclassic
+HEAD cb8c8fcc5edd353ed4f429ac7e477502836cec1b
+branch refs/heads/arena/spot-local-techclassic-20261206
+prunable gitdir file points to non-existent location
+
+worktree /tmp/spot-rollback-release
+HEAD cb8c8fcc5edd353ed4f429ac7e477502836cec1b
+branch refs/heads/arena/spot-preparallel-restore-20261206
+prunable gitdir file points to non-existent location

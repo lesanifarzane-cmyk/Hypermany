@@ -74,35 +74,77 @@ def _list_to_frame(rows: list) -> pd.DataFrame:
 _COMPLETE: Dict[str, bool] = {}
 
 
-def _load(symbol: str) -> Optional[pd.DataFrame]:
+def _history_identity(symbol: str, category: str = "linear") -> str:
+    """Memory identity with legacy-linear compatibility and Spot isolation."""
+    market = "spot" if str(category or "").lower() == "spot" else "linear"
+    symbol = str(symbol or "").upper()
+    # Linear owned the original symbol-only namespace. Keep it so a rolling
+    # worker can reuse its warm tape; Spot gets an explicit disjoint prefix.
+    return f"spot|{symbol}" if market == "spot" else symbol
+
+
+def _history_kv_key(symbol: str, category: str = "linear") -> str:
+    market = "spot" if str(category or "").lower() == "spot" else "linear"
+    suffix = (f"spot:{str(symbol or '').upper()}" if market == "spot"
+              else str(symbol or "").upper())
+    return _KV_PREFIX + suffix
+
+
+def _load(symbol: str, category: str = "linear") -> Optional[pd.DataFrame]:
     try:
         from database.bot_kv import get_json
-        payload = get_json(_KV_PREFIX + symbol.upper())
+        identity = _history_identity(symbol, category)
+        payload = get_json(_history_kv_key(symbol, category))
         if not payload or not payload.get("rows"):
             return None
         if payload.get("complete"):
-            _COMPLETE[symbol.upper()] = True
+            _COMPLETE[identity] = True
         return _list_to_frame(payload["rows"])
     except Exception:
         return None
 
 
-def _save(symbol: str, frame: pd.DataFrame) -> None:
+def _save(symbol: str, frame: pd.DataFrame,
+          category: str = "linear") -> None:
     try:
         from database.bot_kv import set_json
         frame = frame.tail(_MAX_ROWS)
-        set_json(_KV_PREFIX + symbol.upper(), {
+        identity = _history_identity(symbol, category)
+        set_json(_history_kv_key(symbol, category), {
             "saved_at": pd.Timestamp.utcnow().tz_localize(None).isoformat(),
+            "market_category": ("spot" if str(category or "").lower() == "spot"
+                                else "linear"),
             "rows": _row_to_list(frame),
-            "complete": bool(_COMPLETE.get(symbol.upper(), False)),
+            "complete": bool(_COMPLETE.get(identity, False)),
         })
     except Exception:
         pass
 
 
-def _deep_enough(symbol: str, frame: Optional[pd.DataFrame], need: int) -> bool:
+def _load_market(symbol: str, category: str) -> Optional[pd.DataFrame]:
+    """Call a category-aware store, retaining old linear adapter support."""
+    try:
+        return _load(symbol, category)
+    except TypeError:
+        if category == "spot":
+            raise
+        return _load(symbol)
+
+
+def _save_market(symbol: str, frame: pd.DataFrame, category: str) -> None:
+    try:
+        _save(symbol, frame, category)
+    except TypeError:
+        if category == "spot":
+            raise
+        _save(symbol, frame)
+
+
+def _deep_enough(symbol: str, frame: Optional[pd.DataFrame], need: int,
+                 category: str = "linear") -> bool:
     return frame is not None and len(frame) > 0 and (
-        len(frame) >= need or bool(_COMPLETE.get(symbol.upper(), False)))
+        len(frame) >= need or bool(_COMPLETE.get(
+            _history_identity(symbol, category), False)))
 
 
 def _daily_history_current(frame: Optional[pd.DataFrame]) -> bool:
@@ -124,21 +166,26 @@ def history_cost_counters() -> dict:
     return dict(_HISTORY_COST)
 
 
-def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
-    """The daily tape with ≥`need` bars: fetched deep ONCE, tail-refreshed
-    after that. Returns None only when even the direct fetch fails — the
-    caller then falls back to its own plain get_klines path."""
+def get_deep_daily(symbol: str, need: int,
+                   category: str = "linear") -> Optional[pd.DataFrame]:
+    """Durable daily tape for the caller's exact linear/Spot market.
+
+    Market category is part of both memory and KV identity: a futures history
+    can never satisfy a Spot request (or vice versa).
+    """
     symbol = str(symbol or "").upper()
+    category = "spot" if str(category or "").lower() == "spot" else "linear"
+    identity = _history_identity(symbol, category)
     need = max(200, int(need or 200))
     import time as _t
     with _MEMORY_LOCK:
-        hit = _MEMORY.get(symbol)
+        hit = _MEMORY.get(identity)
     if hit:
         age = _t.monotonic() - float(hit[0] or 0.0)
         # Current daily history lives for six hours. If the provider has not
         # exposed the just-closed midnight bar yet, retry after ten minutes
         # rather than pinning a stale day for the full TTL.
-        reusable = (age < _MEMORY_TTL and _deep_enough(symbol, hit[1], need)
+        reusable = (age < _MEMORY_TTL and _deep_enough(symbol, hit[1], need, category)
                     and (_daily_history_current(hit[1])
                          or age < _MEMORY_STALE_GRACE))
         if reusable:
@@ -146,20 +193,30 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
             return hit[1].tail(need).reset_index(drop=True)
 
     _HISTORY_COST["kv_loads"] += 1
-    frame = _load(symbol)
+    try:
+        frame = _load_market(symbol, category)
+    except Exception:
+        frame = None
     fetched_full = False
-    if not _deep_enough(symbol, frame, need):
+    if not _deep_enough(symbol, frame, need, category):
         # ONE-TIME deep scan (paginated), plus headroom for future 1w growth.
         try:
             from data.fetcher import get_klines_paginated
             _ask = max(need + 220, 1500)
             _HISTORY_COST["deep_fetches"] += 1
-            _deep = get_klines_paginated(symbol, "1d", _ask, closed_only=True)
+            try:
+                _deep = get_klines_paginated(
+                    symbol, "1d", _ask, closed_only=True, category=category)
+            except TypeError:
+                if category == "spot":
+                    raise
+                _deep = get_klines_paginated(
+                    symbol, "1d", _ask, closed_only=True)
             if _deep is not None and len(_deep) > 0:
                 frame = _deep
                 fetched_full = True
                 if len(_deep) < need:
-                    _COMPLETE[symbol] = True     # listing date reached
+                    _COMPLETE[identity] = True     # listing date reached
         except Exception:
             frame = frame  # keep whatever the kv had
     else:
@@ -170,25 +227,36 @@ def get_deep_daily(symbol: str, need: int) -> Optional[pd.DataFrame]:
             gap_bars = max(1, int((pd.Timestamp.utcnow().tz_localize(None)
                                    - last).total_seconds() // 86400))
             _HISTORY_COST["tail_refreshes"] += 1
-            tail = get_klines(symbol, "1d", min(30, gap_bars + 4),
-                              closed_only=True, use_cache=False)
+            try:
+                tail = get_klines(
+                    symbol, "1d", min(30, gap_bars + 4), closed_only=True,
+                    use_cache=False, category=category)
+            except TypeError:
+                if category == "spot":
+                    raise
+                tail = get_klines(
+                    symbol, "1d", min(30, gap_bars + 4), closed_only=True,
+                    use_cache=False)
             if tail is not None and len(tail):
                 merged = pd.concat([frame, tail], ignore_index=True)
                 merged = merged.drop_duplicates("timestamp").sort_values(
                     "timestamp").reset_index(drop=True)
                 if len(merged) > len(frame):
                     frame = merged
-                    _save(symbol, frame)
+                    _save_market(symbol, frame, category)
         except Exception:
             pass
     if frame is None or frame.empty:
         return None
     if fetched_full:
-        _save(symbol, frame)
+        try:
+            _save_market(symbol, frame, category)
+        except Exception:
+            pass
     out = frame.tail(need).reset_index(drop=True)
     try:
         with _MEMORY_LOCK:
-            _MEMORY[symbol] = (_t.monotonic(), frame)
+            _MEMORY[identity] = (_t.monotonic(), frame)
             if len(_MEMORY) > _MEMORY_MAX_SYMBOLS:
                 for old_symbol in sorted(
                         _MEMORY, key=lambda key: _MEMORY[key][0])[

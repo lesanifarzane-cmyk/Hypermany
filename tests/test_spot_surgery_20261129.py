@@ -168,7 +168,7 @@ def test_retired_macro_key_cannot_open_a_public_journey():
     assert claim["reason"] == "SPOT_MACRO_RETIRED"
 
 
-def test_main_owner_registry_keeps_one_local_symbol_owner(monkeypatch):
+def test_main_owner_registry_keeps_independent_geometry_seats(monkeypatch):
     import main
     from database import bot_kv
 
@@ -183,15 +183,17 @@ def test_main_owner_registry_keeps_one_local_symbol_owner(monkeypatch):
     monkeypatch.setattr(bot_kv, "set_json", set_json)
     monkeypatch.setattr(spot_engine, "spot_positions_open", lambda: {})
 
-    main._spot_symbol_position_commit("BTCUSDT", "4h", "LIVE")
-    assert main._spot_symbol_position_open("BTCUSDT", "1d", "LIVE")
-
     assert main._spot_geometry_owner_commit(
         "BTCUSDT", "4h", "DYNAMIC_DESCENDING", "live-geometry", "LIVE")
     assert main._spot_geometry_owner_allows(
         "BTCUSDT", "4h", "DYNAMIC_DESCENDING", "live-geometry", "LIVE")
-    assert not main._spot_geometry_owner_allows(
+    assert main._spot_geometry_owner_allows(
         "BTCUSDT", "1d", "RECTANGLE_BULLISH", "other-local", "LIVE")
+    assert main._spot_geometry_owner_commit(
+        "BTCUSDT", "1d", "RECTANGLE_BULLISH", "other-local", "LIVE")
+    owners = memory["spot_geometry_owner"]
+    assert len(owners) == 2
+    assert all("|TF|" in key and "|G|" in key for key in owners)
 
 
 def test_line_watch_registry_ignores_retired_macro_edges(monkeypatch):
@@ -239,7 +241,7 @@ def test_macro_candidate_is_rejected_before_chain_lookup(monkeypatch):
     assert spot_engine.build_spot_candidate(item) is None
 
 
-def test_top_200_scan_and_ten_chart_quality_ceiling_remain_hard_laws():
+def test_exact_100_scan_and_ten_chart_quality_ceiling_remain_hard_laws():
     source = (Path(__file__).parents[1] / "main.py").read_text(encoding="utf-8")
-    assert 'env_int("SPOT_SYMBOL_LIMIT", 200' in source
+    assert 'env_int("SPOT_SYMBOL_LIMIT", 100, minimum=100, maximum=100)' in source
     assert 1 <= spot_engine.SPOT_NEW_CHART_DAILY_CAP <= 10

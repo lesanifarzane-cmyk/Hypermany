@@ -1805,9 +1805,6 @@ def enrich_render(candidate, trigger_df: pd.DataFrame,
          "ts0": ((l.get("points") or [{}])[0].get("ts")),
          "p0": ((l.get("points") or [{}])[0] if (l.get("points") or []) else {}),
          "p1": ((l.get("points") or [{}])[-1] if (l.get("points") or []) else {}),
-         "touch_count": int(l.get("touch_count") or 0),
-         "touch_evidence": list(l.get("touch_evidence") or []),
-         "touch_indices": list(l.get("touch_indices") or []),
          "break_x": l.get("break_x")}
         for pp in _pats_ungated21 for l in (pp.get("lines") or [])][:4]
     # Viva 09-18 (his CRV note): the higher-TF pattern must be ANNOUNCED on

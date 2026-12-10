@@ -108,7 +108,7 @@ jobs:
         id: preflight
         run: |
           python3 - <<'PY'
-          import json, os, urllib.error, urllib.request
+          import json, os, re, time, urllib.error, urllib.request
           from pathlib import Path
 
           API = "https://backboard.railway.com/graphql/v2"
@@ -148,8 +148,9 @@ jobs:
           project_name = os.environ.get("EXPECTED_PROJECT_NAME", "").strip()
           service_name = os.environ.get("EXPECTED_SERVICE_NAME", "").strip()
           expected_domain = os.environ.get("PRODUCTION_DOMAIN", "").strip()
+          mode = os.environ.get("CONFIRM", "inspect").strip()
           if not all((project_id, environment_id, service_id,
-                      project_name, service_name, expected_domain)):
+                      project_name, service_name)):
               raise SystemExit("Railway identity variables are not complete")
 
           me = gql("query{me{providerAuths{edges{node{id provider isAuthEnabled}}}}}")
@@ -187,11 +188,79 @@ jobs:
           if str(source.get("repo") or "").strip():
               raise SystemExit("destination service is still connected to a GitHub repository")
           domains = instance.get("domains") or {}
-          domain_names = {str(node.get("domain") or "")
-                          for node in (list(domains.get("serviceDomains") or [])
-                                       + list(domains.get("customDomains") or []))}
-          if expected_domain not in domain_names:
-              raise SystemExit("the exact Setup 4 production domain is not attached")
+          host_pattern = re.compile(
+              r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+          def checked_domain(value, label):
+              domain = str(value or "").strip().lower()
+              if domain and not host_pattern.fullmatch(domain):
+                  raise SystemExit(f"{label} is not a plain DNS hostname")
+              return domain
+
+          expected_domain = checked_domain(expected_domain, "configured production domain")
+          service_domain_names = [
+              checked_domain(node.get("domain"), "attached Railway domain")
+              for node in list(domains.get("serviceDomains") or [])
+          ]
+          custom_domain_names = [
+              checked_domain(node.get("domain"), "attached custom domain")
+              for node in list(domains.get("customDomains") or [])
+          ]
+          if any(not name.endswith(".up.railway.app")
+                 for name in service_domain_names):
+              raise SystemExit("attached Railway domain has an unexpected suffix")
+          attached_domains = service_domain_names + custom_domain_names
+          if expected_domain and attached_domains.count(expected_domain) != 1:
+              raise SystemExit(
+                  "the exact Setup 4 production domain is not attached exactly once")
+          if len(service_domain_names) > 1:
+              raise SystemExit("destination has more than one generated Railway domain")
+
+          resolved_domain = (expected_domain
+                             or (service_domain_names[0]
+                                 if len(service_domain_names) == 1 else ""))
+          if resolved_domain:
+              pass
+          elif mode != "DEPLOY":
+              raise SystemExit(
+                  "the exact Setup 4 production domain is not attached")
+          else:
+              # A disconnected local-source service may not have received its
+              # generated Railway hostname yet. Create exactly one domain only
+              # in explicit DEPLOY mode. A retry adopts the existing singleton
+              # above instead of attempting a duplicate mutation.
+              created = gql(
+                  "mutation($input:ServiceDomainCreateInput!){serviceDomainCreate("
+                  "input:$input){id domain}}",
+                  {"input": {"environmentId": environment_id,
+                             "serviceId": service_id}},
+              ).get("serviceDomainCreate") or {}
+              resolved_domain = checked_domain(
+                  created.get("domain"), "created Railway domain")
+              if not resolved_domain or not resolved_domain.endswith(
+                      ".up.railway.app"):
+                  raise SystemExit("Railway generated-domain creation returned no domain")
+              # Domain attachment can be briefly eventually consistent. Poll
+              # only the already identity-bound service and reject duplicates.
+              for _attempt in range(12):
+                  instance = gql(instance_query, target).get("serviceInstance") or {}
+                  refreshed = instance.get("domains") or {}
+                  attached = [
+                      checked_domain(node.get("domain"), "refreshed Railway domain")
+                      for node in list(refreshed.get("serviceDomains") or [])
+                  ]
+                  if attached == [resolved_domain]:
+                      break
+                  if len(attached) > 1:
+                      break
+                  time.sleep(2)
+              if attached != [resolved_domain]:
+                  raise SystemExit(
+                      "generated Railway domain was not attached exactly once")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"PRODUCTION_DOMAIN={resolved_domain}\n")
+              handle.write(
+                  f"PRODUCTION_HEALTH_URL=https://{resolved_domain}/healthz\n")
 
           trigger_data = gql(
               "query($p:String!,$e:String!,$s:String!){deploymentTriggers("
@@ -230,7 +299,7 @@ jobs:
               "repository_source": None,
               "deployment_triggers": 0,
               "user_variables": len(values),
-              "domain": expected_domain,
+              "domain": resolved_domain,
               "latest_status": latest.get("status") or "NONE",
           }, sort_keys=True))
           PY

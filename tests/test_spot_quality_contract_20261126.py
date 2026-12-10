@@ -264,7 +264,7 @@ def test_same_symbol_owner_is_cross_timeframe_and_cross_window():
     assert key("btcusdt", "4h", "window-150") == key("BTCUSDT", "1d", "window-420")
 
 
-def test_geometry_owner_persists_one_chain_across_rounds(monkeypatch):
+def test_geometry_owner_persists_each_fingerprint_across_rounds(monkeypatch):
     import main
     from database import bot_kv
 
@@ -278,18 +278,24 @@ def test_geometry_owner_persists_one_chain_across_rounds(monkeypatch):
 
     monkeypatch.setattr(bot_kv, "set_json", set_json)
     assert main._spot_geometry_owner_allows(
-        "BTCUSDT", "4h", "CHANNEL_DESCENDING")
+        "BTCUSDT", "4h", "CHANNEL_DESCENDING", "geometry-a")
     assert main._spot_geometry_owner_commit(
-        "BTCUSDT", "4h", "CHANNEL_DESCENDING")
+        "BTCUSDT", "4h", "CHANNEL_DESCENDING", "geometry-a")
     assert main._spot_geometry_owner_allows(
-        "btcusdt", "4h", "CHANNEL_DESCENDING")
-    assert not main._spot_geometry_owner_allows(
-        "BTCUSDT", "1d", "CHANNEL_DESCENDING")
-    assert not main._spot_geometry_owner_allows(
-        "BTCUSDT", "4h", "WEDGE_FALLING")
-    main._spot_geometry_owner_clear("BTCUSDT")
+        "btcusdt", "4h", "CHANNEL_DESCENDING", "geometry-a")
+    # Distinct Symbol+TF+fingerprint seats are independent.
     assert main._spot_geometry_owner_allows(
-        "BTCUSDT", "1d", "WEDGE_FALLING")
+        "BTCUSDT", "1d", "CHANNEL_DESCENDING", "geometry-b")
+    assert main._spot_geometry_owner_allows(
+        "BTCUSDT", "4h", "WEDGE_FALLING", "geometry-c")
+    assert main._spot_geometry_owner_commit(
+        "BTCUSDT", "4h", "WEDGE_FALLING", "geometry-c")
+    main._spot_geometry_owner_clear(
+        "BTCUSDT", "4h", geometry_id="geometry-a")
+    assert main._spot_geometry_owner_allows(
+        "BTCUSDT", "4h", "CHANNEL_DESCENDING", "geometry-a")
+    assert not main._spot_geometry_owner_allows(
+        "BTCUSDT", "4h", "CHANNEL_DESCENDING", "geometry-c")
 
 
 def test_quality_first_default_caps_new_spot_charts_at_ten_or_less():

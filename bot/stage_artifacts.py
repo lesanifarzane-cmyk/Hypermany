@@ -504,22 +504,55 @@ def render_once(signal_id: str, stage: str, frame,
             if changed:
                 _set(key, record, kv_set=kv_set)
 
-        png = renderer(frozen)
-        if not png:
-            return None, "", record
-        png = bytes(png)
+        try:
+            png = renderer(frozen)
+            if not png:
+                raise RuntimeError("EMPTY_RENDER_OUTPUT")
+            png = bytes(png)
+        except Exception as exc:
+            # Reservation precedes rendering by design, so a crash or a falsy
+            # painter result must leave a durable diagnosis beside the frozen
+            # frame rather than an indistinguishable RESERVED tombstone.  The
+            # reservation remains retryable and no external receipt is minted.
+            try:
+                _kind = ("EMPTY_RENDER_OUTPUT"
+                         if isinstance(exc, RuntimeError)
+                         and str(exc) == "EMPTY_RENDER_OUTPUT"
+                         else type(exc).__name__)
+                _detail = (_kind if _kind == "EMPTY_RENDER_OUTPUT"
+                           else f"{_kind}: {exc}")
+                record.update({
+                    "status": "RESERVED",
+                    "last_error": str(_detail)[:1000],
+                    "last_error_kind": _kind,
+                    "last_error_at": datetime.now(timezone.utc).isoformat(),
+                    "render_failure_count": int(
+                        record.get("render_failure_count") or 0) + 1,
+                })
+                _set(key, record, kv_set=kv_set)
+            except Exception:
+                pass
+            if isinstance(exc, RuntimeError) and str(exc) == "EMPTY_RENDER_OUTPUT":
+                return None, "", record
+            raise
         digest = hashlib.sha256(png).hexdigest()
         expected = str(record.get("sha256") or "")
         if expected and expected != digest:
             raise ArtifactConflict(
                 f"immutable artifact mismatch for {sid}/{stage_name}: "
                 f"{expected} != {digest}")
+        _previous_render_error = str(record.pop("last_error", "") or "")
+        record.pop("last_error_kind", None)
+        record.pop("last_error_at", None)
         record.update({
             "sha256": digest,
             "byte_size": len(png),
             "status": "RENDERED",
             "rendered_at": record.get("rendered_at") or datetime.now(timezone.utc).isoformat(),
         })
+        if _previous_render_error:
+            record["previous_render_error"] = _previous_render_error
+            record["render_error_cleared_at"] = datetime.now(timezone.utc).isoformat()
         _set(key, record, kv_set=kv_set)
         _BYTES[key] = png
         return png, "", record

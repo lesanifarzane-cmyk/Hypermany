@@ -117,7 +117,11 @@ def test_spot_universe_does_not_wait_for_deep_discovery_lock(monkeypatch):
 
     source = open("main.py", encoding="utf-8").read()
     spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]
-    assert "current_ourbit_composition(100)" in spot_body
+    # The active lane owns an exact-100 Bybit Spot composition. The legacy
+    # Ourbit composition remains testable above but is no longer the Spot route.
+    assert "current_spot_composition(SPOT_SYMBOL_LIMIT)" in spot_body
+    assert "current_ourbit_composition" not in spot_body
+    assert 'category="spot"' in spot_body
     assert "UNIVERSE.get()" not in spot_body
 
 

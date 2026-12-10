@@ -87,6 +87,41 @@ def test_spot_chart_trims_to_scan_window_before_live_row(monkeypatch):
     assert seen["last_ts"] == pd.Timestamp(full["timestamp"].iloc[-1])
 
 
+def test_spot_atomic_quote_keeps_detector_indices_and_appends_row_n(monkeypatch):
+    """A cap-sized detector tape plus event quote is N+1, not tail(N)."""
+    import bot.messages_v7 as M
+    from analysis.spot_engine import _spot_count
+    seen = {}
+
+    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
+        seen["n"] = len(df)
+        seen["first"] = pd.Timestamp(df["timestamp"].iloc[0])
+        seen["last"] = pd.Timestamp(df["timestamp"].iloc[-1])
+        seen["first_index"] = int(a["upper"].first_index)
+        return b"PNG" * 400
+
+    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
+    monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
+    prefix = _df(_spot_count("4h"))
+    candidate = _cand(spot=True, frame=prefix)
+    candidate.metadata["chart_snapshot_schema"] = "ATOMIC_EVENT_QUOTE_V2"
+    event = prefix.iloc[[-1]].copy(deep=True)
+    event["timestamp"] = pd.Timestamp(prefix["timestamp"].iloc[-1]) + pd.Timedelta(minutes=17)
+    event["open"] = event["close"] = 100.5
+    event["high"], event["low"] = 101.0, 99.0
+    atomic = pd.concat([prefix, event], ignore_index=True)
+
+    out = M.generate_chart(atomic, candidate, confirmed=True,
+                           immutable_frame=True)
+
+    assert out == b"PNG" * 400
+    assert seen["n"] == _spot_count("4h") + 1 == 421
+    assert seen["first"] == pd.Timestamp(prefix["timestamp"].iloc[0])
+    assert seen["last"] == pd.Timestamp(event["timestamp"].iloc[0])
+    assert seen["first_index"] == _spot_count("4h") - 100
+
+
 def test_spot_chart_keeps_short_frames_untouched(monkeypatch):
     import bot.messages_v7 as M
     seen = {}

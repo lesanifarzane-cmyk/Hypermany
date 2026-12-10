@@ -158,6 +158,60 @@ def test_stage_receipt_persists_event_price_time_source_and_policy():
     }
 
 
+def test_render_failure_is_durable_and_retry_clears_current_error():
+    from bot import stage_artifacts as artifacts
+
+    store = {}
+    get = lambda key, default=None: store.get(key, default)
+    set_ = lambda key, value: store.__setitem__(key, value)
+    sid = "ATOMIC-DURABLE-RENDER-ERROR"
+
+    png, file_id, failed = artifacts.render_once(
+        sid, "confirmation", _stale_frame(), lambda _f: b"",
+        chart_tf="2h", evidence={"event": "CONFIRM"},
+        kv_get=get, kv_set=set_,
+    )
+    assert png is None and file_id == ""
+    assert failed["status"] == "RESERVED"
+    assert failed["last_error"] == "EMPTY_RENDER_OUTPUT"
+    assert failed["last_error_kind"] == "EMPTY_RENDER_OUTPUT"
+    assert failed["render_failure_count"] == 1
+    assert failed.get("last_error_at")
+
+    png2, file_id2, rendered = artifacts.render_once(
+        sid, "confirmation", _stale_frame(), lambda _f: b"recovered-png",
+        chart_tf="2h", evidence={"event": "CONFIRM"},
+        kv_get=get, kv_set=set_,
+    )
+    assert png2 == b"recovered-png" and file_id2 == ""
+    assert rendered["status"] == "RENDERED"
+    assert "last_error" not in rendered and "last_error_kind" not in rendered
+    assert rendered["previous_render_error"] == "EMPTY_RENDER_OUTPUT"
+
+
+def test_render_exception_is_durable_before_it_is_reraised():
+    from bot import stage_artifacts as artifacts
+
+    store = {}
+    get = lambda key, default=None: store.get(key, default)
+    set_ = lambda key, value: store.__setitem__(key, value)
+
+    def explode(_frame):
+        raise ValueError("painter exploded")
+
+    with pytest.raises(ValueError, match="painter exploded"):
+        artifacts.render_once(
+            "ATOMIC-DURABLE-EXCEPTION", "confirmation", _stale_frame(), explode,
+            chart_tf="2h", evidence={}, kv_get=get, kv_set=set_,
+        )
+    record = artifacts.get_artifact(
+        "ATOMIC-DURABLE-EXCEPTION", "confirmation", kv_get=get)
+    assert record["status"] == "RESERVED"
+    assert record["last_error_kind"] == "ValueError"
+    assert record["last_error"] == "ValueError: painter exploded"
+    assert record["render_failure_count"] == 1
+
+
 def test_stage_receipt_fails_closed_if_candle_and_event_prices_diverge():
     from bot import stage_artifacts as artifacts
 
@@ -333,7 +387,11 @@ def test_renderers_and_lifecycle_senders_are_wired_to_event_clock_and_quote():
     assert '"chart_snapshot_at"' in spot_renderer
     assert "_materialize_lifecycle_event_snapshot(" in spot_watch
     assert "_spot_atomic_chart_frame(" in main
-    assert main.count("live_snapshot=True") >= 5
+    assert main.count("live_snapshot=True") >= 4
+    hit_lane = main[main.index("def _spot_hit_pass("):
+                    main.index("def _spot_journey_book(")]
+    assert "_stage_chart(" not in hit_lane
+    assert "chart=None, file_id=\"\"" in hit_lane
     assert "ATOMIC_EVENT_QUOTE_PERSISTED_V2" in setup_renderer
 
 

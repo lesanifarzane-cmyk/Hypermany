@@ -224,23 +224,21 @@ def test_local_inside_is_a_real_state_and_macro_inside_is_never_emitted():
     assert state["stage"] != "MACRO_INSIDE"
 
 
-def test_spot_logo_is_clean_rgb_on_white_and_centre_duplicate_is_gone():
+def test_spot_small_logo_and_centre_watermark_keep_approved_preparallel_route():
+    """Owner correction: do not redesign or move either approved Spot mark."""
     from tools import render_spot_cryptocove as renderer
-    from analysis.brand_assets import opaque_header_logo_rgb
 
-    opaque_header_logo_rgb.cache_clear()
     logo = np.asarray(renderer._logo_img())
-    assert logo.ndim == 3 and logo.shape[2] == 3
-    if logo.dtype.kind == "f":
-        white = np.ones(3)
-        assert np.allclose(logo[0, 0], white, atol=1e-6)
-        assert np.allclose(logo[-1, -1], white, atol=1e-6)
-    else:
-        assert np.array_equal(logo[0, 0], [255, 255, 255])
-        assert np.array_equal(logo[-1, -1], [255, 255, 255])
-    source = inspect.getsource(renderer.render)
-    assert "_w_ax.imshow(_logo_img()" not in source
-    assert "edgecolor" not in inspect.getsource(renderer._logo_img)
+    assert logo.ndim == 3 and logo.shape[2] in {3, 4}
+    render_source = inspect.getsource(renderer.render)
+    logo_source = inspect.getsource(renderer._logo_img)
+    # The existing small header logo remains on its original loader/position.
+    assert "vivasignals-logo@4x.png" in logo_source
+    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in render_source
+    # The accepted translucent centre watermark remains present as requested.
+    assert "_w_ax.imshow(_logo_img(), alpha=0.10" in render_source
+    # The rejected replacement pipeline must not return through this release.
+    assert "analysis.brand_assets" not in inspect.getsource(renderer)
 
 
 def test_macro_lane_cannot_claim_or_build_a_rolling_queue_candidate(isolated_kv):

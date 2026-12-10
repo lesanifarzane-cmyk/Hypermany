@@ -21,6 +21,7 @@ Fail-open everywhere: any KV/network problem only skips a cycle.
 from __future__ import annotations
 
 import os
+import threading
 from typing import Dict, Optional, Tuple
 
 _KV_KEY = "line_watch"
@@ -29,6 +30,32 @@ _MIN_INTERVAL = 30.0               # ticker cadence — one request per market
 _TOUCH_TOL = 0.0025                # «برخورد» = within 0.25% of the edge
 _DEDUP_SEC = 6 * 3600.0            # one alert per kind per 6h
 _LAST_RUN = {"ts": 0.0}
+_LOCAL_KV_LOCK = threading.RLock()
+
+
+def _mutate_registry(updater, default=None):
+    """Update the registry atomically on Postgres and safely in local adapters.
+
+    Production workers share PostgreSQL, where ``mutate_json`` supplies the
+    required row lock.  Local SQLite/test adapters are single-process and some
+    intentionally expose only the older get/set interface; serialize that path
+    with a process lock rather than bypassing the adapter's in-memory backend.
+    """
+    from database import bot_kv
+    try:
+        from database.candidate_store import _use_pg
+        shared_backend = bool(_use_pg())
+    except Exception:
+        shared_backend = True
+    if shared_backend:
+        return bot_kv.mutate_json(_KV_KEY, updater, default)
+    with _LOCAL_KV_LOCK:
+        current = bot_kv.get_json(_KV_KEY, default)
+        updated = updater(current)
+        stored = bot_kv.set_json(_KV_KEY, updated)
+        if stored is False:
+            return default
+        return updated
 
 
 def _lw_edge_slot(edge: dict, slot: str, now: float):
@@ -98,65 +125,114 @@ def upsert(symbol: str, tf: str, level: float, side: str = "HIGH",
            stage: str = "", market: str = "SPOT", pattern: str = "",
            geometry_id: str = "", spot_lane: str = "LIVE",
            market_facts: Optional[Dict] = None) -> None:
-    """Register/refresh one watched edge (reads+writes its own KV entry)."""
+    """Atomically register one exact Symbol+TF+side+geometry edge.
+
+    The unsuffixed key remains the current edge for rolling-deploy readers.
+    When another geometry takes that slot, the displaced journey moves to a
+    geometry-suffixed sibling instead of being discarded.  Thus legacy readers
+    see the replacement immediately while concurrent geometries retain their
+    independent ticker state.
+    """
     if (not symbol or not tf or not level or level <= 0
             or str(spot_lane or "").upper() == "MACRO"):
         return
     try:
-        from database.bot_kv import get_json as _g, set_json as _s
         import time as _t
-        state = _g(_KV_KEY, {}) or {}
-        lane = "MACRO" if str(spot_lane or "").upper() == "MACRO" else "LIVE"
-        key = (f"{str(symbol).upper()}|{str(tf).lower()}|{str(side).upper()}"
-               + ("|MACRO" if lane == "MACRO" else ""))
-        prev = state.get(key) or {}
-        _pl73 = float(prev.get("level") or 0.0)
-        _gid73 = str(geometry_id or "").strip().lower()
-        _old_gid73 = str(prev.get("geometry_id") or "").strip().lower()
-        _geometry_reset73 = bool(_gid73 and _old_gid73 != _gid73)
-        _reset73 = (_geometry_reset73
-                    or (_pl73 > 0 and abs(float(level) - _pl73) / _pl73 > 0.005))
-        state[key] = {
-            "symbol": str(symbol).upper(), "tf": str(tf).lower(),
-            "market": str(market or "SPOT").upper(),
-            "level": float(level), "side": str(side or "HIGH").upper(),
-            "stage": str(stage or ""), "ts": _t.time(),
-            "pattern": str(pattern or prev.get("pattern") or ""),
-            "spot_lane": lane,
-            "market_facts": dict(market_facts or prev.get("market_facts") or {}),
-            "geometry_id": _gid73 or _old_gid73,
-            # A replacement shape is a new state machine even when its edge is
-            # numerically close to the previous one.  Keeping the old side or
-            # alert cooldown would silently suppress that new geometry's first
-            # legitimate touch/break.
-            "last_state": "" if _geometry_reset73 else str(prev.get("last_state") or ""),
-            "last_alert_ts": (0.0 if _geometry_reset73
-                              else float(prev.get("last_alert_ts") or 0.0)),
-            "last_alert_kind": ("" if _geometry_reset73
-                                else str(prev.get("last_alert_kind") or "")),
-            "j1": 0.0 if _reset73 else float(prev.get("j1") or 0.0),
-            "j1p": 0.0 if _reset73 else float(prev.get("j1p") or 0.0),
-            "j2": 0.0 if _reset73 else float(prev.get("j2") or 0.0),
-            "j2p": 0.0 if _reset73 else float(prev.get("j2p") or 0.0),
-        }
-        # keep the registry small: drop stale siblings while writing
-        state = {k: v for k, v in state.items()
-                 if _t.time() - float((v or {}).get("ts", 0)) < _TTL_SEC}
-        _s(_KV_KEY, state)
+        now = _t.time()
+        lane = "LIVE"
+        sym = str(symbol).upper()
+        timeframe = str(tf).lower()
+        edge_side = str(side or "HIGH").upper()
+        gid = str(geometry_id or "").strip().lower()
+        base_key = f"{sym}|{timeframe}|{edge_side}"
+
+        def _update(raw):
+            state = dict(raw or {})
+            base = dict(state.get(base_key) or {})
+            base_gid = str(base.get("geometry_id") or "").strip().lower()
+            sibling_key = f"{base_key}|{gid}" if gid else base_key
+
+            if gid and base and base_gid and base_gid != gid:
+                # Preserve the displaced geometry under its exact identity.
+                # The replacement owns the legacy slot and starts a fresh state
+                # machine even when its edge price is numerically very close.
+                state[f"{base_key}|{base_gid}"] = base
+                key = base_key
+                prev = base
+            elif gid and base_gid == gid:
+                key = base_key
+                prev = base
+            elif gid and sibling_key in state:
+                key = sibling_key
+                prev = dict(state.get(key) or {})
+            else:
+                key = base_key
+                prev = base
+
+            previous_level = float(prev.get("level") or 0.0)
+            old_gid = str(prev.get("geometry_id") or "").strip().lower()
+            geometry_reset = bool(gid and old_gid != gid)
+            reset = (geometry_reset
+                     or (previous_level > 0
+                         and abs(float(level) - previous_level)
+                         / previous_level > 0.005))
+            state[key] = {
+                "symbol": sym, "tf": timeframe,
+                "market": str(market or "SPOT").upper(),
+                "level": float(level), "side": edge_side,
+                "stage": str(stage or ""), "ts": now,
+                "pattern": str(pattern or prev.get("pattern") or ""),
+                "spot_lane": lane,
+                "market_facts": dict(
+                    market_facts or prev.get("market_facts") or {}),
+                "geometry_id": gid or old_gid,
+                "last_state": ("" if geometry_reset
+                               else str(prev.get("last_state") or "")),
+                "last_alert_ts": (0.0 if geometry_reset
+                                  else float(prev.get("last_alert_ts") or 0.0)),
+                "last_alert_kind": ("" if geometry_reset
+                                    else str(prev.get("last_alert_kind") or "")),
+                "j1": 0.0 if reset else float(prev.get("j1") or 0.0),
+                "j1p": 0.0 if reset else float(prev.get("j1p") or 0.0),
+                "j2": 0.0 if reset else float(prev.get("j2") or 0.0),
+                "j2p": 0.0 if reset else float(prev.get("j2p") or 0.0),
+            }
+            return {
+                item_key: value for item_key, value in state.items()
+                if now - float((value or {}).get("ts", 0)) < _TTL_SEC
+            }
+
+        _mutate_registry(_update, {})
     except Exception as exc:
         print(f"line watch upsert warning: {exc}")
 
 
-def drop(symbol: str, tf: str, side: str = "") -> None:
+def drop(symbol: str, tf: str, side: str = "",
+         geometry_id: str = "") -> None:
+    """Atomically stop watching one exact geometry (or legacy prefix)."""
     try:
-        from database.bot_kv import get_json as _g, set_json as _s
-        import time as _t
-        state = _g(_KV_KEY, {}) or {}
-        prefix = f"{str(symbol).upper()}|{str(tf).lower()}|{str(side).upper()}"
-        state = {k: v for k, v in state.items()
-                 if not k.startswith(prefix.rstrip("|"))
-                 or _t.time() - float((v or {}).get("ts", 0)) >= _TTL_SEC}
-        _s(_KV_KEY, state)
+        sym = str(symbol).upper()
+        timeframe = str(tf).lower()
+        edge_side = str(side).upper()
+        gid = str(geometry_id or "").strip().lower()
+
+        def _update(raw):
+            state = dict(raw or {})
+            kept = {}
+            for key, value in state.items():
+                row = value or {}
+                same_owner = (
+                    str(row.get("symbol") or "").upper() == sym
+                    and str(row.get("tf") or "").lower() == timeframe
+                    and (not edge_side
+                         or str(row.get("side") or "").upper() == edge_side))
+                same_geometry = (not gid or str(
+                    row.get("geometry_id") or "").lower() == gid)
+                if not (same_owner and same_geometry):
+                    kept[key] = value
+            return kept
+
+        _mutate_registry(_update, {})
     except Exception:
         pass
 
@@ -233,7 +309,7 @@ def run_once(force: bool = False) -> int:
         return 0
     _LAST_RUN["ts"] = now
     try:
-        from database.bot_kv import get_json as _g, set_json as _s
+        from database.bot_kv import get_json as _g, mutate_json as _mutate
         state = _g(_KV_KEY, {}) or {}
     except Exception:
         return 0
@@ -244,13 +320,20 @@ def run_once(force: bool = False) -> int:
              and not str(k).upper().endswith("|MACRO")}
     if len(state) != len(fresh):
         try:
-            _s(_KV_KEY, state)
+            _mutate(_KV_KEY, lambda raw: {
+                key: value for key, value in dict(raw or {}).items()
+                if now - float((value or {}).get("ts", 0)) < _TTL_SEC
+                and str((value or {}).get("spot_lane") or "LIVE").upper()
+                != "MACRO"
+                and not str(key).upper().endswith("|MACRO")
+            }, {})
         except Exception:
             pass
     if not state:
         return 0
     prices: Dict[str, Dict[str, float]] = {}
     changed = False
+    updates: Dict[str, Dict] = {}
     sent = 0
     _sent73 = 0
     _muted73 = 0
@@ -269,11 +352,14 @@ def run_once(force: bool = False) -> int:
         if price <= 0:
             continue
         try:
-            new_state, event = _evaluate(dict(entry), price, now)
+            evaluated = dict(entry)
+            new_state, event = _evaluate(evaluated, price, now)
         except Exception:
             continue
-        if new_state != str(entry.get("last_state") or ""):
-            entry["last_state"] = new_state
+        if evaluated != entry:
+            state[key] = evaluated
+            entry = evaluated
+            updates[key] = entry
             changed = True
         if not event:
             continue
@@ -293,10 +379,20 @@ def run_once(force: bool = False) -> int:
             try:
                 from database.bot_kv import get_json as _pin_get
                 pins = _pin_get("spot_urgent_watch", {}) or {}
-                pin_key = (f"{str(entry.get('symbol') or '').upper()}|"
-                           f"{str(entry.get('tf') or '')}"
-                           + ("|MACRO" if lane == "MACRO" else ""))
-                pin = pins.get(pin_key) or pins.get(pin_key.upper()) or {}
+                pin_base = (f"{str(entry.get('symbol') or '').upper()}|"
+                            f"{str(entry.get('tf') or '')}")
+                pin_geometry = str(
+                    entry.get("geometry_id") or "").strip().lower()
+                lane_suffix = "|MACRO" if lane == "MACRO" else ""
+                pin_key = (pin_base + (f"|{pin_geometry}"
+                                      if pin_geometry else "") + lane_suffix)
+                legacy_key = pin_base + lane_suffix
+                pin = (pins.get(pin_key) or pins.get(pin_key.upper())
+                       or pins.get(legacy_key) or {})
+                if (pin_geometry and pin
+                        and str(pin.get("geometry_id") or "").lower()
+                        not in {"", pin_geometry}):
+                    pin = {}
                 shape = pin.get("shape") or None
                 pattern = pattern or str((shape or {}).get("type") or "")
             except Exception:
@@ -331,7 +427,8 @@ def run_once(force: bool = False) -> int:
             claim = spot_chain_claim_stage(
                 item["symbol"], item["tf"], lane,
                 str(item.get("spot_pattern_id") or ""), stage,
-                event_at=item.get("detected_at"))
+                event_at=item.get("detected_at"),
+                independent_geometry=True)
             if claim.get("committed"):
                 continue
             if not claim.get("acquired"):
@@ -343,7 +440,7 @@ def run_once(force: bool = False) -> int:
             bundle = get_market_bundle(
                 item["symbol"], (str(item["tf"]).lower(),),
                 ticker=dict(item.get("market") or {}),
-                limits=spot_fetch_limits())
+                limits=spot_fetch_limits(), category="spot")
             frame = bundle.get(str(item["tf"]).lower())
             if frame is None or not len(frame):
                 spot_chain_abort_stage(
@@ -429,7 +526,27 @@ def run_once(force: bool = False) -> int:
             print(f"line watch send warning: {exc}")
     if changed:
         try:
-            _s(_KV_KEY, state)
+            state_fields = (
+                "last_state", "last_alert_ts", "last_alert_kind",
+                "j1", "j1p", "j2", "j2p",
+            )
+
+            def _merge(raw):
+                current = dict(raw or {})
+                for update_key, update in updates.items():
+                    live = dict(current.get(update_key) or {})
+                    if not live:
+                        continue
+                    if str(live.get("geometry_id") or "").lower() != str(
+                            update.get("geometry_id") or "").lower():
+                        continue
+                    for field in state_fields:
+                        if field in update:
+                            live[field] = update[field]
+                    current[update_key] = live
+                return current
+
+            _mutate(_KV_KEY, _merge, {})
         except Exception:
             pass
     if sent or _muted73:

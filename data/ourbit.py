@@ -105,7 +105,7 @@ def _cache_set(key: Tuple, value, ttl: int) -> None:
         _CACHE[key] = (time.monotonic() + ttl, stored)
 
 
-def _get(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
+def _get_impl(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
     try:
         _throttle()
         response = _SESSION.get(f"{BASE_URL}{path}", params=params or {}, timeout=_TIMEOUT)
@@ -116,6 +116,12 @@ def _get(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
     if not isinstance(payload, dict) or not payload.get("success"):
         return None
     return payload.get("data")
+
+
+def _get(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
+    from runtime_cost_guard import cost_span
+    with cost_span("network_fetch", lane="ourbit", operation=str(path or "get")):
+        return _get_impl(path, params)
 
 
 def to_ourbit_symbol(symbol: str) -> Optional[str]:

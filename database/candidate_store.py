@@ -189,7 +189,7 @@ CONFIRMED_RETENTION_HOURS = int(os.getenv("CANDIDATE_CONFIRMED_RETENTION_HOURS",
 
 
 @contextmanager
-def _connection():
+def _connection_raw():
     if _use_pg():
         # Reuse the same bounded client pool as repository/web queries.  The
         # Supabase shared pooler is server-side; without this client pool every
@@ -226,6 +226,16 @@ def _connection():
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def _connection():
+    """Profile pooled PostgreSQL/SQLite wall, CPU and wait time."""
+    from runtime_cost_guard import cost_span
+    lane = "postgres" if _use_pg() else "sqlite"
+    with cost_span("db_kv", lane=lane, operation="transaction"):
+        with _connection_raw() as conn:
+            yield conn
 
 
 def _pg_column_exists(conn, table: str, column: str) -> bool:

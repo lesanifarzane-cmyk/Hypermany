@@ -42,20 +42,21 @@ def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
     assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
-def test_the_mark_is_clean_rgb_and_the_brand_sits_beside_one_header_copy():
+def test_the_existing_small_mark_and_centre_watermark_are_unchanged():
     import numpy as np
     from tools import render_spot_cryptocove as renderer
 
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
     logo = np.asarray(renderer._logo_img())
-    assert logo.ndim == 3 and logo.shape[2] == 3
-    assert np.array_equal(logo[0, 0], [255, 255, 255])
-    assert np.array_equal(logo[-1, -1], [255, 255, 255])
-    assert SPOT.count('interpolation="none"') == 1
-    assert "_w_ax.imshow(" not in SPOT
-    assert "opaque_header_logo_rgb" in SPOT
-    assert "_lh30 = (float(HEADER_LOGO_HEIGHT_PX)" in SPOT
-    assert 'interpolation="lanczos"' not in SPOT
+    assert logo.ndim == 3 and logo.shape[2] in {3, 4}
+    # Owner correction: retain the previous small header logo exactly where it
+    # was and retain the translucent central logo watermark. No replacement
+    # white-composite/header pipeline is allowed in this Spot release.
+    assert "vivasignals-logo@4x.png" in SPOT
+    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT
+    assert "_w_ax.imshow(_logo_img(), alpha=0.10" in SPOT
+    assert "opaque_header_logo_rgb" not in SPOT
+    assert "analysis.brand_assets" not in SPOT
 
 
 def test_the_credit_cannot_land_on_the_price_axis():
@@ -158,12 +159,15 @@ def test_the_old_ten_slot_helper_is_not_a_futures_publication_boundary():
 
 
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────
-def test_the_credit_stays_inside_the_frame():
-    """His 10-20: «گوشه سمت راست بالا اسم و برند و لوگو من از کادر خارج شده»."""
-    assert "_shift_x30 = (2.0 / 2.54) / float(fig.get_figwidth())" in SPOT
-    assert "_right30 = SPOT_PANEL_RIGHT - _shift_x30" in SPOT
+def test_the_credit_and_approved_watermark_stay_inside_the_frame():
+    """Lock the accepted small header mark plus translucent centre watermark."""
+    assert "_lh30 = 0.062" in SPOT
+    assert "_right30 = 0.982" in SPOT
     assert "_lx30 = _right30 - _lw30" in SPOT
-    assert "0.990 - _lw30" not in SPOT          # the clipped placement is gone
+    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT
+    assert "ax.inset_axes([0.40, 0.30, 0.20, 0.38]" in SPOT
+    assert 'alpha=0.10, interpolation="lanczos", resample=True' in SPOT
+    assert "0.990 - _lw30" not in SPOT
 
 
 def test_the_panel_leaves_a_column_for_the_trade_box():

@@ -11,6 +11,7 @@ Viva 09-28, verbatim anchors:
 """
 import os
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -106,23 +107,83 @@ def test_scan_selects_the_superior_reference():
 
 
 # ── 3. the urgent watch (positions never lost, Railway cost flat) ─────────
-def test_urgent_watch_exists_and_is_bounded():
+def test_urgent_watch_is_fingerprint_scoped_fair_and_closed_slot_bounded():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
     assert "_spot_urgent_recheck" in src
-    seg = src.split("def _spot_urgent_recheck")[1].split("\ndef ")[0]  # the whole fn
+    seg = src.split("def _spot_urgent_recheck")[1].split("\ndef ")[0]
     assert "spot_urgent_watch" in seg
-    assert "[:6]" in seg, "the mini-pass is bounded (Railway-friendly)"
-    assert "_pin_ttl_sec" in seg, ("R64.4: pins expire by their TF's breakout "
-                                   "window — the flat 1h died before a slow break")
-    assert "SYMBOL|TF" in seg, "r59.3: pins are per (symbol, tf)"
-    # the full pass pins NEAR_BREAK/TOUCH symbols (R65 added the per-pin SHAPE
-    # snapshot — the window grows with the contract, not around it);
-    # R64.4: BREAK_DOWN pins too — the confirm lane must be awake at the break
+    assert "_spot_urgent_due" in seg, "unchanged closed bars spend no fetch budget"
+    assert "last_checked_slot" in seg and 'mutate_json as _mut58' in seg
+    assert "due_rows.sort" in seg and "syms = [row[1] for row in due_rows]" in seg
+    assert "[:6]" not in seg and "SPOT_URGENT_MAX_KEYS_PER_CYCLE" not in seg
+    assert "_pin_ttl_sec" in seg, ("pins expire by their TF breakout window, "
+                                   "not a flat one-hour clock")
+    assert "Symbol+TF+fingerprint" in seg
+    # The full pass pins each detector-owned geometry independently.
     seg2 = src.split("# the ladder rides the SAME fetched frames")[1].split("# r57:")[0]
     assert "spot_urgent_watch" in seg2 and "NEAR_BREAK" in seg2
-    assert "BREAK_DOWN" in seg2, "R64.4: the break itself pins the confirm lane"
-    assert '"shape"' in seg2      # R65: the pinned shape itself, not just the symbol
-    assert "line_watch" in seg2   # R64.4: pins feed the ticker line-watch
+    assert "BREAK_DOWN" in seg2, "the break itself pins the confirm lane"
+    assert '"shape"' in seg2
+    assert 'f"{symbol}|{_tf58}|{_pid58}"' in seg2
+    assert "line_watch" in seg2
+
+
+def test_urgent_recheck_checks_every_due_geometry_and_persists_slot(monkeypatch):
+    import main
+    import analysis.spot_engine as engine
+    import data.fetcher as fetcher
+    import database.bot_kv as kv
+
+    watch = {
+        f"COIN{i}USDT|4h|geometry-{i}": {
+            "ts": time.time(), "geometry_id": f"geometry-{i}",
+            "spot_lane": "LIVE", "shape": {"type": "WEDGE_FALLING"},
+            "market_facts": {"symbol": f"COIN{i}USDT"},
+        }
+        for i in range(8)
+    }
+    memory = {"spot_urgent_watch": watch}
+    monkeypatch.setattr(kv, "get_json",
+                        lambda key, default=None: memory.get(key, default))
+    monkeypatch.setattr(kv, "set_json",
+                        lambda key, value: memory.__setitem__(key, value))
+
+    def mutate(key, updater, default=None):
+        memory[key] = updater(memory.get(key, default))
+        return memory[key]
+
+    monkeypatch.setattr(kv, "mutate_json", mutate)
+    monkeypatch.setattr(engine, "scan_spot_urgent_confirms",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(engine, "scan_spot_tohom_confirms",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(engine, "spot_signals_for",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(engine, "spot_fetch_limits", lambda: {})
+
+    fetched = []
+
+    class Bundle:
+        ticker = {}
+
+        @staticmethod
+        def get(_tf):
+            return None
+
+    def fake_bundle(symbol, tfs, **kwargs):
+        assert kwargs.get("category") == "spot"
+        fetched.append((symbol, tuple(tfs)))
+        return Bundle()
+
+    monkeypatch.setattr(fetcher, "get_market_bundle", fake_bundle)
+    assert main._spot_urgent_recheck() == 0
+    assert len(fetched) == 8, "the seventh/eighth pins must not starve"
+    assert all("last_checked_slot" in row for row in memory[
+        "spot_urgent_watch"].values())
+
+    # Same immutable lower-frame slot: a second monitor tick spends no bundle.
+    assert main._spot_urgent_recheck() == 0
+    assert len(fetched) == 8
 
 
 def test_urgent_recheck_uses_the_reply_chain():

@@ -1,0 +1,13 @@
+Static release checks
+Declared release date: 2026-10-19 (Asia/Tehran)
+
+$ python -m compileall -q main.py analysis bot data database runtime_cost_guard.py tools
+PASS
+
+$ parse Railway inline Python with ast.parse
+PASS
+
+$ git diff --check
+PASS
+
+EXIT_CODE=0

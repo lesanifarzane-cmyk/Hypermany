@@ -12,6 +12,7 @@ alert/confirmation path.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 import threading
@@ -24,6 +25,147 @@ _BASE_COUNTERS: Dict[str, int] = {}
 _BASE_QUALITY_HOLD: Optional[int] = None
 _LAST_ALERT_AT = 0.0
 _SAMPLE_INDEX = 0
+
+# Low-overhead exclusive-time profiler. Nested spans subtract their children,
+# so detector/network/render/DB shares can be added without double-counting the
+# enclosing scheduler loop. ``thread_time`` attributes CPU to the calling
+# worker; wall-minus-CPU is reported as wait/non-CPU time, not guessed as work.
+_COST_LOCK = threading.RLock()
+_COST_LOCAL = threading.local()
+_COST_TOTALS: Dict[tuple, Dict[str, float]] = {}
+_COST_CATEGORIES = (
+    "scheduler", "network_fetch", "detector", "renderer",
+    "retry", "db_kv", "background_loop",
+)
+_PROCESS_STARTED_MONO = time.monotonic()
+_BASE_PROCESS_CPU: Optional[float] = None
+_BASE_COST_TOTALS: Dict[tuple, Dict[str, float]] = {}
+
+
+def _thread_cpu() -> float:
+    try:
+        return float(time.thread_time())
+    except Exception:
+        return float(time.process_time())
+
+
+def _cost_bucket(category: str, lane: str = "", operation: str = "") -> tuple:
+    return (str(category or "other").strip().lower(),
+            str(lane or "").strip().lower(),
+            str(operation or "").strip().lower())
+
+
+def _record_cost(category: str, lane: str, operation: str, *,
+                 calls: float = 0.0, wall: float = 0.0,
+                 cpu: float = 0.0, wait: float = 0.0,
+                 errors: float = 0.0, retries: float = 0.0,
+                 units: float = 0.0) -> None:
+    key = _cost_bucket(category, lane, operation)
+    with _COST_LOCK:
+        row = _COST_TOTALS.setdefault(key, {
+            "calls": 0.0, "wall_seconds": 0.0, "cpu_seconds": 0.0,
+            "wait_seconds": 0.0, "errors": 0.0, "retries": 0.0,
+            "units": 0.0,
+        })
+        row["calls"] += max(0.0, float(calls or 0.0))
+        row["wall_seconds"] += max(0.0, float(wall or 0.0))
+        row["cpu_seconds"] += max(0.0, float(cpu or 0.0))
+        row["wait_seconds"] += max(0.0, float(wait or 0.0))
+        row["errors"] += max(0.0, float(errors or 0.0))
+        row["retries"] += max(0.0, float(retries or 0.0))
+        row["units"] += max(0.0, float(units or 0.0))
+
+
+@contextmanager
+def cost_span(category: str, *, lane: str = "", operation: str = ""):
+    """Measure one exclusive wall/CPU/wait span without changing behavior."""
+    frame = {
+        "wall": time.monotonic(), "cpu": _thread_cpu(),
+        "child_wall": 0.0, "child_cpu": 0.0,
+    }
+    stack = getattr(_COST_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _COST_LOCAL.stack = stack
+    stack.append(frame)
+    failed = False
+    try:
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        total_wall = max(0.0, time.monotonic() - float(frame["wall"]))
+        total_cpu = max(0.0, _thread_cpu() - float(frame["cpu"]))
+        exclusive_wall = max(0.0, total_wall - float(frame["child_wall"]))
+        exclusive_cpu = max(0.0, total_cpu - float(frame["child_cpu"]))
+        if stack and stack[-1] is frame:
+            stack.pop()
+        elif frame in stack:
+            stack.remove(frame)
+        if stack:
+            stack[-1]["child_wall"] += total_wall
+            stack[-1]["child_cpu"] += total_cpu
+        _record_cost(
+            category, lane, operation, calls=1.0,
+            wall=exclusive_wall, cpu=exclusive_cpu,
+            wait=max(0.0, exclusive_wall - exclusive_cpu),
+            errors=1.0 if failed else 0.0,
+        )
+
+
+def record_cost_event(category: str, *, lane: str = "", operation: str = "",
+                      count: int = 1, wall_seconds: float = 0.0,
+                      cpu_seconds: float = 0.0,
+                      wait_seconds: float = 0.0, errors: int = 0,
+                      retries: int = 0, units: float = 0.0) -> None:
+    """Add a counter/sample when a context span would be impractical."""
+    _record_cost(
+        category, lane, operation, calls=max(0, int(count or 0)),
+        wall=wall_seconds, cpu=cpu_seconds,
+        wait=wait_seconds, errors=max(0, int(errors or 0)),
+        retries=max(0, int(retries or 0)), units=units,
+    )
+
+
+def _cost_totals_copy() -> Dict[tuple, Dict[str, float]]:
+    with _COST_LOCK:
+        return {key: dict(value) for key, value in _COST_TOTALS.items()}
+
+
+def _aggregate_cost(rows: Dict[tuple, Dict[str, float]], *,
+                    by_lane: bool = False) -> Dict[str, Dict[str, float]]:
+    out: Dict[str, Dict[str, float]] = {}
+    for (category, lane, _operation), values in rows.items():
+        name = f"{category}:{lane or 'default'}" if by_lane else category
+        bucket = out.setdefault(name, {
+            "calls": 0.0, "wall_seconds": 0.0, "cpu_seconds": 0.0,
+            "wait_seconds": 0.0, "errors": 0.0, "retries": 0.0,
+            "units": 0.0,
+        })
+        for field in bucket:
+            bucket[field] += float(values.get(field) or 0.0)
+    for category in (() if by_lane else _COST_CATEGORIES):
+        out.setdefault(category, {
+            "calls": 0.0, "wall_seconds": 0.0, "cpu_seconds": 0.0,
+            "wait_seconds": 0.0, "errors": 0.0, "retries": 0.0,
+            "units": 0.0,
+        })
+    return out
+
+
+def runtime_attribution_snapshot() -> dict:
+    """Cumulative process and exclusive category counters for health/debug."""
+    rows = _cost_totals_copy()
+    return {
+        "process": {
+            "uptime_seconds": round(
+                max(0.0, time.monotonic() - _PROCESS_STARTED_MONO), 3),
+            "cpu_seconds": round(max(0.0, time.process_time()), 6),
+        },
+        "categories": _aggregate_cost(rows),
+        "lanes": _aggregate_cost(rows, by_lane=True),
+    }
 
 
 def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -92,6 +234,15 @@ def _initial_state() -> Dict[str, Any]:
         "sampled_at": None,
         "owner_violations": 0,
         "last_owner_thread": "",
+        "process_cpu_seconds": round(max(0.0, time.process_time()), 6),
+        "process_cpu_delta": None,
+        "process_cpu_pct_one_core": None,
+        "process_non_cpu_seconds": None,
+        "cost_attribution_coverage_pct": None,
+        "cost_unattributed_cpu_seconds": None,
+        "cost_attribution_15m": {},
+        "cost_attribution_lanes_15m": {},
+        "cost_cumulative": {},
     }
 
 
@@ -228,7 +379,11 @@ def observe_runtime_metrics(
 ) -> dict:
     """Normalize cumulative runtime metrics into one fifteen-minute verdict."""
     global _BASE_AT, _BASE_COUNTERS, _BASE_QUALITY_HOLD, _SAMPLE_INDEX
+    global _BASE_PROCESS_CPU, _BASE_COST_TOTALS
     now_m = float(time.monotonic() if now_mono is None else now_mono)
+    process_cpu = max(0.0, float(time.process_time()))
+    cost_totals = _cost_totals_copy()
+    cost_cumulative = _aggregate_cost(cost_totals)
     counters = {"kline_calls": max(0, int(total_calls or 0))}
     if tape_cold_fetches is not None:
         counters["tape_cold_fetches"] = max(0, int(tape_cold_fetches or 0))
@@ -241,6 +396,8 @@ def observe_runtime_metrics(
     with _LOCK:
         previous = str(_STATE.get("status") or "warming")
         _refresh_thresholds_locked()
+        _STATE["process_cpu_seconds"] = round(process_cpu, 6)
+        _STATE["cost_cumulative"] = cost_cumulative
         if qhold is not None:
             _STATE["quality_hold_count"] = qhold
         if tape_entries is not None:
@@ -248,14 +405,18 @@ def observe_runtime_metrics(
         if tape_cap is not None:
             _STATE["tape_cap"] = max(0, int(tape_cap or 0))
 
-        reset = _BASE_AT is None or any(
-            key in _BASE_COUNTERS and value < _BASE_COUNTERS[key]
-            for key, value in counters.items()
-        )
+        reset = (_BASE_AT is None or _BASE_PROCESS_CPU is None
+                 or process_cpu < float(_BASE_PROCESS_CPU or 0.0)
+                 or any(
+                     key in _BASE_COUNTERS and value < _BASE_COUNTERS[key]
+                     for key, value in counters.items()
+                 ))
         if reset:
             _BASE_AT = now_m
             _BASE_COUNTERS = dict(counters)
             _BASE_QUALITY_HOLD = qhold
+            _BASE_PROCESS_CPU = process_cpu
+            _BASE_COST_TOTALS = cost_totals
             _SAMPLE_INDEX = 0
             _STATE.update({
                 "sample_complete": False,
@@ -268,6 +429,13 @@ def observe_runtime_metrics(
                 "observed_tape_eviction_delta": None,
                 "normalized_quality_hold_growth_15m": None,
                 "observed_quality_hold_delta": None,
+                "process_cpu_delta": None,
+                "process_cpu_pct_one_core": None,
+                "process_non_cpu_seconds": None,
+                "cost_attribution_coverage_pct": None,
+                "cost_unattributed_cpu_seconds": None,
+                "cost_attribution_15m": {},
+                "cost_attribution_lanes_15m": {},
                 "observed_seconds": None,
                 "sampled_at": _utc_stamp(now_utc),
             })
@@ -293,6 +461,61 @@ def observe_runtime_metrics(
             quality_rate = round(
                 float(max(0, quality_delta)) * 900.0 / max(1.0, elapsed), 2)
 
+        process_cpu_delta = max(
+            0.0, process_cpu - float(_BASE_PROCESS_CPU or 0.0))
+        process_cpu_pct = round(
+            process_cpu_delta * 100.0 / max(1e-9, elapsed), 3)
+        process_non_cpu = max(0.0, elapsed - process_cpu_delta)
+        cost_delta_rows: Dict[tuple, Dict[str, float]] = {}
+        fields = ("calls", "wall_seconds", "cpu_seconds", "wait_seconds",
+                  "errors", "retries", "units")
+        for cost_key in set(cost_totals) | set(_BASE_COST_TOTALS):
+            current = cost_totals.get(cost_key) or {}
+            baseline = _BASE_COST_TOTALS.get(cost_key) or {}
+            cost_delta_rows[cost_key] = {
+                field: max(0.0, float(current.get(field) or 0.0)
+                           - float(baseline.get(field) or 0.0))
+                for field in fields
+            }
+        category_delta = _aggregate_cost(cost_delta_rows)
+        lane_delta = _aggregate_cost(cost_delta_rows, by_lane=True)
+        scale = 900.0 / max(1.0, elapsed)
+        attributed_cpu = sum(
+            float(row.get("cpu_seconds") or 0.0)
+            for row in category_delta.values())
+        attributed_wall = sum(
+            float(row.get("wall_seconds") or 0.0)
+            for row in category_delta.values())
+
+        def _format_attribution(source):
+            formatted = {}
+            for name, row in sorted(source.items()):
+                cpu = float(row.get("cpu_seconds") or 0.0)
+                wall = float(row.get("wall_seconds") or 0.0)
+                formatted[name] = {
+                    "calls": round(float(row.get("calls") or 0.0) * scale, 2),
+                    "cpu_seconds": round(cpu * scale, 4),
+                    "wall_seconds": round(wall * scale, 4),
+                    "wait_seconds": round(
+                        float(row.get("wait_seconds") or 0.0) * scale, 4),
+                    "errors": round(float(row.get("errors") or 0.0) * scale, 2),
+                    "retries": round(float(row.get("retries") or 0.0) * scale, 2),
+                    "units": round(float(row.get("units") or 0.0) * scale, 2),
+                    "cpu_share_pct": round(
+                        cpu * 100.0 / max(1e-9, process_cpu_delta), 2)
+                        if process_cpu_delta > 0 else 0.0,
+                    "instrumented_wall_share_pct": round(
+                        wall * 100.0 / max(1e-9, attributed_wall), 2)
+                        if attributed_wall > 0 else 0.0,
+                }
+            return formatted
+
+        attribution = _format_attribution(category_delta)
+        lane_attribution = _format_attribution(lane_delta)
+        coverage = (min(100.0, attributed_cpu * 100.0
+                        / max(1e-9, process_cpu_delta))
+                    if process_cpu_delta > 0 else 0.0)
+
         _SAMPLE_INDEX += 1
         _STATE.update({
             "sample_complete": True,
@@ -305,12 +528,22 @@ def observe_runtime_metrics(
             "observed_tape_eviction_delta": eviction_delta,
             "normalized_quality_hold_growth_15m": quality_rate,
             "observed_quality_hold_delta": quality_delta,
+            "process_cpu_delta": round(process_cpu_delta, 6),
+            "process_cpu_pct_one_core": process_cpu_pct,
+            "process_non_cpu_seconds": round(process_non_cpu, 4),
+            "cost_attribution_coverage_pct": round(coverage, 2),
+            "cost_unattributed_cpu_seconds": round(
+                max(0.0, process_cpu_delta - attributed_cpu), 6),
+            "cost_attribution_15m": attribution,
+            "cost_attribution_lanes_15m": lane_attribution,
             "observed_seconds": round(elapsed, 1),
             "sampled_at": _utc_stamp(now_utc),
         })
         _BASE_AT = now_m
         _BASE_COUNTERS = dict(counters)
         _BASE_QUALITY_HOLD = qhold
+        _BASE_PROCESS_CPU = process_cpu
+        _BASE_COST_TOTALS = cost_totals
         return _finish_verdict_locked(previous, now_m, new_sample=True)
 
 
@@ -329,12 +562,21 @@ def snapshot() -> dict:
 
 def _reset_for_tests() -> None:
     global _BASE_AT, _BASE_COUNTERS, _BASE_QUALITY_HOLD
+    global _BASE_PROCESS_CPU, _BASE_COST_TOTALS
     global _LAST_ALERT_AT, _SAMPLE_INDEX
     with _LOCK:
         _BASE_AT = None
         _BASE_COUNTERS = {}
         _BASE_QUALITY_HOLD = None
+        _BASE_PROCESS_CPU = None
+        _BASE_COST_TOTALS = {}
         _LAST_ALERT_AT = 0.0
         _SAMPLE_INDEX = 0
         _STATE.clear()
         _STATE.update(_initial_state())
+    with _COST_LOCK:
+        _COST_TOTALS.clear()
+    try:
+        _COST_LOCAL.stack = []
+    except Exception:
+        pass

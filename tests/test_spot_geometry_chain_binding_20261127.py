@@ -96,28 +96,37 @@ def test_confirm_builder_reuses_public_code_only_for_matching_geometry(monkeypat
     assert memory["spot_chain|ETHUSDT|4H"]["code"] == "VIVA-SPOT-Y111111"
 
 
-def test_geometry_owner_rejects_same_family_with_different_fingerprint(monkeypatch):
+def test_geometry_owner_allows_independent_sibling_fingerprints(monkeypatch):
     import main
 
     memory = _memory_kv(monkeypatch)
+    key_a = "SPOT_SYMBOL_OWNER|ETHUSDT|TF|4H|G|geometry-a"
+    key_b = "SPOT_SYMBOL_OWNER|ETHUSDT|TF|4H|G|geometry-b"
     assert main._spot_geometry_owner_commit(
         "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
-    owner = memory["spot_geometry_owner"]["SPOT_SYMBOL_OWNER|ETHUSDT"]
-    assert owner["geometry_id"] == "geometry-a"
+    assert memory["spot_geometry_owner"][key_a]["geometry_id"] == "geometry-a"
     assert main._spot_geometry_owner_allows(
         "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
-    assert not main._spot_geometry_owner_allows(
+    assert main._spot_geometry_owner_allows(
         "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-b")
-    assert not main._spot_geometry_owner_commit(
+    assert main._spot_geometry_owner_commit(
         "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-b")
+    assert memory["spot_geometry_owner"][key_b]["geometry_id"] == "geometry-b"
+
+    main._spot_geometry_owner_clear(
+        "ETHUSDT", "4h", geometry_id="geometry-a")
+    assert key_a not in memory["spot_geometry_owner"]
+    assert memory["spot_geometry_owner"][key_b]["geometry_id"] == "geometry-b"
 
 
-def test_legacy_owner_and_chain_can_upgrade_without_reusing_their_reply(monkeypatch):
+def test_legacy_owner_does_not_suppress_new_exact_geometry_rows(monkeypatch):
     import main
 
-    key = "SPOT_SYMBOL_OWNER|ETHUSDT"
+    legacy_key = "SPOT_SYMBOL_OWNER|ETHUSDT"
+    exact_a = legacy_key + "|TF|4H|G|geometry-a"
+    exact_b = legacy_key + "|TF|4H|G|geometry-b"
     memory = _memory_kv(monkeypatch, {
-        "spot_geometry_owner": {key: {
+        "spot_geometry_owner": {legacy_key: {
             "tf": "4h", "pattern": "WEDGE_FALLING", "ts": time.time(),
         }},
         "spot_chain|ETHUSDT|4H": {
@@ -128,16 +137,68 @@ def test_legacy_owner_and_chain_can_upgrade_without_reusing_their_reply(monkeypa
         "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
     assert main._spot_geometry_owner_commit(
         "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
-    assert memory["spot_geometry_owner"][key]["geometry_id"] == "geometry-a"
+    assert memory["spot_geometry_owner"][exact_a]["geometry_id"] == "geometry-a"
+    # The rolling legacy row remains readable/auditable but owns no new sibling.
+    assert "geometry_id" not in memory["spot_geometry_owner"][legacy_key]
 
-    # With no owner row, a fingerprinted provisional chain remains strict;
-    # an occupied legacy chain is allowed through only so its sender can rotate.
-    memory["spot_geometry_owner"] = {}
     assert main._spot_geometry_owner_allows(
-        "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
-    memory["spot_chain|ETHUSDT|4H"]["geometry_id"] = "geometry-b"
-    assert not main._spot_geometry_owner_allows(
-        "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-a")
+        "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-b")
+    assert main._spot_geometry_owner_commit(
+        "ETHUSDT", "4h", "WEDGE_FALLING", "geometry-b")
+    assert memory["spot_geometry_owner"][exact_b]["geometry_id"] == "geometry-b"
+
+
+def test_independent_chain_claims_commit_two_siblings_on_same_symbol_tf(monkeypatch):
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_chain_snapshot,
+    )
+
+    _memory_kv(monkeypatch)
+    claim_a = spot_chain_claim_stage(
+        "ETHUSDT", "4h", "LIVE", "geometry-a", "initial",
+        public_code="VIVA-SPOT-Y111111", independent_geometry=True)
+    claim_b = spot_chain_claim_stage(
+        "ETHUSDT", "4h", "LIVE", "geometry-b", "initial",
+        public_code="VIVA-SPOT-Y222222", independent_geometry=True)
+    assert claim_a["acquired"] and claim_b["acquired"]
+    assert claim_a["key"] != claim_b["key"]
+
+    assert spot_chain_commit_stage(
+        "ETHUSDT", "4h", "LIVE", "geometry-a", "initial",
+        "VIVA-SPOT-Y111111", token=claim_a["token"],
+        photo_mid=101, text_mid=102)
+    assert spot_chain_commit_stage(
+        "ETHUSDT", "4h", "LIVE", "geometry-b", "initial",
+        "VIVA-SPOT-Y222222", token=claim_b["token"],
+        photo_mid=201, text_mid=202)
+    book_a = spot_chain_snapshot("ETHUSDT", "4h", "LIVE", "geometry-a")
+    book_b = spot_chain_snapshot("ETHUSDT", "4h", "LIVE", "geometry-b")
+    assert book_a["code"] == "VIVA-SPOT-Y111111" and book_a["initial"] == 102
+    assert book_b["code"] == "VIVA-SPOT-Y222222" and book_b["initial"] == 202
+
+
+def test_terminal_lookup_never_falls_back_to_sibling_geometry(monkeypatch):
+    from analysis.spot_terminal import current_chain_code, current_chain_is_terminal
+
+    _memory_kv(monkeypatch, {
+        "spot_chain|ETHUSDT|4H": {
+            "code": "VIVA-SPOT-Y111111", "geometry_id": "geometry-a"},
+        "spot_chain|ETHUSDT|4H|G|geometry-b": {
+            "code": "VIVA-SPOT-Y222222", "geometry_id": "geometry-b"},
+        "spot_terminal|ETHUSDT|4H|VIVA-SPOT-Y111111": {
+            "terminal": "CONFIRMED"},
+    })
+    assert current_chain_code(
+        "ETHUSDT", "4h", geometry_id="geometry-a") == "VIVA-SPOT-Y111111"
+    assert current_chain_is_terminal(
+        "ETHUSDT", "4h", geometry_id="geometry-a")
+    assert current_chain_code(
+        "ETHUSDT", "4h", geometry_id="geometry-b") == "VIVA-SPOT-Y222222"
+    assert not current_chain_is_terminal(
+        "ETHUSDT", "4h", geometry_id="geometry-b")
+    assert current_chain_code("ETHUSDT", "4h", geometry_id="geometry-c") == ""
+    assert not current_chain_is_terminal(
+        "ETHUSDT", "4h", geometry_id="geometry-c")
 
 
 def test_alert_reply_target_is_namespaced_and_validated_by_geometry(monkeypatch):

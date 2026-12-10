@@ -315,6 +315,69 @@ def test_spot_sender_commits_initial_then_touch_to_same_chain(
     assert book["nodes"]["touch"]["photo"] == 701
 
 
+def test_spot_targets_are_text_only_even_when_chart_bytes_are_supplied(
+        isolated_kv, monkeypatch):
+    import bot.messages_v7 as messages
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_chain_snapshot,
+    )
+
+    initial = spot_chain_claim_stage(
+        "BTCUSDT", "1d", "LIVE", "geometry-target-text", "initial",
+        public_code="VIVA-SPOT-Y222222")
+    spot_chain_commit_stage(
+        "BTCUSDT", "1d", "LIVE", "geometry-target-text", "initial",
+        initial["code"], token=initial["token"],
+        photo_mid=8101, text_mid=8102)
+    chart_calls, text_calls = [], []
+    text_mids = iter((8203, 8204, 8205))
+    monkeypatch.setattr(messages, "CHAT_ID_SPOT", "spot-test")
+    monkeypatch.setattr(messages, "_publication_score_gate", lambda *a, **k: True)
+    monkeypatch.setattr(
+        messages, "_post_stage_chart_then_text",
+        lambda *a, **k: chart_calls.append((a, k)) or (8201, 8202))
+
+    def post_text(*args, **kwargs):
+        text_calls.append((args, kwargs))
+        return next(text_mids)
+
+    monkeypatch.setattr(messages, "_post_stage_text_only", post_text)
+    pos = {
+        "code": initial["code"], "symbol": "BTCUSDT", "tf": "1d",
+        "entry": 100.0, "stop": 90.0, "targets": [110.0, 120.0, 130.0],
+        "weights": [60.0, 20.0, 20.0], "hits": [],
+        "pattern": "WEDGE_FALLING", "spot_pattern_id": "geometry-target-text",
+        "spot_lane": "LIVE", "render_patterns": [],
+    }
+
+    for index, (expected_mid, expected_parent) in enumerate(
+            ((8203, 8102), (8204, 8203), (8205, 8204)), start=1):
+        stage = f"h{index}"
+        claim = spot_chain_claim_stage(
+            "BTCUSDT", "1d", "LIVE", "geometry-target-text", stage,
+            public_code=initial["code"])
+        assert claim["acquired"] is True
+        assert claim["chart_required"] is False
+        assert claim["reuse_photo_mid"] == 8101
+        assert claim["reply_to"] == expected_parent
+        hit = {"kind": f"tp{index}", "index": index,
+               "level": 100.0 + index * 10.0,
+               "price": 101.0 + index * 10.0,
+               "gain_pct": 1.0 + index * 10.0}
+        assert messages.send_spot_hit(
+            pos, hit, chart=b"must-be-ignored", file_id="must-be-ignored",
+            slot=stage, chain_claim=claim) == expected_mid
+
+    assert chart_calls == []
+    assert [call[1]["reply_to"] for call in text_calls] == [8102, 8203, 8204]
+    book = spot_chain_snapshot("BTCUSDT", "1d", "LIVE")
+    assert [book[f"h{index}"] for index in range(1, 4)] == [8203, 8204, 8205]
+    assert book["charts"] == 1
+    for stage in ("h1", "h2", "h3"):
+        assert book["nodes"][stage]["photo"] == 8101
+        assert book["nodes"][stage]["visual_reused"] is True
+
+
 def test_required_lifecycle_bypasses_optional_chart_cap(isolated_kv):
     from analysis import spot_engine
 
@@ -383,6 +446,8 @@ def test_stale_env_three_cannot_widen_confirmed_cap(monkeypatch):
 def test_main_orders_spot_ladder_before_confirmation_loop():
     source = Path("main.py").read_text(encoding="utf-8")
     start = source.index("def run_spot_scan")
-    ladder = source.index("# Strongest-only Spot publication", start)
-    confirmations = source.index("for cand in pending", start)
+    end = source.index("\ndef ", start + 4)
+    lane = source[start:end]
+    ladder = lane.index("# Strongest-only Spot publication")
+    confirmations = lane.index("for cand in pending")
     assert ladder < confirmations

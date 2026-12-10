@@ -95,8 +95,13 @@ _DIRECT_CRYPTO_INDEX_ORIGINS = frozenset({
 CRYPTO_ELIGIBILITY_PROOFS = frozenset({
     "INDEPENDENT_CRYPTO_WHITELIST",
     "EXTERNAL_CRYPTO_EXCHANGE_INDEX",
+    # A validated Trading instrument in Bybit's category=spot catalogue is
+    # independent proof of an actual Spot market (after explicit stablecoin,
+    # tokenized-equity, macro and leveraged-token exclusions below).
+    "BYBIT_SPOT_MARKET",
 })
 UNIVERSE_ELIGIBILITY_SCHEMA = "OURBIT_NATIVE_ROLE_V1"
+SPOT_UNIVERSE_SIZE = 100
 
 
 def excluded_macro_alias(symbol: str) -> str:
@@ -434,6 +439,193 @@ def compose_ourbit_priority(rows: List[Dict], contract_details: Dict[str, Dict],
     for seat, item in enumerate(out, start=1):
         item["universe_seat"] = seat
     return out[:limit]
+
+
+def _spot_priority_symbol(raw_symbol: str, listed: set) -> str:
+    """Map one Ourbit Hot contract to its real Bybit Spot market, if any.
+
+    Futures venues commonly prefix meme contracts (``1000PEPE``), while Spot
+    lists the native coin (``PEPE``). Priority follows the underlying coin, but
+    admission still requires the resulting exact symbol in the Spot catalogue.
+    """
+    symbol = _normalized_symbol(raw_symbol)
+    if symbol in listed:
+        return symbol
+    base = _base_for_symbol(symbol)
+    for prefix in ("1000000", "100000", "10000", "1000"):
+        if base.startswith(prefix):
+            candidate = base[len(prefix):] + "USDT"
+            if candidate in listed:
+                return candidate
+    return ""
+
+
+def _spot_base_allowed(base: str) -> bool:
+    value = str(base or "").upper()
+    if (not value or value in STABLECOINS or value in FIAT_CODES
+            or value in TOKENIZED_NONCRYPTO_BASES or value in METAL_CODES
+            or any(marker in value for marker in COMMODITY_MARKERS)):
+        return False
+    # Leveraged wrappers are products, not independent currencies.
+    return not value.endswith(("3L", "3S", "5L", "5S", "BULL", "BEAR",
+                               "UP", "DOWN"))
+
+
+def compose_spot_priority(hot_rows: List[Dict], spot_instruments: List[Dict],
+                          spot_tickers: List[Dict],
+                          max_symbols: int = SPOT_UNIVERSE_SIZE) -> List[Dict]:
+    """Build real Spot seats: Ourbit Hot/Trending first, Bybit Spot fills.
+
+    Ourbit supplies ranking only. Every seat must independently exist as a
+    live ``category=spot`` USDT instrument on Bybit; metrics and candle route
+    are stamped accordingly. Macros, stablecoins, tokenized equities/RWA and
+    leveraged wrappers never consume one of the currency seats.
+    """
+    limit = max(0, int(max_symbols or 0))
+    if not limit:
+        return []
+    instruments: Dict[str, Dict] = {}
+    for raw in spot_instruments or []:
+        if not isinstance(raw, dict):
+            continue
+        symbol = _normalized_symbol(raw.get("symbol"))
+        base = str(raw.get("baseCoin") or _base_for_symbol(symbol, raw)).upper()
+        quote = str(raw.get("quoteCoin") or "").upper()
+        if (not symbol or quote != "USDT"
+                or str(raw.get("status") or "").upper() != "TRADING"
+                or _asset_class(raw) != "CRYPTO"
+                or not _spot_base_allowed(base)):
+            continue
+        instruments[symbol] = dict(raw)
+    ticker_by_symbol: Dict[str, Dict] = {}
+    for raw in spot_tickers or []:
+        if not isinstance(raw, dict):
+            continue
+        symbol = _normalized_symbol(raw.get("symbol"))
+        if symbol not in instruments:
+            continue
+        last = _float(raw.get("lastPrice") or raw.get("last_price"), 0.0)
+        if last <= 0:
+            continue
+        ticker_by_symbol[symbol] = dict(raw)
+    listed = set(ticker_by_symbol)
+
+    hot_order: List[str] = []
+    hot_facts: Dict[str, Dict] = {}
+    for rank, raw in enumerate(hot_rows or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        symbol = _spot_priority_symbol(raw.get("symbol"), listed)
+        if not symbol or symbol in hot_facts:
+            continue
+        hot_order.append(symbol)
+        facts = dict(raw)
+        facts["ourbit_hot_rank"] = int(
+            raw.get("trending_rank") or raw.get("hot_rank") or rank)
+        hot_facts[symbol] = facts
+
+    fill_order = sorted(
+        listed,
+        key=lambda symbol: (
+            _float(ticker_by_symbol[symbol].get("turnover24h"), 0.0),
+            _float(ticker_by_symbol[symbol].get("volume24h"), 0.0),
+            symbol,
+        ),
+        reverse=True,
+    )
+    ordered = hot_order + [symbol for symbol in fill_order
+                           if symbol not in hot_facts]
+    selected: List[Dict] = []
+    seen = set()
+    for symbol in ordered:
+        if symbol in seen:
+            continue
+        instrument = instruments[symbol]
+        ticker = ticker_by_symbol[symbol]
+        hot = hot_facts.get(symbol) or {}
+        bid = _float(ticker.get("bid1Price"), 0.0)
+        ask = _float(ticker.get("ask1Price"), 0.0)
+        spread = (((ask - bid) / ((ask + bid) / 2.0)) * 100.0
+                  if bid > 0 and ask > bid else 0.0)
+        item = {
+            "symbol": symbol,
+            "venue": "BYBIT_SPOT",
+            "market_category": "spot",
+            "spot_candle_source": "BYBIT_SPOT",
+            "priority_source": ("OURBIT_HOT_TRENDING"
+                                if symbol in hot_facts
+                                else "BYBIT_SPOT_TURNOVER_FILL"),
+            "selection_source": ("OURBIT_HOT_TRENDING"
+                                 if symbol in hot_facts
+                                 else "BYBIT_SPOT_TURNOVER_FILL"),
+            "selection_lane": "HOT" if symbol in hot_facts else "SPOT_FILL",
+            "trending_rank": int(hot.get("ourbit_hot_rank") or 0),
+            "hot_rank": int(hot.get("ourbit_hot_rank") or 0),
+            "hot_is_new": bool(hot.get("is_new", hot.get("isNew", False))),
+            "hot_is_featured": bool(hot.get("is_hot", hot.get("isHot", False))),
+            "last_price": _float(ticker.get("lastPrice"), 0.0),
+            "turnover24h": _float(ticker.get("turnover24h"), 0.0),
+            "volume24h": _float(ticker.get("volume24h"), 0.0),
+            "price_change_24h": _float(ticker.get("price24hPcnt"), 0.0) * 100.0,
+            "spread_pct": spread,
+            "baseCoin": str(instrument.get("baseCoin") or "").upper(),
+            "quoteCoin": "USDT",
+            "asset_class": "CRYPTO",
+            "universe_role": "CRYPTO",
+            "native_crypto": True,
+            "native_crypto_base": str(instrument.get("baseCoin") or "").upper(),
+            "eligibility_schema": UNIVERSE_ELIGIBILITY_SCHEMA,
+            "eligibility_proof": "BYBIT_SPOT_MARKET",
+        }
+        selected.append(item)
+        seen.add(symbol)
+        if len(selected) >= limit:
+            break
+    for seat, item in enumerate(selected, start=1):
+        item["universe_seat"] = seat
+    return selected
+
+
+def current_spot_composition(
+        max_symbols: int = SPOT_UNIVERSE_SIZE) -> Tuple[List[str], Dict[str, Dict]]:
+    """Return exactly ``max_symbols`` real Spot currencies, never futures.
+
+    The function is deliberately independent of ``DynamicUniverse._lock`` and
+    downloads no candles. A short catalogue is a hard, visible failure rather
+    than silently filling seats with macros or linear contracts.
+    """
+    from data.ourbit import get_ourbit_hot_contracts
+
+    try:
+        hot_rows = list(get_ourbit_hot_contracts(100) or [])
+    except Exception as exc:
+        print(f"⚠️ Ourbit Hot/Trending priority unavailable: {exc}")
+        hot_rows = []
+    instruments = list(get_instruments(category="spot") or [])
+    tickers = list(get_tickers(category="spot") or [])
+    try:
+        import os
+        excluded = {item.strip().upper() for item in
+                    str(os.getenv("SPOT_EXCLUDE", "") or "").split(",")
+                    if item.strip()}
+    except Exception:
+        excluded = set()
+    required = max(0, int(max_symbols or 0))
+    selected = compose_spot_priority(
+        hot_rows, instruments, tickers,
+        max_symbols=required + len(excluded))
+    selected = [item for item in selected
+                if str(item.get("symbol") or "").upper() not in excluded][
+                    :required]
+    for seat, item in enumerate(selected, start=1):
+        item["universe_seat"] = seat
+    if len(selected) != required:
+        raise RuntimeError(
+            f"Spot universe contract requires exactly {required} currencies; "
+            f"validated {len(selected)}")
+    metrics = {str(item["symbol"]): dict(item) for item in selected}
+    symbols = [str(item["symbol"]) for item in selected]
+    return symbols, metrics
 
 
 def current_ourbit_composition(max_symbols: int = 100) -> Tuple[List[str], Dict[str, Dict]]:

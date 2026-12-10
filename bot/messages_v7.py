@@ -52,6 +52,7 @@ from bot.delivery_policy import (
     techclassic_preview_enabled,
 )
 from config import get_settings
+from runtime_cost_guard import cost_span, record_cost_event
 
 SETTINGS = get_settings()
 TOKEN = os.getenv("TELEGRAM_TOKEN", "")
@@ -542,7 +543,8 @@ def _setup_logo_image(target_height_px: int):
         if alpha_box:
             src = src.crop(alpha_box)
         height = max(8, min(220, int(round(target_height_px or 8))))
-        size = (max(1, int(round(src.width * height / max(1, src.height)))),
+        size = (max(1, int(math.ceil(
+                    src.width * height / max(1, src.height)))),
                 height)
         resampling = getattr(Image, "Resampling", Image)
         mark = src.resize(size, resampling.LANCZOS)
@@ -558,8 +560,8 @@ def _setup_logo_image(target_height_px: int):
             if alpha_box:
                 fallback = fallback.crop(alpha_box)
             height = max(8, min(220, int(round(target_height_px or 8))))
-            width = max(1, int(round(fallback.width * height /
-                                    max(1, fallback.height))))
+            width = max(1, int(math.ceil(fallback.width * height /
+                                         max(1, fallback.height))))
             resampling = getattr(Image, "Resampling", Image)
             fallback = fallback.resize((width, height), resampling.LANCZOS)
             white = Image.new("RGBA", fallback.size, (255, 255, 255, 255))
@@ -922,13 +924,19 @@ def _tg_post(url: str, *, data: dict, files: Optional[dict] = None, timeout: int
             # chart and its text («چارت میاد بعد پیامش چند پیام بعد»).
             with _chat_send_lock((data or {}).get("chat_id")):
                 _tg_pace()
-                response = _http_session().post(url, data=data, files=files, timeout=timeout)
+                with cost_span("network_fetch", lane="telegram",
+                               operation=url.rsplit("/", 1)[-1]):
+                    response = _http_session().post(
+                        url, data=data, files=files, timeout=timeout)
         except Exception as exc:
             print(f"Telegram API error: {exc}")
             return None
         if response.ok:
             return response.json()
         if response.status_code == 429 and attempt < 2:
+            record_cost_event(
+                    "retry", lane="telegram", operation="http_429",
+                    retries=1)
             retry_after = 5
             try:
                 retry_after = int(response.json().get("parameters", {}).get("retry_after", 5))
@@ -4253,6 +4261,16 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
 
 
 @_serialized_chart_render
+def _renderer_cost_boundary(fn):
+    """Attribute each expensive immutable chart render to its public lane."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with cost_span("renderer", lane="chart", operation=fn.__name__):
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+@_renderer_cost_boundary
 def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False,
                    preconfirm_tool: bool = False,
                    immutable_frame: bool = False) -> Optional[bytes]:
@@ -4313,8 +4331,15 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _tf73w = str((candidate.metadata or {}).get("chart_view_tf")
                          or getattr(candidate, "trigger_timeframe", "") or "").lower()
             _n73w = int(_sc73w(_tf73w)) if _tf73w else 300
-            if _n73w > 0 and len(df) > _n73w:
-                df = df.tail(_n73w).reset_index(drop=True)
+            _schema73w = str(
+                (candidate.metadata or {}).get("chart_snapshot_schema") or "")
+            # The detector owns N closed rows; an atomic lifecycle quote is a
+            # distinct row N and therefore renders as N+1. tail(N) silently
+            # deleted detector row zero and shifted every frozen line index.
+            _render_n73w = (_n73w + 1 if _schema73w.startswith(
+                "ATOMIC_EVENT_QUOTE") else _n73w)
+            if _render_n73w > 0 and len(df) > _render_n73w:
+                df = df.tail(_render_n73w).reset_index(drop=True)
         except Exception:
             pass
     # Ordinary interactive charts may append the venue's forming candle.  A
@@ -9911,10 +9936,11 @@ def _spot_event_candidate(event: dict):
 def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
                   slot: str = "", path_pct: float = 0.0,
                   file_id: str = "", chain_claim: Optional[dict] = None) -> int:
-    """Publish one chart-required Spot target in the strict hit domino.
+    """Publish one text-only Spot target under the geometry's immutable chart.
 
-    Hit 1 replies to the initial alert, hit 2 to hit 1, and hit 3 to hit 2.
-    Confirmation/current-head are deliberately never fallback parents.
+    Hit 1 replies to the preceding lifecycle text, hit 2 to hit 1, and hit 3
+    to hit 2. The original chart message is reused as the visual receipt;
+    confirmation/current-head are deliberately never fallback parents.
     """
     chat = str(CHAT_ID_SPOT or "")
     if not chat:
@@ -9940,7 +9966,8 @@ def send_spot_hit(pos: dict, hit: dict, chart: Optional[bytes] = None,
     if str(claim.get("stage") or "") != stage:
         claim = spot_chain_claim_stage(
             sym, tf, lane, geometry, stage, public_code=code,
-            event_at=(hit.get("detected_at") or hit.get("at")))
+            event_at=(hit.get("detected_at") or hit.get("at")),
+            independent_geometry=True)
     if claim.get("committed"):
         return int(claim.get("message_id") or 0)
     if not claim.get("acquired"):
@@ -10132,7 +10159,8 @@ def send_spot_alert(item: dict, chart: Optional[bytes] = None, *,
         claim = spot_chain_claim_stage(
             sym, tf, lane, geometry, domino_stage,
             public_code=str(signal_id or item.get("chain_code") or ""),
-            event_at=(item.get("detected_at") or item.get("bar_ts")))
+            event_at=(item.get("detected_at") or item.get("bar_ts")),
+            independent_geometry=True)
     if claim.get("committed"):
         return int(claim.get("message_id") or 0)
     if not claim.get("acquired"):
@@ -10412,7 +10440,8 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
                         or ("MACRO" if md.get("spot_macro") else "LIVE")),
                     _claim_geometry, "confirm", public_code=code,
                     event_at=(getattr(candidate, "confirmed_at", "")
-                              or getattr(candidate, "created_at", "")))
+                              or getattr(candidate, "created_at", "")),
+                    independent_geometry=True)
             if _spot_confirm_claim.get("committed"):
                 return int(_spot_confirm_claim.get("message_id") or 0)
             if not _spot_confirm_claim.get("acquired"):

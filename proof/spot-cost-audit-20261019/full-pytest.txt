@@ -1,0 +1,215 @@
+Release test proof
+Declared release date: 2026-10-19 (Asia/Tehran)
+Command: PYTHONPATH=. python -m pytest -q tests
+
+........................................................................ [  3%]
+.....................................................................s.. [  6%]
+........................................................................ [  9%]
+........................................................................ [ 12%]
+........................................................................ [ 15%]
+........................................................................ [ 19%]
+........................................................................ [ 22%]
+........................................................................ [ 25%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+........................................................................ [ 35%]
+........................................................................ [ 38%]
+........................................................................ [ 41%]
+........................................................................ [ 44%]
+........................................................................ [ 47%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 57%]
+........................................................................ [ 60%]
+........................................................................ [ 63%]
+........................................s..s..s....s.................... [ 66%]
+........................................................................ [ 70%]
+........................................................................ [ 73%]
+........................................................................ [ 76%]
+........................................................................ [ 79%]
+........................................................................ [ 82%]
+.......................s................................................ [ 86%]
+........................................................................ [ 89%]
+........................................................................ [ 92%]
+........................................................................ [ 95%]
+........................................................................ [ 98%]
+..........................                                               [100%]
+=============================== warnings summary ===============================
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:88: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["open"].iloc[-1] = line + 0.2 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:88: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["open"].iloc[-1] = line + 0.2 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:89: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["close"].iloc[-1] = line - 1.1 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:89: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["close"].iloc[-1] = line - 1.1 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:90: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["high"].iloc[-1] = trig["open"].iloc[-1] + 0.05 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:90: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["high"].iloc[-1] = trig["open"].iloc[-1] + 0.05 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:91: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["low"].iloc[-1] = trig["close"].iloc[-1] - 0.05 * atr_p
+
+tests/test_pattern_engine.py::test_scan_edges_enforces_descending_triangle_lower_break_only
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:91: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["low"].iloc[-1] = trig["close"].iloc[-1] - 0.05 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:235: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["open"].iloc[-1] = line + 0.4 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:235: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["open"].iloc[-1] = line + 0.4 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:236: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["close"].iloc[-1] = line + 0.15 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:236: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["close"].iloc[-1] = line + 0.15 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:237: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["high"].iloc[-1] = line + 0.5 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:237: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["high"].iloc[-1] = line + 0.5 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:238: FutureWarning: ChainedAssignmentError: behaviour will change in pandas 3.0!
+  You are setting values through chained assignment. Currently this works in certain cases, but when using Copy-on-Write (which will become the default behaviour in pandas 3.0) this will never work to update the original DataFrame or Series, because the intermediate object on which we are setting values will behave as a copy.
+  A typical example is when you are setting values in a column of a DataFrame, like:
+
+  df["col"][row_indexer] = value
+
+  Use `df.loc[row_indexer, "col"] = values` instead, to perform the assignment in a single step and ensure this keeps updating the original `df`.
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+
+    trig["low"].iloc[-1] = line - 0.5 * atr_p
+
+tests/test_pattern_engine.py::test_reaction_history_and_fade_plan
+  /home/user/setup4-release-final-20261019/tests/test_pattern_engine.py:238: SettingWithCopyWarning:
+  A value is trying to be set on a copy of a slice from a DataFrame
+
+  See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/stable/user_guide/indexing.html#returning-a-view-versus-a-copy
+    trig["low"].iloc[-1] = line - 0.5 * atr_p
+
+tests/test_round20_entry_ladder_law.py::test_major_tl_entry_gate[LONG-105.0-101.0-True]
+tests/test_round20_entry_ladder_law.py::test_major_tl_entry_gate[LONG-99.0-101.0-False]
+tests/test_round20_entry_ladder_law.py::test_major_tl_entry_gate[LONG-140.0-101.0-False]
+  /home/user/setup4-release-final-20261019/tests/test_round20_entry_ladder_law.py:71: FutureWarning: 'm' is deprecated and will be removed in a future version, please use 'ME' instead.
+    idx = pd.date_range(end="2026-09-23 12:00", periods=40, freq="15m")
+
+tests/test_viva_tlbreak.py::test_closed_breakout_scores_only_closed_directional_strength
+  /home/user/setup4-release-final-20261019/tests/test_viva_tlbreak.py:32: FutureWarning: Setting an item of incompatible dtype is deprecated and will raise an error in a future version of pandas. Value '99.8' has dtype incompatible with int64, please explicitly cast to a compatible dtype first.
+    df.loc[24, ["open","high","low","close"]] = [100, 104, 99.8, 103.8]
+
+tests/test_viva_tlbreak.py::test_closed_breakout_scores_only_closed_directional_strength
+  /home/user/setup4-release-final-20261019/tests/test_viva_tlbreak.py:32: FutureWarning: Setting an item of incompatible dtype is deprecated and will raise an error in a future version of pandas. Value '103.8' has dtype incompatible with int64, please explicitly cast to a compatible dtype first.
+    df.loc[24, ["open","high","low","close"]] = [100, 104, 99.8, 103.8]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+2252 passed, 6 skipped, 21 warnings in 134.81s (0:02:14)
+
+EXIT_CODE=0

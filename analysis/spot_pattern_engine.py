@@ -1134,9 +1134,11 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     stage = str(md.get('spot_alert_stage') or getattr(candidate, 'status', '') or '').upper()
     raw_pat_type = str(md.get('pattern_type') or '')
 
-    # 1. Identify active pattern from candidate
+    # 1. Identify active pattern from candidate. Rejected/missing detector
+    # geometry must fail before matplotlib allocates a public figure; the
+    # renderer may never redetect or invent a replacement shape.
     primary_pat = rp_list[0] if rp_list else None
-    if not isinstance(primary_pat, dict):
+    if not isinstance(primary_pat, dict) or not primary_pat:
         return b''
     pat_name_fa = str(primary_pat.get('name_fa') or '')
     pat_type_str = primary_pat.get('type') or raw_pat_type or 'SPOTBREAK'

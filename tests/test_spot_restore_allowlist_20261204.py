@@ -47,6 +47,7 @@ def _function_text(source: str, name: str) -> str:
 
 
 SPOT_ENGINE_CHANGED = {
+    "_best_break_per_tf", "_spot_break_lock_key", "spot_break_lock_check",
     "_spot_budget_counts", "_spot_journey_slot", "build_spot_alert_candidate",
     "build_spot_candidate", "prioritize_spot_chart_items",
     "prioritize_spot_macro_items", "scan_spot_alerts",
@@ -58,7 +59,9 @@ SPOT_ENGINE_CHANGED = {
     "spot_signals_for", "_spot_principal_patterns", "_stage_for_pattern",
 }
 SPOT_ENGINE_ADDED = {
-    "_ascii_public_code", "_spot_budget_lane_cap", "_spot_chain_kv_key",
+    "_ascii_public_code", "_item_geometry_id", "_spot_budget_lane_cap",
+    "_spot_chain_index_key", "_spot_chain_kv_key", "_spot_chain_set_index",
+    "_spot_chain_storage_key",
     "_spot_day_high_water", "_spot_event_day", "_spot_optional_chart_cap",
     "_spot_pattern_formation_index", "select_strongest_spot_scan_items",
     "spot_chain_abort_stage", "spot_chain_claim_is_active",

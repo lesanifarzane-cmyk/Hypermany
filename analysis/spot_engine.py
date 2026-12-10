@@ -323,12 +323,35 @@ def spot_geometry_quality(item) -> float:
         return 0.0
 
 
-def select_best_spot_timeframe(items: List) -> List:
-    """Keep one strongest local geometry per symbol/timeframe.
+def _item_geometry_id(item) -> str:
+    """Return the detector-owned fingerprint used to isolate one Spot chain."""
+    if isinstance(item, dict):
+        fingerprint = str(item.get("spot_pattern_id")
+                          or item.get("geometry_id") or "").strip().lower()
+    else:
+        metadata = getattr(item, "metadata", None) or {}
+        fingerprint = str(metadata.get("spot_pattern_id")
+                          or metadata.get("geometry_id") or "").strip().lower()
+    if fingerprint:
+        return fingerprint
+    pattern = _item_pattern(item)
+    fingerprint = str(pattern.get("spot_pattern_id")
+                      or pattern.get("geometry_id") or "").strip().lower()
+    if fingerprint:
+        return fingerprint
+    try:
+        return str(spot_pattern_fingerprint(pattern) or "").strip().lower()
+    except Exception:
+        return ""
 
-    Retired MACRO rows are discarded even if a stale worker or ledger replays
-    one during rolling deployment.  Stage strength wins before geometry score;
-    projected target distance never participates.
+
+def select_best_spot_timeframe(items: List) -> List:
+    """Keep the strongest observed stage of every exact Spot geometry.
+
+    A seat is ``Symbol+TF+fingerprint``. Distinct valid geometries therefore
+    each retain an independent Initial and lifecycle chain; only duplicate
+    observations of the *same* geometry compete. Retired MACRO rows remain
+    excluded, and target distance never participates in ranking.
     """
     best: Dict[str, tuple] = {}
     for item in list(items or []):
@@ -347,14 +370,11 @@ def select_best_spot_timeframe(items: List) -> List:
             is_macro = bool(metadata.get("spot_macro"))
         if not symbol or is_macro:
             continue
-        # ── ONE SHOT PER SYMBOL AND TIMEFRAME (owner 2026-12-03) ─────────────
-        # The LIVE lane used to be ONE bucket per symbol, so a 4h result and a
-        # 1d result competed and only one survived — collapsing the four
-        # timeframes into a single chart and hiding the short-term ones. The
-        # short 4h lane is a separate product from the daily swing, so each
-        # (symbol, lane, timeframe) now owns its own seat. A lane still wins at
-        # most one geometry per timeframe (evidence, not target distance).
-        owner = f"{symbol}|LIVE|{tf}"
+        geometry_id = _item_geometry_id(item)
+        # Fingerprint-less rows cannot prove chain identity. Keep a deterministic
+        # legacy bucket for read compatibility, but current detector rows always
+        # carry a detector-owned fingerprint before publication.
+        owner = f"{symbol}|LIVE|{tf}|{geometry_id or 'legacy'}"
         quality = spot_geometry_quality(item)
         rank = int(STAGE_RANK.get(stage.upper(), 0)) if "STAGE_RANK" in globals() else 0
         current = best.get(owner)
@@ -366,13 +386,10 @@ def select_best_spot_timeframe(items: List) -> List:
 
 def select_strongest_spot_scan_items(warnings: List,
                                       confirmations: List) -> tuple[List, List]:
-    """Arbitrate warnings and confirmations in one owner-wide pre-render pass.
+    """Arbitrate each exact geometry before any render or side effect.
 
-    The scanner historically ranked the warning and confirmation lists
-    independently.  A geometry could therefore render NEAR_BREAK and CONFIRM
-    during the same pass even though confirmation is already the stronger real
-    state.  Combining both lists here makes the owner seat mutually exclusive
-    *before* any claim, frozen-frame copy, or matplotlib allocation.
+    Warning and confirmation observations of one fingerprint compete, while
+    separate Symbol+TF+fingerprint chains never suppress one another.
     """
     warning_ids = {id(item) for item in list(warnings or [])}
     confirmation_ids = {id(item) for item in list(confirmations or [])}
@@ -2200,14 +2217,14 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
         if cur is None or STAGE_RANK[item["stage"]] > STAGE_RANK[cur["stage"]]:
             best[item["sig"]] = item
     items = list(best.values())
-    # One public geometry per symbol across all legal timeframes.  The chosen
-    # timeframe owns its alert/confirmation chain; other views stay analytical
-    # context and cannot mint a second identifier in this or the next round.
+    # Every detector-owned Symbol+TF+fingerprint is an independent public
+    # journey. Duplicate observations of that exact shape still collapse to
+    # their strongest currently observed stage.
     return select_best_spot_timeframe(items)
 
 
 def _best_break_per_tf(items: List[dict]) -> List[dict]:
-    """Keep every non-BREAK item; per tf keep only the strongest BREAK."""
+    """Keep the strongest BREAK observation for each TF+geometry chain."""
     breaks: Dict[str, dict] = {}
     rest: List[dict] = []
     for it in items or []:
@@ -2215,11 +2232,12 @@ def _best_break_per_tf(items: List[dict]) -> List[dict]:
             rest.append(it)
             continue
         tf = str(it.get("tf") or "")
+        owner = f"{tf}|{_item_geometry_id(it) or 'legacy'}"
         _w = _structural_weight((it.get("pattern_commands") or [{}])[0])
         _r = STAGE_RANK.get(str(it.get("stage") or ""), 0)
-        cur = breaks.get(tf)
+        cur = breaks.get(owner)
         if cur is None or (_w, _r) > (cur["_w73"], cur["_r73"]):
-            breaks[tf] = {"it": it, "_w73": _w, "_r73": _r}
+            breaks[owner] = {"it": it, "_w73": _w, "_r73": _r}
     return rest + [v["it"] for v in breaks.values()]
 
 
@@ -2393,13 +2411,16 @@ def _spot_break_lock_key(item: dict) -> str:
     side = "UP" if str(item.get("stage") or "") == "BREAK_UP" else "DOWN"
     lane = "|MACRO" if (item.get("spot_macro")
                               or str(item.get("spot_lane") or "").upper() == "MACRO") else ""
-    return f"spot_break_lock|{sym}|{tf}|{side}{lane}"
+    geometry = str(item.get("spot_pattern_id") or "").strip().lower()
+    return (f"spot_break_lock|{sym}|{tf}|{side}"
+            + (f"|{geometry}" if geometry else "") + lane)
 
 
 def spot_break_lock_check(item: dict) -> bool:
-    """10-10 KINDLESS BREAK gate (his ENA 20x/day): one BREAK warning per
-    (symbol, tf, side) per 1xTF (min 4h) — no matter which KIND name or
-    anchor bucket the detector prints this pass. Non-BREAK stages pass
+    """KINDLESS BREAK gate inside one exact geometry chain.
+
+    One BREAK warning per (symbol, tf, fingerprint, side) per 1xTF (min 4h),
+    without suppressing a distinct valid geometry. Non-BREAK stages pass
     through untouched. Fail-open (a KV outage must not mute warnings)."""
     try:
         if str(item.get("stage") or "") not in ("BREAK_UP", "BREAK_DOWN"):
@@ -2483,6 +2504,9 @@ _SPOT_GEOMETRY_VISUAL_STAGES = {
     "initial", "touch", "break_watch", "break_close", "confirm",
 }
 _SPOT_CHART_REUSE_STAGES = set(SPOT_JOURNEY_SLOTS)
+# TP1/TP2/TP3 are sequential ledger replies only.  Their claim may reuse the
+# existing geometry photo as thread ownership, but can never request new bytes.
+_SPOT_TEXT_ONLY_STAGES = {"h1", "h2", "h3"}
 _SPOT_VISUAL_STATE_BY_STAGE = {
     "initial": "INSIDE", "touch": "FIRST_TOUCH",
     "break_watch": "BREAKING", "break_close": "CLOSED_BREAK",
@@ -2512,9 +2536,43 @@ def spot_chain_chart_cap() -> int:
     return 1
 
 
-def _spot_chain_kv_key(symbol: str, tf: str, lane: str = "LIVE") -> str:
-    return (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
+def _spot_chain_kv_key(symbol: str, tf: str, lane: str = "LIVE",
+                       geometry_id: str = "") -> str:
+    """Durable chain key; current chains may be isolated by geometry.
+
+    The three-argument form remains the legacy owner key for read compatibility.
+    New production claims append the stable detector fingerprint so two valid
+    geometries on one Symbol+TF can each own an Initial and continue only their
+    own Touch/Break/Confirm journey.
+    """
+    base = (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
             + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
+    geometry = str(geometry_id or "").strip().lower()
+    return f"{base}|G|{geometry}" if geometry else base
+
+
+def _spot_chain_index_key(symbol: str, tf: str, lane: str = "LIVE") -> str:
+    return (f"spot_chain_index|{str(symbol or '').upper()}|"
+            f"{str(tf or '').upper()}"
+            + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
+
+
+def _spot_chain_set_index(symbol: str, tf: str, lane: str,
+                          geometry_id: str, key: str, code: str = "") -> None:
+    geometry = str(geometry_id or "").strip().lower()
+    if not geometry:
+        return
+    try:
+        from database.bot_kv import mutate_json
+        value = {
+            "geometry_id": geometry, "key": str(key or ""),
+            "code": _ascii_public_code(code or ""),
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        mutate_json(_spot_chain_index_key(symbol, tf, lane),
+                    lambda _current: value, {})
+    except Exception:
+        pass
 
 
 def _ascii_public_code(value: str) -> str:
@@ -2586,9 +2644,33 @@ def spot_chain_predecessor(chain_meta: dict, stage: str) -> int:
     return 0
 
 
-def spot_chain_snapshot(symbol: str, tf: str, lane: str = "LIVE") -> dict:
+def spot_chain_snapshot(symbol: str, tf: str, lane: str = "LIVE",
+                        geometry_id: str = "") -> dict:
+    """Read one exact geometry chain; no-geometry calls return the latest.
+
+    Legacy owner-level rows remain readable. They seed the new key only when
+    their stored fingerprint matches, so migration cannot lend one geometry's
+    public code/chart to another.
+    """
     try:
         from database.bot_kv import get_json_fresh
+        geometry = str(geometry_id or "").strip().lower()
+        if geometry:
+            exact = dict(get_json_fresh(
+                _spot_chain_kv_key(symbol, tf, lane, geometry), {}) or {})
+            if exact:
+                return exact
+            legacy = dict(get_json_fresh(
+                _spot_chain_kv_key(symbol, tf, lane), {}) or {})
+            return legacy if str(legacy.get("geometry_id") or "").lower() == geometry else {}
+        index = dict(get_json_fresh(
+            _spot_chain_index_key(symbol, tf, lane), {}) or {})
+        indexed_geometry = str(index.get("geometry_id") or "").lower()
+        if indexed_geometry:
+            exact = dict(get_json_fresh(
+                _spot_chain_kv_key(symbol, tf, lane, indexed_geometry), {}) or {})
+            if exact:
+                return exact
         return dict(get_json_fresh(_spot_chain_kv_key(symbol, tf, lane), {}) or {})
     except Exception:
         return {}
@@ -2635,7 +2717,8 @@ def _spot_day_high_water(meta: dict, day: str) -> int:
 def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
                            geometry_id: str, stage: str, *,
                            public_code: str = "", now: float = None,
-                           event_at=None) -> dict:
+                           event_at=None,
+                           independent_geometry: bool = False) -> dict:
     """Atomically reserve the strongest observed Spot stage.
 
     A stronger warning supersedes weaker unsent reservations; weaker stages can
@@ -2659,8 +2742,23 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
     event_rank = int(_SPOT_PUBLIC_STAGE_ORDER.get(stage, -1))
     token = _uuid.uuid4().hex
     geometry = str(geometry_id or "").strip().lower()
+    if independent_geometry and not geometry:
+        return {"acquired": False, "committed": False,
+                "reason": "MISSING_GEOMETRY", "stage": stage,
+                "chart_required": False, "reuse_photo_mid": 0,
+                "reuse_text_mid": 0}
     proposed = _ascii_public_code(public_code or _next_spot_public_code())
-    key = _spot_chain_kv_key(symbol, tf, lane)
+    key = _spot_chain_kv_key(
+        symbol, tf, lane, geometry if independent_geometry else "")
+    seed = {}
+    if independent_geometry and geometry:
+        try:
+            from database.bot_kv import get_json
+            legacy = dict(get_json(_spot_chain_kv_key(symbol, tf, lane), {}) or {})
+            if str(legacy.get("geometry_id") or "").lower() == geometry:
+                seed = legacy
+        except Exception:
+            seed = {}
 
     def _claim(raw):
         before = dict(raw or {})
@@ -2720,7 +2818,8 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
             return meta
         visual = (_spot_chain_visual(meta)
                   if stage in _SPOT_CHART_REUSE_STAGES else {})
-        chart_required = not bool(int(visual.get("photo") or 0))
+        chart_required = (False if stage in _SPOT_TEXT_ONLY_STAGES
+                          else not bool(int(visual.get("photo") or 0)))
         if chart_required and int(meta.get("charts") or 0) >= spot_chain_chart_cap():
             meta["claim_conflict"] = "CHART_CAP_REACHED"
             return meta
@@ -2746,8 +2845,10 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
         meta.pop("claim_conflict", None)
         return meta
 
-    stored = mutate_json(key, _claim, {}) or {}
+    stored = mutate_json(key, _claim, seed) or {}
     code = _ascii_public_code(stored.get("code") or "")
+    # The compatibility latest-index is advanced only by a durable Telegram
+    # commit, never by a pending/blocked claim (one fewer KV write per attempt).
     committed_mid = spot_chain_stage_mid(stored, stage)
     pending = (stored.get("pending") or {}).get(stage) or {}
     acquired = bool(str(pending.get("token") or "") == token and not committed_mid)
@@ -2775,6 +2876,21 @@ def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
     }
 
 
+def _spot_chain_storage_key(symbol: str, tf: str, lane: str,
+                            geometry_id: str) -> str:
+    """Choose an existing geometry key, else the rolling-deploy legacy key."""
+    geometry = str(geometry_id or "").strip().lower()
+    if geometry:
+        exact = _spot_chain_kv_key(symbol, tf, lane, geometry)
+        try:
+            from database.bot_kv import get_json_fresh
+            if dict(get_json_fresh(exact, {}) or {}):
+                return exact
+        except Exception:
+            pass
+    return _spot_chain_kv_key(symbol, tf, lane)
+
+
 def spot_chain_claim_is_active(symbol: str, tf: str, lane: str,
                                geometry_id: str, stage: str,
                                token: str) -> bool:
@@ -2783,7 +2899,7 @@ def spot_chain_claim_is_active(symbol: str, tf: str, lane: str,
         stage = str(stage or "").lower()
         if stage not in SPOT_JOURNEY_SLOTS or not str(token or ""):
             return False
-        meta = spot_chain_snapshot(symbol, tf, lane)
+        meta = spot_chain_snapshot(symbol, tf, lane, geometry_id)
         stored_geometry = str(meta.get("geometry_id") or "").lower()
         geometry = str(geometry_id or "").lower()
         if geometry and stored_geometry and geometry != stored_geometry:
@@ -2822,7 +2938,7 @@ def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
         return {}
     geometry = str(geometry_id or "").strip().lower()
     code = _ascii_public_code(public_code)
-    key = _spot_chain_kv_key(symbol, tf, lane)
+    key = _spot_chain_storage_key(symbol, tf, lane, geometry)
 
     def _commit(raw):
         committed_photo_mid = int(photo_mid)
@@ -2923,6 +3039,9 @@ def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
         return meta
 
     stored = mutate_json(key, _commit, {}) or {}
+    if (geometry and stored
+            and spot_chain_stage_mid(stored, stage) == int(text_mid)):
+        _spot_chain_set_index(symbol, tf, lane, geometry, key, code)
     return dict(stored) if spot_chain_stage_mid(stored, stage) == int(text_mid) else {}
 
 
@@ -2930,8 +3049,8 @@ def spot_chain_abort_stage(symbol: str, tf: str, lane: str,
                            geometry_id: str, stage: str, token: str) -> bool:
     """Release a reservation only when no Telegram request was attempted."""
     from database.bot_kv import mutate_json
-    key = _spot_chain_kv_key(symbol, tf, lane)
     geometry = str(geometry_id or "").strip().lower()
+    key = _spot_chain_storage_key(symbol, tf, lane, geometry)
 
     def _abort(raw):
         meta = dict(raw or {})
@@ -3080,9 +3199,10 @@ def spot_chain_chart_commit(chain_meta: dict) -> dict:
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SPOT HIT LANE. Confirmation opens a Spot position; TP1…TP3 then claim the
-# required h1→h2→h3 chart nodes of the same immutable public id. Nothing here
-# changes detection: it records the confirmed ladder and evaluates live prices;
-# the sender enforces the explicit initial→h1→h2→h3 reply branch.
+# required h1→h2→h3 text-only nodes of the same immutable public id. Nothing
+# here changes detection: it records the confirmed ladder and evaluates live
+# prices; the sender enforces the explicit sequential reply branch without
+# allocating target charts.
 # ═══════════════════════════════════════════════════════════════════════════
 SPOT_POSITIONS_KEY = "spot_positions"
 
