@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "cb8c8fcc5edd353ed4f429ac7e477502836cec1b",
-  "nonce": 22,
-  "note": "Owner-approved runtime-cost/no-loss release: retire Stage B, make COST_SAVER WATCH text-only, enforce PIN/Spot geometry ownership, gate Discovery/Spot work before heavy bundle construction while forcing open chains to scan, clamp RAM guards to the live cgroup, and verify production health plus before/after telemetry after exact-SHA CI proof."
+  "base_sha": "34eff838b9bba2ae31903bd452976bea6b4888f8",
+  "nonce": 25,
+  "note": "Owner-approved exact-100 Bybit Spot and runtime-cost/no-signal-loss release on migrated Setup 4 production: preserve the current migration/domain safeguards, isolate Spot market tapes and geometry lifecycles, process all due urgent watches oldest-first without unchanged-bar fetches, reuse immutable charts for text-only targets, publish runtime cost attribution, and verify the exact CI-proven SHA plus production health."
 }

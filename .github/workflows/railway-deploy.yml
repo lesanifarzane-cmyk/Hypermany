@@ -197,38 +197,42 @@ jobs:
                   raise SystemExit(f"{label} is not a plain DNS hostname")
               return domain
 
-          expected_domain = checked_domain(expected_domain, "configured production domain")
+          expected_domain = checked_domain(
+              expected_domain, "configured production domain")
           service_domain_names = [
               checked_domain(node.get("domain"), "attached Railway domain")
               for node in list(domains.get("serviceDomains") or [])
+              if str(node.get("domain") or "").strip()
           ]
           custom_domain_names = [
               checked_domain(node.get("domain"), "attached custom domain")
               for node in list(domains.get("customDomains") or [])
+              if str(node.get("domain") or "").strip()
           ]
           if any(not name.endswith(".up.railway.app")
                  for name in service_domain_names):
               raise SystemExit("attached Railway domain has an unexpected suffix")
-          attached_domains = service_domain_names + custom_domain_names
-          if expected_domain and attached_domains.count(expected_domain) != 1:
-              raise SystemExit(
-                  "the exact Setup 4 production domain is not attached exactly once")
           if len(service_domain_names) > 1:
               raise SystemExit("destination has more than one generated Railway domain")
+          attached_domains = service_domain_names + custom_domain_names
+          if len(set(attached_domains)) != len(attached_domains):
+              raise SystemExit("a production domain is attached more than once")
 
-          resolved_domain = (expected_domain
-                             or (service_domain_names[0]
-                                 if len(service_domain_names) == 1 else ""))
-          if resolved_domain:
-              pass
+          domain_created = False
+          if expected_domain and attached_domains.count(expected_domain) == 1:
+              resolved_domain = expected_domain
+          elif not expected_domain and len(attached_domains) == 1:
+              resolved_domain = attached_domains[0]
+          elif attached_domains:
+              raise SystemExit(
+                  "the exact Setup 4 production domain is not attached")
           elif mode != "DEPLOY":
               raise SystemExit(
                   "the exact Setup 4 production domain is not attached")
           else:
               # A disconnected local-source service may not have received its
-              # generated Railway hostname yet. Create exactly one domain only
-              # in explicit DEPLOY mode. A retry adopts the existing singleton
-              # above instead of attempting a duplicate mutation.
+              # generated hostname yet. Create exactly one only in explicit
+              # DEPLOY mode; a retry adopts the existing singleton above.
               created = gql(
                   "mutation($input:ServiceDomainCreateInput!){serviceDomainCreate("
                   "input:$input){id domain}}",
@@ -239,28 +243,35 @@ jobs:
                   created.get("domain"), "created Railway domain")
               if not resolved_domain or not resolved_domain.endswith(
                       ".up.railway.app"):
-                  raise SystemExit("Railway generated-domain creation returned no domain")
+                  raise SystemExit(
+                      "Railway generated-domain creation returned no domain")
               # Domain attachment can be briefly eventually consistent. Poll
-              # only the already identity-bound service and reject duplicates.
+              # only the identity-bound service and reject duplicates/extras.
+              attached = []
               for _attempt in range(12):
                   instance = gql(instance_query, target).get("serviceInstance") or {}
                   refreshed = instance.get("domains") or {}
                   attached = [
-                      checked_domain(node.get("domain"), "refreshed Railway domain")
+                      checked_domain(node.get("domain"),
+                                     "refreshed Railway domain")
                       for node in list(refreshed.get("serviceDomains") or [])
+                      if str(node.get("domain") or "").strip()
                   ]
-                  if attached == [resolved_domain]:
+                  refreshed_custom = [
+                      checked_domain(node.get("domain"),
+                                     "refreshed custom domain")
+                      for node in list(refreshed.get("customDomains") or [])
+                      if str(node.get("domain") or "").strip()
+                  ]
+                  if attached == [resolved_domain] and not refreshed_custom:
                       break
-                  if len(attached) > 1:
+                  if len(attached) > 1 or refreshed_custom:
                       break
                   time.sleep(2)
-              if attached != [resolved_domain]:
+              if attached != [resolved_domain] or refreshed_custom:
                   raise SystemExit(
                       "generated Railway domain was not attached exactly once")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write(f"PRODUCTION_DOMAIN={resolved_domain}\n")
-              handle.write(
-                  f"PRODUCTION_HEALTH_URL=https://{resolved_domain}/healthz\n")
+              domain_created = True
 
           trigger_data = gql(
               "query($p:String!,$e:String!,$s:String!){deploymentTriggers("
@@ -292,14 +303,21 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"old_deployment_id={old_id}\n")
               handle.write(f"initial_status={latest.get('status') or 'NONE'}\n")
+              handle.write(f"production_domain={resolved_domain}\n")
+              handle.write(f"domain_created={str(domain_created).lower()}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"PRODUCTION_DOMAIN={resolved_domain}\n")
+              handle.write(
+                  f"PRODUCTION_HEALTH_URL=https://{resolved_domain}/healthz\n")
           print(json.dumps({
               "target": "Setup 4/production",
-              "mode": os.environ.get("CONFIRM") or "inspect",
+              "mode": mode,
               "github_provider_authorizations": 0,
               "repository_source": None,
               "deployment_triggers": 0,
               "user_variables": len(values),
               "domain": resolved_domain,
+              "domain_created": domain_created,
               "latest_status": latest.get("status") or "NONE",
           }, sort_keys=True))
           PY

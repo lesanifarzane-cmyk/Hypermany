@@ -6,12 +6,14 @@
 - Railway project/service: `Setup 4`
 - environment: `production`
 - branch: `release`
-- domain: `setup-4-production.up.railway.app`
+- domain: مقدار repository variable به نام `RAILWAY_PRODUCTION_DOMAIN`
 - روش deploy: source upload محلی با Railway CLI؛ بدون GitHub provider/repository source/trigger
 
-حساب و project مبدأ `mon.setup` حذف شده‌اند. اسکریپت‌های
-`setup4_migration_backup.py` و `setup4_retire_source_account.py` فقط قراردادهای
-هویت‌بستهٔ تاریخیِ مبدأ هستند و نباید برای مقصد استفاده شوند.
+project مبدأ فعلی حذف نشده و تا پایان دورهٔ rollback محفوظ می‌ماند. domain قدیمی
+`setup-4-production.up.railway.app` دیگر endpoint فعال production نیست.
+اسکریپت‌های `setup4_migration_backup.py` و `setup4_retire_source_account.py` فقط
+قراردادهای هویت‌بستهٔ project تاریخی `mon.setup` هستند و هرگز نباید برای project
+مبدأ فعلی یا مقصد اجرا شوند.
 
 ## متغیرها
 
@@ -33,6 +35,7 @@ GitHub Actions variables فعال:
 - `RAILWAY_ENVIRONMENT_ID`
 - `RAILWAY_SERVICE_ID`
 - `RAILWAY_PROJECT_NAME=Setup 4`
+- `RAILWAY_PRODUCTION_DOMAIN`
 
 مقدار tokenها هرگز نباید در repository، artifact بدون رمز، log یا پاسخ منتشر شود.
 

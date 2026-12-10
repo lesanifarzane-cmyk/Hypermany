@@ -1,0 +1,14 @@
+Release-branch integration static checks
+Declared release date: 2026-10-19 (Asia/Tehran)
+Parents under merge: cab2de900de6b287c4e2707c2aa88e21b03b52d9 + 34eff838b9bba2ae31903bd452976bea6b4888f8
+
+$ python -m compileall -q main.py analysis bot data database runtime_cost_guard.py tools ops
+PASS
+
+$ parse deploy request JSON and Railway inline Python
+PASS
+
+$ git diff --check && git diff --cached --check
+PASS
+
+EXIT_CODE=0

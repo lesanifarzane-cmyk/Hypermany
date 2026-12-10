@@ -64,6 +64,20 @@ Raw log: `static-checks.txt`
 
 The production suite is the repository’s `tests/` tree. Running bare `pytest` from the repository root also collects duplicated historical audit fixtures under `VIVA_GPT_MISSIONS/`; those archived fixtures depend on standalone files such as `engine_v1_1` and an absolute `/home/user/VIVA_11_Patterns_Mathematical_Design_v1_1.py`, so that indiscriminate archive collection is not a valid release gate. It does not affect the `tests/` result above.
 
+## Release-branch integration
+
+The recovered content commit `cab2de900de6b287c4e2707c2aa88e21b03b52d9` was merged with the then-current remote production release `34eff838b9bba2ae31903bd452976bea6b4888f8` rather than force-pushing over it. This preserves the migrated Railway service/domain safeguards and adds a deploy request bound to that exact previous release SHA.
+
+Final integrated verification:
+
+```text
+Focused critical contracts: 146 passed in 3.31s
+Production suite: 2252 passed, 6 skipped, 21 warnings in 139.64s
+Static/compile/workflow checks: PASS
+```
+
+Raw logs: `integration-focused-pytest.txt`, `integration-full-pytest.txt`, and `integration-static-checks.txt`.
+
 ## Historical recovery basis
 
 The recovered base contains these two commits:
