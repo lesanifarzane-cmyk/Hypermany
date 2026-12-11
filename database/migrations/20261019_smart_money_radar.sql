@@ -148,4 +148,18 @@ CREATE TABLE IF NOT EXISTS public.smart_money_leases (
     updated_at_ms BIGINT NOT NULL
 );
 
+-- Supabase grants its API roles privileges on new public tables by default.
+-- This ledger is server-owned and intentionally has no PostgREST policies, so
+-- RLS denies anon/authenticated access while the database owner and roles with
+-- RLS bypass retain the existing direct server path.
+ALTER TABLE public.smart_money_wallets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_positions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_fills ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_reports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_discovery_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_discovery_candidates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.smart_money_leases ENABLE ROW LEVEL SECURITY;
+
 COMMIT;

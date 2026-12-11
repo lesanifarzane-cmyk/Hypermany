@@ -6,8 +6,8 @@ from decimal import Decimal
 import pytest
 
 from smart_money.analytics import (
-    apply_fill_to_analytics, metrics_from_state, new_analytics_state,
-    rank_wallet_metrics,
+    altcoin_asset_key, apply_fill_to_analytics, metrics_from_state,
+    new_analytics_state, rank_wallet_metrics,
 )
 from smart_money.classifier import classify_fill
 from smart_money.config import SmartMoneyConfig
@@ -168,6 +168,16 @@ def test_analytics_counts_partial_realized_cashflow_and_ranks_only_complete_samp
     low_sample = replace(metrics, wallet=WALLET_2,
                          low_confidence_reason="INSUFFICIENT_CLOSED_TRADES")
     assert rank_wallet_metrics([low_sample]) == []
+
+
+def test_builder_markets_cannot_masquerade_as_altcoins():
+    assert altcoin_asset_key("SOL") == "SOL"
+    assert altcoin_asset_key("PURR/USDC") == "PURR"
+    assert altcoin_asset_key("BTC") == ""
+    assert altcoin_asset_key("xyz:GOLD") == ""
+    assert altcoin_asset_key("xyz:SP500") == ""
+    assert altcoin_asset_key("io:ANTH") == ""
+    assert altcoin_asset_key("@107") == ""
 
 
 def test_store_is_durable_deduplicates_and_preserves_reply_chain(tmp_path):
@@ -336,6 +346,63 @@ def test_funding_tail_identity_prevents_restart_double_count(tmp_path):
     assert Decimal(bucket["realized_net"]) == Decimal("2.5")
 
 
+def test_runtime_rebuilds_legacy_analytics_without_replaying_lifecycle(tmp_path):
+    import time
+
+    class RebuildClient:
+        def __init__(self):
+            self.fill_start_ms = 0
+            self.funding_start_ms = 0
+
+        def historical_fills(self, wallet, *, start_time_ms, **kwargs):
+            self.fill_start_ms = start_time_ms
+            return [{
+                "coin": "SOL", "side": "B", "px": "100", "sz": "1",
+                "startPosition": "0", "time": int(time.time() * 1000) - 1_000,
+                "tid": 9001, "closedPnl": "0", "fee": "0.1",
+            }], True
+
+        def normalize_fill_payload(self, payload):
+            return dict(payload), "PERP"
+
+        def historical_funding(self, wallet, *, start_time_ms, **kwargs):
+            self.funding_start_ms = start_time_ms
+            return [], True
+
+        def clearinghouse_state(self, *args, **kwargs):
+            return {"assetPositions": []}
+
+        def spot_clearinghouse_state(self, *args, **kwargs):
+            return {"balances": []}
+
+        def positions_from_state(self, *args, **kwargs):
+            return []
+
+        def positions_from_spot_state(self, *args, **kwargs):
+            return []
+
+    store = SqlRadarStore(tmp_path / "legacy-rebuild.db", use_postgres=False)
+    store.init_schema()
+    legacy = new_analytics_state()
+    legacy["version"] = 2
+    store.upsert_wallet(WALLET, analytics_state=legacy)
+    store.mark_baseline(WALLET)
+    client = RebuildClient()
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=True, wallets=(WALLET,)),
+        store=store, client=client)
+    before_ms = int(time.time() * 1000)
+    runtime._bootstrap_registry([WALLET])
+    after_ms = int(time.time() * 1000)
+    row = store.get_wallet(WALLET)
+    assert row["analytics_state"]["version"] == 3
+    floor_before = before_ms - 95 * 86_400_000
+    floor_after = after_ms - 95 * 86_400_000
+    assert floor_before <= client.fill_start_ms <= floor_after
+    assert floor_before <= client.funding_start_ms <= floor_after
+    assert store.recent_events(since_ms=0) == []
+
+
 def test_runtime_bootstraps_in_isolation_with_public_fake_client(tmp_path):
     import time
 
@@ -413,3 +480,19 @@ def test_schema_uses_bigint_for_epoch_milliseconds_and_telegram_ids():
     for column in ("event_time_ms", "updated_at_ms", "telegram_message_id"):
         assert f"{column} BIGINT" in runtime_schema
         assert f"{column} BIGINT" in migration
+
+
+def test_all_server_owned_radar_tables_are_closed_to_postgrest_roles():
+    from pathlib import Path
+
+    from smart_money.store import _RADAR_TABLES
+
+    runtime_schema = Path("smart_money/store.py").read_text(encoding="utf-8")
+    migration = Path(
+        "database/migrations/20261019_smart_money_radar.sql").read_text(
+            encoding="utf-8")
+    assert "ENABLE ROW LEVEL SECURITY" in runtime_schema
+    assert "CREATE POLICY" not in migration.upper()
+    for table in _RADAR_TABLES:
+        assert (f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;"
+                in migration)

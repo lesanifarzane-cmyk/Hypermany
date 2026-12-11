@@ -22,6 +22,19 @@ from smart_money.models import (
 )
 
 
+_RADAR_TABLES = (
+    "smart_money_wallets",
+    "smart_money_positions",
+    "smart_money_fills",
+    "smart_money_events",
+    "smart_money_assets",
+    "smart_money_reports",
+    "smart_money_discovery_runs",
+    "smart_money_discovery_candidates",
+    "smart_money_leases",
+)
+
+
 class SqlRadarStore:
     def __init__(self, db_path: str | Path | None = None, *, use_postgres: bool | None = None):
         self.db_path = str(db_path or os.getenv(
@@ -49,6 +62,9 @@ class SqlRadarStore:
             broken = False
             try:
                 cursor = raw.cursor(cursor_factory=RealDictCursor)
+                # Every Radar query is intentionally confined to its reviewed
+                # public.smart_money_* namespace for this transaction.
+                cursor.execute("SET LOCAL search_path TO public")
                 yield _PgSession(cursor)
                 raw.commit()
             except Exception:
@@ -225,6 +241,12 @@ class SqlRadarStore:
                         db.execute(
                             f"""ALTER TABLE {table} ADD COLUMN IF NOT EXISTS
                                 analytics_state_json TEXT NOT NULL DEFAULT '{{}}'""")
+                    # Supabase grants API roles privileges on new public tables
+                    # by default. No PostgREST-facing policy is intended for
+                    # this server-owned ledger, so RLS must deny those roles.
+                    for table in _RADAR_TABLES:
+                        db.execute(
+                            f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
                 else:
                     for table in (
                             "smart_money_wallets",

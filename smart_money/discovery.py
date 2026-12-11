@@ -20,8 +20,9 @@ from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping
 
 from smart_money.analytics import (
-    apply_fill_to_analytics, apply_funding_to_analytics,
-    mark_analytics_incomplete, metrics_from_state, new_analytics_state,
+    ANALYTICS_STATE_VERSION, altcoin_asset_key, apply_fill_to_analytics,
+    apply_funding_to_analytics, mark_analytics_incomplete, metrics_from_state,
+    new_analytics_state,
     rank_wallet_metrics, trim_analytics_state,
 )
 from smart_money.hyperliquid import (
@@ -34,7 +35,7 @@ LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
 VAULTS_URL = "https://stats-data.hyperliquid.xyz/Mainnet/vaults"
 _MAX_SOURCE_BYTES = 64 * 1024 * 1024
 _RECENT_FILL_CAP = 2_000
-_SCREEN_SCHEMA = 2
+_SCREEN_SCHEMA = 3
 
 
 @dataclass(frozen=True)
@@ -273,12 +274,10 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
     for row in order_fill_rows(fills):
         try:
             asset = str(row.get("coin") or "").upper()
-            clean = asset.split(":")[-1].split("/")[0]
-            is_alt = clean not in {"BTC", "ETH", "UBTC", "UETH"} \
-                and not clean.startswith("@0")
-            if is_alt:
+            altcoin_key = altcoin_asset_key(asset)
+            if altcoin_key:
                 alt_fills += 1
-                alt_assets.add(asset)
+                alt_assets.add(altcoin_key)
             start = Decimal(str(row.get("startPosition")))
             size = abs(Decimal(str(row.get("sz"))))
             side = str(row.get("side") or "").upper()
@@ -359,10 +358,13 @@ def verify_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
                      prior_state: Mapping[str, Any] | None = None) -> VerifiedWallet:
     """Verify from official endpoints, incrementally after a complete prior run."""
     start_ms = int(now_ms) - 95 * 86_400_000
-    state = dict(prior_state or new_analytics_state())
+    prior_compatible = bool(
+        prior_state and int(prior_state.get("version") or 0)
+        == ANALYTICS_STATE_VERSION)
+    state = dict(prior_state) if prior_compatible else new_analytics_state()
     prior_fill_through = int(state.get("fills_verified_through_ms") or 0)
     incremental = bool(
-        prior_state and start_ms <= prior_fill_through <= int(now_ms)
+        prior_compatible and start_ms <= prior_fill_through <= int(now_ms)
         and bool(state.get("data_complete", True))
         and not bool(state.get("permanent_incomplete", False)))
     fill_start_ms = max(start_ms, prior_fill_through) if incremental else start_ms
@@ -663,7 +665,8 @@ def run_discovery(*, client: HyperliquidPublicClient,
             reusable_incomplete = bool(
                 prior_metrics is not None
                 and not prior_metrics.data_complete
-                and prior_state
+                and int(prior_state.get("version") or 0)
+                    == ANALYTICS_STATE_VERSION
                 and verified_at > 0
                 and 0 <= now - verified_at < retry_ms)
             if reusable_incomplete:
@@ -681,6 +684,8 @@ def run_discovery(*, client: HyperliquidPublicClient,
                 continue
             can_increment = bool(
                 prior_metrics is not None and prior_metrics.data_complete
+                and int(prior_state.get("version") or 0)
+                    == ANALYTICS_STATE_VERSION
                 and prior_state.get("fills_verified_through_ms"))
             verified = verify_candidate(
                 hint, client, now_ms=now, max_pages=max_pages,

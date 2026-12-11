@@ -11,7 +11,7 @@ from smart_money.models import FillRecord, PositionState, WalletMetrics, ZERO, d
 
 
 MAJOR_ASSETS = frozenset({"BTC", "ETH", "UBTC", "UETH"})
-_STATE_VERSION = 2
+ANALYTICS_STATE_VERSION = 3
 
 # A bounded API window may begin while a position is already open.  That makes
 # cycle duration unknown, but does not make Hyperliquid's official closedPnl,
@@ -33,14 +33,22 @@ def _day(time_ms: int) -> str:
     return datetime.fromtimestamp(time_ms / 1000.0, timezone.utc).date().isoformat()
 
 
-def _is_alt(asset: str) -> bool:
-    clean = str(asset or "").upper().split(":")[-1].split("/")[0]
-    return clean not in MAJOR_ASSETS and not clean.startswith("@0")
+def altcoin_asset_key(asset: str) -> str:
+    """Return a crypto-only base-asset key, or empty when unprovable."""
+    raw = str(asset or "").strip().upper()
+    # Colon-prefixed HIP-3/builder markets include equities, indices,
+    # commodities and other synthetic exposures. The public fill payload has no
+    # authoritative asset-class flag, so they cannot prove altcoin activity.
+    # Opaque spot @indices must likewise be resolved before classification.
+    if not raw or ":" in raw or raw.startswith("@"):
+        return ""
+    clean = raw.split("/", 1)[0]
+    return "" if clean in MAJOR_ASSETS else clean
 
 
 def new_analytics_state() -> dict[str, Any]:
     return {
-        "version": _STATE_VERSION,
+        "version": ANALYTICS_STATE_VERSION,
         "buckets": {},
         "cycles": {},
         "last_fill_time_ms": 0,
@@ -173,12 +181,12 @@ def apply_fill_to_analytics(state: Mapping[str, Any] | None,
         _money_add(day_row, "gross_profit", fill_cashflow)
     elif fill_cashflow < 0:
         _money_add(day_row, "gross_loss", abs(fill_cashflow))
-    if _is_alt(fill.asset):
+    altcoin_key = altcoin_asset_key(fill.asset)
+    if altcoin_key:
         day_row["alt_fill_count"] = int(day_row.get("alt_fill_count") or 0) + 1
         assets = list(day_row.get("alt_assets") or [])
-        clean = str(fill.asset).upper()
-        if clean not in assets:
-            assets.append(clean)
+        if altcoin_key not in assets:
+            assets.append(altcoin_key)
         day_row["alt_assets"] = assets[:64]
 
     cycle = out["cycles"].get(fill.asset)

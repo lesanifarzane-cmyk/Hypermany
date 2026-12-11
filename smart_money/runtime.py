@@ -19,7 +19,7 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from smart_money.analytics import (
-    apply_fill_to_analytics, apply_funding_to_analytics,
+    ANALYTICS_STATE_VERSION, apply_fill_to_analytics, apply_funding_to_analytics,
     clear_analytics_reason, mark_analytics_incomplete,
     metrics_from_state, new_analytics_state,
     rank_wallet_metrics, trim_analytics_state,
@@ -182,7 +182,9 @@ class SmartMoneyRuntime:
             # one-time history bootstrap.
             bootstrap_targets = [
                 str(row.get("wallet") or "") for row in registry_rows
-                if not dict(row.get("analytics_state") or {})]
+                if (not dict(row.get("analytics_state") or {})
+                    or int(dict(row.get("analytics_state") or {}).get(
+                        "version") or 0) != ANALYTICS_STATE_VERSION)]
             if bootstrap_targets:
                 self.status.phase = "BOOTSTRAPPING"
                 self._bootstrap_registry(bootstrap_targets)
@@ -272,7 +274,12 @@ class SmartMoneyRuntime:
             if self.stop_event.is_set():
                 return
             row = self.store.get_wallet(wallet) or {}
-            state = dict(row.get("analytics_state") or new_analytics_state())
+            stored_state = dict(row.get("analytics_state") or {})
+            analytics_rebuild = bool(
+                int(stored_state.get("version") or 0)
+                != ANALYTICS_STATE_VERSION)
+            state = (new_analytics_state() if analytics_rebuild
+                     else dict(stored_state or new_analytics_state()))
             self._analytics[wallet] = state
             baseline_exists = bool(row.get("baseline_complete"))
             start_ms = max(history_start,
@@ -282,12 +289,14 @@ class SmartMoneyRuntime:
                     wallet, start_time_ms=start_ms, end_time_ms=now,
                     max_pages=self.config.rest_max_pages)
                 rows = order_fill_rows(rows)
-                if baseline_exists:
+                if baseline_exists and not analytics_rebuild:
                     for payload in rows:
                         self._process_payload(wallet, payload,
                                               EventOrigin.RECOVERY)
                     state = self._analytics.get(wallet, state)
                 else:
+                    # Initial history, or a versioned analytics rebuild, is
+                    # aggregate evidence only. Never replay it as lifecycle.
                     asset_ranges: dict[str, list[int]] = {}
                     for payload in rows:
                         try:
@@ -327,7 +336,8 @@ class SmartMoneyRuntime:
                 if not complete:
                     state = mark_analytics_incomplete(
                         state, "REST_HISTORY_PAGE_CAP_REACHED")
-                state = self._bootstrap_funding(wallet, state, now)
+                state = self._bootstrap_funding(
+                    wallet, state, now, force_full=analytics_rebuild)
                 state = trim_analytics_state(state, now_ms=now)
                 self._analytics[wallet] = state
                 positions = self.store.list_positions(wallet, open_only=True)
@@ -359,10 +369,12 @@ class SmartMoneyRuntime:
         self._recompute_rankings(now)
 
     def _bootstrap_funding(self, wallet: str, state: dict[str, Any],
-                           now_ms: int) -> dict[str, Any]:
+                           now_ms: int, *, force_full: bool = False
+                           ) -> dict[str, Any]:
         row = self.store.get_wallet(wallet) or {}
-        latest = max(int(row.get("last_funding_time_ms") or 0),
-                     int(state.get("funding_last_time_ms") or 0))
+        latest = (0 if force_full else max(
+            int(row.get("last_funding_time_ms") or 0),
+            int(state.get("funding_last_time_ms") or 0)))
         start = latest if latest > 0 else now_ms - 95 * 86_400_000
         try:
             history_method = getattr(self.client, "historical_funding", None)
@@ -405,7 +417,7 @@ class SmartMoneyRuntime:
         if not complete:
             state = mark_analytics_incomplete(
                 state, "FUNDING_HISTORY_PAGE_CAP_REACHED")
-        if latest > 0:
+        if latest > 0 and not force_full:
             self.store.update_funding_cursor(wallet, latest)
         return state
 

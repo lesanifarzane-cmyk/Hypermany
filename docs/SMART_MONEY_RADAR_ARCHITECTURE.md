@@ -76,6 +76,8 @@ The local default budget is 600 request-weight/minute, below the documented aggr
 
 Hyperliquid's documented official API has no public wallet discovery/leaderboard endpoint. The exact fixed files `https://stats-data.hyperliquid.xyz/Mainnet/leaderboard` and `/Mainnet/vaults` are therefore used only as untrusted candidate indexes. Their PnL, ROI, volume, rank, positions, and lifecycle data never become Radar facts. Vault addresses and advertised vault leaders are removed. The one-call screen then filters obviously unsuitable wallets without selecting or ranking them; every selected wallet still receives full documented-API recomputation of all final metrics and completeness evidence. Source hashes, screen outcomes, every verification outcome, and the selected registry are persisted. A failed or empty run is audited but cannot erase a healthy registry. Optional `SMART_MONEY_WALLETS` entries are pinned public addresses, not a substitute for verification of discovered rankings.
 
+Altcoin-focus evidence is deliberately crypto-only. Native non-BTC/ETH perps and officially resolved spot pairs may count. Colon-prefixed HIP-3/builder markets can represent equities, indices, commodities, or other synthetic exposures, and the fill payload has no authoritative asset-class flag; they therefore do **not** count as altcoins. Opaque `@index` spot assets also do not count until `spotMeta` resolves them. This fail-closed rule prevents GOLD, SP500, GOOGL, oil, and similar markets from manufacturing an altcoin-qualified wallet. Persisted analytics carry a semantic version; a classification-version change invalidates incremental/cooldown reuse and forces a clean bounded full rebuild rather than mixing old and new market classes.
+
 ## 4. Transition and identity contract
 
 A fill is classifiable only if its official `startPosition` equals the durable signed size for that wallet/asset. Otherwise it is recorded fail-closed and reconciliation is requested.
@@ -114,7 +116,7 @@ All tables have the `smart_money_` prefix and reuse the existing PostgreSQL conn
 - `smart_money_discovery_candidates`: per-run official metrics/completeness evidence and selection decision;
 - `smart_money_leases`: singleton ownership across replicas.
 
-The reviewed SQL is in `database/migrations/20261019_smart_money_radar.sql`. Runtime DDL is idempotent, but must not be activated in production before approval.
+The reviewed SQL is in `database/migrations/20261019_smart_money_radar.sql`. Runtime DDL is idempotent, but must not be activated in production before approval. Every PostgreSQL Radar table has row-level security enabled with no PostgREST-facing policy; the ledger remains server-only even though Supabase grants API roles default privileges on newly created `public` tables.
 
 Event persistence, fill dedup, next position state, analytics state, and outbox status commit before Telegram is called. The active in-memory and delivery queues are bounded. Overflow remains an immutable ledger event and is promoted as capacity returns. Delivered terminal records have retention controls.
 

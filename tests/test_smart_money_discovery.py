@@ -139,6 +139,24 @@ def test_complete_prior_verification_refreshes_incrementally_without_double_coun
         now + 86_400_000
 
 
+def test_legacy_analytics_semantics_force_clean_full_rebuild():
+    now = 2_000_000_000_000
+    client = OfficialClient(_exit_rows(now))
+    first = _verify(client, now)
+    legacy = dict(first.analytics_state)
+    legacy["version"] = 2
+    rebuilt = verify_candidate(
+        CandidateHint(WALLET_C, 1.0), client,
+        now_ms=now + 86_400_000, max_pages=5,
+        minimum_closed_trades=20, minimum_altcoin_ratio=0.50,
+        minimum_unique_altcoins=1, prior_state=legacy)
+    assert rebuilt.evidence["verification_mode"] == "FULL"
+    assert rebuilt.evidence["fills_request_start_ms"] == \
+        now + 86_400_000 - 95 * 86_400_000
+    assert rebuilt.analytics_state["version"] == 3
+    assert rebuilt.metrics.valid_closed_trades_90d == 20
+
+
 def test_page_cap_remains_blocking_and_cannot_be_selected():
     now = 2_000_000_000_000
     verified = _verify(OfficialClient(_exit_rows(now), complete=False), now)
@@ -241,6 +259,16 @@ def test_candidate_screen_rejects_internal_position_chain_mismatch():
         minimum_altcoin_ratio=.55, minimum_unique_altcoins=1)
     assert rejected["passed"] is False
     assert "SCREEN_POSITION_CHAIN_MISMATCH" in rejected["evidence"]["reasons"]
+
+    for asset in ("xyz:GOLD", "@107"):
+        synthetic = [{**row, "coin": asset} for row in coherent]
+        non_crypto = discovery._screen_candidate(
+            hint, Client(synthetic), now_ms=now, minimum_closed_trades=2,
+            minimum_altcoin_ratio=.55, minimum_unique_altcoins=1)
+        assert non_crypto["passed"] is False
+        assert "SCREEN_LOW_ALTCOIN_ACTIVITY" in \
+            non_crypto["evidence"]["reasons"]
+        assert non_crypto["evidence"]["unique_altcoins"] == 0
 
 
 def test_capped_recent_screen_is_uncertain_not_a_false_negative():
