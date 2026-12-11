@@ -48,12 +48,14 @@ PROVIDERS: Dict[str, tuple] = {
     "TLBREAK": ("analysis.tlbreak", "tlbreak_prebreak"),
 }
 
-# ── 2026-11-27 setup-specific trigger surgery.  Pre-break must watch the
-# exact same frames as NEW detection; otherwise a retired lane could still mint
-# a WATCH and recreate its candidate load through the side door.  Environment
-# selectors may NARROW a setup's legal frames, never re-enable a retired frame.
+# ── 2026-11-27 setup-specific trigger surgery.  Pre-break watches the exact
+# same frames as NEW detection.  This intentionally includes TECHCLASSIC 15m's
+# private lane: creating the chain before the break is what lets its valid 5m
+# confirmation arrive before the first 15m close.  Publication still stays
+# fail-closed until that private chain grades GOLDEN.  Environment selectors may
+# NARROW these frames, never re-enable a retired detector lane.
 # No fetch is added here—the discovery bundle still feeds every retained frame.
-from analysis.setup_timeframes import setup_trigger_tfs as _legal_setup_tfs
+from analysis.setup_timeframes import setup_detection_tfs as _legal_setup_tfs
 
 
 def _requested_tfs(raw: str) -> tuple:

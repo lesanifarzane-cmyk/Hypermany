@@ -35,10 +35,11 @@ _ACTIVE_CACHE_NAMESPACE = None
 _ACTIVE_CACHE_LOADED_AT = 0.0
 _ACTIVE_CACHE_ROWS = None  # {signal_id: (created_at, payload_json)} once loaded
 
-# QUALITY_HOLD is an internally monitored, never-yet-public position found
-# below score 10 during the 22:00–12:00 Tehran window.  It deliberately does
-# not consume a public concurrency seat, but remains active until it upgrades
-# to 10 or reaches its ordinary expiry/invalidation.
+# QUALITY_HOLD is internally monitored and never-yet-public. Historical rows
+# came from the former Tehran score window; the active dedicated use is private
+# TECHCLASSIC 15m research, released only when its first valid confirmation is
+# GOLDEN. It consumes no public concurrency seat and retains ordinary expiry /
+# invalidation hygiene.
 _ACTIVE_MONITOR_STATES = frozenset({"EDUCATIONAL", "APPROACHING", "QUALITY_HOLD"})
 _PUBLIC_CHAIN_STATES = frozenset({"EDUCATIONAL", "APPROACHING"})
 
@@ -902,6 +903,8 @@ def iter_active_candidate_batches(
     *,
     include_statuses=None,
     exclude_statuses=None,
+    include_metadata_markers=None,
+    exclude_metadata_markers=None,
 ):
     """Yield monitorable candidates in bounded-memory, creation-order batches.
 
@@ -909,19 +912,30 @@ def iter_active_candidate_batches(
     materializing all of their nested metadata plus a second fingerprint copy
     during every 10-second monitor pass was a major part of the 1 GiB crash.
     The JSON cache remains immutable and complete, while only one batch is
-    expanded into Python objects at a time. Optional status filters use the
-    top-level JSON hint *before* object expansion; an unreadable hint fails open.
+    expanded into Python objects at a time. Optional status and immutable-marker
+    filters inspect the serialized payload *before* object expansion; an
+    unreadable status hint fails open. Marker matching is exact ASCII substring
+    membership and is used only for namespaced contract stamps.
     """
     size = max(1, int(batch_size or 64))
     wanted = ({str(value or "").upper() for value in include_statuses}
               if include_statuses is not None else None)
     blocked = {str(value or "").upper() for value in (exclude_statuses or ())}
+    marker_wanted = tuple(
+        str(value or "") for value in (include_metadata_markers or ()) if value)
+    marker_blocked = tuple(
+        str(value or "") for value in (exclude_metadata_markers or ()) if value)
     batch: List[SignalCandidate] = []
     for payload in _active_payload_snapshot():
         hint = _payload_status_hint(payload)
         if wanted is not None and hint and hint not in wanted:
             continue
         if hint and hint in blocked:
+            continue
+        raw_payload = str(payload or "")
+        if marker_wanted and not any(marker in raw_payload for marker in marker_wanted):
+            continue
+        if marker_blocked and any(marker in raw_payload for marker in marker_blocked):
             continue
         for candidate in _monitorable_candidates((payload,)):
             status = str(candidate.status or "").upper()

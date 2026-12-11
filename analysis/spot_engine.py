@@ -1610,7 +1610,7 @@ def build_spot_candidate(item: dict):
         setup_code=SPOT_SETUP_CODE,
         setup_name=f"Spot {item.get('pattern_fa') or ''}".strip(),
         strategy_fa=str(item.get("rule_fa") or ""),
-        direction="LONG", score=8, status="CONFIRMED",
+        direction="LONG", score=9, status="CONFIRMED",
         entry_zone_bottom=float(item.get("broken_level") or entry),
         entry_zone_top=entry,
         planned_entry=entry, sl=float(sl),
@@ -3172,8 +3172,8 @@ def build_spot_alert_candidate(item: dict):
         # SHORT here is presentation semantics on a render-only WATCH card.
         # spot_trade_direction remains LONG and no trade signal is emitted.
         # A public WATCH is a qualified publication object, not an unscored
-        # bookkeeping row.  The global boundary rejects anything below 8.
-        direction=("SHORT" if bearish else "LONG"), score=8, status="WATCH",
+        # bookkeeping row.  The global boundary rejects anything below 9.
+        direction=("SHORT" if bearish else "LONG"), score=9, status="WATCH",
         entry_zone_bottom=min(close, edge) - 0.25 * atr,
         entry_zone_top=max(close, edge) + 0.25 * atr,
         planned_entry=close,

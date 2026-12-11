@@ -1,12 +1,14 @@
 """Non-bypassable quality policy for public signal publications.
 
-A detector may keep lower-scored rows for diagnostics. Public quality starts at
-score 8, except TLBREAK's initial WATCH where revalidated native two-pivot +
-owned-stop evidence replaces (never inflates) that numeric floor. From 22:00
-through 12:00 Asia/Tehran, score 8/9 may publish only the initial public WATCH;
-every approach/ready/activation/confirmation boundary remains fail-closed at
-10. TP/stop/closed lifecycle delivery remains unconditional in time. The floors
-are product law, not tunable deployment thresholds.
+A detector may keep lower-scored rows for diagnostics, but every public setup
+boundary has one permanent floor: score 9.  There is no setup, evidence-adapter
+or clock-window exception below 9.  The historical Tehran score-10 clock remains
+readable for operational diagnostics, but it no longer raises the floor: score
+9 and 10 are publishable at every time.
+
+Ordinary TECHCLASSIC publication is restricted to 1h/4h.  Its 15m detector is
+kept private until confirmation and may publish only when the post-confirmation
+tier is explicitly GOLDEN; existing public 15m chains remain manageable.
 """
 from __future__ import annotations
 
@@ -18,14 +20,14 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-PUBLICATION_MIN_SCORE = 8.0
-SCORE10_WINDOW_MIN_SCORE = 10.0
+PUBLICATION_MIN_SCORE = 9.0
+# Compatibility name: the historical clock can no longer make score 9 illegal.
+SCORE10_WINDOW_MIN_SCORE = PUBLICATION_MIN_SCORE
 SCORE10_WINDOW_TZ = "Asia/Tehran"
 
-# Initial alert/spot-watch is the public WATCH lane and stays on the ordinary
-# score-8 floor.  Only stages that can approach, arm or activate a position
-# belong to the 22:00–12:00 score-10 law. TP/stop/closed/verdict traffic is
-# deliberately absent: an already-public position must always be managed.
+# Stage sets remain for durable compatibility and diagnostics.  They no longer
+# alter the numeric floor: every stage is governed by the permanent score-9
+# boundary, while already-public lifecycle routing keeps its normal semantics.
 _PUBLIC_WATCH_STAGES = frozenset({
     "alert", "spot_watch", "techclassic_preview",
 })
@@ -102,12 +104,12 @@ def _tlbreak_native_watch_chain(subject: Any) -> bool:
 
 
 def tlbreak_native_watch_evidence(subject: Any) -> tuple[bool, str]:
-    """Revalidate the native evidence that may replace score 8 for a WATCH.
+    """Revalidate native two-pivot WATCH evidence for diagnostics.
 
     This is deliberately independent of the provider's approval booleans. The
     exact two anchors, approaching slope, unbroken frozen close and setup-owned
     structural stop must all agree with the candidate's public price fields.
-    It never authorizes approach/READY/confirmation, whose floor remains 10.
+    Evidence validity never substitutes for the permanent public score-9 floor.
     """
     md = _metadata(subject)
     if not _tlbreak_native_watch_chain(subject):
@@ -279,19 +281,18 @@ def score10_window_active(now: datetime | None = None) -> bool:
 
 def score10_hold_required(subject: Any, *, stage: str = "",
                           now: datetime | None = None) -> bool:
-    """Whether this activation/position boundary currently requires score 10.
+    """Compatibility verdict for the retired higher night-time floor.
 
-    A score-8/9 initial watch may be public during the restricted window, but
-    it carries ``score10_watch_only``.  That durable marker prevents noon from
-    activating stale quality: only a genuine upgrade to 10 may arm/confirm it.
-    ``score10_window_hold`` remains supported for pre-cutover private rows.
+    The helper and durable marker names remain readable for pre-cutover rows and
+    diagnostics. ``publication_decision`` consults this only if the configured
+    window minimum is genuinely above the permanent floor; both are now 9.
     """
     stage_name = str(stage or "unknown").strip().lower()
     if stage_name not in _SCORE10_POSITION_STAGES:
         return False
     md = _metadata(subject)
-    # Native two-pivot evidence substitutes only for TLBREAK's WATCH score; it
-    # can never substitute for a position. This floor is clock-independent.
+    # Historical TLBREAK adapter rows keep their marker semantics here only;
+    # native evidence never substitutes for today's numeric publication floor.
     if _tlbreak_native_watch_chain(subject):
         return True
     return bool(md.get("score10_watch_only") or md.get("score10_window_hold")) \
@@ -305,12 +306,80 @@ def _has_public_receipt(subject: Any) -> bool:
     return any(bool(md.get(key)) for key in _PUBLIC_RECEIPT_KEYS)
 
 
+_TECHCLASSIC_15M_CONFIRM_STAGES = frozenset({
+    "confirmation", "confirmed", "confirmation_announce",
+})
+
+
+def _techclassic_15m_publication_gate(
+        subject: Any, *, stage: str, score: float | None, signal_id: str
+) -> PublicationDecision | None:
+    """Keep new 15m TECHCLASSIC private unless confirmation grades GOLDEN.
+
+    Existing public chains are grandfathered so a rollout cannot strand their
+    cancellation/position-management receipts.  A newly admitted private row
+    has neither a public receipt nor identity and may expose only the atomic
+    confirmation package after ``signal_tier=GOLDEN`` is stamped.
+    """
+    try:
+        from analysis.setup_timeframes import (
+            techclassic_private_15m_candidate,
+            techclassic_private_15m_hold,
+        )
+        if not techclassic_private_15m_candidate(subject):
+            return None
+        private_hold = techclassic_private_15m_hold(subject)
+    except Exception:
+        # A policy dependency failure must not invent a timeframe exception.
+        return PublicationDecision(
+            False, score, PUBLICATION_MIN_SCORE,
+            "TECHCLASSIC_15M_POLICY_ERROR", stage, signal_id)
+
+    # This stage is internal admission only; no Telegram/public identity exists.
+    if stage == "private_admission":
+        return None
+
+    md = _metadata(subject)
+    tier = str(md.get("signal_tier") or "").strip().upper()
+    has_receipt = _has_public_receipt(subject)
+
+    if private_hold:
+        if tier == "GOLDEN" and stage in _TECHCLASSIC_15M_CONFIRM_STAGES:
+            return None
+        if tier == "GOLDEN" and has_receipt:
+            return None
+        return PublicationDecision(
+            False, score, PUBLICATION_MIN_SCORE,
+            ("TECHCLASSIC_15M_PRIVATE_NOT_GOLDEN"
+             if tier != "GOLDEN"
+             else "TECHCLASSIC_15M_PRIVATE_CONFIRMATION_ONLY"),
+            stage, signal_id)
+
+    # Rows from before this cut-over can finish their already-public chain, but
+    # the alert boundary can never mint a new ordinary 15m publication.
+    if stage == "alert":
+        return PublicationDecision(
+            False, score, PUBLICATION_MIN_SCORE,
+            "TECHCLASSIC_15M_ORDINARY_PUBLICATION_DISABLED",
+            stage, signal_id)
+    if has_receipt or bool(md.get("public_code")):
+        return None
+    return PublicationDecision(
+        False, score, PUBLICATION_MIN_SCORE,
+        "TECHCLASSIC_15M_NEW_PUBLICATION_DISABLED", stage, signal_id)
+
+
 def publication_decision(subject: Any, *, stage: str = "",
                          now: datetime | None = None) -> PublicationDecision:
     score = publication_score(subject)
     sid = str(_field(subject, "signal_id", "") or "")
     stage_name = str(stage or "unknown").strip().lower()
     md = _metadata(subject)
+
+    timeframe_gate = _techclassic_15m_publication_gate(
+        subject, stage=stage_name, score=score, signal_id=sid)
+    if timeframe_gate is not None:
+        return timeframe_gate
 
     # An internal score-window hold has no public chain to update or close.
     # Lifecycle messages remain unrestricted for positions that *do* have a
@@ -323,35 +392,25 @@ def publication_decision(subject: Any, *, stage: str = "",
             False, score, SCORE10_WINDOW_MIN_SCORE,
             "PRIVATE_SCORE10_HOLD_HAS_NO_PUBLIC_CHAIN", stage_name, sid)
 
-    minimum = (SCORE10_WINDOW_MIN_SCORE
-               if score10_hold_required(subject, stage=stage_name, now=now)
+    # The legacy clock helper may remain active for diagnostics, but only a
+    # genuinely higher configured law could change the floor.  The permanent
+    # product contract deliberately fixes both values at 9.
+    heightened = bool(
+        SCORE10_WINDOW_MIN_SCORE > PUBLICATION_MIN_SCORE
+        and score10_hold_required(subject, stage=stage_name, now=now)
+    )
+    minimum = (SCORE10_WINDOW_MIN_SCORE if heightened
                else PUBLICATION_MIN_SCORE)
     if score is None:
         return PublicationDecision(
             False, None, minimum, "SCORE_MISSING", stage_name, sid)
     if score < minimum:
-        if _tlbreak_native_watch_chain(subject) \
-                and minimum == PUBLICATION_MIN_SCORE:
-            native_ok, native_reason = tlbreak_native_watch_evidence(subject)
-            # Before a receipt, only the initial WATCH may use the adapter.
-            # Afterwards its non-position updates/verdicts may close the public
-            # chain; approach/READY/confirmation never reach this branch at 8.
-            if native_ok and (stage_name == "alert" or _has_public_receipt(subject)):
-                return PublicationDecision(
-                    True, score, minimum,
-                    "TLBREAK_NATIVE_WATCH_EVIDENCE_SUBSTITUTION",
-                    stage_name, sid)
-            if stage_name == "alert":
-                return PublicationDecision(
-                    False, score, minimum,
-                    f"TLBREAK_NATIVE_WATCH_EVIDENCE_INVALID:{native_reason}",
-                    stage_name, sid)
         reason = ("SCORE10_WATCH_ONLY_BELOW_REQUIRED"
-                  if md.get("score10_watch_only")
+                  if heightened and md.get("score10_watch_only")
                   else "SCORE10_HOLD_BELOW_REQUIRED"
-                  if md.get("score10_window_hold")
+                  if heightened and md.get("score10_window_hold")
                   else "SCORE_BELOW_SCORE10_WINDOW"
-                  if minimum == SCORE10_WINDOW_MIN_SCORE
+                  if heightened
                   else "SCORE_BELOW_PUBLICATION_FLOOR")
         return PublicationDecision(False, score, minimum, reason, stage_name, sid)
     return PublicationDecision(True, score, minimum, "", stage_name, sid)

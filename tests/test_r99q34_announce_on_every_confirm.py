@@ -14,7 +14,7 @@ def _cand():
     from analysis.models import SignalCandidate
     return SignalCandidate(
         signal_id="r99q34", symbol="ZECUSDT", style="x", setup_code="PINVAL",
-        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
+        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=9,
         status="WATCH", entry_zone_bottom=1148.0, entry_zone_top=1152.0,
         planned_entry=1150.0, sl=1099.0, tp1=1192.5, tp2=1277.5,
         rr_tp1=1.0, rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",
@@ -107,7 +107,7 @@ def _real_card():
     from analysis.models import SignalCandidate
     c = SignalCandidate(
         signal_id="tick1", symbol="WLDUSDT", style="x", setup_code="PINVAL",
-        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
+        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=9,
         status="CONFIRMED", entry_zone_bottom=107.5, entry_zone_top=107.5,
         planned_entry=107.5, sl=96.75, tp1=110.0, tp2=112.0, rr_tp1=1.0,
         rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",

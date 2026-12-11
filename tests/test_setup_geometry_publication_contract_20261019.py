@@ -130,9 +130,9 @@ def test_message_boundary_combines_score_and_geometry_fail_closed(monkeypatch):
     }
     healthy = _candidate("PINVAL", {
         "owned_pattern": owned, "geometry_owner": "PINVAL_DETECTOR",
-    }, score=8)
+    }, score=9)
     assert messages._publication_score_gate(healthy, "alert") is True
-    healthy.score = 7
+    healthy.score = 8
     assert messages._publication_score_gate(healthy, "alert") is False
 
 

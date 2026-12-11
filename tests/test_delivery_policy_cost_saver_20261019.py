@@ -62,7 +62,7 @@ def test_default_profile_is_targeted_and_spot_is_unchanged(monkeypatch):
     assert P.is_cost_saver_futures(spot) is False
     assert P.is_cost_saver_futures(unrelated) is False
     assert P.detailed_alerts_enabled(pin) is False
-    assert P.initial_alert_chart_enabled(pin) is False
+    assert P.initial_alert_chart_enabled(pin) is True
     assert P.stage_a_enabled(pin) is False
     assert P.policy_snapshot(pin)["stage_b"] is False
     assert P.lifecycle_hit_charts_enabled(pin) is False
@@ -102,19 +102,23 @@ def test_legacy_profile_and_independent_override_are_reversible(monkeypatch):
     assert P.intermediate_results_enabled(pin) is False
 
 
-def test_initial_targeted_alert_skips_detail_and_separator(monkeypatch):
+def test_initial_targeted_alert_skips_duplicate_detail_but_requires_chart(monkeypatch):
     import analysis.publication_freshness as freshness
     import bot.messages_v7 as M
 
     monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    # A stale operations override cannot violate the chart invariant.
+    monkeypatch.setenv("VIVA_RENDER_INITIAL_ALERT_CHART", "0")
     candidate = _candidate("ALBROX")
     calls = []
+    rendered = []
     monkeypatch.setattr(freshness, "initial_publication_freshness",
                         lambda *a, **k: (True, {}))
     monkeypatch.setattr(M, "_stamp_source_candle", lambda *a, **k: None)
     monkeypatch.setattr(M, "_publication_score_gate", lambda *a, **k: True)
-    monkeypatch.setattr(M, "_stage_chart",
-                        lambda *a, **k: pytest.fail("initial WATCH rendered"))
+    monkeypatch.setattr(
+        M, "_stage_chart",
+        lambda *a, **k: rendered.append((a, k)) or (b"png", "TG-ALERT"))
     monkeypatch.setattr(M, "build_educational_message",
                         lambda *a, **k: pytest.fail("detailed formatter ran"))
     monkeypatch.setattr(M, "send_signal_separator",
@@ -126,11 +130,30 @@ def test_initial_targeted_alert_skips_detail_and_separator(monkeypatch):
     monkeypatch.setattr(M, "_setup_chain_set", lambda *a, **k: None)
 
     assert M.send_educational_setup(candidate, object()) is True
+    assert len(rendered) == 1
     assert len(calls) == 1
-    assert calls[0]["text_only"] is True
-    assert calls[0]["chart"] is None
-    assert calls[0]["file_id"] == ""
+    assert calls[0]["text_only"] is False
+    assert calls[0]["chart"] is None  # file_id reuses the rendered artifact
+    assert calls[0]["file_id"] == "TG-ALERT"
+    assert "initial_watch_text_only" not in candidate.metadata
     assert "education_message_id" not in candidate.metadata
+
+
+def test_initial_compact_never_falls_back_to_text_when_chart_is_missing(monkeypatch):
+    import analysis.publication_freshness as freshness
+    import bot.messages_v7 as M
+
+    candidate = _candidate("TECHCLASSIC")
+    monkeypatch.setenv("VIVA_DELIVERY_PROFILE", "COST_SAVER_V1")
+    monkeypatch.setattr(freshness, "initial_publication_freshness",
+                        lambda *a, **k: (True, {}))
+    monkeypatch.setattr(M, "_stamp_source_candle", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_publication_score_gate", lambda *a, **k: True)
+    monkeypatch.setattr(M, "_stage_chart", lambda *a, **k: (None, ""))
+    monkeypatch.setattr(
+        M, "_pro_slot_post",
+        lambda *a, **k: pytest.fail("text-only compact fallback attempted"))
+    assert M.send_educational_setup(candidate, object()) is False
 
 
 def test_stage_a_and_tech_preview_stop_before_render_or_fetch(monkeypatch):

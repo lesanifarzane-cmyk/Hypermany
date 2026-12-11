@@ -81,6 +81,24 @@ def test_three_directional_closes_with_volume_confirm_early():
     assert "توهم" in reason and "حجم" in reason
 
 
+def test_lower_tf_confirmation_stamps_post_confirmation_tier(monkeypatch):
+    import analysis.quality_engine as quality
+    from analysis.tohom import evaluate_tohom_confirmation
+
+    monkeypatch.setattr(quality, "_grade_signal_tier",
+                        lambda candidate, closed: "GOLDEN")
+    vols = [1000.0] * 37 + [1500.0, 1900.0, 2600.0]
+    frame = _rows(n=40, base=1.00, drift=0.0015, vols=vols,
+                  extra={39: dict(open=1.055, close=1.075,
+                                  high=1.078, low=1.052)})
+    cand = _cand(score=9, tf="4h", edge=1.03)
+    ok, cand, reason = evaluate_tohom_confirmation(
+        cand, frame, now=_now())
+    assert ok, reason
+    assert cand.metadata["technical_confirmation_complete"] is True
+    assert cand.metadata["signal_tier"] == "GOLDEN"
+
+
 def test_short_mirror_confirms_on_three_red_closes():
     from analysis.tohom import evaluate_tohom_confirmation
     vols = [1000.0] * 37 + [1600.0, 2100.0, 2800.0]

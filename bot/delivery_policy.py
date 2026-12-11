@@ -3,9 +3,9 @@
 The message builders and legacy publication paths intentionally remain in the
 codebase. Production defaults to ``COST_SAVER_V1`` *only* for the four futures
 families owned by this service: PINVAL, ALBROX, TLBREAK and TECHCLASSIC. Their
-first WATCH is text-only, Stage A/B are silent, and the evidence-bound Confirmed
-package owns the sole setup chart. Spot and any unrelated/unknown setup keep
-legacy behaviour.
+first compact WATCH always carries its chart, Stage A/B are silent, and the
+evidence-bound Confirmed package carries the next setup chart. Spot and any
+unrelated/unknown setup keep legacy behaviour.
 
 Setting ``VIVA_DELIVERY_PROFILE=LEGACY_FULL`` restores every former destination
 and chart stage without rebuilding message formats. Individual ``VIVA_SEND_*``
@@ -109,14 +109,14 @@ def journal_enabled(subject: Any = None) -> bool:
 
 
 def initial_alert_chart_enabled(subject: Any = None) -> bool:
-    """Chart on the first compact WATCH.
+    """Chart on the first compact WATCH — a non-optional publication invariant.
 
-    COST_SAVER_V1 now keeps that WATCH text-only.  The sole setup chart is the
-    later evidence-bound confirmation; LEGACY_FULL/explicit override remains a
-    reversible rollback path.
+    Cost control may remove duplicate destinations and intermediate stages, but
+    it may never detach a setup's concise card from its evidence chart.  A stale
+    environment override therefore cannot turn this boundary off.
     """
-    return _scoped_switch("VIVA_RENDER_INITIAL_ALERT_CHART", False, subject,
-                          legacy_value=True)
+    del subject
+    return True
 
 
 def stage_a_enabled(subject: Any = None) -> bool:

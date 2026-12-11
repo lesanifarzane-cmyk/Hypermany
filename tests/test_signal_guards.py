@@ -119,7 +119,7 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
                          "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
               "pattern": "CHANNEL_DESCENDING", "pattern_fa": "کانال نزولی",
               "side": "lower", "direction": "SHORT", "line_price": 65.0, "live": 65.1,
-              "distance_atr": 0.15, "touches": 3, "structure_score": 8,
+              "distance_atr": 0.15, "touches": 3, "structure_score": 9,
               "reactions": {"touches": 3, "rejects": 3, "breaks": 0, "reject_rate": 1.0},
               "scenarios": {"hold": "پایداریِ کانال", "break": "شکست معتبر",
                             "prob": "هیچ‌کدام ۱۰٪ نیست"},
@@ -391,7 +391,7 @@ def test_rotating_licences_one_chain_per_setup(monkeypatch):
         fresh.signal_id = "viva-fresh-2"
         fresh.entry_zone_bottom, fresh.entry_zone_top = 105.0, 105.6   # moved ~6 ATR
         fresh.planned_entry, fresh.sl, fresh.tp1, fresh.tp2 = 105.3, 103.0, 115.0, 122.0
-        fresh.score = 8
+        fresh.score = 9
         live = [c for c in open_chains_for(fresh.symbol, fresh.setup_code) if c.signal_id != fresh.signal_id]
         assert len(live) == 1 and live[0].signal_id == "viva-holder-1"   # the gate fires
         note = absorb_update_into_chain(live[0], fresh)
@@ -1433,7 +1433,7 @@ def test_chart_pills_match_ladder_exits(monkeypatch):
     c = SignalCandidate(
         signal_id="PILL-REGRESSION-1", symbol="BTCUSDT", style="DAYTRADE",
         setup_code="TLBREAK", setup_name="VIVA-TLBREAK", strategy_fa="x",
-        direction="LONG", score=8, status="CONFIRMED",
+        direction="LONG", score=9, status="CONFIRMED",
         entry_zone_bottom=99.4, entry_zone_top=99.6, planned_entry=99.5, sl=97.5,
         tp1=103.5, tp2=107.5, rr_tp1=2.0, rr_tp2=4.0, bias="BULLISH",
         trigger_timeframe="15m",

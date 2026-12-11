@@ -31,7 +31,7 @@ def _cand():
     code = f"PUB-{uuid.uuid4().hex[:10]}"
     return _SC(signal_id=code, symbol="TSTUSDT", style="DAYTRADE",
                setup_code="PINVAL", setup_name="VIVA-PINVAL", strategy_fa="x",
-               direction="LONG", score=8, status="CONFIRMED",
+               direction="LONG", score=9, status="CONFIRMED",
                entry_zone_bottom=99.9, entry_zone_top=100.0, planned_entry=99.95,
                sl=98.5, tp1=102.0, tp2=104.0, rr_tp1=2.0, rr_tp2=4.0, bias="BULLISH",
                trigger_timeframe="15m",

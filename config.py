@@ -162,10 +162,10 @@ class Settings:
     # simply more truthful for pivots, trendlines and zones.
     chart_log_all: bool = True
     # Public signal law: diagnostics may retain weaker rows, but Telegram
-    # publication and execution both start at 8/10.  Environment variables may
-    # tighten this floor; they may never weaken it.
-    educational_min_score: int = 8
-    execution_min_score: int = 8
+    # publication and execution both start permanently at 9/10. Environment
+    # variables may tighten this floor; they may never weaken it.
+    educational_min_score: int = 9
+    execution_min_score: int = 9
     candidate_expiry_hours_swing: int = 168    # 4H stream: live until resolved (Viva 2026-09-14)
     candidate_expiry_hours_scalp: int = 12
     candidate_expiry_hours_grand: int = 336    # 1D stream: every day until break/invalidation
@@ -387,9 +387,9 @@ class Settings:
             chart_log_all=_bool("CHART_LOG_ALL", cls.chart_log_all),
             scan_offset_minute=_int("SCAN_OFFSET_MINUTE", cls.scan_offset_minute),
             educational_min_score=max(
-                8, _int("EDUCATIONAL_MIN_SCORE", cls.educational_min_score)),
+                9, _int("EDUCATIONAL_MIN_SCORE", cls.educational_min_score)),
             execution_min_score=max(
-                8, _int("EXECUTION_MIN_SCORE", cls.execution_min_score)),
+                9, _int("EXECUTION_MIN_SCORE", cls.execution_min_score)),
             candidate_expiry_hours_swing=_int("CANDIDATE_EXPIRY_HOURS_SWING", cls.candidate_expiry_hours_swing),
             candidate_expiry_hours_grand=_int("CANDIDATE_EXPIRY_HOURS_GRAND", cls.candidate_expiry_hours_grand),
             candidate_expiry_hours_daytrade=_int("CANDIDATE_EXPIRY_HOURS_DAYTRADE", cls.candidate_expiry_hours_daytrade),

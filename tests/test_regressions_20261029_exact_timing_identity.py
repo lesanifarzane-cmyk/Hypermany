@@ -82,6 +82,33 @@ def test_publication_revalidates_immutable_frame_and_never_moves_its_clock():
     assert candidate.metadata["source_candle_close_utc"] == close.isoformat()
 
 
+def test_techclassic_watch_uses_lower_tf_wallclock_not_four_hour_floor():
+    from analysis.publication_freshness import initial_publication_freshness
+
+    close = pd.Timestamp("2026-12-10 08:00:00", tz="UTC")
+    candidate = SimpleNamespace(
+        setup_code="TECHCLASSIC", trigger_timeframe="4h",
+        created_at=close.isoformat(),
+        metadata={"initial_freshness_tf": "4h",
+                  "source_candle_close_utc": close.isoformat(),
+                  "initial_break_age_bars": 0,
+                  "initial_timing_state": "BREAK_CLOSED"})
+
+    # One 1h confirmation step remains legal; VIVA-TECE-T709455's measured
+    # 159.081-minute delay must fail even though floor(159/240) is still zero.
+    ok, edge = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=60))
+    assert ok is True
+    assert edge["max_initial_late_minutes"] == 60
+    late, evidence = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=159.081))
+    assert late is False
+    assert evidence["immutable_frame_age_bars"] == 0
+    assert evidence["reason"] == "TECHCLASSIC_WATCH_WALLCLOCK_EXPIRED"
+    assert evidence["setup_freshness_policy"] == \
+        "TECHCLASSIC_ONE_LOWER_TF_WALLCLOCK_V1"
+
+
 def test_age_one_break_expires_as_soon_as_one_more_bar_closes():
     from types import SimpleNamespace
     from analysis.publication_freshness import initial_publication_freshness

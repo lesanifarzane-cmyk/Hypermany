@@ -494,7 +494,8 @@ _FUNNEL_TERMINAL_KEYS = (
     "sep2pct", "budget_deferred", "educate_failed", "open_zone_dup",
     "control_gated", "stale_at_publication", "freshness_error",
     "score10_private_hold", "score10_hold_refreshed",
-    "score10_hold_error", "reservation_failed", "funnel_exception",
+    "score10_hold_error", "private_golden_hold", "reservation_failed",
+    "funnel_exception",
     "tier_deferred", "bias_only_skip", "weekly_deferred",
     "session_deferred", "weekly_pace_deferred", "hourly_cadence_deferred",
 )
@@ -989,7 +990,8 @@ def run_discovery_scan() -> Dict[str, int]:
             # setup could read seen>0 / ready_new=0 with no accountable exit.
             "control_gated": 0, "freshness_error": 0,
             "score10_private_hold": 0, "score10_hold_refreshed": 0,
-            "score10_hold_error": 0, "reservation_failed": 0,
+            "score10_hold_error": 0, "private_golden_hold": 0,
+            "reservation_failed": 0,
             "hourly_cadence_deferred": 0, "funnel_exception": 0,
         })
     # Discovery no longer closes between trading sessions. Quality/ownership
@@ -1125,12 +1127,31 @@ def run_discovery_scan() -> Dict[str, int]:
                 if _tombstone_hit(candidate):
                     _t(candidate)["dup"] += 1
                     continue
-                # The public boundary owns quality admission. Generic setups
-                # still require score 8; TLBREAK alone may replace that WATCH
-                # score with its revalidated native two-pivot+stop evidence.
+                # TECHCLASSIC 15m remains detectable only as a private research
+                # chain.  Stamp it before similarity/absorb so the durable holder
+                # can never lose its publication boundary on a fresh scan.
+                try:
+                    from analysis.setup_timeframes import (
+                        mark_techclassic_private_15m,
+                        techclassic_private_15m_candidate,
+                    )
+                    _tc15_private = techclassic_private_15m_candidate(candidate)
+                    if _tc15_private:
+                        mark_techclassic_private_15m(candidate)
+                except Exception as _tc15_admission_exc:
+                    _tc15_private = False
+                    print(f"TECHCLASSIC_15M_ADMISSION_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | "
+                          f"{_tc15_admission_exc}")
+                # The permanent score-9 boundary owns both public admission and
+                # the internal 15m research lane.  Private admission performs no
+                # Telegram/public-code side effect; ordinary candidates enter at
+                # the public alert stage.
                 try:
                     from analysis.publication_policy import publication_decision
-                    _initial_quality = publication_decision(candidate, stage="alert")
+                    _initial_quality = publication_decision(
+                        candidate,
+                        stage=("private_admission" if _tc15_private else "alert"))
                 except Exception as _quality_exc:
                     _t(candidate)["publication_policy_error"] = \
                         _t(candidate).get("publication_policy_error", 0) + 1
@@ -1184,19 +1205,24 @@ def run_discovery_scan() -> Dict[str, int]:
                 # r32: publish-time score snapshot — the chart info box of
                 # lifecycle/legacy renders reads this when the row score is 0.
                 try:
-                    candidate.metadata["publish_score"] = int(candidate.score or 0)
+                    if not _tc15_private:
+                        candidate.metadata["publish_score"] = int(candidate.score or 0)
                 except Exception:
                     pass
-                # 22:00–12:00 Asia/Tehran law: an admitted score<10 detection
-                # may publish its INITIAL WATCH, but it may never approach, arm,
-                # confirm or become a position below 10. This also covers the
-                # score-6 TLBREAK native-evidence adapter. The durable marker
-                # prevents noon alone from activating a stale public watch.
+                # Historical score-10 clock metadata is retained only for a
+                # future deliberately-higher law.  The active permanent floor is
+                # 9 at every time, so score 9 must never receive a watch-only
+                # marker that could block its later confirmation.
                 try:
-                    from analysis.publication_policy import score10_window_active
+                    from analysis.publication_policy import (
+                        PUBLICATION_MIN_SCORE, SCORE10_WINDOW_MIN_SCORE,
+                        score10_window_active,
+                    )
                     _watch_score = float(getattr(candidate, "score", 0) or 0)
-                    if (score10_window_active() and _watch_score < 10.0
-                            and _initial_quality.allowed):
+                    if (SCORE10_WINDOW_MIN_SCORE > PUBLICATION_MIN_SCORE
+                            and score10_window_active()
+                            and _watch_score < SCORE10_WINDOW_MIN_SCORE
+                            and _initial_quality.allowed and not _tc15_private):
                         candidate.metadata["score10_watch_only"] = True
                         candidate.metadata["score10_watch_only_reason"] = \
                             "QUIET_WINDOW_PUBLIC_WATCH_ONLY"
@@ -1205,10 +1231,7 @@ def run_discovery_scan() -> Dict[str, int]:
                             "score10_watch_only_started_at",
                             datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 except Exception as _score10_exc:
-                    # Every activation boundary independently rechecks score10.
-                    # Keep this audit fault visible without killing the admitted
-                    # initial watch.
-                    print(f"SCORE10_WINDOW_POLICY_ERROR | "
+                    print(f"SCORE_WINDOW_POLICY_ERROR | "
                           f"{getattr(candidate, 'signal_id', '?')} | {_score10_exc}")
                 # ── R64.5 OPEN-ZONE LAW (his 10-03, ALBROX K884147 vs K948189,
                 # two initial alerts one zone apart in <40min): the structural
@@ -1372,6 +1395,11 @@ def run_discovery_scan() -> Dict[str, int]:
                     t = _t(candidate); t["dead_gate"] += 1
                     for g in blocked:
                         t["blocked"][g] = t["blocked"].get(g, 0) + 1
+                    # A private 15m candidate with a dead mandatory gate can
+                    # never become GOLDEN/executable.  It is neither persisted
+                    # nor converted into the public DEAD_GATE analysis card.
+                    if _tc15_private:
+                        continue
                     # Viva 2026-09-13 «فقط سیگنال‌های به‌دیتابیس‌رسیده هشدار
                     # و آپدیت می‌گیرند»: a dead-on-arrival alert is recorded as
                     # a DEAD_GATE row (tracks the lineage, consumes NO licence,
@@ -1424,9 +1452,41 @@ def run_discovery_scan() -> Dict[str, int]:
                 if previous and not is_material_update(previous, candidate):
                     _t(candidate)["dup"] += 1
                     continue  # identical state: leave the visible alert alone
-                # New quiet-window rows continue as public WATCH chains. The
-                # QUALITY_HOLD branch is intentionally retired; legacy holders
-                # above remain refreshable/releasable after a genuine score 10.
+
+                # New TECHCLASSIC 15m work is intentionally the only active
+                # private-admission lane.  It acquires durable semantic identity
+                # without a display code, cadence slot, Telegram message or
+                # public concurrency seat; the monitor will release one atomic
+                # confirmation package only if the first valid confirmation is
+                # graded GOLDEN.
+                if _tc15_private:
+                    candidate.status = "QUALITY_HOLD"
+                    candidate.metadata["techclassic_private_admitted_at"] = \
+                        datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    candidate.metadata["techclassic_private_release_rule"] = \
+                        "FIRST_VALID_CONFIRMATION_MUST_BE_GOLDEN"
+                    try:
+                        _private_saved = bool(add_candidate(candidate))
+                    except Exception as _private_add_exc:
+                        _private_saved = False
+                        print(f"TECHCLASSIC_15M_PRIVATE_STORE_ERROR | "
+                              f"{candidate.signal_id} | {_private_add_exc}")
+                    if not _private_saved:
+                        _t(candidate)["add_failed"] = \
+                            _t(candidate).get("add_failed", 0) + 1
+                        _t(candidate)["dup"] += 1
+                        continue
+                    stats["techclassic_15m_private_admitted"] = int(
+                        stats.get("techclassic_15m_private_admitted", 0)) + 1
+                    _t(candidate)["private_golden_hold"] = int(
+                        _t(candidate).get("private_golden_hold", 0)) + 1
+                    print(f"TECHCLASSIC_15M_PRIVATE_ADMIT | {candidate.symbol} | "
+                          f"score={candidate.score} | {candidate.signal_id}")
+                    continue
+
+                # New rows continue as public WATCH chains. The historical
+                # score-window QUALITY_HOLD branch is retired; legacy holders
+                # above remain refreshable/releasable after reaching the active floor.
                 # Delete Telegram posts only for a proven update of this same
                 # scenario lineage. Same-symbol / same-trigger setups can be
                 # independent and must remain visible.
@@ -4224,16 +4284,24 @@ def _candidate_market_frames(
         confirm_tf = candidate.metadata.get("confirm_tf") or candidate.trigger_timeframe
         from analysis.setups_v7 import confirm_late_tf as _late_tf
         _late = _late_tf(candidate.trigger_timeframe)
-        _private_hold = (
+        try:
+            from analysis.publication_policy import PUBLICATION_MIN_SCORE
+            from analysis.setup_timeframes import techclassic_private_15m_hold
+            _tc15_private = techclassic_private_15m_hold(candidate)
+            _floor = float(PUBLICATION_MIN_SCORE)
+        except Exception:
+            _tc15_private, _floor = False, 9.0
+        _subfloor_private_hold = (
             str(getattr(candidate, "status", "") or "").upper() == "QUALITY_HOLD"
-            and int(getattr(candidate, "score", 0) or 0) < 10
+            and float(getattr(candidate, "score", 0) or 0) < _floor
+            and not _tc15_private
             and not bool((candidate.metadata or {}).get("technical_confirmation_complete"))
         )
-        # A score-8/9 private holder cannot publish or confirm. Its own trigger
-        # close is sufficient for expiry/invalidation and detector refresh;
-        # fetching confirm+late subframes would turn one private row into three
-        # network lanes with no possible public side effect.
-        _monitor_tfs = ({candidate.trigger_timeframe} if _private_hold
+        # A legacy sub-floor holder has no possible public side effect, so its
+        # trigger close is enough for expiry/invalidation.  The dedicated 15m
+        # GOLDEN lane is the opposite: it MUST fetch its lower confirmation and
+        # TOHOM frames or a valid pre-trigger-close confirmation would be lost.
+        _monitor_tfs = ({candidate.trigger_timeframe} if _subfloor_private_hold
                         else {confirm_tf, candidate.trigger_timeframe, _late})
         for tf in _monitor_tfs - {None}:
             if not _tf_fetch_window(tf):
@@ -4303,11 +4371,11 @@ def _candidate_market_frames(
 # R63 (W5): (signal_id, tf) → newest CLOSED bar already evaluated.
 _SEEN_CLOSED: Dict[Tuple[str, str], str] = {}
 
-# Private score-window rows do not need a ten-second market evaluation.  A new
-# detector write is checked promptly; otherwise the lane runs once per newly
-# closed 15-minute candle (the smallest public trigger frame) in bounded object
-# batches. This keeps the score-upgrade path responsive without walking the
-# 500+ row private backlog sixty times per ten minutes.
+# Legacy score-window rows do not need a ten-second market evaluation. A new
+# detector write is checked promptly; otherwise that backlog runs once per newly
+# closed 15-minute candle in bounded batches. The namespaced TECHCLASSIC 15m
+# GOLDEN lane is selected separately from serialized metadata and stays fast so
+# its lower-TF confirmation cannot be missed.
 _QUALITY_HOLD_DIRTY_IDS = set()
 _QUALITY_HOLD_DIRTY_LOCK = threading.Lock()
 _QUALITY_HOLD_SWEEP_BAR = ""
@@ -4556,10 +4624,15 @@ def _retire_private_runtime_backlog() -> Dict[str, int]:
         if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
             continue
         try:
-            from analysis.setup_timeframes import setup_trigger_enabled
-            _setup_tf_live = setup_trigger_enabled(
-                str(getattr(candidate, "setup_code", "") or ""),
-                str(getattr(candidate, "trigger_timeframe", "") or ""))
+            from analysis.setup_timeframes import (
+                setup_trigger_enabled, techclassic_private_15m_hold,
+            )
+            _setup_tf_live = (
+                techclassic_private_15m_hold(candidate)
+                or setup_trigger_enabled(
+                    str(getattr(candidate, "setup_code", "") or ""),
+                    str(getattr(candidate, "trigger_timeframe", "") or ""))
+            )
         except Exception:
             _setup_tf_live = True
         if not _setup_tf_live:
@@ -4644,10 +4717,24 @@ def _clear_confirmation_publication_retry(candidate) -> None:
 
 
 def _release_private_score10_hold(candidate) -> bool:
-    """Attach public identity only after a legacy private holder reaches 10."""
+    """Release legacy clock-held rows at the permanent score-9 floor.
+
+    The dedicated TECHCLASSIC 15m lane is never released here: its only legal
+    first public package is a post-confirmation GOLDEN chart.
+    """
     if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
         return True
-    if float(getattr(candidate, "score", 0) or 0) < 10.0:
+    try:
+        from analysis.setup_timeframes import techclassic_private_15m_hold
+        if techclassic_private_15m_hold(candidate):
+            return False
+    except Exception:
+        return False
+    try:
+        from analysis.publication_policy import PUBLICATION_MIN_SCORE
+        if float(getattr(candidate, "score", 0) or 0) < PUBLICATION_MIN_SCORE:
+            return False
+    except Exception:
         return False
     try:
         from analysis.publication_policy import publication_decision
@@ -5147,10 +5234,49 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
             except Exception as _tc99e:
                 print(f'own-engine consult skipped: {_tc99e}')
             if confirmed:
-                # Explicit 22:00–12:00 Asia/Tehran law.  Apply it BEFORE
-                # freezing/staging so score-8/9 rows remain internal and cannot
-                # consume portfolio capacity.  The held bar is disarmed; only a
-                # fresh evaluation that genuinely reaches score 10 may publish.
+                # The private TECHCLASSIC 15m lane has exactly one promotion
+                # boundary: its FIRST valid confirmation must already carry the
+                # post-confirmation GOLDEN grade.  An ordinary confirmation is
+                # terminal and silent; it may not wait for a later candle to
+                # relabel the same 15m scenario as GOLDEN.
+                try:
+                    from analysis.setup_timeframes import techclassic_private_15m_hold
+                    _tc15_private_confirm = techclassic_private_15m_hold(candidate)
+                except Exception as _tc15_private_check_exc:
+                    _tc15_private_confirm = bool(
+                        (candidate.metadata or {}).get("techclassic_private_lane"))
+                    candidate.metadata["techclassic_private_policy_error"] = \
+                        str(_tc15_private_check_exc)[:240]
+                if _tc15_private_confirm:
+                    _tc15_tier = str(
+                        (candidate.metadata or {}).get("signal_tier") or "").upper()
+                    if _tc15_tier != "GOLDEN":
+                        candidate.status = "CANCELLED"
+                        candidate.metadata["techclassic_private_terminal_reason"] = \
+                            "FIRST_VALID_CONFIRMATION_NOT_GOLDEN"
+                        candidate.metadata["techclassic_private_terminal_at"] = \
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        candidate.metadata["confirmation_consumed"] = True
+                        _persist_candidate_transition(candidate, _persisted_payload)
+                        try:
+                            cancel_staged_confirmation(candidate.signal_id)
+                        except Exception:
+                            pass
+                        stats["techclassic_15m_non_golden_suppressed"] = int(
+                            stats.get("techclassic_15m_non_golden_suppressed", 0)) + 1
+                        print(f"TECHCLASSIC_15M_PRIVATE_SUPPRESS | "
+                              f"{candidate.symbol} | tier={_tc15_tier or 'NONE'} | "
+                              f"{candidate.signal_id}")
+                        continue
+                    candidate.metadata["techclassic_private_golden_release_pending"] = True
+                    candidate.metadata.setdefault(
+                        "techclassic_private_golden_confirmed_at",
+                        str(getattr(candidate, "confirmed_at", "") or
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")))
+
+                # Permanent score-9 law. Apply it BEFORE freezing/staging so a
+                # sub-floor row remains internal and cannot consume portfolio
+                # capacity; there is no stricter clock window for score 9.
                 _score10_policy_error = ""
                 try:
                     from analysis.publication_policy import publication_decision
@@ -5498,6 +5624,33 @@ def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]
                     stats["cancelled"] += 1
                     _persist_candidate_transition(candidate, _persisted_payload)
                     continue
+                # The private GOLDEN candidate acquires its public identity only
+                # now: technical grade, score, timing and reward have all passed.
+                # A failed reservation stays private and retries with the same
+                # bounded publication backoff—no orphan display code or message.
+                if candidate.metadata.get(
+                        "techclassic_private_golden_release_pending") \
+                        and not candidate.metadata.get("public_code"):
+                    try:
+                        reserve_public_code(candidate)
+                        candidate.metadata["publish_score"] = int(
+                            candidate.score or 0)
+                        candidate.metadata["techclassic_private_golden_released_at"] = \
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        candidate.metadata.pop(
+                            "techclassic_private_golden_release_pending", None)
+                    except Exception as _tc15_reserve_exc:
+                        candidate.status = "QUALITY_HOLD"
+                        delay = _defer_confirmation_publication(
+                            candidate, f"private GOLDEN identity: {_tc15_reserve_exc}")
+                        _persist_candidate_transition(candidate, _persisted_payload)
+                        stats["techclassic_15m_golden_release_retry"] = int(
+                            stats.get("techclassic_15m_golden_release_retry", 0)) + 1
+                        print(f"TECHCLASSIC_15M_GOLDEN_RELEASE_RETRY | "
+                              f"{candidate.signal_id} | {delay}s | "
+                              f"{_tc15_reserve_exc}")
+                        continue
+
                 was_staged = bool(candidate.metadata.get("persistence_staged"))
                 try:
                     # Ensure candidate is marked CONFIRMED before persistence
@@ -5715,11 +5868,12 @@ def _publish_runtime_cost_guard(verdict: dict) -> None:
 
 
 def _monitor_candidates_batched() -> Dict[str, int]:
-    """Production monitor with a fast public lane and candle-driven holds.
+    """Production monitor with fast public/GOLDEN lanes and bounded old holds.
 
-    Public/recovery chains retain the ten-second cadence. ``QUALITY_HOLD`` is a
-    private score-window backlog: detector writes are checked promptly, while
-    unchanged rows are expanded only once per newly closed 15m trigger candle.
+    Public/recovery chains and the explicitly marked TECHCLASSIC 15m private
+    GOLDEN lane retain the ten-second cadence.  The latter must hear each lower
+    sub-candle before the trigger closes. Other legacy ``QUALITY_HOLD`` rows are
+    expanded only once per newly closed 15m candle (or after a detector write).
     Market frames remain shared across every bounded batch in this pass.
     """
     # Runtime circuit lock: even if a future refactor adds another call site,
@@ -5738,13 +5892,16 @@ def _monitor_candidates_batched() -> Dict[str, int]:
                                               iter_active_candidate_batches)
         size = max(16, min(256, int(
             os.getenv("CANDIDATE_MONITOR_BATCH_SIZE", "64") or 64)))
-        supports_filters = "include_statuses" in inspect.signature(
+        _batch_parameters = inspect.signature(
             iter_active_candidate_batches).parameters
+        supports_filters = "include_statuses" in _batch_parameters
+        supports_marker_filters = "include_metadata_markers" in _batch_parameters
     except Exception:
         return monitor_candidates()
     total: Dict = {"active": 0, "approaching": 0,
                    "confirmed": 0, "cancelled": 0,
-                   "quality_hold_sweep": 0, "quality_hold_dirty": 0}
+                   "quality_hold_sweep": 0, "quality_hold_dirty": 0,
+                   "private_golden_fast": 0}
     shared_frames: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
 
     def _run_batches(batches) -> None:
@@ -5765,16 +5922,35 @@ def _monitor_candidates_batched() -> Dict[str, int]:
     _run_batches(public_batches)
 
     if supports_filters:
+        # Marker filtering happens on the cached JSON before object expansion.
+        # This keeps the exceptional private lane responsive without decoding
+        # the historical QUALITY_HOLD backlog every ten seconds.
+        from analysis.setup_timeframes import TECHCLASSIC_PRIVATE_MARKER
+        if supports_marker_filters:
+            golden_batches = iter_active_candidate_batches(
+                size, include_statuses={"QUALITY_HOLD"},
+                include_metadata_markers={TECHCLASSIC_PRIVATE_MARKER})
+            for batch in golden_batches:
+                total["private_golden_fast"] += len(batch)
+                _merge_monitor_stats(
+                    total, monitor_candidates(batch, shared_frames=shared_frames))
+                del batch
+
         full_private_sweep = _quality_hold_candle_sweep_due()
         if full_private_sweep:
+            _private_kwargs = {"include_statuses": {"QUALITY_HOLD"}}
+            if supports_marker_filters:
+                _private_kwargs["exclude_metadata_markers"] = {
+                    TECHCLASSIC_PRIVATE_MARKER}
             private_batches = iter_active_candidate_batches(
-                size, include_statuses={"QUALITY_HOLD"})
+                size, **_private_kwargs)
             for batch in private_batches:
                 total["quality_hold_sweep"] += len(batch)
                 _merge_monitor_stats(
                     total, monitor_candidates(batch, shared_frames=shared_frames))
                 del batch
-            # A full sweep necessarily covered every dirty holder in the cache.
+            # A full sweep necessarily covered every dirty legacy holder. The
+            # fast marker lane is independently complete on every pass.
             _take_quality_hold_dirty_ids()
         else:
             dirty_ids = _take_quality_hold_dirty_ids()
@@ -5787,6 +5963,14 @@ def _monitor_candidates_batched() -> Dict[str, int]:
                 if (candidate is not None
                         and str(getattr(candidate, "status", "") or "").upper()
                             == "QUALITY_HOLD"):
+                    try:
+                        from analysis.setup_timeframes import \
+                            techclassic_private_15m_hold
+                        if (supports_marker_filters
+                                and techclassic_private_15m_hold(candidate)):
+                            continue  # already evaluated in the fast lane
+                    except Exception:
+                        pass
                     dirty.append(candidate)
             total["quality_hold_dirty"] = len(dirty)
             for start in range(0, len(dirty), size):

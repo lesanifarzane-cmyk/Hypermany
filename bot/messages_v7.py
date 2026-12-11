@@ -9221,12 +9221,12 @@ def _pro_slot_post(candidate, caption: str, chart=None, markup=None,
 
 def send_educational_setup(candidate: SignalCandidate,
                            chart_df: Optional[pd.DataFrame]) -> bool:
-    """Publish the initial WATCH; COST_SAVER is text-only and render-free.
+    """Publish the initial WATCH as an atomic chart + concise-message package.
 
-    The first public item is an observation, not an entry package.  Under the
-    active profile it therefore sends one compact text post and allocates no
-    chart, long detail, separator or mirror.  LEGACY_FULL and the explicit
-    initial-chart override remain reversible rollback paths.
+    The first public item is an observation, not an entry package. COST_SAVER
+    still removes the duplicate long destination, separators and intermediate
+    stages, but the concise setup card itself may never publish without its
+    evidence chart.
     """
     target = CHAT_ID_EDUCATION or CHAT_ID_ADMIN
     _stamp_source_candle(candidate, chart_df)
@@ -9281,19 +9281,21 @@ def send_educational_setup(candidate: SignalCandidate,
             _store_alert_message_id(
                 candidate, "education_message_id", detail_mid)
     else:
-        # Active contract: WATCH is text-only.  An explicit chart override can
-        # temporarily restore the old compact image without restoring the long
-        # education package or separator.
-        if initial_alert_chart_enabled(candidate):
-            chart, alert_file_id = (_stage_chart(
-                candidate, "alert", chart_df, confirmed=False)
-                if chart_df is not None else (None, ""))
-            if not chart and not alert_file_id:
-                print(f"Initial compact blocked {candidate.signal_id}: "
-                      "required chart artifact missing")
-                return False
-        else:
-            candidate.metadata["initial_watch_text_only"] = True
+        # Active compact contract: one chart + one concise card.  This is a hard
+        # invariant rather than an operations toggle; stale cost-profile env
+        # values may not leak a text-only setup into Telegram.
+        if not initial_alert_chart_enabled(candidate):
+            print(f"Initial compact blocked {candidate.signal_id}: "
+                  "chart policy invariant disabled unexpectedly")
+            return False
+        chart, alert_file_id = (_stage_chart(
+            candidate, "alert", chart_df, confirmed=False)
+            if chart_df is not None else (None, ""))
+        if not chart and not alert_file_id:
+            print(f"Initial compact blocked {candidate.signal_id}: "
+                  "required chart artifact missing")
+            return False
+        candidate.metadata.pop("initial_watch_text_only", None)
 
     slot_mid = 0
     try:
@@ -9922,7 +9924,7 @@ def _spot_event_candidate(event: dict):
         signal_id=f"spot-update-{event.get('symbol') or 'X'}-{tf}",
         symbol=str(event.get("symbol") or ""), style="SWING",
         setup_code="SPOTUPDATE", setup_name="SPOT UPDATE",
-        strategy_fa="رویداد مهم اسپوت", direction="LONG", score=8,
+        strategy_fa="رویداد مهم اسپوت", direction="LONG", score=9,
         status="CONFIRMED",
         entry_zone_bottom=close * 0.995, entry_zone_top=close * 1.005,
         planned_entry=close, sl=close * 0.92, tp1=close * 1.12,

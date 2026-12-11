@@ -12,7 +12,7 @@ from analysis.risk import build_money_management
 from bot.messages_v7 import build_confirmed_message, build_educational_message
 
 
-def make_candidate(status="EDUCATIONAL", score=8):
+def make_candidate(status="EDUCATIONAL", score=9):
     return SignalCandidate(
         signal_id=generate_viva_signal_id("BTCUSDT", "SWING", "LSR"),
         symbol="BTCUSDT",
@@ -69,7 +69,7 @@ class V7ModelTests(unittest.TestCase):
         self.assertNotIn("ENTRY CONFIRMED", text)
 
     def test_confirmed_message_has_numbered_reason_and_risk(self):
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         text = build_confirmed_message(candidate)
         self.assertIn("ENTRY CONFIRMED", text)
@@ -80,7 +80,7 @@ class V7ModelTests(unittest.TestCase):
     def test_lifecycle_chart_stays_on_trigger_tf_while_tool_is_young(self):
         from unittest.mock import patch
         from bot.messages_v7 import _lifecycle_chart_frame
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.trigger_timeframe = "15m"
         candidate.confirmed_at = iso_now()
         candidate.metadata["tool_anchor_ts"] = iso_now()
@@ -98,7 +98,7 @@ class V7ModelTests(unittest.TestCase):
     def test_opted_final_chart_uses_the_single_1h_to_2h_temporal_step(self):
         from unittest.mock import patch
         from bot.messages_v7 import _lifecycle_chart_frame
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.setup_code = "TECHCLASSIC"
         candidate.trigger_timeframe = "1h"
         entry = datetime.now(timezone.utc).replace(
@@ -140,7 +140,7 @@ class V7ModelTests(unittest.TestCase):
         empirically safe 144-DPI cap avoids Railway's transient OOM peak."""
         from bot.messages_v7 import generate_chart
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         timestamps = pd.date_range("2026-01-01", periods=100, freq="15min")
         closes = [99.0 + index * 0.01 for index in range(100)]
@@ -164,7 +164,7 @@ class V7ModelTests(unittest.TestCase):
     def test_money_management_caps_margin(self):
         # «مدیریت سرمایه استاندارد» math → pin the profile flag off
         # («مدیریت ویوا» is the live default since 09-20).
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         from tests.test_trade_management import _forced_profile
         with _forced_profile(False):
             plan = build_money_management(candidate, account=1000)
@@ -290,14 +290,14 @@ class V7ModelTests(unittest.TestCase):
         rows[-2].update({"open": 99.9, "high": 100.3, "low": 99.4, "close": 100.0, "volume": 1000})
         rows[-1].update({"open": 99.8, "high": 101.5, "low": 99.5, "close": 101.2, "volume": 2500})
         frame = pd.DataFrame(rows)
-        candidate = make_candidate(score=7)
+        candidate = make_candidate(score=8)
         # This fixture represents a 1.2 ATR context; the confirmation is close
         # enough to the POI and must not be classified as a chased entry.
         candidate.metadata["atr"] = 2.2
         confirmed, candidate, _ = evaluate_confirmation(candidate, frame)
         self.assertTrue(confirmed)
         self.assertEqual(candidate.status, "CONFIRMED")
-        self.assertGreaterEqual(candidate.score, 8)
+        self.assertGreaterEqual(candidate.score, 9)
 
         first_score = candidate.score
         first_confirmed_at = candidate.confirmed_at
@@ -312,7 +312,7 @@ class V7PublicationFlowTests(unittest.TestCase):
     def test_late_confirmation_is_cancelled_before_telegram_or_result_monitoring(self):
         import main as scanner_main
 
-        candidate = make_candidate("APPROACHING", 8)
+        candidate = make_candidate("APPROACHING", 9)
         candidate.confirmed_at = iso_now()
         candidate.metadata["technical_confirmation_complete"] = True
         frame = pd.DataFrame({"close": [100.0]})
@@ -403,11 +403,11 @@ class V7PersistenceTests(unittest.TestCase):
         from database.candidate_store import add_candidate
 
         first = make_candidate("EDUCATIONAL", 7)
-        independent = make_candidate("EDUCATIONAL", 8)
+        independent = make_candidate("EDUCATIONAL", 9)
         independent.style = "SCALP"
         independent.setup_code = "TLR"
         independent.direction = "SHORT"
-        duplicate = make_candidate("EDUCATIONAL", 8)
+        duplicate = make_candidate("EDUCATIONAL", 9)
         # Reservation dedupe is evidence-based by design. Geometry-less legacy
         # rows are ID-isolated, so give the true twin a shared detector lineage
         # while leaving the independent scenario genuinely independent.
@@ -421,7 +421,7 @@ class V7PersistenceTests(unittest.TestCase):
         from database.repository_v7 import acquire_symbol_lock, release_symbol_lock
 
         first = make_candidate("EDUCATIONAL", 7)
-        second = make_candidate("EDUCATIONAL", 8)
+        second = make_candidate("EDUCATIONAL", 9)
         self.assertTrue(acquire_symbol_lock(first))
         self.assertTrue(acquire_symbol_lock(second))
         release_symbol_lock(first.symbol, first.signal_id)
@@ -431,7 +431,7 @@ class V7PersistenceTests(unittest.TestCase):
     def test_staged_confirmation_is_hidden_until_publication_is_committed(self):
         from database.repository_v7 import mark_confirmation_published, save_confirmed_signal
         from database.db import get_active_signals, get_recent_signals
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         self.assertTrue(save_confirmed_signal(candidate))
 
@@ -453,7 +453,7 @@ class V7PersistenceTests(unittest.TestCase):
             save_confirmed_signal,
         )
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         save_confirmed_signal(candidate)
         # One pending position must not consume Viva's configured 3-position
@@ -467,7 +467,7 @@ class V7PersistenceTests(unittest.TestCase):
         from database.repository_v7 import mark_confirmation_published, save_confirmed_signal
         from database.db import get_recent_signals
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         confirmed_time = utc_now().replace(microsecond=0)
         candidate.confirmed_at = confirmed_time.isoformat(timespec="seconds")
         self.assertTrue(save_confirmed_signal(candidate))
@@ -517,9 +517,9 @@ class V7PersistenceTests(unittest.TestCase):
         from database.db import get_dashboard_summary, get_recent_signals, get_strategy_performance
         from database.repository_v7 import save_confirmed_signal
 
-        unpublished = make_candidate("CONFIRMED", 8)
+        unpublished = make_candidate("CONFIRMED", 9)
         unpublished.confirmed_at = iso_now()
-        legacy = make_candidate("CONFIRMED", 8)
+        legacy = make_candidate("CONFIRMED", 9)
         legacy.confirmed_at = iso_now()
         self.assertTrue(save_confirmed_signal(unpublished))
         self.assertTrue(save_confirmed_signal(legacy))
@@ -552,7 +552,7 @@ class V7PersistenceTests(unittest.TestCase):
         from database import db
         from database.repository_v7 import mark_confirmation_published, save_confirmed_signal
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         save_confirmed_signal(candidate)
         mark_confirmation_published(candidate.signal_id)
@@ -594,7 +594,7 @@ class V7PersistenceTests(unittest.TestCase):
     def test_confirmed_publication_resumes_without_duplicate_chart(self):
         from bot import messages_v7
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         def _photo(*args, **kwargs):
             messages_v7._LAST_PHOTO_FILE[101] = "CONFIRM-FILE"

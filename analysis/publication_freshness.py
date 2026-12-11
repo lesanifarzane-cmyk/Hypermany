@@ -94,6 +94,33 @@ def _break_age(md: Dict) -> Optional[int]:
     return None
 
 
+def _techclassic_watch_max_late_minutes(candidate, tf: str) -> Optional[float]:
+    """One lower-timeframe candle is the maximum age of a new public TC WATCH.
+
+    A 4h frame used to remain numerically ``age=0`` for 239 minutes.  That let
+    VIVA-TECE-T709455 publish 159 minutes after its source close, when price had
+    already moved far beyond the frozen zone.  TECHCLASSIC confirmations are
+    deliberately watched one step lower (1h→15m, 4h→1h), so that same step is
+    the honest wall-clock freshness budget for its *first* public alert.
+    Private 15m GOLDEN research is excluded: it creates no WATCH publication.
+    """
+    try:
+        from analysis.setup_timeframes import techclassic_private_15m_hold
+        if techclassic_private_15m_hold(candidate):
+            return None
+    except Exception:
+        pass
+    setup = str(getattr(candidate, "setup_code", "") or "").strip().upper()
+    if setup != "TECHCLASSIC" or str(tf or "").lower() not in {"1h", "4h"}:
+        return None
+    try:
+        from analysis.confirm_r62 import confirm_tf_for_trigger
+        lower = str(confirm_tf_for_trigger(tf) or "").lower()
+    except Exception:
+        lower = {"1h": "15m", "4h": "1h"}.get(str(tf or "").lower(), "")
+    return _minutes(lower) if lower else None
+
+
 def initial_publication_freshness(candidate, frame=None, *, now=None) -> Tuple[bool, Dict]:
     """Return ``(allowed, evidence)`` for the first public alert.
 
@@ -138,10 +165,17 @@ def initial_publication_freshness(candidate, frame=None, *, now=None) -> Tuple[b
     state_text = "|".join(str(v or "").upper() for v in raw_states)
     terminal_bad = any(token in state_text for token in
                        ("STALE", "INVALIDATED", "EXHAUSTED", "PAST_MARKET"))
-    allowed = (not terminal_bad and elapsed <= 1
+    tc_max_late = _techclassic_watch_max_late_minutes(candidate, tf)
+    tc_too_late = bool(
+        tc_max_late is not None
+        and late_minutes > float(tc_max_late) + 1e-9
+    )
+    allowed = (not terminal_bad and not tc_too_late and elapsed <= 1
                and (total_break_age is None or total_break_age <= 1))
     if terminal_bad:
         reason = "TERMINAL_STATE"
+    elif tc_too_late:
+        reason = "TECHCLASSIC_WATCH_WALLCLOCK_EXPIRED"
     elif elapsed > 1:
         reason = "IMMUTABLE_FRAME_TOO_OLD"
     elif total_break_age is not None and total_break_age > 1:
@@ -156,6 +190,10 @@ def initial_publication_freshness(candidate, frame=None, *, now=None) -> Tuple[b
         "immutable_frame_age_bars": elapsed,
         "detector_break_age_bars": detector_age,
         "total_break_age_bars": total_break_age,
+        "max_initial_late_minutes": tc_max_late,
+        "setup_freshness_policy": (
+            "TECHCLASSIC_ONE_LOWER_TF_WALLCLOCK_V1" if tc_max_late is not None
+            else "IMMUTABLE_FRAME_V1"),
     })
     md["publication_freshness"] = evidence
     if not allowed:

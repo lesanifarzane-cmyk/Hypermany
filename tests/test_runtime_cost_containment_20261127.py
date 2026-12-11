@@ -69,6 +69,68 @@ def test_candidate_iterator_filters_private_payloads_before_object_expansion(mon
     assert decoded == ["pub-0000", "pub-0001", "pub-0002"]
 
 
+def test_marker_filter_expands_only_private_techclassic_golden_lane(monkeypatch):
+    from analysis.setup_timeframes import (
+        TECHCLASSIC_PRIVATE_MARKER, mark_techclassic_private_15m,
+    )
+    from database import candidate_store as store
+
+    legacy = [_candidate(f"legacy-{index:04d}").to_json() for index in range(5)]
+    private = _candidate("golden-0001")
+    private.setup_code = "TECHCLASSIC"
+    private.trigger_timeframe = "15m"
+    assert mark_techclassic_private_15m(private) is True
+    monkeypatch.setattr(
+        store, "_active_payload_snapshot",
+        lambda: legacy + [private.to_json()])
+
+    batches = list(store.iter_active_candidate_batches(
+        8, include_statuses={"QUALITY_HOLD"},
+        include_metadata_markers={TECHCLASSIC_PRIVATE_MARKER}))
+    assert [[item.signal_id for item in batch] for batch in batches] == [
+        ["golden-0001"]]
+
+    legacy_batches = list(store.iter_active_candidate_batches(
+        8, include_statuses={"QUALITY_HOLD"},
+        exclude_metadata_markers={TECHCLASSIC_PRIVATE_MARKER}))
+    assert sum(len(batch) for batch in legacy_batches) == 5
+
+
+def test_private_golden_hold_stays_fast_without_expanding_legacy_book(monkeypatch):
+    import main
+    from analysis.setup_timeframes import mark_techclassic_private_15m
+    from database import candidate_store as store
+
+    private = _candidate("golden-fast")
+    private.setup_code = "TECHCLASSIC"
+    private.trigger_timeframe = "15m"
+    assert mark_techclassic_private_15m(private) is True
+    legacy = [_candidate(f"legacy-{index:04d}").to_json() for index in range(4)]
+    public = _candidate(
+        "public-fast", status="APPROACHING",
+        expires_at="2099-01-01T00:00:00+00:00").to_json()
+    monkeypatch.setattr(
+        store, "_active_payload_snapshot",
+        lambda: legacy + [private.to_json(), public])
+    monkeypatch.setattr(main, "_quality_hold_candle_sweep_due", lambda: False)
+    monkeypatch.setattr(main, "_take_quality_hold_dirty_ids", lambda: set())
+    monkeypatch.setattr(main, "_release_if_memory_pressure", lambda _lane: False)
+
+    seen = []
+    monkeypatch.setattr(
+        main, "monitor_candidates",
+        lambda batch, *, shared_frames: (
+            seen.extend(item.signal_id for item in batch)
+            or {"active": len(batch), "approaching": 0,
+                "confirmed": 0, "cancelled": 0}))
+
+    main._monitor_candidates_batched()
+    main._monitor_candidates_batched()
+    assert seen.count("golden-fast") == 2
+    assert seen.count("public-fast") == 2
+    assert not any(signal_id.startswith("legacy-") for signal_id in seen)
+
+
 def test_fifteen_minute_cost_model_expands_private_book_once_not_every_tick(monkeypatch):
     """90 ten-second ticks: QH once, public chains on all 90 ticks."""
     import main
