@@ -224,8 +224,14 @@ jobs:
           elif not expected_domain and len(attached_domains) == 1:
               resolved_domain = attached_domains[0]
           elif attached_domains:
+              # Safe diagnostic only: public hostnames are not credentials.
+              # Keep the exact-domain guard closed, but expose the singleton or
+              # unexpected set so repository configuration can be repaired
+              # without guessing or weakening project/service identity checks.
+              attached = ",".join(sorted(attached_domains)) or "<none>"
               raise SystemExit(
-                  "the exact Setup 4 production domain is not attached")
+                  "the exact Setup 4 production domain is not attached; "
+                  f"configured={expected_domain or '<empty>'}; attached={attached}")
           elif mode != "DEPLOY":
               raise SystemExit(
                   "the exact Setup 4 production domain is not attached")
