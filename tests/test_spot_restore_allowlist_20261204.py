@@ -1,9 +1,9 @@
 """Function-level provenance allowlist for the 30 Nov Spot restoration.
 
-Detector/adapter bytes are asserted in test_spot_restore_20261130.  This file
-proves that every other divergence inside the two Spot orchestration/renderer
-modules is explicitly confined to publication lifecycle, accepted graphics,
-composition, or the 4 Dec spacing/history corrections.
+Detector/adapter function deltas are asserted in test_spot_restore_20261130.
+This file proves that every other divergence inside the two Spot
+orchestration/renderer modules is explicitly confined to publication lifecycle,
+accepted graphics, composition, or the reviewed spacing/history corrections.
 """
 from __future__ import annotations
 
@@ -73,7 +73,8 @@ SPOT_RENDERER_ADDED = {
     "_spot_candle_view_bounds", "_spot_final_viewport_plan",
     "_spot_logo_tip_fraction", "_spot_prepare_render_lines",
     "_spot_watermark_image",
-    "_spot_projection_display_x", "_spot_public_composition_metrics",
+    "_spot_projection_display_x", "_spot_projected_line_xy",
+    "_spot_public_composition_metrics",
     "spot_public_spacing_plan",
 }
 

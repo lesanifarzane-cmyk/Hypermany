@@ -237,19 +237,23 @@ def test_macro_discovery_refuses_a_structure_that_does_not_contain_price():
 
     frame = _frame(400)
     x0, x1 = 60, 360
-    mid = float(frame["close"].iloc[x0])
+    hi = float(frame["high"].max())
 
-    def command(analysis):
+    def command(analysis, _frame):
         return {
             "type": "CHANNEL_ASCENDING", "law_slug": "CHANNEL_ASCENDING",
             "shape": "parallel", "spot_analysis_window": 350,
             "spot_geometry_quality": 1.0, "pattern_tf": "1d",
+            "spot_pair_overlap_ratio": 1.0,
+            "spot_weak_edge_age_bars": 10,
             "x0": x0, "x1": x1,
+            # Both rails float above the claimed price episode.  The live-inside
+            # predicate is mocked below so only macro containment can reject it.
             "lines": [
-                _line("HIGH", mid * math.exp(1.20 * 0.10),
-                      mid * math.exp(1.20 * 0.10), x0, x1, touches=(x0, x1)),
-                _line("LOW", mid / math.exp(1.20 * 0.10),
-                      mid / math.exp(1.20 * 0.10), x0, x1, touches=(x0, x1)),
+                _line("HIGH", hi * 1.30, hi * 1.30,
+                      x0, x1, touches=(x0, x1)),
+                _line("LOW", hi * 1.10, hi * 1.10,
+                      x0, x1, touches=(x0, x1)),
             ],
         }
 

@@ -2424,6 +2424,80 @@ def _commit_spot_receipts(batch, failed_symbols, *, global_failure: bool = False
     return result
 
 
+def _spot_failure_key(symbol: str, tf: str, stage: str,
+                      geometry_id: str = "", spot_lane: str = "LIVE") -> str:
+    """Stable, queryable identity for one Spot publication failure lane."""
+    def clean(value, default):
+        text = "".join(
+            char for char in str(value or "").strip().upper()
+            if char.isalnum() or char in {"_", "-"})
+        return (text or default)[:96]
+
+    return "|".join((
+        "spot_failure",
+        clean(symbol, "UNKNOWN"),
+        clean(tf, "ALL"),
+        clean(spot_lane, "LIVE"),
+        clean(stage, "UNKNOWN"),
+        clean(geometry_id, "NO_GEOMETRY"),
+    ))
+
+
+def _spot_failure_receipt(symbol: str, tf: str, *, stage: str, reason: str,
+                          geometry_id: str = "", public_code: str = "",
+                          spot_lane: str = "LIVE", detail: str = "",
+                          retryable: bool = True) -> bool:
+    """Persist exact Spot failure identity/reason without blocking the lane."""
+    try:
+        from database.bot_kv import get_json, set_json
+        key = _spot_failure_key(
+            symbol, tf, stage, geometry_id=geometry_id, spot_lane=spot_lane)
+        previous = get_json(key, {}) or {}
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        payload = {
+            "schema": "SPOT_FAILURE_RECEIPT_V1",
+            "status": "OPEN" if retryable else "TERMINAL",
+            "symbol": str(symbol or "").upper(),
+            "tf": str(tf or "").upper(),
+            "spot_lane": _spot_lane(spot_lane),
+            "stage": str(stage or "").upper(),
+            "reason": str(reason or "UNKNOWN")[:160],
+            "detail": str(detail or "")[:400],
+            "geometry_id": str(geometry_id or "").strip().lower(),
+            "public_code": str(public_code or "").strip()[:96],
+            "retryable": bool(retryable),
+            "attempt_count": int(previous.get("attempt_count") or 0) + 1,
+            "first_at": str(previous.get("first_at") or now),
+            "last_at": now,
+        }
+        return bool(set_json(key, payload))
+    except Exception:
+        return False
+
+
+def _spot_failure_resolve(symbol: str, tf: str, *, stage: str,
+                          geometry_id: str = "", spot_lane: str = "LIVE",
+                          resolution: str = "PUBLISHED") -> bool:
+    """Close an earlier receipt only after that exact stage succeeds."""
+    try:
+        from database.bot_kv import get_json, set_json
+        key = _spot_failure_key(
+            symbol, tf, stage, geometry_id=geometry_id, spot_lane=spot_lane)
+        previous = get_json(key, {}) or {}
+        if not previous:
+            return True
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        payload = dict(previous)
+        payload.update({
+            "status": "RESOLVED",
+            "resolved_at": now,
+            "resolution": str(resolution or "PUBLISHED")[:160],
+        })
+        return bool(set_json(key, payload))
+    except Exception:
+        return False
+
+
 def _spot_status_write(reason: str, stats: Optional[Dict[str, int]] = None) -> None:
     """Viva 09-23/24 («چرا اسپات رو فعال نمیکنی؟؟»): the lane's liveness is
     VISIBLE — reason + last-pass counters in KV, surfaced in the app."""
@@ -2846,6 +2920,20 @@ def run_spot_scan() -> Dict[str, int]:
                     if not outcome.get("ok"):
                         complete = False
                         reason = str(outcome.get("reason") or "UNKNOWN")
+                        _failure_geometry = str(
+                            aitem.get("spot_pattern_id") or "").strip().lower()
+                        _failure_code = str(
+                            (getattr(candidate, "metadata", None) or {}).get(
+                                "public_code")
+                            or getattr(candidate, "signal_id", "") or "")
+                        if not _spot_failure_receipt(
+                                symbol, tf, stage=stage_name, reason=reason,
+                                geometry_id=_failure_geometry,
+                                public_code=_failure_code, spot_lane=lane,
+                                detail=str(outcome.get("detail") or ""),
+                                retryable=reason != "POLICY_BLOCKED"):
+                            stats["failure_receipt_write_fail"] = \
+                                stats.get("failure_receipt_write_fail", 0) + 1
                         stats["domino_deferred"] = stats.get("domino_deferred", 0) + 1
                         if reason == "POLICY_BLOCKED":
                             stats["quality_gate_skip"] = \
@@ -2867,6 +2955,15 @@ def run_spot_scan() -> Dict[str, int]:
                                     stats.get("alert_send_fail", 0) + 1
                         print(f"spot domino deferred {symbol}|{tf}|{stage_name}: {reason}")
                         break
+                    if not _spot_failure_resolve(
+                            symbol, tf, stage=stage_name,
+                            geometry_id=str(
+                                aitem.get("spot_pattern_id") or "").strip().lower(),
+                            spot_lane=lane,
+                            resolution=("PUBLISHED" if outcome.get("posted")
+                                        else "ALREADY_COMMITTED")):
+                        stats["failure_receipt_write_fail"] = \
+                            stats.get("failure_receipt_write_fail", 0) + 1
                     if outcome.get("posted"):
                         stats["alerts"] = stats.get("alerts", 0) + 1
                 if not complete:
@@ -2878,8 +2975,19 @@ def run_spot_scan() -> Dict[str, int]:
                     symbol, tf, str(aitem.get("pattern") or ""),
                     str(aitem.get("spot_pattern_id") or ""), lane)
             except Exception as exc:
-                _spot_failed_symbols.add(str(aitem.get("symbol") or "").upper())
+                _alert_failure_symbol = str(aitem.get("symbol") or "").upper()
+                _spot_failed_symbols.add(_alert_failure_symbol)
                 stats["errors"] += 1
+                if not _spot_failure_receipt(
+                        _alert_failure_symbol, str(aitem.get("tf") or ""),
+                        stage=str(aitem.get("stage") or "SPOT_WATCH"),
+                        reason=f"{type(exc).__name__}",
+                        geometry_id=str(
+                            aitem.get("spot_pattern_id") or "").strip().lower(),
+                        public_code=str(aitem.get("public_code") or ""),
+                        spot_lane=_spot_item_owner_lane(aitem), detail=str(exc)):
+                    stats["failure_receipt_write_fail"] = \
+                        stats.get("failure_receipt_write_fail", 0) + 1
                 print(f"spot alert warning {aitem.get('symbol')}: {exc}")
     except ImportError as exc:
         _spot_global_receipt_failure = True
@@ -3109,6 +3217,20 @@ def run_spot_scan() -> Dict[str, int]:
                     str(_confirm_claim.get("token") or ""))
                 _spot_failed_symbols.add(str(cand.symbol).upper())
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
+                _confirm_failure_reason = (
+                    "ATOMIC_SNAPSHOT_MISSING" if confirm_frame is None
+                    else "CHART_MISSING")
+                if not _spot_failure_receipt(
+                        cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                        reason=_confirm_failure_reason,
+                        geometry_id=_confirm_geometry,
+                        public_code=str(
+                            _confirm_md.get("public_code")
+                            or getattr(cand, "signal_id", "") or ""),
+                        spot_lane=_cand_lane,
+                        detail="confirmation artifact was not available"):
+                    stats["failure_receipt_write_fail"] = \
+                        stats.get("failure_receipt_write_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
             if chart or file_id:
                 # r57 (Viva: «آپدیتهای شکست و تایید به اولین هشدار ریپلای
@@ -3128,6 +3250,12 @@ def run_spot_scan() -> Dict[str, int]:
                     reply_to=int(_alert_kv.get("mid") or 0),
                     chain_claim=_confirm_claim)
                 if _pub_mid:
+                    if not _spot_failure_resolve(
+                            cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                            geometry_id=_confirm_geometry, spot_lane=_cand_lane,
+                            resolution=f"PUBLISHED:{int(_pub_mid)}"):
+                        stats["failure_receipt_write_fail"] = \
+                            stats.get("failure_receipt_write_fail", 0) + 1
                     try:
                         from analysis.spot_engine import spot_chart_budget_commit
                         spot_chart_budget_commit(
@@ -3183,6 +3311,16 @@ def run_spot_scan() -> Dict[str, int]:
                 else:
                     _spot_failed_symbols.add(str(cand.symbol).upper())
                     stats["send_fail"] = stats.get("send_fail", 0) + 1
+                    if not _spot_failure_receipt(
+                            cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                            reason="SEND_FAILED", geometry_id=_confirm_geometry,
+                            public_code=str(
+                                _confirm_md.get("public_code")
+                                or getattr(cand, "signal_id", "") or ""),
+                            spot_lane=_cand_lane,
+                            detail="tf_channel_publish_confirmed returned no message id"):
+                        stats["failure_receipt_write_fail"] = \
+                            stats.get("failure_receipt_write_fail", 0) + 1
                     stats["last_error"] = f"publish returned 0 {cand.symbol} code={str((cand.metadata or {}).get('public_code') or cand.signal_id)[:28]}"
                     # round 16: a SEND FAILURE does not close the ladder for
                     # its shape (only a real publish does, via the stamp)
@@ -3192,6 +3330,18 @@ def run_spot_scan() -> Dict[str, int]:
         except Exception as exc:
             _spot_failed_symbols.add(str(cand.symbol).upper())
             stats["errors"] += 1
+            _exception_md = dict(getattr(cand, "metadata", None) or {})
+            if not _spot_failure_receipt(
+                    cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                    reason=f"{type(exc).__name__}",
+                    geometry_id=str(
+                        _exception_md.get("spot_pattern_id") or "").strip().lower(),
+                    public_code=str(
+                        _exception_md.get("public_code")
+                        or getattr(cand, "signal_id", "") or ""),
+                    spot_lane=_cand_lane, detail=str(exc)):
+                stats["failure_receipt_write_fail"] = \
+                    stats.get("failure_receipt_write_fail", 0) + 1
             stats["last_error"] = f"{type(exc).__name__}: {exc}"[:160]
             print(f"spot publish warning {cand.symbol}: {exc}")
     # ── SPOT HIT DOMINO: h1/h2/h3 are required chart nodes and ride the

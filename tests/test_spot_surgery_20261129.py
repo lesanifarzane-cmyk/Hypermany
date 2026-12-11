@@ -153,21 +153,27 @@ def test_macro_discovery_uses_long_windows_and_returns_one_distinct_inside_shape
     monkeypatch.setattr(engine_spot, "spot_analysis_windows",
                         lambda length, tf: (350, 400))
 
-    def analyze(_frame, lane, lookback=None):
-        seen.append((lane, lookback))
+    def analyze(_frame, lane, lookback=None, *, selection_lane="LIVE"):
+        seen.append((lane, lookback, selection_lane))
         return {"kind": "pattern", "window": int(lookback)}
 
     monkeypatch.setattr(engine_spot, "analyze", analyze)
 
     def command(analysis, _frame):
         window = analysis["window"]
+        if window == 350:
+            high_touches, low_touches, weak_age = [200, 300, 390], [220, 360], 39
+        else:
+            high_touches, low_touches, weak_age = [100, 280, 390], [120, 350], 49
         return {
             "type": "RECTANGLE_BULLISH", "law_slug": "RECTANGLE_BULLISH",
             "shape": "parallel", "spot_analysis_window": window,
             "spot_geometry_quality": float(window),
+            "spot_pair_overlap_ratio": 1.0,
+            "spot_weak_edge_age_bars": weak_age,
             "lines": [
-                {"side": "HIGH", "touch_indices": [0, 60, 120]},
-                {"side": "LOW", "touch_indices": [20, 80]},
+                {"side": "HIGH", "touch_indices": high_touches},
+                {"side": "LOW", "touch_indices": low_touches},
             ],
         }
 
@@ -178,7 +184,7 @@ def test_macro_discovery_uses_long_windows_and_returns_one_distinct_inside_shape
                         lambda item: f"macro-{item['spot_analysis_window']}")
 
     result = spot_adapter.detect_spot_macro_patterns(frame, "1d")
-    assert seen == [("1d", 350), ("1d", 400)]
+    assert seen == [("1d", 350, "MACRO"), ("1d", 400, "MACRO")]
     assert len(result) == 1
     assert result[0]["spot_macro"] is True
     assert result[0]["spot_lane"] == "MACRO"

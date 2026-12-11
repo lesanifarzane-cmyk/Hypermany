@@ -559,6 +559,10 @@ def analysis_to_render_pattern(analysis: dict, frame) -> Optional[dict]:
         "spot_live_supported": bool(analysis.get("live_supported")),
         "spot_evidence_union_bars": int(
             analysis.get("evidence_union_bars") or 0),
+        "spot_pair_overlap_ratio": float(
+            analysis.get("pair_overlap_ratio") or 0.0),
+        "spot_selection_lane": str(
+            analysis.get("selection_lane") or "LIVE").upper(),
         "spot_pivot_radius": int(analysis.get("pivot_radius") or 2),
         "spot_touch_tolerance_atr": float(
             analysis.get("touch_tolerance_atr") or 0.60),
@@ -686,7 +690,8 @@ def detect_spot_macro_patterns(frame, tf: str, *, exclude=()) -> list:
         if int(window) < min_window:
             continue
         try:
-            analysis = engine_spot.analyze(frame, lane, lookback=int(window))
+            analysis = engine_spot.analyze(
+                frame, lane, lookback=int(window), selection_lane="MACRO")
             if not analysis:
                 continue
             command = (single_line_to_render_pattern(analysis, frame)
@@ -698,21 +703,87 @@ def detect_spot_macro_patterns(frame, tf: str, *, exclude=()) -> list:
             fingerprint = spot_pattern_fingerprint(command)
             if not fingerprint or fingerprint in seen:
                 continue
-            seen.add(fingerprint)
             touches = sorted({
                 int(idx) for line in (command.get("lines") or [])
                 for idx in (line.get("touch_indices") or [])})
             span = (max(touches) - min(touches)) if len(touches) >= 2 else 0
             if span < max(60, int(window * 0.20)):
                 continue
+
+            lines = list(command.get("lines") or [])
+            pair_overlap = float(command.get("spot_pair_overlap_ratio") or 0.0)
+            weak_age = int(command.get("spot_weak_edge_age_bars") or 0)
+            if len(lines) >= 2:
+                if pair_overlap + 1e-12 < \
+                        engine_spot.SPOT_MACRO_PAIR_MIN_OVERLAP_RATIO:
+                    continue
+                max_weak_age = max(
+                    30, int(math.floor(
+                        span * engine_spot.SPOT_MACRO_WEAK_EDGE_MAX_SPAN_FRACTION)))
+                if weak_age > max_weak_age:
+                    continue
+                # Macro rails must bound the price episode they claim to own.
+                # This reuses the existing read-only measurement but does NOT
+                # trim/refit either detector equation (the rejected 6b1 path).
+                from analysis import spot_band_law as _macro_band_law
+                containment = _macro_band_law.containment(command, frame)
+                if (containment.get("inside_ratio") is not None
+                        and not containment.get("ok")):
+                    continue
+                command["spot_macro_containment"] = {
+                    "inside_ratio": containment.get("inside_ratio"),
+                    "max_excursion": containment.get("max_excursion"),
+                }
+                # Measure the untouched pair on the SAME natural crop the
+                # renderer will use.  Unlike the rejected conformance path this
+                # never trims a span or edits touches: an over-wide pair simply
+                # stays silent, allowing the valid principal upper rail to keep
+                # its independent owner.
+                try:
+                    from analysis.spot_pattern_engine import (
+                        _spot_context_fraction, _spot_minimum_visible_bars,
+                        _spot_render_start)
+                    render_start = _spot_render_start(
+                        frame, command,
+                        minimum_bars=_spot_minimum_visible_bars(lane),
+                        context_fraction=_spot_context_fraction(lane))
+                    render_panel = _macro_band_law.panel_for(
+                        command, frame, start_idx=render_start)
+                    band = _macro_band_law.measure(
+                        command, frame, panel=render_panel)
+                except Exception:
+                    band = {"ok": False, "applicable": True,
+                            "reason": "BAND_MEASUREMENT_FAILED"}
+                if band.get("applicable") and not band.get("ok"):
+                    continue
+                command["spot_macro_band"] = {
+                    "apex": band.get("apex"), "open": band.get("open"),
+                    "panel_log": band.get("panel_log"),
+                }
+            else:
+                # Honest one-rail macro context stays below every complete pair.
+                pair_overlap = 0.0
+                max_weak_age = max(30, span)
+
+            seen.add(fingerprint)
             command.update({
                 "spot_macro": True,
                 "spot_lane": "MACRO",
                 "spot_macro_window": int(window),
                 "spot_macro_evidence_span": int(span),
+                "spot_macro_pair_overlap_ratio": float(pair_overlap),
+                "spot_macro_weak_edge_age_limit": int(max_weak_age),
             })
-            rank = (span, int(window),
-                    float(command.get("spot_geometry_quality") or 0.0))
+            # Coherence and living evidence outrank raw age/span.  The former
+            # span-first tuple is what kept selecting the oldest disconnected
+            # lower rail merely because it covered more calendar bars.
+            rank = (
+                1 if len(lines) >= 2 else 0,
+                float(pair_overlap),
+                -float(weak_age) / max(1.0, float(span)),
+                float(span) / max(1.0, float(window)),
+                float(command.get("spot_geometry_quality") or 0.0),
+            )
             candidates.append((rank, command))
         except Exception as exc:
             print(f"Spot macro detector skipped {lane.upper()}-{window}: {exc}")

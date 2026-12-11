@@ -1,0 +1,48 @@
+{
+  "contract": "SPOT_QUALITY_RECOVERY_20261205_V1",
+  "writes_performed": false,
+  "commit_performed": false,
+  "push_performed": false,
+  "deploy_performed": false,
+  "events": [
+    {
+      "sha": "9b3fe2b0f3aceee33be8e0f9c7d02a2ca313a2eb",
+      "authored_at": "2026-11-27T17:21:59Z",
+      "meaning": "accepted visual target-clipping and tape-floor contract",
+      "renderer_blob": "8d407e0a3264908bbb35ecfb5d8e9e943c42bf6f"
+    },
+    {
+      "sha": "ebf30365daca4e1fa70906d04121d221b8fd76a8",
+      "authored_at": "2026-11-29T17:52:11Z",
+      "meaning": "first dedicated detect_spot_macro_patterns and MACRO_INSIDE lane; initial production deploy failed"
+    },
+    {
+      "sha": "1bb7175c17b85749e7701b46ed04303820ece6f0",
+      "authored_at": "2026-11-29T17:57:45Z",
+      "meaning": "first successful production descendant carrying the dedicated macro lane"
+    },
+    {
+      "sha": "2223e277b53ad4b3b29cf02f321feda668b5d789",
+      "authored_at": "2026-11-30T00:14:42Z",
+      "meaning": "accepted detector/adapter baseline",
+      "engine_blob": "5f79b0a519799cfd23aa69408a51dcb8dadb80f9",
+      "adapter_blob": "46ae6c2543b94826c0ff458b13ed7c99a3c77877"
+    },
+    {
+      "sha": "6b1c52b459644cd25c2f34cc09dd6434f30ac43f",
+      "authored_at": "2026-12-03T19:25:11Z",
+      "meaning": "later macro containment experiment; not wholesale-restored by this repair"
+    },
+    {
+      "sha": "973c8095df32456e61f20aeea6d401cbb5593013",
+      "authored_at": "2026-12-04T15:09:26Z",
+      "meaning": "incident regression: target contract reversed and macro selection returned to span-first restored adapter",
+      "renderer_blob": "04ee75baeab46d5183e83c1c31116878bbf0516e"
+    },
+    {
+      "sha": "0390f2802978b1d5a64614085c723b5669dbf273",
+      "authored_at": "2026-12-04T23:09:34Z",
+      "meaning": "current production base before this local repair"
+    }
+  ]
+}

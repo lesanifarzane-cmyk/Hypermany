@@ -1,0 +1,146 @@
+{
+  "symbol": "PIEVERSEUSDT",
+  "tf": "1d",
+  "lane": "MACRO",
+  "stage": "MACRO_INSIDE",
+  "direction": "LONG",
+  "rows": 386,
+  "input": "proof/inputs/ourbit/PIEVERSEUSDT_1d.csv",
+  "output": "proof/recovered/renders/PIEVERSEUSDT_1d_MACRO.png",
+  "command": {
+    "type": "CHANNEL_ASCENDING",
+    "law_slug": "CHANNEL_ASCENDING",
+    "shape": "parallel",
+    "lines": [
+      {
+        "side": "HIGH",
+        "slope": 0.010988997268065643,
+        "intercept": -0.16828313300259845,
+        "log_fit": true,
+        "log_slope": 0.0017821873121566922,
+        "log_intercept": -0.03379748462256326,
+        "x0": 23,
+        "x1": 259,
+        "points": [
+          {
+            "ts": "2025-12-07 00:00:00",
+            "timestamp": "2025-12-07 00:00:00",
+            "index": 23,
+            "price": 1.0167,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-11-30 00:00:00",
+            "timestamp": "2026-11-30 00:00:00",
+            "index": 381,
+            "price": 4.417900000000001,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 2,
+        "touch_indices": [
+          23,
+          381
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      },
+      {
+        "side": "LOW",
+        "slope": 0.0025489963123019807,
+        "intercept": -0.03853583464141874,
+        "log_fit": true,
+        "log_slope": 0.0017807569137005747,
+        "log_intercept": -0.6676671613298104,
+        "x0": 5,
+        "x1": 259,
+        "points": [
+          {
+            "ts": "2025-11-19 00:00:00",
+            "timestamp": "2025-11-19 00:00:00",
+            "index": 5,
+            "price": 0.2194,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-04-13 00:00:00",
+            "timestamp": "2026-04-13 00:00:00",
+            "index": 150,
+            "price": 0.3976,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 4,
+        "touch_indices": [
+          5,
+          150,
+          253,
+          259
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      }
+    ],
+    "law_valid": true,
+    "spot_complete_structure": true,
+    "spot_dedicated_engine": true,
+    "geometry_owner": "SPOT_ENGINE",
+    "engine_geometry": true,
+    "trade_geometry": true,
+    "select_state": "INSIDE",
+    "break_state": "INSIDE",
+    "spot_breakout": {
+      "status": "INSIDE",
+      "edge": null,
+      "event_index": null,
+      "bars_since_break": null,
+      "quality": null
+    },
+    "spot_raw_slug": "CHANNEL_ASCENDING",
+    "spot_name_slug": "CHANNEL_ASCENDING",
+    "spot_direction": "UP",
+    "pattern_tf": "1d",
+    "x0": 23,
+    "x1": 259,
+    "score": 48.8,
+    "touches": 6,
+    "spot_analysis_window": 386,
+    "spot_geometry_quality": 274.8541832187625,
+    "spot_evidence_quality": 530.0505840528186,
+    "spot_weak_edge_age_bars": 126,
+    "spot_active_edge_age_bars": 4,
+    "spot_active_edge_distance_atr": 5.103928016681123,
+    "spot_live_width_atr": 15.380850318076675,
+    "spot_inside_envelope": true,
+    "spot_live_supported": true,
+    "spot_evidence_union_bars": 376,
+    "spot_pair_overlap_ratio": 0.9291338582677166,
+    "spot_selection_lane": "MACRO",
+    "spot_pivot_radius": 2,
+    "spot_touch_tolerance_atr": 0.6,
+    "target_price": 19.34571477651262,
+    "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1",
+    "spot_macro_containment": {
+      "inside_ratio": 1.0,
+      "max_excursion": 0.0
+    },
+    "spot_macro": true,
+    "spot_lane": "MACRO",
+    "spot_macro_window": 386,
+    "spot_macro_evidence_span": 376,
+    "spot_macro_pair_overlap_ratio": 0.9291338582677166,
+    "spot_macro_weak_edge_age_limit": 188
+  }
+}

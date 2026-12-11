@@ -72,6 +72,13 @@ SPOT_LOCAL_EVIDENCE_TARGET_BARS = {"4h": 110, "1d": 50}
 # recover its active upper rail from detector-owned body evidence, but may not
 # use that wick to manufacture a wedge/channel.
 SPOT_PAIR_MIN_OVERLAP_RATIO = 0.20
+# Macro is a separate owner lane.  Its two rails may be old, but they must
+# describe the same episode: at least half of the shorter evidence span overlaps
+# in time, and the weaker rail cannot have gone untouched for more than half of
+# the complete macro evidence span.  These two checks reject the disconnected
+# PIEVERSE/PIPPIN composites without changing principal/live selection.
+SPOT_MACRO_PAIR_MIN_OVERLAP_RATIO = 0.50
+SPOT_MACRO_WEAK_EDGE_MAX_SPAN_FRACTION = 0.50
 SPOT_SEVERE_UPPER_WICK_ATR = 3.0
 SPOT_SINGLE_MIN_CONTACTS = 3
 SPOT_SINGLE_MIN_SPAN_BARS = 24
@@ -491,7 +498,23 @@ def _spot_live_selection_rank(tf: str, *, upper_distance_atr: float,
             int(evidence_union), -distance)
 
 
-def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
+def _spot_pair_overlap_ratio(upper_touches, lower_touches) -> float:
+    """Temporal overlap of two evidence rails against the shorter rail span."""
+    try:
+        upper = sorted({int(i) for i in (upper_touches or ())})
+        lower = sorted({int(i) for i in (lower_touches or ())})
+        spans = (max(upper) - min(upper), max(lower) - min(lower))
+        if min(spans) <= 0:
+            return 0.0
+        overlap = max(0, min(max(upper), max(lower))
+                      - max(min(upper), min(lower)))
+        return float(overlap) / float(min(spans))
+    except Exception:
+        return 0.0
+
+
+def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None,
+                 *, selection_lane: str = "LIVE"):
     """Best valid member of the eleven-family law across adaptive windows.
 
     Every fit keeps an exact standard-wick defining pair and independently
@@ -504,6 +527,7 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
         return None
     windows = ((min(int(lookback), len(df)),) if lookback is not None
                else spot_analysis_windows(len(df), tf))
+    macro_lane = str(selection_lane or "LIVE").upper() == "MACRO"
     candidates = []
     seen = set()
     touch_tolerance = spot_touch_tolerance_atr(tf)
@@ -538,6 +562,10 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
             try:
                 tu = sorted({int(x) for x in (res.upper.touches or ())})
                 tl = sorted({int(x) for x in (res.lower.touches or ())})
+                pair_overlap = _spot_pair_overlap_ratio(tu, tl)
+                if (macro_lane and pair_overlap + 1e-12
+                        < SPOT_MACRO_PAIR_MIN_OVERLAP_RATIO):
+                    continue
                 weak_latest = min(max(tu), max(tl))
                 weak_age = max(0, last - weak_latest)
                 active_age = max(0, last - max(tu))
@@ -551,12 +579,18 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                 live_supported = bool(
                     live_log >= lower_log - vg.CLOSE_VIOL_ATR * frame_atr)
                 union = max(max(tu), max(tl)) - min(min(tu), min(tl))
-                rank = _spot_live_selection_rank(
-                    tf, upper_distance_atr=upper_distance_atr,
+                base_rank = _spot_live_selection_rank(
+                    "3d" if macro_lane else tf,
+                    upper_distance_atr=upper_distance_atr,
                     live_width_atr=live_width_atr,
                     live_supported=live_supported,
                     evidence_union=union,
                     evidence_quality=evidence_quality)
+                # Macro coherence precedes breadth.  The old span-first path
+                # selected the longest available rails even when their evidence
+                # barely shared a market episode.
+                rank = ((float(pair_overlap),) + tuple(base_rank)
+                        if macro_lane else tuple(base_rank))
                 # Comparable reporting/cross-TF score.  Internal selection uses
                 # the auditable tuple above, never this lossy scalar.
                 quality = (float(evidence_quality)
@@ -582,8 +616,12 @@ def best_pattern(df: pd.DataFrame, tf: str, lookback: Optional[int] = None):
                 "spot_inside_envelope": bool(inside),
                 "spot_live_supported": bool(live_supported),
                 "spot_evidence_union_bars": int(union),
+                "spot_pair_overlap_ratio": float(pair_overlap),
+                "spot_selection_lane": "MACRO" if macro_lane else "LIVE",
                 "spot_selection_rank": list(rank),
                 "spot_selection_law": (
+                    "PAIR_OVERLAP_THEN_UPPER_LIVE_THEN_EVIDENCE_MACRO_V4"
+                    if macro_lane else
                     "UPPER_LIVE_3ATR_BAND_THEN_SUPPORTED_THEN_"
                     "REFERENCE_SPAN_LOCAL_OR_EVIDENCE_MACRO_V3"),
                 "spot_touch_law": "3_PLUS_2",
@@ -953,11 +991,12 @@ def best_single_trendline(df: pd.DataFrame, tf: str,
     return best[1] if best else None
 
 
-def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Optional[Dict]:
+def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None,
+            *, selection_lane: str = "LIVE") -> Optional[Dict]:
     """خروجی کامل برای رندر و کارت اسپات؛ هندسه از هستهٔ واحد، بدون کشف دوم."""
     if tf not in SPOT_TFS:
         raise ValueError(f"TF اسپات نامعتبر: {tf} — مجاز: {SPOT_TFS}")
-    res = best_pattern(df, tf, lookback)
+    res = best_pattern(df, tf, lookback, selection_lane=selection_lane)
     if res is None:
         return None
     # Once selection has identified the principal family, do not let an
@@ -1013,6 +1052,10 @@ def analyze(df: pd.DataFrame, tf: str, lookback: Optional[int] = None) -> Option
         "live_supported": bool((res.meta or {}).get("spot_live_supported")),
         "evidence_union_bars": int(
             (res.meta or {}).get("spot_evidence_union_bars") or 0),
+        "pair_overlap_ratio": float(
+            (res.meta or {}).get("spot_pair_overlap_ratio") or 0.0),
+        "selection_lane": str(
+            (res.meta or {}).get("spot_selection_lane") or selection_lane),
         "pivot_radius": int(
             (res.meta or {}).get("spot_pivot_radius") or SPOT_PIVOT_RADIUS),
         "touch_tolerance_atr": float(

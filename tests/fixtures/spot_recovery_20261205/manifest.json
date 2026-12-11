@@ -1,0 +1,42 @@
+{
+  "contract": "SPOT_QUALITY_RECOVERY_20261205_V1",
+  "source": "Frozen real Ourbit OHLCV tapes captured read-only during incident reproduction",
+  "files": [
+    {
+      "file": "BEATUSDT_1d.csv",
+      "bytes": 24953,
+      "sha256": "5733ba46dc06b7d649de07469a1a4e3be98cfe61a5c7c79e313059b0639793df",
+      "rows": 399
+    },
+    {
+      "file": "FARTCOINUSDT_1d.csv",
+      "bytes": 46349,
+      "sha256": "4f2f2be0100587e45e4560483a0754f7f890e5e1c5b7539bdc611d2f0ab3e0ab",
+      "rows": 757
+    },
+    {
+      "file": "PIEVERSEUSDT_1d.csv",
+      "bytes": 23532,
+      "sha256": "bba176d9d669978f59c9e3fe6dd426cbdbaf1a13d7f977b5dbb2546f7595db73",
+      "rows": 386
+    },
+    {
+      "file": "PIPPINUSDT_1d.csv",
+      "bytes": 45091,
+      "sha256": "afa32b124886d3036f3497affb705d34dd27d139945c47cb8eec1a3bddb5076b",
+      "rows": 694
+    },
+    {
+      "file": "XLMUSDT_1d.csv",
+      "bytes": 48273,
+      "sha256": "3826c6ea810b44fb07b223a088d9adc1ee57855ee14de6534c315bd018a6ce6e",
+      "rows": 736
+    },
+    {
+      "file": "XLMUSDT_4h.csv",
+      "bytes": 74538,
+      "sha256": "ef795d28107fda4599e2e3eb660c54a001a3035112e7bdfe16c932fd20b3530c",
+      "rows": 1000
+    }
+  ]
+}

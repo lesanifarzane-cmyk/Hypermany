@@ -408,20 +408,19 @@ def test_confirmed_box_height_reaches_the_same_immutable_tp3_as_the_card():
         short.metadata, {"target_price": 80.0}, short, False, 100.0) == 72.0
 
 
-def test_target_envelope_shows_full_target_and_caps_candles_at_60pct():
-    from analysis.spot_pattern_engine import (
-        _spot_candle_view_bounds, _spot_target_view_bound,
-    )
+def test_target_envelope_clips_only_when_tape_would_fall_below_60pct():
+    from analysis.spot_pattern_engine import _spot_target_view_bound
 
     lower, clipped = _spot_target_view_bound(90.0, 110.0, 10.0, "SHORT")
-    assert clipped is False
-    _, upper = _spot_candle_view_bounds(90.0, 110.0)
-    visible_fraction = math.log(110.0 / 90.0) / math.log(upper / lower)
-    assert visible_fraction <= 0.60
-    assert lower == pytest.approx(10.0 * 0.90)
+    assert clipped is True
+    padded_low, padded_high = 90.0 * 0.96, 110.0 * 1.05
+    visible_fraction = math.log(padded_high / padded_low) / \
+        math.log(padded_high / lower)
+    assert visible_fraction >= 0.60 - 1e-12
+    assert lower > 10.0 * 0.90
 
-    # The real 3-day destination remains fully visible; target clipping was the
-    # inverse of the owner's maximum-60% candle-cluster contract.
+    # A broad real 3-day tape can still fit this destination in full without
+    # violating the 60% floor, so no unnecessary clipping is introduced.
     lower, clipped = _spot_target_view_bound(0.034, 1.0, 0.009, "SHORT")
     assert clipped is False
     assert lower == pytest.approx(0.009 * 0.90)
