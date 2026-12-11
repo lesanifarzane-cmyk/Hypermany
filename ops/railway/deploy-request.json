@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "76735e7a3695791d8f5bfc45559b73525793f0c2",
-  "nonce": 28,
-  "note": "Owner-approved guarded production rollout for the merged Spot Recovery and VIVA Smart Money Radar release: preserve the exact-100 Spot and retired public MACRO contracts, recover chart framing and persistent failure receipts, activate the isolated verified-wallet radar lifecycle without synthetic or opaque exposure padding, suppress equivalent same-lineage alerts, reject out-of-horizon LTC/BNB/ADA geometry, and block sparse confirmation artifacts before reservation. The integrated release tree passed 2323 tests with 6 expected skips and no emitted warnings before this request."
+  "base_sha": "ba95dd0b84af68ab301e2d149b4aa757286e96de",
+  "nonce": 29,
+  "note": "Owner-approved guarded retry for the merged Spot Recovery and VIVA Smart Money Radar rollout after a fail-closed preflight detected repository-domain drift. The exact Setup 4 project, production environment and service remained identity-bound; no upload occurred on the failed request. RAILWAY_PRODUCTION_DOMAIN is now synchronized to the single attached generated domain setup-4-production-9952377e.up.railway.app. Deploy the integrated chart recovery, persistent Spot failure receipts, isolated verified-wallet radar, synthetic-exposure exclusion, lineage-aware dedupe, horizon geometry rejection and sparse-artifact gate only after exact-SHA CI succeeds."
 }
