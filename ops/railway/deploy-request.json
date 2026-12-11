@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "7ae7ae8554cd52b6ec74492034f1c951d566a312",
-  "nonce": 27,
-  "note": "Owner-approved guarded production release for the signal publication surgery: permanent score floor 9 with no TLBREAK substitution, public TECHCLASSIC only on 1h/4h, private 15m until first valid GOLDEN confirmation, setup-specific freshness, Spot score 9, and mandatory chart-backed initial WATCH. Canonical tests/ suite passed locally and on the exact feature and release SHA before this deploy request."
+  "base_sha": "76735e7a3695791d8f5bfc45559b73525793f0c2",
+  "nonce": 28,
+  "note": "Owner-approved guarded production rollout for the merged Spot Recovery and VIVA Smart Money Radar release: preserve the exact-100 Spot and retired public MACRO contracts, recover chart framing and persistent failure receipts, activate the isolated verified-wallet radar lifecycle without synthetic or opaque exposure padding, suppress equivalent same-lineage alerts, reject out-of-horizon LTC/BNB/ADA geometry, and block sparse confirmation artifacts before reservation. The integrated release tree passed 2323 tests with 6 expected skips and no emitted warnings before this request."
 }
