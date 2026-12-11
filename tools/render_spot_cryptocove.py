@@ -39,6 +39,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 from analysis import viva_geometry as vg
+from analysis.brand_assets import opaque_header_logo_rgb
 from analysis.render_contract import chart_render_dpi, projection_solid_end
 
 GREEN, RED = "#26A69A", "#EF5350"
@@ -325,6 +326,23 @@ def spot_candle_colors(is_up: bool) -> tuple:
 
 # ── R99q30 brand mark loader ────────────────────────────────────────────────
 _LOGO_CACHE: dict = {}
+# The existing 0.062-high header slot rounds to 81 pixels on the production
+# 16×9/144-DPI canvas.  Lock that intended final size before matplotlib sees
+# the small mark; its approved right edge and vertical centre stay unchanged.
+SPOT_HEADER_LOGO_HEIGHT_PX = 81
+
+
+def _header_logo_img():
+    """Final top-right pixels: @4x → LANCZOS 81px → white → opaque RGB.
+
+    This is intentionally separate from ``_logo_img``.  The latter remains the
+    high-resolution translucent centre watermark and must never be downsampled
+    to the small header slot.
+    """
+    source = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets", "vivasignals-logo@4x.png")
+    return opaque_header_logo_rgb(source, SPOT_HEADER_LOGO_HEIGHT_PX)
 
 
 def _logo_img():
@@ -907,18 +925,30 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # it clipped. The block is now measured INSIDE a safe right margin and sits
     # lower, level with the header's second line instead of over the title.
     _brand30 = "VAHID LESANI — VIVA SIGNALS PRO"
-    _lh30 = 0.062
     _right30 = 0.982                 # hard right edge, inside the canvas
     if os.path.isfile(logo_path):
         try:
-            _lim = _logo_img()
-            _lw30 = _lh30 * (float(_lim.shape[1]) / float(_lim.shape[0])) \
-                * (float(fig.get_figheight()) / float(fig.get_figwidth()))
+            _lim = _header_logo_img()
+            # Exact native-pixel axes: 77×81 on the production canvas.  The
+            # right edge and centre remain 0.982/0.958, so placement and visible
+            # size stay put while Agg performs no hidden second rescale.
+            _lh30 = (float(_lim.shape[0])
+                     / (float(fig.get_figheight()) * float(fig.dpi)))
+            _lw30 = (float(_lim.shape[1])
+                     / (float(fig.get_figwidth()) * float(fig.dpi)))
             _lx30 = _right30 - _lw30
-            _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0, _lw30, _lh30], zorder=12)
-            _lax.imshow(_lim, alpha=1.0, interpolation="lanczos", resample=True)
+            _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0,
+                                 _lw30, _lh30], zorder=12, frameon=False)
+            # Pixels already ARE the final 81px opaque mark. Any interpolation,
+            # alpha blend, padding or second resize here makes it muddy again.
+            _lax.imshow(_lim, interpolation="none", resample=False,
+                        aspect="auto", extent=(0.0, 1.0, 0.0, 1.0))
+            _lax.set_xlim(0.0, 1.0)
+            _lax.set_ylim(0.0, 1.0)
+            _lax.margins(0.0)
+            _lax.set_frame_on(False)
+            _lax.patch.set_visible(False)
             _lax.axis("off")
-            _lax.patch.set_alpha(0)
             fig.text(_lx30 - 0.008, 0.958, _brand30, fontsize=11.5,
                      fontweight="bold", color=INK, ha="right", va="center")
         except Exception as _e23:

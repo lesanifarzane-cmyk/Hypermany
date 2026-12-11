@@ -42,21 +42,32 @@ def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
     assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
-def test_the_existing_small_mark_and_centre_watermark_are_unchanged():
+def test_small_header_mark_is_final_rgb_while_centre_watermark_is_unchanged():
     import numpy as np
     from tools import render_spot_cryptocove as renderer
 
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
-    logo = np.asarray(renderer._logo_img())
-    assert logo.ndim == 3 and logo.shape[2] in {3, 4}
-    # Owner correction: retain the previous small header logo exactly where it
-    # was and retain the translucent central logo watermark. No replacement
-    # white-composite/header pipeline is allowed in this Spot release.
-    assert "vivasignals-logo@4x.png" in SPOT
-    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT
+    watermark = np.asarray(renderer._logo_img())
+    header = np.asarray(renderer._header_logo_img())
+    # The accepted centre watermark keeps its independent full @4x RGBA route.
+    assert watermark.ndim == 3 and watermark.shape[2] == 4
+    assert watermark.shape[0] > 900
     assert "_w_ax.imshow(_logo_img(), alpha=0.10" in SPOT
-    assert "opaque_header_logo_rgb" not in SPOT
-    assert "analysis.brand_assets" not in SPOT
+    # Only the small mark is prepared before the canvas: exact 81px final RGB,
+    # LANCZOS + white composite, with no second interpolation or alpha blend.
+    assert header.shape == (81, 77, 3)
+    assert header.dtype == np.uint8
+    assert np.array_equal(header[0, 0], [255, 255, 255])
+    assert np.array_equal(header[-1, -1], [255, 255, 255])
+    assert "opaque_header_logo_rgb" in SPOT
+    assert "_header_logo_img()" in SPOT
+    # Position and rounded physical size are unchanged; the former ~81px slot
+    # is now expressed as the exact native 81px raster to avoid a second scale.
+    assert "float(_lim.shape[0])" in SPOT and "float(fig.dpi)" in SPOT
+    assert "_right30 = 0.982" in SPOT
+    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT
+    assert 'interpolation="none", resample=False' in SPOT
+    assert "frameon=False" in SPOT and "patch.set_visible(False)" in SPOT
 
 
 def test_the_credit_cannot_land_on_the_price_axis():
@@ -161,7 +172,7 @@ def test_the_old_ten_slot_helper_is_not_a_futures_publication_boundary():
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────
 def test_the_credit_and_approved_watermark_stay_inside_the_frame():
     """Lock the accepted small header mark plus translucent centre watermark."""
-    assert "_lh30 = 0.062" in SPOT
+    assert "float(_lim.shape[0])" in SPOT and "float(fig.dpi)" in SPOT
     assert "_right30 = 0.982" in SPOT
     assert "_lx30 = _right30 - _lw30" in SPOT
     assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT

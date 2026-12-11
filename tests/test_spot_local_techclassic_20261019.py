@@ -224,21 +224,77 @@ def test_local_inside_is_a_real_state_and_macro_inside_is_never_emitted():
     assert state["stage"] != "MACRO_INSIDE"
 
 
-def test_spot_small_logo_and_centre_watermark_keep_approved_preparallel_route():
-    """Owner correction: do not redesign or move either approved Spot mark."""
+def test_spot_small_logo_is_surgically_sharp_and_watermark_stays_untouched():
+    """Only top-right rasterisation changes; size, position, watermark do not."""
     from tools import render_spot_cryptocove as renderer
 
-    logo = np.asarray(renderer._logo_img())
-    assert logo.ndim == 3 and logo.shape[2] in {3, 4}
+    watermark = np.asarray(renderer._logo_img())
+    header = np.asarray(renderer._header_logo_img())
+    assert watermark.shape == (1148, 1096, 4)
+    assert header.shape == (81, 77, 3) and header.dtype == np.uint8
     render_source = inspect.getsource(renderer.render)
-    logo_source = inspect.getsource(renderer._logo_img)
-    # The existing small header logo remains on its original loader/position.
-    assert "vivasignals-logo@4x.png" in logo_source
+    header_source = inspect.getsource(renderer._header_logo_img)
+    assert "vivasignals-logo@4x.png" in header_source
+    assert "SPOT_HEADER_LOGO_HEIGHT_PX" in header_source
+    # Existing top-right anchors remain fixed; the ~81px frame is made exactly
+    # 81 native canvas pixels so there is no hidden second resize.
+    assert "float(_lim.shape[0])" in render_source
+    assert "float(fig.dpi)" in render_source
+    assert "_right30 = 0.982" in render_source
     assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in render_source
-    # The accepted translucent centre watermark remains present as requested.
+    # Header is already final pixels: no canvas resize, blend, frame or padding.
+    assert 'interpolation="none", resample=False' in render_source
+    assert "frameon=False" in render_source
+    assert "patch.set_visible(False)" in render_source
+    # The accepted translucent central watermark remains exactly on _logo_img.
     assert "_w_ax.imshow(_logo_img(), alpha=0.10" in render_source
-    # The rejected replacement pipeline must not return through this release.
-    assert "analysis.brand_assets" not in inspect.getsource(renderer)
+
+
+def test_spot_header_logo_matches_one_lanczos_white_composite_byte_for_byte():
+    from pathlib import Path
+    from PIL import Image
+    from tools import render_spot_cryptocove as renderer
+
+    source_path = (Path(renderer.__file__).resolve().parents[1]
+                   / "assets" / "vivasignals-logo@4x.png")
+    source = Image.open(source_path).convert("RGBA")
+    bounds = source.getchannel("A").getbbox()
+    if bounds:
+        source = source.crop(bounds)
+    height = 81
+    width = max(1, int(round(source.width * height / source.height)))
+    resampling = getattr(Image, "Resampling", Image)
+    final_rgba = source.resize((width, height), resampling.LANCZOS)
+    white = Image.new("RGBA", final_rgba.size, (255, 255, 255, 255))
+    white.alpha_composite(final_rgba)
+    expected = np.asarray(white.convert("RGB"), dtype=np.uint8)
+
+    assert np.array_equal(renderer._header_logo_img(), expected)
+
+
+def test_spot_header_reaches_production_canvas_byte_for_byte(tmp_path, monkeypatch):
+    """The prepared 77×81 RGB pixels survive Agg with zero second resample."""
+    from PIL import Image
+    from tools import render_spot_cryptocove as renderer
+
+    monkeypatch.setenv("SPOT_CHART_DPI", "144")
+    output = tmp_path / "spot-header-native-pixels.png"
+    result = renderer.render(
+        _frame(150),
+        {"tf": "4h", "x0": 20, "breakout": {"status": "INSIDE"}},
+        path=str(output), symbol="BTCUSDT")
+    assert result == str(output)
+
+    canvas = np.asarray(Image.open(output).convert("RGB"))
+    expected = renderer._header_logo_img()
+    assert canvas.shape == (1296, 2304, 3)
+    height, width = canvas.shape[:2]
+    mark_h, mark_w = expected.shape[:2]
+    # Approved anchors: right edge 0.982 and vertical centre 0.958.
+    left = int(round(0.982 * width - mark_w))
+    top = int(round(height - (0.958 * height + mark_h / 2.0)))
+    assert np.array_equal(canvas[top:top + mark_h, left:left + mark_w],
+                          expected)
 
 
 def test_macro_lane_cannot_claim_or_build_a_rolling_queue_candidate(isolated_kv):

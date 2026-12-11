@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "34eff838b9bba2ae31903bd452976bea6b4888f8",
-  "nonce": 25,
-  "note": "Owner-approved exact-100 Bybit Spot and runtime-cost/no-signal-loss release on migrated Setup 4 production: preserve the current migration/domain safeguards, isolate Spot market tapes and geometry lifecycles, process all due urgent watches oldest-first without unchanged-bar fetches, reuse immutable charts for text-only targets, publish runtime cost attribution, and verify the exact CI-proven SHA plus production health."
+  "base_sha": "07bb0f957dbe5606e1bde1665430e39c4f5c4613",
+  "nonce": 26,
+  "note": "Owner-approved surgical production fix for only the small top-right Spot logo: preserve its approved anchors and rounded 81px size, pre-render the @4x asset once with LANCZOS onto white opaque RGB, place those final pixels without canvas resampling, and leave the central watermark and every other visual/runtime path unchanged."
 }
