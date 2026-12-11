@@ -101,7 +101,16 @@ def detailed_alerts_enabled(subject: Any = None) -> bool:
 
 
 def journal_enabled(subject: Any = None) -> bool:
-    """VIVA-MON-SIGNALS / Viva Moon Signals mirror."""
+    """VIVA-MON-SIGNALS / Viva Moon Signals mirror.
+
+    An explicit false is a global retirement proof, not merely a cost-saver
+    profile preference. Smart Money may reuse that retired destination only
+    when every legacy setup family observes the same hard-off switch.
+    """
+    raw = os.getenv("VIVA_SEND_JOURNAL")
+    if (raw is not None and str(raw).strip().lower() in {
+            "0", "false", "off", "no", "disabled"}):
+        return False
     return _scoped_switch("VIVA_SEND_JOURNAL", False, subject,
                           legacy_value=True)
 

@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from decimal import Decimal
+
+import pytest
+
+from smart_money.analytics import (
+    apply_fill_to_analytics, metrics_from_state, new_analytics_state,
+    rank_wallet_metrics,
+)
+from smart_money.classifier import classify_fill
+from smart_money.config import SmartMoneyConfig
+from smart_money.formatting import format_event
+from smart_money.models import (
+    EventOrigin, EventType, FillRecord, PositionState,
+)
+from smart_money.runtime import SmartMoneyRuntime
+from smart_money.store import SqlRadarStore
+from smart_money.telegram import OutboxWorker
+
+
+WALLET = "0x" + "1" * 40
+WALLET_2 = "0x" + "2" * 40
+
+
+def fill(*, fill_id: str, start: str, size: str, side: str,
+         time_ms: int, asset: str = "SOL", price: str = "100",
+         pnl: str = "0", fee: str = "0.1", market: str = "PERP",
+         liquidation: bool = False) -> FillRecord:
+    return FillRecord(
+        fill_id=fill_id, wallet=WALLET, asset=asset, market=market,
+        side=side, price=Decimal(price), size=Decimal(size),
+        start_position=Decimal(start), time_ms=time_ms,
+        closed_pnl=Decimal(pnl), fee=Decimal(fee),
+        liquidation=liquidation,
+    )
+
+
+def test_classifier_covers_full_lifecycle_and_stable_chain_identity():
+    opened = classify_fill(fill(
+        fill_id="f-open", start="0", size="2", side="B", time_ms=1), None)
+    assert opened.confirmed
+    assert opened.event.base_event_type is EventType.OPEN
+    code = opened.event.position_id
+    assert code.startswith("VSM-SOL-")
+    assert opened.event.parent_event_id == ""
+
+    increased = classify_fill(fill(
+        fill_id="f-inc", start="2", size="1", side="B", time_ms=2),
+        opened.next_state)
+    assert increased.event.base_event_type is EventType.INCREASE
+    assert increased.event.position_id == code
+    assert increased.event.parent_event_id == opened.event.event_id
+
+    reduced = classify_fill(fill(
+        fill_id="f-red", start="3", size="1", side="A", time_ms=3,
+        pnl="3"), increased.next_state)
+    assert reduced.event.base_event_type is EventType.REDUCE
+    assert reduced.event.position_id == code
+
+    closed = classify_fill(fill(
+        fill_id="f-close", start="2", size="2", side="A", time_ms=4,
+        pnl="7"), reduced.next_state)
+    assert closed.event.base_event_type is EventType.CLOSE
+    assert closed.event.position_id == code
+    assert closed.next_state.signed_size == 0
+
+    short_open = classify_fill(fill(
+        fill_id="f-short", start="0", size="1", side="A", time_ms=5),
+        closed.next_state)
+    assert short_open.event.base_event_type is EventType.OPEN
+    assert short_open.event.position_id != code
+    assert short_open.event.parent_event_id == ""
+
+    reversed_position = classify_fill(fill(
+        fill_id="f-reverse", start="-1", size="3", side="B", time_ms=6),
+        short_open.next_state, origin=EventOrigin.RECOVERY)
+    assert reversed_position.event.base_event_type is EventType.REVERSE
+    assert reversed_position.event.recovered is True
+    assert reversed_position.event.position_id != short_open.event.position_id
+    assert [leg["type"] for leg in reversed_position.event.details["legs"]] == [
+        "CLOSE", "OPEN"]
+
+
+def test_bounded_registry_poll_is_publishable_lifecycle_not_recovery(tmp_path):
+    outcome = classify_fill(
+        fill(fill_id="poll-open", start="0", size="1", side="B", time_ms=7),
+        None, origin=EventOrigin.POLL)
+    assert outcome.confirmed
+    assert outcome.event.origin is EventOrigin.POLL
+    assert outcome.event.recovered is False
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001"),
+        store=SqlRadarStore(tmp_path / "poll.db", use_postgres=False))
+    assert runtime._delivery_status(EventOrigin.POLL) == "PENDING"
+    assert runtime._delivery_status(EventOrigin.RECOVERY) == "SKIPPED_RECOVERED"
+    assert "پایش دوره‌ای API رسمی" in format_event(
+        outcome.event, outcome.next_state, metrics={})
+
+
+def test_classifier_fails_closed_on_state_mismatch_and_negative_spot():
+    prior = PositionState(wallet=WALLET, asset="SOL", signed_size=Decimal("2"))
+    mismatch = classify_fill(fill(
+        fill_id="bad", start="1", size="1", side="A", time_ms=10), prior)
+    assert not mismatch.confirmed
+    assert mismatch.reason == "POSITION_START_MISMATCH"
+    assert mismatch.reconciliation_required
+
+    spot = PositionState(
+        wallet=WALLET, asset="PURR/USDC", market="SPOT",
+        signed_size=Decimal("1"))
+    negative = classify_fill(fill(
+        fill_id="spot-bad", start="1", size="2", side="A", time_ms=11,
+        asset="PURR/USDC", market="SPOT"), spot)
+    assert not negative.confirmed
+    assert negative.reason == "NEGATIVE_SPOT_POSITION"
+
+
+def test_liquidation_requires_explicit_source_evidence():
+    plain_payload = {
+        "coin": "SOL", "side": "A", "px": "100", "sz": "1",
+        "startPosition": "1", "time": 1000, "tid": 1,
+        "liquidation": "false",
+    }
+    plain = FillRecord.from_hyperliquid(WALLET, plain_payload)
+    assert plain.liquidation is False
+    explicit = FillRecord.from_hyperliquid(
+        WALLET, {**plain_payload, "tid": 2, "dir": "Liquidated Cross Long"})
+    outcome = classify_fill(
+        explicit,
+        PositionState(wallet=WALLET, asset="SOL", signed_size=Decimal("1")))
+    assert outcome.event.event_type is EventType.LIQUIDATION
+    assert outcome.event.base_event_type is EventType.CLOSE
+    with pytest.raises(ValueError, match="startPosition"):
+        FillRecord.from_hyperliquid(WALLET, {
+            "coin": "SOL", "side": "B", "px": "1", "sz": "1",
+            "time": 1000})
+
+
+def test_analytics_counts_partial_realized_cashflow_and_ranks_only_complete_samples():
+    now = 2_000_000_000_000
+    state = new_analytics_state()
+    assets = ["SOL", "ARB", "TIA"]
+    for index in range(20):
+        opened_at = now - (20 - index) * 86_400_000
+        asset = assets[index % len(assets)]
+        state = apply_fill_to_analytics(state, fill(
+            fill_id=f"o-{index}", start="0", size="1", side="B",
+            time_ms=opened_at, asset=asset, fee="0.1"))
+        state = apply_fill_to_analytics(state, fill(
+            fill_id=f"c-{index}", start="1", size="1", side="A",
+            time_ms=opened_at + 3_600_000, asset=asset,
+            pnl="10", fee="0.1"))
+    metrics = metrics_from_state(
+        WALLET, state, now_ms=now, minimum_closed_trades=20,
+        minimum_altcoin_ratio=0.5, minimum_unique_altcoins=3)
+    assert metrics.valid_closed_trades_90d == 20
+    assert metrics.realized_net_30d == Decimal("196.0")
+    assert metrics.win_rate_90d == 1.0
+    assert metrics.data_complete is True
+    assert metrics.low_confidence_reason == ""
+    ranked = rank_wallet_metrics([metrics])
+    assert ranked[0].rank == 1
+
+    low_sample = replace(metrics, wallet=WALLET_2,
+                         low_confidence_reason="INSUFFICIENT_CLOSED_TRADES")
+    assert rank_wallet_metrics([low_sample]) == []
+
+
+def test_store_is_durable_deduplicates_and_preserves_reply_chain(tmp_path):
+    path = tmp_path / "radar.db"
+    store = SqlRadarStore(path, use_postgres=False)
+    store.init_schema()
+    store.upsert_wallet(WALLET)
+    first_fill = fill(
+        fill_id="persist-open", start="0", size="1", side="B", time_ms=100)
+    first = classify_fill(first_fill, None)
+    assert store.commit_fill_event(
+        first_fill, first.event, first.next_state,
+        delivery_status="PENDING", analytics_state=new_analytics_state())
+    assert not store.commit_fill_event(
+        first_fill, first.event, first.next_state,
+        delivery_status="PENDING", analytics_state=new_analytics_state())
+
+    claimed_event, _delivery = store.claim_next_delivery(now_ms=200)
+    assert claimed_event.event_id == first.event.event_id
+    store.mark_delivered(claimed_event, 9001, delivered_at_ms=201)
+
+    second_fill = fill(
+        fill_id="persist-inc", start="1", size="1", side="B", time_ms=300)
+    second = classify_fill(second_fill, first.next_state)
+    assert store.commit_fill_event(
+        second_fill, second.event, second.next_state,
+        delivery_status="PENDING", analytics_state=new_analytics_state())
+    assert store.parent_message_id(second.event) == 9001
+
+    reopened = SqlRadarStore(path, use_postgres=False)
+    assert reopened.fill_seen(first_fill.fill_id)
+    assert reopened.get_position(WALLET, "SOL").signed_size == 2
+    assert reopened.pending_delivery_count() == 1
+
+
+def test_asset_activity_never_regresses_on_late_cross_wallet_fill(tmp_path):
+    store = SqlRadarStore(tmp_path / "asset-activity.db", use_postgres=False)
+    store.init_schema()
+    store.upsert_wallet(WALLET)
+    store.upsert_wallet(WALLET_2)
+
+    newer_fill = fill(
+        fill_id="newer", start="0", size="1", side="B", time_ms=300)
+    newer = classify_fill(newer_fill, None)
+    assert store.commit_fill_event(newer_fill, newer.event, newer.next_state)
+
+    older_fill = replace(fill(
+        fill_id="older", start="0", size="1", side="B", time_ms=100),
+        wallet=WALLET_2)
+    older = classify_fill(older_fill, None)
+    assert store.commit_fill_event(older_fill, older.event, older.next_state)
+    assert store.last_asset_activity_ms("SOL") == 300
+
+
+def test_outbox_persists_receipt_before_replying_to_next_domino(tmp_path):
+    store = SqlRadarStore(tmp_path / "outbox.db", use_postgres=False)
+    store.init_schema()
+    store.upsert_wallet(WALLET)
+    first_fill = fill(
+        fill_id="one", start="0", size="1", side="B", time_ms=1000)
+    first = classify_fill(first_fill, None)
+    store.commit_fill_event(first_fill, first.event, first.next_state)
+    second_fill = fill(
+        fill_id="two", start="1", size="1", side="B", time_ms=1001)
+    second = classify_fill(second_fill, first.next_state)
+    store.commit_fill_event(second_fill, second.event, second.next_state)
+
+    class Publisher:
+        def __init__(self):
+            self.calls = []
+
+        def send(self, text, *, reply_to_message_id=0):
+            self.calls.append((text, reply_to_message_id))
+            return 7000 + len(self.calls)
+
+    publisher = Publisher()
+    worker = OutboxWorker(store, publisher)
+    assert worker.deliver_once(now_ms=2000)
+    assert worker.deliver_once(now_ms=2001)
+    assert publisher.calls[0][1] == 0
+    assert publisher.calls[1][1] == 7001
+    assert store.event_delivery_row(second.event.event_id)["delivery_status"] == "DELIVERED"
+
+
+def test_skipped_recovery_leg_still_replies_to_nearest_delivered_ancestor(tmp_path):
+    store = SqlRadarStore(tmp_path / "recovery-chain.db", use_postgres=False)
+    store.init_schema()
+    store.upsert_wallet(WALLET)
+    open_fill = fill(
+        fill_id="chain-open", start="0", size="1", side="B", time_ms=10)
+    opened = classify_fill(open_fill, None)
+    store.commit_fill_event(open_fill, opened.event, opened.next_state)
+    claimed, _ = store.claim_next_delivery(now_ms=11)
+    store.mark_delivered(claimed, 8001, delivered_at_ms=12)
+
+    recovered_fill = fill(
+        fill_id="chain-recovered", start="1", size="1", side="B", time_ms=20)
+    recovered = classify_fill(
+        recovered_fill, opened.next_state, origin=EventOrigin.RECOVERY)
+    store.commit_fill_event(
+        recovered_fill, recovered.event, recovered.next_state,
+        delivery_status="SKIPPED_RECOVERED")
+    live_fill = fill(
+        fill_id="chain-live", start="2", size="1", side="A", time_ms=30)
+    live = classify_fill(live_fill, recovered.next_state)
+    store.commit_fill_event(live_fill, live.event, live.next_state)
+    claimed_live, _ = store.claim_next_delivery(now_ms=31)
+    assert claimed_live.event_id == live.event.event_id
+    assert store.parent_message_id(claimed_live) == 8001
+
+
+def test_formatter_is_standalone_viva_style_and_candid_about_estimate():
+    opening = classify_fill(fill(
+        fill_id="fmt", start="0", size="1", side="B", time_ms=1_900_000_000_000),
+        None)
+    text = format_event(opening.event, opening.next_state, metrics={})
+    assert "رادار پول هوشمند" in text
+    assert opening.event.position_id in text
+    assert "━" * 20 in text
+    assert "افق تخمینی" in text
+    assert "سیگنال، توصیه یا اثبات قصد آینده نیست" in text
+
+
+def test_websocket_snapshot_is_never_turned_into_event_and_queue_is_bounded(tmp_path):
+    config = SmartMoneyConfig(
+        enabled=True, wallets=(WALLET,), live_wallet_limit=1, queue_size=1)
+    runtime = SmartMoneyRuntime(
+        config, store=SqlRadarStore(tmp_path / "runtime.db", use_postgres=False))
+    runtime.status.live_wallets = (WALLET,)
+    payload = {
+        "coin": "SOL", "side": "B", "px": "1", "sz": "1",
+        "startPosition": "0", "time": 1000, "tid": 1,
+    }
+    runtime._on_ws_payload({
+        "wallet": WALLET, "is_snapshot": True, "fill": payload})
+    assert runtime._queue.qsize() == 0
+    runtime._on_ws_payload({
+        "wallet": WALLET, "is_snapshot": False, "fill": payload})
+    assert runtime._queue.qsize() == 1
+    runtime._on_ws_payload({
+        "wallet": WALLET, "is_snapshot": False,
+        "fill": {**payload, "tid": 2}})
+    assert runtime._queue.qsize() == 1
+    assert runtime.status.dropped_to_recovery == 1
+    assert runtime._needs_reconcile.is_set()
+
+
+def test_funding_tail_identity_prevents_restart_double_count(tmp_path):
+    class FundingClient:
+        def historical_funding(self, *args, **kwargs):
+            return ([{
+                "time": 1_000,
+                "delta": {"coin": "SOL", "usdc": "2.5"},
+            }], True)
+
+    store = SqlRadarStore(tmp_path / "funding.db", use_postgres=False)
+    store.init_schema()
+    store.upsert_wallet(WALLET)
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=True, wallets=(WALLET,)),
+        store=store, client=FundingClient())
+    state = runtime._bootstrap_funding(WALLET, new_analytics_state(), 2_000)
+    state = runtime._bootstrap_funding(WALLET, state, 3_000)
+    bucket = next(iter(state["buckets"].values()))
+    assert Decimal(bucket["funding"]) == Decimal("2.5")
+    assert Decimal(bucket["realized_net"]) == Decimal("2.5")
+
+
+def test_runtime_bootstraps_in_isolation_with_public_fake_client(tmp_path):
+    import time
+
+    class PublicClient:
+        def historical_fills(self, *args, **kwargs):
+            return [], True
+
+        def user_funding(self, *args, **kwargs):
+            return []
+
+        def clearinghouse_state(self, *args, **kwargs):
+            return {"assetPositions": []}
+
+        def spot_clearinghouse_state(self, *args, **kwargs):
+            return {"balances": []}
+
+        def positions_from_state(self, *args, **kwargs):
+            return []
+
+        def positions_from_spot_state(self, *args, **kwargs):
+            return []
+
+        def run_user_fill_stream(self, wallets, *, stop_event, **kwargs):
+            stop_event.wait()
+
+    config = SmartMoneyConfig(
+        enabled=True, wallets=(WALLET,), live_wallet_limit=1,
+        discovery_enabled=False,
+        rest_reconcile_seconds=60, ranking_interval_hours=24)
+    runtime = SmartMoneyRuntime(
+        config, store=SqlRadarStore(tmp_path / "isolated.db", use_postgres=False),
+        client=PublicClient())
+    assert runtime.start()
+    deadline = time.time() + 3
+    while runtime.status.phase not in {"RUNNING", "FAILED_ISOLATED"} and time.time() < deadline:
+        time.sleep(0.01)
+    assert runtime.status.phase == "RUNNING", runtime.snapshot()
+    runtime.stop(timeout=3)
+    assert runtime.status.phase == "STOPPED"
+
+
+def test_config_is_disabled_by_default_and_blocks_durable_or_channel_collisions(monkeypatch):
+    for name in list(__import__("os").environ):
+        if name.startswith("SMART_MONEY_") or name == "DATABASE_URL":
+            monkeypatch.delenv(name, raising=False)
+    assert SmartMoneyConfig.from_env().enabled is False
+    config = SmartMoneyConfig(
+        enabled=True, telegram_enabled=True, telegram_bot_token="token",
+        telegram_chat_id="-1001", wallets=(WALLET,))
+    errors = config.activation_errors(existing_channel_ids=["-1001"])
+    assert any("DATABASE_URL" in error for error in errors)
+    assert any("destination matches" in error for error in errors)
+    custom_endpoint = replace(config, websocket_url="wss://example.invalid/ws")
+    assert any("official Hyperliquid" in error for error in
+               custom_endpoint.activation_errors())
+
+
+def test_malformed_optional_feature_configuration_cannot_crash_combined_service(monkeypatch):
+    import combined_service
+
+    monkeypatch.setenv("SMART_MONEY_ENABLED", "1")
+    monkeypatch.setenv("SMART_MONEY_WALLETS", "not-a-wallet")
+    assert combined_service._start_smart_money_isolated() is None
+    assert combined_service.app.config["SMART_MONEY_STARTUP_STATUS"]["phase"] == \
+        "STARTUP_FAILED"
+
+
+def test_schema_uses_bigint_for_epoch_milliseconds_and_telegram_ids():
+    from pathlib import Path
+
+    runtime_schema = Path("smart_money/store.py").read_text(encoding="utf-8")
+    migration = Path(
+        "database/migrations/20261019_smart_money_radar.sql").read_text(
+            encoding="utf-8")
+    for column in ("event_time_ms", "updated_at_ms", "telegram_message_id"):
+        assert f"{column} BIGINT" in runtime_schema
+        assert f"{column} BIGINT" in migration

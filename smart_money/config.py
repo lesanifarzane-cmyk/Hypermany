@@ -1,0 +1,182 @@
+"""Independent, fail-closed Smart Money Radar configuration."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Iterable
+
+from smart_money.models import normalize_wallet
+
+
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def _bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    return default if raw is None else raw.strip().lower() in _TRUE
+
+
+def _int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def _float(name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def _wallets(raw: str) -> tuple[str, ...]:
+    values = []
+    for token in str(raw or "").replace("\n", ",").split(","):
+        token = token.strip()
+        if token:
+            values.append(normalize_wallet(token))
+    return tuple(dict.fromkeys(values))
+
+
+@dataclass(frozen=True)
+class SmartMoneyConfig:
+    enabled: bool = False
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    wallets: tuple[str, ...] = ()
+    registry_limit: int = 30
+    live_wallet_limit: int = 10
+    discovery_enabled: bool = True
+    discovery_candidate_limit: int = 60
+    discovery_interval_hours: int = 24
+    allow_retired_moon_destination: bool = False
+    queue_size: int = 256
+    rest_reconcile_seconds: int = 300
+    rest_registry_poll_seconds: int = 3600
+    ranking_interval_hours: int = 24
+    report_hour_iran: int = 9
+    request_weight_per_minute: int = 600
+    rest_max_pages: int = 5
+    reconnect_base_seconds: float = 1.0
+    reconnect_max_seconds: float = 60.0
+    delivery_max_attempts: int = 8
+    retention_event_days: int = 120
+    retention_fill_days: int = 14
+    dormant_asset_days: int = 21
+    minimum_closed_trades: int = 20
+    minimum_altcoin_ratio: float = 0.55
+    minimum_unique_altcoins: int = 3
+    publish_recovered: bool = False
+    websocket_url: str = "wss://api.hyperliquid.xyz/ws"
+    info_url: str = "https://api.hyperliquid.xyz/info"
+
+    @classmethod
+    def from_env(cls):
+        return cls(
+            enabled=_bool("SMART_MONEY_ENABLED", False),
+            telegram_enabled=_bool("SMART_MONEY_TELEGRAM_ENABLED", False),
+            telegram_bot_token=os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip(),
+            telegram_chat_id=os.getenv("SMART_MONEY_TELEGRAM_CHAT_ID", "").strip(),
+            wallets=_wallets(os.getenv("SMART_MONEY_WALLETS", "")),
+            registry_limit=_int("SMART_MONEY_REGISTRY_LIMIT", 30, 1, 30),
+            # Official Hyperliquid documentation limits one IP to ten unique
+            # users across user-specific websocket subscriptions.
+            live_wallet_limit=_int("SMART_MONEY_LIVE_WALLET_LIMIT", 10, 1, 10),
+            discovery_enabled=_bool("SMART_MONEY_DISCOVERY_ENABLED", True),
+            discovery_candidate_limit=_int(
+                "SMART_MONEY_DISCOVERY_CANDIDATE_LIMIT", 60, 10, 120),
+            discovery_interval_hours=_int(
+                "SMART_MONEY_DISCOVERY_INTERVAL_HOURS", 24, 12, 168),
+            allow_retired_moon_destination=_bool(
+                "SMART_MONEY_ALLOW_RETIRED_MOON_DESTINATION", False),
+            queue_size=_int("SMART_MONEY_QUEUE_SIZE", 256, 16, 2048),
+            rest_reconcile_seconds=_int(
+                "SMART_MONEY_RECONCILE_SECONDS", 300, 60, 3600),
+            rest_registry_poll_seconds=_int(
+                "SMART_MONEY_REGISTRY_POLL_SECONDS", 3600, 900, 21600),
+            ranking_interval_hours=_int(
+                "SMART_MONEY_RANKING_INTERVAL_HOURS", 24, 6, 168),
+            report_hour_iran=_int("SMART_MONEY_REPORT_HOUR_IRAN", 9, 0, 23),
+            request_weight_per_minute=_int(
+                "SMART_MONEY_REST_WEIGHT_PER_MINUTE", 600, 60, 1000),
+            rest_max_pages=_int("SMART_MONEY_REST_MAX_PAGES", 5, 1, 10),
+            reconnect_base_seconds=_float(
+                "SMART_MONEY_RECONNECT_BASE_SECONDS", 1.0, 0.5, 10.0),
+            reconnect_max_seconds=_float(
+                "SMART_MONEY_RECONNECT_MAX_SECONDS", 60.0, 5.0, 300.0),
+            delivery_max_attempts=_int(
+                "SMART_MONEY_DELIVERY_MAX_ATTEMPTS", 8, 1, 20),
+            retention_event_days=_int(
+                "SMART_MONEY_EVENT_RETENTION_DAYS", 120, 30, 365),
+            retention_fill_days=_int(
+                "SMART_MONEY_FILL_RETENTION_DAYS", 14, 7, 90),
+            dormant_asset_days=_int(
+                "SMART_MONEY_DORMANT_ASSET_DAYS", 21, 7, 180),
+            minimum_closed_trades=_int(
+                "SMART_MONEY_MIN_CLOSED_TRADES", 20, 5, 500),
+            minimum_altcoin_ratio=_float(
+                "SMART_MONEY_MIN_ALTCOIN_RATIO", 0.55, 0.0, 1.0),
+            minimum_unique_altcoins=_int(
+                "SMART_MONEY_MIN_UNIQUE_ALTCOINS", 3, 1, 50),
+            publish_recovered=_bool("SMART_MONEY_PUBLISH_RECOVERED", False),
+            websocket_url=os.getenv(
+                "SMART_MONEY_HYPERLIQUID_WS_URL",
+                "wss://api.hyperliquid.xyz/ws").strip(),
+            info_url=os.getenv(
+                "SMART_MONEY_HYPERLIQUID_INFO_URL",
+                "https://api.hyperliquid.xyz/info").strip(),
+        )
+
+    def activation_errors(self, *, existing_channel_ids: Iterable[str] = (),
+                          retired_moon_chat_id: str = "",
+                          legacy_journal_explicitly_disabled: bool = False,
+                          viva_bot_token: str = "") -> list[str]:
+        if not self.enabled:
+            return []
+        errors = []
+        if not self.wallets and not self.discovery_enabled:
+            errors.append("wallet registry is empty and daily discovery is disabled")
+        if len(self.wallets) > self.registry_limit:
+            errors.append("wallet registry exceeds configured limit")
+        if self.live_wallet_limit > 10:
+            errors.append("Hyperliquid permits at most 10 unique websocket users per IP")
+        if self.websocket_url != "wss://api.hyperliquid.xyz/ws":
+            errors.append("only the official Hyperliquid mainnet WebSocket is allowed")
+        if self.info_url != "https://api.hyperliquid.xyz/info":
+            errors.append("only the official Hyperliquid mainnet info API is allowed")
+        if not os.getenv("DATABASE_URL"):
+            errors.append("durable DATABASE_URL is required; Telegram is not a state store")
+        if self.telegram_enabled:
+            if not self.telegram_bot_token or not self.telegram_chat_id:
+                errors.append("dedicated Smart Money Telegram credentials are incomplete")
+            if not viva_bot_token:
+                errors.append("the current VIVA bot token is unavailable for same-bot proof")
+            elif self.telegram_bot_token != str(viva_bot_token):
+                errors.append("Smart Money must use the same current VIVA Telegram bot")
+            protected = {str(value).strip() for value in existing_channel_ids if str(value).strip()}
+            collision = bool(
+                self.telegram_chat_id and self.telegram_chat_id in protected)
+            retired = str(retired_moon_chat_id or "").strip()
+            retired_opt_in = bool(
+                self.allow_retired_moon_destination
+                and retired and self.telegram_chat_id == retired
+                and legacy_journal_explicitly_disabled)
+            if not retired:
+                errors.append("retired VIVA Moon Signals destination is unavailable")
+            elif self.telegram_chat_id != retired:
+                errors.append("Smart Money must target the retired VIVA Moon Signals channel")
+            if not self.allow_retired_moon_destination:
+                errors.append("retired VIVA Moon Signals destination requires explicit opt-in")
+            if not legacy_journal_explicitly_disabled:
+                errors.append("legacy VIVA Moon Signals publisher is not explicitly disabled")
+            if collision and not retired_opt_in:
+                errors.append("Smart Money destination matches an active VIVA channel")
+        return errors
+
+    @property
+    def live_wallets(self) -> tuple[str, ...]:
+        return self.wallets[:self.live_wallet_limit]

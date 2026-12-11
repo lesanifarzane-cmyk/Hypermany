@@ -83,6 +83,16 @@ def test_default_profile_is_targeted_and_spot_is_unchanged(monkeypatch):
         assert P.setup_status_edits_enabled(subject) is True
 
 
+def test_explicit_journal_false_retires_destination_for_every_setup(monkeypatch):
+    import bot.delivery_policy as P
+
+    monkeypatch.setenv("VIVA_SEND_JOURNAL", "0")
+    assert P.journal_enabled(_candidate("PINVAL")) is False
+    assert P.journal_enabled(_candidate("SPOTBREAK")) is False
+    assert P.journal_enabled(_candidate("LSR")) is False
+    assert P.journal_enabled(None) is False
+
+
 def test_legacy_profile_and_independent_override_are_reversible(monkeypatch):
     import bot.delivery_policy as P
 
