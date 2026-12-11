@@ -115,6 +115,34 @@ def _fresh_diagnostics() -> dict:
         # credential, driver message, host, or query result.
         diag["database"] = {"status": "error", "durable": False}
     try:
+        radar = app.config.get("SMART_MONEY_RUNTIME")
+        if radar is None:
+            diag["smart_money_radar"] = dict(
+                app.config.get("SMART_MONEY_STARTUP_STATUS") or {
+                    "enabled": False, "running": False, "phase": "DISABLED"})
+        else:
+            state = radar.snapshot()
+            diag["smart_money_radar"] = {
+                "enabled": bool(state.get("enabled")),
+                "running": bool(state.get("running")),
+                "lease_owner": bool(state.get("lease_owner")),
+                "phase": state.get("phase"),
+                "registry_count": int(state.get("registry_count") or 0),
+                "live_wallet_count": len(state.get("live_wallets") or []),
+                "telegram_destination_verified": bool(
+                    state.get("telegram_destination_verified")),
+                "queue_depth": int(state.get("queue_depth") or 0),
+                "dropped_to_recovery": int(state.get("dropped_to_recovery") or 0),
+                "last_reconcile_ms": int(state.get("last_reconcile_ms") or 0),
+                "last_registry_poll_ms": int(
+                    state.get("last_registry_poll_ms") or 0),
+                "last_discovery_ms": int(state.get("last_discovery_ms") or 0),
+                "counters": dict(state.get("counters") or {}),
+            }
+    except Exception:
+        diag["smart_money_radar"] = {
+            "enabled": True, "running": False, "phase": "STATUS_ERROR"}
+    try:
         from database.bot_kv import get_json
 
         heartbeat = get_json("scanner_heartbeat", {}) or {}

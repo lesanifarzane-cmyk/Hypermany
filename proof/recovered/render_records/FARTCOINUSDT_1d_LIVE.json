@@ -1,0 +1,139 @@
+{
+  "symbol": "FARTCOINUSDT",
+  "tf": "1d",
+  "lane": "LIVE",
+  "stage": "NEAR_BREAK",
+  "direction": "LONG",
+  "rows": 757,
+  "input": "proof/inputs/ourbit/FARTCOINUSDT_1d.csv",
+  "output": "proof/recovered/renders/FARTCOINUSDT_1d_LIVE.png",
+  "command": {
+    "type": "BROADENING_DESCENDING",
+    "law_slug": "BROADENING_DESCENDING",
+    "shape": "diverging",
+    "lines": [
+      {
+        "side": "HIGH",
+        "slope": -0.0010909067936974274,
+        "intercept": 0.9237774357242481,
+        "log_fit": true,
+        "log_slope": -0.004783096561107243,
+        "log_intercept": 2.611883809365285,
+        "x0": 684,
+        "x1": 756,
+        "points": [
+          {
+            "ts": "2026-09-23 00:00:00",
+            "timestamp": "2026-09-23 00:00:00",
+            "index": 684,
+            "price": 0.2189,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-10-05 00:00:00",
+            "timestamp": "2026-10-05 00:00:00",
+            "index": 696,
+            "price": 0.1918,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 5,
+        "touch_indices": [
+          684,
+          696,
+          702,
+          712,
+          726
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      },
+      {
+        "side": "LOW",
+        "slope": -0.0010274086353614228,
+        "intercept": 0.8337716780763668,
+        "log_fit": true,
+        "log_slope": -0.007821069889636968,
+        "log_intercept": 4.668990192719696,
+        "x0": 709,
+        "x1": 756,
+        "points": [
+          {
+            "ts": "2026-10-18 00:00:00",
+            "timestamp": "2026-10-18 00:00:00",
+            "index": 709,
+            "price": 0.13300000000000003,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-11-21 00:00:00",
+            "timestamp": "2026-11-21 00:00:00",
+            "index": 743,
+            "price": 0.07209999999999998,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 4,
+        "touch_indices": [
+          709,
+          715,
+          721,
+          743
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      }
+    ],
+    "law_valid": true,
+    "spot_complete_structure": true,
+    "spot_dedicated_engine": true,
+    "geometry_owner": "SPOT_ENGINE",
+    "engine_geometry": true,
+    "trade_geometry": true,
+    "select_state": "INSIDE",
+    "break_state": "INSIDE",
+    "spot_breakout": {
+      "status": "INSIDE",
+      "edge": null,
+      "event_index": null,
+      "bars_since_break": null,
+      "quality": null
+    },
+    "spot_raw_slug": "BROADENING_DESCENDING",
+    "spot_name_slug": "BROADENING_DESCENDING",
+    "spot_direction": "DOWN",
+    "pattern_tf": "1d",
+    "x0": 709,
+    "x1": 756,
+    "score": 90.86851063829788,
+    "touches": 9,
+    "spot_analysis_window": 150,
+    "spot_geometry_quality": 491.0588316386928,
+    "spot_evidence_quality": 725.8597804795677,
+    "spot_weak_edge_age_bars": 30,
+    "spot_active_edge_age_bars": 30,
+    "spot_active_edge_distance_atr": 4.696018976817497,
+    "spot_live_width_atr": 4.779015517697425,
+    "spot_inside_envelope": true,
+    "spot_live_supported": true,
+    "spot_evidence_union_bars": 59,
+    "spot_pair_overlap_ratio": 0.5,
+    "spot_selection_lane": "LIVE",
+    "spot_pivot_radius": 2,
+    "spot_touch_tolerance_atr": 0.6,
+    "target_price": 0.03285942073269544,
+    "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1"
+  }
+}

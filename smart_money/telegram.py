@@ -1,0 +1,226 @@
+"""Dedicated Telegram transport and durable outbox worker."""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Callable
+
+from smart_money.formatting import format_event
+from smart_money.store import SqlRadarStore
+
+
+logger = logging.getLogger("smart_money.telegram")
+
+
+class TelegramDeliveryError(RuntimeError):
+    def __init__(self, message: str, *, retryable: bool = True,
+                 retry_after_seconds: int = 0):
+        super().__init__(message)
+        self.retryable = bool(retryable)
+        self.retry_after_seconds = max(0, int(retry_after_seconds))
+
+
+class DedicatedTelegramPublisher:
+    def __init__(self, token: str, chat_id: str, *, timeout_seconds: float = 12.0,
+                 opener=None):
+        if not str(token).strip() or not str(chat_id).strip():
+            raise ValueError("dedicated Telegram token and chat id are required")
+        self.token = str(token).strip()
+        self.chat_id = str(chat_id).strip()
+        self.timeout_seconds = float(timeout_seconds)
+        self._opener = opener or urllib.request.urlopen
+
+    def _call(self, method: str, payload: dict) -> dict:
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/{method}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST", headers={"Content-Type": "application/json",
+                                    "User-Agent": "VIVA-Smart-Money-Radar/1"})
+        try:
+            with self._opener(request, timeout=self.timeout_seconds) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            retry_after = 0
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+                retry_after = int(((body.get("parameters") or {}).get(
+                    "retry_after") or 0))
+                description = str(body.get("description") or exc.reason)
+            except Exception:
+                description = str(exc.reason)
+            retryable = exc.code == 429 or exc.code >= 500
+            raise TelegramDeliveryError(
+                f"Telegram HTTP {exc.code}: {description}", retryable=retryable,
+                retry_after_seconds=retry_after) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TelegramDeliveryError(
+                f"Telegram transport failed: {exc}", retryable=True) from exc
+        except Exception as exc:
+            raise TelegramDeliveryError(
+                "Telegram returned invalid JSON", retryable=True) from exc
+        if not body.get("ok"):
+            description = str(body.get("description") or "Telegram rejected message")
+            code = int(body.get("error_code") or 0)
+            retry_after = int(((body.get("parameters") or {}).get(
+                "retry_after") or 0))
+            raise TelegramDeliveryError(
+                description, retryable=(code == 429 or code >= 500),
+                retry_after_seconds=retry_after)
+        result = body.get("result")
+        if not isinstance(result, dict):
+            raise TelegramDeliveryError("Telegram response omitted result")
+        return dict(result)
+
+    def verify_destination(self) -> dict:
+        """Read-only proof that this bot can post to the exact retired channel."""
+        identity = self._call("getMe", {})
+        bot_id = int(identity.get("id") or 0)
+        if bot_id <= 0 or not bool(identity.get("is_bot")):
+            raise TelegramDeliveryError(
+                "Telegram bot identity proof failed", retryable=False)
+        chat = self._call("getChat", {"chat_id": self.chat_id})
+        if str(chat.get("id") or "") != self.chat_id:
+            raise TelegramDeliveryError(
+                "Telegram destination identity mismatch", retryable=False)
+        if str(chat.get("type") or "") != "channel":
+            raise TelegramDeliveryError(
+                "Smart Money destination is not a Telegram channel",
+                retryable=False)
+        membership = self._call("getChatMember", {
+            "chat_id": self.chat_id, "user_id": bot_id})
+        status = str(membership.get("status") or "")
+        can_post = bool(
+            status == "creator"
+            or (status == "administrator"
+                and membership.get("can_post_messages") is True))
+        if not can_post:
+            raise TelegramDeliveryError(
+                "current VIVA bot lacks post permission in retired channel",
+                retryable=False)
+        return {
+            "bot_id": bot_id,
+            "chat_id": self.chat_id,
+            "chat_type": "channel",
+            "membership_status": status,
+            "can_post_messages": True,
+        }
+
+    def send(self, text: str, *, reply_to_message_id: int = 0) -> int:
+        payload = {
+            "chat_id": self.chat_id,
+            "text": str(text),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_to_message_id > 0:
+            payload["reply_parameters"] = {
+                "message_id": int(reply_to_message_id),
+                "allow_sending_without_reply": False,
+            }
+        result = self._call("sendMessage", payload)
+        message_id = int(result.get("message_id") or 0)
+        if message_id <= 0:
+            raise TelegramDeliveryError("Telegram response omitted message_id")
+        return message_id
+
+
+@dataclass
+class OutboxWorker:
+    store: SqlRadarStore
+    publisher: DedicatedTelegramPublisher
+    max_attempts: int = 8
+    formatter: Callable = format_event
+
+    def deliver_once(self, *, now_ms: int | None = None) -> bool:
+        now = int(now_ms or int(time.time() * 1000))
+        claimed = self.store.claim_next_delivery(now_ms=now)
+        if claimed is None:
+            return False
+        event, delivery = claimed
+        try:
+            position = self.store.get_position(event.wallet, event.asset)
+            if position is None:
+                raise TelegramDeliveryError(
+                    "durable position missing for persisted event", retryable=False)
+            wallet = self.store.get_wallet(event.wallet) or {}
+            metrics = wallet.get("metrics") or {}
+            rank = int(wallet.get("rank_value") or 0)
+            text = self.formatter(
+                event, position, metrics=metrics, wallet_rank=rank,
+                awakened_after_days=int(
+                    event.details.get("awakened_after_days") or 0))
+            parent_id = self.store.parent_message_id(event)
+            message_id = self.publisher.send(
+                text, reply_to_message_id=parent_id)
+            self.store.mark_delivered(event, message_id, delivered_at_ms=now)
+            return True
+        except TelegramDeliveryError as exc:
+            attempts = int(delivery.get("delivery_attempts") or 1)
+            terminal = (not exc.retryable) or attempts >= max(1, self.max_attempts)
+            if exc.retry_after_seconds:
+                delay_seconds = exc.retry_after_seconds
+            else:
+                cap = min(900.0, 2.0 ** min(attempts, 9))
+                delay_seconds = random.uniform(max(1.0, cap * 0.5), cap)
+            self.store.mark_delivery_retry(
+                event.event_id, error=str(exc),
+                next_attempt_ms=now + int(delay_seconds * 1000),
+                terminal=terminal)
+            logger.warning(
+                "smart_money_delivery_failed event_id=%s attempts=%s terminal=%s error=%s",
+                event.event_id, attempts, terminal, str(exc)[:200])
+            return True
+        except Exception as exc:
+            attempts = int(delivery.get("delivery_attempts") or 1)
+            terminal = attempts >= max(1, self.max_attempts)
+            delay_seconds = random.uniform(2.0, min(900.0, 2.0 ** min(attempts, 9)))
+            self.store.mark_delivery_retry(
+                event.event_id, error=f"UNEXPECTED:{exc}",
+                next_attempt_ms=now + int(delay_seconds * 1000),
+                terminal=terminal)
+            logger.exception("smart_money_delivery_unexpected event_id=%s", event.event_id)
+            return True
+
+    def deliver_report_once(self, *, now_ms: int | None = None) -> bool:
+        now = int(now_ms or int(time.time() * 1000))
+        report = self.store.claim_next_report(now_ms=now)
+        if report is None:
+            return False
+        try:
+            message_id = self.publisher.send(str(report.get("payload_text") or ""))
+            self.store.mark_report_delivered(
+                str(report["report_id"]), message_id, delivered_at_ms=now)
+            return True
+        except TelegramDeliveryError as exc:
+            attempts = int(report.get("delivery_attempts") or 1)
+            terminal = (not exc.retryable) or attempts >= max(1, self.max_attempts)
+            cap = min(900.0, 2.0 ** min(attempts, 9))
+            delay = exc.retry_after_seconds or random.uniform(max(1.0, cap * 0.5), cap)
+            self.store.mark_report_retry(
+                str(report["report_id"]), error=str(exc),
+                next_attempt_ms=now + int(delay * 1000), terminal=terminal)
+            return True
+        except Exception as exc:
+            attempts = int(report.get("delivery_attempts") or 1)
+            terminal = attempts >= max(1, self.max_attempts)
+            delay = random.uniform(2.0, min(900.0, 2.0 ** min(attempts, 9)))
+            self.store.mark_report_retry(
+                str(report["report_id"]), error=f"UNEXPECTED:{exc}",
+                next_attempt_ms=now + int(delay * 1000), terminal=terminal)
+            logger.exception("smart_money_report_delivery_unexpected report_id=%s",
+                             report.get("report_id"))
+            return True
+
+    def run(self, stop_event: threading.Event, *, idle_seconds: float = 1.0) -> None:
+        while not stop_event.is_set():
+            worked = self.deliver_once()
+            if not worked:
+                worked = self.deliver_report_once()
+            if not worked:
+                stop_event.wait(max(0.1, float(idle_seconds)))

@@ -303,8 +303,13 @@ def test_frozen_gt_one_rail_tohom_rebuilds_entry_stop_targets_and_rr(monkeypatch
     assert snapshot["sl"] == pytest.approx(7.052045)
     assert snapshot["targets"] == pytest.approx(expected_targets)
     assert len(snapshot["pinval_detected_pattern"]["lines"]) == 1
-    assert minimum_reward_decision(
-        candidate, stage="confirmation").allowed is True
+    # The detector-owned stop remains immutable, but its 2.5R path is 12.35%
+    # from the TOHOM entry on a 1h plan.  The production horizon is 5%, so the
+    # technically confirmed snapshot must remain analysis-only rather than
+    # publishing an implausible target or moving the structural stop.
+    decision = minimum_reward_decision(candidate, stage="confirmation")
+    assert decision.allowed is False
+    assert decision.reason == "STOP_TARGET_HORIZON_CONFLICT"
 
     # A later absorb/retry cannot revive detector-era RR or pre-TOHOM prices.
     candidate.planned_entry, candidate.sl = 1.0, 2.0

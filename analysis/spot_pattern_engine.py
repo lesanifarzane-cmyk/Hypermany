@@ -63,13 +63,17 @@ _BAND_LAW_TRACED: set = set()
 
 # Fail-closed public composition contract.  These are measured on the exact
 # log-price panel selected for publication, before a figure is allocated:
-# - the complete visible candle cluster may occupy at most 60% of that panel;
-# - the widest two-edge separation is at most 40%, tightened to 30% for
-#   channels/rectangles.  A rejected pair is never downgraded into a single
-#   rail, because that was the production bypass behind the 3 Dec charts.
-SPOT_CANDLE_CLUSTER_MAX_FRACTION = 0.60
+# - the accepted 27 Nov owner contract gives the visible tape (candles plus its
+#   small 4%/5% breathing margins) AT LEAST 60% of that panel; a far target is
+#   clipped rather than shrinking real price history into a thin strip;
+# - the widest two-edge separation is at most 40%, matching the measured
+#   35–40% reference channels.  A rejected pair is never downgraded by the
+#   renderer because geometry ownership remains detector-side.
+SPOT_TAPE_MIN_FRACTION = 0.60
+# Compatibility name retained for imports from the intervening 4 Dec build.
+SPOT_CANDLE_CLUSTER_MAX_FRACTION = SPOT_TAPE_MIN_FRACTION
 SPOT_PATTERN_BAND_MAX_FRACTION = 0.40
-SPOT_CHANNEL_RECTANGLE_BAND_MAX_FRACTION = 0.30
+SPOT_CHANNEL_RECTANGLE_BAND_MAX_FRACTION = 0.40
 
 SPOT_HEADER_RIGHT = 0.926
 SPOT_HEADER_AXIS_GAP_CM = 0.0  # retained as a compatibility name; no forced gap
@@ -278,13 +282,16 @@ def _spot_plain_box_geometry(n: int, entry: float, target: float) -> tuple[float
 
 
 def spot_public_spacing_plan(n: int, live_low: float, y_min: float,
-                             y_max: float, *, dpi: int = None) -> dict:
+                             y_max: float, *, dpi: int = None,
+                             tape_low: float = None,
+                             tape_high: float = None) -> dict:
     """Return x/y limits and exact production-PNG spacing diagnostics.
 
     Pixel distances follow the same normalized panel bounds used by matplotlib.
     Horizontal space is fixed to 2.75 cm (inside the required 2.5–3 cm band).
-    The lower log bound expands only when the live wick would otherwise sit less
-    than 2 cm above the time axis; no candle or target is cropped.
+    When the live wick needs more floor room, the viewport first expands; at the
+    accepted 60% tape limit it shifts downward and clips more of a far bullish
+    target instead of violating either physical spacing or tape readability.
     """
     render_dpi = int(dpi or chart_render_dpi("SPOT_CHART_DPI"))
     count = max(2, int(n or 0))
@@ -309,7 +316,30 @@ def spot_public_spacing_plan(n: int, live_low: float, y_min: float,
         # log(wick/lower) / log(upper/lower) = y_fraction
         log_lower = ((math.log(wick) - y_fraction * math.log(upper))
                      / max(1e-9, 1.0 - y_fraction))
-        lower = min(lower, math.exp(log_lower) * (1.0 - 1e-12))
+        wanted_lower = min(lower, math.exp(log_lower) * (1.0 - 1e-12))
+
+        # The 2 cm floor gap and the 60% tape floor are simultaneous laws.  If
+        # adding empty space below would exceed the allowed total log span,
+        # preserve that span and shift the viewport down (clipping only more of
+        # a far upper target).  Never shift below the visible tape high.
+        if tape_low is not None and tape_high is not None:
+            natural_low, natural_high = _spot_candle_view_bounds(
+                float(tape_low), float(tape_high))
+            max_panel_log = math.log(natural_high / natural_low) / \
+                SPOT_TAPE_MIN_FRACTION
+            if math.log(upper / wanted_lower) > max_panel_log + 1e-12:
+                required_lower = wick / math.exp(y_fraction * max_panel_log)
+                shifted_lower = min(lower, required_lower) * (1.0 - 1e-12)
+                shifted_upper = shifted_lower * math.exp(max_panel_log)
+                raw_high = float(tape_high)
+                if shifted_upper < raw_high:
+                    shifted_upper = raw_high
+                    shifted_lower = shifted_upper / math.exp(max_panel_log)
+                lower, upper = shifted_lower, min(upper, shifted_upper)
+            else:
+                lower = wanted_lower
+        else:
+            lower = wanted_lower
     time_fraction = math.log(wick / lower) / max(math.log(upper / lower), 1e-12)
     time_gap_px = panel_height_px * time_fraction
     actual_price_gap_px = panel_width_px * (
@@ -330,11 +360,12 @@ def spot_public_spacing_plan(n: int, live_low: float, y_min: float,
 
 def _spot_projection_display_x(values, n: int, x_right: float,
                                logical_horizon: float):
-    """Compress only future coordinates into the physical 2.75 cm strip.
+    """Map the future tail into the physical 2.75 cm strip.
 
-    Historical candle spacing is untouched.  Sixteen logical target columns and
-    projected equations retain their values, while their display coordinates
-    fit inside the owner-mandated live-to-price-axis distance.
+    Historical candle coordinates stay untouched.  Callers drawing an equation
+    must evaluate that equation on the returned DISPLAY coordinates as well;
+    evaluating y on the old logical x while compressing x alone creates the
+    visible post-live kink from the 5 Dec incident.
     """
     scalar = np.isscalar(values)
     xs = np.asarray([values] if scalar else values, dtype=float)
@@ -348,42 +379,56 @@ def _spot_projection_display_x(values, n: int, x_right: float,
     return float(mapped[0]) if scalar else mapped
 
 
-def _spot_candle_view_bounds(data_low: float, data_high: float,
-                             max_fraction: float = SPOT_CANDLE_CLUSTER_MAX_FRACTION
-                             ) -> tuple[float, float]:
-    """Return a log viewport where the complete visible candle block is capped.
+def _spot_projected_line_xy(values, *, slope: float, intercept: float,
+                            n: int, x_right: float,
+                            logical_horizon: float):
+    """One continuous log-linear rail on its actual display coordinates."""
+    draw_x = _spot_projection_display_x(
+        values, n, x_right, logical_horizon)
+    draw_values = np.asarray([draw_x] if np.isscalar(draw_x) else draw_x,
+                             dtype=float)
+    draw_y = 10.0 ** (float(slope) * draw_values + float(intercept))
+    if np.isscalar(draw_x):
+        return float(draw_x), float(draw_y[0])
+    return draw_values, draw_y
 
-    The owner contract is a ceiling, not the historical floor: candles may use
-    at most 60% of the price panel.  Existing 5% visual margins are retained
-    when already sufficient; otherwise the viewport expands symmetrically in
-    log space.  It never crops or changes the selected candle window.
+
+def _spot_candle_view_bounds(data_low: float, data_high: float,
+                             max_fraction: float = SPOT_TAPE_MIN_FRACTION
+                             ) -> tuple[float, float]:
+    """Natural owner-approved tape bounds; never manufacture empty log space.
+
+    ``max_fraction`` is retained only for call compatibility with the rejected
+    4 Dec implementation.  The accepted contract controls far targets in
+    :func:`_spot_target_view_bound`; a target may not alter this base view.
     """
-    low = max(float(data_low), 1e-12)
-    high = max(float(data_high), low * (1.0 + 1e-9))
-    fraction = min(0.99, max(0.05, float(max_fraction)))
-    padded_low = max(low * 0.95, 1e-12)
-    padded_high = max(high * 1.05, padded_low * (1.0 + 1e-9))
-    candle_span = max(math.log(high / low), 1e-9)
-    required_span = (candle_span / fraction) * (1.0 + 1e-12)
-    if math.log(padded_high / padded_low) >= required_span:
-        return padded_low, padded_high
-    centre = 0.5 * (math.log(low) + math.log(high))
-    half = 0.5 * required_span
-    return math.exp(centre - half), math.exp(centre + half)
+    _ = max_fraction
+    low = max(float(data_low) * 0.96, 1e-12)
+    high = max(float(data_high) * 1.05, low * (1.0 + 1e-9))
+    return low, high
 
 
 def _spot_target_view_bound(data_low: float, data_high: float,
                             target: float, direction: str) -> tuple[float, bool]:
-    """Show the full target without violating the candle-block 60% ceiling.
+    """Fit an honest target while preserving >=60% of the log-price canvas.
 
-    The second return value remains for caller compatibility and is always
-    false: target clipping was the inverse of the current composition law.
+    A wide historical tape can show a nearby target in full.  A genuinely far
+    destination is still reported, but only its off-canvas remainder is clipped
+    so real candles never collapse into the empty 2–20× price space seen in the
+    incident charts.  This is the owner-accepted 9b3 contract.
     """
-    lo, hi = _spot_candle_view_bounds(data_low, data_high)
+    lo = max(float(data_low) * 0.96, 1e-12)
+    hi = max(float(data_high) * 1.05, lo * (1.0 + 1e-9))
     raw_target = max(float(target), 1e-12)
+    data_span = max(math.log(hi / lo), 1e-9)
+    max_total_span = data_span / SPOT_TAPE_MIN_FRACTION
     if str(direction or "").upper() in {"DOWN", "SHORT", "BEAR"}:
-        return min(lo, raw_target * 0.90), False
-    return max(hi, raw_target * 1.07), False
+        wanted = min(lo, raw_target * 0.90)
+        floor = hi / math.exp(max_total_span)
+        return max(wanted, floor), bool(wanted < floor)
+    wanted = max(hi, raw_target * 1.07)
+    ceiling = lo * math.exp(max_total_span)
+    return min(wanted, ceiling), bool(wanted > ceiling)
 
 
 def _spot_price_label(value: float) -> str:
@@ -439,8 +484,12 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
     """
     result = {
         "allowed": False, "reason": "SPOT_COMPOSITION_UNMEASURABLE",
-        "cluster_fraction": None, "band_fraction": None,
-        "cluster_cap": SPOT_CANDLE_CLUSTER_MAX_FRACTION,
+        "tape_fraction": None, "cluster_fraction": None,
+        "band_fraction": None,
+        "tape_floor": SPOT_TAPE_MIN_FRACTION,
+        # Compatibility field: consumers written during the rejected ceiling
+        # implementation still parse this key; its value is now the floor.
+        "cluster_cap": SPOT_TAPE_MIN_FRACTION,
         "band_cap": SPOT_PATTERN_BAND_MAX_FRACTION,
     }
     try:
@@ -454,9 +503,10 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
         if not (cluster_high > cluster_low > 0):
             return result
 
+        tape_low, tape_high = _spot_candle_view_bounds(
+            cluster_low, cluster_high)
         if viewport is None:
-            panel_low, panel_high = _spot_candle_view_bounds(
-                cluster_low, cluster_high)
+            panel_low, panel_high = tape_low, tape_high
         else:
             panel_low, panel_high = [float(value) for value in viewport]
         if not (panel_high > panel_low > 0
@@ -466,7 +516,10 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
         panel_log = math.log(panel_high / panel_low)
         if not math.isfinite(panel_log) or panel_log <= 0:
             return result
-        cluster_fraction = math.log(cluster_high / cluster_low) / panel_log
+        raw_cluster_fraction = math.log(cluster_high / cluster_low) / panel_log
+        # The accepted 60% law includes the small framing margins used by the
+        # original renderer.  It is a FLOOR: too much empty log space fails.
+        tape_fraction = min(1.0, math.log(tape_high / tape_low) / panel_log)
 
         command_lines = [line for line in (pattern.get("lines") or [])
                          if isinstance(line, dict)]
@@ -494,7 +547,9 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
         if len(command_lines) >= 2 and not (highs and lows):
             result.update({
                 "reason": "SPOT_PATTERN_PAIR_UNMEASURABLE",
-                "cluster_fraction": float(cluster_fraction),
+                "tape_fraction": float(tape_fraction),
+                "cluster_fraction": float(tape_fraction),
+                "raw_cluster_fraction": float(raw_cluster_fraction),
                 "band_cap": float(band_cap), "panel_log": float(panel_log),
             })
             return result
@@ -515,7 +570,9 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
             if overlap_end <= overlap_start:
                 result.update({
                     "reason": "SPOT_PATTERN_EDGES_DO_NOT_OVERLAP",
-                    "cluster_fraction": float(cluster_fraction),
+                    "tape_fraction": float(tape_fraction),
+                    "cluster_fraction": float(tape_fraction),
+                    "raw_cluster_fraction": float(raw_cluster_fraction),
                     "band_cap": float(band_cap), "panel_log": float(panel_log),
                 })
                 return result
@@ -538,7 +595,9 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
                 if not (upper > lower > 0):
                     result.update({
                         "reason": "SPOT_PATTERN_EDGE_ORDER_INVALID",
-                        "cluster_fraction": float(cluster_fraction),
+                        "tape_fraction": float(tape_fraction),
+                        "cluster_fraction": float(tape_fraction),
+                        "raw_cluster_fraction": float(raw_cluster_fraction),
                         "band_cap": float(band_cap), "panel_log": float(panel_log),
                     })
                     return result
@@ -547,15 +606,17 @@ def _spot_public_composition_metrics(pattern: dict, frame: pd.DataFrame,
 
         reason = "OK"
         allowed = True
-        if cluster_fraction > SPOT_CANDLE_CLUSTER_MAX_FRACTION + 1e-9:
-            reason = "SPOT_CANDLE_CLUSTER_OVER_60_PERCENT"
+        if tape_fraction + 1e-9 < SPOT_TAPE_MIN_FRACTION:
+            reason = "SPOT_TAPE_UNDER_60_PERCENT"
             allowed = False
         elif band_fraction is not None and band_fraction > band_cap + 1e-9:
             reason = "SPOT_PATTERN_BAND_OVER_LIMIT"
             allowed = False
         result.update({
             "allowed": allowed, "reason": reason,
-            "cluster_fraction": float(cluster_fraction),
+            "tape_fraction": float(tape_fraction),
+            "cluster_fraction": float(tape_fraction),
+            "raw_cluster_fraction": float(raw_cluster_fraction),
             "band_fraction": (float(band_fraction)
                               if band_fraction is not None else None),
             "band_cap": float(band_cap), "panel_log": float(panel_log),
@@ -1080,12 +1141,13 @@ def _spot_final_viewport_plan(frame: pd.DataFrame, candidate, pattern: dict,
             except Exception:
                 pass
         target = _spot_box_target(upper_level, tf, ceiling)
-        upper_bound, _ = _spot_target_view_bound(
+        upper_bound, target_clipped = _spot_target_view_bound(
             data_low, data_high, target, "LONG")
         plan.update({
             "mode": "long", "upper_level": float(upper_level),
-            "target": float(target), "y_min": float(base_low),
-            "y_max": float(upper_bound),
+            "target": float(target), "target_clipped": bool(target_clipped),
+            "visible_target_bound": float(upper_bound),
+            "y_min": float(base_low), "y_max": float(upper_bound),
         })
         return plan
 
@@ -1104,10 +1166,12 @@ def _spot_final_viewport_plan(frame: pd.DataFrame, candidate, pattern: dict,
         multiplier = max(1.10, float(_SPOT_BOX_TF_MULT.get(tf, 1.25)))
         target = floor / multiplier
     target = max(floor * 0.05, min(target, floor * 0.995))
-    lower_bound, _ = _spot_target_view_bound(
+    lower_bound, target_clipped = _spot_target_view_bound(
         data_low, data_high, target, "SHORT")
     plan.update({
         "mode": "short", "floor": float(floor), "target": float(target),
+        "target_clipped": bool(target_clipped),
+        "visible_target_bound": float(lower_bound),
         "y_min": float(lower_bound), "y_max": float(base_high),
     })
     return plan
@@ -1203,7 +1267,9 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
     _spacing = spot_public_spacing_plan(
         n, float(lows[-1]), float(_viewport_plan["y_min"]),
         float(_viewport_plan["y_max"]),
-        dpi=chart_render_dpi("SPOT_CHART_DPI"))
+        dpi=chart_render_dpi("SPOT_CHART_DPI"),
+        tape_low=float(_viewport_plan["data_low"]),
+        tape_high=float(_viewport_plan["data_high"]))
     _viewport_plan["y_min"] = float(_spacing["y_min"])
     _viewport_plan["y_max"] = float(_spacing["y_max"])
     _logical_future_horizon = max(
@@ -1212,12 +1278,19 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
              for line in drawn_lines] or [1.0]),
     )
     # Final public composition gate.  It receives the exact y-limits and exact
-    # projected equations that the chart below will use, yet runs before figure
+    # DISPLAY equations that the chart below will use, yet runs before figure
     # allocation.  A rejected pair is suppressed, never trimmed or downgraded.
+    _composition_lines = []
+    for _line in drawn_lines:
+        _shown = dict(_line)
+        _shown["terminal"] = _spot_projection_display_x(
+            float(_line.get("terminal", n - 1)), n,
+            _spacing["x_right"], _logical_future_horizon)
+        _composition_lines.append(_shown)
     _composition = _spot_public_composition_metrics(
         primary_pat or {}, df_clean, start_idx=start_idx,
         viewport=(_viewport_plan["y_min"], _viewport_plan["y_max"]),
-        drawn_lines=drawn_lines)
+        drawn_lines=_composition_lines)
     if _strict_public and not _composition.get("allowed"):
         _reason = str(_composition.get("reason") or
                       "SPOT_COMPOSITION_REJECTED")
@@ -1235,8 +1308,9 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
                     symbol=str(getattr(candidate, "symbol", "") or ""),
                     trigger_tf=str(tf or ""),
                     input_values={
+                        "tape_fraction": _composition.get("tape_fraction"),
+                        "tape_floor": _composition.get("tape_floor"),
                         "cluster_fraction": _composition.get("cluster_fraction"),
-                        "cluster_cap": _composition.get("cluster_cap"),
                         "band_fraction": _composition.get("band_fraction"),
                         "band_cap": _composition.get("band_cap"),
                         "viewport_low": _composition.get("viewport_low"),
@@ -1311,18 +1385,19 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
         _terminal = float(line["terminal"])
         _solid_end = projection_solid_end(float(n - 1), _terminal)
         xs_solid = np.linspace(x_start, _solid_end, 120)
-        ys_solid = 10.0 ** (slope_l * xs_solid + intercept_l)
-        _draw_xs_solid = _spot_projection_display_x(
-            xs_solid, n, _spacing["x_right"], _logical_future_horizon)
+        _draw_xs_solid, ys_solid = _spot_projected_line_xy(
+            xs_solid, slope=slope_l, intercept=intercept_l, n=n,
+            x_right=_spacing["x_right"],
+            logical_horizon=_logical_future_horizon)
         if not _rectangle_pattern:
             ax.plot(_draw_xs_solid, ys_solid, color='#1F2328',
                     linewidth=STRUCTURE_LINE_WIDTH, zorder=5)
             if _solid_end < _terminal:
                 xs_proj = np.linspace(_solid_end, _terminal, 40)
-                ys_proj = 10.0 ** (slope_l * xs_proj + intercept_l)
-                _draw_xs_proj = _spot_projection_display_x(
-                    xs_proj, n, _spacing["x_right"],
-                    _logical_future_horizon)
+                _draw_xs_proj, ys_proj = _spot_projected_line_xy(
+                    xs_proj, slope=slope_l, intercept=intercept_l, n=n,
+                    x_right=_spacing["x_right"],
+                    logical_horizon=_logical_future_horizon)
                 ax.plot(_draw_xs_proj, ys_proj, color='#1F2328',
                         linewidth=STRUCTURE_LINE_WIDTH,
                         linestyle=(0, (5, 3)), alpha=0.70, zorder=5)
@@ -1340,15 +1415,17 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             _rect_x1 = min(float(_rect_high['terminal']),
                            float(_rect_low['terminal']))
             _rect_xs = np.linspace(_rect_x0, _rect_x1, 180)
-            _rect_ya = 10.0 ** (
-                float(_rect_high['slope']) * _rect_xs
-                + float(_rect_high['intercept']))
-            _rect_yb = 10.0 ** (
-                float(_rect_low['slope']) * _rect_xs
-                + float(_rect_low['intercept']))
             _rect_draw_xs = _spot_projection_display_x(
                 _rect_xs, n, _spacing["x_right"],
                 _logical_future_horizon)
+            # Evaluate both equations on their actual display x.  Compressing x
+            # while retaining logical-x y values bends every rail at LIVE.
+            _rect_ya = 10.0 ** (
+                float(_rect_high['slope']) * _rect_draw_xs
+                + float(_rect_high['intercept']))
+            _rect_yb = 10.0 ** (
+                float(_rect_low['slope']) * _rect_draw_xs
+                + float(_rect_low['intercept']))
             ax.fill_between(
                 _rect_draw_xs, np.minimum(_rect_ya, _rect_yb),
                 np.maximum(_rect_ya, _rect_yb),
@@ -1399,11 +1476,14 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             facecolor='#A8D49B', edgecolor='#388E3C',
             linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(rect_box)
+        _target_clipped = bool(_viewport_plan.get("target_clipped"))
+        _label_y = (float(_viewport_plan.get("visible_target_bound") or y_max)
+                    * 0.995 if _target_clipped else target_price * 1.006)
         ax.text(
-            _draw_bx0 + bw * 0.5, target_price * 1.006,
+            _draw_bx0 + bw * 0.5, _label_y,
             f'{delta_p:.4g} (+{pct_gain:.2f}%)',
             color='#1F2328', fontsize=9.2, fontweight='bold',
-            ha='center', va='bottom', zorder=8)
+            ha='center', va='top' if _target_clipped else 'bottom', zorder=8)
     elif _viewport_plan["mode"] == "short":
         floor = float(_viewport_plan["floor"])
         target_down = float(_viewport_plan["target"])
@@ -1421,11 +1501,14 @@ def render_cryptocove_spot_chart(df: pd.DataFrame, candidate, confirmed: bool = 
             facecolor='#F2B8B5', edgecolor='#C62828',
             linewidth=1.2, alpha=0.60, zorder=5)
         ax.add_patch(rect_down)
+        _target_clipped = bool(_viewport_plan.get("target_clipped"))
+        _label_y = (float(_viewport_plan.get("visible_target_bound") or y_min)
+                    * 1.008 if _target_clipped else target_down * 0.975)
         ax.text(
-            _draw_bx0 + bw * 0.5, target_down * 0.975,
+            _draw_bx0 + bw * 0.5, _label_y,
             f'{delta_down:.4g} (-{pct_down:.2f}%)',
             color='#C62828', fontsize=9.2, fontweight='bold',
-            ha='center', va='top', zorder=8)
+            ha='center', va='bottom' if _target_clipped else 'top', zorder=8)
 
     ax.set_ylim(y_min, y_max)
     ax.set_xlim(float(_spacing["x_left"]), float(_spacing["x_right"]))

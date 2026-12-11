@@ -1,0 +1,674 @@
+{
+  "BEATUSDT": [
+    {
+      "stage": "BREAK_DOWN",
+      "side": "LOW",
+      "symbol": "BEATUSDT",
+      "tf": "1d",
+      "pattern": "CHANNEL_DESCENDING",
+      "pattern_fa": "\u06a9\u0627\u0646\u0627\u0644 \u0646\u0632\u0648\u0644\u06cc",
+      "rule_fa": "\u062f\u0648 \u0636\u0644\u0639 \u0645\u0648\u0627\u0632\u06cc \u0646\u0632\u0648\u0644\u06cc\u061b \u06a9\u0644\u0648\u0632 \u0632\u06cc\u0631 \u06a9\u0641 \u06a9\u0627\u0646\u0627\u0644 = \u0627\u062f\u0627\u0645\u0647\u0654 \u0646\u0632\u0648\u0644\u06cc\u060c \u06a9\u0644\u0648\u0632 \u0628\u0627\u0644\u0627\u06cc \u0633\u0642\u0641 = \u0634\u06a9\u0633\u062a \u06a9\u0627\u0646\u0627\u0644.",
+      "close": 0.03815,
+      "edge": 0.05891451007830924,
+      "distance_pct": 54.429,
+      "atr": 0.008077142857142857,
+      "vol_ratio": 2.22,
+      "box_target": 0.0,
+      "box_top": 0.0,
+      "box_bottom": 0.0,
+      "pattern_commands": [
+        {
+          "type": "CHANNEL_DESCENDING",
+          "law_slug": "CHANNEL_DESCENDING",
+          "shape": "parallel",
+          "lines": [
+            {
+              "side": "HIGH",
+              "slope": -0.0005352047284727927,
+              "intercept": 0.31670574953493325,
+              "log_fit": true,
+              "log_slope": -0.001958514157939519,
+              "log_intercept": -0.20097222391757383,
+              "x0": 301,
+              "x1": 370,
+              "points": [
+                {
+                  "ts": "2026-08-29",
+                  "timestamp": "2026-08-29",
+                  "index": 301,
+                  "price": 0.162,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-11-06",
+                  "timestamp": "2026-11-06",
+                  "index": 370,
+                  "price": 0.11867999999999998,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 2,
+              "touch_indices": [
+                301,
+                370
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            },
+            {
+              "side": "LOW",
+              "slope": -0.0001614896280916165,
+              "intercept": 0.1230296076984069,
+              "log_fit": true,
+              "log_slope": -0.0011083403523474383,
+              "log_intercept": -0.7886582692424482,
+              "x0": 314,
+              "x1": 370,
+              "points": [
+                {
+                  "ts": "2026-09-11",
+                  "timestamp": "2026-09-11",
+                  "index": 314,
+                  "price": 0.07300000000000001,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-10-26",
+                  "timestamp": "2026-10-26",
+                  "index": 359,
+                  "price": 0.06508,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 3,
+              "touch_indices": [
+                314,
+                359,
+                385
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            }
+          ],
+          "law_valid": true,
+          "spot_complete_structure": true,
+          "spot_dedicated_engine": true,
+          "geometry_owner": "SPOT_ENGINE",
+          "engine_geometry": true,
+          "trade_geometry": true,
+          "select_state": "INSIDE",
+          "break_state": "INSIDE",
+          "spot_breakout": {
+            "status": "FALSE_BREAK_DOWN",
+            "edge": "LOWER",
+            "event_index": 392,
+            "bars_since_break": 6,
+            "quality": "WEAK",
+            "false_index": 394,
+            "retest_index": null
+          },
+          "spot_raw_slug": "CHANNEL_DESCENDING",
+          "spot_name_slug": "CHANNEL_DESCENDING",
+          "spot_direction": "DOWN",
+          "pattern_tf": "1d",
+          "x0": 314,
+          "x1": 370,
+          "score": 39.980000000000004,
+          "touches": 5,
+          "spot_analysis_window": 210,
+          "spot_geometry_quality": 120.11761662739406,
+          "spot_evidence_quality": 416.635290537193,
+          "spot_weak_edge_age_bars": 28,
+          "spot_active_edge_age_bars": 28,
+          "spot_active_edge_distance_atr": 5.930353478195978,
+          "spot_live_width_atr": 3.3753119543769827,
+          "spot_inside_envelope": false,
+          "spot_live_supported": false,
+          "spot_evidence_union_bars": 84,
+          "spot_pair_overlap_ratio": 0.8115942028985508,
+          "spot_selection_lane": "LIVE",
+          "spot_pivot_radius": 2,
+          "spot_touch_tolerance_atr": 0.6,
+          "target_price": 0.028585174140095017,
+          "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1"
+        }
+      ],
+      "sig": "BEATUSDT|1d|CHANNEL_DESCENDING|LOW|30|0879d0aef275d707",
+      "spot_pattern_id": "0879d0aef275d707",
+      "spot_macro": false,
+      "spot_lane": "LIVE",
+      "spot_macro_window": 0,
+      "stage_history": {
+        "allowed": true,
+        "reason": "OK",
+        "history_proven": true,
+        "formation_index": 385,
+        "prior_touch": true,
+        "prior_near_break": true,
+        "prior_break": true
+      },
+      "bar_ts": "2026-12-04",
+      "detected_at": "2026-12-05T22:27:55+00:00"
+    }
+  ],
+  "XLMUSDT": [
+    {
+      "stage": "NEAR_BREAK",
+      "side": "LOW",
+      "symbol": "XLMUSDT",
+      "tf": "1d",
+      "pattern": "BROADENING_DESCENDING",
+      "pattern_fa": "\u06a9\u0627\u0646\u0627\u0644 \u0648\u0627\u06af\u0631\u0627\u06cc \u0646\u0632\u0648\u0644\u06cc",
+      "rule_fa": "\u062f\u0648 \u0645\u0631\u0632 \u0646\u0632\u0648\u0644\u06cc \u0628\u0627 \u0639\u0631\u0636 \u0627\u0641\u0632\u0627\u06cc\u0634\u06cc\u061b \u062c\u0647\u062a \u0648\u0627\u0642\u0639\u06cc \u0641\u0642\u0637 \u0628\u0627 \u0636\u0644\u0639 \u0634\u06a9\u0633\u062a\u0647\u200c\u0634\u062f\u0647 \u062a\u0639\u06cc\u06cc\u0646 \u0645\u06cc\u200c\u0634\u0648\u062f.",
+      "close": 0.10347,
+      "edge": 0.10285331603990319,
+      "distance_pct": -0.596,
+      "atr": 0.008178571428571427,
+      "vol_ratio": 2.45,
+      "box_target": 0.0,
+      "box_top": 0.0,
+      "box_bottom": 0.0,
+      "pattern_commands": [
+        {
+          "type": "BROADENING_DESCENDING",
+          "law_slug": "BROADENING_DESCENDING",
+          "shape": "diverging",
+          "lines": [
+            {
+              "side": "HIGH",
+              "slope": -0.0011799844742506108,
+              "intercept": 0.9977195043995782,
+              "log_fit": true,
+              "log_slope": -0.003928982194563687,
+              "log_intercept": 2.0031824567084997,
+              "x0": 669,
+              "x1": 735,
+              "points": [
+                {
+                  "ts": "2026-09-29",
+                  "timestamp": "2026-09-29",
+                  "index": 669,
+                  "price": 0.23697,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-11-04",
+                  "timestamp": "2026-11-04",
+                  "index": 705,
+                  "price": 0.1711,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 2,
+              "touch_indices": [
+                669,
+                705
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            },
+            {
+              "side": "LOW",
+              "slope": -0.0012034026213742094,
+              "intercept": 0.9873542427499471,
+              "log_fit": true,
+              "log_slope": -0.005081324920705191,
+              "log_intercept": 2.7469921148357486,
+              "x0": 694,
+              "x1": 735,
+              "points": [
+                {
+                  "ts": "2026-10-24",
+                  "timestamp": "2026-10-24",
+                  "index": 694,
+                  "price": 0.16617,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-11-21",
+                  "timestamp": "2026-11-21",
+                  "index": 722,
+                  "price": 0.11974999999999997,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 4,
+              "touch_indices": [
+                694,
+                700,
+                716,
+                722
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            }
+          ],
+          "law_valid": true,
+          "spot_complete_structure": true,
+          "spot_dedicated_engine": true,
+          "geometry_owner": "SPOT_ENGINE",
+          "engine_geometry": true,
+          "trade_geometry": true,
+          "select_state": "INSIDE",
+          "break_state": "INSIDE",
+          "spot_breakout": {
+            "status": "INSIDE",
+            "edge": null,
+            "event_index": null,
+            "bars_since_break": null,
+            "quality": null
+          },
+          "spot_raw_slug": "BROADENING_DESCENDING",
+          "spot_name_slug": "BROADENING_DESCENDING",
+          "spot_direction": "DOWN",
+          "pattern_tf": "1d",
+          "x0": 694,
+          "x1": 735,
+          "score": 35.62146341463415,
+          "touches": 6,
+          "spot_analysis_window": 210,
+          "spot_geometry_quality": 196.4363397934472,
+          "spot_evidence_quality": 413.3732774735911,
+          "spot_weak_edge_age_bars": 30,
+          "spot_active_edge_age_bars": 30,
+          "spot_active_edge_distance_atr": 4.338738753602878,
+          "spot_live_width_atr": 4.450744901052233,
+          "spot_inside_envelope": true,
+          "spot_live_supported": true,
+          "spot_evidence_union_bars": 53,
+          "spot_pair_overlap_ratio": 0.39285714285714285,
+          "spot_selection_lane": "LIVE",
+          "spot_pivot_radius": 2,
+          "spot_touch_tolerance_atr": 0.6,
+          "target_price": 0.08110657318827011,
+          "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1"
+        }
+      ],
+      "sig": "XLMUSDT|1d|BROADENING_DESCENDING|LOW|68|8e5149fa8c7f799e",
+      "spot_pattern_id": "8e5149fa8c7f799e",
+      "spot_macro": false,
+      "spot_lane": "LIVE",
+      "spot_macro_window": 0,
+      "stage_history": {
+        "allowed": true,
+        "reason": "OK",
+        "history_proven": true,
+        "formation_index": 722,
+        "prior_touch": false,
+        "prior_near_break": false,
+        "prior_break": false
+      },
+      "bar_ts": "2026-12-04",
+      "detected_at": "2026-12-05T22:27:57+00:00"
+    }
+  ],
+  "PIEVERSEUSDT": [
+    {
+      "stage": "MACRO_INSIDE",
+      "side": "LOW",
+      "symbol": "PIEVERSEUSDT",
+      "tf": "1d",
+      "pattern": "CHANNEL_ASCENDING",
+      "pattern_fa": "\u06a9\u0627\u0646\u0627\u0644 \u0635\u0639\u0648\u062f\u06cc",
+      "rule_fa": "\u062f\u0648 \u0636\u0644\u0639 \u0645\u0648\u0627\u0632\u06cc \u0635\u0639\u0648\u062f\u06cc\u061b \u06a9\u0644\u0648\u0632 \u0628\u0627\u0644\u0627\u06cc \u0633\u0642\u0641 \u06a9\u0627\u0646\u0627\u0644 = \u0627\u062f\u0627\u0645\u0647\u0654 \u0635\u0639\u0648\u062f\u06cc\u060c \u06a9\u0644\u0648\u0632 \u0632\u06cc\u0631 \u06a9\u0641 = \u0634\u06a9\u0633\u062a \u06a9\u0627\u0646\u0627\u0644.",
+      "close": 2.7658,
+      "edge": 1.042135644453445,
+      "distance_pct": -62.321,
+      "atr": 0.8398500000000001,
+      "vol_ratio": 0.44,
+      "box_target": 1.551231,
+      "box_top": 0.0,
+      "box_bottom": 1.551231,
+      "pattern_commands": [
+        {
+          "type": "CHANNEL_ASCENDING",
+          "law_slug": "CHANNEL_ASCENDING",
+          "shape": "parallel",
+          "lines": [
+            {
+              "side": "HIGH",
+              "slope": 0.010988997268065643,
+              "intercept": -0.16828313300259845,
+              "log_fit": true,
+              "log_slope": 0.0017821873121566922,
+              "log_intercept": -0.03379748462256326,
+              "x0": 23,
+              "x1": 259,
+              "points": [
+                {
+                  "ts": "2025-12-07",
+                  "timestamp": "2025-12-07",
+                  "index": 23,
+                  "price": 1.0167,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-11-30",
+                  "timestamp": "2026-11-30",
+                  "index": 381,
+                  "price": 4.417900000000001,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 2,
+              "touch_indices": [
+                23,
+                381
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            },
+            {
+              "side": "LOW",
+              "slope": 0.0025489963123019807,
+              "intercept": -0.03853583464141874,
+              "log_fit": true,
+              "log_slope": 0.0017807569137005747,
+              "log_intercept": -0.6676671613298104,
+              "x0": 5,
+              "x1": 259,
+              "points": [
+                {
+                  "ts": "2025-11-19",
+                  "timestamp": "2025-11-19",
+                  "index": 5,
+                  "price": 0.2194,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-04-13",
+                  "timestamp": "2026-04-13",
+                  "index": 150,
+                  "price": 0.3976,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 4,
+              "touch_indices": [
+                5,
+                150,
+                253,
+                259
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            }
+          ],
+          "law_valid": true,
+          "spot_complete_structure": true,
+          "spot_dedicated_engine": true,
+          "geometry_owner": "SPOT_ENGINE",
+          "engine_geometry": true,
+          "trade_geometry": true,
+          "select_state": "INSIDE",
+          "break_state": "INSIDE",
+          "spot_breakout": {
+            "status": "INSIDE",
+            "edge": null,
+            "event_index": null,
+            "bars_since_break": null,
+            "quality": null
+          },
+          "spot_raw_slug": "CHANNEL_ASCENDING",
+          "spot_name_slug": "CHANNEL_ASCENDING",
+          "spot_direction": "UP",
+          "pattern_tf": "1d",
+          "x0": 23,
+          "x1": 259,
+          "score": 48.8,
+          "touches": 6,
+          "spot_analysis_window": 386,
+          "spot_geometry_quality": 274.8541832187625,
+          "spot_evidence_quality": 530.0505840528186,
+          "spot_weak_edge_age_bars": 126,
+          "spot_active_edge_age_bars": 4,
+          "spot_active_edge_distance_atr": 5.103928016681123,
+          "spot_live_width_atr": 15.380850318076675,
+          "spot_inside_envelope": true,
+          "spot_live_supported": true,
+          "spot_evidence_union_bars": 376,
+          "spot_pair_overlap_ratio": 0.9291338582677166,
+          "spot_selection_lane": "MACRO",
+          "spot_pivot_radius": 2,
+          "spot_touch_tolerance_atr": 0.6,
+          "target_price": 19.34571477651262,
+          "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1",
+          "spot_macro_containment": {
+            "inside_ratio": 1.0,
+            "max_excursion": 0.0
+          },
+          "spot_macro_band": {
+            "apex": 0.3765,
+            "open": 0.3767,
+            "panel_log": 3.877077
+          },
+          "spot_macro": true,
+          "spot_lane": "MACRO",
+          "spot_macro_window": 386,
+          "spot_macro_evidence_span": 376,
+          "spot_macro_pair_overlap_ratio": 0.9291338582677166,
+          "spot_macro_weak_edge_age_limit": 188
+        }
+      ],
+      "sig": "PIEVERSEUSDT|1d|CHANNEL_ASCENDING|LOW|1|591c9b98d0c2957b",
+      "spot_pattern_id": "591c9b98d0c2957b",
+      "spot_macro": true,
+      "spot_lane": "MACRO",
+      "spot_macro_window": 386,
+      "stage_history": {
+        "allowed": true,
+        "reason": "OK",
+        "history_proven": true,
+        "formation_index": 381,
+        "prior_touch": false,
+        "prior_near_break": false,
+        "prior_break": false
+      },
+      "bar_ts": "2026-12-04",
+      "detected_at": "2026-12-05T22:27:58+00:00"
+    }
+  ],
+  "PIPPINUSDT": [],
+  "FARTCOINUSDT": [
+    {
+      "stage": "NEAR_BREAK",
+      "side": "LOW",
+      "symbol": "FARTCOINUSDT",
+      "tf": "1d",
+      "pattern": "BROADENING_DESCENDING",
+      "pattern_fa": "\u06a9\u0627\u0646\u0627\u0644 \u0648\u0627\u06af\u0631\u0627\u06cc \u0646\u0632\u0648\u0644\u06cc",
+      "rule_fa": "\u062f\u0648 \u0645\u0631\u0632 \u0646\u0632\u0648\u0644\u06cc \u0628\u0627 \u0639\u0631\u0636 \u0627\u0641\u0632\u0627\u06cc\u0634\u06cc\u061b \u062c\u0647\u062a \u0648\u0627\u0642\u0639\u06cc \u0641\u0642\u0637 \u0628\u0627 \u0636\u0644\u0639 \u0634\u06a9\u0633\u062a\u0647\u200c\u0634\u062f\u0647 \u062a\u0639\u06cc\u06cc\u0646 \u0645\u06cc\u200c\u0634\u0648\u062f.",
+      "close": 0.0576,
+      "edge": 0.05705074974313109,
+      "distance_pct": -0.954,
+      "atr": 0.008514285714285714,
+      "vol_ratio": 2.32,
+      "box_target": 0.0,
+      "box_top": 0.0,
+      "box_bottom": 0.0,
+      "pattern_commands": [
+        {
+          "type": "BROADENING_DESCENDING",
+          "law_slug": "BROADENING_DESCENDING",
+          "shape": "diverging",
+          "lines": [
+            {
+              "side": "HIGH",
+              "slope": -0.0010909067936974274,
+              "intercept": 0.9237774357242481,
+              "log_fit": true,
+              "log_slope": -0.004783096561107243,
+              "log_intercept": 2.611883809365285,
+              "x0": 684,
+              "x1": 756,
+              "points": [
+                {
+                  "ts": "2026-09-23",
+                  "timestamp": "2026-09-23",
+                  "index": 684,
+                  "price": 0.2189,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-10-05",
+                  "timestamp": "2026-10-05",
+                  "index": 696,
+                  "price": 0.1918,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 5,
+              "touch_indices": [
+                684,
+                696,
+                702,
+                712,
+                726
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            },
+            {
+              "side": "LOW",
+              "slope": -0.0010274086353614228,
+              "intercept": 0.8337716780763668,
+              "log_fit": true,
+              "log_slope": -0.007821069889636968,
+              "log_intercept": 4.668990192719696,
+              "x0": 709,
+              "x1": 756,
+              "points": [
+                {
+                  "ts": "2026-10-18",
+                  "timestamp": "2026-10-18",
+                  "index": 709,
+                  "price": 0.13300000000000003,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                },
+                {
+                  "ts": "2026-11-21",
+                  "timestamp": "2026-11-21",
+                  "index": 743,
+                  "price": 0.07209999999999998,
+                  "anchor_role": "DEFINING",
+                  "anchor_basis": "STANDARD_WICK_TIP"
+                }
+              ],
+              "touch_count": 4,
+              "touch_indices": [
+                709,
+                715,
+                721,
+                743
+              ],
+              "exact_anchor_pair": true,
+              "spot_dedicated_line": true,
+              "body_anchor_indices": [],
+              "body_adjusted_upper": false,
+              "live_contact_indices": [],
+              "strict_extension_envelope": true
+            }
+          ],
+          "law_valid": true,
+          "spot_complete_structure": true,
+          "spot_dedicated_engine": true,
+          "geometry_owner": "SPOT_ENGINE",
+          "engine_geometry": true,
+          "trade_geometry": true,
+          "select_state": "INSIDE",
+          "break_state": "INSIDE",
+          "spot_breakout": {
+            "status": "INSIDE",
+            "edge": null,
+            "event_index": null,
+            "bars_since_break": null,
+            "quality": null
+          },
+          "spot_raw_slug": "BROADENING_DESCENDING",
+          "spot_name_slug": "BROADENING_DESCENDING",
+          "spot_direction": "DOWN",
+          "pattern_tf": "1d",
+          "x0": 709,
+          "x1": 756,
+          "score": 90.86851063829788,
+          "touches": 9,
+          "spot_analysis_window": 150,
+          "spot_geometry_quality": 491.0588316386928,
+          "spot_evidence_quality": 725.8597804795677,
+          "spot_weak_edge_age_bars": 30,
+          "spot_active_edge_age_bars": 30,
+          "spot_active_edge_distance_atr": 4.696018976817497,
+          "spot_live_width_atr": 4.779015517697425,
+          "spot_inside_envelope": true,
+          "spot_live_supported": true,
+          "spot_evidence_union_bars": 59,
+          "spot_pair_overlap_ratio": 0.5,
+          "spot_selection_lane": "LIVE",
+          "spot_pivot_radius": 2,
+          "spot_touch_tolerance_atr": 0.6,
+          "target_price": 0.03285942073269544,
+          "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1"
+        }
+      ],
+      "sig": "FARTCOINUSDT|1d|BROADENING_DESCENDING|LOW|69|59b9cc9dfc8882f1",
+      "spot_pattern_id": "59b9cc9dfc8882f1",
+      "spot_macro": false,
+      "spot_lane": "LIVE",
+      "spot_macro_window": 0,
+      "stage_history": {
+        "allowed": true,
+        "reason": "OK",
+        "history_proven": true,
+        "formation_index": 743,
+        "prior_touch": false,
+        "prior_near_break": false,
+        "prior_break": false
+      },
+      "bar_ts": "2026-12-04",
+      "detected_at": "2026-12-05T22:28:01+00:00"
+    }
+  ]
+}

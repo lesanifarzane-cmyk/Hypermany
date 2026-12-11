@@ -137,7 +137,17 @@ def test_trigger_frame_micro_bos_still_confirms_the_pin(monkeypatch):
     """The MSS candle vocabulary stays valid on the trigger TF's OWN frame —
     only the finer-frame abuse is banned."""
     import data.fetcher as fetcher
+    import analysis.execution_integrity_r29 as integrity
     monkeypatch.setattr(fetcher, "get_klines", lambda *a, **k: None)
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 1.4,
+                  "stop": float(entry) - 1.5, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     from analysis.quality_engine import evaluate_confirmation
     cand = _pin15_candidate()
     frame = _m_frame([99.0, 99.6], freq="15min")

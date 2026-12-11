@@ -1,4 +1,6 @@
 requests[socks]>=2.31.0,<3.0
+# Official Hyperliquid public userFills stream; one reused connection, no SDK.
+websocket-client>=1.8.0,<2.0
 pandas>=2.1.0,<3.0
 numpy>=1.24.0,<3.0
 mplfinance>=0.12.10b0,<0.13

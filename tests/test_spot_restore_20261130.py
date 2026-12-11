@@ -77,12 +77,12 @@ def test_known_fil_and_ena_tapes_keep_complete_local_two_edge_outputs():
         assert spot_local_geometry_contract(command, frame, tf).allowed
 
 
-def test_public_composition_accepts_only_cluster_60_and_band_40_or_less():
+def test_public_composition_requires_tape_60_and_band_40_or_less():
     from analysis.spot_pattern_engine import _spot_public_composition_metrics
 
     accepted = _spot_public_composition_metrics(_pair(), _panel_frame(), 0)
     assert accepted["allowed"] is True
-    assert accepted["cluster_fraction"] <= 0.60
+    assert accepted["tape_fraction"] >= 0.60
     assert accepted["band_fraction"] <= 0.40
 
     wide = _spot_public_composition_metrics(
@@ -90,12 +90,12 @@ def test_public_composition_accepts_only_cluster_60_and_band_40_or_less():
     assert wide["allowed"] is False
     assert wide["reason"] == "SPOT_PATTERN_BAND_OVER_LIMIT"
 
-    # The gate consumes the exact final y-limits; a renderer regression that
-    # returns to a tight 89..111 viewport must fail closed before allocation.
-    tall = _spot_public_composition_metrics(
-        _pair(), _panel_frame(), 0, viewport=(89.0, 111.0))
-    assert tall["allowed"] is False
-    assert tall["reason"] == "SPOT_CANDLE_CLUSTER_OVER_60_PERCENT"
+    # The gate consumes exact final limits; an enormous target-induced viewport
+    # must fail closed before allocation because the tape has been squashed.
+    squashed = _spot_public_composition_metrics(
+        _pair(), _panel_frame(), 0, viewport=(1.0, 10_000.0))
+    assert squashed["allowed"] is False
+    assert squashed["reason"] == "SPOT_TAPE_UNDER_60_PERCENT"
 
 
 def test_rejected_pair_is_suppressed_before_figure_not_downgraded(monkeypatch):

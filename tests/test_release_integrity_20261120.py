@@ -150,6 +150,42 @@ def test_spot_receipts_commit_per_successful_symbol():
     assert calls == []
 
 
+def test_spot_failure_receipt_preserves_exact_identity_reason_and_resolution(monkeypatch):
+    import main
+    from database import bot_kv
+
+    stored = {}
+    monkeypatch.setattr(bot_kv, "get_json",
+                        lambda key, default=None: stored.get(key, default))
+    monkeypatch.setattr(bot_kv, "set_json",
+                        lambda key, value: not stored.__setitem__(key, value))
+
+    assert main._spot_failure_receipt(
+        "pieverseusdt", "3d", stage="break_watch",
+        reason="CHART_MISSING", geometry_id="789940b498799179",
+        public_code="VIVA-SPOT-Y954601", detail="renderer returned None")
+    key = ("spot_failure|PIEVERSEUSDT|3D|LIVE|BREAK_WATCH|"
+           "789940B498799179")
+    assert stored[key]["status"] == "OPEN"
+    assert stored[key]["reason"] == "CHART_MISSING"
+    assert stored[key]["geometry_id"] == "789940b498799179"
+    assert stored[key]["public_code"] == "VIVA-SPOT-Y954601"
+    assert stored[key]["attempt_count"] == 1
+
+    assert main._spot_failure_receipt(
+        "PIEVERSEUSDT", "3D", stage="BREAK_WATCH",
+        reason="SEND_FAILED", geometry_id="789940b498799179")
+    assert stored[key]["attempt_count"] == 2
+    assert stored[key]["first_at"]
+    assert stored[key]["reason"] == "SEND_FAILED"
+
+    assert main._spot_failure_resolve(
+        "PIEVERSEUSDT", "3D", stage="BREAK_WATCH",
+        geometry_id="789940b498799179", resolution="PUBLISHED:12560")
+    assert stored[key]["status"] == "RESOLVED"
+    assert stored[key]["resolution"] == "PUBLISHED:12560"
+
+
 def test_spot_quality_gate_runs_before_artifact_reservation():
     source = open("main.py", encoding="utf-8").read()
     spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]

@@ -1,0 +1,138 @@
+{
+  "symbol": "XLMUSDT",
+  "tf": "4h",
+  "lane": "LIVE",
+  "stage": "NEAR_BREAK",
+  "direction": "LONG",
+  "rows": 1000,
+  "input": "proof/inputs/ourbit/XLMUSDT_4h.csv",
+  "output": "proof/recovered/renders/XLMUSDT_4h_LIVE.png",
+  "command": {
+    "type": "BROADENING_DESCENDING",
+    "law_slug": "BROADENING_DESCENDING",
+    "shape": "diverging",
+    "lines": [
+      {
+        "side": "HIGH",
+        "slope": -0.0002640723760740432,
+        "intercept": 0.3829133351779433,
+        "log_fit": true,
+        "log_slope": -0.0008071911460045594,
+        "log_intercept": -0.11131077990319736,
+        "x0": 812,
+        "x1": 912,
+        "points": [
+          {
+            "ts": "2026-11-04 12:00:00",
+            "timestamp": "2026-11-04 12:00:00",
+            "index": 812,
+            "price": 0.1711,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-11-23 12:00:00",
+            "timestamp": "2026-11-23 12:00:00",
+            "index": 926,
+            "price": 0.13843,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 3,
+        "touch_indices": [
+          812,
+          926,
+          971
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      },
+      {
+        "side": "LOW",
+        "slope": -0.00030087983531655816,
+        "intercept": 0.3930307636376558,
+        "log_fit": true,
+        "log_slope": -0.0011015111309927521,
+        "log_intercept": 0.07876665533124277,
+        "x0": 819,
+        "x1": 912,
+        "points": [
+          {
+            "ts": "2026-11-08 20:00:00",
+            "timestamp": "2026-11-08 20:00:00",
+            "index": 838,
+            "price": 0.14312,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-11-15 00:00:00",
+            "timestamp": "2026-11-15 00:00:00",
+            "index": 875,
+            "price": 0.1303,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 5,
+        "touch_indices": [
+          819,
+          838,
+          848,
+          875,
+          912
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      }
+    ],
+    "law_valid": true,
+    "spot_complete_structure": true,
+    "spot_dedicated_engine": true,
+    "geometry_owner": "SPOT_ENGINE",
+    "engine_geometry": true,
+    "trade_geometry": true,
+    "select_state": "INSIDE",
+    "break_state": "INSIDE",
+    "spot_breakout": {
+      "status": "INSIDE",
+      "edge": null,
+      "event_index": null,
+      "bars_since_break": null,
+      "quality": null
+    },
+    "spot_raw_slug": "BROADENING_DESCENDING",
+    "spot_name_slug": "BROADENING_DESCENDING",
+    "spot_direction": "DOWN",
+    "pattern_tf": "4h",
+    "x0": 819,
+    "x1": 912,
+    "score": 67.03999999999999,
+    "touches": 8,
+    "spot_analysis_window": 210,
+    "spot_geometry_quality": 297.9913965023059,
+    "spot_evidence_quality": 609.9845209360303,
+    "spot_weak_edge_age_bars": 87,
+    "spot_active_edge_age_bars": 28,
+    "spot_active_edge_distance_atr": 6.239862488674488,
+    "spot_live_width_atr": 12.959690659650569,
+    "spot_inside_envelope": true,
+    "spot_live_supported": true,
+    "spot_evidence_union_bars": 159,
+    "spot_pair_overlap_ratio": 1.0,
+    "spot_selection_lane": "LIVE",
+    "spot_pivot_radius": 2,
+    "spot_touch_tolerance_atr": 0.6,
+    "target_price": 0.07943550198960818,
+    "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1"
+  }
+}

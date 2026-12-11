@@ -1771,6 +1771,85 @@ def _stage_evidence(candidate, stage: str) -> dict:
     }
 
 
+_SETUP_STAGE_MIN_VALID_CANDLES = int(
+    str(os.getenv("VIVA_SETUP_STAGE_MIN_VALID_CANDLES", "") or "").strip() or 90)
+
+
+def _stage_frame_quality(candidate, frame) -> tuple[bool, str, int, int]:
+    """Fail closed before reserving a visibly unusable lifecycle artifact.
+
+    Current detector rows declare immutable-frame/pattern evidence.  They must
+    provide enough real OHLC context to draw that evidence; three surviving
+    candles (the LTC B969 incident) may never be frozen merely because the PNG
+    encoder can technically paint them.  Pre-contract legacy/test rows remain
+    readable and are not silently reinterpreted by this new boundary.
+    """
+    md = (getattr(candidate, "metadata", None)
+          if isinstance(getattr(candidate, "metadata", None), dict) else {})
+    try:
+        pattern_frame_bars = int(md.get("pattern_frame_bars") or 0)
+    except (TypeError, ValueError):
+        pattern_frame_bars = 0
+    current_contract = bool(
+        str(md.get("publication_freshness_contract") or "").upper()
+        == "IMMUTABLE_FRAME_V1"
+        or md.get("principal_geometry_locked")
+        or pattern_frame_bars > 0
+    )
+    minimum = max(40, int(_SETUP_STAGE_MIN_VALID_CANDLES or 90))
+    if not current_contract:
+        try:
+            return True, "", int(len(frame)), minimum
+        except Exception:
+            return True, "", 0, minimum
+    if frame is None or getattr(frame, "empty", True):
+        return False, "SETUP_FRAME_EMPTY", 0, minimum
+    try:
+        work = frame.copy()
+        required = ("open", "high", "low", "close")
+        if any(column not in work.columns for column in required):
+            return False, "SETUP_FRAME_OHLC_MISSING", 0, minimum
+        numeric = {column: pd.to_numeric(work[column], errors="coerce")
+                   for column in required}
+        valid = np.ones(len(work), dtype=bool)
+        for column in required:
+            valid &= np.isfinite(numeric[column].to_numpy(dtype=float))
+            valid &= numeric[column].to_numpy(dtype=float) > 0
+        valid &= numeric["high"].to_numpy(dtype=float) >= np.maximum(
+            numeric["open"].to_numpy(dtype=float),
+            numeric["close"].to_numpy(dtype=float))
+        valid &= numeric["low"].to_numpy(dtype=float) <= np.minimum(
+            numeric["open"].to_numpy(dtype=float),
+            numeric["close"].to_numpy(dtype=float))
+        work = work.loc[valid].copy()
+        if work.empty:
+            return False, "SETUP_FRAME_NO_VALID_OHLC", 0, minimum
+        median_close = float(pd.to_numeric(
+            work["close"], errors="coerce").median() or 0.0)
+        if median_close > 0:
+            work = work.loc[pd.to_numeric(
+                work["close"], errors="coerce") > 0.02 * median_close].copy()
+        # Match the renderer's leading-island clip so the admission count is the
+        # number of candles the user will actually see, not dead sparse history.
+        if "timestamp" in work.columns and len(work) > 20:
+            stamps = pd.to_datetime(work["timestamp"], errors="coerce")
+            gaps = stamps.diff().dt.total_seconds()
+            median_gap = float(gaps.median() or 0.0)
+            if median_gap > 0:
+                bad = (gaps > 2.5 * median_gap).to_numpy()
+                bad[0] = False
+                if bool(bad.any()):
+                    first = int(np.argmax(bad))
+                    if 0 < first < max(4, len(work) // 3):
+                        work = work.iloc[first:].copy()
+        count = int(len(work))
+        if count < minimum:
+            return False, "SETUP_FRAME_INSUFFICIENT_CONTEXT", count, minimum
+        return True, "", count, minimum
+    except Exception:
+        return False, "SETUP_FRAME_QUALITY_ERROR", 0, minimum
+
+
 def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
                  preconfirm_tool: bool = False,
                  live_snapshot: bool = False) -> tuple:
@@ -1804,6 +1883,17 @@ def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
         # persist that exact one-off frame; render_once then makes retries
         # immutable just like every closed stage.
         _closed = frame.copy(deep=True) if live_snapshot else closed_stage_frame(frame, _tf)
+        _frame_ok, _frame_reason, _frame_count, _frame_min = \
+            _stage_frame_quality(candidate, _closed)
+        if not _frame_ok:
+            try:
+                candidate.metadata["chart_quality_block_reason"] = _frame_reason
+                candidate.metadata["chart_quality_valid_candles"] = int(_frame_count)
+                candidate.metadata["chart_quality_min_candles"] = int(_frame_min)
+            except Exception:
+                pass
+            raise ValueError(
+                f"{_frame_reason}: {_frame_count} valid candles < {_frame_min}")
         _publication_snapshot = None
         _frame_policy = "CLOSED_ONLY_PERSISTED_V1"
         if live_snapshot:
@@ -11073,6 +11163,10 @@ def send_confirmed(candidate: SignalCandidate, chart_df: Optional[pd.DataFrame])
                     str(candidate.trigger_timeframe or "15m"), 2.0))
                     if ltf_df is not None else 0.0),
             )
+        # The complete ladder now exists. Refuse an incompatible structural
+        # stop/TF horizon before frame fetch, snapshot freeze or artifact reserve.
+        if not _publication_reward_gate(candidate, "confirmation"):
+            return False
 
         frame = chart_df
         base = str(candidate.trigger_timeframe or "").lower()

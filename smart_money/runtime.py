@@ -1,0 +1,968 @@
+"""Crash-isolated Smart Money Radar runtime.
+
+The runtime performs no trading and has no signing/private-key path. It starts
+only behind ``SMART_MONEY_ENABLED``, returns control to VIVA immediately, and
+contains every network/database failure inside its own daemon threads.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Mapping
+from zoneinfo import ZoneInfo
+
+from smart_money.analytics import (
+    ANALYTICS_STATE_VERSION, apply_fill_to_analytics, apply_funding_to_analytics,
+    clear_analytics_reason, mark_analytics_incomplete,
+    metrics_from_state, new_analytics_state,
+    rank_wallet_metrics, trim_analytics_state,
+)
+from smart_money.classifier import classify_fill
+from smart_money.config import SmartMoneyConfig
+from smart_money.discovery import run_discovery
+from smart_money.formatting import format_daily_report
+from smart_money.hyperliquid import (
+    HyperliquidError, HyperliquidPublicClient, order_fill_rows, parse_fill,
+)
+from smart_money.ids import daily_report_identity, position_identity
+from smart_money.models import (
+    EventOrigin, MarketKind, PositionState, WalletMetrics,
+)
+from smart_money.store import SqlRadarStore
+from smart_money.telegram import DedicatedTelegramPublisher, OutboxWorker
+
+
+logger = logging.getLogger("smart_money.runtime")
+_IRAN = ZoneInfo("Asia/Tehran")
+
+
+@dataclass
+class RuntimeStatus:
+    enabled: bool = False
+    running: bool = False
+    lease_owner: bool = False
+    phase: str = "DISABLED"
+    live_wallets: tuple[str, ...] = ()
+    last_error: str = ""
+    last_reconcile_ms: int = 0
+    last_registry_poll_ms: int = 0
+    last_discovery_ms: int = 0
+    registry_count: int = 0
+    telegram_destination_verified: bool = False
+    queue_depth: int = 0
+    dropped_to_recovery: int = 0
+    started_at_ms: int = 0
+    counters: dict[str, int] = field(default_factory=dict)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled, "running": self.running,
+            "lease_owner": self.lease_owner, "phase": self.phase,
+            "live_wallets": list(self.live_wallets),
+            "last_error": self.last_error,
+            "last_reconcile_ms": self.last_reconcile_ms,
+            "last_registry_poll_ms": self.last_registry_poll_ms,
+            "last_discovery_ms": self.last_discovery_ms,
+            "registry_count": self.registry_count,
+            "telegram_destination_verified": self.telegram_destination_verified,
+            "queue_depth": self.queue_depth,
+            "dropped_to_recovery": self.dropped_to_recovery,
+            "started_at_ms": self.started_at_ms,
+            "counters": dict(self.counters),
+        }
+
+
+class SmartMoneyRuntime:
+    def __init__(self, config: SmartMoneyConfig, *,
+                 store: SqlRadarStore | None = None,
+                 client: HyperliquidPublicClient | None = None):
+        self.config = config
+        self.store = store or SqlRadarStore()
+        if client is not None:
+            self.client = client
+            self.discovery_client = client
+        else:
+            self.client = HyperliquidPublicClient(
+                info_url=config.info_url, websocket_url=config.websocket_url,
+                weight_per_minute=config.request_weight_per_minute,
+                max_retries=1)
+            reserve = max(20, min(
+                120, config.request_weight_per_minute // 5))
+            self.discovery_client = HyperliquidPublicClient(
+                info_url=config.info_url, websocket_url=config.websocket_url,
+                weight_per_minute=config.request_weight_per_minute,
+                limiter=self.client.limiter, background_reserve=reserve,
+                max_retries=3)
+        self.stop_event = threading.Event()
+        self.status = RuntimeStatus(enabled=config.enabled)
+        self._owner_id = uuid.uuid4().hex
+        self._supervisor: threading.Thread | None = None
+        self._workers: list[threading.Thread] = []
+        self._queue: queue.Queue[tuple[str, dict[str, Any], EventOrigin]] = \
+            queue.Queue(maxsize=config.queue_size)
+        self._process_lock = threading.RLock()
+        self._maintenance_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._analytics: dict[str, dict[str, Any]] = {}
+        self._needs_reconcile = threading.Event()
+        self._stream_rotate = threading.Event()
+        self._stream_connected_once = False
+        self._discovery_not_before_ms = 0
+
+    def start(self) -> bool:
+        if not self.config.enabled:
+            self.status.phase = "DISABLED"
+            return False
+        if self._supervisor and self._supervisor.is_alive():
+            return True
+        self.status.started_at_ms = _now_ms()
+        self.status.running = True
+        self.status.phase = "STARTING"
+        self._supervisor = threading.Thread(
+            target=self._run_supervisor, daemon=True,
+            name="smart-money-supervisor")
+        self._supervisor.start()
+        return True
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self.stop_event.set()
+        if self._supervisor and self._supervisor.is_alive():
+            self._supervisor.join(max(0.1, timeout))
+        self.status.running = False
+        self.status.phase = "STOPPED"
+
+    def snapshot(self) -> dict[str, Any]:
+        self.status.queue_depth = self._queue.qsize()
+        return self.status.snapshot()
+
+    def _run_supervisor(self) -> None:
+        telegram_publisher = None
+        try:
+            self.store.init_schema()
+            if not self.store.acquire_lease(
+                    "smart_money_runtime", self._owner_id, ttl_ms=90_000):
+                self.status.phase = "STANDBY_OTHER_REPLICA"
+                self.status.running = False
+                return
+            self.status.lease_owner = True
+            # Discovery/bootstrap can exceed the 90-second lease TTL. Renew
+            # immediately in an isolated worker before any remote history work
+            # so a second replica cannot activate a duplicate publisher.
+            self._start_worker("smart-money-lease", self._lease_worker)
+            if self.config.telegram_enabled:
+                telegram_publisher = DedicatedTelegramPublisher(
+                    self.config.telegram_bot_token,
+                    self.config.telegram_chat_id)
+                telegram_publisher.verify_destination()
+                self.status.telegram_destination_verified = True
+                self._inc("telegram_destination_verified")
+            for wallet in self.config.wallets:
+                self.store.upsert_wallet(wallet, selected=True)
+            if self.config.discovery_enabled and not self.store.list_wallets(
+                    selected_only=True):
+                self.status.phase = "DISCOVERING_INITIAL_REGISTRY"
+                try:
+                    self._run_discovery_once(activate=False)
+                except Exception as exc:
+                    self.status.last_error = f"initial-discovery:{exc}"[:500]
+                    self._inc("discovery_failed")
+                    self._discovery_not_before_ms = _now_ms() + 900_000
+                    logger.exception("smart_money_initial_discovery_failed")
+            registry_rows = self.store.list_wallets(selected_only=True)
+            self.status.registry_count = len(registry_rows)
+            # A discovery run has already persisted complete official analytics.
+            # Only explicit/legacy rows without such state need the expensive
+            # one-time history bootstrap.
+            bootstrap_targets = [
+                str(row.get("wallet") or "") for row in registry_rows
+                if (not dict(row.get("analytics_state") or {})
+                    or int(dict(row.get("analytics_state") or {}).get(
+                        "version") or 0) != ANALYTICS_STATE_VERSION)]
+            if bootstrap_targets:
+                self.status.phase = "BOOTSTRAPPING"
+                self._bootstrap_registry(bootstrap_targets)
+            else:
+                for row in registry_rows:
+                    wallet = str(row.get("wallet") or "")
+                    if wallet:
+                        self._analytics[wallet] = dict(
+                            row.get("analytics_state") or new_analytics_state())
+            self.status.phase = "BASELINING_REGISTRY"
+            for wallet in self._registry_wallets():
+                if self.stop_event.is_set():
+                    break
+                try:
+                    self._reconcile_wallet(wallet, initial=True)
+                except Exception as exc:
+                    self.status.last_error = f"baseline:{wallet}:{exc}"[:500]
+                    self._inc("baseline_wallet_failed")
+                    logger.warning(
+                        "smart_money_wallet_baseline_failed wallet=%s error=%s",
+                        wallet, str(exc)[:200])
+            live_wallets = self._select_live_wallets()
+            self.status.live_wallets = tuple(live_wallets)
+            self.store.set_live_wallets(live_wallets)
+            self.status.phase = (
+                "RUNNING" if registry_rows else "RUNNING_NO_VERIFIED_REGISTRY")
+            self._start_worker("smart-money-fill-worker", self._fill_worker)
+            self._start_worker("smart-money-reconcile", self._reconcile_worker)
+            self._start_worker("smart-money-rest-registry", self._rest_registry_worker)
+            self._start_worker("smart-money-ranking", self._ranking_worker)
+            if self.config.discovery_enabled:
+                self._start_worker("smart-money-discovery", self._discovery_worker)
+            self._start_worker("smart-money-report", self._report_worker)
+            if self.config.telegram_enabled:
+                if telegram_publisher is None:
+                    raise RuntimeError("Telegram destination proof was not completed")
+                outbox = OutboxWorker(
+                    self.store, telegram_publisher,
+                    max_attempts=self.config.delivery_max_attempts)
+                self._start_worker(
+                    "smart-money-outbox",
+                    lambda: outbox.run(self.stop_event))
+            self._start_worker(
+                "smart-money-websocket", self._websocket_worker)
+            while not self.stop_event.wait(1.0):
+                self.status.queue_depth = self._queue.qsize()
+        except Exception as exc:
+            self.status.last_error = f"{type(exc).__name__}: {exc}"[:500]
+            self.status.phase = "FAILED_ISOLATED"
+            logger.exception("smart_money_runtime_failed_isolated")
+        finally:
+            self.stop_event.set()
+            if self.status.lease_owner:
+                try:
+                    self.store.release_lease("smart_money_runtime", self._owner_id)
+                except Exception:
+                    logger.exception("smart_money_lease_release_failed")
+            self.status.lease_owner = False
+            self.status.running = False
+
+    def _start_worker(self, name: str, target) -> None:
+        def guarded():
+            try:
+                target()
+            except Exception as exc:
+                self.status.last_error = f"{name}:{type(exc).__name__}:{exc}"[:500]
+                logger.exception("smart_money_worker_failed name=%s", name)
+                # A worker failure does not touch the scanner. Reconciliation,
+                # lease and websocket failures are serious enough to stop only
+                # this feature so another replica/restart can recover safely.
+                if name in {"smart-money-lease", "smart-money-websocket"}:
+                    self.stop_event.set()
+        thread = threading.Thread(target=guarded, daemon=True, name=name)
+        thread.start()
+        self._workers.append(thread)
+
+    def _registry_wallets(self) -> list[str]:
+        return [str(row.get("wallet") or "")
+                for row in self.store.list_wallets(selected_only=True)
+                if str(row.get("wallet") or "")]
+
+    def _bootstrap_registry(self, wallets=None) -> None:
+        now = _now_ms()
+        history_start = now - 95 * 86_400_000
+        registry = list(dict.fromkeys(wallets or self._registry_wallets()))
+        for wallet in registry:
+            if self.stop_event.is_set():
+                return
+            row = self.store.get_wallet(wallet) or {}
+            stored_state = dict(row.get("analytics_state") or {})
+            analytics_rebuild = bool(
+                int(stored_state.get("version") or 0)
+                != ANALYTICS_STATE_VERSION)
+            state = (new_analytics_state() if analytics_rebuild
+                     else dict(stored_state or new_analytics_state()))
+            self._analytics[wallet] = state
+            baseline_exists = bool(row.get("baseline_complete"))
+            start_ms = max(history_start,
+                           int(state.get("last_fill_time_ms") or 0) + 1)
+            try:
+                rows, complete = self.client.historical_fills(
+                    wallet, start_time_ms=start_ms, end_time_ms=now,
+                    max_pages=self.config.rest_max_pages)
+                rows = order_fill_rows(rows)
+                if baseline_exists and not analytics_rebuild:
+                    for payload in rows:
+                        self._process_payload(wallet, payload,
+                                              EventOrigin.RECOVERY)
+                    state = self._analytics.get(wallet, state)
+                else:
+                    # Initial history, or a versioned analytics rebuild, is
+                    # aggregate evidence only. Never replay it as lifecycle.
+                    asset_ranges: dict[str, list[int]] = {}
+                    for payload in rows:
+                        try:
+                            normalized, market = self.client.normalize_fill_payload(payload)
+                            fill = parse_fill(wallet, normalized, market=market)
+                            state = apply_fill_to_analytics(state, fill)
+                            bounds = asset_ranges.setdefault(
+                                fill.asset, [fill.time_ms, fill.time_ms])
+                            bounds[0] = min(bounds[0], fill.time_ms)
+                            bounds[1] = max(bounds[1], fill.time_ms)
+                        except Exception:
+                            state = mark_analytics_incomplete(
+                                state, "INVALID_HISTORICAL_FILL")
+                    for asset, (first_seen, last_seen) in asset_ranges.items():
+                        self.store.upsert_asset_history(
+                            asset, first_seen_ms=first_seen,
+                            last_activity_ms=last_seen, baseline=True)
+                    if rows:
+                        latest_payload, latest_market = self.client.normalize_fill_payload(rows[-1])
+                        latest = parse_fill(wallet, latest_payload,
+                                            market=latest_market)
+                        # Reconciliation intentionally overlaps the cursor by
+                        # one second. Claim that tail as bootstrap history so a
+                        # later overlap can never manufacture a live event.
+                        for tail_payload in rows:
+                            if int(tail_payload.get("time") or 0) < latest.time_ms - 1_000:
+                                continue
+                            normalized_tail, tail_market = self.client.normalize_fill_payload(
+                                tail_payload)
+                            tail_fill = parse_fill(
+                                wallet, normalized_tail, market=tail_market)
+                            self.store.record_fill_without_event(
+                                tail_fill, "BOOTSTRAP_HISTORY")
+                        self.store.update_wallet_cursor(
+                            wallet, fill_time_ms=latest.time_ms,
+                            fill_id=latest.fill_id)
+                if not complete:
+                    state = mark_analytics_incomplete(
+                        state, "REST_HISTORY_PAGE_CAP_REACHED")
+                state = self._bootstrap_funding(
+                    wallet, state, now, force_full=analytics_rebuild)
+                state = trim_analytics_state(state, now_ms=now)
+                self._analytics[wallet] = state
+                positions = self.store.list_positions(wallet, open_only=True)
+                try:
+                    observed_positions = self.client.positions_from_state(
+                        wallet, self.client.clearinghouse_state(wallet),
+                        observed_at_ms=now)
+                    spot_positions = self.client.positions_from_spot_state(
+                        wallet, self.client.spot_clearinghouse_state(wallet),
+                        observed_at_ms=now)
+                    positions = observed_positions + spot_positions
+                except (HyperliquidError, AttributeError):
+                    # Ranking degrades to the durable snapshot; event state is
+                    # never changed by this read-only metrics refresh.
+                    pass
+                metrics = self._metrics(wallet, state, positions, now)
+                self.store.set_wallet_analytics(wallet, state, metrics)
+                self._inc("bootstrap_wallet_ok")
+            except Exception as exc:
+                state = mark_analytics_incomplete(
+                    state, f"BOOTSTRAP_{type(exc).__name__.upper()}")
+                self._analytics[wallet] = state
+                metrics = self._metrics(wallet, state, (), now)
+                self.store.set_wallet_analytics(wallet, state, metrics)
+                self.status.last_error = f"bootstrap:{wallet}:{exc}"[:500]
+                self._inc("bootstrap_wallet_failed")
+                logger.warning("smart_money_wallet_bootstrap_failed wallet=%s error=%s",
+                               wallet, str(exc)[:200])
+        self._recompute_rankings(now)
+
+    def _bootstrap_funding(self, wallet: str, state: dict[str, Any],
+                           now_ms: int, *, force_full: bool = False
+                           ) -> dict[str, Any]:
+        row = self.store.get_wallet(wallet) or {}
+        latest = (0 if force_full else max(
+            int(row.get("last_funding_time_ms") or 0),
+            int(state.get("funding_last_time_ms") or 0)))
+        start = latest if latest > 0 else now_ms - 95 * 86_400_000
+        try:
+            history_method = getattr(self.client, "historical_funding", None)
+            if callable(history_method):
+                records, complete = history_method(
+                    wallet, start_time_ms=start, end_time_ms=now_ms,
+                    max_pages=self.config.rest_max_pages)
+            else:
+                records = self.client.user_funding(
+                    wallet, start_time_ms=start, end_time_ms=now_ms)
+                complete = True
+        except HyperliquidError:
+            return mark_analytics_incomplete(
+                state, "FUNDING_HISTORY_UNAVAILABLE", permanent=False)
+        state = clear_analytics_reason(state, "FUNDING_HISTORY_UNAVAILABLE")
+        tail_ids = set(str(item) for item in
+                       (state.get("funding_tail_ids") or []))
+        for record in sorted(records, key=lambda item: (
+                int(item.get("time") or 0),
+                json.dumps(item, sort_keys=True, separators=(",", ":")))):
+            stamp = int(record.get("time") or 0)
+            identity = hashlib.sha256(json.dumps(
+                record, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8")).hexdigest()[:24]
+            if stamp < latest or (stamp == latest and identity in tail_ids):
+                continue
+            if stamp > latest:
+                latest = stamp
+                tail_ids = set()
+            delta = record.get("delta") or {}
+            amount = (delta.get("usdc") if isinstance(delta, Mapping)
+                      else record.get("usdc"))
+            if stamp <= 0 or amount in (None, ""):
+                continue
+            state = apply_funding_to_analytics(
+                state, time_ms=stamp, amount=amount)
+            tail_ids.add(identity)
+        state["funding_last_time_ms"] = latest
+        state["funding_tail_ids"] = sorted(tail_ids)[:256]
+        if not complete:
+            state = mark_analytics_incomplete(
+                state, "FUNDING_HISTORY_PAGE_CAP_REACHED")
+        if latest > 0 and not force_full:
+            self.store.update_funding_cursor(wallet, latest)
+        return state
+
+    def _select_live_wallets(self) -> list[str]:
+        wallet_rows = self.store.list_wallets(selected_only=True)
+        eligible = sorted(
+            (row for row in wallet_rows
+             if int(row.get("rank_value") or 0) > 0
+             and bool(row.get("baseline_complete"))),
+            key=lambda row: int(row.get("rank_value") or 999999))
+        selected = [str(row["wallet"]) for row in eligible]
+        ready = {str(row.get("wallet") or "") for row in wallet_rows
+                 if bool(row.get("baseline_complete"))}
+        for wallet in self.config.wallets:
+            if wallet in ready and wallet not in selected:
+                selected.append(wallet)
+        return selected[:self.config.live_wallet_limit]
+
+    def _websocket_worker(self) -> None:
+        while not self.stop_event.is_set():
+            addresses = tuple(self.status.live_wallets)
+            if not addresses:
+                self.stop_event.wait(1.0)
+                continue
+            child_stop = threading.Event()
+
+            def stop_bridge():
+                while not child_stop.wait(0.25):
+                    if self.stop_event.is_set() or self._stream_rotate.is_set():
+                        child_stop.set()
+                        return
+
+            threading.Thread(
+                target=stop_bridge, daemon=True,
+                name="smart-money-stream-stop-bridge").start()
+            self.client.run_user_fill_stream(
+                addresses, on_payload=self._on_ws_payload,
+                on_reconnect=self._on_stream_connected,
+                stop_event=child_stop,
+                reconnect_base_seconds=self.config.reconnect_base_seconds,
+                reconnect_max_seconds=self.config.reconnect_max_seconds)
+            if self.stop_event.is_set():
+                return
+            self._stream_rotate.clear()
+
+    def _on_ws_payload(self, envelope: dict[str, Any]) -> None:
+        if bool(envelope.get("is_snapshot")):
+            # Hyperliquid explicitly marks subscription history snapshots.
+            # They are never interpreted as confirmed live transitions.
+            self._inc("snapshot_fill_ignored")
+            return
+        wallet = str(envelope.get("wallet") or "").lower()
+        payload = envelope.get("fill")
+        if wallet not in self.status.live_wallets or not isinstance(payload, dict):
+            return
+        try:
+            self._queue.put_nowait((wallet, payload, EventOrigin.LIVE))
+        except queue.Full:
+            # Do not block or reconnect aggressively. REST recovery will fetch
+            # the stable fill ids from the durable wallet cursor.
+            self.status.dropped_to_recovery += 1
+            self._needs_reconcile.set()
+            self._inc("queue_overflow_recovery")
+
+    def _fill_worker(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                wallet, payload, origin = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._process_payload(wallet, payload, origin)
+            except Exception as exc:
+                self.status.last_error = f"fill:{wallet}:{type(exc).__name__}:{exc}"[:500]
+                self._needs_reconcile.set()
+                self._inc("fill_payload_rejected")
+                logger.warning("smart_money_fill_rejected wallet=%s error=%s",
+                               wallet, str(exc)[:200])
+            finally:
+                self._queue.task_done()
+
+    def _process_payload(self, wallet: str, payload: Mapping[str, Any],
+                         origin: EventOrigin) -> bool:
+        with self._process_lock:
+            normalized, market = self.client.normalize_fill_payload(payload)
+            fill = parse_fill(wallet, normalized, market=market)
+            if self.store.fill_seen(fill.fill_id):
+                # Cursor writes are intentionally idempotent. This heals a
+                # crash between a non-event fill claim and its cursor update.
+                self.store.update_wallet_cursor(
+                    fill.wallet, fill_time_ms=fill.time_ms,
+                    fill_id=fill.fill_id)
+                self._inc("fill_deduplicated")
+                return False
+            current = self.store.get_position(fill.wallet, fill.asset)
+            wallet_row = self.store.get_wallet(fill.wallet) or {}
+            historical_metrics = wallet_row.get("metrics") or {}
+            outcome = classify_fill(
+                fill, current, origin=origin,
+                average_duration_hours=float(
+                    historical_metrics.get("average_trade_duration_hours") or 0.0))
+            state = self._analytics.get(fill.wallet)
+            if state is None:
+                state = dict(wallet_row.get("analytics_state") or new_analytics_state())
+            if not outcome.confirmed or outcome.event is None:
+                status = outcome.reason or "NO_CONFIRMED_EVENT"
+                if status == "NO_SIZE_CHANGE":
+                    analytics = apply_fill_to_analytics(state, fill)
+                elif status in {"POSITION_START_MISMATCH",
+                                "NEGATIVE_SPOT_POSITION"}:
+                    analytics = mark_analytics_incomplete(
+                        state, ("ANALYTICS_START_POSITION_MISMATCH"
+                                if status == "POSITION_START_MISMATCH"
+                                else "ANALYTICS_NEGATIVE_SPOT_POSITION"))
+                else:
+                    analytics = None
+                inserted = self.store.record_fill_without_event(
+                    fill, status, detail={"origin": origin.value},
+                    analytics_state=analytics)
+                if inserted:
+                    self.store.update_wallet_cursor(
+                        fill.wallet, fill_time_ms=fill.time_ms,
+                        fill_id=fill.fill_id)
+                    if analytics is not None:
+                        self._analytics[fill.wallet] = analytics
+                if status in {"POSITION_START_MISMATCH", "NEGATIVE_SPOT_POSITION"}:
+                    self._needs_reconcile.set()
+                self._inc("fill_fail_closed")
+                return False
+
+            event = outcome.event
+            next_state = outcome.next_state
+            if next_state is None:
+                raise RuntimeError("confirmed transition omitted next state")
+            prior_activity = self.store.last_asset_activity_ms(fill.asset)
+            if prior_activity <= 0:
+                event.details["new_asset_relative_to_ledger"] = True
+            else:
+                gap_days = max(0, (fill.time_ms - prior_activity) // 86_400_000)
+                if gap_days >= self.config.dormant_asset_days:
+                    event.details["awakened_after_days"] = int(gap_days)
+            analytics = apply_fill_to_analytics(state, fill)
+            delivery_status = self._delivery_status(origin)
+            committed = self.store.commit_fill_event(
+                fill, event, next_state, delivery_status=delivery_status,
+                analytics_state=analytics)
+            if committed:
+                self._analytics[fill.wallet] = analytics
+                self._inc(f"event_{event.base_event_type.value.lower()}")
+            return committed
+
+    def _delivery_status(self, origin: EventOrigin) -> str:
+        if not self.config.telegram_enabled:
+            return "SKIPPED_TELEGRAM_DISABLED"
+        if origin is EventOrigin.RECOVERY and not self.config.publish_recovered:
+            return "SKIPPED_RECOVERED"
+        if self.store.pending_delivery_count() >= self.config.queue_size:
+            return "HELD_QUEUE_FULL"
+        return "PENDING"
+
+    def _on_stream_connected(self) -> None:
+        if not self._stream_connected_once:
+            self._stream_connected_once = True
+            # Initial baselines were just read. A one-page fill handoff closes
+            # the small subscribe gap without repeating every snapshot/funding
+            # call for all ten wallets.
+            for wallet in self.status.live_wallets:
+                if self.stop_event.is_set():
+                    return
+                try:
+                    self._recover_wallet_fills(wallet, max_pages=1)
+                except Exception as exc:
+                    logger.warning(
+                        "smart_money_initial_handoff_failed wallet=%s error=%s",
+                        wallet, str(exc)[:200])
+            return
+        self._reconcile_all_live()
+
+    def _recover_wallet_fills(self, wallet: str, *, max_pages: int = 2,
+                              origin: EventOrigin = EventOrigin.RECOVERY) -> bool:
+        row = self.store.get_wallet(wallet) or {}
+        cursor = int(row.get("last_fill_time_ms") or 0)
+        start = max(0, cursor - 1_000) if cursor else _now_ms() - 86_400_000
+        # Network I/O stays outside the mutation lock. Hourly low-rate polling
+        # of non-WS wallets therefore cannot hold up the live fill worker.
+        rows, complete = self.client.historical_fills(
+            wallet, start_time_ms=start, end_time_ms=_now_ms(),
+            max_pages=max(1, min(max_pages, self.config.rest_max_pages)))
+        rows = order_fill_rows(rows)
+        with self._process_lock:
+            row = self.store.get_wallet(wallet) or {}
+            if bool(row.get("baseline_complete")):
+                for payload in rows:
+                    self._process_payload(wallet, payload, origin)
+            else:
+                # Initial history is evidence for the baseline, never a live
+                # lifecycle event. Persist its tail so the one-second overlap
+                # after activation cannot replay an old fill as confirmation.
+                latest_fill = None
+                for payload in rows:
+                    normalized, market = self.client.normalize_fill_payload(payload)
+                    candidate = parse_fill(wallet, normalized, market=market)
+                    self.store.record_fill_without_event(
+                        candidate, "BASELINE_HISTORY")
+                    latest_fill = candidate
+                if latest_fill is not None:
+                    self.store.update_wallet_cursor(
+                        wallet, fill_time_ms=latest_fill.time_ms,
+                        fill_id=latest_fill.fill_id)
+        return complete
+
+    def _reconcile_all_live(self) -> None:
+        for wallet in self.status.live_wallets:
+            if self.stop_event.is_set():
+                return
+            try:
+                self._reconcile_wallet(wallet)
+            except Exception as exc:
+                self.status.last_error = f"reconcile:{wallet}:{exc}"[:500]
+                logger.warning("smart_money_reconcile_failed wallet=%s error=%s",
+                               wallet, str(exc)[:200])
+
+    def _reconcile_wallet(self, wallet: str, *, initial: bool = False) -> None:
+        with self._process_lock:
+            complete = self._recover_wallet_fills(wallet, max_pages=2)
+            row = self.store.get_wallet(wallet) or {}
+            baseline = bool(row.get("baseline_complete"))
+            observed = _now_ms()
+            perp = self.client.positions_from_state(
+                wallet, self.client.clearinghouse_state(wallet),
+                observed_at_ms=observed)
+            try:
+                spot_state = self.client.spot_clearinghouse_state(wallet)
+                spot = self.client.positions_from_spot_state(
+                    wallet, spot_state, observed_at_ms=observed)
+            except HyperliquidError:
+                # A partial REST failure must not synthesize spot closes.
+                spot = [item for item in self.store.list_positions(
+                    wallet, open_only=True)
+                        if item.market == MarketKind.SPOT.value]
+                self._inc("spot_snapshot_unavailable")
+            snapshots = self._merge_snapshot_identity(wallet, perp + spot, observed)
+            mismatch = self._snapshot_mismatch(wallet, snapshots)
+            if not baseline or mismatch:
+                self.store.seed_snapshot(
+                    wallet, snapshots, source_time_ms=observed,
+                    status=("READY" if not mismatch else "RECONCILED_MISMATCH"))
+                if mismatch and baseline and not initial:
+                    self._inc("state_reconciled_without_event")
+            else:
+                # Refresh prices, leverage and unrealized PnL while preserving
+                # durable chain identity; this never creates a price-only event.
+                self.store.seed_snapshot(
+                    wallet, snapshots, source_time_ms=observed, status="READY")
+            state = dict(self._analytics.get(wallet) or new_analytics_state())
+            if not complete:
+                state = mark_analytics_incomplete(
+                    state, "RECONCILIATION_PAGE_CAP")
+            if not initial:
+                state = self._bootstrap_funding(wallet, state, observed)
+            state = trim_analytics_state(state, now_ms=observed)
+            self._analytics[wallet] = state
+            metrics = self._metrics(
+                wallet, state,
+                self.store.list_positions(wallet, open_only=True), observed)
+            self.store.set_wallet_analytics(wallet, state, metrics)
+            self.status.last_reconcile_ms = observed
+            self._inc("reconcile_wallet_ok")
+
+    def _merge_snapshot_identity(self, wallet: str,
+                                 snapshots: list[PositionState],
+                                 observed_ms: int) -> list[PositionState]:
+        existing = {item.asset: item for item in self.store.list_positions(wallet)}
+        output = []
+        for item in snapshots:
+            previous = existing.get(item.asset)
+            same_direction = bool(
+                previous and previous.is_open
+                and ((previous.signed_size > 0) == (item.signed_size > 0)))
+            if same_direction:
+                item.position_id = previous.position_id
+                item.last_event_id = previous.last_event_id
+                item.opened_at_ms = previous.opened_at_ms
+                item.root_message_id = previous.root_message_id
+                item.last_message_id = previous.last_message_id
+            else:
+                item.position_id = position_identity(
+                    wallet, item.asset, f"REST-BASELINE-{observed_ms}")
+            output.append(item)
+        return output
+
+    def _snapshot_mismatch(self, wallet: str,
+                           snapshots: list[PositionState]) -> bool:
+        current = {item.asset: item for item in
+                   self.store.list_positions(wallet, open_only=True)}
+        remote = {item.asset: item for item in snapshots if item.is_open}
+        if set(current) != set(remote):
+            return True
+        return any(current[asset].signed_size != remote[asset].signed_size
+                   for asset in current)
+
+    def _rest_registry_worker(self) -> None:
+        interval = max(900, self.config.rest_registry_poll_seconds)
+        while not self.stop_event.wait(interval):
+            live = set(self.status.live_wallets)
+            for wallet in self._registry_wallets():
+                if self.stop_event.is_set():
+                    return
+                if wallet in live:
+                    continue
+                try:
+                    complete = self._recover_wallet_fills(
+                        wallet, max_pages=1, origin=EventOrigin.POLL)
+                    if not complete:
+                        self._inc("rest_registry_page_capped")
+                except Exception as exc:
+                    self.status.last_error = f"rest-poll:{wallet}:{exc}"[:500]
+                    self._inc("rest_registry_wallet_failed")
+                    logger.warning(
+                        "smart_money_rest_registry_poll_failed wallet=%s error=%s",
+                        wallet, str(exc)[:200])
+            self.status.last_registry_poll_ms = _now_ms()
+            self._inc("rest_registry_poll_completed")
+
+    def _reconcile_worker(self) -> None:
+        interval = max(60, self.config.rest_reconcile_seconds)
+        while not self.stop_event.wait(1.0):
+            if not self._needs_reconcile.is_set():
+                if (_now_ms() - self.status.last_reconcile_ms) < interval * 1000:
+                    continue
+            self._needs_reconcile.clear()
+            self._reconcile_all_live()
+            if self.config.telegram_enabled:
+                self.store.promote_held_deliveries(capacity=self.config.queue_size)
+
+    def _run_discovery_once(self, *, activate: bool = True) -> bool:
+        with self._maintenance_lock:
+            return self._run_discovery_locked(activate=activate)
+
+    def _run_discovery_locked(self, *, activate: bool = True) -> bool:
+        started = _now_ms()
+        try:
+            run = run_discovery(
+                client=self.discovery_client,
+                candidate_limit=self.config.discovery_candidate_limit,
+                registry_limit=self.config.registry_limit,
+                max_pages=self.config.rest_max_pages,
+                minimum_closed_trades=self.config.minimum_closed_trades,
+                minimum_altcoin_ratio=self.config.minimum_altcoin_ratio,
+                minimum_unique_altcoins=self.config.minimum_unique_altcoins,
+                prior_loader=self.store.discovery_priors,
+            )
+        except Exception as exc:
+            try:
+                self.store.record_discovery_failure(
+                    run_id=f"SMDR-FAIL-{started}-{uuid.uuid4().hex[:8]}",
+                    started_at_ms=started,
+                    error=f"{type(exc).__name__}:{str(exc)[:400]}")
+            except Exception:
+                logger.exception("smart_money_discovery_failure_audit_failed")
+            raise
+        with self._process_lock:
+            replaced = self.store.commit_discovery_run(
+                run, pinned_wallets=self.config.wallets)
+        self.status.last_discovery_ms = int(run.completed_at_ms)
+        self._discovery_not_before_ms = 0
+        self.status.registry_count = len(
+            self.store.list_wallets(selected_only=True))
+        if replaced:
+            for row in self.store.list_wallets(selected_only=True):
+                wallet = str(row.get("wallet") or "")
+                if wallet and row.get("analytics_state"):
+                    self._analytics[wallet] = dict(row["analytics_state"])
+            if activate:
+                for row in self.store.list_wallets(selected_only=True):
+                    if bool(row.get("baseline_complete")):
+                        continue
+                    wallet = str(row.get("wallet") or "")
+                    if not wallet or self.stop_event.is_set():
+                        break
+                    try:
+                        self._reconcile_wallet(wallet, initial=True)
+                    except Exception as exc:
+                        self.status.last_error = (
+                            f"discovery-baseline:{wallet}:{exc}")[:500]
+                        self._inc("baseline_wallet_failed")
+                self._rotate_ranked_live_wallets()
+            self._inc("discovery_registry_replaced")
+        else:
+            # Persist the audit result, but never erase a healthy registry when
+            # upstream sources fail or no candidate clears completeness gates.
+            self._inc("discovery_registry_preserved")
+        self._inc("discovery_completed")
+        return replaced
+
+    def _discovery_worker(self) -> None:
+        interval_ms = self.config.discovery_interval_hours * 3_600_000
+        while not self.stop_event.is_set():
+            now = _now_ms()
+            if now < self._discovery_not_before_ms:
+                self.stop_event.wait(min(
+                    300.0, max(1.0,
+                               (self._discovery_not_before_ms - now) / 1000.0)))
+                continue
+            last = max(self.status.last_discovery_ms,
+                       self.store.last_discovery_completed_ms())
+            if last <= 0 or now - last >= interval_ms:
+                try:
+                    self._run_discovery_once()
+                except Exception as exc:
+                    self.status.last_error = f"discovery:{exc}"[:500]
+                    self._inc("discovery_failed")
+                    retry_seconds = min(900, max(
+                        60, self.config.discovery_interval_hours * 300))
+                    self._discovery_not_before_ms = (
+                        _now_ms() + retry_seconds * 1000)
+                    logger.exception("smart_money_discovery_failed")
+                    # A source/API failure is isolated and retried later; it
+                    # never modifies the active registry or scanner lifecycle.
+                    if self.stop_event.wait(retry_seconds):
+                        return
+                    continue
+            remaining_ms = max(
+                60_000, interval_ms - max(0, _now_ms() - max(
+                    self.status.last_discovery_ms,
+                    self.store.last_discovery_completed_ms())))
+            self.stop_event.wait(min(300.0, remaining_ms / 1000.0))
+
+    def _ranking_worker(self) -> None:
+        interval = self.config.ranking_interval_hours * 3600
+        while not self.stop_event.wait(interval):
+            try:
+                # Discovery and full-registry refresh share one bounded
+                # maintenance lane; they can never multiply REST pressure.
+                with self._maintenance_lock:
+                    self._bootstrap_registry()
+                    self._rotate_ranked_live_wallets()
+                    self.store.prune(
+                        event_days=self.config.retention_event_days,
+                        fill_days=self.config.retention_fill_days)
+            except Exception as exc:
+                self.status.last_error = f"ranking:{exc}"[:500]
+                logger.exception("smart_money_ranking_failed")
+
+    def _rotate_ranked_live_wallets(self) -> None:
+        selected = tuple(self._select_live_wallets())
+        if selected == tuple(self.status.live_wallets):
+            return
+        current = set(self.status.live_wallets)
+        for wallet in selected:
+            if wallet in current or self.stop_event.is_set():
+                continue
+            try:
+                self._reconcile_wallet(wallet, initial=True)
+            except Exception as exc:
+                logger.warning(
+                    "smart_money_rotation_baseline_failed wallet=%s error=%s",
+                    wallet, str(exc)[:200])
+        self.store.set_live_wallets(selected)
+        self.status.live_wallets = selected
+        self._stream_connected_once = False
+        self._stream_rotate.set()
+        self._inc("live_registry_rotated")
+
+    def _recompute_rankings(self, now_ms: int) -> list[WalletMetrics]:
+        all_metrics = []
+        for wallet in self._registry_wallets():
+            row = self.store.get_wallet(wallet) or {}
+            state = self._analytics.get(wallet) or row.get(
+                "analytics_state") or new_analytics_state()
+            state = trim_analytics_state(state, now_ms=now_ms)
+            self._analytics[wallet] = state
+            metrics = self._metrics(
+                wallet, state,
+                self.store.list_positions(wallet, open_only=True), now_ms)
+            self.store.set_wallet_analytics(wallet, state, metrics)
+            all_metrics.append(metrics)
+        ranked = rank_wallet_metrics(all_metrics, self.config.registry_limit)
+        self.store.replace_ranks(ranked)
+        self._inc("ranking_completed")
+        return ranked
+
+    def _metrics(self, wallet: str, state: Mapping[str, Any],
+                 positions, now_ms: int) -> WalletMetrics:
+        return metrics_from_state(
+            wallet, state, now_ms=now_ms, positions=positions,
+            minimum_closed_trades=self.config.minimum_closed_trades,
+            minimum_altcoin_ratio=self.config.minimum_altcoin_ratio,
+            minimum_unique_altcoins=self.config.minimum_unique_altcoins)
+
+    def _report_worker(self) -> None:
+        last_day = ""
+        while not self.stop_event.wait(30.0):
+            local = datetime.now(_IRAN)
+            if local.hour < self.config.report_hour_iran or local.date().isoformat() == last_day:
+                continue
+            day = local.date().isoformat()
+            start_local = datetime.combine(
+                local.date(), datetime.min.time(), tzinfo=_IRAN)
+            since_ms = int(start_local.astimezone(timezone.utc).timestamp() * 1000)
+            wallets = self.store.list_wallets(selected_only=True)
+            rankings = []
+            for row in wallets:
+                if int(row.get("rank_value") or 0) <= 0:
+                    continue
+                try:
+                    rankings.append(WalletMetrics.from_dict(row.get("metrics") or {}))
+                except Exception:
+                    continue
+            rankings.sort(key=lambda item: item.rank or 999999)
+            events = self.store.recent_events(since_ms=since_ms, limit=1000)
+            positions = self.store.list_positions(open_only=True)
+            freshness = max((int(row.get("last_fill_time_ms") or 0)
+                             for row in wallets), default=0)
+            text = format_daily_report(
+                day=day, rankings=rankings, open_positions=positions,
+                events=events, freshness_ms=freshness,
+                lifecycle={
+                    "registry": len(wallets),
+                    "live": len(self.status.live_wallets),
+                    "low_confidence": sum(
+                        bool((row.get("metrics") or {}).get("low_confidence_reason"))
+                        for row in wallets),
+                })
+            status = ("PENDING" if self.config.telegram_enabled
+                      else "SKIPPED_TELEGRAM_DISABLED")
+            created = self.store.create_report(
+                daily_report_identity(day), day, text, delivery_status=status)
+            last_day = day
+            self._inc("daily_report_created" if created
+                      else "daily_report_already_exists")
+
+    def _lease_worker(self) -> None:
+        while not self.stop_event.wait(30.0):
+            if not self.store.acquire_lease(
+                    "smart_money_runtime", self._owner_id, ttl_ms=90_000):
+                self.status.last_error = "smart money singleton lease lost"
+                self.status.phase = "LEASE_LOST"
+                self.stop_event.set()
+                return
+
+    def _inc(self, name: str) -> None:
+        with self._status_lock:
+            self.status.counters[name] = self.status.counters.get(name, 0) + 1
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)

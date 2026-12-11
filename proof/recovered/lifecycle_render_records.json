@@ -1,0 +1,82 @@
+[
+  {
+    "symbol": "BEATUSDT",
+    "tf": "1d",
+    "lane": "LIVE",
+    "stage": "BREAK_DOWN",
+    "pattern": "CHANNEL_DESCENDING",
+    "spot_pattern_id": "0879d0aef275d707",
+    "history": {
+      "allowed": true,
+      "reason": "OK",
+      "history_proven": true,
+      "formation_index": 385,
+      "prior_touch": true,
+      "prior_near_break": true,
+      "prior_break": true
+    },
+    "path": "proof/recovered/lifecycle_renders/BEATUSDT_1d_LIVE_BREAK_DOWN.png",
+    "sha256": "40b2e2dac607fab5bbec0b8d10d6bc19695ddf340cdb18a6c5ae972c79c34c43",
+    "bytes": 238779
+  },
+  {
+    "symbol": "XLMUSDT",
+    "tf": "1d",
+    "lane": "LIVE",
+    "stage": "NEAR_BREAK",
+    "pattern": "BROADENING_DESCENDING",
+    "spot_pattern_id": "8e5149fa8c7f799e",
+    "history": {
+      "allowed": true,
+      "reason": "OK",
+      "history_proven": true,
+      "formation_index": 722,
+      "prior_touch": false,
+      "prior_near_break": false,
+      "prior_break": false
+    },
+    "path": "proof/recovered/lifecycle_renders/XLMUSDT_1d_LIVE_NEAR_BREAK.png",
+    "sha256": "a028e1364a49a7314f841c16dad45396cb022588f0af8ec4d701694ef2c4801a",
+    "bytes": 265846
+  },
+  {
+    "symbol": "PIEVERSEUSDT",
+    "tf": "1d",
+    "lane": "MACRO",
+    "stage": "MACRO_INSIDE",
+    "pattern": "CHANNEL_ASCENDING",
+    "spot_pattern_id": "591c9b98d0c2957b",
+    "history": {
+      "allowed": true,
+      "reason": "OK",
+      "history_proven": true,
+      "formation_index": 381,
+      "prior_touch": false,
+      "prior_near_break": false,
+      "prior_break": false
+    },
+    "path": "proof/recovered/lifecycle_renders/PIEVERSEUSDT_1d_MACRO_MACRO_INSIDE.png",
+    "sha256": "6a163401b989c3de0c4df1ca837175628fce69f4d1e56f41c922db8b8eabf191",
+    "bytes": 260010
+  },
+  {
+    "symbol": "FARTCOINUSDT",
+    "tf": "1d",
+    "lane": "LIVE",
+    "stage": "NEAR_BREAK",
+    "pattern": "BROADENING_DESCENDING",
+    "spot_pattern_id": "59b9cc9dfc8882f1",
+    "history": {
+      "allowed": true,
+      "reason": "OK",
+      "history_proven": true,
+      "formation_index": 743,
+      "prior_touch": false,
+      "prior_near_break": false,
+      "prior_break": false
+    },
+    "path": "proof/recovered/lifecycle_renders/FARTCOINUSDT_1d_LIVE_NEAR_BREAK.png",
+    "sha256": "7344df7dbfc03a8d2ce4c2919822bde410806cba7cac78dc4606aabbca88faad",
+    "bytes": 261359
+  }
+]

@@ -35,6 +35,7 @@ BUILD_TAG = str(os.getenv("RAILWAY_GIT_COMMIT_SHA")
 # import must never prevent the web/health process from starting and explaining
 # the fault in Railway logs.
 scanner_main = None
+smart_money_runtime = None
 
 
 def _load_scanner():
@@ -87,7 +88,74 @@ def _run_scanner() -> None:
             time.sleep(delay)
 
 
+def _start_smart_money_isolated():
+    """Start the opt-in public radar without entering the scanner lifecycle."""
+    try:
+        from smart_money.config import SmartMoneyConfig
+
+        config = SmartMoneyConfig.from_env()
+        if not config.enabled:
+            app.config["SMART_MONEY_STARTUP_STATUS"] = {
+                "enabled": False, "running": False, "phase": "DISABLED"}
+            return None
+        protected_channels = [
+            os.getenv(name, "") for name in (
+                "CHAT_ID", "CHAT_ID_SIGNALS", "CHAT_ID_APPROACHING",
+                "CHAT_ID_RESULTS", "CHAT_ID_VIVA_SIGNALS", "CHAT_ID_TF_15M_1H",
+                "CHAT_ID_SWING_SHORT", "CHAT_ID_TF_2H_4H", "CHAT_ID_SWING_MID",
+                "CHAT_ID_TF_1D", "CHAT_ID_SWING_LONG", "CHAT_ID_SPOT",
+            )
+        ]
+        journal_raw = os.getenv("VIVA_SEND_JOURNAL")
+        journal_explicitly_disabled = bool(
+            journal_raw is not None
+            and str(journal_raw).strip().lower() in {
+                "0", "false", "off", "no", "disabled"})
+        if journal_explicitly_disabled:
+            # Validate the effective policy, not just the environment text: the
+            # retired channel must be off for global, Spot, and unknown legacy
+            # families before Radar can become its sole publisher.
+            from bot.delivery_policy import journal_enabled
+            journal_explicitly_disabled = all(
+                not journal_enabled(subject) for subject in (
+                    None,
+                    {"source": "SPOTBREAK", "metadata": {"engine": "SPOT"}},
+                    {"source": "LEGACY_UNKNOWN"},
+                ))
+        errors = config.activation_errors(
+            existing_channel_ids=protected_channels,
+            retired_moon_chat_id=os.getenv("CHAT_ID_VIVA_SIGNALS", ""),
+            legacy_journal_explicitly_disabled=journal_explicitly_disabled,
+            viva_bot_token=os.getenv("TELEGRAM_TOKEN", ""),
+        )
+        if errors:
+            app.config["SMART_MONEY_STARTUP_STATUS"] = {
+                "enabled": True, "running": False,
+                "phase": "ACTIVATION_BLOCKED"}
+            LOGGER.error("Smart Money Radar activation blocked: %s", "; ".join(errors))
+            return None
+        from smart_money.runtime import SmartMoneyRuntime
+        runtime = SmartMoneyRuntime(config)
+        runtime.start()
+        app.config["SMART_MONEY_STARTUP_STATUS"] = {
+            "enabled": True, "running": True, "phase": "STARTING"}
+        LOGGER.info(
+            "Smart Money Radar started in isolated mode; telegram=%s registry=%d live_cap=%d",
+            config.telegram_enabled, len(config.wallets), config.live_wallet_limit)
+        return runtime
+    except Exception:
+        # Optional radar startup can never prevent VIVA scanner/health startup.
+        app.config["SMART_MONEY_STARTUP_STATUS"] = {
+            "enabled": True, "running": False, "phase": "STARTUP_FAILED"}
+        LOGGER.exception("Smart Money Radar startup failed in isolation")
+        return None
+
+
 def main() -> None:
+    global smart_money_runtime
+    smart_money_runtime = _start_smart_money_isolated()
+    if smart_money_runtime is not None:
+        app.config["SMART_MONEY_RUNTIME"] = smart_money_runtime
     scanner = threading.Thread(
         target=_run_scanner,
         name="viva-scanner",

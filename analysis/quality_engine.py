@@ -2466,16 +2466,38 @@ def evaluate_confirmation(
                 candidate.tp1 = executable_entry - (executable_entry - candidate.tp2) / 3.0
     except Exception:
         pass
-    # The 2026-11-21 contract supersedes the old cap whenever it would leave
-    # TP3 below 2.5R.  Keep scalar TP fields coherent now; canonicalization will
-    # persist the identical three-step 60/20/20 ladder at freeze time. Preserve
-    # the detector's pre-expansion path for the later rounding-error sanity gate:
-    # a 0.5% toy target must not become valid merely because an owned stop makes
-    # the 2.5R synthesizer draw a much longer replacement ladder.
+    # For horizon-compatible geometry, enforce the 2.5R floor and keep scalar
+    # TP fields coherent; canonicalization will persist the identical
+    # three-step 60/20/20 ladder at freeze time.  The hard horizon check below
+    # means this expansion can no longer overrule the timeframe ceiling.
+    # Preserve the detector's pre-expansion path for the later rounding-error
+    # sanity gate: a 0.5% toy target must not become valid merely because the
+    # synthesizer draws a longer replacement ladder.
     try:
         _pre_min_reward_path = abs(float(candidate.tp2) - float(executable_entry))
     except Exception:
         _pre_min_reward_path = 0.0
+    # 2026-12-12 production correction (LTC B969, BNB FLIP, ADA OB): detector
+    # ownership preserves a structural stop, but it does not authorize TP3 to
+    # explode past the timeframe horizon.  Keep both laws honest: never clamp
+    # the owned stop and never draw a synthetic out-of-horizon 2.5R path; when
+    # they conflict, this chain remains analysis-only.
+    try:
+        from analysis.trade_management import trade_geometry_horizon
+        _horizon = trade_geometry_horizon(
+            executable_entry, float(candidate.sl),
+            str(candidate.trigger_timeframe or "15m"))
+        candidate.metadata["trade_geometry_horizon"] = dict(_horizon)
+        if not _horizon.get("allowed"):
+            return reject("STOP_TARGET_HORIZON_CONFLICT", (
+                f"استاپ ساختاری {_horizon.get('risk_pct', 0.0):.2f}% از ورود فاصله دارد؛ "
+                f"حداقل مسیر ۲.۵R به {_horizon.get('minimum_path_pct', 0.0):.2f}% "
+                f"می‌رسد و از سقف {_horizon.get('cap_pct', 0.0):.2f}% این تایم‌فریم "
+                "عبور می‌کند. استاپ دستکاری نمی‌شود و هدف غیرواقعی هم ساخته نمی‌شود؛ "
+                "سناریو فقط تحلیل می‌ماند."))
+    except Exception as _horizon_exc:
+        return reject("TRADE_GEOMETRY_HORIZON_ERROR",
+                      f"اعتبارسنجی افق Stop/Target نامعتبر شد: {str(_horizon_exc)[:100]}")
     try:
         from analysis.trade_management import MIN_FINAL_REWARD_R
         _min_path = float(risk) * float(MIN_FINAL_REWARD_R)

@@ -1,0 +1,136 @@
+{
+  "symbol": "XLMUSDT",
+  "tf": "1d",
+  "lane": "LIVE",
+  "stage": "NEAR_BREAK",
+  "direction": "SHORT",
+  "rows": 736,
+  "input": "proof/inputs/ourbit/XLMUSDT_1d.csv",
+  "output": "proof/recovered/renders/XLMUSDT_1d_LIVE.png",
+  "command": {
+    "type": "BROADENING_DESCENDING",
+    "law_slug": "BROADENING_DESCENDING",
+    "shape": "diverging",
+    "lines": [
+      {
+        "side": "HIGH",
+        "slope": -0.0011799844742506108,
+        "intercept": 0.9977195043995782,
+        "log_fit": true,
+        "log_slope": -0.003928982194563687,
+        "log_intercept": 2.0031824567084997,
+        "x0": 669,
+        "x1": 735,
+        "points": [
+          {
+            "ts": "2026-09-29 00:00:00",
+            "timestamp": "2026-09-29 00:00:00",
+            "index": 669,
+            "price": 0.23697,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-11-04 00:00:00",
+            "timestamp": "2026-11-04 00:00:00",
+            "index": 705,
+            "price": 0.1711,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 2,
+        "touch_indices": [
+          669,
+          705
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      },
+      {
+        "side": "LOW",
+        "slope": -0.0012034026213742094,
+        "intercept": 0.9873542427499471,
+        "log_fit": true,
+        "log_slope": -0.005081324920705191,
+        "log_intercept": 2.7469921148357486,
+        "x0": 694,
+        "x1": 735,
+        "points": [
+          {
+            "ts": "2026-10-24 00:00:00",
+            "timestamp": "2026-10-24 00:00:00",
+            "index": 694,
+            "price": 0.16617,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          },
+          {
+            "ts": "2026-11-21 00:00:00",
+            "timestamp": "2026-11-21 00:00:00",
+            "index": 722,
+            "price": 0.11974999999999997,
+            "anchor_role": "DEFINING",
+            "anchor_basis": "STANDARD_WICK_TIP"
+          }
+        ],
+        "touch_count": 4,
+        "touch_indices": [
+          694,
+          700,
+          716,
+          722
+        ],
+        "exact_anchor_pair": true,
+        "spot_dedicated_line": true,
+        "body_anchor_indices": [],
+        "body_adjusted_upper": false,
+        "live_contact_indices": [],
+        "strict_extension_envelope": true
+      }
+    ],
+    "law_valid": true,
+    "spot_complete_structure": true,
+    "spot_dedicated_engine": true,
+    "geometry_owner": "SPOT_ENGINE",
+    "engine_geometry": true,
+    "trade_geometry": true,
+    "select_state": "INSIDE",
+    "break_state": "INSIDE",
+    "spot_breakout": {
+      "status": "INSIDE",
+      "edge": null,
+      "event_index": null,
+      "bars_since_break": null,
+      "quality": null
+    },
+    "spot_raw_slug": "BROADENING_DESCENDING",
+    "spot_name_slug": "BROADENING_DESCENDING",
+    "spot_direction": "DOWN",
+    "pattern_tf": "1d",
+    "x0": 694,
+    "x1": 735,
+    "score": 35.62146341463415,
+    "touches": 6,
+    "spot_analysis_window": 210,
+    "spot_geometry_quality": 196.4363397934472,
+    "spot_evidence_quality": 413.3732774735911,
+    "spot_weak_edge_age_bars": 30,
+    "spot_active_edge_age_bars": 30,
+    "spot_active_edge_distance_atr": 4.338738753602878,
+    "spot_live_width_atr": 4.450744901052233,
+    "spot_inside_envelope": true,
+    "spot_live_supported": true,
+    "spot_evidence_union_bars": 53,
+    "spot_pair_overlap_ratio": 0.39285714285714285,
+    "spot_selection_lane": "LIVE",
+    "spot_pivot_radius": 2,
+    "spot_touch_tolerance_atr": 0.6,
+    "target_price": 0.08110657318827011,
+    "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1"
+  }
+}

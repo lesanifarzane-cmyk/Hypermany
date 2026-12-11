@@ -519,7 +519,10 @@ def minimum_reward_decision(subject: Any, *, stage: str = "") -> RewardPublicati
     ignored because production rows proved they can disagree with the plan that
     charts and lifecycle execution actually use.
     """
-    from analysis.trade_management import MIN_FINAL_REWARD_R, ladder_final_reward_r
+    from analysis.trade_management import (MIN_FINAL_REWARD_R,
+                                           ladder_final_reward_r,
+                                           target_distance_cap_pct,
+                                           trade_geometry_horizon)
 
     sid = str(_field(subject, "signal_id", "") or "")
     stage_name = str(stage or "unknown").strip().lower()
@@ -534,6 +537,35 @@ def minimum_reward_decision(subject: Any, *, stage: str = "") -> RewardPublicati
         ladder["targets"] = list(snap.get("targets") or [])
     entry = snap.get("entry") or _field(subject, "planned_entry", 0.0)
     stop = snap.get("sl") or _field(subject, "sl", 0.0)
+    # Current executable plans always declare their trigger timeframe.  Legacy
+    # fixtures/rows without one retain the historical reward-only audit; once a
+    # TF is declared, both the ≥2.5R floor and the hard TF target ceiling must
+    # be simultaneously true.  An owned stop is preserved, never used as a
+    # licence to manufacture the LTC/BNB/ADA out-of-horizon charts.
+    trigger_tf = str(snap.get("trigger_timeframe")
+                     or ladder.get("trigger_tf")
+                     or _field(subject, "trigger_timeframe", "") or "").lower()
+    if trigger_tf:
+        horizon = trade_geometry_horizon(
+            float(entry or 0.0), float(stop or 0.0), trigger_tf, minimum)
+        if horizon.get("valid") and not horizon.get("allowed"):
+            return RewardPublicationDecision(
+                False, None, minimum, "STOP_TARGET_HORIZON_CONFLICT",
+                stage_name, sid)
+        try:
+            targets = [float(value) for value in (ladder.get("targets") or [])]
+            if targets:
+                target_path = abs(targets[-1] - float(entry or 0.0))
+                cap_distance = abs(float(entry or 0.0)) * \
+                    target_distance_cap_pct(trigger_tf) / 100.0
+                if target_path > cap_distance + max(
+                        1e-12, abs(float(entry or 0.0)) * 1e-12):
+                    return RewardPublicationDecision(
+                        False, None, minimum,
+                        "TARGET_PATH_EXCEEDS_TIMEFRAME_HORIZON",
+                        stage_name, sid)
+        except (TypeError, ValueError, OverflowError):
+            pass
     reward = ladder_final_reward_r(ladder, entry=float(entry or 0.0),
                                    stop=float(stop or 0.0))
     if reward <= 0:
