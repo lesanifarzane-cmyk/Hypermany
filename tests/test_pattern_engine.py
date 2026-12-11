@@ -85,10 +85,11 @@ def test_scan_edges_enforces_descending_triangle_lower_break_only():
     line = float(_pattern_line(pattern, "LOWER").price_at(len(pattern) - 1))
     atr_p = float((pattern["high"] - pattern["low"]).tail(14).mean())
     trig = trigger.copy()
-    trig["open"].iloc[-1] = line + 0.2 * atr_p
-    trig["close"].iloc[-1] = line - 1.1 * atr_p
-    trig["high"].iloc[-1] = trig["open"].iloc[-1] + 0.05 * atr_p
-    trig["low"].iloc[-1] = trig["close"].iloc[-1] - 0.05 * atr_p
+    last = trig.index[-1]
+    trig.loc[last, "open"] = line + 0.2 * atr_p
+    trig.loc[last, "close"] = line - 1.1 * atr_p
+    trig.loc[last, "high"] = trig.loc[last, "open"] + 0.05 * atr_p
+    trig.loc[last, "low"] = trig.loc[last, "close"] - 0.05 * atr_p
     short = [e for e in m.scan_edges(pattern, trig, "4h")
              if e["side"] == "lower" and e.get("direction") == "SHORT"]
     assert short, "lower-edge break must confirm a SHORT"
@@ -232,10 +233,11 @@ def test_reaction_history_and_fade_plan():
     trig = trigger.copy()
     # mirrored to the NATURE side (lower edge): wick below the line, close
     # back inside — the classic rejection/overshoot bar
-    trig["open"].iloc[-1] = line + 0.4 * atr_p
-    trig["close"].iloc[-1] = line + 0.15 * atr_p
-    trig["high"].iloc[-1] = line + 0.5 * atr_p
-    trig["low"].iloc[-1] = line - 0.5 * atr_p
+    last = trig.index[-1]
+    trig.loc[last, "open"] = line + 0.4 * atr_p
+    trig.loc[last, "close"] = line + 0.15 * atr_p
+    trig.loc[last, "high"] = line + 0.5 * atr_p
+    trig.loc[last, "low"] = line - 0.5 * atr_p
     events = [e for e in m.scan_edges(pattern, trig, "4h") if e["side"] == "lower"]
     assert events, "expected a lower-edge event on the overshoot bar"
     ev = events[0]
@@ -275,7 +277,8 @@ def test_other_setups_stay_pristine():
     """TLBREAK/ALBROX must carry NO TechnoClassic score surgery (stats purity,
     Viva 2026-09-10): the pattern intelligence lives in TECHCLASSIC itself and
     in the score-only HTF layer outside the detectors."""
-    src = open("analysis/setups_experimental.py", encoding="utf-8").read()
+    from pathlib import Path
+    src = Path("analysis/setups_experimental.py").read_text(encoding="utf-8")
     for forbidden in ("viva_tc_compression_bonus", "albrox_tc_compression_bonus",
                       "viva_tc_base_bonus", "compression_bonus(refine_df)",
                       "_tc_comp_bonus + _tc_base_bonus"):

@@ -362,6 +362,17 @@ def _open_zone_key(cand) -> str:
             f"{str(getattr(cand, 'direction', '') or '').upper()}")
 
 
+def _open_zone_lineage(cand) -> str:
+    """Stable lifecycle identity used to avoid merging independent structures.
+
+    ``alert_lineage_key`` deliberately ignores a one-candle re-fit of the same
+    pattern, while changing when the detector has genuinely selected another
+    pivot lifecycle.  Legacy rows without the key retain the zone-only guard.
+    """
+    metadata = getattr(cand, "metadata", None) or {}
+    return str(metadata.get("alert_lineage_key") or "").strip()
+
+
 def _open_zone_mark(cand) -> None:
     """R64.5 OPEN-ZONE registry: written ONLY after a successful initial-alert
     send (handoff law) — this zone now belongs to that chain until it resolves
@@ -381,7 +392,8 @@ def _open_zone_mark(cand) -> None:
                   "ts": _now,
                   "ttl_h": float(expiry_hours_for(getattr(cand, "style", ""),
                                                   getattr(cand, "trigger_timeframe", ""))),
-                  "sid": str(getattr(cand, "signal_id", "") or "")}
+                  "sid": str(getattr(cand, "signal_id", "") or ""),
+                  "lineage": _open_zone_lineage(cand)}
     _s("open_alert_zone", state)
 
 
@@ -400,6 +412,13 @@ def _open_zone_dup(cand) -> bool:
     ttl = float(e.get("ttl_h") or 0) * 3600.0
     if ttl > 0 and now - float(e.get("ts") or 0) > ttl:
         return False                     # chain's resolution window elapsed
+    # A nearby but independently selected pivot lifecycle is not a duplicate.
+    # When either side is a legacy row without lineage evidence, retain the
+    # conservative zone-only behavior that originally stopped alert floods.
+    stored_lineage = str(e.get("lineage") or "").strip()
+    candidate_lineage = _open_zone_lineage(cand)
+    if stored_lineage and candidate_lineage and stored_lineage != candidate_lineage:
+        return False
     level = float(getattr(cand, "zone_mid") or 0.0)
     band = max(float(e.get("band") or 0.0), _zone_band(cand, level))
     return abs(level - float(e.get("mid") or 0.0)) <= band
@@ -1023,17 +1042,14 @@ def run_discovery_scan() -> Dict[str, int]:
                     # initial watch.
                     print(f"SCORE10_WINDOW_POLICY_ERROR | "
                           f"{getattr(candidate, 'signal_id', '?')} | {_score10_exc}")
-                # ── R64.5 OPEN-ZONE LAW (his 10-03, ALBROX K884147 vs K948189,
-                # two initial alerts one zone apart in <40min): the structural
-                # lanes are exempt from the generic chain gates, so their ONLY
-                # dedupe was float-exact keys. Before ANY publication (and
-                # before a public code is even reserved): if this lane already
-                # posted the initial alert for this (setup, symbol, trigger-TF,
-                # direction) ZONE and the chain is unresolved — stay silent.
-                # The ORIGINAL chain resolves by update / confirm / abort at
-                # its own (correct) level; nothing else in its flow changes.
-                if (str(getattr(candidate, "setup_code", "") or "").upper() in _STRUCTURAL_QUALITY_LANES
-                        and _open_zone_dup(candidate)):
+                # ── R64.5 OPEN-ZONE LAW (his 10-03 and the production ZEC
+                # 2026-12-11 pair): this is common anti-flood infrastructure,
+                # not a setup-entry exemption.  It therefore runs for EVERY
+                # setup before identity reservation.  The key keeps setup,
+                # symbol, trigger-TF and direction independent, while an
+                # explicit lineage mismatch preserves genuinely separate pivot
+                # lifecycles in the same price neighborhood.
+                if _open_zone_dup(candidate):
                     stats["open_zone_dup"] = stats.get("open_zone_dup", 0) + 1
                     _t(candidate)["open_zone_dup"] = _t(candidate).get("open_zone_dup", 0) + 1
                     print(f"OPEN_ZONE_DUP | {candidate.setup_code} | {candidate.symbol} | "

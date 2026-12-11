@@ -299,11 +299,11 @@ def test_setup_chain_final_doctrine(monkeypatch):
         import data.fetcher as F
         base_frame = pd.DataFrame(
             {"timestamp": pd.date_range(pd.Timestamp.now(tz="UTC").floor("15min")
-                                            - pd.Timedelta(minutes=15 * 59),
-                                            periods=60, freq="15min"),
-             "open": [99.0] * 60, "high": [100.0] * 60,
-             "low": [98.8] * 60, "close": [99.6] * 60,
-             "volume": [10.0] * 60})
+                                            - pd.Timedelta(minutes=15 * 99),
+                                            periods=100, freq="15min"),
+             "open": [99.0] * 100, "high": [100.0] * 100,
+             "low": [98.8] * 100, "close": [99.6] * 100,
+             "volume": [10.0] * 100})
         monkeypatch.setattr(F, "get_klines", lambda *a, **k: base_frame)
 
         def _aged():
@@ -351,13 +351,14 @@ def test_setup_chain_final_doctrine(monkeypatch):
         assert chain.get("approach") == fin[0]
 
         # confirmed: a NEW message replying to the final alert
-        frame = pd.DataFrame({"open": [99.0], "high": [100.0], "low": [98.8],
-                              "close": [99.6], "volume": [10.0]},
-                             index=pd.date_range("2026-09-11", periods=1, freq="15min"))
+        # Confirmation uses a production-grade native tape; this test owns the
+        # reply-chain doctrine, not the sparse-chart rejection boundary.
+        frame = base_frame.copy()
         cand.metadata.pop("confirmation_chart_sent", None)
         cand.metadata.pop("confirmation_chart_message_id", None)
         cand.metadata["target_ladder"] = {
-            "targets": [102.0, 103.5, 105.0], "weights": [60, 20, 20]}
+            "targets": [100.75, 102.0, 103.25], "weights": [60, 20, 20],
+            "trigger_tf": "15m"}
         assert M.send_confirmed(cand, frame) is True
         conf = [x for x in posts if "✅ <b>سیگنال تأییدشده</b>" in x[1]][0]
         conf_photo = posts[posts.index(conf) - 1]
@@ -1005,7 +1006,7 @@ def test_no_same_minute_updates_and_alerts_need_db_rows():
     from config import get_settings
     assert int(get_settings().update_min_gap_seconds) >= 240
 
-def test_break_close_scans_all_bars_not_only_latest():
+def test_break_close_scans_all_bars_not_only_latest(monkeypatch):
     """Viva 2026-09-13 «شکست میاد ولی تأیید نمیده و موقعیت نابود میشه»: the
     confirming close may have settled TWO bars ago — the edge scan must walk
     EVERY closed bar since the alert, in the confirm TF or the pattern TF."""
@@ -1013,6 +1014,16 @@ def test_break_close_scans_all_bars_not_only_latest():
     from datetime import datetime, timedelta, timezone
     from test_v7 import make_candidate
     from analysis.quality_engine import evaluate_confirmation
+    import analysis.execution_integrity_r29 as integrity
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 1.4,
+                  "stop": float(entry) - 1.5, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     t0 = datetime(2026, 9, 13, 0, 0, tzinfo=timezone.utc)
     rows = []
     for i in range(30):

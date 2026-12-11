@@ -77,6 +77,50 @@ def target_distance_floor_pct(trigger_tf: str) -> float:
                                            TARGET_BAND_PCT_BY_TF["15m"])[0])
 
 
+def trade_geometry_horizon(entry: float, stop: float, trigger_tf: str,
+                           minimum_reward_r: float = MIN_FINAL_REWARD_R) -> Dict:
+    """Reconcile structural risk with the timeframe's hard target horizon.
+
+    A detector-owned stop is never rewritten merely to make a prettier tool.
+    Equally, the minimum-reward rule may not stretch TP3 beyond the timeframe
+    ceiling.  If both truths cannot coexist, the setup remains analysis-only:
+    position sizing cannot make an implausible price path geometrically valid.
+    """
+    try:
+        entry_f = float(entry)
+        stop_f = float(stop)
+        reward_f = float(minimum_reward_r)
+    except (TypeError, ValueError, OverflowError):
+        entry_f = stop_f = reward_f = 0.0
+    tf = str(trigger_tf or "").lower()
+    cap_pct = target_distance_cap_pct(tf or "15m")
+    risk = abs(entry_f - stop_f)
+    cap_distance = abs(entry_f) * cap_pct / 100.0 if entry_f > 0 else 0.0
+    minimum_path = risk * reward_f
+    valid = bool(entry_f > 0 and stop_f > 0 and risk > 0
+                 and reward_f > 0 and cap_distance > 0)
+    allowed = bool(valid and minimum_path <= cap_distance + max(
+        1e-12, abs(entry_f) * 1e-12))
+    return {
+        "allowed": allowed,
+        "valid": valid,
+        "trigger_tf": tf or "15m",
+        "entry": entry_f,
+        "stop": stop_f,
+        "risk": risk,
+        "risk_pct": (risk / abs(entry_f) * 100.0 if entry_f else 0.0),
+        "minimum_reward_r": reward_f,
+        "minimum_path": minimum_path,
+        "minimum_path_pct": (minimum_path / abs(entry_f) * 100.0
+                             if entry_f else 0.0),
+        "cap_pct": cap_pct,
+        "cap_distance": cap_distance,
+        "reason": ("" if allowed else
+                   "STOP_TARGET_HORIZON_CONFLICT" if valid else
+                   "TRADE_GEOMETRY_INVALID"),
+    }
+
+
 # Viva 09-20 round 11 (verbatim): «بدون atr / پشت آخرین سویینگ با بافر» +
 # «هم سقف و هم کف ۳ تا ۵ درصد بسته با موقعیت پوزیشن و سقف و کف قبلی» +
 # «اگر سطح معتبر در سقف یا کف وجود داشت همان فاصله به ۵ قسمت» → the shared
