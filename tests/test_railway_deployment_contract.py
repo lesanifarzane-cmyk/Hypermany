@@ -248,6 +248,7 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     assert "ops/deep-cadence-15-${GITHUB_SHA}" in ops_workflow
     assert "ops/smart-money-activation-${GITHUB_SHA}" in ops_workflow
     assert "ACTIVATE-SMART-MONEY-VIVA-MON-SIGNALS" in ops_workflow
+    assert "secrets.SMART_MONEY_EXISTING_VIVA_CHAT_ID" in ops_workflow
     assert request["action"] in {"access", "set-deep-cadence-15"}
     if request["action"] == "set-deep-cadence-15":
         assert request["confirmation"] == "SET-DEEP-CADENCE-15"

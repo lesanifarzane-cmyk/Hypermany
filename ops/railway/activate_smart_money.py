@@ -200,7 +200,9 @@ def main() -> int:
     token = str(before_resolved.get("TELEGRAM_TOKEN")
                 or before_unrendered.get("TELEGRAM_TOKEN") or "").strip()
     chat_id = str(before_resolved.get("CHAT_ID_VIVA_SIGNALS")
-                  or before_unrendered.get("CHAT_ID_VIVA_SIGNALS") or "").strip()
+                  or before_unrendered.get("CHAT_ID_VIVA_SIGNALS")
+                  or os.environ.get("SMART_MONEY_EXISTING_VIVA_CHAT_ID")
+                  or "").strip()
     if not token or not chat_id:
         raise SystemExit(
             "existing VIVA Telegram destination is incomplete; "

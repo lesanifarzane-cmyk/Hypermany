@@ -37,6 +37,9 @@ jobs:
       RAILWAY_PROJECT_NAME: ${{ vars.RAILWAY_PROJECT_NAME }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
       SETUP4_MIGRATION_PASSPHRASE: ${{ secrets.SETUP4_MIGRATION_PASSPHRASE }}
+      # The legacy journal destination was deliberately cleared in Railway;
+      # this owner-approved source value is used only by activate-smart-money.
+      SMART_MONEY_EXISTING_VIVA_CHAT_ID: ${{ secrets.SMART_MONEY_EXISTING_VIVA_CHAT_ID }}
       RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
       RAILWAY_ENVIRONMENT_NAME: production
       RAILWAY_SERVICE_NAME: Setup 4
