@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "ba95dd0b84af68ab301e2d149b4aa757286e96de",
-  "nonce": 29,
-  "note": "Owner-approved guarded retry for the merged Spot Recovery and VIVA Smart Money Radar rollout after a fail-closed preflight detected repository-domain drift. The exact Setup 4 project, production environment and service remained identity-bound; no upload occurred on the failed request. RAILWAY_PRODUCTION_DOMAIN is now synchronized to the single attached generated domain setup-4-production-9952377e.up.railway.app. Deploy the integrated chart recovery, persistent Spot failure receipts, isolated verified-wallet radar, synthetic-exposure exclusion, lineage-aware dedupe, horizon geometry rejection and sparse-artifact gate only after exact-SHA CI succeeds."
+  "base_sha": "0652cf4cad5f9a8e7f24aa663cf114ffaa6b38fe",
+  "nonce": 30,
+  "note": "Owner-requested guarded production deployment of the Spot 8h/12h retirement and futures 1d/GRAND setup shutdown. The code defaults SPOT_ENGINE_ENABLED and GEMINI_ADVISOR_ENABLED to 0 when absent, filters legacy daily TechnoClassic preview frames, and preserves the exact reviewed Railway variable manifest. Deploy only after CI succeeds for this exact release SHA and the existing Setup 4/production identity/domain/health preflights pass."
 }
