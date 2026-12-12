@@ -43,6 +43,9 @@ from smart_money.telegram import DedicatedTelegramPublisher, OutboxWorker
 
 logger = logging.getLogger("smart_money.runtime")
 _IRAN = ZoneInfo("Asia/Tehran")
+_RUNTIME_LEASE_TTL_MS = 90_000
+_RUNTIME_LEASE_HANDOFF_SECONDS = 240.0
+_RUNTIME_LEASE_RETRY_SECONDS = 5.0
 
 
 @dataclass
@@ -153,16 +156,42 @@ class SmartMoneyRuntime:
         self.status.queue_depth = self._queue.qsize()
         return self.status.snapshot()
 
+    def _acquire_runtime_lease(
+            self, *, wait_seconds: float = _RUNTIME_LEASE_HANDOFF_SECONDS,
+            retry_seconds: float = _RUNTIME_LEASE_RETRY_SECONDS) -> bool:
+        """Wait through one bounded rolling-deploy lease handoff."""
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        contended = False
+        while not self.stop_event.is_set():
+            if self.store.acquire_lease(
+                    "smart_money_runtime", self._owner_id,
+                    ttl_ms=_RUNTIME_LEASE_TTL_MS):
+                self.status.lease_owner = True
+                if contended:
+                    self._inc("lease_handoff_acquired")
+                return True
+            if not contended:
+                contended = True
+                self._inc("lease_handoff_contended")
+            self.status.phase = "WAITING_FOR_RUNTIME_LEASE"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self.stop_event.wait(min(
+                    max(0.01, float(retry_seconds)), remaining)):
+                break
+        self.status.phase = "STANDBY_OTHER_REPLICA"
+        self.status.last_error = (
+            "smart money singleton lease remained owned after bounded handoff")
+        self.status.running = False
+        return False
+
     def _run_supervisor(self) -> None:
         telegram_publisher = None
         try:
             self.store.init_schema()
-            if not self.store.acquire_lease(
-                    "smart_money_runtime", self._owner_id, ttl_ms=90_000):
-                self.status.phase = "STANDBY_OTHER_REPLICA"
-                self.status.running = False
+            if not self._acquire_runtime_lease():
                 return
-            self.status.lease_owner = True
             # Discovery/bootstrap can exceed the 90-second lease TTL. Renew
             # immediately in an isolated worker before any remote history work
             # so a second replica cannot activate a duplicate publisher.
@@ -1056,7 +1085,8 @@ class SmartMoneyRuntime:
     def _lease_worker(self) -> None:
         while not self.stop_event.wait(30.0):
             if not self.store.acquire_lease(
-                    "smart_money_runtime", self._owner_id, ttl_ms=90_000):
+                    "smart_money_runtime", self._owner_id,
+                    ttl_ms=_RUNTIME_LEASE_TTL_MS):
                 self.status.last_error = "smart money singleton lease lost"
                 self.status.phase = "LEASE_LOST"
                 self.stop_event.set()

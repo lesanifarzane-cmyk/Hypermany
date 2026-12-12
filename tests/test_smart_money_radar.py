@@ -501,6 +501,37 @@ def test_runtime_bootstraps_in_isolation_with_public_fake_client(tmp_path):
     assert runtime.status.phase == "STOPPED"
 
 
+def test_runtime_lease_waits_for_rolling_deploy_handoff_but_stays_bounded():
+    class LeaseStore:
+        def __init__(self, succeed_on):
+            self.succeed_on = succeed_on
+            self.attempts = 0
+
+        def acquire_lease(self, _name, _owner, *, ttl_ms):
+            assert ttl_ms == 90_000
+            self.attempts += 1
+            return self.succeed_on is not None and self.attempts >= self.succeed_on
+
+    acquired_store = LeaseStore(succeed_on=3)
+    acquired = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=True), store=acquired_store, client=object())
+    assert acquired._acquire_runtime_lease(
+        wait_seconds=0.2, retry_seconds=0.001) is True
+    assert acquired_store.attempts == 3
+    assert acquired.status.lease_owner is True
+    assert acquired.status.counters["lease_handoff_contended"] == 1
+    assert acquired.status.counters["lease_handoff_acquired"] == 1
+
+    blocked_store = LeaseStore(succeed_on=None)
+    blocked = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=True), store=blocked_store, client=object())
+    assert blocked._acquire_runtime_lease(wait_seconds=0) is False
+    assert blocked_store.attempts == 1
+    assert blocked.status.lease_owner is False
+    assert blocked.status.running is False
+    assert blocked.status.phase == "STANDBY_OTHER_REPLICA"
+
+
 def test_config_is_disabled_by_default_and_blocks_durable_or_channel_collisions(monkeypatch):
     for name in list(__import__("os").environ):
         if name.startswith("SMART_MONEY_") or name == "DATABASE_URL":
