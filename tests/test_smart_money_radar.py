@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+import threading
+import time
 
 import pytest
 
@@ -13,7 +15,7 @@ from smart_money.classifier import classify_fill
 from smart_money.config import SmartMoneyConfig
 from smart_money.formatting import format_event
 from smart_money.models import (
-    EventOrigin, EventType, FillRecord, PositionState,
+    EventOrigin, EventType, FillRecord, PositionState, WalletMetrics,
 )
 from smart_money.runtime import SmartMoneyRuntime
 from smart_money.selection import TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO
@@ -23,6 +25,22 @@ from smart_money.telegram import OutboxWorker
 
 WALLET = "0x" + "1" * 40
 WALLET_2 = "0x" + "2" * 40
+
+
+def qualified_metrics(wallet: str, *, alt_core: bool) -> WalletMetrics:
+    return WalletMetrics(
+        wallet=wallet, realized_net_30d=Decimal("100"),
+        realized_net_90d=Decimal("200"), profit_factor_30d=2.0,
+        profit_factor_90d=2.0, valid_closed_trades_30d=20,
+        valid_closed_trades_90d=30,
+        altcoin_trade_ratio=0.8 if alt_core else 0.0,
+        unique_altcoins_90d=4 if alt_core else 0,
+        known_crypto_trade_ratio=1.0, data_freshness_ms=1,
+        data_complete=True,
+        low_confidence_reason=(
+            "" if alt_core
+            else "LOW_ALTCOIN_ACTIVITY,LOW_ALTCOIN_DIVERSITY"),
+        score=90.0)
 
 
 def fill(*, fill_id: str, start: str, size: str, side: str,
@@ -117,8 +135,9 @@ def test_publication_gate_requires_30_baselines_tier_a_and_continuous_canary(
         wallet = f"0x{index + 100:040x}"
         tier = TIER_A_ALT_CORE if index == 0 else TIER_B_PROVEN_CRYPTO
         store.upsert_wallet(
-            wallet, rank=index + 1, selection_tier=tier,
-            selection_reason="TEST_VERIFIED")
+            wallet, rank=index + 1,
+            metrics=qualified_metrics(wallet, alt_core=index == 0),
+            selection_tier=tier, selection_reason="TEST_VERIFIED")
         store.mark_baseline(wallet)
     runtime.status.telegram_destination_verified = True
     runtime.status.last_reconcile_ms = 900
@@ -138,6 +157,103 @@ def test_publication_gate_requires_30_baselines_tier_a_and_continuous_canary(
     assert runtime._evaluate_publication_gate(
         now_ms=1_000 + 16 * 60_000) is False
     assert runtime.status.telegram_publication_ready is False
+
+
+def test_publication_gate_uses_live_metrics_and_discards_disarmed_backlog(
+        tmp_path):
+    store = SqlRadarStore(tmp_path / "live-publication-gate.db", use_postgres=False)
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            minimum_publish_registry=1, publication_canary_minutes=15),
+        store=store)
+    metrics = qualified_metrics(WALLET, alt_core=True)
+    store.upsert_wallet(
+        WALLET, rank=1, metrics=metrics, selection_tier=TIER_A_ALT_CORE,
+        selection_reason="TEST_VERIFIED")
+    store.mark_baseline(WALLET)
+    runtime.status.telegram_destination_verified = True
+    runtime.status.last_reconcile_ms = 1
+    assert runtime._evaluate_publication_gate(now_ms=1_000) is False
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 15 * 60_000) is True
+
+    pending_fill = fill(
+        fill_id="pending-open", start="0", size="1", side="B",
+        time_ms=2_000)
+    outcome = classify_fill(pending_fill, None)
+    assert outcome.confirmed and outcome.event and outcome.next_state
+    assert store.commit_fill_event(
+        pending_fill, outcome.event, outcome.next_state,
+        delivery_status="PENDING")
+    assert store.create_report(
+        "pending-report", "2026-01-01", "report", delivery_status="PENDING")
+    assert store.claim_next_delivery(now_ms=3_000) is not None
+    assert store.claim_next_report(now_ms=3_000) is not None
+
+    store.set_wallet_analytics(
+        WALLET, new_analytics_state(), replace(metrics, data_complete=False,
+                                               low_confidence_reason="MISMATCH"))
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 16 * 60_000) is False
+    assert runtime.status.telegram_publication_ready is False
+    assert runtime.status.publication_canary_started_ms == 0
+    assert store.event_delivery_row(outcome.event.event_id)[
+        "delivery_status"] == "SKIPPED_PUBLICATION_GATE"
+    # A transport failure racing with disarm may not revive stale work.
+    store.mark_delivery_retry(
+        outcome.event.event_id, error="late failure", next_attempt_ms=9_999)
+    store.mark_report_retry(
+        "pending-report", error="late failure", next_attempt_ms=9_999)
+    assert store.event_delivery_row(outcome.event.event_id)[
+        "delivery_status"] == "SKIPPED_PUBLICATION_GATE"
+    with store._connection() as db:
+        report = db.execute(
+            "SELECT delivery_status FROM smart_money_reports WHERE report_id=?",
+            ("pending-report",)).fetchone()
+    assert report["delivery_status"] == "SKIPPED_PUBLICATION_GATE"
+
+
+def test_outbox_cannot_claim_before_publication_readiness(tmp_path):
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=True),
+        store=SqlRadarStore(tmp_path / "outbox-readiness.db", use_postgres=False))
+
+    class FakeOutbox:
+        calls = 0
+
+        def deliver_once(self):
+            self.calls += 1
+            runtime.stop_event.set()
+            return False
+
+        def deliver_report_once(self):
+            raise AssertionError("readiness changed after the event attempt")
+
+    outbox = FakeOutbox()
+    worker = threading.Thread(target=runtime._outbox_worker, args=(outbox,))
+    worker.start()
+    time.sleep(0.05)
+    assert outbox.calls == 0
+    runtime._publication_ready.set()
+    worker.join(1.0)
+    assert not worker.is_alive()
+    assert outbox.calls == 1
+
+
+def test_underfilled_registry_keeps_bootstrap_rotation_after_nominal_cohorts(
+        tmp_path):
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, registry_limit=50, minimum_publish_registry=30,
+            discovery_bootstrap_cohorts=2),
+        store=SqlRadarStore(tmp_path / "bootstrap-cadence.db", use_postgres=False))
+    runtime.status.qualified_registry_count = 5
+    assert runtime._bootstrap_discovery_active(20) is True
+    runtime.status.qualified_registry_count = 30
+    assert runtime._bootstrap_discovery_active(20) is False
+    assert runtime._bootstrap_discovery_active(1) is True
 
 
 def test_classifier_fails_closed_on_state_mismatch_and_negative_spot():

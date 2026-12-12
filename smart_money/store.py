@@ -1097,7 +1097,7 @@ class SqlRadarStore:
             db.execute(
                 """UPDATE smart_money_events SET delivery_status=?,
                    delivery_error=?, next_attempt_ms=?, delivery_claimed_at_ms=0
-                   WHERE event_id=?""",
+                   WHERE event_id=? AND delivery_status='SENDING'""",
                 ("FAILED" if terminal else "RETRY", str(error)[:300],
                  int(next_attempt_ms), str(event_id)),
             )
@@ -1172,6 +1172,25 @@ class SqlRadarStore:
                     (event_id,))
                 promoted += int(_rowcount(cursor) > 0)
         return promoted
+
+    def disarm_publication_backlog(self) -> int:
+        """Fail closed without replaying stale pending Telegram work later."""
+        self.init_schema()
+        with self._connection() as db:
+            events = db.execute(
+                """UPDATE smart_money_events
+                   SET delivery_status='SKIPPED_PUBLICATION_GATE',
+                       delivery_error='PUBLICATION_GATE_DISARMED',
+                       next_attempt_ms=0
+                   WHERE delivery_status IN
+                         ('PENDING','RETRY','SENDING','HELD_QUEUE_FULL')""")
+            reports = db.execute(
+                """UPDATE smart_money_reports
+                   SET delivery_status='SKIPPED_PUBLICATION_GATE',
+                       delivery_error='PUBLICATION_GATE_DISARMED',
+                       next_attempt_ms=0
+                   WHERE delivery_status IN ('PENDING','RETRY','SENDING')""")
+        return max(0, _rowcount(events)) + max(0, _rowcount(reports))
 
     def pending_delivery_count(self) -> int:
         self.init_schema()
@@ -1263,7 +1282,7 @@ class SqlRadarStore:
             db.execute(
                 """UPDATE smart_money_reports SET delivery_status=?,
                    delivery_error=?, next_attempt_ms=?, delivery_claimed_at_ms=0
-                   WHERE report_id=?""",
+                   WHERE report_id=? AND delivery_status='SENDING'""",
                 ("FAILED" if terminal else "RETRY", str(error)[:300],
                  int(next_attempt_ms), str(report_id)),
             )

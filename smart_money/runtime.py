@@ -36,6 +36,7 @@ from smart_money.models import (
 )
 from smart_money.selection import (
     TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO, rank_tiered_wallet_metrics,
+    selection_eligible, strict_alt_core_eligible,
 )
 from smart_money.store import SqlRadarStore
 from smart_money.telegram import DedicatedTelegramPublisher, OutboxWorker
@@ -60,6 +61,7 @@ class RuntimeStatus:
     last_registry_poll_ms: int = 0
     last_discovery_ms: int = 0
     registry_count: int = 0
+    qualified_registry_count: int = 0
     tier_a_count: int = 0
     tier_b_count: int = 0
     telegram_destination_verified: bool = False
@@ -80,6 +82,7 @@ class RuntimeStatus:
             "last_registry_poll_ms": self.last_registry_poll_ms,
             "last_discovery_ms": self.last_discovery_ms,
             "registry_count": self.registry_count,
+            "qualified_registry_count": self.qualified_registry_count,
             "tier_a_count": self.tier_a_count,
             "tier_b_count": self.tier_b_count,
             "telegram_destination_verified": self.telegram_destination_verified,
@@ -129,6 +132,7 @@ class SmartMoneyRuntime:
         self._stream_connected_once = False
         self._discovery_not_before_ms = 0
         self._publication_ready = threading.Event()
+        self._publication_disarm_applied = False
 
     def start(self) -> bool:
         if not self.config.enabled:
@@ -269,7 +273,7 @@ class SmartMoneyRuntime:
                     max_attempts=self.config.delivery_max_attempts)
                 self._start_worker(
                     "smart-money-outbox",
-                    lambda: outbox.run(self.stop_event))
+                    lambda: self._outbox_worker(outbox))
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
@@ -304,15 +308,31 @@ class SmartMoneyRuntime:
         thread.start()
         self._workers.append(thread)
 
+    def _quality_decisions(self, rows: list[dict[str, Any]]):
+        metrics = []
+        for row in rows:
+            if (not bool(row.get("baseline_complete"))
+                    or int(row.get("rank_value") or 0) <= 0):
+                continue
+            try:
+                item = WalletMetrics.from_dict(row.get("metrics") or {})
+            except Exception:
+                continue
+            if selection_eligible(item):
+                metrics.append(item)
+        return rank_tiered_wallet_metrics(
+            metrics, registry_limit=self.config.registry_limit,
+            core_limit=self.config.core_wallet_limit)
+
     def _refresh_registry_status(self) -> list[dict[str, Any]]:
         rows = self.store.list_wallets(selected_only=True)
+        decisions = self._quality_decisions(rows)
         self.status.registry_count = len(rows)
+        self.status.qualified_registry_count = len(decisions)
         self.status.tier_a_count = sum(
-            str(row.get("selection_tier") or "") == TIER_A_ALT_CORE
-            for row in rows)
+            decision.tier == TIER_A_ALT_CORE for decision in decisions)
         self.status.tier_b_count = sum(
-            str(row.get("selection_tier") or "") == TIER_B_PROVEN_CRYPTO
-            for row in rows)
+            decision.tier == TIER_B_PROVEN_CRYPTO for decision in decisions)
         return rows
 
     def _registry_wallets(self) -> list[str]:
@@ -320,27 +340,44 @@ class SmartMoneyRuntime:
                 for row in self.store.list_wallets(selected_only=True)
                 if str(row.get("wallet") or "")]
 
+    def _disarm_publication(self) -> None:
+        was_ready = self._publication_ready.is_set()
+        self._publication_ready.clear()
+        self.status.telegram_publication_ready = False
+        self.status.publication_canary_started_ms = 0
+        if was_ready:
+            self._inc("telegram_publication_disarmed")
+        if not self._publication_disarm_applied:
+            skipped = self.store.disarm_publication_backlog()
+            if skipped:
+                self._inc("publication_backlog_skipped")
+            self._publication_disarm_applied = True
+
     def _evaluate_publication_gate(self, *, now_ms: int | None = None) -> bool:
         rows = self._refresh_registry_status()
+        active_rows = [row for row in rows
+                       if int(row.get("rank_value") or 0) > 0]
+        decisions = self._quality_decisions(rows)
+        decision_tiers = {
+            decision.metrics.wallet: decision.tier for decision in decisions}
         healthy = bool(
             self.config.telegram_enabled
             and self.status.telegram_destination_verified
-            and len(rows) >= self.config.minimum_publish_registry
-            and self.status.tier_a_count > 0
+            and len(decisions) >= self.config.minimum_publish_registry
+            and any(decision.tier == TIER_A_ALT_CORE
+                    and strict_alt_core_eligible(decision.metrics)
+                    for decision in decisions)
             and self.status.last_reconcile_ms > 0
-            and all(bool(row.get("baseline_complete"))
-                    and int(row.get("rank_value") or 0) > 0
-                    and str(row.get("selection_tier") or "")
-                    for row in rows)
+            and len(decisions) == len(active_rows)
+            and all(decision_tiers.get(str(row.get("wallet") or ""))
+                    == str(row.get("selection_tier") or "")
+                    for row in active_rows)
         )
         now = int(now_ms or _now_ms())
         if not healthy:
-            if self._publication_ready.is_set():
-                self._publication_ready.clear()
-                self.status.telegram_publication_ready = False
-                self._inc("telegram_publication_disarmed")
-            self.status.publication_canary_started_ms = 0
+            self._disarm_publication()
             return False
+        self._publication_disarm_applied = False
         if self.status.publication_canary_started_ms <= 0:
             self.status.publication_canary_started_ms = now
             self._inc("publication_canary_started")
@@ -357,6 +394,18 @@ class SmartMoneyRuntime:
     def _publication_gate_worker(self) -> None:
         while not self.stop_event.wait(5.0):
             self._evaluate_publication_gate()
+
+    def _outbox_worker(self, outbox: OutboxWorker) -> None:
+        while not self.stop_event.is_set():
+            if not self._publication_ready.wait(0.5):
+                continue
+            worked = outbox.deliver_once()
+            if self.stop_event.is_set():
+                return
+            if self._publication_ready.is_set() and not worked:
+                worked = outbox.deliver_report_once()
+            if not worked:
+                self.stop_event.wait(1.0)
 
     def _bootstrap_registry(self, wallets=None) -> None:
         now = _now_ms()
@@ -636,6 +685,7 @@ class SmartMoneyRuntime:
                     if analytics is not None:
                         self._analytics[fill.wallet] = analytics
                 if status in {"POSITION_START_MISMATCH", "NEGATIVE_SPOT_POSITION"}:
+                    self._disarm_publication()
                     self._needs_reconcile.set()
                 self._inc("fill_fail_closed")
                 return False
@@ -733,6 +783,9 @@ class SmartMoneyRuntime:
                 self.status.last_error = f"reconcile:{wallet}:{exc}"[:500]
                 logger.warning("smart_money_reconcile_failed wallet=%s error=%s",
                                wallet, str(exc)[:200])
+        if not self.stop_event.is_set():
+            self._recompute_rankings(_now_ms())
+            self._rotate_ranked_live_wallets()
 
     def _reconcile_wallet(self, wallet: str, *, initial: bool = False) -> None:
         with self._process_lock:
@@ -833,6 +886,9 @@ class SmartMoneyRuntime:
                     logger.warning(
                         "smart_money_rest_registry_poll_failed wallet=%s error=%s",
                         wallet, str(exc)[:200])
+            if not self.stop_event.is_set():
+                self._recompute_rankings(_now_ms())
+                self._rotate_ranked_live_wallets()
             self.status.last_registry_poll_ms = _now_ms()
             self._inc("rest_registry_poll_completed")
 
@@ -847,6 +903,13 @@ class SmartMoneyRuntime:
             if self.config.telegram_enabled:
                 self.store.promote_held_deliveries(capacity=self.config.queue_size)
 
+    def _bootstrap_discovery_active(self, completed: int) -> bool:
+        return bool(
+            self.status.qualified_registry_count < self.config.registry_limit
+            and (int(completed) < self.config.discovery_bootstrap_cohorts
+                 or self.status.qualified_registry_count
+                 < self.config.minimum_publish_registry))
+
     def _run_discovery_once(self, *, activate: bool = True) -> bool:
         with self._maintenance_lock:
             return self._run_discovery_locked(activate=activate)
@@ -854,9 +917,7 @@ class SmartMoneyRuntime:
     def _run_discovery_locked(self, *, activate: bool = True) -> bool:
         started = _now_ms()
         cohort_index = self.store.completed_discovery_count()
-        bootstrap_exploration = bool(
-            self.status.registry_count < self.config.registry_limit
-            and cohort_index < self.config.discovery_bootstrap_cohorts)
+        bootstrap_exploration = self._bootstrap_discovery_active(cohort_index)
         try:
             run = run_discovery(
                 client=self.discovery_client,
@@ -939,9 +1000,7 @@ class SmartMoneyRuntime:
                                (self._discovery_not_before_ms - now) / 1000.0)))
                 continue
             completed = self.store.completed_discovery_count()
-            bootstrap = bool(
-                self.status.registry_count < self.config.registry_limit
-                and completed < self.config.discovery_bootstrap_cohorts)
+            bootstrap = self._bootstrap_discovery_active(completed)
             interval_ms = bootstrap_interval_ms if bootstrap else normal_interval_ms
             last = max(self.status.last_discovery_ms,
                        self.store.last_discovery_completed_ms())

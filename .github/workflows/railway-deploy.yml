@@ -561,6 +561,8 @@ jobs:
                           "running": radar.get("running"),
                           "phase": radar_phase,
                           "registry_count": radar.get("registry_count"),
+                          "qualified_registry_count": radar.get(
+                              "qualified_registry_count"),
                           "tier_a_count": radar.get("tier_a_count"),
                           "tier_b_count": radar.get("tier_b_count"),
                           "telegram_destination_verified": radar.get(
