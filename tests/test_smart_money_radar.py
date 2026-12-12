@@ -565,6 +565,59 @@ def test_retired_legacy_chat_can_be_replaced_by_verified_radar_destination(
         "SMART_MONEY_STARTUP_STATUS"]["phase"] == "STARTING"
 
 
+def test_hyperliquid_stream_sends_official_application_heartbeat(monkeypatch):
+    import json
+    import sys
+    import threading
+    import time
+    import types
+
+    from smart_money.hyperliquid import HyperliquidPublicClient
+
+    stop = threading.Event()
+    sent = []
+    reconnects = []
+
+    class App:
+        def __init__(self, _url, *, on_open, on_message, on_error, on_close):
+            self.on_open = on_open
+            self.on_message = on_message
+            self.on_error = on_error
+            self.on_close = on_close
+            self.closed = False
+
+        def send(self, payload):
+            sent.append(json.loads(payload))
+
+        def close(self):
+            self.closed = True
+
+        def run_forever(self, *args, **kwargs):
+            assert args == () and kwargs == {}
+            self.on_open(self)
+            deadline = time.monotonic() + 1
+            while (not any(item.get("method") == "ping" for item in sent)
+                   and time.monotonic() < deadline):
+                time.sleep(0.005)
+            stop.set()
+            self.on_close(self, 1000, "test-complete")
+
+    monkeypatch.setitem(
+        sys.modules, "websocket", types.SimpleNamespace(WebSocketApp=App))
+    client = HyperliquidPublicClient()
+    client.run_user_fill_stream(
+        (WALLET, WALLET_2), on_payload=lambda _payload: None,
+        on_reconnect=lambda: reconnects.append(True), stop_event=stop,
+        heartbeat_seconds=0.01)
+    subscriptions = [item for item in sent
+                     if item.get("method") == "subscribe"]
+    assert len(subscriptions) == 2
+    assert {item["subscription"]["user"] for item in subscriptions} == {
+        WALLET, WALLET_2}
+    assert any(item == {"method": "ping"} for item in sent)
+    assert reconnects == [True]
+
+
 def test_schema_uses_bigint_for_epoch_milliseconds_and_telegram_ids():
     from pathlib import Path
 

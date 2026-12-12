@@ -451,7 +451,8 @@ class HyperliquidPublicClient:
                              on_reconnect: Callable[[], None] | None,
                              stop_event: threading.Event,
                              reconnect_base_seconds: float = 1.0,
-                             reconnect_max_seconds: float = 60.0) -> None:
+                             reconnect_max_seconds: float = 60.0,
+                             heartbeat_seconds: float = 25.0) -> None:
         """Reuse one connection for up to ten user subscriptions."""
         addresses = tuple(dict.fromkeys(normalize_wallet(item) for item in wallets))
         if not addresses:
@@ -463,10 +464,26 @@ class HyperliquidPublicClient:
         except ImportError as exc:
             raise HyperliquidError("websocket-client is unavailable") from exc
 
+        heartbeat_interval = max(0.01, float(heartbeat_seconds))
         attempt = 0
         while not stop_event.is_set():
             opened_at = [0.0]
             connection_done = threading.Event()
+            heartbeat_started = threading.Event()
+
+            def _heartbeat(ws):
+                # Hyperliquid requires an application message within each
+                # 60-second window; protocol-level ping frames do not satisfy
+                # that contract. A pong arrives on channel="pong" and is safely
+                # ignored by the userFills-only message handler below.
+                while not connection_done.wait(heartbeat_interval):
+                    if stop_event.is_set():
+                        return
+                    try:
+                        ws.send('{"method":"ping"}')
+                    except Exception:
+                        logger.warning("smart_money_ws_heartbeat_failed")
+                        return
 
             def _on_open(ws):
                 opened_at[0] = time.monotonic()
@@ -477,6 +494,11 @@ class HyperliquidPublicClient:
                         "method": "subscribe",
                         "subscription": {"type": "userFills", "user": address},
                     }, separators=(",", ":")))
+                if not heartbeat_started.is_set():
+                    heartbeat_started.set()
+                    threading.Thread(
+                        target=_heartbeat, args=(ws,), daemon=True,
+                        name="smart-money-ws-heartbeat").start()
                 if on_reconnect is not None:
                     try:
                         on_reconnect()
@@ -525,7 +547,7 @@ class HyperliquidPublicClient:
                 target=_watch_stop, daemon=True, name="smart-money-ws-stop")
             watcher.start()
             try:
-                app.run_forever(ping_interval=25, ping_timeout=10)
+                app.run_forever()
             except Exception:
                 logger.exception("smart_money_ws_loop_failed")
             finally:
