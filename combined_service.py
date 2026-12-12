@@ -122,9 +122,19 @@ def _start_smart_money_isolated():
                     {"source": "SPOTBREAK", "metadata": {"engine": "SPOT"}},
                     {"source": "LEGACY_UNKNOWN"},
                 ))
+        legacy_destination = os.getenv("CHAT_ID_VIVA_SIGNALS", "").strip()
+        # The legacy publisher's destination is deliberately cleared when its
+        # journal is retired.  In that state the independently configured Radar
+        # destination is the activation candidate; DedicatedTelegramPublisher
+        # still proves exact title, channel identity and post permission before
+        # discovery or publication workers can start.
+        activation_destination = legacy_destination
+        if (not activation_destination and journal_explicitly_disabled
+                and config.allow_viva_mon_signals_destination):
+            activation_destination = config.telegram_chat_id
         errors = config.activation_errors(
             existing_channel_ids=protected_channels,
-            viva_mon_signals_chat_id=os.getenv("CHAT_ID_VIVA_SIGNALS", ""),
+            viva_mon_signals_chat_id=activation_destination,
             legacy_journal_explicitly_disabled=journal_explicitly_disabled,
             viva_bot_token=os.getenv("TELEGRAM_TOKEN", ""),
         )

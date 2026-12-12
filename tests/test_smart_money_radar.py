@@ -527,6 +527,44 @@ def test_malformed_optional_feature_configuration_cannot_crash_combined_service(
         "STARTUP_FAILED"
 
 
+def test_retired_legacy_chat_can_be_replaced_by_verified_radar_destination(
+        monkeypatch):
+    import combined_service
+    import smart_money.runtime as runtime_module
+
+    for name in (
+            "CHAT_ID", "CHAT_ID_SIGNALS", "CHAT_ID_APPROACHING",
+            "CHAT_ID_RESULTS", "CHAT_ID_VIVA_SIGNALS", "CHAT_ID_TF_15M_1H",
+            "CHAT_ID_SWING_SHORT", "CHAT_ID_TF_2H_4H", "CHAT_ID_SWING_MID",
+            "CHAT_ID_TF_1D", "CHAT_ID_SWING_LONG", "CHAT_ID_SPOT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://durable.example/viva")
+    monkeypatch.setenv("TELEGRAM_TOKEN", "same-token")
+    monkeypatch.setenv("VIVA_SEND_JOURNAL", "0")
+    monkeypatch.setenv("SMART_MONEY_ENABLED", "1")
+    monkeypatch.setenv("SMART_MONEY_TELEGRAM_ENABLED", "1")
+    monkeypatch.setenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "same-token")
+    monkeypatch.setenv("SMART_MONEY_TELEGRAM_CHAT_ID", "-100-retired")
+    monkeypatch.setenv(
+        "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION", "1")
+
+    class Runtime:
+        def __init__(self, config):
+            self.config = config
+            self.started = False
+
+        def start(self):
+            self.started = True
+            return True
+
+    monkeypatch.setattr(runtime_module, "SmartMoneyRuntime", Runtime)
+    runtime = combined_service._start_smart_money_isolated()
+    assert runtime is not None and runtime.started is True
+    assert runtime.config.telegram_chat_id == "-100-retired"
+    assert combined_service.app.config[
+        "SMART_MONEY_STARTUP_STATUS"]["phase"] == "STARTING"
+
+
 def test_schema_uses_bigint_for_epoch_milliseconds_and_telegram_ids():
     from pathlib import Path
 
