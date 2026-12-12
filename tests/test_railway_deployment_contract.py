@@ -103,6 +103,14 @@ def test_only_current_setup4_explicit_local_source_deploy_workflow_is_active():
     assert "Zaramonad1" not in workflow
 
 
+def test_public_radar_health_exposes_only_bounded_quality_count():
+    runtime = (ROOT / "runtime_http.py").read_text()
+    workflow = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
+    assert '"qualified_registry_count": int(' in runtime
+    assert 'state.get("qualified_registry_count")' in runtime
+    assert '"qualified_registry_count": radar.get(' in workflow
+
+
 def test_generic_ops_path_cannot_bypass_release_only_deployment():
     workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
     script = (OPS / "ops.sh").read_text()

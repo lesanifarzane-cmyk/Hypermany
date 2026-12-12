@@ -128,6 +128,8 @@ def _fresh_diagnostics() -> dict:
                 "lease_owner": bool(state.get("lease_owner")),
                 "phase": state.get("phase"),
                 "registry_count": int(state.get("registry_count") or 0),
+                "qualified_registry_count": int(
+                    state.get("qualified_registry_count") or 0),
                 "tier_a_count": int(state.get("tier_a_count") or 0),
                 "tier_b_count": int(state.get("tier_b_count") or 0),
                 "live_wallet_count": len(state.get("live_wallets") or []),
