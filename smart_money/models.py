@@ -312,6 +312,8 @@ class WalletMetrics:
     valid_closed_trades_90d: int = 0
     altcoin_trade_ratio: float = 0.0
     unique_altcoins_90d: int = 0
+    known_crypto_trade_ratio: float = 0.0
+    unsafe_exposure_fill_count_90d: int = 0
     largest_trade_profit_share: float = 0.0
     data_freshness_ms: int = 0
     data_complete: bool = False
@@ -348,6 +350,10 @@ class WalletMetrics:
             valid_closed_trades_90d=int(data.get("valid_closed_trades_90d") or 0),
             altcoin_trade_ratio=float(data.get("altcoin_trade_ratio") or 0.0),
             unique_altcoins_90d=int(data.get("unique_altcoins_90d") or 0),
+            known_crypto_trade_ratio=float(
+                data.get("known_crypto_trade_ratio") or 0.0),
+            unsafe_exposure_fill_count_90d=int(
+                data.get("unsafe_exposure_fill_count_90d") or 0),
             largest_trade_profit_share=float(
                 data.get("largest_trade_profit_share") or 0.0),
             data_freshness_ms=int(data.get("data_freshness_ms") or 0),

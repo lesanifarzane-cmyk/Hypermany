@@ -21,12 +21,11 @@ from zoneinfo import ZoneInfo
 from smart_money.analytics import (
     ANALYTICS_STATE_VERSION, apply_fill_to_analytics, apply_funding_to_analytics,
     clear_analytics_reason, mark_analytics_incomplete,
-    metrics_from_state, new_analytics_state,
-    rank_wallet_metrics, trim_analytics_state,
+    metrics_from_state, new_analytics_state, trim_analytics_state,
 )
 from smart_money.classifier import classify_fill
 from smart_money.config import SmartMoneyConfig
-from smart_money.discovery import run_discovery
+from smart_money.discovery import run_discovery, select_verified
 from smart_money.formatting import format_daily_report
 from smart_money.hyperliquid import (
     HyperliquidError, HyperliquidPublicClient, order_fill_rows, parse_fill,
@@ -34,6 +33,9 @@ from smart_money.hyperliquid import (
 from smart_money.ids import daily_report_identity, position_identity
 from smart_money.models import (
     EventOrigin, MarketKind, PositionState, WalletMetrics,
+)
+from smart_money.selection import (
+    TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO, rank_tiered_wallet_metrics,
 )
 from smart_money.store import SqlRadarStore
 from smart_money.telegram import DedicatedTelegramPublisher, OutboxWorker
@@ -55,7 +57,11 @@ class RuntimeStatus:
     last_registry_poll_ms: int = 0
     last_discovery_ms: int = 0
     registry_count: int = 0
+    tier_a_count: int = 0
+    tier_b_count: int = 0
     telegram_destination_verified: bool = False
+    telegram_publication_ready: bool = False
+    publication_canary_started_ms: int = 0
     queue_depth: int = 0
     dropped_to_recovery: int = 0
     started_at_ms: int = 0
@@ -71,7 +77,11 @@ class RuntimeStatus:
             "last_registry_poll_ms": self.last_registry_poll_ms,
             "last_discovery_ms": self.last_discovery_ms,
             "registry_count": self.registry_count,
+            "tier_a_count": self.tier_a_count,
+            "tier_b_count": self.tier_b_count,
             "telegram_destination_verified": self.telegram_destination_verified,
+            "telegram_publication_ready": self.telegram_publication_ready,
+            "publication_canary_started_ms": self.publication_canary_started_ms,
             "queue_depth": self.queue_depth,
             "dropped_to_recovery": self.dropped_to_recovery,
             "started_at_ms": self.started_at_ms,
@@ -115,6 +125,7 @@ class SmartMoneyRuntime:
         self._stream_rotate = threading.Event()
         self._stream_connected_once = False
         self._discovery_not_before_ms = 0
+        self._publication_ready = threading.Event()
 
     def start(self) -> bool:
         if not self.config.enabled:
@@ -175,8 +186,7 @@ class SmartMoneyRuntime:
                     self._inc("discovery_failed")
                     self._discovery_not_before_ms = _now_ms() + 900_000
                     logger.exception("smart_money_initial_discovery_failed")
-            registry_rows = self.store.list_wallets(selected_only=True)
-            self.status.registry_count = len(registry_rows)
+            registry_rows = self._refresh_registry_status()
             # A discovery run has already persisted complete official analytics.
             # Only explicit/legacy rows without such state need the expensive
             # one-time history bootstrap.
@@ -206,6 +216,7 @@ class SmartMoneyRuntime:
                     logger.warning(
                         "smart_money_wallet_baseline_failed wallet=%s error=%s",
                         wallet, str(exc)[:200])
+            registry_rows = self._refresh_registry_status()
             live_wallets = self._select_live_wallets()
             self.status.live_wallets = tuple(live_wallets)
             self.store.set_live_wallets(live_wallets)
@@ -221,6 +232,9 @@ class SmartMoneyRuntime:
             if self.config.telegram_enabled:
                 if telegram_publisher is None:
                     raise RuntimeError("Telegram destination proof was not completed")
+                self._start_worker(
+                    "smart-money-publication-gate",
+                    self._publication_gate_worker)
                 outbox = OutboxWorker(
                     self.store, telegram_publisher,
                     max_attempts=self.config.delivery_max_attempts)
@@ -261,10 +275,59 @@ class SmartMoneyRuntime:
         thread.start()
         self._workers.append(thread)
 
+    def _refresh_registry_status(self) -> list[dict[str, Any]]:
+        rows = self.store.list_wallets(selected_only=True)
+        self.status.registry_count = len(rows)
+        self.status.tier_a_count = sum(
+            str(row.get("selection_tier") or "") == TIER_A_ALT_CORE
+            for row in rows)
+        self.status.tier_b_count = sum(
+            str(row.get("selection_tier") or "") == TIER_B_PROVEN_CRYPTO
+            for row in rows)
+        return rows
+
     def _registry_wallets(self) -> list[str]:
         return [str(row.get("wallet") or "")
                 for row in self.store.list_wallets(selected_only=True)
                 if str(row.get("wallet") or "")]
+
+    def _evaluate_publication_gate(self, *, now_ms: int | None = None) -> bool:
+        rows = self._refresh_registry_status()
+        healthy = bool(
+            self.config.telegram_enabled
+            and self.status.telegram_destination_verified
+            and len(rows) >= self.config.minimum_publish_registry
+            and self.status.tier_a_count > 0
+            and self.status.last_reconcile_ms > 0
+            and all(bool(row.get("baseline_complete"))
+                    and int(row.get("rank_value") or 0) > 0
+                    and str(row.get("selection_tier") or "")
+                    for row in rows)
+        )
+        now = int(now_ms or _now_ms())
+        if not healthy:
+            if self._publication_ready.is_set():
+                self._publication_ready.clear()
+                self.status.telegram_publication_ready = False
+                self._inc("telegram_publication_disarmed")
+            self.status.publication_canary_started_ms = 0
+            return False
+        if self.status.publication_canary_started_ms <= 0:
+            self.status.publication_canary_started_ms = now
+            self._inc("publication_canary_started")
+            return False
+        canary_ms = self.config.publication_canary_minutes * 60_000
+        if now - self.status.publication_canary_started_ms < canary_ms:
+            return False
+        if not self._publication_ready.is_set():
+            self._publication_ready.set()
+            self.status.telegram_publication_ready = True
+            self._inc("telegram_publication_armed")
+        return True
+
+    def _publication_gate_worker(self) -> None:
+        while not self.stop_event.wait(5.0):
+            self._evaluate_publication_gate()
 
     def _bootstrap_registry(self, wallets=None) -> None:
         now = _now_ms()
@@ -572,6 +635,8 @@ class SmartMoneyRuntime:
     def _delivery_status(self, origin: EventOrigin) -> str:
         if not self.config.telegram_enabled:
             return "SKIPPED_TELEGRAM_DISABLED"
+        if not self._publication_ready.is_set():
+            return "SKIPPED_PUBLICATION_GATE"
         if origin is EventOrigin.RECOVERY and not self.config.publish_recovered:
             return "SKIPPED_RECOVERED"
         if self.store.pending_delivery_count() >= self.config.queue_size:
@@ -759,15 +824,22 @@ class SmartMoneyRuntime:
 
     def _run_discovery_locked(self, *, activate: bool = True) -> bool:
         started = _now_ms()
+        cohort_index = self.store.completed_discovery_count()
+        bootstrap_exploration = bool(
+            self.status.registry_count < self.config.registry_limit
+            and cohort_index < self.config.discovery_bootstrap_cohorts)
         try:
             run = run_discovery(
                 client=self.discovery_client,
                 candidate_limit=self.config.discovery_candidate_limit,
                 registry_limit=self.config.registry_limit,
+                core_limit=self.config.core_wallet_limit,
                 max_pages=self.config.rest_max_pages,
                 minimum_closed_trades=self.config.minimum_closed_trades,
                 minimum_altcoin_ratio=self.config.minimum_altcoin_ratio,
                 minimum_unique_altcoins=self.config.minimum_unique_altcoins,
+                cohort_index=cohort_index,
+                prefer_unverified=bootstrap_exploration,
                 prior_loader=self.store.discovery_priors,
             )
         except Exception as exc:
@@ -779,13 +851,25 @@ class SmartMoneyRuntime:
             except Exception:
                 logger.exception("smart_money_discovery_failure_audit_failed")
             raise
+        # One bounded cohort must not erase winners from other recent cohorts.
+        # Re-rank the latest complete evidence globally; current verification
+        # wins on duplicate wallet identity.
+        combined = {
+            item.wallet: item for item in self.store.recent_verified_candidates(
+                now_ms=started, max_age_days=7)
+            if int(dict(item.analytics_state).get("version") or 0)
+            == ANALYTICS_STATE_VERSION
+        }
+        combined.update({item.wallet: item for item in run.verified})
+        run.selected = select_verified(
+            combined.values(), limit=self.config.registry_limit,
+            core_limit=self.config.core_wallet_limit)
         with self._process_lock:
             replaced = self.store.commit_discovery_run(
                 run, pinned_wallets=self.config.wallets)
         self.status.last_discovery_ms = int(run.completed_at_ms)
         self._discovery_not_before_ms = 0
-        self.status.registry_count = len(
-            self.store.list_wallets(selected_only=True))
+        self._refresh_registry_status()
         if replaced:
             for row in self.store.list_wallets(selected_only=True):
                 wallet = str(row.get("wallet") or "")
@@ -805,6 +889,7 @@ class SmartMoneyRuntime:
                             f"discovery-baseline:{wallet}:{exc}")[:500]
                         self._inc("baseline_wallet_failed")
                 self._rotate_ranked_live_wallets()
+            self._refresh_registry_status()
             self._inc("discovery_registry_replaced")
         else:
             # Persist the audit result, but never erase a healthy registry when
@@ -814,7 +899,9 @@ class SmartMoneyRuntime:
         return replaced
 
     def _discovery_worker(self) -> None:
-        interval_ms = self.config.discovery_interval_hours * 3_600_000
+        normal_interval_ms = self.config.discovery_interval_hours * 3_600_000
+        bootstrap_interval_ms = (
+            self.config.discovery_bootstrap_interval_minutes * 60_000)
         while not self.stop_event.is_set():
             now = _now_ms()
             if now < self._discovery_not_before_ms:
@@ -822,6 +909,11 @@ class SmartMoneyRuntime:
                     300.0, max(1.0,
                                (self._discovery_not_before_ms - now) / 1000.0)))
                 continue
+            completed = self.store.completed_discovery_count()
+            bootstrap = bool(
+                self.status.registry_count < self.config.registry_limit
+                and completed < self.config.discovery_bootstrap_cohorts)
+            interval_ms = bootstrap_interval_ms if bootstrap else normal_interval_ms
             last = max(self.status.last_discovery_ms,
                        self.store.last_discovery_completed_ms())
             if last <= 0 or now - last >= interval_ms:
@@ -831,7 +923,8 @@ class SmartMoneyRuntime:
                     self.status.last_error = f"discovery:{exc}"[:500]
                     self._inc("discovery_failed")
                     retry_seconds = min(900, max(
-                        60, self.config.discovery_interval_hours * 300))
+                        60, self.config.discovery_bootstrap_interval_minutes * 60
+                        if bootstrap else self.config.discovery_interval_hours * 300))
                     self._discovery_not_before_ms = (
                         _now_ms() + retry_seconds * 1000)
                     logger.exception("smart_money_discovery_failed")
@@ -895,10 +988,13 @@ class SmartMoneyRuntime:
                 self.store.list_positions(wallet, open_only=True), now_ms)
             self.store.set_wallet_analytics(wallet, state, metrics)
             all_metrics.append(metrics)
-        ranked = rank_wallet_metrics(all_metrics, self.config.registry_limit)
-        self.store.replace_ranks(ranked)
+        decisions = rank_tiered_wallet_metrics(
+            all_metrics, registry_limit=self.config.registry_limit,
+            core_limit=self.config.core_wallet_limit)
+        self.store.replace_tiered_ranks(decisions)
+        self._refresh_registry_status()
         self._inc("ranking_completed")
-        return ranked
+        return [decision.metrics for decision in decisions]
 
     def _metrics(self, wallet: str, state: Mapping[str, Any],
                  positions, now_ms: int) -> WalletMetrics:
@@ -937,13 +1033,20 @@ class SmartMoneyRuntime:
                 events=events, freshness_ms=freshness,
                 lifecycle={
                     "registry": len(wallets),
+                    "tier_a": sum(str(row.get("selection_tier") or "")
+                                  == TIER_A_ALT_CORE for row in wallets),
+                    "tier_b": sum(str(row.get("selection_tier") or "")
+                                  == TIER_B_PROVEN_CRYPTO for row in wallets),
                     "live": len(self.status.live_wallets),
                     "low_confidence": sum(
                         bool((row.get("metrics") or {}).get("low_confidence_reason"))
                         for row in wallets),
                 })
-            status = ("PENDING" if self.config.telegram_enabled
-                      else "SKIPPED_TELEGRAM_DISABLED")
+            status = (
+                "PENDING" if self.config.telegram_enabled
+                and self._publication_ready.is_set()
+                else "SKIPPED_PUBLICATION_GATE" if self.config.telegram_enabled
+                else "SKIPPED_TELEGRAM_DISABLED")
             created = self.store.create_report(
                 daily_report_identity(day), day, text, delivery_status=status)
             last_day = day

@@ -88,7 +88,7 @@ def estimate_horizon(market: str, metrics: WalletMetrics | Mapping[str, Any] | N
 
 def format_event(event: PositionEvent, position: PositionState,
                  *, metrics: WalletMetrics | Mapping[str, Any] | None = None,
-                 wallet_rank: int = 0,
+                 wallet_rank: int = 0, selection_tier: str = "",
                  awakened_after_days: int = 0) -> str:
     display_type = (EventType.LIQUIDATION
                     if event.event_type is EventType.LIQUIDATION
@@ -106,6 +106,10 @@ def format_event(event: PositionEvent, position: PositionState,
         if event.origin.value == "POLL" else
         "رویداد زندهٔ عمومی")
     rank = f"رتبهٔ رادار {wallet_rank}" if wallet_rank > 0 else "رتبه هنوز کم‌اطمینان"
+    tier = ({
+        "A_ALT_CORE": "Tier A • هستهٔ آلت‌کوینی سخت‌گیرانه",
+        "B_PROVEN_CRYPTO": "Tier B • معامله‌گر کریپتوی اثبات‌شده",
+    }.get(str(selection_tier), "Tier نامشخص"))
     price = event.fill_price or position.mark_price or position.entry_price
     pnl = event.realized_pnl
     title = (f"{icon} <b>رادار پول هوشمند | {event_label}</b>   "
@@ -115,6 +119,7 @@ def format_event(event: PositionEvent, position: PositionState,
         "",
         f"🏦 نماد <b>{_e(event.asset)}</b> • {_e(position.market)} • {_direction(after)}",
         f"👤 کیف پول <code>{_e(wallet_short)}</code> • {_e(rank)}",
+        f"🧩 لایهٔ انتخاب <b>{_e(tier)}</b>",
         f"🏷 افق تخمینی <b>{_e(horizon)}</b> • اطمینان {_e(confidence)}",
         "",
         VIVA_SEP,
@@ -187,6 +192,8 @@ def format_daily_report(*, day: str, rankings: list[WalletMetrics],
             VIVA_SEP,
             "🔄 <b>چرخهٔ کیف پول‌ها</b>",
             f"• زیر نظر: <b>{int(lifecycle.get('registry', 0))}</b>",
+            f"• Tier A: <b>{int(lifecycle.get('tier_a', 0))}</b>",
+            f"• Tier B: <b>{int(lifecycle.get('tier_b', 0))}</b>",
             f"• زنده: <b>{int(lifecycle.get('live', 0))}</b>",
             f"• کم‌اطمینان: <b>{int(lifecycle.get('low_confidence', 0))}</b>",
         ])

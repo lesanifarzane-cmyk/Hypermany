@@ -11,7 +11,7 @@ from smart_money.models import FillRecord, PositionState, WalletMetrics, ZERO, d
 
 
 MAJOR_ASSETS = frozenset({"BTC", "ETH", "UBTC", "UETH"})
-ANALYTICS_STATE_VERSION = 3
+ANALYTICS_STATE_VERSION = 4
 
 # A bounded API window may begin while a position is already open.  That makes
 # cycle duration unknown, but does not make Hyperliquid's official closedPnl,
@@ -33,17 +33,21 @@ def _day(time_ms: int) -> str:
     return datetime.fromtimestamp(time_ms / 1000.0, timezone.utc).date().isoformat()
 
 
-def altcoin_asset_key(asset: str) -> str:
-    """Return a crypto-only base-asset key, or empty when unprovable."""
+def known_crypto_asset_key(asset: str) -> str:
+    """Return a provable native/resolved crypto base, else fail closed."""
     raw = str(asset or "").strip().upper()
     # Colon-prefixed HIP-3/builder markets include equities, indices,
-    # commodities and other synthetic exposures. The public fill payload has no
-    # authoritative asset-class flag, so they cannot prove altcoin activity.
-    # Opaque spot @indices must likewise be resolved before classification.
+    # commodities and other synthetic exposures. Opaque spot @indices must be
+    # resolved by spotMeta before analytics can treat them as crypto.
     if not raw or ":" in raw or raw.startswith("@"):
         return ""
-    clean = raw.split("/", 1)[0]
-    return "" if clean in MAJOR_ASSETS else clean
+    return raw.split("/", 1)[0]
+
+
+def altcoin_asset_key(asset: str) -> str:
+    """Return a crypto-only non-major base-asset key, or empty if unprovable."""
+    clean = known_crypto_asset_key(asset)
+    return "" if not clean or clean in MAJOR_ASSETS else clean
 
 
 def new_analytics_state() -> dict[str, Any]:
@@ -64,11 +68,15 @@ def _bucket(state: dict, day: str) -> dict:
         "realized_net": "0", "gross_profit": "0", "gross_loss": "0",
         "funding": "0", "closed_trades": 0, "wins": 0,
         "duration_hours_sum": 0.0, "largest_profit_abs": "0",
-        "fill_count": 0, "alt_fill_count": 0, "alt_assets": [],
+        "fill_count": 0, "known_crypto_fill_count": 0,
+        "unsafe_exposure_fill_count": 0,
+        "alt_fill_count": 0, "alt_assets": [],
         "exit_samples": 0, "exit_wins": 0,
         "exit_duration_hours_sum": 0.0,
     })
     # Additive upgrade for durable v1 aggregate rows.
+    row.setdefault("known_crypto_fill_count", 0)
+    row.setdefault("unsafe_exposure_fill_count", 0)
     row.setdefault("exit_samples", 0)
     row.setdefault("exit_wins", 0)
     row.setdefault("exit_duration_hours_sum", 0.0)
@@ -181,6 +189,13 @@ def apply_fill_to_analytics(state: Mapping[str, Any] | None,
         _money_add(day_row, "gross_profit", fill_cashflow)
     elif fill_cashflow < 0:
         _money_add(day_row, "gross_loss", abs(fill_cashflow))
+    crypto_key = known_crypto_asset_key(fill.asset)
+    if crypto_key:
+        day_row["known_crypto_fill_count"] = int(
+            day_row.get("known_crypto_fill_count") or 0) + 1
+    else:
+        day_row["unsafe_exposure_fill_count"] = int(
+            day_row.get("unsafe_exposure_fill_count") or 0) + 1
     altcoin_key = altcoin_asset_key(fill.asset)
     if altcoin_key:
         day_row["alt_fill_count"] = int(day_row.get("alt_fill_count") or 0) + 1
@@ -377,6 +392,8 @@ def metrics_from_state(wallet: str, state: Mapping[str, Any], *, now_ms: int,
         else row.get("duration_hours_sum") or 0.0)
         for _day_key, row in rows90)
     fills90 = count(rows90, "fill_count")
+    known_crypto_fills90 = count(rows90, "known_crypto_fill_count")
+    unsafe_exposure_fills90 = count(rows90, "unsafe_exposure_fill_count")
     alt_fills90 = count(rows90, "alt_fill_count")
     alt_assets = set()
     for _day_key, row in rows90:
@@ -392,6 +409,7 @@ def metrics_from_state(wallet: str, state: Mapping[str, Any], *, now_ms: int,
     complete = bool(not blocking and not bool(
         state.get("permanent_incomplete", False)))
     alt_ratio = (alt_fills90 / fills90) if fills90 else 0.0
+    known_crypto_ratio = (known_crypto_fills90 / fills90) if fills90 else 0.0
     largest_share = (float(largest / gross_profit90)
                      if gross_profit90 > 0 else 0.0)
 
@@ -404,6 +422,8 @@ def metrics_from_state(wallet: str, state: Mapping[str, Any], *, now_ms: int,
         low_reasons.append("LOW_ALTCOIN_ACTIVITY")
     if len(alt_assets) < minimum_unique_altcoins:
         low_reasons.append("LOW_ALTCOIN_DIVERSITY")
+    if unsafe_exposure_fills90 > 0:
+        low_reasons.append("UNSAFE_OR_OPAQUE_EXPOSURE")
     last_fill_ms = int(state.get("last_fill_time_ms") or 0)
     freshness_age_days = ((now_ms - last_fill_ms) / 86_400_000.0
                           if last_fill_ms > 0 else float("inf"))
@@ -455,6 +475,8 @@ def metrics_from_state(wallet: str, state: Mapping[str, Any], *, now_ms: int,
         valid_closed_trades_30d=closed30,
         valid_closed_trades_90d=closed90,
         altcoin_trade_ratio=alt_ratio, unique_altcoins_90d=len(alt_assets),
+        known_crypto_trade_ratio=known_crypto_ratio,
+        unsafe_exposure_fill_count_90d=unsafe_exposure_fills90,
         largest_trade_profit_share=largest_share,
         data_freshness_ms=int(state.get("last_fill_time_ms") or 0),
         data_complete=complete, low_confidence_reason=",".join(low_reasons),

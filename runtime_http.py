@@ -128,9 +128,15 @@ def _fresh_diagnostics() -> dict:
                 "lease_owner": bool(state.get("lease_owner")),
                 "phase": state.get("phase"),
                 "registry_count": int(state.get("registry_count") or 0),
+                "tier_a_count": int(state.get("tier_a_count") or 0),
+                "tier_b_count": int(state.get("tier_b_count") or 0),
                 "live_wallet_count": len(state.get("live_wallets") or []),
                 "telegram_destination_verified": bool(
                     state.get("telegram_destination_verified")),
+                "telegram_publication_ready": bool(
+                    state.get("telegram_publication_ready")),
+                "publication_canary_started_ms": int(
+                    state.get("publication_canary_started_ms") or 0),
                 "queue_depth": int(state.get("queue_depth") or 0),
                 "dropped_to_recovery": int(state.get("dropped_to_recovery") or 0),
                 "last_reconcile_ms": int(state.get("last_reconcile_ms") or 0),

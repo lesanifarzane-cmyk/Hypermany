@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping
 from smart_money.models import (
     FillRecord, PositionEvent, PositionState, WalletMetrics, normalize_wallet,
 )
+from smart_money.selection import SelectionDecision, selection_eligible
 
 
 _RADAR_TABLES = (
@@ -108,6 +109,8 @@ class SqlRadarStore:
                         score_value TEXT NOT NULL DEFAULT '0',
                         metrics_json TEXT NOT NULL DEFAULT '{}',
                         analytics_state_json TEXT NOT NULL DEFAULT '{}',
+                        selection_tier TEXT NOT NULL DEFAULT '',
+                        selection_reason TEXT NOT NULL DEFAULT '',
                         baseline_complete INTEGER NOT NULL DEFAULT 0,
                         data_status TEXT NOT NULL DEFAULT 'NEW',
                         last_fill_time_ms BIGINT NOT NULL DEFAULT 0,
@@ -214,6 +217,8 @@ class SqlRadarStore:
                         source_score TEXT NOT NULL DEFAULT '0',
                         verification_status TEXT NOT NULL,
                         selected INTEGER NOT NULL DEFAULT 0,
+                        selection_tier TEXT NOT NULL DEFAULT '',
+                        selection_reason TEXT NOT NULL DEFAULT '',
                         metrics_json TEXT NOT NULL DEFAULT '{}',
                         analytics_state_json TEXT NOT NULL DEFAULT '{}',
                         evidence_json TEXT NOT NULL DEFAULT '{}',
@@ -232,15 +237,21 @@ class SqlRadarStore:
                 for statement in statements:
                     db.execute(statement)
                 # CREATE TABLE IF NOT EXISTS cannot upgrade an earlier Radar
-                # draft. Keep the known analytics-state delta additive in both
+                # draft. Keep every known additive delta explicit for both
                 # production PostgreSQL and local SQLite recovery stores.
+                additive_columns = {
+                    "analytics_state_json": "TEXT NOT NULL DEFAULT '{}'",
+                    "selection_tier": "TEXT NOT NULL DEFAULT ''",
+                    "selection_reason": "TEXT NOT NULL DEFAULT ''",
+                }
                 if self.use_postgres:
                     for table in (
                             "smart_money_wallets",
                             "smart_money_discovery_candidates"):
-                        db.execute(
-                            f"""ALTER TABLE {table} ADD COLUMN IF NOT EXISTS
-                                analytics_state_json TEXT NOT NULL DEFAULT '{{}}'""")
+                        for column, definition in additive_columns.items():
+                            db.execute(
+                                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS "
+                                f"{column} {definition}")
                     # Supabase grants API roles privileges on new public tables
                     # by default. No PostgREST-facing policy is intended for
                     # this server-owned ledger, so RLS must deny those roles.
@@ -255,16 +266,18 @@ class SqlRadarStore:
                             str(row["name"]) for row in
                             db.execute(f"PRAGMA table_info({table})").fetchall()
                         }
-                        if "analytics_state_json" not in columns:
-                            db.execute(
-                                f"""ALTER TABLE {table} ADD COLUMN
-                                    analytics_state_json TEXT NOT NULL DEFAULT '{{}}'""")
+                        for column, definition in additive_columns.items():
+                            if column not in columns:
+                                db.execute(
+                                    f"ALTER TABLE {table} ADD COLUMN "
+                                    f"{column} {definition}")
             self._schema_ready = True
 
     def upsert_wallet(self, wallet: str, *, selected: bool = True,
                       live_enabled: bool = False, rank: int = 0,
                       metrics: WalletMetrics | None = None,
                       analytics_state: Mapping[str, Any] | None = None,
+                      selection_tier: str = "", selection_reason: str = "",
                       data_status: str | None = None) -> None:
         self.init_schema()
         address = normalize_wallet(wallet)
@@ -277,9 +290,9 @@ class SqlRadarStore:
             db.execute(
                 """INSERT INTO smart_money_wallets
                    (wallet, selected, live_enabled, rank_value, score_value,
-                    metrics_json, analytics_state_json, data_status,
-                    created_at_ms, updated_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metrics_json, analytics_state_json, selection_tier,
+                    selection_reason, data_status, created_at_ms, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (wallet) DO UPDATE SET
                      selected=excluded.selected,
                      live_enabled=excluded.live_enabled,
@@ -291,12 +304,17 @@ class SqlRadarStore:
                                        THEN excluded.metrics_json ELSE smart_money_wallets.metrics_json END,
                      analytics_state_json=CASE WHEN excluded.analytics_state_json <> '{}'
                               THEN excluded.analytics_state_json ELSE smart_money_wallets.analytics_state_json END,
+                     selection_tier=CASE WHEN excluded.selection_tier <> ''
+                              THEN excluded.selection_tier ELSE smart_money_wallets.selection_tier END,
+                     selection_reason=CASE WHEN excluded.selection_reason <> ''
+                              THEN excluded.selection_reason ELSE smart_money_wallets.selection_reason END,
                      data_status=CASE WHEN excluded.data_status <> ''
                                       THEN excluded.data_status ELSE smart_money_wallets.data_status END,
                      updated_at_ms=excluded.updated_at_ms""",
                 (address, int(selected), int(live_enabled), int(rank),
                  str(metrics.score if metrics else 0.0), metrics_blob,
-                 analytics_blob, str(data_status or ""), now, now),
+                 analytics_blob, str(selection_tier), str(selection_reason),
+                 str(data_status or ""), now, now),
             )
 
     def list_wallets(self, *, selected_only: bool = True) -> list[dict[str, Any]]:
@@ -336,16 +354,19 @@ class SqlRadarStore:
         address = normalize_wallet(wallet)
         with self._connection() as db:
             current = db.execute(
-                "SELECT rank_value FROM smart_money_wallets WHERE wallet=?",
+                """SELECT rank_value, selection_tier
+                   FROM smart_money_wallets WHERE wallet=?""",
                 (address,)).fetchone()
-            current_rank = int((_row_dict(current) if current else {}).get(
-                "rank_value") or 0)
+            current_row = _row_dict(current) if current else {}
+            current_rank = int(current_row.get("rank_value") or 0)
+            current_tier = str(current_row.get("selection_tier") or "")
             # A point-in-time metrics refresh must not erase the last atomic
             # registry rank merely because metrics_from_state returns rank=0.
-            # Incomplete evidence fails closed immediately; otherwise ranking
-            # changes remain the job of replace_ranks/discovery rotation.
-            rank = (0 if metrics.low_confidence_reason else
-                    int(metrics.rank or current_rank))
+            # Incomplete/sample/freshness/performance/unsafe evidence fails
+            # closed immediately. Tier B may retain only alt-identity reasons.
+            # Other ranking changes remain the job of atomic tier replacement.
+            eligible = selection_eligible(metrics)
+            rank = (int(metrics.rank or current_rank) if eligible else 0)
             persisted = replace(metrics, rank=rank)
             db.execute(
                 """UPDATE smart_money_wallets SET analytics_state_json=?,
@@ -354,7 +375,8 @@ class SqlRadarStore:
                 (json.dumps(dict(state), ensure_ascii=False, sort_keys=True),
                  json.dumps(persisted.to_dict(), ensure_ascii=False, sort_keys=True),
                  str(persisted.score), rank,
-                 "READY" if not persisted.low_confidence_reason else "LOW_CONFIDENCE",
+                 (("READY_" + current_tier) if eligible and current_tier
+                  else "READY" if eligible else "LOW_CONFIDENCE"),
                  now, address),
             )
 
@@ -414,6 +436,28 @@ class SqlRadarStore:
                      now, item.wallet),
                 )
 
+    def replace_tiered_ranks(self,
+                             decisions: Iterable[SelectionDecision]) -> None:
+        self.init_schema()
+        now = _now_ms()
+        rows = list(decisions)
+        with self._connection() as db:
+            db.execute(
+                """UPDATE smart_money_wallets SET rank_value=0,
+                   selection_tier='', selection_reason='', updated_at_ms=?""",
+                (now,))
+            for decision in rows:
+                item = decision.metrics
+                db.execute(
+                    """UPDATE smart_money_wallets SET rank_value=?, score_value=?,
+                       metrics_json=?, selection_tier=?, selection_reason=?,
+                       data_status=?, updated_at_ms=? WHERE wallet=?""",
+                    (int(item.rank), str(item.score),
+                     json.dumps(item.to_dict(), ensure_ascii=False, sort_keys=True),
+                     str(decision.tier), str(decision.reason),
+                     "READY_" + str(decision.tier), now, item.wallet),
+                )
+
     def set_live_wallets(self, wallets: Iterable[str]) -> None:
         self.init_schema()
         addresses = [normalize_wallet(item) for item in wallets]
@@ -458,6 +502,55 @@ class SqlRadarStore:
                 }
         return output
 
+    def recent_verified_candidates(self, *, now_ms: int | None = None,
+                                   max_age_days: int = 7) -> list[Any]:
+        """Latest fresh verification per wallet for cross-cohort ranking."""
+        from smart_money.discovery import CandidateHint, VerifiedWallet
+
+        self.init_schema()
+        cutoff = int(now_ms or _now_ms()) - max(1, int(max_age_days)) * 86_400_000
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT c.wallet, c.source_score, c.metrics_json,
+                          c.analytics_state_json, c.evidence_json,
+                          r.completed_at_ms
+                   FROM smart_money_discovery_candidates c
+                   JOIN smart_money_discovery_runs r ON r.run_id=c.run_id
+                   WHERE r.status IN ('COMPLETE','COMPLETE_NO_SELECTION')
+                     AND r.completed_at_ms >= ?
+                     AND c.metrics_json <> '{}'
+                     AND c.verification_status <> 'API_ERROR'
+                   ORDER BY r.completed_at_ms DESC, c.wallet""",
+                (cutoff,)).fetchall()
+        output = []
+        seen: set[str] = set()
+        for raw in rows:
+            row = _row_dict(raw)
+            wallet = normalize_wallet(str(row.get("wallet") or ""))
+            if wallet in seen:
+                continue
+            seen.add(wallet)
+            metrics_data = _loads(row.get("metrics_json"), {})
+            if not metrics_data:
+                continue
+            output.append(VerifiedWallet(
+                wallet=wallet,
+                metrics=WalletMetrics.from_dict(metrics_data),
+                analytics_state=_loads(row.get("analytics_state_json"), {}),
+                evidence=_loads(row.get("evidence_json"), {}),
+                source_hint=CandidateHint(
+                    wallet, float(row.get("source_score") or 0.0)),
+            ))
+        return output
+
+    def completed_discovery_count(self) -> int:
+        self.init_schema()
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT COUNT(*) AS total FROM smart_money_discovery_runs
+                   WHERE status IN ('COMPLETE','COMPLETE_NO_SELECTION')""").fetchone()
+        return int((_row_dict(row) if row else {}).get("total") or 0)
+
     def commit_discovery_run(self, run, *, pinned_wallets: Iterable[str] = ()) -> bool:
         """Persist all evidence, then atomically replace a non-empty registry."""
         self.init_schema()
@@ -491,15 +584,19 @@ class SqlRadarStore:
                 db.execute(
                     """INSERT INTO smart_money_discovery_candidates
                        (run_id, wallet, source_score, verification_status,
-                        selected, metrics_json, analytics_state_json,
+                        selected, selection_tier, selection_reason,
+                        metrics_json, analytics_state_json,
                         evidence_json, created_at_ms)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT (run_id, wallet) DO NOTHING""",
                     (str(run.run_id), normalize_wallet(item.wallet),
                      str(item.source_hint.source_score),
-                     "ELIGIBLE" if item.eligible else (
-                         item.metrics.low_confidence_reason or "PERFORMANCE_FILTERED"),
+                     (("ELIGIBLE_" + item.selection_tier)
+                      if item.selection_tier else
+                      "ELIGIBLE_NOT_SELECTED" if item.eligible else
+                      (item.metrics.low_confidence_reason or "PERFORMANCE_FILTERED")),
                      int(normalize_wallet(item.wallet) in selected_set),
+                     str(item.selection_tier), str(item.selection_reason),
                      json.dumps(item.metrics.to_dict(), ensure_ascii=False,
                                 sort_keys=True),
                      json.dumps(dict(item.analytics_state), ensure_ascii=False,
@@ -559,7 +656,8 @@ class SqlRadarStore:
             if selected_rows:
                 db.execute(
                     """UPDATE smart_money_wallets SET selected=0,
-                       live_enabled=0, rank_value=0, updated_at_ms=?""", (now,))
+                       live_enabled=0, rank_value=0, selection_tier='',
+                       selection_reason='', updated_at_ms=?""", (now,))
                 for item in selected_rows:
                     metrics = item.metrics
                     address = normalize_wallet(item.wallet)
@@ -591,16 +689,19 @@ class SqlRadarStore:
                         """INSERT INTO smart_money_wallets
                            (wallet, selected, live_enabled, rank_value,
                             score_value, metrics_json, analytics_state_json,
+                            selection_tier, selection_reason,
                             baseline_complete, data_status, last_fill_time_ms,
                             last_funding_time_ms, created_at_ms, updated_at_ms)
-                           VALUES (?, 1, 0, ?, ?, ?, ?, 0,
-                                   'DISCOVERY_VERIFIED', ?, ?, ?, ?)
+                           VALUES (?, 1, 0, ?, ?, ?, ?, ?, ?, 0,
+                                   ?, ?, ?, ?, ?)
                            ON CONFLICT (wallet) DO UPDATE SET
                              selected=1, rank_value=excluded.rank_value,
                              score_value=excluded.score_value,
                              metrics_json=excluded.metrics_json,
                              analytics_state_json=excluded.analytics_state_json,
-                             data_status='DISCOVERY_VERIFIED',
+                             selection_tier=excluded.selection_tier,
+                             selection_reason=excluded.selection_reason,
+                             data_status=excluded.data_status,
                              updated_at_ms=excluded.updated_at_ms""",
                         (address, int(persisted_metrics.rank),
                          str(persisted_metrics.score),
@@ -608,6 +709,8 @@ class SqlRadarStore:
                                     sort_keys=True),
                          json.dumps(persisted_state, ensure_ascii=False,
                                     sort_keys=True),
+                         str(item.selection_tier), str(item.selection_reason),
+                         "DISCOVERY_VERIFIED_" + str(item.selection_tier),
                          int(item.analytics_state.get("last_fill_time_ms") or 0),
                          int(item.analytics_state.get("funding_last_time_ms") or 0),
                          now, now),
@@ -894,7 +997,7 @@ class SqlRadarStore:
                      AND (e.parent_event_id='' OR p.event_id IS NULL
                        OR p.delivery_status IN (
                          'DELIVERED','FAILED','SKIPPED_RECOVERED',
-                         'SKIPPED_TELEGRAM_DISABLED'))
+                         'SKIPPED_TELEGRAM_DISABLED','SKIPPED_PUBLICATION_GATE'))
                    ORDER BY e.event_time_ms, e.created_at_ms LIMIT 1""",
                 (now,)).fetchone()
             if row is None:
@@ -1135,7 +1238,7 @@ class SqlRadarStore:
                 """DELETE FROM smart_money_events WHERE created_at_ms < ?
                    AND delivery_status IN (
                      'DELIVERED','FAILED','SKIPPED_TELEGRAM_DISABLED',
-                     'SKIPPED_RECOVERED')""",
+                     'SKIPPED_RECOVERED','SKIPPED_PUBLICATION_GATE')""",
                 (event_cutoff,))
         return {"fills": max(0, _rowcount(fills)),
                 "events": max(0, _rowcount(events))}

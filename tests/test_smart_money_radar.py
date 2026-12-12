@@ -16,6 +16,7 @@ from smart_money.models import (
     EventOrigin, EventType, FillRecord, PositionState,
 )
 from smart_money.runtime import SmartMoneyRuntime
+from smart_money.selection import TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO
 from smart_money.store import SqlRadarStore
 from smart_money.telegram import OutboxWorker
 
@@ -95,10 +96,48 @@ def test_bounded_registry_poll_is_publishable_lifecycle_not_recovery(tmp_path):
             enabled=True, telegram_enabled=True,
             telegram_bot_token="token", telegram_chat_id="-1001"),
         store=SqlRadarStore(tmp_path / "poll.db", use_postgres=False))
+    assert runtime._delivery_status(EventOrigin.POLL) == "SKIPPED_PUBLICATION_GATE"
+    runtime._publication_ready.set()
     assert runtime._delivery_status(EventOrigin.POLL) == "PENDING"
     assert runtime._delivery_status(EventOrigin.RECOVERY) == "SKIPPED_RECOVERED"
     assert "پایش دوره‌ای API رسمی" in format_event(
         outcome.event, outcome.next_state, metrics={})
+
+
+def test_publication_gate_requires_30_baselines_tier_a_and_continuous_canary(
+        tmp_path):
+    store = SqlRadarStore(tmp_path / "publication-gate.db", use_postgres=False)
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            minimum_publish_registry=30, publication_canary_minutes=15),
+        store=store)
+    for index in range(30):
+        wallet = f"0x{index + 100:040x}"
+        tier = TIER_A_ALT_CORE if index == 0 else TIER_B_PROVEN_CRYPTO
+        store.upsert_wallet(
+            wallet, rank=index + 1, selection_tier=tier,
+            selection_reason="TEST_VERIFIED")
+        store.mark_baseline(wallet)
+    runtime.status.telegram_destination_verified = True
+    runtime.status.last_reconcile_ms = 900
+
+    assert runtime._evaluate_publication_gate(now_ms=1_000) is False
+    assert runtime.status.publication_canary_started_ms == 1_000
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 15 * 60_000 - 1) is False
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 15 * 60_000) is True
+    assert runtime.status.telegram_publication_ready is True
+
+    extra = f"0x{999:040x}"
+    store.upsert_wallet(
+        extra, rank=31, selection_tier=TIER_B_PROVEN_CRYPTO,
+        selection_reason="NOT_BASELINED")
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 16 * 60_000) is False
+    assert runtime.status.telegram_publication_ready is False
 
 
 def test_classifier_fails_closed_on_state_mismatch_and_negative_spot():
@@ -178,6 +217,21 @@ def test_builder_markets_cannot_masquerade_as_altcoins():
     assert altcoin_asset_key("xyz:SP500") == ""
     assert altcoin_asset_key("io:ANTH") == ""
     assert altcoin_asset_key("@107") == ""
+
+    now = 2_000_000_000_000
+    state = new_analytics_state()
+    state = apply_fill_to_analytics(state, fill(
+        fill_id="synthetic-open", start="0", size="1", side="B",
+        time_ms=now - 2_000, asset="xyz:GOLD", fee="0.1"))
+    state = apply_fill_to_analytics(state, fill(
+        fill_id="synthetic-close", start="1", size="1", side="A",
+        time_ms=now - 1_000, asset="xyz:GOLD", pnl="10", fee="0.1"))
+    metrics = metrics_from_state(
+        WALLET, state, now_ms=now, minimum_closed_trades=1,
+        minimum_altcoin_ratio=0.0, minimum_unique_altcoins=1)
+    assert metrics.unsafe_exposure_fill_count_90d == 2
+    assert "UNSAFE_OR_OPAQUE_EXPOSURE" in metrics.low_confidence_reason
+    assert rank_wallet_metrics([metrics]) == []
 
 
 def test_store_is_durable_deduplicates_and_preserves_reply_chain(tmp_path):
@@ -293,10 +347,13 @@ def test_formatter_is_standalone_viva_style_and_candid_about_estimate():
     opening = classify_fill(fill(
         fill_id="fmt", start="0", size="1", side="B", time_ms=1_900_000_000_000),
         None)
-    text = format_event(opening.event, opening.next_state, metrics={})
+    text = format_event(
+        opening.event, opening.next_state, metrics={},
+        selection_tier=TIER_A_ALT_CORE)
     assert "رادار پول هوشمند" in text
     assert opening.event.position_id in text
     assert "━" * 20 in text
+    assert "هستهٔ آلت‌کوینی سخت‌گیرانه" in text
     assert "افق تخمینی" in text
     assert "سیگنال، توصیه یا اثبات قصد آینده نیست" in text
 
@@ -395,7 +452,7 @@ def test_runtime_rebuilds_legacy_analytics_without_replaying_lifecycle(tmp_path)
     runtime._bootstrap_registry([WALLET])
     after_ms = int(time.time() * 1000)
     row = store.get_wallet(WALLET)
-    assert row["analytics_state"]["version"] == 3
+    assert row["analytics_state"]["version"] == 4
     floor_before = before_ms - 95 * 86_400_000
     floor_after = after_ms - 95 * 86_400_000
     assert floor_before <= client.fill_start_ms <= floor_after

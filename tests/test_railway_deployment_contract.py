@@ -6,22 +6,29 @@ ROOT = Path(__file__).resolve().parents[1]
 OPS = ROOT / "ops" / "railway"
 
 
-def test_authoritative_manifest_has_exactly_84_unique_keys():
+def test_authoritative_manifest_has_exactly_90_unique_keys_after_radar_activation():
     manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = manifest["keys"]
     assert manifest["schema_version"] == 2
     assert manifest["project"] == manifest["service"] == "Setup 4"
     assert manifest["repository"] == "lesanifarzane-cmyk/Setup-4"
-    assert manifest["user_managed_variable_count"] == 84
-    assert manifest["reference_nonsecret_count"] == 80
+    assert manifest["user_managed_variable_count"] == 90
+    assert manifest["reference_nonsecret_count"] == 85
     assert manifest["secret_values_in_repository"] is False
-    assert len(keys) == len(set(keys)) == 84
+    assert len(keys) == len(set(keys)) == 90
     assert set(manifest["protected_value_keys"]) == {
-        "TELEGRAM_TOKEN", "DATABASE_URL", "GEMINI_API_KEY", "VIVA_APP_PASSWORD",
+        "TELEGRAM_TOKEN", "SMART_MONEY_TELEGRAM_BOT_TOKEN",
+        "DATABASE_URL", "GEMINI_API_KEY", "VIVA_APP_PASSWORD",
+    }
+    assert set(manifest["activation_added_keys"]) == {
+        "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION",
+        "SMART_MONEY_ENABLED", "SMART_MONEY_TELEGRAM_BOT_TOKEN",
+        "SMART_MONEY_TELEGRAM_CHAT_ID", "SMART_MONEY_TELEGRAM_ENABLED",
+        "VIVA_SEND_JOURNAL",
     }
 
 
-def test_new_controls_do_not_silently_inflate_the_84_variable_contract():
+def test_optional_controls_do_not_silently_inflate_the_90_variable_contract():
     manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = set(manifest["keys"])
     excluded = (
@@ -166,6 +173,70 @@ def test_deep_cadence_guard_changes_only_the_two_allowlisted_values(monkeypatch,
     assert "cadence_mode=updated" in proof
 
 
+def test_smart_money_activation_is_exact_channel_read_only_and_non_deploying(
+        monkeypatch, tmp_path):
+    from ops.railway import activate_smart_money as activation
+
+    manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
+    final_names = set(manifest["keys"])
+    added = set(manifest["activation_added_keys"])
+    base_names = final_names - added
+    before_unrendered = {name: f"same-{name}" for name in base_names}
+    before_resolved = dict(before_unrendered)
+    before_resolved.update({
+        "TELEGRAM_TOKEN": "existing-bot-token",
+        "CHAT_ID_VIVA_SIGNALS": "-100123",
+    })
+    updates = {
+        **activation.FIXED_UPDATES,
+        "SMART_MONEY_TELEGRAM_BOT_TOKEN": "existing-bot-token",
+        "SMART_MONEY_TELEGRAM_CHAT_ID": "-100123",
+    }
+    after_unrendered = dict(before_unrendered)
+    after_unrendered.update(updates)
+    after_resolved = dict(before_resolved)
+    after_resolved.update(updates)
+    reads = iter((before_unrendered, before_resolved,
+                  after_unrendered, after_resolved))
+    calls = []
+    preflights = []
+
+    monkeypatch.setenv("SMART_MONEY_ACTIVATION_CONFIRM", activation.CONFIRMATION)
+    monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REF_NAME", "release")
+    proof_output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(proof_output))
+    monkeypatch.setattr(activation, "_resolve_exact_target",
+                        lambda: ("project-1", "env-prod", "service-1"))
+    monkeypatch.setattr(activation, "_read_variables",
+                        lambda *_args, **_kwargs: next(reads))
+    monkeypatch.setattr(activation, "_latest_deployment",
+                        lambda *_args: {"id": "deploy-1", "status": "SUCCESS"})
+    monkeypatch.setattr(
+        activation, "_telegram_preflight",
+        lambda token, chat: preflights.append((token, chat)))
+
+    def fake_gql(query, variables=None, account=False):
+        calls.append((query, variables, account))
+        return {"variableCollectionUpsert": True}, []
+
+    monkeypatch.setattr(activation.rw_api, "gql", fake_gql)
+    assert activation.main() == 0
+    assert preflights == [("existing-bot-token", "-100123")]
+    assert len(calls) == 1 and calls[0][2] is True
+    payload = calls[0][1]["i"]
+    assert payload["variables"] == updates
+    assert payload["replace"] is False and payload["skipDeploys"] is True
+    proof = proof_output.read_text()
+    assert "activation_deployment_id=deploy-1" in proof
+    assert "activation_variable_count=90" in proof
+    source = (OPS / "activate_smart_money.py").read_text()
+    assert 'EXPECTED_CHANNEL_TITLE = "VIVA-MON-SIGNALS"' in source
+    assert '"getMe"' in source and '"getChat"' in source
+    assert '"getChatMember"' in source and '"sendMessage"' not in source
+
+
 def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     ops_workflow = (ROOT / ".github/workflows/railway-ops.yml").read_text()
     deploy_workflow = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
@@ -175,6 +246,8 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
 
     assert "get('confirmation','')" in ops_workflow
     assert "ops/deep-cadence-15-${GITHUB_SHA}" in ops_workflow
+    assert "ops/smart-money-activation-${GITHUB_SHA}" in ops_workflow
+    assert "ACTIVATE-SMART-MONEY-VIVA-MON-SIGNALS" in ops_workflow
     assert request["action"] in {"access", "set-deep-cadence-15"}
     if request["action"] == "set-deep-cadence-15":
         assert request["confirmation"] == "SET-DEEP-CADENCE-15"
@@ -194,6 +267,9 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     assert "tier_deep_minutes" in deploy_workflow
     assert "database_read=ok" in deploy_workflow
     assert "database_durable=true" in deploy_workflow
+    assert "smart_money_radar_activation=$RADAR_ACTIVATION" in deploy_workflow
+    assert "telegram_destination=VIVA-MON-SIGNALS" in deploy_workflow
+    assert "telegram_permission_probe_message_sent=0" in deploy_workflow
     assert "source=local-cli" in deploy_workflow
     assert "github_provider_authorizations=0" in deploy_workflow
     assert "results_panel=removed" in deploy_workflow

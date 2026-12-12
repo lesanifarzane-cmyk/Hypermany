@@ -22,20 +22,23 @@ from typing import Any, Callable, Iterable, Mapping
 from smart_money.analytics import (
     ANALYTICS_STATE_VERSION, altcoin_asset_key, apply_fill_to_analytics,
     apply_funding_to_analytics, mark_analytics_incomplete, metrics_from_state,
-    new_analytics_state,
-    rank_wallet_metrics, trim_analytics_state,
+    new_analytics_state, trim_analytics_state,
 )
 from smart_money.hyperliquid import (
     HyperliquidPublicClient, order_fill_rows, parse_fill,
 )
 from smart_money.models import PositionState, WalletMetrics, normalize_wallet
+from smart_money.selection import (
+    TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO, rank_tiered_wallet_metrics,
+    selection_eligible, strict_alt_core_eligible,
+)
 
 
 LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
 VAULTS_URL = "https://stats-data.hyperliquid.xyz/Mainnet/vaults"
 _MAX_SOURCE_BYTES = 64 * 1024 * 1024
 _RECENT_FILL_CAP = 2_000
-_SCREEN_SCHEMA = 3
+_SCREEN_SCHEMA = 4
 
 
 @dataclass(frozen=True)
@@ -52,14 +55,16 @@ class VerifiedWallet:
     analytics_state: dict[str, Any]
     evidence: dict[str, Any]
     source_hint: CandidateHint
+    selection_tier: str = ""
+    selection_reason: str = ""
 
     @property
     def eligible(self) -> bool:
-        return bool(
-            not self.metrics.low_confidence_reason
-            and self.metrics.realized_net_30d > 0
-            and self.metrics.realized_net_90d > 0
-            and self.metrics.profit_factor_90d >= 1.0)
+        return selection_eligible(self.metrics)
+
+    @property
+    def strict_eligible(self) -> bool:
+        return strict_alt_core_eligible(self.metrics)
 
 
 @dataclass
@@ -70,6 +75,7 @@ class DiscoveryRun:
     leaderboard_sha256: str = ""
     vaults_sha256: str = ""
     source_candidate_count: int = 0
+    cohort_index: int = 0
     screen_pool_count: int = 0
     candidate_count: int = 0
     screened: list[dict[str, Any]] = field(default_factory=list)
@@ -86,6 +92,7 @@ class DiscoveryRun:
             "leaderboard_sha256": self.leaderboard_sha256,
             "vaults_sha256": self.vaults_sha256,
             "source_candidate_count": self.source_candidate_count,
+            "cohort_index": self.cohort_index,
             "screen_pool_count": self.screen_pool_count,
             "screen_pass_count": sum(
                 bool(item.get("passed")) for item in self.screened),
@@ -93,7 +100,12 @@ class DiscoveryRun:
             "verified_count": len(self.verified),
             "complete_count": sum(item.metrics.data_complete for item in self.verified),
             "eligible_count": sum(item.eligible for item in self.verified),
+            "strict_eligible_count": sum(item.strict_eligible for item in self.verified),
             "selected_count": len(self.selected),
+            "tier_a_selected_count": sum(
+                item.selection_tier == TIER_A_ALT_CORE for item in self.selected),
+            "tier_b_selected_count": sum(
+                item.selection_tier == TIER_B_PROVEN_CRYPTO for item in self.selected),
             "failure_count": len(self.failures),
             "failures": list(self.failures[:20]),
             "errors": list(self.errors[:20]),
@@ -171,7 +183,8 @@ def vault_identity_set(payload: Any) -> set[str]:
     return output
 
 
-def prefilter_candidates(leaderboard: Any, vaults: Any, *, limit: int = 60) \
+def prefilter_candidates(leaderboard: Any, vaults: Any, *, limit: int = 60,
+                         cohort_index: int = 0) \
         -> tuple[list[CandidateHint], int]:
     """Deterministic, broad prefilter; source numbers never become final facts."""
     rows = ((leaderboard or {}).get("leaderboardRows")
@@ -228,27 +241,31 @@ def prefilter_candidates(leaderboard: Any, vaults: Any, *, limit: int = 60) \
             }))
     candidates.sort(key=lambda item: (-item.source_score, item.wallet))
     bounded_limit = max(1, min(int(limit), 120))
-    # A pure global-PnL slice is dominated by ultra-high-turnover/major-only
-    # accounts whose 95-day history is capped. Keep an elite tranche, then a
-    # deterministic moderate-activity tranche that is more likely to preserve
-    # complete evidence and directional altcoin behavior. These remain hints;
-    # no source metric survives official verification.
-    elite_count = max(1, bounded_limit // 4)
+    # A fixed global-PnL head repeatedly inspects the same high-turnover users.
+    # Retain a small elite anchor, then walk a deterministic circular cohort
+    # through the complete source-only candidate list. Source numbers remain
+    # hints: every selected wallet is still rebuilt from official endpoints.
+    elite_count = min(len(candidates), max(1, bounded_limit // 8))
+    anchors = candidates[:elite_count]
     focused = [item for item in candidates if (
         50_000.0 <= item.source_fields.get("month_volume", 0.0) <= 30_000_000.0
         and 50_000.0 <= item.source_fields.get("month_pnl", 0.0) <= 5_000_000.0
         and 0.0 < item.source_fields.get("month_roi", 0.0) <= 5.0)]
-    output: list[CandidateHint] = []
-    seen: set[str] = set()
-    for pool in (candidates[:elite_count], focused, candidates):
+    anchor_wallets = {item.wallet for item in anchors}
+    exploration: list[CandidateHint] = []
+    seen = set(anchor_wallets)
+    for pool in (focused, candidates):
         for item in pool:
             if item.wallet in seen:
                 continue
-            output.append(item)
+            exploration.append(item)
             seen.add(item.wallet)
-            if len(output) >= bounded_limit:
-                return output, len(candidates)
-    return output, len(candidates)
+    slots = max(0, bounded_limit - len(anchors))
+    if not exploration or slots <= 0:
+        return anchors[:bounded_limit], len(candidates)
+    offset = (max(0, int(cohort_index)) * slots) % len(exploration)
+    rotated = exploration[offset:] + exploration[:offset]
+    return (anchors + rotated[:slots])[:bounded_limit], len(candidates)
 
 
 def _funding_identity(row: Mapping[str, Any]) -> str:
@@ -320,7 +337,12 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
     if freshness_days > 21.0:
         reasons.append("SCREEN_STALE_ACTIVITY")
     if chain_mismatches:
-        reasons.append("SCREEN_POSITION_CHAIN_MISMATCH")
+        if capped:
+            # Ordering inside the right-censored 2,000-row aggregate can be
+            # ambiguous. Full ordered history remains the hard authority.
+            advisory_reasons.append("SCREEN_POSITION_CHAIN_MISMATCH")
+        else:
+            reasons.append("SCREEN_POSITION_CHAIN_MISMATCH")
     if parse_errors > max(2, len(fills) // 20):
         reasons.append("SCREEN_PARSE_ERRORS")
     evidence = {
@@ -507,15 +529,21 @@ def verify_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
         evidence=evidence, source_hint=hint)
 
 
-def select_verified(rows: Iterable[VerifiedWallet], *, limit: int = 30) \
-        -> list[VerifiedWallet]:
+def select_verified(rows: Iterable[VerifiedWallet], *, limit: int = 50,
+                    core_limit: int = 30) -> list[VerifiedWallet]:
     by_wallet = {row.wallet: row for row in rows}
-    ranked = rank_wallet_metrics(
-        (row.metrics for row in by_wallet.values()), limit=limit)
+    for row in by_wallet.values():
+        row.selection_tier = ""
+        row.selection_reason = ""
+    decisions = rank_tiered_wallet_metrics(
+        (row.metrics for row in by_wallet.values()),
+        registry_limit=limit, core_limit=core_limit)
     output = []
-    for metrics in ranked:
-        row = by_wallet[metrics.wallet]
-        row.metrics = metrics
+    for decision in decisions:
+        row = by_wallet[decision.metrics.wallet]
+        row.metrics = decision.metrics
+        row.selection_tier = decision.tier
+        row.selection_reason = decision.reason
         output.append(row)
     return output
 
@@ -553,10 +581,13 @@ def _screen_shortlist(pool_hints: Iterable[CandidateHint],
 def run_discovery(*, client: HyperliquidPublicClient,
                   source_client: CandidateSourceClient | None = None,
                   now_ms: int | None = None, candidate_limit: int = 60,
-                  registry_limit: int = 30, max_pages: int = 5,
+                  registry_limit: int = 50, core_limit: int = 30,
+                  max_pages: int = 10,
                   minimum_closed_trades: int = 20,
                   minimum_altcoin_ratio: float = 0.55,
                   minimum_unique_altcoins: int = 3,
+                  cohort_index: int = 0,
+                  prefer_unverified: bool = False,
                   prior_records: Mapping[str, Mapping[str, Any]] | None = None,
                   prior_loader: Callable[[Iterable[str]],
                                          Mapping[str, Mapping[str, Any]]] | None = None,
@@ -565,13 +596,14 @@ def run_discovery(*, client: HyperliquidPublicClient,
     now = int(now_ms or int(time.time() * 1000))
     run = DiscoveryRun(
         run_id=f"SMDR-{now}-{hashlib.sha256(str(now).encode()).hexdigest()[:8]}",
-        started_at_ms=now)
+        started_at_ms=now, cohort_index=max(0, int(cohort_index)))
     source = source_client or CandidateSourceClient()
     leaderboard, run.leaderboard_sha256 = source.fetch(LEADERBOARD_URL)
     vaults, run.vaults_sha256 = source.fetch(VAULTS_URL)
     pool_limit = min(120, max(int(candidate_limit), int(candidate_limit) * 2))
     pool_hints, run.source_candidate_count = prefilter_candidates(
-        leaderboard, vaults, limit=pool_limit)
+        leaderboard, vaults, limit=pool_limit,
+        cohort_index=run.cohort_index)
     run.screen_pool_count = len(pool_hints)
     loaded_priors = (prior_loader([hint.wallet for hint in pool_hints])
                      if prior_loader is not None else {})
@@ -651,8 +683,14 @@ def run_discovery(*, client: HyperliquidPublicClient,
         run.screened.append(screen)
         screens[hint.wallet] = screen
 
+    shortlist_pool = list(pool_hints)
+    if prefer_unverified:
+        original_order = {hint.wallet: index
+                          for index, hint in enumerate(shortlist_pool)}
+        shortlist_pool.sort(key=lambda hint: (
+            hint.wallet in priors, original_order[hint.wallet]))
     hints = _screen_shortlist(
-        pool_hints, screens, limit=candidate_limit)
+        shortlist_pool, screens, limit=candidate_limit)
     run.candidate_count = len(hints)
     retry_ms = max(1, int(incomplete_retry_days)) * 86_400_000
     for hint in hints:
@@ -706,6 +744,7 @@ def run_discovery(*, client: HyperliquidPublicClient,
             run.failures.append(failure)
             run.errors.append(
                 f"{hint.wallet}:{failure['error']}")
-    run.selected = select_verified(run.verified, limit=registry_limit)
+    run.selected = select_verified(
+        run.verified, limit=registry_limit, core_limit=core_limit)
     run.completed_at_ms = int(time.time() * 1000)
     return run

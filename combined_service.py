@@ -124,7 +124,7 @@ def _start_smart_money_isolated():
                 ))
         errors = config.activation_errors(
             existing_channel_ids=protected_channels,
-            retired_moon_chat_id=os.getenv("CHAT_ID_VIVA_SIGNALS", ""),
+            viva_mon_signals_chat_id=os.getenv("CHAT_ID_VIVA_SIGNALS", ""),
             legacy_journal_explicitly_disabled=journal_explicitly_disabled,
             viva_bot_token=os.getenv("TELEGRAM_TOKEN", ""),
         )

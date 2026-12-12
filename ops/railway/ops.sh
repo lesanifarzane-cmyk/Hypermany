@@ -93,7 +93,7 @@ PY
     ;;
   set-deep-cadence-15)
     # Deliberately specific: not a generic variable editor. The Python guard
-    # resolves Setup 4/production, verifies the complete 84-key name set,
+    # resolves Setup 4/production, verifies the complete reviewed key set,
     # changes only the two cadence keys with skipDeploys=true, then proves that
     # unrelated values and the active deployment identity did not move.
     python3 "$HERE/set_deep_cadence.py"

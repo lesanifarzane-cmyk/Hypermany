@@ -136,17 +136,19 @@ def main() -> int:
     manifest = json.loads(
         Path(__file__).with_name("env_mon_setup.manifest.json").read_text(encoding="utf-8"))
     expected_names = set(manifest.get("keys") or [])
+    expected_count = int(manifest.get("user_managed_variable_count") or 0)
     actual_names = set(before)
     allowed_name_sets = {
         frozenset(expected_names),
         frozenset(expected_names | RAILWAY_INJECTED_KEYS),
     }
-    if len(expected_names) != 84 or frozenset(actual_names) not in allowed_name_sets:
+    if (len(expected_names) != expected_count
+            or frozenset(actual_names) not in allowed_name_sets):
         missing = ",".join(sorted(expected_names - actual_names)) or "-"
         extra = ",".join(sorted(actual_names - expected_names)) or "-"
         raise SystemExit(
             "refusing cadence update: production variable names no longer match "
-            f"the exact 84-key user manifest plus the exact Railway runtime allowlist; "
+            f"the exact {expected_count}-key user manifest plus the exact Railway runtime allowlist; "
             f"actual_count={len(actual_names)}; missing={missing}; extra={extra}")
     for key in UPDATES:
         if before.get(key) not in _ALLOWED_PRIOR:
@@ -158,7 +160,7 @@ def main() -> int:
         raise SystemExit("refusing cadence update: active deployment identity is empty")
     if all(before.get(key) == value for key, value in UPDATES.items()):
         _emit_proof_outputs(str(deployment_before["id"]), "already-15")
-        print("cadence already 15/15; identity and 84-key manifest verified; no mutation")
+        print(f"cadence already 15/15; identity and {expected_count}-key manifest verified; no mutation")
         return 0
 
     mutation = (
@@ -197,7 +199,7 @@ def main() -> int:
     print("validated target: Setup 4/production")
     print("TIER_DEEP_MINUTES: 60/15-compatible prior -> 15")
     print("TIER_SPOT_DEEP_MINUTES: 60/15-compatible prior -> 15")
-    print("84 user variables and exact Railway runtime keys preserved; "
+    print(f"{expected_count} user variables and exact Railway runtime keys preserved; "
           "unrelated values unchanged; deployment id unchanged")
     return 0
 

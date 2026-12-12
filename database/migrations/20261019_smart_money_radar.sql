@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS public.smart_money_wallets (
     score_value TEXT NOT NULL DEFAULT '0',
     metrics_json TEXT NOT NULL DEFAULT '{}',
     analytics_state_json TEXT NOT NULL DEFAULT '{}',
+    selection_tier TEXT NOT NULL DEFAULT '',
+    selection_reason TEXT NOT NULL DEFAULT '',
     baseline_complete INTEGER NOT NULL DEFAULT 0,
     data_status TEXT NOT NULL DEFAULT 'NEW',
     last_fill_time_ms BIGINT NOT NULL DEFAULT 0,
@@ -124,6 +126,8 @@ CREATE TABLE IF NOT EXISTS public.smart_money_discovery_candidates (
     source_score TEXT NOT NULL DEFAULT '0',
     verification_status TEXT NOT NULL,
     selected INTEGER NOT NULL DEFAULT 0,
+    selection_tier TEXT NOT NULL DEFAULT '',
+    selection_reason TEXT NOT NULL DEFAULT '',
     metrics_json TEXT NOT NULL DEFAULT '{}',
     analytics_state_json TEXT NOT NULL DEFAULT '{}',
     evidence_json TEXT NOT NULL DEFAULT '{}',
@@ -132,11 +136,19 @@ CREATE TABLE IF NOT EXISTS public.smart_money_discovery_candidates (
 );
 
 -- CREATE TABLE IF NOT EXISTS does not upgrade an earlier Radar draft. These
--- additive clauses make the sole known legacy delta explicit and idempotent.
+-- additive clauses make the known legacy deltas explicit and idempotent.
 ALTER TABLE public.smart_money_wallets
     ADD COLUMN IF NOT EXISTS analytics_state_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE public.smart_money_discovery_candidates
     ADD COLUMN IF NOT EXISTS analytics_state_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE public.smart_money_wallets
+    ADD COLUMN IF NOT EXISTS selection_tier TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.smart_money_wallets
+    ADD COLUMN IF NOT EXISTS selection_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.smart_money_discovery_candidates
+    ADD COLUMN IF NOT EXISTS selection_tier TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.smart_money_discovery_candidates
+    ADD COLUMN IF NOT EXISTS selection_reason TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS smart_money_discovery_completed_idx
     ON public.smart_money_discovery_runs (completed_at_ms);

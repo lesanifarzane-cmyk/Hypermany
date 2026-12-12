@@ -17,7 +17,7 @@ project مبدأ فعلی حذف نشده و تا پایان دورهٔ rollback
 
 ## متغیرها
 
-production دقیقاً ۸۴ variable کاربر دارد. نام کلیدها در
+production پس از activation رادار دقیقاً ۹۰ variable کاربر دارد. نام کلیدها در
 `env_mon_setup.manifest.json` ثبت شده است (نام فایل برای سازگاری تاریخی حفظ شده)،
 اما metadata همان manifest اکنون به `Setup 4` اشاره می‌کند و هیچ مقدار محرمانه‌ای
 در repository وجود ندارد. مقادیر از recovery archive تأییدشده مستقیماً با
@@ -54,7 +54,7 @@ GitHub Actions variables فعال:
 - `.github/workflows/railway-deploy.yml` فقط روی ref `release` و با تأیید دقیق
   `DEPLOY` کار می‌کند و تا ایجاد tag موفق CI برای همان SHA منتظر می‌ماند.
 - preflight باید هویت دقیق `Setup 4/production`، دامنه، ۸۴ variable، نبود GitHub
-  provider، نبود repository source و نبود deployment trigger را ثابت کند.
+  provider، نبود repository source و نبود deployment trigger را ثابت کند؛ activation رادار نیز باید proof خواندنی کانال VIVA-MON-SIGNALS و خاموشی journal قدیمی را داشته باشد.
 - deploy از checkout دقیق همان SHA با `railway up` و project token انجام می‌شود؛
   بنابراین مقصد برای build به اتصال GitHub نیاز ندارد.
 - workflow تنها یک upload/deployment می‌فرستد و سپس Railway success، boot SHA،

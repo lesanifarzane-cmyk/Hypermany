@@ -16,6 +16,7 @@ from smart_money.store import SqlRadarStore
 
 
 logger = logging.getLogger("smart_money.telegram")
+EXPECTED_VIVA_MON_SIGNALS_TITLE = "VIVA-MON-SIGNALS"
 
 
 class TelegramDeliveryError(RuntimeError):
@@ -28,11 +29,15 @@ class TelegramDeliveryError(RuntimeError):
 
 class DedicatedTelegramPublisher:
     def __init__(self, token: str, chat_id: str, *, timeout_seconds: float = 12.0,
+                 expected_title: str = EXPECTED_VIVA_MON_SIGNALS_TITLE,
                  opener=None):
         if not str(token).strip() or not str(chat_id).strip():
             raise ValueError("dedicated Telegram token and chat id are required")
         self.token = str(token).strip()
         self.chat_id = str(chat_id).strip()
+        self.expected_title = str(expected_title).strip()
+        if not self.expected_title:
+            raise ValueError("exact Telegram destination title is required")
         self.timeout_seconds = float(timeout_seconds)
         self._opener = opener or urllib.request.urlopen
 
@@ -78,7 +83,7 @@ class DedicatedTelegramPublisher:
         return dict(result)
 
     def verify_destination(self) -> dict:
-        """Read-only proof that this bot can post to the exact retired channel."""
+        """Read-only proof for the exact repurposed VIVA-MON-SIGNALS channel."""
         identity = self._call("getMe", {})
         bot_id = int(identity.get("id") or 0)
         if bot_id <= 0 or not bool(identity.get("is_bot")):
@@ -92,6 +97,10 @@ class DedicatedTelegramPublisher:
             raise TelegramDeliveryError(
                 "Smart Money destination is not a Telegram channel",
                 retryable=False)
+        if str(chat.get("title") or "").strip() != self.expected_title:
+            raise TelegramDeliveryError(
+                "Telegram destination title is not exact VIVA-MON-SIGNALS",
+                retryable=False)
         membership = self._call("getChatMember", {
             "chat_id": self.chat_id, "user_id": bot_id})
         status = str(membership.get("status") or "")
@@ -101,12 +110,13 @@ class DedicatedTelegramPublisher:
                 and membership.get("can_post_messages") is True))
         if not can_post:
             raise TelegramDeliveryError(
-                "current VIVA bot lacks post permission in retired channel",
+                "current VIVA bot lacks post permission in VIVA-MON-SIGNALS",
                 retryable=False)
         return {
             "bot_id": bot_id,
             "chat_id": self.chat_id,
             "chat_type": "channel",
+            "chat_title": self.expected_title,
             "membership_status": status,
             "can_post_messages": True,
         }
@@ -153,6 +163,7 @@ class OutboxWorker:
             rank = int(wallet.get("rank_value") or 0)
             text = self.formatter(
                 event, position, metrics=metrics, wallet_rank=rank,
+                selection_tier=str(wallet.get("selection_tier") or ""),
                 awakened_after_days=int(
                     event.details.get("awakened_after_days") or 0))
             parent_id = self.store.parent_message_id(event)

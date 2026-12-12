@@ -1,6 +1,6 @@
 # VIVA Smart Money Radar — Architecture and Review Contract
 
-**Status:** pre-deployment implementation. Feature and Telegram publication are off by default. No production deployment, Telegram message, Supabase migration, service, replica, volume, or paid resource has been created by this rollout.
+**Status:** owner-approved activation contract. Code defaults remain off; production state is proven through the guarded Railway variables/deploy tags and `/health`. Activation adds only the reviewed Supabase schema and the isolated runtime—no extra service, replica, volume, paid API, or permission-test Telegram message.
 
 ## 1. Boundary and non-goals
 
@@ -10,7 +10,7 @@ Smart Money Radar is a logically isolated, read-only observer inside the existin
 - never signs, places, cancels, or amends an order;
 - never accepts or stores a private key;
 - never imports VIVA signal routing or mutates the existing confirmation template;
-- never publishes to an active VIVA destination; the sole allowed target is the explicitly retired VIVA Moon Signals channel after its legacy publisher is proven off;
+- never publishes to an active VIVA destination; the sole allowed target is the explicitly repurposed VIVA-MON-SIGNALS channel after its legacy publisher is proven off;
 - cannot block scanner startup or enter the scanner supervision/restart loop.
 
 `combined_service.py` starts it behind `SMART_MONEY_ENABLED`. All parsing/config/runtime errors are caught at that boundary. The scanner and `/healthz` start normally if Radar is disabled, blocked, or failed.
@@ -24,14 +24,14 @@ Daily fixed-source candidate hints + optional pinned addresses
           +-- broad source-only pool (bounded to <=120)
           +-- one-call documented userFills candidate screen
           +-- full official verification of screen survivors only
-          +-- atomic <=30 registry rotation
+          +-- atomic tiered <=50 registry rotation
           |
           +-- bounded REST bootstrap/history/reconciliation
           |     userFillsByTime + userFunding
           |     clearinghouseState + spotClearinghouseState
           |     spotMeta (cached)
           |
-          +-- ranking (all registry wallets)
+          +-- tiered ranking (all registry wallets)
           |     30D/90D net realized PnL, win rate, profit factor,
           |     drawdown, consistency, duration, leverage/risk,
           |     sample size, freshness, completeness, alt activity
@@ -48,11 +48,11 @@ Daily fixed-source candidate hints + optional pinned addresses
                          |
                   durable Telegram outbox
                          |
-       current VIVA bot + retired Moon channel only
+       current VIVA bot + repurposed VIVA-MON-SIGNALS only
        (independent Radar credential env, gate, and template)
 ```
 
-The initial WebSocket `isSnapshot:true` payload is ignored for event creation. It can never manufacture a live event. REST reconciliation is the recovery authority after queue overflow, reconnect, restart, state mismatch, or a missed interval. Registry wallets outside the top-10 stream receive one bounded cursor poll per hour by default; those coherent post-baseline transitions retain the full lifecycle and outbox contract, while crash/reconnect recovery remains separately labelled and is not published by default.
+The initial WebSocket `isSnapshot:true` payload is ignored for event creation. It can never manufacture a live event. REST reconciliation is the recovery authority after queue overflow, reconnect, restart, state mismatch, or a missed interval. Registry wallets outside the top-10 stream receive one bounded cursor poll every 15 minutes by default; those coherent post-baseline transitions retain the full lifecycle and outbox contract, while crash/reconnect recovery remains separately labelled and is not published by default.
 
 ## 3. Official Hyperliquid API inventory
 
@@ -72,7 +72,7 @@ Base URLs are fail-closed to exactly:
 | REST info | `spotMeta` | Map official `@index` spot IDs | Process cache |
 | REST info | `portfolio` | Available for bounded validation/audit | Implemented, not polled by the runtime |
 
-The local default budget is 600 request-weight/minute, below the documented aggregate allowance. Discovery and full-registry refresh share one serialized maintenance lane, and background discovery reserves 20% (capped at 120 weight/minute) for foreground lifecycle reconciliation. Discovery first builds and deterministically screens a broad source-only pool (normally twice the full-verification limit, always capped at 120). Each wallet without reusable evidence receives one documented aggregated `userFills` call. That cheap screen applies deliberately loose activity, diversity, exit-sample, freshness, parse-coherence, and internal `startPosition`-chain gates; its counts are candidate hints, never ranking facts. A full 2,000-row recent response is right-censored, so low activity/diversity in that subset is advisory rather than a hard rejection. The shortlist reserves one quarter of its seats for these capped-uncertain wallets, preventing a recent BTC-heavy regime from hiding an otherwise eligible 95-day altcoin record. Screen evidence is persisted and can be reused for seven days. Only shortlisted wallets consume bounded 95-day fill/funding verification. Complete candidate states then advance incrementally from persisted verified-through cursors and tail IDs. Incomplete/page-capped candidates are retained as ineligible evidence and are not full-history polled again for 30 days. HTTP 429/5xx and transport retries are bounded with backoff. It is not a promise that unrelated processes sharing the same IP consume zero weight. Reconnect uses exponential backoff with jitter; no connection-per-wallet and no aggressive reconnect are used.
+The local default budget is 600 request-weight/minute, below the documented aggregate allowance. Discovery and full-registry refresh share one serialized maintenance lane, and background discovery reserves 20% (capped at 120 weight/minute) for foreground lifecycle reconciliation. Discovery first builds and deterministically screens a broad source-only pool (normally twice the full-verification limit, always capped at 120). A small elite anchor is retained while a persisted cohort index walks the remaining source candidates instead of repeating the same head slice. During the bounded bootstrap phase, recently unverified wallets receive shortlist priority; fresh verified evidence from the latest seven days is then ranked across cohorts so one cohort cannot erase another cohort's winners. Each wallet without reusable evidence receives one documented aggregated `userFills` call. That cheap screen applies deliberately loose activity, diversity, exit-sample, freshness, parse-coherence, and internal `startPosition`-chain gates; its counts are candidate hints, never ranking facts. A full 2,000-row recent response is right-censored, so low activity/diversity and chain ambiguity in that capped subset are advisory rather than hard rejection; full ordered history remains the blocking authority. The shortlist reserves one quarter of its seats for these capped-uncertain wallets, preventing a recent BTC-heavy regime from hiding an otherwise eligible 95-day crypto record. Screen evidence is persisted and can be reused for seven days. Only shortlisted wallets consume bounded 95-day fill/funding verification. Complete candidate states then advance incrementally from persisted verified-through cursors and tail IDs. Incomplete/page-capped candidates are retained as ineligible evidence and are not full-history polled again for 30 days. HTTP 429/5xx and transport retries are bounded with backoff. It is not a promise that unrelated processes sharing the same IP consume zero weight. Reconnect uses exponential backoff with jitter; no connection-per-wallet and no aggressive reconnect are used.
 
 Hyperliquid's documented official API has no public wallet discovery/leaderboard endpoint. The exact fixed files `https://stats-data.hyperliquid.xyz/Mainnet/leaderboard` and `/Mainnet/vaults` are therefore used only as untrusted candidate indexes. Their PnL, ROI, volume, rank, positions, and lifecycle data never become Radar facts. Vault addresses and advertised vault leaders are removed. The one-call screen then filters obviously unsuitable wallets without selecting or ranking them; every selected wallet still receives full documented-API recomputation of all final metrics and completeness evidence. Source hashes, screen outcomes, every verification outcome, and the selected registry are persisted. A failed or empty run is audited but cannot erase a healthy registry. Optional `SMART_MONEY_WALLETS` entries are pinned public addresses, not a substitute for verification of discovered rankings.
 
@@ -116,7 +116,7 @@ All tables have the `smart_money_` prefix and reuse the existing PostgreSQL conn
 - `smart_money_discovery_candidates`: per-run official metrics/completeness evidence and selection decision;
 - `smart_money_leases`: singleton ownership across replicas.
 
-The reviewed SQL is in `database/migrations/20261019_smart_money_radar.sql`. Runtime DDL is idempotent, but must not be activated in production before approval. Every PostgreSQL Radar table has row-level security enabled with no PostgREST-facing policy; the ledger remains server-only even though Supabase grants API roles default privileges on newly created `public` tables.
+The reviewed SQL is in `database/migrations/20261019_smart_money_radar.sql`. Runtime DDL is idempotent; production activation still requires the owner-approved, identity-locked migration/deploy path. Every PostgreSQL Radar table has row-level security enabled with no PostgREST-facing policy; the ledger remains server-only even though Supabase grants API roles default privileges on newly created `public` tables.
 
 Event persistence, fill dedup, next position state, analytics state, and outbox status commit before Telegram is called. The active in-memory and delivery queues are bounded. Overflow remains an immutable ledger event and is promoted as capacity returns. Delivered terminal records have retention controls.
 
@@ -140,19 +140,16 @@ Every message states that it is a public-wallet observation, not a signal or pro
 - `SPOT HOLD` for spot;
 - confidence is high/medium/low and the evidence basis is printed.
 
-Telegram publishing reuses the **same current VIVA bot**, while retaining an independent Radar credential variable, feature gate, formatter, and outbox. Activation proves `SMART_MONEY_TELEGRAM_BOT_TOKEN == TELEGRAM_TOKEN`; requires the exact retired `CHAT_ID_VIVA_SIGNALS` destination; requires `SMART_MONEY_ALLOW_RETIRED_MOON_DESTINATION=1`; and requires `VIVA_SEND_JOURNAL` to be explicitly false so the old publisher cannot share that channel. In delivery policy, an explicit false is a global hard-off for every setup family (including Spot and legacy/unknown families), rather than only a cost-saver-profile preference. Before an outbox worker starts, read-only `getMe`, `getChat`, and `getChatMember` calls prove exact channel identity and bot post permission—no probe message is sent. Any mismatch fails Radar in isolation. With `SMART_MONEY_TELEGRAM_ENABLED=0`, ledger events are persisted with a non-publish status and no test/live message is sent.
+Telegram publishing reuses the **same current VIVA bot**, while retaining an independent Radar credential variable, feature gate, formatter, and outbox. Activation proves `SMART_MONEY_TELEGRAM_BOT_TOKEN == TELEGRAM_TOKEN`; requires the exact `CHAT_ID_VIVA_SIGNALS` destination for VIVA-MON-SIGNALS; requires `SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION=1`; and requires `VIVA_SEND_JOURNAL` to be explicitly false so the old publisher cannot share that channel. In delivery policy, an explicit false is a global hard-off for every setup family (including Spot and legacy/unknown families), rather than only a cost-saver-profile preference. Before an outbox worker starts, read-only `getMe`, `getChat`, and `getChatMember` calls prove the exact title `VIVA-MON-SIGNALS`, channel identity, and bot post permission—no probe message is sent. Any mismatch fails Radar in isolation. Even with Telegram configured, publication remains disarmed until at least 30 selected wallets (including Tier A), every baseline, a successful reconciliation, and a continuous 60-minute canary have passed; events observed before that gate are auditable but never replayed as stale channel alerts. With `SMART_MONEY_TELEGRAM_ENABLED=0`, ledger events are persisted with a non-publish status and no test/live message is sent.
 
 ## 7. Ranking contract
 
-Eligibility requires:
+Every tier requires complete official evidence, a minimum valid closed-trade sample (default 20), positive net realized PnL in both 30D and 90D, 90D profit factor >=1, fresh activity (hard threshold 14 days), and zero unresolved/synthetic-exposure fills in the 90-day selection window.
 
-- complete enough data;
-- minimum valid closed-trade sample (default 20);
-- positive net realized PnL in both 30D and 90D;
-- 90D profit factor >=1;
-- fresh activity (default hard low-confidence threshold: 14 days);
-- default altcoin activity ratio >=55%;
-- default >=3 unique altcoins in 90D.
+- **Tier A — `A_ALT_CORE` (<=30):** additionally requires default altcoin activity ratio >=55% and >=3 unique altcoins.
+- **Tier B — `B_PROVEN_CRYPTO` (registry total <=50):** may relax only those two altcoin-identity requirements. It cannot relax completeness, sample, freshness, performance, page-cap, position-chain, spot-resolution, or synthetic/opaque-exposure gates. Strict wallets beyond the 30-seat core enter Tier B with an explicit reserve reason rather than silently enlarging Tier A.
+
+The registry is never padded to a requested count. Recent verified candidates are accumulated across rotating cohorts and atomically replaced only with wallets that pass one of these two explicit contracts.
 
 Score weights (no single metric dominates):
 
@@ -199,24 +196,29 @@ A restart later in the day still creates the missing report; report ID dedup pre
 
 - `SMART_MONEY_TELEGRAM_ENABLED=1`
 - `SMART_MONEY_TELEGRAM_BOT_TOKEN` (must equal current `TELEGRAM_TOKEN`)
-- `SMART_MONEY_TELEGRAM_CHAT_ID` (must equal retired `CHAT_ID_VIVA_SIGNALS`)
-- `SMART_MONEY_ALLOW_RETIRED_MOON_DESTINATION=1`
+- `SMART_MONEY_TELEGRAM_CHAT_ID` (must equal the `CHAT_ID_VIVA_SIGNALS` value for VIVA-MON-SIGNALS)
+- `SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION=1`
 - `VIVA_SEND_JOURNAL=0` explicitly (absence is not accepted as proof)
 
-### Optional bounded controls (code defaults; not added to the protected 84-variable manifest)
+### Optional bounded controls (code defaults; not added as production variables)
 
-- `SMART_MONEY_REGISTRY_LIMIT` (30, max 30)
+- `SMART_MONEY_REGISTRY_LIMIT` (50, max 50)
+- `SMART_MONEY_CORE_WALLET_LIMIT` (30, max 30)
 - `SMART_MONEY_LIVE_WALLET_LIMIT` (10, max 10)
 - `SMART_MONEY_DISCOVERY_ENABLED` (1)
 - `SMART_MONEY_DISCOVERY_CANDIDATE_LIMIT` (60, max 120)
 - `SMART_MONEY_DISCOVERY_INTERVAL_HOURS` (24, min 12)
+- `SMART_MONEY_DISCOVERY_BOOTSTRAP_COHORTS` (12, max 40)
+- `SMART_MONEY_DISCOVERY_BOOTSTRAP_INTERVAL_MINUTES` (15, min 15)
+- `SMART_MONEY_MIN_PUBLISH_REGISTRY` (30)
+- `SMART_MONEY_PUBLICATION_CANARY_MINUTES` (60, min 15)
 - `SMART_MONEY_QUEUE_SIZE` (256)
 - `SMART_MONEY_RECONCILE_SECONDS` (300; live top-10 snapshots/recovery)
-- `SMART_MONEY_REGISTRY_POLL_SECONDS` (3600, min 900; one-page cursor poll for non-WS wallets)
+- `SMART_MONEY_REGISTRY_POLL_SECONDS` (900, min 900; one-page cursor poll for non-WS wallets)
 - `SMART_MONEY_RANKING_INTERVAL_HOURS` (24)
 - `SMART_MONEY_REPORT_HOUR_IRAN` (9)
 - `SMART_MONEY_REST_WEIGHT_PER_MINUTE` (600, max 1000)
-- `SMART_MONEY_REST_MAX_PAGES` (5)
+- `SMART_MONEY_REST_MAX_PAGES` (10)
 - `SMART_MONEY_RECONNECT_BASE_SECONDS` (1)
 - `SMART_MONEY_RECONNECT_MAX_SECONDS` (60)
 - `SMART_MONEY_DELIVERY_MAX_ATTEMPTS` (8)
@@ -241,14 +243,14 @@ No extra Railway service, replica, Redis, database, volume, cron service, or pai
 
 ## 11. Activation sequence
 
-1. Complete focused/full regressions and review the additive migration; take the existing DB backup required by operations policy.
-2. Run bounded discovery and inspect every officially verified selection (up to 30; never pad the registry to a target count), plus retained completeness evidence; reject every capped or contradictory candidate.
-3. Prove the existing VIVA bot is an administrator able to post in the exact retired VIVA Moon Signals channel; explicitly set `VIVA_SEND_JOURNAL=0` and confirm the legacy journal publisher is off.
-4. Deploy code with `SMART_MONEY_ENABLED=0` and Telegram off.
-5. Confirm scanner confirmation timing, monitor cadence, `/healthz`, CPU/RAM, DB pool, and logs are unchanged.
-6. Apply/allow the isolated schema and enable Radar with Telegram still off.
-7. Observe a bounded canary and reconcile ledger versus official REST snapshots; compare Railway resource metrics against the pre-rollout baseline.
-8. Enable Radar Telegram only after destination/permission preflight passes. Never send a permission-test message to an active or wrong destination.
+1. Complete focused/full regressions, capture the operations backup/proof, and apply the additive migration transactionally.
+2. Run the identity-locked activation preflight: prove exact `Setup 4/production`, exact title/chat identity `VIVA-MON-SIGNALS`, same current VIVA bot, administrator post permission, and `VIVA_SEND_JOURNAL=0`; never call `sendMessage`.
+3. Add only the six reviewed activation variables with `skipDeploys=true`, proving every unrelated value and the active deployment ID unchanged.
+4. Deploy the exact tested release SHA through the release-only local-source workflow and prove scanner health, durable DB, exact boot SHA, isolated Radar startup, and Telegram destination verification.
+5. Keep publication disarmed while rotating cohorts build the tiered registry, every wallet receives a non-publishing baseline, and REST snapshots reconcile.
+6. Require at least 30 selected wallets, at least one Tier A wallet, every baseline/rank/tier valid, and a continuous 60-minute canary. Any regression resets/disarms the gate.
+7. Arm the outbox automatically only after all gates pass. Events seen before the gate are marked non-publish and are not replayed as stale alerts; every later lifecycle event retains durable outbox/reply-chain semantics.
+8. Continue daily rotating discovery toward <=30 Tier A and <=50 total without padding; page-capped, contradictory, stale, unsafe, or incomplete candidates remain rejected.
 
 ## 12. Rollback
 

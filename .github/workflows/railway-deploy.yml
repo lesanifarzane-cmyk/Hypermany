@@ -297,9 +297,11 @@ jobs:
           manifest = json.loads(Path(
               "ops/railway/env_mon_setup.manifest.json").read_text(encoding="utf-8"))
           expected_keys = set(manifest.get("keys") or [])
-          if not isinstance(values, dict) or set(values) != expected_keys \
-                  or len(expected_keys) != 84:
-              raise SystemExit("destination variables do not match the exact 84-key manifest")
+          expected_count = int(manifest.get("user_managed_variable_count") or 0)
+          if (not isinstance(values, dict) or set(values) != expected_keys
+                  or len(expected_keys) != expected_count):
+              raise SystemExit(
+                  "destination variables do not match the exact reviewed manifest")
           for key in manifest.get("protected_value_keys") or []:
               if not str(values.get(key) or ""):
                   raise SystemExit("a protected destination variable is empty")
@@ -537,20 +539,45 @@ jobs:
               try:
                   with urllib.request.urlopen(url, timeout=25) as response:
                       body = json.loads(response.read())
-                  database = ((body.get("diag") or {}).get("database") or {})
+                  diag = body.get("diag") or {}
+                  database = diag.get("database") or {}
+                  radar = diag.get("smart_money_radar") or {}
+                  radar_phase = str(radar.get("phase") or "")
+                  radar_ok = bool(
+                      radar.get("enabled") is True
+                      and radar.get("running") is True
+                      and radar.get("telegram_destination_verified") is True
+                      and radar_phase not in {
+                          "ACTIVATION_BLOCKED", "STARTUP_FAILED",
+                          "FAILED_ISOLATED", "STATUS_ERROR", "LEASE_LOST"})
                   if (response.status == 200
                           and str(body.get("boot_sha") or "").lower() == expected
                           and database.get("status") == "ok"
-                          and database.get("durable") is True):
+                          and database.get("durable") is True
+                          and radar_ok):
                       print("database proof:", json.dumps(database, sort_keys=True))
+                      print("radar proof:", json.dumps({
+                          "enabled": radar.get("enabled"),
+                          "running": radar.get("running"),
+                          "phase": radar_phase,
+                          "registry_count": radar.get("registry_count"),
+                          "tier_a_count": radar.get("tier_a_count"),
+                          "tier_b_count": radar.get("tier_b_count"),
+                          "telegram_destination_verified": radar.get(
+                              "telegram_destination_verified"),
+                          "telegram_publication_ready": radar.get(
+                              "telegram_publication_ready"),
+                      }, sort_keys=True))
                       with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
                           handle.write("database_read=ok\n")
                           handle.write("database_durable=true\n")
+                          handle.write("radar_activation=ready\n")
                       raise SystemExit(0)
                   last = json.dumps({
                       "http": response.status,
                       "boot_sha": body.get("boot_sha"),
                       "database": database,
+                      "radar": radar,
                   }, sort_keys=True)
               except Exception as exc:
                   last = f"{type(exc).__name__}: {str(exc)[:180]}"
@@ -570,11 +597,13 @@ jobs:
           RESULTS_PANEL: ${{ steps.runtime.outputs.results_panel }}
           DATABASE_READ: ${{ steps.database.outputs.database_read }}
           DATABASE_DURABLE: ${{ steps.database.outputs.database_durable }}
+          RADAR_ACTIVATION: ${{ steps.database.outputs.radar_activation }}
         run: |
           set -euo pipefail
           [ -n "$DEPLOYMENT_ID" ] && [ "$BOOT_SHA" = "${GITHUB_SHA:0:12}" ] \
             && [ "$RESULTS_PANEL" = "removed" ] \
-            && [ "$DATABASE_READ" = "ok" ] && [ "$DATABASE_DURABLE" = "true" ] || {
+            && [ "$DATABASE_READ" = "ok" ] && [ "$DATABASE_DURABLE" = "true" ] \
+            && [ "$RADAR_ACTIVATION" = "ready" ] || {
             echo "::error::deploy proof inputs are incomplete"; exit 1;
           }
           tag="deploy/production-${GITHUB_SHA}"
@@ -596,6 +625,10 @@ jobs:
           tier_spot_deep_minutes=15
           database_read=$DATABASE_READ
           database_durable=$DATABASE_DURABLE
+          smart_money_radar_activation=$RADAR_ACTIVATION
+          telegram_destination=VIVA-MON-SIGNALS
+          telegram_permission_probe_message_sent=0
+          publication_gate=min-30-plus-canary
           results_panel=removed
           results_routes_http=404
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

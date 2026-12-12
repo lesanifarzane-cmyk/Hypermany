@@ -104,8 +104,8 @@ def main() -> None:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     expected_keys = set(manifest.get("keys") or [])
     expected_count = int(manifest.get("user_managed_variable_count") or 0)
-    if expected_count != 84 or len(expected_keys) != expected_count:
-        raise RuntimeError("repository variable manifest is not the exact 84-key contract")
+    if expected_count <= 0 or len(expected_keys) != expected_count:
+        raise RuntimeError("repository variable manifest count/key contract is inconsistent")
 
     account = gql("""query { me { id name
       workspaces { id name projects { edges { node { id name } } } } } }""").get("me") or {}

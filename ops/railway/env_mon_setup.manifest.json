@@ -4,14 +4,15 @@
   "service": "Setup 4",
   "repository": "lesanifarzane-cmyk/Setup-4",
   "branch": "release",
-  "user_managed_variable_count": 84,
+  "user_managed_variable_count": 90,
   "protected_value_keys": [
     "DATABASE_URL",
     "GEMINI_API_KEY",
+    "SMART_MONEY_TELEGRAM_BOT_TOKEN",
     "TELEGRAM_TOKEN",
     "VIVA_APP_PASSWORD"
   ],
-  "reference_nonsecret_count": 80,
+  "reference_nonsecret_count": 85,
   "post_reference_calibrations": {
     "EXPERIMENTAL_TLBREAK_ENABLED": "false",
     "P1234_MIN_ADX": "20",
@@ -81,6 +82,11 @@
     "RANGE_FRACTION_TARGETS",
     "RISK_PERCENT",
     "SKIP_DEAD_GATE_CANDIDATES",
+    "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION",
+    "SMART_MONEY_ENABLED",
+    "SMART_MONEY_TELEGRAM_BOT_TOKEN",
+    "SMART_MONEY_TELEGRAM_CHAT_ID",
+    "SMART_MONEY_TELEGRAM_ENABLED",
     "SPOT_SYMBOL_LIMIT",
     "SPOT_UPDATE_EVENTS_ENABLED",
     "TECHCLASSIC_ENABLED",
@@ -102,6 +108,7 @@
     "VIVA_PREBREAK_EVERY_MIN",
     "VIVA_PREBREAK_INSIDE_ATR",
     "VIVA_PREBREAK_MAX_PER_CYCLE",
+    "VIVA_SEND_JOURNAL",
     "VIVA_SETUP_CANDLE_MIN",
     "VIVA_SETUP_WEEKLY_LICENCE",
     "VIVA_SPOT_CANDLE_MIN",
@@ -116,5 +123,32 @@
     "WEB_THREADS"
   ],
   "secret_values_in_repository": false,
-  "provisioning_source": "verified encrypted recovery archive; values restored directly with skipDeploys=true"
+  "provisioning_source": "verified encrypted recovery archive; values restored directly with skipDeploys=true",
+  "activation_added_keys": [
+    "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION",
+    "SMART_MONEY_ENABLED",
+    "SMART_MONEY_TELEGRAM_BOT_TOKEN",
+    "SMART_MONEY_TELEGRAM_CHAT_ID",
+    "SMART_MONEY_TELEGRAM_ENABLED",
+    "VIVA_SEND_JOURNAL"
+  ],
+  "smart_money_activation_profile": {
+    "channel_title": "VIVA-MON-SIGNALS",
+    "derived_equalities": {
+      "SMART_MONEY_TELEGRAM_BOT_TOKEN": "TELEGRAM_TOKEN",
+      "SMART_MONEY_TELEGRAM_CHAT_ID": "CHAT_ID_VIVA_SIGNALS"
+    },
+    "fixed_values": {
+      "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION": "1",
+      "SMART_MONEY_ENABLED": "1",
+      "SMART_MONEY_TELEGRAM_ENABLED": "1",
+      "VIVA_SEND_JOURNAL": "0"
+    },
+    "telegram_preflight_methods": [
+      "getMe",
+      "getChat",
+      "getChatMember"
+    ],
+    "test_message_sent": false
+  }
 }

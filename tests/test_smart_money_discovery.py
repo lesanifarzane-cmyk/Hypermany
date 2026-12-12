@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 import json
 import sqlite3
@@ -19,6 +20,7 @@ from smart_money.hyperliquid import (
     HyperliquidError, HyperliquidPublicClient, order_fill_rows,
 )
 from smart_money.models import WalletMetrics
+from smart_money.selection import TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO
 from smart_money.store import SqlRadarStore
 from smart_money.telegram import DedicatedTelegramPublisher, TelegramDeliveryError
 
@@ -108,6 +110,23 @@ def test_candidate_source_filters_vault_address_and_leader_deterministically():
     assert first == second
 
 
+def test_candidate_prefilter_keeps_anchor_and_rotates_source_cohorts():
+    wallets = [f"0x{index:040x}" for index in range(1, 21)]
+    leaderboard = {"leaderboardRows": [
+        _leaderboard_row(wallet, pnl=str(10_000 + index))
+        for index, wallet in enumerate(wallets)
+    ]}
+    first, total = prefilter_candidates(
+        leaderboard, [], limit=8, cohort_index=0)
+    second, total_again = prefilter_candidates(
+        leaderboard, [], limit=8, cohort_index=1)
+    assert total == total_again == 20
+    assert len(first) == len(second) == 8
+    assert first[0].wallet == second[0].wallet
+    assert {item.wallet for item in first[1:]} != {
+        item.wallet for item in second[1:]}
+
+
 def test_boundary_position_uses_official_exit_samples_without_false_low_confidence():
     now = 2_000_000_000_000
     verified = _verify(OfficialClient(_exit_rows(now)), now)
@@ -153,7 +172,7 @@ def test_legacy_analytics_semantics_force_clean_full_rebuild():
     assert rebuilt.evidence["verification_mode"] == "FULL"
     assert rebuilt.evidence["fills_request_start_ms"] == \
         now + 86_400_000 - 95 * 86_400_000
-    assert rebuilt.analytics_state["version"] == 3
+    assert rebuilt.analytics_state["version"] == 4
     assert rebuilt.metrics.valid_closed_trades_90d == 20
 
 
@@ -227,6 +246,28 @@ def _eligible_verified(wallet: str, *, rank: int = 1) -> VerifiedWallet:
     )
 
 
+def test_tiered_selection_relaxes_only_alt_identity_and_never_unsafe_exposure():
+    strict = _eligible_verified(WALLET_A)
+    tier_b = _eligible_verified(WALLET_B)
+    tier_b.metrics = replace(
+        tier_b.metrics,
+        low_confidence_reason="LOW_ALTCOIN_ACTIVITY,LOW_ALTCOIN_DIVERSITY",
+        altcoin_trade_ratio=0.0, unique_altcoins_90d=0, score=75.0)
+    unsafe = _eligible_verified(WALLET_C)
+    unsafe.metrics = replace(
+        unsafe.metrics,
+        low_confidence_reason="UNSAFE_OR_OPAQUE_EXPOSURE",
+        unsafe_exposure_fill_count_90d=1, score=99.0)
+
+    selected = select_verified(
+        [tier_b, unsafe, strict], limit=50, core_limit=30)
+    assert [item.wallet for item in selected] == [WALLET_A, WALLET_B]
+    assert selected[0].selection_tier == TIER_A_ALT_CORE
+    assert selected[1].selection_tier == TIER_B_PROVEN_CRYPTO
+    assert selected[1].selection_reason == "COMPLETE_CRYPTO_PERFORMER"
+    assert all(item.wallet != WALLET_C for item in selected)
+
+
 def test_candidate_screen_rejects_internal_position_chain_mismatch():
     now = 2_000_000_000_000
     coherent = [
@@ -293,6 +334,15 @@ def test_capped_recent_screen_is_uncertain_not_a_false_negative():
     assert "SCREEN_LOW_ALTCOIN_ACTIVITY" in \
         screen["evidence"]["advisory_reasons"]
     assert screen["evidence"]["reasons"] == []
+
+    rows[100]["startPosition"] = "9999"
+    ambiguous = discovery._screen_candidate(
+        CandidateHint(WALLET_C, 1.0), Client(), now_ms=now,
+        minimum_closed_trades=20, minimum_altcoin_ratio=.55,
+        minimum_unique_altcoins=3)
+    assert ambiguous["passed"] is True
+    assert "SCREEN_POSITION_CHAIN_MISMATCH" in \
+        ambiguous["evidence"]["advisory_reasons"]
 
 
 def test_screen_shortlist_reserves_bounded_capped_exploration():
@@ -423,8 +473,10 @@ def test_schema_init_upgrades_known_legacy_analytics_columns(tmp_path):
         candidate_columns = {
             row["name"] for row in db.execute(
                 "PRAGMA table_info(smart_money_discovery_candidates)").fetchall()}
-    assert "analytics_state_json" in wallet_columns
-    assert "analytics_state_json" in candidate_columns
+    assert {"analytics_state_json", "selection_tier", "selection_reason"} \
+        <= wallet_columns
+    assert {"analytics_state_json", "selection_tier", "selection_reason"} \
+        <= candidate_columns
 
 
 def test_discovery_commit_is_audited_atomic_and_never_empties_healthy_registry(tmp_path):
@@ -439,7 +491,7 @@ def test_discovery_commit_is_audited_atomic_and_never_empties_healthy_registry(t
     assert [row["wallet"] for row in store.list_wallets(selected_only=True)] == [WALLET_A]
     assert store.last_discovery_completed_ms() == 200
 
-    selected = _eligible_verified(WALLET_C)
+    selected = select_verified([_eligible_verified(WALLET_C)])[0]
     complete = DiscoveryRun(
         run_id="complete", started_at_ms=300, completed_at_ms=400,
         leaderboard_sha256="l2", vaults_sha256="v2",
@@ -456,6 +508,7 @@ def test_discovery_commit_is_audited_atomic_and_never_empties_healthy_registry(t
     rows = store.list_wallets(selected_only=True)
     assert [row["wallet"] for row in rows] == [WALLET_C]
     assert rows[0]["rank_value"] == 1
+    assert rows[0]["selection_tier"] == TIER_A_ALT_CORE
     assert rows[0]["last_fill_time_ms"] == 1_999_999_999_000
     assert rows[0]["last_funding_time_ms"] == 1_999_999_998_000
     assert rows[0]["baseline_complete"] == 0
@@ -513,7 +566,7 @@ def test_discovery_commit_is_audited_atomic_and_never_empties_healthy_registry(t
     assert preserved["rank_value"] == 0
 
 
-def test_activation_requires_same_bot_exact_retired_destination_and_old_publisher_off(
+def test_activation_requires_same_bot_exact_viva_mon_signals_and_old_journal_off(
         monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://durable.example/viva")
     config = SmartMoneyConfig(
@@ -521,31 +574,31 @@ def test_activation_requires_same_bot_exact_retired_destination_and_old_publishe
         telegram_enabled=True,
         telegram_bot_token="same-token",
         telegram_chat_id="-100-retired",
-        allow_retired_moon_destination=True,
+        allow_viva_mon_signals_destination=True,
     )
     assert config.activation_errors(
         existing_channel_ids=["-100-retired"],
-        retired_moon_chat_id="-100-retired",
+        viva_mon_signals_chat_id="-100-retired",
         legacy_journal_explicitly_disabled=True,
         viva_bot_token="same-token",
     ) == []
     assert any("same current VIVA" in item for item in config.activation_errors(
-        retired_moon_chat_id="-100-retired",
+        viva_mon_signals_chat_id="-100-retired",
         legacy_journal_explicitly_disabled=True,
         viva_bot_token="different-token",
     ))
-    assert any("must target the retired" in item for item in
+    assert any("must target the exact VIVA-MON-SIGNALS" in item for item in
                SmartMoneyConfig(
                    enabled=True, telegram_enabled=True,
                    telegram_bot_token="same-token", telegram_chat_id="-100-wrong",
-                   allow_retired_moon_destination=True,
+                   allow_viva_mon_signals_destination=True,
                ).activation_errors(
-                   retired_moon_chat_id="-100-retired",
+                   viva_mon_signals_chat_id="-100-retired",
                    legacy_journal_explicitly_disabled=True,
                    viva_bot_token="same-token"))
     assert any("not explicitly disabled" in item for item in
                config.activation_errors(
-                   retired_moon_chat_id="-100-retired",
+                   viva_mon_signals_chat_id="-100-retired",
                    legacy_journal_explicitly_disabled=False,
                    viva_bot_token="same-token"))
 
@@ -572,7 +625,8 @@ def test_telegram_permission_preflight_is_read_only_and_exact_destination():
         if method == "getMe":
             return Response({"id": 123, "is_bot": True})
         if method == "getChat":
-            return Response({"id": -100123, "type": "channel"})
+            return Response({"id": -100123, "type": "channel",
+                             "title": "VIVA-MON-SIGNALS"})
         if method == "getChatMember":
             return Response({
                 "status": "administrator", "can_post_messages": True})
@@ -582,14 +636,28 @@ def test_telegram_permission_preflight_is_read_only_and_exact_destination():
         "same-viva-token", "-100123", opener=opener)
     proof = publisher.verify_destination()
     assert proof["can_post_messages"] is True
+    assert proof["chat_title"] == "VIVA-MON-SIGNALS"
     assert calls == ["getMe", "getChat", "getChatMember"]
+
+    def wrong_title(request, timeout):
+        method = request.full_url.rsplit("/", 1)[-1]
+        if method == "getMe":
+            return Response({"id": 123, "is_bot": True})
+        return Response({
+            "id": -100123, "type": "channel", "title": "Wrong Channel"})
+
+    with pytest.raises(TelegramDeliveryError, match="exact VIVA-MON-SIGNALS"):
+        DedicatedTelegramPublisher(
+            "same-viva-token", "-100123", opener=wrong_title
+        ).verify_destination()
 
     def denied(request, timeout):
         method = request.full_url.rsplit("/", 1)[-1]
         if method == "getMe":
             return Response({"id": 123, "is_bot": True})
         if method == "getChat":
-            return Response({"id": -100123, "type": "channel"})
+            return Response({"id": -100123, "type": "channel",
+                             "title": "VIVA-MON-SIGNALS"})
         return Response({"status": "member", "can_post_messages": False})
 
     with pytest.raises(TelegramDeliveryError, match="lacks post permission"):
