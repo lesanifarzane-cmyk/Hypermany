@@ -586,8 +586,65 @@ def test_all_server_owned_radar_tables_are_closed_to_postgrest_roles():
     migration = Path(
         "database/migrations/20261019_smart_money_radar.sql").read_text(
             encoding="utf-8")
-    assert "ENABLE ROW LEVEL SECURITY" in runtime_schema
-    assert "CREATE POLICY" not in migration.upper()
+    assert "Production DDL is migration-owned" in runtime_schema
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM anon, authenticated" \
+        in migration
+    assert "GRANT SELECT, INSERT, UPDATE, DELETE" in migration
+    assert "CREATE POLICY smart_money_viva_app_server" in migration
+    assert "OWNER TO viva_app" not in migration
     for table in _RADAR_TABLES:
         assert (f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;"
                 in migration)
+
+
+def test_postgres_runtime_validates_schema_without_ddl(monkeypatch):
+    from contextlib import contextmanager
+
+    from smart_money.store import (
+        _POSTGRES_REQUIRED_COLUMNS, _RADAR_TABLES,
+    )
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchall(self):
+            return list(self.rows)
+
+    class Session:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, sql, params=()):
+            del params
+            self.statements.append(sql)
+            if "FROM pg_class" in sql:
+                return Result([{
+                    "table_name": table, "rls_enabled": True,
+                    "can_select": True, "can_insert": True,
+                    "can_update": True, "can_delete": True,
+                } for table in _RADAR_TABLES])
+            if "information_schema.columns" in sql:
+                return Result([
+                    {"table_name": table, "column_name": column}
+                    for table, columns in _POSTGRES_REQUIRED_COLUMNS.items()
+                    for column in columns
+                ])
+            if "FROM pg_policies" in sql:
+                return Result([{"tablename": table}
+                               for table in _RADAR_TABLES])
+            raise AssertionError(f"unexpected PostgreSQL statement: {sql}")
+
+    session = Session()
+
+    @contextmanager
+    def connection():
+        yield session
+
+    store = SqlRadarStore(use_postgres=True)
+    monkeypatch.setattr(store, "_connection", connection)
+    store.init_schema()
+    assert store._schema_ready is True
+    assert len(session.statements) == 3
+    assert all(statement.lstrip().upper().startswith("SELECT")
+               for statement in session.statements)

@@ -34,6 +34,22 @@ _RADAR_TABLES = (
     "smart_money_discovery_candidates",
     "smart_money_leases",
 )
+_POSTGRES_SERVER_POLICY = "smart_money_viva_app_server"
+_POSTGRES_REQUIRED_COLUMNS = {
+    "smart_money_wallets": {
+        "wallet", "analytics_state_json", "selection_tier", "selection_reason"},
+    "smart_money_positions": {"wallet", "asset", "position_id"},
+    "smart_money_fills": {"fill_id", "wallet", "processed_at_ms"},
+    "smart_money_events": {
+        "event_id", "delivery_status", "delivery_claimed_at_ms"},
+    "smart_money_assets": {"asset", "first_seen_baseline"},
+    "smart_money_reports": {"report_id", "delivery_status"},
+    "smart_money_discovery_runs": {"run_id", "completed_at_ms"},
+    "smart_money_discovery_candidates": {
+        "run_id", "wallet", "analytics_state_json", "selection_tier",
+        "selection_reason"},
+    "smart_money_leases": {"lease_name", "owner_id", "expires_at_ms"},
+}
 
 
 class SqlRadarStore:
@@ -93,6 +109,73 @@ class SqlRadarStore:
         finally:
             conn.close()
 
+    def _validate_postgres_schema(self, db) -> None:
+        """Validate the owner-managed production schema without issuing DDL."""
+        contract_rows = db.execute(
+            """SELECT c.relname AS table_name,
+                      c.relrowsecurity AS rls_enabled,
+                      has_table_privilege(
+                          current_user, c.oid, 'SELECT') AS can_select,
+                      has_table_privilege(
+                          current_user, c.oid, 'INSERT') AS can_insert,
+                      has_table_privilege(
+                          current_user, c.oid, 'UPDATE') AS can_update,
+                      has_table_privilege(
+                          current_user, c.oid, 'DELETE') AS can_delete
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relkind = 'r'
+                  AND c.relname LIKE 'smart_money_%'
+                ORDER BY c.relname""").fetchall()
+        rows = {_row_dict(row).get("table_name"): _row_dict(row)
+                for row in contract_rows}
+        expected = set(_RADAR_TABLES)
+        if set(rows) != expected:
+            missing = sorted(expected - set(rows))
+            extra = sorted(set(rows) - expected)
+            raise RuntimeError(
+                "Smart Money PostgreSQL table contract mismatch: "
+                f"missing={missing} extra={extra}")
+        for table, row in rows.items():
+            if row.get("rls_enabled") is not True:
+                raise RuntimeError(
+                    f"Smart Money PostgreSQL RLS is disabled for {table}")
+            if not all(row.get(key) is True for key in (
+                    "can_select", "can_insert", "can_update", "can_delete")):
+                raise RuntimeError(
+                    f"Smart Money PostgreSQL CRUD grant is incomplete for {table}")
+
+        column_rows = db.execute(
+            """SELECT table_name, column_name
+                 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name LIKE 'smart_money_%'""").fetchall()
+        available: dict[str, set[str]] = {}
+        for raw in column_rows:
+            row = _row_dict(raw)
+            available.setdefault(str(row.get("table_name") or ""), set()).add(
+                str(row.get("column_name") or ""))
+        for table, required in _POSTGRES_REQUIRED_COLUMNS.items():
+            missing = sorted(required - available.get(table, set()))
+            if missing:
+                raise RuntimeError(
+                    f"Smart Money PostgreSQL columns missing for {table}: {missing}")
+
+        policy_rows = db.execute(
+            """SELECT tablename
+                 FROM pg_policies
+                WHERE schemaname = 'public'
+                  AND policyname = 'smart_money_viva_app_server'
+                  AND current_user::name = ANY(roles)
+                  AND cmd = 'ALL'""").fetchall()
+        policy_tables = {
+            str(_row_dict(row).get("tablename") or "") for row in policy_rows}
+        if policy_tables != expected:
+            missing = sorted(expected - policy_tables)
+            raise RuntimeError(
+                "Smart Money PostgreSQL server RLS policy is incomplete: "
+                f"missing={missing}")
+
     def init_schema(self) -> None:
         if self._schema_ready:
             return
@@ -100,6 +183,12 @@ class SqlRadarStore:
             if self._schema_ready:
                 return
             with self._connection() as db:
+                if self.use_postgres:
+                    # Production DDL is migration-owned. The restricted app
+                    # login validates its exact contract and performs CRUD only.
+                    self._validate_postgres_schema(db)
+                    self._schema_ready = True
+                    return
                 statements = [
                     """CREATE TABLE IF NOT EXISTS smart_money_wallets (
                         wallet TEXT PRIMARY KEY,
@@ -244,33 +333,18 @@ class SqlRadarStore:
                     "selection_tier": "TEXT NOT NULL DEFAULT ''",
                     "selection_reason": "TEXT NOT NULL DEFAULT ''",
                 }
-                if self.use_postgres:
-                    for table in (
-                            "smart_money_wallets",
-                            "smart_money_discovery_candidates"):
-                        for column, definition in additive_columns.items():
+                for table in (
+                        "smart_money_wallets",
+                        "smart_money_discovery_candidates"):
+                    columns = {
+                        str(row["name"]) for row in
+                        db.execute(f"PRAGMA table_info({table})").fetchall()
+                    }
+                    for column, definition in additive_columns.items():
+                        if column not in columns:
                             db.execute(
-                                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS "
+                                f"ALTER TABLE {table} ADD COLUMN "
                                 f"{column} {definition}")
-                    # Supabase grants API roles privileges on new public tables
-                    # by default. No PostgREST-facing policy is intended for
-                    # this server-owned ledger, so RLS must deny those roles.
-                    for table in _RADAR_TABLES:
-                        db.execute(
-                            f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
-                else:
-                    for table in (
-                            "smart_money_wallets",
-                            "smart_money_discovery_candidates"):
-                        columns = {
-                            str(row["name"]) for row in
-                            db.execute(f"PRAGMA table_info({table})").fetchall()
-                        }
-                        for column, definition in additive_columns.items():
-                            if column not in columns:
-                                db.execute(
-                                    f"ALTER TABLE {table} ADD COLUMN "
-                                    f"{column} {definition}")
             self._schema_ready = True
 
     def upsert_wallet(self, wallet: str, *, selected: bool = True,

@@ -160,10 +160,9 @@ CREATE TABLE IF NOT EXISTS public.smart_money_leases (
     updated_at_ms BIGINT NOT NULL
 );
 
--- Supabase grants its API roles privileges on new public tables by default.
--- This ledger is server-owned and intentionally has no PostgREST policies, so
--- RLS denies anon/authenticated access while the database owner and roles with
--- RLS bypass retain the existing direct server path.
+-- Supabase grants API roles privileges on new public tables by default. Revoke
+-- PostgREST-facing roles explicitly, then allow only the restricted direct
+-- runtime login through one deterministic RLS policy per Radar table.
 ALTER TABLE public.smart_money_wallets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.smart_money_positions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.smart_money_fills ENABLE ROW LEVEL SECURITY;
@@ -173,5 +172,35 @@ ALTER TABLE public.smart_money_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.smart_money_discovery_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.smart_money_discovery_candidates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.smart_money_leases ENABLE ROW LEVEL SECURITY;
+
+DO $$
+DECLARE
+    radar_table TEXT;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'viva_app') THEN
+        RAISE EXCEPTION 'required Setup 4 runtime role viva_app does not exist';
+    END IF;
+    FOREACH radar_table IN ARRAY ARRAY[
+        'smart_money_wallets', 'smart_money_positions',
+        'smart_money_fills', 'smart_money_events', 'smart_money_assets',
+        'smart_money_reports', 'smart_money_discovery_runs',
+        'smart_money_discovery_candidates', 'smart_money_leases'
+    ] LOOP
+        EXECUTE format(
+            'REVOKE ALL PRIVILEGES ON TABLE public.%I FROM anon, authenticated',
+            radar_table);
+        EXECUTE format(
+            'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO viva_app',
+            radar_table);
+        EXECUTE format(
+            'DROP POLICY IF EXISTS smart_money_viva_app_server ON public.%I',
+            radar_table);
+        EXECUTE format(
+            'CREATE POLICY smart_money_viva_app_server ON public.%I '
+            'FOR ALL TO viva_app USING (true) WITH CHECK (true)',
+            radar_table);
+    END LOOP;
+END
+$$;
 
 COMMIT;
