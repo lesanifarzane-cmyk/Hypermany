@@ -122,9 +122,10 @@ def test_chart_text_pair_is_lock_atomic():
     assert "_CHAT_SEND_LOCKS" in src and "_chat_send_lock(target)" in src
 
 
-# ── law 8: approved trigger TFs — 30m + 2h join TechnoClassic ─────────────
-def test_technoclassic_pattern_tfs_include_30m_2h():
-    from config import get_settings
-    settings = get_settings()
+# ── law 8: intraday TechnoClassic frames; 1d remains context-only ────────
+def test_technoclassic_pattern_tfs_include_intraday_and_exclude_daily():
+    from config import Settings
+    settings = Settings()
     tfs = [t.strip() for t in settings.technoclassic_pattern_tfs.split(",")]
-    assert "30m" in tfs and "2h" in tfs and "1h" in tfs and "4h" in tfs and "1d" in tfs
+    assert {"30m", "2h", "1h", "4h"} <= set(tfs)
+    assert "1d" not in tfs

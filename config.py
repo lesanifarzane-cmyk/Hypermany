@@ -237,9 +237,9 @@ class Settings:
     # Experimental TLBREAK (trendline/channel breakout) detector.
     experimental_tlbreak_enabled: bool = True
     viva_tlbreak_enabled: bool = True
-    # TechnoClassic (stage 5): 4H/1D classical-pattern lifecycle. NEAR/READY
-    # pre-break previews + real TECHCLASSIC candidates on confirmed breaks
-    # (retest + lower-TF BOS via the shared VIVA_TLBREAK state machine).
+    # TechnoClassic (stage 5): intraday Setup lifecycle; 1d is context only.
+    # Real candidates use the governed futures trigger frames, while the
+    # optional legacy pre-break preview must not mint a daily pattern alert.
     technoclassic_enabled: bool = True
     technoclassic_preview_alerts: bool = True
     technoclassic_cooldown_hours: float = 8.0
@@ -247,7 +247,7 @@ class Settings:
     # reality build (Viva bug report 2026-09-10)
     # r30 (Viva 09-26 verdict): «۳۰ دقیقه و ۲ ساعته هم بد نیست، خوبه —
     # کیفیت بهتری داره» → 30m and 2h join the TechnoClassic pattern TFs.
-    technoclassic_pattern_tfs: str = "30m,1h,2h,4h,1d"
+    technoclassic_pattern_tfs: str = "30m,1h,2h,4h"
     technoclassic_reject_rate: float = 0.6
     technoclassic_stale_atr: float = 1.5
     technoclassic_htf_scoring: bool = True

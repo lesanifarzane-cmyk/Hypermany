@@ -123,22 +123,12 @@ def confirm_timeframe(style: str, fallback: str) -> str:
 
 
 # A trade style must not decide both the zone and entry timeframe implicitly.
-# These are the actual research tiers:
-# SCALP:    1h context → 15m structure → 5m zone → 1m confirmation
-# DAYTRADE: 4h context → 1h structure  → 15m zone → 5m confirmation
-# SWING:    1d context → 4h structure  → 1h zone  → 5m confirmation
+# Active futures scans use the intraday DAYTRADE/SWING trigger lanes; 1d is
+# available to them as CONTEXT only. The legacy GRAND profile is serialized
+# solely for reading/monitoring old public chains; GrandEngine emits no new row.
 TIMEFRAME_PROFILES = {
-    # Viva 2026-09-13 ladder (his words, all four streams live):
-    #   1D = سویینگ بلندمدت (structure 1D, confirmed by a closed 4H),
-    #   4H = سویینگ میان‌مدت (higher structure 1D, confirmed by a closed 1H),
-    #   1H = سویینگ میان‌مدت (context 4H, confirmed by a closed 15m),
-    #   15m = کوتاه‌مدت (context 1H, confirmed by a closed 5m).
-    # The alert/licence timeframe is the TRIGGER entry = the pattern TF the
-    # alert names, so «۳ مجوز روی هر تایم تریگر» counts exactly what a human
-    # reads on the message.
-    # Viva 09-16 night-2 four-TF world: 15m short swing, 1h+4h mid swing,
-    # 1d long swing.  SCALP/5m retired; SWING carries BOTH mid triggers via
-    # PROFILE_OVERRIDE (see timeframe_profile).
+    # Persisted daily identities keep their historical interpretation until
+    # those chains expire; this is not an active trigger licence.
     "GRAND": ("1d", "4h", "1d"),
     "SWING": ("1d", "4h", "1h"),
     "DAYTRADE": ("4h", "1h", "15m"),
@@ -992,6 +982,13 @@ def _base_candidate(
     *,
     stop_spec: Optional[Dict] = None,
 ) -> Optional[SignalCandidate]:
+    # The shared candidate builder is the last common mint boundary: even a
+    # legacy/direct detector may use 1d for context, never as a futures trigger.
+    # GRAND is a retired legacy style/setup identity, not a second active lane.
+    if (str(style or "").strip().upper() == "GRAND"
+            or str(setup_code or "").strip().upper() == "GRAND"
+            or str(trigger_tf or "").strip().lower() == "1d"):
+        return None
     context_df = bundle.get(context_tf)
     trigger_df = bundle.get(trigger_tf)
     if context_df is None or trigger_df is None:
@@ -1829,6 +1826,10 @@ def _fatal_side_stop(frame, direction: str, entry: float, buffer: float) -> Opti
 
 
 def scan_setups(bundle: MarketBundle, style: str) -> List[SignalCandidate]:
+    # GRAND is retained only to decode/monitor existing daily chains. No new
+    # daily Setup may be minted, even by legacy direct scan_setups callers.
+    if str(style or "").strip().upper() == "GRAND":
+        return []
     candidates: List[SignalCandidate] = []
     # 2026-11-27 per-setup timeframe surgery.  The outer Swing engine visits
     # 30m/1h/2h/4h profiles separately; each setup now runs only on the frames

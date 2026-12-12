@@ -4183,6 +4183,67 @@ def _count_incanvas_sloped_lines(fig) -> int:
         return -1
 
 
+def _spot_atomic_geometry_frame(candidate: SignalCandidate,
+                                df: pd.DataFrame) -> Optional[pd.DataFrame]:
+    """Return the completed-candle evidence tape for a verified atomic quote.
+
+    ``_materialize_lifecycle_event_snapshot`` appends one zero-volume quote row
+    so the event price and timestamp are part of the immutable chart.  That row
+    is not a completed candle and must not serve as the right-hand confirmation
+    that turns the prior candle into a standard pivot.  Keep it in the drawing
+    and local live-price checks; remove it only from the public pivot/envelope
+    replay.  A marker without a row matching the persisted quote fails closed.
+    """
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    schema = str(md.get("chart_snapshot_schema") or "").strip().upper()
+    if not schema.startswith("ATOMIC_EVENT_QUOTE"):
+        return df
+    try:
+        if (df is None or len(df) < 3 or "timestamp" not in df.columns
+                or not {"open", "high", "low", "close", "volume"}.issubset(df.columns)):
+            return None
+        quote = float(md.get("chart_snapshot_price") or 0.0)
+        expected_at = pd.to_datetime(md.get("chart_snapshot_at"), utc=True,
+                                     errors="coerce")
+        actual_at = pd.to_datetime(df["timestamp"].iloc[-1], utc=True,
+                                    errors="coerce")
+        if (quote <= 0 or not math.isfinite(quote)
+                or pd.isna(expected_at) or pd.isna(actual_at)
+                or actual_at != expected_at):
+            return None
+
+        previous_close = float(df["close"].iloc[-2])
+        row = df.iloc[-1]
+        values = {
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+            "volume": float(row["volume"]),
+        }
+        if "turnover" in df.columns:
+            values["turnover"] = float(row["turnover"])
+        if not math.isfinite(previous_close) or previous_close <= 0:
+            return None
+
+        def _same(a, b):
+            return (math.isfinite(float(a)) and math.isfinite(float(b))
+                    and math.isclose(float(a), float(b), rel_tol=1e-10,
+                                     abs_tol=1e-12))
+
+        if (not _same(values["open"], previous_close)
+                or not _same(values["high"], max(previous_close, quote))
+                or not _same(values["low"], min(previous_close, quote))
+                or not _same(values["close"], quote)
+                or not _same(values["volume"], 0.0)
+                or ("turnover" in values and not _same(values["turnover"], 0.0))):
+            return None
+        return df.iloc[:-1].copy().reset_index(drop=True)
+    except Exception:
+        return None
+
+
 def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
     """R99q18 — THE SPOT CHART DRAWS THE ALERT'S OWN PATTERN.
 
@@ -4209,7 +4270,12 @@ def _spot_alert_view(candidate: SignalCandidate, df: pd.DataFrame, tf: str):
             from analysis.spot_adapter import (
                 spot_local_geometry_contract, validate_spot_public_geometry,
             )
-            geometry = validate_spot_public_geometry(primary, df)
+            _geometry_frame = _spot_atomic_geometry_frame(candidate, df)
+            if _geometry_frame is None:
+                return None
+            geometry = validate_spot_public_geometry(primary, _geometry_frame)
+            # Local freshness/distance is deliberately measured at the exact
+            # event quote, while the public pivot law sees completed candles only.
             local = spot_local_geometry_contract(primary, df, tf)
             if not geometry.allowed or not local.allowed:
                 return None
@@ -12829,6 +12895,17 @@ def send_technoclassic_preview(ev: dict) -> bool:
     target = CHAT_ID_EXECUTION or CHAT_ID_ADMIN
     sym = str(ev["symbol"]).upper()
     tf = str(ev.get("pattern_tf") or "4h")
+    # A fresh daily preview is a retired futures Setup lane. Preserve updates
+    # to a still-live legacy chain, but never create a new 1d alert.
+    if tf.strip().lower() == "1d":
+        _old = _gk(f"tc_chain|{sym}|{tf}", {}) or {}
+        _old_fresh = (
+            bool(_old.get("anchor"))
+            and (_t.time() - float(_old.get("ts") or 0)) < 48 * 3600
+            and _old.get("pattern") == str(ev.get("pattern"))
+        )
+        if not _old_fresh:
+            return False
     state = str(ev.get("state") or "")
     react = ev.get("reactions") or {}
     fade = ev.get("fade") or {}
@@ -12862,6 +12939,10 @@ def send_technoclassic_preview(ev: dict) -> bool:
     now = _t.time()
     fresh = bool(chain.get("anchor")) and (now - float(chain.get("ts") or 0)) < 48 * 3600 \
         and chain.get("pattern") == str(ev.get("pattern"))
+    # Re-check after the chart/preflight work: a daily legacy chain that expired
+    # during the call must not be silently recreated as a fresh Setup alert.
+    if tf.strip().lower() == "1d" and not fresh:
+        return False
     if not fresh:
         # ── new ANCHOR: full alert, permanent, starts a fresh unique code ──
         badge, _ = _setup_badge(cand)

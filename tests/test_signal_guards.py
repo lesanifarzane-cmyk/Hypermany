@@ -963,24 +963,22 @@ def test_confirmed_capacity_mirrors_key_without_consuming_watch_seats():
         root / "config.py", encoding="utf-8").read()
 
 
-def test_four_stream_ladder():
-    """Viva 2026-09-13 «۴ تایم تریگر»: 1D grand swing, 4H mid, 1H mid, 15m
-    short — every stream is a full alert/license tier, confirmed by ONE closed
-    candle of the timeframe one step below its pattern TF."""
+def test_legacy_grand_profile_is_kept_but_daily_engine_is_retired():
+    """Daily metadata remains for existing chains; no new daily Setup is emitted."""
     from analysis.setups_v7 import TIMEFRAME_PROFILES, expiry_hours_for
     from analysis.setups_v7 import confirm_timeframe_for_pattern as cf
-    # Viva 2026-09-16 night-2: four-TF world — 15m short swing (DAYTRADE),
-    # 1h+4h mid swing (SWING, dual trigger), 1d long swing (GRAND).
-    assert TIMEFRAME_PROFILES["GRAND"] == ("1d", "4h", "1d")
-    assert TIMEFRAME_PROFILES["SWING"] == ("1d", "4h", "1h")
+    assert TIMEFRAME_PROFILES["GRAND"] == ("1d", "4h", "1d")  # read-old-chain only
+    assert TIMEFRAME_PROFILES["SWING"] == ("1d", "4h", "1h")  # 1d context
     assert TIMEFRAME_PROFILES["DAYTRADE"] == ("4h", "1h", "15m")
-    assert cf("1d", "GRAND", "1d") == "4h"
+    assert cf("1d", "GRAND", "1d") == "4h"  # preserve old-chain confirmation
     assert cf("4h", "SWING", "4h") == "1h"
     assert cf("1h", "SWING", "1h") == "15m"
     assert cf("15m", "DAYTRADE", "15m") == "5m"
     from analysis.quality_engine import ENGINES, _live_styles
     assert {"GRAND", "SWING", "DAYTRADE", "SCALP"} <= set(ENGINES)
-    # SCALP engine stays built but is NOT live (scalp + 5m retired)
+    assert ENGINES["GRAND"].scan(object()) == []
+    # The style key remains for persisted rows; its engine cannot mint a new
+    # daily alert. SCALP remains built but is not live.
     assert set(_live_styles()) == {"DAYTRADE", "SWING", "GRAND"}
     assert expiry_hours_for("GRAND") >= 48
     assert expiry_hours_for("DAYTRADE") >= 12

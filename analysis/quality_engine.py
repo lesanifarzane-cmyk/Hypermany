@@ -76,17 +76,19 @@ class ScalpEngine:
 
 
 class GrandEngine:
-    """Viva 2026-09-13: 1D long-term swing stream — pattern on the daily
-    chart, context 4H, one closed 4H candle confirms."""
+    """Retired legacy daily trigger; the style key stays for old-chain reads.
+
+    The 2026-12-12 timeframe correction removes 1d Setup entries everywhere,
+    including one-off ``scan_bundle()`` calls with no explicit trigger filter.
+    Other active styles may still read 1d as context; this engine never mints a
+    new daily candidate. Existing persisted/public chains remain monitorable.
+    """
     name = "GRAND"
-    required_frames = ("1d", "4h", "1h")
+    required_frames = ()
 
     def scan(self, bundle: MarketBundle,
              trigger_tfs=None) -> List[SignalCandidate]:
-        if trigger_tfs is not None and "1d" not in {
-                str(tf).lower() for tf in trigger_tfs}:
-            return []
-        return scan_setups(bundle, self.name)
+        return []
 
 
 ENGINES = {"GRAND": GrandEngine(), "SWING": SwingEngine(),
@@ -136,9 +138,23 @@ def detect_bundle(bundle: MarketBundle,
     for style in _live_styles():
         engine = ENGINES[style]
         if trigger_tfs is None:
-            candidates.extend(engine.scan(bundle))
+            produced = engine.scan(bundle)
         else:
-            candidates.extend(engine.scan(bundle, trigger_tfs=trigger_tfs))
+            produced = engine.scan(bundle, trigger_tfs=trigger_tfs)
+        # Last futures discovery boundary, including direct/instant
+        # ``scan_bundle()`` callers: 1d may be present on the bundle as context,
+        # but no engine result on 1d is a new Setup candidate.
+        candidates.extend(
+            candidate for candidate in (produced or [])
+            if (
+                str(getattr(candidate, "trigger_timeframe", "") or "")
+                .strip().lower() != "1d"
+                and str(getattr(candidate, "style", "") or "")
+                .strip().upper() != "GRAND"
+                and str(getattr(candidate, "setup_code", "") or "")
+                .strip().upper() != "GRAND"
+            )
+        )
     return candidates
 
 

@@ -116,9 +116,41 @@ def test_skip_guard_is_fail_open_on_a_broken_bundle():
 
 # ── 3. cost: the Gemini breaker ────────────────────────────────────────────
 
+def test_gemini_advisory_is_default_off_without_api_or_pool_work(monkeypatch):
+    from ai import gemini_advisor as ga
+
+    monkeypatch.delenv("GEMINI_ADVISOR_ENABLED", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    class _C:
+        signal_id = "default-off"
+        symbol = "X"
+        trigger_timeframe = "1d"
+        style = "GRAND"
+        direction = "LONG"
+        setup_code = "TLBREAK"
+        score = 8
+        planned_entry = sl = tp1 = tp2 = 1.0
+        metadata = {}
+
+    class _NoSubmit:
+        @staticmethod
+        def submit(*_args, **_kwargs):
+            raise AssertionError("disabled Gemini must not enqueue work")
+
+    monkeypatch.setattr(ga, "_POOL", _NoSubmit())
+    with patch("ai.gemini_advisor.requests.post",
+               side_effect=AssertionError("disabled Gemini must not call API")) as post:
+        assert ga._advisor_enabled() is False
+        assert ga._generate(_C()) is None
+        ga.request_advisory_async(_C())
+    post.assert_not_called()
+
+
 def test_gemini_breaker_opens_after_consecutive_failures_and_recovers():
     from ai import gemini_advisor as ga
-    with patch.dict(os.environ, {"GEMINI_API_KEY": "x"}, clear=False):
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "x",
+                                 "GEMINI_ADVISOR_ENABLED": "1"}, clear=False):
         ga._BREAKER["fails"] = 0
         ga._BREAKER["until"] = 0.0
 

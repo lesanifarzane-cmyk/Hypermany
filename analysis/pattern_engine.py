@@ -1612,6 +1612,12 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
 
     cfg = _fit_cfg()
     context_tf, _refine_tf, trigger_tf = timeframe_profile(style)
+    # Direct legacy calls bypass the shared setups_v7 dispatcher. Apply the
+    # same futures timeframe policy here so 1d (including GRAND's old profile)
+    # can be context only, never the trigger that mints TECHCLASSIC/ALBROX.
+    from analysis.setup_timeframes import setup_detection_enabled
+    if not setup_detection_enabled(setup_code, trigger_tf):
+        return None
     # HTF is explanatory context only; absence of that optional text layer may
     # not block or redefine a complete native trigger-frame event.
     if not _ensure_frames(bundle, (trigger_tf,)):
@@ -2761,8 +2767,14 @@ def send_prebreak_alerts(bundle) -> Dict[str, int]:
         live = float((getattr(bundle, "ticker", None) or {}).get("last_price") or 0.0)
     except Exception:
         live = 0.0
-    tfs = [x.strip() for x in str(getattr(settings, "technoclassic_pattern_tfs", "1h,4h,1d")).split(",")
-           if x.strip() in _FIT_WINDOW]
+    # This optional legacy preview path used to accept 1d as a pattern frame.
+    # Keep it context-only even if an old environment variable still lists it.
+    tfs = list(dict.fromkeys(
+        tf for tf in (x.strip().lower() for x in str(
+            getattr(settings, "technoclassic_pattern_tfs", "1h,4h")
+        ).split(","))
+        if tf in _FIT_WINDOW and tf != "1d"
+    ))
     trig = None
     for tf in ("15m", "1h"):
         trig = bundle.get(tf)

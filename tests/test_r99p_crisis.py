@@ -367,12 +367,13 @@ def test_r99q_albrox_under_touched_noise_wedge_dropped():
 
 
 # ── R99q7: weekly setup licence (his 10-15 «قانون موقت جدید») ──────────
-def test_r99q7_trigger_grid_and_bias_rule():
-    """Five trigger frames everywhere; the daily is bias-only in futures and
-    a legal trigger in spot (his «روزانه هم در اسپات داریم ... فقط بایاس»)."""
+def test_futures_setup_trigger_grid_excludes_macro_frames_and_spot_is_separate():
+    """Setup entry triggers stay intraday; Spot retains its own four-frame grid."""
     from analysis import tiered_scan as _ts
-    assert _ts.trigger_tfs("futures") == ("15m", "30m", "1h", "2h", "4h")
-    assert _ts.trigger_tfs("spot") == ("15m", "30m", "1h", "2h", "4h", "1d")
+    expected_setup = ("15m", "30m", "1h", "2h", "4h")
+    expected_spot = ("4h", "1d", "3d", "1w")
+    assert _ts.trigger_tfs("futures") == expected_setup
+    assert _ts.trigger_tfs("spot") == expected_spot
     assert "1d" not in _ts.trigger_tfs("futures")
     assert _ts.LICENCE_TF_COUNT == 5
 
@@ -427,12 +428,12 @@ def test_r99q7_week_wallet_spends_and_resets():
 
 
 def test_r99q7_wallet_is_now_spot_only_but_trigger_grid_survives():
-    """The futures weekly wallet is retired; Spot and the bias-only grid remain."""
+    """The futures weekly wallet is retired; the Spot wallet and trigger guard remain."""
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _mn = open(os.path.join(_root, "main.py"), encoding="utf-8").read()
     assert _mn.count("weekly_licence_ok(") == 1          # unchanged Spot lane
     assert _mn.count("weekly_licence_incr(") == 1
-    assert "not in _tier99j.SETUP_TRIGGER_TFS" in _mn   # bias-only refusal
+    assert "not in _tier99j.SETUP_TRIGGER_TFS" in _mn   # retired-trigger refusal
     assert '"licence": _lic99' in _mn                   # legacy/Spot diagnostics
     assert "_candidate_cadence_reservation = reserve_publication(" in _mn
 

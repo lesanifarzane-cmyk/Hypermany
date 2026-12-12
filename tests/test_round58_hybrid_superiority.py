@@ -129,6 +129,7 @@ def test_urgent_watch_is_fingerprint_scoped_fair_and_closed_slot_bounded():
 
 
 def test_urgent_recheck_checks_every_due_geometry_and_persists_slot(monkeypatch):
+    monkeypatch.setenv("SPOT_ENGINE_ENABLED", "1")
     import main
     import analysis.spot_engine as engine
     import data.fetcher as fetcher

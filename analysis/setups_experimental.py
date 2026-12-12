@@ -162,6 +162,8 @@ def _find_1234(df, direction: str) -> Optional[dict]:
 
 def detect_pattern_1234(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
     context_tf, middle_tf, trigger_tf = timeframe_profile(style)
+    if str(trigger_tf or "").strip().lower() == "1d":
+        return None
     if not _ensure_frames(bundle, (context_tf, middle_tf, trigger_tf)):
         return None
     context = structure_bias(bundle.get(context_tf), 5)
@@ -361,6 +363,8 @@ def detect_viva_tlbreak(bundle: MarketBundle, style: str) -> Optional[SignalCand
     )
     from analysis.tlbreak import fit_tlbreak_validated_line
     structure_tf, refine_tf, trigger_tf = timeframe_profile(style)
+    if str(trigger_tf or "").strip().lower() == "1d":
+        return None
     if not _ensure_frames(bundle, (structure_tf, refine_tf, trigger_tf)):
         return None
     structure_df, refine_df, trigger_df = bundle.get(structure_tf), bundle.get(refine_tf), bundle.get(trigger_tf)
@@ -893,6 +897,8 @@ def _tlbreak_rejection_scalp(bundle, style, refine_df, refine_tf,
 
 def detect_trendline_breakout(bundle: MarketBundle, style: str) -> Optional[SignalCandidate]:
     settings = get_settings()
+    if str(timeframe_profile(style)[2] or "").strip().lower() == "1d":
+        return None
     if getattr(settings, "viva_tlbreak_enabled", False):
         cand = detect_viva_tlbreak(bundle, style)
         if cand is not None and str(getattr(cand, "setup_code", "")).upper() == "TLBREAK":
@@ -2310,6 +2316,8 @@ def _albrox_owned_watch_pattern(metadata: dict, frame, direction: str):
 def _albrox_zone_lane(bundle, style):
     settings = get_settings()
     structure_tf, _refine_tf, trigger_tf = timeframe_profile(style)
+    if str(trigger_tf or "").strip().lower() == "1d":
+        return None
     if not _ensure_frames(bundle, (structure_tf, trigger_tf)):
         return None
     sdf, tdf = bundle.get(structure_tf), bundle.get(trigger_tf)

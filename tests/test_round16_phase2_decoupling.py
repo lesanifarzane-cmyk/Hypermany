@@ -23,10 +23,14 @@ def test_spot_triggers_are_his_set():
     assert "1w" in SPOT_TRIGGERS
 
 
-def test_8h_12h_exist_in_fetcher_maps():
-    from data.fetcher import TF_MAP, _TF_SECONDS
+def test_8h_12h_maps_are_generic_not_a_spot_fetch_contract():
+    """Legacy maps stay for non-Spot compatibility; Spot guards reject these TFs."""
+    from data.fetcher import TF_MAP, _TF_SECONDS, _spot_frame_retired
     assert TF_MAP["8h"] == "360" and TF_MAP["12h"] == "720"
     assert _TF_SECONDS["8h"] == 28800 and _TF_SECONDS["12h"] == 43200
+    assert _spot_frame_retired("8h", "spot") is True
+    assert _spot_frame_retired("12h", "spot") is True
+    assert _spot_frame_retired("8h", "linear") is False
 
 
 def test_spot_setup_identity_is_decoupled():

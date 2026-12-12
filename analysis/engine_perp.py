@@ -17,13 +17,17 @@ from analysis.engine_spot import _fa, _pivot_gate
 BRANDS = {
     "PINVAL": {"style": "DAYTRADE", "trig_tfs": ["15m", "30m"], "pat_tf": "4h"},
     "ALBROX": {"style": "SWING", "trig_tfs": ["15m", "30m", "1h"], "pat_tf": "4h"},
-    "TECHCLASSIC": {"style": "SWING", "trig_tfs": ["15m", "2h"], "pat_tf": "1d"},
+    "TECHCLASSIC": {"style": "SWING", "trig_tfs": ["15m", "2h"], "pat_tf": "4h"},
     "TLBREAK": {"style": "SWING", "trig_tfs": ["30m", "1h", "2h"], "pat_tf": "4h"},
 }
 
 
 def analyze(df: pd.DataFrame, tf: str, brand: str = "PINVAL",
             lookback: Optional[int] = None) -> Optional[Dict]:
+    # The legacy report engine is futures-only. Do not let its generic caller
+    # turn a daily tape into a fresh actionable Setup/position report.
+    if str(tf or "").strip().lower() == "1d":
+        return None
     if brand not in BRANDS:
         raise ValueError(f"برند نامعتبر: {brand} — مجاز: {list(BRANDS)}")
     cfg = BRANDS[brand]

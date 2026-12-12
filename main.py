@@ -536,11 +536,11 @@ def _reconcile_funnel_tally(tally: dict) -> dict:
 
 
 # ── Round-15 cost guard (Viva 09-21: «ببین استفاده الکی نداشته باشیم»).
-# A symbol whose four detection timeframes produced no new CLOSED candle cannot
+# A symbol whose trigger timeframes produced no new CLOSED candle cannot
 # yield a new detection — re-analysing it every 5 minutes was pure waste. The
 # guard keeps a 15-minute freshness window so a budget-deferred scenario is
 # still retried, and it never skips a symbol that has an open chain.
-_DISCOVERY_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h", "1d")
+_DISCOVERY_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h")
 _LAST_CLOSED_STAMPS: Dict[str, tuple] = {}
 _LAST_FULL_SCAN_AT: Dict[str, float] = {}
 _UNCHANGED_RETRY_SECONDS = 900
@@ -609,7 +609,8 @@ def _discovery_due_tfs(symbol: str, now=None, *, force: bool = False) -> list:
 
 def _discovery_detection_tfs(due_tfs) -> tuple:
     """Smallest exact detector/context bundle for the due trigger profiles."""
-    due = {str(tf).lower() for tf in (due_tfs or ())}
+    due = ({str(tf).lower() for tf in (due_tfs or ())}
+           & set(_DISCOVERY_TRIGGER_TFS))
     required = set()
     profiles = {
         "15m": ("4h", "1h", "15m", "5m"),
@@ -617,7 +618,6 @@ def _discovery_detection_tfs(due_tfs) -> tuple:
         "1h": ("1d", "4h", "1h", "15m"),
         "2h": ("1d", "4h", "2h", "30m"),
         "4h": ("1d", "4h", "1h"),
-        "1d": ("1d", "4h"),
     }
     for tf in due:
         required.update(profiles.get(tf, (tf,)))
@@ -1613,11 +1613,16 @@ def run_discovery_scan() -> Dict[str, int]:
                         _scan_open_by_setup.get(_new_setup, 0) or 0) + 1
                 # Advisory is asynchronous and isolated: a Gemini timeout can
                 # never block detection, confirmation, risk or Telegram send.
-                try:
-                    from ai.gemini_advisor import request_advisory_async
-                    request_advisory_async(candidate)
-                except Exception as exc:
-                    print(f"Gemini advisory enqueue warning {candidate.signal_id}: {exc}")
+                # Gemini is an optional non-execution advisory. Keep its provider
+                # import, thread-pool work and persistence fully off unless the
+                # operator explicitly enables GEMINI_ADVISOR_ENABLED=1.
+                if str(os.getenv("GEMINI_ADVISOR_ENABLED", "0") or "0").strip().lower() \
+                        in {"1", "true", "on", "yes"}:
+                    try:
+                        from ai.gemini_advisor import request_advisory_async
+                        request_advisory_async(candidate)
+                    except Exception as exc:
+                        print(f"Gemini advisory enqueue warning {candidate.signal_id}: {exc}")
                 # the detailed alert must exist BEFORE the row counts as a new
                 # chain — when the cycle budget is exhausted the candidate is
                 # left unpersisted so the very next scan retries it (nothing
@@ -1888,9 +1893,17 @@ def run_discovery_scan() -> Dict[str, int]:
 # signals — NO daily budget (Viva 09-28, r56: «محدودیت اسپات نداریم … هر وقت
 # موقعیت بود بیام بده»): a symbol may break an important pattern/trend area in
 # SEVERAL timeframes the same day and every one of them is delivered. The only
-# anti-spam layer is the per (symbol, tf, shape) stamp window.
+# anti-spam layer is the per (symbol, tf, shape) stamp window. Cost-control
+# default is off (SPOT_ENGINE_ENABLED=0); the product contract below remains
+# unchanged and can be re-enabled explicitly without losing its 1d frame.
 def _spot_enabled() -> bool:
-    return str(os.getenv("SPOT_ENGINE_ENABLED", "1")).strip().lower() in {"1", "true", "on", "yes"}
+    """Whether any Spot discovery/urgent-watch/line-watch work may run.
+
+    Cost-control default is OFF. Set SPOT_ENGINE_ENABLED=1 to resume the lane;
+    this local default does not change any already-running deployment's env.
+    """
+    return str(os.getenv("SPOT_ENGINE_ENABLED", "0") or "0").strip().lower() \
+        in {"1", "true", "on", "yes"}
 
 
 def _spot_stamp(key: str, window_hours: float, commit: bool = True) -> bool:
@@ -2817,9 +2830,17 @@ def _spot_alert_mid_kv(symbol: str, tf: str, pattern: str,
 
 
 def run_spot_scan() -> Dict[str, int]:
-    """One full Spot pass: 4h short · 1d mid · 3d/1w long."""
+    """One full Spot pass: 4h short · 1d mid · 3d/1w long.
+
+    Spot scanning is off by default. Returning before cost-counter imports,
+    status writes, universe reads or market/history fetches keeps this lane idle.
+    The generic candidate/confirmed-result monitors are not changed here.
+    """
     stats: Dict[str, int] = {"symbols": 0, "found": 0, "published": 0,
                              "alerts": 0, "errors": 0}
+    if not _spot_enabled():
+        stats["disabled"] = 1
+        return stats
     try:
         from data.fetcher import cost_counters as _spot_cost_snapshot
         _spot_market_cost_before = _spot_cost_snapshot()
@@ -2830,9 +2851,6 @@ def run_spot_scan() -> Dict[str, int]:
         _spot_history_cost_before = _spot_hist_snapshot()
     except Exception:
         _spot_history_cost_before = {}
-    if not _spot_enabled():
-        _spot_status_write("disabled", stats)
-        return stats
     try:
         from analysis.spot_engine import (
             prioritize_spot_macro_items, select_best_spot_timeframe,
@@ -4300,6 +4318,8 @@ def _tf_fetch_window(tf: str) -> bool:
     now = datetime.now(timezone.utc)
     m = now.minute
     tf = str(tf or "").lower()
+    if tf in {"8h", "12h"}:
+        return False              # retired; never a monitor fetch lane
     if tf in ("1m", "3m", "5m"):
         return True
     if tf == "15m":
@@ -4314,12 +4334,8 @@ def _tf_fetch_window(tf: str) -> bool:
         return m < 20 and now.hour % 4 == 0
     if tf == "1d":
         return now.hour == 0 and m < 45
-    # R63 (audit W5): the spot/HTF frames used to fall through to «always» —
-    # a fetch on EVERY monitor cycle for a candle that closes every 8h–1w.
-    if tf == "8h":
-        return m < 25 and now.hour % 8 == 0
-    if tf == "12h":
-        return m < 30 and now.hour % 12 == 0
+    # Only Spot's supported macro frames retain a bounded close window;
+    # retired 8h/12h have already failed closed above.
     if tf in ("3d", "1w"):
         return now.hour == 0 and m < 45
     return True
@@ -6489,7 +6505,13 @@ def _spot_urgent_recheck() -> int:
     in kv; every monitor cycle (5 min) a MINI-pass re-scans ONLY those few
     symbols, so a confirmation lands within ≤5 min of its close instead of
     waiting up to an hour for the full pass. Railway cost stays flat: 2-6
-    symbols × 6 TFs (history store), not 24. Dedup stamps prevent doubles."""
+    symbols × 6 TFs (history store), not 24. Dedup stamps prevent doubles.
+
+    The whole Spot lane is opt-in/off by default, including urgent pins; return
+    before even reading the watch registry when disabled.
+    """
+    if not _spot_enabled():
+        return 0
     try:
         from database.bot_kv import (get_json as _g, set_json as _s,
                                      mutate_json as _mut58)
@@ -7239,9 +7261,11 @@ def main() -> None:
         _tg_retention_interval = 1800.0
     _next_data_retention = time.monotonic() + 300.0
     _data_retention_interval = 24.0 * 3600.0
+    _spot_schedule_note = ("spot disabled" if not _spot_enabled()
+                           else "spot clock in 2m (RAM-serialized)")
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
-        f"spot clock in 2m (RAM-serialized) • monitor every {SETTINGS.monitor_minutes} minutes"
+        f"{_spot_schedule_note} • monitor every {SETTINGS.monitor_minutes} minutes"
     )
 
     # Heartbeat is durable proof that the scheduler keeps ticking even while
@@ -7267,7 +7291,7 @@ def main() -> None:
         # کم‌کار شدند» had a second, mechanical cause). It now runs in its
         # own single-flight thread; a still-running pass skips its slot
         # instead of stacking.
-        if now >= next_spot:
+        if now >= next_spot and _spot_enabled():
             _launch_spot()
             try:
                 from analysis.tiered_scan import spot_deep_minutes as _tier_spot_deep

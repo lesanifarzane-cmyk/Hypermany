@@ -7,16 +7,16 @@ Layers:
   * DEEP   — discovery cadence (TIER_DEEP_MINUTES, production contract 15m).
   * SPOT   — spot pass cadence (TIER_SPOT_DEEP_MINUTES, production contract 15m).
 
-The aggregation stair-step already lives in data.fetcher.get_market_bundle
-(R64: venue fetches only 5m/15m/1h/4h/1d; everything else is derived).
-AGG_MAP here is the single source of truth, and aggregate_frame() is the
-pure, tested reference implementation (epoch-aligned buckets, COMPLETE
-buckets only — a forming bar must never pretend to be closed).
+The aggregation stair-step lives in data.fetcher.get_market_bundle
+(R64: venue fetches only 5m/15m/1h/4h/1d; safe higher frames are derived).
+AGG_MAP/aggregate_frame() are generic compatibility utilities for non-Spot
+consumers; Spot uses its exact SPOT_GATE_TFS contract and the fetcher refuses
+to fetch or synthesize its retired 8h/12h frames.
 
 Historical quota helpers remain here for backward compatibility and the
-unchanged Spot lane. Futures initial alerts and confirmations no longer use the
-weekly/session/legacy-hourly books; ``analysis.publication_cadence`` owns their
-atomic five-per-setup/hour/kind publication boundary.
+separate Spot publication book. Futures initial alerts and confirmations no
+longer use the weekly/session/legacy-hourly books; ``analysis.publication_cadence``
+owns their atomic five-per-setup/hour/kind publication boundary.
 """
 from __future__ import annotations
 
@@ -40,27 +40,25 @@ LANES = ("futures", "spot")
 
 # ══════════════════════════════════════════════════════════════════════
 # R99q7 — WEEKLY SETUP LICENCE (Viva 10-15 «قانون موقت جدید», dictated)
-#   * setups trigger on FIVE frames: 15m, 30m, 1h, 2h, 4h  (the daily is
-#     NOT a setup trigger — it exists only in spot; futures read 1d for
-#     BIAS only, never as an entry trigger).
+#   * setups trigger on FIVE frames: 15m, 30m, 1h, 2h, 4h (daily is
+#     bias/context only for futures; never an entry trigger).
 #   * each setup owns N licences PER WEEK (N = env; default 5 × scanned
 #     symbols, his 40-symbols → 200 example), refreshed at week start.
 #   * the pool is ONE wallet across the five trigger frames: whichever
-#     frame's pattern/zones/trendlines are cleaner earns the licence
-#     («بر اساس کیفیت پترن ... می‌تونه به هر تایم تریگر که ... بهتری
-#     داشت داده بشه»). No per-frame sub-caps here.
+#     frame's pattern/zones/trendlines are cleaner earns the licence.
 #   * total Telegram alerts per setup per week never exceed that N.
 # ══════════════════════════════════════════════════════════════════════
 SETUP_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h")
 BIAS_TFS = ("1d",)
-SPOT_EXTRA_TRIGGER_TFS = ("1d",)   # daily lives in spot only
+# Kept as a compatibility export; Spot's actual exact grid is SPOT_GATE_TFS.
+SPOT_EXTRA_TRIGGER_TFS = ()
 LICENCE_TF_COUNT = len(SETUP_TRIGGER_TFS)
 
 
 def trigger_tfs(venue: str = "futures"):
-    """The law's trigger grid: 5 frames everywhere, +1d in spot."""
+    """Return the Setup grid or Spot's independent exact four-frame grid."""
     if str(venue or "").lower() == "spot":
-        return tuple(SETUP_TRIGGER_TFS) + tuple(SPOT_EXTRA_TRIGGER_TFS)
+        return tuple(SPOT_GATE_TFS)
     return tuple(SETUP_TRIGGER_TFS)
 
 
@@ -586,6 +584,16 @@ def spot_unchanged_mark(symbol: str, bundle,
 SPOT_GATE_TFS = ("4h", "1d", "3d", "1w")
 
 
+def _spot_contract_tfs(tfs=None) -> tuple:
+    """Intersect caller input with Spot's exact public timeframe contract."""
+    source = SPOT_GATE_TFS if tfs is None else (tfs or ())
+    try:
+        wanted = {str(tf or "").strip().lower() for tf in source}
+    except Exception:
+        wanted = set()
+    return tuple(tf for tf in SPOT_GATE_TFS if tf in wanted)
+
+
 def _stamp_equal(left, right) -> bool:
     """Compare candle-open stamps independent of string/tz formatting."""
     try:
@@ -617,7 +625,7 @@ def expected_closed_bar_stamp(tf: str, now=None) -> str:
         seconds = {
             "1m": 60, "3m": 180, "5m": 300, "15m": 900,
             "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
-            "8h": 28800, "12h": 43200, "1d": 86400,
+            "1d": 86400,
         }.get(tf)
         if seconds:
             opened = stamp.floor(pd.Timedelta(seconds=seconds)) \
@@ -652,9 +660,10 @@ def spot_due_tfs_preflight(symbol: str, tfs=SPOT_GATE_TFS,
     closes, matching the post-fetch law exactly.
     """
     symbol = str(symbol or "").upper()
-    pin_set = {str(item) for item in (pinned or ())}
+    tfs = _spot_contract_tfs(tfs)
+    pin_set = {str(item or "").strip().lower() for item in (pinned or ())}
     out = []
-    for tf in (tfs or ()):
+    for tf in tfs:
         tf = str(tf)
         try:
             if force or tf in pin_set:
@@ -682,8 +691,8 @@ def spot_due_tfs_preflight(symbol: str, tfs=SPOT_GATE_TFS,
 
 
 def spot_fetch_tfs(due_tfs) -> tuple:
-    """Smallest Spot bundle that can process ``due_tfs`` without loss."""
-    due = {str(tf) for tf in (due_tfs or ())}
+    """Smallest legal Spot bundle that can process ``due_tfs`` without loss."""
+    due = set(_spot_contract_tfs(due_tfs))
     requested = set(due)
     # Long-frame confirmation projects a 3d/1w rail onto the daily close.
     if due.intersection({"3d", "1w"}):
@@ -712,6 +721,7 @@ def spot_due_tfs(symbol: str, bundle, tfs=SPOT_GATE_TFS,
     `pinned` = TFs with an open urgent-watch pin (a live edge must stay
     watched even between closes — the ticker line-watch replies on touch).
     Fail-open: an unreadable frame or KV means the TF IS scanned."""
+    tfs = _spot_contract_tfs(tfs)
     _out = []
     for _tf in tfs:
         try:
@@ -729,7 +739,7 @@ def spot_due_tfs(symbol: str, bundle, tfs=SPOT_GATE_TFS,
             _out.append(_tf)
     # ── R99q38d (his 10-21: «چرا ۱۲ساعته و روزانه و ۳ روزه و هفتگی هیچ
     # هشداری نمیده») — a TF is ALSO due when its CONFIRM frame (the one the
-    # confirmation law reads, SPOT_CONFIRM_TF: 3d/1w←1d, 12h/1d←4h …) closed
+    # confirmation law reads, SPOT_CONFIRM_TF: 3d/1w←1d, 1d←4h …) closed
     # a new candle. Without this a 3d shape was only ever re-read when its own
     # bucket completed, so the daily close that actually confirms it was never
     # scanned — the higher TFs looked dead by construction.
@@ -745,8 +755,8 @@ def spot_due_tfs(symbol: str, bundle, tfs=SPOT_GATE_TFS,
 
 
 def spot_tf_mark(symbol: str, bundle, tfs) -> None:
-    """Stamp the bars a TF was PROCESSED on (call only after the work ran)."""
-    for _tf in (tfs or ()):
+    """Stamp processed bars only for Spot's four legal timeframe lanes."""
+    for _tf in _spot_contract_tfs(tfs):
         try:
             _ts = spot_bar_ts(bundle, _tf)
             if _ts:

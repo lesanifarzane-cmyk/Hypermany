@@ -105,11 +105,23 @@ def test_spot_atomic_quote_keeps_detector_indices_and_appends_row_n(monkeypatch)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
     prefix = _df(_spot_count("4h"))
     candidate = _cand(spot=True, frame=prefix)
-    candidate.metadata["chart_snapshot_schema"] = "ATOMIC_EVENT_QUOTE_V2"
+    event_at = pd.Timestamp(prefix["timestamp"].iloc[-1]) + pd.Timedelta(minutes=17)
+    quote = 100.5
+    candidate.metadata.update({
+        "chart_snapshot_schema": "ATOMIC_EVENT_QUOTE_V2",
+        "chart_snapshot_price": quote,
+        "chart_snapshot_at": event_at.isoformat(),
+    })
     event = prefix.iloc[[-1]].copy(deep=True)
-    event["timestamp"] = pd.Timestamp(prefix["timestamp"].iloc[-1]) + pd.Timedelta(minutes=17)
-    event["open"] = event["close"] = 100.5
-    event["high"], event["low"] = 101.0, 99.0
+    previous_close = float(prefix["close"].iloc[-1])
+    event["timestamp"] = event_at
+    event["open"] = previous_close
+    event["close"] = quote
+    event["high"] = max(previous_close, quote)
+    event["low"] = min(previous_close, quote)
+    event["volume"] = 0.0
+    if "turnover" in event.columns:
+        event["turnover"] = 0.0
     atomic = pd.concat([prefix, event], ignore_index=True)
 
     out = M.generate_chart(atomic, candidate, confirmed=True,

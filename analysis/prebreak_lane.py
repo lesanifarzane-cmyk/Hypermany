@@ -542,6 +542,8 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
     _sym = str(ev.get("symbol") or "").upper()
     _setup = str(ev.get("setup") or "").upper()
     _tf = str(ev.get("tf") or "1h").lower()
+    if _setup == "GRAND" or _tf == "1d":
+        raise ValueError(f"retired futures pre-break trigger: {_setup} {_tf}")
     _edge = float(ev.get("edge") or 0.0)
     _atr = float(ev.get("atr") or 0.0) or max(_edge * 0.004, 1e-9)
     _dir = str(ev.get("direction") or "LONG").upper()

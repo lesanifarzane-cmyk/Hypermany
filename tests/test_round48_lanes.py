@@ -53,7 +53,7 @@ def test_pintval_trigger_contract_retires_30m_and_2h():
 def test_bundle_and_stamps_carry_new_frames():
     src = open(os.path.join(REPO, "main.py"), encoding="utf-8").read()
     assert '("1d", "4h", "2h", "1h", "30m", "15m", "5m")' in src
-    assert '_DISCOVERY_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h", "1d")' in src
+    assert '_DISCOVERY_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h")' in src
     assert "for tf in _DISCOVERY_TRIGGER_TFS:" in src
 
 

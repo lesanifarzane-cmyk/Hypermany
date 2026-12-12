@@ -211,6 +211,15 @@ def _market_category(value: str = "linear") -> str:
     return "spot" if str(value or "").strip().lower() == "spot" else "linear"
 
 
+_SPOT_RETIRED_TFS = frozenset(("8h", "12h"))
+
+
+def _spot_frame_retired(interval: str, category: str) -> bool:
+    """The legacy synthetic 8h/12h frames are not Spot data products."""
+    return (_market_category(category) == "spot"
+            and str(interval or "").strip().lower() in _SPOT_RETIRED_TFS)
+
+
 def _tape_route(symbol: str, category: str = "linear") -> str:
     # A Spot candle must never silently fall through to Ourbit's futures tape.
     # Ourbit Hot/Trending may rank the universe, but the selected contract is
@@ -256,6 +265,8 @@ def _venue_tail(symbol: str, interval: str, limit: int, closed_only: bool,
     for the tape key and again here.
     """
     category = _market_category(category)
+    if _spot_frame_retired(interval, category):
+        return None
     route = str(route or _resolve_tape_route(symbol, category))
     # Spot is a hard route, not a preference with a futures fallback. Futures
     # retain the historical Ourbit→Bybit-linear failover.
@@ -842,7 +853,9 @@ def get_klines(
     # ── 3d / 1w exist only as AGGREGATES of the daily tape (round 15 spot).
     # The 1d leg now rides the tape too: no more 900-bar downloads.
     category = _market_category(category)
-    _iv = str(interval).lower()
+    _iv = str(interval or "").strip().lower()
+    if _spot_frame_retired(_iv, category):
+        return None
     if _iv in _AGG_FROM_DAILY:
         _k = int(_AGG_FROM_DAILY[_iv])
         _base = get_klines(
@@ -890,6 +903,8 @@ def _get_klines_bybit(
         _log_error_once(f"interval:{interval}", f"Unknown interval: {interval}")
         return None
     category = _market_category(category)
+    if _spot_frame_retired(interval, category):
+        return None
     requested = min(max(int(limit), 1), 1000)
     key = ("kline", category, symbol.upper(), interval, requested,
            closed_only, end_ms)
@@ -928,6 +943,8 @@ def get_klines_paginated(
     category: str = "linear",
 ) -> Optional[pd.DataFrame]:
     """Fetch historical bars backwards without silently truncating at 1000."""
+    if _spot_frame_retired(interval, category):
+        return None
     remaining = max(1, int(limit))
     frames: List[pd.DataFrame] = []
     end_ms: Optional[int] = None
@@ -1039,16 +1056,20 @@ def _derive_from_base(
     requested: tuple,
     limits: Dict[str, int],
     base_1h: Optional[pd.DataFrame] = None,
+    category: str = "linear",
 ) -> Dict[str, Optional[pd.DataFrame]]:
     """Derive exact multiples locally where this saves a venue request.
 
     5m is always a real venue tape (never reconstructed from 15m).
-    1h/30m come from 15m; 8h/12h come from 4h; 3d/1w come from 1d.
-    4h and 1d themselves remain direct because they carry the long structural
-    history required by the pattern engine.
+    1h/30m come from 15m; linear-only 8h/12h come from 4h; 3d/1w come from
+    1d. Spot retired 8h/12h at the bundle boundary and this helper enforces the
+    same rule when called directly with an explicit market category.
     """
     out: Dict[str, Optional[pd.DataFrame]] = {}
+    retired_spot = _market_category(category) == "spot"
     for tf in requested:
+        if retired_spot and str(tf or "").lower() in _SPOT_RETIRED_TFS:
+            continue
         if tf == "5m":
             # 5m is filled by the caller from the direct venue tape.
             out[tf] = None
@@ -1110,7 +1131,8 @@ def get_market_bundle(
       * 5m is fetched directly — it cannot be reconstructed from 15m.
       * 15m is fetched directly and is the operational LTF source.
       * 1h/30m are resampled from 15m.
-      * 8h/12h are resampled from the direct 4h structural tape.
+      * linear-only 8h/12h are resampled from the direct 4h tape; Spot rejects
+        these retired frames before any fetch or synthetic data construction.
       * 3d/1w are resampled from the direct 1d macro tape.
       * 4h/1d stay direct because reconstructing enough long history from 5m/15m
         would require pagination and more API calls, not fewer.
@@ -1121,6 +1143,13 @@ def get_market_bundle(
     requested = tuple(dict.fromkeys(str(tf).lower() for tf in (timeframes or ())))
     category = _market_category(category)
     limits = dict(limits or {})
+    if category == "spot":
+        requested = tuple(tf for tf in requested
+                          if tf not in _SPOT_RETIRED_TFS)
+        for _retired_tf in _SPOT_RETIRED_TFS:
+            limits.pop(_retired_tf, None)
+    if not requested:
+        return MarketBundle(symbol=symbol.upper(), frames={}, ticker=ticker or {})
     # R64 CANDLE-COUNT LAW: unspecified depths default to the dictated map
     # (+40 warm-up bars) — detection and chart both read analysis.candle_counts.
     try:
@@ -1131,7 +1160,8 @@ def get_market_bundle(
     except Exception:
         pass
     # Fetch only the base tapes that the caller actually needs. In particular,
-    # a spot-only 4h/8h/12h/1d/3d/1w scan must not pull unused 5m/15m data.
+    # a Spot 4h/1d/3d/1w scan must not pull unused 5m/15m data or materialize
+    # the retired synthetic 8h/12h views.
     need_5m = "5m" in requested
     # R63 (audit W8): 2h is resampled from the 15m base too — requesting it
     # alone used to return None (base never fetched).
@@ -1219,7 +1249,7 @@ def get_market_bundle(
     # Direct fallbacks for unusual requested frames not covered by the local
     # resampler. They preserve backward compatibility without changing callers.
     frames = _derive_from_base(base_15m, base_4h, daily, requested, limits,
-                               base_1h=base_1h)
+                               base_1h=base_1h, category=category)
     for tf in requested:
         if frames.get(tf) is None and tf not in (
                 "5m", "15m", "4h", "1d", "1h", "30m", "8h", "12h",

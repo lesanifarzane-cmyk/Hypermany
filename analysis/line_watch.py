@@ -303,7 +303,9 @@ def run_once(force: bool = False) -> int:
     now = _t.time()
     # The ticker is real-time, but it may only follow one of the four legal
     # Spot trigger lanes and must respect the Spot enable flag.
-    if str(os.getenv("SPOT_ENGINE_ENABLED", "1")).strip().lower() not in {"1", "true", "on", "yes"}:
+    spot_enabled = str(os.getenv("SPOT_ENGINE_ENABLED", "0") or "0").strip().lower() \
+        in {"1", "true", "on", "yes"}
+    if not spot_enabled:
         return 0
     if not force and now - float(_LAST_RUN.get("ts") or 0.0) < _MIN_INTERVAL:
         return 0

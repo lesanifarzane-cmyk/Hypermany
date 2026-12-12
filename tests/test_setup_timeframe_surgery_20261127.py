@@ -32,15 +32,178 @@ def test_exact_per_setup_contract_and_spot_is_untouched():
     for setup, timeframes in EXPECTED.items():
         assert setup_trigger_tfs(setup) == timeframes
         assert all(setup_trigger_enabled(setup, tf) for tf in timeframes)
+        assert all(not setup_trigger_enabled(setup, tf)
+                   for tf in ("1d", "3d", "1w"))
     assert setup_trigger_enabled("PINVAL", "30m") is False
+    assert setup_trigger_enabled("TECHCLASSIC", "1d") is False
     assert setup_trigger_enabled("TECHCLASSIC", "15m") is False
     assert setup_detection_enabled("TECHCLASSIC", "15m") is True
     assert setup_detection_tfs("TECHCLASSIC") == ("15m", "1h", "4h")
     assert setup_trigger_enabled("TECHCLASSIC", "2h") is False
     assert setup_trigger_enabled("ALBROX", "15m") is False
     assert setup_trigger_enabled("TLBREAK", "2h") is False
+    assert setup_trigger_tfs("GRAND") == ()
+    assert setup_trigger_enabled("GRAND", "1d") is False
+    assert setup_detection_enabled("GRAND", "1d") is False
     assert setup_trigger_enabled("UNRELATED_SETUP", "30m") is True
     assert SPOT_TRIGGERS == ("4h", "1d", "3d", "1w")
+
+
+def test_futures_daily_is_context_only_and_spot_daily_grid_is_preserved(monkeypatch):
+    import main
+    import analysis.setups_v7 as setups
+    import analysis.quality_engine as quality
+    from analysis import tiered_scan
+    from analysis.spot_engine import SPOT_TRIGGERS, spot_fetch_limits
+
+    assert "1d" not in tiered_scan.SETUP_TRIGGER_TFS
+    assert "1d" in tiered_scan.BIAS_TFS
+    assert "1d" not in main._DISCOVERY_TRIGGER_TFS
+    assert main._discovery_detection_tfs(("1d",)) == ()
+    assert "1d" in main._discovery_detection_tfs(("1h",))
+    # Retain the serialized legacy profile for old chains, but never call its
+    # detector from either full or incremental analysis.
+    assert setups.TIMEFRAME_PROFILES["GRAND"] == ("1d", "4h", "1d")
+    grand_calls = []
+    monkeypatch.setattr(quality, "scan_setups",
+                        lambda *args, **kwargs: grand_calls.append(args))
+    assert quality.GrandEngine().scan(object()) == []
+    assert quality.GrandEngine().scan(object(), trigger_tfs=("1d",)) == []
+    detector_calls = []
+    monkeypatch.setattr(setups, "_active_detectors",
+                        lambda: detector_calls.append("GRAND") or [])
+    assert setups.scan_setups(object(), "GRAND") == []
+    assert grand_calls == [] and detector_calls == []
+    assert SPOT_TRIGGERS == ("4h", "1d", "3d", "1w")
+    assert spot_fetch_limits()["1d"] == 800
+
+
+def test_daily_context_view_is_a_direct_tape_for_each_market_category(monkeypatch):
+    import pandas as pd
+    from data import fetcher
+
+    calls = []
+
+    def fake_klines(symbol, timeframe, limit, *, closed_only=True, category="linear"):
+        calls.append((symbol, timeframe, limit, category, closed_only))
+        return pd.DataFrame({
+            "timestamp": [pd.Timestamp("2026-12-11", tz="UTC")],
+            "open": [100.0], "high": [101.0], "low": [99.0],
+            "close": [100.5], "volume": [10.0],
+        })
+
+    monkeypatch.setattr(fetcher, "get_klines", fake_klines)
+    futures = fetcher.get_market_bundle(
+        "TESTUSDT", ("1d",), limits={"1d": 300}, category="linear")
+    spot = fetcher.get_market_bundle(
+        "TESTUSDT", ("1d",), limits={"1d": 800}, category="spot")
+
+    assert futures.get("1d") is not None and len(futures.get("1d")) == 1
+    assert spot.get("1d") is not None and len(spot.get("1d")) == 1
+    assert [(row[1], row[3], row[2]) for row in calls] == [
+        ("1d", "linear", 300), ("1d", "spot", 800)]
+    assert all(row[4] is True for row in calls)
+
+
+def test_daily_is_rejected_at_legacy_and_immediate_futures_mint_boundaries(monkeypatch):
+    import analysis.quality_engine as quality
+    import analysis.setups_v7 as setups
+    import analysis.pattern_engine as patterns
+    import analysis.prebreak_lane as prebreak
+    import analysis.engine_perp as legacy_perp
+    import analysis.setups_experimental as experimental
+
+    # Instant analysis is scan_bundle(); even an accidentally 1d-labelled
+    # engine result is vetoed at detect_bundle's futures boundary.
+    bad_daily = SimpleNamespace(trigger_timeframe="1d", style="SWING")
+    bad_grand = SimpleNamespace(trigger_timeframe="4h", style="GRAND")
+    monkeypatch.setattr(quality, "_live_styles", lambda: ["SWING"])
+    monkeypatch.setattr(quality, "ENGINES", {
+        "SWING": SimpleNamespace(scan=lambda _bundle: [bad_daily, bad_grand])
+    })
+    assert quality.detect_bundle(object()) == []
+
+    # An explicit legacy GRAND instant/full scan is also an empty result.
+    monkeypatch.setattr(quality, "_live_styles", lambda: ["GRAND"])
+    monkeypatch.setattr(quality, "ENGINES", {"GRAND": quality.GrandEngine()})
+    monkeypatch.setattr(quality, "enrich_bundle_candidates",
+                        lambda _bundle, candidates: list(candidates))
+    assert quality.scan_bundle(object()) == []
+
+    # The shared v7 candidate constructor and the old standalone TechClassic
+    # detector both fail closed before they ask the bundle for a daily tape.
+    assert setups._base_candidate(
+        bundle=object(), style="SWING", setup_code="PINVAL", direction="LONG",
+        context_tf="4h", trigger_tf="1d", context={}, poi={}, impulse={},
+        special_evidence=None, special_gate_name="", special_gate_value=True,
+    ) is None
+    assert setups._base_candidate(
+        bundle=object(), style="GRAND", setup_code="GRAND", direction="LONG",
+        context_tf="1d", trigger_tf="4h", context={}, poi={}, impulse={},
+        special_evidence=None, special_gate_name="", special_gate_value=True,
+    ) is None
+    monkeypatch.setattr(patterns, "_s",
+                        lambda: SimpleNamespace(technoclassic_enabled=True))
+    assert patterns.detect_technoclassic(object(), "GRAND") is None
+    assert experimental.detect_pattern_1234(object(), "GRAND") is None
+    assert experimental.detect_viva_tlbreak(object(), "GRAND") is None
+    assert experimental.detect_trendline_breakout(object(), "GRAND") is None
+    assert experimental.detect_pinbar_zone(object(), "GRAND") is None
+    assert experimental._albrox_zone_lane(object(), "GRAND") is None
+
+    # Pre-break watches and the old stage-2 futures report are independent
+    # candidate/report builders, so protect their direct call surfaces too.
+    with pytest.raises(ValueError, match="retired futures pre-break trigger"):
+        prebreak.build_watch_candidate({"setup": "PINVAL", "tf": "1d"})
+    with pytest.raises(ValueError, match="retired futures pre-break trigger"):
+        prebreak.build_watch_candidate({"setup": "GRAND", "tf": "4h"})
+    assert legacy_perp.analyze(None, "1d", "TECHCLASSIC") is None
+    assert legacy_perp.BRANDS["TECHCLASSIC"]["pat_tf"] != "1d"
+
+
+def test_optional_legacy_techclassic_preview_never_scans_daily_pattern(monkeypatch):
+    from analysis import pattern_engine as patterns
+    from data import fetcher
+
+    pattern_tfs = []
+    fetch_tfs = []
+    frame = pd.DataFrame({
+        "timestamp": pd.date_range("2026-12-01", periods=80, freq="h", tz="UTC"),
+        "open": [100.0] * 80, "high": [101.0] * 80,
+        "low": [99.0] * 80, "close": [100.5] * 80,
+        "volume": [10.0] * 80,
+    })
+    monkeypatch.setattr(patterns, "_s", lambda: SimpleNamespace(
+        technoclassic_enabled=True, technoclassic_preview_alerts=True,
+        technoclassic_pattern_tfs="1d,4h"))
+
+    def fake_klines(_symbol, tf, _limit, **_kwargs):
+        fetch_tfs.append(tf)
+        return frame.copy()
+
+    monkeypatch.setattr(fetcher, "get_klines", fake_klines)
+    monkeypatch.setattr(patterns, "evaluate_prebreak",
+                        lambda _symbol, _pattern, _trigger, tf, **_kw:
+                        pattern_tfs.append(tf) or [])
+    bundle = SimpleNamespace(symbol="TESTUSDT", ticker={}, get=lambda _tf: None)
+    result = patterns.send_prebreak_alerts(bundle)
+
+    assert result == {"near": 0, "ready": 0, "sent": 0}
+    assert pattern_tfs == ["4h"]
+    assert "1d" not in fetch_tfs
+
+    # A direct legacy publisher call also cannot create a new daily chain; the
+    # early guard runs before chart fetch, while a live old chain can still be
+    # updated through the existing path.
+    import bot.messages_v7 as messages
+    from database import bot_kv
+    monkeypatch.setattr(messages, "techclassic_preview_enabled", lambda: True)
+    monkeypatch.setattr(bot_kv, "get_json", lambda _key, _default=None: {})
+    monkeypatch.setattr(fetcher, "get_klines",
+                        lambda *_a, **_kw: pytest.fail("daily preview fetched a tape"))
+    assert messages.send_technoclassic_preview({
+        "symbol": "TESTUSDT", "pattern_tf": "1d", "pattern": "LEGACY_DAILY",
+    }) is False
 
 
 def test_techclassic_15m_publication_can_be_rolled_back_by_one_switch(monkeypatch):
@@ -191,6 +354,7 @@ def test_boot_hygiene_retires_only_private_holds_on_retired_frames(monkeypatch):
 
     retired = _candidate("retired", "QUALITY_HOLD", "PINVAL", "30m")
     legal = _candidate("legal", "QUALITY_HOLD", "PINVAL", "1h")
+    daily = _candidate("daily", "QUALITY_HOLD", "PINVAL", "1d")
     private_tc = _candidate("private-tc", "QUALITY_HOLD", "TECHCLASSIC", "15m")
     from analysis.setup_timeframes import mark_techclassic_private_15m
     assert mark_techclassic_private_15m(private_tc) is True
@@ -198,7 +362,7 @@ def test_boot_hygiene_retires_only_private_holds_on_retired_frames(monkeypatch):
     persisted = []
 
     monkeypatch.setattr(main, "get_active_candidates",
-                        lambda: [retired, legal, private_tc, public])
+                        lambda: [retired, legal, daily, private_tc, public])
     monkeypatch.setattr(main, "_candidate_persist_fingerprint",
                         lambda candidate: candidate.signal_id)
     monkeypatch.setattr(main, "_backfill_quality_hold_expiry",
@@ -213,10 +377,13 @@ def test_boot_hygiene_retires_only_private_holds_on_retired_frames(monkeypatch):
     monkeypatch.setattr(main, "_persist_candidate_transition", persist)
     stats = main._retire_private_runtime_backlog()
 
-    assert stats["disabled_tf_quality_hold"] == 1
-    assert persisted == [(
-        "retired", "EXPIRED", "QUALITY_HOLD_TRIGGER_TIMEFRAME_RETIRED")]
+    assert stats["disabled_tf_quality_hold"] == 2
+    assert persisted == [
+        ("retired", "EXPIRED", "QUALITY_HOLD_TRIGGER_TIMEFRAME_RETIRED"),
+        ("daily", "EXPIRED", "QUALITY_HOLD_TRIGGER_TIMEFRAME_RETIRED"),
+    ]
     assert legal.status == "QUALITY_HOLD"
+    assert daily.status == "EXPIRED"  # daily is not a Setup trigger
     assert private_tc.status == "QUALITY_HOLD"  # detector-only GOLDEN lane survives
     assert public.status == "EDUCATIONAL"  # existing public chain survives
 

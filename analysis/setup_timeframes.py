@@ -1,17 +1,21 @@
 """Authoritative futures trigger-timeframe surgery for each setup family.
 
-This table is deliberately *not* a shared grid.  It was selected from the
+This table is deliberately *not* a shared grid. It was selected from the
 read-only production audit on 2026-11-27 (30-day realised PnL plus current
 QUALITY_HOLD volume), then applied only to NEW detection/pre-break work:
 
-* TECHCLASSIC publishes ordinary signals only on 1h/4h.  Its 15m detector stays
+* TECHCLASSIC publishes ordinary signals only on 1h/4h. Its 15m detector stays
   alive in a private lane so a post-confirmation GOLDEN signal can still pass.
 * PINVAL (PinWall) keeps 15m/1h/4h; recent 30m was negative and 2h weak.
 * ALBROX keeps 30m/1h/2h/4h; its high-volume 15m lane was the weakest.
 * TLBREAK keeps 30m/1h/4h; 15m and 2h were negative over the 90-day sample.
 
+Daily 1d may remain a higher-timeframe CONTEXT input where a profile requires
+it, but it is not a futures Setup trigger; 3d/1w belong to Spot's independent
+contract, not the futures Setup grid.
+
 Existing public EDUCATIONAL/APPROACHING chains are intentionally outside this
-module and continue through confirmation.  Only never-public QUALITY_HOLD rows
+module and continue through confirmation. Only never-public QUALITY_HOLD rows
 on retired frames may be retired by boot hygiene.
 
 ``VIVA_TECHCLASSIC_15M_GOLDEN_ONLY=0`` is the deliberate, restart-only rollback:
@@ -28,7 +32,7 @@ from typing import Any, Callable, Dict, Tuple
 
 
 # Public trigger licences.  TECHCLASSIC 15m is intentionally absent: it is a
-# detector-only lane until confirmation proves GOLDEN.
+# detector-only lane until confirmation proves GOLDEN. Daily is context only.
 FUTURES_SETUP_TRIGGER_TFS: Dict[str, Tuple[str, ...]] = {
     "TECHCLASSIC": ("1h", "4h"),
     "PINVAL": ("15m", "1h", "4h"),
@@ -140,10 +144,13 @@ def setup_detection_tfs(setup_code: str) -> Tuple[str, ...]:
 def setup_trigger_enabled(setup_code: str, timeframe: str) -> bool:
     """Whether this governed setup may do NEW *public* work on ``timeframe``.
 
-    Unknown setup families fail open so this surgical table cannot silently
-    disable an unrelated detector.
+    GRAND is a retired legacy daily style and never owns new futures Setup
+    work. Other unknown setup families fail open so this surgical table cannot
+    silently disable an unrelated detector.
     """
     code = str(setup_code or "").strip().upper()
+    if code == "GRAND":
+        return False
     if code not in FUTURES_SETUP_TRIGGER_TFS:
         return True
     return str(timeframe or "").strip().lower() in setup_trigger_tfs(code)
@@ -152,6 +159,8 @@ def setup_trigger_enabled(setup_code: str, timeframe: str) -> bool:
 def setup_detection_enabled(setup_code: str, timeframe: str) -> bool:
     """Whether detector/pre-break work may run, including private 15m TC."""
     code = str(setup_code or "").strip().upper()
+    if code == "GRAND":
+        return False
     if code not in FUTURES_SETUP_TRIGGER_TFS:
         return True
     return str(timeframe or "").strip().lower() in setup_detection_tfs(code)
