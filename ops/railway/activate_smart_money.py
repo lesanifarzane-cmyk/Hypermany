@@ -193,10 +193,18 @@ def main() -> int:
             "refusing activation: variable name set drifted; "
             f"count={len(names_before)} missing={missing} extra={extra}")
 
-    token = str(before_resolved.get("TELEGRAM_TOKEN") or "").strip()
-    chat_id = str(before_resolved.get("CHAT_ID_VIVA_SIGNALS") or "").strip()
+    # Railway's rendered variable view may omit service secrets/references even
+    # though the identity-locked unrendered collection contains their effective
+    # service values. Prefer rendered values, then fall back without logging
+    # either value; Telegram itself remains the authority for validity.
+    token = str(before_resolved.get("TELEGRAM_TOKEN")
+                or before_unrendered.get("TELEGRAM_TOKEN") or "").strip()
+    chat_id = str(before_resolved.get("CHAT_ID_VIVA_SIGNALS")
+                  or before_unrendered.get("CHAT_ID_VIVA_SIGNALS") or "").strip()
     if not token or not chat_id:
-        raise SystemExit("existing VIVA Telegram token/chat destination is incomplete")
+        raise SystemExit(
+            "existing VIVA Telegram destination is incomplete; "
+            f"token_present={bool(token)} chat_present={bool(chat_id)}")
     _telegram_preflight(token, chat_id)
 
     updates = dict(FIXED_UPDATES)
@@ -235,7 +243,11 @@ def main() -> int:
     if any(after_unrendered.get(key) != before_unrendered.get(key)
            for key in base_keys):
         raise SystemExit("post-write proof failed: an unrelated variable changed")
-    if any(after_resolved.get(key) != value for key, value in updates.items()):
+    effective_after = {
+        key: str(after_resolved.get(key) or after_unrendered.get(key) or "")
+        for key in updates
+    }
+    if any(effective_after.get(key) != value for key, value in updates.items()):
         raise SystemExit("post-write proof failed: activation values are not exact")
     deployment_after = _latest_deployment(environment_id, service_id)
     if str(deployment_after.get("id") or "") != deployment_id:
