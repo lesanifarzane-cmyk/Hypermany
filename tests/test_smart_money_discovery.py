@@ -301,14 +301,26 @@ def test_candidate_screen_rejects_internal_position_chain_mismatch():
     assert rejected["passed"] is False
     assert "SCREEN_POSITION_CHAIN_MISMATCH" in rejected["evidence"]["reasons"]
 
+    btc = [{**row, "coin": "BTC"} for row in coherent]
+    proven_crypto = discovery._screen_candidate(
+        hint, Client(btc), now_ms=now, minimum_closed_trades=2,
+        minimum_altcoin_ratio=.55, minimum_unique_altcoins=1)
+    assert proven_crypto["passed"] is True
+    assert proven_crypto["evidence"]["alt_focus_hint"] is False
+    assert proven_crypto["evidence"]["discovery_lane_hint"] == \
+        TIER_B_PROVEN_CRYPTO
+    assert "SCREEN_LOW_ALTCOIN_ACTIVITY" in \
+        proven_crypto["evidence"]["advisory_reasons"]
+
     for asset in ("xyz:GOLD", "@107"):
         synthetic = [{**row, "coin": asset} for row in coherent]
         non_crypto = discovery._screen_candidate(
             hint, Client(synthetic), now_ms=now, minimum_closed_trades=2,
             minimum_altcoin_ratio=.55, minimum_unique_altcoins=1)
         assert non_crypto["passed"] is False
-        assert "SCREEN_LOW_ALTCOIN_ACTIVITY" in \
+        assert "SCREEN_UNSAFE_OR_OPAQUE_EXPOSURE" in \
             non_crypto["evidence"]["reasons"]
+        assert non_crypto["evidence"]["unsafe_exposure_fill_count"] == 3
         assert non_crypto["evidence"]["unique_altcoins"] == 0
 
 
@@ -361,6 +373,25 @@ def test_screen_shortlist_reserves_bounded_capped_exploration():
     assert len(selected_wallets & {item.wallet for item in hints[:8]}) == 6
     assert len(selected_wallets & {item.wallet for item in hints[8:]}) == 2
     assert discovery._screen_shortlist(hints, screens, limit=1) == [hints[0]]
+
+
+def test_screen_shortlist_reserves_proven_crypto_without_diluting_core_lane():
+    hints = [CandidateHint(f"0x{index:040x}", 100 - index)
+             for index in range(1, 13)]
+    screens = {
+        hint.wallet: {
+            "passed": True,
+            "evidence": {
+                "capped_uncertain": False,
+                "alt_focus_hint": index < 8,
+            },
+        }
+        for index, hint in enumerate(hints)
+    }
+    selected = discovery._screen_shortlist(hints, screens, limit=8)
+    selected_wallets = {item.wallet for item in selected}
+    assert len(selected_wallets & {item.wallet for item in hints[:8]}) == 6
+    assert len(selected_wallets & {item.wallet for item in hints[8:]}) == 2
 
 
 def test_discovery_screens_broad_pool_before_expensive_verification(monkeypatch):

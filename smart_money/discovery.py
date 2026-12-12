@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from smart_money.analytics import (
     ANALYTICS_STATE_VERSION, altcoin_asset_key, apply_fill_to_analytics,
+    known_crypto_asset_key,
     apply_funding_to_analytics, mark_analytics_incomplete, metrics_from_state,
     new_analytics_state, trim_analytics_state,
 )
@@ -38,7 +39,7 @@ LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
 VAULTS_URL = "https://stats-data.hyperliquid.xyz/Mainnet/vaults"
 _MAX_SOURCE_BYTES = 64 * 1024 * 1024
 _RECENT_FILL_CAP = 2_000
-_SCREEN_SCHEMA = 4
+_SCREEN_SCHEMA = 5
 
 
 @dataclass(frozen=True)
@@ -282,6 +283,8 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
     cutoff = int(now_ms) - 95 * 86_400_000
     fills = [row for row in rows if int(row.get("time") or 0) >= cutoff]
     alt_fills = 0
+    known_crypto_fills = 0
+    unsafe_exposure_fills = 0
     exit_samples = 0
     parse_errors = 0
     chain_mismatches = 0
@@ -291,7 +294,12 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
     for row in order_fill_rows(fills):
         try:
             asset = str(row.get("coin") or "").upper()
+            crypto_key = known_crypto_asset_key(asset)
             altcoin_key = altcoin_asset_key(asset)
+            if crypto_key:
+                known_crypto_fills += 1
+            else:
+                unsafe_exposure_fills += 1
             if altcoin_key:
                 alt_fills += 1
                 alt_assets.add(altcoin_key)
@@ -321,19 +329,27 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
                       if newest else float("inf"))
     loose_alt_floor = max(0.25, float(minimum_altcoin_ratio) * 0.75)
     capped = len(rows) >= _RECENT_FILL_CAP
-    advisory_reasons = []
+    sample_reasons = []
     if exit_samples < minimum_closed_trades:
-        advisory_reasons.append("SCREEN_INSUFFICIENT_EXIT_SAMPLES")
+        sample_reasons.append("SCREEN_INSUFFICIENT_EXIT_SAMPLES")
+    alt_identity_reasons = []
     if alt_ratio < loose_alt_floor:
-        advisory_reasons.append("SCREEN_LOW_ALTCOIN_ACTIVITY")
+        alt_identity_reasons.append("SCREEN_LOW_ALTCOIN_ACTIVITY")
     if len(alt_assets) < minimum_unique_altcoins:
-        advisory_reasons.append("SCREEN_LOW_ALTCOIN_DIVERSITY")
+        alt_identity_reasons.append("SCREEN_LOW_ALTCOIN_DIVERSITY")
+    # Alt focus chooses the Tier-A discovery lane; it is never a hard gate for
+    # Tier B. Sample/freshness/integrity and provable crypto exposure remain
+    # hard for both tiers.
+    advisory_reasons = list(alt_identity_reasons)
+    capped_uncertainty_reasons = []
     reasons = []
-    # A full recent-fill response is right-censored. Activity/diversity ratios
-    # can be biased toward the wallet's newest regime (a live probe proved that
-    # hard-rejecting this case drops an otherwise fully eligible wallet).
-    if not capped:
-        reasons.extend(advisory_reasons)
+    if capped:
+        advisory_reasons.extend(sample_reasons)
+        capped_uncertainty_reasons.extend(sample_reasons)
+    else:
+        reasons.extend(sample_reasons)
+    if unsafe_exposure_fills:
+        reasons.append("SCREEN_UNSAFE_OR_OPAQUE_EXPOSURE")
     if freshness_days > 21.0:
         reasons.append("SCREEN_STALE_ACTIVITY")
     if chain_mismatches:
@@ -341,23 +357,32 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
             # Ordering inside the right-censored 2,000-row aggregate can be
             # ambiguous. Full ordered history remains the hard authority.
             advisory_reasons.append("SCREEN_POSITION_CHAIN_MISMATCH")
+            capped_uncertainty_reasons.append(
+                "SCREEN_POSITION_CHAIN_MISMATCH")
         else:
             reasons.append("SCREEN_POSITION_CHAIN_MISMATCH")
     if parse_errors > max(2, len(fills) // 20):
         reasons.append("SCREEN_PARSE_ERRORS")
+    alt_focus_hint = bool(not alt_identity_reasons
+                          and unsafe_exposure_fills == 0)
     evidence = {
         "screen_schema": _SCREEN_SCHEMA,
         "metrics_source": "DOCUMENTED_HYPERLIQUID_INFO_API",
         "operation": "userFills",
         "aggregate_by_time": True,
         "recent_fill_cap_reached": capped,
-        "capped_uncertain": bool(capped and advisory_reasons),
+        "capped_uncertain": bool(capped_uncertainty_reasons),
         "advisory_reasons": advisory_reasons,
         "screened_at_ms": int(now_ms),
         "fill_count": len(fills),
+        "known_crypto_fill_count": known_crypto_fills,
+        "unsafe_exposure_fill_count": unsafe_exposure_fills,
         "exit_samples": exit_samples,
         "altcoin_fill_ratio": alt_ratio,
         "unique_altcoins": len(alt_assets),
+        "alt_focus_hint": alt_focus_hint,
+        "discovery_lane_hint": (
+            TIER_A_ALT_CORE if alt_focus_hint else TIER_B_PROVEN_CRYPTO),
         "newest_fill_ms": newest,
         "position_chain_mismatches": chain_mismatches,
         "parse_errors": parse_errors,
@@ -551,29 +576,42 @@ def select_verified(rows: Iterable[VerifiedWallet], *, limit: int = 50,
 def _screen_shortlist(pool_hints: Iterable[CandidateHint],
                       screens: Mapping[str, Mapping[str, Any]], *,
                       limit: int) -> list[CandidateHint]:
-    """Retain strict evidence plus a bounded right-censored exploration lane."""
+    """Reserve bounded Tier-A, Tier-B and right-censored verification lanes."""
     ordered = [hint for hint in pool_hints
                if bool((screens.get(hint.wallet) or {}).get("passed"))]
-    strict = [hint for hint in ordered if not bool(
-        ((screens.get(hint.wallet) or {}).get("evidence") or {}).get(
-            "capped_uncertain"))]
-    uncertain = [hint for hint in ordered if bool(
-        ((screens.get(hint.wallet) or {}).get("evidence") or {}).get(
-            "capped_uncertain"))]
+
+    def evidence(hint):
+        return ((screens.get(hint.wallet) or {}).get("evidence") or {})
+
+    uncertain = [hint for hint in ordered
+                 if bool(evidence(hint).get("capped_uncertain"))]
+    confident = [hint for hint in ordered
+                 if not bool(evidence(hint).get("capped_uncertain"))]
+    # Old/mocked evidence defaults to the core lane. Schema-v5 production
+    # screens always provide the explicit hint.
+    alt_focused = [hint for hint in confident
+                   if bool(evidence(hint).get("alt_focus_hint", True))]
+    proven_crypto = [hint for hint in confident
+                     if not bool(evidence(hint).get("alt_focus_hint", True))]
     cap = max(1, min(int(limit), 120))
     uncertain_quota = min(
         len(uncertain), max(1, cap // 4),
-        max(0, cap - 1) if strict else cap)
-    strict_quota = min(len(strict), cap - uncertain_quota)
-    chosen = strict[:strict_quota] + uncertain[:uncertain_quota]
-    remaining = cap - len(chosen)
-    if remaining > 0:
-        chosen.extend(strict[strict_quota:strict_quota + remaining])
-        remaining = cap - len(chosen)
-    if remaining > 0:
-        chosen.extend(uncertain[
-            uncertain_quota:uncertain_quota + remaining])
+        max(0, cap - 1) if confident else cap)
+    room = cap - uncertain_quota
+    crypto_quota = min(
+        len(proven_crypto), max(1, cap // 4),
+        max(0, room - 1) if alt_focused else room)
+    alt_quota = min(len(alt_focused), room - crypto_quota)
+    chosen = (alt_focused[:alt_quota]
+              + proven_crypto[:crypto_quota]
+              + uncertain[:uncertain_quota])
     chosen_wallets = {hint.wallet for hint in chosen}
+    # Empty lanes donate unused seats in deterministic source order.
+    for hint in ordered:
+        if len(chosen_wallets) >= cap:
+            break
+        if hint.wallet not in chosen_wallets:
+            chosen_wallets.add(hint.wallet)
     # Verification follows source order so runs remain resumable/auditable.
     return [hint for hint in ordered if hint.wallet in chosen_wallets][:cap]
 
@@ -641,12 +679,16 @@ def run_discovery(*, client: HyperliquidPublicClient,
             reasons = []
             if prior_metrics.valid_closed_trades_90d < minimum_closed_trades:
                 reasons.append("SCREEN_INSUFFICIENT_EXIT_SAMPLES")
-            if prior_metrics.altcoin_trade_ratio < loose_alt_floor:
-                reasons.append("SCREEN_LOW_ALTCOIN_ACTIVITY")
-            if prior_metrics.unique_altcoins_90d < minimum_unique_altcoins:
-                reasons.append("SCREEN_LOW_ALTCOIN_DIVERSITY")
+            if prior_metrics.unsafe_exposure_fill_count_90d > 0:
+                reasons.append("SCREEN_UNSAFE_OR_OPAQUE_EXPOSURE")
             if freshness_days > 21.0:
                 reasons.append("SCREEN_STALE_ACTIVITY")
+            alt_reasons = []
+            if prior_metrics.altcoin_trade_ratio < loose_alt_floor:
+                alt_reasons.append("SCREEN_LOW_ALTCOIN_ACTIVITY")
+            if prior_metrics.unique_altcoins_90d < minimum_unique_altcoins:
+                alt_reasons.append("SCREEN_LOW_ALTCOIN_DIVERSITY")
+            alt_focus_hint = not alt_reasons
             screen = {
                 "wallet": hint.wallet,
                 "source_score": str(hint.source_score),
@@ -657,7 +699,11 @@ def run_discovery(*, client: HyperliquidPublicClient,
                     "operation": "PERSISTED_FULL_VERIFICATION",
                     "recent_fill_cap_reached": False,
                     "capped_uncertain": False,
-                    "advisory_reasons": [],
+                    "advisory_reasons": alt_reasons,
+                    "alt_focus_hint": alt_focus_hint,
+                    "discovery_lane_hint": (
+                        TIER_A_ALT_CORE if alt_focus_hint
+                        else TIER_B_PROVEN_CRYPTO),
                     "screened_at_ms": now,
                     "passed": not reasons,
                     "reasons": reasons,
