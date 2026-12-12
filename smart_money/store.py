@@ -1323,7 +1323,13 @@ class _PgSession:
         self.cursor = cursor
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()):
-        self.cursor.execute(sql.replace("?", "%s"), tuple(params))
+        if params:
+            self.cursor.execute(sql.replace("?", "%s"), tuple(params))
+        else:
+            # Passing an empty tuple still enables psycopg2's %-interpolation;
+            # literal LIKE wildcards then raise IndexError before PostgreSQL sees
+            # the read-only query. Parameterless SQL must use the one-arg form.
+            self.cursor.execute(sql)
         return self.cursor
 
 

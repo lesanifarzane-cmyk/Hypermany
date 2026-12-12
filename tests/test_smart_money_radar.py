@@ -648,3 +648,24 @@ def test_postgres_runtime_validates_schema_without_ddl(monkeypatch):
     assert len(session.statements) == 3
     assert all(statement.lstrip().upper().startswith("SELECT")
                for statement in session.statements)
+
+
+def test_postgres_session_does_not_interpolate_literal_percent_without_params():
+    from smart_money.store import _PgSession
+
+    class Cursor:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, *args):
+            self.calls.append(args)
+
+    cursor = Cursor()
+    session = _PgSession(cursor)
+    wildcard_sql = "SELECT 1 WHERE 'smart_money_wallets' LIKE 'smart_money_%'"
+    assert session.execute(wildcard_sql) is cursor
+    session.execute("SELECT 1 WHERE value = ?", ("x",))
+    assert cursor.calls == [
+        (wildcard_sql,),
+        ("SELECT 1 WHERE value = %s", ("x",)),
+    ]
