@@ -4,7 +4,7 @@
   "service": "Setup 4",
   "repository": "lesanifarzane-cmyk/Setup-4",
   "branch": "release",
-  "user_managed_variable_count": 90,
+  "user_managed_variable_count": 93,
   "protected_value_keys": [
     "DATABASE_URL",
     "GEMINI_API_KEY",
@@ -12,7 +12,7 @@
     "TELEGRAM_TOKEN",
     "VIVA_APP_PASSWORD"
   ],
-  "reference_nonsecret_count": 85,
+  "reference_nonsecret_count": 88,
   "post_reference_calibrations": {
     "EXPERIMENTAL_TLBREAK_ENABLED": "false",
     "P1234_MIN_ADX": "20",
@@ -59,6 +59,7 @@
     "EXPERIMENTAL_TLBREAK_SYMBOLS",
     "FREE_ANALYSIS_LIMIT",
     "FULL_SCAN_MINUTES",
+    "GEMINI_ADVISOR_ENABLED",
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
     "LIVE_STYLES",
@@ -87,9 +88,11 @@
     "SMART_MONEY_TELEGRAM_BOT_TOKEN",
     "SMART_MONEY_TELEGRAM_CHAT_ID",
     "SMART_MONEY_TELEGRAM_ENABLED",
+    "SPOT_ENGINE_ENABLED",
     "SPOT_SYMBOL_LIMIT",
     "SPOT_UPDATE_EVENTS_ENABLED",
     "TECHCLASSIC_ENABLED",
+    "TECHCLASSIC_PATTERN_TFS",
     "TELEGRAM_TOKEN",
     "TIER_DEEP_BURST_MINUTES",
     "TIER_DEEP_BURST_MIN_HITS",
@@ -150,5 +153,10 @@
       "getChatMember"
     ],
     "test_message_sent": false
+  },
+  "release_runtime_control_values": {
+    "GEMINI_ADVISOR_ENABLED": "0",
+    "SPOT_ENGINE_ENABLED": "0",
+    "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h"
   }
 }

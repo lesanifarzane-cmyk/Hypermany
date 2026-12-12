@@ -2,8 +2,9 @@
 """Identity-locked Smart Money activation for exact VIVA-MON-SIGNALS.
 
 This is intentionally not a generic variable editor. It adds exactly six
-reviewed variables with skipDeploys=true, derives the duplicate Radar token and
-chat ID from the already-provisioned VIVA values, proves every unrelated value
+reviewed activation variables and applies the three exact release runtime
+controls with skipDeploys=true, derives the duplicate Radar token and chat ID
+from the already-provisioned VIVA values, proves every unrelated value
 unchanged, and performs only read-only Telegram preflight calls.
 """
 from __future__ import annotations
@@ -174,11 +175,21 @@ def main() -> int:
     final_keys = set(manifest.get("keys") or [])
     added_keys = set(manifest.get("activation_added_keys") or [])
     expected_added = set(FIXED_UPDATES) | set(DERIVED_KEYS)
+    runtime_controls = manifest.get("release_runtime_control_values") or {}
+    expected_runtime_controls = {
+        "GEMINI_ADVISOR_ENABLED": "0",
+        "SPOT_ENGINE_ENABLED": "0",
+        "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+    }
     expected_count = int(manifest.get("user_managed_variable_count") or 0)
-    if (added_keys != expected_added or len(final_keys) != expected_count
-            or not added_keys.issubset(final_keys)):
+    if (added_keys != expected_added or runtime_controls != expected_runtime_controls
+            or expected_count != 93 or len(final_keys) != expected_count
+            or not added_keys.issubset(final_keys)
+            or not set(runtime_controls).issubset(final_keys)):
         raise SystemExit("repository activation manifest is inconsistent")
     base_keys = final_keys - added_keys
+    legacy_final_keys = final_keys - set(runtime_controls)
+    legacy_base_keys = legacy_final_keys - added_keys
 
     project_id, environment_id, service_id = _resolve_exact_target()
     before_unrendered = _read_variables(
@@ -186,8 +197,14 @@ def main() -> int:
     before_resolved = _read_variables(
         project_id, environment_id, service_id, unrendered=False)
     names_before = set(before_unrendered)
-    if names_before != base_keys and names_before != final_keys:
-        missing = ",".join(sorted(base_keys - names_before)) or "-"
+    allowed_name_sets = {
+        frozenset(base_keys),
+        frozenset(final_keys),
+        frozenset(legacy_base_keys),
+        frozenset(legacy_final_keys),
+    }
+    if frozenset(names_before) not in allowed_name_sets:
+        missing = ",".join(sorted(final_keys - names_before)) or "-"
         extra = ",".join(sorted(names_before - final_keys)) or "-"
         raise SystemExit(
             "refusing activation: variable name set drifted; "
@@ -209,7 +226,8 @@ def main() -> int:
             f"token_present={bool(token)} chat_present={bool(chat_id)}")
     _telegram_preflight(token, chat_id)
 
-    updates = dict(FIXED_UPDATES)
+    updates = dict(runtime_controls)
+    updates.update(FIXED_UPDATES)
     updates["SMART_MONEY_TELEGRAM_BOT_TOKEN"] = token
     updates["SMART_MONEY_TELEGRAM_CHAT_ID"] = chat_id
     deployment_before = _latest_deployment(environment_id, service_id)
@@ -219,7 +237,8 @@ def main() -> int:
 
     already = bool(
         names_before == final_keys
-        and all(before_resolved.get(key) == value for key, value in updates.items()))
+        and all(str(before_resolved.get(key) or before_unrendered.get(key) or "") == value
+                for key, value in updates.items()))
     if not already:
         mutation = (
             "mutation($i:VariableCollectionUpsertInput!){"
@@ -242,8 +261,9 @@ def main() -> int:
         project_id, environment_id, service_id, unrendered=False)
     if set(after_unrendered) != final_keys or len(after_unrendered) != expected_count:
         raise SystemExit("post-write proof failed: final variable name set is not exact")
+    unrelated_keys = set(before_unrendered) - set(updates)
     if any(after_unrendered.get(key) != before_unrendered.get(key)
-           for key in base_keys):
+           for key in unrelated_keys):
         raise SystemExit("post-write proof failed: an unrelated variable changed")
     effective_after = {
         key: str(after_resolved.get(key) or after_unrendered.get(key) or "")

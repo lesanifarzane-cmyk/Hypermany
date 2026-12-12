@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "0652cf4cad5f9a8e7f24aa663cf114ffaa6b38fe",
-  "nonce": 30,
-  "note": "Owner-requested guarded production deployment of the Spot 8h/12h retirement and futures 1d/GRAND setup shutdown. The code defaults SPOT_ENGINE_ENABLED and GEMINI_ADVISOR_ENABLED to 0 when absent, filters legacy daily TechnoClassic preview frames, and preserves the exact reviewed Railway variable manifest. Deploy only after CI succeeds for this exact release SHA and the existing Setup 4/production identity/domain/health preflights pass."
+  "base_sha": "1990c1c9ef2f740e15e5f02d9ce1691192e2bd12",
+  "nonce": 31,
+  "note": "Owner-confirmed expansion of the Setup 4/production variable contract from 90 to 93 keys. After exact-SHA CI and the full project/environment/service/domain/source/trigger preflight, apply only SPOT_ENGINE_ENABLED=0, GEMINI_ADVISOR_ENABLED=0, and TECHCLASSIC_PATTERN_TFS=30m,1h,2h,4h with replace=false and skipDeploys=true. Prove the exact 93-key set, all unrelated values, and deployment ID are preserved before the single local-source upload."
 }

@@ -28,7 +28,7 @@ UPDATES = {
     "TIER_SPOT_DEEP_MINUTES": "15",
 }
 _ALLOWED_PRIOR = {"15", "60"}
-# Railway's variables query returns the 84 user-managed keys plus these
+# Railway's variables query returns the 93 user-managed keys plus these
 # platform-injected runtime identities. They are not part of the mutable
 # collection/manifest, but their exact names and values are still frozen in the
 # pre/post comparison so no broad ``RAILWAY_*`` exemption can hide drift.

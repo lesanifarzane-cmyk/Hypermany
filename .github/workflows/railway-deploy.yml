@@ -298,10 +298,29 @@ jobs:
               "ops/railway/env_mon_setup.manifest.json").read_text(encoding="utf-8"))
           expected_keys = set(manifest.get("keys") or [])
           expected_count = int(manifest.get("user_managed_variable_count") or 0)
-          if (not isinstance(values, dict) or set(values) != expected_keys
-                  or len(expected_keys) != expected_count):
+          runtime_controls = manifest.get("release_runtime_control_values") or {}
+          reviewed_runtime_controls = {
+              "GEMINI_ADVISOR_ENABLED": "0",
+              "SPOT_ENGINE_ENABLED": "0",
+              "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+          }
+          if (expected_count != 93 or len(expected_keys) != expected_count
+                  or runtime_controls != reviewed_runtime_controls
+                  or not set(runtime_controls).issubset(expected_keys)):
+              raise SystemExit("repository runtime-control manifest is inconsistent")
+          legacy_keys = expected_keys - set(runtime_controls)
+          if not isinstance(values, dict):
+              raise SystemExit("destination variable collection is not an object")
+          if set(values) == expected_keys:
+              controls_status = (
+                  "exact" if all(str(values.get(key) or "") == value
+                                  for key, value in runtime_controls.items())
+                  else "drift")
+          elif set(values) == legacy_keys:
+              controls_status = "not-applied"
+          else:
               raise SystemExit(
-                  "destination variables do not match the exact reviewed manifest")
+                  "destination variables do not match either the exact legacy or 93-key manifest")
           for key in manifest.get("protected_value_keys") or []:
               if not str(values.get(key) or ""):
                   raise SystemExit("a protected destination variable is empty")
@@ -324,11 +343,19 @@ jobs:
               "repository_source": None,
               "deployment_triggers": 0,
               "user_variables": len(values),
+              "runtime_controls": controls_status,
               "domain": resolved_domain,
               "domain_created": domain_created,
               "latest_status": latest.get("status") or "NONE",
           }, sort_keys=True))
           PY
+
+      - name: apply exact 93-key release runtime controls without deploying
+        id: runtime_controls
+        if: steps.request.outputs.confirm == 'DEPLOY'
+        env:
+          RAILWAY_RUNTIME_CONTROLS_CONFIRM: SET-RELEASE-RUNTIME-CONTROLS
+        run: python3 ops/railway/set_release_runtime_controls.py
 
       - name: install Railway CLI for a local-source release
         if: steps.request.outputs.confirm == 'DEPLOY'
@@ -600,12 +627,20 @@ jobs:
           DATABASE_READ: ${{ steps.database.outputs.database_read }}
           DATABASE_DURABLE: ${{ steps.database.outputs.database_durable }}
           RADAR_ACTIVATION: ${{ steps.database.outputs.radar_activation }}
+          RUNTIME_CONTROL_DEPLOYMENT_ID: ${{ steps.runtime_controls.outputs.runtime_controls_deployment_id }}
+          RUNTIME_CONTROL_COUNT: ${{ steps.runtime_controls.outputs.runtime_controls_variable_count }}
+          RUNTIME_CONTROL_MODE: ${{ steps.runtime_controls.outputs.runtime_controls_mode }}
+          PREFLIGHT_DEPLOYMENT_ID: ${{ steps.preflight.outputs.old_deployment_id }}
         run: |
           set -euo pipefail
           [ -n "$DEPLOYMENT_ID" ] && [ "$BOOT_SHA" = "${GITHUB_SHA:0:12}" ] \
             && [ "$RESULTS_PANEL" = "removed" ] \
             && [ "$DATABASE_READ" = "ok" ] && [ "$DATABASE_DURABLE" = "true" ] \
-            && [ "$RADAR_ACTIVATION" = "ready" ] || {
+            && [ "$RADAR_ACTIVATION" = "ready" ] \
+            && [ "$RUNTIME_CONTROL_COUNT" = "93" ] \
+            && [ "$RUNTIME_CONTROL_DEPLOYMENT_ID" = "$PREFLIGHT_DEPLOYMENT_ID" ] \
+            && { [ "$RUNTIME_CONTROL_MODE" = "updated" ] \
+                 || [ "$RUNTIME_CONTROL_MODE" = "already-exact" ]; } || {
             echo "::error::deploy proof inputs are incomplete"; exit 1;
           }
           tag="deploy/production-${GITHUB_SHA}"
@@ -628,6 +663,10 @@ jobs:
           database_read=$DATABASE_READ
           database_durable=$DATABASE_DURABLE
           smart_money_radar_activation=$RADAR_ACTIVATION
+          railway_user_variable_count=$RUNTIME_CONTROL_COUNT
+          release_runtime_controls=exact
+          release_runtime_control_count=3
+          release_runtime_controls_mode=$RUNTIME_CONTROL_MODE
           telegram_destination=VIVA-MON-SIGNALS
           telegram_permission_probe_message_sent=0
           publication_gate=min-30-plus-canary
@@ -645,6 +684,7 @@ jobs:
           RAILWAY_OUTCOME: ${{ steps.railway.outcome }}
           RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
           DATABASE_OUTCOME: ${{ steps.database.outcome }}
+          RUNTIME_CONTROL_OUTCOME: ${{ steps.runtime_controls.outcome }}
           RAILWAY_ERROR: ${{ steps.railway.outputs.railway_error || steps.upload.outputs.railway_error }}
           RUNTIME_ERROR: ${{ steps.runtime.outputs.runtime_error }}
           DATABASE_ERROR: ${{ steps.database.outputs.database_error }}
@@ -666,6 +706,7 @@ jobs:
           railway_error=$RAILWAY_ERROR
           runtime=$RUNTIME_OUTCOME
           runtime_error=$RUNTIME_ERROR
+          release_runtime_controls=$RUNTIME_CONTROL_OUTCOME
           database=$DATABASE_OUTCOME
           database_error=$DATABASE_ERROR
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

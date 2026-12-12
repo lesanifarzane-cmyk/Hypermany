@@ -6,16 +6,22 @@ ROOT = Path(__file__).resolve().parents[1]
 OPS = ROOT / "ops" / "railway"
 
 
-def test_authoritative_manifest_has_exactly_90_unique_keys_after_radar_activation():
+def test_authoritative_manifest_has_exactly_93_unique_keys_after_runtime_controls():
     manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = manifest["keys"]
     assert manifest["schema_version"] == 2
     assert manifest["project"] == manifest["service"] == "Setup 4"
     assert manifest["repository"] == "lesanifarzane-cmyk/Setup-4"
-    assert manifest["user_managed_variable_count"] == 90
-    assert manifest["reference_nonsecret_count"] == 85
+    assert manifest["user_managed_variable_count"] == 93
+    assert manifest["reference_nonsecret_count"] == 88
     assert manifest["secret_values_in_repository"] is False
-    assert len(keys) == len(set(keys)) == 90
+    assert len(keys) == len(set(keys)) == 93
+    assert manifest["release_runtime_control_values"] == {
+        "GEMINI_ADVISOR_ENABLED": "0",
+        "SPOT_ENGINE_ENABLED": "0",
+        "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+    }
+    assert set(manifest["release_runtime_control_values"]).issubset(keys)
     assert set(manifest["protected_value_keys"]) == {
         "TELEGRAM_TOKEN", "SMART_MONEY_TELEGRAM_BOT_TOKEN",
         "DATABASE_URL", "GEMINI_API_KEY", "VIVA_APP_PASSWORD",
@@ -28,7 +34,7 @@ def test_authoritative_manifest_has_exactly_90_unique_keys_after_radar_activatio
     }
 
 
-def test_optional_controls_do_not_silently_inflate_the_90_variable_contract():
+def test_optional_controls_do_not_silently_inflate_the_93_variable_contract():
     manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = set(manifest["keys"])
     excluded = (
@@ -196,6 +202,7 @@ def test_smart_money_activation_is_exact_channel_read_only_and_non_deploying(
         "CHAT_ID_VIVA_SIGNALS": "-100123",
     })
     updates = {
+        **manifest["release_runtime_control_values"],
         **activation.FIXED_UPDATES,
         "SMART_MONEY_TELEGRAM_BOT_TOKEN": "existing-bot-token",
         "SMART_MONEY_TELEGRAM_CHAT_ID": "-100123",
@@ -238,7 +245,7 @@ def test_smart_money_activation_is_exact_channel_read_only_and_non_deploying(
     assert payload["replace"] is False and payload["skipDeploys"] is True
     proof = proof_output.read_text()
     assert "activation_deployment_id=deploy-1" in proof
-    assert "activation_variable_count=90" in proof
+    assert "activation_variable_count=93" in proof
     source = (OPS / "activate_smart_money.py").read_text()
     assert 'EXPECTED_CHANNEL_TITLE = "VIVA-MON-SIGNALS"' in source
     assert '"getMe"' in source and '"getChat"' in source
