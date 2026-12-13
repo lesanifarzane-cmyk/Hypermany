@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "4e3d9e655ff159a01d8af9c38bf03af9e3325375",
-  "nonce": 32,
-  "note": "Owner-approved release of Smart Money cost-attribution instrumentation (Radar stays on; Telegram publication gate unchanged at min 30 qualified + 60m canary). Deploy via guarded push; no Railway variable mutation."
+  "base_sha": "e9efc8edd259285473e8bd092b273bd518dce24d",
+  "nonce": 33,
+  "note": "Owner-approved: publish signals from any qualified baselined wallet after the 60-minute canary (min 1, not 30); discovery target stays 30. No Railway variable mutation."
 }
