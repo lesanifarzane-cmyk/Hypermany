@@ -246,7 +246,7 @@ def test_underfilled_registry_keeps_bootstrap_rotation_after_nominal_cohorts(
         tmp_path):
     runtime = SmartMoneyRuntime(
         SmartMoneyConfig(
-            enabled=True, registry_limit=50, minimum_publish_registry=30,
+            enabled=True, registry_limit=50, discovery_target_registry=30,
             discovery_bootstrap_cohorts=2),
         store=SqlRadarStore(tmp_path / "bootstrap-cadence.db", use_postgres=False))
     runtime.status.qualified_registry_count = 5
@@ -869,3 +869,42 @@ def test_postgres_session_does_not_interpolate_literal_percent_without_params():
         (wildcard_sql,),
         ("SELECT 1 WHERE value = %s", ("x",)),
     ]
+
+
+def test_publication_arms_from_one_qualified_baselined_wallet_after_canary(
+        tmp_path):
+    store = SqlRadarStore(tmp_path / "min-one-publication.db", use_postgres=False)
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_canary_minutes=60),
+        store=store)
+    assert runtime.config.minimum_publish_registry == 1
+    store.upsert_wallet(
+        WALLET, rank=1, metrics=qualified_metrics(WALLET, alt_core=True),
+        selection_tier=TIER_A_ALT_CORE, selection_reason="TEST_VERIFIED")
+    store.mark_baseline(WALLET)
+    runtime.status.telegram_destination_verified = True
+    runtime.status.last_reconcile_ms = 1
+    assert runtime._evaluate_publication_gate(now_ms=1_000) is False
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 60 * 60_000 - 1) is False
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 60 * 60_000) is True
+    assert runtime.status.telegram_publication_ready is True
+
+
+def test_publication_never_arms_with_zero_qualified_wallets(tmp_path):
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_canary_minutes=15),
+        store=SqlRadarStore(tmp_path / "zero-publication.db", use_postgres=False))
+    runtime.status.telegram_destination_verified = True
+    runtime.status.last_reconcile_ms = 1
+    assert runtime._evaluate_publication_gate(now_ms=1_000) is False
+    assert runtime._evaluate_publication_gate(
+        now_ms=1_000 + 99 * 60_000) is False
+    assert runtime.status.telegram_publication_ready is False

@@ -57,7 +57,9 @@ class SmartMoneyConfig:
     discovery_bootstrap_cohorts: int = 12
     discovery_bootstrap_interval_minutes: int = 15
     allow_viva_mon_signals_destination: bool = False
-    minimum_publish_registry: int = 30
+    minimum_publish_registry: int = 1
+    # Discovery exploration target (unchanged 30); publication no longer waits for it.
+    discovery_target_registry: int = 30
     publication_canary_minutes: int = 60
     queue_size: int = 256
     rest_reconcile_seconds: int = 300
@@ -104,7 +106,9 @@ class SmartMoneyConfig:
             allow_viva_mon_signals_destination=_bool(
                 "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION", False),
             minimum_publish_registry=_int(
-                "SMART_MONEY_MIN_PUBLISH_REGISTRY", 30, 1, 50),
+                "SMART_MONEY_MIN_PUBLISH_REGISTRY", 1, 1, 50),
+            discovery_target_registry=_int(
+                "SMART_MONEY_DISCOVERY_TARGET_REGISTRY", 30, 1, 50),
             publication_canary_minutes=_int(
                 "SMART_MONEY_PUBLICATION_CANARY_MINUTES", 60, 15, 1440),
             queue_size=_int("SMART_MONEY_QUEUE_SIZE", 256, 16, 2048),
@@ -160,6 +164,8 @@ class SmartMoneyConfig:
             errors.append("Tier A core limit exceeds registry limit")
         if self.minimum_publish_registry > self.registry_limit:
             errors.append("publication minimum exceeds registry limit")
+        if self.discovery_target_registry > self.registry_limit:
+            errors.append("discovery target exceeds registry limit")
         if self.live_wallet_limit > 10:
             errors.append("Hyperliquid permits at most 10 unique websocket users per IP")
         if self.websocket_url != "wss://api.hyperliquid.xyz/ws":

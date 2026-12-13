@@ -908,7 +908,7 @@ class SmartMoneyRuntime:
             self.status.qualified_registry_count < self.config.registry_limit
             and (int(completed) < self.config.discovery_bootstrap_cohorts
                  or self.status.qualified_registry_count
-                 < self.config.minimum_publish_registry))
+                 < self.config.discovery_target_registry))
 
     def _run_discovery_once(self, *, activate: bool = True) -> bool:
         with self._maintenance_lock:
