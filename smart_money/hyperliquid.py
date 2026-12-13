@@ -12,6 +12,7 @@ from collections import deque
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping
 
+from runtime_cost_guard import cost_span, record_cost_event
 from smart_money.ids import fill_identity
 from smart_money.models import (
     FillRecord, MarketKind, PositionState, decimal_value, normalize_wallet,
@@ -139,8 +140,39 @@ class HyperliquidPublicClient:
         self._opener = opener or urllib.request.urlopen
         self._spot_maps_lock = threading.Lock()
         self._spot_maps_cache: tuple[dict[str, str], dict[str, str]] | None = None
+        self._resource_lock = threading.Lock()
+        self._resource_totals = {
+            "rest_attempts": 0,
+            "rest_successes": 0,
+            "rest_retries": 0,
+            "rest_request_bytes": 0,
+            "rest_response_bytes": 0,
+            "ws_connections": 0,
+            "ws_messages": 0,
+            "ws_request_bytes": 0,
+            "ws_response_bytes": 0,
+        }
+
+    def _add_resources(self, **deltas: int) -> None:
+        with self._resource_lock:
+            for name, value in deltas.items():
+                self._resource_totals[name] = max(
+                    0, int(self._resource_totals.get(name, 0)) + int(value or 0))
+
+    def resource_snapshot(self) -> dict[str, int]:
+        """Return non-secret byte/request totals owned by this Radar client."""
+        with self._resource_lock:
+            return dict(self._resource_totals)
 
     def info(self, payload: Mapping[str, Any], *, weight: int = 20) -> Any:
+        operation = str(payload.get("type") or "info")[:64]
+        with cost_span(
+                "network_fetch", lane="smart_money", operation=operation):
+            return self._info_unprofiled(
+                payload, weight=weight, operation=operation)
+
+    def _info_unprofiled(self, payload: Mapping[str, Any], *,
+                         weight: int, operation: str) -> Any:
         body = json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
         request = urllib.request.Request(
             self.info_url, data=body, method="POST",
@@ -148,9 +180,16 @@ class HyperliquidPublicClient:
                      "User-Agent": "VIVA-Smart-Money-Radar/1"})
         for attempt in range(self.max_retries + 1):
             self.limiter.acquire(weight, reserve=self.background_reserve)
+            self._add_resources(
+                rest_attempts=1, rest_request_bytes=len(body))
             try:
                 with self._opener(request, timeout=self.timeout_seconds) as response:
                     raw = response.read()
+                self._add_resources(
+                    rest_successes=1, rest_response_bytes=len(raw))
+                record_cost_event(
+                    "network_fetch", lane="smart_money", operation=operation,
+                    count=0, units=len(raw))
             except urllib.error.HTTPError as exc:
                 retry_after_raw = (
                     exc.headers.get("Retry-After", "") if exc.headers else "")
@@ -163,6 +202,10 @@ class HyperliquidPublicClient:
                     base = (retry_after if retry_after > 0 else
                             (10.0 * (2 ** attempt) if exc.code == 429
                              else 2.0 * (2 ** attempt)))
+                    self._add_resources(rest_retries=1)
+                    record_cost_event(
+                        "network_fetch", lane="smart_money",
+                        operation=operation, count=0, retries=1)
                     time.sleep(min(120.0, base) + random.uniform(0.0, 1.0))
                     continue
                 raise HyperliquidError(
@@ -170,6 +213,10 @@ class HyperliquidPublicClient:
                     f"retry_after={retry_after_raw}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if attempt < self.max_retries:
+                    self._add_resources(rest_retries=1)
+                    record_cost_event(
+                        "network_fetch", lane="smart_money",
+                        operation=operation, count=0, retries=1)
                     time.sleep(min(10.0, 1.5 * (2 ** attempt))
                                + random.uniform(0.0, 0.5))
                     continue
@@ -480,20 +527,27 @@ class HyperliquidPublicClient:
                     if stop_event.is_set():
                         return
                     try:
-                        ws.send('{"method":"ping"}')
+                        heartbeat = '{"method":"ping"}'
+                        ws.send(heartbeat)
+                        self._add_resources(
+                            ws_request_bytes=len(heartbeat.encode("utf-8")))
                     except Exception:
                         logger.warning("smart_money_ws_heartbeat_failed")
                         return
 
             def _on_open(ws):
                 opened_at[0] = time.monotonic()
+                self._add_resources(ws_connections=1)
                 # Subscribe first so the server buffers any fills that happen
                 # while the synchronous REST reconciliation closes the gap.
                 for address in addresses:
-                    ws.send(json.dumps({
+                    subscription = json.dumps({
                         "method": "subscribe",
                         "subscription": {"type": "userFills", "user": address},
-                    }, separators=(",", ":")))
+                    }, separators=(",", ":"))
+                    ws.send(subscription)
+                    self._add_resources(
+                        ws_request_bytes=len(subscription.encode("utf-8")))
                 if not heartbeat_started.is_set():
                     heartbeat_started.set()
                     threading.Thread(
@@ -507,6 +561,13 @@ class HyperliquidPublicClient:
 
             def _on_message(_ws, raw):
                 try:
+                    raw_bytes = len(raw.encode("utf-8")) if isinstance(
+                        raw, str) else len(raw or b"")
+                    self._add_resources(
+                        ws_messages=1, ws_response_bytes=raw_bytes)
+                    record_cost_event(
+                        "network_fetch", lane="smart_money",
+                        operation="ws_userfills", count=0, units=raw_bytes)
                     envelope = json.loads(raw)
                     if not isinstance(envelope, Mapping):
                         return

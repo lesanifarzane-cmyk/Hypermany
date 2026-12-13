@@ -823,3 +823,39 @@ def test_funding_pagination_keeps_capped_boundary_timestamp_inclusive():
     assert len(rows) == 501
     assert {row["delta"]["coin"] for row in rows[-2:]} == {
         "BOUNDARY-A", "BOUNDARY-B"}
+
+
+def test_hyperliquid_client_counts_rest_bytes_and_retries(monkeypatch):
+    attempts = []
+
+    class Limiter:
+        def acquire(self, weight, *, reserve=0):
+            attempts.append((weight, reserve))
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ok":true}'
+
+    def opener(request, timeout):
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "rate", {}, None)
+        return Response()
+
+    monkeypatch.setattr("smart_money.hyperliquid.time.sleep", lambda _s: None)
+    monkeypatch.setattr("smart_money.hyperliquid.random.uniform", lambda a, b: 0.0)
+    client = HyperliquidPublicClient(
+        opener=opener, limiter=Limiter(), max_retries=1)
+    assert client.info({"type": "test"}, weight=2) == {"ok": True}
+    totals = client.resource_snapshot()
+    assert totals["rest_attempts"] == 2
+    assert totals["rest_successes"] == 1
+    assert totals["rest_retries"] == 1
+    assert totals["rest_response_bytes"] == len(b'{"ok":true}')
+    assert totals["rest_request_bytes"] > 0
