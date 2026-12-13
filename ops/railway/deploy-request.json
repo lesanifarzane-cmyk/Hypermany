@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "22dca2b90c722884bb45265545802feca449dbdf",
-  "nonce": 34,
-  "note": "Owner-directed: pause Radar publication (kill switch), publish only high-confidence wallets, add separators. No Railway variable mutation."
+  "base_sha": "dfc89c1f601f7e3830c0ac651893cc61dfa88b7c",
+  "nonce": 35,
+  "note": "Owner-directed (Hypermany Part 1): setup deep scan OFF by code default (SETUP_DEEP_SCAN_ENABLED=0); spot deep scan stays off (SPOT_ENGINE_ENABLED=0); Ourbit-only symbol source with Hyperliquid spot fallback, no Bybit in Radar; Radar publication stays paused. No Railway variable mutation."
 }
