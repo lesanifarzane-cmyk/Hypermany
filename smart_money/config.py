@@ -78,6 +78,8 @@ class SmartMoneyConfig:
     minimum_altcoin_ratio: float = 0.55
     minimum_unique_altcoins: int = 3
     publish_recovered: bool = False
+    # Kill switch: when true, Radar never publishes and disarms the gate.
+    publication_paused: bool = True
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -141,6 +143,7 @@ class SmartMoneyConfig:
             minimum_unique_altcoins=_int(
                 "SMART_MONEY_MIN_UNIQUE_ALTCOINS", 3, 1, 50),
             publish_recovered=_bool("SMART_MONEY_PUBLISH_RECOVERED", False),
+            publication_paused=_bool("SMART_MONEY_PUBLICATION_PAUSED", True),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

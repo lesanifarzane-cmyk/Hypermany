@@ -112,12 +112,13 @@ def test_bounded_registry_poll_is_publishable_lifecycle_not_recovery(tmp_path):
     runtime = SmartMoneyRuntime(
         SmartMoneyConfig(
             enabled=True, telegram_enabled=True,
-            telegram_bot_token="token", telegram_chat_id="-1001"),
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=False),
         store=SqlRadarStore(tmp_path / "poll.db", use_postgres=False))
-    assert runtime._delivery_status(EventOrigin.POLL) == "SKIPPED_PUBLICATION_GATE"
+    assert runtime._delivery_status(EventOrigin.POLL, high_confidence=True) == "SKIPPED_PUBLICATION_GATE"
     runtime._publication_ready.set()
-    assert runtime._delivery_status(EventOrigin.POLL) == "PENDING"
-    assert runtime._delivery_status(EventOrigin.RECOVERY) == "SKIPPED_RECOVERED"
+    assert runtime._delivery_status(EventOrigin.POLL, high_confidence=True) == "PENDING"
+    assert runtime._delivery_status(EventOrigin.RECOVERY, high_confidence=True) == "SKIPPED_RECOVERED"
     assert "پایش دوره‌ای API رسمی" in format_event(
         outcome.event, outcome.next_state, metrics={})
 
@@ -129,6 +130,7 @@ def test_publication_gate_requires_30_baselines_tier_a_and_continuous_canary(
         SmartMoneyConfig(
             enabled=True, telegram_enabled=True,
             telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=False,
             minimum_publish_registry=30, publication_canary_minutes=15),
         store=store)
     for index in range(30):
@@ -166,6 +168,7 @@ def test_publication_gate_uses_live_metrics_and_discards_disarmed_backlog(
         SmartMoneyConfig(
             enabled=True, telegram_enabled=True,
             telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=False,
             minimum_publish_registry=1, publication_canary_minutes=15),
         store=store)
     metrics = qualified_metrics(WALLET, alt_core=True)
@@ -878,6 +881,7 @@ def test_publication_arms_from_one_qualified_baselined_wallet_after_canary(
         SmartMoneyConfig(
             enabled=True, telegram_enabled=True,
             telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=False,
             publication_canary_minutes=60),
         store=store)
     assert runtime.config.minimum_publish_registry == 1
@@ -900,6 +904,7 @@ def test_publication_never_arms_with_zero_qualified_wallets(tmp_path):
         SmartMoneyConfig(
             enabled=True, telegram_enabled=True,
             telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=False,
             publication_canary_minutes=15),
         store=SqlRadarStore(tmp_path / "zero-publication.db", use_postgres=False))
     runtime.status.telegram_destination_verified = True
@@ -908,3 +913,33 @@ def test_publication_never_arms_with_zero_qualified_wallets(tmp_path):
     assert runtime._evaluate_publication_gate(
         now_ms=1_000 + 99 * 60_000) is False
     assert runtime.status.telegram_publication_ready is False
+
+
+def test_radar_publishes_only_high_confidence_and_respects_kill_switch(tmp_path):
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=True),
+        store=SqlRadarStore(tmp_path / "kill-switch.db", use_postgres=False))
+    runtime._publication_ready.set()
+    assert runtime._delivery_status(EventOrigin.POLL, high_confidence=True) == "SKIPPED_PAUSED"
+    assert runtime._evaluate_publication_gate(now_ms=1_000) is False
+    assert runtime.status.telegram_publication_ready is False
+    from dataclasses import replace as _replace
+    open_runtime = SmartMoneyRuntime(
+        _replace(runtime.config, publication_paused=False),
+        store=runtime.store)
+    open_runtime._publication_ready.set()
+    assert open_runtime._delivery_status(
+        EventOrigin.POLL, high_confidence=False) == "SKIPPED_LOW_CONFIDENCE"
+
+
+def test_radar_message_starts_with_separator_and_keeps_same_chain_identity():
+    from smart_money.formatting import RADAR_SEP, format_event
+    outcome = classify_fill(
+        fill(fill_id="sep-open", start="0", size="1", side="B", time_ms=9),
+        None)
+    text = format_event(outcome.event, outcome.next_state, metrics={})
+    assert text.splitlines()[0] == RADAR_SEP
+    assert outcome.event.position_id in text

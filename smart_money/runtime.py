@@ -354,6 +354,9 @@ class SmartMoneyRuntime:
             self._publication_disarm_applied = True
 
     def _evaluate_publication_gate(self, *, now_ms: int | None = None) -> bool:
+        if self.config.publication_paused:
+            self._disarm_publication()
+            return False
         rows = self._refresh_registry_status()
         active_rows = [row for row in rows
                        if int(row.get("rank_value") or 0) > 0]
@@ -702,7 +705,8 @@ class SmartMoneyRuntime:
                 if gap_days >= self.config.dormant_asset_days:
                     event.details["awakened_after_days"] = int(gap_days)
             analytics = apply_fill_to_analytics(state, fill)
-            delivery_status = self._delivery_status(origin)
+            delivery_status = self._delivery_status(
+                origin, high_confidence=self._high_confidence(fill, event))
             committed = self.store.commit_fill_event(
                 fill, event, next_state, delivery_status=delivery_status,
                 analytics_state=analytics)
@@ -711,9 +715,24 @@ class SmartMoneyRuntime:
                 self._inc(f"event_{event.base_event_type.value.lower()}")
             return committed
 
-    def _delivery_status(self, origin: EventOrigin) -> str:
+    def _high_confidence(self, fill: FillRecord, event: PositionEvent) -> bool:
+        """Only the reviewed 'بالا' confidence band may reach Telegram."""
+        from smart_money.formatting import estimate_horizon
+        wallet = self.store.get_wallet(fill.wallet) or {}
+        metrics = wallet.get("metrics") or {}
+        tier = str(wallet.get("selection_tier") or "")
+        if tier not in {TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}:
+            return False
+        return estimate_horizon(fill.market, metrics)[1] == "بالا"
+
+    def _delivery_status(self, origin: EventOrigin, *,
+                         high_confidence: bool = False) -> str:
         if not self.config.telegram_enabled:
             return "SKIPPED_TELEGRAM_DISABLED"
+        if self.config.publication_paused:
+            return "SKIPPED_PAUSED"
+        if not high_confidence:
+            return "SKIPPED_LOW_CONFIDENCE"
         if not self._publication_ready.is_set():
             return "SKIPPED_PUBLICATION_GATE"
         if origin is EventOrigin.RECOVERY and not self.config.publish_recovered:

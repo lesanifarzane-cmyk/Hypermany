@@ -18,6 +18,7 @@ from smart_money.models import (
 
 
 VIVA_SEP = "━" * 20
+RADAR_SEP = "🔹" * 10
 _IRAN = ZoneInfo("Asia/Tehran")
 _EVENT_FA = {
     EventType.OPEN: "بازشدن پوزیشن",
@@ -115,6 +116,7 @@ def format_event(event: PositionEvent, position: PositionState,
     title = (f"{icon} <b>رادار پول هوشمند | {event_label}</b>   "
              f"🆔 <code>{_e(event.position_id)}</code>")
     lines = [
+        RADAR_SEP,
         title,
         "",
         f"🏦 نماد <b>{_e(event.asset)}</b> • {_e(position.market)} • {_direction(after)}",
