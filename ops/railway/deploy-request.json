@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "1990c1c9ef2f740e15e5f02d9ce1691192e2bd12",
-  "nonce": 31,
-  "note": "Owner-confirmed expansion of the Setup 4/production variable contract from 90 to 93 keys. After exact-SHA CI and the full project/environment/service/domain/source/trigger preflight, apply only SPOT_ENGINE_ENABLED=0, GEMINI_ADVISOR_ENABLED=0, and TECHCLASSIC_PATTERN_TFS=30m,1h,2h,4h with replace=false and skipDeploys=true. Prove the exact 93-key set, all unrelated values, and deployment ID are preserved before the single local-source upload."
+  "base_sha": "4e3d9e655ff159a01d8af9c38bf03af9e3325375",
+  "nonce": 32,
+  "note": "Owner-approved release of Smart Money cost-attribution instrumentation (Radar stays on; Telegram publication gate unchanged at min 30 qualified + 60m canary). Deploy via guarded push; no Railway variable mutation."
 }
