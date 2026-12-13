@@ -1896,6 +1896,18 @@ def run_discovery_scan() -> Dict[str, int]:
 # anti-spam layer is the per (symbol, tf, shape) stamp window. Cost-control
 # default is off (SPOT_ENGINE_ENABLED=0); the product contract below remains
 # unchanged and can be re-enabled explicitly without losing its 1d frame.
+def _setup_deep_scan_enabled() -> bool:
+    """Whether the broad setup deep scan (discovery pass) may run.
+
+    Owner decision (Hypermany, 2026-12-13): setup deep scan is OFF until the
+    per-wallet replacement is live. Default is OFF in code, so a missing or
+    stale Railway variable can never re-enable the scan. Set
+    SETUP_DEEP_SCAN_ENABLED=1 only by explicit owner instruction.
+    """
+    return str(os.getenv("SETUP_DEEP_SCAN_ENABLED", "0") or "0").strip().lower() \
+        in {"1", "true", "on", "yes"}
+
+
 def _spot_enabled() -> bool:
     """Whether any Spot discovery/urgent-watch/line-watch work may run.
 
@@ -7182,6 +7194,10 @@ def main() -> None:
               f"spot_running={int(payload['spot_running'])}")
 
     def _launch_discovery(trigger: str) -> bool:
+        if not _setup_deep_scan_enabled():
+            # Hypermany: setup deep scan is off (no discovery pass, no cost).
+            _hb["setup_deep_skipped"] = _hb.get("setup_deep_skipped", 0) + 1
+            return False
         started_at = datetime.now(timezone.utc)
 
         def _job():
