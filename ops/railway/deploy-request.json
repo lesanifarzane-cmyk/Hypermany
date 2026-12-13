@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "e9efc8edd259285473e8bd092b273bd518dce24d",
-  "nonce": 33,
-  "note": "Owner-approved: publish signals from any qualified baselined wallet after the 60-minute canary (min 1, not 30); discovery target stays 30. No Railway variable mutation."
+  "base_sha": "22dca2b90c722884bb45265545802feca449dbdf",
+  "nonce": 34,
+  "note": "Owner-directed: pause Radar publication (kill switch), publish only high-confidence wallets, add separators. No Railway variable mutation."
 }
