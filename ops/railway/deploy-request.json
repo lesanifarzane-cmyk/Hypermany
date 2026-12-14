@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "83311ef23cdf6674fa10c2134c26a707f4bf8a10",
-  "nonce": 37,
-  "note": "Owner-directed (Hypermany): Radar-nominated symbols (wallet-held perps only) bypass the native-proof gate; universe source switch SMART_MONEY_UNIVERSE_SOURCE=radar stays OFF by default. No Railway variable mutation."
+  "base_sha": "82654017e493576c2aea231dce70fa44b82226a1",
+  "nonce": 38,
+  "note": "Owner-directed migration: deploy release to new Railway account (setupviva90), project Setup 4. Radar publication paused, setup deep scan off, spot off. Repository renamed to Hypermany."
 }
