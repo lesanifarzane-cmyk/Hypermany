@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "e19b5bc5cb5e2ad3e378406267c3b87ef1c5d343",
-  "nonce": 36,
-  "note": "Owner-directed (Hypermany): Radar-nominated discovery universe behind SMART_MONEY_UNIVERSE_SOURCE=radar (default unchanged, inert); publish rules module (not wired to send path); setup deep scan gate remains OFF by default. No Railway variable mutation."
+  "base_sha": "83311ef23cdf6674fa10c2134c26a707f4bf8a10",
+  "nonce": 37,
+  "note": "Owner-directed (Hypermany): Radar-nominated symbols (wallet-held perps only) bypass the native-proof gate; universe source switch SMART_MONEY_UNIVERSE_SOURCE=radar stays OFF by default. No Railway variable mutation."
 }
