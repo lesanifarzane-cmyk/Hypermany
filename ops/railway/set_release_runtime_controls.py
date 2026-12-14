@@ -27,6 +27,7 @@ CONTROL_VALUES = {
     "GEMINI_ADVISOR_ENABLED": "0",
     "SPOT_ENGINE_ENABLED": "0",
     "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+    "SMART_MONEY_PUBLICATION_PAUSED": "0",
 }
 
 _PROJECT_QUERY = (
@@ -62,10 +63,10 @@ def _manifest() -> tuple[set[str], set[str]]:
     values = manifest.get("release_runtime_control_values") or {}
     expected_count = int(manifest.get("user_managed_variable_count") or 0)
     if (values != CONTROL_VALUES
-            or expected_count != 93
+            or expected_count != 94
             or len(expected_keys) != expected_count
             or not set(CONTROL_VALUES).issubset(expected_keys)):
-        raise SystemExit("refusing runtime-control update: reviewed 93-key manifest is inconsistent")
+        raise SystemExit("refusing runtime-control update: reviewed 94-key manifest is inconsistent")
     return expected_keys, expected_keys - set(CONTROL_VALUES)
 
 
@@ -185,7 +186,7 @@ def main() -> int:
         after = _read_variables(project_id, environment_id, service_id)
         mode = "updated"
 
-    if set(after) != final_keys or len(after) != 93:
+    if set(after) != final_keys or len(after) != 94:
         raise SystemExit("post-write proof failed: final variable name set is not exact")
     if any(after.get(key) != value for key, value in CONTROL_VALUES.items()):
         raise SystemExit("post-write proof failed: release runtime controls are not exact")

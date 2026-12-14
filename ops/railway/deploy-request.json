@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "8412c4f09c679202f46ae4c42fee429be8ac241e",
-  "nonce": 40,
-  "note": "Cut Supabase transfer: publication gate registry re-read every 120s instead of 5s (was ~20 GB/day). Publication switch open per owner."
+  "base_sha": "0b5c534bc7615fa5c8ce3ec90dc1f707e8a2129e",
+  "nonce": 41,
+  "note": "Owner-approved: open Radar Telegram publication (SMART_MONEY_PUBLICATION_PAUSED=0 added as 94th managed control). Gate read cadence 120s."
 }

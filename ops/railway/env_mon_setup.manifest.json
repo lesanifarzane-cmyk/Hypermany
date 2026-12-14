@@ -4,7 +4,7 @@
   "service": "Setup 4",
   "repository": "lesanifarzane-cmyk/Setup-4",
   "branch": "release",
-  "user_managed_variable_count": 93,
+  "user_managed_variable_count": 94,
   "protected_value_keys": [
     "DATABASE_URL",
     "GEMINI_API_KEY",
@@ -85,6 +85,7 @@
     "SKIP_DEAD_GATE_CANDIDATES",
     "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION",
     "SMART_MONEY_ENABLED",
+    "SMART_MONEY_PUBLICATION_PAUSED",
     "SMART_MONEY_TELEGRAM_BOT_TOKEN",
     "SMART_MONEY_TELEGRAM_CHAT_ID",
     "SMART_MONEY_TELEGRAM_ENABLED",
@@ -157,6 +158,7 @@
   "release_runtime_control_values": {
     "GEMINI_ADVISOR_ENABLED": "0",
     "SPOT_ENGINE_ENABLED": "0",
-    "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h"
+    "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+    "SMART_MONEY_PUBLICATION_PAUSED": "0"
   }
 }

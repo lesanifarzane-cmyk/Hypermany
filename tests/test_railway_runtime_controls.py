@@ -12,15 +12,16 @@ EXPECTED_VALUES = {
     "GEMINI_ADVISOR_ENABLED": "0",
     "SPOT_ENGINE_ENABLED": "0",
     "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+    "SMART_MONEY_PUBLICATION_PAUSED": "0",
 }
 
 
-def test_release_runtime_controls_are_part_of_the_exact_93_key_manifest():
+def test_release_runtime_controls_are_part_of_the_exact_94_key_manifest():
     manifest = json.loads((OPS / "env_mon_setup.manifest.json").read_text())
     keys = set(manifest["keys"])
-    assert manifest["user_managed_variable_count"] == 93
+    assert manifest["user_managed_variable_count"] == 94
     assert manifest["reference_nonsecret_count"] == 88
-    assert len(keys) == 93
+    assert len(keys) == 94
     assert manifest["release_runtime_control_values"] == EXPECTED_VALUES
     assert set(EXPECTED_VALUES).issubset(keys)
     assert not (set(EXPECTED_VALUES) & set(manifest["protected_value_keys"]))
@@ -112,7 +113,7 @@ def test_guarded_update_adds_only_three_controls_and_preserves_deployment(
     assert {key: after[key] for key in legacy} == before
     proof = proof_output.read_text()
     assert "runtime_controls_deployment_id=deployment-1" in proof
-    assert "runtime_controls_variable_count=93" in proof
+    assert "runtime_controls_variable_count=94" in proof
     assert "runtime_controls_mode=updated" in proof
 
 
@@ -140,7 +141,7 @@ def test_guarded_update_is_idempotent_when_values_are_already_exact(
 
     assert controls.main() == 0
     assert calls == []
-    assert "runtime_controls_variable_count=93" in proof_output.read_text()
+    assert "runtime_controls_variable_count=94" in proof_output.read_text()
     assert "runtime_controls_mode=already-exact" in proof_output.read_text()
 
 
@@ -168,7 +169,7 @@ def test_guard_refuses_unreviewed_variable_sets_before_mutation(monkeypatch):
 def test_deploy_workflow_applies_controls_only_after_exact_destination_preflight():
     workflow = (ROOT / ".github/workflows/railway-deploy.yml").read_text()
     preflight = workflow.index("- name: validate exact disconnected Setup 4 destination")
-    apply = workflow.index("- name: apply exact 93-key release runtime controls without deploying")
+    apply = workflow.index("- name: apply exact 94-key release runtime controls without deploying")
     upload = workflow.index("- name: upload this exact checkout once without a GitHub provider")
     assert preflight < apply < upload
     assert "if: steps.request.outputs.confirm == 'DEPLOY'" in workflow[apply:upload]

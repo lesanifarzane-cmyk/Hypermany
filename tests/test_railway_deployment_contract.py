@@ -12,14 +12,15 @@ def test_authoritative_manifest_has_exactly_93_unique_keys_after_runtime_control
     assert manifest["schema_version"] == 2
     assert manifest["project"] == manifest["service"] == "Setup 4"
     assert manifest["repository"] == "lesanifarzane-cmyk/Setup-4"
-    assert manifest["user_managed_variable_count"] == 93
+    assert manifest["user_managed_variable_count"] == 94
     assert manifest["reference_nonsecret_count"] == 88
     assert manifest["secret_values_in_repository"] is False
-    assert len(keys) == len(set(keys)) == 93
+    assert len(keys) == len(set(keys)) == 94
     assert manifest["release_runtime_control_values"] == {
         "GEMINI_ADVISOR_ENABLED": "0",
         "SPOT_ENGINE_ENABLED": "0",
         "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
+        "SMART_MONEY_PUBLICATION_PAUSED": "0",
     }
     assert set(manifest["release_runtime_control_values"]).issubset(keys)
     assert set(manifest["protected_value_keys"]) == {
@@ -245,7 +246,7 @@ def test_smart_money_activation_is_exact_channel_read_only_and_non_deploying(
     assert payload["replace"] is False and payload["skipDeploys"] is True
     proof = proof_output.read_text()
     assert "activation_deployment_id=deploy-1" in proof
-    assert "activation_variable_count=93" in proof
+    assert "activation_variable_count=94" in proof
     source = (OPS / "activate_smart_money.py").read_text()
     assert 'EXPECTED_CHANNEL_TITLE = "VIVA-MON-SIGNALS"' in source
     assert '"getMe"' in source and '"getChat"' in source
