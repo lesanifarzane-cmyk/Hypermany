@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "668a9627082fbfcad89dd64083ad03d01460554b",
-  "nonce": 42,
-  "note": "Owner-directed: publication gate with no canary wait (arms when wallets are healthy); low-confidence transitions write no event rows."
+  "base_sha": "7ffd2cab05654aba2adf6646f015323c5772c052",
+  "nonce": 43,
+  "note": "Stop Supabase writes from unranked registry wallets: REST recovery polls ranked wallets only."
 }

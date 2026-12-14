@@ -336,6 +336,12 @@ class SmartMoneyRuntime:
             decision.tier == TIER_B_PROVEN_CRYPTO for decision in decisions)
         return rows
 
+    def _ranked_registry_wallets(self) -> list[str]:
+        return [str(row.get("wallet") or "")
+                for row in self.store.list_wallets(selected_only=True)
+                if int(row.get("rank_value") or 0) > 0
+                and str(row.get("wallet") or "")]
+
     def _registry_wallets(self) -> list[str]:
         return [str(row.get("wallet") or "")
                 for row in self.store.list_wallets(selected_only=True)
@@ -894,7 +900,9 @@ class SmartMoneyRuntime:
         interval = max(900, self.config.rest_registry_poll_seconds)
         while not self.stop_event.wait(interval):
             live = set(self.status.live_wallets)
-            for wallet in self._registry_wallets():
+            # Unranked registry rows can never publish; polling them only
+            # writes fills to the database.
+            for wallet in self._ranked_registry_wallets():
                 if self.stop_event.is_set():
                     return
                 if wallet in live:
