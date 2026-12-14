@@ -943,3 +943,25 @@ def test_radar_message_starts_with_separator_and_keeps_same_chain_identity():
     text = format_event(outcome.event, outcome.next_state, metrics={})
     assert text.splitlines()[0] == RADAR_SEP
     assert outcome.event.position_id in text
+
+
+def test_low_confidence_transition_advances_state_without_event_row(tmp_path):
+    path = tmp_path / "radar_lowconf.db"
+    store = SqlRadarStore(path, use_postgres=False)
+    store.init_schema()
+    store.upsert_wallet(WALLET)
+    f = fill(fill_id="lowconf-open", start="0", size="1", side="B", time_ms=100)
+    res = classify_fill(f, None)
+    assert store.commit_fill_event(
+        f, res.event, res.next_state,
+        delivery_status="SKIPPED_LOW_CONFIDENCE",
+        analytics_state=new_analytics_state())
+    assert store.get_position(WALLET, f.asset) is not None
+    with store._connection() as db:
+        n = db.execute("SELECT COUNT(*) FROM smart_money_events").fetchone()[0]
+    assert n == 0
+
+
+def test_publication_canary_default_is_zero_minutes():
+    from smart_money.config import SmartMoneyConfig
+    assert SmartMoneyConfig().publication_canary_minutes == 0

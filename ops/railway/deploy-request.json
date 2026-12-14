@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "0b5c534bc7615fa5c8ce3ec90dc1f707e8a2129e",
-  "nonce": 41,
-  "note": "Owner-approved: open Radar Telegram publication (SMART_MONEY_PUBLICATION_PAUSED=0 added as 94th managed control). Gate read cadence 120s."
+  "base_sha": "668a9627082fbfcad89dd64083ad03d01460554b",
+  "nonce": 42,
+  "note": "Owner-directed: publication gate with no canary wait (arms when wallets are healthy); low-confidence transitions write no event rows."
 }

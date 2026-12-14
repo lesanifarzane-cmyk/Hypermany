@@ -60,7 +60,7 @@ class SmartMoneyConfig:
     minimum_publish_registry: int = 1
     # Discovery exploration target (unchanged 30); publication no longer waits for it.
     discovery_target_registry: int = 30
-    publication_canary_minutes: int = 60
+    publication_canary_minutes: int = 0
     queue_size: int = 256
     rest_reconcile_seconds: int = 300
     rest_registry_poll_seconds: int = 900
@@ -112,7 +112,7 @@ class SmartMoneyConfig:
             discovery_target_registry=_int(
                 "SMART_MONEY_DISCOVERY_TARGET_REGISTRY", 30, 1, 50),
             publication_canary_minutes=_int(
-                "SMART_MONEY_PUBLICATION_CANARY_MINUTES", 60, 15, 1440),
+                "SMART_MONEY_PUBLICATION_CANARY_MINUTES", 0, 0, 1440),
             queue_size=_int("SMART_MONEY_QUEUE_SIZE", 256, 16, 2048),
             rest_reconcile_seconds=_int(
                 "SMART_MONEY_RECONCILE_SECONDS", 300, 60, 3600),

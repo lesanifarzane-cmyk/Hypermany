@@ -957,23 +957,27 @@ class SqlRadarStore:
             if _rowcount(fill_cursor) <= 0:
                 return False
             event_record = event.to_record()
-            event_cursor = db.execute(
-                """INSERT INTO smart_money_events
-                   (event_id, event_type, base_event_type, origin, wallet, asset,
-                    position_id, previous_position_id, parent_event_id,
-                    event_time_ms, source_fill_id, payload_json, delivery_status,
-                    created_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (event_id) DO NOTHING""",
-                (event.event_id, event.event_type.value, event.base_event_type.value,
-                 event.origin.value, event.wallet, event.asset, event.position_id,
-                 event.previous_position_id, event.parent_event_id,
-                 event.event_time_ms, event.source_fill_id,
-                 json.dumps(event_record, ensure_ascii=False, sort_keys=True),
-                 str(delivery_status), now),
-            )
-            if _rowcount(event_cursor) <= 0:
-                raise RuntimeError("event identity collision after new fill claim")
+            if str(delivery_status) != "SKIPPED_LOW_CONFIDENCE":
+                # Only publishable (high-confidence) events are stored. Low-
+                # confidence transitions still advance the position, fill and
+                # cursor state below, but never create an event row.
+                event_cursor = db.execute(
+                    """INSERT INTO smart_money_events
+                       (event_id, event_type, base_event_type, origin, wallet, asset,
+                        position_id, previous_position_id, parent_event_id,
+                        event_time_ms, source_fill_id, payload_json, delivery_status,
+                        created_at_ms)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (event_id) DO NOTHING""",
+                    (event.event_id, event.event_type.value, event.base_event_type.value,
+                     event.origin.value, event.wallet, event.asset, event.position_id,
+                     event.previous_position_id, event.parent_event_id,
+                     event.event_time_ms, event.source_fill_id,
+                     json.dumps(event_record, ensure_ascii=False, sort_keys=True),
+                     str(delivery_status), now),
+                )
+                if _rowcount(event_cursor) <= 0:
+                    raise RuntimeError("event identity collision after new fill claim")
             self._upsert_position_db(db, new_state)
             db.execute(
                 """UPDATE smart_money_wallets SET

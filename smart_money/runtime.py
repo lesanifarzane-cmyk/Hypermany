@@ -385,7 +385,8 @@ class SmartMoneyRuntime:
         if self.status.publication_canary_started_ms <= 0:
             self.status.publication_canary_started_ms = now
             self._inc("publication_canary_started")
-            return False
+            if self.config.publication_canary_minutes > 0:
+                return False
         canary_ms = self.config.publication_canary_minutes * 60_000
         if now - self.status.publication_canary_started_ms < canary_ms:
             return False
