@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "dfc89c1f601f7e3830c0ac651893cc61dfa88b7c",
-  "nonce": 35,
-  "note": "Owner-directed (Hypermany Part 1): setup deep scan OFF by code default (SETUP_DEEP_SCAN_ENABLED=0); spot deep scan stays off (SPOT_ENGINE_ENABLED=0); Ourbit-only symbol source with Hyperliquid spot fallback, no Bybit in Radar; Radar publication stays paused. No Railway variable mutation."
+  "base_sha": "e19b5bc5cb5e2ad3e378406267c3b87ef1c5d343",
+  "nonce": 36,
+  "note": "Owner-directed (Hypermany): Radar-nominated discovery universe behind SMART_MONEY_UNIVERSE_SOURCE=radar (default unchanged, inert); publish rules module (not wired to send path); setup deep scan gate remains OFF by default. No Railway variable mutation."
 }
