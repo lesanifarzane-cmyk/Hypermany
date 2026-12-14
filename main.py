@@ -804,6 +804,25 @@ def _send_confirmed_with_cadence(candidate, chart_df) -> bool:
     return sent
 
 
+def _discovery_universe():
+    """Discovery symbols: Radar-nominated when enabled, else top-100 list.
+
+    SMART_MONEY_UNIVERSE_SOURCE=radar switches the source. Any other value
+    (including unset) keeps the existing UNIVERSE behaviour unchanged.
+    """
+    if str(os.getenv("SMART_MONEY_UNIVERSE_SOURCE", "") or "").strip().lower() != "radar":
+        return UNIVERSE.get()
+    try:
+        from smart_money.store import SqlRadarStore
+        from smart_money.universe_feed import load_radar_universe
+        symbols, metrics = load_radar_universe(SqlRadarStore())
+        print(f"RADAR_UNIVERSE | symbols={len(symbols)}")
+        return symbols, metrics
+    except Exception as exc:
+        print(f"RADAR_UNIVERSE_FAILED | {exc}")
+        return [], {}
+
+
 def run_discovery_scan() -> Dict[str, int]:
     """Find educational setups; never writes unconfirmed rows to Supabase."""
     started = time.monotonic()
@@ -817,7 +836,7 @@ def run_discovery_scan() -> Dict[str, int]:
         _history_cost_before = _hist_snapshot()
     except Exception:
         _history_cost_before = {}
-    symbols, metrics = UNIVERSE.get()
+    symbols, metrics = _discovery_universe()
     # Non-bypassable pre-fetch boundary: a venue suffix/rank cannot spend a
     # scanner seat. Every crypto symbol must carry independent native proof and
     # the CRYPTO role; the three explicit macro roles remain futures-only and
