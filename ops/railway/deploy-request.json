@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "7ffd2cab05654aba2adf6646f015323c5772c052",
-  "nonce": 43,
-  "note": "Stop Supabase writes from unranked registry wallets: REST recovery polls ranked wallets only."
+  "base_sha": "7f13a455fe9417ae6ce8dcbe1990a0d7c268e20e",
+  "nonce": 44,
+  "note": "Restore persisted live wallet set on restart; baseline only unbaselined wallets."
 }

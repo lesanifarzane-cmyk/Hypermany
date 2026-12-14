@@ -238,10 +238,20 @@ class SmartMoneyRuntime:
                     if wallet:
                         self._analytics[wallet] = dict(
                             row.get("analytics_state") or new_analytics_state())
+            # Restore the persisted live set immediately. Wallets that are
+            # already baselined in the durable store never wait behind the
+            # full registry after a restart or deploy.
+            restored_live = self._select_live_wallets()
+            self.status.live_wallets = tuple(restored_live)
+            self.store.set_live_wallets(restored_live)
+            baselined = {str(row.get("wallet") or "") for row in registry_rows
+                         if bool(row.get("baseline_complete"))}
             self.status.phase = "BASELINING_REGISTRY"
             for wallet in self._registry_wallets():
                 if self.stop_event.is_set():
                     break
+                if wallet in baselined:
+                    continue
                 try:
                     self._reconcile_wallet(wallet, initial=True)
                 except Exception as exc:
