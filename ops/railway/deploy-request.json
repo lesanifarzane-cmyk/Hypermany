@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "82654017e493576c2aea231dce70fa44b82226a1",
-  "nonce": 38,
-  "note": "Owner-directed migration: deploy release to new Railway account (setupviva90), project Setup 4. Radar publication paused, setup deep scan off, spot off. Repository renamed to Hypermany."
+  "base_sha": "3733f6f2bda1c12719f4a62ebbb965a769abd925",
+  "nonce": 39,
+  "note": "Migration deploy to new Railway account: runtime-control no-op allowed for first deploy when exact variables already present."
 }

@@ -151,7 +151,11 @@ def main() -> int:
 
     deployment_before = _latest_deployment(environment_id, service_id)
     deployment_id = str(deployment_before.get("id") or "")
-    if not deployment_id:
+    if not deployment_id and not (
+            actual_keys == final_keys
+            and all(before.get(key) == value for key, value in CONTROL_VALUES.items())):
+        # First release onto a never-deployed service: a no-op is safe only
+        # when the exact final variables are already present.
         raise SystemExit("refusing runtime-control update: active deployment identity is empty")
 
     already_exact = (
