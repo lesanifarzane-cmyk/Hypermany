@@ -213,6 +213,12 @@ def _native_crypto_contract_proof(symbol: str, detail: Optional[Dict],
     return "", ""
 
 
+# Symbols nominated by Radar from selected wallets' open positions (Hypermany).
+# Only the Radar feed fills this set; it is already limited to Ourbit-listed
+# crypto perps (stocks/ETFs/indices excluded by smart_money.symbols).
+RADAR_NOMINATED_SYMBOLS: set = set()
+
+
 def universe_market_eligibility(symbol: str, market: Optional[Dict] = None) \
         -> Tuple[bool, str]:
     """Pure final role/native-underlying gate for candidates and publication.
@@ -227,6 +233,8 @@ def universe_market_eligibility(symbol: str, market: Optional[Dict] = None) \
     facts = market if isinstance(market, dict) else {}
     if not normalized:
         return False, "SYMBOL_MISSING"
+    if normalized in RADAR_NOMINATED_SYMBOLS:
+        return True, "RADAR_WALLET_POSITION"
     alias = excluded_macro_alias(normalized)
     if alias:
         return False, f"EXCLUDED_MACRO_ALIAS:{alias}"

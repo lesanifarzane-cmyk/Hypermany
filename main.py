@@ -816,6 +816,9 @@ def _discovery_universe():
         from smart_money.store import SqlRadarStore
         from smart_money.universe_feed import load_radar_universe
         symbols, metrics = load_radar_universe(SqlRadarStore())
+        from data.universe import RADAR_NOMINATED_SYMBOLS as _nominated
+        _nominated.clear()
+        _nominated.update(symbols)
         print(f"RADAR_UNIVERSE | symbols={len(symbols)}")
         return symbols, metrics
     except Exception as exc:
