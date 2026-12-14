@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "3733f6f2bda1c12719f4a62ebbb965a769abd925",
-  "nonce": 39,
-  "note": "Migration deploy to new Railway account: runtime-control no-op allowed for first deploy when exact variables already present."
+  "base_sha": "8412c4f09c679202f46ae4c42fee429be8ac241e",
+  "nonce": 40,
+  "note": "Cut Supabase transfer: publication gate registry re-read every 120s instead of 5s (was ~20 GB/day). Publication switch open per owner."
 }

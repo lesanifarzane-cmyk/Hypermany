@@ -47,6 +47,7 @@ _IRAN = ZoneInfo("Asia/Tehran")
 _RUNTIME_LEASE_TTL_MS = 90_000
 _RUNTIME_LEASE_HANDOFF_SECONDS = 240.0
 _RUNTIME_LEASE_RETRY_SECONDS = 5.0
+_PUBLICATION_GATE_INTERVAL_SECONDS = 120.0
 
 
 @dataclass
@@ -395,7 +396,10 @@ class SmartMoneyRuntime:
         return True
 
     def _publication_gate_worker(self) -> None:
-        while not self.stop_event.wait(5.0):
+        # The gate re-reads the full registry (metrics JSON, ~1.2 MB). Checking
+        # every 5 s produced ~20 GB/day of Supabase transfer; the 60-minute
+        # canary does not need better than a 2-minute cadence.
+        while not self.stop_event.wait(_PUBLICATION_GATE_INTERVAL_SECONDS):
             self._evaluate_publication_gate()
 
     def _outbox_worker(self, outbox: OutboxWorker) -> None:
