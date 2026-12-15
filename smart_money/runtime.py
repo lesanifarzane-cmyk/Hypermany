@@ -276,6 +276,18 @@ class SmartMoneyRuntime:
                     logger.warning(
                         "smart_money_wallet_baseline_failed wallet=%s error=%s",
                         wallet, str(exc)[:200])
+            # Boot-time ranking refresh (before live selection): stored selection
+            # tiers/ranks written under the previous registry cap can disagree
+            # with the current decisions, which keeps the publication gate
+            # disarmed until the 24h ranking worker runs (observed 2026-12-15).
+            # Recompute once from the same stored analytics; the worker is unchanged.
+            try:
+                with self._maintenance_lock:
+                    self._recompute_rankings(_now_ms())
+                self._inc("boot_ranking_refreshed")
+            except Exception as exc:
+                self.status.last_error = f"boot-ranking:{exc}"[:500]
+                logger.exception("smart_money_boot_ranking_failed")
             registry_rows = self._refresh_registry_status()
             live_wallets = self._select_live_wallets()
             self.status.live_wallets = tuple(live_wallets)
