@@ -4,7 +4,7 @@
   "service": "Setup 4",
   "repository": "lesanifarzane-cmyk/Setup-4",
   "branch": "release",
-  "user_managed_variable_count": 94,
+  "user_managed_variable_count": 95,
   "protected_value_keys": [
     "DATABASE_URL",
     "GEMINI_API_KEY",
@@ -84,6 +84,7 @@
     "RISK_PERCENT",
     "SKIP_DEAD_GATE_CANDIDATES",
     "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION",
+    "SMART_MONEY_DETAILS_CHAT_ID",
     "SMART_MONEY_ENABLED",
     "SMART_MONEY_PUBLICATION_PAUSED",
     "SMART_MONEY_TELEGRAM_BOT_TOKEN",

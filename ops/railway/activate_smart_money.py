@@ -184,7 +184,7 @@ def main() -> int:
     }
     expected_count = int(manifest.get("user_managed_variable_count") or 0)
     if (added_keys != expected_added or runtime_controls != expected_runtime_controls
-            or expected_count != 94 or len(final_keys) != expected_count
+            or expected_count != 95 or len(final_keys) != expected_count
             or not added_keys.issubset(final_keys)
             or not set(runtime_controls).issubset(final_keys)):
         raise SystemExit("repository activation manifest is inconsistent")
