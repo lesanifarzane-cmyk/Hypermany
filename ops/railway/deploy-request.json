@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "37da7160abd23d3cf067020e6329de3d5554369a",
-  "nonce": 45,
-  "note": "Smart Money rules: tier labels, SPOT label, 3-wallet same-direction gate, 2h gold report, VIVASMC chart channel (SMART_MONEY_DETAILS_CHAT_ID); 95-key contract."
+  "base_sha": "c28131571d51ad4ad16356863739841072b91527",
+  "nonce": 47,
+  "note": "Boot-time ranking refresh before live selection (publication gate arms after registry cap change). Smart Money rules: tier labels, SPOT label, 3-wallet gate, 2h gold report, VIVASMC chart channel."
 }
