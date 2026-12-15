@@ -143,13 +143,76 @@ def test_activity_report_dedupes_events_and_includes_gold_and_spot():
     assert btc["gold_long_wallets"] == 1
     assert btc["gold_short_wallets"] == 1
     assert btc["total_gold_wallets"] == 3  # 2 GOLD + 1 DIAMOND
-    text = format_global_activity_fa(rows, window_label="۰۸ تا ۱۰")
+    text = format_global_activity_fa(
+        rows, window_label="۰۸ تا ۱۰",
+        active_wallet_count=2, open_wallet_count=3, tracked_wallet_count=100,
+        generated_at_ms=1_797_379_200_000)
+    assert "VIVA-MON-SIGNALS" in text
+    assert "هشدار معاملات Hypermany" in text
+    assert "تهران" in text
+    assert "تعداد 2 والت از مجموع 100 والت تحت نظر" in text
     assert "BTCUSDT" in text
     assert "[SPOT] PURR" in text
-    assert "از مجموع 3 پوزیشن والت‌ها" in text
-    assert "2 لانگ / 1 شورت" in text
-    assert "ورود تازه" in text
+    assert "__________________________" in text
+    assert "1 - 📈" in text
+    assert "از مجموع 3 پوزیشن باز روی نماد BTCUSDT، 2 تریدر پوزیشن لانگ گرفته اند و 1 تریدر پوزیشن شورت گرفته اند" in text
+    assert "➕ ورود 2" in text
+    assert "⬆️ افزایش 1" in text
+    assert "قیمت میانگین ورود لانگ ها" in text
+    assert "حجم تجمعی لانگها" in text
+    assert "قیمت میانگین ورود شورت ها" in text
+    assert "حجم تجمعی شورت ها" in text
     assert "طلایی‌ها: لانگ 1 از 3 / شورت 1 از 3" in text
+
+
+def test_global_activity_compact_usd_deltas_and_pagination():
+    from smart_money.aggregate import _fmt_compact_usd, format_global_activity_pages_fa
+
+    assert _fmt_compact_usd("12300000") == "12.3m$"
+    assert _fmt_compact_usd("950000") == "950k$"
+    assert _fmt_compact_usd("1250000000") == "1.25b$"
+    assert _fmt_compact_usd("450") == "450$"
+
+    rows = [
+        {
+            "asset": f"COIN{i}", "market": "PERP",
+            "long_open_positions": 17, "short_open_positions": 13,
+            "long_open_wallets": 17, "short_open_wallets": 13,
+            "long_open_notional_usd": "12300000", "long_open_avg_entry": "45600",
+            "short_open_notional_usd": "950000", "short_open_avg_entry": "45640",
+            "new_2h_count": 3, "increase_2h_count": 1,
+            "reduce_2h_count": 2, "close_2h_count": 1,
+        }
+        for i in range(1, 20)
+    ]
+    pages = format_global_activity_pages_fa(
+        rows, window_label="10:00–12:00 IRST",
+        active_wallet_count=21, open_wallet_count=49, tracked_wallet_count=100,
+        limit=1800)
+    assert len(pages) >= 2
+    assert all(len(p) <= 1900 for p in pages)
+    assert "صفحه 1 از" in pages[0]
+    assert "ادامه گزارش Hypermany" in pages[1]
+    assert "12.3m$" in pages[0] and "950k$" in pages[0]
+    assert "⬇️ کاهش 2" in pages[0] and "✖️ بسته 1" in pages[0]
+
+    # Default limit keeps even 80 symbols strictly under Telegram's 4096-char cap.
+    many = [dict(rows[0], asset=f"S{i}") for i in range(80)]
+    default_pages = format_global_activity_pages_fa(
+        many, window_label="10:00–12:00 IRST",
+        active_wallet_count=21, open_wallet_count=49, tracked_wallet_count=100,
+        generated_at_ms=1_797_379_200_000)
+    assert all(len(p) <= 4096 for p in default_pages)
+
+    # Fully closed symbol in the 2h window still appears with close count.
+    from types import SimpleNamespace
+    closed_ev = SimpleNamespace(
+        event_id="cls-1", wallet="0x" + "1" * 40, asset="DOGE", market="PERP",
+        base_event_type="CLOSE", event_time_ms=1000,
+        previous_size=Decimal("10"), new_size=Decimal("0"), position_id="p-doge")
+    closed_rows = activity_summary([closed_ev], start_ms=0, end_ms=2000, open_positions=[])
+    assert len(closed_rows) == 1 and closed_rows[0]["close_2h_count"] == 1
+    assert "✖️ بسته 1" in format_global_activity_fa(closed_rows, window_label="10:00–12:00 IRST")
 
 
 def test_symbol_continuation_summary_aggregates_notional_and_weighted_avg():

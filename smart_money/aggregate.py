@@ -13,8 +13,10 @@ import html
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
+from zoneinfo import ZoneInfo
 
 from smart_money.models import PositionEvent, PositionState, decimal_value
 from smart_money.tiers import DIAMOND, GOLD, SILVER, TIER_LABEL_FA
@@ -22,6 +24,8 @@ from smart_money.tiers import DIAMOND, GOLD, SILVER, TIER_LABEL_FA
 MIN_COHORT_WALLETS = 3
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
 OPPOSITE_MOVE_THRESHOLD = Decimal("0.03")
+REPORT_SEP = "__________________________"
+_IRAN = ZoneInfo("Asia/Tehran")
 _TIER_ORDER = (DIAMOND, GOLD, SILVER)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -65,6 +69,27 @@ def _fmt_usd(value) -> str:
     if number >= 1:
         return f"${number:,.2f}".rstrip("0").rstrip(".")
     return f"${number:,.4f}".rstrip("0").rstrip(".")
+
+
+def _fmt_compact_usd(value) -> str:
+    """Format USD notional in compact suffix notation (e.g. ``12.3m$``, ``950k$``)."""
+    number = abs(decimal_value(value))
+    if number == 0:
+        return "0$"
+    for divisor, suffix, decimals in (
+            (Decimal("1000000000"), "b", 2),
+            (Decimal("1000000"), "m", 2),
+            (Decimal("1000"), "k", 1)):
+        if number >= divisor:
+            scaled = number / divisor
+            if scaled >= 100:
+                text = f"{scaled:.0f}"
+            else:
+                text = f"{scaled:.{decimals}f}".rstrip("0").rstrip(".")
+            return f"{text}{suffix}$"
+    if number >= 1:
+        return f"{number:.2f}".rstrip("0").rstrip(".") + "$"
+    return f"{number:.4f}".rstrip("0").rstrip(".") + "$"
 
 
 @dataclass(frozen=True)
@@ -359,11 +384,13 @@ def activity_summary(
     wallet_tiers: Mapping[str, str] | None = None,
     allowed_wallets: Iterable[str] | None = None,
 ) -> list[dict]:
-    """Summarize distinct position starts and current open counts by symbol/market.
+    """Summarize 2-hour position changes and current open counts/notional by symbol.
 
-    ``INCREASE`` fills do not create new position counts.  ``REVERSE`` counts as
-    a new position on its new side. When ``wallet_tiers`` is provided, each row
-    also carries ``gold_long_wallets``, ``gold_short_wallets``, and
+    ``INCREASE`` fills do not create new position counts, while ``new_2h_count``,
+    ``increase_2h_count``, ``reduce_2h_count``, and ``close_2h_count`` report
+    exact deduplicated activity in ``[start_ms, end_ms)``.  ``REVERSE`` counts
+    as a new position on its new side.  When ``wallet_tiers`` is provided, each
+    row also carries ``gold_long_wallets``, ``gold_short_wallets``, and
     ``total_gold_wallets`` (counting ``GOLD`` and ``DIAMOND`` wallets).
     """
     allowed = (None if allowed_wallets is None else
@@ -373,13 +400,18 @@ def activity_summary(
     gold_set = {w for w, t in tier_map.items() if t in (GOLD, DIAMOND)}
     total_gold = len(gold_set)
 
-    grouped: dict[tuple[str, str], dict[str, dict[str, set]]] = defaultdict(
-        lambda: {"LONG": {"wallets": set(), "positions": set()},
-                 "SHORT": {"wallets": set(), "positions": set()}})
+    grouped: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+        lambda: {
+            "LONG": {"wallets": set(), "positions": set()},
+            "SHORT": {"wallets": set(), "positions": set()},
+            "active_wallets": set(),
+            "new": 0, "increase": 0, "reduce": 0, "close": 0,
+            "long_2h": 0, "short_2h": 0,
+        })
     seen_events: set[str] = set()
     for event in events or ():
         when = int(getattr(event, "event_time_ms", 0) or 0)
-        if when < int(start_ms) or when >= int(end_ms) or not entry_event(event):
+        if when < int(start_ms) or when >= int(end_ms):
             continue
         event_id = str(getattr(event, "event_id", "") or "")
         if event_id:
@@ -388,21 +420,45 @@ def activity_summary(
             seen_events.add(event_id)
         asset = str(getattr(event, "asset", "") or "").strip()
         market = str(getattr(event, "market", "PERP") or "PERP").upper()
-        side = direction_of_size(getattr(event, "new_size", 0))
         wallet = str(getattr(event, "wallet", "") or "").strip().lower()
-        position_id = str(getattr(event, "position_id", "") or "")
-        if not asset or not wallet or side not in {"LONG", "SHORT"}:
+        if not asset or not wallet:
             continue
         if allowed is not None and wallet not in allowed:
             continue
-        identity = position_id or f"{wallet}:{when}"
-        bucket = grouped[(asset, market)][side]
-        bucket["wallets"].add(wallet)
-        bucket["positions"].add((wallet, identity))
+        ev_type = str(getattr(getattr(event, "base_event_type", ""), "value",
+                              getattr(event, "base_event_type", ""))).upper()
+        if ev_type not in {"OPEN", "REVERSE", "INCREASE", "REDUCE", "CLOSE", "LIQUIDATION"}:
+            continue
+        sym_bucket = grouped[(asset, market)]
+        sym_bucket["active_wallets"].add(wallet)
+        side = direction_of_size(getattr(event, "new_size", 0))
+        prev_side = direction_of_size(getattr(event, "previous_size", 0))
+        effective_side = side or prev_side or str(getattr(event, "direction", "") or "").upper()
+        if ev_type in {"OPEN", "REVERSE"}:
+            sym_bucket["new"] += 1
+            if side in {"LONG", "SHORT"}:
+                identity = str(getattr(event, "position_id", "") or "") or f"{wallet}:{when}"
+                sym_bucket[side]["wallets"].add(wallet)
+                sym_bucket[side]["positions"].add((wallet, identity))
+                sym_bucket["long_2h" if side == "LONG" else "short_2h"] += 1
+        elif ev_type == "INCREASE":
+            sym_bucket["increase"] += 1
+            if effective_side in {"LONG", "SHORT"}:
+                sym_bucket["long_2h" if effective_side == "LONG" else "short_2h"] += 1
+        elif ev_type == "REDUCE":
+            sym_bucket["reduce"] += 1
+        elif ev_type in {"CLOSE", "LIQUIDATION"}:
+            sym_bucket["close"] += 1
 
-    open_grouped: dict[tuple[str, str], dict[str, dict[str, set]]] = defaultdict(
-        lambda: {"LONG": {"wallets": set(), "positions": set(), "gold": set()},
-                 "SHORT": {"wallets": set(), "positions": set(), "gold": set()}})
+    def _empty_open_side() -> dict[str, Any]:
+        return {
+            "wallets": set(), "positions": set(), "gold": set(),
+            "notional": Decimal("0"), "weighted_entry": Decimal("0"),
+            "entries": [],
+        }
+
+    open_grouped: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(
+        lambda: {"LONG": _empty_open_side(), "SHORT": _empty_open_side()})
     for position in open_positions or ():
         if not getattr(position, "is_open", False):
             continue
@@ -421,12 +477,31 @@ def activity_summary(
         bucket["positions"].add((wallet, identity))
         if wallet in gold_set:
             bucket["gold"].add(wallet)
+        entry = _entry_of(position)
+        notional = _notional_of(position)
+        bucket["notional"] += notional
+        if entry > 0:
+            bucket["entries"].append(entry)
+            if notional > 0:
+                bucket["weighted_entry"] += entry * notional
 
-    keys = sorted(set(grouped) | set(open_grouped))
+    def _avg_entry(bucket: Mapping[str, Any]) -> Decimal:
+        notional = bucket["notional"]
+        if notional > 0 and bucket["weighted_entry"] > 0:
+            return bucket["weighted_entry"] / notional
+        entries = bucket["entries"]
+        if entries:
+            return sum(entries, Decimal("0")) / Decimal(len(entries))
+        return Decimal("0")
+
     rows = []
-    for asset, market in keys:
+    for asset, market in set(grouped) | set(open_grouped):
         sides = grouped[(asset, market)]
         open_sides = open_grouped[(asset, market)]
+        total_2h = (sides["new"] + sides["increase"]
+                    + sides["reduce"] + sides["close"])
+        l_notional = open_sides["LONG"]["notional"]
+        s_notional = open_sides["SHORT"]["notional"]
         rows.append({
             "asset": asset, "market": market,
             "long_wallets": len(sides["LONG"]["wallets"]),
@@ -437,10 +512,30 @@ def activity_summary(
             "long_open_positions": len(open_sides["LONG"]["positions"]),
             "short_open_wallets": len(open_sides["SHORT"]["wallets"]),
             "short_open_positions": len(open_sides["SHORT"]["positions"]),
+            "long_open_notional_usd": format(l_notional, "f"),
+            "long_open_avg_entry": format(_avg_entry(open_sides["LONG"]), "f"),
+            "short_open_notional_usd": format(s_notional, "f"),
+            "short_open_avg_entry": format(_avg_entry(open_sides["SHORT"]), "f"),
+            "new_2h_count": sides["new"],
+            "increase_2h_count": sides["increase"],
+            "reduce_2h_count": sides["reduce"],
+            "close_2h_count": sides["close"],
+            "total_2h_events": total_2h,
+            "active_2h_wallets": len(sides["active_wallets"]),
+            "long_2h_count": sides["long_2h"],
+            "short_2h_count": sides["short_2h"],
             "gold_long_wallets": len(open_sides["LONG"]["gold"]),
             "gold_short_wallets": len(open_sides["SHORT"]["gold"]),
             "total_gold_wallets": total_gold,
         })
+    rows.sort(key=lambda r: (
+        -(1 if int(r["total_2h_events"]) > 0 else 0),
+        -int(r["total_2h_events"]),
+        -(int(r["long_open_positions"]) + int(r["short_open_positions"])),
+        -(decimal_value(r["long_open_notional_usd"])
+          + decimal_value(r["short_open_notional_usd"])),
+        r["asset"], r["market"],
+    ))
     return rows
 
 
@@ -486,34 +581,178 @@ def format_symbol_activity_fa(row: Mapping, *, window_label: str,
     return "\n".join(lines)
 
 
-def format_global_activity_fa(rows: Iterable[Mapping], *, window_label: str,
-                              total_gold_wallets: int = 0) -> str:
-    """Two-hour unified activity + gold-tier summary for VIVASMC-Chanel."""
-    rows = list(rows or ())
-    heading = f"📊 فعالیت والت‌های تحت‌نظر در ۲ ساعت گذشته ({window_label})"
-    if not rows:
-        return heading + "\nدر این بازه فعالیتی ثبت نشد."
-    lines = [heading, ""]
-    for row in rows:
-        symbol = public_symbol(str(row.get("asset") or ""),
-                               str(row.get("market") or "PERP"))
-        l_open = int(row.get("long_open_positions", row.get("long_positions", 0)) or 0)
-        s_open = int(row.get("short_open_positions", row.get("short_positions", 0)) or 0)
-        total_open = l_open + s_open
+def _tehran_stamp(time_ms: int) -> str:
+    if not time_ms or int(time_ms) <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(int(time_ms) / 1000.0, timezone.utc).astimezone(_IRAN)
+        return dt.strftime("%Y-%m-%d • ساعت %H:%M تهران")
+    except Exception:
+        return ""
+
+
+def _format_activity_block(index: int, row: Mapping, *,
+                           total_gold_wallets: int = 0) -> str:
+    symbol = public_symbol(str(row.get("asset") or ""),
+                           str(row.get("market") or "PERP"))
+    l_open = int(row.get("long_open_positions", row.get("long_positions", 0)) or 0)
+    s_open = int(row.get("short_open_positions", row.get("short_positions", 0)) or 0)
+    l_traders = int(row.get("long_open_wallets", l_open) or 0)
+    s_traders = int(row.get("short_open_wallets", s_open) or 0)
+    total_open = l_open + s_open
+    l_notional = decimal_value(row.get("long_open_notional_usd"))
+    s_notional = decimal_value(row.get("short_open_notional_usd"))
+    l_avg = decimal_value(row.get("long_open_avg_entry"))
+    s_avg = decimal_value(row.get("short_open_avg_entry"))
+
+    new_c = int(row.get("new_2h_count") or 0)
+    inc_c = int(row.get("increase_2h_count") or 0)
+    red_c = int(row.get("reduce_2h_count") or 0)
+    cls_c = int(row.get("close_2h_count") or 0)
+    if (new_c + inc_c + red_c + cls_c) == 0:
         l_new = int(row.get("long_positions") or 0)
         s_new = int(row.get("short_positions") or 0)
-        line = (f"• نماد {symbol}: از مجموع {total_open} پوزیشن والت‌ها — "
-                f"{l_open} لانگ / {s_open} شورت "
-                f"| ورود تازه: {l_new} لانگ، {s_new} شورت")
-        row_gold_total = int(row.get("total_gold_wallets") or total_gold_wallets or 0)
-        if row_gold_total > 0:
-            g_long = int(row.get("gold_long_wallets") or 0)
-            g_short = int(row.get("gold_short_wallets") or 0)
-            if g_long > 0 or g_short > 0:
-                line += (f" | طلایی‌ها: لانگ {g_long} از {row_gold_total} "
-                         f"/ شورت {g_short} از {row_gold_total}")
-        lines.append(line)
+        new_c = l_new + s_new
+
+    if total_open > 0:
+        icon = "📈" if (l_open > s_open or (l_open == s_open and l_notional >= s_notional)) else "📉"
+        headline = (
+            f"🔰 از مجموع {total_open} پوزیشن باز روی نماد {symbol}، "
+            f"{l_traders} تریدر پوزیشن لانگ گرفته اند و "
+            f"{s_traders} تریدر پوزیشن شورت گرفته اند"
+        )
+    else:
+        icon = "⚪"
+        headline = f"🔰 روی نماد {symbol} در ۲ ساعت اخیر پوزیشن‌ها بسته شدند (باز فعلی: 0)"
+
+    lines = [REPORT_SEP, f"{index} - {icon}", headline]
+    delta_parts = []
+    if new_c > 0:
+        delta_parts.append(f"➕ ورود {new_c}")
+    if inc_c > 0:
+        delta_parts.append(f"⬆️ افزایش {inc_c}")
+    if red_c > 0:
+        delta_parts.append(f"⬇️ کاهش {red_c}")
+    if cls_c > 0:
+        delta_parts.append(f"✖️ بسته {cls_c}")
+    if delta_parts:
+        lines.append("🔄 ۲ ساعت اخیر: " + " | ".join(delta_parts))
+
+    if total_open > 0:
+        l_avg_txt = f"{_fmt_price(l_avg)}$" if l_open > 0 and l_avg > 0 else "—"
+        s_avg_txt = f"{_fmt_price(s_avg)}$" if s_open > 0 and s_avg > 0 else "—"
+        lines.extend([
+            "",
+            f"🚩 قیمت میانگین ورود لانگ ها : {l_avg_txt}",
+            f"🟢 حجم تجمعی لانگها : {_fmt_compact_usd(l_notional) if l_open > 0 else '0$'}",
+            "",
+            f"🚩 قیمت میانگین ورود شورت ها : {s_avg_txt}",
+            f"🔴 حجم تجمعی شورت ها : {_fmt_compact_usd(s_notional) if s_open > 0 else '0$'}",
+        ])
+
+    row_gold_total = int(row.get("total_gold_wallets") or total_gold_wallets or 0)
+    if row_gold_total > 0:
+        g_long = int(row.get("gold_long_wallets") or 0)
+        g_short = int(row.get("gold_short_wallets") or 0)
+        if g_long > 0 or g_short > 0:
+            lines.append("")
+            lines.append(
+                f"🥇 طلایی‌ها: لانگ {g_long} از {row_gold_total} "
+                f"/ شورت {g_short} از {row_gold_total}")
     return "\n".join(lines)
+
+
+def format_global_activity_pages_fa(
+    rows: Iterable[Mapping], *, window_label: str,
+    total_gold_wallets: int = 0,
+    active_wallet_count: int | None = None,
+    open_wallet_count: int | None = None,
+    tracked_wallet_count: int = 0,
+    generated_at_ms: int = 0,
+    limit: int = 3800,
+) -> list[str]:
+    """Build Telegram-safe (<=4096 char) branded 2-hour cumulative report pages."""
+    row_list = list(rows or ())
+    stamp = _tehran_stamp(generated_at_ms)
+    time_line = f"📅 {stamp} ({window_label})" if stamp else f"🕒 بازه: {window_label}"
+    header_lines = [
+        "🔔 VIVA-MON-SIGNALS",
+        "⚡ هشدار معاملات Hypermany",
+        time_line,
+        "",
+    ]
+    if tracked_wallet_count > 0:
+        shown_wallets = (int(active_wallet_count)
+                         if active_wallet_count is not None
+                         else int(open_wallet_count or 0))
+        header_lines.append(
+            f"در دو ساعت قبل، پوزیشن‌های تعداد {shown_wallets} والت از مجموع "
+            f"{int(tracked_wallet_count)} والت تحت نظر به‌روز شد:")
+        if open_wallet_count is not None and int(open_wallet_count) != shown_wallets:
+            header_lines.append(
+                f"(مجموعاً {int(open_wallet_count)} والت هم‌اکنون پوزیشن باز دارند)")
+    else:
+        header_lines.append(
+            f"📊 گزارش تجمعی فعالیت والت‌های تحت‌نظر ({window_label}):")
+    header = "\n".join(header_lines)
+
+    if not row_list:
+        return [header + f"\n{REPORT_SEP}\nدر این بازه فعالیتی ثبت نشد."]
+
+    blocks = [
+        _format_activity_block(idx, row, total_gold_wallets=total_gold_wallets)
+        for idx, row in enumerate(row_list, start=1)
+    ]
+    cap = max(800, int(limit))
+    pages: list[list[str]] = []
+    current: list[str] = []
+    current_len = len(header) + 32 + len(REPORT_SEP)
+    for block in blocks:
+        added = len(block) + 1
+        if current and current_len + added > cap:
+            pages.append(current)
+            current = [block]
+            current_len = 160 + len(REPORT_SEP) + added
+        else:
+            current.append(block)
+            current_len += added
+    if current:
+        pages.append(current)
+
+    total_pages = len(pages)
+    rendered: list[str] = []
+    for page_idx, page_blocks in enumerate(pages, start=1):
+        if total_pages == 1:
+            prefix = header
+        elif page_idx == 1:
+            prefix = f"{header}\n📄 صفحه 1 از {total_pages}"
+        else:
+            prefix = (
+                f"🔔 VIVA-MON-SIGNALS • ادامه گزارش Hypermany "
+                f"(صفحه {page_idx} از {total_pages})\n{time_line}"
+            )
+        rendered.append(prefix + "\n" + "\n".join(page_blocks) + f"\n{REPORT_SEP}")
+    return rendered
+
+
+def format_global_activity_fa(
+    rows: Iterable[Mapping], *, window_label: str,
+    total_gold_wallets: int = 0,
+    active_wallet_count: int | None = None,
+    open_wallet_count: int | None = None,
+    tracked_wallet_count: int = 0,
+    generated_at_ms: int = 0,
+) -> str:
+    """Two-hour unified activity + gold-tier summary for VIVASMC-Chanel."""
+    return format_global_activity_pages_fa(
+        rows, window_label=window_label,
+        total_gold_wallets=total_gold_wallets,
+        active_wallet_count=active_wallet_count,
+        open_wallet_count=open_wallet_count,
+        tracked_wallet_count=tracked_wallet_count,
+        generated_at_ms=generated_at_ms,
+        limit=10**9,
+    )[0]
 
 
 def format_aggregate_trade_fa(trade: Mapping) -> str:

@@ -32,7 +32,7 @@ from smart_money.aggregate import (
     format_aggregate_trade_fa,
     format_chart_caption,
     format_exit_fa,
-    format_global_activity_fa,
+    format_global_activity_pages_fa,
     format_symbol_activity_fa,
     format_tp_hit_fa,
     open_cohorts,
@@ -869,29 +869,61 @@ class AggregateCoordinator:
                 window_start_ms=prev_start):
             self._checked_activity_windows.add(key)
             return
+        open_list = list(open_positions or ())
         events = self.store.events_between(start_ms=prev_start, end_ms=current_start)
+        allowed = selected_wallets or None
         rows = activity_summary(
             events, start_ms=prev_start, end_ms=current_start,
-            open_positions=open_positions,
+            open_positions=open_list,
             wallet_tiers=wallet_tiers,
-            allowed_wallets=(selected_wallets or None),
+            allowed_wallets=allowed,
         )
         self._checked_activity_windows.add(key)
         if not rows:
             return
+        active_2h_wallets = len({
+            str(getattr(ev, "wallet", "") or "").strip().lower()
+            for ev in events
+            if prev_start <= int(getattr(ev, "event_time_ms", 0) or 0) < current_start
+            and str(getattr(ev, "wallet", "") or "").strip()
+            and (allowed is None or str(getattr(ev, "wallet", "") or "").strip().lower() in allowed)
+            and str(getattr(getattr(ev, "base_event_type", ""), "value",
+                            getattr(ev, "base_event_type", ""))).upper()
+            in {"OPEN", "REVERSE", "INCREASE", "REDUCE", "CLOSE", "LIQUIDATION"}
+        })
+        open_wallets = len({
+            str(getattr(pos, "wallet", "") or "").strip().lower()
+            for pos in open_list
+            if getattr(pos, "is_open", False)
+            and str(getattr(pos, "wallet", "") or "").strip()
+            and (allowed is None or str(getattr(pos, "wallet", "") or "").strip().lower() in allowed)
+        })
         total_gold = sum(1 for t in wallet_tiers.values() if t in (GOLD, DIAMOND))
-        text = format_global_activity_fa(
+        pages = format_global_activity_pages_fa(
             rows, window_label=_window_label(prev_start, current_start),
-            total_gold_wallets=total_gold)
-        self.store.create_aggregate_outbox(
-            kind="ACTIVITY", asset="", market="", direction="",
-            window_start_ms=prev_start,
-            payload_text=text,
-            payload={"rows": rows, "total_gold_wallets": total_gold},
-            destination="DETAILS",
-            initial_status="PENDING",
-            now_ms=now_ms,
+            total_gold_wallets=total_gold,
+            active_wallet_count=active_2h_wallets,
+            open_wallet_count=open_wallets,
+            tracked_wallet_count=len(selected_wallets),
+            generated_at_ms=current_start,
         )
+        for page_idx, text in enumerate(pages, start=1):
+            self.store.create_aggregate_outbox(
+                kind="ACTIVITY",
+                asset="" if page_idx == 1 else f"PAGE:{page_idx}",
+                market="", direction="",
+                window_start_ms=prev_start,
+                payload_text=text,
+                payload={"rows": rows if page_idx == 1 else [],
+                         "total_gold_wallets": total_gold,
+                         "active_wallet_count": active_2h_wallets,
+                         "open_wallet_count": open_wallets,
+                         "tracked_wallet_count": len(selected_wallets),
+                         "page": page_idx, "total_pages": len(pages)},
+                destination="DETAILS",
+                initial_status="PENDING",
+                now_ms=now_ms + page_idx - 1,
+            )
 
     def _trim_window_cache(self, now_ms: int) -> None:
         cutoff = _window_start(now_ms) - 4 * ACTIVITY_WINDOW_MS

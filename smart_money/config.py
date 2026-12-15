@@ -55,18 +55,20 @@ class SmartMoneyConfig:
     live_wallet_limit: int = 10
     discovery_enabled: bool = True
     discovery_candidate_limit: int = 60
-    discovery_interval_hours: int = 24
-    discovery_bootstrap_cohorts: int = 12
-    discovery_bootstrap_interval_minutes: int = 15
+    # Weekly top-100 discovery once the registry reaches discovery_target_registry;
+    # while filling up, bounded bootstrap batches run every 30 minutes.
+    discovery_interval_hours: int = 168
+    discovery_bootstrap_cohorts: int = 40
+    discovery_bootstrap_interval_minutes: int = 30
     allow_viva_mon_signals_destination: bool = False
     minimum_publish_registry: int = 1
-    # Discovery exploration target (unchanged 30); publication no longer waits for it.
-    discovery_target_registry: int = 30
+    # Target qualified registry size before switching from bootstrap to weekly refresh.
+    discovery_target_registry: int = 100
     publication_canary_minutes: int = 0
     queue_size: int = 256
     rest_reconcile_seconds: int = 300
     rest_registry_poll_seconds: int = 120
-    ranking_interval_hours: int = 24
+    ranking_interval_hours: int = 168
     report_hour_iran: int = 9
     request_weight_per_minute: int = 600
     rest_max_pages: int = 10
@@ -96,6 +98,7 @@ class SmartMoneyConfig:
 
     @classmethod
     def from_env(cls):
+        registry_limit = _int("SMART_MONEY_REGISTRY_LIMIT", 100, 1, 100)
         return cls(
             enabled=_bool("SMART_MONEY_ENABLED", False),
             telegram_enabled=_bool("SMART_MONEY_TELEGRAM_ENABLED", False),
@@ -103,7 +106,7 @@ class SmartMoneyConfig:
             telegram_chat_id=os.getenv("SMART_MONEY_TELEGRAM_CHAT_ID", "").strip(),
             details_chat_id=os.getenv("SMART_MONEY_DETAILS_CHAT_ID", "").strip(),
             wallets=_wallets(os.getenv("SMART_MONEY_WALLETS", "")),
-            registry_limit=_int("SMART_MONEY_REGISTRY_LIMIT", 100, 1, 100),
+            registry_limit=registry_limit,
             core_wallet_limit=_int("SMART_MONEY_CORE_WALLET_LIMIT", 30, 1, 30),
             # Official Hyperliquid documentation limits one IP to ten unique
             # users across user-specific websocket subscriptions.
@@ -112,17 +115,18 @@ class SmartMoneyConfig:
             discovery_candidate_limit=_int(
                 "SMART_MONEY_DISCOVERY_CANDIDATE_LIMIT", 60, 10, 120),
             discovery_interval_hours=_int(
-                "SMART_MONEY_DISCOVERY_INTERVAL_HOURS", 24, 12, 168),
+                "SMART_MONEY_DISCOVERY_INTERVAL_HOURS", 168, 12, 336),
             discovery_bootstrap_cohorts=_int(
-                "SMART_MONEY_DISCOVERY_BOOTSTRAP_COHORTS", 12, 1, 40),
+                "SMART_MONEY_DISCOVERY_BOOTSTRAP_COHORTS", 40, 1, 60),
             discovery_bootstrap_interval_minutes=_int(
-                "SMART_MONEY_DISCOVERY_BOOTSTRAP_INTERVAL_MINUTES", 15, 15, 360),
+                "SMART_MONEY_DISCOVERY_BOOTSTRAP_INTERVAL_MINUTES", 30, 15, 360),
             allow_viva_mon_signals_destination=_bool(
                 "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION", False),
             minimum_publish_registry=_int(
                 "SMART_MONEY_MIN_PUBLISH_REGISTRY", 1, 1, 50),
             discovery_target_registry=_int(
-                "SMART_MONEY_DISCOVERY_TARGET_REGISTRY", 30, 1, 50),
+                "SMART_MONEY_DISCOVERY_TARGET_REGISTRY",
+                registry_limit, 1, registry_limit),
             publication_canary_minutes=_int(
                 "SMART_MONEY_PUBLICATION_CANARY_MINUTES", 0, 0, 1440),
             queue_size=_int("SMART_MONEY_QUEUE_SIZE", 256, 16, 2048),
@@ -131,7 +135,7 @@ class SmartMoneyConfig:
             rest_registry_poll_seconds=_int(
                 "SMART_MONEY_REGISTRY_POLL_SECONDS", 120, 120, 21600),
             ranking_interval_hours=_int(
-                "SMART_MONEY_RANKING_INTERVAL_HOURS", 24, 6, 168),
+                "SMART_MONEY_RANKING_INTERVAL_HOURS", 168, 6, 336),
             report_hour_iran=_int("SMART_MONEY_REPORT_HOUR_IRAN", 9, 0, 23),
             request_weight_per_minute=_int(
                 "SMART_MONEY_REST_WEIGHT_PER_MINUTE", 600, 60, 1000),

@@ -524,12 +524,13 @@ class SqlRadarStore:
         address = normalize_wallet(wallet)
         with self._connection() as db:
             current = db.execute(
-                """SELECT rank_value, selection_tier
+                """SELECT rank_value, selection_tier, metrics_json
                    FROM smart_money_wallets WHERE wallet=?""",
                 (address,)).fetchone()
             current_row = _row_dict(current) if current else {}
             current_rank = int(current_row.get("rank_value") or 0)
             current_tier = str(current_row.get("selection_tier") or "")
+            existing_metrics = _loads(current_row.get("metrics_json"), {})
             # A point-in-time metrics refresh must not erase the last atomic
             # registry rank merely because metrics_from_state returns rank=0.
             # Incomplete/sample/freshness/performance/unsafe evidence fails
@@ -543,7 +544,7 @@ class SqlRadarStore:
                    metrics_json=?, score_value=?, rank_value=?,
                    data_status=?, updated_at_ms=? WHERE wallet=?""",
                 (json.dumps(dict(state), ensure_ascii=False, sort_keys=True),
-                 json.dumps(persisted.to_dict(), ensure_ascii=False, sort_keys=True),
+                 _pack_metrics_json(persisted, existing_metrics),
                  str(persisted.score), rank,
                  (("READY_" + current_tier) if eligible and current_tier
                   else "READY" if eligible else "LOW_CONFIDENCE"),
@@ -618,12 +619,17 @@ class SqlRadarStore:
                 (now,))
             for decision in rows:
                 item = decision.metrics
+                prev_row = db.execute(
+                    "SELECT metrics_json FROM smart_money_wallets WHERE wallet=?",
+                    (item.wallet,)).fetchone()
+                prev_metrics = _loads(
+                    (_row_dict(prev_row) if prev_row else {}).get("metrics_json"), {})
                 db.execute(
                     """UPDATE smart_money_wallets SET rank_value=?, score_value=?,
                        metrics_json=?, selection_tier=?, selection_reason=?,
                        data_status=?, updated_at_ms=? WHERE wallet=?""",
                     (int(item.rank), str(item.score),
-                     json.dumps(item.to_dict(), ensure_ascii=False, sort_keys=True),
+                     _pack_metrics_json(item, prev_metrics),
                      str(decision.tier), str(decision.reason),
                      "READY_" + str(decision.tier), now, item.wallet),
                 )
@@ -875,8 +881,9 @@ class SqlRadarStore:
                              updated_at_ms=excluded.updated_at_ms""",
                         (address, int(persisted_metrics.rank),
                          str(persisted_metrics.score),
-                         json.dumps(persisted_metrics.to_dict(), ensure_ascii=False,
-                                    sort_keys=True),
+                         _pack_metrics_json(
+                             persisted_metrics,
+                             _loads(current_row.get("metrics_json"), {})),
                          json.dumps(persisted_state, ensure_ascii=False,
                                     sort_keys=True),
                          str(item.selection_tier), str(item.selection_reason),
@@ -1899,6 +1906,17 @@ class _SqliteSession:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()):
         return self.connection.execute(sql, tuple(params))
+
+
+def _pack_metrics_json(metrics: WalletMetrics,
+                       existing_metrics: Mapping[str, Any] | None = None) -> str:
+    """Serialize WalletMetrics while preserving ``exact_entry`` and stamping ``signal_tier``."""
+    from smart_money.tiers import wallet_tier
+    payload = metrics.to_dict()
+    if isinstance(existing_metrics, Mapping) and "exact_entry" in existing_metrics:
+        payload["exact_entry"] = bool(existing_metrics.get("exact_entry"))
+    payload["signal_tier"] = wallet_tier(payload) or ""
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
 def _aggregate_trade_dict(row: Mapping[str, Any]) -> dict[str, Any]:

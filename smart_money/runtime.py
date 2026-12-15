@@ -199,7 +199,10 @@ class SmartMoneyRuntime:
 
     def snapshot(self) -> dict[str, Any]:
         self.status.queue_depth = self._queue.qsize()
-        return self.status.snapshot()
+        data = self.status.snapshot()
+        data["telegram_enabled"] = bool(self.config.telegram_enabled)
+        data["publication_paused"] = bool(self.config.publication_paused)
+        return data
 
     def _acquire_runtime_lease(
             self, *, wait_seconds: float = _RUNTIME_LEASE_HANDOFF_SECONDS,
@@ -1164,7 +1167,7 @@ class SmartMoneyRuntime:
         # wins on duplicate wallet identity.
         combined = {
             item.wallet: item for item in self.store.recent_verified_candidates(
-                now_ms=started, max_age_days=7)
+                now_ms=started, max_age_days=14)
             if int(dict(item.analytics_state).get("version") or 0)
             == ANALYTICS_STATE_VERSION
         }
@@ -1246,14 +1249,20 @@ class SmartMoneyRuntime:
             self.stop_event.wait(min(300.0, remaining_ms / 1000.0))
 
     def _ranking_worker(self) -> None:
-        interval = self.config.ranking_interval_hours * 3600
-        while not self.stop_event.wait(interval):
+        rank_interval = max(3600, int(self.config.ranking_interval_hours) * 3600)
+        prune_interval = min(rank_interval, 86_400)
+        last_rank = time.monotonic()
+        while not self.stop_event.wait(prune_interval):
             try:
+                now_mono = time.monotonic()
+                do_rank = (now_mono - last_rank) >= rank_interval
                 # Discovery and full-registry refresh share one bounded
                 # maintenance lane; they can never multiply REST pressure.
                 with self._maintenance_lock:
-                    self._bootstrap_registry()
-                    self._rotate_ranked_live_wallets()
+                    if do_rank:
+                        self._bootstrap_registry()
+                        self._rotate_ranked_live_wallets()
+                        last_rank = now_mono
                     self.store.prune(
                         event_days=self.config.retention_event_days,
                         fill_days=self.config.retention_fill_days)

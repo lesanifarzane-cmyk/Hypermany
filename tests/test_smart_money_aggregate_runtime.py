@@ -230,7 +230,8 @@ def test_single_entry_post_no_2h_repeat_and_preparing_race_guard(tmp_path):
     assert len(pub.sent) == 1
     assert len(details.charts) == 1
     assert len(details.texts) == 1
-    assert "از مجموع 3 پوزیشن والت‌ها" in details.texts[0]
+    assert "VIVA-MON-SIGNALS" in details.texts[0]
+    assert "از مجموع 3 پوزیشن باز روی نماد BTCUSDT" in details.texts[0]
     assert "طلایی‌ها" in details.texts[0]
 
     # Delivered chart_bytes is cleared to save Supabase storage.
@@ -477,6 +478,31 @@ def test_deleted_parent_fallback_reply_ordering_and_egress_cleanup(tmp_path):
                          publication_paused=False), store=store)
     rt._publication_ready.set()
     assert rt._can_publish_aggregate() is False
+    snap = rt.snapshot()
+    assert snap["telegram_enabled"] is False
+    assert snap["publication_paused"] is False
+
+    # Weekly top-100 defaults & signal_tier + exact_entry preservation in store.
+    cfg = SmartMoneyConfig()
+    assert cfg.registry_limit == 100
+    assert cfg.discovery_target_registry == 100
+    assert cfg.discovery_interval_hours == 168
+    assert cfg.ranking_interval_hours == 168
+    w = _wallet(1)
+    assert store.get_wallet(w)["metrics"].get("signal_tier") == "GOLD"
+    # Stamp exact_entry=True manually and ensure refresh preserves it and marks DIAMOND.
+    with store._connection() as db:
+        db.execute(
+            "UPDATE smart_money_wallets SET metrics_json=? WHERE wallet=?",
+            ('{"win_rate_90d": 0.82, "exact_entry": true}', w))
+    store.set_wallet_analytics(
+        w, {"v": 1},
+        WalletMetrics(wallet=w, win_rate_90d=0.82, valid_closed_trades_90d=40,
+                      realized_net_30d=Decimal("10"), realized_net_90d=Decimal("50"),
+                      profit_factor_90d=2.0, data_complete=True, score=0.95, rank=1))
+    refreshed = store.get_wallet(w)["metrics"]
+    assert refreshed.get("exact_entry") is True
+    assert refreshed.get("signal_tier") == "DIAMOND"
 
 
 def test_two_hour_symbol_continuation_reply_sent_only_on_new_entries(tmp_path):

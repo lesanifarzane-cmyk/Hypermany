@@ -61,7 +61,8 @@ def selection_eligible(metrics: WalletMetrics) -> bool:
     return strict_alt_core_eligible(metrics) or proven_crypto_eligible(metrics)
 
 
-def _sort_key(metrics: WalletMetrics) -> tuple[float, float, object, int, str]:
+def _sort_key(metrics: WalletMetrics) -> tuple[int, float, float, object, int, str]:
+    from smart_money.tiers import DIAMOND, GOLD, SILVER, wallet_tier
     score = float(metrics.score)
     # metrics_from_state deliberately applies a 0.55 confidence penalty when
     # any qualification reason exists. Tier B is allowed only when every reason
@@ -69,7 +70,11 @@ def _sort_key(metrics: WalletMetrics) -> tuple[float, float, object, int, str]:
     # inside Tier B without changing the persisted/auditable score itself.
     if proven_crypto_eligible(metrics):
         score = min(100.0, score / 0.55)
+    # Prefer wallets that hold a publishable signal tier (DIAMOND > GOLD > SILVER)
+    # so the top-100 weekly registry is not crowded out by <55% win-rate wallets.
+    tier_rank = {DIAMOND: 3, GOLD: 2, SILVER: 1}.get(wallet_tier(metrics) or "", 0)
     return (
+        tier_rank,
         score,
         float(metrics.consistency_score),
         metrics.realized_net_90d,

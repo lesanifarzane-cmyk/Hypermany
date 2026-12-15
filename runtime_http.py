@@ -132,7 +132,13 @@ def _fresh_diagnostics() -> dict:
                     state.get("qualified_registry_count") or 0),
                 "tier_a_count": int(state.get("tier_a_count") or 0),
                 "tier_b_count": int(state.get("tier_b_count") or 0),
+                "diamond_count": int(state.get("diamond_count") or 0),
+                "gold_count": int(state.get("gold_count") or 0),
+                "silver_count": int(state.get("silver_count") or 0),
+                "exact_entry_count": int(state.get("exact_entry_count") or 0),
                 "live_wallet_count": len(state.get("live_wallets") or []),
+                "telegram_enabled": bool(state.get("telegram_enabled")),
+                "publication_paused": bool(state.get("publication_paused")),
                 "telegram_destination_verified": bool(
                     state.get("telegram_destination_verified")),
                 "telegram_publication_ready": bool(

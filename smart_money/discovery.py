@@ -554,7 +554,7 @@ def verify_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
         evidence=evidence, source_hint=hint)
 
 
-def select_verified(rows: Iterable[VerifiedWallet], *, limit: int = 50,
+def select_verified(rows: Iterable[VerifiedWallet], *, limit: int = 100,
                     core_limit: int = 30) -> list[VerifiedWallet]:
     by_wallet = {row.wallet: row for row in rows}
     for row in by_wallet.values():
@@ -619,7 +619,7 @@ def _screen_shortlist(pool_hints: Iterable[CandidateHint],
 def run_discovery(*, client: HyperliquidPublicClient,
                   source_client: CandidateSourceClient | None = None,
                   now_ms: int | None = None, candidate_limit: int = 60,
-                  registry_limit: int = 50, core_limit: int = 30,
+                  registry_limit: int = 100, core_limit: int = 30,
                   max_pages: int = 10,
                   minimum_closed_trades: int = 20,
                   minimum_altcoin_ratio: float = 0.55,
