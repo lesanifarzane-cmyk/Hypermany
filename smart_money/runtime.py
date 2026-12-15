@@ -907,7 +907,7 @@ class SmartMoneyRuntime:
                    for asset in current)
 
     def _rest_registry_worker(self) -> None:
-        interval = max(900, self.config.rest_registry_poll_seconds)
+        interval = max(120, self.config.rest_registry_poll_seconds)
         while not self.stop_event.wait(interval):
             live = set(self.status.live_wallets)
             # Unranked registry rows can never publish; polling them only

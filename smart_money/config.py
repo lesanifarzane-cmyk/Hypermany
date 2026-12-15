@@ -48,7 +48,7 @@ class SmartMoneyConfig:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     wallets: tuple[str, ...] = ()
-    registry_limit: int = 50
+    registry_limit: int = 100
     core_wallet_limit: int = 30
     live_wallet_limit: int = 10
     discovery_enabled: bool = True
@@ -63,7 +63,7 @@ class SmartMoneyConfig:
     publication_canary_minutes: int = 0
     queue_size: int = 256
     rest_reconcile_seconds: int = 300
-    rest_registry_poll_seconds: int = 900
+    rest_registry_poll_seconds: int = 120
     ranking_interval_hours: int = 24
     report_hour_iran: int = 9
     request_weight_per_minute: int = 600
@@ -91,7 +91,7 @@ class SmartMoneyConfig:
             telegram_bot_token=os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("SMART_MONEY_TELEGRAM_CHAT_ID", "").strip(),
             wallets=_wallets(os.getenv("SMART_MONEY_WALLETS", "")),
-            registry_limit=_int("SMART_MONEY_REGISTRY_LIMIT", 50, 1, 50),
+            registry_limit=_int("SMART_MONEY_REGISTRY_LIMIT", 100, 1, 100),
             core_wallet_limit=_int("SMART_MONEY_CORE_WALLET_LIMIT", 30, 1, 30),
             # Official Hyperliquid documentation limits one IP to ten unique
             # users across user-specific websocket subscriptions.
@@ -117,7 +117,7 @@ class SmartMoneyConfig:
             rest_reconcile_seconds=_int(
                 "SMART_MONEY_RECONCILE_SECONDS", 300, 60, 3600),
             rest_registry_poll_seconds=_int(
-                "SMART_MONEY_REGISTRY_POLL_SECONDS", 900, 900, 21600),
+                "SMART_MONEY_REGISTRY_POLL_SECONDS", 120, 120, 21600),
             ranking_interval_hours=_int(
                 "SMART_MONEY_RANKING_INTERVAL_HOURS", 24, 6, 168),
             report_hour_iran=_int("SMART_MONEY_REPORT_HOUR_IRAN", 9, 0, 23),

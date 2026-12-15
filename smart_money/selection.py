@@ -79,10 +79,10 @@ def _sort_key(metrics: WalletMetrics) -> tuple[float, float, object, int, str]:
 
 
 def rank_tiered_wallet_metrics(
-        metrics: Iterable[WalletMetrics], *, registry_limit: int = 50,
+        metrics: Iterable[WalletMetrics], *, registry_limit: int = 100,
         core_limit: int = 30) -> list[SelectionDecision]:
     """Rank a <=30 strict core and a clearly labelled expansion up to <=50."""
-    cap = max(0, min(50, int(registry_limit)))
+    cap = max(0, min(100, int(registry_limit)))
     core_cap = max(0, min(cap, int(core_limit)))
     if cap <= 0:
         return []
