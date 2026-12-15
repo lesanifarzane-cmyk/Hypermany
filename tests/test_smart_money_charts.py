@@ -120,3 +120,9 @@ def test_unlisted_symbol_sends_visible_notice():
 def test_caption_contains_event_id_symbol_direction():
     cap = chart_caption(_event(), symbol="O_USDT")
     assert "EV-1" in cap and "O_USDT" in cap and "Open Long" in cap
+
+
+def test_verify_destination_accepts_emoji_prefixed_title():
+    opener, _ = _opener_factory([{"ok": True, "result": {"title": "📢 VIVASMC-Chanel"}}])
+    chat = DetailsChartPublisher("tok", "-1001", opener=opener).verify_destination()
+    assert chat["title"] == "📢 VIVASMC-Chanel"

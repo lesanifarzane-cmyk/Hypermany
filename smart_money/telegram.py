@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -332,7 +333,8 @@ class DetailsChartPublisher:
 
     def verify_destination(self) -> dict:
         chat = self._post_multipart("getChat", {"chat_id": self.chat_id})
-        if str(chat.get("title") or "").strip() != self.expected_title:
+        title = re.sub(r"^[^0-9A-Za-z]+", "", str(chat.get("title") or "")).strip()
+        if title != self.expected_title:
             raise TelegramDeliveryError(
                 "details destination title is not exact VIVASMC-Chanel", retryable=False)
         return chat
