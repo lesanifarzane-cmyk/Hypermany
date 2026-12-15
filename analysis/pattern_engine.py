@@ -712,7 +712,15 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         return events
     # V3 §27/§28: stable identity for this pattern + expiration sweep tick
     pid = pattern_id_for(pattern, pattern_tf, upper, lower, n)
-    _lifecycle_scan_tick()
+    # Smart Money ALBROX is an analysis-only adapter. Its lifecycle belongs
+    # to the durable aggregate-trade store, never VIVA's in-memory registry.
+    try:
+        from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+        _sm_analysis9 = smart_money_albrox_analysis_enabled()
+    except Exception:
+        _sm_analysis9 = False
+    if not _sm_analysis9:
+        _lifecycle_scan_tick()
     atr_p = _atr(pattern_df)
     atr_t = _atr(trigger_df) or atr_p
     if atr_p <= 0 or atr_t <= 0:
@@ -1000,12 +1008,14 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         ev.setdefault("pattern_id", pid)
         if ev.get("warn_only"):
             ev["lifecycle"] = "INVALIDATED"
-            lifecycle_observe(pid, "INVALIDATED",
-                              reason="opposite_side_break_close", meta=_meta9)
+            if not _sm_analysis9:
+                lifecycle_observe(pid, "INVALIDATED",
+                                  reason="opposite_side_break_close", meta=_meta9)
         else:
             ev["lifecycle"] = _LIFECYCLE_STATE_OF_EVENT.get(
                 str(ev.get("state") or ""), "ACTIVE")
-            lifecycle_observe(pid, ev["lifecycle"], meta=_meta9)
+            if not _sm_analysis9:
+                lifecycle_observe(pid, ev["lifecycle"], meta=_meta9)
     return dedupe_events(events)
 
 
@@ -1039,6 +1049,14 @@ def _seen_store() -> None:
 
 
 def _cooldown_ok(key: str, state: str) -> bool:
+    # Smart Money uses the ALBROX detector as an analysis engine, not as a
+    # public signal mint. Never read/write the scanner's durable cooldown KV.
+    try:
+        from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+        if smart_money_albrox_analysis_enabled():
+            return True
+    except Exception:
+        pass
     hours = float(getattr(_s(), "technoclassic_cooldown_hours", 8.0) or 8.0)
     now = time.time()
     seen = _seen()
@@ -1772,44 +1790,50 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
         # trig-15m two hours later) must not post twice. The guard key lives
         # at PATTERN level (no trigger TF), so any lane meeting the same
         # pivots within the freshness window stays silent.
-        _guard = _mint_guard_key(bundle, ev)
         try:
-            from database.bot_kv import get_json as _gj
-            _seen = _gj(_guard, {}) or {}
-            if float(_seen.get("ts") or 0) > __import__("time").time() - _MINT_GUARD_TTL_S:
-                # ── r60.5 (his «یعنی چی هر الگو در هر ۱۲ ساعت یکبار؟؟»): the
-                # 12h window is only a BACKSTOP. The real rule is one LIVE
-                # chain per pattern: while the previous alert for this exact
-                # pattern still lives (alert/trade running), stay silent; the
-                # moment it RESOLVES (cancelled / expired / closed), a fresh
-                # break of the same pattern may alert again immediately.
-                _sid60 = str(_seen.get("signal_id") or "")
-                _st60 = ""
-                if _sid60:
-                    try:
-                        from database.candidate_store import candidate_status as _cs60
-                        _st60 = _cs60(_sid60)
-                    except Exception:
-                        _st60 = ""
-                # R62-ARENA (audit P10): the guard is stamped when the
-                # candidate is BUILT, before it is stored/posted. A candidate
-                # that never reached the store (budget-deferred, dedup, license
-                # gate) left status "" and silenced its pattern for 12h. An
-                # unknown id older than one discovery cycle (20 min) is a
-                # never-persisted mint → allowed again.
-                _age62 = __import__("time").time() - float(_seen.get("ts") or 0)
-                if _st60 in ("CANCELLED", "EXPIRED", "CLOSED", "DEAD_GATE", "SUPERSEDED",
-                             "UNPOSTED"):
-                    pass                                   # resolved → allow re-mint
-                elif _st60 == "" and _sid60 and _age62 > 20 * 60:
-                    pass                                   # never persisted → allow
-                elif not _sid60 or _st60 in ("", "EDUCATIONAL", "APPROACHING",
-                                             "CONFIRMED", "NEAR_CONFIRM"):
-                    continue                               # live or unknown → silent
-                else:
-                    pass                                   # any other terminal state → allow
+            from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+            _smart_money_analysis = smart_money_albrox_analysis_enabled()
         except Exception:
-            _seen = {}
+            _smart_money_analysis = False
+        _guard = "" if _smart_money_analysis else _mint_guard_key(bundle, ev)
+        if not _smart_money_analysis:
+            try:
+                from database.bot_kv import get_json as _gj
+                _seen = _gj(_guard, {}) or {}
+                if float(_seen.get("ts") or 0) > __import__("time").time() - _MINT_GUARD_TTL_S:
+                    # ── r60.5 (his «یعنی چی هر الگو در هر ۱۲ ساعت یکبار؟؟»): the
+                    # 12h window is only a BACKSTOP. The real rule is one LIVE
+                    # chain per pattern: while the previous alert for this exact
+                    # pattern still lives (alert/trade running), stay silent; the
+                    # moment it RESOLVES (cancelled / expired / closed), a fresh
+                    # break of the same pattern may alert again immediately.
+                    _sid60 = str(_seen.get("signal_id") or "")
+                    _st60 = ""
+                    if _sid60:
+                        try:
+                            from database.candidate_store import candidate_status as _cs60
+                            _st60 = _cs60(_sid60)
+                        except Exception:
+                            _st60 = ""
+                    # R62-ARENA (audit P10): the guard is stamped when the
+                    # candidate is BUILT, before it is stored/posted. A candidate
+                    # that never reached the store (budget-deferred, dedup, license
+                    # gate) left status "" and silenced its pattern for 12h. An
+                    # unknown id older than one discovery cycle (20 min) is a
+                    # never-persisted mint → allowed again.
+                    _age62 = __import__("time").time() - float(_seen.get("ts") or 0)
+                    if _st60 in ("CANCELLED", "EXPIRED", "CLOSED", "DEAD_GATE", "SUPERSEDED",
+                                 "UNPOSTED"):
+                        pass                                   # resolved → allow re-mint
+                    elif _st60 == "" and _sid60 and _age62 > 20 * 60:
+                        pass                                   # never persisted → allow
+                    elif not _sid60 or _st60 in ("", "EDUCATIONAL", "APPROACHING",
+                                                 "CONFIRMED", "NEAR_CONFIRM"):
+                        continue                               # live or unknown → silent
+                    else:
+                        pass                                   # any other terminal state → allow
+            except Exception:
+                _seen = {}
         candidate = _build_candidate(bundle, style, ev, pat, trig, structure_tf, trigger_tf, cfg,
                                      setup_code=setup_code)
         if candidate is not None:
@@ -1821,13 +1845,14 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
                 # still be considered.  Do not burn the mint guard for a row
                 # that was correctly stopped before publication.
                 continue
-            try:
-                from database.bot_kv import set_json as _sj
-                import time as _t60
-                _sj(_guard, {"ts": _t60.time(),
-                             "signal_id": str(getattr(candidate, "signal_id", "") or "")})
-            except Exception:
-                pass
+            if not _smart_money_analysis:
+                try:
+                    from database.bot_kv import set_json as _sj
+                    import time as _t60
+                    _sj(_guard, {"ts": _t60.time(),
+                                 "signal_id": str(getattr(candidate, "signal_id", "") or "")})
+                except Exception:
+                    pass
             return candidate
     return None
 
@@ -2092,13 +2117,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     # must quote the edge-alert that announced this level — persisted in KV so
     # it survives the 5-minute gap and any restart.
     try:
-        import time as _t
-        from database.bot_kv import get_json
-        link = get_json(f"tc_link|{str(bundle.symbol).upper()}|{structure_tf}", {}) or {}
-        if link.get("mid") and float(link.get("ts") or 0) > _t.time() - 40 * 3600:
-            candidate.metadata["approaching_message_id"] = int(link["mid"])
+        from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+        _smart_money_analysis = smart_money_albrox_analysis_enabled()
     except Exception:
-        pass
+        _smart_money_analysis = False
+    if not _smart_money_analysis:
+        try:
+            import time as _t
+            from database.bot_kv import get_json
+            link = get_json(f"tc_link|{str(bundle.symbol).upper()}|{structure_tf}", {}) or {}
+            if link.get("mid") and float(link.get("ts") or 0) > _t.time() - 40 * 3600:
+                candidate.metadata["approaching_message_id"] = int(link["mid"])
+        except Exception:
+            pass
     if _choch60:
         candidate.evidence.append(EvidenceItem(
             "choch", "تغییر کاراکتر (CHoCH)",

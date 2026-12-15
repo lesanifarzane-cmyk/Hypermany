@@ -159,8 +159,14 @@ class OutboxWorker:
     # First messages need >= 3 same-direction wallets (owner rule). Updates to an
     # already delivered message bypass this gate.
     signal_gate: Callable = None
+    # Runtime Smart Money publication is aggregate-only: individual wallet
+    # events are suppressed in the confirmed signal channel.  Per-wallet simple
+    # charts in the details channel remain opt-in (``per_wallet_charts``) because
+    # owner rules prefer ALBROX charts on confirmed aggregate entry & final exit.
+    aggregate_only: bool = False
+    per_wallet_charts: bool = False
 
-    def _send_details(self, event, position) -> None:
+    def _send_details(self, event, position, *, silent: bool = False) -> None:
         if self.details is None:
             return
         from smart_money.charts import (chart_caption, fetch_ourbit_candles,
@@ -168,9 +174,10 @@ class OutboxWorker:
         try:
             symbol = self.symbol_resolver(event.asset) if self.symbol_resolver else None
             if not symbol:
-                self.details.send_text(
-                    f"⚠️ چارت در دسترس نیست: {event.asset} در Ourbit فهرست نشده "
-                    f"| شناسه: {event.event_id}")
+                if not silent:
+                    self.details.send_text(
+                        f"⚠️ چارت در دسترس نیست: {event.asset} در Ourbit فهرست نشده "
+                        f"| شناسه: {event.event_id}")
                 self.chart_failures += 1
                 return
             fetch = self.candle_fetcher or fetch_ourbit_candles
@@ -186,12 +193,63 @@ class OutboxWorker:
             logger.warning("smart_money_chart_failed event_id=%s error=%s",
                            event.event_id, str(exc)[:200])
 
+    def _deliver_aggregate_only(self, event, delivery, *, now_ms: int) -> bool:
+        """Suppress per-event main posts; optionally retain capped tiered charts."""
+        from smart_money.aggregate import ACTIVITY_WINDOW_MS
+        from smart_money.selection import TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO
+        from smart_money.tiers import wallet_tier
+        try:
+            position = self.store.get_position(event.wallet, event.asset)
+            if position is None:
+                self.store.mark_aggregate_only_event(
+                    event.event_id, detail="AGGREGATE_ONLY_POSITION_MISSING")
+                return True
+            base_type = str(getattr(event.base_event_type, "value",
+                                    event.base_event_type) or "").upper()
+            # CLOSE / REDUCE / INCREASE / LIQUIDATION are never published
+            # individually in aggregate-only mode and must not retry into FAILED.
+            if base_type not in {"OPEN", "REVERSE"}:
+                self.store.mark_aggregate_only_event(
+                    event.event_id, detail="PER_EVENT_UPDATE_SUPPRESSED")
+                return True
+            if self.per_wallet_charts and self.details is not None:
+                wallet_row = self.store.get_wallet(event.wallet) or {}
+                metrics = wallet_row.get("metrics") or {}
+                tier = str(wallet_row.get("selection_tier") or "")
+                qualifies = (
+                    tier in {TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}
+                    and wallet_tier(metrics) is not None
+                )
+                if qualifies and (self.signal_gate is None
+                                  or self.signal_gate(event)):
+                    event_time = int(getattr(event, "event_time_ms", 0) or now_ms)
+                    window_start = event_time // ACTIVITY_WINDOW_MS * ACTIVITY_WINDOW_MS
+                    # Dedicated budget key so optional per-wallet charts cannot
+                    # starve ALBROX aggregate entry/exit charts on the same asset.
+                    if self.store.reserve_chart_slot(
+                            f"wallet:{event.asset}", window_start, maximum=2):
+                        self._send_details(event, position, silent=True)
+            self.store.mark_aggregate_only_event(
+                event.event_id, detail="PER_EVENT_TEXT_SUPPRESSED")
+            return True
+        except Exception as exc:
+            attempts = int(delivery.get("delivery_attempts") or 1)
+            terminal = attempts >= max(1, self.max_attempts)
+            self.store.mark_delivery_retry(
+                event.event_id, error=f"AGGREGATE_ONLY:{exc}",
+                next_attempt_ms=now_ms + 60_000, terminal=terminal)
+            logger.exception("smart_money_aggregate_only_event_failed event_id=%s",
+                             event.event_id)
+            return True
+
     def deliver_once(self, *, now_ms: int | None = None) -> bool:
         now = int(now_ms or int(time.time() * 1000))
         claimed = self.store.claim_next_delivery(now_ms=now)
         if claimed is None:
             return False
         event, delivery = claimed
+        if self.aggregate_only:
+            return self._deliver_aggregate_only(event, delivery, now_ms=now)
         try:
             position = self.store.get_position(event.wallet, event.asset)
             if position is None:

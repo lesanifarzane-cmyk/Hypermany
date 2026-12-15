@@ -28,7 +28,29 @@ must never import or derive its frames from this module.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Tuple
+
+
+# Smart Money may request a daily ALBROX analysis candidate without reopening
+# the retired daily setup lane for the main VIVA scanner. ContextVar keeps this
+# opt-in thread/task-local and is reset even when detection raises.
+_SMART_MONEY_ALBROX_ANALYSIS: ContextVar[bool] = ContextVar(
+    "smart_money_albrox_analysis", default=False)
+
+
+@contextmanager
+def smart_money_albrox_analysis_context():
+    token = _SMART_MONEY_ALBROX_ANALYSIS.set(True)
+    try:
+        yield
+    finally:
+        _SMART_MONEY_ALBROX_ANALYSIS.reset(token)
+
+
+def smart_money_albrox_analysis_enabled() -> bool:
+    return bool(_SMART_MONEY_ALBROX_ANALYSIS.get())
 
 
 # Public trigger licences.  TECHCLASSIC 15m is intentionally absent: it is a
@@ -127,6 +149,9 @@ def setup_trigger_tfs(setup_code: str) -> Tuple[str, ...]:
     """
     code = str(setup_code or "").strip().upper()
     allowed = FUTURES_SETUP_TRIGGER_TFS.get(code, ())
+    if (code == "ALBROX" and smart_money_albrox_analysis_enabled()):
+        # Local opt-in only; the public futures trigger table remains 30m/1h/2h/4h.
+        return tuple(allowed) + ("1d",)
     if code == "TECHCLASSIC" and not techclassic_15m_golden_only_enabled():
         return TECHCLASSIC_PRIVATE_TRIGGER_TFS + tuple(allowed)
     return tuple(allowed)

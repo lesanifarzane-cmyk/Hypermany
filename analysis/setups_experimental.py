@@ -2317,7 +2317,12 @@ def _albrox_zone_lane(bundle, style):
     settings = get_settings()
     structure_tf, _refine_tf, trigger_tf = timeframe_profile(style)
     if str(trigger_tf or "").strip().lower() == "1d":
-        return None
+        try:
+            from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+            if not smart_money_albrox_analysis_enabled():
+                return None
+        except Exception:
+            return None
     if not _ensure_frames(bundle, (structure_tf, trigger_tf)):
         return None
     sdf, tdf = bundle.get(structure_tf), bundle.get(trigger_tf)

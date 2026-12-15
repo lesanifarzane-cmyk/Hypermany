@@ -1,0 +1,1110 @@
+"""Durable coordinator and outbox worker for Smart Money → ALBROX trades.
+
+Responsibilities are intentionally split from ``smart_money/runtime.py``:
+- ``AggregateCoordinator.step()`` monitors open positions, persisted position
+  events, and closed market candles.  It creates/updates durable trade rows in
+  ``smart_money_aggregate_trades`` and queues idempotent outbox rows when
+  ``publication_ready`` is true.
+- ``AggregateOutboxWorker`` drains ``smart_money_aggregate_outbox`` using the
+  already-verified Telegram publishers, never calling Telegram when the
+  existing publication gate is closed.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+import threading
+import time
+from dataclasses import dataclass, field, is_dataclass, replace
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Callable, Iterable, Mapping
+from zoneinfo import ZoneInfo
+
+from smart_money.aggregate import (
+    ACTIVITY_WINDOW_MS,
+    MIN_COHORT_WALLETS,
+    OPPOSITE_MOVE_THRESHOLD,
+    OpenCohort,
+    activity_summary,
+    closes_direction,
+    direction_of_size,
+    format_aggregate_trade_fa,
+    format_chart_caption,
+    format_exit_fa,
+    format_global_activity_fa,
+    format_symbol_activity_fa,
+    format_tp_hit_fa,
+    open_cohorts,
+    reversal_move_reached,
+    symbol_continuation_summary,
+)
+from smart_money.albrox import (
+    AggregateCandidate,
+    build_best_candidate,
+    fetch_smart_money_bundle,
+    render_viva_chart,
+)
+from smart_money.models import PositionState, decimal_value
+from smart_money.selection import TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO
+from smart_money.store import SqlRadarStore
+from smart_money.tiers import DIAMOND, GOLD, SILVER, wallet_tier
+
+logger = logging.getLogger(__name__)
+_IRAN = ZoneInfo("Asia/Tehran")
+_REPLY_KINDS = frozenset({
+    "SYMBOL_ACTIVITY",
+    "AGGREGATE_TP1",
+    "AGGREGATE_TP2",
+    "AGGREGATE_EXIT",
+})
+
+
+def _with_fields(obj, **updates):
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return replace(obj, **updates)
+    cloned = copy.copy(obj)
+    for k, v in updates.items():
+        setattr(cloned, k, v)
+    return cloned
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _window_start(now_ms: int, size_ms: int = ACTIVITY_WINDOW_MS) -> int:
+    return int(now_ms) // int(size_ms) * int(size_ms)
+
+
+def _window_label(start_ms: int, end_ms: int) -> str:
+    try:
+        tz = _IRAN
+        a = datetime.fromtimestamp(start_ms / 1000.0, timezone.utc).astimezone(tz)
+        b = datetime.fromtimestamp(end_ms / 1000.0, timezone.utc).astimezone(tz)
+        return f"{a.strftime('%H:%M')}–{b.strftime('%H:%M')} IRST"
+    except Exception:
+        return "2h"
+
+
+def _candle_ms(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        raw = int(value)
+        return raw if raw >= 10**11 else raw * 1000
+    try:
+        ts = getattr(value, "timestamp", None)
+        if callable(ts):
+            return int(float(ts()) * 1000)
+    except Exception:
+        pass
+    try:
+        text = str(value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def _timeframe_step_ms(timeframe: str) -> int:
+    return {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}.get(
+        str(timeframe or "").lower(), 3_600_000)
+
+
+def _closed_candles_after(bundle, timeframe: str, after_ms: int,
+                          *, now_ms: int) -> list[dict[str, Any]]:
+    frame = bundle.get(timeframe) if bundle is not None and hasattr(bundle, "get") else None
+    if frame is None or getattr(frame, "empty", True):
+        return []
+    step_ms = _timeframe_step_ms(timeframe)
+    rows: list[dict[str, Any]] = []
+    for _, row in frame.iterrows():
+        stamp = _candle_ms(row.get("timestamp"))
+        if stamp <= int(after_ms):
+            continue
+        # Only inspect candles whose full bar has closed; skip the forming bar.
+        if now_ms > 0 and stamp + step_ms > int(now_ms):
+            continue
+        rows.append({
+            "timestamp_ms": stamp,
+            "open": float(row.get("open", 0) or 0),
+            "high": float(row.get("high", 0) or 0),
+            "low": float(row.get("low", 0) or 0),
+            "close": float(row.get("close", 0) or 0),
+        })
+    rows.sort(key=lambda item: item["timestamp_ms"])
+    return rows
+
+
+def _latest_closed_ms(bundle, timeframe: str, *, now_ms: int = 0) -> int:
+    candles = _closed_candles_after(bundle, timeframe, 0, now_ms=now_ms)
+    return candles[-1]["timestamp_ms"] if candles else 0
+
+
+def _bundle_price(bundle) -> float:
+    if bundle is None:
+        return 0.0
+    ticker = getattr(bundle, "ticker", None) or {}
+    for key in ("last_price", "price", "close", "mark_price"):
+        try:
+            value = float(ticker.get(key) or 0)
+            if value > 0:
+                return value
+        except Exception:
+            continue
+    for tf in ("1h", "4h", "1d"):
+        frame = bundle.get(tf) if hasattr(bundle, "get") else None
+        if frame is not None and not getattr(frame, "empty", True):
+            try:
+                value = float(frame["close"].iloc[-1])
+                if value > 0:
+                    return value
+            except Exception:
+                continue
+    return 0.0
+
+
+def _freeze_ladder_stop(ladder: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``ladder`` with ``trail_stops`` locked to ``original_sl``."""
+    copy_ladder = copy.deepcopy(dict(ladder or {}))
+    orig = float(copy_ladder.get("original_sl")
+                 or copy_ladder.get("current_sl") or 0.0)
+    if orig > 0:
+        copy_ladder["original_sl"] = orig
+        copy_ladder["current_sl"] = orig
+        count = len(copy_ladder.get("trail_stops")
+                    or copy_ladder.get("targets") or ())
+        if count > 0:
+            copy_ladder["trail_stops"] = [orig] * count
+    return copy_ladder
+
+
+def _candidate_snapshot(aggregate: AggregateCandidate) -> dict[str, Any]:
+    c = aggregate.candidate
+    return {
+        "signal_id": str(getattr(c, "signal_id", "") or ""),
+        "symbol": str(getattr(c, "symbol", "") or ""),
+        "direction": str(getattr(c, "direction", "") or ""),
+        "score": int(getattr(c, "score", 0) or 0),
+        "setup_code": str(getattr(c, "setup_code", "") or "ALBROX"),
+        "setup_name": str(getattr(c, "setup_name", "") or "ALBROX"),
+        "pattern_name": aggregate.pattern_name,
+        "trigger_timeframe": aggregate.trigger_timeframe,
+        "entry_zone_bottom": float(getattr(c, "entry_zone_bottom", 0) or 0),
+        "entry_zone_top": float(getattr(c, "entry_zone_top", 0) or 0),
+        "planned_entry": float(getattr(c, "planned_entry", 0) or 0),
+        "sl": float(getattr(c, "sl", 0) or 0),
+        "tp1": float(getattr(c, "tp1", 0) or 0),
+        "tp2": float(getattr(c, "tp2", 0) or 0),
+        "rr_tp1": float(getattr(c, "rr_tp1", 0) or 0),
+        "rr_tp2": float(getattr(c, "rr_tp2", 0) or 0),
+        "bias": str(getattr(c, "bias", "") or ""),
+        "metadata": copy.deepcopy(getattr(c, "metadata", {}) or {}),
+    }
+
+
+def _reconstruct_aggregate_from_trade(trade: Mapping[str, Any],
+                                      bundle) -> AggregateCandidate | None:
+    """Rebuild a renderable ``AggregateCandidate`` from persisted trade JSON."""
+    if bundle is None:
+        return None
+    snap = trade.get("candidate") or {}
+    try:
+        from analysis.models import SignalCandidate
+        entry = float(decimal_value(snap.get("planned_entry")
+                                    or trade.get("planned_entry")))
+        stop = float(decimal_value(snap.get("sl") or trade.get("stop_price")))
+        targets = tuple(float(decimal_value(x)) for x in (trade.get("targets") or ()))
+        if entry <= 0 or stop <= 0:
+            return None
+        tp1 = float(snap.get("tp1") or (targets[0] if targets else entry))
+        tp2 = float(snap.get("tp2") or (targets[-1] if targets else tp1))
+        risk = abs(entry - stop) or 1.0
+        direction = str(trade.get("direction") or snap.get("direction") or "LONG").upper()
+        timeframe = str(trade.get("trigger_timeframe")
+                        or snap.get("trigger_timeframe") or "4h").lower()
+        symbol = str(snap.get("symbol") or f"{trade.get('asset', '')}USDT")
+        candidate = SignalCandidate(
+            signal_id=str(snap.get("signal_id") or trade.get("trade_id") or ""),
+            symbol=symbol, style="SWING",
+            setup_code=str(snap.get("setup_code") or "ALBROX"),
+            setup_name=str(snap.get("setup_name") or "ALBROX"),
+            strategy_fa="ALBROX", direction=direction,
+            score=int(snap.get("score") or 0), status="CONFIRMED",
+            entry_zone_bottom=float(decimal_value(
+                snap.get("entry_zone_bottom") or trade.get("entry_low") or entry)),
+            entry_zone_top=float(decimal_value(
+                snap.get("entry_zone_top") or trade.get("entry_high") or entry)),
+            planned_entry=entry, sl=stop, tp1=tp1, tp2=tp2,
+            rr_tp1=abs(tp1 - entry) / risk, rr_tp2=abs(tp2 - entry) / risk,
+            bias=str(snap.get("bias")
+                     or ("BULLISH" if direction == "LONG" else "BEARISH")),
+            trigger_timeframe=timeframe, market={},
+            metadata=copy.deepcopy(snap.get("metadata") or {}),
+        )
+        return AggregateCandidate(
+            candidate=candidate, trigger_timeframe=timeframe,
+            pattern_name=str(trade.get("pattern_name") or "ALBROX"),
+            stop_price=stop, targets=targets,
+            ladder=copy.deepcopy(trade.get("ladder") or {}),
+            bundle=bundle, score_key=(int(candidate.score or 0), 0, 0, 0, 0),
+        )
+    except Exception:
+        return None
+
+
+def _effective_position_id(pos: PositionState) -> str:
+    pid = str(getattr(pos, "position_id", "") or "")
+    if pid:
+        return pid
+    wallet = str(getattr(pos, "wallet", "") or "").strip().lower()
+    return f"{wallet}:{int(getattr(pos, 'opened_at_ms', 0) or 0)}"
+
+
+def _member_position_is_open(
+    wallet: str, position_id: str, asset: str, market: str, direction: str,
+    position_map: Mapping[tuple[str, str, str], PositionState],
+) -> bool:
+    pos = position_map.get((str(wallet).lower(), str(asset), str(market).upper()))
+    if pos is None or not getattr(pos, "is_open", False):
+        return False
+    if direction_of_size(getattr(pos, "signed_size", 0)) != str(direction).upper():
+        return False
+    pid = str(position_id or "")
+    pos_pid = _effective_position_id(pos)
+    if pid and pos_pid and pos_pid != pid:
+        return False
+    return True
+
+
+def _trade_member_pairs(trade: Mapping[str, Any]) -> list[tuple[str, str]]:
+    wallets = [str(w).strip().lower() for w in (trade.get("wallets") or ())]
+    pids = [str(p or "") for p in (trade.get("position_ids") or ())]
+    if len(pids) < len(wallets):
+        pids.extend([""] * (len(wallets) - len(pids)))
+    return [(w, pid) for w, pid in zip(wallets, pids) if w]
+
+
+def _cohort_still_open_counts(
+    trade: Mapping[str, Any],
+    position_map: Mapping[tuple[str, str, str], PositionState],
+    *, qualified_wallets: set[str] | None,
+) -> tuple[int, int]:
+    """Return ``(still_open_original_members, fresh_open_qualified_wallets)``."""
+    asset = str(trade.get("asset") or "")
+    market = str(trade.get("market") or "PERP").upper()
+    direction = str(trade.get("direction") or "").upper()
+    members = _trade_member_pairs(trade)
+    member_set = {(w, pid) for w, pid in members}
+    member_wallets_no_pid = {w for w, pid in members if not pid}
+
+    still_open = sum(
+        1 for w, pid in members
+        if _member_position_is_open(w, pid, asset, market, direction, position_map)
+    )
+    fresh_wallets: set[str] = set()
+    for (w, pos_asset, pos_market), pos in position_map.items():
+        if pos_asset != asset or pos_market != market:
+            continue
+        if not getattr(pos, "is_open", False):
+            continue
+        if direction_of_size(getattr(pos, "signed_size", 0)) != direction:
+            continue
+        if qualified_wallets is not None and w not in qualified_wallets:
+            continue
+        pid = _effective_position_id(pos)
+        if (w, pid) in member_set or w in member_wallets_no_pid:
+            continue
+        fresh_wallets.add(w)
+    return still_open, len(fresh_wallets)
+
+
+def _wallet_exit_event(
+    events: Iterable[Any], trade: Mapping[str, Any], *, after_ms: int = 0
+) -> dict[str, Any] | None:
+    """Return earliest event where a member wallet closes/reverses out of trade."""
+    direction = str(trade.get("direction") or "").upper()
+    market = str(trade.get("market") or "PERP").upper()
+    members = dict(_trade_member_pairs(trade))
+    earliest: dict[str, Any] | None = None
+    for event in events or ():
+        when = int(getattr(event, "event_time_ms", 0) or 0)
+        if when <= int(after_ms):
+            continue
+        wallet = str(getattr(event, "wallet", "") or "").strip().lower()
+        if wallet not in members:
+            continue
+        if str(getattr(event, "market", "PERP") or "PERP").upper() != market:
+            continue
+        member_pid = members[wallet]
+        ev_pid = str(getattr(event, "position_id", "") or "")
+        ev_prev_pid = str(getattr(event, "previous_position_id", "") or "")
+        if member_pid and ev_pid and ev_pid != member_pid and ev_prev_pid != member_pid:
+            continue
+        if not closes_direction(event, direction):
+            continue
+        price = float(decimal_value(getattr(event, "event_price", 0)))
+        if earliest is None or when < earliest["time_ms"]:
+            earliest = {
+                "reason": "WALLET_EXIT",
+                "wallet": wallet,
+                "time_ms": when,
+                "price": price,
+                "event_id": str(getattr(event, "event_id", "") or ""),
+            }
+    return earliest
+
+
+def _wallet_exit_from_positions(
+    trade: Mapping[str, Any],
+    position_map: Mapping[tuple[str, str, str], PositionState],
+    *, now_ms: int, fallback_price: float = 0.0,
+) -> dict[str, Any] | None:
+    """Fallback exit detection when a member position vanished without an event."""
+    asset = str(trade.get("asset") or "")
+    market = str(trade.get("market") or "PERP").upper()
+    direction = str(trade.get("direction") or "").upper()
+    for wallet, pid in _trade_member_pairs(trade):
+        if not _member_position_is_open(
+                wallet, pid, asset, market, direction, position_map):
+            pos = position_map.get((wallet, asset, market))
+            stamp = int(getattr(pos, "updated_at_ms", 0) or 0) if pos else 0
+            price = (float(decimal_value(getattr(pos, "mark_price", 0)))
+                     if pos else 0.0) or float(fallback_price or 0.0)
+            return {
+                "reason": "WALLET_EXIT",
+                "wallet": wallet,
+                "time_ms": stamp if stamp > int(trade.get("created_at_ms") or 0) else now_ms,
+                "price": price,
+                "event_id": "POSITION_SNAPSHOT_EXIT",
+            }
+    return None
+
+
+@dataclass
+class AggregateCoordinator:
+    store: SqlRadarStore
+    bundle_loader: Callable = fetch_smart_money_bundle
+    candidate_builder: Callable = build_best_candidate
+    chart_renderer: Callable = render_viva_chart
+    minimum_wallets: int = MIN_COHORT_WALLETS
+    charts_per_symbol_window: int = 2
+    poll_seconds: int = 60
+    details_enabled: bool = False
+    trailing_stop_enabled: bool = False
+    require_tiered_wallets: bool = True
+    wallet_cache_seconds: float = 300.0
+    opposite_move_threshold: Decimal = OPPOSITE_MOVE_THRESHOLD
+    last_error: str = ""
+    _candidates: dict[str, AggregateCandidate] = field(default_factory=dict)
+    _wallet_cache: tuple[float, set[str], set[str], dict[str, str]] | None = None
+    _checked_activity_windows: set[tuple[str, str, str, str, int]] = field(
+        default_factory=set)
+
+    def _wallet_context(self, now_ms: int) -> tuple[set[str], set[str], dict[str, str]]:
+        """Cached lightweight wallet tiers (omits ``analytics_state_json``)."""
+        now_s = now_ms / 1000.0
+        if (self._wallet_cache is not None
+                and self.wallet_cache_seconds > 0
+                and now_s - self._wallet_cache[0] < self.wallet_cache_seconds):
+            _, selected, qualified, tiers = self._wallet_cache
+            return selected, qualified, tiers
+        if hasattr(self.store, "list_wallet_summaries"):
+            rows = self.store.list_wallet_summaries(selected_only=True)
+        else:
+            rows = self.store.list_wallets(selected_only=True)
+        selected: set[str] = set()
+        qualified: set[str] = set()
+        tiers: dict[str, str] = {}
+        for row in rows or ():
+            wallet = str(row.get("wallet") or "").strip().lower()
+            if not wallet:
+                continue
+            selected.add(wallet)
+            sel_tier = str(row.get("selection_tier") or "")
+            wt = wallet_tier(row.get("metrics") or {})
+            if wt in (DIAMOND, GOLD, SILVER) and sel_tier in {
+                    TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}:
+                tiers[wallet] = wt
+                qualified.add(wallet)
+            elif not self.require_tiered_wallets:
+                qualified.add(wallet)
+        self._wallet_cache = (now_s, selected, qualified, tiers)
+        return selected, qualified, tiers
+
+    def _load_bundle(self, asset: str, cache: dict[str, Any]):
+        if asset in cache:
+            return cache[asset]
+        try:
+            bundle = self.bundle_loader(asset)
+        except Exception:
+            bundle = None
+        cache[asset] = bundle
+        return bundle
+
+    def _build_candidate(self, cohort: OpenCohort, bundle) -> AggregateCandidate | None:
+        try:
+            return self.candidate_builder(
+                cohort, bundle=bundle,
+                trailing_stop_enabled=self.trailing_stop_enabled)
+        except TypeError:
+            # Compatibility with simplified 2-arg test doubles.
+            return self.candidate_builder(cohort, bundle=bundle)
+
+    def _ensure_chart(self, outbox_id: str, trade: Mapping[str, Any],
+                      *, bundle=None, now_ms: int,
+                      exit_reason: str = "", exit_price: float = 0.0) -> None:
+        if not self.details_enabled:
+            return
+        row = self.store.get_aggregate_outbox(outbox_id)
+        if row is None or row.get("chart_generated") or row.get("chart_sent") and row.get("chart_required"):
+            return
+        asset = str(trade.get("asset") or "")
+        window = _window_start(now_ms)
+        if not self.store.reserve_chart_slot(
+                asset, window, maximum=self.charts_per_symbol_window):
+            self.store.disable_aggregate_chart(outbox_id, error="CHART_CAP_REACHED")
+            return
+        if not self.store.prepare_aggregate_chart(outbox_id):
+            return
+        try:
+            trade_id = str(trade.get("trade_id") or "")
+            aggregate = self._candidates.get(trade_id)
+            if aggregate is not None and bundle is not None:
+                aggregate = _with_fields(aggregate, bundle=bundle)
+            if aggregate is None:
+                aggregate = _reconstruct_aggregate_from_trade(trade, bundle)
+            if aggregate is None:
+                self.store.disable_aggregate_chart(outbox_id, error="CHART_CANDIDATE_UNAVAILABLE")
+                return
+            if exit_reason:
+                cand_copy = copy.deepcopy(aggregate.candidate)
+                meta = getattr(cand_copy, "metadata", None)
+                if not isinstance(meta, dict):
+                    meta = {}
+                    cand_copy.metadata = meta
+                meta["aggregate_exit_reason"] = str(exit_reason)
+                if exit_price > 0:
+                    meta["aggregate_exit_price"] = float(exit_price)
+                aggregate = _with_fields(aggregate, candidate=cand_copy)
+            png = self.chart_renderer(aggregate)
+            if png and self.store.save_aggregate_chart(outbox_id, png):
+                return
+            self.store.disable_aggregate_chart(outbox_id, error="CHART_RENDER_EMPTY")
+        except Exception as exc:
+            logger.warning("smart_money_aggregate_chart_failed outbox_id=%s error=%s",
+                           outbox_id, str(exc)[:200])
+            self.store.disable_aggregate_chart(outbox_id, error=f"CHART_ERROR:{exc}")
+
+    def _enqueue_entry(self, trade: Mapping[str, Any], *, bundle,
+                       now_ms: int) -> None:
+        trade_id = str(trade.get("trade_id") or "")
+        created_at = int(trade.get("created_at_ms") or now_ms)
+        text = format_aggregate_trade_fa(trade)
+        created, outbox_id = self.store.create_aggregate_outbox(
+            kind="AGGREGATE", trade_id=trade_id,
+            asset=str(trade.get("asset") or ""),
+            market=str(trade.get("market") or "PERP"),
+            direction=str(trade.get("direction") or ""),
+            # Keyed to the trade's immutable creation timestamp so each trade
+            # emits at most ONE initial entry message + ALBROX chart (never
+            # reposted on subsequent 2-hour windows).
+            window_start_ms=created_at,
+            payload_text=text,
+            payload={"trade_id": trade_id, "kind": "AGGREGATE"},
+            destination="PRIMARY",
+            initial_status="PREPARING" if self.details_enabled else "PENDING",
+            now_ms=now_ms,
+        )
+        if not created:
+            return
+        try:
+            self._ensure_chart(outbox_id, trade, bundle=bundle, now_ms=now_ms)
+        finally:
+            self.store.release_aggregate_outbox(outbox_id)
+
+    def _has_entry_outbox(self, trade: Mapping[str, Any]) -> bool:
+        if int(trade.get("root_text_message_id") or 0) > 0:
+            return True
+        return self.store.has_aggregate_outbox(
+            kind="AGGREGATE",
+            asset=str(trade.get("asset") or ""),
+            market=str(trade.get("market") or "PERP"),
+            direction=str(trade.get("direction") or ""),
+            window_start_ms=int(trade.get("created_at_ms") or 0),
+        )
+
+    def _enqueue_tp_hit(self, trade: Mapping[str, Any], *, tp_index: int,
+                        price: float, hit_time_ms: int, now_ms: int) -> None:
+        if tp_index not in (1, 2):
+            return
+        if not self._has_entry_outbox(trade):
+            return
+        label = f"TP{tp_index}"
+        text = format_tp_hit_fa(
+            trade, tp_label=label, price=price,
+            trailing_stop_enabled=self.trailing_stop_enabled)
+        self.store.create_aggregate_outbox(
+            kind=f"AGGREGATE_{label}",
+            trade_id=str(trade.get("trade_id") or ""),
+            asset=str(trade.get("asset") or ""),
+            market=str(trade.get("market") or "PERP"),
+            direction=str(trade.get("direction") or ""),
+            window_start_ms=int(trade.get("created_at_ms") or hit_time_ms or now_ms),
+            reply_to_message_id=int(trade.get("root_text_message_id") or 0),
+            payload_text=text,
+            payload={"trade_id": str(trade.get("trade_id") or ""),
+                     "tp": label, "price": price},
+            destination="PRIMARY",
+            initial_status="PENDING",
+            now_ms=now_ms,
+        )
+
+    def _enqueue_exit(self, trade: Mapping[str, Any], *, reason: str,
+                      price: float, exit_time_ms: int, hit_tps: int,
+                      bundle, now_ms: int) -> None:
+        if not self._has_entry_outbox(trade):
+            return
+        trade_id = str(trade.get("trade_id") or "")
+        wallet_count = len({str(w).lower() for w in trade.get("wallets") or ()})
+        text = format_exit_fa(
+            trade, reason=reason, price=price,
+            wallet_count=wallet_count, hit_tps=hit_tps)
+        created, outbox_id = self.store.create_aggregate_outbox(
+            kind="AGGREGATE_EXIT",
+            trade_id=trade_id,
+            asset=str(trade.get("asset") or ""),
+            market=str(trade.get("market") or "PERP"),
+            direction=str(trade.get("direction") or ""),
+            window_start_ms=int(trade.get("created_at_ms") or exit_time_ms or now_ms),
+            reply_to_message_id=int(trade.get("root_text_message_id") or 0),
+            payload_text=text,
+            payload={"trade_id": trade_id, "reason": reason,
+                     "price": price, "hit_tps": int(hit_tps)},
+            destination="PRIMARY",
+            initial_status="PREPARING" if self.details_enabled else "PENDING",
+            now_ms=now_ms,
+        )
+        if not created:
+            return
+        try:
+            self._ensure_chart(
+                outbox_id, trade, bundle=bundle, now_ms=now_ms,
+                exit_reason=reason, exit_price=price)
+        finally:
+            self.store.release_aggregate_outbox(outbox_id)
+
+    def _blocked_by_existing(
+        self, cohort: OpenCohort, active_trades: Iterable[Mapping[str, Any]],
+        *, current_price: float,
+    ) -> bool:
+        for trade in active_trades:
+            if (str(trade.get("asset") or "") != cohort.asset
+                    or str(trade.get("market") or "PERP").upper() != cohort.market):
+                continue
+            status = str(trade.get("status") or "").upper()
+            side = str(trade.get("direction") or "").upper()
+            if side == cohort.direction:
+                if status in {"OPEN", "EXITED_WAITING_COHORT_FLAT"}:
+                    return True
+                continue
+            # Opposite side: only an actively OPEN opposite trade applies the
+            # 3% favorable-direction gate; an already-exited trade never blocks
+            # a new cohort on the opposite side.
+            if status != "OPEN":
+                continue
+            anchor = trade.get("planned_entry") or trade.get("first_entry_anchor")
+            if not reversal_move_reached(
+                    side, anchor, current_price,
+                    threshold=self.opposite_move_threshold):
+                return True
+        return False
+
+    def _monitor_trade(
+        self, trade: dict[str, Any],
+        position_map: Mapping[tuple[str, str, str], PositionState],
+        *, qualified_wallets: set[str],
+        bundle_cache: dict[str, Any],
+        publication_ready: bool,
+        now_ms: int,
+    ) -> None:
+        trade_id = str(trade["trade_id"])
+        status = str(trade.get("status") or "").upper()
+        asset = str(trade.get("asset") or "")
+        timeframe = str(trade.get("trigger_timeframe") or "4h").lower()
+        created_at = int(trade.get("created_at_ms") or 0)
+
+        if status == "EXITED_WAITING_COHORT_FLAT":
+            still_open, fresh_open = _cohort_still_open_counts(
+                trade, position_map,
+                qualified_wallets=(qualified_wallets if self.require_tiered_wallets else None))
+            if still_open == 0 or fresh_open >= self.minimum_wallets:
+                self.store.update_aggregate_trade(trade_id, status="CLOSED")
+                trade["status"] = "CLOSED"
+                self._candidates.pop(trade_id, None)
+            return
+
+        if status != "OPEN":
+            return
+
+        # 1. Inspect wallet exit events since last cursor (with 1s overlap).
+        cursor_ms = int(trade.get("last_event_check_ms") or created_at)
+        since_ms = max(created_at, cursor_ms - 1000) if cursor_ms > 0 else 0
+        events = self.store.events_for_asset_since(
+            asset, since_ms=since_ms, end_ms=now_ms)
+        wallet_exit = _wallet_exit_event(events, trade, after_ms=created_at)
+
+        # 2. Inspect newly closed candles via VIVA's ladder (fixed SL by default).
+        bundle = self._load_bundle(asset, bundle_cache)
+        last_price = _bundle_price(bundle)
+        if wallet_exit is None:
+            wallet_exit = _wallet_exit_from_positions(
+                trade, position_map, now_ms=now_ms, fallback_price=last_price)
+
+        last_candle_ms = int(trade.get("last_candle_ms") or 0)
+        candles = _closed_candles_after(
+            bundle, timeframe, last_candle_ms, now_ms=now_ms)
+        ladder = copy.deepcopy(trade.get("ladder") or {})
+        if not self.trailing_stop_enabled:
+            ladder = _freeze_ladder_stop(ladder)
+
+        own_exit: dict[str, Any] | None = None
+        new_tp_hits: list[tuple[int, float, int]] = []
+        new_last_candle_ms = last_candle_ms
+        ladder_changed = False
+
+        # Only inspect candles whose open timestamp is at/before a confirmed
+        # wallet exit; candles strictly after a wallet exit cannot alter
+        # the already-exited trade's ladder state or hit_index.
+        if wallet_exit is not None and wallet_exit.get("event_id") != "POSITION_SNAPSHOT_EXIT":
+            candles = [c for c in candles if int(c["timestamp_ms"]) <= int(wallet_exit["time_ms"])]
+
+        if candles and ladder:
+            from analysis.trade_management import advance_ladder
+            targets = [float(x) for x in (ladder.get("targets") or ())]
+            for candle in candles:
+                stamp = int(candle["timestamp_ms"])
+                new_last_candle_ms = max(new_last_candle_ms, stamp)
+                if not self.trailing_stop_enabled:
+                    ladder = _freeze_ladder_stop(ladder)
+                step_out = advance_ladder(
+                    ladder, candle["high"], candle["low"])
+                updated = step_out.get("state") or ladder
+                ev_list = list(step_out.get("events") or ())
+                if updated != ladder or ev_list:
+                    ladder_changed = True
+                ladder = updated
+                if not self.trailing_stop_enabled:
+                    ladder = _freeze_ladder_stop(ladder)
+                for ev in ev_list:
+                    ev_name = str(ev.get("event") or "").upper()
+                    if ev_name in {"TP1", "TP2"}:
+                        tp_num = int(ev_name[2:])
+                        tp_price = float(ev.get("target") or (
+                            targets[tp_num - 1] if tp_num <= len(targets)
+                            else candle["close"]))
+                        new_tp_hits.append((tp_num, tp_price, stamp))
+                    elif ev_name in {"STOP", "TRAIL_STOP"}:
+                        exit_px = float(ev.get("stop")
+                                        or ladder.get("current_sl")
+                                        or ladder.get("original_sl")
+                                        or candle["close"])
+                        norm_reason = (
+                            "TRAIL_STOP"
+                            if self.trailing_stop_enabled and ev_name == "TRAIL_STOP"
+                            else "STOP")
+                        own_exit = {
+                            "reason": norm_reason,
+                            "time_ms": stamp,
+                            "price": exit_px,
+                        }
+                    elif ev_name == "LADDER_COMPLETE":
+                        exit_px = float(targets[-1] if targets else candle["close"])
+                        norm_reason = (
+                            "TP3" if int(ladder.get("hit_index") or 0) >= 3
+                            else "LADDER_COMPLETE")
+                        own_exit = {
+                            "reason": norm_reason,
+                            "time_ms": stamp,
+                            "price": exit_px,
+                        }
+                if ladder.get("closed"):
+                    if own_exit is None:
+                        own_exit = {
+                            "reason": "LADDER_COMPLETE",
+                            "time_ms": stamp,
+                            "price": float(targets[-1] if targets else candle["close"]),
+                        }
+                    break
+
+        # 3. Resolve exit precedence: wallet exit wins when earlier or equal.
+        chosen_exit: dict[str, Any] | None = None
+        if wallet_exit and own_exit:
+            chosen_exit = (wallet_exit
+                           if wallet_exit["time_ms"] <= own_exit["time_ms"]
+                           else own_exit)
+        else:
+            chosen_exit = wallet_exit or own_exit
+
+        updates: dict[str, Any] = {}
+        if now_ms > cursor_ms:
+            updates["last_event_check_ms"] = now_ms
+        if new_last_candle_ms > last_candle_ms:
+            updates["last_candle_ms"] = new_last_candle_ms
+        if ladder_changed:
+            updates["ladder"] = ladder
+
+        # Emit TP1/TP2 text-only replies for hits strictly before any exit.
+        exit_cutoff = chosen_exit["time_ms"] if chosen_exit else None
+        if publication_ready:
+            for tp_idx, tp_px, tp_ms in new_tp_hits:
+                if exit_cutoff is None or tp_ms < exit_cutoff:
+                    self._enqueue_tp_hit(
+                        trade, tp_index=tp_idx, price=tp_px,
+                        hit_time_ms=tp_ms, now_ms=now_ms)
+
+        if chosen_exit is not None:
+            still_open, fresh_open = _cohort_still_open_counts(
+                trade, position_map,
+                qualified_wallets=(qualified_wallets if self.require_tiered_wallets else None))
+            next_status = ("CLOSED"
+                           if (still_open == 0 or fresh_open >= self.minimum_wallets)
+                           else "EXITED_WAITING_COHORT_FLAT")
+            updates.update({
+                "status": next_status,
+                "exit_reason": chosen_exit["reason"],
+                "exit_price": str(chosen_exit["price"] or ""),
+                "exit_time_ms": int(chosen_exit["time_ms"] or now_ms),
+            })
+            self.store.update_aggregate_trade(trade_id, **updates)
+            trade.update(updates)
+            hit_tps = int(ladder.get("hit_index") or 0)
+            if publication_ready:
+                self._enqueue_exit(
+                    trade, reason=chosen_exit["reason"],
+                    price=float(chosen_exit["price"] or 0.0),
+                    exit_time_ms=int(chosen_exit["time_ms"] or now_ms),
+                    hit_tps=hit_tps, bundle=bundle, now_ms=now_ms)
+            if next_status == "CLOSED":
+                self._candidates.pop(trade_id, None)
+        elif updates:
+            self.store.update_aggregate_trade(trade_id, **updates)
+            trade.update(updates)
+
+    def _publish_symbol_continuations(
+        self, open_trades: Iterable[Mapping[str, Any]], *,
+        qualified_wallets: set[str], now_ms: int,
+    ) -> None:
+        current_start = _window_start(now_ms)
+        prev_start = current_start - ACTIVITY_WINDOW_MS
+        if prev_start < 0:
+            return
+        label = _window_label(prev_start, current_start)
+        for trade in open_trades:
+            if str(trade.get("status") or "").upper() != "OPEN":
+                continue
+            created_at = int(trade.get("created_at_ms") or 0)
+            if current_start <= created_at:
+                continue
+            if not self._has_entry_outbox(trade):
+                continue
+            asset = str(trade.get("asset") or "")
+            market = str(trade.get("market") or "PERP").upper()
+            direction = str(trade.get("direction") or "").upper()
+            key = ("SYMBOL_ACTIVITY", asset, market, direction, prev_start)
+            if key in self._checked_activity_windows:
+                continue
+            if self.store.has_aggregate_outbox(
+                    kind="SYMBOL_ACTIVITY", asset=asset, market=market,
+                    direction=direction, window_start_ms=prev_start):
+                self._checked_activity_windows.add(key)
+                continue
+            events = self.store.events_for_asset_since(
+                asset, since_ms=max(prev_start, created_at),
+                end_ms=current_start - 1)
+            summary = symbol_continuation_summary(
+                events, asset=asset, market=market, direction=direction,
+                start_ms=prev_start, end_ms=current_start,
+                allowed_wallets=(qualified_wallets if self.require_tiered_wallets else None),
+                after_ms=created_at + 1,
+            )
+            self._checked_activity_windows.add(key)
+            if summary is None:
+                continue
+            text = format_symbol_activity_fa(
+                summary, window_label=label,
+                trade_id=str(trade.get("trade_id") or ""))
+            self.store.create_aggregate_outbox(
+                kind="SYMBOL_ACTIVITY",
+                trade_id=str(trade.get("trade_id") or ""),
+                asset=asset, market=market, direction=direction,
+                window_start_ms=prev_start,
+                reply_to_message_id=int(trade.get("root_text_message_id") or 0),
+                payload_text=text,
+                payload=summary,
+                destination="PRIMARY",
+                initial_status="PENDING",
+                now_ms=now_ms,
+            )
+
+    def _publish_global_activity(
+        self, open_positions: Iterable[PositionState], *,
+        selected_wallets: set[str], wallet_tiers: Mapping[str, str],
+        now_ms: int,
+    ) -> None:
+        if not self.details_enabled:
+            return
+        current_start = _window_start(now_ms)
+        prev_start = current_start - ACTIVITY_WINDOW_MS
+        if prev_start < 0:
+            return
+        key = ("ACTIVITY", "", "", "", prev_start)
+        if key in self._checked_activity_windows:
+            return
+        if self.store.has_aggregate_outbox(
+                kind="ACTIVITY", asset="", market="", direction="",
+                window_start_ms=prev_start):
+            self._checked_activity_windows.add(key)
+            return
+        events = self.store.events_between(start_ms=prev_start, end_ms=current_start)
+        rows = activity_summary(
+            events, start_ms=prev_start, end_ms=current_start,
+            open_positions=open_positions,
+            wallet_tiers=wallet_tiers,
+            allowed_wallets=(selected_wallets or None),
+        )
+        self._checked_activity_windows.add(key)
+        if not rows:
+            return
+        total_gold = sum(1 for t in wallet_tiers.values() if t in (GOLD, DIAMOND))
+        text = format_global_activity_fa(
+            rows, window_label=_window_label(prev_start, current_start),
+            total_gold_wallets=total_gold)
+        self.store.create_aggregate_outbox(
+            kind="ACTIVITY", asset="", market="", direction="",
+            window_start_ms=prev_start,
+            payload_text=text,
+            payload={"rows": rows, "total_gold_wallets": total_gold},
+            destination="DETAILS",
+            initial_status="PENDING",
+            now_ms=now_ms,
+        )
+
+    def _trim_window_cache(self, now_ms: int) -> None:
+        cutoff = _window_start(now_ms) - 4 * ACTIVITY_WINDOW_MS
+        if len(self._checked_activity_windows) > 256:
+            self._checked_activity_windows = {
+                item for item in self._checked_activity_windows
+                if item[4] >= cutoff
+            }
+
+    def step(self, *, now_ms: int | None = None,
+             publication_ready: bool = False) -> dict[str, int]:
+        """Run one durable monitoring + outbox-scheduling pass."""
+        now = int(now_ms or _now_ms())
+        self._trim_window_cache(now)
+        selected_wallets, qualified_wallets, wallet_tiers = self._wallet_context(now)
+        open_positions = self.store.list_positions(open_only=True)
+        position_map: dict[tuple[str, str, str], PositionState] = {}
+        for pos in open_positions:
+            w = str(getattr(pos, "wallet", "") or "").strip().lower()
+            a = str(getattr(pos, "asset", "") or "").strip()
+            m = str(getattr(pos, "market", "PERP") or "PERP").upper()
+            if w and a:
+                position_map[(w, a, m)] = pos
+
+        bundle_cache: dict[str, Any] = {}
+        active_trades = self.store.list_aggregate_trades(
+            statuses=("OPEN", "EXITED_WAITING_COHORT_FLAT"))
+        for trade in active_trades:
+            self._monitor_trade(
+                trade, position_map,
+                qualified_wallets=qualified_wallets,
+                bundle_cache=bundle_cache,
+                publication_ready=publication_ready,
+                now_ms=now,
+            )
+
+        # Reload active list after monitoring (exits/closures may have freed a side).
+        active_trades = self.store.list_aggregate_trades(
+            statuses=("OPEN", "EXITED_WAITING_COHORT_FLAT"))
+        cohort_wallet_filter: set[str] | None
+        if self.require_tiered_wallets:
+            cohort_wallet_filter = qualified_wallets
+        else:
+            cohort_wallet_filter = selected_wallets or None
+
+        cohorts = open_cohorts(
+            open_positions,
+            selected_wallets=cohort_wallet_filter,
+            wallet_tiers=wallet_tiers,
+            minimum_wallets=self.minimum_wallets,
+            market="",
+        )
+        created_count = 0
+        for cohort in cohorts:
+            bundle = self._load_bundle(cohort.asset, bundle_cache)
+            current_price = _bundle_price(bundle) or float(cohort.planned_entry)
+            if self._blocked_by_existing(
+                    cohort, active_trades, current_price=current_price):
+                continue
+            aggregate = self._build_candidate(cohort, bundle)
+            if aggregate is None:
+                continue
+            ladder = copy.deepcopy(aggregate.ladder or {})
+            if not self.trailing_stop_enabled:
+                ladder = _freeze_ladder_stop(ladder)
+            trade_id = f"smagg-{cohort.signature}"
+            last_candle = _latest_closed_ms(
+                bundle or aggregate.bundle, aggregate.trigger_timeframe, now_ms=now)
+            record = {
+                "trade_id": trade_id,
+                "asset": cohort.asset,
+                "market": cohort.market,
+                "direction": cohort.direction,
+                "status": "OPEN",
+                "cohort_signature": cohort.signature,
+                "wallets": list(cohort.wallets),
+                "position_ids": list(cohort.position_ids),
+                "entries": [format(x, "f") for x in cohort.entries],
+                "tier_counts": cohort.tier_counts_dict(),
+                "total_notional_usd": format(cohort.total_notional_usd, "f"),
+                "average_entry": format(cohort.average_entry, "f"),
+                "entry_low": format(cohort.entry_low, "f"),
+                "entry_high": format(cohort.entry_high, "f"),
+                "planned_entry": format(cohort.planned_entry, "f"),
+                "first_entry_anchor": format(cohort.first_entry_anchor, "f"),
+                "first_entry_ms": int(cohort.first_entry_ms),
+                "trigger_timeframe": aggregate.trigger_timeframe,
+                "pattern_name": aggregate.pattern_name,
+                "stop_price": str(aggregate.stop_price),
+                "targets": [str(x) for x in aggregate.targets],
+                "candidate": _candidate_snapshot(aggregate),
+                "ladder": ladder,
+                "last_candle_ms": last_candle,
+                "last_event_check_ms": now,
+                "created_at_ms": now,
+                "updated_at_ms": now,
+            }
+            if self.store.create_aggregate_trade(record):
+                self._candidates[trade_id] = aggregate
+                active_trades.append(record)
+                created_count += 1
+                if publication_ready:
+                    self._enqueue_entry(
+                        record, bundle=(bundle or aggregate.bundle), now_ms=now)
+
+        open_trades = [t for t in active_trades
+                       if str(t.get("status") or "").upper() == "OPEN"]
+        if publication_ready:
+            for trade in open_trades:
+                if not self._has_entry_outbox(trade):
+                    bundle = self._load_bundle(str(trade["asset"]), bundle_cache)
+                    self._enqueue_entry(trade, bundle=bundle, now_ms=now)
+            self._publish_symbol_continuations(
+                open_trades, qualified_wallets=qualified_wallets, now_ms=now)
+            self._publish_global_activity(
+                open_positions, selected_wallets=selected_wallets,
+                wallet_tiers=wallet_tiers, now_ms=now)
+
+        return {
+            "open_trades": len(open_trades),
+            "active_trades": len(active_trades),
+            "created_trades": created_count,
+            "cohorts": len(cohorts),
+        }
+
+
+@dataclass
+class AggregateOutboxWorker:
+    store: SqlRadarStore
+    publisher: Any
+    details: Any = None
+    max_attempts: int = 8
+
+    def _resolve_reply_to(self, row: Mapping[str, Any]) -> int:
+        kind = str(row.get("kind") or "").upper()
+        if kind not in _REPLY_KINDS:
+            return 0
+        reply_to = int(row.get("reply_to_message_id") or 0)
+        if reply_to > 0:
+            return reply_to
+        trade_id = str(row.get("trade_id") or "")
+        if trade_id:
+            trade = self.store.get_aggregate_trade(trade_id)
+            if trade:
+                return int(trade.get("root_text_message_id") or 0)
+        return 0
+
+    def _send_primary_text(self, text: str, *, reply_to: int) -> int:
+        if reply_to > 0:
+            try:
+                return int(self.publisher.send(text, reply_to_message_id=reply_to) or 0)
+            except TypeError:
+                return int(self.publisher.send(text) or 0)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "repl" in msg and ("not found" in msg or "deleted" in msg or "message" in msg):
+                    return int(self.publisher.send(text) or 0)
+                raise
+        return int(self.publisher.send(text) or 0)
+
+    def deliver_once(self, *, now_ms: int | None = None) -> bool:
+        now = int(now_ms or _now_ms())
+        row = self.store.claim_next_aggregate_outbox(now_ms=now)
+        if row is None:
+            return False
+        outbox_id = str(row["outbox_id"])
+        destination = str(row.get("destination") or "PRIMARY").upper()
+        text = str(row.get("payload_text") or "")
+        try:
+            if not row.get("text_sent"):
+                if destination == "DETAILS":
+                    if self.details is None:
+                        self.store.mark_aggregate_outbox_retry(
+                            outbox_id, error="DETAILS_CHANNEL_NOT_CONFIGURED",
+                            next_attempt_ms=now, terminal=True)
+                        return True
+                    sent_id = self.details.send_text(text)
+                    self.store.mark_aggregate_text_sent(
+                        outbox_id, int(sent_id or 0))
+                else:
+                    reply_to = self._resolve_reply_to(row)
+                    message_id = self._send_primary_text(text, reply_to=reply_to)
+                    self.store.mark_aggregate_text_sent(outbox_id, message_id)
+            if row.get("chart_required") and not row.get("chart_sent"):
+                chart = bytes(row.get("chart_bytes") or b"")
+                if not chart or self.details is None:
+                    self.store.mark_aggregate_chart_sent(outbox_id, 0)
+                else:
+                    caption = format_chart_caption(text, limit=1024)
+                    chart_id = self.details.send_chart(chart, caption)
+                    self.store.mark_aggregate_chart_sent(
+                        outbox_id, int(chart_id or 0))
+            self.store.finish_aggregate_outbox(outbox_id, delivered_at_ms=now)
+            return True
+        except Exception as exc:
+            attempts = int(row.get("delivery_attempts") or 1)
+            retryable = getattr(exc, "retryable", True)
+            retry_after = int(getattr(exc, "retry_after_seconds", 0) or 0)
+            delay_s = max(retry_after, min(900, 15 * (2 ** min(attempts, 6))))
+            terminal = (not retryable) or attempts >= max(1, int(self.max_attempts))
+            self.store.mark_aggregate_outbox_retry(
+                outbox_id, error=str(exc)[:300],
+                next_attempt_ms=now + delay_s * 1000, terminal=terminal)
+            logger.warning("smart_money_aggregate_delivery_failed outbox_id=%s error=%s",
+                           outbox_id, str(exc)[:200])
+            return True
+
+    def run(self, stop_event: threading.Event, *,
+            ready: Callable[[], bool] | None = None,
+            poll_seconds: float = 2.0) -> None:
+        while not stop_event.is_set():
+            if ready is not None and not ready():
+                stop_event.wait(max(0.5, float(poll_seconds)))
+                continue
+            if not self.deliver_once():
+                stop_event.wait(max(0.5, float(poll_seconds)))

@@ -82,6 +82,15 @@ class SmartMoneyConfig:
     publish_recovered: bool = False
     # Kill switch: when true, Radar never publishes and disarms the gate.
     publication_paused: bool = True
+    # Aggregate monitoring has no Telegram side effect; publication still needs
+    # both the existing Telegram enable flag and the publication gate.
+    aggregate_enabled: bool = True
+    aggregate_poll_seconds: int = 60
+    # Owner rule: trailing stop stays disabled until explicitly enabled.
+    aggregate_trailing_stop_enabled: bool = False
+    # Owner rule: charts are rendered for confirmed aggregate entry & final exit;
+    # per-wallet simple charts stay opt-in to avoid duplicate noise and Railway load.
+    aggregate_per_wallet_charts: bool = False
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -147,6 +156,13 @@ class SmartMoneyConfig:
                 "SMART_MONEY_MIN_UNIQUE_ALTCOINS", 3, 1, 50),
             publish_recovered=_bool("SMART_MONEY_PUBLISH_RECOVERED", False),
             publication_paused=_bool("SMART_MONEY_PUBLICATION_PAUSED", True),
+            aggregate_enabled=_bool("SMART_MONEY_AGGREGATE_ENABLED", True),
+            aggregate_poll_seconds=_int(
+                "SMART_MONEY_AGGREGATE_POLL_SECONDS", 60, 15, 600),
+            aggregate_trailing_stop_enabled=_bool(
+                "SMART_MONEY_AGGREGATE_TRAILING_STOP", False),
+            aggregate_per_wallet_charts=_bool(
+                "SMART_MONEY_AGGREGATE_PER_WALLET_CHARTS", False),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

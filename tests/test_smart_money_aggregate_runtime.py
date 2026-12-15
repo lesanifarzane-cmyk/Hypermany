@@ -1,0 +1,520 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pandas as pd
+
+from analysis.models import SignalCandidate
+from analysis.trade_management import build_ladder
+from data.fetcher import MarketBundle
+from smart_money.aggregate import ACTIVITY_WINDOW_MS, open_cohorts
+from smart_money.aggregate_runtime import (
+    AggregateCoordinator, AggregateOutboxWorker, _freeze_ladder_stop,
+    _wallet_exit_event, _wallet_exit_from_positions,
+)
+from smart_money.config import SmartMoneyConfig
+from smart_money.models import (
+    EventOrigin, EventType, PositionEvent, PositionState, TradeStyle,
+    WalletMetrics,
+)
+from smart_money.runtime import SmartMoneyRuntime
+from smart_money.selection import SelectionDecision, TIER_A_ALT_CORE
+from smart_money.store import SqlRadarStore
+
+
+def _wallet(i):
+    return "0x" + format(i, "040x")
+
+
+def _positions(direction="LONG", *, start_idx=1, count=3, market="PERP",
+               asset="BTC", entries=(100, 101, 102)):
+    sign = Decimal("1") if direction == "LONG" else Decimal("-1")
+    return [
+        PositionState(
+            wallet=_wallet(start_idx + offset), asset=asset, market=market,
+            signed_size=sign,
+            entry_price=Decimal(str(entries[offset % len(entries)])),
+            mark_price=Decimal("101"), position_value=Decimal("1000"),
+            leverage=Decimal("2"),
+            opened_at_ms=1_700_000_000_000 + (start_idx + offset) * 60_000,
+            position_id=f"p{start_idx + offset}-{market}-{direction}")
+        for offset in range(count)
+    ]
+
+
+def _bundle(*, last_low=100.0, last_high=102.0, last_close=101.0,
+            last_stamp="2026-12-10 20:00:00"):
+    frames = {}
+    for tf, freq in (("1h", "h"), ("4h", "4h"), ("1d", "D")):
+        stamps = list(pd.date_range("2026-12-01", periods=60, freq=freq))
+        lows = [100.0] * 60
+        highs = [102.0] * 60
+        closes = [101.0] * 60
+        if tf == "4h":
+            stamps[-1] = pd.Timestamp(last_stamp)
+            lows[-1] = last_low
+            highs[-1] = last_high
+            closes[-1] = last_close
+        frames[tf] = pd.DataFrame({
+            "timestamp": stamps, "open": [101.0] * 60,
+            "high": highs, "low": lows, "close": closes,
+            "volume": [1.0] * 60,
+        })
+    return MarketBundle(symbol="BTCUSDT", frames=frames,
+                        ticker={"last_price": last_close})
+
+
+def _candidate(*, entry=101.0, stop=98.0, timeframe="4h", direction="LONG"):
+    final_t = entry * 1.09 if direction == "LONG" else entry * 0.91
+    ladder = build_ladder(entry, stop, direction, {},
+                          final_target=final_t, trigger_tf=timeframe)
+    c = SignalCandidate(
+        signal_id="viva-sm-test", symbol="BTCUSDT", style="SWING",
+        setup_code="ALBROX", setup_name="ALBROX", strategy_fa="ALBROX",
+        direction=direction, score=9, status="CONFIRMED",
+        entry_zone_bottom=100.0, entry_zone_top=102.0,
+        planned_entry=entry, sl=stop,
+        tp1=ladder["targets"][0], tp2=ladder["targets"][-1],
+        rr_tp1=1.0, rr_tp2=2.5,
+        bias="BULLISH" if direction == "LONG" else "BEARISH",
+        trigger_timeframe=timeframe, market={},
+        metadata={"target_ladder": ladder, "pattern_type": "ASCENDING TRIANGLE"})
+    return c, ladder
+
+
+def _make_builder():
+    def builder(cohort, *, bundle=None, trailing_stop_enabled=False):
+        entry = float(cohort.planned_entry)
+        stop = entry - 3.0 if cohort.direction == "LONG" else entry + 3.0
+        candidate, ladder = _candidate(
+            entry=entry, stop=stop, direction=cohort.direction)
+        if not trailing_stop_enabled:
+            ladder = _freeze_ladder_stop(ladder)
+        return SimpleNamespace(
+            candidate=candidate, bundle=bundle, trigger_timeframe="4h",
+            pattern_name="ASCENDING TRIANGLE", stop_price=candidate.sl,
+            targets=tuple(ladder["targets"]), ladder=ladder, score_key=(9,))
+    return builder
+
+
+def _seed_store(store, positions=None, *, qualified=True, win_rate=0.70):
+    positions = positions or _positions()
+    decisions = []
+    seen = set()
+    for idx, position in enumerate(positions, 1):
+        w = position.wallet
+        if w not in seen:
+            seen.add(w)
+            store.upsert_wallet(w, selected=True)
+            metrics = WalletMetrics(
+                wallet=w, win_rate_90d=win_rate, valid_closed_trades_90d=40,
+                data_complete=True, score=0.9, rank=idx)
+            store.set_wallet_analytics(w, {"huge": "x" * 2000}, metrics)
+            if qualified:
+                decisions.append(SelectionDecision(
+                    metrics=metrics, tier=TIER_A_ALT_CORE, reason="test"))
+        store.seed_snapshot(
+            w, [p for p in positions if p.wallet == w],
+            source_time_ms=position.updated_at_ms or position.opened_at_ms)
+    if decisions:
+        store.replace_tiered_ranks(decisions)
+    return positions
+
+
+def _record(cohort, bundle, *, last_candle_ms=None, created_at_ms=None,
+            trailing_stop_enabled=False, root_msg_id=0):
+    candidate, ladder = _candidate(
+        entry=float(cohort.planned_entry), direction=cohort.direction)
+    if not trailing_stop_enabled:
+        ladder = _freeze_ladder_stop(ladder)
+    stamp = (last_candle_ms if last_candle_ms is not None else
+             int(pd.Timestamp(bundle.get("4h")["timestamp"].iloc[-1], tz="UTC").timestamp() * 1000))
+    return {
+        "trade_id": f"smagg-{cohort.signature}", "asset": cohort.asset,
+        "market": cohort.market, "direction": cohort.direction, "status": "OPEN",
+        "cohort_signature": cohort.signature, "wallets": list(cohort.wallets),
+        "position_ids": list(cohort.position_ids),
+        "entries": [str(x) for x in cohort.entries],
+        "tier_counts": cohort.tier_counts_dict(),
+        "total_notional_usd": str(cohort.total_notional_usd),
+        "entry_low": str(cohort.entry_low), "entry_high": str(cohort.entry_high),
+        "planned_entry": str(cohort.planned_entry),
+        "first_entry_anchor": str(cohort.first_entry_anchor),
+        "first_entry_ms": cohort.first_entry_ms, "trigger_timeframe": "4h",
+        "pattern_name": "ASCENDING TRIANGLE", "stop_price": str(candidate.sl),
+        "targets": list(ladder["targets"]), "candidate": candidate.to_dict(),
+        "ladder": ladder, "last_candle_ms": stamp,
+        "root_text_message_id": root_msg_id,
+        "created_at_ms": created_at_ms if created_at_ms is not None else stamp - 14_400_000,
+        "updated_at_ms": created_at_ms if created_at_ms is not None else stamp - 14_400_000,
+    }
+
+
+def _drain(store, worker, now_ms):
+    count = 0
+    while worker.deliver_once(now_ms=now_ms + count):
+        count += 1
+    return count
+
+
+class _Pub:
+    def __init__(self, *, fail_reply=False):
+        self.sent = []
+        self.fail_reply = fail_reply
+    def send(self, text, *, reply_to_message_id=0):
+        if self.fail_reply and reply_to_message_id > 0:
+            raise RuntimeError("Bad Request: message to be replied not found")
+        self.sent.append((text, reply_to_message_id))
+        return 100 + len(self.sent)
+
+
+class _Details:
+    def __init__(self):
+        self.texts = []
+        self.charts = []
+    def send_text(self, text):
+        self.texts.append(text)
+        return 200 + len(self.texts)
+    def send_chart(self, chart, caption):
+        self.charts.append((chart, caption))
+        return 300 + len(self.charts)
+
+
+def test_untiered_wallets_are_excluded_from_forming_cohorts(tmp_path):
+    store = SqlRadarStore(tmp_path / "untiered.sqlite", use_postgres=False)
+    _seed_store(store, qualified=False, win_rate=0.40)
+    coordinator = AggregateCoordinator(
+        store, bundle_loader=lambda _a: _bundle(),
+        candidate_builder=_make_builder())
+    now = int(pd.Timestamp("2026-12-12 08:30:00", tz="UTC").timestamp() * 1000)
+    res = coordinator.step(now_ms=now, publication_ready=True)
+    assert res["created_trades"] == 0
+    assert store.list_aggregate_trades() == []
+
+
+def test_single_entry_post_no_2h_repeat_and_preparing_race_guard(tmp_path):
+    store = SqlRadarStore(tmp_path / "coord.sqlite", use_postgres=False)
+    _seed_store(store)
+    bundle = _bundle()
+    chart_calls = []
+    saw_claimable_during_render = []
+
+    def render(selected):
+        # While chart renders, the outbox row MUST be in PREPARING (not claimable).
+        saw_claimable_during_render.append(
+            store.claim_next_aggregate_outbox(now_ms=now + 1))
+        chart_calls.append(selected)
+        return b"PNG-test"
+
+    now = int(pd.Timestamp("2026-12-12 08:30:00", tz="UTC").timestamp() * 1000)
+    coordinator = AggregateCoordinator(
+        store, bundle_loader=lambda _a: bundle, candidate_builder=_make_builder(),
+        chart_renderer=render, details_enabled=True)
+    created = coordinator.step(now_ms=now, publication_ready=False)
+    assert created["created_trades"] == 1
+    assert chart_calls == []
+
+    # Fresh restart coordinator publishes once with chart prepared before PENDING.
+    second = AggregateCoordinator(
+        store, bundle_loader=lambda _a: bundle, candidate_builder=_make_builder(),
+        chart_renderer=render, details_enabled=True)
+    second.step(now_ms=now + 60_000, publication_ready=True)
+    assert len(chart_calls) == 1
+    assert saw_claimable_during_render == [None]
+
+    pub, details = _Pub(), _Details()
+    worker = AggregateOutboxWorker(store, pub, details=details)
+    _drain(store, worker, now + 61_000)
+    # 1 entry post in PRIMARY; 1 entry chart + 1 ACTIVITY report in DETAILS.
+    assert len(pub.sent) == 1
+    assert len(details.charts) == 1
+    assert len(details.texts) == 1
+    assert "از مجموع 3 پوزیشن والت‌ها" in details.texts[0]
+    assert "طلایی‌ها" in details.texts[0]
+
+    # Delivered chart_bytes is cleared to save Supabase storage.
+    trade = store.list_aggregate_trades()[0]
+    assert trade["root_text_message_id"] == 101
+
+    # Advance 2 hours into next window: MUST NOT repost AGGREGATE entry or chart!
+    later = now + ACTIVITY_WINDOW_MS + 60_000
+    second.step(now_ms=later, publication_ready=True)
+    _drain(store, worker, later + 1_000)
+    assert len(pub.sent) == 1  # still 1 (no new continuation entries either)
+    assert len(chart_calls) == 1
+    assert len(details.charts) == 1
+    assert len(details.texts) == 2  # new 2h global activity report in DETAILS
+
+
+def test_exited_waiting_cohort_flat_stays_blocked_until_flat_or_fresh_cohort(tmp_path):
+    store = SqlRadarStore(tmp_path / "flat.sqlite", use_postgres=False)
+    positions = _seed_store(store)
+    bundle = _bundle()
+    cohort = open_cohorts(positions)[0]
+    now = int(pd.Timestamp("2026-12-12 08:30:00", tz="UTC").timestamp() * 1000)
+    rec = _record(cohort, bundle, created_at_ms=now - 60_000)
+    rec["status"] = "EXITED_WAITING_COHORT_FLAT"
+    assert store.create_aggregate_trade(rec)
+
+    coordinator = AggregateCoordinator(
+        store, bundle_loader=lambda _a: bundle, candidate_builder=_make_builder())
+
+    # All 3 original members still open -> MUST remain EXITED_WAITING_COHORT_FLAT
+    # (regression for inverted Bug #1).
+    coordinator.step(now_ms=now, publication_ready=False)
+    assert store.get_aggregate_trade(rec["trade_id"])["status"] == "EXITED_WAITING_COHORT_FLAT"
+    assert len(store.list_aggregate_trades(statuses=("OPEN",))) == 0
+
+    # 2 close, 1 original remains open -> STILL EXITED_WAITING_COHORT_FLAT.
+    for p in positions[:2]:
+        store.seed_snapshot(p.wallet, [], source_time_ms=now + 100)
+    coordinator.step(now_ms=now + 1_000, publication_ready=False)
+    assert store.get_aggregate_trade(rec["trade_id"])["status"] == "EXITED_WAITING_COHORT_FLAT"
+
+    # Last original closes -> transitions to CLOSED.
+    store.seed_snapshot(positions[2].wallet, [], source_time_ms=now + 200)
+    coordinator.step(now_ms=now + 2_000, publication_ready=False)
+    assert store.get_aggregate_trade(rec["trade_id"])["status"] == "CLOSED"
+
+    # Also verify: if 1 old member stays open FOREVER, 3 fresh qualified wallets
+    # unblock transition to CLOSED so the symbol is never permanently bricked!
+    rec2 = dict(rec, trade_id="smagg-fresh-test", status="EXITED_WAITING_COHORT_FLAT")
+    store.seed_snapshot(positions[0].wallet, [positions[0]], source_time_ms=now + 300)
+    assert store.create_aggregate_trade(rec2)
+    fresh = _positions("LONG", start_idx=10, count=3, entries=(103, 104, 105))
+    _seed_store(store, fresh)
+    coordinator._wallet_cache = None
+    coordinator.step(now_ms=now + 5_000, publication_ready=False)
+    assert store.get_aggregate_trade("smagg-fresh-test")["status"] == "CLOSED"
+    assert len(store.list_aggregate_trades(statuses=("OPEN",))) == 1
+
+
+def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
+    store = SqlRadarStore(tmp_path / "tp-exit.sqlite", use_postgres=False)
+    positions = _seed_store(store)
+    cohort = open_cohorts(positions)[0]
+    base_bundle = _bundle(last_low=100.0, last_high=102.0)
+    current_stamp = int(pd.Timestamp(base_bundle.get("4h")["timestamp"].iloc[-1], tz="UTC").timestamp() * 1000)
+    prior_stamp = current_stamp - 14_400_000
+    rec = _record(cohort, base_bundle, last_candle_ms=prior_stamp,
+                  created_at_ms=prior_stamp - 1_000, root_msg_id=555)
+    orig_sl = float(rec["ladder"]["original_sl"])
+    tp1 = float(rec["ladder"]["targets"][0])
+    assert store.create_aggregate_trade(rec)
+    # Seed matching AGGREGATE outbox row as already delivered.
+    _, entry_oid = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id=rec["trade_id"], asset="BTC", market="PERP",
+        direction="LONG", window_start_ms=rec["created_at_ms"],
+        payload_text="entry", now_ms=rec["created_at_ms"])
+    store.claim_next_aggregate_outbox(now_ms=rec["created_at_ms"] + 1)
+    store.mark_aggregate_text_sent(entry_oid, 555)
+    store.finish_aggregate_outbox(entry_oid, delivered_at_ms=rec["created_at_ms"] + 2)
+
+    # Candle hits TP1 -> TP1 reply sent (text-only), SL MUST stay at orig_sl.
+    tp1_bundle = _bundle(last_low=100.5, last_high=tp1 + 0.5, last_close=tp1)
+    coordinator = AggregateCoordinator(
+        store, bundle_loader=lambda _a: tp1_bundle,
+        chart_renderer=lambda _sel: b"EXIT-PNG", details_enabled=True,
+        trailing_stop_enabled=False)
+    now = current_stamp + 14_400_000
+    coordinator.step(now_ms=now, publication_ready=True)
+    updated = store.get_aggregate_trade(rec["trade_id"])
+    assert updated["status"] == "OPEN"
+    assert int(updated["ladder"]["hit_index"]) == 1
+    assert float(updated["ladder"]["current_sl"]) == orig_sl
+    assert all(float(s) == orig_sl for s in updated["ladder"]["trail_stops"])
+
+    # Pullback to entry (101) after TP1 must NOT trigger breakeven stop!
+    pb_bundle = _bundle(last_low=100.0, last_high=102.0, last_close=101.0,
+                        last_stamp="2026-12-11 00:00:00")
+    pb_ms = int(pd.Timestamp("2026-12-11 00:00:00", tz="UTC").timestamp() * 1000)
+    coordinator.bundle_loader = lambda _a: pb_bundle
+    coordinator.step(now_ms=pb_ms + 14_400_000, publication_ready=True)
+    assert store.get_aggregate_trade(rec["trade_id"])["status"] == "OPEN"
+
+    pub, details = _Pub(), _Details()
+    worker = AggregateOutboxWorker(store, pub, details=details)
+    _drain(store, worker, pb_ms + 14_400_100)
+    assert len(pub.sent) == 1
+    assert "TP1" in pub.sent[0][0] and pub.sent[0][1] == 555
+    assert details.charts == []  # NO chart on TP1 hit
+
+    # Next candle hits STOP at stamp T, while wallet exit occurred EARLIER at T-1000.
+    # Wallet exit MUST win precedence and emit AGGREGATE_EXIT reply + 1 final chart.
+    next_stamp_str = "2026-12-11 04:00:00"
+    next_stamp_ms = int(pd.Timestamp(next_stamp_str, tz="UTC").timestamp() * 1000)
+    stop_bundle = _bundle(last_low=80.0, last_high=102.0, last_close=85.0,
+                          last_stamp=next_stamp_str)
+    close_ev = PositionEvent(
+        event_id="w-close", event_type=EventType.CLOSE, base_event_type=EventType.CLOSE,
+        origin=EventOrigin.LIVE, wallet=positions[0].wallet, asset="BTC", market="PERP",
+        direction="LONG", style=TradeStyle.SWING,
+        event_time_ms=next_stamp_ms - 1_000, source_fill_id="f-close",
+        position_id=positions[0].position_id, previous_position_id=positions[0].position_id,
+        parent_event_id="", previous_size=Decimal("1"), new_size=Decimal("0"),
+        entry_price=Decimal("100"), event_price=Decimal("101"),
+        notional_usd=Decimal("101"), leverage=Decimal("1"),
+        closed_pnl=Decimal("1"), fee=Decimal("0"), recovered=False)
+    store.events_for_asset_since = lambda *a, **k: [close_ev]
+    coordinator.bundle_loader = lambda _a: stop_bundle
+    now2 = next_stamp_ms + 14_400_000
+    coordinator.step(now_ms=now2, publication_ready=True)
+    exited = store.get_aggregate_trade(rec["trade_id"])
+    assert exited["exit_reason"] == "WALLET_EXIT"
+    assert exited["status"] == "EXITED_WAITING_COHORT_FLAT"
+    _drain(store, worker, now2 + 100)
+    assert len(pub.sent) == 2
+    assert "خروج" in pub.sent[1][0] and pub.sent[1][1] == 555
+    assert "تارگت‌های خورده: <b>1</b>" in pub.sent[1][0]
+    assert len(details.charts) == 1 and details.charts[0][0] == b"EXIT-PNG"
+
+
+def test_opposite_gate_3pct_favorable_and_exited_does_not_block(tmp_path):
+    store = SqlRadarStore(tmp_path / "rev.sqlite", use_postgres=False)
+    coordinator = AggregateCoordinator(store)
+    short_cohort = open_cohorts(_positions("SHORT"))[0]
+    open_long = [{"asset": "BTC", "market": "PERP", "direction": "LONG",
+                  "status": "OPEN", "planned_entry": "100"}]
+    assert coordinator._blocked_by_existing(short_cohort, open_long, current_price=102.9)
+    assert coordinator._blocked_by_existing(short_cohort, open_long, current_price=96.0)
+    assert not coordinator._blocked_by_existing(short_cohort, open_long, current_price=103.0)
+    # Already-exited LONG must NOT block a new SHORT cohort.
+    exited_long = [{"asset": "BTC", "market": "PERP", "direction": "LONG",
+                    "status": "EXITED_WAITING_COHORT_FLAT", "planned_entry": "100"}]
+    assert not coordinator._blocked_by_existing(short_cohort, exited_long, current_price=100.0)
+
+
+def test_open_time_fallback_when_position_ids_missing():
+    positions = [
+        PositionState(
+            wallet=_wallet(i), asset="BTC", market="PERP",
+            signed_size=Decimal("1"), entry_price=Decimal(str(99 + i)),
+            opened_at_ms=1_700_000_000_000 + i, position_id="")
+        for i in range(1, 4)
+    ]
+    cohort = open_cohorts(positions)[0]
+    trade = {
+        "asset": "BTC", "market": "PERP", "direction": "LONG",
+        "wallets": list(cohort.wallets), "position_ids": list(cohort.position_ids),
+        "created_at_ms": 1_700_000_000_100,
+    }
+    ev = SimpleNamespace(
+        wallet=positions[0].wallet, market="PERP",
+        previous_size=Decimal("1"), new_size=Decimal("0"),
+        position_id="", previous_position_id="",
+        event_price=Decimal("105"), event_time_ms=1_800_000_000_000,
+        event_id="e1")
+    matched = _wallet_exit_event([ev], trade, after_ms=trade["created_at_ms"])
+    assert matched is not None and matched["wallet"] == positions[0].wallet
+
+    pmap = {(p.wallet.lower(), p.asset, p.market): p for p in positions}
+    assert _wallet_exit_from_positions(trade, pmap, now_ms=1_800_000_000_000) is None
+    reopened = PositionState(
+        wallet=positions[0].wallet, asset="BTC", market="PERP",
+        signed_size=Decimal("1"), entry_price=Decimal("100"),
+        opened_at_ms=positions[0].opened_at_ms + 5_000, position_id="")
+    pmap[(reopened.wallet.lower(), "BTC", "PERP")] = reopened
+    fb = _wallet_exit_from_positions(trade, pmap, now_ms=1_800_000_000_000)
+    assert fb is not None and fb["wallet"] == positions[0].wallet
+
+
+def test_deleted_parent_fallback_reply_ordering_and_egress_cleanup(tmp_path):
+    store = SqlRadarStore(tmp_path / "ops.sqlite", use_postgres=False)
+    _seed_store(store)
+    # Lightweight summary omits analytics_state_json blob.
+    summaries = store.list_wallet_summaries(selected_only=True)
+    assert len(summaries) == 3
+    assert "analytics_state_json" not in summaries[0]
+    assert summaries[0]["selection_tier"] == TIER_A_ALT_CORE
+
+    # Reply ordering: SYMBOL_ACTIVITY waits until AGGREGATE is delivered first.
+    store.create_aggregate_outbox(
+        kind="SYMBOL_ACTIVITY", trade_id="t1", asset="BTC", market="PERP",
+        direction="LONG", window_start_ms=0, payload_text="addon", now_ms=10)
+    _, root_oid = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id="t1", asset="BTC", market="PERP",
+        direction="LONG", window_start_ms=500, payload_text="root",
+        initial_status="PREPARING", now_ms=20)
+    assert store.claim_next_aggregate_outbox(now_ms=25) is None
+    store.release_aggregate_outbox(root_oid)
+    first = store.claim_next_aggregate_outbox(now_ms=30)
+    assert first["kind"] == "AGGREGATE"
+    store.prepare_aggregate_chart(root_oid)  # already SENDING -> ignored safely
+    store.mark_aggregate_text_sent(root_oid, 77)
+    store.finish_aggregate_outbox(root_oid, delivered_at_ms=31)
+    assert store.get_aggregate_outbox(root_oid)["chart_bytes"] == b""
+
+    # Deleted parent reply falls back to top-level send.
+    pub = _Pub(fail_reply=True)
+    store.create_aggregate_outbox(
+        kind="AGGREGATE_EXIT", trade_id="t2", asset="ETH", market="PERP",
+        direction="LONG", window_start_ms=100, reply_to_message_id=999,
+        payload_text="exit", now_ms=40)
+    worker = AggregateOutboxWorker(store, pub, details=_Details())
+    _drain(store, worker, 50)
+    assert any(text == "exit" and rep == 0 for text, rep in pub.sent)
+
+    # Stale PREPARING row recovers after 120s.
+    _, stale_oid = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id="t3", asset="SOL", market="PERP",
+        direction="LONG", window_start_ms=100, payload_text="stale",
+        initial_status="PREPARING", now_ms=1_000)
+    assert store.claim_next_aggregate_outbox(now_ms=50_000) is None
+    recovered = store.claim_next_aggregate_outbox(now_ms=130_000)
+    assert recovered is not None and recovered["outbox_id"] == stale_oid
+
+    # prune() cleans old delivered aggregate outbox rows and old chart budgets.
+    store.reserve_chart_slot("BTC", 0)
+    pruned = store.prune(event_days=30, fill_days=7,
+                         now_ms=10_000_000_000_000)
+    assert pruned["aggregate_outbox"] >= 1
+    assert pruned["chart_budgets"] >= 1
+
+    # Runtime double-guard refuses aggregate publishing when telegram_enabled=False.
+    rt = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=True, telegram_enabled=False,
+                         publication_paused=False), store=store)
+    rt._publication_ready.set()
+    assert rt._can_publish_aggregate() is False
+
+
+def test_two_hour_symbol_continuation_reply_sent_only_on_new_entries(tmp_path):
+    store = SqlRadarStore(tmp_path / "cont.sqlite", use_postgres=False)
+    positions = _seed_store(store)
+    cohort = open_cohorts(positions)[0]
+    win0 = 200 * ACTIVITY_WINDOW_MS
+    rec = _record(cohort, _bundle(), created_at_ms=win0 + 1_000, root_msg_id=888)
+    assert store.create_aggregate_trade(rec)
+    _, entry_oid = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id=rec["trade_id"], asset="BTC", market="PERP",
+        direction="LONG", window_start_ms=rec["created_at_ms"],
+        payload_text="root", now_ms=rec["created_at_ms"])
+    store.claim_next_aggregate_outbox(now_ms=rec["created_at_ms"] + 1)
+    store.mark_aggregate_text_sent(entry_oid, 888)
+    store.finish_aggregate_outbox(entry_oid, delivered_at_ms=rec["created_at_ms"] + 2)
+
+    add_ev = PositionEvent(
+        event_id="add-1", event_type=EventType.INCREASE, base_event_type=EventType.INCREASE,
+        origin=EventOrigin.LIVE, wallet=positions[0].wallet, asset="BTC", market="PERP",
+        direction="LONG", style=TradeStyle.SWING,
+        event_time_ms=win0 + 50_000, source_fill_id="f-add-1",
+        position_id=positions[0].position_id, previous_position_id=positions[0].position_id,
+        parent_event_id="", previous_size=Decimal("1"), new_size=Decimal("3"),
+        entry_price=Decimal("100"), event_price=Decimal("102"),
+        notional_usd=Decimal("5000"), leverage=Decimal("2"),
+        closed_pnl=Decimal("0"), fee=Decimal("0"), recovered=False)
+    store.events_for_asset_since = lambda *a, **k: [add_ev]
+
+    coordinator = AggregateCoordinator(
+        store, bundle_loader=lambda _a: _bundle(), details_enabled=False)
+    coordinator._publish_symbol_continuations(
+        [rec], qualified_wallets={p.wallet.lower() for p in positions},
+        now_ms=win0 + ACTIVITY_WINDOW_MS + 10_000)
+    pub = _Pub()
+    worker = AggregateOutboxWorker(store, pub)
+    _drain(store, worker, win0 + ACTIVITY_WINDOW_MS + 11_000)
+    assert len(pub.sent) == 1
+    assert pub.sent[0][1] == 888
+    assert "$5,000" in pub.sent[0][0] and "102" in pub.sent[0][0]
+

@@ -7,6 +7,7 @@ position have committed in one transaction.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -33,6 +34,9 @@ _RADAR_TABLES = (
     "smart_money_discovery_runs",
     "smart_money_discovery_candidates",
     "smart_money_leases",
+    "smart_money_aggregate_trades",
+    "smart_money_aggregate_outbox",
+    "smart_money_chart_budgets",
 )
 _POSTGRES_SERVER_POLICY = "smart_money_viva_app_server"
 _POSTGRES_REQUIRED_COLUMNS = {
@@ -49,6 +53,18 @@ _POSTGRES_REQUIRED_COLUMNS = {
         "run_id", "wallet", "analytics_state_json", "selection_tier",
         "selection_reason"},
     "smart_money_leases": {"lease_name", "owner_id", "expires_at_ms"},
+    "smart_money_aggregate_trades": {
+        "trade_id", "asset", "market", "direction", "status",
+        "cohort_signature", "tier_counts_json", "total_notional_usd",
+        "average_entry", "planned_entry", "first_entry_anchor",
+        "candidate_json", "ladder_json", "last_candle_ms",
+        "last_event_check_ms", "root_text_message_id"},
+    "smart_money_aggregate_outbox": {
+        "outbox_id", "kind", "destination", "window_start_ms",
+        "reply_to_message_id", "payload_text",
+        "chart_bytes", "text_sent", "chart_sent", "delivery_status"},
+    "smart_money_chart_budgets": {
+        "asset", "window_start_ms", "chart_count"},
 }
 
 
@@ -321,6 +337,86 @@ class SqlRadarStore:
                         owner_id TEXT NOT NULL,
                         expires_at_ms BIGINT NOT NULL,
                         updated_at_ms BIGINT NOT NULL
+                    )""",
+                    """CREATE TABLE IF NOT EXISTS smart_money_aggregate_trades (
+                        trade_id TEXT PRIMARY KEY,
+                        asset TEXT NOT NULL,
+                        market TEXT NOT NULL,
+                        direction TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        cohort_signature TEXT NOT NULL,
+                        wallets_json TEXT NOT NULL,
+                        position_ids_json TEXT NOT NULL,
+                        entries_json TEXT NOT NULL,
+                        tier_counts_json TEXT NOT NULL DEFAULT '{}',
+                        total_notional_usd TEXT NOT NULL DEFAULT '0',
+                        average_entry TEXT NOT NULL DEFAULT '0',
+                        entry_low TEXT NOT NULL,
+                        entry_high TEXT NOT NULL,
+                        planned_entry TEXT NOT NULL,
+                        first_entry_anchor TEXT NOT NULL,
+                        first_entry_ms BIGINT NOT NULL,
+                        trigger_timeframe TEXT NOT NULL,
+                        pattern_name TEXT NOT NULL,
+                        stop_price TEXT NOT NULL,
+                        targets_json TEXT NOT NULL,
+                        candidate_json TEXT NOT NULL,
+                        ladder_json TEXT NOT NULL,
+                        last_candle_ms BIGINT NOT NULL DEFAULT 0,
+                        last_event_check_ms BIGINT NOT NULL DEFAULT 0,
+                        root_text_message_id BIGINT NOT NULL DEFAULT 0,
+                        exit_reason TEXT NOT NULL DEFAULT '',
+                        exit_price TEXT NOT NULL DEFAULT '',
+                        exit_time_ms BIGINT NOT NULL DEFAULT 0,
+                        created_at_ms BIGINT NOT NULL,
+                        updated_at_ms BIGINT NOT NULL
+                    )""",
+                    """CREATE INDEX IF NOT EXISTS smart_money_aggregate_trades_state_idx
+                       ON smart_money_aggregate_trades (asset, market, direction, status)""",
+                    """CREATE UNIQUE INDEX IF NOT EXISTS smart_money_aggregate_active_idx
+                       ON smart_money_aggregate_trades (asset, market, direction)
+                       WHERE status IN ('OPEN','EXITED_WAITING_COHORT_FLAT')""",
+                    """CREATE TABLE IF NOT EXISTS smart_money_aggregate_outbox (
+                        outbox_id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        destination TEXT NOT NULL DEFAULT 'PRIMARY',
+                        trade_id TEXT NOT NULL DEFAULT '',
+                        asset TEXT NOT NULL DEFAULT '',
+                        market TEXT NOT NULL DEFAULT '',
+                        direction TEXT NOT NULL DEFAULT '',
+                        window_start_ms BIGINT NOT NULL,
+                        reply_to_message_id BIGINT NOT NULL DEFAULT 0,
+                        payload_text TEXT NOT NULL,
+                        payload_json TEXT NOT NULL DEFAULT '{}',
+                        chart_bytes BLOB,
+                        chart_required INTEGER NOT NULL DEFAULT 0,
+                        chart_generated INTEGER NOT NULL DEFAULT 0,
+                        text_sent INTEGER NOT NULL DEFAULT 0,
+                        text_message_id BIGINT NOT NULL DEFAULT 0,
+                        chart_sent INTEGER NOT NULL DEFAULT 1,
+                        chart_message_id BIGINT NOT NULL DEFAULT 0,
+                        delivery_status TEXT NOT NULL DEFAULT 'PENDING',
+                        delivery_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_attempt_ms BIGINT NOT NULL DEFAULT 0,
+                        delivery_claimed_at_ms BIGINT NOT NULL DEFAULT 0,
+                        delivery_error TEXT NOT NULL DEFAULT '',
+                        created_at_ms BIGINT NOT NULL,
+                        delivered_at_ms BIGINT NOT NULL DEFAULT 0,
+                        UNIQUE(kind, asset, market, direction, window_start_ms)
+                    )""",
+                    """CREATE INDEX IF NOT EXISTS smart_money_aggregate_outbox_delivery_idx
+                       ON smart_money_aggregate_outbox
+                       (delivery_status, next_attempt_ms, window_start_ms)""",
+                    """CREATE INDEX IF NOT EXISTS smart_money_aggregate_outbox_trade_idx
+                       ON smart_money_aggregate_outbox (trade_id, kind)""",
+                    """CREATE INDEX IF NOT EXISTS smart_money_aggregate_outbox_retention_idx
+                       ON smart_money_aggregate_outbox (delivery_status, created_at_ms)""",
+                    """CREATE TABLE IF NOT EXISTS smart_money_chart_budgets (
+                        asset TEXT NOT NULL,
+                        window_start_ms BIGINT NOT NULL,
+                        chart_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at_ms BIGINT NOT NULL,
+                        PRIMARY KEY (asset, window_start_ms)
                     )""",
                 ]
                 for statement in statements:
@@ -855,6 +951,387 @@ class SqlRadarStore:
                  int(last_activity_ms), now),
             )
 
+    def list_wallet_summaries(self, *, selected_only: bool = True
+                              ) -> list[dict[str, Any]]:
+        """Lightweight wallet query omitting large ``analytics_state_json`` blobs."""
+        self.init_schema()
+        sql = (
+            "SELECT wallet, selected, live_enabled, rank_value, "
+            "selection_tier, baseline_complete, last_fill_time_ms, metrics_json "
+            "FROM smart_money_wallets"
+        )
+        if selected_only:
+            sql += " WHERE selected=1"
+        sql += " ORDER BY CASE WHEN rank_value>0 THEN 0 ELSE 1 END, rank_value, wallet"
+        with self._connection() as db:
+            rows = db.execute(sql).fetchall()
+        output: list[dict[str, Any]] = []
+        for raw in rows:
+            row = _row_dict(raw)
+            row["metrics"] = _loads(row.get("metrics_json"), {})
+            output.append(row)
+        return output
+
+    def create_aggregate_trade(self, trade: Mapping[str, Any]) -> bool:
+        """Insert one immutable cohort snapshot; active side is unique per market."""
+        self.init_schema()
+        row = dict(trade or {})
+        now = int(row.get("created_at_ms") or _now_ms())
+        def pack(key, default):
+            value = row.get(key, default)
+            if isinstance(value, str):
+                return value
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        values = (
+            str(row.get("trade_id") or ""), str(row.get("asset") or ""),
+            str(row.get("market") or "PERP").upper(),
+            str(row.get("direction") or "").upper(),
+            str(row.get("status") or "OPEN").upper(),
+            str(row.get("cohort_signature") or ""),
+            pack("wallets_json", row.get("wallets") or []),
+            pack("position_ids_json", row.get("position_ids") or []),
+            pack("entries_json", row.get("entries") or []),
+            pack("tier_counts_json", row.get("tier_counts") or {}),
+            str(row.get("total_notional_usd") or "0"),
+            str(row.get("average_entry") or row.get("planned_entry") or "0"),
+            str(row.get("entry_low") or "0"), str(row.get("entry_high") or "0"),
+            str(row.get("planned_entry") or "0"),
+            str(row.get("first_entry_anchor") or "0"),
+            int(row.get("first_entry_ms") or 0),
+            str(row.get("trigger_timeframe") or ""),
+            str(row.get("pattern_name") or "ALBROX"),
+            str(row.get("stop_price") or "0"),
+            pack("targets_json", row.get("targets") or []),
+            pack("candidate_json", row.get("candidate") or {}),
+            pack("ladder_json", row.get("ladder") or {}),
+            int(row.get("last_candle_ms") or 0),
+            int(row.get("last_event_check_ms") or 0),
+            int(row.get("root_text_message_id") or 0),
+            str(row.get("exit_reason") or ""), str(row.get("exit_price") or ""),
+            int(row.get("exit_time_ms") or 0), now,
+            int(row.get("updated_at_ms") or now),
+        )
+        with self._connection() as db:
+            cursor = db.execute(
+                """INSERT INTO smart_money_aggregate_trades (
+                    trade_id,asset,market,direction,status,cohort_signature,
+                    wallets_json,position_ids_json,entries_json,tier_counts_json,
+                    total_notional_usd,average_entry,entry_low,entry_high,
+                    planned_entry,first_entry_anchor,first_entry_ms,trigger_timeframe,
+                    pattern_name,stop_price,targets_json,candidate_json,ladder_json,
+                    last_candle_ms,last_event_check_ms,root_text_message_id,
+                    exit_reason,exit_price,exit_time_ms,created_at_ms,updated_at_ms
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT DO NOTHING""", values)
+            return _rowcount(cursor) > 0
+
+    def get_aggregate_trade(self, trade_id: str) -> dict[str, Any] | None:
+        self.init_schema()
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT * FROM smart_money_aggregate_trades WHERE trade_id=?",
+                (str(trade_id),)).fetchone()
+        return _aggregate_trade_dict(_row_dict(row)) if row is not None else None
+
+    def list_aggregate_trades(self, *, statuses: Iterable[str] = (
+            "OPEN", "EXITED_WAITING_COHORT_FLAT"), asset: str = "",
+            market: str = "") -> list[dict[str, Any]]:
+        self.init_schema()
+        allowed = [str(value).upper() for value in statuses]
+        if not allowed:
+            return []
+        clauses = ["status IN (" + ",".join("?" for _ in allowed) + ")"]
+        params: list[Any] = list(allowed)
+        if asset:
+            clauses.append("asset=?")
+            params.append(str(asset))
+        if market:
+            clauses.append("market=?")
+            params.append(str(market).upper())
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT * FROM smart_money_aggregate_trades WHERE "
+                + " AND ".join(clauses) + " ORDER BY created_at_ms,trade_id",
+                tuple(params)).fetchall()
+        return [_aggregate_trade_dict(_row_dict(row)) for row in rows]
+
+    def update_aggregate_trade(self, trade_id: str, **changes) -> bool:
+        """Persist one lifecycle transition using an explicit field allowlist."""
+        self.init_schema()
+        mapping = {
+            "status": "status", "ladder": "ladder_json",
+            "last_candle_ms": "last_candle_ms",
+            "last_event_check_ms": "last_event_check_ms",
+            "root_text_message_id": "root_text_message_id",
+            "exit_reason": "exit_reason",
+            "exit_price": "exit_price", "exit_time_ms": "exit_time_ms",
+        }
+        values = []
+        assignments = []
+        for key, value in changes.items():
+            column = mapping.get(key)
+            if not column:
+                raise ValueError(f"unsupported aggregate-trade field: {key}")
+            if key == "ladder":
+                value = json.dumps(value or {}, ensure_ascii=False,
+                                   sort_keys=True, default=str)
+            elif key in {"status", "exit_reason"}:
+                value = str(value or "").upper() if key == "status" else str(value or "")
+            elif key == "exit_price":
+                value = "" if value is None else str(value)
+            else:
+                value = int(value or 0)
+            assignments.append(f"{column}=?")
+            values.append(value)
+        if not assignments:
+            return False
+        assignments.append("updated_at_ms=?")
+        values.extend((_now_ms(), str(trade_id)))
+        with self._connection() as db:
+            cursor = db.execute(
+                "UPDATE smart_money_aggregate_trades SET " + ",".join(assignments)
+                + " WHERE trade_id=?", tuple(values))
+            return _rowcount(cursor) > 0
+
+    def create_aggregate_outbox(self, *, kind: str, trade_id: str = "",
+                                asset: str = "", market: str = "",
+                                direction: str = "", window_start_ms: int,
+                                payload_text: str, payload: Mapping[str, Any] | None = None,
+                                destination: str = "PRIMARY",
+                                reply_to_message_id: int = 0,
+                                initial_status: str = "PENDING",
+                                now_ms: int | None = None) -> tuple[bool, str]:
+        """Idempotently reserve a single aggregate/activity message per key."""
+        self.init_schema()
+        k = str(kind or "AGGREGATE").upper()
+        dest = str(destination or "PRIMARY").upper()
+        status = str(initial_status or "PENDING").upper()
+        if status not in {"PENDING", "PREPARING"}:
+            status = "PENDING"
+        a = str(asset or "").strip()
+        m = str(market or "").upper()
+        d = str(direction or "").upper()
+        window = int(window_start_ms)
+        identity = "|".join((k, a, m, d, str(window)))
+        outbox_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        now = int(now_ms or _now_ms())
+        payload_text = str(payload_text or "")[:4096]
+        payload_json = json.dumps(dict(payload or {}), ensure_ascii=False,
+                                  sort_keys=True, default=str)
+        with self._connection() as db:
+            cursor = db.execute(
+                """INSERT INTO smart_money_aggregate_outbox
+                   (outbox_id,kind,destination,trade_id,asset,market,direction,
+                    window_start_ms,reply_to_message_id,payload_text,payload_json,
+                    delivery_status,created_at_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                (outbox_id, k, dest, str(trade_id or ""), a, m, d, window,
+                 int(reply_to_message_id or 0), payload_text, payload_json,
+                 status, now))
+            return _rowcount(cursor) > 0, outbox_id
+
+    def has_aggregate_outbox(self, *, kind: str, asset: str = "",
+                             market: str = "", direction: str = "",
+                             window_start_ms: int) -> bool:
+        """Fast existence check avoiding unnecessary event-table scans."""
+        self.init_schema()
+        identity = "|".join((
+            str(kind or "AGGREGATE").upper(),
+            str(asset or "").strip(),
+            str(market or "").upper(),
+            str(direction or "").upper(),
+            str(int(window_start_ms)),
+        ))
+        outbox_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT 1 AS ok FROM smart_money_aggregate_outbox WHERE outbox_id=?",
+                (outbox_id,)).fetchone()
+        return row is not None
+
+    def release_aggregate_outbox(self, outbox_id: str) -> bool:
+        """Move a row from ``PREPARING`` to ``PENDING`` once chart prep finishes."""
+        self.init_schema()
+        with self._connection() as db:
+            cursor = db.execute(
+                """UPDATE smart_money_aggregate_outbox
+                   SET delivery_status='PENDING'
+                   WHERE outbox_id=? AND delivery_status='PREPARING'""",
+                (str(outbox_id),))
+            return _rowcount(cursor) > 0
+
+    def reserve_chart_slot(self, asset: str, window_start_ms: int,
+                           *, maximum: int = 2) -> bool:
+        """Atomic persistent per-symbol/per-two-hour chart creation budget."""
+        self.init_schema()
+        now = _now_ms()
+        with self._connection() as db:
+            cursor = db.execute(
+                """INSERT INTO smart_money_chart_budgets
+                   (asset,window_start_ms,chart_count,updated_at_ms)
+                   VALUES (?,?,1,?)
+                   ON CONFLICT(asset,window_start_ms) DO UPDATE SET
+                     chart_count=smart_money_chart_budgets.chart_count+1,
+                     updated_at_ms=excluded.updated_at_ms
+                   WHERE smart_money_chart_budgets.chart_count < ?""",
+                (str(asset), int(window_start_ms), now, max(0, int(maximum))))
+            return _rowcount(cursor) > 0
+
+    def prepare_aggregate_chart(self, outbox_id: str) -> bool:
+        """Claim the one allowed render attempt before touching VIVA renderer."""
+        self.init_schema()
+        with self._connection() as db:
+            cursor = db.execute(
+                """UPDATE smart_money_aggregate_outbox
+                   SET chart_required=1,chart_generated=1,chart_sent=0,chart_bytes=NULL
+                   WHERE outbox_id=? AND chart_generated=0
+                     AND delivery_status IN ('PREPARING','PENDING','RETRY')""",
+                (str(outbox_id),))
+            return _rowcount(cursor) > 0
+
+    def save_aggregate_chart(self, outbox_id: str, chart_bytes: bytes) -> bool:
+        self.init_schema()
+        data = bytes(chart_bytes or b"")
+        if not data:
+            return False
+        with self._connection() as db:
+            cursor = db.execute(
+                """UPDATE smart_money_aggregate_outbox SET chart_bytes=?
+                   WHERE outbox_id=? AND chart_required=1 AND chart_generated=1
+                     AND chart_sent=0""", (data, str(outbox_id)))
+            return _rowcount(cursor) > 0
+
+    def disable_aggregate_chart(self, outbox_id: str, *, error: str = "") -> None:
+        self.init_schema()
+        with self._connection() as db:
+            db.execute(
+                """UPDATE smart_money_aggregate_outbox
+                   SET chart_required=0,chart_sent=1,chart_bytes=NULL,
+                       delivery_error=? WHERE outbox_id=?""",
+                (str(error or "")[:300], str(outbox_id)))
+
+    def get_aggregate_outbox(self, outbox_id: str) -> dict[str, Any] | None:
+        self.init_schema()
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT * FROM smart_money_aggregate_outbox WHERE outbox_id=?",
+                (str(outbox_id),)).fetchone()
+        return _aggregate_outbox_dict(_row_dict(row)) if row is not None else None
+
+    def claim_next_aggregate_outbox(self, *, now_ms: int | None = None
+                                    ) -> dict[str, Any] | None:
+        self.init_schema()
+        now = int(now_ms or _now_ms())
+        with self._connection() as db:
+            db.execute(
+                """UPDATE smart_money_aggregate_outbox
+                   SET delivery_status='PENDING',chart_required=0,chart_sent=1,
+                       chart_bytes=NULL,delivery_error='STALE_CHART_PREP'
+                   WHERE delivery_status='PREPARING' AND created_at_ms < ?""",
+                (now - 120_000,))
+            db.execute(
+                """UPDATE smart_money_aggregate_outbox
+                   SET delivery_status='RETRY',next_attempt_ms=?,
+                       delivery_error='STALE_DELIVERY_CLAIM',delivery_claimed_at_ms=0
+                   WHERE delivery_status='SENDING' AND delivery_claimed_at_ms < ?""",
+                (now, now - 120_000))
+            row = db.execute(
+                """SELECT o.* FROM smart_money_aggregate_outbox o
+                   WHERE o.delivery_status IN ('PENDING','RETRY')
+                     AND o.next_attempt_ms<=?
+                     AND NOT (
+                         o.kind IN ('SYMBOL_ACTIVITY','AGGREGATE_TP1','AGGREGATE_TP2','AGGREGATE_EXIT')
+                         AND o.trade_id <> ''
+                         AND EXISTS (
+                             SELECT 1 FROM smart_money_aggregate_outbox r
+                             WHERE r.trade_id=o.trade_id AND r.kind='AGGREGATE'
+                               AND r.delivery_status IN ('PREPARING','PENDING','RETRY','SENDING')
+                         )
+                     )
+                   ORDER BY CASE WHEN o.kind='AGGREGATE' THEN 0 ELSE 1 END,
+                            o.created_at_ms, o.window_start_ms
+                   LIMIT 1""",
+                (now,)).fetchone()
+            if row is None:
+                return None
+            item = _row_dict(row)
+            cursor = db.execute(
+                """UPDATE smart_money_aggregate_outbox SET
+                       delivery_status='SENDING',delivery_attempts=delivery_attempts+1,
+                       delivery_claimed_at_ms=?
+                   WHERE outbox_id=? AND delivery_status IN ('PENDING','RETRY')""",
+                (now, item.get("outbox_id")))
+            if _rowcount(cursor) <= 0:
+                return None
+            item["delivery_attempts"] = int(item.get("delivery_attempts") or 0) + 1
+            item["delivery_status"] = "SENDING"
+        return _aggregate_outbox_dict(item)
+
+    def mark_aggregate_text_sent(self, outbox_id: str, message_id: int) -> None:
+        self.init_schema()
+        msg_id = int(message_id)
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT kind, trade_id FROM smart_money_aggregate_outbox WHERE outbox_id=?",
+                (str(outbox_id),)).fetchone()
+            db.execute(
+                """UPDATE smart_money_aggregate_outbox SET text_sent=1,
+                       text_message_id=?,delivery_error='',delivery_claimed_at_ms=?
+                   WHERE outbox_id=? AND delivery_status='SENDING'""",
+                (msg_id, _now_ms(), str(outbox_id)))
+            info = _row_dict(row) if row is not None else {}
+            if (msg_id > 0 and str(info.get("kind") or "").upper() == "AGGREGATE"
+                    and str(info.get("trade_id") or "")):
+                db.execute(
+                    """UPDATE smart_money_aggregate_trades
+                       SET root_text_message_id=?
+                       WHERE trade_id=? AND root_text_message_id=0""",
+                    (msg_id, str(info["trade_id"])))
+
+    def mark_aggregate_chart_sent(self, outbox_id: str, message_id: int = 0) -> None:
+        self.init_schema()
+        with self._connection() as db:
+            db.execute(
+                """UPDATE smart_money_aggregate_outbox SET chart_sent=1,
+                       chart_message_id=?,delivery_error='',delivery_claimed_at_ms=?
+                   WHERE outbox_id=? AND delivery_status='SENDING'""",
+                (int(message_id), _now_ms(), str(outbox_id)))
+
+    def finish_aggregate_outbox(self, outbox_id: str, *, delivered_at_ms: int | None = None) -> bool:
+        self.init_schema()
+        now = int(delivered_at_ms or _now_ms())
+        with self._connection() as db:
+            cursor = db.execute(
+                """UPDATE smart_money_aggregate_outbox SET delivery_status='DELIVERED',
+                       delivered_at_ms=?,delivery_claimed_at_ms=0,delivery_error='',
+                       chart_bytes=NULL
+                   WHERE outbox_id=? AND delivery_status='SENDING' AND text_sent=1
+                     AND (chart_required=0 OR chart_sent=1)""",
+                (now, str(outbox_id)))
+            return _rowcount(cursor) > 0
+
+    def mark_aggregate_outbox_retry(self, outbox_id: str, *, error: str,
+                                    next_attempt_ms: int, terminal: bool = False) -> None:
+        self.init_schema()
+        with self._connection() as db:
+            db.execute(
+                """UPDATE smart_money_aggregate_outbox SET delivery_status=?,
+                       delivery_error=?,next_attempt_ms=?,delivery_claimed_at_ms=0
+                   WHERE outbox_id=? AND delivery_status='SENDING'""",
+                ("FAILED" if terminal else "RETRY", str(error)[:300],
+                 int(next_attempt_ms), str(outbox_id)))
+
+    def mark_aggregate_only_event(self, event_id: str, *, detail: str = "") -> None:
+        """Complete a wallet-position event without a per-wallet main-channel post."""
+        self.init_schema()
+        with self._connection() as db:
+            db.execute(
+                """UPDATE smart_money_events SET delivery_status='SKIPPED_AGGREGATE_ONLY',
+                       delivery_error=?,telegram_message_id=0,delivered_at_ms=?,
+                       delivery_claimed_at_ms=0,next_attempt_ms=0
+                   WHERE event_id=? AND delivery_status='SENDING'""",
+                (str(detail or "")[:300], _now_ms(), str(event_id)))
+
     def get_position(self, wallet: str, asset: str) -> PositionState | None:
         self.init_schema()
         with self._connection() as db:
@@ -1075,7 +1552,8 @@ class SqlRadarStore:
                      AND (e.parent_event_id='' OR p.event_id IS NULL
                        OR p.delivery_status IN (
                          'DELIVERED','FAILED','SKIPPED_RECOVERED',
-                         'SKIPPED_TELEGRAM_DISABLED','SKIPPED_PUBLICATION_GATE'))
+                         'SKIPPED_TELEGRAM_DISABLED','SKIPPED_PUBLICATION_GATE',
+                         'SKIPPED_AGGREGATE_ONLY'))
                    ORDER BY e.event_time_ms, e.created_at_ms LIMIT 1""",
                 (now,)).fetchone()
             if row is None:
@@ -1194,7 +1672,15 @@ class SqlRadarStore:
                        delivery_error='PUBLICATION_GATE_DISARMED',
                        next_attempt_ms=0
                    WHERE delivery_status IN ('PENDING','RETRY','SENDING')""")
-        return max(0, _rowcount(events)) + max(0, _rowcount(reports))
+            aggregate = db.execute(
+                """UPDATE smart_money_aggregate_outbox
+                   SET delivery_status='SKIPPED_PUBLICATION_GATE',
+                       delivery_error='PUBLICATION_GATE_DISARMED',
+                       next_attempt_ms=0,delivery_claimed_at_ms=0,
+                       chart_bytes=NULL
+                   WHERE delivery_status IN ('PREPARING','PENDING','RETRY','SENDING')""")
+        return (max(0, _rowcount(events)) + max(0, _rowcount(reports))
+                + max(0, _rowcount(aggregate)))
 
     def pending_delivery_count(self) -> int:
         self.init_schema()
@@ -1204,6 +1690,39 @@ class SqlRadarStore:
                    WHERE delivery_status IN ('PENDING','RETRY','SENDING')"""
             ).fetchone()
         return int(_row_dict(row).get("n") or 0)
+
+    def events_for_asset_since(self, asset: str, *, since_ms: int,
+                               end_ms: int | None = None, limit: int = 5000
+                               ) -> list[PositionEvent]:
+        """Indexed aggregate-lifecycle replay for one symbol and time range."""
+        self.init_schema()
+        clauses = ["asset=?", "event_time_ms>=?"]
+        params: list[Any] = [str(asset), int(since_ms)]
+        if end_ms is not None:
+            clauses.append("event_time_ms<=?")
+            params.append(int(end_ms))
+        params.append(max(1, min(int(limit), 20_000)))
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT payload_json FROM smart_money_events WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY event_time_ms,created_at_ms LIMIT ?", tuple(params)
+            ).fetchall()
+        return [PositionEvent.from_record(
+            _loads(_row_dict(row).get("payload_json"), {})) for row in rows]
+
+    def events_between(self, *, start_ms: int, end_ms: int,
+                       limit: int = 5000) -> list[PositionEvent]:
+        self.init_schema()
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT payload_json FROM smart_money_events
+                   WHERE event_time_ms>=? AND event_time_ms<?
+                   ORDER BY event_time_ms,created_at_ms LIMIT ?""",
+                (int(start_ms), int(end_ms), max(1, min(int(limit), 20_000))),
+            ).fetchall()
+        return [PositionEvent.from_record(
+            _loads(_row_dict(row).get("payload_json"), {})) for row in rows]
 
     def recent_events(self, *, since_ms: int, limit: int = 200) -> list[PositionEvent]:
         self.init_schema()
@@ -1327,6 +1846,7 @@ class SqlRadarStore:
         now = int(now_ms or _now_ms())
         event_cutoff = now - max(30, int(event_days)) * 86_400_000
         fill_cutoff = now - max(7, int(fill_days)) * 86_400_000
+        budget_cutoff = now - 7 * 86_400_000
         with self._connection() as db:
             fills = db.execute(
                 "DELETE FROM smart_money_fills WHERE processed_at_ms < ?",
@@ -1335,10 +1855,27 @@ class SqlRadarStore:
                 """DELETE FROM smart_money_events WHERE created_at_ms < ?
                    AND delivery_status IN (
                      'DELIVERED','FAILED','SKIPPED_TELEGRAM_DISABLED',
-                     'SKIPPED_RECOVERED','SKIPPED_PUBLICATION_GATE')""",
+                     'SKIPPED_RECOVERED','SKIPPED_PUBLICATION_GATE',
+                     'SKIPPED_AGGREGATE_ONLY')""",
                 (event_cutoff,))
+            outbox = db.execute(
+                """DELETE FROM smart_money_aggregate_outbox WHERE created_at_ms < ?
+                   AND delivery_status IN (
+                     'DELIVERED','FAILED','SKIPPED_TELEGRAM_DISABLED',
+                     'SKIPPED_PUBLICATION_GATE')""",
+                (event_cutoff,))
+            trades = db.execute(
+                """DELETE FROM smart_money_aggregate_trades WHERE updated_at_ms < ?
+                   AND status='CLOSED'""",
+                (event_cutoff,))
+            budgets = db.execute(
+                "DELETE FROM smart_money_chart_budgets WHERE updated_at_ms < ?",
+                (budget_cutoff,))
         return {"fills": max(0, _rowcount(fills)),
-                "events": max(0, _rowcount(events))}
+                "events": max(0, _rowcount(events)),
+                "aggregate_outbox": max(0, _rowcount(outbox)),
+                "aggregate_trades": max(0, _rowcount(trades)),
+                "chart_budgets": max(0, _rowcount(budgets))}
 
 
 class _PgSession:
@@ -1362,6 +1899,52 @@ class _SqliteSession:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()):
         return self.connection.execute(sql, tuple(params))
+
+
+def _aggregate_trade_dict(row: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(row or {})
+    if not data:
+        return {}
+    for raw_key, key, default in (
+            ("wallets_json", "wallets", []),
+            ("position_ids_json", "position_ids", []),
+            ("entries_json", "entries", []),
+            ("tier_counts_json", "tier_counts", {}),
+            ("targets_json", "targets", []),
+            ("candidate_json", "candidate", {}),
+            ("ladder_json", "ladder", {})):
+        data[key] = _loads(data.get(raw_key), default)
+    for key in ("first_entry_ms", "last_candle_ms", "last_event_check_ms",
+                "root_text_message_id", "exit_time_ms",
+                "created_at_ms", "updated_at_ms"):
+        data[key] = int(data.get(key) or 0)
+    data["wallets"] = list(data.get("wallets") or ())
+    data["position_ids"] = list(data.get("position_ids") or ())
+    data["entries"] = list(data.get("entries") or ())
+    data["tier_counts"] = dict(data.get("tier_counts") or {})
+    data["targets"] = list(data.get("targets") or ())
+    data["candidate"] = dict(data.get("candidate") or {})
+    data["ladder"] = dict(data.get("ladder") or {})
+    return data
+
+
+def _aggregate_outbox_dict(row: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(row or {})
+    if not data:
+        return {}
+    data["payload"] = _loads(data.get("payload_json"), {})
+    raw_chart = data.get("chart_bytes")
+    try:
+        data["chart_bytes"] = bytes(raw_chart) if raw_chart is not None else b""
+    except Exception:
+        data["chart_bytes"] = b""
+    data["destination"] = str(data.get("destination") or "PRIMARY").upper()
+    for key in ("chart_required", "chart_generated", "text_sent", "text_message_id",
+                "chart_sent", "chart_message_id", "reply_to_message_id",
+                "delivery_attempts", "next_attempt_ms", "delivery_claimed_at_ms",
+                "created_at_ms", "delivered_at_ms"):
+        data[key] = int(data.get(key) or 0)
+    return data
 
 
 def _row_dict(row) -> dict[str, Any]:
