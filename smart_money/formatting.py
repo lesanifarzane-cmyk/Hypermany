@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from smart_money.tiers import TIER_LABEL_FA, wallet_tier, win_rate_pct_text
 from smart_money.models import (
     EventType, MarketKind, PositionEvent, PositionState, WalletMetrics,
 )
@@ -96,7 +97,13 @@ def format_event(event: PositionEvent, position: PositionState,
                     else event.base_event_type)
     event_label = _EVENT_FA[display_type]
     icon = _EVENT_ICON[display_type]
-    horizon, confidence, horizon_basis = estimate_horizon(position.market, metrics)
+    horizon, _unused_confidence, horizon_basis = estimate_horizon(position.market, metrics)
+    level = TIER_LABEL_FA.get(wallet_tier(metrics) or "", "بدون سطح")
+    if wallet_tier(metrics):
+        level = f"{wallet_tier(metrics)} · {level}"
+    win_text = win_rate_pct_text(metrics)
+    asset_label = (f"[SPOT] {event.asset}"
+                   if str(position.market).upper() == "SPOT" else event.asset)
     wallet_short = f"{event.wallet[:6]}…{event.wallet[-4:]}"
     before = event.before_size
     after = event.after_size
@@ -106,7 +113,7 @@ def format_event(event: PositionEvent, position: PositionState,
         "مشاهده‌شده در پایش دوره‌ای API رسمی"
         if event.origin.value == "POLL" else
         "رویداد زندهٔ عمومی")
-    rank = f"رتبهٔ رادار {wallet_rank}" if wallet_rank > 0 else "رتبه هنوز کم‌اطمینان"
+    rank = f"رتبهٔ رادار {wallet_rank}" if wallet_rank > 0 else "رتبه نامشخص"
     tier = ({
         "A_ALT_CORE": "Tier A • هستهٔ آلت‌کوینی سخت‌گیرانه",
         "B_PROVEN_CRYPTO": "Tier B • معامله‌گر کریپتوی اثبات‌شده",
@@ -119,10 +126,11 @@ def format_event(event: PositionEvent, position: PositionState,
         RADAR_SEP,
         title,
         "",
-        f"🏦 نماد <b>{_e(event.asset)}</b> • {_e(position.market)} • {_direction(after)}",
+        f"🏦 نماد <b>{_e(asset_label)}</b> • {_e(position.market)} • {_direction(after)}",
         f"👤 کیف پول <code>{_e(wallet_short)}</code> • {_e(rank)}",
         f"🧩 لایهٔ انتخاب <b>{_e(tier)}</b>",
-        f"🏷 افق تخمینی <b>{_e(horizon)}</b> • اطمینان {_e(confidence)}",
+        f"🏅 سطح <b>{_e(level)}</b> • وین ریت {_e(win_text)}",
+        f"🏷 افق تخمینی <b>{_e(horizon)}</b>",
         "",
         VIVA_SEP,
         f"📌 <b>{_e(event_label)}</b>",
@@ -197,7 +205,7 @@ def format_daily_report(*, day: str, rankings: list[WalletMetrics],
             f"• Tier A: <b>{int(lifecycle.get('tier_a', 0))}</b>",
             f"• Tier B: <b>{int(lifecycle.get('tier_b', 0))}</b>",
             f"• زنده: <b>{int(lifecycle.get('live', 0))}</b>",
-            f"• کم‌اطمینان: <b>{int(lifecycle.get('low_confidence', 0))}</b>",
+            f"• داده ناقص: <b>{int(lifecycle.get('low_confidence', 0))}</b>",
         ])
     freshness = (_time(freshness_ms) if freshness_ms else "دادهٔ تازهٔ معتبر موجود نیست")
     lines.extend([

@@ -99,3 +99,48 @@ def format_gold_report_fa(rows: list[dict], *, window_label: str) -> str:
 
 def spot_label(symbol: str, *, is_spot: bool) -> str:
     return f"[SPOT] {symbol}" if is_spot else symbol
+
+
+def _metric(metrics, key, default=0.0):
+    if metrics is None:
+        return default
+    if isinstance(metrics, Mapping):
+        value = metrics.get(key, default)
+    else:
+        value = getattr(metrics, key, default)
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return default
+
+
+def wallet_tier(metrics) -> Optional[str]:
+    """Final tier of a wallet from its 90-day win rate (and exact-entry flag)."""
+    return win_rate_tier(_metric(metrics, "win_rate_90d"),
+                         exact_entry=bool(_metric(metrics, "exact_entry", 0.0)))
+
+
+def win_rate_pct_text(metrics) -> str:
+    return f"{_metric(metrics, 'win_rate_90d') * 100:.1f}%"
+
+
+def make_signal_gate(store, minimum: int = SAME_DIRECTION_MIN_WALLETS):
+    """Gate for a first (parentless) message: >= ``minimum`` distinct wallets open
+    in the same direction on the same asset. Updates to a delivered message
+    bypass this gate (the caller checks for a parent first)."""
+
+    def gate(event) -> bool:
+        size = float(event.new_size)
+        if size == 0:
+            return False
+        side = "LONG" if size > 0 else "SHORT"
+        wallets = set()
+        for position in store.list_positions(open_only=True):
+            if position.asset != event.asset or not position.is_open:
+                continue
+            pos_side = "LONG" if float(position.signed_size) > 0 else "SHORT"
+            if pos_side == side:
+                wallets.add(position.wallet)
+        return len(wallets) >= minimum
+
+    return gate

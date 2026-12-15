@@ -42,6 +42,7 @@ from smart_money.store import SqlRadarStore
 from smart_money.telegram import (DedicatedTelegramPublisher, DetailsChartPublisher,
                                   OutboxWorker)
 from smart_money.charts import make_symbol_resolver
+from smart_money.tiers import make_signal_gate
 
 _RESOLVER = None
 
@@ -298,10 +299,15 @@ class SmartMoneyRuntime:
                     self.store, telegram_publisher,
                     max_attempts=self.config.delivery_max_attempts,
                     details=details_publisher,
-                    symbol_resolver=_ourbit_resolver())
+                    symbol_resolver=_ourbit_resolver(),
+                    signal_gate=make_signal_gate(self.store))
                 self._start_worker(
                     "smart-money-outbox",
                     lambda: self._outbox_worker(outbox))
+                if details_publisher is not None:
+                    self._start_worker(
+                        "smart-money-gold-report",
+                        lambda: self._gold_report_worker(details_publisher))
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
@@ -753,15 +759,53 @@ class SmartMoneyRuntime:
                 self._inc(f"event_{event.base_event_type.value.lower()}")
             return committed
 
+    def _gold_report_worker(self, details, interval_seconds: int = 7200) -> None:
+        """Every 2 hours: gold/diamond wallets long vs short per symbol (Persian)."""
+        from smart_money.tiers import (WalletPosition, format_gold_report_fa,
+                                       gold_report_rows, wallet_tier)
+        next_at = _now_ms() + interval_seconds * 1000
+        while not self.stop_event.wait(60):
+            if _now_ms() < next_at:
+                continue
+            next_at = _now_ms() + interval_seconds * 1000
+            try:
+                tracked = {}
+                for row in self.store.list_wallets(selected_only=True):
+                    tier = wallet_tier(row.get("metrics") or {})
+                    if tier:
+                        tracked[str(row["wallet"])] = tier
+                positions = []
+                for pos in self.store.list_positions(open_only=True):
+                    if pos.wallet not in tracked or not pos.is_open:
+                        continue
+                    symbol = (f"[SPOT] {pos.asset}" if str(pos.market).upper() == "SPOT"
+                              else pos.asset)
+                    positions.append(WalletPosition(
+                        pos.wallet, symbol,
+                        "LONG" if pos.signed_size > 0 else "SHORT",
+                        tracked[pos.wallet], float(pos.entry_price),
+                        int(pos.opened_at_ms or 0)))
+                text = format_gold_report_fa(
+                    gold_report_rows(positions, tracked),
+                    window_label="وضعیت باز در لحظهٔ گزارش")
+                details.send_text(text)
+                self._inc("gold_report_sent")
+            except Exception as exc:
+                self.status.last_error = f"gold-report:{exc}"[:500]
+                logger.exception("smart_money_gold_report_failed")
+
     def _high_confidence(self, fill: FillRecord, event: PositionEvent) -> bool:
-        """Only the reviewed 'بالا' confidence band may reach Telegram."""
-        from smart_money.formatting import estimate_horizon
+        """Publishable when the wallet holds a final tier (Diamond/Gold/Silver).
+
+        The former 'بالا' confidence band is retired (owner rule 2026-12-15).
+        The 3-wallet same-direction gate is applied at delivery time."""
+        from smart_money.tiers import wallet_tier
         wallet = self.store.get_wallet(fill.wallet) or {}
         metrics = wallet.get("metrics") or {}
         tier = str(wallet.get("selection_tier") or "")
         if tier not in {TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}:
             return False
-        return estimate_horizon(fill.market, metrics)[1] == "بالا"
+        return wallet_tier(metrics) is not None
 
     def _delivery_status(self, origin: EventOrigin, *,
                          high_confidence: bool = False) -> str:

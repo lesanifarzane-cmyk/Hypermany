@@ -156,6 +156,9 @@ class OutboxWorker:
     chart_renderer: Callable = None
     chart_failures: int = 0
     chart_sent: int = 0
+    # First messages need >= 3 same-direction wallets (owner rule). Updates to an
+    # already delivered message bypass this gate.
+    signal_gate: Callable = None
 
     def _send_details(self, event, position) -> None:
         if self.details is None:
@@ -203,6 +206,13 @@ class OutboxWorker:
                 awakened_after_days=int(
                     event.details.get("awakened_after_days") or 0))
             parent_id = self.store.parent_message_id(event)
+            if parent_id == 0 and self.signal_gate is not None and not self.signal_gate(event):
+                attempts = int(delivery.get("delivery_attempts") or 1)
+                self.store.mark_delivery_retry(
+                    event.event_id, error="BELOW_SAME_DIRECTION_THRESHOLD",
+                    next_attempt_ms=now + 300_000,
+                    terminal=attempts >= max(1, self.max_attempts))
+                return True
             message_id = self.publisher.send(
                 text, reply_to_message_id=parent_id)
             self.store.mark_delivered(event, message_id, delivered_at_ms=now)
