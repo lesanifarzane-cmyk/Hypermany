@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "7f13a455fe9417ae6ce8dcbe1990a0d7c268e20e",
-  "nonce": 44,
-  "note": "Restore persisted live wallet set on restart; baseline only unbaselined wallets."
+  "base_sha": "37da7160abd23d3cf067020e6329de3d5554369a",
+  "nonce": 45,
+  "note": "Smart Money rules: tier labels, SPOT label, 3-wallet same-direction gate, 2h gold report, VIVASMC chart channel (SMART_MONEY_DETAILS_CHAT_ID); 95-key contract."
 }
