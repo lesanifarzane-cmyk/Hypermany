@@ -47,6 +47,8 @@ class SmartMoneyConfig:
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # Second channel VIVASMC-Chanel: charts for every position (set via env).
+    details_chat_id: str = ""
     wallets: tuple[str, ...] = ()
     registry_limit: int = 100
     core_wallet_limit: int = 30
@@ -90,6 +92,7 @@ class SmartMoneyConfig:
             telegram_enabled=_bool("SMART_MONEY_TELEGRAM_ENABLED", False),
             telegram_bot_token=os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("SMART_MONEY_TELEGRAM_CHAT_ID", "").strip(),
+            details_chat_id=os.getenv("SMART_MONEY_DETAILS_CHAT_ID", "").strip(),
             wallets=_wallets(os.getenv("SMART_MONEY_WALLETS", "")),
             registry_limit=_int("SMART_MONEY_REGISTRY_LIMIT", 100, 1, 100),
             core_wallet_limit=_int("SMART_MONEY_CORE_WALLET_LIMIT", 30, 1, 30),
@@ -180,6 +183,10 @@ class SmartMoneyConfig:
         if self.telegram_enabled:
             if not self.telegram_bot_token or not self.telegram_chat_id:
                 errors.append("dedicated Smart Money Telegram credentials are incomplete")
+            if not self.details_chat_id:
+                errors.append("VIVASMC-Chanel details chat id is required for position charts")
+            elif self.details_chat_id == self.telegram_chat_id:
+                errors.append("details channel must differ from the VIVA-MON-SIGNALS channel")
             if not viva_bot_token:
                 errors.append("the current VIVA bot token is unavailable for same-bot proof")
             elif self.telegram_bot_token != str(viva_bot_token):

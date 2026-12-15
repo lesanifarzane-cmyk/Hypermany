@@ -605,6 +605,7 @@ def test_activation_requires_same_bot_exact_viva_mon_signals_and_old_journal_off
         telegram_enabled=True,
         telegram_bot_token="same-token",
         telegram_chat_id="-100-retired",
+        details_chat_id="-100-details",
         allow_viva_mon_signals_destination=True,
     )
     assert config.activation_errors(

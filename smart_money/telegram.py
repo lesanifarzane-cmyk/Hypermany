@@ -1,6 +1,7 @@
 """Dedicated Telegram transport and durable outbox worker."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import random
@@ -146,6 +147,40 @@ class OutboxWorker:
     publisher: DedicatedTelegramPublisher
     max_attempts: int = 8
     formatter: Callable = format_event
+    # Optional second channel (VIVASMC-Chanel). Every delivered position gets a
+    # chart there; a chart failure is retried and counted, never silent.
+    details: object = None
+    symbol_resolver: Callable = None
+    candle_fetcher: Callable = None
+    chart_renderer: Callable = None
+    chart_failures: int = 0
+    chart_sent: int = 0
+
+    def _send_details(self, event, position) -> None:
+        if self.details is None:
+            return
+        from smart_money.charts import (chart_caption, fetch_ourbit_candles,
+                                        render_position_chart)
+        try:
+            symbol = self.symbol_resolver(event.asset) if self.symbol_resolver else None
+            if not symbol:
+                self.details.send_text(
+                    f"⚠️ چارت در دسترس نیست: {event.asset} در Ourbit فهرست نشده "
+                    f"| شناسه: {event.event_id}")
+                self.chart_failures += 1
+                return
+            fetch = self.candle_fetcher or fetch_ourbit_candles
+            render = self.chart_renderer or render_position_chart
+            candles = fetch(symbol, end_ms=int(event.event_time_ms))
+            png = render(candles, symbol=symbol, direction=event.direction,
+                         entry_price=event.entry_price,
+                         entry_time_ms=int(event.event_time_ms))
+            self.details.send_chart(png, chart_caption(event, symbol=symbol))
+            self.chart_sent += 1
+        except Exception as exc:  # chart failures must not block text delivery
+            self.chart_failures += 1
+            logger.warning("smart_money_chart_failed event_id=%s error=%s",
+                           event.event_id, str(exc)[:200])
 
     def deliver_once(self, *, now_ms: int | None = None) -> bool:
         now = int(now_ms or int(time.time() * 1000))
@@ -170,6 +205,7 @@ class OutboxWorker:
             message_id = self.publisher.send(
                 text, reply_to_message_id=parent_id)
             self.store.mark_delivered(event, message_id, delivered_at_ms=now)
+            self._send_details(event, position)
             return True
         except TelegramDeliveryError as exc:
             attempts = int(delivery.get("delivery_attempts") or 1)
@@ -235,3 +271,80 @@ class OutboxWorker:
                 worked = self.deliver_report_once()
             if not worked:
                 stop_event.wait(max(0.1, float(idle_seconds)))
+
+
+class DetailsChartPublisher:
+    """Second channel (VIVASMC-Chanel): charts for every Smart Money position.
+
+    Uses the same bot as the primary publisher. Only sendPhoto is used here;
+    the primary VIVA-MON-SIGNALS channel stays text-only.
+    """
+
+    def __init__(self, token: str, chat_id: str, *, expected_title: str = "VIVASMC-Chanel",
+                 timeout_seconds: float = 20.0, opener=None):
+        if not str(token).strip() or not str(chat_id).strip():
+            raise ValueError("details Telegram token and chat id are required")
+        self.token = str(token).strip()
+        self.chat_id = str(chat_id).strip()
+        self.expected_title = str(expected_title).strip()
+        self.timeout_seconds = float(timeout_seconds)
+        self._opener = opener or urllib.request.urlopen
+
+    def _post_multipart(self, method: str, fields: dict, *, photo: bytes = b"",
+                        photo_name: str = "chart.png") -> dict:
+        boundary = "----vivasmc" + hashlib.sha256(
+            (method + str(time.time())).encode()).hexdigest()[:16]
+        parts = []
+        for key, value in fields.items():
+            parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"'
+                          f'\r\n\r\n{value}\r\n').encode("utf-8"))
+        if photo:
+            parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                          f'filename="{photo_name}"\r\nContent-Type: image/png\r\n\r\n')
+                         .encode("utf-8") + photo + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/{method}", data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                     "User-Agent": "VIVA-Smart-Money-Radar/1"})
+        try:
+            with self._opener(request, timeout=self.timeout_seconds) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            retry_after = 0
+            try:
+                payload = json.loads(exc.read().decode("utf-8"))
+                retry_after = int(((payload.get("parameters") or {}).get("retry_after") or 0))
+                description = str(payload.get("description") or exc.reason)
+            except Exception:
+                description = str(exc.reason)
+            raise TelegramDeliveryError(
+                f"Telegram HTTP {exc.code}: {description}",
+                retryable=(exc.code == 429 or exc.code >= 500),
+                retry_after_seconds=retry_after) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TelegramDeliveryError(f"Telegram transport failed: {exc}", retryable=True) from exc
+        if not result.get("ok"):
+            raise TelegramDeliveryError(str(result.get("description") or "rejected"),
+                                        retryable=int(result.get("error_code") or 0) >= 500)
+        return dict(result.get("result") or {})
+
+    def verify_destination(self) -> dict:
+        chat = self._post_multipart("getChat", {"chat_id": self.chat_id})
+        if str(chat.get("title") or "").strip() != self.expected_title:
+            raise TelegramDeliveryError(
+                "details destination title is not exact VIVASMC-Chanel", retryable=False)
+        return chat
+
+    def send_text(self, text: str) -> int:
+        result = self._post_multipart("sendMessage", {"chat_id": self.chat_id, "text": text})
+        return int(result.get("message_id") or 0)
+
+    def send_chart(self, png: bytes, caption: str) -> int:
+        result = self._post_multipart(
+            "sendPhoto", {"chat_id": self.chat_id, "caption": caption}, photo=png)
+        message_id = int(result.get("message_id") or 0)
+        if message_id <= 0:
+            raise TelegramDeliveryError("Telegram sendPhoto omitted message_id")
+        return message_id

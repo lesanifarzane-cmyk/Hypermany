@@ -692,6 +692,7 @@ def test_retired_legacy_chat_can_be_replaced_by_verified_radar_destination(
     monkeypatch.setenv("TELEGRAM_TOKEN", "same-token")
     monkeypatch.setenv("VIVA_SEND_JOURNAL", "0")
     monkeypatch.setenv("SMART_MONEY_ENABLED", "1")
+    monkeypatch.setenv("SMART_MONEY_DETAILS_CHAT_ID", "-100-details")
     monkeypatch.setenv("SMART_MONEY_TELEGRAM_ENABLED", "1")
     monkeypatch.setenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "same-token")
     monkeypatch.setenv("SMART_MONEY_TELEGRAM_CHAT_ID", "-100-retired")

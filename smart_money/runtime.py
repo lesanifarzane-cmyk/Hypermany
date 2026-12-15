@@ -39,7 +39,18 @@ from smart_money.selection import (
     selection_eligible, strict_alt_core_eligible,
 )
 from smart_money.store import SqlRadarStore
-from smart_money.telegram import DedicatedTelegramPublisher, OutboxWorker
+from smart_money.telegram import (DedicatedTelegramPublisher, DetailsChartPublisher,
+                                  OutboxWorker)
+from smart_money.charts import make_symbol_resolver
+
+_RESOLVER = None
+
+
+def _ourbit_resolver():
+    global _RESOLVER
+    if _RESOLVER is None:
+        _RESOLVER = make_symbol_resolver()
+    return _RESOLVER
 
 
 logger = logging.getLogger("smart_money.runtime")
@@ -193,6 +204,7 @@ class SmartMoneyRuntime:
 
     def _run_supervisor(self) -> None:
         telegram_publisher = None
+        details_publisher = None
         try:
             self.store.init_schema()
             if not self._acquire_runtime_lease():
@@ -207,6 +219,9 @@ class SmartMoneyRuntime:
                     self.config.telegram_chat_id)
                 telegram_publisher.verify_destination()
                 self.status.telegram_destination_verified = True
+                details_publisher = DetailsChartPublisher(
+                    self.config.telegram_bot_token, self.config.details_chat_id)
+                details_publisher.verify_destination()
                 self._inc("telegram_destination_verified")
             for wallet in self.config.wallets:
                 self.store.upsert_wallet(wallet, selected=True)
@@ -281,7 +296,9 @@ class SmartMoneyRuntime:
                     self._publication_gate_worker)
                 outbox = OutboxWorker(
                     self.store, telegram_publisher,
-                    max_attempts=self.config.delivery_max_attempts)
+                    max_attempts=self.config.delivery_max_attempts,
+                    details=details_publisher,
+                    symbol_resolver=_ourbit_resolver())
                 self._start_worker(
                     "smart-money-outbox",
                     lambda: self._outbox_worker(outbox))
