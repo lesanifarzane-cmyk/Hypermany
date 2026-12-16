@@ -1179,5 +1179,11 @@ class AggregateOutboxWorker:
             if ready is not None and not ready():
                 stop_event.wait(max(0.5, float(poll_seconds)))
                 continue
-            if not self.deliver_once():
+            try:
+                worked = self.deliver_once()
+            except Exception:
+                logger.exception("smart_money_aggregate_outbox_deliver_failed")
+                stop_event.wait(max(3.0, float(poll_seconds)))
+                continue
+            if not worked:
                 stop_event.wait(max(0.5, float(poll_seconds)))
