@@ -379,7 +379,7 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
     _drain(store, worker, now2 + 100)
     assert len(pub.sent) == 2
     assert "خروج" in pub.sent[1][0] and pub.sent[1][1] == 555
-    assert "تارگت‌های خورده: <b>1</b>" in pub.sent[1][0]
+    assert "تارگت‌های خورده: <b>1 از 3</b>" in pub.sent[1][0]
     assert len(details.charts) == 2 and details.charts[1][0] == b"EXIT-PNG"
 
 
@@ -766,3 +766,167 @@ def test_resolve_live_price_prefers_ticker_then_freshest_mark_ignoring_stale():
     # Divergent (>5%) fresh row falls back to closed candle close.
     bad_positions = [{"asset": "BTC", "market": "PERP", "mark_price": 50000.0, "updated_at_ms": now - 10_000}]
     assert _resolve_live_price("BTC", bundle_closed, bad_positions, now_ms=now) == 41500.0
+
+
+def test_v3_e2_cancel_on_tp1_and_post_tp1_reversal_candle_exit(tmp_path):
+    store = SqlRadarStore(tmp_path / "v3-rev.sqlite", use_postgres=False)
+    positions = _seed_store(store)
+    cohort = open_cohorts(positions)[0]
+    t0_str = "2026-12-10 20:00:00"
+    t0_ms = int(pd.Timestamp(t0_str, tz="UTC").timestamp() * 1000)
+    prior_ms = t0_ms - 14_400_000
+    base_bundle = _bundle(last_low=100.0, last_high=102.0)
+    rec = _record(cohort, base_bundle, last_candle_ms=prior_ms,
+                  created_at_ms=prior_ms - 1_000, root_msg_id=777,
+                  trailing_stop_enabled=True)
+    # Configure V3 ladder with E1=100, E2=98 (50/50), SL=94, TP1=103, TP2=106, TP3=109.
+    rec["planned_entry"] = "100"
+    rec["stop_price"] = "94"
+    rec["targets"] = ["103", "106", "109"]
+    rec["ladder"] = {
+        "schema": "SM_SD_LADDER_V3",
+        "entry": 100.0, "entry_1": 100.0, "entry_2": 98.0,
+        "entry_weights": [50.0, 50.0], "effective_entry": 100.0,
+        "risk": 6.0, "direction": "LONG",
+        "original_sl": 94.0, "current_sl": 94.0,
+        "targets": [103.0, 106.0, 109.0], "target_r": [0.5, 1.0, 1.5],
+        "weights": [50.0, 25.0, 25.0],
+        "trail_stops": [100.2, 103.0, 106.0],
+        "be_buffer_pct": 0.002,
+        "hit_index": 0, "realized_r": 0.0, "closed": False,
+        "trigger_tf": "4h", "reversal_monitor_tf": "30m",
+        "e2_filled": False, "e2_canceled": False, "filled_weight_frac": 1.0,
+    }
+    rec["candidate"]["metadata"]["aggregate_entry_1"] = 100.0
+    rec["candidate"]["metadata"]["aggregate_entry_2"] = 98.0
+    rec["candidate"]["metadata"]["smart_money_aggregate_schema"] = "SM_ALBROX_AGGREGATE_V3"
+    assert store.create_aggregate_trade(rec)
+    _, oid = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id=rec["trade_id"], asset="BTC", market="PERP",
+        direction="LONG", window_start_ms=rec["created_at_ms"],
+        payload_text="entry", now_ms=rec["created_at_ms"])
+    store.claim_next_aggregate_outbox(now_ms=rec["created_at_ms"] + 1)
+    store.mark_aggregate_text_sent(oid, 777)
+    store.finish_aggregate_outbox(oid, delivered_at_ms=rec["created_at_ms"] + 2)
+
+    monitor_calls = []
+
+    def _no_mon(asset, tf, now_ms=None):
+        monitor_calls.append((asset, tf))
+        return None
+
+    # Candle hits TP1 (103.5) WITHOUT touching E2 (98.0): E2 must be canceled & SL -> 100.2.
+    tp1_bundle = _bundle(last_low=99.5, last_high=103.5, last_close=103.2, last_stamp=t0_str)
+    coord = AggregateCoordinator(
+        store, bundle_loader=lambda _a: tp1_bundle,
+        monitor_candle_loader=_no_mon,
+        chart_renderer=lambda _a: b"PNG", details_enabled=True,
+        trailing_stop_enabled=True)
+    coord.step(now_ms=t0_ms + 14_400_000, publication_ready=True)
+    after_tp1 = store.get_aggregate_trade(rec["trade_id"])
+    lad = after_tp1["ladder"]
+    assert after_tp1["status"] == "OPEN"
+    assert int(lad["hit_index"]) == 1
+    assert lad["e2_filled"] is False and lad["e2_canceled"] is True
+    assert abs(float(lad["filled_weight_frac"]) - 0.5) < 1e-6
+    assert abs(float(lad["current_sl"]) - 100.2) < 1e-6
+    assert monitor_calls == [("BTC", "30m")]
+
+    # Next 30m monitor tape prints a valid high-volume Bearish Engulfing after TP1 closed!
+    rev_start = pd.Timestamp("2026-12-10 13:00:00", tz="UTC")
+    ts = pd.date_range(rev_start, periods=25, freq="30min", tz="UTC")  # last bar: 2026-12-11 01:00
+    rows = [(ts[i], 103.8, 104.1, 103.5, 103.9, 100.0) for i in range(25)]
+    mon_df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    mon_df.loc[23, ["open", "high", "low", "close", "volume"]] = [103.8, 104.4, 103.75, 104.3, 120.0]
+    mon_df.loc[24, ["open", "high", "low", "close", "volume"]] = [104.32, 104.4, 103.3, 103.4, 210.0]
+    coord.monitor_candle_loader = lambda _a, _tf, now_ms=None: mon_df
+    now_after = int(pd.Timestamp("2026-12-11 02:00:00", tz="UTC").timestamp() * 1000)
+    coord.step(now_ms=now_after, publication_ready=True)
+    exited = store.get_aggregate_trade(rec["trade_id"])
+    assert exited["exit_reason"] == "CANDLE_REVERSAL"
+    assert exited["ladder"]["exit_pattern"] == "BEARISH_ENGULFING"
+
+    pub, details = _Pub(), _Details()
+    worker = AggregateOutboxWorker(store, pub, details=details)
+    _drain(store, worker, now_after + 100)
+    assert len(pub.sent) == 2
+    assert "پله دوم: پر نشده و سفارش آن لغو شد" in pub.sent[0][0]
+    assert "انگالف نزولی" in pub.sent[1][0]
+    assert "نتیجه مدیریت سرمایه" in pub.sent[1][0]
+
+
+def test_v3_e2_fill_blended_breakeven_tp2_trail_and_reconstruct_venue(tmp_path):
+    from smart_money.aggregate_runtime import _reconstruct_aggregate_from_trade
+
+    store = SqlRadarStore(tmp_path / "v3-e2.sqlite", use_postgres=False)
+    positions = _seed_store(store)
+    cohort = open_cohorts(positions)[0]
+    t0_str = "2026-12-10 20:00:00"
+    t0_ms = int(pd.Timestamp(t0_str, tz="UTC").timestamp() * 1000)
+    prior_ms = t0_ms - 14_400_000
+    base_bundle = _bundle(last_low=100.0, last_high=102.0)
+    rec = _record(cohort, base_bundle, last_candle_ms=prior_ms,
+                  created_at_ms=prior_ms - 1_000, root_msg_id=888,
+                  trailing_stop_enabled=True)
+    rec["trigger_timeframe"] = "1h"
+    rec["ladder"] = {
+        "schema": "SM_SD_LADDER_V3",
+        "entry": 100.0, "entry_1": 100.0, "entry_2": 98.0,
+        "entry_weights": [50.0, 50.0], "effective_entry": 100.0,
+        "risk": 4.0, "direction": "LONG",
+        "original_sl": 96.0, "current_sl": 96.0,
+        "targets": [102.5, 104.5, 106.5], "target_r": [0.625, 1.125, 1.625],
+        "weights": [50.0, 25.0, 25.0],
+        "trail_stops": [100.2, 102.5, 104.5],
+        "be_buffer_pct": 0.002,
+        "hit_index": 0, "realized_r": 0.0, "closed": False,
+        "trigger_tf": "1h", "reversal_monitor_tf": "15m",
+        "e2_filled": False, "e2_canceled": False, "filled_weight_frac": 1.0,
+    }
+    rec["candidate"]["style"] = "SCALP"
+    rec["candidate"]["market"] = {"venue": "HYPERLIQUID", "asset_class": "CRYPTO"}
+    rec["candidate"]["metadata"]["smart_money_ohlcv_source"] = "HYPERLIQUID"
+    assert store.create_aggregate_trade(rec)
+
+    def _b1h(lo, hi, cl, stamp_str):
+        ts = pd.date_range("2026-12-08 00:00:00", periods=70, freq="h", tz="UTC")
+        df = pd.DataFrame({
+            "timestamp": ts, "open": 100.0, "high": 100.8, "low": 99.5, "close": 100.2, "volume": 10.0,
+        })
+        df.loc[len(df) - 1, ["timestamp", "open", "high", "low", "close"]] = [
+            pd.Timestamp(stamp_str, tz="UTC"), 100.0, hi, lo, cl]
+        return MarketBundle(symbol="BTCUSDT", frames={"1h": df}, ticker={"source": "HYPERLIQUID"})
+
+    rebuilt = _reconstruct_aggregate_from_trade(rec, _b1h(99.5, 100.5, 100.0, t0_str))
+    assert rebuilt is not None
+    assert rebuilt.candidate.style == "SCALP"
+    assert rebuilt.candidate.market["venue"] == "HYPERLIQUID"
+
+    coord = AggregateCoordinator(
+        store, bundle_loader=lambda _a: _b1h(97.8, 102.8, 102.6, t0_str),
+        monitor_candle_loader=lambda _a, _tf, now_ms=None: None,
+        trailing_stop_enabled=True)
+    # Bar dips to 97.8 (fills E2=98 -> blended=99.0) AND hits TP1=102.5 -> SL = 99.0 * 1.002 = 99.198!
+    coord.step(now_ms=t0_ms + 3_600_000, publication_ready=False)
+    st1 = store.get_aggregate_trade(rec["trade_id"])["ladder"]
+    assert st1["e2_filled"] is True and st1["e2_canceled"] is False
+    assert abs(float(st1["effective_entry"]) - 99.0) < 1e-6
+    assert abs(float(st1["current_sl"]) - 99.198) < 1e-6
+    assert float(st1["filled_weight_frac"]) == 1.0
+
+    # Next 1h bar hits TP2=104.5 -> SL moves to TP1=102.5.
+    t1_str = "2026-12-10 21:00:00"
+    t1_ms = int(pd.Timestamp(t1_str, tz="UTC").timestamp() * 1000)
+    coord.bundle_loader = lambda _a: _b1h(102.2, 104.8, 104.4, t1_str)
+    coord.step(now_ms=t1_ms + 3_600_000, publication_ready=False)
+    st2 = store.get_aggregate_trade(rec["trade_id"])["ladder"]
+    assert int(st2["hit_index"]) == 2
+    assert abs(float(st2["current_sl"]) - 102.5) < 1e-6
+
+    # Next 1h bar pulls back to 102.1 -> TRAIL_STOP closes remaining 25% in profit!
+    t2_str = "2026-12-10 22:00:00"
+    t2_ms = int(pd.Timestamp(t2_str, tz="UTC").timestamp() * 1000)
+    coord.bundle_loader = lambda _a: _b1h(102.1, 104.2, 102.3, t2_str)
+    coord.step(now_ms=t2_ms + 3_600_000, publication_ready=False)
+    done = store.get_aggregate_trade(rec["trade_id"])
+    assert done["exit_reason"] == "TRAIL_STOP"

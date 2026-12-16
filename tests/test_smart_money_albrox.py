@@ -260,14 +260,24 @@ def test_ourbit_bundle_tolerates_short_daily_history(monkeypatch):
 
 
 def test_adapt_candidate_freezes_trail_stops_by_default():
-    from smart_money.albrox import adapt_candidate
+    from smart_money.albrox import SM_BE_BUFFER_PCT, adapt_candidate
 
     cohort = _cohort()
     cand = _candidate("4h", 9)
+    # V3 enables trailing stops by default: TP1 -> entry + 0.20%, TP2 -> TP1.
     adapted = adapt_candidate(cand, cohort)
     assert adapted is not None
+    assert adapted.ladder["schema"] == "SM_SD_LADDER_V3"
+    assert adapted.ladder["weights"] == [50.0, 25.0, 25.0]
     assert adapted.ladder["current_sl"] == adapted.stop_price
-    assert all(s == adapted.stop_price for s in adapted.ladder["trail_stops"])
+    assert abs(adapted.ladder["trail_stops"][0] - adapted.candidate.planned_entry * (1.0 + SM_BE_BUFFER_PCT)) < 1e-6
+    assert abs(adapted.ladder["trail_stops"][1] - adapted.targets[0]) < 1e-6
+    assert adapted.candidate.market.get("venue") == "OURBIT"
+    assert 1 <= int(adapted.candidate.score) <= 10
+    # Explicit trailing_stop_enabled=False still freezes all stops at initial SL.
+    frozen = adapt_candidate(cand, cohort, trailing_stop_enabled=False)
+    assert frozen is not None
+    assert all(s == frozen.stop_price for s in frozen.ladder["trail_stops"])
 
 
 def test_build_best_candidate_does_not_veto_when_albrox_has_no_pattern():
@@ -283,7 +293,11 @@ def test_build_best_candidate_does_not_veto_when_albrox_has_no_pattern():
     assert selected.stop_price < float(_cohort().planned_entry)
     assert selected.targets[0] > float(_cohort().planned_entry)
     assert selected.candidate.metadata["albrox_pattern_detected"] is False
-    assert all(s == selected.stop_price for s in selected.ladder["trail_stops"])
+    assert selected.ladder["schema"] == "SM_SD_LADDER_V3"
+    assert selected.ladder["weights"] == [50.0, 25.0, 25.0]
+    assert selected.ladder["trail_stops"][0] > float(selected.candidate.planned_entry)
+    assert selected.candidate.market["venue"] == "OURBIT"
+    assert 1 <= int(selected.candidate.score) <= 10
 
     # Opt-in strict mode still returns None when no ALBROX pattern is detected.
     assert build_best_candidate(
@@ -432,32 +446,44 @@ def _swing_frame(entry: float, *, swing_prices: list[tuple[int, float]],
 def test_find_structural_stop_respects_2_to_3_pct_band_and_ignores_micro_and_broken():
     from smart_money.albrox import find_structural_stop
 
-    # Micro low at 61.50 (0.8%) ignored; intact swing at 60.45 (2.5%) chosen over older 58.90 (5%).
-    df_long = _swing_frame(62.0, swing_prices=[(60, 58.90), (95, 60.45), (110, 61.50)], direction="LONG")
-    stop, meta = find_structural_stop(df_long, 62.0, "LONG")
+    # 1H band: core 3.0–4.5%, hard 2.5–5.0%. Micro low (0.8%) ignored; intact swing at 59.80 (-3.55%) chosen.
+    df_long = _swing_frame(62.0, swing_prices=[(60, 57.50), (95, 59.80), (110, 61.50)], direction="LONG")
+    stop, meta = find_structural_stop(df_long, 62.0, "LONG", timeframe="1h")
     assert meta["source"] == "STRUCTURAL_SWING_CORE"
-    assert 60.15 < stop < 60.45
-    assert 0.020 <= (62.0 - stop) / 62.0 <= 0.030
+    assert stop < 59.80
+    assert 0.030 <= (62.0 - stop) / 62.0 <= 0.045
 
-    # SHORT behind intact swing high at 66.65 (+2.54% above 65.0).
-    df_short = _swing_frame(65.0, swing_prices=[(92, 66.65)], direction="SHORT")
-    stop_s, meta_s = find_structural_stop(df_short, 65.0, "SHORT")
+    # SHORT behind intact swing high at 67.30 (+3.54% above 65.0) on 1H.
+    df_short = _swing_frame(65.0, swing_prices=[(92, 67.30)], direction="SHORT")
+    stop_s, meta_s = find_structural_stop(df_short, 65.0, "SHORT", timeframe="1h")
     assert meta_s["source"] in {"STRUCTURAL_SWING_CORE", "STRUCTURAL_SWING_TOL"}
-    assert stop_s > 66.65
-    assert 0.020 <= (stop_s - 65.0) / 65.0 <= 0.035
+    assert stop_s > 67.30
+    assert 0.030 <= (stop_s - 65.0) / 65.0 <= 0.050
+
+    # 4H band: core 4.5–6.5%, hard 4.0–7.5% — swing at 94.6 (-5.4% from 100) lands cleanly in core.
+    df_4h = _swing_frame(100.0, swing_prices=[(90, 94.60)], direction="LONG", tf="4h")
+    stop_4h, meta_4h = find_structural_stop(df_4h, 100.0, "LONG", timeframe="4h")
+    assert meta_4h["source"] == "STRUCTURAL_SWING_CORE"
+    assert 0.045 <= (100.0 - stop_4h) / 100.0 <= 0.065
+
+    # 1D band: core 7.0–9.5%, hard 6.5–10.0% — swing at 92.2 (-7.8% from 100) lands cleanly in core.
+    df_1d = _swing_frame(100.0, swing_prices=[(90, 92.20)], direction="LONG", tf="1d")
+    stop_1d, meta_1d = find_structural_stop(df_1d, 100.0, "LONG", timeframe="1d")
+    assert meta_1d["source"] == "STRUCTURAL_SWING_CORE"
+    assert 0.070 <= (100.0 - stop_1d) / 100.0 <= 0.095
 
     # Broken pivot ignored (later close plunges below it).
-    df_broken = _swing_frame(62.0, swing_prices=[(80, 60.50)], direction="LONG")
-    df_broken.loc[85, "close"] = 59.80
-    stop_b, meta_b = find_structural_stop(df_broken, 62.0, "LONG")
+    df_broken = _swing_frame(62.0, swing_prices=[(80, 59.80)], direction="LONG")
+    df_broken.loc[85, "close"] = 58.90
+    stop_b, meta_b = find_structural_stop(df_broken, 62.0, "LONG", timeframe="1h")
     assert meta_b["source"] != "STRUCTURAL_SWING_CORE"
-    assert 0.015 - 1e-9 <= (62.0 - stop_b) / 62.0 <= 0.035 + 1e-9
+    assert 0.025 - 1e-9 <= (62.0 - stop_b) / 62.0 <= 0.050 + 1e-9
 
-    # Wide swing (8%) clamps to 3.5% ceiling and records nearest_swing_price.
+    # Wide swing (8%) clamps to 5.0% 1H ceiling and records nearest_swing_price.
     df_wide = _swing_frame(62.0, swing_prices=[(90, 57.0)], direction="LONG")
-    stop_w, meta_w = find_structural_stop(df_wide, 62.0, "LONG")
+    stop_w, meta_w = find_structural_stop(df_wide, 62.0, "LONG", timeframe="1h")
     assert meta_w["source"] == "STRUCTURAL_BAND_CLAMPED"
-    assert abs((62.0 - stop_w) / 62.0 - 0.035) < 1e-6
+    assert abs((62.0 - stop_w) / 62.0 - 0.050) < 1e-4
     assert abs(meta_w["nearest_swing_price"] - 57.0) < 0.01
 
 
@@ -519,51 +545,55 @@ def test_smart_money_sd_ladder_and_render_ladder_plan_isolation():
     from analysis.models import SignalCandidate
     from analysis.trade_management import advance_ladder
     from bot.messages_v7 import _final_stop_guard, _render_ladder_plan
-    from smart_money.albrox import build_smart_money_ladder
+    from smart_money.albrox import SM_BE_BUFFER_PCT, build_smart_money_ladder
 
+    # Decoupled 1H % bands (2.0–2.5%, 3.5–4.5%, 5.5–7.0% from entry=100.0).
     cands = [
-        {"price": 65.2, "kind": "OB", "timeframe": "1H", "is_htf": False, "label": "OB 1H", "quality": 5, "zone": [65.3, 65.8]},
-        {"price": 68.4, "kind": "SUPPLY", "timeframe": "4H", "is_htf": True, "label": "SUPPLY 4H", "quality": 7, "zone": [68.5, 69.2]},
-        {"price": 71.1, "kind": "OB", "timeframe": "4H", "is_htf": True, "label": "OB 4H", "quality": 8, "zone": [71.2, 72.0]},
+        {"price": 102.3, "kind": "OB", "timeframe": "1H", "is_htf": False, "label": "OB 1H", "quality": 5, "zone": [102.4, 102.8]},
+        {"price": 104.2, "kind": "SUPPLY", "timeframe": "4H", "is_htf": True, "label": "SUPPLY 4H", "quality": 7, "zone": [104.3, 104.9]},
+        {"price": 106.4, "kind": "OB", "timeframe": "4H", "is_htf": True, "label": "OB 4H", "quality": 8, "zone": [106.5, 107.1]},
     ]
-    ladder_1h, src_1h, _ = build_smart_money_ladder(62.0, 60.2, "LONG", "1h", target_candidates=cands, atr=0.6)
-    ladder_4h, _, _ = build_smart_money_ladder(62.0, 60.2, "LONG", "4h", target_candidates=[], atr=0.9)
+    ladder_1h, src_1h, _ = build_smart_money_ladder(100.0, 96.0, "LONG", "1h", target_candidates=cands, atr=0.6)
+    ladder_4h, _, _ = build_smart_money_ladder(100.0, 94.0, "LONG", "4h", target_candidates=[], atr=0.9)
+    ladder_1d, _, _ = build_smart_money_ladder(100.0, 92.0, "LONG", "1d", target_candidates=[], atr=2.0)
     t1, t2, t3 = ladder_1h["targets"]
-    assert 62.0 < t1 < t2 < t3
-    # Non-equal-third S/D targets anchored cleanly.
-    assert t1 == 65.2 and t2 == 68.4 and src_1h[0]["is_zone"] is True
-    # 4h fallback targets are genuinely wider than 1h.
-    assert ladder_4h["targets"][2] > ladder_1h["targets"][2]
-    # advance_ladder steps cleanly through TP1 while keeping initial SL frozen.
-    res = advance_ladder(ladder_1h, high=65.5, low=62.5)
+    assert 100.0 < t1 < t2 < t3
+    assert ladder_1h["schema"] == "SM_SD_LADDER_V3"
+    assert ladder_1h["weights"] == [50.0, 25.0, 25.0]
+    # S/D targets snapped cleanly inside decoupled % bands (NOT pushed by SL distance).
+    assert t1 == 102.3 and t2 == 104.2 and t3 == 106.4 and src_1h[0]["is_zone"] is True
+    # 1d > 4h > 1h horizon ordering.
+    assert ladder_1d["targets"][2] > ladder_4h["targets"][2] > ladder_1h["targets"][2]
+    # advance_ladder steps cleanly through TP1 (50%) and advances SL to entry + 0.20%.
+    res = advance_ladder(ladder_1h, high=102.5, low=100.5)
     assert [ev["event"] for ev in res["events"]] == ["TP1"]
-    assert res["events"][0]["new_sl"] == 60.2
+    assert abs(res["events"][0]["new_sl"] - 100.0 * (1.0 + SM_BE_BUFFER_PCT)) < 1e-6
 
-    # _render_ladder_plan accepts non-equal-third ladder ONLY for smart_money_aggregate.
+    # _render_ladder_plan accepts 50/25/25 & non-equal-third ONLY for smart_money_aggregate.
     sm_cand = SignalCandidate(
-        signal_id="sm-1", symbol="HYPEUSDT", style="SWING",
+        signal_id="sm-1", symbol="HYPEUSDT", style="SCALP",
         setup_code="ALBROX", setup_name="SM", strategy_fa="", direction="LONG",
-        score=70, status="CONFIRMED", entry_zone_bottom=60.8, entry_zone_top=62.0,
-        planned_entry=62.0, sl=60.2, tp1=t1, tp2=t3, rr_tp1=1.8, rr_tp2=5.0,
-        bias="BULLISH", trigger_timeframe="1h", market={},
+        score=8, status="CONFIRMED", entry_zone_bottom=98.5, entry_zone_top=100.0,
+        planned_entry=100.0, sl=96.0, tp1=t1, tp2=t3, rr_tp1=0.58, rr_tp2=1.6,
+        bias="BULLISH", trigger_timeframe="1h", market={"venue": "OURBIT", "asset_class": "CRYPTO"},
         metadata={"smart_money_aggregate": True, "target_ladder": ladder_1h})
     drawn_t, drawn_w = _render_ladder_plan(sm_cand)
-    assert drawn_t == [t1, t2, t3] and drawn_w == [60.0, 20.0, 20.0]
-    # _final_stop_guard must not clamp a Smart Money 3.5% stop down to 2.745%.
+    assert drawn_t == [t1, t2, t3] and drawn_w == [50.0, 25.0, 25.0]
+    # _final_stop_guard must not clamp a Smart Money 6.5% anti-hunt stop.
     sm_wide = SignalCandidate(
         signal_id="sm-w", symbol="HYPEUSDT", style="SWING",
         setup_code="ALBROX", setup_name="SM", strategy_fa="", direction="LONG",
-        score=70, status="CONFIRMED", entry_zone_bottom=60.8, entry_zone_top=62.0,
-        planned_entry=62.0, sl=59.83, tp1=t1, tp2=t3, rr_tp1=1.8, rr_tp2=5.0,
-        bias="BULLISH", trigger_timeframe="1h", market={},
-        metadata={"smart_money_aggregate": True, "original_sl": 59.83})
-    assert _final_stop_guard(sm_wide).sl == 59.83
+        score=8, status="CONFIRMED", entry_zone_bottom=98.0, entry_zone_top=100.0,
+        planned_entry=100.0, sl=93.5, tp1=t1, tp2=t3, rr_tp1=0.5, rr_tp2=1.4,
+        bias="BULLISH", trigger_timeframe="4h", market={"venue": "OURBIT", "asset_class": "CRYPTO"},
+        metadata={"smart_money_aggregate": True, "original_sl": 93.5})
+    assert _final_stop_guard(sm_wide).sl == 93.5
 
     legacy_cand = SignalCandidate(
         signal_id="leg-1", symbol="HYPEUSDT", style="SWING",
         setup_code="ALBROX", setup_name="VIVA", strategy_fa="", direction="LONG",
-        score=70, status="CONFIRMED", entry_zone_bottom=60.8, entry_zone_top=62.0,
-        planned_entry=62.0, sl=60.2, tp1=t1, tp2=t3, rr_tp1=1.8, rr_tp2=5.0,
+        score=8, status="CONFIRMED", entry_zone_bottom=98.5, entry_zone_top=100.0,
+        planned_entry=100.0, sl=96.0, tp1=t1, tp2=t3, rr_tp1=0.58, rr_tp2=1.6,
         bias="BULLISH", trigger_timeframe="1h", market={},
         metadata={"target_ladder": ladder_1h})
     assert _render_ladder_plan(legacy_cand) == ([], [])
@@ -579,16 +609,98 @@ def test_timeframe_selector_picks_tf_matching_structural_stop():
         for i, v in enumerate((60.8, 61.3, 61.9), 1)
     ]
     cohort = open_cohorts(pos)[0]
-    # 1h has a clean 2.4% swing pivot with realistic ~1.1% bar ATR (stop/ATR ≈ 2.2);
-    # 4h has only an 8% swing pivot and huge 5% bars (stop/ATR < 0.85, clamped).
-    f1h = _swing_frame(62.0, swing_prices=[(95, 60.50)], direction="LONG", tf="1h", bar_range_pct=0.011)
-    f4h = _swing_frame(62.0, swing_prices=[(90, 57.00)], direction="LONG", tf="4h", bar_range_pct=0.050)
+    # 1h has a clean 3.55% swing pivot (inside 3.0–4.5% core) with ~1.4% ATR (stop/ATR ≈ 2.6);
+    # 4h has only an 11% swing pivot and huge 6% bars (clamped).
+    f1h = _swing_frame(62.0, swing_prices=[(95, 59.80)], direction="LONG", tf="1h", bar_range_pct=0.014)
+    f4h = _swing_frame(62.0, swing_prices=[(90, 55.00)], direction="LONG", tf="4h", bar_range_pct=0.060)
     bundle = MarketBundle(symbol="HYPEUSDT", frames={"1h": f1h, "4h": f4h}, ticker={"source": "OURBIT"})
     sel = build_best_candidate(cohort, bundle=bundle, detector=lambda _b, _s: None, live_price=62.0)
     assert sel is not None
     assert sel.trigger_timeframe == "1h"
+    assert sel.candidate.style == "SCALP"
     assert sel.candidate.metadata["aggregate_stop_meta"]["source"] == "STRUCTURAL_SWING_CORE"
     assert sel.candidate.metadata["tool_width_bars"] == 14.0
+
+    # Auto-promotion: even with SCALP wallets, when 1h nearest swing is >5% (clamped)
+    # and 4h has a clean 5.4% swing pivot, 4h wins and style promotes to SWING!
+    scalp_profiles = {f"0xt{i}": {"average_trade_duration_hours": 6.0, "average_leverage": 12.0} for i in (1, 2, 3)}
+    f1h_wide = _swing_frame(100.0, swing_prices=[(90, 93.0)], direction="LONG", tf="1h", bar_range_pct=0.014)
+    f4h_clean = _swing_frame(100.0, swing_prices=[(90, 94.6)], direction="LONG", tf="4h", bar_range_pct=0.020)
+    pos_p = [
+        PositionState(wallet=f"0xt{i}", asset="HYPE", market="PERP",
+                      signed_size=Decimal("10"), entry_price=Decimal(str(v)),
+                      opened_at_ms=1_700_000_000_000 + i * 60_000, position_id=f"pp{i}")
+        for i, v in enumerate((98.5, 99.2, 99.8), 1)
+    ]
+    cohort_p = open_cohorts(pos_p)[0]
+    b_promo = MarketBundle(symbol="HYPEUSDT", frames={"1h": f1h_wide, "4h": f4h_clean}, ticker={"source": "HYPERLIQUID"})
+    sel_p = build_best_candidate(cohort_p, bundle=b_promo, detector=lambda _b, _s: None,
+                                 live_price=100.0, wallet_profiles=scalp_profiles)
+    assert sel_p is not None
+    assert sel_p.trigger_timeframe == "4h"
+    assert sel_p.candidate.style == "SWING"
+    assert sel_p.candidate.market["venue"] == "HYPERLIQUID"
+
+
+def test_detect_reversal_candle_all_four_patterns_and_volume_filter():
+    from smart_money.albrox import _dodge_round_number, classify_cohort_style, detect_reversal_candle
+
+    # Round-number dodge pushes a LONG stop sitting right on 40000 just below it.
+    nudged, dodged = _dodge_round_number(40000.0, 41500.0, "LONG", max_dist_pct=0.05)
+    assert dodged is True and nudged < 40000.0
+
+    # Style classifier: short hold / high lev -> SCALP; long hold -> SWING.
+    c = _cohort()
+    w0, w1, w2 = c.wallets[:3]
+    st_s, meta_s = classify_cohort_style(c, {w0: {"average_trade_duration_hours": 5.0, "average_leverage": 15.0}})
+    assert st_s == "SCALP" and meta_s["sample_wallets"] == 1
+    st_w, meta_w = classify_cohort_style(c, {w0: {"average_trade_duration_hours": 96.0, "average_leverage": 4.0}})
+    assert st_w == "SWING" and meta_w["is_long_swing"] is True
+
+    def _base_df(n=25, price=103.0):
+        ts = pd.date_range("2026-12-10 00:00:00", periods=n, freq="15min", tz="UTC")
+        rows = [(ts[i], price, price + 0.35, price - 0.35, price + 0.1, 100.0) for i in range(n)]
+        return pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+
+    # 1. Bearish Engulfing (LONG exit)
+    df_be = _base_df()
+    df_be.loc[23, ["open", "high", "low", "close", "volume"]] = [103.0, 103.6, 102.95, 103.5, 110.0]
+    df_be.loc[24, ["open", "high", "low", "close", "volume"]] = [103.52, 103.6, 102.7, 102.8, 180.0]
+    hit = detect_reversal_candle(df_be, "LONG", tp1=102.5, current_sl=100.2, timeframe="15m")
+    assert hit is not None and hit["pattern"] == "BEARISH_ENGULFING"
+
+    # Low volume must be rejected.
+    df_be_lowv = df_be.copy()
+    df_be_lowv.loc[24, "volume"] = 80.0
+    assert detect_reversal_candle(df_be_lowv, "LONG", tp1=102.5, current_sl=100.2, timeframe="15m") is None
+
+    # 2. Shooting Star at local high (LONG exit)
+    df_ss = _base_df()
+    df_ss.loc[24, ["open", "high", "low", "close", "volume"]] = [103.30, 104.50, 103.05, 103.10, 190.0]
+    hit_ss = detect_reversal_candle(df_ss, "LONG", tp1=102.5, current_sl=100.2, timeframe="15m")
+    assert hit_ss is not None and hit_ss["pattern"] == "SHOOTING_STAR"
+
+    # 3. Evening Star (LONG exit)
+    df_es = _base_df()
+    df_es.loc[22, ["open", "high", "low", "close", "volume"]] = [102.5, 103.6, 102.45, 103.5, 120.0]
+    df_es.loc[23, ["open", "high", "low", "close", "volume"]] = [103.48, 103.65, 103.35, 103.50, 95.0]
+    df_es.loc[24, ["open", "high", "low", "close", "volume"]] = [103.45, 103.5, 102.7, 102.8, 160.0]
+    hit_es = detect_reversal_candle(df_es, "LONG", tp1=102.5, current_sl=100.2, timeframe="15m")
+    assert hit_es is not None and hit_es["pattern"] == "EVENING_STAR"
+
+    # 4. Dark Cloud Cover (LONG exit)
+    df_dc = _base_df()
+    df_dc.loc[23, ["open", "high", "low", "close", "volume"]] = [102.5, 103.7, 102.45, 103.6, 120.0]
+    df_dc.loc[24, ["open", "high", "low", "close", "volume"]] = [103.62, 103.7, 102.85, 102.9, 175.0]
+    hit_dc = detect_reversal_candle(df_dc, "LONG", tp1=102.5, current_sl=100.2, timeframe="15m")
+    assert hit_dc is not None and hit_dc["pattern"] == "DARK_CLOUD_COVER"
+
+    # 5. Bullish Engulfing (SHORT mirror)
+    df_bu = _base_df(price=97.0)
+    df_bu.loc[23, ["open", "high", "low", "close", "volume"]] = [97.0, 97.05, 96.4, 96.5, 110.0]
+    df_bu.loc[24, ["open", "high", "low", "close", "volume"]] = [96.48, 97.3, 96.4, 97.2, 180.0]
+    hit_bu = detect_reversal_candle(df_bu, "SHORT", tp1=97.5, current_sl=99.8, timeframe="15m")
+    assert hit_bu is not None and hit_bu["pattern"] == "BULLISH_ENGULFING"
 
 
 def test_pattern_picker_ignores_none_slug_and_opposite_bias_flag():
