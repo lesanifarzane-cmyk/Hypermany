@@ -930,3 +930,119 @@ def test_v3_e2_fill_blended_breakeven_tp2_trail_and_reconstruct_venue(tmp_path):
     coord.step(now_ms=t2_ms + 3_600_000, publication_ready=False)
     done = store.get_aggregate_trade(rec["trade_id"])
     assert done["exit_reason"] == "TRAIL_STOP"
+
+
+def test_public_code_sequence_survives_prune_and_resource_optimizations(tmp_path):
+    """Monotonic VIVA-HYMY-P0000001 IDs survive prune; skipped events & discovery
+    candidates are pruned; terminal outbox retry drops chart_bytes; monitor skips
+    redundant bundle loads between closed candles."""
+    import pandas as pd
+    store = SqlRadarStore(tmp_path / "opt.sqlite", use_postgres=False)
+    store.init_schema()
+    assert store.next_public_code("PERP") == "VIVA-HYMY-P0000001"
+    assert store.next_public_code("PERP") == "VIVA-HYMY-P0000002"
+    assert store.next_public_code("SPOT") == "VIVA-HYMY-S0000001"
+
+    # Insert old SKIPPED_PAUSED / SKIPPED_LOW_CONFIDENCE events + discovery candidate + terminal outbox PNG.
+    old_ms = 1_000_000_000_000
+    now_ms = 10_000_000_000_000
+    with store._connection() as db:
+        for i, st in enumerate(("SKIPPED_PAUSED", "SKIPPED_LOW_CONFIDENCE")):
+            db.execute(
+                """INSERT INTO smart_money_events
+                   (event_id, event_type, base_event_type, origin, wallet, asset,
+                    position_id, previous_position_id, parent_event_id,
+                    event_time_ms, source_fill_id, payload_json,
+                    delivery_status, created_at_ms)
+                   VALUES (?,'OPEN','OPEN','POLL',?,'BTC',?,'','',?,?,'{}',?,?)""",
+                (f"ev-{i}", _wallet(1), f"p-{i}", old_ms, f"f-{i}", st, old_ms))
+        db.execute(
+            """INSERT INTO smart_money_discovery_candidates
+               (run_id, wallet, source_score, verification_status, selected, created_at_ms)
+               VALUES ('r1', ?, '1', 'REJECTED', 0, ?)""",
+            (_wallet(2), old_ms))
+    store.reserve_chart_slot("BTC", 0)
+    pruned = store.prune(event_days=14, fill_days=7, now_ms=now_ms)
+    assert pruned["events"] == 2
+    assert pruned["discovery_candidates"] == 1
+    assert pruned["chart_budgets"] == 1  # __SEQ_PUBLIC_CODE_* rows NOT deleted!
+    assert store.next_public_code("PERP") == "VIVA-HYMY-P0000003"
+    assert store.next_public_code("SPOT") == "VIVA-HYMY-S0000002"
+
+    # Terminal retry clears chart_bytes.
+    _, oid = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id="t-fail", asset="ETH", market="PERP",
+        direction="LONG", window_start_ms=0, payload_text="hi",
+        initial_status="PENDING", now_ms=now_ms)
+    store.prepare_aggregate_chart(oid)
+    assert store.save_aggregate_chart(oid, b"\x89PNGfake")
+    with store._connection() as db:
+        before = db.execute(
+            "SELECT chart_bytes FROM smart_money_aggregate_outbox WHERE outbox_id=?",
+            (oid,)).fetchone()["chart_bytes"]
+    assert before == b"\x89PNGfake"
+    claimed = store.claim_next_aggregate_outbox(now_ms=now_ms)
+    assert claimed is not None and claimed["outbox_id"] == oid
+    store.mark_aggregate_outbox_retry(oid, error="perm", next_attempt_ms=0, terminal=True)
+    with store._connection() as db:
+        row = db.execute(
+            "SELECT delivery_status, chart_bytes FROM smart_money_aggregate_outbox WHERE outbox_id=?",
+            (oid,)).fetchone()
+    assert row["delivery_status"] == "FAILED" and row["chart_bytes"] is None
+
+    # Lightweight cursor read + no-op cursor update.
+    w = _wallet(1)
+    store.upsert_wallet(w, selected=True)
+    store.update_wallet_cursor(w, fill_time_ms=5000, fill_id="f1")
+    cur, base_ok = store.get_wallet_cursor(w)
+    assert cur == 5000 and base_ok is False
+    with store._connection() as db:
+        t_first = db.execute(
+            "SELECT updated_at_ms FROM smart_money_wallets WHERE wallet=?", (w,)).fetchone()["updated_at_ms"]
+        db.execute("UPDATE smart_money_wallets SET updated_at_ms=? WHERE wallet=?", (t_first - 9999, w))
+    store.update_wallet_cursor(w, fill_time_ms=5000, fill_id="f1")
+    with store._connection() as db:
+        t_after = db.execute(
+            "SELECT updated_at_ms FROM smart_money_wallets WHERE wallet=?", (w,)).fetchone()["updated_at_ms"]
+    assert t_after == t_first - 9999  # no-op write skipped!
+
+    # Monitor skips bundle_loader between closed 1h candles.
+    positions = _seed_store(store)
+    cohort = open_cohorts(positions)[0]
+    t0_ms = int(pd.Timestamp("2026-12-10 20:00:00", tz="UTC").timestamp() * 1000)
+    calls = []
+    rec = _record(cohort, _bundle(last_low=100.0, last_high=102.0),
+                  last_candle_ms=t0_ms, created_at_ms=t0_ms, root_msg_id=777,
+                  trailing_stop_enabled=True)
+    rec["trigger_timeframe"] = "1h"
+    rec["last_event_check_ms"] = t0_ms + 3_600_000
+    assert store.create_aggregate_trade(rec)
+    coord = AggregateCoordinator(
+        store, bundle_loader=lambda a: calls.append(a) or None,
+        trailing_stop_enabled=True)
+    # 5 minutes after 20:00 candle closed (21:05): 21:00 candle hasn't closed yet -> 0 loads!
+    coord.step(now_ms=t0_ms + 3_900_000, publication_ready=False)
+    assert calls == []
+    # Also heartbeat hasn't elapsed (300s < 600s) -> last_event_check_ms NOT rewritten!
+    assert store.get_aggregate_trade(rec["trade_id"])["last_event_check_ms"] == t0_ms + 3_600_000
+    # After heartbeat elapses (21:11, 660s >= 600s), cursor updates while bundle is still skipped.
+    coord.step(now_ms=t0_ms + 4_260_000, publication_ready=False)
+    assert calls == []
+    assert store.get_aggregate_trade(rec["trade_id"])["last_event_check_ms"] == t0_ms + 4_260_000
+    # Once 21:00 candle actually closes at 22:00, bundle IS loaded!
+    coord.step(now_ms=t0_ms + 7_200_000, publication_ready=False)
+    assert calls == [cohort.asset]
+
+    # _maybe_recompute_rankings skips repeat writes when nothing changed.
+    rt = SmartMoneyRuntime(SmartMoneyConfig(enabled=True), store=store)
+    assert rt._maybe_recompute_rankings(now_ms) is True
+    first_count = rt.status.counters.get("ranking_completed", 0)
+    assert rt._maybe_recompute_rankings(now_ms + 120_000) is False
+    assert rt.status.counters.get("ranking_completed", 0) == first_count
+    rt._rankings_dirty_wallets.add(w)
+    # Still within 30-min cooldown -> deferred.
+    assert rt._maybe_recompute_rankings(now_ms + 300_000) is False
+    # After cooldown -> recomputes!
+    assert rt._maybe_recompute_rankings(now_ms + 1_900_000) is True
+    assert rt.status.counters.get("ranking_completed", 0) == first_count + 1
+

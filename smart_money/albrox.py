@@ -2118,3 +2118,11 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
                          getattr(aggregate.candidate, "symbol", ""),
                          aggregate.trigger_timeframe)
         return None
+    finally:
+        try:
+            import gc
+            # Do not call plt.close("all"): viva-scanner shares this process
+            # and generate_chart already closes its own Figure instance.
+            gc.collect()
+        except Exception:
+            pass

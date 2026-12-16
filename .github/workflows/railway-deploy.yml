@@ -107,7 +107,8 @@ jobs:
       - name: validate exact disconnected Setup 4 destination
         id: preflight
         run: |
-          python3 - <<'PY'
+          set +e
+          python3 - <<'PY' >/tmp/sm_preflight.out 2>/tmp/sm_preflight.err
           import json, os, re, time, urllib.error, urllib.request
           from pathlib import Path
 
@@ -350,6 +351,28 @@ jobs:
               "latest_status": latest.get("status") or "NONE",
           }, sort_keys=True))
           PY
+          rc=$?
+          cat /tmp/sm_preflight.out
+          cat /tmp/sm_preflight.err >&2
+          if [ "$rc" -ne 0 ]; then
+            python3 - <<'PYERR'
+          import os
+          from pathlib import Path
+          raw = Path("/tmp/sm_preflight.err").read_text(encoding="utf-8", errors="replace")
+          lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+          msg = lines[-1] if lines else "preflight exited with non-zero status"
+          for k in ("RAILWAY_API_TOKEN", "GITHUB_TOKEN", "DATABASE_URL"):
+              val = (os.environ.get(k) or "").strip()
+              if len(val) >= 8:
+                  msg = msg.replace(val, "***")
+          safe = " ".join(msg.replace("\r", " ").replace("\n", " ").split())[:240]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"preflight_error={safe}\n")
+          print(f"::error title=Setup 4 preflight failed::{safe}")
+          PYERR
+          fi
+          rm -f /tmp/sm_preflight.out /tmp/sm_preflight.err
+          exit "$rc"
 
       - name: apply exact 95-key release runtime controls without deploying
         id: runtime_controls
@@ -690,6 +713,7 @@ jobs:
         env:
           CI_GATE_OUTCOME: ${{ steps.ci_gate.outcome }}
           PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          PREFLIGHT_ERROR: ${{ steps.preflight.outputs.preflight_error }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
           RAILWAY_OUTCOME: ${{ steps.railway.outcome }}
           RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
@@ -711,6 +735,7 @@ jobs:
           result=failed
           ci_gate=$CI_GATE_OUTCOME
           preflight=$PREFLIGHT_OUTCOME
+          preflight_error=$PREFLIGHT_ERROR
           upload=$UPLOAD_OUTCOME
           railway=$RAILWAY_OUTCOME
           railway_error=$RAILWAY_ERROR
