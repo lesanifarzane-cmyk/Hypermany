@@ -15,6 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -162,7 +163,9 @@ class SmartMoneyRuntime:
                 self.store, bundle_loader=self._aggregate_bundle,
                 poll_seconds=config.aggregate_poll_seconds,
                 details_enabled=bool(config.telegram_enabled and config.details_chat_id),
-                trailing_stop_enabled=bool(config.aggregate_trailing_stop_enabled))
+                trailing_stop_enabled=bool(config.aggregate_trailing_stop_enabled),
+                max_position_age_ms=int(config.aggregate_max_position_age_hours) * 3_600_000,
+                max_entry_deviation=Decimal(str(config.aggregate_max_entry_deviation_pct)))
             if config.aggregate_enabled else None)
 
     def _aggregate_bundle(self, asset: str):

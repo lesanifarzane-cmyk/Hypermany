@@ -37,7 +37,7 @@ def _positions(direction="LONG", *, start_idx=1, count=3, market="PERP",
             entry_price=Decimal(str(entries[offset % len(entries)])),
             mark_price=Decimal("101"), position_value=Decimal("1000"),
             leverage=Decimal("2"),
-            opened_at_ms=1_700_000_000_000 + (start_idx + offset) * 60_000,
+            opened_at_ms=int(pd.Timestamp("2026-12-12 07:00:00", tz="UTC").timestamp() * 1000) + (start_idx + offset) * 60_000,
             position_id=f"p{start_idx + offset}-{market}-{direction}")
         for offset in range(count)
     ]

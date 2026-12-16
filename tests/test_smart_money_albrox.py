@@ -265,3 +265,50 @@ def test_adapt_candidate_freezes_trail_stops_by_default():
     assert adapted.ladder["current_sl"] == adapted.stop_price
     assert all(s == adapted.stop_price for s in adapted.ladder["trail_stops"])
 
+
+def test_build_best_candidate_does_not_veto_when_albrox_has_no_pattern():
+    bundle = MarketBundle(
+        symbol="BTCUSDT",
+        frames={tf: _frame(tf) for tf in ("1h", "4h", "1d")},
+        ticker={"source": "OURBIT"})
+    selected = build_best_candidate(
+        _cohort(), bundle=bundle, detector=lambda _b, _s: None)
+    assert selected is not None
+    assert selected.trigger_timeframe in {"1h", "4h", "1d"}
+    assert len(selected.targets) == 3
+    assert selected.stop_price < float(_cohort().planned_entry)
+    assert selected.targets[0] > float(_cohort().planned_entry)
+    assert selected.candidate.metadata["albrox_pattern_detected"] is False
+    assert all(s == selected.stop_price for s in selected.ladder["trail_stops"])
+
+    # Opt-in strict mode still returns None when no ALBROX pattern is detected.
+    assert build_best_candidate(
+        _cohort(), bundle=bundle, detector=lambda _b, _s: None,
+        require_albrox_pattern=True) is None
+
+    # SHORT cohort fallback puts stop above entry and targets below entry.
+    short_positions = [
+        PositionState(wallet=f"0xs{i}", asset="BTC", market="PERP",
+                      signed_size=Decimal("-1"), entry_price=Decimal(v),
+                      opened_at_ms=1_700_000_000_000 + i * 60_000,
+                      position_id=f"ps{i}")
+        for i, v in enumerate(("44300", "44500", "44700"), 1)
+    ]
+    short_bundle = MarketBundle(
+        symbol="BTCUSDT",
+        frames={
+            tf: pd.DataFrame({
+                "timestamp": pd.date_range("2026-12-01", periods=80,
+                                           freq={"1h": "h", "4h": "4h", "1d": "D"}[tf]),
+                "open": [44500.0] * 80, "high": [45100.0] * 80,
+                "low": [44000.0] * 80, "close": [44550.0] * 80,
+                "volume": [10.0] * 80,
+            }) for tf in ("1h", "4h", "1d")
+        }, ticker={"source": "OURBIT"})
+    short_cohort = open_cohorts(short_positions)[0]
+    short_sel = build_best_candidate(
+        short_cohort, bundle=short_bundle, detector=lambda _b, _s: None)
+    assert short_sel is not None
+    assert short_sel.stop_price > float(short_cohort.planned_entry)
+    assert all(t < float(short_cohort.planned_entry) for t in short_sel.targets)
+    assert short_sel.targets[0] > short_sel.targets[1] > short_sel.targets[2]
