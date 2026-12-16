@@ -563,31 +563,49 @@ class SqlRadarStore:
                  normalize_wallet(wallet)),
             )
 
+    def get_wallet_cursor(self, wallet: str) -> tuple[int, bool]:
+        """Lightweight read of fill cursor + baseline flag (skips analytics JSON)."""
+        self.init_schema()
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT last_fill_time_ms, baseline_complete
+                   FROM smart_money_wallets WHERE wallet=?""",
+                (normalize_wallet(wallet),),
+            ).fetchone()
+        if row is None:
+            return 0, False
+        return int(row["last_fill_time_ms"] or 0), bool(row["baseline_complete"])
+
     def update_wallet_cursor(self, wallet: str, *, fill_time_ms: int,
                              fill_id: str, reconcile_ms: int | None = None) -> None:
         self.init_schema()
         now = _now_ms()
+        rec_ms = int(reconcile_ms or 0)
         with self._connection() as db:
             db.execute(
                 """UPDATE smart_money_wallets SET
                    last_fill_time_ms=CASE WHEN last_fill_time_ms < ? THEN ? ELSE last_fill_time_ms END,
                    last_fill_id=CASE WHEN last_fill_time_ms <= ? THEN ? ELSE last_fill_id END,
                    last_reconcile_ms=CASE WHEN ? > 0 THEN ? ELSE last_reconcile_ms END,
-                   updated_at_ms=? WHERE wallet=?""",
+                   updated_at_ms=? WHERE wallet=?
+                   AND (last_fill_time_ms < ?
+                        OR (last_fill_time_ms = ? AND COALESCE(last_fill_id, '') != ?)
+                        OR (? > 0 AND last_reconcile_ms != ?))""",
                 (fill_time_ms, fill_time_ms, fill_time_ms, fill_id,
-                 int(reconcile_ms or 0), int(reconcile_ms or 0), now,
-                 normalize_wallet(wallet)),
+                 rec_ms, rec_ms, now, normalize_wallet(wallet),
+                 fill_time_ms, fill_time_ms, fill_id, rec_ms, rec_ms),
             )
 
     def update_funding_cursor(self, wallet: str, time_ms: int) -> None:
         self.init_schema()
+        t_ms = int(time_ms)
         with self._connection() as db:
             db.execute(
                 """UPDATE smart_money_wallets SET
                    last_funding_time_ms=CASE WHEN last_funding_time_ms < ?
                        THEN ? ELSE last_funding_time_ms END,
-                   updated_at_ms=? WHERE wallet=?""",
-                (int(time_ms), int(time_ms), _now_ms(), normalize_wallet(wallet)),
+                   updated_at_ms=? WHERE wallet=? AND last_funding_time_ms < ?""",
+                (t_ms, t_ms, _now_ms(), normalize_wallet(wallet), t_ms),
             )
 
     def replace_ranks(self, ranked: Iterable[WalletMetrics]) -> None:
@@ -1335,12 +1353,19 @@ class SqlRadarStore:
                                     next_attempt_ms: int, terminal: bool = False) -> None:
         self.init_schema()
         with self._connection() as db:
-            db.execute(
-                """UPDATE smart_money_aggregate_outbox SET delivery_status=?,
-                       delivery_error=?,next_attempt_ms=?,delivery_claimed_at_ms=0
-                   WHERE outbox_id=? AND delivery_status='SENDING'""",
-                ("FAILED" if terminal else "RETRY", str(error)[:300],
-                 int(next_attempt_ms), str(outbox_id)))
+            if terminal:
+                db.execute(
+                    """UPDATE smart_money_aggregate_outbox SET delivery_status='FAILED',
+                           delivery_error=?,next_attempt_ms=?,delivery_claimed_at_ms=0,
+                           chart_bytes=NULL
+                       WHERE outbox_id=? AND delivery_status='SENDING'""",
+                    (str(error)[:300], int(next_attempt_ms), str(outbox_id)))
+            else:
+                db.execute(
+                    """UPDATE smart_money_aggregate_outbox SET delivery_status='RETRY',
+                           delivery_error=?,next_attempt_ms=?,delivery_claimed_at_ms=0
+                       WHERE outbox_id=? AND delivery_status='SENDING'""",
+                    (str(error)[:300], int(next_attempt_ms), str(outbox_id)))
 
     def mark_aggregate_only_event(self, event_id: str, *, detail: str = "") -> None:
         """Complete a wallet-position event without a per-wallet main-channel post."""
@@ -1861,23 +1886,57 @@ class SqlRadarStore:
                 (_now_ms(), str(lease_name), str(owner_id)),
             )
 
+    def next_public_code(self, market: str = "PERP") -> str:
+        """Atomically allocate the next monotonic 7-digit Smart Money public ID.
+
+        Uses a dedicated sentinel row inside ``smart_money_chart_budgets`` (which
+        already carries PostgreSQL RLS grants for ``viva_app`` and is excluded from
+        ``prune()``) so no extra schema migration is required.
+        Format: ``VIVA-HYMY-P0000001`` (perp) or ``VIVA-HYMY-S0000001`` (spot).
+        """
+        self.init_schema()
+        prefix = "S" if str(market or "PERP").strip().upper() == "SPOT" else "P"
+        key = f"__SEQ_PUBLIC_CODE_{prefix}__"
+        now = _now_ms()
+        with self._connection() as db:
+            row = db.execute(
+                """INSERT INTO smart_money_chart_budgets
+                   (asset, window_start_ms, chart_count, updated_at_ms)
+                   VALUES (?, 0, 1, ?)
+                   ON CONFLICT (asset, window_start_ms) DO UPDATE SET
+                     chart_count = smart_money_chart_budgets.chart_count + 1,
+                     updated_at_ms = excluded.updated_at_ms
+                   RETURNING chart_count""",
+                (key, now),
+            ).fetchone()
+        seq = int(row["chart_count"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0])
+        return f"VIVA-HYMY-{prefix}{seq:07d}"
+
     def prune(self, *, event_days: int, fill_days: int,
               now_ms: int | None = None) -> dict[str, int]:
         self.init_schema()
         now = int(now_ms or _now_ms())
-        event_cutoff = now - max(30, int(event_days)) * 86_400_000
+        keep_event_days = max(7, int(event_days))
+        event_cutoff = now - keep_event_days * 86_400_000
+        skipped_cutoff = now - 3 * 86_400_000
         fill_cutoff = now - max(7, int(fill_days)) * 86_400_000
+        trade_cutoff = now - max(30, keep_event_days) * 86_400_000
+        discovery_cutoff = now - max(14, keep_event_days) * 86_400_000
         budget_cutoff = now - 7 * 86_400_000
         with self._connection() as db:
             fills = db.execute(
                 "DELETE FROM smart_money_fills WHERE processed_at_ms < ?",
                 (fill_cutoff,))
-            events = db.execute(
+            # Prune ALL skipped events (including SKIPPED_PAUSED and
+            # SKIPPED_LOW_CONFIDENCE) after 3-7 days using a bound LIKE param
+            # so psycopg2 never interprets '%' as a placeholder.
+            events_skipped = db.execute(
                 """DELETE FROM smart_money_events WHERE created_at_ms < ?
-                   AND delivery_status IN (
-                     'DELIVERED','FAILED','SKIPPED_TELEGRAM_DISABLED',
-                     'SKIPPED_RECOVERED','SKIPPED_PUBLICATION_GATE',
-                     'SKIPPED_AGGREGATE_ONLY')""",
+                   AND delivery_status LIKE ?""",
+                (skipped_cutoff, "SKIPPED_%"))
+            events_done = db.execute(
+                """DELETE FROM smart_money_events WHERE created_at_ms < ?
+                   AND delivery_status IN ('DELIVERED','FAILED')""",
                 (event_cutoff,))
             outbox = db.execute(
                 """DELETE FROM smart_money_aggregate_outbox WHERE created_at_ms < ?
@@ -1888,15 +1947,25 @@ class SqlRadarStore:
             trades = db.execute(
                 """DELETE FROM smart_money_aggregate_trades WHERE updated_at_ms < ?
                    AND status='CLOSED'""",
-                (event_cutoff,))
+                (trade_cutoff,))
             budgets = db.execute(
-                "DELETE FROM smart_money_chart_budgets WHERE updated_at_ms < ?",
-                (budget_cutoff,))
+                """DELETE FROM smart_money_chart_budgets WHERE updated_at_ms < ?
+                   AND asset NOT LIKE ?""",
+                (budget_cutoff, "__SEQ_%"))
+            disc_cands = db.execute(
+                "DELETE FROM smart_money_discovery_candidates WHERE created_at_ms < ?",
+                (discovery_cutoff,))
+            disc_runs = db.execute(
+                """DELETE FROM smart_money_discovery_runs WHERE created_at_ms < ?
+                   AND status IN ('COMPLETED','FAILED','PARTIAL')""",
+                (discovery_cutoff,))
         return {"fills": max(0, _rowcount(fills)),
-                "events": max(0, _rowcount(events)),
+                "events": max(0, _rowcount(events_skipped)) + max(0, _rowcount(events_done)),
                 "aggregate_outbox": max(0, _rowcount(outbox)),
                 "aggregate_trades": max(0, _rowcount(trades)),
-                "chart_budgets": max(0, _rowcount(budgets))}
+                "chart_budgets": max(0, _rowcount(budgets)),
+                "discovery_candidates": max(0, _rowcount(disc_cands)),
+                "discovery_runs": max(0, _rowcount(disc_runs))}
 
 
 class _PgSession:

@@ -42,6 +42,7 @@ from smart_money.aggregate import (
     reference_prices,
     reversal_move_reached,
     symbol_continuation_summary,
+    trade_public_code,
 )
 from smart_money.albrox import (
     SM_BE_BUFFER_PCT,
@@ -607,12 +608,16 @@ class AggregateCoordinator:
                 self.store.disable_aggregate_chart(outbox_id, error="CHART_CANDIDATE_UNAVAILABLE")
                 return
             trade_ladder = trade.get("ladder")
-            if tp_label or exit_reason or isinstance(trade_ladder, Mapping):
+            pub_code = trade_public_code(trade)
+            if tp_label or exit_reason or isinstance(trade_ladder, Mapping) or pub_code:
                 cand_copy = copy.deepcopy(aggregate.candidate)
                 meta = getattr(cand_copy, "metadata", None)
                 if not isinstance(meta, dict):
                     meta = {}
                     cand_copy.metadata = meta
+                if pub_code:
+                    meta["public_code"] = pub_code
+                    meta["artifact_signal_id"] = pub_code
                 if isinstance(trade_ladder, Mapping) and trade_ladder:
                     meta["target_ladder"] = copy.deepcopy(dict(trade_ladder))
                     hit_i = int(trade_ladder.get("hit_index") or 0)
@@ -687,7 +692,8 @@ class AggregateCoordinator:
         trade_id = str(trade.get("trade_id") or "")
         text = format_tp_hit_fa(
             trade, tp_label=label, price=price,
-            trailing_stop_enabled=self.trailing_stop_enabled)
+            trailing_stop_enabled=self.trailing_stop_enabled,
+            hit_time_ms=hit_time_ms)
         created, outbox_id = self.store.create_aggregate_outbox(
             kind=f"AGGREGATE_{label}",
             trade_id=trade_id,
@@ -724,7 +730,7 @@ class AggregateCoordinator:
             trade, reason=reason, price=price,
             wallet_count=wallet_count, hit_tps=hit_tps,
             pattern_fa=pattern_fa, pattern_code=pattern_code,
-            monitor_tf=monitor_tf)
+            monitor_tf=monitor_tf, exit_time_ms=exit_time_ms)
         created, outbox_id = self.store.create_aggregate_outbox(
             kind="AGGREGATE_EXIT",
             trade_id=trade_id,
@@ -809,16 +815,34 @@ class AggregateCoordinator:
             asset, since_ms=since_ms, end_ms=now_ms)
         wallet_exit = _wallet_exit_event(events, trade, after_ms=created_at)
 
-        # 2. Inspect newly closed candles via VIVA's ladder (fixed SL by default).
-        bundle = self._load_bundle(asset, bundle_cache)
+        # 2. Check whether a new closed candle is due before fetching OHLCV.
+        # On 1h/4h trades this skips ~98–99% of redundant 60s bundle fetches.
+        tf_dur_ms = {"15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+                     "4h": 14_400_000, "1d": 86_400_000}.get(str(timeframe or "").lower(), 3_600_000)
+        last_candle_ms = int(trade.get("last_candle_ms") or 0)
+        if last_candle_ms <= 0 or now_ms <= 0:
+            candle_due = True
+        elif (last_candle_ms % tf_dur_ms) == 0:
+            candle_due = now_ms >= (last_candle_ms + 2 * tf_dur_ms)
+        else:
+            candle_due = now_ms >= (last_candle_ms + tf_dur_ms)
+
+        snap_exit_probe = (
+            _wallet_exit_from_positions(
+                trade, position_map, now_ms=now_ms, fallback_price=0.0)
+            if wallet_exit is None else None
+        )
+        need_bundle = candle_due or wallet_exit is not None or snap_exit_probe is not None
+        bundle = self._load_bundle(asset, bundle_cache) if need_bundle else None
         last_price = _bundle_price(bundle)
         if wallet_exit is None:
             wallet_exit = _wallet_exit_from_positions(
                 trade, position_map, now_ms=now_ms, fallback_price=last_price)
 
-        last_candle_ms = int(trade.get("last_candle_ms") or 0)
-        candles = _closed_candles_after(
-            bundle, timeframe, last_candle_ms, now_ms=now_ms)
+        candles = (
+            _closed_candles_after(bundle, timeframe, last_candle_ms, now_ms=now_ms)
+            if (bundle is not None and candle_due) else []
+        )
         ladder = copy.deepcopy(trade.get("ladder") or {})
         if not self.trailing_stop_enabled:
             ladder = _freeze_ladder_stop(ladder)
@@ -837,8 +861,6 @@ class AggregateCoordinator:
         is_v3_ladder = str(ladder.get("schema") or "") == "SM_SD_LADDER_V3"
         direction_u = str(trade.get("direction") or ladder.get("direction") or "LONG").upper()
         sign_dir = 1.0 if direction_u == "LONG" else -1.0
-        tf_dur_ms = {"15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
-                     "4h": 14_400_000, "1d": 86_400_000}.get(str(timeframe or "").lower(), 3_600_000)
 
         if candles and ladder:
             from analysis.trade_management import advance_ladder
@@ -953,19 +975,25 @@ class AggregateCoordinator:
                          or SM_REVERSAL_MONITOR_TF.get(str(timeframe or "").lower(), "15m")).lower()
             tp1_open_ms = int(ladder.get("tp1_hit_ms") or new_last_candle_ms or 0)
             tp1_close_ms = (tp1_open_ms + tf_dur_ms - 1) if tp1_open_ms > 0 else 0
-            after_ms = max(tp1_close_ms, int(ladder.get("last_reversal_check_ms") or 0))
-            loader = self.monitor_candle_loader or fetch_monitor_candles
+            last_rev_ms = int(ladder.get("last_reversal_check_ms") or 0)
+            after_ms = max(tp1_close_ms, last_rev_ms)
+            mon_tf_ms = {"15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+                         "4h": 14_400_000, "1d": 86_400_000}.get(mon_tf, 900_000)
+            mon_due = (
+                last_rev_ms <= 0 or now_ms <= 0
+                or (now_ms >= last_rev_ms + (2 * mon_tf_ms if (last_rev_ms % mon_tf_ms) == 0 else mon_tf_ms))
+            )
             mon_frame = None
-            try:
+            if mon_due:
+                loader = self.monitor_candle_loader or fetch_monitor_candles
                 try:
-                    mon_frame = loader(asset, mon_tf, now_ms=now_ms)
-                except TypeError:
-                    mon_frame = loader(asset, mon_tf)
-            except Exception:
-                mon_frame = None
+                    try:
+                        mon_frame = loader(asset, mon_tf, now_ms=now_ms)
+                    except TypeError:
+                        mon_frame = loader(asset, mon_tf)
+                except Exception:
+                    mon_frame = None
             if mon_frame is not None and len(mon_frame) >= 22:
-                mon_tf_ms = {"15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
-                             "4h": 14_400_000, "1d": 86_400_000}.get(mon_tf, 900_000)
                 targets_l = [float(x) for x in (ladder.get("targets") or ())]
                 tp1_px = targets_l[0] if targets_l else 0.0
                 curr_sl_px = float(ladder.get("current_sl") or 0.0)
@@ -1015,7 +1043,12 @@ class AggregateCoordinator:
             chosen_exit = wallet_exit or own_exit
 
         updates: dict[str, Any] = {}
-        if now_ms > cursor_ms:
+        # Persist last_event_check_ms only when state actually changed, events
+        # were seen, or the 10-minute heartbeat elapsed (cuts ~90% of writes).
+        state_dirty = bool(
+            events or new_last_candle_ms > last_candle_ms
+            or ladder_changed or chosen_exit is not None)
+        if now_ms > cursor_ms and (state_dirty or (now_ms - cursor_ms) >= 600_000):
             updates["last_event_check_ms"] = now_ms
         if new_last_candle_ms > last_candle_ms:
             updates["last_candle_ms"] = new_last_candle_ms
@@ -1049,6 +1082,8 @@ class AggregateCoordinator:
             trade.update(updates)
             hit_tps = int(ladder.get("hit_index") or 0)
             if publication_ready:
+                if bundle is None:
+                    bundle = self._load_bundle(asset, bundle_cache)
                 self._enqueue_exit(
                     trade, reason=chosen_exit["reason"],
                     price=float(chosen_exit["price"] or 0.0),
@@ -1105,7 +1140,8 @@ class AggregateCoordinator:
                 continue
             text = format_symbol_activity_fa(
                 summary, window_label=label,
-                trade_id=str(trade.get("trade_id") or ""))
+                trade_id=str(trade.get("trade_id") or ""),
+                public_code=trade_public_code(trade))
             self.store.create_aggregate_outbox(
                 kind="SYMBOL_ACTIVITY",
                 trade_id=str(trade.get("trade_id") or ""),
@@ -1304,6 +1340,19 @@ class AggregateCoordinator:
             if not self.trailing_stop_enabled:
                 ladder = _freeze_ladder_stop(ladder)
             trade_id = f"smagg-{cohort.signature}"
+            existing_trade = self.store.get_aggregate_trade(trade_id)
+            public_code = (
+                trade_public_code(existing_trade)
+                if existing_trade is not None
+                else self.store.next_public_code(cohort.market)
+            )
+            cand_meta = getattr(aggregate.candidate, "metadata", None)
+            if not isinstance(cand_meta, dict):
+                cand_meta = {}
+                aggregate.candidate.metadata = cand_meta
+            cand_meta["public_code"] = public_code
+            cand_meta["artifact_signal_id"] = public_code
+            ladder["public_code"] = public_code
             last_candle = _latest_closed_ms(
                 bundle or aggregate.bundle, aggregate.trigger_timeframe, now_ms=now)
             actual_entry = decimal_value(
@@ -1313,6 +1362,7 @@ class AggregateCoordinator:
                 actual_entry = cohort.planned_entry
             record = {
                 "trade_id": trade_id,
+                "public_code": public_code,
                 "asset": cohort.asset,
                 "market": cohort.market,
                 "direction": cohort.direction,

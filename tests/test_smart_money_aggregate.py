@@ -147,13 +147,14 @@ def test_activity_report_dedupes_events_and_includes_gold_and_spot():
         rows, window_label="۰۸ تا ۱۰",
         active_wallet_count=2, open_wallet_count=3, tracked_wallet_count=100,
         generated_at_ms=1_797_379_200_000)
+    assert "VIVA-HYPERMONEY-SIGNALS · 2H REPORT" in text
     assert "VIVA-MON-SIGNALS" in text
-    assert "هشدار معاملات فیوچرز Hypermany" in text
-    assert "تهران" in text
+    assert "هشدار معاملات فیوچرز اسمارت مانی" in text
+    assert "Tehran time:" in text
     assert "تعداد 2 والت از مجموع 100 والت تحت نظر" in text
     assert "BTCUSDT" in text
     assert "[SPOT] PURR" in text
-    assert "__________________________" in text
+    assert "━━━━━━━━━━━━━━━━━━━━" in text
     assert "1 - 📈" in text
     assert "از مجموع 3 پوزیشن باز روی نماد BTCUSDT، 2 تریدر پوزیشن لانگ گرفته اند و 1 تریدر پوزیشن شورت گرفته اند" in text
     assert "➕ ورود 2" in text
@@ -199,7 +200,7 @@ def test_global_activity_compact_usd_deltas_and_pagination():
     assert len(pages) >= 2
     assert all(len(p) <= 1900 for p in pages)
     assert "صفحه 1 از" in pages[0]
-    assert "ادامه گزارش کانال VIVA-MON-SIGNALS · Hypermany" in pages[1]
+    assert "ادامه گزارش (صفحه 2 از" in pages[1]
     assert "12.3m$" in pages[0] and "950k$" in pages[0]
     assert "⬇️ کاهش 2" in pages[0] and "✖️ بسته 1" in pages[0]
 
@@ -244,15 +245,19 @@ def test_symbol_continuation_summary_aggregates_notional_and_weighted_avg():
     assert summary["entry_count"] == 2
     assert Decimal(summary["total_notional_usd"]) == Decimal("4000")
     assert Decimal(summary["average_entry"]) == Decimal("115")  # (100*1000+120*3000)/4000
-    msg = format_symbol_activity_fa(summary, window_label="10:00–12:00 IRST", trade_id="t-1")
-    assert "2" in msg and "$4,000" in msg and "115" in msg and "t-1" in msg
+    msg = format_symbol_activity_fa(summary, window_label="10:00–12:00 IRST", trade_id="VIVA-HYMY-P0000007")
+    assert "2" in msg and "$4,000" in msg and "115" in msg and "VIVA-HYMY-P0000007" in msg
+    assert "VIVA-HYPERMONEY-SIGNALS · 2H UPDATE" in msg
+    legacy_msg = format_symbol_activity_fa(summary, window_label="10:00–12:00 IRST", trade_id="t-1")
+    assert "VIVA-HYMY-P9" in legacy_msg and "t-1" not in legacy_msg
     assert symbol_continuation_summary(
         [], asset="BTC", market="PERP", direction="LONG", start_ms=0, end_ms=1000) is None
 
 
 def test_formatters_escape_html_include_trade_id_and_cap_caption():
     trade = {
-        "trade_id": "smagg-<id>&1",
+        "trade_id": "smagg-1",
+        "public_code": "VIVA-HYMY-P<1>&x",
         "asset": "BTC", "market": "PERP", "direction": "LONG",
         "wallets": ["0xa", "0xb", "0xc"],
         "tier_counts": {GOLD: 2, SILVER: 1},
@@ -260,25 +265,49 @@ def test_formatters_escape_html_include_trade_id_and_cap_caption():
         "entry_low": "100", "entry_high": "102", "planned_entry": "101",
         "trigger_timeframe": "4h", "pattern_name": "TRI<ANGLE>&X",
         "stop_price": "98", "targets": ["104", "107", "110"],
+        "created_at_ms": 1_797_379_200_000,
     }
     entry_msg = format_aggregate_trade_fa(trade)
-    assert "&lt;id&gt;&amp;1" in entry_msg
+    assert "VIVA-HYMY-P&lt;1&gt;&amp;x" in entry_msg
     assert "TRI&lt;ANGLE&gt;&amp;X" in entry_msg
+    assert "VIVA-HYPERMONEY-SIGNALS" in entry_msg
+    assert "DIRECTION: LONG" in entry_msg
+    assert "Tehran time:" in entry_msg
+    assert "ENTRY ZONE" in entry_msg and "STOP LOSS" in entry_msg and "TAKE PROFIT" in entry_msg
     assert "PLATINUM" in entry_msg
     assert "GOLD" not in entry_msg and "SILVER" not in entry_msg
     assert "طلایی" not in entry_msg and "نقره‌ای" not in entry_msg
     assert "$12,500" in entry_msg
     assert "اطمینان" not in entry_msg
+    assert "VIVA-MON-SIGNALS" in entry_msg
 
-    tp_msg = format_tp_hit_fa(trade, tp_label="TP1", price="104", trailing_stop_enabled=False)
-    assert "TP1" in tp_msg and "تریلینگ استاپ غیرفعال" in tp_msg
+    # Legacy trade without public_code maps deterministically to VIVA-HYMY-P9xxxxxx.
+    import re as _re
+    legacy = dict(trade)
+    legacy.pop("public_code")
+    legacy_msg = format_aggregate_trade_fa(legacy)
+    assert _re.search(r"VIVA-HYMY-P9\d{6}", legacy_msg)
+    assert "smagg-1" not in legacy_msg
 
-    exit_msg = format_exit_fa(trade, reason="WALLET_EXIT", price="105", wallet_count=3, hit_tps=1)
-    assert "خروج والت عضو" in exit_msg and "&lt;id&gt;&amp;1" in exit_msg
+    tp_msg = format_tp_hit_fa(trade, tp_label="TP1", price="104", trailing_stop_enabled=False,
+                              hit_time_ms=1_797_382_800_000)
+    assert "TP1 HIT" in tp_msg and "تریلینگ استاپ غیرفعال" in tp_msg
+
+    exit_msg = format_exit_fa(trade, reason="WALLET_EXIT", price="105", wallet_count=3, hit_tps=1,
+                              exit_time_ms=1_797_386_400_000)
+    assert "خروج والت عضو" in exit_msg and "VIVA-HYMY-P&lt;1&gt;&amp;x" in exit_msg
 
     long_html = "<b>" + ("الف" * 1500) + "</b>"
     caption = format_chart_caption(long_html)
     assert "<b>" not in caption and len(caption) == 1024 and caption.endswith("…")
+
+    # Card caption over 1024 preserves trailing ID and channel footer.
+    huge_card = ("🟢 <b>VIVA-HYPERMONEY-SIGNALS</b>\n"
+                 + ("• متن طولانی نمونه برای تست برش کپشن\n" * 40)
+                 + "━━━━━━━━━━━━━━━━━━━━\n🆔 <code>VIVA-HYMY-P0000042</code>\n⚡ <b>VIVA-MON-SIGNALS</b>")
+    card_cap = format_chart_caption(huge_card)
+    assert len(card_cap) <= 1024
+    assert "VIVA-HYMY-P0000042" in card_cap and "VIVA-MON-SIGNALS" in card_cap
 
 
 def test_wallet_exit_detects_full_close_or_reverse_not_partial_reduce():
@@ -380,19 +409,19 @@ def test_cohort_tier_label_single_english_and_platinum_for_mixed():
         "stop_price": "104", "targets": ["98", "95", "92"],
     }
     gold_msg = format_aggregate_trade_fa({**base, "tier_counts": {GOLD: 3}})
-    assert "🥇 <b>سطح سیگنال: GOLD</b>" in gold_msg
+    assert "🥇 <b>GOLD</b>" in gold_msg
     assert "طلایی" not in gold_msg and "×3" not in gold_msg
 
     mixed_trade = {**base, "tier_counts": {DIAMOND: 1, GOLD: 1, SILVER: 1}}
     mixed_msg = format_aggregate_trade_fa(mixed_trade)
-    assert "🏆 <b>سطح سیگنال: PLATINUM</b>" in mixed_msg
+    assert "🏆 <b>PLATINUM</b>" in mixed_msg
     for forbidden in ("DIAMOND", "GOLD", "SILVER", "الماس", "طلایی", "نقره‌ای"):
         assert forbidden not in mixed_msg
 
     tp_msg = format_tp_hit_fa(mixed_trade, tp_label="TP1", price="98")
     exit_msg = format_exit_fa(mixed_trade, reason="STOP", price="104", wallet_count=3, hit_tps=0)
-    assert "🏆 <b>سطح سیگنال: PLATINUM</b>" in tp_msg
-    assert "🏆 <b>سطح سیگنال: PLATINUM</b>" in exit_msg
+    assert "🏆 <b>PLATINUM</b>" in tp_msg
+    assert "🏆 <b>PLATINUM</b>" in exit_msg
 
 
 def test_format_aggregate_trade_fa_two_tier_entry_and_sd_tags():
@@ -426,7 +455,7 @@ def test_format_aggregate_trade_fa_two_tier_entry_and_sd_tags():
         },
     }
     msg = format_aggregate_trade_fa(trade)
-    assert "💎 <b>سطح سیگنال: DIAMOND</b>" in msg
+    assert "💎 <b>DIAMOND</b>" in msg
     assert "ورود پله‌ای" in msg and "+1.3٪" in msg
     assert "پله اول (لایو · 50٪)" in msg and "پله دوم (کف والت‌ها · 50٪)" in msg
     assert "60.6" in msg and "62" in msg
@@ -448,14 +477,18 @@ def test_every_line_starts_with_persian_word_and_mm_card_math():
     )
 
     def _assert_rtl_lines(html_text: str) -> None:
+        """Pure-English header/TP/ID lines render LTR; any line containing Persian
+        must start with a Persian character so Telegram BiDi never scrambles it."""
         plain = re.sub(r"<[^>]+>", "", html_text)
         for line in plain.splitlines():
             s = line.strip()
             if not s or set(s) <= set("━_-•─= "):
                 continue
+            if not re.search(r"[\u0600-\u06FF]", s):
+                continue
             m = re.search(r"[A-Za-z\u0600-\u06FF]", s)
             if m is not None:
-                assert "\u0600" <= m.group(0) <= "\u06FF", f"Line starts with non-Persian: {s!r}"
+                assert "\u0600" <= m.group(0) <= "\u06FF", f"Persian line starts with Latin: {s!r}"
 
     mm = compute_smart_money_mm(
         entry=100.0, stop=94.0, direction="LONG",

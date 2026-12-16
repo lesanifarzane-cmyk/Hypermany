@@ -150,6 +150,10 @@ class SmartMoneyRuntime:
         self._maintenance_lock = threading.Lock()
         self._status_lock = threading.Lock()
         self._analytics: dict[str, dict[str, Any]] = {}
+        self._rankings_dirty_wallets: set[str] = set()
+        self._metrics_digests: dict[str, str] = {}
+        self._last_rank_signature: tuple[Any, ...] | None = None
+        self._last_rankings_recompute_ms: int = 0
         self._needs_reconcile = threading.Event()
         self._stream_rotate = threading.Event()
         self._stream_connected_once = False
@@ -903,6 +907,7 @@ class SmartMoneyRuntime:
                 analytics_state=analytics)
             if committed:
                 self._analytics[fill.wallet] = analytics
+                self._rankings_dirty_wallets.add(fill.wallet)
                 self._inc(f"event_{event.base_event_type.value.lower()}")
             return committed
 
@@ -990,18 +995,19 @@ class SmartMoneyRuntime:
 
     def _recover_wallet_fills(self, wallet: str, *, max_pages: int = 2,
                               origin: EventOrigin = EventOrigin.RECOVERY) -> bool:
-        row = self.store.get_wallet(wallet) or {}
-        cursor = int(row.get("last_fill_time_ms") or 0)
+        cursor, _baseline = self.store.get_wallet_cursor(wallet)
         start = max(0, cursor - 1_000) if cursor else _now_ms() - 86_400_000
-        # Network I/O stays outside the mutation lock. Hourly low-rate polling
-        # of non-WS wallets therefore cannot hold up the live fill worker.
+        # Network I/O stays outside the mutation lock. Low-rate polling of
+        # non-WS wallets therefore cannot hold up the live fill worker.
         rows, complete = self.client.historical_fills(
             wallet, start_time_ms=start, end_time_ms=_now_ms(),
             max_pages=max(1, min(max_pages, self.config.rest_max_pages)))
+        if not rows:
+            return complete
         rows = order_fill_rows(rows)
         with self._process_lock:
-            row = self.store.get_wallet(wallet) or {}
-            if bool(row.get("baseline_complete")):
+            _cur, baseline_complete = self.store.get_wallet_cursor(wallet)
+            if baseline_complete:
                 for payload in rows:
                     self._process_payload(wallet, payload, origin)
             else:
@@ -1032,8 +1038,7 @@ class SmartMoneyRuntime:
                 logger.warning("smart_money_reconcile_failed wallet=%s error=%s",
                                wallet, str(exc)[:200])
         if not self.stop_event.is_set():
-            self._recompute_rankings(_now_ms())
-            self._rotate_ranked_live_wallets()
+            self._maybe_recompute_rankings(_now_ms())
 
     def _reconcile_wallet(self, wallet: str, *, initial: bool = False) -> None:
         with self._process_lock:
@@ -1137,17 +1142,23 @@ class SmartMoneyRuntime:
                         "smart_money_rest_registry_poll_failed wallet=%s error=%s",
                         wallet, str(exc)[:200])
             if not self.stop_event.is_set():
-                self._recompute_rankings(_now_ms())
-                self._rotate_ranked_live_wallets()
+                self._maybe_recompute_rankings(_now_ms())
             self.status.last_registry_poll_ms = _now_ms()
             self._inc("rest_registry_poll_completed")
 
     def _reconcile_worker(self) -> None:
         interval = max(60, self.config.rest_reconcile_seconds)
-        while not self.stop_event.wait(1.0):
+        while not self.stop_event.is_set():
             if not self._needs_reconcile.is_set():
-                if (_now_ms() - self.status.last_reconcile_ms) < interval * 1000:
-                    continue
+                elapsed_s = max(0.0, (_now_ms() - self.status.last_reconcile_ms) / 1000.0)
+                remaining_s = max(0.0, interval - elapsed_s)
+                if remaining_s > 0.0:
+                    self._needs_reconcile.wait(timeout=min(2.0, remaining_s))
+                    if self.stop_event.is_set():
+                        return
+                    if (not self._needs_reconcile.is_set()
+                            and (_now_ms() - self.status.last_reconcile_ms) < interval * 1000):
+                        continue
             self._needs_reconcile.clear()
             try:
                 self._reconcile_all_live()
@@ -1291,7 +1302,11 @@ class SmartMoneyRuntime:
         rank_interval = max(3600, int(self.config.ranking_interval_hours) * 3600)
         prune_interval = min(rank_interval, 86_400)
         last_rank = time.monotonic()
-        while not self.stop_event.wait(prune_interval):
+        # Run the first prune shortly after startup (5 min) so frequent deploys
+        # never reset the 24h timer and skip retention cleanup indefinitely.
+        next_wait = min(300.0, float(prune_interval))
+        while not self.stop_event.wait(next_wait):
+            next_wait = float(prune_interval)
             try:
                 now_mono = time.monotonic()
                 do_rank = (now_mono - last_rank) >= rank_interval
@@ -1299,6 +1314,7 @@ class SmartMoneyRuntime:
                 # maintenance lane; they can never multiply REST pressure.
                 with self._maintenance_lock:
                     if do_rank:
+                        self._last_rank_signature = None
                         self._bootstrap_registry()
                         self._rotate_ranked_live_wallets()
                         last_rank = now_mono
@@ -1329,23 +1345,54 @@ class SmartMoneyRuntime:
         self._stream_rotate.set()
         self._inc("live_registry_rotated")
 
+    def _maybe_recompute_rankings(self, now_ms: int, *,
+                                  min_interval_ms: int = 1_800_000) -> bool:
+        """Recompute rankings only when wallet state changed and cooldown elapsed.
+
+        Avoids rewriting 134 ``analytics_state_json`` blobs every 2 minutes when
+        no new fills arrived (saving ~250k redundant Postgres UPDATEs/day).
+        """
+        if not self._rankings_dirty_wallets and self._last_rankings_recompute_ms > 0:
+            return False
+        if (self._last_rankings_recompute_ms > 0
+                and (now_ms - self._last_rankings_recompute_ms) < min_interval_ms):
+            return False
+        self._recompute_rankings(now_ms)
+        self._rotate_ranked_live_wallets()
+        return True
+
     def _recompute_rankings(self, now_ms: int) -> list[WalletMetrics]:
+        import json as _json
+        dirty = set(self._rankings_dirty_wallets)
+        self._rankings_dirty_wallets.clear()
         all_metrics = []
         for wallet in self._registry_wallets():
-            row = self.store.get_wallet(wallet) or {}
-            state = self._analytics.get(wallet) or row.get(
-                "analytics_state") or new_analytics_state()
-            state = trim_analytics_state(state, now_ms=now_ms)
+            cached_state = self._analytics.get(wallet)
+            if cached_state is None:
+                row = self.store.get_wallet(wallet) or {}
+                cached_state = row.get("analytics_state") or new_analytics_state()
+            state = trim_analytics_state(cached_state, now_ms=now_ms)
             self._analytics[wallet] = state
             metrics = self._metrics(
                 wallet, state,
                 self.store.list_positions(wallet, open_only=True), now_ms)
-            self.store.set_wallet_analytics(wallet, state, metrics)
+            digest = _json.dumps(metrics.to_dict(), sort_keys=True, ensure_ascii=False)
+            if wallet in dirty or self._metrics_digests.get(wallet) != digest:
+                self.store.set_wallet_analytics(wallet, state, metrics)
+                self._metrics_digests[wallet] = digest
             all_metrics.append(metrics)
         decisions = rank_tiered_wallet_metrics(
             all_metrics, registry_limit=self.config.registry_limit,
             core_limit=self.config.core_wallet_limit)
-        self.store.replace_tiered_ranks(decisions)
+        rank_sig = tuple(
+            (idx, d.metrics.wallet, str(d.tier), str(d.reason),
+             round(float(d.metrics.score or 0), 6))
+            for idx, d in enumerate(decisions, start=1)
+        )
+        if rank_sig != self._last_rank_signature:
+            self.store.replace_tiered_ranks(decisions)
+            self._last_rank_signature = rank_sig
+        self._last_rankings_recompute_ms = now_ms
         self._refresh_registry_status()
         self._inc("ranking_completed")
         return [decision.metrics for decision in decisions]

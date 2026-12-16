@@ -75,7 +75,7 @@ class SmartMoneyConfig:
     reconnect_base_seconds: float = 1.0
     reconnect_max_seconds: float = 60.0
     delivery_max_attempts: int = 8
-    retention_event_days: int = 120
+    retention_event_days: int = 14
     retention_fill_days: int = 14
     dormant_asset_days: int = 21
     minimum_closed_trades: int = 20
@@ -155,7 +155,7 @@ class SmartMoneyConfig:
             delivery_max_attempts=_int(
                 "SMART_MONEY_DELIVERY_MAX_ATTEMPTS", 8, 1, 20),
             retention_event_days=_int(
-                "SMART_MONEY_EVENT_RETENTION_DAYS", 120, 30, 365),
+                "SMART_MONEY_EVENT_RETENTION_DAYS", 14, 7, 365),
             retention_fill_days=_int(
                 "SMART_MONEY_FILL_RETENTION_DAYS", 14, 7, 90),
             dormant_asset_days=_int(
