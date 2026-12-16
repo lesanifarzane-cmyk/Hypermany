@@ -5353,8 +5353,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # Final diet is genuinely PER SIDE: two supply boxes above plus two
             # demand boxes below.  A combined [:2] silently deleted one whole
             # side whenever its nearest boxes happened to rank third/fourth.
-            _rz_list = _select_render_zones(
-                _rz_list, _live8z, per_side=(3 if _sm_zones_locked else 2))
+            if _sm_zones_locked:
+                _rz_list = _select_render_zones(_rz_list, _live8z, per_side=3)
+            else:
+                _rz_list = _select_render_zones(_rz_list, _live8z, per_side=2)
             _cl_now_z = float(frame["close"].iloc[-1])
             if not _pin_owned_zone:
                 for _z8 in _rz_list:
