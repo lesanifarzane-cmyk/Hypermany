@@ -214,9 +214,15 @@ class SmartMoneyRuntime:
         deadline = time.monotonic() + max(0.0, float(wait_seconds))
         contended = False
         while not self.stop_event.is_set():
-            if self.store.acquire_lease(
+            try:
+                acquired = self.store.acquire_lease(
                     "smart_money_runtime", self._owner_id,
-                    ttl_ms=_RUNTIME_LEASE_TTL_MS):
+                    ttl_ms=_RUNTIME_LEASE_TTL_MS)
+            except Exception as exc:
+                self.status.last_error = f"lease_acquire:{type(exc).__name__}:{exc}"[:500]
+                logger.warning("smart_money_lease_acquire_error error=%s", str(exc)[:200])
+                acquired = False
+            if acquired:
                 self.status.lease_owner = True
                 if contended:
                     self._inc("lease_handoff_acquired")
@@ -561,17 +567,28 @@ class SmartMoneyRuntime:
         # every 5 s produced ~20 GB/day of Supabase transfer; the 60-minute
         # canary does not need better than a 2-minute cadence.
         while not self.stop_event.wait(_PUBLICATION_GATE_INTERVAL_SECONDS):
-            self._evaluate_publication_gate()
+            try:
+                self._evaluate_publication_gate()
+            except Exception as exc:
+                self.status.last_error = f"pub_gate:{type(exc).__name__}:{exc}"[:500]
+                logger.exception("smart_money_publication_gate_failed")
 
     def _outbox_worker(self, outbox: OutboxWorker) -> None:
         while not self.stop_event.is_set():
             if not self._publication_ready.wait(0.5):
                 continue
-            worked = outbox.deliver_once()
-            if self.stop_event.is_set():
-                return
-            if self._publication_ready.is_set() and not worked:
-                worked = outbox.deliver_report_once()
+            try:
+                worked = outbox.deliver_once()
+                if self.stop_event.is_set():
+                    return
+                if self._publication_ready.is_set() and not worked:
+                    worked = outbox.deliver_report_once()
+            except Exception as exc:
+                self.status.last_error = f"outbox:{type(exc).__name__}:{exc}"[:500]
+                logger.exception("smart_money_outbox_deliver_failed")
+                worked = False
+                self.stop_event.wait(3.0)
+                continue
             if not worked:
                 self.stop_event.wait(1.0)
 
@@ -762,12 +779,18 @@ class SmartMoneyRuntime:
             threading.Thread(
                 target=stop_bridge, daemon=True,
                 name="smart-money-stream-stop-bridge").start()
-            self.client.run_user_fill_stream(
-                addresses, on_payload=self._on_ws_payload,
-                on_reconnect=self._on_stream_connected,
-                stop_event=child_stop,
-                reconnect_base_seconds=self.config.reconnect_base_seconds,
-                reconnect_max_seconds=self.config.reconnect_max_seconds)
+            try:
+                self.client.run_user_fill_stream(
+                    addresses, on_payload=self._on_ws_payload,
+                    on_reconnect=self._on_stream_connected,
+                    stop_event=child_stop,
+                    reconnect_base_seconds=self.config.reconnect_base_seconds,
+                    reconnect_max_seconds=self.config.reconnect_max_seconds)
+            except Exception as exc:
+                self.status.last_error = f"ws:{type(exc).__name__}:{exc}"[:500]
+                logger.exception("smart_money_websocket_worker_error")
+                child_stop.set()
+                self.stop_event.wait(5.0)
             if self.stop_event.is_set():
                 return
             self._stream_rotate.clear()
@@ -1123,9 +1146,14 @@ class SmartMoneyRuntime:
                 if (_now_ms() - self.status.last_reconcile_ms) < interval * 1000:
                     continue
             self._needs_reconcile.clear()
-            self._reconcile_all_live()
-            if self.config.telegram_enabled:
-                self.store.promote_held_deliveries(capacity=self.config.queue_size)
+            try:
+                self._reconcile_all_live()
+                if self.config.telegram_enabled:
+                    self.store.promote_held_deliveries(capacity=self.config.queue_size)
+            except Exception as exc:
+                self.status.last_error = f"reconcile:{type(exc).__name__}:{exc}"[:500]
+                logger.exception("smart_money_reconcile_failed")
+                self.stop_event.wait(5.0)
 
     def _bootstrap_discovery_active(self, completed: int) -> bool:
         return bool(
@@ -1223,11 +1251,17 @@ class SmartMoneyRuntime:
                     300.0, max(1.0,
                                (self._discovery_not_before_ms - now) / 1000.0)))
                 continue
-            completed = self.store.completed_discovery_count()
-            bootstrap = self._bootstrap_discovery_active(completed)
-            interval_ms = bootstrap_interval_ms if bootstrap else normal_interval_ms
-            last = max(self.status.last_discovery_ms,
-                       self.store.last_discovery_completed_ms())
+            try:
+                completed = self.store.completed_discovery_count()
+                bootstrap = self._bootstrap_discovery_active(completed)
+                interval_ms = bootstrap_interval_ms if bootstrap else normal_interval_ms
+                last = max(self.status.last_discovery_ms,
+                           self.store.last_discovery_completed_ms())
+            except Exception as exc:
+                self.status.last_error = f"discovery_check:{type(exc).__name__}:{exc}"[:500]
+                logger.exception("smart_money_discovery_check_failed")
+                self.stop_event.wait(10.0)
+                continue
             if last <= 0 or now - last >= interval_ms:
                 try:
                     self._run_discovery_once()
@@ -1247,8 +1281,7 @@ class SmartMoneyRuntime:
                     continue
             remaining_ms = max(
                 60_000, interval_ms - max(0, _now_ms() - max(
-                    self.status.last_discovery_ms,
-                    self.store.last_discovery_completed_ms())))
+                    self.status.last_discovery_ms, last)))
             self.stop_event.wait(min(300.0, remaining_ms / 1000.0))
 
     def _ranking_worker(self) -> None:
@@ -1372,14 +1405,29 @@ class SmartMoneyRuntime:
                       else "daily_report_already_exists")
 
     def _lease_worker(self) -> None:
-        while not self.stop_event.wait(30.0):
-            if not self.store.acquire_lease(
+        last_ok_ms = _now_ms()
+        wait_s = 30.0
+        while not self.stop_event.wait(wait_s):
+            try:
+                renewed = self.store.acquire_lease(
                     "smart_money_runtime", self._owner_id,
-                    ttl_ms=_RUNTIME_LEASE_TTL_MS):
+                    ttl_ms=_RUNTIME_LEASE_TTL_MS)
+            except Exception as exc:
+                self.status.last_error = f"lease:{type(exc).__name__}:{exc}"[:500]
+                logger.warning("smart_money_lease_renew_error error=%s", str(exc)[:200])
+                if (_now_ms() - last_ok_ms) >= (_RUNTIME_LEASE_TTL_MS - 5_000):
+                    self.status.phase = "LEASE_LOST"
+                    self.stop_event.set()
+                    return
+                wait_s = 3.0
+                continue
+            if not renewed:
                 self.status.last_error = "smart money singleton lease lost"
                 self.status.phase = "LEASE_LOST"
                 self.stop_event.set()
                 return
+            last_ok_ms = _now_ms()
+            wait_s = 30.0
 
     def _inc(self, name: str) -> None:
         with self._status_lock:

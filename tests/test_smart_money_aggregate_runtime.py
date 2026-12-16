@@ -551,3 +551,45 @@ def test_two_hour_symbol_continuation_reply_sent_only_on_new_entries(tmp_path):
     assert pub.sent[0][1] == 888
     assert "$5,000" in pub.sent[0][0] and "102" in pub.sent[0][0]
 
+
+def test_aggregate_outbox_worker_and_lease_worker_survive_transient_errors(monkeypatch, tmp_path):
+    import threading
+    from smart_money.config import SmartMoneyConfig
+    from smart_money.runtime import SmartMoneyRuntime
+
+    store = SqlRadarStore(db_path=str(tmp_path / "sm.db"), use_postgres=False)
+    worker = AggregateOutboxWorker(store, _Pub())
+    stop = threading.Event()
+    calls = {"n": 0}
+    real_wait = stop.wait
+
+    def flaky_deliver():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient pool exhausted")
+        stop.set()
+        return True
+
+    monkeypatch.setattr(worker, "deliver_once", flaky_deliver)
+    monkeypatch.setattr(stop, "wait", lambda _t=None: real_wait(0.0))
+    worker.run(stop, ready=lambda: True, poll_seconds=0.01)
+    assert calls["n"] == 2
+
+    cfg = SmartMoneyConfig(enabled=True)
+    rt = SmartMoneyRuntime(cfg, store=store)
+    lease_calls = {"n": 0}
+    rt_real_wait = rt.stop_event.wait
+
+    def flaky_acquire(*_args, **_kwargs):
+        lease_calls["n"] += 1
+        if lease_calls["n"] == 1:
+            raise RuntimeError("transient pool exhausted")
+        rt.stop_event.set()
+        return True
+
+    monkeypatch.setattr(rt.store, "acquire_lease", flaky_acquire)
+    monkeypatch.setattr(rt.stop_event, "wait", lambda _t=None: rt_real_wait(0.0))
+    rt._lease_worker()
+    assert lease_calls["n"] == 2
+    assert rt.status.phase != "LEASE_LOST"
+
