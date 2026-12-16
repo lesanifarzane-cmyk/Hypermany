@@ -1910,11 +1910,10 @@ class _SqliteSession:
 
 def _pack_metrics_json(metrics: WalletMetrics,
                        existing_metrics: Mapping[str, Any] | None = None) -> str:
-    """Serialize WalletMetrics while preserving ``exact_entry`` and stamping ``signal_tier``."""
+    """Serialize WalletMetrics and stamp ``signal_tier`` (DIAMOND/GOLD/SILVER)."""
+    del existing_metrics
     from smart_money.tiers import wallet_tier
     payload = metrics.to_dict()
-    if isinstance(existing_metrics, Mapping) and "exact_entry" in existing_metrics:
-        payload["exact_entry"] = bool(existing_metrics.get("exact_entry"))
     payload["signal_tier"] = wallet_tier(payload) or ""
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 

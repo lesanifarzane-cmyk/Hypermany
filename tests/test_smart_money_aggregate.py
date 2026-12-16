@@ -148,7 +148,7 @@ def test_activity_report_dedupes_events_and_includes_gold_and_spot():
         active_wallet_count=2, open_wallet_count=3, tracked_wallet_count=100,
         generated_at_ms=1_797_379_200_000)
     assert "VIVA-MON-SIGNALS" in text
-    assert "هشدار معاملات Hypermany" in text
+    assert "هشدار معاملات فیوچرز Hypermany" in text
     assert "تهران" in text
     assert "تعداد 2 والت از مجموع 100 والت تحت نظر" in text
     assert "BTCUSDT" in text
@@ -162,7 +162,14 @@ def test_activity_report_dedupes_events_and_includes_gold_and_spot():
     assert "حجم تجمعی لانگها" in text
     assert "قیمت میانگین ورود شورت ها" in text
     assert "حجم تجمعی شورت ها" in text
-    assert "طلایی‌ها: لانگ 1 از 3 / شورت 1 از 3" in text
+    assert "💎 الماس (>75%): لانگ 0 از 1 / شورت 1 از 1" in text
+    assert "🥇 طلایی (65–75%): لانگ 1 از 2 / شورت 0 از 2" in text
+
+    # market="PERP" excludes SPOT rows (Futures-only mode).
+    perp_only = activity_summary(
+        [opened, increased], start_ms=0, end_ms=1_000,
+        open_positions=positions, wallet_tiers=tiers, market="PERP")
+    assert [r["asset"] for r in perp_only] == ["BTC"]
 
 
 def test_global_activity_compact_usd_deltas_and_pagination():

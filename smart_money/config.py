@@ -56,10 +56,10 @@ class SmartMoneyConfig:
     discovery_enabled: bool = True
     discovery_candidate_limit: int = 60
     # Weekly top-100 discovery once the registry reaches discovery_target_registry;
-    # while filling up, bounded bootstrap batches run every 30 minutes.
+    # while filling up, bounded bootstrap batches run every 15 minutes.
     discovery_interval_hours: int = 168
     discovery_bootstrap_cohorts: int = 40
-    discovery_bootstrap_interval_minutes: int = 30
+    discovery_bootstrap_interval_minutes: int = 15
     allow_viva_mon_signals_destination: bool = False
     minimum_publish_registry: int = 1
     # Target qualified registry size before switching from bootstrap to weekly refresh.
@@ -119,7 +119,7 @@ class SmartMoneyConfig:
             discovery_bootstrap_cohorts=_int(
                 "SMART_MONEY_DISCOVERY_BOOTSTRAP_COHORTS", 40, 1, 60),
             discovery_bootstrap_interval_minutes=_int(
-                "SMART_MONEY_DISCOVERY_BOOTSTRAP_INTERVAL_MINUTES", 30, 15, 360),
+                "SMART_MONEY_DISCOVERY_BOOTSTRAP_INTERVAL_MINUTES", 15, 15, 360),
             allow_viva_mon_signals_destination=_bool(
                 "SMART_MONEY_ALLOW_VIVA_MON_SIGNALS_DESTINATION", False),
             minimum_publish_registry=_int(

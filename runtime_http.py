@@ -135,7 +135,6 @@ def _fresh_diagnostics() -> dict:
                 "diamond_count": int(state.get("diamond_count") or 0),
                 "gold_count": int(state.get("gold_count") or 0),
                 "silver_count": int(state.get("silver_count") or 0),
-                "exact_entry_count": int(state.get("exact_entry_count") or 0),
                 "live_wallet_count": len(state.get("live_wallets") or []),
                 "telegram_enabled": bool(state.get("telegram_enabled")),
                 "publication_paused": bool(state.get("publication_paused")),

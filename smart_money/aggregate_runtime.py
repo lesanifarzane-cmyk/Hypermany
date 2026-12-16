@@ -398,6 +398,8 @@ class AggregateCoordinator:
     require_tiered_wallets: bool = True
     wallet_cache_seconds: float = 300.0
     opposite_move_threshold: Decimal = OPPOSITE_MOVE_THRESHOLD
+    # Futures-only scope (PERP); Spot / Rent Wallets live in a separate module.
+    market: str = "PERP"
     last_error: str = ""
     _candidates: dict[str, AggregateCandidate] = field(default_factory=dict)
     _wallet_cache: tuple[float, set[str], set[str], dict[str, str]] | None = None
@@ -869,14 +871,22 @@ class AggregateCoordinator:
                 window_start_ms=prev_start):
             self._checked_activity_windows.add(key)
             return
-        open_list = list(open_positions or ())
-        events = self.store.events_between(start_ms=prev_start, end_ms=current_start)
+        target_market = str(self.market or "PERP").strip().upper()
+        open_list = [
+            pos for pos in (open_positions or ())
+            if str(getattr(pos, "market", "PERP") or "PERP").upper() == target_market
+        ]
+        events = [
+            ev for ev in self.store.events_between(start_ms=prev_start, end_ms=current_start)
+            if str(getattr(ev, "market", "PERP") or "PERP").upper() == target_market
+        ]
         allowed = selected_wallets or None
         rows = activity_summary(
             events, start_ms=prev_start, end_ms=current_start,
             open_positions=open_list,
             wallet_tiers=wallet_tiers,
             allowed_wallets=allowed,
+            market=target_market,
         )
         self._checked_activity_windows.add(key)
         if not rows:
@@ -974,7 +984,7 @@ class AggregateCoordinator:
             selected_wallets=cohort_wallet_filter,
             wallet_tiers=wallet_tiers,
             minimum_wallets=self.minimum_wallets,
-            market="",
+            market=str(self.market or "PERP").strip().upper(),
         )
         created_count = 0
         for cohort in cohorts:

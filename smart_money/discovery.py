@@ -513,13 +513,10 @@ def verify_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
             hint.wallet, client.spot_clearinghouse_state(hint.wallet),
             observed_at_ms=now_ms))
     except Exception:
-        # Spot snapshot is advisory for ranking if the wallet has no official
-        # spot fills in the verified window; otherwise fail closed.
-        if (bool(state.get("observed_spot_fill"))
-                or any("/" in asset or asset.startswith("@")
-                       for asset in asset_counts)):
-            state = mark_analytics_incomplete(
-                state, "SPOT_SNAPSHOT_UNAVAILABLE", permanent=False)
+        # Spot snapshot is strictly advisory; Futures (PERP) wallet ranking is
+        # never rejected on a spot clearinghouse fetch hiccup (Spot/Rent Wallets
+        # are tracked separately).
+        pass
 
     state = trim_analytics_state(state, now_ms=now_ms)
     metrics = metrics_from_state(

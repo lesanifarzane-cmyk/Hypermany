@@ -232,7 +232,7 @@ def test_single_entry_post_no_2h_repeat_and_preparing_race_guard(tmp_path):
     assert len(details.texts) == 1
     assert "VIVA-MON-SIGNALS" in details.texts[0]
     assert "از مجموع 3 پوزیشن باز روی نماد BTCUSDT" in details.texts[0]
-    assert "طلایی‌ها" in details.texts[0]
+    assert "طلایی (65–75%)" in details.texts[0]
 
     # Delivered chart_bytes is cleared to save Supabase storage.
     trade = store.list_aggregate_trades()[0]
@@ -482,27 +482,34 @@ def test_deleted_parent_fallback_reply_ordering_and_egress_cleanup(tmp_path):
     assert snap["telegram_enabled"] is False
     assert snap["publication_paused"] is False
 
-    # Weekly top-100 defaults & signal_tier + exact_entry preservation in store.
+    # Weekly top-100 defaults & win-rate-only DIAMOND/GOLD/SILVER signal_tier stamping.
     cfg = SmartMoneyConfig()
     assert cfg.registry_limit == 100
     assert cfg.discovery_target_registry == 100
+    assert cfg.discovery_bootstrap_interval_minutes == 15
     assert cfg.discovery_interval_hours == 168
     assert cfg.ranking_interval_hours == 168
     w = _wallet(1)
     assert store.get_wallet(w)["metrics"].get("signal_tier") == "GOLD"
-    # Stamp exact_entry=True manually and ensure refresh preserves it and marks DIAMOND.
-    with store._connection() as db:
-        db.execute(
-            "UPDATE smart_money_wallets SET metrics_json=? WHERE wallet=?",
-            ('{"win_rate_90d": 0.82, "exact_entry": true}', w))
     store.set_wallet_analytics(
         w, {"v": 1},
         WalletMetrics(wallet=w, win_rate_90d=0.82, valid_closed_trades_90d=40,
                       realized_net_30d=Decimal("10"), realized_net_90d=Decimal("50"),
                       profit_factor_90d=2.0, data_complete=True, score=0.95, rank=1))
-    refreshed = store.get_wallet(w)["metrics"]
-    assert refreshed.get("exact_entry") is True
-    assert refreshed.get("signal_tier") == "DIAMOND"
+    assert store.get_wallet(w)["metrics"].get("signal_tier") == "DIAMOND"
+
+    # AggregateCoordinator is Futures (PERP) only — 3 SPOT wallets must not open a trade.
+    spot_store = SqlRadarStore(tmp_path / "spot_only.sqlite", use_postgres=False)
+    _seed_store(spot_store, positions=[
+        PositionState(wallet=_wallet(i), asset="PURR", market="SPOT",
+                      signed_size=Decimal("10"), entry_price=Decimal("0.5"),
+                      opened_at_ms=100, position_id=f"sp-{i}")
+        for i in (1, 2, 3)
+    ])
+    spot_coord = AggregateCoordinator(spot_store, bundle_loader=lambda _a: None,
+                                      candidate_builder=lambda **_k: None)
+    spot_coord.step(now_ms=1000, publication_ready=False)
+    assert spot_store.list_aggregate_trades() == []
 
 
 def test_two_hour_symbol_continuation_reply_sent_only_on_new_entries(tmp_path):

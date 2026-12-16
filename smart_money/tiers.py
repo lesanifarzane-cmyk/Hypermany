@@ -1,12 +1,14 @@
-"""Final wallet tiers, same-direction gate and 2-hour gold report (pure logic).
+"""Final Futures (PERP) wallet tiers, same-direction gate and 2-hour report (pure logic).
 
-Final rules (owner, 2026-12-15, supersede earlier drafts):
-  * DIAMOND: win rate > 75% AND exact pre-move entries (see ``is_exact_entry``).
+Owner rules (updated 2026-12-15):
+  * DIAMOND: win rate > 75%  (based solely on win rate — no 45-day rule).
   * GOLD:    65% <= win rate <= 75%.
   * SILVER:  55% <= win rate < 65%.
   * Below 55%: no tier.
+  * These tiers apply strictly to Futures (PERP) scalp/swing positions.
   * A symbol signal needs >= 3 tracked wallets in the SAME direction.
-  * Rent wallets are NOT part of this module and must never be mixed with it.
+  * Spot / Rent Wallets (RANT WALLET, e.g. 45-day pre-breakout lookback) are a
+    completely separate future strategy and must never be mixed with this module.
 """
 from __future__ import annotations
 
@@ -22,12 +24,15 @@ SAME_DIRECTION_MIN_WALLETS = 3
 
 
 def win_rate_tier(win_rate: float, *, exact_entry: bool = False) -> Optional[str]:
-    """Map a win rate (fraction 0..1) to a tier. Diamond also needs exact entry."""
+    """Map a Futures win rate (fraction 0..1) to DIAMOND / GOLD / SILVER.
+
+    ``exact_entry`` is kept only as a deprecated no-op parameter for call-site
+    compatibility; DIAMOND requires solely ``win_rate > 75%``.
+    """
+    del exact_entry
     pct = float(win_rate) * 100.0
-    if pct > 75.0 and exact_entry:
+    if pct > 75.0:
         return DIAMOND
-    if pct > 75.0:  # above Diamond bar but without exact entry: highest non-diamond tier
-        return GOLD
     if 65.0 <= pct <= 75.0:
         return GOLD
     if 55.0 <= pct < 65.0:
@@ -37,7 +42,7 @@ def win_rate_tier(win_rate: float, *, exact_entry: bool = False) -> Optional[str
 
 def is_exact_entry(entry_times_ms: Iterable[int], breakout_ms: int,
                    window_days: int = 45) -> bool:
-    """Exact pre-move entry: at least one entry inside the 45 days before breakout."""
+    """Reserved for the separate future Spot / Rent Wallets module (not used by tiers)."""
     lower = int(breakout_ms) - window_days * 86_400_000
     return any(lower <= int(t) < int(breakout_ms) for t in entry_times_ms)
 
@@ -115,21 +120,25 @@ def _metric(metrics, key, default=0.0):
 
 
 def wallet_tier(metrics) -> Optional[str]:
-    """Final tier of a wallet from its 90-day win rate (and exact-entry flag)."""
-    return win_rate_tier(_metric(metrics, "win_rate_90d"),
-                         exact_entry=bool(_metric(metrics, "exact_entry", 0.0)))
+    """Final Futures tier of a wallet from its 90-day win rate."""
+    return win_rate_tier(_metric(metrics, "win_rate_90d"))
 
 
 def win_rate_pct_text(metrics) -> str:
     return f"{_metric(metrics, 'win_rate_90d') * 100:.1f}%"
 
 
-def make_signal_gate(store, minimum: int = SAME_DIRECTION_MIN_WALLETS):
+def make_signal_gate(store, minimum: int = SAME_DIRECTION_MIN_WALLETS, *,
+                     market: str = "PERP"):
     """Gate for a first (parentless) message: >= ``minimum`` distinct wallets open
-    in the same direction on the same asset. Updates to a delivered message
-    bypass this gate (the caller checks for a parent first)."""
+    in the same direction on the same asset (defaults to Futures/PERP only)."""
+    target_market = str(market or "").strip().upper()
 
     def gate(event) -> bool:
+        if target_market:
+            ev_market = str(getattr(event, "market", "PERP") or "PERP").upper()
+            if ev_market != target_market:
+                return False
         size = float(event.new_size)
         if size == 0:
             return False
@@ -138,6 +147,10 @@ def make_signal_gate(store, minimum: int = SAME_DIRECTION_MIN_WALLETS):
         for position in store.list_positions(open_only=True):
             if position.asset != event.asset or not position.is_open:
                 continue
+            if target_market:
+                pos_market = str(getattr(position, "market", "PERP") or "PERP").upper()
+                if pos_market != target_market:
+                    continue
             pos_side = "LONG" if float(position.signed_size) > 0 else "SHORT"
             if pos_side == side:
                 wallets.add(position.wallet)
