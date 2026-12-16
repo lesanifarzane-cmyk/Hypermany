@@ -393,3 +393,43 @@ def test_cohort_tier_label_single_english_and_platinum_for_mixed():
     exit_msg = format_exit_fa(mixed_trade, reason="STOP", price="104", wallet_count=3, hit_tps=0)
     assert "🏆 <b>PLATINUM</b>" in tp_msg
     assert "🏆 <b>PLATINUM</b>" in exit_msg
+
+
+def test_format_aggregate_trade_fa_two_tier_entry_and_sd_tags():
+    trade = {
+        "trade_id": "smagg-hype",
+        "asset": "HYPE", "market": "PERP", "direction": "LONG",
+        "wallets": ["0xa", "0xb", "0xc"],
+        "tier_counts": {DIAMOND: 3},
+        "total_notional_usd": "193209",
+        "entry_low": "60.6", "entry_high": "62.0", "planned_entry": "62.0",
+        "trigger_timeframe": "1h", "pattern_name": "NONE",
+        "stop_price": "60.2", "targets": ["65.2", "68.4", "71.1"],
+        "candidate": {
+            "metadata": {
+                "smart_money_aggregate": True,
+                "aggregate_entry_1": 62.0,
+                "aggregate_entry_2": 60.6,
+                "aggregate_entry_2_source": "WALLET_EXTREME",
+                "aggregate_entry_weights": [50, 50],
+                "aggregate_entry_status": "SPLIT_ENTRY",
+                "aggregate_entry_drift_pct": 1.3,
+                "aggregate_live_anchored": True,
+                "aggregate_stop_meta": {"source": "STRUCTURAL_SWING_CORE"},
+                "aggregate_tp_sources": [
+                    {"label": "OB 1H", "is_zone": True, "r": 1.78, "pct": 5.16},
+                    {"label": "SUPPLY 4H", "is_zone": True, "r": 3.56, "pct": 10.32},
+                    {"label": "5.1R 1H", "is_zone": False, "r": 5.06, "pct": 14.68},
+                ],
+            }
+        },
+    }
+    msg = format_aggregate_trade_fa(trade)
+    assert "💎 <b>DIAMOND</b>" in msg
+    assert "ورود پله‌ای" in msg and "+1.3٪" in msg
+    assert "پله ۱ (لایو · 50٪)" in msg and "پله ۲ (کف والت‌ها · 50٪)" in msg
+    assert "60.6" in msg and "62" in msg
+    assert "پشت کف ساختاری 1H" in msg
+    assert "OB 1H" in msg and "SUPPLY 4H" in msg
+    assert "NONE" not in msg
+    assert len(msg) < 1024

@@ -942,6 +942,14 @@ def format_global_activity_fa(
     )[0]
 
 
+_ENTRY_STATUS_FA = {
+    "BETTER_THAN_WALLETS": "🟢 ورود فوری مناسب (قیمت بهتر از میانگین والت‌ها)",
+    "NEAR_LIVE": "🟢 ورود فوری روی قیمت لایو",
+    "SPLIT_ENTRY": "🟡 ورود پله‌ای (بخشی لایو + سفارش روی پله دوم)",
+    "EXTENDED_PULLBACK": "🟠 قیمت کشیده شده — ترجیحاً منتظر پولبک به پله دوم",
+}
+
+
 def format_aggregate_trade_fa(trade: Mapping) -> str:
     """Initial confirmed aggregate signal posted once to VIVA-MON-SIGNALS."""
     symbol = public_symbol(str(trade.get("asset") or ""),
@@ -955,14 +963,27 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     notional = decimal_value(trade.get("total_notional_usd"))
     targets = [decimal_value(value) for value in trade.get("targets") or ()]
     timeframe = str(trade.get("trigger_timeframe") or "").upper()
-    pattern = str(trade.get("pattern_name") or trade.get("setup_name") or "ALBROX")
-    if pattern.upper().replace("_", " ") == "SMART MONEY STRUCTURAL":
+    raw_pattern = str(trade.get("pattern_name") or trade.get("setup_name") or "ALBROX").strip()
+    if raw_pattern.upper() in {"", "NONE", "NULL", "UNKNOWN"} or raw_pattern.upper().replace("_", " ") == "SMART MONEY STRUCTURAL":
         pattern_display = "هم‌جهتی ۳+ والت (تحلیل ساختاری)"
     else:
-        pattern_display = pattern
+        pattern_display = raw_pattern
     wallets = len({str(w).lower() for w in trade.get("wallets") or ()})
     trade_id = str(trade.get("trade_id") or "")
     tier_label = cohort_tier_label(trade.get("tier_counts"))
+    cand_snap = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
+    meta = cand_snap.get("metadata") if isinstance(cand_snap.get("metadata"), Mapping) else {}
+    e1_raw = meta.get("aggregate_entry_1")
+    e2_raw = meta.get("aggregate_entry_2")
+    e1 = decimal_value(e1_raw) if e1_raw is not None else entry
+    e2 = decimal_value(e2_raw) if e2_raw is not None else Decimal("0")
+    weights = list(meta.get("aggregate_entry_weights") or ())
+    status_key = str(meta.get("aggregate_entry_status") or "").upper()
+    status_fa = _ENTRY_STATUS_FA.get(status_key, "")
+    drift_pct = meta.get("aggregate_entry_drift_pct")
+    live_anchored = bool(meta.get("aggregate_live_anchored"))
+    stop_meta = meta.get("aggregate_stop_meta") if isinstance(meta.get("aggregate_stop_meta"), Mapping) else {}
+    tp_sources = list(meta.get("aggregate_tp_sources") or ())
 
     lines = [
         f"✅ <b>Smart Money · ALBROX | {_esc(symbol)} | {side_fa}</b>",
@@ -972,16 +993,68 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
         lines.append(f"{badge_icon} <b>{_esc(tier_label)}</b>")
     vol_part = f" | حجم تجمعی: <b>{_esc(_fmt_usd(notional))}</b>" if notional > 0 else ""
     lines.append(f"👥 والت‌های هم‌جهتِ باز: <b>{wallets}</b>{vol_part}")
-    lines.append(
-        f"🎯 بازهٔ ورود: <code>{_esc(_fmt_price(low))}</code> – "
-        f"<code>{_esc(_fmt_price(high))}</code> | "
-        f"میانگین ورود: <b>{_esc(_fmt_price(entry))}</b>")
+    if status_fa:
+        drift_note = ""
+        try:
+            if drift_pct is not None:
+                dv = float(drift_pct)
+                sign = "+" if dv > 0 else ""
+                drift_note = f" ({sign}{dv:.1f}٪)"
+        except (TypeError, ValueError):
+            drift_note = ""
+        lines.append(f"⚡ وضعیت ورود: <b>{_esc(status_fa)}{_esc(drift_note)}</b>")
+    if e2 > 0:
+        w1 = int(weights[0]) if len(weights) >= 2 else 50
+        w2 = int(weights[1]) if len(weights) >= 2 else 50
+        e1_tag = f"لایو · {w1}٪" if live_anchored else f"{w1}٪"
+        e2_src = str(meta.get("aggregate_entry_2_source") or "").upper()
+        if e2_src == "WALLET_EXTREME":
+            e2_tag = f"{'کف' if direction == 'LONG' else 'سقف'} والت‌ها · {w2}٪"
+        elif e2_src == "WALLET_IN_BAND":
+            e2_tag = f"ورود والت داخل محدوده · {w2}٪"
+        else:
+            e2_tag = f"پولبک امن · {w2}٪"
+        lines.append(
+            f"🎯 پله ۱ ({_esc(e1_tag)}): <code>{_esc(_fmt_price(e1))}</code> | "
+            f"پله ۲ ({_esc(e2_tag)}): <code>{_esc(_fmt_price(e2))}</code>")
+        lines.append(
+            f"📌 بازهٔ والت‌ها: <code>{_esc(_fmt_price(low))}</code> – "
+            f"<code>{_esc(_fmt_price(high))}</code>")
+    else:
+        lines.append(
+            f"🎯 بازهٔ ورود: <code>{_esc(_fmt_price(low))}</code> – "
+            f"<code>{_esc(_fmt_price(high))}</code> | "
+            f"میانگین ورود: <b>{_esc(_fmt_price(entry))}</b>")
     lines.append(
         f"📐 تایم‌فریم: <b>{_esc(timeframe)}</b> | الگو: <b>{_esc(pattern_display)}</b>")
-    lines.append(f"🛑 استاپ اولیه: <code>{_esc(_fmt_price(stop))}</code>")
-    lines.extend(
-        f"🎯 TP{i}: <code>{_esc(_fmt_price(target))}</code>"
-        for i, target in enumerate(targets[:3], start=1))
+    stop_extra = ""
+    if e1 > 0 and stop > 0:
+        spct = float(abs(e1 - stop) / e1 * Decimal("100"))
+        ssrc = str(stop_meta.get("source") or "").upper()
+        if ssrc in {"STRUCTURAL_SWING_CORE", "STRUCTURAL_SWING_TOL", "STRUCTURAL_MINOR_SWING"}:
+            swing_fa = "کف ساختاری" if direction == "LONG" else "سقف ساختاری"
+            stop_extra = f" ({spct:.2f}٪ · پشت {swing_fa} {timeframe})"
+        elif ssrc == "STRUCTURAL_BAND_CLAMPED":
+            stop_extra = f" ({spct:.2f}٪ · سقف مجاز ریسک)"
+        elif ssrc == "DETECTOR_ALBROX":
+            stop_extra = f" ({spct:.2f}٪ · ALBROX {timeframe})"
+    lines.append(f"🛑 استاپ اولیه: <code>{_esc(_fmt_price(stop))}</code>{_esc(stop_extra)}")
+    risk_dec = abs(e1 - stop) if (e1 > 0 and stop > 0) else Decimal("0")
+    for i, target in enumerate(targets[:3], start=1):
+        tp_extra = ""
+        src = tp_sources[i - 1] if (i - 1) < len(tp_sources) and isinstance(tp_sources[i - 1], Mapping) else None
+        if src:
+            pct_v = src.get("pct")
+            r_v = src.get("r")
+            lbl = str(src.get("label") or "")
+            if pct_v is not None and r_v is not None:
+                tag = f" · {lbl}" if (src.get("is_zone") and lbl) else ""
+                tp_extra = f" (+{float(pct_v):.1f}٪ · {float(r_v):.1f}R{tag})"
+        elif e1 > 0 and risk_dec > 0 and meta.get("smart_money_aggregate"):
+            pct_v = float(abs(target - e1) / e1 * Decimal("100"))
+            r_v = float(abs(target - e1) / risk_dec)
+            tp_extra = f" (+{pct_v:.1f}٪ · {r_v:.1f}R)"
+        lines.append(f"🎯 TP{i}: <code>{_esc(_fmt_price(target))}</code>{_esc(tp_extra)}")
     if trade_id:
         lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
     return "\n".join(lines)

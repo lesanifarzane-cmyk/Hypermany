@@ -3223,6 +3223,8 @@ def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
     entry = float(getattr(candidate, "planned_entry", 0) or 0)
     direction = str(getattr(candidate, "direction", "") or "").upper()
 
+    allow_sd_spacing = bool(md.get("smart_money_aggregate"))
+
     def _canonical(source: dict) -> tuple:
         try:
             targets = [float(x) for x in (source.get("targets") or [])]
@@ -3235,12 +3237,15 @@ def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
                 side_ok = entry < targets[0] < targets[1] < targets[2]
             else:
                 side_ok = entry > targets[0] > targets[1] > targets[2] > 0
-            steps = [targets[0] - entry,
-                     targets[1] - targets[0],
-                     targets[2] - targets[1]]
-            tol = max(abs(targets[-1] - entry), abs(entry), 1.0) * 1e-9
-            if not side_ok or max(steps) - min(steps) > tol:
+            if not side_ok:
                 return (), ()
+            if not allow_sd_spacing:
+                steps = [targets[0] - entry,
+                         targets[1] - targets[0],
+                         targets[2] - targets[1]]
+                tol = max(abs(targets[-1] - entry), abs(entry), 1.0) * 1e-9
+                if max(steps) - min(steps) > tol:
+                    return (), ()
             return targets, weights
         except Exception:
             return (), ()
@@ -5281,8 +5286,12 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # r59.2 (Viva 09-29: «باکسها در هر تایم فریم باید ریفاین همون تایم
         # باشن» + his hand-drawn ONDO reference): stored zones came from the
         # DETECTION TF — the chart re-refines on ITS OWN tape, every time.
-        _rz_list = list(_rz or [])
-        if _rz_list and str(_chart_tf or "") and not _pin_owned_zone:
+        _sm_zones_locked = bool(
+            (candidate.metadata or {}).get("smart_money_aggregate")
+            and (candidate.metadata or {}).get("smart_money_zones_locked")
+        )
+        _rz_list = [dict(z) for z in (_rz or []) if isinstance(z, dict)]
+        if _rz_list and str(_chart_tf or "") and not _pin_owned_zone and not _sm_zones_locked:
             # r59.3 Railway-diet: the per-render refinement is MEMOIZED per
             # (candidate, tf, newest bar) — 28 update-charts per spot pass no
             # longer re-run a full zone detection on an unchanged tape.
@@ -5310,7 +5319,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # Fail-open: any problem leaves the list exactly as it was.
         try:
             from analysis.zone_refine import prepare_zones as _pz31, zone_report as _zr31
-            if _rz_list and not _pin_owned_zone:
+            if _rz_list and not _pin_owned_zone and not _sm_zones_locked:
                 _rz_new31 = _pz31(_rz_list, frame.reset_index(drop=True))
                 if _rz_new31:
                     _rz_list = _rz_new31
@@ -5330,10 +5339,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                  if float(z.get("top", 0)) < _clT],
                                 key=lambda z: -float(z["top"]))
             _target_zone_ids = set()
+            _tgt_cap = 3 if _sm_zones_locked else 2
             if str(candidate.direction).upper() == "LONG":
-                _target_zone_ids = {id(z) for z in _tgt_above[:2]}
+                _target_zone_ids = {id(z) for z in _tgt_above[:_tgt_cap]}
             elif str(candidate.direction).upper() == "SHORT":
-                _target_zone_ids = {id(z) for z in _tgt_below[:2]}
+                _target_zone_ids = {id(z) for z in _tgt_below[:_tgt_cap]}
         except Exception:
             _target_zone_ids = set()
         _clean_zone_view = str(os.getenv("CHART_CLEAN_ZONES", "1")).strip().lower() \
@@ -5343,7 +5353,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # Final diet is genuinely PER SIDE: two supply boxes above plus two
             # demand boxes below.  A combined [:2] silently deleted one whole
             # side whenever its nearest boxes happened to rank third/fourth.
-            _rz_list = _select_render_zones(_rz_list, _live8z, per_side=2)
+            if _sm_zones_locked:
+                _rz_list = _select_render_zones(_rz_list, _live8z, per_side=3)
+            else:
+                _rz_list = _select_render_zones(_rz_list, _live8z, per_side=2)
             _cl_now_z = float(frame["close"].iloc[-1])
             if not _pin_owned_zone:
                 for _z8 in _rz_list:
@@ -6643,10 +6656,25 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             _chart_hit = int(ladder.get("hit_index")
                              or (candidate.metadata or {}).get("hit_index") or 0)
             _chart_trailing = float((candidate.metadata or {}).get("current_trailing_sl") or 0)
+            _sm_e2 = 0.0
+            if (candidate.metadata or {}).get("smart_money_aggregate"):
+                try:
+                    _cand_e2 = float((candidate.metadata or {}).get("aggregate_entry_2") or 0)
+                    if (min(_tool_entry, _tool_stop) < _cand_e2 < max(_tool_entry, _tool_stop)):
+                        _sm_e2 = _cand_e2
+                        ax.hlines(
+                            _sm_e2, tool_start, tool_end,
+                            colors=CHART_THEME["entry"], linestyles=(0, (4, 3)),
+                            linewidth=1.15, alpha=0.80, zorder=3,
+                        )
+                except (TypeError, ValueError):
+                    _sm_e2 = 0.0
             levels = ([] if (candidate.metadata or {}).get("update_event") else [
-                (_tool_entry, "ENTRY", CHART_THEME["entry"]),
+                (_tool_entry, "ENTRY 1" if _sm_e2 > 0 else "ENTRY", CHART_THEME["entry"]),
                 (_tool_stop, "FIRST STOP", CHART_THEME["invalidation"]),
             ])
+            if _sm_e2 > 0 and not (candidate.metadata or {}).get("update_event"):
+                levels.insert(1, (_sm_e2, "ENTRY 2", CHART_THEME["entry"]))
             _tpg = (candidate.metadata or {}).get("tp_gates") or {}
             _tp_locked = set(_tpg.get("locked") or [])
             # Display labels are ranked by actual price path, not by the
@@ -6720,7 +6748,7 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _items[-1][2]))
                 for _lb, _pc, _c in _items:
                     if (_is_tp_rank(_lb)
-                            or str(_lb) in ("SL", "ENTRY", "FIRST STOP")):
+                            or str(_lb) in ("SL", "ENTRY", "ENTRY 1", "ENTRY 2", "FIRST STOP")):
                         _axis_tags.append((float(_pc), _price(_pc), _c))
             # (Viva 2026-09-11) slanted PROJECTED-SCENARIO arrows removed from
             # confirmed charts too — the tagged TP ladder lines above are the
@@ -7971,7 +7999,22 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # r34 (Viva 09-26 night): ENGLISH abbreviations — «اگر با فونت
                 # خوانا و خوش‌خط فارسی نمی‌تونی روی چارت بنویسی، گوشه پایین با
                 # entry و مخفف انگلیسی بنویس» — readable, beautiful, NOT big.
-                _rows32 = [f"ENTRY  {_price(float(candidate.planned_entry))}"]
+                _md32 = (candidate.metadata or {})
+                _e2_32 = 0.0
+                if _md32.get("smart_money_aggregate"):
+                    try:
+                        _cand_e2_32 = float(_md32.get("aggregate_entry_2") or 0)
+                        if min(float(candidate.planned_entry), _orig32) < _cand_e2_32 < max(float(candidate.planned_entry), _orig32):
+                            _e2_32 = _cand_e2_32
+                    except (TypeError, ValueError):
+                        _e2_32 = 0.0
+                if _e2_32 > 0:
+                    _rows32 = [
+                        f"ENTRY 1  {_price(float(candidate.planned_entry))}",
+                        f"ENTRY 2  {_price(_e2_32)}",
+                    ]
+                else:
+                    _rows32 = [f"ENTRY  {_price(float(candidate.planned_entry))}"]
                 if _hit32 > 0 and _trail32 > 0:
                     # Protected-exit cards show the stop that is actually live;
                     # the immutable first stop remains metadata-only for audit.
@@ -8200,6 +8243,11 @@ def _final_stop_guard(candidate: SignalCandidate) -> SignalCandidate:
     except Exception:
         guarded = copy.copy(candidate)
         guarded.metadata = copy.deepcopy(getattr(candidate, "metadata", {}) or {})
+    if bool((guarded.metadata or {}).get("smart_money_aggregate")):
+        # Smart Money owns its 1.5–3.5% structural stop and S/D ladder; avoid
+        # clamping ``guarded.sl`` with VIVA's narrower legacy horizon cap,
+        # which would split-brain the dashed stop line from the tool/ledger.
+        return guarded
     try:
         from analysis.trade_management import apply_initial_stop_policy
         guarded = apply_initial_stop_policy(guarded)
