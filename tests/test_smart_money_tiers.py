@@ -6,10 +6,10 @@ from smart_money.config import SmartMoneyConfig
 
 
 def test_tier_boundaries():
-    assert win_rate_tier(0.80, exact_entry=True) == DIAMOND
-    assert win_rate_tier(0.80, exact_entry=False) == GOLD  # diamond needs exact entry
+    assert win_rate_tier(0.80) == DIAMOND
+    assert win_rate_tier(0.80, exact_entry=False) == DIAMOND  # win rate only; no 45-day rule
+    assert win_rate_tier(0.7501) == DIAMOND
     assert win_rate_tier(0.75) == GOLD
-    assert win_rate_tier(0.7501, exact_entry=True) == DIAMOND
     assert win_rate_tier(0.65) == GOLD
     assert win_rate_tier(0.6499) == SILVER
     assert win_rate_tier(0.55) == SILVER

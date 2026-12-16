@@ -133,8 +133,10 @@ PY
       sudo apt-get -qq install -y postgresql-client-17 >/dev/null
       export PATH="/usr/lib/postgresql/17/bin:$PATH"
     fi
+    # RLS-enabled Radar tables allow only viva_app with USING(true); enabling
+    # row security here reads exactly what the app role may read, without bypass.
     pg_dump "$DBURL" --schema=public --format=custom --compress=9 \
-      --no-owner --no-privileges --file "$WORK/stage/database/supabase-public.pgdump"
+      --enable-row-security --no-owner --no-privileges --file "$WORK/stage/database/supabase-public.pgdump"
     pg_dump "$DBURL" --schema=public --schema-only --format=plain \
       --no-owner --no-privileges --file "$WORK/stage/database/supabase-public-schema.sql"
     pg_restore --list "$WORK/stage/database/supabase-public.pgdump" >/dev/null

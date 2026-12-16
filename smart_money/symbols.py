@@ -37,7 +37,7 @@ def ourbit_symbol_for_hl_coin(
     """Return the Ourbit ``BASE_USDT`` symbol for a Hyperliquid coin, or None.
 
     ``ourbit_contracts`` is the enabled Ourbit contract catalogue keyed by raw
-    symbol (e.g. ``BTC_USDT``), as returned by ``get_contract_details``.
+    symbol (e.g. ``BTC_USDT``), as returned by ``get_contract_symbols``.
     """
     name = str(coin or "").strip()
     if not name or name.startswith("@") or "/" in name:

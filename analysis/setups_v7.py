@@ -984,10 +984,21 @@ def _base_candidate(
 ) -> Optional[SignalCandidate]:
     # The shared candidate builder is the last common mint boundary: even a
     # legacy/direct detector may use 1d for context, never as a futures trigger.
-    # GRAND is a retired legacy style/setup identity, not a second active lane.
+    # The single exception is the thread-local, analysis-only Smart Money
+    # ALBROX path; it must never use the retired GRAND identity or public scan.
+    _daily_smart_money_albrox = False
+    if (str(setup_code or "").strip().upper() == "ALBROX"
+            and str(trigger_tf or "").strip().lower() == "1d"
+            and str(style or "").strip().upper() != "GRAND"):
+        try:
+            from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+            _daily_smart_money_albrox = smart_money_albrox_analysis_enabled()
+        except Exception:
+            _daily_smart_money_albrox = False
     if (str(style or "").strip().upper() == "GRAND"
             or str(setup_code or "").strip().upper() == "GRAND"
-            or str(trigger_tf or "").strip().lower() == "1d"):
+            or (str(trigger_tf or "").strip().lower() == "1d"
+                and not _daily_smart_money_albrox)):
         return None
     context_df = bundle.get(context_tf)
     trigger_df = bundle.get(trigger_tf)

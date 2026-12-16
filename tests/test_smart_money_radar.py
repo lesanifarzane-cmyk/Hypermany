@@ -651,6 +651,32 @@ def test_runtime_lease_waits_for_rolling_deploy_handoff_but_stays_bounded():
     assert blocked.status.phase == "STANDBY_OTHER_REPLICA"
 
 
+def test_aggregate_hyperliquid_fallback_shares_radar_public_client(monkeypatch):
+    from smart_money import albrox
+
+    calls = []
+    client = object()
+    expected = object()
+
+    def ourbit_loader(asset, **kwargs):
+        calls.append(("ourbit", asset))
+        return None
+
+    def hyperliquid_loader(asset, *, client=None):
+        calls.append(("hyperliquid", asset, client))
+        return expected
+
+    monkeypatch.setattr(albrox, "fetch_ourbit_bundle", ourbit_loader)
+    monkeypatch.setattr(albrox, "fetch_hyperliquid_bundle", hyperliquid_loader)
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(enabled=False, aggregate_enabled=True),
+        store=object(), client=client)
+
+    assert runtime._aggregate_coordinator is not None
+    assert runtime._aggregate_bundle("XYZ") is expected
+    assert calls == [("ourbit", "XYZ"), ("hyperliquid", "XYZ", client)]
+
+
 def test_config_is_disabled_by_default_and_blocks_durable_or_channel_collisions(monkeypatch):
     for name in list(__import__("os").environ):
         if name.startswith("SMART_MONEY_") or name == "DATABASE_URL":
@@ -787,9 +813,9 @@ def test_all_server_owned_radar_tables_are_closed_to_postgrest_roles():
     from smart_money.store import _RADAR_TABLES
 
     runtime_schema = Path("smart_money/store.py").read_text(encoding="utf-8")
-    migration = Path(
-        "database/migrations/20261019_smart_money_radar.sql").read_text(
-            encoding="utf-8")
+    migration = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(Path("database/migrations").glob("*.sql")))
     assert "Production DDL is migration-owned" in runtime_schema
     assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM anon, authenticated" \
         in migration

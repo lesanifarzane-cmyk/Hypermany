@@ -43,6 +43,7 @@ from smart_money.telegram import (DedicatedTelegramPublisher, DetailsChartPublis
                                   OutboxWorker)
 from smart_money.charts import make_symbol_resolver
 from smart_money.tiers import make_signal_gate
+from smart_money.aggregate_runtime import AggregateCoordinator, AggregateOutboxWorker
 
 _RESOLVER = None
 
@@ -77,6 +78,10 @@ class RuntimeStatus:
     qualified_registry_count: int = 0
     tier_a_count: int = 0
     tier_b_count: int = 0
+    diamond_count: int = 0
+    gold_count: int = 0
+    silver_count: int = 0
+    exact_entry_count: int = 0
     telegram_destination_verified: bool = False
     telegram_publication_ready: bool = False
     publication_canary_started_ms: int = 0
@@ -98,6 +103,10 @@ class RuntimeStatus:
             "qualified_registry_count": self.qualified_registry_count,
             "tier_a_count": self.tier_a_count,
             "tier_b_count": self.tier_b_count,
+            "diamond_count": self.diamond_count,
+            "gold_count": self.gold_count,
+            "silver_count": self.silver_count,
+            "exact_entry_count": self.exact_entry_count,
             "telegram_destination_verified": self.telegram_destination_verified,
             "telegram_publication_ready": self.telegram_publication_ready,
             "publication_canary_started_ms": self.publication_canary_started_ms,
@@ -146,6 +155,25 @@ class SmartMoneyRuntime:
         self._discovery_not_before_ms = 0
         self._publication_ready = threading.Event()
         self._publication_disarm_applied = False
+        self._aggregate_publisher = None
+        self._aggregate_details_publisher = None
+        self._aggregate_coordinator = (
+            AggregateCoordinator(
+                self.store, bundle_loader=self._aggregate_bundle,
+                poll_seconds=config.aggregate_poll_seconds,
+                details_enabled=bool(config.telegram_enabled and config.details_chat_id),
+                trailing_stop_enabled=bool(config.aggregate_trailing_stop_enabled))
+            if config.aggregate_enabled else None)
+
+    def _aggregate_bundle(self, asset: str):
+        """Use Ourbit first and share the Radar client's Hyperliquid limiter."""
+        from smart_money.albrox import (
+            fetch_hyperliquid_bundle, fetch_smart_money_bundle,
+        )
+        return fetch_smart_money_bundle(
+            asset,
+            hyperliquid_loader=lambda coin: fetch_hyperliquid_bundle(
+                coin, client=self.client))
 
     def start(self) -> bool:
         if not self.config.enabled:
@@ -171,7 +199,10 @@ class SmartMoneyRuntime:
 
     def snapshot(self) -> dict[str, Any]:
         self.status.queue_depth = self._queue.qsize()
-        return self.status.snapshot()
+        data = self.status.snapshot()
+        data["telegram_enabled"] = bool(self.config.telegram_enabled)
+        data["publication_paused"] = bool(self.config.publication_paused)
+        return data
 
     def _acquire_runtime_lease(
             self, *, wait_seconds: float = _RUNTIME_LEASE_HANDOFF_SECONDS,
@@ -224,6 +255,10 @@ class SmartMoneyRuntime:
                     self.config.telegram_bot_token, self.config.details_chat_id)
                 details_publisher.verify_destination()
                 self._inc("telegram_destination_verified")
+                self._aggregate_publisher = telegram_publisher
+                self._aggregate_details_publisher = details_publisher
+                if self._aggregate_coordinator is not None:
+                    self._aggregate_coordinator.details_enabled = True
             for wallet in self.config.wallets:
                 self.store.upsert_wallet(wallet, selected=True)
             if self.config.discovery_enabled and not self.store.list_wallets(
@@ -301,6 +336,9 @@ class SmartMoneyRuntime:
             if self.config.discovery_enabled:
                 self._start_worker("smart-money-discovery", self._discovery_worker)
             self._start_worker("smart-money-report", self._report_worker)
+            if self._aggregate_coordinator is not None:
+                self._start_worker(
+                    "smart-money-aggregate", self._aggregate_worker)
             if self.config.telegram_enabled:
                 if telegram_publisher is None:
                     raise RuntimeError("Telegram destination proof was not completed")
@@ -312,11 +350,25 @@ class SmartMoneyRuntime:
                     max_attempts=self.config.delivery_max_attempts,
                     details=details_publisher,
                     symbol_resolver=_ourbit_resolver(),
-                    signal_gate=make_signal_gate(self.store))
+                    signal_gate=make_signal_gate(self.store),
+                    aggregate_only=bool(self.config.aggregate_enabled),
+                    per_wallet_charts=bool(self.config.aggregate_per_wallet_charts))
                 self._start_worker(
                     "smart-money-outbox",
                     lambda: self._outbox_worker(outbox))
-                if details_publisher is not None:
+                if self.config.aggregate_enabled:
+                    aggregate_outbox = AggregateOutboxWorker(
+                        self.store, telegram_publisher,
+                        details=details_publisher,
+                        max_attempts=self.config.delivery_max_attempts)
+                    self._start_worker(
+                        "smart-money-aggregate-outbox",
+                        lambda: aggregate_outbox.run(
+                            self.stop_event, ready=self._can_publish_aggregate))
+                elif details_publisher is not None:
+                    # When aggregate mode is enabled, the unified 2-hour
+                    # ACTIVITY summary (including Gold/Diamond ratios and SPOT)
+                    # is delivered by AggregateCoordinator to VIVASMC-Chanel.
                     self._start_worker(
                         "smart-money-gold-report",
                         lambda: self._gold_report_worker(details_publisher))
@@ -371,6 +423,7 @@ class SmartMoneyRuntime:
             core_limit=self.config.core_wallet_limit)
 
     def _refresh_registry_status(self) -> list[dict[str, Any]]:
+        from smart_money.tiers import DIAMOND, GOLD, SILVER, wallet_tier
         rows = self.store.list_wallets(selected_only=True)
         decisions = self._quality_decisions(rows)
         self.status.registry_count = len(rows)
@@ -379,6 +432,25 @@ class SmartMoneyRuntime:
             decision.tier == TIER_A_ALT_CORE for decision in decisions)
         self.status.tier_b_count = sum(
             decision.tier == TIER_B_PROVEN_CRYPTO for decision in decisions)
+        diamond = gold = silver = exact = 0
+        for row in rows:
+            metrics = row.get("metrics") or {}
+            if bool(metrics.get("exact_entry")):
+                exact += 1
+            if str(row.get("selection_tier") or "") not in {
+                    TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}:
+                continue
+            tier = wallet_tier(metrics)
+            if tier == DIAMOND:
+                diamond += 1
+            elif tier == GOLD:
+                gold += 1
+            elif tier == SILVER:
+                silver += 1
+        self.status.diamond_count = diamond
+        self.status.gold_count = gold
+        self.status.silver_count = silver
+        self.status.exact_entry_count = exact
         return rows
 
     def _ranked_registry_wallets(self) -> list[str]:
@@ -446,6 +518,40 @@ class SmartMoneyRuntime:
             self.status.telegram_publication_ready = True
             self._inc("telegram_publication_armed")
         return True
+
+    def _can_publish_aggregate(self) -> bool:
+        return bool(
+            self.config.telegram_enabled
+            and not self.config.publication_paused
+            and self._publication_ready.is_set()
+        )
+
+    def _aggregate_worker(self) -> None:
+        """Monitor persisted ALBROX aggregates without enabling publication."""
+        coordinator = self._aggregate_coordinator
+        if coordinator is None:
+            return
+        interval = max(15, int(self.config.aggregate_poll_seconds))
+        while not self.stop_event.is_set():
+            try:
+                delta = coordinator.step(
+                    publication_ready=self._can_publish_aggregate())
+                if delta:
+                    with self._status_lock:
+                        for key, amount in delta.items():
+                            name = f"sm_{key}"
+                            if key in {"open_trades", "active_trades", "cohorts"}:
+                                self.status.counters[name] = int(amount)
+                            else:
+                                self.status.counters[name] = (
+                                    self.status.counters.get(name, 0) + int(amount))
+                if coordinator.last_error:
+                    self.status.last_error = f"aggregate:{coordinator.last_error}"[:500]
+            except Exception as exc:
+                self.status.last_error = f"aggregate:{type(exc).__name__}:{exc}"[:500]
+                self._inc("aggregate_step_failed")
+                logger.exception("smart_money_aggregate_step_failed")
+            self.stop_event.wait(interval)
 
     def _publication_gate_worker(self) -> None:
         # The gate re-reads the full registry (metrics JSON, ~1.2 MB). Checking
@@ -1061,7 +1167,7 @@ class SmartMoneyRuntime:
         # wins on duplicate wallet identity.
         combined = {
             item.wallet: item for item in self.store.recent_verified_candidates(
-                now_ms=started, max_age_days=7)
+                now_ms=started, max_age_days=14)
             if int(dict(item.analytics_state).get("version") or 0)
             == ANALYTICS_STATE_VERSION
         }
@@ -1143,14 +1249,20 @@ class SmartMoneyRuntime:
             self.stop_event.wait(min(300.0, remaining_ms / 1000.0))
 
     def _ranking_worker(self) -> None:
-        interval = self.config.ranking_interval_hours * 3600
-        while not self.stop_event.wait(interval):
+        rank_interval = max(3600, int(self.config.ranking_interval_hours) * 3600)
+        prune_interval = min(rank_interval, 86_400)
+        last_rank = time.monotonic()
+        while not self.stop_event.wait(prune_interval):
             try:
+                now_mono = time.monotonic()
+                do_rank = (now_mono - last_rank) >= rank_interval
                 # Discovery and full-registry refresh share one bounded
                 # maintenance lane; they can never multiply REST pressure.
                 with self._maintenance_lock:
-                    self._bootstrap_registry()
-                    self._rotate_ranked_live_wallets()
+                    if do_rank:
+                        self._bootstrap_registry()
+                        self._rotate_ranked_live_wallets()
+                        last_rank = now_mono
                     self.store.prune(
                         event_days=self.config.retention_event_days,
                         fill_days=self.config.retention_fill_days)

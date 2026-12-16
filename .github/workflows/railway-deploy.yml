@@ -571,10 +571,15 @@ jobs:
                   database = diag.get("database") or {}
                   radar = diag.get("smart_money_radar") or {}
                   radar_phase = str(radar.get("phase") or "")
+                  telegram_ok = (
+                      radar.get("telegram_destination_verified") is True
+                      if radar.get("telegram_enabled", True)
+                      else True
+                  )
                   radar_ok = bool(
                       radar.get("enabled") is True
                       and radar.get("running") is True
-                      and radar.get("telegram_destination_verified") is True
+                      and telegram_ok
                       and radar_phase not in {
                           "ACTIVATION_BLOCKED", "STARTUP_FAILED",
                           "FAILED_ISOLATED", "STATUS_ERROR", "LEASE_LOST"})
@@ -593,6 +598,10 @@ jobs:
                               "qualified_registry_count"),
                           "tier_a_count": radar.get("tier_a_count"),
                           "tier_b_count": radar.get("tier_b_count"),
+                          "diamond_count": radar.get("diamond_count"),
+                          "gold_count": radar.get("gold_count"),
+                          "silver_count": radar.get("silver_count"),
+                          "telegram_enabled": radar.get("telegram_enabled"),
                           "telegram_destination_verified": radar.get(
                               "telegram_destination_verified"),
                           "telegram_publication_ready": radar.get(

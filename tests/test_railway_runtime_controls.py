@@ -126,6 +126,7 @@ def test_guarded_update_is_idempotent_when_values_are_already_exact(
 
     monkeypatch.setenv("RAILWAY_RUNTIME_CONTROLS_CONFIRM", controls.CONFIRMATION)
     monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
+    monkeypatch.setenv("GITHUB_REF_NAME", "release")
     monkeypatch.setattr(
         controls, "_resolve_exact_target",
         lambda: ("project-1", "environment-1", "service-1"))
@@ -153,6 +154,7 @@ def test_guard_refuses_unreviewed_variable_sets_before_mutation(monkeypatch):
 
     monkeypatch.setenv("RAILWAY_RUNTIME_CONTROLS_CONFIRM", controls.CONFIRMATION)
     monkeypatch.setenv("RAILWAY_API_TOKEN", "account-token")
+    monkeypatch.setenv("GITHUB_REF_NAME", "release")
     monkeypatch.setattr(
         controls, "_resolve_exact_target",
         lambda: ("project-1", "environment-1", "service-1"))
