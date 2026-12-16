@@ -44,8 +44,12 @@ from smart_money.aggregate import (
     symbol_continuation_summary,
 )
 from smart_money.albrox import (
+    SM_BE_BUFFER_PCT,
+    SM_REVERSAL_MONITOR_TF,
     AggregateCandidate,
     build_best_candidate,
+    detect_reversal_candle,
+    fetch_monitor_candles,
     fetch_smart_money_bundle,
     render_viva_chart,
 )
@@ -255,6 +259,8 @@ def _candidate_snapshot(aggregate: AggregateCandidate) -> dict[str, Any]:
     return {
         "signal_id": str(getattr(c, "signal_id", "") or ""),
         "symbol": str(getattr(c, "symbol", "") or ""),
+        "style": str(getattr(c, "style", "") or "SWING"),
+        "market": copy.deepcopy(getattr(c, "market", None) or {}),
         "direction": str(getattr(c, "direction", "") or ""),
         "score": int(getattr(c, "score", 0) or 0),
         "setup_code": str(getattr(c, "setup_code", "") or "ALBROX"),
@@ -295,9 +301,19 @@ def _reconstruct_aggregate_from_trade(trade: Mapping[str, Any],
         timeframe = str(trade.get("trigger_timeframe")
                         or snap.get("trigger_timeframe") or "4h").lower()
         symbol = str(snap.get("symbol") or f"{trade.get('asset', '')}USDT")
+        meta_copy = copy.deepcopy(snap.get("metadata") or {})
+        style = str(snap.get("style") or meta_copy.get("aggregate_style")
+                    or ("SCALP" if timeframe == "1h" else "SWING")).upper()
+        market_copy = copy.deepcopy(snap.get("market") or {})
+        if not isinstance(market_copy, dict) or not market_copy.get("venue"):
+            venue = str(meta_copy.get("smart_money_ohlcv_source") or "OURBIT").upper()
+            market_copy = {"venue": venue, "asset_class": "CRYPTO"}
+        if not meta_copy.get("aggregate_tier_label") and trade.get("tier_counts"):
+            from smart_money.aggregate import cohort_tier_label
+            meta_copy["aggregate_tier_label"] = cohort_tier_label(trade.get("tier_counts"))
         candidate = SignalCandidate(
             signal_id=str(snap.get("signal_id") or trade.get("trade_id") or ""),
-            symbol=symbol, style="SWING",
+            symbol=symbol, style=style,
             setup_code=str(snap.get("setup_code") or "ALBROX"),
             setup_name=str(snap.get("setup_name") or "ALBROX"),
             strategy_fa="ALBROX", direction=direction,
@@ -310,8 +326,8 @@ def _reconstruct_aggregate_from_trade(trade: Mapping[str, Any],
             rr_tp1=abs(tp1 - entry) / risk, rr_tp2=abs(tp2 - entry) / risk,
             bias=str(snap.get("bias")
                      or ("BULLISH" if direction == "LONG" else "BEARISH")),
-            trigger_timeframe=timeframe, market={},
-            metadata=copy.deepcopy(snap.get("metadata") or {}),
+            trigger_timeframe=timeframe, market=market_copy,
+            metadata=meta_copy,
         )
         return AggregateCandidate(
             candidate=candidate, trigger_timeframe=timeframe,
@@ -463,7 +479,8 @@ class AggregateCoordinator:
     max_charts_per_window: int = 12
     poll_seconds: int = 60
     details_enabled: bool = False
-    trailing_stop_enabled: bool = False
+    trailing_stop_enabled: bool = True
+    monitor_candle_loader: Callable | None = None
     require_tiered_wallets: bool = True
     wallet_cache_seconds: float = 300.0
     opposite_move_threshold: Decimal = OPPOSITE_MOVE_THRESHOLD
@@ -476,6 +493,7 @@ class AggregateCoordinator:
     last_error: str = ""
     _candidates: dict[str, AggregateCandidate] = field(default_factory=dict)
     _wallet_cache: tuple[float, set[str], set[str], dict[str, str]] | None = None
+    _wallet_profiles: dict[str, dict[str, float]] = field(default_factory=dict)
     _checked_activity_windows: set[tuple[str, str, str, str, int]] = field(
         default_factory=set)
 
@@ -494,19 +512,36 @@ class AggregateCoordinator:
         selected: set[str] = set()
         qualified: set[str] = set()
         tiers: dict[str, str] = {}
+        profiles: dict[str, dict[str, float]] = {}
         for row in rows or ():
             wallet = str(row.get("wallet") or "").strip().lower()
             if not wallet:
                 continue
             selected.add(wallet)
+            metrics = row.get("metrics") or {}
+            if isinstance(metrics, Mapping):
+                try:
+                    dur = float(metrics.get("average_trade_duration_hours") or 0.0)
+                except (TypeError, ValueError):
+                    dur = 0.0
+                try:
+                    lev = float(metrics.get("average_leverage") or 0.0)
+                except (TypeError, ValueError):
+                    lev = 0.0
+                if dur > 0 or lev > 0:
+                    profiles[wallet] = {
+                        "average_trade_duration_hours": dur,
+                        "average_leverage": lev,
+                    }
             sel_tier = str(row.get("selection_tier") or "")
-            wt = wallet_tier(row.get("metrics") or {})
+            wt = wallet_tier(metrics)
             if wt in (DIAMOND, GOLD, SILVER) and sel_tier in {
                     TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}:
                 tiers[wallet] = wt
                 qualified.add(wallet)
             elif not self.require_tiered_wallets:
                 qualified.add(wallet)
+        self._wallet_profiles = profiles
         self._wallet_cache = (now_s, selected, qualified, tiers)
         return selected, qualified, tiers
 
@@ -522,19 +557,19 @@ class AggregateCoordinator:
 
     def _build_candidate(self, cohort: OpenCohort, bundle, *,
                          live_price: float | None = None) -> AggregateCandidate | None:
-        try:
-            return self.candidate_builder(
-                cohort, bundle=bundle,
-                trailing_stop_enabled=self.trailing_stop_enabled,
-                live_price=live_price)
-        except TypeError:
+        for kwargs in (
+            {"bundle": bundle, "trailing_stop_enabled": self.trailing_stop_enabled,
+             "live_price": live_price, "wallet_profiles": self._wallet_profiles or None},
+            {"bundle": bundle, "trailing_stop_enabled": self.trailing_stop_enabled,
+             "live_price": live_price},
+            {"bundle": bundle, "trailing_stop_enabled": self.trailing_stop_enabled},
+            {"bundle": bundle},
+        ):
             try:
-                return self.candidate_builder(
-                    cohort, bundle=bundle,
-                    trailing_stop_enabled=self.trailing_stop_enabled)
+                return self.candidate_builder(cohort, **kwargs)
             except TypeError:
-                # Compatibility with simplified 2-arg test doubles.
-                return self.candidate_builder(cohort, bundle=bundle)
+                continue
+        return None
 
     def _ensure_chart(self, outbox_id: str, trade: Mapping[str, Any],
                       *, bundle=None, now_ms: int,
@@ -580,6 +615,11 @@ class AggregateCoordinator:
                     cand_copy.metadata = meta
                 if isinstance(trade_ladder, Mapping) and trade_ladder:
                     meta["target_ladder"] = copy.deepcopy(dict(trade_ladder))
+                    hit_i = int(trade_ladder.get("hit_index") or 0)
+                    c_sl = float(trade_ladder.get("current_sl") or 0.0)
+                    o_sl = float(trade_ladder.get("original_sl") or 0.0)
+                    if hit_i > 0 and c_sl > 0 and o_sl > 0 and abs(c_sl - o_sl) > max(o_sl, 1.0) * 1e-6:
+                        meta["current_trailing_sl"] = c_sl
                 if tp_label:
                     meta["aggregate_tp_label"] = str(tp_label)
                     if tp_price > 0:
@@ -673,14 +713,18 @@ class AggregateCoordinator:
 
     def _enqueue_exit(self, trade: Mapping[str, Any], *, reason: str,
                       price: float, exit_time_ms: int, hit_tps: int,
-                      bundle, now_ms: int) -> None:
+                      bundle, now_ms: int,
+                      pattern_fa: str = "", pattern_code: str = "",
+                      monitor_tf: str = "") -> None:
         if not self._has_entry_outbox(trade):
             return
         trade_id = str(trade.get("trade_id") or "")
         wallet_count = len({str(w).lower() for w in trade.get("wallets") or ()})
         text = format_exit_fa(
             trade, reason=reason, price=price,
-            wallet_count=wallet_count, hit_tps=hit_tps)
+            wallet_count=wallet_count, hit_tps=hit_tps,
+            pattern_fa=pattern_fa, pattern_code=pattern_code,
+            monitor_tf=monitor_tf)
         created, outbox_id = self.store.create_aggregate_outbox(
             kind="AGGREGATE_EXIT",
             trade_id=trade_id,
@@ -790,12 +834,41 @@ class AggregateCoordinator:
         if wallet_exit is not None and wallet_exit.get("event_id") != "POSITION_SNAPSHOT_EXIT":
             candles = [c for c in candles if int(c["timestamp_ms"]) <= int(wallet_exit["time_ms"])]
 
+        is_v3_ladder = str(ladder.get("schema") or "") == "SM_SD_LADDER_V3"
+        direction_u = str(trade.get("direction") or ladder.get("direction") or "LONG").upper()
+        sign_dir = 1.0 if direction_u == "LONG" else -1.0
+        tf_dur_ms = {"15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+                     "4h": 14_400_000, "1d": 86_400_000}.get(str(timeframe or "").lower(), 3_600_000)
+
         if candles and ladder:
             from analysis.trade_management import advance_ladder
             targets = [float(x) for x in (ladder.get("targets") or ())]
             for candle in candles:
                 stamp = int(candle["timestamp_ms"])
                 new_last_candle_ms = max(new_last_candle_ms, stamp)
+                # Track E2 limit-order fill strictly BEFORE TP1 hits (V3).
+                if (is_v3_ladder and int(ladder.get("hit_index") or 0) == 0
+                        and not ladder.get("e2_filled")
+                        and not ladder.get("e2_canceled")):
+                    e2_px = float(ladder.get("entry_2") or 0.0)
+                    if e2_px > 0:
+                        filled = (candle["low"] <= e2_px) if direction_u == "LONG" else (candle["high"] >= e2_px)
+                        if filled:
+                            e1_px = float(ladder.get("entry_1") or ladder.get("entry") or 0.0)
+                            ew = list(ladder.get("entry_weights") or (50.0, 50.0))
+                            w1 = float(ew[0]) if len(ew) >= 1 and float(ew[0]) > 0 else 50.0
+                            w2 = float(ew[1]) if len(ew) >= 2 and float(ew[1]) > 0 else 50.0
+                            eff = ((w1 * e1_px + w2 * e2_px) / (w1 + w2)) if e1_px > 0 else e2_px
+                            ladder["e2_filled"] = True
+                            ladder["effective_entry"] = float(eff)
+                            ladder["filled_weight_frac"] = 1.0
+                            if self.trailing_stop_enabled:
+                                be_buf = float(ladder.get("be_buffer_pct") or SM_BE_BUFFER_PCT)
+                                t_stops = list(ladder.get("trail_stops") or [])
+                                if t_stops:
+                                    t_stops[0] = float(eff * (1.0 + sign_dir * be_buf))
+                                    ladder["trail_stops"] = t_stops
+                            ladder_changed = True
                 if not self.trailing_stop_enabled:
                     ladder = _freeze_ladder_stop(ladder)
                 step_out = advance_ladder(
@@ -811,6 +884,29 @@ class AggregateCoordinator:
                     ev_name = str(ev.get("event") or "").upper()
                     if ev_name in {"TP1", "TP2"}:
                         tp_num = int(ev_name[2:])
+                        if tp_num == 1 and is_v3_ladder:
+                            ladder["tp1_hit_ms"] = stamp
+                            e2_px = float(ladder.get("entry_2") or 0.0)
+                            e1_px = float(ladder.get("entry_1") or ladder.get("entry") or 0.0)
+                            if e2_px > 0 and not ladder.get("e2_filled"):
+                                ew = list(ladder.get("entry_weights") or (50.0, 50.0))
+                                w1 = float(ew[0]) if len(ew) >= 1 and float(ew[0]) > 0 else 50.0
+                                w2 = float(ew[1]) if len(ew) >= 2 and float(ew[1]) > 0 else 50.0
+                                ladder["e2_canceled"] = True
+                                ladder["filled_weight_frac"] = float(w1 / (w1 + w2))
+                                ladder["effective_entry"] = float(e1_px)
+                                if self.trailing_stop_enabled and e1_px > 0:
+                                    be_buf = float(ladder.get("be_buffer_pct") or SM_BE_BUFFER_PCT)
+                                    be_sl = float(e1_px * (1.0 + sign_dir * be_buf))
+                                    t_stops = list(ladder.get("trail_stops") or [])
+                                    if t_stops:
+                                        t_stops[0] = be_sl
+                                        ladder["trail_stops"] = t_stops
+                                    if int(ladder.get("hit_index") or 0) == 1:
+                                        ladder["current_sl"] = be_sl
+                            else:
+                                ladder["filled_weight_frac"] = 1.0
+                            ladder_changed = True
                         tp_price = float(ev.get("target") or (
                             targets[tp_num - 1] if tp_num <= len(targets)
                             else candle["close"]))
@@ -847,6 +943,67 @@ class AggregateCoordinator:
                             "price": float(targets[-1] if targets else candle["close"]),
                         }
                     break
+
+        # 2b. Post-TP1 / pre-TP2 closed-candle reversal exit (V3 only).
+        # Fetched lazily ONLY for open trades currently sitting between TP1 and TP2.
+        if (own_exit is None and ladder and not ladder.get("closed")
+                and is_v3_ladder and self.trailing_stop_enabled
+                and int(ladder.get("hit_index") or 0) == 1):
+            mon_tf = str(ladder.get("reversal_monitor_tf")
+                         or SM_REVERSAL_MONITOR_TF.get(str(timeframe or "").lower(), "15m")).lower()
+            tp1_open_ms = int(ladder.get("tp1_hit_ms") or new_last_candle_ms or 0)
+            tp1_close_ms = (tp1_open_ms + tf_dur_ms - 1) if tp1_open_ms > 0 else 0
+            after_ms = max(tp1_close_ms, int(ladder.get("last_reversal_check_ms") or 0))
+            loader = self.monitor_candle_loader or fetch_monitor_candles
+            mon_frame = None
+            try:
+                try:
+                    mon_frame = loader(asset, mon_tf, now_ms=now_ms)
+                except TypeError:
+                    mon_frame = loader(asset, mon_tf)
+            except Exception:
+                mon_frame = None
+            if mon_frame is not None and len(mon_frame) >= 22:
+                mon_tf_ms = {"15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+                             "4h": 14_400_000, "1d": 86_400_000}.get(mon_tf, 900_000)
+                targets_l = [float(x) for x in (ladder.get("targets") or ())]
+                tp1_px = targets_l[0] if targets_l else 0.0
+                curr_sl_px = float(ladder.get("current_sl") or 0.0)
+                rev = detect_reversal_candle(
+                    mon_frame, direction_u, after_ms=after_ms, now_ms=now_ms,
+                    timeframe=mon_tf, tp1=tp1_px, current_sl=curr_sl_px)
+                if "timestamp" in getattr(mon_frame, "columns", ()):
+                    try:
+                        import pandas as pd
+                        latest_mon_ms = 0
+                        for raw_ts in mon_frame["timestamp"].tail(5).tolist():
+                            ts_v = pd.Timestamp(raw_ts)
+                            ts_v = ts_v.tz_localize("UTC") if ts_v.tzinfo is None else ts_v.tz_convert("UTC")
+                            ms_v = int(ts_v.timestamp() * 1000)
+                            if (ms_v + mon_tf_ms) <= now_ms:
+                                latest_mon_ms = max(latest_mon_ms, ms_v)
+                        if latest_mon_ms > int(ladder.get("last_reversal_check_ms") or 0):
+                            ladder["last_reversal_check_ms"] = latest_mon_ms
+                            ladder_changed = True
+                    except Exception:
+                        pass
+                if rev is not None:
+                    rev_ms = int(rev["timestamp_ms"]) + mon_tf_ms
+                    # Do not fire after an earlier confirmed wallet exit.
+                    if wallet_exit is None or rev_ms <= int(wallet_exit["time_ms"]):
+                        own_exit = {
+                            "reason": "CANDLE_REVERSAL",
+                            "time_ms": rev_ms,
+                            "price": float(rev["close"]),
+                            "pattern": str(rev["pattern"]),
+                            "pattern_fa": str(rev["pattern_fa"]),
+                            "monitor_tf": mon_tf,
+                        }
+                        ladder["closed"] = True
+                        ladder["exit_pattern"] = str(rev["pattern"])
+                        ladder["exit_pattern_fa"] = str(rev["pattern_fa"])
+                        ladder["exit_monitor_tf"] = mon_tf
+                        ladder_changed = True
 
         # 3. Resolve exit precedence: wallet exit wins when earlier or equal.
         chosen_exit: dict[str, Any] | None = None
@@ -896,7 +1053,10 @@ class AggregateCoordinator:
                     trade, reason=chosen_exit["reason"],
                     price=float(chosen_exit["price"] or 0.0),
                     exit_time_ms=int(chosen_exit["time_ms"] or now_ms),
-                    hit_tps=hit_tps, bundle=bundle, now_ms=now_ms)
+                    hit_tps=hit_tps, bundle=bundle, now_ms=now_ms,
+                    pattern_fa=str(chosen_exit.get("pattern_fa") or ""),
+                    pattern_code=str(chosen_exit.get("pattern") or ""),
+                    monitor_tf=str(chosen_exit.get("monitor_tf") or ""))
             if next_status == "CLOSED":
                 self._candidates.pop(trade_id, None)
         elif updates:

@@ -88,8 +88,9 @@ class SmartMoneyConfig:
     # both the existing Telegram enable flag and the publication gate.
     aggregate_enabled: bool = True
     aggregate_poll_seconds: int = 60
-    # Owner rule: trailing stop stays disabled until explicitly enabled.
-    aggregate_trailing_stop_enabled: bool = False
+    # Trailing stop is enabled by default for Smart Money aggregate V3:
+    # on TP1 close 50% and move SL to entry ± 0.20%; on TP2 move SL to TP1.
+    aggregate_trailing_stop_enabled: bool = True
     # Owner rule: charts are rendered for confirmed aggregate entry, TP1/TP2,
     # and final exit; per-wallet simple charts stay opt-in to bound Railway load.
     aggregate_per_wallet_charts: bool = False
@@ -171,7 +172,7 @@ class SmartMoneyConfig:
             aggregate_poll_seconds=_int(
                 "SMART_MONEY_AGGREGATE_POLL_SECONDS", 60, 15, 600),
             aggregate_trailing_stop_enabled=_bool(
-                "SMART_MONEY_AGGREGATE_TRAILING_STOP", False),
+                "SMART_MONEY_AGGREGATE_TRAILING_STOP", True),
             aggregate_per_wallet_charts=_bool(
                 "SMART_MONEY_AGGREGATE_PER_WALLET_CHARTS", False),
             aggregate_max_position_age_hours=_int(

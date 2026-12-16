@@ -27,6 +27,16 @@ FRESH_POSITION_MAX_AGE_MS = 48 * 60 * 60 * 1000
 FRESH_ENTRY_MAX_DEVIATION = Decimal("0.08")
 OPPOSITE_MOVE_THRESHOLD = Decimal("0.03")
 REPORT_SEP = "__________________________"
+CARD_SEP = "━━━━━━━━━━━━━━━━━━━━"
+DEFAULT_MM_ACCOUNT_USD = 1000.0
+_MM_TIER_RISK_PCT = {
+    "DIAMOND": 2.0,
+    "PLATINUM": 1.5,
+    "GOLD": 1.25,
+    "SILVER": 1.0,
+}
+_MM_TF_MAX_LEVERAGE = {"1h": 10, "4h": 7, "1d": 5}
+_MM_MAX_MARGIN_PCT = 10.0
 _IRAN = ZoneInfo("Asia/Tehran")
 _TIER_ORDER = (DIAMOND, GOLD, SILVER)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -731,7 +741,7 @@ def format_symbol_activity_fa(row: Mapping, *, window_label: str,
          f"وارد پوزیشن <b>{_esc(side_fa)}</b> در نماد <b>{_esc(symbol)}</b> شدند."),
     ]
     if trade_id:
-        lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
+        lines.append(f"🆔 شناسه معامله: <code>{_esc(trade_id)}</code>")
     return "\n".join(lines)
 
 
@@ -779,7 +789,7 @@ def _format_activity_block(index: int, row: Mapping, *,
         icon = "⚪"
         headline = f"🔰 روی نماد {symbol} در ۲ ساعت اخیر پوزیشن‌ها بسته شدند (باز فعلی: 0)"
 
-    lines = [REPORT_SEP, f"{index} - {icon}", headline]
+    lines = [REPORT_SEP, f"ردیف {index} - {icon}", headline]
     delta_parts = []
     if new_c > 0:
         delta_parts.append(f"➕ ورود {new_c}")
@@ -854,10 +864,10 @@ def format_global_activity_pages_fa(
     """Build Telegram-safe (<=4096 char) branded 2-hour cumulative report pages."""
     row_list = list(rows or ())
     stamp = _tehran_stamp(generated_at_ms)
-    time_line = f"📅 {stamp} ({window_label})" if stamp else f"🕒 بازه: {window_label}"
+    time_line = f"📅 تاریخ: {stamp} ({window_label})" if stamp else f"🕒 بازه: {window_label}"
     header_lines = [
-        "🔔 VIVA-MON-SIGNALS",
-        "⚡ هشدار معاملات فیوچرز Hypermany",
+        "🔔 <b>کانال VIVA-MON-SIGNALS</b>",
+        "⚡ <b>هشدار معاملات فیوچرز Hypermany</b>",
         time_line,
         "",
     ]
@@ -915,7 +925,7 @@ def format_global_activity_pages_fa(
             prefix = f"{header}\n📄 صفحه 1 از {total_pages}"
         else:
             prefix = (
-                f"🔔 VIVA-MON-SIGNALS • ادامه گزارش Hypermany "
+                f"🔔 <b>ادامه گزارش کانال VIVA-MON-SIGNALS · Hypermany</b> "
                 f"(صفحه {page_idx} از {total_pages})\n{time_line}"
             )
         rendered.append(prefix + "\n" + "\n".join(page_blocks) + f"\n{REPORT_SEP}")
@@ -950,6 +960,167 @@ _ENTRY_STATUS_FA = {
 }
 
 
+def compute_smart_money_mm(
+    *,
+    entry: float,
+    stop: float,
+    direction: str,
+    targets: Iterable[float] = (),
+    exit_weights: Iterable[float] = (50.0, 25.0, 25.0),
+    entry_weights: Iterable[float] = (),
+    has_entry_2: bool = False,
+    tier_label: str = "",
+    timeframe: str = "4h",
+    account: float = DEFAULT_MM_ACCOUNT_USD,
+    fee_rate_pct: float = 0.06,
+    slippage_pct: float = 0.03,
+) -> dict[str, Any]:
+    """Compute safe, isolated $1,000 capital-management numbers for Smart Money.
+
+    Unlike the flat-20x VIVA table, leverage is scaled by ``0.45 / sl_fraction``
+    and capped per timeframe so estimated liquidation distance stays safely
+    beyond the wider anti-hunt structural stop (≥2.2× headroom).
+    """
+    try:
+        e = float(entry)
+        s = float(stop)
+        acct = float(account) if account and float(account) > 0 else DEFAULT_MM_ACCOUNT_USD
+        if e <= 0 or s <= 0:
+            return {}
+        sl_dist = abs(e - s)
+        sl_frac = sl_dist / e
+        if sl_frac <= 0:
+            return {}
+        tf = str(timeframe or "4h").lower()
+        tier = str(tier_label or "").upper()
+        risk_pct = float(_MM_TIER_RISK_PCT.get(tier, 1.5))
+        rt_cost_frac = 2.0 * (float(fee_rate_pct) + float(slippage_pct)) / 100.0
+        eff_frac = sl_frac + rt_cost_frac
+        desired_risk = acct * risk_pct / 100.0
+        desired_notional = desired_risk / eff_frac
+
+        tf_cap = int(_MM_TF_MAX_LEVERAGE.get(tf, 7))
+        safe_lev = max(1, min(tf_cap, int(0.45 / sl_frac)))
+        max_margin = acct * _MM_MAX_MARGIN_PCT / 100.0
+        notional = min(desired_notional, max_margin * safe_lev)
+        margin = notional / safe_lev
+        margin_pct = (margin / acct) * 100.0
+        actual_risk = notional * sl_frac
+        est_cost = notional * rt_cost_frac
+        liq_pct = 100.0 / safe_lev
+
+        tgt_list = [float(t) for t in (targets or ()) if float(t) > 0]
+        w_list = [float(w) for w in (exit_weights or ())]
+        if len(w_list) != len(tgt_list) or sum(w_list) <= 0:
+            w_list = [50.0, 25.0, 25.0][:len(tgt_list)]
+            if len(w_list) < len(tgt_list):
+                rem = max(0.0, 100.0 - sum(w_list))
+                w_list.extend([rem / max(1, len(tgt_list) - len(w_list))] * (len(tgt_list) - len(w_list)))
+        d = str(direction or "").upper()
+        leg_profits: list[float] = []
+        for tgt, w in zip(tgt_list, w_list):
+            move = ((tgt - e) / e) if d == "LONG" else ((e - tgt) / e)
+            leg_profits.append(notional * move * (w / 100.0))
+        gross_total = sum(leg_profits)
+        net_total = gross_total - est_cost
+
+        ew = [float(x) for x in (entry_weights or ())]
+        if has_entry_2 and len(ew) >= 2 and sum(ew[:2]) > 0:
+            s_ew = ew[0] + ew[1]
+            e1_share = ew[0] / s_ew
+            e2_share = ew[1] / s_ew
+        else:
+            e1_share = 1.0
+            e2_share = 0.0
+
+        return {
+            "account": round(acct, 2),
+            "tier": tier,
+            "risk_pct": round((actual_risk + est_cost) / acct * 100.0, 2),
+            "risk_amount": round(actual_risk, 2),
+            "max_loss_with_cost": round(actual_risk + est_cost, 2),
+            "sl_pct": round(sl_frac * 100.0, 2),
+            "leverage": int(safe_lev),
+            "liq_distance_pct": round(liq_pct, 1),
+            "margin": round(margin, 2),
+            "margin_pct": round(margin_pct, 1),
+            "margin_e1": round(margin * e1_share, 2),
+            "margin_e2": round(margin * e2_share, 2),
+            "e1_share": round(e1_share, 4),
+            "e2_share": round(e2_share, 4),
+            "position_size": round(notional, 2),
+            "estimated_roundtrip_cost": round(est_cost, 2),
+            "rt_cost_frac": round(rt_cost_frac, 6),
+            "exit_weights": [round(w, 1) for w in w_list],
+            "leg_profits_gross": [round(p, 2) for p in leg_profits],
+            "tp1_profit_gross": round(leg_profits[0], 2) if leg_profits else 0.0,
+            "total_profit_net": round(net_total, 2),
+        }
+    except Exception:
+        return {}
+
+
+def _resolve_trade_mm(trade: Mapping) -> dict[str, Any]:
+    """Return frozen ``smart_money_mm`` from metadata, or compute it on the fly."""
+    cand_snap = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
+    meta = cand_snap.get("metadata") if isinstance(cand_snap.get("metadata"), Mapping) else {}
+    stored = meta.get("smart_money_mm")
+    if isinstance(stored, Mapping) and float(stored.get("position_size") or 0) > 0:
+        return dict(stored)
+    ladder = trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {}
+    entry = float(decimal_value(meta.get("aggregate_entry_1") or trade.get("planned_entry")))
+    stop = float(decimal_value(ladder.get("original_sl") or trade.get("stop_price")))
+    targets = [float(decimal_value(t)) for t in (ladder.get("targets") or trade.get("targets") or ())]
+    weights = [float(w) for w in (ladder.get("weights") or (50.0, 25.0, 25.0))]
+    ew = [float(w) for w in (meta.get("aggregate_entry_weights") or ())]
+    e2 = float(decimal_value(meta.get("aggregate_entry_2") or 0))
+    return compute_smart_money_mm(
+        entry=entry,
+        stop=stop,
+        direction=str(trade.get("direction") or "LONG"),
+        targets=targets,
+        exit_weights=weights,
+        entry_weights=ew,
+        has_entry_2=e2 > 0,
+        tier_label=cohort_tier_label(trade.get("tier_counts")),
+        timeframe=str(trade.get("trigger_timeframe") or "4h"),
+    )
+
+
+def _fmt_signed_usd(value: float) -> str:
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}${abs(value):,.2f}"
+
+
+def _fmt_signed_pct(value: float) -> str:
+    sign = "+" if value >= 0 else ""
+    return f"{sign}{value:.2f}٪"
+
+
+_TP_ORDINAL_FA = {1: "اول", 2: "دوم", 3: "سوم"}
+_REV_TF_MAP_FA = {"1h": "15m", "4h": "30m", "1d": "1h"}
+
+
+def _tp_status_tree(targets: list[Decimal], weights: list[float],
+                    hit_count: int, *, closed: bool = False) -> list[str]:
+    rows: list[str] = []
+    n = min(3, len(targets))
+    for i in range(n):
+        branch = "└" if i == n - 1 else "├"
+        ord_fa = _TP_ORDINAL_FA.get(i + 1, str(i + 1))
+        w = int(round(weights[i])) if i < len(weights) else (50 if i == 0 else 25)
+        if i + 1 <= hit_count:
+            badge = "✅ فعال شد"
+        elif closed:
+            badge = "▫️ باز نماند"
+        else:
+            badge = "⏳ در انتظار"
+        rows.append(
+            f"{branch} هدف {ord_fa} (TP{i + 1} · {w}٪): "
+            f"<code>{_esc(_fmt_price(targets[i]))}</code> {badge}")
+    return rows
+
+
 def format_aggregate_trade_fa(trade: Mapping) -> str:
     """Initial confirmed aggregate signal posted once to VIVA-MON-SIGNALS."""
     symbol = public_symbol(str(trade.get("asset") or ""),
@@ -963,8 +1134,10 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     notional = decimal_value(trade.get("total_notional_usd"))
     targets = [decimal_value(value) for value in trade.get("targets") or ()]
     timeframe = str(trade.get("trigger_timeframe") or "").upper()
+    tf_low = timeframe.lower()
     raw_pattern = str(trade.get("pattern_name") or trade.get("setup_name") or "ALBROX").strip()
-    if raw_pattern.upper() in {"", "NONE", "NULL", "UNKNOWN"} or raw_pattern.upper().replace("_", " ") == "SMART MONEY STRUCTURAL":
+    if (raw_pattern.upper() in {"", "NONE", "NULL", "UNKNOWN"}
+            or raw_pattern.upper().replace("_", " ") == "SMART MONEY STRUCTURAL"):
         pattern_display = "هم‌جهتی ۳+ والت (تحلیل ساختاری)"
     else:
         pattern_display = raw_pattern
@@ -973,6 +1146,13 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     tier_label = cohort_tier_label(trade.get("tier_counts"))
     cand_snap = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
     meta = cand_snap.get("metadata") if isinstance(cand_snap.get("metadata"), Mapping) else {}
+    ladder = trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {}
+    exit_weights = [float(w) for w in (ladder.get("weights") or (50.0, 25.0, 25.0))]
+    if len(exit_weights) < 3:
+        exit_weights = [50.0, 25.0, 25.0]
+    style_code = str(meta.get("aggregate_style") or cand_snap.get("style") or (
+        "SCALP" if tf_low == "1h" else "SWING")).upper()
+    style_fa = "اسکلپ" if style_code == "SCALP" else "سوئینگ"
     e1_raw = meta.get("aggregate_entry_1")
     e2_raw = meta.get("aggregate_entry_2")
     e1 = decimal_value(e1_raw) if e1_raw is not None else entry
@@ -984,15 +1164,20 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     live_anchored = bool(meta.get("aggregate_live_anchored"))
     stop_meta = meta.get("aggregate_stop_meta") if isinstance(meta.get("aggregate_stop_meta"), Mapping) else {}
     tp_sources = list(meta.get("aggregate_tp_sources") or ())
+    trailing_on = bool(meta.get("aggregate_trailing_stop_enabled", True))
+    is_v3 = str(ladder.get("schema") or "") == "SM_SD_LADDER_V3" or str(
+        meta.get("smart_money_aggregate_schema") or "") == "SM_ALBROX_AGGREGATE_V3"
 
     lines = [
-        f"✅ <b>Smart Money · ALBROX | {_esc(symbol)} | {side_fa}</b>",
+        "✅ <b>سیگنال تاییدشده اسمارت مانی · ALBROX</b>",
+        f"🪙 <b>نماد: {_esc(symbol)}</b> | <b>{side_fa}</b> | سبک: <b>{style_fa} ({_esc(timeframe or '4H')})</b>",
     ]
     if tier_label:
         badge_icon = _TIER_BADGE_EMOJI.get(tier_label, "🏅")
-        lines.append(f"{badge_icon} <b>{_esc(tier_label)}</b>")
+        lines.append(f"{badge_icon} <b>سطح سیگنال: {_esc(tier_label)}</b>")
     vol_part = f" | حجم تجمعی: <b>{_esc(_fmt_usd(notional))}</b>" if notional > 0 else ""
-    lines.append(f"👥 والت‌های هم‌جهتِ باز: <b>{wallets}</b>{vol_part}")
+    lines.append(f"👥 <b>والت‌های هم‌جهتِ باز:</b> {wallets}{vol_part}")
+    lines.extend([CARD_SEP, "", "📍 <b>جزئیات ورود و سطوح معامله</b>"])
     if status_fa:
         drift_note = ""
         try:
@@ -1002,7 +1187,7 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
                 drift_note = f" ({sign}{dv:.1f}٪)"
         except (TypeError, ValueError):
             drift_note = ""
-        lines.append(f"⚡ وضعیت ورود: <b>{_esc(status_fa)}{_esc(drift_note)}</b>")
+        lines.append(f"├ وضعیت ورود: <b>{_esc(status_fa)}{_esc(drift_note)}</b>")
     if e2 > 0:
         w1 = int(weights[0]) if len(weights) >= 2 else 50
         w2 = int(weights[1]) if len(weights) >= 2 else 50
@@ -1014,19 +1199,18 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
             e2_tag = f"ورود والت داخل محدوده · {w2}٪"
         else:
             e2_tag = f"پولبک امن · {w2}٪"
+        lines.append(f"├ پله اول ({_esc(e1_tag)}): <code>{_esc(_fmt_price(e1))}</code>")
+        lines.append(f"├ پله دوم ({_esc(e2_tag)}): <code>{_esc(_fmt_price(e2))}</code>")
         lines.append(
-            f"🎯 پله ۱ ({_esc(e1_tag)}): <code>{_esc(_fmt_price(e1))}</code> | "
-            f"پله ۲ ({_esc(e2_tag)}): <code>{_esc(_fmt_price(e2))}</code>")
-        lines.append(
-            f"📌 بازهٔ والت‌ها: <code>{_esc(_fmt_price(low))}</code> – "
+            f"├ بازه ورود والت‌ها: <code>{_esc(_fmt_price(low))}</code> – "
             f"<code>{_esc(_fmt_price(high))}</code>")
     else:
         lines.append(
-            f"🎯 بازهٔ ورود: <code>{_esc(_fmt_price(low))}</code> – "
+            f"├ بازه ورود: <code>{_esc(_fmt_price(low))}</code> – "
             f"<code>{_esc(_fmt_price(high))}</code> | "
             f"میانگین ورود: <b>{_esc(_fmt_price(entry))}</b>")
     lines.append(
-        f"📐 تایم‌فریم: <b>{_esc(timeframe)}</b> | الگو: <b>{_esc(pattern_display)}</b>")
+        f"├ تایم‌فریم و الگو: <b>{_esc(timeframe)}</b> | <b>{_esc(pattern_display)}</b>")
     stop_extra = ""
     if e1 > 0 and stop > 0:
         spct = float(abs(e1 - stop) / e1 * Decimal("100"))
@@ -1035,91 +1219,295 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
             swing_fa = "کف ساختاری" if direction == "LONG" else "سقف ساختاری"
             stop_extra = f" ({spct:.2f}٪ · پشت {swing_fa} {timeframe})"
         elif ssrc == "STRUCTURAL_BAND_CLAMPED":
-            stop_extra = f" ({spct:.2f}٪ · سقف مجاز ریسک)"
+            stop_extra = f" ({spct:.2f}٪ · سقف مجاز ریسک {timeframe})"
         elif ssrc == "DETECTOR_ALBROX":
-            stop_extra = f" ({spct:.2f}٪ · ALBROX {timeframe})"
-    lines.append(f"🛑 استاپ اولیه: <code>{_esc(_fmt_price(stop))}</code>{_esc(stop_extra)}")
-    risk_dec = abs(e1 - stop) if (e1 > 0 and stop > 0) else Decimal("0")
-    for i, target in enumerate(targets[:3], start=1):
+            stop_extra = f" ({spct:.2f}٪ · ساختار ALBROX {timeframe})"
+    lines.append(f"├ استاپ اولیه: <code>{_esc(_fmt_price(stop))}</code>{_esc(stop_extra)}")
+    shown_targets = targets[:3]
+    for i, target in enumerate(shown_targets, start=1):
+        branch = "└" if i == len(shown_targets) else "├"
+        ord_fa = _TP_ORDINAL_FA.get(i, str(i))
+        wt = int(round(exit_weights[i - 1])) if (i - 1) < len(exit_weights) else (50 if i == 1 else 25)
         tp_extra = ""
         src = tp_sources[i - 1] if (i - 1) < len(tp_sources) and isinstance(tp_sources[i - 1], Mapping) else None
         if src:
             pct_v = src.get("pct")
-            r_v = src.get("r")
             lbl = str(src.get("label") or "")
-            if pct_v is not None and r_v is not None:
+            if pct_v is not None:
                 tag = f" · {lbl}" if (src.get("is_zone") and lbl) else ""
-                tp_extra = f" (+{float(pct_v):.1f}٪ · {float(r_v):.1f}R{tag})"
-        elif e1 > 0 and risk_dec > 0 and meta.get("smart_money_aggregate"):
+                tp_extra = f" (+{float(pct_v):.1f}٪{tag})"
+        elif e1 > 0 and meta.get("smart_money_aggregate"):
             pct_v = float(abs(target - e1) / e1 * Decimal("100"))
-            r_v = float(abs(target - e1) / risk_dec)
-            tp_extra = f" (+{pct_v:.1f}٪ · {r_v:.1f}R)"
-        lines.append(f"🎯 TP{i}: <code>{_esc(_fmt_price(target))}</code>{_esc(tp_extra)}")
+            tp_extra = f" (+{pct_v:.1f}٪)"
+        lines.append(
+            f"{branch} هدف {ord_fa} (TP{i} · {wt}٪): "
+            f"<code>{_esc(_fmt_price(target))}</code>{_esc(tp_extra)}")
+
+    mm = _resolve_trade_mm(trade)
+    if mm:
+        acct_txt = f"{int(round(float(mm.get('account') or DEFAULT_MM_ACCOUNT_USD))):,}"
+        lines.extend([
+            CARD_SEP, "",
+            f"💼 <b>مدیریت سرمایه (مبنای {acct_txt} دلار)</b>",
+            f"├ ریسک تا استاپ (با کارمزد): <b>{mm['risk_pct']:.2f}٪ = ${mm['max_loss_with_cost']:.2f}</b>",
+            f"├ اهرم پیشنهادی ایمن: <b>{mm['leverage']}x</b> (فاصله لیکوئید ≈ {mm['liq_distance_pct']:.1f}٪)",
+            f"├ مارجین پیشنهادی: <b>${mm['margin']:.2f}</b> ({mm['margin_pct']:.1f}٪ حساب)",
+        ])
+        if e2 > 0 and float(mm.get("margin_e2") or 0) > 0:
+            lines.append(
+                f"├ تقسیم مارجین: پله اول <b>${mm['margin_e1']:.2f}</b> | "
+                f"پله دوم <b>${mm['margin_e2']:.2f}</b>")
+        lines.append(f"├ حجم کل پوزیشن: <b>${mm['position_size']:,.0f}</b>")
+        if mm.get("tp1_profit_gross") or mm.get("total_profit_net"):
+            lines.append(
+                f"├ سود تخمینی هدف اول: <b>{_fmt_signed_usd(float(mm['tp1_profit_gross']))}</b> | "
+                f"خالص تا هدف سوم: <b>{_fmt_signed_usd(float(mm['total_profit_net']))}</b>")
+        lines.append(f"└ کارمزد و لغزش تخمینی: <b>${mm['estimated_roundtrip_cost']:.2f}</b>")
+
+    if trailing_on and is_v3:
+        mon_tf = str(meta.get("aggregate_reversal_monitor_tf") or _REV_TF_MAP_FA.get(tf_low, "15m")).upper()
+        lines.extend([
+            CARD_SEP, "",
+            "🔒 <b>قانون مدیریت و خروج</b>",
+            "├ با هدف اول ۵۰٪ بسته و استاپ به سر‌به‌سر مثبت (۰٫۲۰٪) می‌آید و پله دوم در صورت پر نشدن لغو می‌شود.",
+            f"└ قبل از هدف دوم با الگوی کندلی برگشتی معتبر ({mon_tf}) کل باقی‌مانده خارج می‌شود؛ در هدف دوم استاپ روی هدف اول می‌آید.",
+        ])
+    elif not trailing_on:
+        lines.extend([
+            CARD_SEP,
+            "🔒 مدیریت استاپ: استاپ اولیه بدون تغییر (تریلینگ استاپ غیرفعال است).",
+        ])
     if trade_id:
-        lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
+        lines.extend([CARD_SEP, f"🆔 شناسه معامله: <code>{_esc(trade_id)}</code>"])
     return "\n".join(lines)
 
 
 def format_tp_hit_fa(trade: Mapping, *, tp_label: str, price,
-                     trailing_stop_enabled: bool = False) -> str:
+                     trailing_stop_enabled: bool = True,
+                     e2_canceled: bool | None = None,
+                     e2_filled: bool | None = None) -> str:
     """Reply when TP1 or TP2 is reached (paired with a chart in details)."""
     symbol = public_symbol(str(trade.get("asset") or ""),
                            str(trade.get("market") or "PERP"))
     direction = str(trade.get("direction") or "").upper()
-    side_fa = "لانگ" if direction == "LONG" else "شورت"
+    side_fa = "لانگ 🟢" if direction == "LONG" else "شورت 🔴"
     trade_id = str(trade.get("trade_id") or "")
+    timeframe = str(trade.get("trigger_timeframe") or "").upper()
     tier_label = cohort_tier_label(trade.get("tier_counts"))
-    stop_note = ("" if trailing_stop_enabled
-                 else "\nاستاپ اولیه بدون تغییر (تریلینگ استاپ غیرفعال است).")
+    ladder = trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {}
+    cand_snap = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
+    meta = cand_snap.get("metadata") if isinstance(cand_snap.get("metadata"), Mapping) else {}
+    tp_code = str(tp_label or "TP1").upper()
+    tp_num = 2 if tp_code.endswith("2") else (3 if tp_code.endswith("3") else 1)
+    ord_fa = _TP_ORDINAL_FA.get(tp_num, str(tp_num))
+
+    targets = [decimal_value(t) for t in (ladder.get("targets") or trade.get("targets") or ())]
+    weights = [float(w) for w in (ladder.get("weights") or (50.0, 25.0, 25.0))]
+    if len(weights) < 3:
+        weights = [50.0, 25.0, 25.0]
+    leg_weight = float(weights[tp_num - 1]) if tp_num - 1 < len(weights) else 50.0
+    rem_weight = max(0.0, 100.0 - sum(weights[:tp_num]))
+
+    p_hit = float(decimal_value(price))
+    eff_entry = float(decimal_value(
+        ladder.get("effective_entry") or meta.get("aggregate_entry_1")
+        or ladder.get("entry") or trade.get("planned_entry")))
+    move_pct = 0.0
+    if eff_entry > 0 and p_hit > 0:
+        move_pct = ((p_hit - eff_entry) / eff_entry * 100.0) if direction == "LONG" else ((eff_entry - p_hit) / eff_entry * 100.0)
+
+    was_e2_filled = bool(ladder.get("e2_filled")) if e2_filled is None else bool(e2_filled)
+    was_e2_canceled = bool(ladder.get("e2_canceled")) if e2_canceled is None else bool(e2_canceled)
+    has_e2 = float(decimal_value(meta.get("aggregate_entry_2") or ladder.get("entry_2") or 0)) > 0
+    fill_frac = float(ladder.get("filled_weight_frac") or 1.0)
+    if fill_frac <= 0 or fill_frac > 1.0:
+        fill_frac = 1.0
+
+    orig_sl = float(decimal_value(ladder.get("original_sl") or trade.get("stop_price")))
+    curr_sl = float(decimal_value(ladder.get("current_sl") or orig_sl))
+    trail_stops = [float(decimal_value(x)) for x in (ladder.get("trail_stops") or ())]
+    sl_moved = trailing_stop_enabled and curr_sl > 0 and orig_sl > 0 and abs(curr_sl - orig_sl) > max(eff_entry, 1.0) * 1e-6
+
     lines = [
-        f"🎯 <b>{_esc(tp_label)} فعال شد | {_esc(symbol)} | {_esc(side_fa)}</b>",
+        f"🎯 <b>هدف {ord_fa} ({_esc(tp_code)}) فعال شد</b>",
+        f"🪙 <b>نماد: {_esc(symbol)}</b> | <b>{side_fa}</b> | تایم‌فریم: <b>{_esc(timeframe or '—')}</b>",
     ]
     if tier_label:
-        lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>{_esc(tier_label)}</b>")
-    lines.append(f"قیمت هدف: <code>{_esc(_fmt_price(price))}</code>{stop_note}")
+        lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>سطح سیگنال: {_esc(tier_label)}</b>")
+
+    if targets:
+        lines.extend([CARD_SEP, "", "📍 <b>وضعیت اهداف</b>"])
+        lines.extend(_tp_status_tree(targets, weights, tp_num, closed=False))
+
+    mm = _resolve_trade_mm(trade)
+    lines.extend([CARD_SEP, "", "📊 <b>جزئیات این پله (مبنای 1,000 دلار)</b>"])
+    lines.append(f"├ قیمت هدف: <code>{_esc(_fmt_price(price))}</code>")
+    lines.append(f"├ حجم بسته‌شده: <b>{leg_weight:.0f}٪</b> | باقی‌مانده: <b>{rem_weight:.0f}٪</b>")
+    if move_pct != 0:
+        lines.append(f"├ حرکت قیمت از ورود موثر: <b>{_fmt_signed_pct(move_pct)}</b>")
+    if mm:
+        active_notional = float(mm["position_size"]) * fill_frac
+        active_margin = float(mm["margin"]) * fill_frac
+        lev = int(mm["leverage"])
+        leg_gross = active_notional * (move_pct / 100.0) * (leg_weight / 100.0)
+        leg_margin_roi = (leg_gross / active_margin * 100.0) if active_margin > 0 else 0.0
+        lines.append(
+            f"├ سود ناخالص این پله: <b>{_fmt_signed_usd(leg_gross)}</b> "
+            f"(اثر روی مارجین: <b>{_fmt_signed_pct(leg_margin_roi)}</b>)")
+        lines.append(
+            f"└ مارجین فعال: <b>${active_margin:.2f}</b> | اهرم: <b>{lev}x</b> | "
+            f"حجم فعال: <b>${active_notional:,.0f}</b>")
+    else:
+        lines.append(f"└ ورود موثر: <code>{_esc(_fmt_price(eff_entry))}</code>")
+
+    lines.extend([CARD_SEP, "", "🔒 <b>مدیریت ریسک و استاپ جدید</b>"])
+    if sl_moved:
+        if tp_num == 1:
+            sl_desc = "سر‌به‌سر مثبت ۰٫۲۰٪ · پوشش کارمزد"
+        else:
+            sl_desc = "انتقال روی هدف اول · قفل سود"
+        lines.append(f"├ استاپ جدید (تریلینگ): <code>{_esc(_fmt_price(curr_sl))}</code> ({sl_desc})")
+    elif not trailing_stop_enabled or (trail_stops and abs(trail_stops[0] - orig_sl) <= max(eff_entry, 1.0) * 1e-6):
+        lines.append("├ استاپ اولیه بدون تغییر (تریلینگ استاپ غیرفعال است).")
+    else:
+        lines.append(f"├ استاپ فعلی: <code>{_esc(_fmt_price(curr_sl))}</code>")
+    if has_e2 and tp_num == 1:
+        if was_e2_filled:
+            lines.append(f"├ وضعیت پله دوم: پر شد — میانگین ورود: <code>{_esc(_fmt_price(eff_entry))}</code>")
+        elif was_e2_canceled:
+            lines.append(f"├ وضعیت پله دوم: پر نشده و سفارش آن لغو شد (محاسبه روی {fill_frac * 100:.0f}٪ حجم).")
+    if tp_num == 1 and str(ladder.get("schema") or "") == "SM_SD_LADDER_V3":
+        mon_tf = str(ladder.get("reversal_monitor_tf") or _REV_TF_MAP_FA.get(timeframe.lower(), "15m")).upper()
+        lines.append(f"└ پایش کندل برگشتی ({mon_tf}) تا پیش از هدف دوم فعال شد.")
+    else:
+        lines[-1] = lines[-1].replace("├ ", "└ ", 1)
+
     if trade_id:
-        lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
+        lines.extend([CARD_SEP, f"🆔 شناسه معامله: <code>{_esc(trade_id)}</code>"])
     return "\n".join(lines)
 
 
 def format_exit_fa(trade: Mapping, *, reason: str, price=None,
-                   wallet_count: int = 0, hit_tps: int = 0) -> str:
+                   wallet_count: int = 0, hit_tps: int = 0,
+                   pattern_fa: str = "", pattern_code: str = "",
+                   monitor_tf: str = "") -> str:
     """Final exit reply posted once to VIVA-MON-SIGNALS (with chart in details)."""
     symbol = public_symbol(str(trade.get("asset") or ""),
                            str(trade.get("market") or "PERP"))
     direction = str(trade.get("direction") or "").upper()
-    side_fa = "لانگ" if direction == "LONG" else "شورت"
+    side_fa = "لانگ 🟢" if direction == "LONG" else "شورت 🔴"
     trade_id = str(trade.get("trade_id") or "")
+    timeframe = str(trade.get("trigger_timeframe") or "").upper()
     tier_label = cohort_tier_label(trade.get("tier_counts"))
-    why = {
+    ladder = trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {}
+    cand_snap = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
+    meta = cand_snap.get("metadata") if isinstance(cand_snap.get("metadata"), Mapping) else {}
+    rc = str(reason or "").upper()
+
+    pat_fa = str(pattern_fa or ladder.get("exit_pattern_fa") or "").strip()
+    pat_en = str(pattern_code or ladder.get("exit_pattern") or "").strip()
+    mon = str(monitor_tf or ladder.get("exit_monitor_tf") or "").upper()
+
+    titles = {
+        "TP3": "🏁 <b>خروج کامل — تکمیل هدف سوم (TP3)</b>",
+        "LADDER_COMPLETE": "🏁 <b>خروج کامل — تکمیل نردبان اهداف</b>",
+        "TRAIL_STOP": "🔐 <b>خروج محافظت‌شده — استاپ متحرک (تریلینگ)</b>",
+        "CANDLE_REVERSAL": "🕯 <b>خروج هوشمند — الگوی کندلی برگشتی</b>",
+        "WALLET_EXIT": "👥 <b>خروج کامل — بسته شدن پوزیشن والت‌ها</b>",
+        "STOP": "⛔ <b>خروج کامل — برخورد به استاپ اولیه</b>",
+    }
+    why_map = {
         "WALLET_EXIT": "خروج والت عضو aggregate",
-        "STOP": "استاپ اولیه",
-        "TRAIL_STOP": "استاپ متحرک",
-        "TP3": "تکمیل TP3",
-        "LADDER_COMPLETE": "تکمیل نردبان TP",
-    }.get(str(reason or "").upper(), str(reason or "خروج"))
-    price_text = ""
+        "STOP": "برخورد به استاپ اولیه",
+        "TRAIL_STOP": "برخورد به استاپ متحرک (حفظ سود)",
+        "CANDLE_REVERSAL": "الگوی کندلی برگشتی معتبر پس از هدف اول",
+        "TP3": "تکمیل هدف سوم (TP3)",
+        "LADDER_COMPLETE": "تکمیل نردبان اهداف",
+    }
+    why = why_map.get(rc, str(reason or "خروج"))
+    if rc == "CANDLE_REVERSAL" and (pat_fa or pat_en):
+        pat_txt = f"{pat_fa} ({pat_en})" if (pat_fa and pat_en) else (pat_fa or pat_en)
+        why = f"الگوی {pat_txt}" + (f" در تایم {mon}" if mon else "")
+
+    targets = [decimal_value(t) for t in (ladder.get("targets") or trade.get("targets") or ())]
+    weights = [float(w) for w in (ladder.get("weights") or (50.0, 25.0, 25.0))]
+    if len(weights) < 3:
+        weights = [50.0, 25.0, 25.0]
+    hits = max(0, min(3, int(hit_tps)))
+
+    lines = [
+        titles.get(rc, "🔚 <b>خروج کامل اسمارت مانی · ALBROX</b>"),
+        f"🪙 <b>نماد: {_esc(symbol)}</b> | <b>{side_fa}</b> | تایم‌فریم: <b>{_esc(timeframe or '—')}</b>",
+    ]
+    if tier_label:
+        lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>سطح سیگنال: {_esc(tier_label)}</b>")
+
+    lines.extend([CARD_SEP, "", "📋 <b>خلاصه خروج</b>"])
+    lines.append(f"├ علت خروج: <b>{_esc(why)}</b>")
+    p_exit = 0.0
     if price is not None and str(price).strip() != "":
         p_val = decimal_value(price)
         if p_val > 0:
-            price_text = f" | قیمت: <code>{_esc(_fmt_price(p_val))}</code>"
-    lines = [
-        f"🔚 <b>خروج Smart Money · ALBROX | {_esc(symbol)} | {_esc(side_fa)}</b>",
-    ]
-    if tier_label:
-        lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>{_esc(tier_label)}</b>")
-    lines.append(f"علت: <b>{_esc(why)}</b>{price_text}")
+            p_exit = float(p_val)
+            lines.append(f"├ قیمت بسته‌شدن: <code>{_esc(_fmt_price(p_val))}</code>")
     lines.append(
-        f"تارگت‌های خورده: <b>{int(hit_tps)}</b> | والت‌های aggregate: <b>{int(wallet_count)}</b>")
+        f"└ تارگت‌های خورده: <b>{hits} از {max(1, min(3, len(targets) or 3))}</b> | "
+        f"والت‌های aggregate: <b>{int(wallet_count)}</b>")
+
+    if targets:
+        lines.extend([CARD_SEP, "", "📍 <b>وضعیت اهداف</b>"])
+        lines.extend(_tp_status_tree(targets, weights, hits, closed=True))
+
+    mm = _resolve_trade_mm(trade)
+    eff_entry = float(decimal_value(
+        ladder.get("effective_entry") or meta.get("aggregate_entry_1")
+        or ladder.get("entry") or trade.get("planned_entry")))
+    if mm and eff_entry > 0:
+        fill_frac = float(ladder.get("filled_weight_frac") or 1.0)
+        if fill_frac <= 0 or fill_frac > 1.0:
+            fill_frac = 1.0
+        active_notional = float(mm["position_size"]) * fill_frac
+        active_margin = float(mm["margin"]) * fill_frac
+        lev = int(mm["leverage"])
+        rt_cost = float(mm.get("estimated_roundtrip_cost") or 0.0) * fill_frac
+        gross_usd = 0.0
+        for i in range(hits):
+            if i < len(targets) and float(targets[i]) > 0:
+                mv = ((float(targets[i]) - eff_entry) / eff_entry) if direction == "LONG" else ((eff_entry - float(targets[i])) / eff_entry)
+                w = float(weights[i]) if i < len(weights) else 0.0
+                gross_usd += active_notional * mv * (w / 100.0)
+        rem_w = max(0.0, 100.0 - sum(float(weights[i]) for i in range(hits) if i < len(weights)))
+        if rem_w > 1e-6 and p_exit > 0:
+            mv_rem = ((p_exit - eff_entry) / eff_entry) if direction == "LONG" else ((eff_entry - p_exit) / eff_entry)
+            gross_usd += active_notional * mv_rem * (rem_w / 100.0)
+        net_usd = gross_usd - rt_cost
+        margin_roi = (net_usd / active_margin * 100.0) if active_margin > 0 else 0.0
+        acct = float(mm.get("account") or DEFAULT_MM_ACCOUNT_USD)
+        acct_roi = (net_usd / acct * 100.0) if acct > 0 else 0.0
+        lines.extend([
+            CARD_SEP, "",
+            "💼 <b>نتیجه مدیریت سرمایه (مبنای 1,000 دلار)</b>",
+            f"├ سود/ضرر خالص نهایی: <b>{_fmt_signed_usd(net_usd)}</b> (کارمزد کسر شده: ${rt_cost:.2f})",
+            f"├ بازده روی مارجین: <b>{_fmt_signed_pct(margin_roi)}</b> | اثر روی کل حساب: <b>{_fmt_signed_pct(acct_roi)}</b>",
+            f"└ مارجین فعال: <b>${active_margin:.2f}</b> | اهرم: <b>{lev}x</b> | حجم فعال: <b>${active_notional:,.0f}</b>",
+        ])
+
     if trade_id:
-        lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
+        lines.extend([CARD_SEP, f"🆔 شناسه معامله: <code>{_esc(trade_id)}</code>"])
     return "\n".join(lines)
 
 
 def format_chart_caption(text: str, *, limit: int = 1024) -> str:
-    """Convert HTML Telegram message text to a plain sendPhoto caption <= 1024 chars."""
+    """Convert HTML Telegram message text to a plain sendPhoto caption <= 1024 chars.
+
+    Prefers trimming on a newline boundary so sections are not cut mid-line.
+    """
     plain = html.unescape(_HTML_TAG_RE.sub("", str(text or ""))).strip()
     cap = max(1, int(limit))
     if len(plain) <= cap:
         return plain
-    return plain[:cap - 1].rstrip() + "…"
+    cut = plain[:cap - 1]
+    nl = cut.rfind("\n")
+    if nl >= int(cap * 0.55):
+        cut = cut[:nl]
+    return cut.rstrip() + "…"

@@ -1873,9 +1873,15 @@ def _stage_chart(candidate, stage: str, frame, *, confirmed: bool = False,
                               or (candidate.metadata or {}).get("confirmed_snapshot")))
         if (confirmed or preconfirm_tool) and _declared_plan:
             _targets, _weights = _render_ladder_plan(candidate)
-            if (len(_targets) != 3 or len(_weights) != 3
-                    or any(abs(float(a) - float(b)) > 1e-9
-                           for a, b in zip(_weights, (60.0, 20.0, 20.0)))):
+            _is_sm = bool((candidate.metadata or {}).get("smart_money_aggregate"))
+            _weights_ok = (
+                (len(_weights) == 3 and all(float(w) > 0 for w in _weights)
+                 and abs(sum(float(w) for w in _weights) - 100.0) <= 1e-6)
+                if _is_sm
+                else (len(_weights) == 3 and all(abs(float(a) - float(b)) <= 1e-9
+                                                 for a, b in zip(_weights, (60.0, 20.0, 20.0))))
+            )
+            if len(_targets) != 3 or not _weights_ok:
                 raise ValueError("immutable chart requires canonical 3-target 60/20/20 plan")
         # Closed analytical stages drop the mutable venue bucket.  A ticker
         # break-watch is different: the event *is* that live snapshot.  Its
@@ -3231,7 +3237,10 @@ def _render_ladder_plan(candidate: SignalCandidate) -> tuple:
             weights = [float(x) for x in (source.get("weights") or [])]
             if len(targets) != 3 or len(weights) != 3 or entry <= 0:
                 return (), ()
-            if any(abs(a - b) > 1e-9 for a, b in zip(weights, EXIT_WEIGHTS)):
+            if allow_sd_spacing:
+                if any(w <= 0 for w in weights) or abs(sum(weights) - 100.0) > 1e-6:
+                    return (), ()
+            elif any(abs(a - b) > 1e-9 for a, b in zip(weights, EXIT_WEIGHTS)):
                 return (), ()
             if direction == "LONG":
                 side_ok = entry < targets[0] < targets[1] < targets[2]
@@ -6771,7 +6780,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 f"{candidate.direction}  •  {_style_disp(candidate)}\n"
                 f"SETUP  {public_setup_name(candidate.setup_code)}"
             )
-            if _sc32 > 0:
+            _sm_tier = str((candidate.metadata or {}).get("aggregate_tier_label") or "").strip().upper()
+            if (candidate.metadata or {}).get("smart_money_aggregate"):
+                if _sm_tier:
+                    info += f"\nTIER  {_sm_tier}"
+            elif _sc32 > 0:
                 info += f"\nSCORE  {_sc32}/10"
             if _pathp8 >= 0.5:
                 info += f"\nPATH  {_pathp8:.2f}%  → 3 PARTS"

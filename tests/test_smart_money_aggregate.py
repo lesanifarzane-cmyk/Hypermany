@@ -199,7 +199,7 @@ def test_global_activity_compact_usd_deltas_and_pagination():
     assert len(pages) >= 2
     assert all(len(p) <= 1900 for p in pages)
     assert "صفحه 1 از" in pages[0]
-    assert "ادامه گزارش Hypermany" in pages[1]
+    assert "ادامه گزارش کانال VIVA-MON-SIGNALS · Hypermany" in pages[1]
     assert "12.3m$" in pages[0] and "950k$" in pages[0]
     assert "⬇️ کاهش 2" in pages[0] and "✖️ بسته 1" in pages[0]
 
@@ -380,19 +380,19 @@ def test_cohort_tier_label_single_english_and_platinum_for_mixed():
         "stop_price": "104", "targets": ["98", "95", "92"],
     }
     gold_msg = format_aggregate_trade_fa({**base, "tier_counts": {GOLD: 3}})
-    assert "🥇 <b>GOLD</b>" in gold_msg
+    assert "🥇 <b>سطح سیگنال: GOLD</b>" in gold_msg
     assert "طلایی" not in gold_msg and "×3" not in gold_msg
 
     mixed_trade = {**base, "tier_counts": {DIAMOND: 1, GOLD: 1, SILVER: 1}}
     mixed_msg = format_aggregate_trade_fa(mixed_trade)
-    assert "🏆 <b>PLATINUM</b>" in mixed_msg
+    assert "🏆 <b>سطح سیگنال: PLATINUM</b>" in mixed_msg
     for forbidden in ("DIAMOND", "GOLD", "SILVER", "الماس", "طلایی", "نقره‌ای"):
         assert forbidden not in mixed_msg
 
     tp_msg = format_tp_hit_fa(mixed_trade, tp_label="TP1", price="98")
     exit_msg = format_exit_fa(mixed_trade, reason="STOP", price="104", wallet_count=3, hit_tps=0)
-    assert "🏆 <b>PLATINUM</b>" in tp_msg
-    assert "🏆 <b>PLATINUM</b>" in exit_msg
+    assert "🏆 <b>سطح سیگنال: PLATINUM</b>" in tp_msg
+    assert "🏆 <b>سطح سیگنال: PLATINUM</b>" in exit_msg
 
 
 def test_format_aggregate_trade_fa_two_tier_entry_and_sd_tags():
@@ -404,10 +404,11 @@ def test_format_aggregate_trade_fa_two_tier_entry_and_sd_tags():
         "total_notional_usd": "193209",
         "entry_low": "60.6", "entry_high": "62.0", "planned_entry": "62.0",
         "trigger_timeframe": "1h", "pattern_name": "NONE",
-        "stop_price": "60.2", "targets": ["65.2", "68.4", "71.1"],
+        "stop_price": "59.52", "targets": ["63.4", "64.48", "65.84"],
         "candidate": {
             "metadata": {
                 "smart_money_aggregate": True,
+                "smart_money_aggregate_schema": "SM_ALBROX_AGGREGATE_V3",
                 "aggregate_entry_1": 62.0,
                 "aggregate_entry_2": 60.6,
                 "aggregate_entry_2_source": "WALLET_EXTREME",
@@ -417,19 +418,109 @@ def test_format_aggregate_trade_fa_two_tier_entry_and_sd_tags():
                 "aggregate_live_anchored": True,
                 "aggregate_stop_meta": {"source": "STRUCTURAL_SWING_CORE"},
                 "aggregate_tp_sources": [
-                    {"label": "OB 1H", "is_zone": True, "r": 1.78, "pct": 5.16},
-                    {"label": "SUPPLY 4H", "is_zone": True, "r": 3.56, "pct": 10.32},
-                    {"label": "5.1R 1H", "is_zone": False, "r": 5.06, "pct": 14.68},
+                    {"label": "OB 1H", "is_zone": True, "r": 0.56, "pct": 2.26},
+                    {"label": "SUPPLY 4H", "is_zone": True, "r": 1.0, "pct": 4.0},
+                    {"label": "6.2% 1H", "is_zone": False, "r": 1.55, "pct": 6.19},
                 ],
             }
         },
     }
     msg = format_aggregate_trade_fa(trade)
-    assert "💎 <b>DIAMOND</b>" in msg
+    assert "💎 <b>سطح سیگنال: DIAMOND</b>" in msg
     assert "ورود پله‌ای" in msg and "+1.3٪" in msg
-    assert "پله ۱ (لایو · 50٪)" in msg and "پله ۲ (کف والت‌ها · 50٪)" in msg
+    assert "پله اول (لایو · 50٪)" in msg and "پله دوم (کف والت‌ها · 50٪)" in msg
     assert "60.6" in msg and "62" in msg
     assert "پشت کف ساختاری 1H" in msg
     assert "OB 1H" in msg and "SUPPLY 4H" in msg
+    assert "مدیریت سرمایه (مبنای 1,000 دلار)" in msg
     assert "NONE" not in msg
-    assert len(msg) < 1024
+    assert len(msg) < 4096
+    cap = format_chart_caption(msg)
+    assert len(cap) <= 1024
+
+
+def test_every_line_starts_with_persian_word_and_mm_card_math():
+    import re
+    from smart_money.aggregate import (
+        compute_smart_money_mm,
+        format_global_activity_pages_fa,
+        format_symbol_activity_fa,
+    )
+
+    def _assert_rtl_lines(html_text: str) -> None:
+        plain = re.sub(r"<[^>]+>", "", html_text)
+        for line in plain.splitlines():
+            s = line.strip()
+            if not s or set(s) <= set("━_-•─= "):
+                continue
+            m = re.search(r"[A-Za-z\u0600-\u06FF]", s)
+            if m is not None:
+                assert "\u0600" <= m.group(0) <= "\u06FF", f"Line starts with non-Persian: {s!r}"
+
+    mm = compute_smart_money_mm(
+        entry=100.0, stop=94.0, direction="LONG",
+        targets=[103.0, 105.5, 108.8], exit_weights=[50.0, 25.0, 25.0],
+        entry_weights=[50.0, 50.0], has_entry_2=True,
+        tier_label="PLATINUM", timeframe="4h", account=1000.0,
+    )
+    assert mm["account"] == 1000.0
+    assert 1 <= mm["leverage"] <= 7
+    assert mm["liq_distance_pct"] > mm["sl_pct"] * 2.0
+    assert mm["max_loss_with_cost"] <= 15.10
+    assert abs((mm["margin_e1"] + mm["margin_e2"]) - mm["margin"]) <= 0.02
+    assert mm["total_profit_net"] > 0
+
+    trade = {
+        "trade_id": "smagg-rtl",
+        "asset": "HYPE", "market": "PERP", "direction": "LONG",
+        "wallets": ["0xa", "0xb", "0xc"],
+        "tier_counts": {DIAMOND: 1, GOLD: 1, SILVER: 1},
+        "total_notional_usd": "50000",
+        "entry_low": "98", "entry_high": "100", "planned_entry": "100",
+        "trigger_timeframe": "4h", "pattern_name": "TRENDLINE",
+        "stop_price": "94", "targets": ["103", "105.5", "108.8"],
+        "ladder": {
+            "schema": "SM_SD_LADDER_V3",
+            "entry": 100.0, "entry_1": 100.0, "entry_2": 98.0,
+            "entry_weights": [50.0, 50.0], "effective_entry": 100.0,
+            "original_sl": 94.0, "current_sl": 100.2,
+            "targets": [103.0, 105.5, 108.8], "weights": [50.0, 25.0, 25.0],
+            "trail_stops": [100.2, 103.0, 105.5], "hit_index": 1,
+            "e2_filled": False, "e2_canceled": True, "filled_weight_frac": 0.5,
+            "reversal_monitor_tf": "30m",
+        },
+        "candidate": {"metadata": {
+            "smart_money_aggregate": True,
+            "smart_money_aggregate_schema": "SM_ALBROX_AGGREGATE_V3",
+            "aggregate_style": "SWING",
+            "aggregate_entry_1": 100.0, "aggregate_entry_2": 98.0,
+            "aggregate_entry_weights": [50, 50],
+            "smart_money_mm": mm,
+        }},
+    }
+    _assert_rtl_lines(format_aggregate_trade_fa(trade))
+    tp1_msg = format_tp_hit_fa(trade, tp_label="TP1", price="103", trailing_stop_enabled=True)
+    _assert_rtl_lines(tp1_msg)
+    assert "مدیریت سرمایه" in format_aggregate_trade_fa(trade)
+    assert "جزئیات این پله (مبنای 1,000 دلار)" in tp1_msg
+    assert "پله دوم: پر نشده و سفارش آن لغو شد" in tp1_msg
+    for reason in ("TP3", "TRAIL_STOP", "CANDLE_REVERSAL", "WALLET_EXIT", "STOP"):
+        ex_msg = format_exit_fa(
+            trade, reason=reason, price="104", wallet_count=3, hit_tps=1,
+            pattern_fa="انگالف نزولی", pattern_code="BEARISH_ENGULFING", monitor_tf="30m")
+        _assert_rtl_lines(ex_msg)
+        assert "نتیجه مدیریت سرمایه (مبنای 1,000 دلار)" in ex_msg
+    _assert_rtl_lines(format_symbol_activity_fa(
+        {"asset": "BTC", "market": "PERP", "direction": "LONG",
+         "wallet_count": 3, "total_notional_usd": "10000", "average_entry": "40000"},
+        window_label="08–10", trade_id="smagg-rtl"))
+    pages = format_global_activity_pages_fa(
+        [{"asset": f"C{i}", "market": "PERP", "long_open_positions": 4,
+          "short_open_positions": 1, "long_open_wallets": 4, "short_open_wallets": 1,
+          "long_open_notional_usd": "100000", "long_open_avg_entry": "10",
+          "short_open_notional_usd": "20000", "short_open_avg_entry": "10.5",
+          "new_2h_count": 2} for i in range(12)],
+        window_label="08–10", active_wallet_count=5, open_wallet_count=8,
+        tracked_wallet_count=100, generated_at_ms=1_797_379_200_000, limit=1200)
+    for page in pages:
+        _assert_rtl_lines(page)
