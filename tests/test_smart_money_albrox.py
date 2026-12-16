@@ -346,15 +346,37 @@ def _channel_frame(n=200):
 
 
 def _single_trendline_frame(n=200):
-    import math
+    import numpy as np
     stamps = pd.date_range("2026-11-20", periods=n, freq="h", tz="UTC")
+    # True single multi-touch descending resistance trendline in log space
+    # (peaks at 30, 82, 134, 186 sit cleanly on 48000 * 10**(-0.00055*(i-30)))
+    # while troughs drop to irregular non-collinear depths (so no channel,
+    # wedge, triangle, or broadening pair exists — only 1 major TRENDLINE).
+    def _cap(i):
+        return 48000.0 * (10.0 ** (-0.00055 * (i - 30)))
+    knots = [
+        (0, _cap(30) * 0.96),
+        (30, _cap(30)),
+        (56, _cap(56) * 0.92),
+        (82, _cap(82)),
+        (108, _cap(108) * 0.84),
+        (134, _cap(134)),
+        (160, _cap(160) * 0.945),
+        (186, _cap(186)),
+        (n - 1, _cap(n - 1) * 0.988),
+    ]
+    xs = [k[0] for k in knots]
+    ys = [k[1] for k in knots]
+    log_c = np.interp(np.arange(n), xs, np.log10(ys))
+    closes = 10.0 ** log_c
     rows = []
     for i in range(n):
-        # Single clean linear descending envelope on a log axis (yields 1 TRENDLINE).
-        mid = 48000.0 - 12.0 * i + 400.0 * math.sin(2 * math.pi * i / 26)
-        o = mid - 40.0
-        c = mid + (40.0 if math.cos(2 * math.pi * i / 26) > 0 else -40.0)
-        rows.append((stamps[i], o, max(o, c) + 90.0, min(o, c) - 90.0, c, 100.0))
+        c = float(closes[i])
+        prev = float(closes[i - 1]) if i > 0 else c
+        o = prev
+        hi = max(o, c) * 1.0018
+        lo = min(o, c) * 0.9982
+        rows.append((stamps[i], o, hi, lo, c, 100.0))
     return pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
 
 
