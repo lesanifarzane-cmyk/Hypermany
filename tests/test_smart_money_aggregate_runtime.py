@@ -743,3 +743,26 @@ def test_global_chart_budget_and_same_direction_skips_bundle_load(tmp_path):
     coord.step(now_ms=now + 60_000, publication_ready=True)
     assert load_calls == []
 
+
+def test_resolve_live_price_prefers_ticker_then_freshest_mark_ignoring_stale():
+    from types import SimpleNamespace
+    from smart_money.aggregate_runtime import _resolve_live_price
+
+    now = 1_797_000_000_000
+    bundle_ticker = SimpleNamespace(ticker={"live_price": 62.4, "last_price": 61.9})
+    assert _resolve_live_price("HYPE", bundle_ticker, [], now_ms=now) == 62.4
+
+    bundle_closed = SimpleNamespace(ticker={"last_price": 41500.0})
+    positions = [
+        # Stale baseline row (2 hours old, wildly wrong mark price) must be ignored.
+        {"asset": "BTC", "market": "PERP", "mark_price": 97446.6, "updated_at_ms": now - 7_200_000},
+        # Fresh row (30s old, within 5% of closed bar) wins.
+        {"asset": "BTC", "market": "PERP", "mark_price": 41680.0, "updated_at_ms": now - 30_000},
+        # Older fresh row loses to newer fresh row.
+        {"asset": "BTC", "market": "PERP", "mark_price": 41550.0, "updated_at_ms": now - 180_000},
+    ]
+    assert _resolve_live_price("BTC", bundle_closed, positions, now_ms=now) == 41680.0
+
+    # Divergent (>5%) fresh row falls back to closed candle close.
+    bad_positions = [{"asset": "BTC", "market": "PERP", "mark_price": 50000.0, "updated_at_ms": now - 10_000}]
+    assert _resolve_live_price("BTC", bundle_closed, bad_positions, now_ms=now) == 41500.0

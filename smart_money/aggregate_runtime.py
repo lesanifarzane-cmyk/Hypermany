@@ -156,11 +156,14 @@ def _latest_closed_ms(bundle, timeframe: str, *, now_ms: int = 0) -> int:
     return candles[-1]["timestamp_ms"] if candles else 0
 
 
+_MARK_PRICE_MAX_AGE_MS = 10 * 60 * 1000
+
+
 def _bundle_price(bundle) -> float:
     if bundle is None:
         return 0.0
     ticker = getattr(bundle, "ticker", None) or {}
-    for key in ("last_price", "price", "close", "mark_price"):
+    for key in ("live_price", "last_price", "price", "close", "mark_price"):
         try:
             value = float(ticker.get(key) or 0)
             if value > 0:
@@ -177,6 +180,59 @@ def _bundle_price(bundle) -> float:
             except Exception:
                 continue
     return 0.0
+
+
+def _resolve_live_price(
+    asset: str, bundle, open_positions: Mapping[str, Any] | list[Any] | tuple[Any, ...] | None,
+    *, market: str = "PERP", now_ms: int = 0,
+) -> float:
+    """Resolve the freshest safe live price for anchoring Entry 1.
+
+    Priority:
+      1. ``bundle.ticker["live_price"]`` (live Ourbit contract ticker).
+      2. Freshest ``open_positions`` ``mark_price`` for ``(asset, market)``
+         updated within 10 minutes (ignoring stale baseline rows), within 5%
+         of the latest closed candle.
+      3. ``_bundle_price(bundle)`` (latest closed candle close).
+    """
+    ticker = getattr(bundle, "ticker", None) or {} if bundle is not None else {}
+    try:
+        lp = float(ticker.get("live_price") or 0)
+        if lp > 0:
+            return lp
+    except Exception:
+        pass
+    ref_close = _bundle_price(bundle)
+    items = (list(open_positions.values()) if isinstance(open_positions, Mapping)
+             else list(open_positions or ()))
+    want_asset = str(asset or "").upper()
+    want_market = str(market or "PERP").upper()
+    best_ts = 0
+    best_px = 0.0
+    for pos in items:
+        try:
+            if isinstance(pos, Mapping):
+                p_asset = str(pos.get("asset") or pos.get("coin") or "").upper()
+                p_market = str(pos.get("market") or "PERP").upper()
+                px = float(pos.get("mark_price") or 0)
+                ts = int(pos.get("updated_at_ms") or 0)
+            else:
+                p_asset = str(getattr(pos, "asset", "") or "").upper()
+                p_market = str(getattr(pos, "market", "PERP") or "PERP").upper()
+                px = float(getattr(pos, "mark_price", 0) or 0)
+                ts = int(getattr(pos, "updated_at_ms", 0) or 0)
+        except Exception:
+            continue
+        if p_asset != want_asset or p_market != want_market or px <= 0:
+            continue
+        if now_ms > 0 and (ts <= 0 or (now_ms - ts) > _MARK_PRICE_MAX_AGE_MS):
+            continue
+        if ts >= best_ts:
+            best_ts = ts
+            best_px = px
+    if best_px > 0 and (ref_close <= 0 or abs(best_px - ref_close) / ref_close <= 0.05):
+        return best_px
+    return ref_close
 
 
 def _freeze_ladder_stop(ladder: Mapping[str, Any]) -> dict[str, Any]:
@@ -464,14 +520,21 @@ class AggregateCoordinator:
         cache[asset] = bundle
         return bundle
 
-    def _build_candidate(self, cohort: OpenCohort, bundle) -> AggregateCandidate | None:
+    def _build_candidate(self, cohort: OpenCohort, bundle, *,
+                         live_price: float | None = None) -> AggregateCandidate | None:
         try:
             return self.candidate_builder(
                 cohort, bundle=bundle,
-                trailing_stop_enabled=self.trailing_stop_enabled)
+                trailing_stop_enabled=self.trailing_stop_enabled,
+                live_price=live_price)
         except TypeError:
-            # Compatibility with simplified 2-arg test doubles.
-            return self.candidate_builder(cohort, bundle=bundle)
+            try:
+                return self.candidate_builder(
+                    cohort, bundle=bundle,
+                    trailing_stop_enabled=self.trailing_stop_enabled)
+            except TypeError:
+                # Compatibility with simplified 2-arg test doubles.
+                return self.candidate_builder(cohort, bundle=bundle)
 
     def _ensure_chart(self, outbox_id: str, trade: Mapping[str, Any],
                       *, bundle=None, now_ms: int,
@@ -1066,11 +1129,15 @@ class AggregateCoordinator:
             ):
                 continue
             bundle = self._load_bundle(cohort.asset, bundle_cache)
-            current_price = _bundle_price(bundle) or float(cohort.planned_entry)
+            live_price = _resolve_live_price(
+                cohort.asset, bundle, open_positions,
+                market=cohort.market, now_ms=now)
+            current_price = live_price or float(cohort.planned_entry)
             if self._blocked_by_existing(
                     cohort, active_trades, current_price=current_price):
                 continue
-            aggregate = self._build_candidate(cohort, bundle)
+            aggregate = self._build_candidate(
+                cohort, bundle, live_price=(live_price if live_price > 0 else None))
             if aggregate is None:
                 continue
             ladder = copy.deepcopy(aggregate.ladder or {})
@@ -1079,6 +1146,11 @@ class AggregateCoordinator:
             trade_id = f"smagg-{cohort.signature}"
             last_candle = _latest_closed_ms(
                 bundle or aggregate.bundle, aggregate.trigger_timeframe, now_ms=now)
+            actual_entry = decimal_value(
+                getattr(aggregate.candidate, "planned_entry", None)
+                or cohort.planned_entry)
+            if actual_entry <= 0:
+                actual_entry = cohort.planned_entry
             record = {
                 "trade_id": trade_id,
                 "asset": cohort.asset,
@@ -1094,7 +1166,7 @@ class AggregateCoordinator:
                 "average_entry": format(cohort.average_entry, "f"),
                 "entry_low": format(cohort.entry_low, "f"),
                 "entry_high": format(cohort.entry_high, "f"),
-                "planned_entry": format(cohort.planned_entry, "f"),
+                "planned_entry": format(actual_entry, "f"),
                 "first_entry_anchor": format(cohort.first_entry_anchor, "f"),
                 "first_entry_ms": int(cohort.first_entry_ms),
                 "trigger_timeframe": aggregate.trigger_timeframe,

@@ -108,6 +108,19 @@ def fetch_ourbit_bundle(asset: str, *, catalogue=None,
                 break
             except Exception:
                 continue
+    if candle_fetcher is None and ticker.get("last_price"):
+        try:
+            from data.ourbit import get_ourbit_tickers
+            ref_close = float(ticker["last_price"])
+            for row in get_ourbit_tickers(use_cache=True) or ():
+                if str(row.get("symbol") or "").upper() == symbol:
+                    lp = float(row.get("last_price") or 0)
+                    if lp > 0 and ref_close > 0 and abs(lp - ref_close) / ref_close <= 0.08:
+                        ticker["live_price"] = lp
+                        ticker["live_price_source"] = "OURBIT_TICKER"
+                    break
+        except Exception:
+            pass
     bundle = MarketBundle(symbol=symbol, frames=frames, ticker=ticker)
     return bundle
 
@@ -255,6 +268,43 @@ def fetch_smart_money_bundle(asset: str, *, ourbit_loader: Callable | None = Non
 
 
 _TF_MS_LOCAL = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
+_HTF_MAP = {"1h": "4h", "4h": "1d", "1d": None}
+_INVALID_PATTERN_SLUGS = frozenset({"", "NONE", "NULL", "UNKNOWN", "N/A"})
+_BULLISH_PATTERN_TOKENS = (
+    "FLAG_BULL", "PENNANT_BULL", "TRIANGLE_ASCENDING", "WEDGE_FALLING",
+    "DOUBLE_BOTTOM", "INVERSE_HEAD", "CUP_AND_HANDLE", "BULL",
+)
+_BEARISH_PATTERN_TOKENS = (
+    "FLAG_BEAR", "PENNANT_BEAR", "TRIANGLE_DESCENDING", "WEDGE_RISING",
+    "DOUBLE_TOP", "HEAD_AND_SHOULDERS", "BEAR",
+)
+
+# Smart Money isolated risk & reward calibration (never mutates legacy scanner
+# constants in ``analysis.trade_management``).
+# Structural stop: ideally 2.0–3.0% behind last intact swing, ±0.5% tolerance.
+SM_STOP_CORE_MIN_PCT = 0.020
+SM_STOP_CORE_MAX_PCT = 0.030
+SM_STOP_TOL_MIN_PCT = 0.015
+SM_STOP_TOL_MAX_PCT = 0.035
+SM_STOP_BUFFER_ATR_MULT = 0.12
+SM_STOP_BUFFER_MAX_PCT = 0.0025
+# Skip signaling if live price already ran >6% past the cohort's average entry.
+SM_MAX_CHASE_DRIFT_PCT = 0.060
+SM_MIN_ENTRY_SPLIT_PCT = 0.0025
+
+# Timeframe-calibrated (r_min, r_max, r_fallback) bands for TP1/TP2/TP3.
+SM_TP_BANDS_BY_TF: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "1h": ((1.20, 2.20, 1.45), (2.40, 3.80, 2.65), (4.00, 6.50, 4.30)),
+    "4h": ((1.50, 2.60, 1.85), (3.00, 4.80, 3.50), (5.00, 8.50, 5.80)),
+    "1d": ((2.00, 3.50, 2.50), (4.00, 6.50, 5.00), (7.00, 12.0, 8.00)),
+}
+SM_TP_CAP_PCT_BY_TF = {"1h": 0.16, "4h": 0.24, "1d": 0.40}
+SM_TP_FLOOR_PCT_BY_TF = {"1h": 0.055, "4h": 0.095, "1d": 0.14}
+SM_TOOL_WIDTH_BARS_BY_TF = {"1h": 14.0, "4h": 12.0, "1d": 10.0}
+_ZONE_QUALITY = {
+    "OB": 5, "SUPPLY": 4, "DEMAND": 4, "FLIP": 4,
+    "IFVG": 3, "FVG": 3, "BOS": 2, "SWING_HIGH": 2, "SWING_LOW": 2,
+}
 _PATTERN_META_KEYS = (
     "owned_pattern", "render_patterns", "render_patterns_trade",
     "pattern_law_all", "pattern_geo", "tlbreak_display_pattern",
@@ -305,14 +355,94 @@ def _has_paintable_pattern(metadata: Mapping[str, Any] | None) -> bool:
     return False
 
 
-def _pick_pattern_from_list(patterns: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Pick the strongest paintable pattern or single trendline."""
+def _clean_pattern_slug(*values: Any) -> str:
+    for raw in values:
+        slug = str(raw or "").strip().upper().replace(" ", "_")
+        if slug not in _INVALID_PATTERN_SLUGS:
+            return slug
+    return ""
+
+
+def _pattern_bias_alignment(pattern: Mapping[str, Any], direction: str) -> int:
+    """Return +1 aligned, 0 neutral, -1 explicitly contradicting ``direction``."""
+    d = str(direction or "").upper()
+    if d not in {"LONG", "SHORT"}:
+        return 0
+    slug = _clean_pattern_slug(
+        pattern.get("type"), pattern.get("law_slug"), pattern.get("name"))
+    break_dir = str(pattern.get("break_direction") or "").upper()
+    if break_dir in {"LONG", "SHORT"}:
+        return 1 if break_dir == d else -1
+    if any(tok in slug for tok in _BULLISH_PATTERN_TOKENS):
+        return 1 if d == "LONG" else -1
+    if any(tok in slug for tok in _BEARISH_PATTERN_TOKENS):
+        return 1 if d == "SHORT" else -1
+    law_bias = str(pattern.get("law_bias") or pattern.get("bias") or "").upper()
+    if law_bias in {"BULL", "BULLISH", "LONG", "UP"}:
+        return 1 if d == "LONG" else -1
+    if law_bias in {"BEAR", "BEARISH", "SHORT", "DOWN"}:
+        return 1 if d == "SHORT" else -1
+    return 0
+
+
+def _pattern_bar_span(pattern: Mapping[str, Any]) -> float:
+    span = 0.0
+    for ln in (pattern.get("lines") or ()):
+        if not isinstance(ln, Mapping):
+            continue
+        x0 = ln.get("x0", ln.get("i0", ln.get("start_idx")))
+        x1 = ln.get("x1", ln.get("i1", ln.get("end_idx")))
+        try:
+            if x0 is not None and x1 is not None:
+                span = max(span, abs(float(x1) - float(x0)))
+        except (TypeError, ValueError):
+            continue
+        pts = ln.get("points") or ()
+        if len(pts) >= 2:
+            try:
+                xs = [float(pt.get("x", pt.get("index", 0))) for pt in pts if isinstance(pt, Mapping)]
+                if xs:
+                    span = max(span, max(xs) - min(xs))
+            except (TypeError, ValueError):
+                continue
+    return span
+
+
+def _pick_pattern_from_list(patterns: list[dict[str, Any]], *,
+                            direction: str = "",
+                            min_span: float = 0.0) -> dict[str, Any] | None:
+    """Pick the strongest paintable, direction-compatible pattern or trendline."""
     if not patterns:
         return None
-    from analysis.principal_geometry import pattern_strength, select_principal_pattern
+    from analysis.principal_geometry import pattern_strength
 
     def _with_lines(items):
-        return [p for p in items if isinstance(p, dict) and bool(p.get("lines"))]
+        out = []
+        for p in items:
+            if not isinstance(p, dict) or not bool(p.get("lines")):
+                continue
+            slug = _clean_pattern_slug(p.get("type"), p.get("law_slug"), p.get("name"))
+            if not slug:
+                continue
+            out.append(p)
+        if min_span > 0 and out:
+            wide = [p for p in out if _pattern_bar_span(p) in (0.0,) or _pattern_bar_span(p) >= min_span]
+            if wide:
+                return wide
+        return out
+
+    def _rank(p: dict[str, Any]) -> tuple:
+        align = _pattern_bias_alignment(p, direction)
+        is_pattern = _clean_pattern_slug(p.get("type"), p.get("law_slug")) != "TRENDLINE"
+        return (
+            1 if align >= 0 else 0,     # never prefer opposite-bias (e.g. FLAG_BEAR on LONG)
+            align,                       # aligned beats neutral
+            not bool(p.get("child")),
+            p.get("near_break") is not False,
+            str(p.get("break_state") or "").upper() != "STALE",
+            1 if is_pattern else 0,
+            pattern_strength(p),
+        )
 
     try:
         from analysis.pattern_law import gate_patterns
@@ -320,25 +450,22 @@ def _pick_pattern_from_list(patterns: list[dict[str, Any]]) -> dict[str, Any] | 
     except Exception:
         gated = []
     if gated:
-        sel = select_principal_pattern({"render_patterns": gated}, gated)
-        if isinstance(sel, dict) and sel.get("lines"):
-            return sel
-        non_child = [p for p in gated if not p.get("child")] or gated
-        return max(non_child, key=pattern_strength)
-
-    def _rank(p: dict[str, Any]) -> tuple:
-        return (
-            not bool(p.get("child")),
-            p.get("near_break") is not False,
-            str(p.get("break_state") or "").upper() != "STALE",
-            pattern_strength(p),
-        )
+        compatible = [p for p in gated if _pattern_bias_alignment(p, direction) >= 0]
+        if compatible:
+            return max(compatible, key=_rank)
 
     valid = [p for p in _with_lines(patterns) if p.get("law_valid") is not False]
     if valid:
-        return max(valid, key=_rank)
+        compatible = [p for p in valid if _pattern_bias_alignment(p, direction) >= 0]
+        if compatible:
+            return max(compatible, key=_rank)
 
     any_lines = _with_lines(patterns)
+    compatible_any = [p for p in any_lines if _pattern_bias_alignment(p, direction) >= 0]
+    if compatible_any:
+        return max(compatible_any, key=_rank)
+    if gated:
+        return max(gated, key=_rank)
     if any_lines:
         return max(any_lines, key=_rank)
     return None
@@ -349,23 +476,36 @@ def _detect_frame_pattern(frame, direction: str, *, timeframe: str,
     """Run VIVA's canonical pattern/single-trendline detector on a closed frame."""
     from analysis.render_kit import _chart_will_be_log, detect_patterns
 
+    tf = str(timeframe or "").lower()
     try:
         from analysis.candle_counts import render_count
-        window = int(render_count(str(timeframe or "").lower(), 300))
+        window = int(render_count(tf, 300))
     except Exception:
         window = 300
     tail = frame.tail(max(30, window))
+    # Guard against flat/halted/illiquid frames: ``pivots()`` treats equal
+    # bars as local extrema, triggering O(N^4) pair scans in ``detect_patterns``
+    # with zero chance of a real chart pattern.
+    try:
+        closes = tail["close"].astype(float).tail(80).tolist()
+        ref = max(abs(closes[-1]), 1e-12) if closes else 1.0
+        if len({int(round(c / ref * 1e4)) for c in closes if math.isfinite(c)}) < 6:
+            return None
+    except Exception:
+        return None
     try:
         log_axis = bool(_chart_will_be_log(candidate, tail)) if candidate is not None else False
     except Exception:
         log_axis = False
+    min_span = 8.0 if tf in {"4h", "1d"} else 5.0
     for sub in ((tail, tail.tail(120)) if len(tail) > 130 else (tail,)):
         try:
             pats = detect_patterns(sub, str(direction or "").upper(),
                                    log_axis=log_axis, include_past_market=True)
         except Exception:
             continue
-        chosen = _pick_pattern_from_list(list(pats or ()))
+        chosen = _pick_pattern_from_list(
+            list(pats or ()), direction=direction, min_span=min_span)
         if chosen is not None:
             return chosen
     return None
@@ -411,9 +551,15 @@ def attach_chart_geometry(candidate, frame, *, timeframe: str = "",
                     "render_patterns_trade"):
             if key in metadata:
                 metadata[key] = _json_safe(metadata[key])
-        slug = str(locked.get("law_slug") or locked.get("type") or "").upper()
+        slug = _clean_pattern_slug(
+            locked.get("law_slug"), locked.get("type"), chosen.get("type"))
         if slug:
+            if isinstance(metadata.get("owned_pattern"), dict):
+                if _clean_pattern_slug(metadata["owned_pattern"].get("law_slug")) == "":
+                    metadata["owned_pattern"]["law_slug"] = slug
             metadata["chart_pattern_source"] = "RENDER_KIT"
+            metadata["chart_pattern_alignment"] = _pattern_bias_alignment(chosen, direction)
+            metadata["chart_pattern_near_break"] = chosen.get("near_break") is not False
             if replace_structural_label:
                 metadata["pattern_type"] = slug
                 metadata["selected_pattern_slug"] = slug
@@ -428,8 +574,14 @@ def _candidate_pattern(candidate) -> str:
     for key in ("selected_pattern_slug", "pattern_type", "pattern_name",
                 "albrox_pattern", "pattern"):
         value = metadata.get(key) if isinstance(metadata, Mapping) else None
-        if value:
-            return str(value).replace("_", " ").strip()
+        slug = _clean_pattern_slug(value)
+        if slug:
+            return slug.replace("_", " ").strip()
+    owned = metadata.get("owned_pattern") if isinstance(metadata, Mapping) else None
+    if isinstance(owned, Mapping):
+        slug = _clean_pattern_slug(owned.get("law_slug"), owned.get("type"))
+        if slug:
+            return slug.replace("_", " ").strip()
     return str(getattr(candidate, "setup_name", "ALBROX") or "ALBROX")
 
 
@@ -452,9 +604,579 @@ def _score_candidate(candidate, timeframe: str, planned_entry: float,
             geometry, -risk_pct, tf_preference)
 
 
+def _frame_atr(frame, period: int = 14) -> float:
+    if frame is None or len(frame) < 2:
+        return 0.0
+    try:
+        tail = frame.tail(max(period + 4, 20))
+        hi = tail["high"].astype(float).tolist()
+        lo = tail["low"].astype(float).tolist()
+        cl = tail["close"].astype(float).tolist()
+        trs = []
+        for i in range(1, len(cl)):
+            if math.isfinite(hi[i]) and math.isfinite(lo[i]) and math.isfinite(cl[i - 1]):
+                trs.append(max(hi[i] - lo[i], abs(hi[i] - cl[i - 1]), abs(lo[i] - cl[i - 1])))
+        recent = trs[-period:] or trs
+        return max(0.0, sum(recent) / len(recent)) if recent else 0.0
+    except Exception:
+        return 0.0
+
+
+def find_structural_stop(frame, entry: float, direction: str, *,
+                         atr: float = 0.0) -> tuple[float, dict[str, Any]]:
+    """Place SL behind the last intact structural swing in ``[1.5%, 3.5%]``.
+
+    Owner rule: behind the last structural swing low (LONG) or high (SHORT)
+    before entry, ideally 2.0%–3.0% away with ±0.5% tolerance (1.5%–3.5%).
+    Adds a small wick buffer (``0.12×ATR``, capped at ``0.25%``).
+    """
+    d = str(direction or "").upper()
+    e = float(entry)
+    atr_v = float(atr) if atr and atr > 0 else _frame_atr(frame)
+    buf = min(SM_STOP_BUFFER_ATR_MULT * atr_v, SM_STOP_BUFFER_MAX_PCT * e) if atr_v > 0 else 0.0005 * e
+    min_buf = max(e * 0.0002, 1e-12)
+    sign = -1.0 if d == "LONG" else 1.0
+
+    def _safe_buffered(pivot_px: float) -> tuple[float, float] | None:
+        raw_dist = abs(e - pivot_px) / e
+        if raw_dist > SM_STOP_TOL_MAX_PCT:
+            return None
+        stop_px = pivot_px + sign * buf
+        dist = abs(e - stop_px) / e
+        if dist > SM_STOP_TOL_MAX_PCT:
+            # Keep a valid <=3.5% pivot inside the tolerance ceiling.
+            max_extra = max(min_buf, e * SM_STOP_TOL_MAX_PCT - abs(e - pivot_px))
+            stop_px = pivot_px + sign * min(buf, max_extra)
+            dist = abs(e - stop_px) / e
+        if dist < SM_STOP_TOL_MIN_PCT:
+            return None
+        if (d == "LONG" and not (0 < stop_px < e)) or (d == "SHORT" and stop_px <= e):
+            return None
+        return float(stop_px), float(dist)
+
+    def _scan_pivots(left: int, right: int) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        if frame is None or len(frame) < left + right + 5:
+            return [], None
+        if not {"high", "low", "close"}.issubset(set(getattr(frame, "columns", ()))):
+            return [], None
+        work = frame.tail(120).reset_index(drop=True)
+        if "timestamp" not in work.columns:
+            work = work.assign(timestamp=work.index)
+        try:
+            from analysis.indicators import pivots as _piv
+            ph, pl = _piv(work, left, right, wick_policy="outlier")
+        except Exception:
+            return [], None
+        raw_pts = list(pl if d == "LONG" else ph)
+        closes = work["close"].to_numpy(dtype=float)
+        extrema = work["low" if d == "LONG" else "high"].to_numpy(dtype=float)
+        ts_vals = work["timestamp"].tolist()
+        valid_rows: list[dict[str, Any]] = []
+        nearest_any: dict[str, Any] | None = None
+        break_tol = 0.10 * atr_v if atr_v > 0 else 0.001 * e
+        # Most recent confirmed pivot first.
+        for pt in reversed(raw_pts):
+            idx = int(pt.get("index", -1))
+            px = float(pt.get("price") or 0)
+            if px <= 0 or idx < left or idx >= len(closes) - right:
+                continue
+            # Reject flat-plateau bars (``pivots()`` uses <=/>=, so an identical
+            # flat line marks every bar a pivot). Require strictly distinct
+            # shoulders on both sides.
+            bar_ext = float(extrema[idx])
+            l_win = extrema[idx - left:idx]
+            r_win = extrema[idx + 1:idx + right + 1]
+            if d == "LONG":
+                if not (float(l_win.max()) > bar_ext and float(r_win.max()) > bar_ext):
+                    continue
+            else:
+                if not (float(l_win.min()) < bar_ext and float(r_win.min()) < bar_ext):
+                    continue
+            if (d == "LONG" and px >= e) or (d == "SHORT" and px <= e):
+                continue
+            after = closes[idx + 1:]
+            broken = bool(
+                (after < px - break_tol).any() if d == "LONG"
+                else (after > px + break_tol).any()
+            )
+            if broken:
+                continue
+            raw_pct = abs(e - px) / e
+            if nearest_any is None or raw_pct < nearest_any["raw_pct"]:
+                nearest_any = {"price": px, "raw_pct": raw_pct, "index": idx}
+            sb = _safe_buffered(px)
+            if sb is None:
+                continue
+            stop_px, dist = sb
+            valid_rows.append({
+                "stop": stop_px,
+                "dist_pct": dist,
+                "pivot_price": px,
+                "pivot_raw_pct": raw_pct,
+                "pivot_ts": str(ts_vals[idx]) if idx < len(ts_vals) else "",
+                "bars_ago": int(len(closes) - 1 - idx),
+            })
+        return valid_rows, nearest_any
+
+    major, nearest = _scan_pivots(3, 3)
+    core = [r for r in major if SM_STOP_CORE_MIN_PCT <= r["dist_pct"] <= SM_STOP_CORE_MAX_PCT]
+    if core:
+        pick = core[0]  # most recent intact structural pivot in [2.0%, 3.0%]
+        return pick["stop"], {**pick, "source": "STRUCTURAL_SWING_CORE"}
+    if major:
+        pick = major[0]  # most recent intact structural pivot in [1.5%, 3.5%]
+        return pick["stop"], {**pick, "source": "STRUCTURAL_SWING_TOL"}
+
+    minor, nearest_minor = _scan_pivots(2, 2)
+    nearest = nearest or nearest_minor
+    if minor:
+        minor_core = [r for r in minor if SM_STOP_CORE_MIN_PCT <= r["dist_pct"] <= SM_STOP_CORE_MAX_PCT]
+        pick = minor_core[0] if minor_core else minor[0]
+        return pick["stop"], {**pick, "source": "STRUCTURAL_MINOR_SWING"}
+
+    # Fallback: anchor to recent swing / 1.8×ATR and clamp strictly into [1.5%, 3.5%].
+    ref_pct = (1.8 * atr_v / e) if atr_v > 0 else 0.025
+    if nearest is not None:
+        ref_pct = float(nearest["raw_pct"])
+    elif frame is not None and len(frame) >= 20:
+        try:
+            _a, swing = _atr_and_swing(frame, direction=d, lookback=20)
+            if (d == "LONG" and swing < e) or (d == "SHORT" and swing > e):
+                ref_pct = abs(e - swing) / e + (buf / e)
+        except Exception:
+            pass
+    if ref_pct < SM_STOP_TOL_MIN_PCT:
+        clamped_pct = SM_STOP_TOL_MIN_PCT
+    elif ref_pct > SM_STOP_TOL_MAX_PCT:
+        clamped_pct = SM_STOP_TOL_MAX_PCT
+    else:
+        clamped_pct = ref_pct
+    stop_px = e * (1.0 + sign * clamped_pct)
+    meta: dict[str, Any] = {
+        "stop": float(stop_px),
+        "dist_pct": float(clamped_pct),
+        "source": "STRUCTURAL_BAND_CLAMPED",
+    }
+    if nearest is not None:
+        meta["nearest_swing_price"] = float(nearest["price"])
+        meta["nearest_swing_pct"] = round(float(nearest["raw_pct"]) * 100.0, 2)
+    return float(stop_px), meta
+
+
+def collect_target_zones(
+    bundle, trigger_tf: str, entry: float, direction: str, *,
+    atr: float = 0.0, entry_low: float = 0.0, entry_high: float = 0.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Gather opposing Supply/Demand & major swing targets across trigger + HTF.
+
+    Returns ``(target_candidates, trigger_render_zones)``.
+    """
+    d = str(direction or "").upper()
+    want_bias = "SUPPLY" if d == "LONG" else "DEMAND"
+    tf = str(trigger_tf or "1h").lower()
+    htf = _HTF_MAP.get(tf)
+    e = float(entry)
+    atr_v = float(atr) if atr and atr > 0 else max(e * 0.005, 1e-9)
+    front_run = min(0.10 * atr_v, 0.002 * e)
+    candidates: list[dict[str, Any]] = []
+    trigger_render_zones: list[dict[str, Any]] = []
+
+    if bundle is None or not hasattr(bundle, "get"):
+        return candidates, trigger_render_zones
+
+    for scan_tf, is_htf in ((tf, False), (htf, True)):
+        if not scan_tf:
+            continue
+        frame = bundle.get(scan_tf)
+        if frame is None or len(frame) < 30:
+            continue
+        if not {"open", "high", "low", "close"}.issubset(set(getattr(frame, "columns", ()))):
+            continue
+        work = frame.tail(260).reset_index(drop=True)
+        if "timestamp" not in work.columns:
+            work = work.assign(timestamp=work.index)
+        scan_atr = _frame_atr(work) or atr_v
+        try:
+            from analysis.render_kit import detect_zones
+            zones = detect_zones(
+                work, d,
+                entry_bottom=float(entry_low or e),
+                entry_top=float(entry_high or e),
+                cap=18)
+        except Exception:
+            zones = []
+        for z in zones or ():
+            if not isinstance(z, Mapping):
+                continue
+            zb = float(z.get("bottom") or 0)
+            zt = float(z.get("top") or 0)
+            if zb <= 0 or zt <= zb:
+                continue
+            z_bias = str(z.get("bias") or "").upper()
+            if z_bias not in {"SUPPLY", "DEMAND"}:
+                z_bias = "SUPPLY" if zb >= e else "DEMAND"
+            kind = str(z.get("kind") or z_bias).upper()
+            z_clean = {
+                "kind": kind,
+                "bottom": zb,
+                "top": zt,
+                "x0": int(z.get("x0") or 0),
+                "bias": z_bias,
+                "ts0": str(z.get("ts0") or ""),
+                "timeframe": scan_tf,
+                "source": "DETECTOR",
+            }
+            if not is_htf:
+                trigger_render_zones.append(z_clean)
+            if z_bias != want_bias:
+                continue
+            if d == "LONG" and zb <= e:
+                continue
+            if d == "SHORT" and zt >= e:
+                continue
+            prox = (zb - front_run) if d == "LONG" else (zt + front_run)
+            if (d == "LONG" and prox <= e) or (d == "SHORT" and prox >= e):
+                prox = zb if d == "LONG" else zt
+            quality = _ZONE_QUALITY.get(kind, 2) + (3 if is_htf else 0)
+            candidates.append({
+                "price": float(prox),
+                "kind": kind,
+                "timeframe": scan_tf.upper(),
+                "is_htf": is_htf,
+                "label": f"{kind} {scan_tf.upper()}",
+                "quality": quality,
+                "zone": [zb, zt],
+                "render_zone": None if is_htf else z_clean,
+            })
+
+        # Supplement with major structural swing highs/lows for distant TP2/TP3.
+        try:
+            from analysis.indicators import pivots as _piv
+            ph, pl = _piv(work, 4 if not is_htf else 3, 4 if not is_htf else 3,
+                          wick_policy="outlier")
+        except Exception:
+            ph, pl = [], []
+        ts_vals = work["timestamp"].tolist()
+        ext_col = work["high" if d == "LONG" else "low"].to_numpy(dtype=float)
+        p_win = 4 if not is_htf else 3
+        for pt in list(ph if d == "LONG" else pl)[-16:]:
+            px = float(pt.get("price") or 0)
+            idx = int(pt.get("index", 0))
+            if px <= 0 or idx < p_win or idx >= len(ext_col) - p_win:
+                continue
+            bar_e = float(ext_col[idx])
+            lw = ext_col[idx - p_win:idx]
+            rw = ext_col[idx + 1:idx + p_win + 1]
+            if d == "LONG" and not (float(lw.min()) < bar_e and float(rw.min()) < bar_e):
+                continue
+            if d == "SHORT" and not (float(lw.max()) > bar_e and float(rw.max()) > bar_e):
+                continue
+            if (d == "LONG" and px <= e + 0.5 * scan_atr) or (d == "SHORT" and px >= e - 0.5 * scan_atr):
+                continue
+            prox = (px - front_run) if d == "LONG" else (px + front_run)
+            kind = "SWING_HIGH" if d == "LONG" else "SWING_LOW"
+            quality = _ZONE_QUALITY[kind] + (2 if is_htf else 0)
+            rz = None if is_htf else {
+                "kind": want_bias,
+                "bottom": px - 0.18 * scan_atr,
+                "top": px + 0.18 * scan_atr,
+                "x0": idx,
+                "bias": want_bias,
+                "ts0": str(ts_vals[idx]) if 0 <= idx < len(ts_vals) else "",
+                "timeframe": scan_tf,
+                "source": "SWING",
+            }
+            candidates.append({
+                "price": float(prox),
+                "kind": kind,
+                "timeframe": scan_tf.upper(),
+                "is_htf": is_htf,
+                "label": f"SWING {scan_tf.upper()}",
+                "quality": quality,
+                "zone": [px - 0.18 * scan_atr, px + 0.18 * scan_atr],
+                "render_zone": rz,
+            })
+
+    # Deduplicate overlapping levels keeping the highest-quality zone.
+    dedup_tol = max(0.45 * atr_v, 0.004 * e)
+    candidates.sort(key=lambda c: (-int(c["quality"]), abs(c["price"] - e)))
+    deduped: list[dict[str, Any]] = []
+    for item in candidates:
+        if any(abs(item["price"] - kept["price"]) <= dedup_tol for kept in deduped):
+            continue
+        deduped.append(item)
+    deduped.sort(key=lambda c: abs(c["price"] - e))
+    return deduped, trigger_render_zones
+
+
+def build_smart_money_ladder(
+    entry: float, stop: float, direction: str, timeframe: str, *,
+    target_candidates: list[dict[str, Any]] | None = None,
+    atr: float = 0.0,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build a 3-target ladder anchored to opposing Supply/Demand & TF horizon."""
+    from analysis.trade_management import EXIT_WEIGHTS
+
+    d = str(direction or "").upper()
+    tf = str(timeframe or "1h").lower()
+    e = float(entry)
+    s = float(stop)
+    risk = abs(e - s)
+    sign = 1.0 if d == "LONG" else -1.0
+    bands = SM_TP_BANDS_BY_TF.get(tf, SM_TP_BANDS_BY_TF["1h"])
+    cap_dist = e * SM_TP_CAP_PCT_BY_TF.get(tf, 0.16)
+    if d == "SHORT":
+        cap_dist = min(cap_dist, e * 0.90)
+    floor_tp3 = max(bands[2][0] * 0.85 * risk, e * SM_TP_FLOOR_PCT_BY_TF.get(tf, 0.055))
+    min_gap = max(0.65 * risk, 0.45 * float(atr or 0.0))
+    if min_gap * 3.0 > cap_dist:
+        min_gap = cap_dist / 4.0
+
+    pool = list(target_candidates or ())
+    targets: list[float] = []
+    sources: list[dict[str, Any]] = []
+    matched_rz: list[dict[str, Any]] = []
+    prev_dist = 0.0
+
+    for idx, (r_min, r_max, r_fb) in enumerate(bands):
+        remaining = 2 - idx
+        d_lo = max(r_min * risk, prev_dist + min_gap)
+        d_hi = min(r_max * risk, cap_dist - remaining * min_gap)
+        if idx == 2:
+            d_lo = max(d_lo, min(floor_tp3, cap_dist))
+        if d_hi < d_lo:
+            d_hi = d_lo
+        in_band = [
+            c for c in pool
+            if d_lo <= abs(float(c["price"]) - e) <= d_hi
+            and ((d == "LONG" and float(c["price"]) > e)
+                 or (d == "SHORT" and float(c["price"]) < e))
+        ]
+        if in_band:
+            mid_dist = r_fb * risk
+            pick = max(
+                in_band,
+                key=lambda c: (int(c["quality"]), -abs(abs(float(c["price"]) - e) - mid_dist)))
+            dist = abs(float(pick["price"]) - e)
+            px = float(pick["price"])
+            src = {
+                "label": str(pick["label"]),
+                "kind": str(pick["kind"]),
+                "timeframe": str(pick["timeframe"]),
+                "is_zone": True,
+                "zone": [float(v) for v in (pick.get("zone") or ())],
+            }
+            if isinstance(pick.get("render_zone"), dict):
+                matched_rz.append(pick["render_zone"])
+        else:
+            dist = min(d_hi, max(d_lo, r_fb * risk))
+            px = e + sign * dist
+            src = {
+                "label": f"{dist / risk:.1f}R {tf.upper()}",
+                "kind": "RR_FALLBACK",
+                "timeframe": tf.upper(),
+                "is_zone": False,
+                "zone": [],
+            }
+        src["r"] = round(dist / risk, 2) if risk > 0 else 0.0
+        src["pct"] = round(dist / e * 100.0, 2) if e > 0 else 0.0
+        targets.append(float(px))
+        sources.append(src)
+        prev_dist = dist
+
+    target_r = [abs(t - e) / risk if risk > 0 else 0.0 for t in targets]
+    ladder = {
+        "schema": "SM_SD_LADDER_V2",
+        "entry": e,
+        "risk": risk,
+        "direction": d,
+        "original_sl": s,
+        "current_sl": s,
+        "targets": list(targets),
+        "target_r": target_r,
+        "weights": list(EXIT_WEIGHTS),
+        "trail_stops": [s, s, s],
+        "hit_index": 0,
+        "realized_r": 0.0,
+        "closed": False,
+        "trigger_tf": tf,
+    }
+    return ladder, sources, matched_rz
+
+
+def compute_entry_plan(
+    cohort: OpenCohort, direction: str, *, stop: float,
+    live_price: float | None = None,
+) -> dict[str, Any] | None:
+    """Build a live-anchored 2-tranche entry plan with chase protection.
+
+    - ``entry_1`` is anchored to ``live_price`` (so the chart tool & R:R reflect
+      actual execution right now; falls back to ``cohort.planned_entry`` when no
+      live price is supplied).
+    - ``entry_2`` is placed at the best wallet extreme (lowest wallet in LONG,
+      highest wallet in SHORT) strictly inside the stop cushion; if that extreme
+      lies beyond ``stop``, the next safe wallet entry or a stop-safe pullback
+      level is chosen instead.
+    - Returns ``None`` when ``live_price`` has already run >6% past wallet avg.
+    """
+    d = str(direction or "").upper()
+    has_live = live_price is not None and math.isfinite(float(live_price)) and float(live_price) > 0
+    e1 = float(live_price) if has_live else float(cohort.planned_entry)
+    s = float(stop)
+    if e1 <= 0 or s <= 0:
+        return None
+    if (d == "LONG" and s >= e1) or (d == "SHORT" and s <= e1):
+        return None
+    risk = abs(e1 - s)
+    wallet_low = float(cohort.entry_low or e1)
+    wallet_high = float(cohort.entry_high or e1)
+    wallet_mid = float(cohort.planned_entry or ((wallet_low + wallet_high) / 2.0))
+    wallet_avg = float(cohort.average_entry or wallet_mid or e1)
+    wallet_entries = [float(x) for x in (cohort.entries or ()) if float(x) > 0]
+
+    drift_pct = ((e1 - wallet_avg) / wallet_avg) if d == "LONG" else ((wallet_avg - e1) / wallet_avg)
+    if has_live and drift_pct > SM_MAX_CHASE_DRIFT_PCT:
+        return None
+
+    # Safe corridor strictly between E1 and SL with cushion on both sides.
+    if d == "LONG":
+        lo_safe = s + 0.22 * risk
+        hi_safe = e1 - 0.15 * risk
+        wallet_best = wallet_low
+        beyond_stop = wallet_best < lo_safe
+    else:
+        lo_safe = e1 + 0.15 * risk
+        hi_safe = s - 0.22 * risk
+        wallet_best = wallet_high
+        beyond_stop = wallet_best > hi_safe
+
+    e2: float | None = None
+    e2_source = "NONE"
+    e2_clamped = False
+    if lo_safe < hi_safe:
+        if lo_safe <= wallet_best <= hi_safe:
+            e2 = wallet_best
+            e2_source = "WALLET_EXTREME"
+        else:
+            in_band = [p for p in (*wallet_entries, wallet_avg, wallet_mid)
+                       if lo_safe <= p <= hi_safe]
+            if in_band:
+                e2 = min(in_band) if d == "LONG" else max(in_band)
+                e2_source = "WALLET_IN_BAND"
+            elif beyond_stop:
+                e2 = (e1 - 0.55 * risk) if d == "LONG" else (e1 + 0.55 * risk)
+                e2_source = "STOP_SAFE_PULLBACK"
+                e2_clamped = True
+            else:
+                # Live price is already better than every cohort wallet.
+                e2 = (e1 - 0.50 * risk) if d == "LONG" else (e1 + 0.50 * risk)
+                e2_source = "STRUCTURAL_PULLBACK"
+
+    if e2 is not None:
+        too_close = abs(e1 - e2) / e1 < SM_MIN_ENTRY_SPLIT_PCT
+        side_bad = (not (s < e2 < e1)) if d == "LONG" else (not (e1 < e2 < s))
+        if too_close or side_bad:
+            e2 = None
+            e2_source = "NONE"
+            e2_clamped = False
+
+    if drift_pct <= -0.005:
+        status = "BETTER_THAN_WALLETS"
+        weights = (60, 40) if e2 is not None else (100, 0)
+    elif drift_pct <= 0.005:
+        status = "NEAR_LIVE"
+        weights = (50, 50) if e2 is not None else (100, 0)
+    elif drift_pct <= 0.025:
+        status = "SPLIT_ENTRY"
+        weights = (50, 50) if e2 is not None else (100, 0)
+    else:
+        status = "EXTENDED_PULLBACK"
+        weights = (30, 70) if e2 is not None else (100, 0)
+
+    blended = (weights[0] * e1 + weights[1] * float(e2)) / 100.0 if e2 is not None else e1
+    return {
+        "entry_1": float(e1),
+        "entry_2": float(e2) if e2 is not None else None,
+        "entry_2_source": e2_source,
+        "entry_2_clamped_from_wallet": float(wallet_best) if e2_clamped else None,
+        "weights": list(weights),
+        "blended_entry": float(blended),
+        "status": status,
+        "drift_pct": round(float(drift_pct) * 100.0, 2),
+        "live_anchored": bool(has_live),
+        "wallet_avg": float(wallet_avg),
+        "wallet_mid": float(wallet_mid),
+        "wallet_low": float(wallet_low),
+        "wallet_high": float(wallet_high),
+    }
+
+
+def _select_chart_render_zones(
+    matched: list[dict[str, Any]], all_trigger: list[dict[str, Any]],
+    *, direction: str, entry: float, stop: float, tp1: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Keep up to 3 opposing S/D zones (matched or >=TP1) + 1 supporting zone."""
+    d = str(direction or "").upper()
+    opp_bias = "SUPPLY" if d == "LONG" else "DEMAND"
+    sup_bias = "DEMAND" if d == "LONG" else "SUPPLY"
+    seen: set[tuple[str, int, int]] = set()
+    opp: list[dict[str, Any]] = []
+    sup: list[dict[str, Any]] = []
+    scale = max(float(entry), 1e-12)
+    matched_ids = {id(z) for z in matched}
+
+    def _key(z: Mapping[str, Any]) -> tuple[str, int, int]:
+        return (str(z.get("kind") or ""),
+                int(round(float(z.get("bottom") or 0) / scale * 1e4)),
+                int(round(float(z.get("top") or 0) / scale * 1e4)))
+
+    for z in (*matched, *all_trigger):
+        if not isinstance(z, Mapping):
+            continue
+        k = _key(z)
+        if k in seen:
+            continue
+        seen.add(k)
+        zb = float(z.get("bottom") or 0)
+        zt = float(z.get("top") or 0)
+        bias = str(z.get("bias") or "").upper()
+        if bias == opp_bias and ((d == "LONG" and zb > entry) or (d == "SHORT" and zt < entry)):
+            if id(z) not in matched_ids and tp1 > 0:
+                if (d == "LONG" and zt < tp1 * 0.995) or (d == "SHORT" and zb > tp1 * 1.005):
+                    continue
+            opp.append(dict(z))
+        elif bias == sup_bias and abs(0.5 * (zb + zt) - stop) <= abs(entry - stop) * 1.6:
+            sup.append(dict(z))
+    return _json_safe(opp[:3] + sup[:1])
+
+
+def _stamp_tool_anchors(candidate, frame, timeframe: str) -> None:
+    """Lock timeframe-proportional tool width and confirmation bucket timestamp."""
+    md = getattr(candidate, "metadata", None)
+    if not isinstance(md, dict):
+        md = {}
+        candidate.metadata = md
+    tf = str(timeframe or "1h").lower()
+    md.setdefault("tool_width_bars", float(SM_TOOL_WIDTH_BARS_BY_TF.get(tf, 12.0)))
+    md.setdefault("tool_geometry_schema", "CONFIRMATION_BUCKET_CANDLE_COUNT_V2")
+    if frame is not None and len(frame) > 0 and "timestamp" in getattr(frame, "columns", ()):
+        last_ts = str(frame["timestamp"].iloc[-1])
+        md.setdefault("confirmed_at", last_ts)
+        md.setdefault("tool_confirmation_ts", last_ts)
+    try:
+        from analysis.position_tool import ensure_tool_time_anchors
+        ensure_tool_time_anchors(candidate)
+    except Exception:
+        pass
+
+
 def adapt_candidate(candidate, cohort: OpenCohort, *, bundle=None,
-                    trailing_stop_enabled: bool = False) -> AggregateCandidate | None:
-    """Replace detector entry scalars with aggregate midpoint, retain geometry."""
+                    trailing_stop_enabled: bool = False,
+                    live_price: float | None = None,
+                    stop_override: float | None = None,
+                    stop_meta: Mapping[str, Any] | None = None,
+                    precomputed_ladder: tuple | None = None) -> AggregateCandidate | None:
+    """Anchor candidate to live 2-tranche entry, 1.5–3.5% swing SL, and S/D TPs."""
     if candidate is None:
         return None
     direction = str(getattr(candidate, "direction", "") or "").upper()
@@ -463,54 +1185,77 @@ def adapt_candidate(candidate, cohort: OpenCohort, *, bundle=None,
         return None
     if str(getattr(candidate, "setup_code", "") or "").upper() != "ALBROX":
         return None
-    entry = float(cohort.planned_entry)
-    stop = float(getattr(candidate, "sl", 0) or 0)
-    side_ok = stop < entry if direction == "LONG" else 0 < entry < stop
-    if entry <= 0 or stop <= 0 or not side_ok:
+
+    has_live = live_price is not None and math.isfinite(float(live_price)) and float(live_price) > 0
+    entry = float(live_price) if has_live else float(cohort.planned_entry)
+    if entry <= 0:
+        return None
+    frame = bundle.get(timeframe) if (bundle is not None and hasattr(bundle, "get")) else None
+    atr = _frame_atr(frame)
+
+    sl_info: dict[str, Any]
+    if stop_override is not None and float(stop_override) > 0:
+        stop = float(stop_override)
+        sl_info = dict(stop_meta or {"source": "STRUCTURAL_SWING_CORE",
+                                     "dist_pct": abs(entry - stop) / entry})
+    else:
+        raw_stop = float(getattr(candidate, "sl", 0) or 0)
+        raw_side_ok = (0 < raw_stop < entry) if direction == "LONG" else (raw_stop > entry)
+        raw_pct = (abs(entry - raw_stop) / entry) if raw_side_ok else 0.0
+        if raw_side_ok and SM_STOP_TOL_MIN_PCT <= raw_pct <= SM_STOP_TOL_MAX_PCT:
+            stop = raw_stop
+            sl_info = {"source": "DETECTOR_ALBROX", "dist_pct": raw_pct, "stop": stop}
+        elif frame is not None and len(frame) >= 20:
+            stop, sl_info = find_structural_stop(frame, entry, direction, atr=atr)
+        elif raw_side_ok:
+            clamped = min(SM_STOP_TOL_MAX_PCT, max(SM_STOP_TOL_MIN_PCT, raw_pct))
+            stop = entry * (1.0 - clamped) if direction == "LONG" else entry * (1.0 + clamped)
+            sl_info = {"source": "STRUCTURAL_BAND_CLAMPED", "dist_pct": clamped, "stop": stop}
+        else:
+            return None
+
+    side_ok = (0 < stop < entry) if direction == "LONG" else (0 < entry < stop)
+    if not side_ok:
         return None
 
-    # A detector stop may be structurally valid for its own POI but too wide
-    # after the user-mandated aggregate midpoint rebasing. Do not stretch a
-    # timeframe target past its VIVA horizon merely to make the math fit.
-    from analysis.trade_management import build_ladder, trade_geometry_horizon
-    horizon = trade_geometry_horizon(entry, stop, timeframe)
-    if not bool(horizon.get("allowed")):
+    entry_plan = compute_entry_plan(
+        cohort, direction, stop=stop, live_price=(entry if has_live else None))
+    if entry_plan is None:
         return None
-    market = getattr(candidate, "market", {}) or {}
-    try:
-        ladder = build_ladder(
-            entry, stop, direction, market,
-            final_target=float(getattr(candidate, "tp2", 0) or 0),
-            structural_tp1=float(getattr(candidate, "tp1", 0) or 0),
-            trigger_tf=timeframe)
-    except Exception:
-        return None
+
+    if precomputed_ladder is not None:
+        ladder, tp_sources, matched_rz, all_trig_rz = precomputed_ladder
+    else:
+        e2_ref = entry_plan["entry_2"] or entry
+        target_cands, all_trig_rz = collect_target_zones(
+            bundle, timeframe, entry, direction, atr=atr,
+            entry_low=min(entry, e2_ref), entry_high=max(entry, e2_ref))
+        ladder, tp_sources, matched_rz = build_smart_money_ladder(
+            entry, stop, direction, timeframe,
+            target_candidates=target_cands, atr=atr)
+
     targets = tuple(float(value) for value in ladder.get("targets") or ())
     if len(targets) != 3:
         return None
     if direction == "LONG":
-        side_targets = all(entry < targets[i] < targets[i + 1]
-                           for i in range(len(targets) - 1)) and targets[-1] > entry
+        side_targets = (entry < targets[0] < targets[1] < targets[2])
     else:
-        side_targets = all(entry > targets[i] > targets[i + 1]
-                           for i in range(len(targets) - 1)) and targets[-1] < entry
+        side_targets = (entry > targets[0] > targets[1] > targets[2] > 0)
     if not side_targets:
         return None
     if not trailing_stop_enabled:
-        # Owner rule: keep initial structural stop fixed; no trailing stop.
         ladder = copy.deepcopy(ladder)
         ladder["current_sl"] = stop
         ladder["original_sl"] = stop
-        ladder["trail_stops"] = [stop for _ in (ladder.get("trail_stops") or targets)]
+        ladder["trail_stops"] = [stop for _ in targets]
 
-    # Only mutate a detached candidate; the Smart Money call site must not
-    # change a VIVA discovery candidate or its renderer cache state.
     try:
         candidate = copy.deepcopy(candidate)
     except Exception:
         return None
-    candidate.entry_zone_bottom = float(cohort.entry_low)
-    candidate.entry_zone_top = float(cohort.entry_high)
+    e2_val = entry_plan["entry_2"]
+    candidate.entry_zone_bottom = float(min(entry, e2_val) if e2_val is not None else entry)
+    candidate.entry_zone_top = float(max(entry, e2_val) if e2_val is not None else entry)
     candidate.planned_entry = entry
     candidate.sl = stop
     candidate.tp1 = targets[0]
@@ -519,17 +1264,34 @@ def adapt_candidate(candidate, cohort: OpenCohort, *, bundle=None,
     candidate.rr_tp1 = abs(targets[0] - entry) / risk
     candidate.rr_tp2 = abs(targets[-1] - entry) / risk
     candidate.status = "CONFIRMED"
+    stop_atr_ratio = round(risk / atr, 2) if atr > 0 else 0.0
+    render_zones = _select_chart_render_zones(
+        matched_rz, all_trig_rz, direction=direction, entry=entry, stop=stop,
+        tp1=float(targets[0]))
+
     metadata = getattr(candidate, "metadata", None)
     if not isinstance(metadata, dict):
         metadata = {}
     metadata.update({
         "smart_money_aggregate": True,
-        "smart_money_aggregate_schema": "SM_ALBROX_AGGREGATE_V1",
+        "smart_money_aggregate_schema": "SM_ALBROX_AGGREGATE_V2",
         "smart_money_ohlcv_source": str(
             ((getattr(bundle, "ticker", {}) or {}).get("source") or "OURBIT")).upper(),
         "aggregate_entry_low": float(cohort.entry_low),
         "aggregate_entry_high": float(cohort.entry_high),
         "aggregate_planned_entry": entry,
+        "aggregate_entry_1": float(entry_plan["entry_1"]),
+        "aggregate_entry_2": entry_plan["entry_2"],
+        "aggregate_entry_2_source": str(entry_plan["entry_2_source"]),
+        "aggregate_entry_2_clamped_from_wallet": entry_plan["entry_2_clamped_from_wallet"],
+        "aggregate_entry_weights": list(entry_plan["weights"]),
+        "aggregate_entry_blended": float(entry_plan["blended_entry"]),
+        "aggregate_entry_status": str(entry_plan["status"]),
+        "aggregate_entry_drift_pct": float(entry_plan["drift_pct"]),
+        "aggregate_live_anchored": bool(entry_plan["live_anchored"]),
+        "aggregate_live_price": float(entry) if has_live else None,
+        "aggregate_wallet_average_entry": float(entry_plan["wallet_avg"]),
+        "aggregate_wallet_midpoint": float(entry_plan["wallet_mid"]),
         "aggregate_first_entry_anchor": float(cohort.first_entry_anchor),
         "aggregate_wallet_count": int(cohort.wallet_count),
         "aggregate_wallets": list(cohort.wallets),
@@ -537,14 +1299,20 @@ def adapt_candidate(candidate, cohort: OpenCohort, *, bundle=None,
         "aggregate_total_notional_usd": float(cohort.total_notional_usd),
         "aggregate_tier_counts": cohort.tier_counts_dict(),
         "aggregate_trailing_stop_enabled": bool(trailing_stop_enabled),
-        "aggregate_entry_band_policy": "INITIAL_COHORT_SNAPSHOT_IMMUTABLE",
+        "aggregate_entry_band_policy": "LIVE_TWO_TRANCHE_WITH_IMMUTABLE_COHORT_REF",
+        "aggregate_stop_meta": _json_safe(sl_info),
+        "aggregate_stop_pct": round(risk / entry * 100.0, 2),
+        "aggregate_stop_atr_ratio": stop_atr_ratio,
+        "aggregate_tp_sources": _json_safe(tp_sources),
         "trigger_timeframe": timeframe,
         "target_ladder": copy.deepcopy(ladder),
         "initial_sl": stop,
         "original_sl": stop,
-        "aggregate_horizon_check": dict(horizon),
     })
+    metadata["render_zones"] = render_zones
+    metadata["smart_money_zones_locked"] = True
     candidate.metadata = metadata
+    _stamp_tool_anchors(candidate, frame, timeframe)
     return AggregateCandidate(
         candidate=candidate, bundle=bundle, trigger_timeframe=timeframe,
         pattern_name=_candidate_pattern(candidate), stop_price=stop,
@@ -576,90 +1344,114 @@ def _atr_and_swing(frame, *, direction: str, lookback: int = 20
     return max(0.0, float(atr)), float(anchor)
 
 
+def _timeframe_structural_score(stop_source: str, stop_atr: float,
+                                zone_hits: int, timeframe: str) -> float:
+    """Objective fit score matching timeframe to the 2–3% (±0.5%) stop rule."""
+    score = {
+        "STRUCTURAL_SWING_CORE": 40.0,
+        "STRUCTURAL_SWING_TOL": 28.0,
+        "STRUCTURAL_MINOR_SWING": 16.0,
+        "STRUCTURAL_BAND_CLAMPED": 0.0,
+    }.get(str(stop_source or ""), 0.0)
+    if stop_atr > 0:
+        if 1.2 <= stop_atr <= 3.2:
+            score += 25.0
+        elif 0.85 <= stop_atr < 1.2 or 3.2 < stop_atr <= 5.0:
+            score += 10.0
+        elif stop_atr < 0.85:
+            score -= 35.0
+        else:
+            score -= 15.0
+    score += 8.0 * int(zone_hits)
+    if timeframe == "1h":
+        score += 2.0
+    return score
+
+
 def _build_structural_candidate(
     cohort: OpenCohort, bundle, *, trailing_stop_enabled: bool = False,
+    live_price: float | None = None,
 ) -> AggregateCandidate | None:
     """Build a wallet-confirmed structural plan (SL + 3 TPs) without ALBROX veto.
 
-    Owner rule: >=3 same-direction qualified wallets confirm the signal and MUST
-    emit a chart. ALBROX/own engines are used for analysis and SL/TP levels —
-    when ALBROX does not detect a named pattern on 1h/4h/1d, compute a clean
-    swing+ATR initial stop bounded by VIVA's timeframe target horizon so the
-    canonical 3-target ladder (60/20/20) and VIVA chart still render.
+    Evaluates 1h/4h/1d objectively: picks the timeframe whose intact swing
+    structure naturally fits the 2.0–3.0% (±0.5%) stop band, avoids noise
+    stops (``stop/ATR < 0.85``), maximizes Supply/Demand TP confluence, and
+    prefers a clean direction-compatible pattern/trendline (running the heavier
+    pattern detector only on the top 2 timeframes to keep CPU low).
     """
     from analysis.models import SignalCandidate
-    from analysis.trade_management import MIN_FINAL_REWARD_R, target_distance_cap_pct
 
-    entry = float(cohort.planned_entry)
-    entry_low = float(cohort.entry_low)
-    entry_high = float(cohort.entry_high)
+    has_live = live_price is not None and math.isfinite(float(live_price)) and float(live_price) > 0
+    entry = float(live_price) if has_live else float(cohort.planned_entry)
     direction = str(cohort.direction or "").upper()
     if entry <= 0 or direction not in {"LONG", "SHORT"}:
         return None
+    if has_live:
+        wallet_avg = float(cohort.average_entry or cohort.planned_entry or entry)
+        drift = ((entry - wallet_avg) / wallet_avg) if direction == "LONG" else ((wallet_avg - entry) / wallet_avg)
+        if drift > SM_MAX_CHASE_DRIFT_PCT:
+            return None
     symbol = str(getattr(bundle, "symbol", "") or f"{cohort.asset.upper()}USDT")
-    reward_floor = max(2.55, float(MIN_FINAL_REWARD_R) + 0.05)
 
-    tf_order = ("4h", "1h", "1d")
-    available: list[tuple[str, float, float, float, float]] = []
-    for tf in tf_order:
+    evaluated: list[dict[str, Any]] = []
+    for tf in SMART_MONEY_TIMEFRAMES:
         frame = bundle.get(tf) if hasattr(bundle, "get") else None
         if frame is None or len(frame) < 20:
             continue
-        try:
-            atr, swing = _atr_and_swing(frame, direction=direction, lookback=20)
-        except Exception:
+        atr = _frame_atr(frame)
+        stop_val, sl_info = find_structural_stop(frame, entry, direction, atr=atr)
+        risk = abs(entry - stop_val)
+        if risk <= 0 or stop_val <= 0:
             continue
-        if direction == "LONG":
-            raw_stop = min(swing, entry_low) - 0.5 * atr
-            raw_risk = max(0.0, entry - raw_stop)
-        else:
-            raw_stop = max(swing, entry_high) + 0.5 * atr
-            raw_risk = max(0.0, raw_stop - entry)
-        cap_pct = target_distance_cap_pct(tf)
-        max_risk = entry * (cap_pct / 100.0) / reward_floor
-        min_risk = max(entry * 0.005, 0.8 * atr)
-        if min_risk > max_risk:
-            min_risk = max_risk * 0.5
-        available.append((tf, atr, raw_risk, min_risk, max_risk))
-    if not available:
+        e2_est = (entry - 0.55 * risk) if direction == "LONG" else (entry + 0.55 * risk)
+        target_cands, all_trig_rz = collect_target_zones(
+            bundle, tf, entry, direction, atr=atr,
+            entry_low=min(entry, e2_est), entry_high=max(entry, e2_est))
+        ladder, tp_sources, matched_rz = build_smart_money_ladder(
+            entry, stop_val, direction, tf,
+            target_candidates=target_cands, atr=atr)
+        zone_hits = sum(1 for src in tp_sources if src.get("is_zone"))
+        stop_atr = (risk / atr) if atr > 0 else 0.0
+        base_score = _timeframe_structural_score(
+            str(sl_info.get("source") or ""), stop_atr, zone_hits, tf)
+        evaluated.append({
+            "tf": tf,
+            "frame": frame,
+            "atr": atr,
+            "stop": stop_val,
+            "sl_info": sl_info,
+            "stop_atr": stop_atr,
+            "zone_hits": zone_hits,
+            "precomputed_ladder": (ladder, tp_sources, matched_rz, all_trig_rz),
+            "base_score": base_score,
+            "targets": ladder["targets"],
+        })
+    if not evaluated:
         return None
 
-    # Pass 1: collect timeframes where the natural swing stop already fits horizon.
-    fitting = [
-        (tf, raw_risk)
-        for tf, _atr, raw_risk, min_risk, max_risk in available
-        if min_risk <= raw_risk <= max_risk
-    ]
-    # Pass 2: fall back to the timeframe whose max_risk is closest to the swing.
-    if not fitting:
-        by_tf = {item[0]: item for item in available}
-        ordered_fallback = [by_tf[t] for t in ("4h", "1d", "1h") if t in by_tf]
-        best = min(
-            ordered_fallback,
-            key=lambda it: (abs(it[2] - min(it[4], max(it[3], it[2]))),
-                            0 if it[0] == "4h" else (1 if it[0] == "1d" else 2)))
-        tf_fb, _atr, raw_risk, min_risk, max_risk = best
-        fitting = [(tf_fb, min(max_risk, max(min_risk, raw_risk or max_risk * 0.6)))]
+    evaluated.sort(key=lambda r: (r["base_score"], r["tf"] == "1h", r["tf"] == "4h"), reverse=True)
+    shortlist = evaluated[:2]
 
-    def _make_adapted(tf_name: str, risk_val: float) -> AggregateCandidate | None:
-        if risk_val <= 0:
-            return None
-        stop_val = entry - risk_val if direction == "LONG" else entry + risk_val
-        if stop_val <= 0:
-            return None
-        tp1_val = entry + risk_val if direction == "LONG" else entry - risk_val
-        tp2_val = (entry + risk_val * float(MIN_FINAL_REWARD_R)
-                   if direction == "LONG"
-                   else entry - risk_val * float(MIN_FINAL_REWARD_R))
+    best_adapted: AggregateCandidate | None = None
+    best_total = -1e9
+    for row in shortlist:
+        tf_name = row["tf"]
+        stop_val = row["stop"]
+        targets = row["targets"]
+        risk = abs(entry - stop_val)
         cand = SignalCandidate(
             signal_id=f"smagg-{cohort.signature[:12]}-{tf_name}",
             symbol=symbol, style="SWING",
             setup_code="ALBROX", setup_name="Smart Money Cohort",
             strategy_fa="هم‌جهتی والت‌های هوشمند",
             direction=direction, score=70, status="CONFIRMED",
-            entry_zone_bottom=entry_low, entry_zone_top=entry_high,
-            planned_entry=entry, sl=stop_val, tp1=tp1_val, tp2=tp2_val,
-            rr_tp1=1.0, rr_tp2=float(MIN_FINAL_REWARD_R),
+            entry_zone_bottom=float(cohort.entry_low),
+            entry_zone_top=float(cohort.entry_high),
+            planned_entry=entry, sl=stop_val,
+            tp1=float(targets[0]), tp2=float(targets[-1]),
+            rr_tp1=abs(float(targets[0]) - entry) / risk,
+            rr_tp2=abs(float(targets[-1]) - entry) / risk,
             bias="BULLISH" if direction == "LONG" else "BEARISH",
             trigger_timeframe=tf_name,
             mandatory_gates={"wallet_cohort": True, "structure": True},
@@ -667,57 +1459,78 @@ def _build_structural_candidate(
             metadata={
                 "pattern_type": "SMART_MONEY_STRUCTURAL",
                 "albrox_pattern_detected": False,
-                "analysis_mode": "STRUCTURAL_SWING_ATR",
+                "analysis_mode": "STRUCTURAL_SWING_SD_V2",
             },
         )
-        return adapt_candidate(
+        built = adapt_candidate(
             cand, cohort, bundle=bundle,
-            trailing_stop_enabled=trailing_stop_enabled)
-
-    # Prefer the first fitting timeframe that also yields a paintable pattern
-    # or single trendline; stop as soon as one is found to keep CPU minimal.
-    first_adapted: AggregateCandidate | None = None
-    adapted: AggregateCandidate | None = None
-    for tf_name, risk_val in fitting:
-        built = _make_adapted(tf_name, risk_val)
+            trailing_stop_enabled=trailing_stop_enabled,
+            live_price=(entry if has_live else None),
+            stop_override=stop_val,
+            stop_meta=row["sl_info"],
+            precomputed_ladder=row["precomputed_ladder"])
         if built is None:
             continue
-        if first_adapted is None:
-            first_adapted = built
-        frame = bundle.get(tf_name) if hasattr(bundle, "get") else None
         slug = attach_chart_geometry(
-            built.candidate, frame, timeframe=tf_name,
+            built.candidate, row["frame"], timeframe=tf_name,
             replace_structural_label=True)
+        pat_bonus = 0.0
         if slug:
-            adapted = AggregateCandidate(
+            align = int(built.candidate.metadata.get("chart_pattern_alignment") or 0)
+            pat_bonus = 15.0 if align > 0 else (8.0 if align == 0 else -10.0)
+            built = AggregateCandidate(
                 candidate=built.candidate, bundle=built.bundle,
                 trigger_timeframe=built.trigger_timeframe,
                 pattern_name=_candidate_pattern(built.candidate),
                 stop_price=built.stop_price, targets=built.targets,
                 ladder=built.ladder, score_key=built.score_key)
+        total = row["base_score"] + pat_bonus
+        row["total_score"] = round(total, 1)
+        row["pattern_slug"] = slug or ""
+        if total > best_total:
+            best_total = total
+            best_adapted = built
+        # Fast-path: if #1 has a huge lead even before adding pattern bonus, skip #2.
+        if (len(shortlist) > 1
+                and row is shortlist[0]
+                and (row["base_score"] + pat_bonus) >= shortlist[1]["base_score"] + 16.0):
             break
-    if adapted is None:
-        adapted = first_adapted
-    if adapted is None:
+
+    if best_adapted is None:
         return None
-    adapted.candidate.metadata["aggregate_selected_trigger_tf"] = adapted.trigger_timeframe
-    adapted.candidate.metadata["aggregate_selection_policy"] = (
+    best_adapted.candidate.metadata["aggregate_selected_trigger_tf"] = best_adapted.trigger_timeframe
+    best_adapted.candidate.metadata["aggregate_selection_policy"] = (
         "WALLET_CONFIRMED_STRUCTURAL_FALLBACK")
-    adapted.candidate.metadata["albrox_pattern_detected"] = False
-    return adapted
+    best_adapted.candidate.metadata["albrox_pattern_detected"] = False
+    best_adapted.candidate.metadata["aggregate_tf_scores"] = [
+        {
+            "tf": r["tf"],
+            "stop_source": str(r["sl_info"].get("source") or ""),
+            "stop_pct": round(float(r["sl_info"].get("dist_pct") or 0) * 100.0, 2),
+            "stop_atr": round(float(r["stop_atr"]), 2),
+            "zone_hits": int(r["zone_hits"]),
+            "base_score": round(float(r["base_score"]), 1),
+            "total_score": r.get("total_score"),
+            "pattern": r.get("pattern_slug"),
+        }
+        for r in evaluated
+    ]
+    return best_adapted
 
 
 def build_best_candidate(cohort: OpenCohort, *, bundle=None,
                          bundle_loader: Callable = fetch_smart_money_bundle,
                          detector: Callable | None = None,
                          trailing_stop_enabled: bool = False,
-                         require_albrox_pattern: bool = False) -> AggregateCandidate | None:
+                         require_albrox_pattern: bool = False,
+                         live_price: float | None = None) -> AggregateCandidate | None:
     """Analyze a wallet-confirmed cohort on 1h/4h/1d via ALBROX (no veto by default).
 
     Runs ALBROX on 1h/4h/1d and picks the strongest matching geometry when found.
     When ``require_albrox_pattern`` is False (default) and ALBROX emits no named
     pattern, falls back to ``_build_structural_candidate`` so 3+ same-direction
-    qualified wallets always produce SL + 3 TPs and a chart.
+    qualified wallets produce live-anchored 2-tranche entries, a 1.5–3.5% swing
+    SL, Supply/Demand-calibrated TPs, and a VIVA chart.
     """
     if bundle is None:
         try:
@@ -726,6 +1539,13 @@ def build_best_candidate(cohort: OpenCohort, *, bundle=None,
             return None
     if bundle is None:
         return None
+    if live_price is None:
+        raw_lp = (getattr(bundle, "ticker", None) or {}).get("live_price")
+        try:
+            if raw_lp is not None and float(raw_lp) > 0:
+                live_price = float(raw_lp)
+        except (TypeError, ValueError):
+            live_price = None
     if detector is None:
         from analysis.setups_experimental import detect_albrox
         detector = detect_albrox
@@ -748,7 +1568,8 @@ def build_best_candidate(cohort: OpenCohort, *, bundle=None,
                     continue
                 adapted = adapt_candidate(
                     candidate, cohort, bundle=bundle,
-                    trailing_stop_enabled=trailing_stop_enabled)
+                    trailing_stop_enabled=trailing_stop_enabled,
+                    live_price=live_price)
                 if adapted is not None:
                     adapted.candidate.metadata["aggregate_selected_trigger_tf"] = timeframe
                     adapted.candidate.metadata["albrox_pattern_detected"] = True
@@ -759,7 +1580,8 @@ def build_best_candidate(cohort: OpenCohort, *, bundle=None,
         if require_albrox_pattern:
             return None
         return _build_structural_candidate(
-            cohort, bundle, trailing_stop_enabled=trailing_stop_enabled)
+            cohort, bundle, trailing_stop_enabled=trailing_stop_enabled,
+            live_price=live_price)
     candidates.sort(key=lambda item: (item.score_key, item.trigger_timeframe,
                                       item.pattern_name), reverse=True)
     selected = candidates[0]
