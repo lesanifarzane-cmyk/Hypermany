@@ -312,3 +312,91 @@ def test_build_best_candidate_does_not_veto_when_albrox_has_no_pattern():
     assert short_sel.stop_price > float(short_cohort.planned_entry)
     assert all(t < float(short_cohort.planned_entry) for t in short_sel.targets)
     assert short_sel.targets[0] > short_sel.targets[1] > short_sel.targets[2]
+
+
+def _channel_frame(n=200):
+    import math
+    stamps = pd.date_range("2026-11-20", periods=n, freq="h", tz="UTC")
+    rows = []
+    for i in range(n):
+        # Log-parallel descending channel matching VIVA's log-axis crypto chart.
+        mid = 48000.0 * math.exp(-0.0003 * i + 0.009 * math.sin(2 * math.pi * i / 26))
+        o = mid * 0.9992
+        c = mid * (1.0008 if math.cos(2 * math.pi * i / 26) > 0 else 0.9985)
+        rows.append((stamps[i], o, max(o, c) * 1.0018, min(o, c) * 0.9982, c, 100.0))
+    return pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+
+
+def _single_trendline_frame(n=200):
+    import math
+    stamps = pd.date_range("2026-11-20", periods=n, freq="h", tz="UTC")
+    rows = []
+    for i in range(n):
+        # Single clean linear descending envelope on a log axis (yields 1 TRENDLINE).
+        mid = 48000.0 - 12.0 * i + 400.0 * math.sin(2 * math.pi * i / 26)
+        o = mid - 40.0
+        c = mid + (40.0 if math.cos(2 * math.pi * i / 26) > 0 else -40.0)
+        rows.append((stamps[i], o, max(o, c) + 90.0, min(o, c) - 90.0, c, 100.0))
+    return pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+
+
+def test_attach_chart_geometry_locks_channel_and_single_trendline_json_safe():
+    import json
+    from analysis.models import SignalCandidate
+    from smart_money.albrox import attach_chart_geometry
+
+    for frame, expected in ((_channel_frame(), "CHANNEL_DESCENDING"),
+                            (_single_trendline_frame(), "TRENDLINE")):
+        last = float(frame["close"].iloc[-1])
+        cand = SignalCandidate(
+            signal_id="sm-geo", symbol="BTCUSDT", style="SWING",
+            setup_code="ALBROX", setup_name="Smart Money Cohort",
+            strategy_fa="test", direction="SHORT", score=70, status="CONFIRMED",
+            entry_zone_bottom=last * 0.996, entry_zone_top=last * 1.004,
+            planned_entry=last, sl=last * 1.015, tp1=last * 0.985, tp2=last * 0.955,
+            rr_tp1=1.0, rr_tp2=3.0, bias="BEARISH", trigger_timeframe="1h",
+            market={}, metadata={"pattern_type": "SMART_MONEY_STRUCTURAL"})
+        slug = attach_chart_geometry(
+            cand, frame, timeframe="1h", replace_structural_label=True)
+        assert slug == expected
+        assert cand.metadata["principal_geometry_locked"] is True
+        assert cand.metadata["owned_pattern"]["lines"]
+        assert cand.metadata["pattern_type"] == expected
+        # Must survive JSON persistence in smart_money_aggregate_trades.candidate_json.
+        dumped = json.dumps(cand.metadata)
+        assert json.loads(dumped)["owned_pattern"]["lines"]
+
+
+def test_render_viva_chart_attaches_legacy_geometry_and_retries_on_veto(monkeypatch):
+    import bot.messages_v7 as m7
+    from analysis.models import SignalCandidate
+    from smart_money.albrox import AggregateCandidate, render_viva_chart
+
+    frame = _single_trendline_frame()
+    bundle = MarketBundle(symbol="BTCUSDT", frames={"1h": frame}, ticker={"source": "OURBIT"})
+    last = float(frame["close"].iloc[-1])
+    cand = SignalCandidate(
+        signal_id="sm-legacy", symbol="BTCUSDT", style="SWING",
+        setup_code="ALBROX", setup_name="Smart Money Cohort",
+        strategy_fa="test", direction="SHORT", score=70, status="CONFIRMED",
+        entry_zone_bottom=last * 0.996, entry_zone_top=last * 1.004,
+        planned_entry=last, sl=last * 1.015, tp1=last * 0.985, tp2=last * 0.955,
+        rr_tp1=1.0, rr_tp2=3.0, bias="BEARISH", trigger_timeframe="1h",
+        market={}, metadata={"pattern_type": "SMART_MONEY_STRUCTURAL"})
+    agg = AggregateCandidate(
+        candidate=cand, bundle=bundle, trigger_timeframe="1h",
+        pattern_name="SMART MONEY STRUCTURAL", stop_price=last * 1.015,
+        targets=(last * 0.985, last * 0.97, last * 0.955), ladder={}, score_key=(1,))
+
+    seen = []
+
+    def _fake_generate(_df, c, **_kwargs):
+        seen.append(bool(c.metadata.get("owned_pattern")))
+        if len(seen) == 1:
+            return None  # simulate VIVA-HONESTY-VETO
+        return b"\x89PNGfallback"
+
+    monkeypatch.setattr(m7, "generate_chart", _fake_generate)
+    png = render_viva_chart(agg)
+    assert png == b"\x89PNGfallback"
+    assert seen == [True, False]

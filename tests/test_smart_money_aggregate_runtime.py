@@ -312,11 +312,22 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
     store.mark_aggregate_text_sent(entry_oid, 555)
     store.finish_aggregate_outbox(entry_oid, delivered_at_ms=rec["created_at_ms"] + 2)
 
-    # Candle hits TP1 -> TP1 reply sent (text-only), SL MUST stay at orig_sl.
+    # Candle hits TP1 -> TP1 reply sent WITH chart, SL MUST stay at orig_sl.
     tp1_bundle = _bundle(last_low=100.5, last_high=tp1 + 0.5, last_close=tp1)
+    rendered_tags = []
+
+    def _rec_renderer(agg):
+        md = agg.candidate.metadata
+        if md.get("aggregate_exit_reason"):
+            rendered_tags.append(("EXIT", int(md["target_ladder"]["hit_index"])))
+            return b"EXIT-PNG"
+        rendered_tags.append((str(md.get("aggregate_tp_label") or "ENTRY"),
+                              int(md["target_ladder"]["hit_index"])))
+        return b"TP1-PNG"
+
     coordinator = AggregateCoordinator(
         store, bundle_loader=lambda _a: tp1_bundle,
-        chart_renderer=lambda _sel: b"EXIT-PNG", details_enabled=True,
+        chart_renderer=_rec_renderer, details_enabled=True,
         trailing_stop_enabled=False)
     now = current_stamp + 14_400_000
     coordinator.step(now_ms=now, publication_ready=True)
@@ -339,7 +350,8 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
     _drain(store, worker, pb_ms + 14_400_100)
     assert len(pub.sent) == 1
     assert "TP1" in pub.sent[0][0] and pub.sent[0][1] == 555
-    assert details.charts == []  # NO chart on TP1 hit
+    assert len(details.charts) == 1 and details.charts[0][0] == b"TP1-PNG"
+    assert rendered_tags == [("TP1", 1)]
 
     # Next candle hits STOP at stamp T, while wallet exit occurred EARLIER at T-1000.
     # Wallet exit MUST win precedence and emit AGGREGATE_EXIT reply + 1 final chart.
@@ -368,7 +380,7 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
     assert len(pub.sent) == 2
     assert "خروج" in pub.sent[1][0] and pub.sent[1][1] == 555
     assert "تارگت‌های خورده: <b>1</b>" in pub.sent[1][0]
-    assert len(details.charts) == 1 and details.charts[0][0] == b"EXIT-PNG"
+    assert len(details.charts) == 2 and details.charts[1][0] == b"EXIT-PNG"
 
 
 def test_opposite_gate_3pct_favorable_and_exited_does_not_block(tmp_path):
@@ -592,4 +604,142 @@ def test_aggregate_outbox_worker_and_lease_worker_survive_transient_errors(monke
     rt._lease_worker()
     assert lease_calls["n"] == 2
     assert rt.status.phase != "LEASE_LOST"
+
+
+def test_cross_channel_links_and_tp_chart_reply_threading(tmp_path):
+    store = SqlRadarStore(tmp_path / "links.sqlite", use_postgres=False)
+    now = 1_765_411_200_000
+    store.create_aggregate_trade({
+        "trade_id": "smagg-link1", "asset": "BTC", "market": "PERP",
+        "direction": "SHORT", "status": "OPEN", "cohort_signature": "sig-link1",
+        "wallets": ["0xa", "0xb", "0xc"], "position_ids": ["p1", "p2", "p3"],
+        "entries": ["100", "101", "102"], "tier_counts": {"GOLD": 3},
+        "total_notional_usd": "3000", "average_entry": "101",
+        "entry_low": "100", "entry_high": "102", "planned_entry": "101",
+        "first_entry_anchor": "100", "first_entry_ms": now,
+        "trigger_timeframe": "1h", "pattern_name": "TRENDLINE",
+        "stop_price": "104", "targets": ["98", "95", "92"],
+        "candidate": {}, "ladder": {}, "last_candle_ms": now,
+        "last_event_check_ms": now, "created_at_ms": now, "updated_at_ms": now,
+    })
+
+    class _LinkedPub:
+        def __init__(self, *, fail_edit=False):
+            self.sent = []
+            self.edits = []
+            self.fail_edit = fail_edit
+        def message_link(self, mid):
+            return f"https://t.me/c/111222333/{mid}"
+        def send(self, text, *, reply_to_message_id=0, reply_markup=None):
+            self.sent.append((text, reply_to_message_id, reply_markup))
+            return 500 + len(self.sent)
+        def edit_reply_markup(self, mid, markup):
+            if self.fail_edit:
+                raise RuntimeError("Forbidden: can't edit message")
+            self.edits.append((mid, markup))
+            return True
+
+    class _LinkedDetails:
+        def __init__(self):
+            self.charts = []
+        def message_link(self, mid):
+            return f"https://t.me/c/999888777/{mid}"
+        def send_text(self, text):
+            return 800
+        def send_chart(self, chart, caption, *, reply_to_message_id=0, reply_markup=None):
+            self.charts.append((chart, caption, reply_to_message_id, reply_markup))
+            return 900 + len(self.charts)
+
+    # 1. Initial AGGREGATE entry with chart -> bidirectional links.
+    _, oid_entry = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id="smagg-link1", asset="BTC", market="PERP",
+        direction="SHORT", window_start_ms=now, payload_text="entry",
+        initial_status="PREPARING", now_ms=now)
+    store.prepare_aggregate_chart(oid_entry)
+    store.save_aggregate_chart(oid_entry, b"ENTRY-PNG")
+    store.release_aggregate_outbox(oid_entry)
+
+    pub, details = _LinkedPub(), _LinkedDetails()
+    worker = AggregateOutboxWorker(store, pub, details=details)
+    assert worker.deliver_once(now_ms=now + 10)
+    assert details.charts[0][2] == 0  # root chart has no parent reply
+    assert details.charts[0][3]["inline_keyboard"][0][0]["url"] == "https://t.me/c/111222333/501"
+    assert pub.edits[0][0] == 501
+    assert pub.edits[0][1]["inline_keyboard"][0][0]["url"] == "https://t.me/c/999888777/901"
+    assert store.root_chart_message_id("smagg-link1") == 901
+
+    # 2. TP1 reply with chart -> replies to root text (501) AND root chart (901),
+    # and cross-links the TP1 text (502) and TP1 chart (902).
+    _, oid_tp1 = store.create_aggregate_outbox(
+        kind="AGGREGATE_TP1", trade_id="smagg-link1", asset="BTC", market="PERP",
+        direction="SHORT", window_start_ms=now, reply_to_message_id=501,
+        payload_text="tp1", initial_status="PREPARING", now_ms=now + 100)
+    store.prepare_aggregate_chart(oid_tp1)
+    store.save_aggregate_chart(oid_tp1, b"TP1-PNG")
+    store.release_aggregate_outbox(oid_tp1)
+    assert worker.deliver_once(now_ms=now + 110)
+    assert pub.sent[1][1] == 501
+    assert details.charts[1][2] == 901
+    assert details.charts[1][3]["inline_keyboard"][0][0]["url"] == "https://t.me/c/111222333/502"
+    assert pub.edits[1][0] == 502
+    assert pub.edits[1][1]["inline_keyboard"][0][0]["url"] == "https://t.me/c/999888777/902"
+
+    # 3. SYMBOL_ACTIVITY (no chart) attaches direct button to root chart (901).
+    store.create_aggregate_outbox(
+        kind="SYMBOL_ACTIVITY", trade_id="smagg-link1", asset="BTC", market="PERP",
+        direction="SHORT", window_start_ms=now + 7_200_000, reply_to_message_id=501,
+        payload_text="activity", now_ms=now + 7_200_000)
+    assert worker.deliver_once(now_ms=now + 7_200_010)
+    assert pub.sent[2][2]["inline_keyboard"][0][0]["url"] == "https://t.me/c/999888777/901"
+
+    # 4. edit_reply_markup failure never blocks delivery or retries endlessly.
+    pub.fail_edit = True
+    _, oid_exit = store.create_aggregate_outbox(
+        kind="AGGREGATE_EXIT", trade_id="smagg-link1", asset="BTC", market="PERP",
+        direction="SHORT", window_start_ms=now, reply_to_message_id=501,
+        payload_text="exit", initial_status="PREPARING", now_ms=now + 8_000_000)
+    store.prepare_aggregate_chart(oid_exit)
+    store.save_aggregate_chart(oid_exit, b"EXIT-PNG")
+    store.release_aggregate_outbox(oid_exit)
+    assert worker.deliver_once(now_ms=now + 8_000_010)
+    assert store.get_aggregate_outbox(oid_exit)["delivery_status"] == "DELIVERED"
+
+
+def test_global_chart_budget_and_same_direction_skips_bundle_load(tmp_path):
+    store = SqlRadarStore(tmp_path / "budget.sqlite", use_postgres=False)
+    now = 1_765_411_200_000
+    _seed_store(store, qualified=True, win_rate=0.72)
+    load_calls = []
+
+    def _loader(asset):
+        load_calls.append(asset)
+        return _bundle()
+
+    coord = AggregateCoordinator(
+        store, bundle_loader=_loader, candidate_builder=_make_builder(),
+        chart_renderer=lambda _sel: b"PNG", details_enabled=True,
+        charts_per_symbol_window=4, max_charts_per_window=1)
+    res = coord.step(now_ms=now, publication_ready=True)
+    assert res["created_trades"] == 1
+    assert len(load_calls) == 1
+    # Stored in-memory candidate must NOT pin the OHLCV DataFrame bundle.
+    assert all(agg.bundle is None for agg in coord._candidates.values())
+
+    # Second chart in the same 2h window hits the global cap (1).
+    _, oid2 = store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id="smagg-other", asset="ETH", market="PERP",
+        direction="LONG", window_start_ms=now, payload_text="eth",
+        initial_status="PREPARING", now_ms=now)
+    coord._ensure_chart(
+        oid2, {"trade_id": "smagg-other", "asset": "ETH"},
+        bundle=_bundle(), now_ms=now)
+    assert store.get_aggregate_outbox(oid2)["delivery_error"] == "CHART_GLOBAL_CAP_REACHED"
+
+    # Mark BTC trade EXITED_WAITING_COHORT_FLAT so cohort is still blocked on
+    # the same direction -> step() must skip calling bundle_loader completely.
+    btc_trade = store.list_aggregate_trades()[0]
+    store.update_aggregate_trade(btc_trade["trade_id"], status="EXITED_WAITING_COHORT_FLAT")
+    load_calls.clear()
+    coord.step(now_ms=now + 60_000, publication_ready=True)
+    assert load_calls == []
 

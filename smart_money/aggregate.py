@@ -19,7 +19,7 @@ from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from smart_money.models import PositionEvent, PositionState, decimal_value
-from smart_money.tiers import DIAMOND, GOLD, SILVER, TIER_LABEL_FA
+from smart_money.tiers import DIAMOND, GOLD, SILVER
 
 MIN_COHORT_WALLETS = 3
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
@@ -684,16 +684,32 @@ def public_symbol(asset: str, market: str = "PERP") -> str:
     return name if name.endswith("USDT") else f"{name}USDT"
 
 
-def _tier_summary_fa(tier_counts: Mapping | None) -> str:
+_TIER_BADGE_EMOJI = {
+    "DIAMOND": "💎",
+    "GOLD": "🥇",
+    "SILVER": "🥈",
+    "PLATINUM": "🏆",
+}
+
+
+def cohort_tier_label(tier_counts: Mapping | None) -> str:
+    """Single English tier badge for a position card.
+
+    - Homogeneous cohort (all wallets in one tier): ``DIAMOND``, ``GOLD``, or ``SILVER``.
+    - Mixed cohort (wallets span multiple distinct tiers): ``PLATINUM``.
+    """
     if not isinstance(tier_counts, Mapping):
         return ""
-    parts = []
-    for tier in _TIER_ORDER:
-        count = int(tier_counts.get(tier) or 0)
-        if count > 0:
-            label = TIER_LABEL_FA.get(tier, tier)
-            parts.append(f"{tier} ({label}) ×{count}")
-    return " · ".join(parts)
+    present = [tier for tier in _TIER_ORDER if int(tier_counts.get(tier) or 0) > 0]
+    if not present:
+        return ""
+    if len(present) == 1:
+        return str(present[0]).upper()
+    return "PLATINUM"
+
+
+def _tier_summary_fa(tier_counts: Mapping | None) -> str:
+    return cohort_tier_label(tier_counts)
 
 
 def format_symbol_activity_fa(row: Mapping, *, window_label: str,
@@ -946,13 +962,14 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
         pattern_display = pattern
     wallets = len({str(w).lower() for w in trade.get("wallets") or ()})
     trade_id = str(trade.get("trade_id") or "")
-    tier_text = _tier_summary_fa(trade.get("tier_counts"))
+    tier_label = cohort_tier_label(trade.get("tier_counts"))
 
     lines = [
         f"✅ <b>Smart Money · ALBROX | {_esc(symbol)} | {side_fa}</b>",
     ]
-    if tier_text:
-        lines.append(f"🏅 سطوح: <b>{_esc(tier_text)}</b>")
+    if tier_label:
+        badge_icon = _TIER_BADGE_EMOJI.get(tier_label, "🏅")
+        lines.append(f"{badge_icon} <b>{_esc(tier_label)}</b>")
     vol_part = f" | حجم تجمعی: <b>{_esc(_fmt_usd(notional))}</b>" if notional > 0 else ""
     lines.append(f"👥 والت‌های هم‌جهتِ باز: <b>{wallets}</b>{vol_part}")
     lines.append(
@@ -972,18 +989,21 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
 
 def format_tp_hit_fa(trade: Mapping, *, tp_label: str, price,
                      trailing_stop_enabled: bool = False) -> str:
-    """Lightweight text-only reply when TP1 or TP2 is reached."""
+    """Reply when TP1 or TP2 is reached (paired with a chart in details)."""
     symbol = public_symbol(str(trade.get("asset") or ""),
                            str(trade.get("market") or "PERP"))
     direction = str(trade.get("direction") or "").upper()
     side_fa = "لانگ" if direction == "LONG" else "شورت"
     trade_id = str(trade.get("trade_id") or "")
+    tier_label = cohort_tier_label(trade.get("tier_counts"))
     stop_note = ("" if trailing_stop_enabled
                  else "\nاستاپ اولیه بدون تغییر (تریلینگ استاپ غیرفعال است).")
     lines = [
         f"🎯 <b>{_esc(tp_label)} فعال شد | {_esc(symbol)} | {_esc(side_fa)}</b>",
-        f"قیمت هدف: <code>{_esc(_fmt_price(price))}</code>{stop_note}",
     ]
+    if tier_label:
+        lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>{_esc(tier_label)}</b>")
+    lines.append(f"قیمت هدف: <code>{_esc(_fmt_price(price))}</code>{stop_note}")
     if trade_id:
         lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
     return "\n".join(lines)
@@ -997,6 +1017,7 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
     direction = str(trade.get("direction") or "").upper()
     side_fa = "لانگ" if direction == "LONG" else "شورت"
     trade_id = str(trade.get("trade_id") or "")
+    tier_label = cohort_tier_label(trade.get("tier_counts"))
     why = {
         "WALLET_EXIT": "خروج والت عضو aggregate",
         "STOP": "استاپ اولیه",
@@ -1011,9 +1032,12 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
             price_text = f" | قیمت: <code>{_esc(_fmt_price(p_val))}</code>"
     lines = [
         f"🔚 <b>خروج Smart Money · ALBROX | {_esc(symbol)} | {_esc(side_fa)}</b>",
-        f"علت: <b>{_esc(why)}</b>{price_text}",
-        f"تارگت‌های خورده: <b>{int(hit_tps)}</b> | والت‌های aggregate: <b>{int(wallet_count)}</b>",
     ]
+    if tier_label:
+        lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>{_esc(tier_label)}</b>")
+    lines.append(f"علت: <b>{_esc(why)}</b>{price_text}")
+    lines.append(
+        f"تارگت‌های خورده: <b>{int(hit_tps)}</b> | والت‌های aggregate: <b>{int(wallet_count)}</b>")
     if trade_id:
         lines.append(f"🆔 <code>{_esc(trade_id)}</code>")
     return "\n".join(lines)

@@ -264,7 +264,9 @@ def test_formatters_escape_html_include_trade_id_and_cap_caption():
     entry_msg = format_aggregate_trade_fa(trade)
     assert "&lt;id&gt;&amp;1" in entry_msg
     assert "TRI&lt;ANGLE&gt;&amp;X" in entry_msg
-    assert "GOLD" in entry_msg and "SILVER" in entry_msg
+    assert "PLATINUM" in entry_msg
+    assert "GOLD" not in entry_msg and "SILVER" not in entry_msg
+    assert "طلایی" not in entry_msg and "نقره‌ای" not in entry_msg
     assert "$12,500" in entry_msg
     assert "اطمینان" not in entry_msg
 
@@ -357,3 +359,37 @@ def test_fresh_filter_excludes_legacy_shorts_from_entries_and_cohorts():
     assert set(cohorts[0].wallets) == {"0xf1", "0xf2", "0xf3"}
     assert cohorts[0].entry_low == Decimal("44265")
     assert cohorts[0].entry_high == Decimal("44910")
+
+
+def test_cohort_tier_label_single_english_and_platinum_for_mixed():
+    from smart_money.aggregate import cohort_tier_label
+
+    assert cohort_tier_label({DIAMOND: 3}) == "DIAMOND"
+    assert cohort_tier_label({GOLD: 4}) == "GOLD"
+    assert cohort_tier_label({SILVER: 3}) == "SILVER"
+    assert cohort_tier_label({DIAMOND: 1, GOLD: 1, SILVER: 1}) == "PLATINUM"
+    assert cohort_tier_label({GOLD: 2, SILVER: 1}) == "PLATINUM"
+    assert cohort_tier_label({}) == ""
+
+    base = {
+        "trade_id": "smagg-tier",
+        "asset": "BTC", "market": "PERP", "direction": "SHORT",
+        "wallets": ["0xa", "0xb", "0xc"],
+        "entry_low": "100", "entry_high": "102", "planned_entry": "101",
+        "trigger_timeframe": "1h", "pattern_name": "TRENDLINE",
+        "stop_price": "104", "targets": ["98", "95", "92"],
+    }
+    gold_msg = format_aggregate_trade_fa({**base, "tier_counts": {GOLD: 3}})
+    assert "🥇 <b>GOLD</b>" in gold_msg
+    assert "طلایی" not in gold_msg and "×3" not in gold_msg
+
+    mixed_trade = {**base, "tier_counts": {DIAMOND: 1, GOLD: 1, SILVER: 1}}
+    mixed_msg = format_aggregate_trade_fa(mixed_trade)
+    assert "🏆 <b>PLATINUM</b>" in mixed_msg
+    for forbidden in ("DIAMOND", "GOLD", "SILVER", "الماس", "طلایی", "نقره‌ای"):
+        assert forbidden not in mixed_msg
+
+    tp_msg = format_tp_hit_fa(mixed_trade, tp_label="TP1", price="98")
+    exit_msg = format_exit_fa(mixed_trade, reason="STOP", price="104", wallet_count=3, hit_tps=0)
+    assert "🏆 <b>PLATINUM</b>" in tp_msg
+    assert "🏆 <b>PLATINUM</b>" in exit_msg

@@ -90,13 +90,16 @@ class SmartMoneyConfig:
     aggregate_poll_seconds: int = 60
     # Owner rule: trailing stop stays disabled until explicitly enabled.
     aggregate_trailing_stop_enabled: bool = False
-    # Owner rule: charts are rendered for confirmed aggregate entry & final exit;
-    # per-wallet simple charts stay opt-in to avoid duplicate noise and Railway load.
+    # Owner rule: charts are rendered for confirmed aggregate entry, TP1/TP2,
+    # and final exit; per-wallet simple charts stay opt-in to bound Railway load.
     aggregate_per_wallet_charts: bool = False
     # Exclude stale/legacy holds (far in time or price from live mark) from both
     # 2-hour average entries and 3-wallet aggregate signals.
     aggregate_max_position_age_hours: int = 48
     aggregate_max_entry_deviation_pct: float = 0.08
+    # Bounded chart budgets per 2-hour window (entry + TP1 + TP2 + exit = 4).
+    aggregate_charts_per_symbol_window: int = 4
+    aggregate_max_charts_per_window: int = 12
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -175,6 +178,10 @@ class SmartMoneyConfig:
                 "SMART_MONEY_AGGREGATE_MAX_POSITION_AGE_HOURS", 48, 1, 720),
             aggregate_max_entry_deviation_pct=_float(
                 "SMART_MONEY_AGGREGATE_MAX_ENTRY_DEVIATION_PCT", 0.08, 0.01, 0.50),
+            aggregate_charts_per_symbol_window=_int(
+                "SMART_MONEY_AGGREGATE_CHARTS_PER_SYMBOL_WINDOW", 4, 0, 20),
+            aggregate_max_charts_per_window=_int(
+                "SMART_MONEY_AGGREGATE_MAX_CHARTS_PER_WINDOW", 12, 0, 60),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

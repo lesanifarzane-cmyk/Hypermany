@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 from smart_money.aggregate import OpenCohort
 
@@ -255,6 +255,172 @@ def fetch_smart_money_bundle(asset: str, *, ourbit_loader: Callable | None = Non
 
 
 _TF_MS_LOCAL = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
+_PATTERN_META_KEYS = (
+    "owned_pattern", "render_patterns", "render_patterns_trade",
+    "pattern_law_all", "pattern_geo", "tlbreak_display_pattern",
+    "pivot_pattern", "selected_pattern_slug", "law_slug", "tl_pattern",
+    "pattern_name", "albrox_pattern", "pattern",
+    "principal_geometry_locked", "selected_pattern_pid", "pattern_pid",
+    "chart_pattern_source", "render_geometry_source",
+)
+
+
+def _json_safe(value: Any) -> Any:
+    """Recursively coerce numpy/pandas scalars into plain JSON primitives."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            return _json_safe(item())
+        except Exception:
+            pass
+    return str(value)
+
+
+def _has_paintable_pattern(metadata: Mapping[str, Any] | None) -> bool:
+    """Return True when metadata already holds line geometry for generate_chart."""
+    if not isinstance(metadata, Mapping):
+        return False
+    owned = metadata.get("owned_pattern")
+    if isinstance(owned, Mapping) and (owned.get("lines") or owned.get("hi") is not None):
+        return True
+    for key in ("render_patterns", "render_patterns_trade"):
+        items = metadata.get(key)
+        if isinstance(items, (list, tuple)) and any(
+            isinstance(p, Mapping) and bool(p.get("lines")) for p in items
+        ):
+            return True
+    pgeo = metadata.get("pattern_geo")
+    if isinstance(pgeo, Mapping) and (pgeo.get("upper") or pgeo.get("lower")):
+        return True
+    if isinstance(metadata.get("tlbreak_display_pattern"), Mapping):
+        return True
+    return False
+
+
+def _pick_pattern_from_list(patterns: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the strongest paintable pattern or single trendline."""
+    if not patterns:
+        return None
+    from analysis.principal_geometry import pattern_strength, select_principal_pattern
+
+    def _with_lines(items):
+        return [p for p in items if isinstance(p, dict) and bool(p.get("lines"))]
+
+    try:
+        from analysis.pattern_law import gate_patterns
+        gated = _with_lines(gate_patterns(list(patterns), tag="sm-agg"))
+    except Exception:
+        gated = []
+    if gated:
+        sel = select_principal_pattern({"render_patterns": gated}, gated)
+        if isinstance(sel, dict) and sel.get("lines"):
+            return sel
+        non_child = [p for p in gated if not p.get("child")] or gated
+        return max(non_child, key=pattern_strength)
+
+    def _rank(p: dict[str, Any]) -> tuple:
+        return (
+            not bool(p.get("child")),
+            p.get("near_break") is not False,
+            str(p.get("break_state") or "").upper() != "STALE",
+            pattern_strength(p),
+        )
+
+    valid = [p for p in _with_lines(patterns) if p.get("law_valid") is not False]
+    if valid:
+        return max(valid, key=_rank)
+
+    any_lines = _with_lines(patterns)
+    if any_lines:
+        return max(any_lines, key=_rank)
+    return None
+
+
+def _detect_frame_pattern(frame, direction: str, *, timeframe: str,
+                          candidate=None) -> dict[str, Any] | None:
+    """Run VIVA's canonical pattern/single-trendline detector on a closed frame."""
+    from analysis.render_kit import _chart_will_be_log, detect_patterns
+
+    try:
+        from analysis.candle_counts import render_count
+        window = int(render_count(str(timeframe or "").lower(), 300))
+    except Exception:
+        window = 300
+    tail = frame.tail(max(30, window))
+    try:
+        log_axis = bool(_chart_will_be_log(candidate, tail)) if candidate is not None else False
+    except Exception:
+        log_axis = False
+    for sub in ((tail, tail.tail(120)) if len(tail) > 130 else (tail,)):
+        try:
+            pats = detect_patterns(sub, str(direction or "").upper(),
+                                   log_axis=log_axis, include_past_market=True)
+        except Exception:
+            continue
+        chosen = _pick_pattern_from_list(list(pats or ()))
+        if chosen is not None:
+            return chosen
+    return None
+
+
+def attach_chart_geometry(candidate, frame, *, timeframe: str = "",
+                          replace_structural_label: bool = False) -> str:
+    """Attach canonical pattern or single-trendline geometry to ``candidate``.
+
+    ``bot.messages_v7.generate_chart`` intentionally refuses to refit patterns
+    at paint time (``allow_refit=False``), so without locked geometry in
+    ``metadata`` no trendlines or classic patterns are rendered. Returns the
+    locked canonical pattern slug (e.g. ``CHANNEL_DESCENDING``, ``TRENDLINE``)
+    or ``""`` when none was detected.
+    """
+    if candidate is None or frame is None or len(frame) < 30:
+        return ""
+    cols = set(getattr(frame, "columns", ()))
+    if not {"open", "high", "low", "close", "timestamp"}.issubset(cols):
+        return ""
+    metadata = getattr(candidate, "metadata", None)
+    if not isinstance(metadata, dict):
+        metadata = {}
+        candidate.metadata = metadata
+    if _has_paintable_pattern(metadata):
+        return str(metadata.get("selected_pattern_slug")
+                   or metadata.get("pattern_type") or "").upper()
+    tf = str(timeframe or getattr(candidate, "trigger_timeframe", "") or "").lower()
+    direction = str(getattr(candidate, "direction", "") or "").upper()
+    try:
+        chosen = _detect_frame_pattern(frame, direction, timeframe=tf, candidate=candidate)
+        if chosen is None:
+            return ""
+        from analysis.principal_geometry import lock_principal_geometry
+        if not metadata.get("tool_anchor_ts"):
+            metadata["tool_anchor_ts"] = str(
+                frame["timestamp"].iloc[max(0, len(frame) - 55)])
+        locked = lock_principal_geometry(
+            metadata, preferred=chosen, owner="SMART_MONEY_RENDER_KIT")
+        if not isinstance(locked, dict):
+            return ""
+        for key in ("owned_pattern", "render_patterns", "pattern_law_all",
+                    "render_patterns_trade"):
+            if key in metadata:
+                metadata[key] = _json_safe(metadata[key])
+        slug = str(locked.get("law_slug") or locked.get("type") or "").upper()
+        if slug:
+            metadata["chart_pattern_source"] = "RENDER_KIT"
+            if replace_structural_label:
+                metadata["pattern_type"] = slug
+                metadata["selected_pattern_slug"] = slug
+        return slug
+    except Exception:
+        logger.debug("smart_money_attach_geometry_failed tf=%s", tf, exc_info=True)
+        return ""
 
 
 def _candidate_pattern(candidate) -> str:
@@ -458,57 +624,83 @@ def _build_structural_candidate(
     if not available:
         return None
 
-    # Pass 1: prefer a timeframe where the natural swing stop already fits horizon.
-    chosen = None
-    for item in available:
-        tf, _atr, raw_risk, min_risk, max_risk = item
-        if min_risk <= raw_risk <= max_risk:
-            chosen = (tf, raw_risk)
-            break
-    # Pass 2: pick the timeframe whose max_risk is closest to the swing and clamp.
-    if chosen is None:
+    # Pass 1: collect timeframes where the natural swing stop already fits horizon.
+    fitting = [
+        (tf, raw_risk)
+        for tf, _atr, raw_risk, min_risk, max_risk in available
+        if min_risk <= raw_risk <= max_risk
+    ]
+    # Pass 2: fall back to the timeframe whose max_risk is closest to the swing.
+    if not fitting:
         by_tf = {item[0]: item for item in available}
         ordered_fallback = [by_tf[t] for t in ("4h", "1d", "1h") if t in by_tf]
         best = min(
             ordered_fallback,
             key=lambda it: (abs(it[2] - min(it[4], max(it[3], it[2]))),
                             0 if it[0] == "4h" else (1 if it[0] == "1d" else 2)))
-        tf, _atr, raw_risk, min_risk, max_risk = best
-        chosen = (tf, min(max_risk, max(min_risk, raw_risk or max_risk * 0.6)))
+        tf_fb, _atr, raw_risk, min_risk, max_risk = best
+        fitting = [(tf_fb, min(max_risk, max(min_risk, raw_risk or max_risk * 0.6)))]
 
-    tf, risk = chosen
-    if risk <= 0:
-        return None
-    stop = entry - risk if direction == "LONG" else entry + risk
-    if stop <= 0:
-        return None
-    tp1 = entry + risk if direction == "LONG" else entry - risk
-    tp2 = entry + risk * float(MIN_FINAL_REWARD_R) if direction == "LONG" else entry - risk * float(MIN_FINAL_REWARD_R)
-    candidate = SignalCandidate(
-        signal_id=f"smagg-{cohort.signature[:12]}-{tf}",
-        symbol=symbol, style="SWING",
-        setup_code="ALBROX", setup_name="Smart Money Cohort",
-        strategy_fa="هم‌جهتی والت‌های هوشمند",
-        direction=direction, score=70, status="CONFIRMED",
-        entry_zone_bottom=entry_low, entry_zone_top=entry_high,
-        planned_entry=entry, sl=stop, tp1=tp1, tp2=tp2,
-        rr_tp1=1.0, rr_tp2=float(MIN_FINAL_REWARD_R),
-        bias="BULLISH" if direction == "LONG" else "BEARISH",
-        trigger_timeframe=tf,
-        mandatory_gates={"wallet_cohort": True, "structure": True},
-        market={},
-        metadata={
-            "pattern_type": "SMART_MONEY_STRUCTURAL",
-            "albrox_pattern_detected": False,
-            "analysis_mode": "STRUCTURAL_SWING_ATR",
-        },
-    )
-    adapted = adapt_candidate(
-        candidate, cohort, bundle=bundle,
-        trailing_stop_enabled=trailing_stop_enabled)
+    def _make_adapted(tf_name: str, risk_val: float) -> AggregateCandidate | None:
+        if risk_val <= 0:
+            return None
+        stop_val = entry - risk_val if direction == "LONG" else entry + risk_val
+        if stop_val <= 0:
+            return None
+        tp1_val = entry + risk_val if direction == "LONG" else entry - risk_val
+        tp2_val = (entry + risk_val * float(MIN_FINAL_REWARD_R)
+                   if direction == "LONG"
+                   else entry - risk_val * float(MIN_FINAL_REWARD_R))
+        cand = SignalCandidate(
+            signal_id=f"smagg-{cohort.signature[:12]}-{tf_name}",
+            symbol=symbol, style="SWING",
+            setup_code="ALBROX", setup_name="Smart Money Cohort",
+            strategy_fa="هم‌جهتی والت‌های هوشمند",
+            direction=direction, score=70, status="CONFIRMED",
+            entry_zone_bottom=entry_low, entry_zone_top=entry_high,
+            planned_entry=entry, sl=stop_val, tp1=tp1_val, tp2=tp2_val,
+            rr_tp1=1.0, rr_tp2=float(MIN_FINAL_REWARD_R),
+            bias="BULLISH" if direction == "LONG" else "BEARISH",
+            trigger_timeframe=tf_name,
+            mandatory_gates={"wallet_cohort": True, "structure": True},
+            market={},
+            metadata={
+                "pattern_type": "SMART_MONEY_STRUCTURAL",
+                "albrox_pattern_detected": False,
+                "analysis_mode": "STRUCTURAL_SWING_ATR",
+            },
+        )
+        return adapt_candidate(
+            cand, cohort, bundle=bundle,
+            trailing_stop_enabled=trailing_stop_enabled)
+
+    # Prefer the first fitting timeframe that also yields a paintable pattern
+    # or single trendline; stop as soon as one is found to keep CPU minimal.
+    first_adapted: AggregateCandidate | None = None
+    adapted: AggregateCandidate | None = None
+    for tf_name, risk_val in fitting:
+        built = _make_adapted(tf_name, risk_val)
+        if built is None:
+            continue
+        if first_adapted is None:
+            first_adapted = built
+        frame = bundle.get(tf_name) if hasattr(bundle, "get") else None
+        slug = attach_chart_geometry(
+            built.candidate, frame, timeframe=tf_name,
+            replace_structural_label=True)
+        if slug:
+            adapted = AggregateCandidate(
+                candidate=built.candidate, bundle=built.bundle,
+                trigger_timeframe=built.trigger_timeframe,
+                pattern_name=_candidate_pattern(built.candidate),
+                stop_price=built.stop_price, targets=built.targets,
+                ladder=built.ladder, score_key=built.score_key)
+            break
+    if adapted is None:
+        adapted = first_adapted
     if adapted is None:
         return None
-    adapted.candidate.metadata["aggregate_selected_trigger_tf"] = tf
+    adapted.candidate.metadata["aggregate_selected_trigger_tf"] = adapted.trigger_timeframe
     adapted.candidate.metadata["aggregate_selection_policy"] = (
         "WALLET_CONFIRMED_STRUCTURAL_FALLBACK")
     adapted.candidate.metadata["albrox_pattern_detected"] = False
@@ -581,6 +773,11 @@ def build_best_candidate(cohort: OpenCohort, *, bundle=None,
         for item in candidates]
     selected.candidate.metadata["aggregate_selection_policy"] = (
         "VIVA_SCORE_THEN_GATES_THEN_GEOMETRY_THEN_RISK_THEN_TF")
+    sel_frame = (bundle.get(selected.trigger_timeframe)
+                 if hasattr(bundle, "get") else None)
+    attach_chart_geometry(
+        selected.candidate, sel_frame, timeframe=selected.trigger_timeframe,
+        replace_structural_label=False)
     return selected
 
 
@@ -592,9 +789,33 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
         return None
     try:
         from bot.messages_v7 import generate_chart
-        chart = generate_chart(frame.copy(deep=True),
-                               copy.deepcopy(aggregate.candidate),
+        frame_copy = frame.copy(deep=True)
+        cand_copy = copy.deepcopy(aggregate.candidate)
+        md = getattr(cand_copy, "metadata", None)
+        if not isinstance(md, dict):
+            md = {}
+            cand_copy.metadata = md
+        if (not _has_paintable_pattern(md)
+                and not md.get("principal_geometry_locked")
+                and not md.get("smart_money_skip_pattern_attach")):
+            attach_chart_geometry(
+                cand_copy, frame_copy, timeframe=aggregate.trigger_timeframe,
+                replace_structural_label=False)
+        chart = generate_chart(frame_copy, cand_copy,
                                confirmed=True, immutable_frame=True)
+        if not chart and _has_paintable_pattern(md):
+            # If VIVA-HONESTY-VETO dropped a clipped/off-canvas sloped pattern,
+            # retry once without pattern citations so the chart is never lost.
+            plain_cand = copy.deepcopy(aggregate.candidate)
+            plain_md = getattr(plain_cand, "metadata", None)
+            if not isinstance(plain_md, dict):
+                plain_md = {}
+                plain_cand.metadata = plain_md
+            for key in _PATTERN_META_KEYS:
+                plain_md.pop(key, None)
+            plain_md["pattern_type"] = "SMART_MONEY_STRUCTURAL"
+            chart = generate_chart(frame.copy(deep=True), plain_cand,
+                                   confirmed=True, immutable_frame=True)
         return bytes(chart) if chart else None
     except Exception:
         logger.exception("smart_money_chart_render_failed symbol=%s tf=%s",

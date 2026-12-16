@@ -126,3 +126,35 @@ def test_verify_destination_accepts_emoji_prefixed_title():
     opener, _ = _opener_factory([{"ok": True, "result": {"title": "📢 VIVASMC-Chanel"}}])
     chat = DetailsChartPublisher("tok", "-1001", opener=opener).verify_destination()
     assert chat["title"] == "📢 VIVASMC-Chanel"
+
+
+def test_telegram_message_link_and_reply_markup_support():
+    import json
+    from smart_money.telegram import DedicatedTelegramPublisher, telegram_message_link
+
+    assert telegram_message_link("-1001234567890", 42) == "https://t.me/c/1234567890/42"
+    assert telegram_message_link("-1001", 42, username="@MyChan") == "https://t.me/MyChan/42"
+    assert telegram_message_link("-1001", 0) == ""
+    assert telegram_message_link("12345", 42) == ""
+
+    markup = {"inline_keyboard": [[{"text": "Link", "url": "https://t.me/c/1/2"}]]}
+    opener, calls = _opener_factory([
+        {"ok": True, "result": {"message_id": 77}},
+        {"ok": True, "result": {"message_id": 77}},
+    ])
+    pub = DedicatedTelegramPublisher("tok", "-1001", opener=opener)
+    mid = pub.send("hi", reply_markup=markup)
+    assert mid == 77
+    assert pub.edit_reply_markup(77, markup) is True
+    sent_body = json.loads(calls[0].data.decode("utf-8"))
+    assert sent_body["reply_markup"] == markup
+    assert calls[1].full_url.endswith("/editMessageReplyMarkup")
+
+    d_opener, d_calls = _opener_factory([{"ok": True, "result": {"message_id": 88}}])
+    details = DetailsChartPublisher("tok", "-1002", opener=d_opener)
+    cmid = details.send_chart(b"\x89PNG", "cap", reply_to_message_id=12, reply_markup=markup)
+    assert cmid == 88
+    raw = d_calls[0].data
+    assert b"reply_parameters" in raw and b'"message_id": 12' in raw
+    assert b"allow_sending_without_reply" in raw
+    assert b"reply_markup" in raw
