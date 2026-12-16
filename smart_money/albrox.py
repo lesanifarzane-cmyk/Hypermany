@@ -9,6 +9,7 @@ VIVA candidate plus a midpoint-based three-target plan.
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import threading
 import time
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from smart_money.aggregate import OpenCohort
+
+logger = logging.getLogger(__name__)
 
 SMART_MONEY_TIMEFRAMES = ("1h", "4h", "1d")
 FRAME_LIMITS = {"1h": 360, "4h": 360, "1d": 400}
@@ -384,11 +387,146 @@ def adapt_candidate(candidate, cohort: OpenCohort, *, bundle=None,
         score_key=_score_candidate(candidate, timeframe, entry, stop))
 
 
+def _atr_and_swing(frame, *, direction: str, lookback: int = 20
+                   ) -> tuple[float, float]:
+    """Return ``(atr, recent_swing_stop_anchor)`` from closed OHLCV bars."""
+    tail = frame.tail(max(20, int(lookback) + 2))
+    highs = tail["high"].astype(float).tolist()
+    lows = tail["low"].astype(float).tolist()
+    closes = tail["close"].astype(float).tolist()
+    trs: list[float] = []
+    for idx in range(1, len(closes)):
+        hi, lo, prev_c = highs[idx], lows[idx], closes[idx - 1]
+        if math.isfinite(hi) and math.isfinite(lo) and math.isfinite(prev_c):
+            trs.append(max(hi - lo, abs(hi - prev_c), abs(lo - prev_c)))
+    recent_trs = trs[-14:] or trs
+    atr = (sum(recent_trs) / len(recent_trs)) if recent_trs else 0.0
+    window_hi = highs[-lookback:]
+    window_lo = lows[-lookback:]
+    if str(direction).upper() == "LONG":
+        anchor = min(v for v in window_lo if math.isfinite(v))
+    else:
+        anchor = max(v for v in window_hi if math.isfinite(v))
+    return max(0.0, float(atr)), float(anchor)
+
+
+def _build_structural_candidate(
+    cohort: OpenCohort, bundle, *, trailing_stop_enabled: bool = False,
+) -> AggregateCandidate | None:
+    """Build a wallet-confirmed structural plan (SL + 3 TPs) without ALBROX veto.
+
+    Owner rule: >=3 same-direction qualified wallets confirm the signal and MUST
+    emit a chart. ALBROX/own engines are used for analysis and SL/TP levels —
+    when ALBROX does not detect a named pattern on 1h/4h/1d, compute a clean
+    swing+ATR initial stop bounded by VIVA's timeframe target horizon so the
+    canonical 3-target ladder (60/20/20) and VIVA chart still render.
+    """
+    from analysis.models import SignalCandidate
+    from analysis.trade_management import MIN_FINAL_REWARD_R, target_distance_cap_pct
+
+    entry = float(cohort.planned_entry)
+    entry_low = float(cohort.entry_low)
+    entry_high = float(cohort.entry_high)
+    direction = str(cohort.direction or "").upper()
+    if entry <= 0 or direction not in {"LONG", "SHORT"}:
+        return None
+    symbol = str(getattr(bundle, "symbol", "") or f"{cohort.asset.upper()}USDT")
+    reward_floor = max(2.55, float(MIN_FINAL_REWARD_R) + 0.05)
+
+    tf_order = ("4h", "1h", "1d")
+    available: list[tuple[str, float, float, float, float]] = []
+    for tf in tf_order:
+        frame = bundle.get(tf) if hasattr(bundle, "get") else None
+        if frame is None or len(frame) < 20:
+            continue
+        try:
+            atr, swing = _atr_and_swing(frame, direction=direction, lookback=20)
+        except Exception:
+            continue
+        if direction == "LONG":
+            raw_stop = min(swing, entry_low) - 0.5 * atr
+            raw_risk = max(0.0, entry - raw_stop)
+        else:
+            raw_stop = max(swing, entry_high) + 0.5 * atr
+            raw_risk = max(0.0, raw_stop - entry)
+        cap_pct = target_distance_cap_pct(tf)
+        max_risk = entry * (cap_pct / 100.0) / reward_floor
+        min_risk = max(entry * 0.005, 0.8 * atr)
+        if min_risk > max_risk:
+            min_risk = max_risk * 0.5
+        available.append((tf, atr, raw_risk, min_risk, max_risk))
+    if not available:
+        return None
+
+    # Pass 1: prefer a timeframe where the natural swing stop already fits horizon.
+    chosen = None
+    for item in available:
+        tf, _atr, raw_risk, min_risk, max_risk = item
+        if min_risk <= raw_risk <= max_risk:
+            chosen = (tf, raw_risk)
+            break
+    # Pass 2: pick the timeframe whose max_risk is closest to the swing and clamp.
+    if chosen is None:
+        by_tf = {item[0]: item for item in available}
+        ordered_fallback = [by_tf[t] for t in ("4h", "1d", "1h") if t in by_tf]
+        best = min(
+            ordered_fallback,
+            key=lambda it: (abs(it[2] - min(it[4], max(it[3], it[2]))),
+                            0 if it[0] == "4h" else (1 if it[0] == "1d" else 2)))
+        tf, _atr, raw_risk, min_risk, max_risk = best
+        chosen = (tf, min(max_risk, max(min_risk, raw_risk or max_risk * 0.6)))
+
+    tf, risk = chosen
+    if risk <= 0:
+        return None
+    stop = entry - risk if direction == "LONG" else entry + risk
+    if stop <= 0:
+        return None
+    tp1 = entry + risk if direction == "LONG" else entry - risk
+    tp2 = entry + risk * float(MIN_FINAL_REWARD_R) if direction == "LONG" else entry - risk * float(MIN_FINAL_REWARD_R)
+    candidate = SignalCandidate(
+        signal_id=f"smagg-{cohort.signature[:12]}-{tf}",
+        symbol=symbol, style="SWING",
+        setup_code="ALBROX", setup_name="Smart Money Cohort",
+        strategy_fa="هم‌جهتی والت‌های هوشمند",
+        direction=direction, score=70, status="CONFIRMED",
+        entry_zone_bottom=entry_low, entry_zone_top=entry_high,
+        planned_entry=entry, sl=stop, tp1=tp1, tp2=tp2,
+        rr_tp1=1.0, rr_tp2=float(MIN_FINAL_REWARD_R),
+        bias="BULLISH" if direction == "LONG" else "BEARISH",
+        trigger_timeframe=tf,
+        mandatory_gates={"wallet_cohort": True, "structure": True},
+        market={},
+        metadata={
+            "pattern_type": "SMART_MONEY_STRUCTURAL",
+            "albrox_pattern_detected": False,
+            "analysis_mode": "STRUCTURAL_SWING_ATR",
+        },
+    )
+    adapted = adapt_candidate(
+        candidate, cohort, bundle=bundle,
+        trailing_stop_enabled=trailing_stop_enabled)
+    if adapted is None:
+        return None
+    adapted.candidate.metadata["aggregate_selected_trigger_tf"] = tf
+    adapted.candidate.metadata["aggregate_selection_policy"] = (
+        "WALLET_CONFIRMED_STRUCTURAL_FALLBACK")
+    adapted.candidate.metadata["albrox_pattern_detected"] = False
+    return adapted
+
+
 def build_best_candidate(cohort: OpenCohort, *, bundle=None,
                          bundle_loader: Callable = fetch_smart_money_bundle,
                          detector: Callable | None = None,
-                         trailing_stop_enabled: bool = False) -> AggregateCandidate | None:
-    """Run only ALBROX on 1h/4h/1d and choose the strongest valid geometry."""
+                         trailing_stop_enabled: bool = False,
+                         require_albrox_pattern: bool = False) -> AggregateCandidate | None:
+    """Analyze a wallet-confirmed cohort on 1h/4h/1d via ALBROX (no veto by default).
+
+    Runs ALBROX on 1h/4h/1d and picks the strongest matching geometry when found.
+    When ``require_albrox_pattern`` is False (default) and ALBROX emits no named
+    pattern, falls back to ``_build_structural_candidate`` so 3+ same-direction
+    qualified wallets always produce SL + 3 TPs and a chart.
+    """
     if bundle is None:
         try:
             bundle = bundle_loader(cohort.asset)
@@ -402,31 +540,34 @@ def build_best_candidate(cohort: OpenCohort, *, bundle=None,
     try:
         from analysis.setup_timeframes import smart_money_albrox_analysis_context
     except Exception:
-        return None
+        smart_money_albrox_analysis_context = None
 
     candidates: list[AggregateCandidate] = []
-    for timeframe in SMART_MONEY_TIMEFRAMES:
-        frame = bundle.get(timeframe) if hasattr(bundle, "get") else None
-        if frame is None or len(frame) < 60:
-            continue
-        try:
-            with smart_money_albrox_analysis_context():
-                with _smart_money_profile(timeframe):
-                    candidate = detector(bundle, "SWING")
-            if candidate is None:
+    if smart_money_albrox_analysis_context is not None:
+        for timeframe in SMART_MONEY_TIMEFRAMES:
+            frame = bundle.get(timeframe) if hasattr(bundle, "get") else None
+            if frame is None or len(frame) < 60:
                 continue
-            adapted = adapt_candidate(
-                candidate, cohort, bundle=bundle,
-                trailing_stop_enabled=trailing_stop_enabled)
-            if adapted is not None:
-                # The detector is asked once for each isolated trigger profile;
-                # discard any stale profile assumption carried into metadata.
-                adapted.candidate.metadata["aggregate_selected_trigger_tf"] = timeframe
-                candidates.append(adapted)
-        except Exception:
-            continue
+            try:
+                with smart_money_albrox_analysis_context():
+                    with _smart_money_profile(timeframe):
+                        candidate = detector(bundle, "SWING")
+                if candidate is None:
+                    continue
+                adapted = adapt_candidate(
+                    candidate, cohort, bundle=bundle,
+                    trailing_stop_enabled=trailing_stop_enabled)
+                if adapted is not None:
+                    adapted.candidate.metadata["aggregate_selected_trigger_tf"] = timeframe
+                    adapted.candidate.metadata["albrox_pattern_detected"] = True
+                    candidates.append(adapted)
+            except Exception:
+                continue
     if not candidates:
-        return None
+        if require_albrox_pattern:
+            return None
+        return _build_structural_candidate(
+            cohort, bundle, trailing_stop_enabled=trailing_stop_enabled)
     candidates.sort(key=lambda item: (item.score_key, item.trigger_timeframe,
                                       item.pattern_name), reverse=True)
     selected = candidates[0]
@@ -456,4 +597,7 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
                                confirmed=True, immutable_frame=True)
         return bytes(chart) if chart else None
     except Exception:
+        logger.exception("smart_money_chart_render_failed symbol=%s tf=%s",
+                         getattr(aggregate.candidate, "symbol", ""),
+                         aggregate.trigger_timeframe)
         return None

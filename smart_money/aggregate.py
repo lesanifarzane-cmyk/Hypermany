@@ -23,6 +23,8 @@ from smart_money.tiers import DIAMOND, GOLD, SILVER, TIER_LABEL_FA
 
 MIN_COHORT_WALLETS = 3
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
+FRESH_POSITION_MAX_AGE_MS = 48 * 60 * 60 * 1000
+FRESH_ENTRY_MAX_DEVIATION = Decimal("0.08")
 OPPOSITE_MOVE_THRESHOLD = Decimal("0.03")
 REPORT_SEP = "__________________________"
 _IRAN = ZoneInfo("Asia/Tehran")
@@ -141,12 +143,96 @@ class OpenCohort:
         }
 
 
+def _implied_mark_price(position) -> Decimal:
+    """Return the best live mark-price estimate for an open position.
+
+    On ``REST_SNAPSHOT`` rows, ``mark_price`` was copied from ``entry_price``
+    at snapshot time, while ``abs(position_value / signed_size)`` reflects the
+    exchange's actual mark price.
+    """
+    src = str(getattr(position, "source_fill_id", "") or "").upper()
+    mark = decimal_value(getattr(position, "mark_price", 0))
+    size = abs(decimal_value(getattr(position, "signed_size", 0)))
+    pval = abs(decimal_value(getattr(position, "position_value", 0)))
+    if size > 0 and pval > 0 and (src.startswith("REST_") or mark <= 0):
+        return pval / size
+    if mark > 0:
+        return mark
+    if size > 0 and pval > 0:
+        return pval / size
+    return Decimal("0")
+
+
+def reference_prices(
+    positions: Iterable[PositionState], *,
+    recent_ms: int = ACTIVITY_WINDOW_MS,
+) -> dict[tuple[str, str], Decimal]:
+    """Compute a robust median mark price per ``(asset, market)``."""
+    samples: dict[tuple[str, str], list[tuple[int, Decimal]]] = defaultdict(list)
+    for pos in positions or ():
+        if not getattr(pos, "is_open", False):
+            continue
+        asset = str(getattr(pos, "asset", "") or "").strip()
+        market = str(getattr(pos, "market", "PERP") or "PERP").upper()
+        if not asset:
+            continue
+        px = _implied_mark_price(pos)
+        if px <= 0:
+            continue
+        updated = int(getattr(pos, "updated_at_ms", 0) or 0)
+        samples[(asset, market)].append((updated, px))
+    result: dict[tuple[str, str], Decimal] = {}
+    for key, items in samples.items():
+        newest = max(ts for ts, _ in items)
+        if newest > 0 and recent_ms > 0:
+            fresh_vals = sorted(px for ts, px in items if ts >= newest - recent_ms)
+        else:
+            fresh_vals = []
+        vals = fresh_vals or sorted(px for _, px in items)
+        mid = len(vals) // 2
+        if len(vals) % 2 == 1:
+            result[key] = vals[mid]
+        else:
+            result[key] = (vals[mid - 1] + vals[mid]) / Decimal(2)
+    return result
+
+
+def is_fresh_position(
+    position: PositionState, *,
+    ref_price: Decimal = Decimal("0"),
+    now_ms: int = 0,
+    max_age_ms: int | None = None,
+    max_deviation: Decimal | None = None,
+) -> bool:
+    """Return True when a position is recent and near the current market price.
+
+    Filters out inherited legacy holds (e.g. months-old whale shorts captured
+    at baseline) so both 2-hour average entries and 3-wallet cohort entries
+    reflect current market positioning.
+    """
+    if max_age_ms is not None and int(max_age_ms) > 0 and int(now_ms) > 0:
+        opened = int(getattr(position, "opened_at_ms", 0) or 0)
+        if opened > 0 and (int(now_ms) - opened) > int(max_age_ms):
+            return False
+    if max_deviation is not None and decimal_value(max_deviation) > 0:
+        ref = decimal_value(ref_price)
+        entry = _entry_of(position)
+        if ref > 0 and entry > 0:
+            if abs(entry - ref) / ref > decimal_value(max_deviation):
+                return False
+    return True
+
+
 def open_cohorts(
     positions: Iterable[PositionState], *,
     selected_wallets: Iterable[str] | None = None,
     wallet_tiers: Mapping[str, str] | None = None,
     minimum_wallets: int = MIN_COHORT_WALLETS,
     market: str = "",
+    now_ms: int = 0,
+    max_position_age_ms: int | None = None,
+    max_entry_deviation: Decimal | None = None,
+    ref_prices: Mapping[tuple[str, str], Decimal] | None = None,
 ) -> list[OpenCohort]:
     """Return qualifying simultaneous-open cohorts, one row per asset/market/side.
 
@@ -159,13 +245,17 @@ def open_cohorts(
     earliest entry timestamp) so a larger opposing side is not shadowed merely
     by alphabetical ordering of ``LONG`` before ``SHORT``.
     """
+    pos_list = list(positions or ())
+    ref_map = (dict(ref_prices) if ref_prices is not None
+               else (reference_prices(pos_list)
+                     if max_entry_deviation is not None else {}))
     allowed = (None if selected_wallets is None else
                {str(wallet).strip().lower() for wallet in selected_wallets})
     tier_map = {str(w).strip().lower(): str(t).strip().upper()
                 for w, t in (wallet_tiers or {}).items() if t}
     market_filter = str(market or "").strip().upper()
     grouped: dict[tuple[str, str, str], dict[str, PositionState]] = defaultdict(dict)
-    for position in positions or ():
+    for position in pos_list:
         if not getattr(position, "is_open", False):
             continue
         wallet = str(getattr(position, "wallet", "") or "").strip().lower()
@@ -178,6 +268,14 @@ def open_cohorts(
         if allowed is not None and wallet not in allowed:
             continue
         if market_filter and pos_market != market_filter:
+            continue
+        if not is_fresh_position(
+            position,
+            ref_price=ref_map.get((asset, pos_market), Decimal("0")),
+            now_ms=now_ms,
+            max_age_ms=max_position_age_ms,
+            max_deviation=max_entry_deviation,
+        ):
             continue
         grouped[(asset, pos_market, side)][wallet] = position
 
@@ -384,6 +482,9 @@ def activity_summary(
     wallet_tiers: Mapping[str, str] | None = None,
     allowed_wallets: Iterable[str] | None = None,
     market: str = "",
+    max_position_age_ms: int | None = None,
+    max_entry_deviation: Decimal | None = None,
+    ref_prices: Mapping[tuple[str, str], Decimal] | None = None,
 ) -> list[dict]:
     """Summarize 2-hour position changes and current open counts/notional by symbol.
 
@@ -465,9 +566,15 @@ def activity_summary(
             "entries": [],
         }
 
+    open_pos_list = list(open_positions or ())
+    ref_map = (dict(ref_prices) if ref_prices is not None
+               else (reference_prices(open_pos_list)
+                     if max_entry_deviation is not None else {}))
     open_grouped: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(
         lambda: {"LONG": _empty_open_side(), "SHORT": _empty_open_side()})
-    for position in open_positions or ():
+    legacy_counts: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: {"LONG": 0, "SHORT": 0})
+    for position in open_pos_list:
         if not getattr(position, "is_open", False):
             continue
         asset = str(getattr(position, "asset", "") or "").strip()
@@ -479,6 +586,15 @@ def activity_summary(
         if not asset or not wallet or side not in {"LONG", "SHORT"}:
             continue
         if allowed is not None and wallet not in allowed:
+            continue
+        if not is_fresh_position(
+            position,
+            ref_price=ref_map.get((asset, pos_market), Decimal("0")),
+            now_ms=int(end_ms),
+            max_age_ms=max_position_age_ms,
+            max_deviation=max_entry_deviation,
+        ):
+            legacy_counts[(asset, pos_market)][side] += 1
             continue
         identity = str(getattr(position, "position_id", "") or
                        f"{wallet}:{getattr(position, 'opened_at_ms', 0)}")
@@ -538,6 +654,8 @@ def activity_summary(
             "active_2h_wallets": len(sides["active_wallets"]),
             "long_2h_count": sides["long_2h"],
             "short_2h_count": sides["short_2h"],
+            "legacy_long_open_positions": legacy_counts[(asset, market)]["LONG"],
+            "legacy_short_open_positions": legacy_counts[(asset, market)]["SHORT"],
             "diamond_long_wallets": len(open_sides["LONG"]["diamond"]),
             "diamond_short_wallets": len(open_sides["SHORT"]["diamond"]),
             "total_diamond_wallets": total_diamond,
@@ -699,6 +817,10 @@ def _format_activity_block(index: int, row: Mapping, *,
     if tier_lines:
         lines.append("")
         lines.extend(tier_lines)
+    leg_l = int(row.get("legacy_long_open_positions") or 0)
+    leg_s = int(row.get("legacy_short_open_positions") or 0)
+    if leg_l > 0 or leg_s > 0:
+        lines.append(f"🕰 قدیمی (خارج از میانگین): {leg_l} لانگ / {leg_s} شورت")
     return "\n".join(lines)
 
 
@@ -709,6 +831,8 @@ def format_global_activity_pages_fa(
     open_wallet_count: int | None = None,
     tracked_wallet_count: int = 0,
     generated_at_ms: int = 0,
+    fresh_window_hours: int = 0,
+    fresh_deviation_pct: int = 0,
     limit: int = 3800,
 ) -> list[str]:
     """Build Telegram-safe (<=4096 char) branded 2-hour cumulative report pages."""
@@ -730,10 +854,17 @@ def format_global_activity_pages_fa(
             f"{int(tracked_wallet_count)} والت تحت نظر به‌روز شد:")
         if open_wallet_count is not None and int(open_wallet_count) != shown_wallets:
             header_lines.append(
-                f"(مجموعاً {int(open_wallet_count)} والت هم‌اکنون پوزیشن باز دارند)")
+                f"(مجموعاً {int(open_wallet_count)} والت هم‌اکنون پوزیشن جدید باز دارند)")
     else:
         header_lines.append(
             f"📊 گزارش تجمعی فعالیت والت‌های تحت‌نظر ({window_label}):")
+    if fresh_window_hours > 0 or fresh_deviation_pct > 0:
+        parts = []
+        if fresh_window_hours > 0:
+            parts.append(f"{int(fresh_window_hours)} ساعت اخیر")
+        if fresh_deviation_pct > 0:
+            parts.append(f"تا ±{int(fresh_deviation_pct)}٪ قیمت بازار")
+        header_lines.append("📌 معیار: پوزیشن‌های جدید " + " • ".join(parts))
     header = "\n".join(header_lines)
 
     if not row_list:
@@ -809,6 +940,10 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     targets = [decimal_value(value) for value in trade.get("targets") or ()]
     timeframe = str(trade.get("trigger_timeframe") or "").upper()
     pattern = str(trade.get("pattern_name") or trade.get("setup_name") or "ALBROX")
+    if pattern.upper().replace("_", " ") == "SMART MONEY STRUCTURAL":
+        pattern_display = "هم‌جهتی ۳+ والت (تحلیل ساختاری)"
+    else:
+        pattern_display = pattern
     wallets = len({str(w).lower() for w in trade.get("wallets") or ()})
     trade_id = str(trade.get("trade_id") or "")
     tier_text = _tier_summary_fa(trade.get("tier_counts"))
@@ -825,7 +960,7 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
         f"<code>{_esc(_fmt_price(high))}</code> | "
         f"میانگین ورود: <b>{_esc(_fmt_price(entry))}</b>")
     lines.append(
-        f"📐 تایم‌فریم: <b>{_esc(timeframe)}</b> | الگو: <b>{_esc(pattern)}</b>")
+        f"📐 تایم‌فریم: <b>{_esc(timeframe)}</b> | الگو: <b>{_esc(pattern_display)}</b>")
     lines.append(f"🛑 استاپ اولیه: <code>{_esc(_fmt_price(stop))}</code>")
     lines.extend(
         f"🎯 TP{i}: <code>{_esc(_fmt_price(target))}</code>"

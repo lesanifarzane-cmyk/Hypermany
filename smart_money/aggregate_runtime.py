@@ -23,6 +23,8 @@ from zoneinfo import ZoneInfo
 
 from smart_money.aggregate import (
     ACTIVITY_WINDOW_MS,
+    FRESH_ENTRY_MAX_DEVIATION,
+    FRESH_POSITION_MAX_AGE_MS,
     MIN_COHORT_WALLETS,
     OPPOSITE_MOVE_THRESHOLD,
     OpenCohort,
@@ -35,7 +37,9 @@ from smart_money.aggregate import (
     format_global_activity_pages_fa,
     format_symbol_activity_fa,
     format_tp_hit_fa,
+    is_fresh_position,
     open_cohorts,
+    reference_prices,
     reversal_move_reached,
     symbol_continuation_summary,
 )
@@ -400,6 +404,10 @@ class AggregateCoordinator:
     opposite_move_threshold: Decimal = OPPOSITE_MOVE_THRESHOLD
     # Futures-only scope (PERP); Spot / Rent Wallets live in a separate module.
     market: str = "PERP"
+    # Exclude stale/legacy holds (e.g. months-old baseline shorts far from mark)
+    # from both 2-hour average entries and 3-wallet cohort signals.
+    max_position_age_ms: int | None = FRESH_POSITION_MAX_AGE_MS
+    max_entry_deviation: Decimal | None = FRESH_ENTRY_MAX_DEVIATION
     last_error: str = ""
     _candidates: dict[str, AggregateCandidate] = field(default_factory=dict)
     _wallet_cache: tuple[float, set[str], set[str], dict[str, str]] | None = None
@@ -881,12 +889,17 @@ class AggregateCoordinator:
             if str(getattr(ev, "market", "PERP") or "PERP").upper() == target_market
         ]
         allowed = selected_wallets or None
+        ref_map = (reference_prices(open_list)
+                   if self.max_entry_deviation is not None else {})
         rows = activity_summary(
             events, start_ms=prev_start, end_ms=current_start,
             open_positions=open_list,
             wallet_tiers=wallet_tiers,
             allowed_wallets=allowed,
             market=target_market,
+            max_position_age_ms=self.max_position_age_ms,
+            max_entry_deviation=self.max_entry_deviation,
+            ref_prices=ref_map,
         )
         self._checked_activity_windows.add(key)
         if not rows:
@@ -907,8 +920,21 @@ class AggregateCoordinator:
             if getattr(pos, "is_open", False)
             and str(getattr(pos, "wallet", "") or "").strip()
             and (allowed is None or str(getattr(pos, "wallet", "") or "").strip().lower() in allowed)
+            and is_fresh_position(
+                pos,
+                ref_price=ref_map.get(
+                    (str(getattr(pos, "asset", "") or "").strip(), target_market),
+                    Decimal("0")),
+                now_ms=current_start,
+                max_age_ms=self.max_position_age_ms,
+                max_deviation=self.max_entry_deviation,
+            )
         })
         total_gold = sum(1 for t in wallet_tiers.values() if t in (GOLD, DIAMOND))
+        fresh_hours = (int(self.max_position_age_ms // 3_600_000)
+                       if self.max_position_age_ms else 0)
+        fresh_dev_pct = (int(round(float(self.max_entry_deviation) * 100))
+                         if self.max_entry_deviation else 0)
         pages = format_global_activity_pages_fa(
             rows, window_label=_window_label(prev_start, current_start),
             total_gold_wallets=total_gold,
@@ -916,6 +942,8 @@ class AggregateCoordinator:
             open_wallet_count=open_wallets,
             tracked_wallet_count=len(selected_wallets),
             generated_at_ms=current_start,
+            fresh_window_hours=fresh_hours,
+            fresh_deviation_pct=fresh_dev_pct,
         )
         for page_idx, text in enumerate(pages, start=1):
             self.store.create_aggregate_outbox(
@@ -985,6 +1013,9 @@ class AggregateCoordinator:
             wallet_tiers=wallet_tiers,
             minimum_wallets=self.minimum_wallets,
             market=str(self.market or "PERP").strip().upper(),
+            now_ms=now,
+            max_position_age_ms=self.max_position_age_ms,
+            max_entry_deviation=self.max_entry_deviation,
         )
         created_count = 0
         for cohort in cohorts:

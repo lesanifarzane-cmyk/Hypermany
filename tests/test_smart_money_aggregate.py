@@ -290,3 +290,70 @@ def test_wallet_exit_detects_full_close_or_reverse_not_partial_reduce():
     assert not closes_direction(partial, "LONG")
     assert closes_direction(closed, "LONG")
     assert closes_direction(reverse, "LONG")
+
+
+def test_fresh_filter_excludes_legacy_shorts_from_entries_and_cohorts():
+    from smart_money.aggregate import (
+        FRESH_ENTRY_MAX_DEVIATION, FRESH_POSITION_MAX_AGE_MS,
+        format_global_activity_pages_fa, reference_prices,
+    )
+    now = 1_797_000_000_000
+    hour = 3_600_000
+    positions = [
+        # Huge legacy BTC short from 4 days ago (REST_SNAPSHOT copied entry into mark_price!)
+        PositionState(wallet="0xold1", asset="BTC", market="PERP",
+                      signed_size=Decimal("-1000"), entry_price=Decimal("71628"),
+                      mark_price=Decimal("71628"), position_value=Decimal("44550000"),
+                      opened_at_ms=now - 96 * hour, updated_at_ms=now - hour,
+                      source_fill_id="REST_SNAPSHOT", position_id="old1"),
+        # Newly discovered wallet inheriting an old far-away BTC short (+21% from live mark)
+        PositionState(wallet="0xold2", asset="BTC", market="PERP",
+                      signed_size=Decimal("-10"), entry_price=Decimal("54178"),
+                      mark_price=Decimal("54178"), position_value=Decimal("445500"),
+                      opened_at_ms=now - hour, updated_at_ms=now - 10_000,
+                      source_fill_id="REST_SNAPSHOT", position_id="old2"),
+        # Three fresh BTC shorts near live mark (~44,550)
+        PositionState(wallet="0xf1", asset="BTC", market="PERP",
+                      signed_size=Decimal("-10"), entry_price=Decimal("44265"),
+                      mark_price=Decimal("44550"), position_value=Decimal("445500"),
+                      opened_at_ms=now - 2 * hour, updated_at_ms=now - 5_000,
+                      source_fill_id="HLF-1", position_id="f1"),
+        PositionState(wallet="0xf2", asset="BTC", market="PERP",
+                      signed_size=Decimal("-10"), entry_price=Decimal("44670"),
+                      mark_price=Decimal("44670"), position_value=Decimal("445500"),
+                      opened_at_ms=now - hour, updated_at_ms=now - 5_000,
+                      source_fill_id="REST_SNAPSHOT", position_id="f2"),
+        PositionState(wallet="0xf3", asset="BTC", market="PERP",
+                      signed_size=Decimal("-10"), entry_price=Decimal("44910"),
+                      mark_price=Decimal("44550"), position_value=Decimal("445500"),
+                      opened_at_ms=now - 12 * hour, updated_at_ms=now - 5_000,
+                      source_fill_id="HLF-2", position_id="f3"),
+    ]
+    refs = reference_prices(positions)
+    assert Decimal("44500") <= refs[("BTC", "PERP")] <= Decimal("44600")
+
+    rows = activity_summary(
+        (), start_ms=now - 2 * hour, end_ms=now, open_positions=positions,
+        market="PERP", max_position_age_ms=FRESH_POSITION_MAX_AGE_MS,
+        max_entry_deviation=FRESH_ENTRY_MAX_DEVIATION)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["short_open_positions"] == 3
+    assert row["legacy_short_open_positions"] == 2
+    assert Decimal("44600") <= Decimal(row["short_open_avg_entry"]) <= Decimal("44650")
+
+    pages = format_global_activity_pages_fa(
+        rows, window_label="00:00–02:00 UTC", generated_at_ms=now,
+        fresh_window_hours=48, fresh_deviation_pct=8)
+    assert "48 ساعت اخیر" in pages[0]
+    assert "±8٪" in pages[0]
+    assert "🕰 قدیمی (خارج از میانگین): 0 لانگ / 2 شورت" in pages[0]
+
+    cohorts = open_cohorts(
+        positions, market="PERP", now_ms=now,
+        max_position_age_ms=FRESH_POSITION_MAX_AGE_MS,
+        max_entry_deviation=FRESH_ENTRY_MAX_DEVIATION)
+    assert len(cohorts) == 1
+    assert set(cohorts[0].wallets) == {"0xf1", "0xf2", "0xf3"}
+    assert cohorts[0].entry_low == Decimal("44265")
+    assert cohorts[0].entry_high == Decimal("44910")

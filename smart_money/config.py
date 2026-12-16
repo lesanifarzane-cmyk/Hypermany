@@ -93,6 +93,10 @@ class SmartMoneyConfig:
     # Owner rule: charts are rendered for confirmed aggregate entry & final exit;
     # per-wallet simple charts stay opt-in to avoid duplicate noise and Railway load.
     aggregate_per_wallet_charts: bool = False
+    # Exclude stale/legacy holds (far in time or price from live mark) from both
+    # 2-hour average entries and 3-wallet aggregate signals.
+    aggregate_max_position_age_hours: int = 48
+    aggregate_max_entry_deviation_pct: float = 0.08
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -167,6 +171,10 @@ class SmartMoneyConfig:
                 "SMART_MONEY_AGGREGATE_TRAILING_STOP", False),
             aggregate_per_wallet_charts=_bool(
                 "SMART_MONEY_AGGREGATE_PER_WALLET_CHARTS", False),
+            aggregate_max_position_age_hours=_int(
+                "SMART_MONEY_AGGREGATE_MAX_POSITION_AGE_HOURS", 48, 1, 720),
+            aggregate_max_entry_deviation_pct=_float(
+                "SMART_MONEY_AGGREGATE_MAX_ENTRY_DEVIATION_PCT", 0.08, 0.01, 0.50),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),
