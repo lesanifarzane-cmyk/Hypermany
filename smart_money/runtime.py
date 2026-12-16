@@ -165,7 +165,9 @@ class SmartMoneyRuntime:
                 details_enabled=bool(config.telegram_enabled and config.details_chat_id),
                 trailing_stop_enabled=bool(config.aggregate_trailing_stop_enabled),
                 max_position_age_ms=int(config.aggregate_max_position_age_hours) * 3_600_000,
-                max_entry_deviation=Decimal(str(config.aggregate_max_entry_deviation_pct)))
+                max_entry_deviation=Decimal(str(config.aggregate_max_entry_deviation_pct)),
+                charts_per_symbol_window=int(config.aggregate_charts_per_symbol_window),
+                max_charts_per_window=int(config.aggregate_max_charts_per_window))
             if config.aggregate_enabled else None)
 
     def _aggregate_bundle(self, asset: str):
@@ -373,7 +375,8 @@ class SmartMoneyRuntime:
                     self._start_worker(
                         "smart-money-aggregate-outbox",
                         lambda: aggregate_outbox.run(
-                            self.stop_event, ready=self._can_publish_aggregate))
+                            self.stop_event, ready=self._can_publish_aggregate,
+                            poll_seconds=10.0))
                 elif details_publisher is not None:
                     # When aggregate mode is enabled, the unified 2-hour
                     # ACTIVITY summary (including Gold/Diamond ratios and SPOT)
@@ -590,7 +593,7 @@ class SmartMoneyRuntime:
                 self.stop_event.wait(3.0)
                 continue
             if not worked:
-                self.stop_event.wait(1.0)
+                self.stop_event.wait(5.0)
 
     def _bootstrap_registry(self, wallets=None) -> None:
         now = _now_ms()

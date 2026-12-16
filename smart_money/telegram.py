@@ -21,6 +21,24 @@ logger = logging.getLogger("smart_money.telegram")
 EXPECTED_VIVA_MON_SIGNALS_TITLE = "VIVA-MON-SIGNALS"
 
 
+def telegram_message_link(chat_id: str, message_id: int, *,
+                          username: str = "") -> str:
+    """Return a public (t.me/<user>/<id>) or internal (t.me/c/<id>/<mid>) URL."""
+    try:
+        mid = int(message_id or 0)
+    except (TypeError, ValueError):
+        return ""
+    if mid <= 0:
+        return ""
+    handle = str(username or "").strip().lstrip("@")
+    if handle:
+        return f"https://t.me/{handle}/{mid}"
+    raw = str(chat_id or "").strip()
+    if raw.startswith("-100") and raw[4:].isdigit():
+        return f"https://t.me/c/{raw[4:]}/{mid}"
+    return ""
+
+
 class TelegramDeliveryError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool = True,
                  retry_after_seconds: int = 0):
@@ -42,6 +60,11 @@ class DedicatedTelegramPublisher:
             raise ValueError("exact Telegram destination title is required")
         self.timeout_seconds = float(timeout_seconds)
         self._opener = opener or urllib.request.urlopen
+        self.chat_username = ""
+
+    def message_link(self, message_id: int) -> str:
+        return telegram_message_link(
+            self.chat_id, message_id, username=getattr(self, "chat_username", ""))
 
     def _call(self, method: str, payload: dict) -> dict:
         request = urllib.request.Request(
@@ -114,6 +137,7 @@ class DedicatedTelegramPublisher:
             raise TelegramDeliveryError(
                 "current VIVA bot lacks post permission in VIVA-MON-SIGNALS",
                 retryable=False)
+        self.chat_username = str(chat.get("username") or "").strip().lstrip("@")
         return {
             "bot_id": bot_id,
             "chat_id": self.chat_id,
@@ -123,7 +147,8 @@ class DedicatedTelegramPublisher:
             "can_post_messages": True,
         }
 
-    def send(self, text: str, *, reply_to_message_id: int = 0) -> int:
+    def send(self, text: str, *, reply_to_message_id: int = 0,
+             reply_markup: dict | None = None) -> int:
         payload = {
             "chat_id": self.chat_id,
             "text": str(text),
@@ -135,11 +160,30 @@ class DedicatedTelegramPublisher:
                 "message_id": int(reply_to_message_id),
                 "allow_sending_without_reply": False,
             }
+        if isinstance(reply_markup, dict) and reply_markup:
+            payload["reply_markup"] = reply_markup
         result = self._call("sendMessage", payload)
         message_id = int(result.get("message_id") or 0)
         if message_id <= 0:
             raise TelegramDeliveryError("Telegram response omitted message_id")
         return message_id
+
+    def edit_reply_markup(self, message_id: int, reply_markup: dict) -> bool:
+        """Attach or replace an inline keyboard on a previously sent post."""
+        if int(message_id or 0) <= 0 or not isinstance(reply_markup, dict):
+            return False
+        payload = {
+            "chat_id": self.chat_id,
+            "message_id": int(message_id),
+            "reply_markup": reply_markup,
+        }
+        try:
+            self._call("editMessageReplyMarkup", payload)
+            return True
+        except TelegramDeliveryError as exc:
+            if "omitted result" in str(exc) or "message is not modified" in str(exc).lower():
+                return True
+            raise
 
 
 @dataclass
@@ -358,6 +402,7 @@ class DetailsChartPublisher:
         self.expected_title = str(expected_title).strip()
         self.timeout_seconds = float(timeout_seconds)
         self._opener = opener or urllib.request.urlopen
+        self.chat_username = ""
 
     def _post_multipart(self, method: str, fields: dict, *, photo: bytes = b"",
                         photo_name: str = "chart.png") -> dict:
@@ -397,7 +442,12 @@ class DetailsChartPublisher:
         if not result.get("ok"):
             raise TelegramDeliveryError(str(result.get("description") or "rejected"),
                                         retryable=int(result.get("error_code") or 0) >= 500)
-        return dict(result.get("result") or {})
+        payload = result.get("result")
+        return dict(payload) if isinstance(payload, dict) else {}
+
+    def message_link(self, message_id: int) -> str:
+        return telegram_message_link(
+            self.chat_id, message_id, username=getattr(self, "chat_username", ""))
 
     def verify_destination(self) -> dict:
         chat = self._post_multipart("getChat", {"chat_id": self.chat_id})
@@ -405,16 +455,41 @@ class DetailsChartPublisher:
         if title != self.expected_title:
             raise TelegramDeliveryError(
                 "details destination title is not exact VIVASMC-Chanel", retryable=False)
+        self.chat_username = str(chat.get("username") or "").strip().lstrip("@")
         return chat
 
     def send_text(self, text: str) -> int:
         result = self._post_multipart("sendMessage", {"chat_id": self.chat_id, "text": text})
         return int(result.get("message_id") or 0)
 
-    def send_chart(self, png: bytes, caption: str) -> int:
-        result = self._post_multipart(
-            "sendPhoto", {"chat_id": self.chat_id, "caption": caption}, photo=png)
+    def send_chart(self, png: bytes, caption: str, *,
+                   reply_to_message_id: int = 0,
+                   reply_markup: dict | None = None) -> int:
+        fields = {"chat_id": self.chat_id, "caption": caption}
+        if int(reply_to_message_id or 0) > 0:
+            fields["reply_parameters"] = json.dumps({
+                "message_id": int(reply_to_message_id),
+                "allow_sending_without_reply": True,
+            })
+        if isinstance(reply_markup, dict) and reply_markup:
+            fields["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        result = self._post_multipart("sendPhoto", fields, photo=png)
         message_id = int(result.get("message_id") or 0)
         if message_id <= 0:
             raise TelegramDeliveryError("Telegram sendPhoto omitted message_id")
         return message_id
+
+    def edit_reply_markup(self, message_id: int, reply_markup: dict) -> bool:
+        if int(message_id or 0) <= 0 or not isinstance(reply_markup, dict):
+            return False
+        try:
+            self._post_multipart("editMessageReplyMarkup", {
+                "chat_id": self.chat_id,
+                "message_id": str(int(message_id)),
+                "reply_markup": json.dumps(reply_markup, ensure_ascii=False),
+            })
+            return True
+        except TelegramDeliveryError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            raise

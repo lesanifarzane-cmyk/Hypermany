@@ -1295,6 +1295,20 @@ class SqlRadarStore:
                        WHERE trade_id=? AND root_text_message_id=0""",
                     (msg_id, str(info["trade_id"])))
 
+    def root_chart_message_id(self, trade_id: str) -> int:
+        """Return the initial entry chart message_id for an aggregate trade."""
+        tid = str(trade_id or "").strip()
+        if not tid:
+            return 0
+        self.init_schema()
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT chart_message_id FROM smart_money_aggregate_outbox
+                   WHERE trade_id=? AND kind='AGGREGATE' AND chart_message_id > 0
+                   ORDER BY created_at_ms ASC LIMIT 1""",
+                (tid,)).fetchone()
+            return int(_row_dict(row).get("chart_message_id") or 0) if row is not None else 0
+
     def mark_aggregate_chart_sent(self, outbox_id: str, message_id: int = 0) -> None:
         self.init_schema()
         with self._connection() as db:

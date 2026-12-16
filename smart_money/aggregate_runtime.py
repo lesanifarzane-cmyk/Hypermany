@@ -62,6 +62,14 @@ _REPLY_KINDS = frozenset({
     "AGGREGATE_TP2",
     "AGGREGATE_EXIT",
 })
+_CHART_REPLY_KINDS = frozenset({
+    "AGGREGATE_TP1",
+    "AGGREGATE_TP2",
+    "AGGREGATE_EXIT",
+})
+_GLOBAL_CHART_BUDGET_KEY = "__GLOBAL__"
+_LINK_TO_CHART_LABEL = "📊 مشاهده چارت در VIVASMC-Chanel"
+_LINK_TO_SIGNAL_LABEL = "🔗 مشاهده سیگنال در VIVA-MON-SIGNALS"
 
 
 def _with_fields(obj, **updates):
@@ -395,7 +403,8 @@ class AggregateCoordinator:
     candidate_builder: Callable = build_best_candidate
     chart_renderer: Callable = render_viva_chart
     minimum_wallets: int = MIN_COHORT_WALLETS
-    charts_per_symbol_window: int = 2
+    charts_per_symbol_window: int = 4
+    max_charts_per_window: int = 12
     poll_seconds: int = 60
     details_enabled: bool = False
     trailing_stop_enabled: bool = False
@@ -466,6 +475,7 @@ class AggregateCoordinator:
 
     def _ensure_chart(self, outbox_id: str, trade: Mapping[str, Any],
                       *, bundle=None, now_ms: int,
+                      tp_label: str = "", tp_price: float = 0.0,
                       exit_reason: str = "", exit_price: float = 0.0) -> None:
         if not self.details_enabled:
             return
@@ -478,6 +488,14 @@ class AggregateCoordinator:
                 asset, window, maximum=self.charts_per_symbol_window):
             self.store.disable_aggregate_chart(outbox_id, error="CHART_CAP_REACHED")
             return
+        if (self.max_charts_per_window is not None
+                and int(self.max_charts_per_window) >= 0
+                and not self.store.reserve_chart_slot(
+                    _GLOBAL_CHART_BUDGET_KEY, window,
+                    maximum=int(self.max_charts_per_window))):
+            self.store.disable_aggregate_chart(
+                outbox_id, error="CHART_GLOBAL_CAP_REACHED")
+            return
         if not self.store.prepare_aggregate_chart(outbox_id):
             return
         try:
@@ -485,20 +503,28 @@ class AggregateCoordinator:
             aggregate = self._candidates.get(trade_id)
             if aggregate is not None and bundle is not None:
                 aggregate = _with_fields(aggregate, bundle=bundle)
-            if aggregate is None:
+            if aggregate is None or aggregate.bundle is None:
                 aggregate = _reconstruct_aggregate_from_trade(trade, bundle)
             if aggregate is None:
                 self.store.disable_aggregate_chart(outbox_id, error="CHART_CANDIDATE_UNAVAILABLE")
                 return
-            if exit_reason:
+            trade_ladder = trade.get("ladder")
+            if tp_label or exit_reason or isinstance(trade_ladder, Mapping):
                 cand_copy = copy.deepcopy(aggregate.candidate)
                 meta = getattr(cand_copy, "metadata", None)
                 if not isinstance(meta, dict):
                     meta = {}
                     cand_copy.metadata = meta
-                meta["aggregate_exit_reason"] = str(exit_reason)
-                if exit_price > 0:
-                    meta["aggregate_exit_price"] = float(exit_price)
+                if isinstance(trade_ladder, Mapping) and trade_ladder:
+                    meta["target_ladder"] = copy.deepcopy(dict(trade_ladder))
+                if tp_label:
+                    meta["aggregate_tp_label"] = str(tp_label)
+                    if tp_price > 0:
+                        meta["aggregate_tp_price"] = float(tp_price)
+                if exit_reason:
+                    meta["aggregate_exit_reason"] = str(exit_reason)
+                    if exit_price > 0:
+                        meta["aggregate_exit_price"] = float(exit_price)
                 aggregate = _with_fields(aggregate, candidate=cand_copy)
             png = self.chart_renderer(aggregate)
             if png and self.store.save_aggregate_chart(outbox_id, png):
@@ -548,30 +574,39 @@ class AggregateCoordinator:
         )
 
     def _enqueue_tp_hit(self, trade: Mapping[str, Any], *, tp_index: int,
-                        price: float, hit_time_ms: int, now_ms: int) -> None:
+                        price: float, hit_time_ms: int, now_ms: int,
+                        bundle=None) -> None:
         if tp_index not in (1, 2):
             return
         if not self._has_entry_outbox(trade):
             return
         label = f"TP{tp_index}"
+        trade_id = str(trade.get("trade_id") or "")
         text = format_tp_hit_fa(
             trade, tp_label=label, price=price,
             trailing_stop_enabled=self.trailing_stop_enabled)
-        self.store.create_aggregate_outbox(
+        created, outbox_id = self.store.create_aggregate_outbox(
             kind=f"AGGREGATE_{label}",
-            trade_id=str(trade.get("trade_id") or ""),
+            trade_id=trade_id,
             asset=str(trade.get("asset") or ""),
             market=str(trade.get("market") or "PERP"),
             direction=str(trade.get("direction") or ""),
             window_start_ms=int(trade.get("created_at_ms") or hit_time_ms or now_ms),
             reply_to_message_id=int(trade.get("root_text_message_id") or 0),
             payload_text=text,
-            payload={"trade_id": str(trade.get("trade_id") or ""),
-                     "tp": label, "price": price},
+            payload={"trade_id": trade_id, "tp": label, "price": price},
             destination="PRIMARY",
-            initial_status="PENDING",
+            initial_status="PREPARING" if self.details_enabled else "PENDING",
             now_ms=now_ms,
         )
+        if not created:
+            return
+        try:
+            self._ensure_chart(
+                outbox_id, trade, bundle=bundle, now_ms=now_ms,
+                tp_label=label, tp_price=price)
+        finally:
+            self.store.release_aggregate_outbox(outbox_id)
 
     def _enqueue_exit(self, trade: Mapping[str, Any], *, reason: str,
                       price: float, exit_time_ms: int, hit_tps: int,
@@ -766,15 +801,16 @@ class AggregateCoordinator:
             updates["last_candle_ms"] = new_last_candle_ms
         if ladder_changed:
             updates["ladder"] = ladder
+            trade["ladder"] = ladder
 
-        # Emit TP1/TP2 text-only replies for hits strictly before any exit.
+        # Emit TP1/TP2 replies (paired with charts) for hits strictly before any exit.
         exit_cutoff = chosen_exit["time_ms"] if chosen_exit else None
         if publication_ready:
             for tp_idx, tp_px, tp_ms in new_tp_hits:
                 if exit_cutoff is None or tp_ms < exit_cutoff:
                     self._enqueue_tp_hit(
                         trade, tp_index=tp_idx, price=tp_px,
-                        hit_time_ms=tp_ms, now_ms=now_ms)
+                        hit_time_ms=tp_ms, now_ms=now_ms, bundle=bundle)
 
         if chosen_exit is not None:
             still_open, fresh_open = _cohort_still_open_counts(
@@ -1019,6 +1055,16 @@ class AggregateCoordinator:
         )
         created_count = 0
         for cohort in cohorts:
+            # Skip candle loading/copying when an active same-direction trade
+            # already blocks this cohort (reduces Railway CPU/RAM on every tick).
+            if any(
+                str(t.get("asset") or "") == cohort.asset
+                and str(t.get("market") or "PERP").upper() == cohort.market
+                and str(t.get("direction") or "").upper() == cohort.direction
+                and str(t.get("status") or "").upper() in {"OPEN", "EXITED_WAITING_COHORT_FLAT"}
+                for t in active_trades
+            ):
+                continue
             bundle = self._load_bundle(cohort.asset, bundle_cache)
             current_price = _bundle_price(bundle) or float(cohort.planned_entry)
             if self._blocked_by_existing(
@@ -1063,7 +1109,9 @@ class AggregateCoordinator:
                 "updated_at_ms": now,
             }
             if self.store.create_aggregate_trade(record):
-                self._candidates[trade_id] = aggregate
+                # Do not pin full OHLCV DataFrames in RAM across hours; fresh
+                # bundles are injected on entry/TP/exit chart rendering.
+                self._candidates[trade_id] = _with_fields(aggregate, bundle=None)
                 active_trades.append(record)
                 created_count += 1
                 if publication_ready:
@@ -1112,18 +1160,106 @@ class AggregateOutboxWorker:
                 return int(trade.get("root_text_message_id") or 0)
         return 0
 
-    def _send_primary_text(self, text: str, *, reply_to: int) -> int:
+    def _root_chart_message_id(self, row: Mapping[str, Any]) -> int:
+        trade_id = str(row.get("trade_id") or "")
+        if not trade_id:
+            return 0
+        lookup = getattr(self.store, "root_chart_message_id", None)
+        if callable(lookup):
+            return int(lookup(trade_id) or 0)
+        return 0
+
+    def _resolve_chart_reply_to(self, row: Mapping[str, Any]) -> int:
+        kind = str(row.get("kind") or "").upper()
+        if kind not in _CHART_REPLY_KINDS:
+            return 0
+        return self._root_chart_message_id(row)
+
+    @staticmethod
+    def _message_link(sender: Any, message_id: int) -> str:
+        if sender is None or int(message_id or 0) <= 0:
+            return ""
+        fn = getattr(sender, "message_link", None)
+        if callable(fn):
+            try:
+                return str(fn(int(message_id)) or "")
+            except Exception:
+                return ""
+        return ""
+
+    @staticmethod
+    def _link_keyboard(label: str, url: str) -> dict[str, Any] | None:
+        if not url:
+            return None
+        return {"inline_keyboard": [[{"text": label, "url": url}]]}
+
+    def _call_primary_send(self, text: str, *, reply_to: int,
+                           reply_markup: dict[str, Any] | None) -> int:
+        kwargs: dict[str, Any] = {}
+        if reply_to > 0:
+            kwargs["reply_to_message_id"] = int(reply_to)
+        if reply_markup:
+            kwargs["reply_markup"] = reply_markup
+        if not kwargs:
+            return int(self.publisher.send(text) or 0)
+        try:
+            return int(self.publisher.send(text, **kwargs) or 0)
+        except TypeError:
+            if "reply_markup" in kwargs:
+                kwargs.pop("reply_markup", None)
+                if kwargs:
+                    try:
+                        return int(self.publisher.send(text, **kwargs) or 0)
+                    except TypeError:
+                        return int(self.publisher.send(text) or 0)
+            return int(self.publisher.send(text) or 0)
+
+    def _send_primary_text(self, text: str, *, reply_to: int,
+                           reply_markup: dict[str, Any] | None = None) -> int:
         if reply_to > 0:
             try:
-                return int(self.publisher.send(text, reply_to_message_id=reply_to) or 0)
-            except TypeError:
-                return int(self.publisher.send(text) or 0)
+                return self._call_primary_send(
+                    text, reply_to=reply_to, reply_markup=reply_markup)
             except Exception as exc:
                 msg = str(exc).lower()
                 if "repl" in msg and ("not found" in msg or "deleted" in msg or "message" in msg):
-                    return int(self.publisher.send(text) or 0)
+                    return self._call_primary_send(
+                        text, reply_to=0, reply_markup=reply_markup)
                 raise
-        return int(self.publisher.send(text) or 0)
+        return self._call_primary_send(text, reply_to=0, reply_markup=reply_markup)
+
+    def _send_details_chart(self, chart: bytes, caption: str, *,
+                            reply_to: int = 0,
+                            reply_markup: dict[str, Any] | None = None) -> int:
+        kwargs: dict[str, Any] = {}
+        if reply_to > 0:
+            kwargs["reply_to_message_id"] = int(reply_to)
+        if reply_markup:
+            kwargs["reply_markup"] = reply_markup
+        if not kwargs:
+            return int(self.details.send_chart(chart, caption) or 0)
+        try:
+            return int(self.details.send_chart(chart, caption, **kwargs) or 0)
+        except TypeError:
+            return int(self.details.send_chart(chart, caption) or 0)
+
+    def _attach_primary_chart_link(self, text_message_id: int,
+                                   chart_message_id: int) -> None:
+        if int(text_message_id or 0) <= 0 or int(chart_message_id or 0) <= 0:
+            return
+        editor = getattr(self.publisher, "edit_reply_markup", None)
+        if not callable(editor):
+            return
+        url = self._message_link(self.details, int(chart_message_id))
+        markup = self._link_keyboard(_LINK_TO_CHART_LABEL, url)
+        if not markup:
+            return
+        try:
+            editor(int(text_message_id), markup)
+        except Exception as exc:
+            logger.warning(
+                "smart_money_cross_link_edit_failed message_id=%s error=%s",
+                int(text_message_id), str(exc)[:200])
 
     def deliver_once(self, *, now_ms: int | None = None) -> bool:
         now = int(now_ms or _now_ms())
@@ -1132,7 +1268,9 @@ class AggregateOutboxWorker:
             return False
         outbox_id = str(row["outbox_id"])
         destination = str(row.get("destination") or "PRIMARY").upper()
+        kind = str(row.get("kind") or "").upper()
         text = str(row.get("payload_text") or "")
+        text_message_id = int(row.get("text_message_id") or 0)
         try:
             if not row.get("text_sent"):
                 if destination == "DETAILS":
@@ -1142,21 +1280,36 @@ class AggregateOutboxWorker:
                             next_attempt_ms=now, terminal=True)
                         return True
                     sent_id = self.details.send_text(text)
-                    self.store.mark_aggregate_text_sent(
-                        outbox_id, int(sent_id or 0))
+                    text_message_id = int(sent_id or 0)
+                    self.store.mark_aggregate_text_sent(outbox_id, text_message_id)
                 else:
                     reply_to = self._resolve_reply_to(row)
-                    message_id = self._send_primary_text(text, reply_to=reply_to)
-                    self.store.mark_aggregate_text_sent(outbox_id, message_id)
+                    initial_markup = None
+                    if not row.get("chart_required") and kind in _REPLY_KINDS:
+                        root_chart = self._root_chart_message_id(row)
+                        initial_markup = self._link_keyboard(
+                            _LINK_TO_CHART_LABEL,
+                            self._message_link(self.details, root_chart))
+                    text_message_id = self._send_primary_text(
+                        text, reply_to=reply_to, reply_markup=initial_markup)
+                    self.store.mark_aggregate_text_sent(outbox_id, text_message_id)
             if row.get("chart_required") and not row.get("chart_sent"):
                 chart = bytes(row.get("chart_bytes") or b"")
                 if not chart or self.details is None:
                     self.store.mark_aggregate_chart_sent(outbox_id, 0)
                 else:
                     caption = format_chart_caption(text, limit=1024)
-                    chart_id = self.details.send_chart(chart, caption)
+                    chart_reply_to = self._resolve_chart_reply_to(row)
+                    signal_url = self._message_link(self.publisher, text_message_id)
+                    chart_markup = self._link_keyboard(
+                        _LINK_TO_SIGNAL_LABEL, signal_url)
+                    chart_id = self._send_details_chart(
+                        chart, caption, reply_to=chart_reply_to,
+                        reply_markup=chart_markup)
                     self.store.mark_aggregate_chart_sent(
                         outbox_id, int(chart_id or 0))
+                    if destination == "PRIMARY":
+                        self._attach_primary_chart_link(text_message_id, chart_id)
             self.store.finish_aggregate_outbox(outbox_id, delivered_at_ms=now)
             return True
         except Exception as exc:
