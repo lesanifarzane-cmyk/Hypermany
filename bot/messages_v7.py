@@ -2161,8 +2161,11 @@ def _viva_points_xs(points: list, frame) -> list:
     idx = pd.DatetimeIndex(frame.index)
     if len(idx) < 2:
         return [float(i) for i in range(len(points))]
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
     dt = (idx[-1] - idx[0]).total_seconds() / max(len(idx) - 1, 1)
     t0 = idx[0]
+    t1 = idx[-1]
     xs = []
     for p in points:
         try:
@@ -2176,10 +2179,8 @@ def _viva_points_xs(points: list, frame) -> list:
             xs.append(float("nan"))
             continue
         if ts.tzinfo is not None:
-            ts = ts.tz_localize(None)
-        if t0.tzinfo is not None:
-            t0 = t0.tz_localize(None)
-        if ts < t0 or ts > idx[-1]:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        if ts < t0 or ts > t1:
             # outside the window → time-extrapolate (never clamp: a clamped
             # pre-window pivot is what bent the line into a fan)
             xs.append((ts - t0).total_seconds() / dt)
@@ -3534,6 +3535,15 @@ def pattern_frame_anchors(metadata, stamps) -> list:
                 _tss.append(str(_p["ts0"]))
         except Exception:
             pass
+        for _q in (_p.get("pivots_ts") or []):
+            if not isinstance(_q, dict):
+                continue
+            try:
+                _ts = _q.get("ts") or _q.get("timestamp")
+                if _ts:
+                    _tss.append(str(_ts))
+            except Exception:
+                pass
         for _L in (_p.get("lines") or []):
             if not isinstance(_L, dict):
                 continue
@@ -4680,16 +4690,24 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             except Exception:
                 _lookback = min(len(df), 320)
         else:
-            # Viva TradingView Focus Law: Frame non-spot charts strictly to the active structure (95-145 bars)
-            try:
-                from analysis.candle_counts import render_count as _rc65
-                _rc_target = int(_rc65(str(_chart_tf), 110))
-                _lookback = _r65_focus_window(
-                    df, candidate, _rc_target, bool(confirmed),
-                    max_n=_rc_target)
-                _lookback = min(int(_lookback), _rc_target)
-            except Exception:
-                _lookback = 110
+            _sm_agg_lb = bool((candidate.metadata or {}).get("smart_money_aggregate"))
+            if _sm_agg_lb:
+                try:
+                    from smart_money.patterns import compute_smart_zoom_x_bars as _sm_x_bars
+                    _lookback = int(_sm_x_bars(df, candidate.metadata, str(_chart_tf)))
+                except Exception:
+                    _lookback = min(len(df), 160)
+            else:
+                # Viva TradingView Focus Law: Frame non-spot charts strictly to the active structure (95-145 bars)
+                try:
+                    from analysis.candle_counts import render_count as _rc65
+                    _rc_target = int(_rc65(str(_chart_tf), 110))
+                    _lookback = _r65_focus_window(
+                        df, candidate, _rc_target, bool(confirmed),
+                        max_n=_rc_target)
+                    _lookback = min(int(_lookback), _rc_target)
+                except Exception:
+                    _lookback = 110
         frame = _clean_render_frame(df, window=_lookback)
         if getattr(_clean_render_frame, "dropped_dead_rows", False):
             # r58: the frozen zoom was computed over dead data — discard it so
@@ -5026,12 +5044,17 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         # shared count ignored tc_candles_for/tc_zoom_window (ZERO callers).
         # xlim only (coords intact, no remap); fail-open to shared behavior.
         _xlim99o = None
+        if bool((candidate.metadata or {}).get("smart_money_aggregate")) and not _is_spot:
+            # Smart Money already sliced ``frame`` to the exact calibrated
+            # pattern span + left lead-in (so candle width, date ticks, and
+            # future right strip stay balanced); keep the full slice visible.
+            _xlim99o = (-1.0, float(count + future))
         try:
             _setup99o = str(getattr(candidate, "setup_code", "") or "").upper()
             # R99q v2 (his 10-15 «هر ستاپ در انجین خودش»): all FOUR setups own
             # their frame numbers — the other two are consulted here, never
             # copied from a sibling engine.
-            if _setup99o in ("TECHCLASSIC", "ALBROX", "TLBREAK", "PINVAL") \
+            if _xlim99o is None and _setup99o in ("TECHCLASSIC", "ALBROX", "TLBREAK", "PINVAL") \
                     and not _is_spot:
                 if _setup99o == "TECHCLASSIC":
                     from analysis.techclassic import tc_candles_for as _tcc99o
@@ -5851,7 +5874,9 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     _pv63 = [p for p in (_pat.get("pivots_ts") or []) if p.get("timestamp")]
                     _xs63 = _viva_points_xs(_pv63, frame)
                     _ys63 = [float(p["price"]) for p in _pv63]
-                    _bear63 = str(_pat.get("type") or "").upper() in ("DOUBLE_TOP", "HEAD_SHOULDERS")
+                    _bear63 = str(_pat.get("type") or "").upper() in (
+                        "DOUBLE_TOP", "TRIPLE_TOP", "HEAD_SHOULDERS", "HEAD_AND_SHOULDERS",
+                    )
                     _c63 = CHART_THEME["supply"] if _bear63 else CHART_THEME["demand"]
                     if len(_xs63) >= 3 and all(math.isfinite(v) for v in _xs63 + _ys63):
                         ax.plot(_xs63, _ys63, color=_c63,
@@ -5859,14 +5884,40 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                         _draw_techclassic_pivot_circles(
                             ax, candidate, _xs63, _ys63, s=22, facecolors="none",
                             edgecolors=_c63, linewidths=1.0, zorder=7)
+                        _nk_pts63 = [p for p in (_pat.get("neckline_points") or [])
+                                     if isinstance(p, dict) and (p.get("timestamp") or p.get("ts"))]
+                        _xterm63 = float(zone_end)
+                        _xsolid63 = (float(count - 0.5)
+                                     if str(candidate.setup_code or "").upper() == "TECHCLASSIC"
+                                     else projection_solid_end(float(count) - 1.0,
+                                                               _xterm63))
+                        _nk_drawn63 = False
+                        if len(_nk_pts63) >= 2:
+                            try:
+                                _nkp_norm = [{"timestamp": (p.get("timestamp") or p.get("ts")),
+                                              "price": p.get("price")} for p in _nk_pts63[:2]]
+                                _nkx = _viva_points_xs(_nkp_norm, frame)
+                                _nky = [float(p["price"]) for p in _nk_pts63[:2]]
+                                if (all(math.isfinite(v) for v in _nkx + _nky)
+                                        and _nky[0] > 0 and _nky[1] > 0
+                                        and abs(float(_nkx[1]) - float(_nkx[0])) > 1e-6):
+                                    _nk_ls = (math.log10(_nky[1]) - math.log10(_nky[0])) / (float(_nkx[1]) - float(_nkx[0]))
+                                    _nk_li = math.log10(_nky[0]) - _nk_ls * float(_nkx[0])
+                                    _nk_ln = {"log_fit": True, "log_slope": _nk_ls, "log_intercept": _nk_li}
+                                    _xn0s = max(0.0, float(min(_nkx[0], _nkx[1])))
+                                    _nxsA, _nysA = _line_xy(_nk_ln, _xn0s, _xsolid63)
+                                    ax.plot(_nxsA, _nysA, color=_c63, linestyle="-",
+                                            linewidth=STRUCTURE_LINE_WIDTH, alpha=0.9, zorder=6)
+                                    if _xterm63 > _xsolid63:
+                                        _nxsB, _nysB = _line_xy(_nk_ln, _xsolid63, _xterm63)
+                                        ax.plot(_nxsB, _nysB, color=_c63, linestyle="--",
+                                                linewidth=STRUCTURE_LINE_WIDTH, alpha=0.7, zorder=6)
+                                    _nk_drawn63 = True
+                            except Exception:
+                                _nk_drawn63 = False
                         _nk63 = float(_pat.get("neckline") or 0.0)
-                        if _nk63 > 0:
+                        if not _nk_drawn63 and _nk63 > 0:
                             _xn0 = max(0.0, float(min(_xs63[1:-1] or _xs63)))
-                            _xterm63 = float(zone_end)
-                            _xsolid63 = (float(count - 0.5)
-                                         if str(candidate.setup_code or "").upper() == "TECHCLASSIC"
-                                         else projection_solid_end(float(count) - 1.0,
-                                                                   _xterm63))
                             ax.hlines(_nk63, _xn0, _xsolid63, colors=_c63,
                                       linestyles="-", linewidth=STRUCTURE_LINE_WIDTH,
                                       alpha=0.9, zorder=6)
@@ -5875,6 +5926,10 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                                           linestyles="--",
                                           linewidth=STRUCTURE_LINE_WIDTH,
                                           alpha=0.7, zorder=6)
+                        try:
+                            fig._viva_pattern_geometry = True
+                        except Exception:
+                            pass
                         _lab63 = str(_pat.get("type") or "").replace("_", " ")
                         _hi63 = max(range(len(_ys63)), key=lambda k: _ys63[k]) if _bear63 \
                             else min(range(len(_ys63)), key=lambda k: _ys63[k])
@@ -7735,6 +7790,60 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             except Exception as _tool_y_exc:
                 print(f"position-tool vertical framing skipped: {_tool_y_exc}")
 
+        if bool((candidate.metadata or {}).get("smart_money_aggregate")) and not _is_spot:
+            try:
+                from smart_money.patterns import compute_smart_zoom_y_limits as _sm_ylim
+                _xl_sm = ax.get_xlim()
+                _vis_sm = frame.iloc[
+                    max(0, int(math.floor(float(_xl_sm[0])))):
+                    min(len(frame), int(math.ceil(float(_xl_sm[1]))) + 1)
+                ]
+                if _vis_sm.empty:
+                    _vis_sm = frame.tail(80)
+                _md_sm = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+                _sm_tools = [
+                    float(_initial_tool_stop(candidate) or candidate.sl or 0),
+                    float(candidate.planned_entry or 0),
+                    float(candidate.entry_zone_bottom or 0),
+                    float(candidate.entry_zone_top or 0),
+                ]
+                if _md_sm.get("aggregate_entry_2"):
+                    _sm_tools.append(float(_md_sm["aggregate_entry_2"]))
+                _sm_tgs = (((_md_sm.get("target_ladder") or {}).get("targets"))
+                           or [candidate.tp1, candidate.tp2])
+                _sm_tools.extend(float(v) for v in (_sm_tgs or ()) if v)
+                _sm_pats_y = []
+                for _sp in (_draw_pats or ()):
+                    if not isinstance(_sp, dict):
+                        continue
+                    for _pq in (_sp.get("pivots_ts") or ()):
+                        if isinstance(_pq, dict) and _pq.get("price"):
+                            _sm_pats_y.append(float(_pq["price"]))
+                    for _sl_ln in (_sp.get("lines") or ()):
+                        if not isinstance(_sl_ln, dict):
+                            continue
+                        for _pq in (_sl_ln.get("points") or ()):
+                            if isinstance(_pq, dict) and _pq.get("price"):
+                                _sm_pats_y.append(float(_pq["price"]))
+                _sm_win = _sm_ylim(
+                    _vis_sm, _sm_tools, _sm_pats_y,
+                    direction=str(candidate.direction),
+                )
+                if _sm_win is not None:
+                    ax.set_ylim(_sm_win[0], _sm_win[1])
+                    _md_sm["chart_zoom_frozen"] = [float(_sm_win[0]), float(_sm_win[1])]
+                    _md_sm["tool_vertical_frame"] = "SM_SMART_ZOOM_V2"
+                    candidate.metadata = _md_sm
+                    if not os.getenv("VIVA_NO_FREEZE_WRITE"):
+                        try:
+                            from database.bot_kv import set_json as _sj_sm_y
+                            _sj_sm_y(f"zoom_freeze:{candidate.signal_id}",
+                                     [float(_sm_win[0]), float(_sm_win[1])])
+                        except Exception:
+                            pass
+            except Exception as _sm_y_exc:
+                print(f"smart-money vertical zoom skipped: {_sm_y_exc}")
+
         # ── FINAL pill materialization (Viva 09-23/24): with the y-limits now
         # FINAL, allocate the label column and draw every pill — then widen
         # the panel (bounded) until the whole column sits INSIDE the axes.
@@ -8177,7 +8286,11 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             print(f"honesty-veto check skipped: {_exc74}")
 
         # ── R99q36d: the 70–75 % height law, on the axis that is actually saved.
-        if not _is_spot:
+        _sm_y_v2 = bool(
+            (candidate.metadata or {}).get("smart_money_aggregate")
+            and (candidate.metadata or {}).get("tool_vertical_frame") == "SM_SMART_ZOOM_V2"
+        )
+        if not _is_spot and not _sm_y_v2:
             try:
                 # ONLY the bars the picture actually shows: a 250-bar min/max on
                 # a zoomed frame would open the axis around candles that are not

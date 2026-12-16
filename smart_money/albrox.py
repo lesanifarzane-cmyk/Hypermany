@@ -276,11 +276,11 @@ _HTF_MAP = {"1h": "4h", "4h": "1d", "1d": None}
 _INVALID_PATTERN_SLUGS = frozenset({"", "NONE", "NULL", "UNKNOWN", "N/A"})
 _BULLISH_PATTERN_TOKENS = (
     "FLAG_BULL", "PENNANT_BULL", "TRIANGLE_ASCENDING", "WEDGE_FALLING",
-    "DOUBLE_BOTTOM", "INVERSE_HEAD", "CUP_AND_HANDLE", "BULL",
+    "DOUBLE_BOTTOM", "TRIPLE_BOTTOM", "INVERSE_HEAD", "CUP_AND_HANDLE", "BULL",
 )
 _BEARISH_PATTERN_TOKENS = (
     "FLAG_BEAR", "PENNANT_BEAR", "TRIANGLE_DESCENDING", "WEDGE_RISING",
-    "DOUBLE_TOP", "HEAD_AND_SHOULDERS", "BEAR",
+    "DOUBLE_TOP", "TRIPLE_TOP", "HEAD_AND_SHOULDERS", "HEAD_SHOULDERS", "BEAR",
 )
 
 # Smart Money isolated risk & reward calibration (never mutates legacy scanner
@@ -351,6 +351,9 @@ _PATTERN_META_KEYS = (
     "pattern_name", "albrox_pattern", "pattern",
     "principal_geometry_locked", "selected_pattern_pid", "pattern_pid",
     "chart_pattern_source", "render_geometry_source",
+    "smart_money_pattern_span", "smart_money_pattern_first_ts",
+    "smart_money_pattern_engine", "smart_money_pattern_meta",
+    "albrox_pattern_span",
 )
 
 
@@ -378,7 +381,9 @@ def _has_paintable_pattern(metadata: Mapping[str, Any] | None) -> bool:
     if not isinstance(metadata, Mapping):
         return False
     owned = metadata.get("owned_pattern")
-    if isinstance(owned, Mapping) and (owned.get("lines") or owned.get("hi") is not None):
+    if isinstance(owned, Mapping) and (
+        owned.get("lines") or owned.get("pivots_ts") or owned.get("hi") is not None
+    ):
         return True
     for key in ("render_patterns", "render_patterns_trade"):
         items = metadata.get(key)
@@ -410,6 +415,7 @@ def _pattern_bias_alignment(pattern: Mapping[str, Any], direction: str) -> int:
     slug = _clean_pattern_slug(
         pattern.get("type"), pattern.get("law_slug"), pattern.get("name"))
     break_dir = str(pattern.get("break_direction") or "").upper()
+    break_dir = {"UP": "LONG", "DOWN": "SHORT"}.get(break_dir, break_dir)
     if break_dir in {"LONG", "SHORT"}:
         return 1 if break_dir == d else -1
     if any(tok in slug for tok in _BULLISH_PATTERN_TOKENS):
@@ -569,21 +575,51 @@ def attach_chart_geometry(candidate, frame, *, timeframe: str = "",
     if not isinstance(metadata, dict):
         metadata = {}
         candidate.metadata = metadata
-    if _has_paintable_pattern(metadata):
-        return str(metadata.get("selected_pattern_slug")
-                   or metadata.get("pattern_type") or "").upper()
+    if _has_paintable_pattern(metadata) and metadata.get("principal_geometry_locked"):
+        return _clean_pattern_slug(
+            metadata.get("selected_pattern_slug"),
+            metadata.get("pattern_type"),
+            (metadata.get("owned_pattern") or {}).get("law_slug")
+            if isinstance(metadata.get("owned_pattern"), Mapping) else "",
+        )
     tf = str(timeframe or getattr(candidate, "trigger_timeframe", "") or "").lower()
     direction = str(getattr(candidate, "direction", "") or "").upper()
     try:
-        chosen = _detect_frame_pattern(frame, direction, timeframe=tf, candidate=candidate)
+        from smart_money.patterns import detect_best_smart_money_pattern
+        chosen = detect_best_smart_money_pattern(
+            frame, direction=direction, timeframe=tf)
         if chosen is None:
-            return ""
+            if _has_paintable_pattern(metadata):
+                # Preserve pre-existing legacy detector geometry only when it is
+                # a substantial structure (>= 20 bars), never a tiny micro-line.
+                existing = _pick_pattern_from_list(
+                    [metadata["owned_pattern"]]
+                    if isinstance(metadata.get("owned_pattern"), Mapping)
+                    else list(metadata.get("render_patterns") or ()),
+                    direction=direction,
+                    min_span=20.0,
+                )
+                if existing is not None:
+                    chosen = existing
+            if chosen is None:
+                metadata.setdefault("smart_money_pattern_span", 0)
+                return ""
         from analysis.principal_geometry import lock_principal_geometry
         if not metadata.get("tool_anchor_ts"):
             metadata["tool_anchor_ts"] = str(
                 frame["timestamp"].iloc[max(0, len(frame) - 55)])
+        source_tag = (
+            "SM_PATTERNS_V2"
+            if str(chosen.get("engine") or "").upper() == "SM_PATTERNS_V2"
+            else "RENDER_KIT"
+        )
+        owner_tag = (
+            "SMART_MONEY_PATTERNS_V2"
+            if source_tag == "SM_PATTERNS_V2"
+            else "SMART_MONEY_RENDER_KIT"
+        )
         locked = lock_principal_geometry(
-            metadata, preferred=chosen, owner="SMART_MONEY_RENDER_KIT")
+            metadata, preferred=chosen, owner=owner_tag)
         if not isinstance(locked, dict):
             return ""
         for key in ("owned_pattern", "render_patterns", "pattern_law_all",
@@ -596,7 +632,28 @@ def attach_chart_geometry(candidate, frame, *, timeframe: str = "",
             if isinstance(metadata.get("owned_pattern"), dict):
                 if _clean_pattern_slug(metadata["owned_pattern"].get("law_slug")) == "":
                     metadata["owned_pattern"]["law_slug"] = slug
-            metadata["chart_pattern_source"] = "RENDER_KIT"
+            pat_span = int(chosen.get("pattern_span") or 0)
+            if pat_span <= 0:
+                try:
+                    pat_span = int(round(_pattern_bar_span(chosen)))
+                except Exception:
+                    pat_span = 0
+            metadata["chart_pattern_source"] = source_tag
+            metadata["smart_money_pattern_engine"] = source_tag
+            metadata["smart_money_pattern_span"] = pat_span
+            metadata["albrox_pattern_span"] = pat_span
+            if chosen.get("ts0"):
+                metadata["smart_money_pattern_first_ts"] = str(chosen["ts0"])
+            metadata["smart_money_pattern_meta"] = _json_safe({
+                "slug": slug,
+                "subtype": str(chosen.get("subtype") or ""),
+                "status": str(chosen.get("status") or "ACTIVE"),
+                "touches": int(chosen.get("touch_count") or 0),
+                "alternations": int(chosen.get("alternations") or 0),
+                "height_u": float(chosen.get("height_u") or 0.0),
+                "span": pat_span,
+                "score": float(chosen.get("quality_score") or 0.0),
+            })
             metadata["chart_pattern_alignment"] = _pattern_bias_alignment(chosen, direction)
             metadata["chart_pattern_near_break"] = chosen.get("near_break") is not False
             if replace_structural_label:
