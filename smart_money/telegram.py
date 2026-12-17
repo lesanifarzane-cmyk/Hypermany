@@ -148,8 +148,15 @@ class DedicatedTelegramPublisher:
             raise TelegramDeliveryError("Telegram response omitted result")
         return dict(result)
 
-    def verify_destination(self) -> dict:
-        """Read-only proof for the exact repurposed VIVA-MON-SIGNALS channel."""
+    def verify_destination(self, *, enforce_title: bool = True) -> dict:
+        """Read-only proof for the primary Smart Money channel.
+
+        Always verifies bot identity (``getMe``), exact numeric ``chat_id``,
+        ``type == 'channel'``, and posting permission (``getChatMember``).
+        When ``enforce_title`` is ``False`` (used at runtime after the owner
+        renames a channel in Telegram), a title change is logged instead of
+        aborting startup with ``FAILED_ISOLATED``.
+        """
         identity = self._call("getMe", {})
         bot_id = int(identity.get("id") or 0)
         if bot_id <= 0 or not bool(identity.get("is_bot")):
@@ -163,10 +170,16 @@ class DedicatedTelegramPublisher:
             raise TelegramDeliveryError(
                 "Smart Money destination is not a Telegram channel",
                 retryable=False)
-        if str(chat.get("title") or "").strip() != self.expected_title:
-            raise TelegramDeliveryError(
-                "Telegram destination title is not exact VIVA-MON-SIGNALS",
-                retryable=False)
+        actual_title = str(chat.get("title") or "").strip()
+        if actual_title != self.expected_title:
+            if enforce_title:
+                raise TelegramDeliveryError(
+                    "Telegram destination title is not exact VIVA-MON-SIGNALS",
+                    retryable=False)
+            logger.warning(
+                "smart_money_primary_title_changed chat_id=%s actual=%r expected=%r",
+                self.chat_id, actual_title, self.expected_title,
+            )
         membership = self._call("getChatMember", {
             "chat_id": self.chat_id, "user_id": bot_id})
         status = str(membership.get("status") or "")
@@ -183,7 +196,7 @@ class DedicatedTelegramPublisher:
             "bot_id": bot_id,
             "chat_id": self.chat_id,
             "chat_type": "channel",
-            "chat_title": self.expected_title,
+            "chat_title": actual_title or self.expected_title,
             "membership_status": status,
             "can_post_messages": True,
         }
@@ -522,12 +535,21 @@ class DetailsChartPublisher:
         return telegram_message_link(
             self.chat_id, message_id, username=getattr(self, "chat_username", ""))
 
-    def verify_destination(self) -> dict:
+    def verify_destination(self, *, enforce_title: bool = True) -> dict:
         chat = self._post_multipart("getChat", {"chat_id": self.chat_id})
-        title = re.sub(r"^[^0-9A-Za-z]+", "", str(chat.get("title") or "")).strip()
-        if title != self.expected_title:
+        if chat.get("id") is not None and str(chat.get("id") or "") != self.chat_id:
             raise TelegramDeliveryError(
-                "details destination title is not exact VIVASMC-Chanel", retryable=False)
+                "details destination identity mismatch", retryable=False)
+        raw_title = str(chat.get("title") or "").strip()
+        title = re.sub(r"^[^0-9A-Za-z]+", "", raw_title).strip()
+        if title != self.expected_title:
+            if enforce_title:
+                raise TelegramDeliveryError(
+                    "details destination title is not exact VIVASMC-Chanel", retryable=False)
+            logger.warning(
+                "smart_money_details_title_changed chat_id=%s actual=%r expected=%r",
+                self.chat_id, raw_title, self.expected_title,
+            )
         self.chat_username = str(chat.get("username") or "").strip().lstrip("@")
         return chat
 

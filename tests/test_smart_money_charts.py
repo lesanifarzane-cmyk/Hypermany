@@ -128,6 +128,24 @@ def test_verify_destination_accepts_emoji_prefixed_title():
     assert chat["title"] == "📢 VIVASMC-Chanel"
 
 
+def test_verify_destination_allows_renamed_channel_when_not_enforcing_title():
+    opener, _ = _opener_factory([
+        {"ok": True, "result": {"id": -1001, "title": "📈 VIVA-HYPE-PERP", "username": "vivahype"}},
+    ])
+    pub = DetailsChartPublisher("tok", "-1001", opener=opener)
+    chat = pub.verify_destination(enforce_title=False)
+    assert chat["title"] == "📈 VIVA-HYPE-PERP"
+    assert pub.chat_username == "vivahype"
+
+    bad_opener, _ = _opener_factory([{"ok": True, "result": {"id": -100999, "title": "VIVASMC-Chanel"}}])
+    try:
+        DetailsChartPublisher("tok", "-1001", opener=bad_opener).verify_destination(enforce_title=False)
+    except TelegramDeliveryError as exc:
+        assert "identity mismatch" in str(exc)
+    else:
+        raise AssertionError("chat_id mismatch must still fail")
+
+
 def test_telegram_message_link_and_reply_markup_support():
     import json
     from smart_money.telegram import DedicatedTelegramPublisher, telegram_message_link
