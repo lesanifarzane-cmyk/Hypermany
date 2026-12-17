@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -41,7 +42,8 @@ from smart_money.selection import (
 )
 from smart_money.store import SqlRadarStore
 from smart_money.telegram import (ChannelSeparatorHelper, DedicatedTelegramPublisher,
-                                  DetailsChartPublisher, OutboxWorker)
+                                  DetailsChartPublisher, OutboxWorker,
+                                  SimpleChannelPublisher)
 from smart_money.charts import make_symbol_resolver
 from smart_money.tiers import make_signal_gate
 from smart_money.aggregate_runtime import AggregateCoordinator, AggregateOutboxWorker
@@ -377,16 +379,16 @@ class SmartMoneyRuntime:
                 self._start_worker(
                     "smart-money-outbox",
                     lambda: self._outbox_worker(outbox))
+                shared_separator = (
+                    ChannelSeparatorHelper()
+                    if self.config.channel_separators_enabled else None
+                )
                 if self.config.aggregate_enabled:
-                    separator = (
-                        ChannelSeparatorHelper()
-                        if self.config.channel_separators_enabled else None
-                    )
                     aggregate_outbox = AggregateOutboxWorker(
                         self.store, telegram_publisher,
                         details=details_publisher,
                         max_attempts=self.config.delivery_max_attempts,
-                        separator=separator)
+                        separator=shared_separator)
                     self._start_worker(
                         "smart-money-aggregate-outbox",
                         lambda: aggregate_outbox.run(
@@ -399,6 +401,7 @@ class SmartMoneyRuntime:
                     self._start_worker(
                         "smart-money-gold-report",
                         lambda: self._gold_report_worker(details_publisher))
+                self._maybe_start_spot_hunter(shared_separator)
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
@@ -552,6 +555,67 @@ class SmartMoneyRuntime:
             and not self.config.publication_paused
             and self._publication_ready.is_set()
         )
+
+    def _maybe_start_spot_hunter(self, separator: ChannelSeparatorHelper | None) -> None:
+        """Start the isolated Spot Hunter thread when CHAT_ID_SPOT is retired."""
+        if not self.config.spot_hunter_enabled or self.config.publication_paused:
+            return
+        legacy_spot = str(os.getenv("SPOT_ENGINE_ENABLED", "0") or "0").strip().lower()
+        if legacy_spot in {"1", "true", "on", "yes"}:
+            logger.info("smart_money_spot_hunter_skipped reason=legacy_spot_enabled")
+            return
+        chat_id = str(self.config.spot_hunter_chat_id or "").strip()
+        token = str(self.config.spot_hunter_bot_token or "").strip()
+        if not chat_id or not token:
+            logger.info("smart_money_spot_hunter_skipped reason=missing_chat_or_token")
+            return
+        # Never collide with the Futures primary or details channels.
+        if chat_id in {
+            str(self.config.telegram_chat_id or "").strip(),
+            str(self.config.details_chat_id or "").strip(),
+        }:
+            logger.warning("smart_money_spot_hunter_skipped reason=chat_collision")
+            return
+        try:
+            pub = SimpleChannelPublisher(token, chat_id, label="spot-hunter")
+            pub.verify_can_post()
+        except Exception as exc:
+            logger.warning("smart_money_spot_hunter_verify_failed error=%s", str(exc)[:180])
+            return
+        from database.bot_kv import get_json, set_json
+        from smart_money.spot_hunter import SpotHunterConfig, SpotHunterWorker
+        cfg = SpotHunterConfig(
+            enabled=True,
+            interval_seconds=int(self.config.spot_hunter_interval_seconds),
+            max_price_usd=float(self.config.spot_hunter_max_price_usd),
+            min_score=int(self.config.spot_hunter_min_score),
+        )
+        worker = SpotHunterWorker(
+            cfg=cfg,
+            publisher=pub,
+            next_code_fn=lambda: self.store.next_public_code("SPOT"),
+            separator=separator,
+            kv_get=get_json,
+            kv_set=set_json,
+        )
+
+        def _loop() -> None:
+            if self.stop_event.wait(max(15, int(cfg.initial_delay_seconds))):
+                return
+            interval = max(120, int(cfg.interval_seconds))
+            while not self.stop_event.is_set():
+                try:
+                    sent = worker.step(publish=not self.config.publication_paused)
+                    for _ in range(int(sent or 0)):
+                        self._inc("spot_hunter_sent")
+                except Exception as exc:
+                    self.status.last_error = f"spot_hunter:{type(exc).__name__}:{exc}"[:500]
+                    logger.exception("smart_money_spot_hunter_step_failed")
+                if self.stop_event.wait(interval):
+                    return
+
+        self._start_worker("smart-money-spot-hunter", _loop)
+        logger.info("smart_money_spot_hunter_started interval=%ss", cfg.interval_seconds)
 
     def _aggregate_worker(self) -> None:
         """Monitor persisted ALBROX aggregates without enabling publication."""
