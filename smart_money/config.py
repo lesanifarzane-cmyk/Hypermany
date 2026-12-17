@@ -101,6 +101,20 @@ class SmartMoneyConfig:
     # Bounded chart budgets per 2-hour window (entry + TP1 + TP2 + exit = 4).
     aggregate_charts_per_symbol_window: int = 4
     aggregate_max_charts_per_window: int = 12
+    # 4-tier WALLET_EXIT & whale-flip policy (owner-approved):
+    #   1. Flip: >=1 selected wallet opens opposite totaling >$5M AND >=1 wallet
+    #      >=$1M exits our direction within 30m (member priority) -> exit + flip.
+    #   2. Single whale exit: cohort member >$3M exits -> exit even at loss.
+    #   3. Consensus exit: >=3 cohort members exit -> exit even at loss.
+    #   4. Profitable exit: >=1 cohort member exits & PnL >= +0.35% (>0.18% RT).
+    wallet_exit_min_count: int = 3
+    wallet_exit_profit_floor_pct: float = 0.0035
+    whale_single_exit_usd: float = 3_000_000.0
+    whale_flip_opposite_usd: float = 5_000_000.0
+    whale_flip_exit_usd: float = 1_000_000.0
+    whale_flip_window_minutes: int = 30
+    # Silent visual separator (.webp sticker w/ text fallback) between messages.
+    channel_separators_enabled: bool = True
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -183,6 +197,20 @@ class SmartMoneyConfig:
                 "SMART_MONEY_AGGREGATE_CHARTS_PER_SYMBOL_WINDOW", 4, 0, 20),
             aggregate_max_charts_per_window=_int(
                 "SMART_MONEY_AGGREGATE_MAX_CHARTS_PER_WINDOW", 12, 0, 60),
+            wallet_exit_min_count=_int(
+                "SMART_MONEY_WALLET_EXIT_MIN_COUNT", 3, 1, 20),
+            wallet_exit_profit_floor_pct=_float(
+                "SMART_MONEY_WALLET_EXIT_PROFIT_FLOOR_PCT", 0.0035, 0.0, 0.10),
+            whale_single_exit_usd=_float(
+                "SMART_MONEY_WHALE_SINGLE_EXIT_USD", 3_000_000.0, 100_000.0, 1_000_000_000.0),
+            whale_flip_opposite_usd=_float(
+                "SMART_MONEY_WHALE_FLIP_OPPOSITE_USD", 5_000_000.0, 100_000.0, 1_000_000_000.0),
+            whale_flip_exit_usd=_float(
+                "SMART_MONEY_WHALE_FLIP_EXIT_USD", 1_000_000.0, 50_000.0, 1_000_000_000.0),
+            whale_flip_window_minutes=_int(
+                "SMART_MONEY_WHALE_FLIP_WINDOW_MINUTES", 30, 1, 240),
+            channel_separators_enabled=_bool(
+                "SMART_MONEY_CHANNEL_SEPARATORS", True),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

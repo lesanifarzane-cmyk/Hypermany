@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from smart_money.formatting import format_event
@@ -19,6 +20,10 @@ from smart_money.store import SqlRadarStore
 
 logger = logging.getLogger("smart_money.telegram")
 EXPECTED_VIVA_MON_SIGNALS_TITLE = "VIVA-MON-SIGNALS"
+DEFAULT_SEPARATOR_STICKER_PATH = (
+    Path(__file__).resolve().parents[1] / "assets" / "stickers" / "sm_separator.webp"
+)
+DEFAULT_SEPARATOR_TEXT = "✦ ━━━━━━━━━━━━━━ ✦"
 
 
 def telegram_message_link(chat_id: str, message_id: int, *,
@@ -148,13 +153,16 @@ class DedicatedTelegramPublisher:
         }
 
     def send(self, text: str, *, reply_to_message_id: int = 0,
-             reply_markup: dict | None = None) -> int:
+             reply_markup: dict | None = None,
+             disable_notification: bool = False) -> int:
         payload = {
             "chat_id": self.chat_id,
             "text": str(text),
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if disable_notification:
+            payload["disable_notification"] = True
         if reply_to_message_id > 0:
             payload["reply_parameters"] = {
                 "message_id": int(reply_to_message_id),
@@ -167,6 +175,35 @@ class DedicatedTelegramPublisher:
         if message_id <= 0:
             raise TelegramDeliveryError("Telegram response omitted message_id")
         return message_id
+
+    def send_sticker(self, *, file_id: str = "", sticker_bytes: bytes = b"",
+                     filename: str = "separator.webp",
+                     disable_notification: bool = True) -> tuple[int, str]:
+        """Send a static WEBP sticker by cached ``file_id`` or multipart upload."""
+        if file_id:
+            payload = {
+                "chat_id": self.chat_id,
+                "sticker": str(file_id),
+                "disable_notification": bool(disable_notification),
+            }
+            result = self._call("sendSticker", payload)
+        elif sticker_bytes:
+            result = _telegram_post_file(
+                self.token, "sendSticker",
+                fields={
+                    "chat_id": self.chat_id,
+                    "disable_notification": "true" if disable_notification else "false",
+                },
+                file_field="sticker", file_bytes=bytes(sticker_bytes),
+                filename=filename, content_type="image/webp",
+                timeout_seconds=self.timeout_seconds, opener=self._opener,
+            )
+        else:
+            raise ValueError("either file_id or sticker_bytes is required")
+        message_id = int(result.get("message_id") or 0)
+        sticker_obj = result.get("sticker") if isinstance(result.get("sticker"), dict) else {}
+        returned_id = str(sticker_obj.get("file_id") or file_id or "")
+        return message_id, returned_id
 
     def edit_reply_markup(self, message_id: int, reply_markup: dict) -> bool:
         """Attach or replace an inline keyboard on a previously sent post."""
@@ -458,9 +495,36 @@ class DetailsChartPublisher:
         self.chat_username = str(chat.get("username") or "").strip().lstrip("@")
         return chat
 
-    def send_text(self, text: str) -> int:
-        result = self._post_multipart("sendMessage", {"chat_id": self.chat_id, "text": text})
+    def send_text(self, text: str, *, disable_notification: bool = False) -> int:
+        fields = {"chat_id": self.chat_id, "text": text}
+        if disable_notification:
+            fields["disable_notification"] = "true"
+        result = self._post_multipart("sendMessage", fields)
         return int(result.get("message_id") or 0)
+
+    def send_sticker(self, *, file_id: str = "", sticker_bytes: bytes = b"",
+                     filename: str = "separator.webp",
+                     disable_notification: bool = True) -> tuple[int, str]:
+        fields = {
+            "chat_id": self.chat_id,
+            "disable_notification": "true" if disable_notification else "false",
+        }
+        if file_id:
+            fields["sticker"] = str(file_id)
+            result = self._post_multipart("sendSticker", fields)
+        elif sticker_bytes:
+            result = _telegram_post_file(
+                self.token, "sendSticker", fields=fields,
+                file_field="sticker", file_bytes=bytes(sticker_bytes),
+                filename=filename, content_type="image/webp",
+                timeout_seconds=self.timeout_seconds, opener=self._opener,
+            )
+        else:
+            raise ValueError("either file_id or sticker_bytes is required")
+        message_id = int(result.get("message_id") or 0)
+        sticker_obj = result.get("sticker") if isinstance(result.get("sticker"), dict) else {}
+        returned_id = str(sticker_obj.get("file_id") or file_id or "")
+        return message_id, returned_id
 
     def send_chart(self, png: bytes, caption: str, *,
                    reply_to_message_id: int = 0,
@@ -493,3 +557,331 @@ class DetailsChartPublisher:
             if "message is not modified" in str(exc).lower():
                 return True
             raise
+
+
+def _telegram_post_file(
+    token: str, method: str, *, fields: dict, file_field: str,
+    file_bytes: bytes, filename: str, content_type: str,
+    timeout_seconds: float = 20.0, opener=None,
+) -> dict:
+    """Upload a single multipart file field to the Telegram Bot API."""
+    boundary = "----vivasmc" + hashlib.sha256(
+        (method + filename + str(time.time())).encode()).hexdigest()[:16]
+    parts = []
+    for key, value in fields.items():
+        parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"'
+                      f'\r\n\r\n{value}\r\n').encode("utf-8"))
+    parts.append(
+        (f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
+         f'filename="{filename}"\r\nContent-Type: {content_type}\r\n\r\n')
+        .encode("utf-8") + bytes(file_bytes) + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/{method}", data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "User-Agent": "VIVA-Smart-Money-Radar/1"})
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=float(timeout_seconds)) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        retry_after = 0
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+            retry_after = int(((payload.get("parameters") or {}).get("retry_after") or 0))
+            description = str(payload.get("description") or exc.reason)
+        except Exception:
+            description = str(exc.reason)
+        raise TelegramDeliveryError(
+            f"Telegram HTTP {exc.code}: {description}",
+            retryable=(exc.code == 429 or exc.code >= 500),
+            retry_after_seconds=retry_after) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise TelegramDeliveryError(f"Telegram transport failed: {exc}", retryable=True) from exc
+    if not result.get("ok"):
+        raise TelegramDeliveryError(str(result.get("description") or "rejected"),
+                                    retryable=int(result.get("error_code") or 0) >= 500)
+    payload = result.get("result")
+    return dict(payload) if isinstance(payload, dict) else {}
+
+
+class SimpleChannelPublisher:
+    """Lightweight HTML/sticker Telegram publisher for auxiliary Smart Money channels.
+
+    Used by Spot Hunter (``CHAT_ID_SPOT``) and private Ourbit Innovation Zone
+    (``CHAT_ID_TF_15M_1H``) without tying their title to ``VIVA-MON-SIGNALS``.
+    """
+
+    def __init__(self, token: str, chat_id: str, *, label: str = "channel",
+                 timeout_seconds: float = 12.0, opener=None):
+        if not str(token).strip() or not str(chat_id).strip():
+            raise ValueError(f"{label} Telegram token and chat id are required")
+        self.token = str(token).strip()
+        self.chat_id = str(chat_id).strip()
+        self.label = str(label)
+        self.timeout_seconds = float(timeout_seconds)
+        self._opener = opener or urllib.request.urlopen
+        self.chat_username = ""
+
+    def _call(self, method: str, payload: dict) -> dict:
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/{method}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST", headers={"Content-Type": "application/json",
+                                    "User-Agent": "VIVA-Smart-Money-Radar/1"})
+        try:
+            with self._opener(request, timeout=self.timeout_seconds) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            retry_after = 0
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+                retry_after = int(((body.get("parameters") or {}).get("retry_after") or 0))
+                description = str(body.get("description") or exc.reason)
+            except Exception:
+                description = str(exc.reason)
+            raise TelegramDeliveryError(
+                f"Telegram HTTP {exc.code}: {description}",
+                retryable=(exc.code == 429 or exc.code >= 500),
+                retry_after_seconds=retry_after) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TelegramDeliveryError(f"Telegram transport failed: {exc}", retryable=True) from exc
+        if not body.get("ok"):
+            code = int(body.get("error_code") or 0)
+            retry_after = int(((body.get("parameters") or {}).get("retry_after") or 0))
+            raise TelegramDeliveryError(
+                str(body.get("description") or "Telegram rejected message"),
+                retryable=(code == 429 or code >= 500),
+                retry_after_seconds=retry_after)
+        result = body.get("result")
+        return dict(result) if isinstance(result, dict) else {}
+
+    def verify_can_post(self) -> dict:
+        me = self._call("getMe", {})
+        bot_id = int(me.get("id") or 0)
+        chat = self._call("getChat", {"chat_id": self.chat_id})
+        self.chat_username = str(chat.get("username") or "").strip().lstrip("@")
+        chat_type = str(chat.get("type") or "")
+        if chat_type == "channel" and bot_id > 0:
+            member = self._call("getChatMember", {"chat_id": self.chat_id, "user_id": bot_id})
+            status = str(member.get("status") or "")
+            if status not in {"creator", "administrator"} or (
+                    status == "administrator" and member.get("can_post_messages") is not True):
+                raise TelegramDeliveryError(
+                    f"bot lacks post permission in {self.label}", retryable=False)
+        return chat
+
+    def send(self, text: str, *, disable_notification: bool = False,
+             reply_to_message_id: int = 0) -> int:
+        payload = {
+            "chat_id": self.chat_id,
+            "text": str(text),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if disable_notification:
+            payload["disable_notification"] = True
+        if int(reply_to_message_id or 0) > 0:
+            payload["reply_parameters"] = {
+                "message_id": int(reply_to_message_id),
+                "allow_sending_without_reply": True,
+            }
+        result = self._call("sendMessage", payload)
+        message_id = int(result.get("message_id") or 0)
+        if message_id <= 0:
+            raise TelegramDeliveryError("Telegram response omitted message_id")
+        return message_id
+
+    def send_sticker(self, *, file_id: str = "", sticker_bytes: bytes = b"",
+                     filename: str = "separator.webp",
+                     disable_notification: bool = True) -> tuple[int, str]:
+        if file_id:
+            result = self._call("sendSticker", {
+                "chat_id": self.chat_id,
+                "sticker": str(file_id),
+                "disable_notification": bool(disable_notification),
+            })
+        elif sticker_bytes:
+            result = _telegram_post_file(
+                self.token, "sendSticker",
+                fields={
+                    "chat_id": self.chat_id,
+                    "disable_notification": "true" if disable_notification else "false",
+                },
+                file_field="sticker", file_bytes=bytes(sticker_bytes),
+                filename=filename, content_type="image/webp",
+                timeout_seconds=self.timeout_seconds, opener=self._opener,
+            )
+        else:
+            raise ValueError("either file_id or sticker_bytes is required")
+        message_id = int(result.get("message_id") or 0)
+        sticker_obj = result.get("sticker") if isinstance(result.get("sticker"), dict) else {}
+        return message_id, str(sticker_obj.get("file_id") or file_id or "")
+
+
+def _default_kv_get(key: str) -> str:
+    try:
+        from database.bot_kv import get_json
+        val = get_json(key, None)
+        return str(val) if val else ""
+    except Exception:
+        return ""
+
+
+def _default_kv_set(key: str, value: str) -> None:
+    try:
+        from database.bot_kv import set_json
+        set_json(key, str(value))
+    except Exception:
+        pass
+
+
+class ChannelSeparatorHelper:
+    """Send a silent gold-line ``.webp`` sticker between consecutive channel posts.
+
+    Guarantees:
+    - Never blocks or fails delivery of the actual signal/update.
+    - Never emits two separators back-to-back or a dangling trailing separator.
+    - Groups multi-page posts sharing the same ``group_key``.
+    - Caches the uploaded Telegram ``file_id`` in RAM + optional KV store.
+    - Falls back to a short silent text line if ``sendSticker`` fails or the
+      sticker asset is unavailable.
+    """
+
+    def __init__(self, *, sticker_path: Path | str = DEFAULT_SEPARATOR_STICKER_PATH,
+                 fallback_text: str = DEFAULT_SEPARATOR_TEXT,
+                 kv_get: Callable[[str], str] | None = None,
+                 kv_set: Callable[[str, str], None] | None = None,
+                 persist: bool = True):
+        self.sticker_path = Path(sticker_path)
+        self.fallback_text = str(fallback_text or DEFAULT_SEPARATOR_TEXT)
+        self._kv_get = kv_get if kv_get is not None else (_default_kv_get if persist else None)
+        self._kv_set = kv_set if kv_set is not None else (_default_kv_set if persist else None)
+        self._lock = threading.Lock()
+        self._last_group_by_chat: dict[str, str] = {}
+        self._file_id_by_bot: dict[str, str] = {}
+        self._sticker_bytes: bytes | None = None
+
+    def _bot_key(self, publisher) -> str:
+        tok = str(getattr(publisher, "token", "") or "")
+        return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:12] if tok else "default"
+
+    def _load_bytes(self) -> bytes:
+        if self._sticker_bytes is None:
+            try:
+                self._sticker_bytes = self.sticker_path.read_bytes()
+            except Exception:
+                self._sticker_bytes = b""
+        return self._sticker_bytes
+
+    def _get_file_id(self, bot_key: str) -> str:
+        cached = self._file_id_by_bot.get(bot_key)
+        if cached:
+            return cached
+        if self._kv_get is not None:
+            try:
+                stored = str(self._kv_get(f"sm_sep_file_id_v1:{bot_key}") or "").strip()
+                if stored:
+                    self._file_id_by_bot[bot_key] = stored
+                    return stored
+            except Exception:
+                pass
+        return ""
+
+    def _save_file_id(self, bot_key: str, file_id: str) -> None:
+        self._file_id_by_bot[bot_key] = str(file_id or "")
+        if self._kv_set is not None:
+            try:
+                self._kv_set(f"sm_sep_file_id_v1:{bot_key}", str(file_id or ""))
+            except Exception:
+                pass
+
+    def _last_group(self, chat_id: str) -> str:
+        if chat_id in self._last_group_by_chat:
+            return self._last_group_by_chat[chat_id]
+        if self._kv_get is not None:
+            try:
+                stored = str(self._kv_get(f"sm_sep_last_v1:{chat_id}") or "").strip()
+                self._last_group_by_chat[chat_id] = stored
+                return stored
+            except Exception:
+                pass
+        return ""
+
+    def mark_posted(self, chat_id: str, group_key: str = "") -> None:
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return
+        token = str(group_key or "1")
+        with self._lock:
+            self._last_group_by_chat[cid] = token
+            if self._kv_set is not None:
+                try:
+                    self._kv_set(f"sm_sep_last_v1:{cid}", token)
+                except Exception:
+                    pass
+
+    def maybe_send_before(self, publisher, *, chat_id: str = "",
+                          group_key: str = "") -> bool:
+        """Send a silent separator before the next post if a prior post exists."""
+        if publisher is None:
+            return False
+        cid = str(chat_id or getattr(publisher, "chat_id", "") or "").strip()
+        if not cid:
+            return False
+        token = str(group_key or "")
+        with self._lock:
+            prev = self._last_group(cid)
+            if not prev:
+                return False
+            if token and prev == token:
+                return False
+            bot_key = self._bot_key(publisher)
+            sent = False
+            sticker_fn = getattr(publisher, "send_sticker", None)
+            if callable(sticker_fn):
+                fid = self._get_file_id(bot_key)
+                if fid:
+                    try:
+                        sticker_fn(file_id=fid, disable_notification=True)
+                        sent = True
+                    except Exception:
+                        self._save_file_id(bot_key, "")
+                if not sent:
+                    raw = self._load_bytes()
+                    if raw:
+                        try:
+                            _, new_fid = sticker_fn(
+                                sticker_bytes=raw,
+                                filename=self.sticker_path.name,
+                                disable_notification=True,
+                            )
+                            if new_fid:
+                                self._save_file_id(bot_key, new_fid)
+                            sent = True
+                        except Exception as exc:
+                            logger.warning(
+                                "smart_money_separator_sticker_failed chat=%s error=%s",
+                                cid, str(exc)[:160])
+            if not sent:
+                try:
+                    send_fn = getattr(publisher, "send", None) or getattr(publisher, "send_text", None)
+                    if callable(send_fn):
+                        send_fn(self.fallback_text, disable_notification=True)
+                        sent = True
+                except Exception as exc:
+                    logger.warning(
+                        "smart_money_separator_text_failed chat=%s error=%s",
+                        cid, str(exc)[:160])
+            if sent:
+                # Last message in the channel is now a separator; suppress any
+                # duplicate separator on retry until mark_posted() succeeds.
+                self._last_group_by_chat[cid] = ""
+                if self._kv_set is not None:
+                    try:
+                        self._kv_set(f"sm_sep_last_v1:{cid}", "")
+                    except Exception:
+                        pass
+            return sent

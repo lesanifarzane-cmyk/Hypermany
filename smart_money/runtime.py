@@ -40,8 +40,8 @@ from smart_money.selection import (
     selection_eligible, strict_alt_core_eligible,
 )
 from smart_money.store import SqlRadarStore
-from smart_money.telegram import (DedicatedTelegramPublisher, DetailsChartPublisher,
-                                  OutboxWorker)
+from smart_money.telegram import (ChannelSeparatorHelper, DedicatedTelegramPublisher,
+                                  DetailsChartPublisher, OutboxWorker)
 from smart_money.charts import make_symbol_resolver
 from smart_money.tiers import make_signal_gate
 from smart_money.aggregate_runtime import AggregateCoordinator, AggregateOutboxWorker
@@ -171,7 +171,13 @@ class SmartMoneyRuntime:
                 max_position_age_ms=int(config.aggregate_max_position_age_hours) * 3_600_000,
                 max_entry_deviation=Decimal(str(config.aggregate_max_entry_deviation_pct)),
                 charts_per_symbol_window=int(config.aggregate_charts_per_symbol_window),
-                max_charts_per_window=int(config.aggregate_max_charts_per_window))
+                max_charts_per_window=int(config.aggregate_max_charts_per_window),
+                wallet_exit_min_count=int(config.wallet_exit_min_count),
+                wallet_exit_profit_floor_pct=float(config.wallet_exit_profit_floor_pct),
+                whale_single_exit_usd=float(config.whale_single_exit_usd),
+                whale_flip_opposite_usd=float(config.whale_flip_opposite_usd),
+                whale_flip_exit_usd=float(config.whale_flip_exit_usd),
+                whale_flip_window_ms=int(config.whale_flip_window_minutes) * 60_000)
             if config.aggregate_enabled else None)
 
     def _aggregate_bundle(self, asset: str):
@@ -372,10 +378,15 @@ class SmartMoneyRuntime:
                     "smart-money-outbox",
                     lambda: self._outbox_worker(outbox))
                 if self.config.aggregate_enabled:
+                    separator = (
+                        ChannelSeparatorHelper()
+                        if self.config.channel_separators_enabled else None
+                    )
                     aggregate_outbox = AggregateOutboxWorker(
                         self.store, telegram_publisher,
                         details=details_publisher,
-                        max_attempts=self.config.delivery_max_attempts)
+                        max_attempts=self.config.delivery_max_attempts,
+                        separator=separator)
                     self._start_worker(
                         "smart-money-aggregate-outbox",
                         lambda: aggregate_outbox.run(

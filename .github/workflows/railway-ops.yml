@@ -198,7 +198,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$OPS_RESULT" = "success" ]; then
-            [ -n "$DEPLOYMENT_ID" ] && [ "$VARIABLE_COUNT" = "93" ] \
+            [ -n "$DEPLOYMENT_ID" ] && [ "$VARIABLE_COUNT" = "95" ] \
               && [ "$CHANNEL_TITLE" = "VIVA-MON-SIGNALS" ] || {
               echo "::error::activation proof inputs are incomplete"; exit 1;
             }

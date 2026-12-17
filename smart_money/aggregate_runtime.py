@@ -12,6 +12,7 @@ Responsibilities are intentionally split from ``smart_money/runtime.py``:
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import threading
 import time
@@ -41,6 +42,7 @@ from smart_money.aggregate import (
     open_cohorts,
     reference_prices,
     reversal_move_reached,
+    same_direction_entry_or_add,
     symbol_continuation_summary,
     trade_public_code,
 )
@@ -469,6 +471,475 @@ def _wallet_exit_from_positions(
     return None
 
 
+def _fmt_short_usd(value: float) -> str:
+    val = abs(float(value or 0.0))
+    if val >= 1_000_000.0:
+        return f"${val / 1_000_000.0:.2f}M"
+    if val >= 1_000.0:
+        return f"${val / 1_000.0:.0f}K"
+    return f"${val:.0f}"
+
+
+def _position_notional_usd(pos: Any) -> float:
+    if pos is None:
+        return 0.0
+    try:
+        pval = abs(float(decimal_value(getattr(pos, "position_value", 0))))
+        if pval > 0:
+            return pval
+        sz = abs(float(decimal_value(getattr(pos, "signed_size", 0))))
+        px = (float(decimal_value(getattr(pos, "mark_price", 0)))
+              or float(decimal_value(getattr(pos, "entry_price", 0))))
+        return sz * px if sz > 0 and px > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _event_closed_notional_usd(event: Any) -> float:
+    try:
+        prev_sz = abs(float(decimal_value(getattr(event, "previous_size", 0))))
+        ev_px = float(decimal_value(getattr(event, "event_price", 0)))
+        en_px = float(decimal_value(getattr(event, "entry_price", 0)))
+        best = max(prev_sz * ev_px if ev_px > 0 else 0.0,
+                   prev_sz * en_px if en_px > 0 else 0.0)
+        if best > 0:
+            return best
+        return abs(float(decimal_value(getattr(event, "notional_usd", 0))))
+    except Exception:
+        return 0.0
+
+
+def _event_opened_notional_usd(event: Any, target_direction: str) -> float:
+    try:
+        ev_px = float(decimal_value(getattr(event, "event_price", 0)))
+        new_sz = abs(float(decimal_value(getattr(event, "new_size", 0))))
+        prev_sz = abs(float(decimal_value(getattr(event, "previous_size", 0))))
+        ev_type = str(getattr(getattr(event, "base_event_type", ""), "value",
+                              getattr(event, "base_event_type", ""))).upper()
+        if direction_of_size(getattr(event, "new_size", 0)) != target_direction:
+            return 0.0
+        if ev_type == "REVERSE":
+            # Only the newly opened opposite leg (not the closed old leg).
+            return new_sz * ev_px if (new_sz > 0 and ev_px > 0) else 0.0
+        if ev_type == "OPEN":
+            return max(
+                new_sz * ev_px if (new_sz > 0 and ev_px > 0) else 0.0,
+                abs(float(decimal_value(getattr(event, "notional_usd", 0)))),
+            )
+        if ev_type == "INCREASE":
+            delta = max(0.0, new_sz - prev_sz)
+            return max(
+                delta * ev_px if (delta > 0 and ev_px > 0) else 0.0,
+                abs(float(decimal_value(getattr(event, "notional_usd", 0)))),
+            )
+        return 0.0
+    except Exception:
+        return 0.0
+
+
+def _trade_effective_entry(trade: Mapping[str, Any], ladder: Mapping[str, Any]) -> float:
+    cand = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
+    meta = cand.get("metadata") if isinstance(cand.get("metadata"), Mapping) else {}
+    for raw in (
+        ladder.get("effective_entry"),
+        meta.get("aggregate_entry_1"),
+        ladder.get("entry"),
+        trade.get("planned_entry"),
+    ):
+        val = float(decimal_value(raw))
+        if val > 0:
+            return val
+    return 0.0
+
+
+def _position_map_mark_price(
+    asset: str, market: str,
+    position_map: Mapping[tuple[str, str, str], PositionState],
+) -> float:
+    best_ts = -1
+    best_px = 0.0
+    for (_, p_asset, p_market), pos in (position_map or {}).items():
+        if p_asset != asset or p_market != market or not getattr(pos, "is_open", False):
+            continue
+        px = float(decimal_value(getattr(pos, "mark_price", 0)))
+        if px <= 0:
+            sz = abs(float(decimal_value(getattr(pos, "signed_size", 0))))
+            pv = abs(float(decimal_value(getattr(pos, "position_value", 0))))
+            px = (pv / sz) if (sz > 0 and pv > 0) else 0.0
+        ts = int(getattr(pos, "updated_at_ms", 0) or 0)
+        if px > 0 and ts >= best_ts:
+            best_ts = ts
+            best_px = px
+    return best_px
+
+
+def _update_member_notionals(
+    trade: Mapping[str, Any],
+    ladder: dict[str, Any],
+    position_map: Mapping[tuple[str, str, str], PositionState],
+) -> tuple[dict[str, float], bool]:
+    """Load & lazily backfill per-member entry notionals inside ``ladder``."""
+    raw = ladder.get("member_notionals")
+    notionals: dict[str, float] = {}
+    if isinstance(raw, Mapping):
+        for w, v in raw.items():
+            try:
+                fv = float(v or 0.0)
+                if fv > 0:
+                    notionals[str(w).strip().lower()] = fv
+            except (TypeError, ValueError):
+                continue
+    cand = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
+    meta = cand.get("metadata") if isinstance(cand.get("metadata"), Mapping) else {}
+    meta_raw = meta.get("member_notionals")
+    if isinstance(meta_raw, Mapping):
+        for w, v in meta_raw.items():
+            wl = str(w).strip().lower()
+            if wl not in notionals:
+                try:
+                    fv = float(v or 0.0)
+                    if fv > 0:
+                        notionals[wl] = fv
+                except (TypeError, ValueError):
+                    continue
+    changed = False
+    asset = str(trade.get("asset") or "")
+    market = str(trade.get("market") or "PERP").upper()
+    direction = str(trade.get("direction") or "").upper()
+    for wallet, pid in _trade_member_pairs(trade):
+        if wallet in notionals and notionals[wallet] > 0:
+            continue
+        if _member_position_is_open(wallet, pid, asset, market, direction, position_map):
+            pos = position_map.get((wallet, asset, market))
+            nv = _position_notional_usd(pos)
+            if nv > 0:
+                notionals[wallet] = round(nv, 2)
+                changed = True
+    if changed:
+        ladder["member_notionals"] = dict(notionals)
+    return notionals, changed
+
+
+def evaluate_wallet_exit_policy(
+    trade: Mapping[str, Any],
+    ladder: dict[str, Any],
+    *,
+    events: Iterable[Any],
+    position_map: Mapping[tuple[str, str, str], PositionState],
+    selected_wallets: set[str] | None,
+    now_ms: int,
+    reference_price: float = 0.0,
+    min_exit_count: int = 3,
+    profit_floor_pct: float = 0.0035,
+    whale_single_exit_usd: float = 3_000_000.0,
+    whale_flip_opposite_usd: float = 5_000_000.0,
+    whale_flip_exit_usd: float = 1_000_000.0,
+    flip_window_ms: int = 1_800_000,
+) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Apply the 4-tier WALLET_EXIT & whale-flip policy to an OPEN trade.
+
+    Returns ``(decision_or_none, ladder_mutated, saw_new_member_exit)``.
+    Precedence:
+      1. ``WHALE_FLIP``: opposite open/add totaling ``> $5M`` (1+ selected
+         wallets) AND simultaneous (``<= 30m``) same-direction exit ``>= $1M``
+         (cohort member priority, else any selected wallet) — even at loss.
+      2. ``WHALE_EXIT``: single cohort member exit ``> $3M`` — even at loss.
+      3. ``WALLET_EXIT`` (consensus): ``>= 3`` cohort members exited — even at loss.
+      4. ``WALLET_EXIT`` (profit): ``>= 1`` cohort member exited AND current
+         price PnL vs effective entry ``>= +0.35%``.
+    """
+    asset = str(trade.get("asset") or "")
+    market = str(trade.get("market") or "PERP").upper()
+    direction = str(trade.get("direction") or "").upper()
+    opp_direction = "SHORT" if direction == "LONG" else ("LONG" if direction == "SHORT" else "")
+    created_at = int(trade.get("created_at_ms") or 0)
+    members = dict(_trade_member_pairs(trade))
+    member_set = set(members.keys())
+    allowed_selected = (
+        {str(w).strip().lower() for w in selected_wallets if str(w).strip()}
+        if selected_wallets is not None else None
+    )
+
+    member_notionals, backfill_changed = _update_member_notionals(trade, ladder, position_map)
+    # Persist legacy backfill immediately only when a whale-sized position
+    # (>= 50% of flip exit threshold) is discovered; small backfills ride
+    # along on the next real ladder write so quiet ticks stay write-free.
+    whale_floor = max(100_000.0, float(whale_flip_exit_usd) * 0.5)
+    mutated = bool(
+        backfill_changed and any(v >= whale_floor for v in member_notionals.values())
+    )
+    exited_raw = ladder.get("exited_member_wallets")
+    exited_members: dict[str, dict[str, Any]] = {}
+    if isinstance(exited_raw, Mapping):
+        for w, info in exited_raw.items():
+            if isinstance(info, Mapping):
+                exited_members[str(w).strip().lower()] = dict(info)
+
+    flow_raw = ladder.get("recent_whale_flow")
+    opp_flow: list[dict[str, Any]] = []
+    exit_flow: list[dict[str, Any]] = []
+    if isinstance(flow_raw, Mapping):
+        opp_flow = [dict(x) for x in (flow_raw.get("opp") or ()) if isinstance(x, Mapping)]
+        exit_flow = [dict(x) for x in (flow_raw.get("exit") or ()) if isinstance(x, Mapping)]
+
+    seen_opp_ids = {str(x.get("eid") or "") for x in opp_flow if x.get("eid")}
+    seen_exit_ids = {str(x.get("eid") or "") for x in exit_flow if x.get("eid")}
+    new_member_exit = False
+    new_exit_price = 0.0
+    new_exit_time_ms = 0
+    new_exit_from_event = False
+    flow_mutated = False
+    flow_track_floor = max(100_000.0, min(whale_flip_exit_usd * 0.25, 250_000.0))
+
+    sorted_events = sorted(
+        (events or ()),
+        key=lambda e: int(getattr(e, "event_time_ms", 0) or 0),
+    )
+    for ev in sorted_events:
+        when = int(getattr(ev, "event_time_ms", 0) or 0)
+        if when <= created_at:
+            continue
+        if str(getattr(ev, "market", "PERP") or "PERP").upper() != market:
+            continue
+        ev_asset = str(getattr(ev, "asset", "") or "")
+        if ev_asset and asset and ev_asset != asset:
+            continue
+        wallet = str(getattr(ev, "wallet", "") or "").strip().lower()
+        if not wallet:
+            continue
+        ev_id = str(getattr(ev, "event_id", "") or f"{wallet}:{when}")
+        ev_px = float(decimal_value(getattr(ev, "event_price", 0)))
+        in_selected = (allowed_selected is None or wallet in allowed_selected or wallet in member_set)
+
+        # Track same-direction exits (member + selected whale exits).
+        if closes_direction(ev, direction):
+            ev_notional = max(_event_closed_notional_usd(ev), member_notionals.get(wallet, 0.0))
+            if wallet in members:
+                member_pid = members[wallet]
+                ev_pid = str(getattr(ev, "position_id", "") or "")
+                ev_prev_pid = str(getattr(ev, "previous_position_id", "") or "")
+                pid_ok = (not member_pid or not ev_pid
+                          or ev_pid == member_pid or ev_prev_pid == member_pid)
+                if pid_ok and wallet not in exited_members:
+                    exited_members[wallet] = {
+                        "time_ms": when,
+                        "price": ev_px,
+                        "notional_usd": round(ev_notional, 2),
+                        "event_id": ev_id,
+                    }
+                    mutated = True
+                    new_member_exit = True
+                    if ev_px > 0 and (new_exit_time_ms == 0 or when <= new_exit_time_ms):
+                        new_exit_price = ev_px
+                        new_exit_time_ms = when
+                        new_exit_from_event = True
+            if in_selected and ev_notional >= flow_track_floor and ev_id not in seen_exit_ids:
+                exit_flow.append({
+                    "eid": ev_id, "w": wallet, "t": when, "p": ev_px,
+                    "usd": round(ev_notional, 2), "m": wallet in member_set,
+                })
+                seen_exit_ids.add(ev_id)
+                flow_mutated = True
+
+        # Track opposite-direction entries/adds (1+ selected wallets).
+        if opp_direction and in_selected and same_direction_entry_or_add(ev, opp_direction):
+            opp_usd = _event_opened_notional_usd(ev, opp_direction)
+            if opp_usd >= flow_track_floor and ev_id not in seen_opp_ids:
+                opp_flow.append({
+                    "eid": ev_id, "w": wallet, "t": when, "p": ev_px,
+                    "usd": round(opp_usd, 2),
+                })
+                seen_opp_ids.add(ev_id)
+                flow_mutated = True
+
+    # Snapshot fallback for cohort members whose position disappeared without an event.
+    for wallet, pid in _trade_member_pairs(trade):
+        if wallet in exited_members:
+            continue
+        if not _member_position_is_open(wallet, pid, asset, market, direction, position_map):
+            pos = position_map.get((wallet, asset, market))
+            stamp = int(getattr(pos, "updated_at_ms", 0) or 0) if pos else 0
+            eff_ts = stamp if stamp > created_at else int(now_ms)
+            px = ((float(decimal_value(getattr(pos, "mark_price", 0))) if pos else 0.0)
+                  or float(reference_price or 0.0))
+            nv = float(member_notionals.get(wallet, 0.0))
+            exited_members[wallet] = {
+                "time_ms": eff_ts,
+                "price": px,
+                "notional_usd": round(nv, 2),
+                "event_id": "POSITION_SNAPSHOT_EXIT",
+            }
+            mutated = True
+            new_member_exit = True
+            if not new_exit_from_event and px > 0:
+                new_exit_price = px
+                new_exit_time_ms = eff_ts
+            snap_eid = f"snap-exit:{wallet}:{eff_ts}"
+            if nv >= flow_track_floor and snap_eid not in seen_exit_ids:
+                exit_flow.append({
+                    "eid": snap_eid, "w": wallet, "t": eff_ts, "p": px,
+                    "usd": round(nv, 2), "m": True,
+                })
+                seen_exit_ids.add(snap_eid)
+                flow_mutated = True
+
+    # Prune rolling whale flow to flip_window_ms (anchor to latest observed timestamp or now).
+    anchor_now = max([int(now_ms)] + [int(x.get("t") or 0) for x in opp_flow]
+                     + [int(x.get("t") or 0) for x in exit_flow])
+    win_cutoff = max(created_at, anchor_now - int(flip_window_ms))
+    pruned_opp = [x for x in opp_flow if int(x.get("t") or 0) > win_cutoff]
+    pruned_exit = [x for x in exit_flow if int(x.get("t") or 0) > win_cutoff]
+    if len(pruned_opp) != len(opp_flow) or len(pruned_exit) != len(exit_flow):
+        flow_mutated = True
+    opp_flow, exit_flow = pruned_opp, pruned_exit
+
+    if mutated:
+        ladder["exited_member_wallets"] = exited_members
+    if flow_mutated:
+        if opp_flow or exit_flow:
+            ladder["recent_whale_flow"] = {"opp": opp_flow[-60:], "exit": exit_flow[-60:]}
+        else:
+            ladder.pop("recent_whale_flow", None)
+        mutated = True
+
+    # Also incorporate fresh snapshot opposite positions opened inside the flip window.
+    snap_opp_items: list[dict[str, Any]] = []
+    if opp_direction:
+        for (w, p_asset, p_market), pos in (position_map or {}).items():
+            if p_asset != asset or p_market != market or not getattr(pos, "is_open", False):
+                continue
+            if direction_of_size(getattr(pos, "signed_size", 0)) != opp_direction:
+                continue
+            if allowed_selected is not None and w not in allowed_selected and w not in member_set:
+                continue
+            opened = int(getattr(pos, "opened_at_ms", 0) or 0)
+            if opened <= win_cutoff or opened <= created_at:
+                continue
+            nv = _position_notional_usd(pos)
+            if nv >= flow_track_floor:
+                snap_opp_items.append({
+                    "eid": f"snap-opp:{w}:{opened}", "w": w, "t": opened,
+                    "p": float(decimal_value(getattr(pos, "entry_price", 0))),
+                    "usd": round(nv, 2),
+                })
+
+    # Tier 1: WHALE_FLIP (opposite > $5M AND simultaneous >= $1M same-dir exit).
+    if opp_direction and (opp_flow or snap_opp_items) and exit_flow:
+        # Eligible same-dir exits (>= $1M), member priority first, then largest USD.
+        big_exits = [x for x in exit_flow if float(x.get("usd") or 0.0) >= float(whale_flip_exit_usd)]
+        big_exits.sort(key=lambda x: (not bool(x.get("m")), -float(x.get("usd") or 0.0), int(x.get("t") or 0)))
+        for ex in big_exits:
+            ex_t = int(ex.get("t") or now_ms)
+            # Sum per-wallet opposite opened notional within flip_window_ms of ex_t.
+            opp_by_wallet: dict[str, float] = {}
+            opp_latest_t = 0
+            opp_latest_px = 0.0
+            for item in opp_flow:
+                it_t = int(item.get("t") or 0)
+                if abs(it_t - ex_t) > int(flip_window_ms):
+                    continue
+                w = str(item.get("w") or "")
+                opp_by_wallet[w] = opp_by_wallet.get(w, 0.0) + float(item.get("usd") or 0.0)
+                if it_t >= opp_latest_t:
+                    opp_latest_t = it_t
+                    opp_latest_px = float(item.get("p") or 0.0) or opp_latest_px
+            for item in snap_opp_items:
+                it_t = int(item.get("t") or 0)
+                if abs(it_t - ex_t) > int(flip_window_ms):
+                    continue
+                w = str(item.get("w") or "")
+                opp_by_wallet[w] = max(opp_by_wallet.get(w, 0.0), float(item.get("usd") or 0.0))
+                if it_t >= opp_latest_t:
+                    opp_latest_t = it_t
+                    opp_latest_px = float(item.get("p") or 0.0) or opp_latest_px
+            opp_total = sum(opp_by_wallet.values())
+            if opp_total > float(whale_flip_opposite_usd):
+                flip_ts = max(ex_t, opp_latest_t)
+                flip_px = (opp_latest_px or float(ex.get("p") or 0.0) or float(reference_price or 0.0))
+                ex_usd = float(ex.get("usd") or 0.0)
+                is_mem = bool(ex.get("m"))
+                role_fa = "والت عضو" if is_mem else "والت منتخب"
+                detail = (
+                    f"ورود خلاف‌جهت {_fmt_short_usd(opp_total)} ({len(opp_by_wallet)} والت) "
+                    f"+ خروج هم‌جهت {_fmt_short_usd(ex_usd)} ({role_fa})"
+                )
+                return {
+                    "reason": "WHALE_FLIP",
+                    "wallet": str(ex.get("w") or ""),
+                    "time_ms": flip_ts,
+                    "price": flip_px,
+                    "event_id": str(ex.get("eid") or "WHALE_FLIP"),
+                    "detail": detail,
+                    "flip_opposite_direction": opp_direction,
+                    "flip_opposite_wallets": opp_by_wallet,
+                    "flip_opposite_usd": opp_total,
+                    "flip_exit_wallet": str(ex.get("w") or ""),
+                    "flip_exit_usd": ex_usd,
+                    "flip_exit_is_member": is_mem,
+                }, mutated, new_member_exit
+
+    if not exited_members:
+        return None, mutated, False
+
+    ordered_exits = sorted(
+        exited_members.items(),
+        key=lambda kv: (int(kv[1].get("time_ms") or 0), kv[0]),
+    )
+
+    # Tier 2: WHALE_EXIT (single cohort member > $3M — even at loss).
+    for w, info in ordered_exits:
+        usd = float(info.get("notional_usd") or 0.0)
+        if usd > float(whale_single_exit_usd):
+            return {
+                "reason": "WHALE_EXIT",
+                "wallet": w,
+                "time_ms": int(info.get("time_ms") or now_ms),
+                "price": float(info.get("price") or 0.0) or float(reference_price or 0.0),
+                "event_id": str(info.get("event_id") or "WHALE_EXIT"),
+                "detail": f"حجم خروج نهنگ عضو {_fmt_short_usd(usd)}",
+            }, mutated, new_member_exit
+
+    # Tier 3: WALLET_EXIT consensus (>= min_exit_count cohort members — even at loss).
+    req = max(1, int(min_exit_count))
+    if len(ordered_exits) >= req:
+        decisive_w, decisive = ordered_exits[req - 1]
+        return {
+            "reason": "WALLET_EXIT",
+            "wallet": decisive_w,
+            "time_ms": int(decisive.get("time_ms") or now_ms),
+            "price": float(decisive.get("price") or 0.0) or float(reference_price or 0.0),
+            "event_id": str(decisive.get("event_id") or "WALLET_EXIT"),
+            "detail": f"خروج {len(ordered_exits)} والت عضو cohort",
+        }, mutated, new_member_exit
+
+    # Tier 4: WALLET_EXIT profitable (>= 1 member exited AND PnL >= +0.35%).
+    eff_entry = _trade_effective_entry(trade, ladder)
+    check_px = new_exit_price if (new_member_exit and new_exit_price > 0) else float(reference_price or 0.0)
+    if check_px <= 0:
+        check_px = float(ordered_exits[-1][1].get("price") or 0.0)
+    if eff_entry > 0 and check_px > 0 and direction in {"LONG", "SHORT"}:
+        pnl_frac = ((check_px - eff_entry) / eff_entry) if direction == "LONG" else ((eff_entry - check_px) / eff_entry)
+        if pnl_frac >= float(profit_floor_pct):
+            if new_member_exit and new_exit_from_event and new_exit_time_ms > 0:
+                ts_out = new_exit_time_ms
+                eid_out = str(ordered_exits[-1][1].get("event_id") or "WALLET_EXIT")
+                w_out = ordered_exits[-1][0]
+            else:
+                ts_out = int(now_ms)
+                eid_out = "POSITION_SNAPSHOT_EXIT"
+                w_out = ordered_exits[-1][0]
+            return {
+                "reason": "WALLET_EXIT",
+                "wallet": w_out,
+                "time_ms": ts_out,
+                "price": check_px,
+                "event_id": eid_out,
+                "detail": f"خروج {len(ordered_exits)} والت عضو در سود (+{pnl_frac * 100.0:.2f}٪)",
+            }, mutated, new_member_exit
+
+    return None, mutated, new_member_exit
+
+
 @dataclass
 class AggregateCoordinator:
     store: SqlRadarStore
@@ -491,6 +962,12 @@ class AggregateCoordinator:
     # from both 2-hour average entries and 3-wallet cohort signals.
     max_position_age_ms: int | None = FRESH_POSITION_MAX_AGE_MS
     max_entry_deviation: Decimal | None = FRESH_ENTRY_MAX_DEVIATION
+    wallet_exit_min_count: int = 3
+    wallet_exit_profit_floor_pct: float = 0.0035
+    whale_single_exit_usd: float = 3_000_000.0
+    whale_flip_opposite_usd: float = 5_000_000.0
+    whale_flip_exit_usd: float = 1_000_000.0
+    whale_flip_window_ms: int = 1_800_000
     last_error: str = ""
     _candidates: dict[str, AggregateCandidate] = field(default_factory=dict)
     _wallet_cache: tuple[float, set[str], set[str], dict[str, str]] | None = None
@@ -721,7 +1198,7 @@ class AggregateCoordinator:
                       price: float, exit_time_ms: int, hit_tps: int,
                       bundle, now_ms: int,
                       pattern_fa: str = "", pattern_code: str = "",
-                      monitor_tf: str = "") -> None:
+                      monitor_tf: str = "", exit_detail: str = "") -> None:
         if not self._has_entry_outbox(trade):
             return
         trade_id = str(trade.get("trade_id") or "")
@@ -730,7 +1207,8 @@ class AggregateCoordinator:
             trade, reason=reason, price=price,
             wallet_count=wallet_count, hit_tps=hit_tps,
             pattern_fa=pattern_fa, pattern_code=pattern_code,
-            monitor_tf=monitor_tf, exit_time_ms=exit_time_ms)
+            monitor_tf=monitor_tf, exit_time_ms=exit_time_ms,
+            exit_detail=exit_detail)
         created, outbox_id = self.store.create_aggregate_outbox(
             kind="AGGREGATE_EXIT",
             trade_id=trade_id,
@@ -785,13 +1263,15 @@ class AggregateCoordinator:
         self, trade: dict[str, Any],
         position_map: Mapping[tuple[str, str, str], PositionState],
         *, qualified_wallets: set[str],
+        selected_wallets: set[str] | None = None,
         bundle_cache: dict[str, Any],
         publication_ready: bool,
         now_ms: int,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         trade_id = str(trade["trade_id"])
         status = str(trade.get("status") or "").upper()
         asset = str(trade.get("asset") or "")
+        market = str(trade.get("market") or "PERP").upper()
         timeframe = str(trade.get("trigger_timeframe") or "4h").lower()
         created_at = int(trade.get("created_at_ms") or 0)
 
@@ -803,17 +1283,16 @@ class AggregateCoordinator:
                 self.store.update_aggregate_trade(trade_id, status="CLOSED")
                 trade["status"] = "CLOSED"
                 self._candidates.pop(trade_id, None)
-            return
+            return None
 
         if status != "OPEN":
-            return
+            return None
 
-        # 1. Inspect wallet exit events since last cursor (with 1s overlap).
+        # 1. Inspect wallet events since last cursor (with 1s overlap).
         cursor_ms = int(trade.get("last_event_check_ms") or created_at)
         since_ms = max(created_at, cursor_ms - 1000) if cursor_ms > 0 else 0
-        events = self.store.events_for_asset_since(
-            asset, since_ms=since_ms, end_ms=now_ms)
-        wallet_exit = _wallet_exit_event(events, trade, after_ms=created_at)
+        events = list(self.store.events_for_asset_since(
+            asset, since_ms=since_ms, end_ms=now_ms) or ())
 
         # 2. Check whether a new closed candle is due before fetching OHLCV.
         # On 1h/4h trades this skips ~98–99% of redundant 60s bundle fetches.
@@ -827,30 +1306,63 @@ class AggregateCoordinator:
         else:
             candle_due = now_ms >= (last_candle_ms + tf_dur_ms)
 
-        snap_exit_probe = (
-            _wallet_exit_from_positions(
-                trade, position_map, now_ms=now_ms, fallback_price=0.0)
-            if wallet_exit is None else None
+        ladder = copy.deepcopy(trade.get("ladder") or {})
+        if not self.trailing_stop_enabled:
+            ladder = _freeze_ladder_stop(ladder)
+
+        # Evaluate 4-tier WALLET_EXIT & whale-flip policy with zero extra OHLCV
+        # calls unless a bundle is actually needed for candle advance or price.
+        mark_ref = _position_map_mark_price(asset, market, position_map)
+        wallet_exit, policy_mutated, new_member_exit = evaluate_wallet_exit_policy(
+            trade, ladder,
+            events=events,
+            position_map=position_map,
+            selected_wallets=selected_wallets,
+            now_ms=now_ms,
+            reference_price=mark_ref,
+            min_exit_count=self.wallet_exit_min_count,
+            profit_floor_pct=self.wallet_exit_profit_floor_pct,
+            whale_single_exit_usd=self.whale_single_exit_usd,
+            whale_flip_opposite_usd=self.whale_flip_opposite_usd,
+            whale_flip_exit_usd=self.whale_flip_exit_usd,
+            flip_window_ms=self.whale_flip_window_ms,
         )
-        need_bundle = candle_due or wallet_exit is not None or snap_exit_probe is not None
+        need_bundle = (
+            candle_due
+            or wallet_exit is not None
+            or (new_member_exit and mark_ref <= 0)
+        )
         bundle = self._load_bundle(asset, bundle_cache) if need_bundle else None
         last_price = _bundle_price(bundle)
-        if wallet_exit is None:
-            wallet_exit = _wallet_exit_from_positions(
-                trade, position_map, now_ms=now_ms, fallback_price=last_price)
+        if wallet_exit is None and last_price > 0 and ladder.get("exited_member_wallets"):
+            # Re-check profit floor using the fresh bundle close if mark was absent/stale.
+            wallet_exit, policy_mutated_2, _ = evaluate_wallet_exit_policy(
+                trade, ladder,
+                events=(),
+                position_map=position_map,
+                selected_wallets=selected_wallets,
+                now_ms=now_ms,
+                reference_price=last_price,
+                min_exit_count=self.wallet_exit_min_count,
+                profit_floor_pct=self.wallet_exit_profit_floor_pct,
+                whale_single_exit_usd=self.whale_single_exit_usd,
+                whale_flip_opposite_usd=self.whale_flip_opposite_usd,
+                whale_flip_exit_usd=self.whale_flip_exit_usd,
+                flip_window_ms=self.whale_flip_window_ms,
+            )
+            policy_mutated = policy_mutated or policy_mutated_2
+        if wallet_exit is not None and float(wallet_exit.get("price") or 0.0) <= 0 and last_price > 0:
+            wallet_exit["price"] = last_price
 
         candles = (
             _closed_candles_after(bundle, timeframe, last_candle_ms, now_ms=now_ms)
             if (bundle is not None and candle_due) else []
         )
-        ladder = copy.deepcopy(trade.get("ladder") or {})
-        if not self.trailing_stop_enabled:
-            ladder = _freeze_ladder_stop(ladder)
 
         own_exit: dict[str, Any] | None = None
         new_tp_hits: list[tuple[int, float, int]] = []
         new_last_candle_ms = last_candle_ms
-        ladder_changed = False
+        ladder_changed = bool(policy_mutated)
 
         # Only inspect candles whose open timestamp is at/before a confirmed
         # wallet exit; candles strictly after a wallet exit cannot alter
@@ -1072,6 +1584,11 @@ class AggregateCoordinator:
             next_status = ("CLOSED"
                            if (still_open == 0 or fresh_open >= self.minimum_wallets)
                            else "EXITED_WAITING_COHORT_FLAT")
+            exit_detail = str(chosen_exit.get("detail") or "").strip()
+            if exit_detail:
+                ladder["exit_detail"] = exit_detail
+                updates["ladder"] = ladder
+                trade["ladder"] = ladder
             updates.update({
                 "status": next_status,
                 "exit_reason": chosen_exit["reason"],
@@ -1091,12 +1608,30 @@ class AggregateCoordinator:
                     hit_tps=hit_tps, bundle=bundle, now_ms=now_ms,
                     pattern_fa=str(chosen_exit.get("pattern_fa") or ""),
                     pattern_code=str(chosen_exit.get("pattern") or ""),
-                    monitor_tf=str(chosen_exit.get("monitor_tf") or ""))
+                    monitor_tf=str(chosen_exit.get("monitor_tf") or ""),
+                    exit_detail=exit_detail)
             if next_status == "CLOSED":
                 self._candidates.pop(trade_id, None)
+            if (str(chosen_exit.get("reason") or "").upper() == "WHALE_FLIP"
+                    and chosen_exit.get("flip_opposite_direction") in {"LONG", "SHORT"}):
+                return {
+                    "source_trade_id": trade_id,
+                    "source_public_code": trade_public_code(trade) or trade_id,
+                    "asset": asset,
+                    "market": market,
+                    "direction": str(chosen_exit["flip_opposite_direction"]),
+                    "opposite_wallets": dict(chosen_exit.get("flip_opposite_wallets") or {}),
+                    "opposite_usd": float(chosen_exit.get("flip_opposite_usd") or 0.0),
+                    "exit_wallet": str(chosen_exit.get("flip_exit_wallet") or ""),
+                    "exit_usd": float(chosen_exit.get("flip_exit_usd") or 0.0),
+                    "price": float(chosen_exit.get("price") or 0.0),
+                    "time_ms": int(chosen_exit.get("time_ms") or now_ms),
+                }
+            return None
         elif updates:
             self.store.update_aggregate_trade(trade_id, **updates)
             trade.update(updates)
+        return None
 
     def _publish_symbol_continuations(
         self, open_trades: Iterable[Mapping[str, Any]], *,
@@ -1266,6 +1801,168 @@ class AggregateCoordinator:
                 if item[4] >= cutoff
             }
 
+    def _open_trade_from_cohort(
+        self, cohort: OpenCohort, *, bundle, live_price: float,
+        active_trades: list[dict[str, Any]],
+        position_map: Mapping[tuple[str, str, str], PositionState],
+        now_ms: int, publication_ready: bool,
+        extra_meta: Mapping[str, Any] | None = None,
+    ) -> bool:
+        aggregate = self._build_candidate(
+            cohort, bundle, live_price=(live_price if live_price > 0 else None))
+        if aggregate is None:
+            return False
+        ladder = copy.deepcopy(aggregate.ladder or {})
+        if not self.trailing_stop_enabled:
+            ladder = _freeze_ladder_stop(ladder)
+        trade_id = f"smagg-{cohort.signature}"
+        existing_trade = self.store.get_aggregate_trade(trade_id)
+        public_code = (
+            trade_public_code(existing_trade)
+            if existing_trade is not None
+            else self.store.next_public_code(cohort.market)
+        )
+        # Persist per-member entry notionals so >$3M single-whale exits and
+        # >=$1M flip exits remain accurate even on snapshot disappearance.
+        member_notionals: dict[str, float] = {}
+        for w, val in getattr(cohort, "member_notionals", ()) or ():
+            fv = float(decimal_value(val))
+            if w and fv > 0:
+                member_notionals[str(w).strip().lower()] = round(fv, 2)
+        for w in cohort.wallets:
+            wl = str(w).strip().lower()
+            if wl not in member_notionals:
+                pos = position_map.get((wl, cohort.asset, cohort.market))
+                nv = _position_notional_usd(pos)
+                if nv > 0:
+                    member_notionals[wl] = round(nv, 2)
+        cand_meta = getattr(aggregate.candidate, "metadata", None)
+        if not isinstance(cand_meta, dict):
+            cand_meta = {}
+            aggregate.candidate.metadata = cand_meta
+        cand_meta["public_code"] = public_code
+        cand_meta["artifact_signal_id"] = public_code
+        if member_notionals:
+            cand_meta["member_notionals"] = dict(member_notionals)
+            ladder["member_notionals"] = dict(member_notionals)
+        if extra_meta:
+            for mk, mv in extra_meta.items():
+                cand_meta[str(mk)] = mv
+        ladder["public_code"] = public_code
+        last_candle = _latest_closed_ms(
+            bundle or aggregate.bundle, aggregate.trigger_timeframe, now_ms=now_ms)
+        actual_entry = decimal_value(
+            getattr(aggregate.candidate, "planned_entry", None)
+            or cohort.planned_entry)
+        if actual_entry <= 0:
+            actual_entry = cohort.planned_entry
+        record = {
+            "trade_id": trade_id,
+            "public_code": public_code,
+            "asset": cohort.asset,
+            "market": cohort.market,
+            "direction": cohort.direction,
+            "status": "OPEN",
+            "cohort_signature": cohort.signature,
+            "wallets": list(cohort.wallets),
+            "position_ids": list(cohort.position_ids),
+            "entries": [format(x, "f") for x in cohort.entries],
+            "tier_counts": cohort.tier_counts_dict(),
+            "total_notional_usd": format(cohort.total_notional_usd, "f"),
+            "average_entry": format(cohort.average_entry, "f"),
+            "entry_low": format(cohort.entry_low, "f"),
+            "entry_high": format(cohort.entry_high, "f"),
+            "planned_entry": format(actual_entry, "f"),
+            "first_entry_anchor": format(cohort.first_entry_anchor, "f"),
+            "first_entry_ms": int(cohort.first_entry_ms),
+            "trigger_timeframe": aggregate.trigger_timeframe,
+            "pattern_name": aggregate.pattern_name,
+            "stop_price": str(aggregate.stop_price),
+            "targets": [str(x) for x in aggregate.targets],
+            "candidate": _candidate_snapshot(aggregate),
+            "ladder": ladder,
+            "last_candle_ms": last_candle,
+            "last_event_check_ms": now_ms,
+            "created_at_ms": now_ms,
+            "updated_at_ms": now_ms,
+        }
+        if not self.store.create_aggregate_trade(record):
+            return False
+        # Do not pin full OHLCV DataFrames in RAM across hours; fresh
+        # bundles are injected on entry/TP/exit chart rendering.
+        self._candidates[trade_id] = _with_fields(aggregate, bundle=None)
+        active_trades.append(record)
+        if publication_ready:
+            self._enqueue_entry(
+                record, bundle=(bundle or aggregate.bundle), now_ms=now_ms)
+        return True
+
+    def _build_flip_cohort(
+        self, flip: Mapping[str, Any], *,
+        position_map: Mapping[tuple[str, str, str], PositionState],
+        wallet_tiers: Mapping[str, str],
+        fallback_price: float,
+    ) -> OpenCohort | None:
+        asset = str(flip.get("asset") or "")
+        market = str(flip.get("market") or "PERP").upper()
+        opp_dir = str(flip.get("direction") or "").upper()
+        if not asset or opp_dir not in {"LONG", "SHORT"}:
+            return None
+        opp_map = flip.get("opposite_wallets") or {}
+        if not opp_map:
+            return None
+        ordered = sorted(opp_map.items(), key=lambda kv: (-float(kv[1] or 0.0), str(kv[0])))
+        wallets: list[str] = []
+        pids: list[str] = []
+        entries: list[Decimal] = []
+        m_notionals: list[tuple[str, Decimal]] = []
+        t_counts: dict[str, int] = {}
+        first_ms = int(flip.get("time_ms") or _now_ms())
+        fb_dec = decimal_value(fallback_price)
+        for raw_w, raw_usd in ordered:
+            w = str(raw_w).strip().lower()
+            if not w:
+                continue
+            pos = position_map.get((w, asset, market))
+            pos_ok = (pos is not None and getattr(pos, "is_open", False)
+                      and direction_of_size(getattr(pos, "signed_size", 0)) == opp_dir)
+            entry_dec = decimal_value(getattr(pos, "entry_price", 0)) if pos_ok else Decimal("0")
+            if entry_dec <= 0:
+                entry_dec = fb_dec
+            if entry_dec <= 0:
+                continue
+            pid = _effective_position_id(pos) if pos_ok else f"flip:{w}:{first_ms}"
+            if pos_ok and int(getattr(pos, "opened_at_ms", 0) or 0) > 0:
+                first_ms = min(first_ms, int(getattr(pos, "opened_at_ms", 0)))
+            usd_dec = max(decimal_value(raw_usd),
+                          decimal_value(_position_notional_usd(pos)) if pos_ok else Decimal("0"))
+            wallets.append(w)
+            pids.append(pid)
+            entries.append(entry_dec)
+            m_notionals.append((w, usd_dec))
+            wt = str(wallet_tiers.get(w) or "").strip().upper()
+            if wt:
+                t_counts[wt] = t_counts.get(wt, 0) + 1
+        if not wallets:
+            return None
+        low, high = min(entries), max(entries)
+        mid = (low + high) / Decimal(2)
+        avg = sum(entries, Decimal("0")) / Decimal(len(entries))
+        total_usd = max(sum((v for _, v in m_notionals), Decimal("0")),
+                        decimal_value(flip.get("opposite_usd")))
+        sig = hashlib.sha256(
+            f"FLIP|{flip.get('source_trade_id')}|{opp_dir}".encode("utf-8")
+        ).hexdigest()[:24]
+        return OpenCohort(
+            asset=asset, market=market, direction=opp_dir,
+            wallets=tuple(wallets), position_ids=tuple(pids), entries=tuple(entries),
+            entry_low=low, entry_high=high, planned_entry=mid,
+            first_entry_anchor=entries[0], first_entry_ms=first_ms,
+            signature=sig, total_notional_usd=total_usd, average_entry=avg,
+            tier_counts=tuple((k, t_counts[k]) for k in (DIAMOND, GOLD, SILVER) if t_counts.get(k)),
+            member_notionals=tuple(m_notionals),
+        )
+
     def step(self, *, now_ms: int | None = None,
              publication_ready: bool = False) -> dict[str, int]:
         """Run one durable monitoring + outbox-scheduling pass."""
@@ -1284,18 +1981,61 @@ class AggregateCoordinator:
         bundle_cache: dict[str, Any] = {}
         active_trades = self.store.list_aggregate_trades(
             statuses=("OPEN", "EXITED_WAITING_COHORT_FLAT"))
+        pending_flips: list[dict[str, Any]] = []
+        sel_filter = selected_wallets or None
         for trade in active_trades:
-            self._monitor_trade(
+            flip_req = self._monitor_trade(
                 trade, position_map,
                 qualified_wallets=qualified_wallets,
+                selected_wallets=sel_filter,
                 bundle_cache=bundle_cache,
                 publication_ready=publication_ready,
                 now_ms=now,
             )
+            if flip_req is not None:
+                pending_flips.append(flip_req)
 
         # Reload active list after monitoring (exits/closures may have freed a side).
         active_trades = self.store.list_aggregate_trades(
             statuses=("OPEN", "EXITED_WAITING_COHORT_FLAT"))
+        created_count = 0
+
+        # Enter opposite-direction trades triggered by WHALE_FLIP immediately
+        # (bypasses the 3-wallet count gate because >$5M opposite + >=$1M exit).
+        for flip in pending_flips:
+            f_asset = str(flip.get("asset") or "")
+            f_market = str(flip.get("market") or "PERP").upper()
+            f_dir = str(flip.get("direction") or "").upper()
+            if any(
+                str(t.get("asset") or "") == f_asset
+                and str(t.get("market") or "PERP").upper() == f_market
+                and str(t.get("direction") or "").upper() == f_dir
+                and str(t.get("status") or "").upper() in {"OPEN", "EXITED_WAITING_COHORT_FLAT"}
+                for t in active_trades
+            ):
+                continue
+            bundle = self._load_bundle(f_asset, bundle_cache)
+            live_price = _resolve_live_price(
+                f_asset, bundle, open_positions, market=f_market, now_ms=now)
+            fb_px = live_price or float(flip.get("price") or 0.0)
+            flip_cohort = self._build_flip_cohort(
+                flip, position_map=position_map, wallet_tiers=wallet_tiers,
+                fallback_price=fb_px)
+            if flip_cohort is None:
+                continue
+            if self._open_trade_from_cohort(
+                flip_cohort, bundle=bundle, live_price=fb_px,
+                active_trades=active_trades, position_map=position_map,
+                now_ms=now, publication_ready=publication_ready,
+                extra_meta={
+                    "whale_flip_from": str(flip.get("source_public_code") or ""),
+                    "whale_flip_source_trade_id": str(flip.get("source_trade_id") or ""),
+                    "whale_flip_opposite_usd": round(float(flip.get("opposite_usd") or 0.0), 2),
+                    "whale_flip_exit_usd": round(float(flip.get("exit_usd") or 0.0), 2),
+                },
+            ):
+                created_count += 1
+
         cohort_wallet_filter: set[str] | None
         if self.require_tiered_wallets:
             cohort_wallet_filter = qualified_wallets
@@ -1312,7 +2052,6 @@ class AggregateCoordinator:
             max_position_age_ms=self.max_position_age_ms,
             max_entry_deviation=self.max_entry_deviation,
         )
-        created_count = 0
         for cohort in cohorts:
             # Skip candle loading/copying when an active same-direction trade
             # already blocks this cohort (reduces Railway CPU/RAM on every tick).
@@ -1332,73 +2071,12 @@ class AggregateCoordinator:
             if self._blocked_by_existing(
                     cohort, active_trades, current_price=current_price):
                 continue
-            aggregate = self._build_candidate(
-                cohort, bundle, live_price=(live_price if live_price > 0 else None))
-            if aggregate is None:
-                continue
-            ladder = copy.deepcopy(aggregate.ladder or {})
-            if not self.trailing_stop_enabled:
-                ladder = _freeze_ladder_stop(ladder)
-            trade_id = f"smagg-{cohort.signature}"
-            existing_trade = self.store.get_aggregate_trade(trade_id)
-            public_code = (
-                trade_public_code(existing_trade)
-                if existing_trade is not None
-                else self.store.next_public_code(cohort.market)
-            )
-            cand_meta = getattr(aggregate.candidate, "metadata", None)
-            if not isinstance(cand_meta, dict):
-                cand_meta = {}
-                aggregate.candidate.metadata = cand_meta
-            cand_meta["public_code"] = public_code
-            cand_meta["artifact_signal_id"] = public_code
-            ladder["public_code"] = public_code
-            last_candle = _latest_closed_ms(
-                bundle or aggregate.bundle, aggregate.trigger_timeframe, now_ms=now)
-            actual_entry = decimal_value(
-                getattr(aggregate.candidate, "planned_entry", None)
-                or cohort.planned_entry)
-            if actual_entry <= 0:
-                actual_entry = cohort.planned_entry
-            record = {
-                "trade_id": trade_id,
-                "public_code": public_code,
-                "asset": cohort.asset,
-                "market": cohort.market,
-                "direction": cohort.direction,
-                "status": "OPEN",
-                "cohort_signature": cohort.signature,
-                "wallets": list(cohort.wallets),
-                "position_ids": list(cohort.position_ids),
-                "entries": [format(x, "f") for x in cohort.entries],
-                "tier_counts": cohort.tier_counts_dict(),
-                "total_notional_usd": format(cohort.total_notional_usd, "f"),
-                "average_entry": format(cohort.average_entry, "f"),
-                "entry_low": format(cohort.entry_low, "f"),
-                "entry_high": format(cohort.entry_high, "f"),
-                "planned_entry": format(actual_entry, "f"),
-                "first_entry_anchor": format(cohort.first_entry_anchor, "f"),
-                "first_entry_ms": int(cohort.first_entry_ms),
-                "trigger_timeframe": aggregate.trigger_timeframe,
-                "pattern_name": aggregate.pattern_name,
-                "stop_price": str(aggregate.stop_price),
-                "targets": [str(x) for x in aggregate.targets],
-                "candidate": _candidate_snapshot(aggregate),
-                "ladder": ladder,
-                "last_candle_ms": last_candle,
-                "last_event_check_ms": now,
-                "created_at_ms": now,
-                "updated_at_ms": now,
-            }
-            if self.store.create_aggregate_trade(record):
-                # Do not pin full OHLCV DataFrames in RAM across hours; fresh
-                # bundles are injected on entry/TP/exit chart rendering.
-                self._candidates[trade_id] = _with_fields(aggregate, bundle=None)
-                active_trades.append(record)
+            if self._open_trade_from_cohort(
+                cohort, bundle=bundle, live_price=(live_price if live_price > 0 else 0.0),
+                active_trades=active_trades, position_map=position_map,
+                now_ms=now, publication_ready=publication_ready,
+            ):
                 created_count += 1
-                if publication_ready:
-                    self._enqueue_entry(
-                        record, bundle=(bundle or aggregate.bundle), now_ms=now)
 
         open_trades = [t for t in active_trades
                        if str(t.get("status") or "").upper() == "OPEN"]
@@ -1427,6 +2105,7 @@ class AggregateOutboxWorker:
     publisher: Any
     details: Any = None
     max_attempts: int = 8
+    separator: Any = None
 
     def _resolve_reply_to(self, row: Mapping[str, Any]) -> int:
         kind = str(row.get("kind") or "").upper()
@@ -1553,6 +2232,10 @@ class AggregateOutboxWorker:
         kind = str(row.get("kind") or "").upper()
         text = str(row.get("payload_text") or "")
         text_message_id = int(row.get("text_message_id") or 0)
+        sep_group = (
+            f"ACTIVITY:{int(row.get('window_start_ms') or 0)}"
+            if kind == "ACTIVITY" else outbox_id
+        )
         try:
             if not row.get("text_sent"):
                 if destination == "DETAILS":
@@ -1561,9 +2244,18 @@ class AggregateOutboxWorker:
                             outbox_id, error="DETAILS_CHANNEL_NOT_CONFIGURED",
                             next_attempt_ms=now, terminal=True)
                         return True
+                    if self.separator is not None:
+                        self.separator.maybe_send_before(
+                            self.details,
+                            chat_id=str(getattr(self.details, "chat_id", "") or ""),
+                            group_key=sep_group)
                     sent_id = self.details.send_text(text)
                     text_message_id = int(sent_id or 0)
                     self.store.mark_aggregate_text_sent(outbox_id, text_message_id)
+                    if self.separator is not None:
+                        self.separator.mark_posted(
+                            str(getattr(self.details, "chat_id", "") or ""),
+                            group_key=sep_group)
                 else:
                     reply_to = self._resolve_reply_to(row)
                     initial_markup = None
@@ -1572,9 +2264,18 @@ class AggregateOutboxWorker:
                         initial_markup = self._link_keyboard(
                             _LINK_TO_CHART_LABEL,
                             self._message_link(self.details, root_chart))
+                    if self.separator is not None:
+                        self.separator.maybe_send_before(
+                            self.publisher,
+                            chat_id=str(getattr(self.publisher, "chat_id", "") or ""),
+                            group_key=sep_group)
                     text_message_id = self._send_primary_text(
                         text, reply_to=reply_to, reply_markup=initial_markup)
                     self.store.mark_aggregate_text_sent(outbox_id, text_message_id)
+                    if self.separator is not None:
+                        self.separator.mark_posted(
+                            str(getattr(self.publisher, "chat_id", "") or ""),
+                            group_key=sep_group)
             if row.get("chart_required") and not row.get("chart_sent"):
                 chart = bytes(row.get("chart_bytes") or b"")
                 if not chart or self.details is None:
@@ -1585,11 +2286,20 @@ class AggregateOutboxWorker:
                     signal_url = self._message_link(self.publisher, text_message_id)
                     chart_markup = self._link_keyboard(
                         _LINK_TO_SIGNAL_LABEL, signal_url)
+                    if self.separator is not None:
+                        self.separator.maybe_send_before(
+                            self.details,
+                            chat_id=str(getattr(self.details, "chat_id", "") or ""),
+                            group_key=f"CHART:{outbox_id}")
                     chart_id = self._send_details_chart(
                         chart, caption, reply_to=chart_reply_to,
                         reply_markup=chart_markup)
                     self.store.mark_aggregate_chart_sent(
                         outbox_id, int(chart_id or 0))
+                    if self.separator is not None:
+                        self.separator.mark_posted(
+                            str(getattr(self.details, "chat_id", "") or ""),
+                            group_key=f"CHART:{outbox_id}")
                     if destination == "PRIMARY":
                         self._attach_primary_chart_link(text_message_id, chart_id)
             self.store.finish_aggregate_outbox(outbox_id, delivered_at_ms=now)

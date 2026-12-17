@@ -121,6 +121,7 @@ class OpenCohort:
     total_notional_usd: Decimal = Decimal("0")
     average_entry: Decimal = Decimal("0")
     tier_counts: tuple[tuple[str, int], ...] = ()
+    member_notionals: tuple[tuple[str, Decimal], ...] = ()
 
     @property
     def wallet_count(self) -> int:
@@ -132,6 +133,13 @@ class OpenCohort:
 
     def tier_counts_dict(self) -> dict[str, int]:
         return {tier: int(count) for tier, count in self.tier_counts if int(count) > 0}
+
+    def member_notionals_dict(self) -> dict[str, str]:
+        return {
+            str(wallet).strip().lower(): format(decimal_value(val), "f")
+            for wallet, val in self.member_notionals
+            if str(wallet).strip() and decimal_value(val) > 0
+        }
 
     def as_record(self) -> dict:
         return {
@@ -305,7 +313,10 @@ def open_cohorts(
                 f"{wallet}:{getattr(position, 'opened_at_ms', 0)}")
             for wallet, position in ordered)
         entries = tuple(_entry_of(position) for _, position in ordered)
-        total_notional = sum((_notional_of(position) for _, position in ordered),
+        member_notionals = tuple(
+            (wallet, _notional_of(position)) for wallet, position in ordered
+        )
+        total_notional = sum((val for _, val in member_notionals),
                              Decimal("0"))
         low, high = min(entries), max(entries)
         midpoint = (low + high) / Decimal(2)
@@ -331,7 +342,8 @@ def open_cohorts(
             entry_low=low, entry_high=high, planned_entry=midpoint,
             first_entry_anchor=anchor, first_entry_ms=first_ms,
             signature=signature, total_notional_usd=total_notional,
-            average_entry=average, tier_counts=tier_counts))
+            average_entry=average, tier_counts=tier_counts,
+            member_notionals=member_notionals))
     result.sort(key=lambda item: (-item.wallet_count, item.first_entry_ms,
                                   item.asset, item.market, item.direction))
     return result
@@ -1254,9 +1266,15 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     ts_ms = int(trade.get("created_at_ms") or trade.get("first_entry_ms") or 0)
     clock = _tehran_clock(ts_ms)
 
-    lines = [f"{hdr_dot} <b>VIVA-HYPERMONEY-SIGNALS</b>"]
+    flip_from = str(meta.get("whale_flip_from") or "").strip()
+    flip_opp = decimal_value(meta.get("whale_flip_opposite_usd"))
+    hdr_suffix = " · WHALE FLIP" if flip_from else ""
+    lines = [f"{hdr_dot} <b>VIVA-HYPERMONEY-SIGNALS{hdr_suffix}</b>"]
     if tier_label:
         lines.append(f"{_TIER_BADGE_EMOJI.get(tier_label, '🏅')} <b>{_esc(tier_label)}</b>")
+    if flip_from:
+        opp_txt = f" | حجم خلاف‌جهت: <b>{_esc(_fmt_usd(flip_opp))}</b>" if flip_opp > 0 else ""
+        lines.append(f"🔄 چرخش نهنگ از سیگنال <code>{_esc(flip_from)}</code>{opp_txt}")
     lines.extend([
         CARD_SEP,
         f"{_symbol_icon(symbol)} <b>{_esc(symbol)}</b>",
@@ -1500,7 +1518,8 @@ def format_tp_hit_fa(trade: Mapping, *, tp_label: str, price,
 def format_exit_fa(trade: Mapping, *, reason: str, price=None,
                    wallet_count: int = 0, hit_tps: int = 0,
                    pattern_fa: str = "", pattern_code: str = "",
-                   monitor_tf: str = "", exit_time_ms: int = 0) -> str:
+                   monitor_tf: str = "", exit_time_ms: int = 0,
+                   exit_detail: str = "") -> str:
     """Final exit reply posted once to VIVA-MON-SIGNALS (with chart in details)."""
     market = str(trade.get("market") or "PERP")
     symbol = public_symbol(str(trade.get("asset") or ""), market)
@@ -1524,10 +1543,14 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
         "TRAIL_STOP": "🔐 <b>VIVA-HYPERMONEY-SIGNALS · TRAIL EXIT</b>",
         "CANDLE_REVERSAL": "🕯 <b>VIVA-HYPERMONEY-SIGNALS · REVERSAL EXIT</b>",
         "WALLET_EXIT": "👥 <b>VIVA-HYPERMONEY-SIGNALS · WALLET EXIT</b>",
+        "WHALE_EXIT": "🐋 <b>VIVA-HYPERMONEY-SIGNALS · WHALE EXIT</b>",
+        "WHALE_FLIP": "🔄 <b>VIVA-HYPERMONEY-SIGNALS · WHALE FLIP</b>",
         "STOP": "🛑 <b>VIVA-HYPERMONEY-SIGNALS · SL HIT</b>",
     }
     why_map = {
         "WALLET_EXIT": "خروج والت عضو aggregate",
+        "WHALE_EXIT": "خروج نهنگ بزرگ (بیش از 3 میلیون دلار)",
+        "WHALE_FLIP": "چرخش نهنگ‌ها (ورود سنگین خلاف جهت و خروج هم‌زمان)",
         "STOP": "برخورد به استاپ اولیه",
         "TRAIL_STOP": "برخورد به استاپ متحرک (حفظ سود)",
         "CANDLE_REVERSAL": "الگوی کندلی برگشتی معتبر پس از هدف اول",
@@ -1535,6 +1558,9 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
         "LADDER_COMPLETE": "تکمیل نردبان اهداف",
     }
     why = why_map.get(rc, str(reason or "خروج"))
+    detail_txt = str(exit_detail or ladder.get("exit_detail") or "").strip()
+    if detail_txt and rc in {"WALLET_EXIT", "WHALE_EXIT", "WHALE_FLIP"}:
+        why = f"{why} — {detail_txt}"
     if rc == "CANDLE_REVERSAL" and (pat_fa or pat_en):
         pat_txt = f"{pat_fa} ({pat_en})" if (pat_fa and pat_en) else (pat_fa or pat_en)
         why = f"الگوی {pat_txt}" + (f" در تایم {mon}" if mon else "")
@@ -1559,6 +1585,8 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
         lines.append(f"🕒 Tehran time: {clock}")
 
     lines.extend([CARD_SEP, "📋 <b>خلاصه خروج</b>", f"• علت خروج: <b>{_esc(why)}</b>"])
+    if rc == "WHALE_FLIP":
+        lines.append("• وضعیت جهت جدید: ورود معامله در جهت مخالف در حال ارسال است.")
     p_exit = 0.0
     if price is not None and str(price).strip() != "":
         p_val = decimal_value(price)

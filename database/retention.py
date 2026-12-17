@@ -7,7 +7,9 @@ No deletion happens unless the caller explicitly passes ``dry_run=False``.
 """
 from __future__ import annotations
 
+import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
@@ -15,6 +17,40 @@ from database.candidate_store import _connection, _reset_active_cache, _use_pg
 
 _TERMINAL_RESULTS = ("WIN", "LOSS", "CANCELLED", "BREAKEVEN", "NO_FILL")
 _ACTIVE_CANDIDATE_STATES = ("EDUCATIONAL", "APPROACHING", "QUALITY_HOLD", "CONFIRMED")
+_PHASE1_CLEANUP_SENTINEL = "retention_phase1_cleanup_v1"
+_SPOT_ARTIFACT_PREFIXES = (
+    "lifecycle_artifact:VIVA-SPOT-%",
+    "render_identity:VIVA-SPOT-%",
+    "zoom_freeze:VIVA-SPOT-%",
+    "zoom_freeze_x:VIVA-SPOT-%",
+    "app_chart|VIVA-SPOT-%",
+    "app_msg|VIVA-SPOT-%",
+    "setup_chain|VIVA-SPOT-%",
+)
+
+
+def _has_sm_aggregate_trades(conn, pg: bool) -> bool:
+    """Return True when the Smart Money aggregate trades table exists."""
+    try:
+        if pg:
+            row = conn.execute(
+                "SELECT to_regclass('public.smart_money_aggregate_trades') AS tbl"
+            ).fetchone()
+            return bool(_cell(row, "tbl", 0))
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='smart_money_aggregate_trades'"
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _legacy_spot_disabled() -> bool:
+    raw = os.getenv("SPOT_ENGINE_ENABLED")
+    if raw is None or not str(raw).strip():
+        return False
+    return str(raw).strip().lower() in {"0", "false", "off", "no", "disabled"}
 
 
 def _hours(name: str, default: int) -> int:
@@ -102,6 +138,7 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
     app_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_APP_RECEIPT_HOURS", 720)))
     cache_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_EPHEMERAL_CACHE_HOURS", 720)))
     counter_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_COUNTER_HOURS", 336)))
+    deephist_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_DEEPHIST_HOURS", 168)))
     event_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_ORPHAN_EVENT_HOURS", 2160)))
     now_text = _stamp(now)
 
@@ -142,6 +179,22 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
             ),
             params=(tuple(_ACTIVE_CANDIDATE_STATES)
                     + (candidate_cutoff, confirmed_candidate_cutoff)),
+            table="signal_candidates", column="signal_id",
+            dry_run=dry_run, limit=limit,
+        )
+        # Confirmed candidate rows are transient staging copies of rows already
+        # persisted in ``signals``; remove once their canonical signal is settled.
+        _operation(
+            conn, report, name="settled_confirmed_candidates",
+            select_sql=(
+                "SELECT c.signal_id FROM signal_candidates c "
+                "LEFT JOIN signals s ON s.signal_id=c.signal_id "
+                "WHERE c.status='CONFIRMED' "
+                "AND COALESCE(c.updated_at, c.created_at, '') < ? "
+                "AND (s.signal_id IS NULL OR s.closed_at IS NOT NULL "
+                f"OR s.result IN ({terminal}))"
+            ),
+            params=(confirmed_candidate_cutoff,) + _TERMINAL_RESULTS,
             table="signal_candidates", column="signal_id",
             dry_run=dry_run, limit=limit,
         )
@@ -209,17 +262,29 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
             event_item["deleted"] = deleted
 
         # Replaceable high-volume caches/counters get straightforward age
-        # bounds.  deephist and render_identity are excluded: the former is a
-        # bounded API-saving symbol cache, the latter canonical chart geometry.
+        # bounds.  Canonical render_identity rows are preserved below.
         kv_age_policies: List[Tuple[str, str, str]] = [
             ("ephemeral_zrefine", "zrefine:%", cache_cutoff),
             ("ephemeral_tc_mints", "TCMINT|%", cache_cutoff),
+            ("old_deephist_cache", "deephist:%", deephist_cutoff),
+            ("old_tg_delete_attempts", "telegram_delete_attempt:%", counter_cutoff),
+            ("old_tg_delete_receipts", "telegram_delete_receipt:%", counter_cutoff),
             ("old_tier_hour_counters", "tier_hour_setup:%", counter_cutoff),
             ("old_publication_hour_counters", "publication_hour_v1:%", counter_cutoff),
             ("old_tier_day_counters", "tier_day_%", app_cutoff),
             ("old_session_counters", "tier_session_count:%", app_cutoff),
         ]
         kv_deleted_any = False
+        if (_legacy_spot_disabled()
+                and str(os.getenv("RETENTION_PURGE_LEGACY_SPOT", "1") or "1").strip().lower()
+                in {"1", "true", "on", "yes"}):
+            keys = _operation(
+                conn, report, name="discontinued_spot_kv",
+                select_sql="SELECT key FROM bot_kv WHERE substr(key, 1, 5) = 'spot_'",
+                params=(), table="bot_kv", column="key",
+                dry_run=dry_run, limit=limit,
+            )
+            kv_deleted_any = kv_deleted_any or bool(keys)
         for op_name, pattern, cutoff in kv_age_policies:
             keys = _operation(
                 conn, report, name=op_name,
@@ -243,23 +308,45 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
                 "SELECT k.key FROM bot_kv k "
                 f"LEFT JOIN signals s ON s.signal_id={app_sid} "
                 f"LEFT JOIN signal_candidates c ON c.signal_id={app_sid} "
-                "WHERE k.key LIKE 'app_msg|%' AND k.updated_at < ? "
+                "WHERE k.key LIKE ? AND k.updated_at < ? "
                 "AND c.signal_id IS NULL AND (s.signal_id IS NULL OR s.closed_at IS NOT NULL "
                 f"OR s.result IN ({terminal}))"
             ),
-            params=(app_cutoff,) + _TERMINAL_RESULTS,
+            params=("app_msg|%", app_cutoff) + _TERMINAL_RESULTS,
             table="bot_kv", column="key", dry_run=dry_run, limit=limit,
         )
         kv_deleted_any = kv_deleted_any or bool(keys)
 
-        # Signal-id keyed render/chart rows are retained for canonical signals,
-        # but never forever for detector rows that vanished without publication.
+        # Signal-id keyed render/chart rows are retained for canonical signals
+        # and actively OPEN Smart Money aggregate trades, but never forever for
+        # detector rows that vanished without publication.
+        has_sm_trades = _has_sm_aggregate_trades(conn, pg)
         exact_prefixes = (
             "render_identity:", "zoom_freeze:", "zoom_freeze_x:", "app_chart|",
         )
         for prefix in exact_prefixes:
             suffix_expr = f"substr(k.key, {len(prefix) + 1})"
             op_name = "orphan_" + prefix.rstrip(":|").replace("|", "_")
+            sm_guard = ""
+            extra_params: Tuple[Any, ...] = ()
+            if has_sm_trades:
+                # Smart Money aggregate charts lock under either:
+                #   - ``smagg-<cohort_sig[:12]>-<tf>`` (signal_id)
+                #   - full ``trade_id`` (``smagg-<24hex>``)
+                #   - ``VIVA-HYMY-P0000001`` (artifact_signal_id in ladder_json)
+                # Bind ``%`` literals via placeholders so psycopg2 never parses
+                # them as format specifiers.
+                sm_guard = (
+                    " AND NOT EXISTS ("
+                    "SELECT 1 FROM smart_money_aggregate_trades t "
+                    "WHERE t.status = 'OPEN' AND ("
+                    f"{suffix_expr} = t.trade_id "
+                    f"OR {suffix_expr} LIKE ('smagg-' || substr(t.cohort_signature, 1, 12) || ?) "
+                    f"OR ({suffix_expr} LIKE ? "
+                    f"AND COALESCE(t.ladder_json, '') LIKE (? || {suffix_expr} || ?))"
+                    "))"
+                )
+                extra_params = ("%", "VIVA-HYMY-%", "%", "%")
             keys = _operation(
                 conn, report, name=op_name,
                 select_sql=(
@@ -267,9 +354,10 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
                     f"LEFT JOIN signals s ON s.signal_id={suffix_expr} "
                     f"LEFT JOIN signal_candidates c ON c.signal_id={suffix_expr} "
                     "WHERE k.key LIKE ? AND k.updated_at < ? "
-                    "AND s.signal_id IS NULL AND c.signal_id IS NULL"
+                    f"AND s.signal_id IS NULL AND c.signal_id IS NULL{sm_guard}"
                 ),
-                params=(prefix + "%", orphan_cutoff), table="bot_kv", column="key",
+                params=(prefix + "%", orphan_cutoff) + extra_params,
+                table="bot_kv", column="key",
                 dry_run=dry_run, limit=limit,
             )
             kv_deleted_any = kv_deleted_any or bool(keys)
@@ -281,11 +369,11 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
                 "SELECT k.key FROM bot_kv k "
                 f"JOIN signals s ON s.signal_id={app_chart_sid} "
                 f"LEFT JOIN signal_candidates c ON c.signal_id={app_chart_sid} "
-                "WHERE k.key LIKE 'app_chart|%' AND k.updated_at < ? "
+                "WHERE k.key LIKE ? AND k.updated_at < ? "
                 "AND c.signal_id IS NULL AND (s.closed_at IS NOT NULL "
                 f"OR s.result IN ({terminal}))"
             ),
-            params=(app_cutoff,) + _TERMINAL_RESULTS,
+            params=("app_chart|%", app_cutoff) + _TERMINAL_RESULTS,
             table="bot_kv", column="key", dry_run=dry_run, limit=limit,
         )
         kv_deleted_any = kv_deleted_any or bool(keys)
@@ -298,11 +386,11 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
                 f"LEFT JOIN signal_public_code_registry r ON r.public_code={setup_code} "
                 "LEFT JOIN signals s ON s.signal_id=r.signal_id "
                 "LEFT JOIN signal_candidates c ON c.signal_id=r.signal_id "
-                "WHERE k.key LIKE 'setup_chain|%' AND k.updated_at < ? "
+                "WHERE k.key LIKE ? AND k.updated_at < ? "
                 "AND c.signal_id IS NULL AND (r.public_code IS NULL OR s.signal_id IS NULL "
                 f"OR s.closed_at IS NOT NULL OR s.result IN ({terminal}))"
             ),
-            params=(app_cutoff,) + _TERMINAL_RESULTS,
+            params=("setup_chain|%", app_cutoff) + _TERMINAL_RESULTS,
             table="bot_kv", column="key", dry_run=dry_run, limit=limit,
         )
         kv_deleted_any = kv_deleted_any or bool(keys)
@@ -338,4 +426,163 @@ def run_retention(*, dry_run: bool = True, batch_limit: int = 500,
     return report
 
 
-__all__ = ["run_retention"]
+def _upsert_kv(conn, key: str, payload: Dict[str, Any], stamp: str, pg: bool) -> None:
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if pg:
+        conn.execute(
+            "INSERT INTO bot_kv (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at",
+            (key, body, stamp),
+        )
+    else:
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_kv (key, value, updated_at) VALUES (?, ?, ?)",
+            (key, body, stamp),
+        )
+
+
+def run_one_shot_cleanup_if_needed(
+    *,
+    batch_limit: int = 2500,
+    max_passes: int = 80,
+    vacuum: bool = True,
+    purge_spot: bool | None = None,
+    now: datetime | None = None,
+) -> Dict[str, Any]:
+    """Run the idempotent Phase-1 bloat drain + VACUUM FULL once as ``viva_app``.
+
+    In production ``bot_kv``, ``signal_candidates``, ``signals``,
+    ``signal_public_code_registry``, and ``active_signals`` are owned by the
+    application role (``viva_app``), so draining them here in bounded batches
+    avoids privilege escalation while keeping canonical published ``signals``
+    and OPEN Smart Money aggregate trade geometry completely untouched.
+    """
+    now = now or datetime.now(timezone.utc)
+    now_text = _stamp(now)
+    pg = _use_pg()
+    do_spot = _legacy_spot_disabled() if purge_spot is None else bool(purge_spot)
+
+    with _connection() as conn:
+        seen = conn.execute(
+            "SELECT value FROM bot_kv WHERE key = ?",
+            (_PHASE1_CLEANUP_SENTINEL,),
+        ).fetchone()
+        if seen is not None:
+            return {"skipped": True, "sentinel": _PHASE1_CLEANUP_SENTINEL}
+
+    summary: Dict[str, Any] = {
+        "skipped": False,
+        "started_at": now_text,
+        "deleted": {},
+        "passes": 0,
+        "vacuum": {},
+    }
+
+    if pg:
+        try:
+            with _connection() as conn:
+                row = conn.execute(
+                    "SELECT pg_database_size(current_database()) AS sz"
+                ).fetchone()
+                summary["db_bytes_before"] = int(_cell(row, "sz", 0) or 0)
+        except Exception:
+            pass
+
+    # 1. Remove owner-approved replaceable deephist cache + retired spot KV.
+    direct_deleted: Dict[str, int] = {}
+    with _connection() as conn:
+        cur = conn.execute("DELETE FROM bot_kv WHERE key LIKE ?", ("deephist:%",))
+        direct_deleted["deephist"] = max(0, int(getattr(cur, "rowcount", 0) or 0))
+        if do_spot:
+            cur = conn.execute("DELETE FROM bot_kv WHERE substr(key, 1, 5) = 'spot_'")
+            direct_deleted["spot_kv"] = max(0, int(getattr(cur, "rowcount", 0) or 0))
+            spot_art = 0
+            for pat in _SPOT_ARTIFACT_PREFIXES:
+                cur = conn.execute("DELETE FROM bot_kv WHERE key LIKE ?", (pat,))
+                spot_art += max(0, int(getattr(cur, "rowcount", 0) or 0))
+            direct_deleted["spot_artifacts"] = spot_art
+        # Also remove already-purged dead candidates older than 3 days (TOAST bloat).
+        cand_3d = _stamp(now - timedelta(hours=72))
+        active_marks = ",".join("?" for _ in _ACTIVE_CANDIDATE_STATES)
+        cur = conn.execute(
+            "DELETE FROM signal_candidates WHERE COALESCE(telegram_purged_at,'')<>'' "
+            f"AND status NOT IN ({active_marks}) "
+            "AND COALESCE(updated_at, created_at, '') < ?",
+            tuple(_ACTIVE_CANDIDATE_STATES) + (cand_3d,),
+        )
+        direct_deleted["purged_candidates_3d"] = max(
+            0, int(getattr(cur, "rowcount", 0) or 0))
+    summary["deleted"].update(direct_deleted)
+
+    # 2. Drain remaining retention backlog in bounded short transactions.
+    totals: Dict[str, int] = dict(direct_deleted)
+    limit = max(100, min(int(batch_limit or 2500), 5000))
+    for _ in range(max(1, int(max_passes or 80))):
+        rep = run_retention(dry_run=False, batch_limit=limit, now=now)
+        summary["passes"] += 1
+        for op_name, item in (rep.get("operations") or {}).items():
+            cnt = int(item.get("deleted") or 0)
+            if cnt:
+                totals[op_name] = totals.get(op_name, 0) + cnt
+        if int(rep.get("deleted_total") or 0) <= 0:
+            break
+        time.sleep(0.02)
+    summary["deleted"] = totals
+
+    # 3. Reclaim physical disk & TOAST pages for viva_app-owned bloated tables.
+    if pg and vacuum:
+        try:
+            from database.candidate_store import _pg_connect
+            raw = _pg_connect()
+            try:
+                raw.autocommit = True
+                cur = raw.cursor()
+                try:
+                    cur.execute("SET statement_timeout = '180s'")
+                except Exception:
+                    pass
+                for tbl in (
+                    "bot_kv",
+                    "signal_candidates",
+                    "signal_public_code_registry",
+                    "active_signals",
+                    "signals",
+                ):
+                    try:
+                        cur.execute(f"VACUUM FULL ANALYZE {tbl}")
+                        summary["vacuum"][tbl] = "FULL_OK"
+                    except Exception as exc:
+                        err = str(exc).strip().replace("\n", " ")[:160]
+                        try:
+                            cur.execute(f"VACUUM ANALYZE {tbl}")
+                            summary["vacuum"][tbl] = f"ANALYZE_OK:{err}"
+                        except Exception as exc2:
+                            summary["vacuum"][tbl] = f"ERR:{str(exc2)[:160]}"
+            finally:
+                raw.close()
+        except Exception as exc:
+            summary["vacuum"]["_connect"] = f"ERR:{str(exc)[:160]}"
+
+    if pg:
+        try:
+            with _connection() as conn:
+                row = conn.execute(
+                    "SELECT pg_database_size(current_database()) AS sz"
+                ).fetchone()
+                summary["db_bytes_after"] = int(_cell(row, "sz", 0) or 0)
+        except Exception:
+            pass
+
+    summary["finished_at"] = _stamp(datetime.now(timezone.utc))
+    with _connection() as conn:
+        _upsert_kv(conn, _PHASE1_CLEANUP_SENTINEL, summary, summary["finished_at"], pg)
+    _reset_active_cache()
+    try:
+        from database.bot_kv import _reset_cache
+        _reset_cache()
+    except Exception:
+        pass
+    return summary
+
+
+__all__ = ["run_retention", "run_one_shot_cleanup_if_needed"]
