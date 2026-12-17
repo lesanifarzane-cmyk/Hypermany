@@ -482,3 +482,151 @@ def test_albrox_mid_tf_suppressed_only_when_sm_enabled_on_mid_tf(monkeypatch):
     )
     assert mv7.tf_channel_publish_confirmed(cand) == 0
 
+
+def test_two_tier_high_growth_watchlist_and_single_best_alt_venue():
+    from data.ourbit_spot import (
+        get_bitget_spot_deals,
+        get_bitget_spot_depth,
+        get_bitget_spot_klines,
+        get_bitget_spot_tickers,
+        get_gate_spot_deals,
+        get_gate_spot_depth,
+        get_gate_spot_klines,
+        get_gate_spot_tickers,
+    )
+    from smart_money.spot_hunter import DEFAULT_WATCHLIST_BASES, normalize_watchlist
+
+    assert len(DEFAULT_WATCHLIST_BASES) == 13
+    assert "IRYS" in DEFAULT_WATCHLIST_BASES and "JCT" in DEFAULT_WATCHLIST_BASES
+    assert normalize_watchlist("jct/usdt، EVAA_USDT, evaa, BTC, USDT, irys") == ["JCT", "EVAA", "IRYS"]
+
+    clear_spot_cache()
+    now_ms = 1_797_520_000_000
+
+    class _Resp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._p = payload
+        def raise_for_status(self): pass
+        def json(self): return self._p
+
+    # High-growth tier (rank <= 1200, mcap >= $5M) allows seed-tagged INIT (#366),
+    # while still blocking monitoring and meme projects.
+    def _cg_get(url, params=None, **_k):
+        if "coingecko" in url and (params or {}).get("page", 1) == 1:
+            return _Resp([
+                {"symbol": "init", "name": "Initia", "market_cap_rank": 366, "market_cap": 51_400_000, "current_price": 0.23},
+                {"symbol": "evaa", "name": "EVAA Protocol", "market_cap_rank": 1088, "market_cap": 9_290_000, "current_price": 0.52},
+                {"symbol": "badm", "name": "BadMon", "market_cap_rank": 120, "market_cap": 200_000_000, "current_price": 0.4},
+                {"symbol": "pepe", "name": "Pepe", "market_cap_rank": 40, "market_cap": 4_000_000_000, "current_price": 0.00001},
+            ])
+        if "binance.com/bapi" in url:
+            return _Resp({"data": [
+                {"b": "INIT", "q": "USDT", "an": "Initia", "st": "TRADING", "c": "0.23", "cs": "220000000", "tags": ["seed"]},
+                {"b": "BADM", "q": "USDT", "an": "BadMon", "st": "TRADING", "c": "0.4", "cs": "500000000", "tags": ["monitoring"]},
+            ]})
+        return _Resp([])
+
+    meta = get_credible_spot_metadata(max_rank=1200, min_mcap_usd=5_000_000, ttl_seconds=60, getter=_cg_get)
+    assert "INIT" in meta and "EVAA" in meta
+    assert "BADM" not in meta and "PEPE" not in meta
+
+    # Verify Gate & Bitget parsers normalize payloads identically.
+    g_t = get_gate_spot_tickers(ttl_seconds=0, getter=lambda *_a, **_k: _Resp([
+        {"currency_pair": "EVAA_USDT", "last": "0.52", "quote_volume": "4580000", "change_percentage": "12.5", "high_24h": "0.55", "low_24h": "0.46"},
+    ]))
+    assert g_t[0]["base"] == "EVAA" and g_t[0]["rate_24h"] == pytest.approx(0.125)
+    g_k = get_gate_spot_klines("EVAA_USDT", ttl_seconds=0, getter=lambda *_a, **_k: _Resp([
+        [str(now_ms // 1000 - 3600), "100000", "0.52", "0.53", "0.50", "0.51", "192307", "true"],
+    ]))
+    assert g_k[0]["open"] == pytest.approx(0.51) and g_k[0]["volume_quote"] == pytest.approx(100_000.0)
+    assert get_gate_spot_deals("EVAA_USDT", getter=lambda *_a, **_k: _Resp([
+        {"price": "0.52", "amount": "100", "side": "buy", "create_time_ms": str(now_ms)},
+    ]))[0]["is_buy"] is True
+    assert get_gate_spot_depth("EVAA_USDT", getter=lambda *_a, **_k: _Resp(
+        {"bids": [["0.519", "1000"]], "asks": [["0.521", "1000"]]},
+    ))["bids"][0][0] == pytest.approx(0.519)
+
+    b_t = get_bitget_spot_tickers(ttl_seconds=0, getter=lambda *_a, **_k: _Resp({"code": "00000", "data": [
+        {"symbol": "JCTUSDT", "lastPr": "0.0008", "usdtVolume": "266000", "change24h": "0.08", "high24h": "0.0009", "low24h": "0.0007"},
+    ]}))
+    assert b_t[0]["base"] == "JCT" and b_t[0]["volume_quote"] == pytest.approx(266_000.0)
+    b_k = get_bitget_spot_klines("JCTUSDT", ttl_seconds=0, getter=lambda *_a, **_k: _Resp({"code": "00000", "data": [
+        [str(now_ms - 3_600_000), "0.00075", "0.00082", "0.00074", "0.0008", "10000000", "8000", "8000"],
+    ]}))
+    assert b_k[0]["close"] == pytest.approx(0.0008) and b_k[0]["volume_quote"] == pytest.approx(8000.0)
+    assert get_bitget_spot_deals("JCTUSDT", getter=lambda *_a, **_k: _Resp({"code": "00000", "data": [
+        {"price": "0.0008", "size": "5000", "side": "sell", "ts": str(now_ms)},
+    ]}))[0]["is_buy"] is False
+    assert get_bitget_spot_depth("JCTUSDT", getter=lambda *_a, **_k: _Resp({"code": "00000", "data":
+        {"bids": [["0.00079", "500000"]], "asks": [["0.00081", "500000"]]},
+    }))["asks"][0][0] == pytest.approx(0.00081)
+
+    # Worker picks Gate for EVAA ($4.58M > Bitget $900K > Ourbit $96K) so klines are fetched ONCE,
+    # and watchlist JCT (outside cred_map & ourbit_top_k=1) is still scanned on Bitget.
+    def _mk_hourly(px=0.50, base_v=20_000.0, spike_v=140_000.0):
+        t_base = ((now_ms // 7_200_000) - 24) * 7_200_000
+        out = []
+        for i in range(48):
+            t = t_base + i * 3_600_000
+            if i >= 46:
+                out.append({"open_time_ms": t, "close_time_ms": t + 3_599_999, "open": px, "high": px * 1.07, "low": px * 0.99, "close": px * 1.06, "volume_quote": spike_v / 2})
+            else:
+                out.append({"open_time_ms": t, "close_time_ms": t + 3_599_999, "open": px, "high": px * 1.01, "low": px * 0.99, "close": px, "volume_quote": base_v / 2})
+        return out
+
+    calls = {"gate": [], "bitget": [], "ourbit": []}
+    good_deals = [
+        {"price": 0.53 + (i % 4) * 0.0005, "qty": 500 + i * 73, "quote_usd": (500 + i * 73) * 0.53,
+         "is_buy": (i % 5 != 0), "ts_ms": now_ms - i * 1000}
+        for i in range(30)
+    ]
+    good_depth = {"bids": [(0.529, 10_000), (0.525, 10_000)], "asks": [(0.531, 10_000)]}
+    kv = {"sm_spot_hunter:watchlist_v1": {"symbols": ["JCT"]}}
+    sent = []
+
+    class _Pub:
+        def send(self, txt): sent.append(txt)
+
+    seq = {"n": 0}
+    def _next_code():
+        seq["n"] += 1
+        return f"VIVA-HYMY-S{seq['n']:07d}"
+
+    w = SpotHunterWorker(
+        cfg=SpotHunterConfig(ourbit_top_k=1),
+        publisher=_Pub(),
+        next_code_fn=_next_code,
+        kv_get=lambda k, d=None: kv.get(k, d),
+        kv_set=lambda k, v: kv.__setitem__(k, v),
+        credibility_fn=lambda **_k: {
+            "EVAA": {"rank": 1088, "market_cap": 9_290_000.0, "source": "mock"},
+        },
+        binance_tickers_fn=lambda: [],
+        ourbit_symbols_fn=lambda: [
+            {"base": "EVAA", "symbol": "EVAA_USDT", "status": 1, "price": 0.52, "volume_quote": 96_000, "rate_24h": 0.05},
+            {"base": "JCT", "symbol": "JCT_USDT", "status": 1, "price": 0.52, "volume_quote": 38_000, "rate_24h": 0.05},
+        ],
+        ourbit_klines_fn=lambda p, **_k: calls["ourbit"].append(p) or [],
+        gate_tickers_fn=lambda: [
+            {"base": "EVAA", "symbol": "EVAA_USDT", "price": 0.52, "volume_quote": 4_580_000, "rate_24h": 0.05},
+        ],
+        gate_klines_fn=lambda p, **_k: calls["gate"].append(p) or _mk_hourly(0.50),
+        gate_deals_fn=lambda _p: good_deals,
+        gate_depth_fn=lambda _p: good_depth,
+        bitget_tickers_fn=lambda: [
+            {"base": "EVAA", "symbol": "EVAAUSDT", "price": 0.52, "volume_quote": 900_000, "rate_24h": 0.05},
+            {"base": "JCT", "symbol": "JCTUSDT", "price": 0.52, "volume_quote": 266_000, "rate_24h": 0.05},
+        ],
+        bitget_klines_fn=lambda p, **_k: calls["bitget"].append(p) or _mk_hourly(0.50),
+        bitget_deals_fn=lambda _p: good_deals,
+        bitget_depth_fn=lambda _p: good_depth,
+    )
+    assert w.step(now_ms=now_ms) == 2
+    assert calls["gate"] == ["EVAA_USDT"]
+    assert calls["bitget"] == ["JCTUSDT"]
+    assert calls["ourbit"] == []
+    assert "WATCHLIST" in sent[0] and "Bitget Spot (موجود در اوربیت)" in sent[0]
+    assert "HIGH-GROWTH" in sent[1] and "Gate.io Spot (موجود در اوربیت)" in sent[1]
+
+

@@ -313,3 +313,105 @@ def test_detect_15m_volume_ignition_pmm_wakeup_and_stale_guard():
     stale_now = t0 + 25 * 900_000 + 120 * 60_000
     assert detect_15m_volume_spike(bars, now_ms=stale_now, high_24h=35.0, low_24h=17.62) is None
 
+
+def test_candle0_trap_fix_real_launch_vwap_and_ignore_24h_extrema():
+    from smart_money.ourbit_innovation import compute_real_launch_vwap
+
+    open_ms = int(datetime(2026, 11, 19, 8, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    # Candle 0 prints the classic artificial $0.50 -> $50.00 spike (like UBO).
+    bars = [{
+        "open_time_ms": open_ms,
+        "close_time_ms": open_ms + 899_999,
+        "open": 0.50, "high": 50.0, "low": 0.50, "close": 45.0,
+        "volume_base": 1000.0, "volume_quote": 48_000.0,
+    }]
+    # Real post-launch trading settles around $50, drops to $42, then bounces at bar 20.
+    for i in range(1, 20):
+        px = 50.0 - (i * 0.4)
+        bars.append({
+            "open_time_ms": open_ms + i * 900_000,
+            "close_time_ms": open_ms + (i + 1) * 900_000 - 1,
+            "open": px + 0.2, "high": px + 0.5, "low": px - 0.3, "close": px,
+            "volume_base": 100.0, "volume_quote": px * 100.0,
+        })
+    bars.append({
+        "open_time_ms": open_ms + 20 * 900_000,
+        "close_time_ms": open_ms + 21 * 900_000 - 1,
+        "open": 42.0, "high": 43.2, "low": 41.9, "close": 43.0,
+        "volume_base": 1200.0, "volume_quote": 51_600.0,
+    })
+    now = open_ms + 21 * 900_000 + 30_000
+
+    # Real launch VWAP uses minutes 15..120 and ignores the $0.50 candle-0 tick.
+    vwap = compute_real_launch_vwap(bars, open_ms)
+    assert 45.0 <= vwap <= 50.5
+
+    # Without candle-0 fix, low_24h=0.50 hides BOTTOM_ACCUM (from_low_pct ~ +8500%).
+    sp_poisoned = detect_15m_volume_spike(bars, now_ms=now, high_24h=50.5, low_24h=0.50)
+    assert sp_poisoned is None or sp_poisoned["kind"] != "BOTTOM_ACCUM"
+
+    # With open_time_ms provided, candle 0 and exchange low_24h=0.50 are ignored in first 25h.
+    sp_clean = detect_15m_volume_spike(bars, now_ms=now, high_24h=50.5, low_24h=0.50, open_time_ms=open_ms)
+    assert sp_clean is not None and sp_clean["kind"] == "BOTTOM_ACCUM"
+    assert sp_clean["from_low_pct"] < 10.0
+
+    card = format_innovation_spike_card({"base": "UBO", "real_launch_vwap": vwap}, sp_clean, buy_share=0.65)
+    assert "VWAP" in card
+
+
+def test_stealth_accumulation_dormancy_wakeup_and_friendly_viva_card():
+    from smart_money.ourbit_innovation import (
+        OurbitInnovationConfig,
+        compute_bid_depth_usd,
+        detect_dormancy_wakeup,
+        detect_stealth_accumulation,
+    )
+
+    cfg = OurbitInnovationConfig()
+    t0 = int(datetime(2026, 12, 16, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    bars = []
+    # 24 quiet 15m bars (~$1,500 each -> ~$12K per 2h).
+    for i in range(24):
+        bars.append({
+            "open_time_ms": t0 + i * 900_000,
+            "close_time_ms": t0 + (i + 1) * 900_000 - 1,
+            "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0,
+            "volume_quote": 1_500.0,
+        })
+    # 8 steady stealth-accumulation 15m bars ($9K each -> $72K in 2h = 6x, +8% gradual drift).
+    for i in range(8):
+        o = 10.0 + i * 0.1
+        c = o + 0.1
+        bars.append({
+            "open_time_ms": t0 + (24 + i) * 900_000,
+            "close_time_ms": t0 + (25 + i) * 900_000 - 1,
+            "open": o, "high": c + 0.02, "low": o - 0.02, "close": c,
+            "volume_quote": 9_000.0,
+        })
+    now = t0 + 32 * 900_000 + 30_000
+    st = detect_stealth_accumulation(bars, now_ms=now, cfg=cfg)
+    assert st is not None and st["kind"] == "STEALTH_ACCUM" and st["window"] == "2h"
+    st_card = format_innovation_spike_card({"base": "UBO"}, st, buy_share=0.60)
+    assert "STEALTH ACCUMULATION" in st_card
+
+    # Dormancy wake-up (e.g. UBO waking from $6.2K/day to $11.5M/day or 4x bid depth surge).
+    dw = detect_dormancy_wakeup(
+        price=14.0, rate_24h=0.35, vol_24h_usd=500_000.0,
+        prev_day_vol_usd=6_200.0, recent_2h_vol_usd=180_000.0,
+        bar_time_ms=now, cfg=cfg, prev_bid_depth_5pct=5_000.0, cur_bid_depth_5pct=40_000.0,
+    )
+    assert dw is not None and dw["kind"] == "DORMANCY_WAKEUP"
+    dw_card = format_innovation_spike_card({"base": "UBO"}, dw)
+    assert "DORMANCY WAKE-UP" in dw_card and "عمق خرید" in dw_card
+
+    bd = compute_bid_depth_usd({"bids": [[9.9, 1000], [9.6, 500], [8.0, 9999]]}, 10.0, pct=0.05)
+    assert bd == pytest.approx(9_900.0 + 4_800.0)
+
+    # Friendly Persian PRE_LIST & REMINDER_30M copy (Ourbit-exclusive).
+    pre_card = format_innovation_listing_card(
+        {"base": "NEWX", "open_time_ms": now + 2 * 86_400_000 + 3 * 3_600_000, "exclusivity": "EXCLUSIVE"},
+        stage="PRE_LIST", now_ms=now,
+    )
+    assert "ویوا عزیز" in pre_card and "NEWX/USDT" in pre_card and "فقط در اوربیت" in pre_card
+
+

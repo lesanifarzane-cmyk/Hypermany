@@ -93,6 +93,14 @@ class OurbitInnovationConfig:
     ignition_big_vol_ratio: float = 6.0
     spike_cooldown_hours: float = 3.0
     hour_stats_min_bars: int = 24
+    stealth_1h_vol_ratio: float = 4.5
+    stealth_1h_min_vol_usd: float = 25_000.0
+    stealth_2h_vol_ratio: float = 4.0
+    stealth_2h_min_vol_usd: float = 40_000.0
+    dormancy_max_prev_day_usd: float = 50_000.0
+    dormancy_min_2h_vol_usd: float = 80_000.0
+    dormancy_min_24h_vol_usd: float = 150_000.0
+    dormancy_vol_ratio: float = 5.0
 
 
 _LISTING_TITLE_RE = re.compile(
@@ -516,6 +524,62 @@ def check_ourbit_exclusivity(
     return {"status": "PENDING_VERIFY", "other_exchanges": [], "prior_exchanges": prior}
 
 
+def _filter_launch_candle0(
+    bars_15m: Sequence[Mapping[str, float]], open_time_ms: int,
+) -> list[Mapping[str, float]]:
+    """Drop the artificial first 15m listing bar (candle 0) when open_time_ms is known.
+
+    Ourbit Innovation Zone tokens frequently print a synthetic $0.50 -> $50.00
+    tick inside the first ``Min15`` bar, poisoning low/return math for 24h.
+    """
+    if open_time_ms <= 0:
+        return list(bars_15m)
+    cutoff = int(open_time_ms) + 15 * 60_000
+    return [b for b in bars_15m if int(b.get("open_time_ms") or 0) >= cutoff]
+
+
+def compute_real_launch_vwap(
+    bars_15m: Sequence[Mapping[str, float]], open_time_ms: int,
+) -> float:
+    """Compute a clean post-launch reference price (VWAP over minutes 15..120)."""
+    if open_time_ms <= 0 or not bars_15m:
+        return 0.0
+    lo_ms = int(open_time_ms) + 15 * 60_000
+    hi_ms = int(open_time_ms) + 120 * 60_000
+    window = [
+        b for b in bars_15m
+        if lo_ms <= int(b.get("open_time_ms") or 0) < hi_ms
+        and float(b.get("close") or 0.0) > 0
+    ]
+    if not window:
+        return 0.0
+    sum_q = sum(float(b.get("volume_quote") or 0.0) for b in window)
+    sum_b = sum(float(b.get("volume_base") or 0.0) for b in window)
+    if sum_q > 0 and sum_b > 0:
+        return sum_q / sum_b
+    closes = [float(b.get("close") or 0.0) for b in window if float(b.get("close") or 0.0) > 0]
+    return statistics.median(closes) if closes else 0.0
+
+
+def compute_bid_depth_usd(
+    depth: Mapping[str, Any] | None, mid_price: float, *, pct: float = 0.05,
+) -> float:
+    """Sum resting bid notional within ``pct`` below ``mid_price``."""
+    if not isinstance(depth, Mapping) or mid_price <= 0:
+        return 0.0
+    floor = mid_price * (1.0 - max(0.001, float(pct)))
+    total = 0.0
+    for item in (depth.get("bids") or ()):
+        try:
+            px = float(item[0])
+            qty = float(item[1])
+        except Exception:
+            continue
+        if floor <= px <= mid_price * 1.005 and qty > 0:
+            total += px * qty
+    return total
+
+
 def detect_15m_volume_spike(
     bars_15m: Sequence[Mapping[str, float]],
     *,
@@ -529,20 +593,23 @@ def detect_15m_volume_spike(
     ignition_big_vol_usd: float = 100_000.0,
     ignition_big_vol_ratio: float = 6.0,
     max_stale_minutes: float = 90.0,
+    open_time_ms: int = 0,
 ) -> dict[str, Any] | None:
     """Detect bottom-accumulation, volume-ignition wakeup, or top-dump spike on 15m."""
-    if len(bars_15m) < 16:
+    cleaned = _filter_launch_candle0(bars_15m, open_time_ms)
+    if len(cleaned) < 16:
         return None
-    last = bars_15m[-1]
+    ordered = sorted(cleaned, key=lambda b: int(b.get("open_time_ms") or 0))
+    last = ordered[-1]
     close_ms = int(last.get("close_time_ms") or (int(last.get("open_time_ms") or 0) + 899_999))
-    idx = len(bars_15m) - 1 if now_ms >= close_ms else len(bars_15m) - 2
+    idx = len(ordered) - 1 if now_ms >= close_ms else len(ordered) - 2
     if idx < 12:
         return None
-    cur = bars_15m[idx]
+    cur = ordered[idx]
     cur_close_ms = int(cur.get("close_time_ms") or (int(cur.get("open_time_ms") or 0) + 899_999))
     if cur_close_ms > 0 and max_stale_minutes > 0 and (now_ms - cur_close_ms) > int(max_stale_minutes * 60_000):
         return None
-    prior = bars_15m[max(0, idx - 24):idx]
+    prior = ordered[max(0, idx - 24):idx]
     o_px = float(cur.get("open") or 0.0)
     h_px = float(cur.get("high") or 0.0)
     l_px = float(cur.get("low") or 0.0)
@@ -560,8 +627,13 @@ def detect_15m_volume_spike(
         return None
     thin_prior_book = raw_med_vol < 2_000.0
 
-    ref_low = min([x for x in [low_24h] + [float(b.get("low") or 0.0) for b in prior] if x > 0], default=l_px)
-    ref_high = max([x for x in [high_24h] + [float(b.get("high") or 0.0) for b in prior] if x > 0], default=h_px)
+    # Ignore exchange low_24h/high_24h for the first 25h after listing because
+    # they still reflect the synthetic candle-0 opening print.
+    trust_24h = not (open_time_ms > 0 and (now_ms - open_time_ms) < 25 * 3_600_000)
+    ext_low = [low_24h] if (trust_24h and low_24h > 0) else []
+    ext_high = [high_24h] if (trust_24h and high_24h > 0) else []
+    ref_low = min([x for x in ext_low + [float(b.get("low") or 0.0) for b in prior] if x > 0], default=l_px)
+    ref_high = max([x for x in ext_high + [float(b.get("high") or 0.0) for b in prior] if x > 0], default=h_px)
     ret_pct = (c_px - o_px) / o_px * 100.0
     span = max(h_px - l_px, c_px * 1e-6)
     upper_wick = max(0.0, h_px - max(o_px, c_px)) / span
@@ -623,6 +695,137 @@ def detect_15m_volume_spike(
             "thin_prior_book": thin_prior_book,
         }
     return None
+
+
+def detect_stealth_accumulation(
+    bars_15m: Sequence[Mapping[str, float]],
+    *,
+    now_ms: int,
+    cfg: OurbitInnovationConfig,
+    open_time_ms: int = 0,
+    baseline_2h_vol_usd: float = 0.0,
+) -> dict[str, Any] | None:
+    """Detect gradual 1h/2h volume buildup using already-fetched ``Min15`` bars."""
+    cleaned = _filter_launch_candle0(bars_15m, open_time_ms)
+    if len(cleaned) < 12:
+        return None
+    ordered = sorted(cleaned, key=lambda b: int(b.get("open_time_ms") or 0))
+    last = ordered[-1]
+    last_close_ms = int(last.get("close_time_ms") or (int(last.get("open_time_ms") or 0) + 899_999))
+    closed = ordered[:-1] if now_ms < last_close_ms else ordered
+    if len(closed) < 12:
+        return None
+    cur_bar = closed[-1]
+    cur_close_ms = int(cur_bar.get("close_time_ms") or (int(cur_bar.get("open_time_ms") or 0) + 899_999))
+    if cur_close_ms > 0 and (now_ms - cur_close_ms) > 90 * 60_000:
+        return None
+
+    for win_bars, label, min_vol, min_ratio in (
+        (8, "2h", float(cfg.stealth_2h_min_vol_usd), float(cfg.stealth_2h_vol_ratio)),
+        (4, "1h", float(cfg.stealth_1h_min_vol_usd), float(cfg.stealth_1h_vol_ratio)),
+    ):
+        if len(closed) < win_bars * 3:
+            continue
+        cur_win = closed[-win_bars:]
+        prior_all = closed[:-win_bars]
+        cur_vol = sum(float(b.get("volume_quote") or 0.0) for b in cur_win)
+        if cur_vol < min_vol:
+            continue
+        o_px = float(cur_win[0].get("open") or 0.0)
+        c_px = float(cur_win[-1].get("close") or 0.0)
+        if o_px <= 0 or c_px <= 0:
+            continue
+        ret_pct = (c_px - o_px) / o_px * 100.0
+        if ret_pct < 2.0 or ret_pct > 65.0:
+            continue
+        green = sum(1 for b in cur_win if float(b.get("close") or 0.0) >= float(b.get("open") or 0.0))
+        if green < (win_bars // 2):
+            continue
+        chunks = [
+            sum(float(b.get("volume_quote") or 0.0) for b in prior_all[i: i + win_bars])
+            for i in range(len(prior_all) - win_bars, -1, -win_bars)
+        ]
+        if not chunks:
+            continue
+        med_local = statistics.median(chunks)
+        ext_base = baseline_2h_vol_usd if win_bars == 8 else (baseline_2h_vol_usd / 2.0)
+        med_vol = max(med_local, ext_base * 0.6) if ext_base > 0 else med_local
+        baseline = max(1_000.0, med_vol)
+        ratio = cur_vol / baseline
+        if ratio < min_ratio:
+            continue
+        lows = [float(b.get("low") or c_px) for b in closed if float(b.get("low") or 0.0) > 0]
+        highs = [float(b.get("high") or c_px) for b in closed if float(b.get("high") or 0.0) > 0]
+        ref_low = min(lows) if lows else c_px
+        ref_high = max(highs) if highs else c_px
+        return {
+            "kind": "STEALTH_ACCUM",
+            "window": label,
+            "bar_time_ms": int(cur_bar.get("open_time_ms") or now_ms),
+            "price": c_px,
+            "vol_usd": cur_vol,
+            "med_vol_usd": med_vol,
+            "vol_ratio": ratio,
+            "ret_pct": ret_pct,
+            "green_bars": green,
+            "total_bars": win_bars,
+            "from_low_pct": (c_px - ref_low) / ref_low * 100.0 if ref_low > 0 else 0.0,
+            "drawdown_pct": (ref_high - c_px) / ref_high * 100.0 if ref_high > 0 else 0.0,
+            "thin_prior_book": med_vol < 4_000.0,
+        }
+    return None
+
+
+def detect_dormancy_wakeup(
+    *,
+    price: float,
+    rate_24h: float,
+    vol_24h_usd: float,
+    prev_day_vol_usd: float,
+    recent_2h_vol_usd: float,
+    bar_time_ms: int,
+    cfg: OurbitInnovationConfig,
+    prev_bid_depth_5pct: float = 0.0,
+    cur_bid_depth_5pct: float = 0.0,
+) -> dict[str, Any] | None:
+    """Detect repeated-wave wake-ups after a quiet/dormant day (e.g. UBO D12/D27)."""
+    if price <= 0 or prev_day_vol_usd <= 0:
+        return None
+    if prev_day_vol_usd > float(cfg.dormancy_max_prev_day_usd):
+        return None
+    ret_pct = float(rate_24h or 0.0) * 100.0
+    if ret_pct < 3.0:
+        return None
+    ratio_24h = vol_24h_usd / max(1_000.0, prev_day_vol_usd)
+    depth_ratio = (
+        cur_bid_depth_5pct / prev_bid_depth_5pct
+        if prev_bid_depth_5pct >= 1_000.0 and cur_bid_depth_5pct >= 25_000.0
+        else 0.0
+    )
+    vol_trigger = (
+        recent_2h_vol_usd >= float(cfg.dormancy_min_2h_vol_usd)
+        or (vol_24h_usd >= float(cfg.dormancy_min_24h_vol_usd) and ratio_24h >= float(cfg.dormancy_vol_ratio))
+    )
+    book_trigger = depth_ratio >= 3.5 and vol_24h_usd >= 25_000.0
+    if not (vol_trigger or book_trigger):
+        return None
+    return {
+        "kind": "DORMANCY_WAKEUP",
+        "bar_time_ms": int(bar_time_ms or 0),
+        "price": price,
+        "vol_usd": recent_2h_vol_usd if recent_2h_vol_usd > 0 else vol_24h_usd,
+        "med_vol_usd": prev_day_vol_usd,
+        "vol_ratio": max(ratio_24h, depth_ratio),
+        "ret_pct": ret_pct,
+        "vol_24h_usd": vol_24h_usd,
+        "prev_day_vol_usd": prev_day_vol_usd,
+        "prev_bid_depth_5pct": prev_bid_depth_5pct,
+        "cur_bid_depth_5pct": cur_bid_depth_5pct,
+        "depth_ratio": depth_ratio,
+        "from_low_pct": 0.0,
+        "drawdown_pct": 0.0,
+        "thin_prior_book": prev_day_vol_usd < 10_000.0,
+    }
 
 
 def compute_tehran_hour_stats(hourly_bars: Sequence[Mapping[str, float]],
@@ -692,9 +895,21 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
         hdr_map.get(stage, "🆕 <b>Ourbit Innovation Zone</b>"),
         "<b>PRIVATE · ULTRA HIGH RISK</b> ⚠️",
         _CARD_SEP,
+    ]
+    if stage in {"PRE_LIST", "REMINDER_30M"} and open_ms > now_ms:
+        cd_txt = _fmt_countdown(open_ms - now_ms)
+        lines.append("👋 <b>ویوا عزیز،</b>")
+        lines.append(
+            f"توجه داشته باشید حدوداً <b>{_esc(cd_txt)}</b> آینده در اوربیت "
+            f"نماد معاملاتی <b>{_esc(base)}/USDT</b> لیست خواهد شد. "
+            "این نماد فعلاً فقط در اوربیت است (در صرافی دیگری لیست نیست) و احتمال نوسان‌ها "
+            "و رشدهای انفجاری وجود دارد؛ برای اطلاعات بیشتر به صفحه نوآوری اوربیت مراجعه کنید."
+        )
+        lines.append(_CARD_SEP)
+    lines.extend([
         f"🪙 <b>{_esc(base)}/USDT</b>",
         f"وضعیت انحصار: <b>{_esc(ex_fa)}</b>",
-    ]
+    ])
     if prior:
         lines.append(f"سابقه قبلی در صرافی‌های دیگر: <b>{_esc(', '.join(prior[:4]))}</b>")
     if open_ms > 0:
@@ -738,12 +953,25 @@ def format_innovation_spike_card(token: Mapping[str, Any], spike: Mapping[str, A
     if kind == "BOTTOM_ACCUM":
         hdr = "🟢 <b>Ourbit Innovation Zone · BOTTOM ACCUMULATION</b>"
         desc = "جهش حجم خرید در محدوده کف ۱۵ دقیقه‌ای"
+        tf_fa = "۱۵ دقیقه‌ای"
     elif kind == "VOLUME_IGNITION":
         hdr = "🔥 <b>Ourbit Innovation Zone · VOLUME IGNITION</b>"
         desc = "بیدار شدن ناگهانی حجم (جهش انفجاری ۱۵ دقیقه‌ای)"
+        tf_fa = "۱۵ دقیقه‌ای"
+    elif kind == "STEALTH_ACCUM":
+        win = str(spike.get("window") or "2h")
+        win_fa = "۲ ساعته" if win == "2h" else "۱ ساعته"
+        hdr = "🟣 <b>Ourbit Innovation Zone · STEALTH ACCUMULATION</b>"
+        desc = f"ورود حجم تدریجی و زیرپوستی ({win_fa})"
+        tf_fa = win_fa
+    elif kind == "DORMANCY_WAKEUP":
+        hdr = "⚡ <b>Ourbit Innovation Zone · DORMANCY WAKE-UP</b>"
+        desc = "بیدار شدن مجدد پس از دوره خواب حجم (موج تازه)"
+        tf_fa = "۲ ساعته"
     else:
         hdr = "🔴 <b>Ourbit Innovation Zone · TOP DUMP WARNING</b>"
         desc = "جهش حجم فروش / ریجکشن در محدوده سقف ۱۵ دقیقه‌ای"
+        tf_fa = "۱۵ دقیقه‌ای"
 
     lines = [
         hdr,
@@ -752,17 +980,38 @@ def format_innovation_spike_card(token: Mapping[str, Any], spike: Mapping[str, A
         f"🪙 <b>{_esc(base)}/USDT</b>",
         f"• نوع هشدار: <b>{desc}</b>",
         f"• زمان کندل (تهران): <b>{thr_s}</b>",
-        f"• قیمت فعلی: <code>{_fmt_price(px)}</code> (<b>{ret:+.1f}٪</b> در ۱۵ دقیقه)",
-        f"• حجم ۱۵ دقیقه‌ای: <b>{_fmt_usd(vol)}</b> (<b>{vr:.1f}×</b> میانگین)",
+        f"• قیمت فعلی: <code>{_fmt_price(px)}</code> (<b>{ret:+.1f}٪</b> در {tf_fa})",
+        f"• حجم {tf_fa}: <b>{_fmt_usd(vol)}</b> (<b>{vr:.1f}×</b> میانگین)",
     ]
     med_v = float(spike.get("med_vol_usd") or 0.0)
     if med_v > 0:
-        lines.append(f"• میانه حجم قبلی (۱۵م): <b>{_fmt_usd(med_v)}</b>")
+        lbl = "حجم ۲۴س روز قبل" if kind == "DORMANCY_WAKEUP" else f"میانه حجم قبلی ({tf_fa})"
+        lines.append(f"• {lbl}: <b>{_fmt_usd(med_v)}</b>")
+    if kind == "STEALTH_ACCUM" and int(spike.get("total_bars") or 0) > 0:
+        lines.append(
+            f"• کندل‌های سبز ۱۵م: <b>{int(spike.get('green_bars') or 0)} از {int(spike.get('total_bars') or 0)}</b>"
+        )
+    if kind == "DORMANCY_WAKEUP" and float(spike.get("vol_24h_usd") or 0.0) > 0:
+        lines.append(f"• حجم کل ۲۴س فعلی: <b>{_fmt_usd(float(spike['vol_24h_usd']))}</b>")
+    cur_bd = float(spike.get("cur_bid_depth_5pct") or 0.0)
+    prev_bd = float(spike.get("prev_bid_depth_5pct") or 0.0)
+    if cur_bd > 0:
+        if prev_bd >= 1_000.0 and cur_bd > prev_bd * 1.5:
+            lines.append(
+                f"• عمق خرید ۵٪ بوک: <b>{_fmt_usd(prev_bd)} → {_fmt_usd(cur_bd)}</b> "
+                f"(<b>{cur_bd / prev_bd:.1f}×</b>)"
+            )
+        else:
+            lines.append(f"• عمق خرید ۵٪ بوک: <b>{_fmt_usd(cur_bd)}</b>")
+    vwap = float(token.get("real_launch_vwap") or 0.0)
+    if vwap > 0 and px > 0:
+        vs_vwap = (px - vwap) / vwap * 100.0
+        lines.append(f"• مبنای واقعی لانچ (VWAP): <code>{_fmt_price(vwap)}</code> (<b>{vs_vwap:+.1f}٪</b>)")
     if buy_share > 0:
         lines.append(f"• سهم خرید معاملات اخیر: <b>{buy_share * 100:.1f}٪</b>")
-    if kind in {"BOTTOM_ACCUM", "VOLUME_IGNITION"}:
+    if kind in {"BOTTOM_ACCUM", "VOLUME_IGNITION", "STEALTH_ACCUM"}:
         lines.append(f"• فاصله از کف: <b>+{float(spike.get('from_low_pct') or 0):.1f}٪</b>  ·  افت از سقف: <b>-{float(spike.get('drawdown_pct') or 0):.1f}٪</b>")
-    else:
+    elif kind == "TOP_DUMP":
         lines.append(f"• فاصله تا سقف: <b>{float(spike.get('from_high_pct') or 0):.1f}٪</b>")
     if spike.get("thin_prior_book"):
         lines.append("⚠️ <b>هشدار نقدشوندگی:</b> حجم قبلی بسیار ناچیز بوده — احتمال واش‌ترید، بوک نازک و اسلیپیج شدید بسیار بالاست.")
@@ -814,6 +1063,7 @@ class OurbitInnovationWorker:
         symbols_fn=get_ourbit_spot_symbols,
         klines_fn=get_ourbit_spot_klines,
         deals_fn=get_ourbit_spot_deals,
+        depth_fn=None,
         binance_bases_fn=get_binance_spot_base_set,
         mexc_bases_fn=get_mexc_spot_base_set,
         listedon_fn=fetch_listedon_ticker_html,
@@ -829,6 +1079,7 @@ class OurbitInnovationWorker:
         self._symbols = symbols_fn
         self._klines = klines_fn
         self._deals = deals_fn
+        self._depth = depth_fn
         self._binance_bases = binance_bases_fn
         self._mexc_bases = mexc_bases_fn
         self._listedon = listedon_fn
@@ -1237,22 +1488,50 @@ class OurbitInnovationWorker:
                 continue
 
             pair = f"{b}_USDT"
-            # Hourly pump/dump stats refreshed once per hour.
+            # Hourly pump/dump stats & rolling baselines refreshed once per hour.
             if now - int(tok.get("last_hour_stats_ms") or 0) >= 3_600_000:
                 try:
-                    h_bars = self._klines(pair, interval="Min60", limit=72, now_ms=now)
+                    h_bars = list(self._klines(pair, interval="Min60", limit=72, now_ms=now) or ())
                     tok["hour_stats"] = compute_tehran_hour_stats(
                         h_bars, min_bars=int(self.cfg.hour_stats_min_bars),
                     )
+                    # Capture prior-day volume (hours -30..-6) & median 2h volume at zero extra cost.
+                    if len(h_bars) >= 30:
+                        prev_slice = h_bars[-30:-6]
+                        tok["prev_day_vol_usd"] = round(
+                            sum(float(x.get("volume_quote") or 0.0) for x in prev_slice), 2,
+                        )
+                    if len(h_bars) >= 12:
+                        two_h = [
+                            float(h_bars[i].get("volume_quote") or 0.0)
+                            + float(h_bars[i + 1].get("volume_quote") or 0.0)
+                            for i in range(0, len(h_bars) - 1, 2)
+                        ]
+                        if two_h:
+                            tok["baseline_2h_vol_usd"] = round(statistics.median(two_h), 2)
                     tok["last_hour_stats_ms"] = now
                     dirty = True
                 except Exception:
                     pass
 
             try:
-                m15 = self._klines(pair, interval="Min15", limit=32, now_ms=now)
+                m15 = list(self._klines(pair, interval="Min15", limit=48, now_ms=now) or ())
             except Exception:
                 continue
+
+            # Persist real post-launch VWAP (minutes 15..120) once to bypass the candle-0 trap.
+            if not tok.get("real_launch_vwap") and open_ms > 0 and (now - open_ms) >= 30 * 60_000:
+                vwap = compute_real_launch_vwap(m15, open_ms)
+                if vwap > 0:
+                    tok["real_launch_vwap"] = round(vwap, 10)
+                    dirty = True
+
+            # Compute recent 2h volume from already-fetched Min15 bars.
+            recent_2h_vol = sum(float(x.get("volume_quote") or 0.0) for x in m15[-8:]) if len(m15) >= 8 else 0.0
+            cur_px = float((row or {}).get("price") or tok.get("price") or 0.0)
+            vol_24h = float((row or {}).get("volume_quote") or 0.0)
+            rate_24h = float((row or {}).get("rate_24h") or 0.0)
+
             spike = detect_15m_volume_spike(
                 m15, now_ms=now,
                 high_24h=float((row or {}).get("high_24h") or 0.0),
@@ -1263,9 +1542,55 @@ class OurbitInnovationWorker:
                 ignition_min_vol_usd=float(self.cfg.ignition_min_vol_usd),
                 ignition_big_vol_usd=float(self.cfg.ignition_big_vol_usd),
                 ignition_big_vol_ratio=float(self.cfg.ignition_big_vol_ratio),
+                open_time_ms=open_ms,
             )
             if spike is None:
+                spike = detect_stealth_accumulation(
+                    m15, now_ms=now, cfg=self.cfg,
+                    open_time_ms=open_ms,
+                    baseline_2h_vol_usd=float(tok.get("baseline_2h_vol_usd") or 0.0),
+                )
+
+            # Lazy orderbook depth fetch: only on spikes OR hourly for active tokens (>=$50K 24h).
+            prev_bd = float(tok.get("last_bid_depth_5pct") or 0.0)
+            cur_bd = 0.0
+            need_depth = (
+                self._depth is not None
+                and cur_px > 0
+                and (
+                    spike is not None
+                    or (vol_24h >= 25_000.0 and (now - int(tok.get("last_depth_ms") or 0)) >= 3_600_000)
+                )
+            )
+            if need_depth:
+                try:
+                    dp = self._depth(pair, limit=20)
+                    cur_bd = compute_bid_depth_usd(dp, cur_px, pct=0.05)
+                    tok["last_depth_ms"] = now
+                    if cur_bd > 0:
+                        tok["last_bid_depth_5pct"] = round(cur_bd, 2)
+                    dirty = True
+                except Exception:
+                    pass
+
+            if spike is None:
+                spike = detect_dormancy_wakeup(
+                    price=cur_px,
+                    rate_24h=rate_24h,
+                    vol_24h_usd=vol_24h,
+                    prev_day_vol_usd=float(tok.get("prev_day_vol_usd") or 0.0),
+                    recent_2h_vol_usd=recent_2h_vol,
+                    bar_time_ms=now,
+                    cfg=self.cfg,
+                    prev_bid_depth_5pct=prev_bd,
+                    cur_bid_depth_5pct=cur_bd,
+                )
+            if spike is None:
                 continue
+            if cur_bd > 0:
+                spike.setdefault("cur_bid_depth_5pct", cur_bd)
+                spike.setdefault("prev_bid_depth_5pct", prev_bd)
+
             skind = str(spike["kind"])
             last_map = tok.setdefault("last_spike_ms", {})
             if now - int(last_map.get(skind) or 0) < spike_cd_ms:
@@ -1282,7 +1607,9 @@ class OurbitInnovationWorker:
                 pass
             if skind == "BOTTOM_ACCUM" and 0 < buy_share < 0.56:
                 continue
-            if skind == "VOLUME_IGNITION" and 0 < buy_share < 0.50:
+            if skind == "STEALTH_ACCUM" and 0 < buy_share < 0.55:
+                continue
+            if skind in {"VOLUME_IGNITION", "DORMANCY_WAKEUP"} and 0 < buy_share < 0.50:
                 continue
 
             card = format_innovation_spike_card(
