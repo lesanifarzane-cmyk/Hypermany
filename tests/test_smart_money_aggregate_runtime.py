@@ -366,8 +366,8 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
         event_time_ms=next_stamp_ms - 1_000, source_fill_id="f-close",
         position_id=positions[0].position_id, previous_position_id=positions[0].position_id,
         parent_event_id="", previous_size=Decimal("1"), new_size=Decimal("0"),
-        entry_price=Decimal("100"), event_price=Decimal("101"),
-        notional_usd=Decimal("101"), leverage=Decimal("1"),
+        entry_price=Decimal("100"), event_price=Decimal("101.5"),
+        notional_usd=Decimal("101.5"), leverage=Decimal("1"),
         closed_pnl=Decimal("1"), fee=Decimal("0"), recovered=False)
     store.events_for_asset_since = lambda *a, **k: [close_ev]
     coordinator.bundle_loader = lambda _a: stop_bundle

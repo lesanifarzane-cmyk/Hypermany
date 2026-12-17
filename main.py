@@ -6226,9 +6226,21 @@ def _telegram_retention_job() -> None:
 def _data_retention_job() -> None:
     """Run database retention outside the scheduler clock lane, single-flight."""
     try:
-        from database.retention import run_retention
-        apply = str(os.getenv("RETENTION_APPLY", "0") or "0").lower() \
+        from database.retention import run_one_shot_cleanup_if_needed, run_retention
+        apply = str(os.getenv("RETENTION_APPLY", "1") or "1").lower() \
             in {"1", "true", "on", "yes"}
+        if apply:
+            try:
+                oneshot = run_one_shot_cleanup_if_needed()
+                if not oneshot.get("skipped"):
+                    print(f"Data retention phase1 cleanup: "
+                          f"passes={oneshot.get('passes')} "
+                          f"before={oneshot.get('db_bytes_before')} "
+                          f"after={oneshot.get('db_bytes_after')} "
+                          f"deleted={oneshot.get('deleted')} "
+                          f"vacuum={oneshot.get('vacuum')}")
+            except Exception as exc:
+                print(f"Data retention phase1 cleanup warning: {exc}")
         with _CANDIDATE_MONITOR_LOCK, _EXECUTION_PUBLISH_LOCK:
             result = run_retention(dry_run=not apply, batch_limit=500)
         print(f"Data retention {'apply' if apply else 'dry-run'}: "
@@ -7297,7 +7309,10 @@ def main() -> None:
             300.0, float(os.getenv("TELEGRAM_RETENTION_SWEEP_SECONDS", "1800") or 1800))
     except (TypeError, ValueError):
         _tg_retention_interval = 1800.0
-    _next_data_retention = time.monotonic() + 300.0
+    _next_data_retention = time.monotonic() + (
+        60.0 if str(os.getenv("RETENTION_APPLY", "1") or "1").lower()
+        in {"1", "true", "on", "yes"} else 300.0
+    )
     _data_retention_interval = 24.0 * 3600.0
     _spot_schedule_note = ("spot disabled" if not _spot_enabled()
                            else "spot clock in 2m (RAM-serialized)")
