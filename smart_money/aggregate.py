@@ -136,7 +136,7 @@ class OpenCohort:
 
     def member_notionals_dict(self) -> dict[str, str]:
         return {
-            str(wallet).strip().lower(): format(decimal_value(val), "f")
+            str(wallet).strip().lower(): f"{decimal_value(val):f}"
             for wallet, val in self.member_notionals
             if str(wallet).strip() and decimal_value(val) > 0
         }
