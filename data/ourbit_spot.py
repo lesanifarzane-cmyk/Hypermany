@@ -39,6 +39,8 @@ BINANCE_DATA_BASE = os.getenv("BINANCE_DATA_BASE_URL", "https://data-api.binance
 BINANCE_PUBLIC_BASE = os.getenv("BINANCE_PUBLIC_BASE_URL", "https://www.binance.com").rstrip("/")
 COINGECKO_API_BASE = os.getenv("COINGECKO_API_BASE_URL", "https://api.coingecko.com/api/v3").rstrip("/")
 MEXC_API_BASE = os.getenv("MEXC_API_BASE_URL", "https://api.mexc.com").rstrip("/")
+GATE_API_BASE = os.getenv("GATE_API_BASE_URL", "https://api.gateio.ws").rstrip("/")
+BITGET_API_BASE = os.getenv("BITGET_API_BASE_URL", "https://api.bitget.com").rstrip("/")
 _TIMEOUT = float(os.getenv("SPOT_HTTP_TIMEOUT_SECONDS", "12"))
 _OURBIT_MIN_INTERVAL = float(os.getenv("OURBIT_SPOT_MIN_INTERVAL", "0.14"))
 
@@ -878,10 +880,12 @@ def get_credible_spot_metadata(
     bn_meta = get_binance_spot_product_meta(ttl_seconds=ttl_seconds, getter=getter)
     cg_rows: list[Mapping[str, Any]] = []
     fn = getter or requests.get
-    pages = (1, 2) if int(max_rank) > 250 else (1,)
+    num_pages = max(1, min(6, (int(max_rank) + 249) // 250))
+    pages = tuple(range(1, num_pages + 1))
+    seed_cap = int(max_rank) if (int(max_rank) > 300 or float(min_mcap_usd) < 50_000_000.0) else 200
     for page in pages:
         if page > 1 and getter is None:
-            time.sleep(1.5)
+            time.sleep(2.2)
         try:
             resp = fn(
                 f"{COINGECKO_API_BASE}/coins/markets",
@@ -923,7 +927,9 @@ def get_credible_spot_metadata(
                 continue
             bm = bn_meta.get(base) or {}
             tags = list(bm.get("tags") or ())
-            if not is_credible_spot_asset(base, tags=tags, full_name=name, mcap_rank=rank):
+            if not is_credible_spot_asset(
+                base, tags=tags, full_name=name, mcap_rank=rank, max_seed_rank=seed_cap,
+            ):
                 continue
             meta[base] = {
                 "rank": rank,
@@ -946,7 +952,9 @@ def get_credible_spot_metadata(
             tags = list(info.get("tags") or ())
             if not is_pure_crypto_spot_asset(base, full_name=name, exclude_megacaps=True):
                 continue
-            if not is_credible_spot_asset(base, tags=tags, full_name=name, mcap_rank=idx):
+            if not is_credible_spot_asset(
+                base, tags=tags, full_name=name, mcap_rank=idx, max_seed_rank=seed_cap,
+            ):
                 continue
             meta[base] = {
                 "rank": idx,
@@ -987,3 +995,246 @@ def get_credible_spot_metadata(
     with _CACHE_LOCK:
         _CACHE[cache_key] = (time.monotonic() - max(0.0, ttl_seconds - 900.0), fb_meta)
     return fb_meta
+
+
+# ── Optional secondary Spot venues (Gate.io & Bitget) for non-Binance caps ───
+# Each bulk ticker snapshot is 1 cached GET (10m); klines/deals/depth are only
+# requested for the single highest-volume venue of shortlisted finalists.
+
+
+def get_gate_spot_tickers(*, ttl_seconds: float = 600.0,
+                          getter: Callable | None = None) -> list[dict[str, Any]]:
+    hit, val = _cache_get("gate_spot_tickers", ttl_seconds)
+    if hit:
+        return val
+    try:
+        rows = _http_get_json(f"{GATE_API_BASE}/api/v4/spot/tickers", getter=getter)
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in (rows or ()):
+        if not isinstance(r, Mapping):
+            continue
+        pair = str(r.get("currency_pair") or "").strip().upper()
+        if not pair.endswith("_USDT") or len(pair) <= 5:
+            continue
+        base = pair[:-5]
+        px = _f(r.get("last"))
+        vq = _f(r.get("quote_volume"))
+        if px <= 0 or vq <= 0:
+            continue
+        out.append({
+            "venue": "GATE",
+            "symbol": pair,
+            "base": base,
+            "price": px,
+            "volume_quote": vq,
+            "rate_24h": _f(r.get("change_percentage")) / 100.0,
+            "high_24h": _f(r.get("high_24h")),
+            "low_24h": _f(r.get("low_24h")),
+        })
+    return _cache_set("gate_spot_tickers", out)
+
+
+def get_gate_spot_klines(pair: str, *, interval: str = "1h", limit: int = 48,
+                         ttl_seconds: float = 180.0,
+                         getter: Callable | None = None) -> list[dict[str, float]]:
+    sym = str(pair or "").strip().upper()
+    if not sym:
+        return []
+    ck = f"gate_kl:{sym}:{interval}:{int(limit)}"
+    hit, val = _cache_get(ck, ttl_seconds)
+    if hit:
+        return val
+    raw = _http_get_json(
+        f"{GATE_API_BASE}/api/v4/spot/candlesticks",
+        params={"currency_pair": sym, "interval": interval, "limit": max(2, min(200, int(limit)))},
+        getter=getter,
+    )
+    step_ms = 3_600_000 if interval == "1h" else (7_200_000 if interval == "2h" else 3_600_000)
+    bars: list[dict[str, float]] = []
+    for r in (raw or ()):
+        if not isinstance(r, (list, tuple)) or len(r) < 7:
+            continue
+        # Gate: [ts_sec, quote_vol, close, high, low, open, base_vol, is_closed]
+        oms = _i(r[0]) * 1000
+        if oms <= 0:
+            continue
+        bars.append({
+            "open_time_ms": oms,
+            "close_time_ms": oms + step_ms - 1,
+            "open": _f(r[5]),
+            "high": _f(r[3]),
+            "low": _f(r[4]),
+            "close": _f(r[2]),
+            "volume_base": _f(r[6]),
+            "volume_quote": _f(r[1]),
+        })
+    bars.sort(key=lambda b: b["open_time_ms"])
+    return _cache_set(ck, bars)
+
+
+def get_gate_spot_deals(pair: str, *, limit: int = 50,
+                        getter: Callable | None = None) -> list[dict[str, Any]]:
+    sym = str(pair or "").strip().upper()
+    if not sym:
+        return []
+    raw = _http_get_json(
+        f"{GATE_API_BASE}/api/v4/spot/trades",
+        params={"currency_pair": sym, "limit": max(1, min(100, int(limit)))},
+        getter=getter,
+    )
+    out: list[dict[str, Any]] = []
+    for r in (raw or ()):
+        if not isinstance(r, Mapping):
+            continue
+        px = _f(r.get("price"))
+        qty = _f(r.get("amount"))
+        if px <= 0 or qty <= 0:
+            continue
+        out.append({
+            "price": px,
+            "qty": qty,
+            "quote_usd": px * qty,
+            "is_buy": str(r.get("side") or "").lower() == "buy",
+            "ts_ms": _i(_f(r.get("create_time_ms")) or (_f(r.get("create_time")) * 1000)),
+        })
+    return out
+
+
+def get_gate_spot_depth(pair: str, *, limit: int = 20,
+                        getter: Callable | None = None) -> dict[str, list[tuple[float, float]]]:
+    sym = str(pair or "").strip().upper()
+    if not sym:
+        return {"bids": [], "asks": []}
+    raw = _http_get_json(
+        f"{GATE_API_BASE}/api/v4/spot/order_book",
+        params={"currency_pair": sym, "limit": max(5, min(50, int(limit)))},
+        getter=getter,
+    )
+    if not isinstance(raw, Mapping):
+        return {"bids": [], "asks": []}
+    bids = [(_f(x[0]), _f(x[1])) for x in (raw.get("bids") or ()) if isinstance(x, (list, tuple)) and len(x) >= 2 and _f(x[0]) > 0]
+    asks = [(_f(x[0]), _f(x[1])) for x in (raw.get("asks") or ()) if isinstance(x, (list, tuple)) and len(x) >= 2 and _f(x[0]) > 0]
+    return {"bids": bids, "asks": asks}
+
+
+def get_bitget_spot_tickers(*, ttl_seconds: float = 600.0,
+                            getter: Callable | None = None) -> list[dict[str, Any]]:
+    hit, val = _cache_get("bitget_spot_tickers", ttl_seconds)
+    if hit:
+        return val
+    try:
+        payload = _http_get_json(f"{BITGET_API_BASE}/api/v2/spot/market/tickers", getter=getter)
+    except Exception:
+        return []
+    rows = payload.get("data") if isinstance(payload, Mapping) else ()
+    out: list[dict[str, Any]] = []
+    for r in (rows or ()):
+        if not isinstance(r, Mapping):
+            continue
+        sym = str(r.get("symbol") or "").strip().upper()
+        if not sym.endswith("USDT") or len(sym) <= 4:
+            continue
+        base = sym[:-4]
+        px = _f(r.get("lastPr"))
+        vq = _f(r.get("usdtVolume") or r.get("quoteVolume"))
+        if px <= 0 or vq <= 0:
+            continue
+        out.append({
+            "venue": "BITGET",
+            "symbol": sym,
+            "base": base,
+            "price": px,
+            "volume_quote": vq,
+            "rate_24h": _f(r.get("change24h")),
+            "high_24h": _f(r.get("high24h")),
+            "low_24h": _f(r.get("low24h")),
+        })
+    return _cache_set("bitget_spot_tickers", out)
+
+
+def get_bitget_spot_klines(symbol: str, *, granularity: str = "1h", limit: int = 48,
+                           ttl_seconds: float = 180.0,
+                           getter: Callable | None = None) -> list[dict[str, float]]:
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return []
+    ck = f"bg_kl:{sym}:{granularity}:{int(limit)}"
+    hit, val = _cache_get(ck, ttl_seconds)
+    if hit:
+        return val
+    payload = _http_get_json(
+        f"{BITGET_API_BASE}/api/v2/spot/market/candles",
+        params={"symbol": sym, "granularity": granularity, "limit": max(2, min(200, int(limit)))},
+        getter=getter,
+    )
+    rows = payload.get("data") if isinstance(payload, Mapping) else ()
+    step_ms = 3_600_000 if granularity == "1h" else (7_200_000 if granularity == "2h" else 3_600_000)
+    bars: list[dict[str, float]] = []
+    for r in (rows or ()):
+        if not isinstance(r, (list, tuple)) or len(r) < 7:
+            continue
+        # Bitget: [ts_ms, open, high, low, close, base_vol, usdt_vol, quote_vol]
+        oms = _i(r[0])
+        if oms <= 0:
+            continue
+        bars.append({
+            "open_time_ms": oms,
+            "close_time_ms": oms + step_ms - 1,
+            "open": _f(r[1]),
+            "high": _f(r[2]),
+            "low": _f(r[3]),
+            "close": _f(r[4]),
+            "volume_base": _f(r[5]),
+            "volume_quote": _f(r[6] if len(r) >= 7 else 0.0),
+        })
+    bars.sort(key=lambda b: b["open_time_ms"])
+    return _cache_set(ck, bars)
+
+
+def get_bitget_spot_deals(symbol: str, *, limit: int = 50,
+                          getter: Callable | None = None) -> list[dict[str, Any]]:
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return []
+    payload = _http_get_json(
+        f"{BITGET_API_BASE}/api/v2/spot/market/fills",
+        params={"symbol": sym, "limit": max(1, min(100, int(limit)))},
+        getter=getter,
+    )
+    rows = payload.get("data") if isinstance(payload, Mapping) else ()
+    out: list[dict[str, Any]] = []
+    for r in (rows or ()):
+        if not isinstance(r, Mapping):
+            continue
+        px = _f(r.get("price"))
+        qty = _f(r.get("size"))
+        if px <= 0 or qty <= 0:
+            continue
+        out.append({
+            "price": px,
+            "qty": qty,
+            "quote_usd": px * qty,
+            "is_buy": str(r.get("side") or "").lower() == "buy",
+            "ts_ms": _i(r.get("ts")),
+        })
+    return out
+
+
+def get_bitget_spot_depth(symbol: str, *, limit: int = 20,
+                          getter: Callable | None = None) -> dict[str, list[tuple[float, float]]]:
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return {"bids": [], "asks": []}
+    payload = _http_get_json(
+        f"{BITGET_API_BASE}/api/v2/spot/market/orderbook",
+        params={"symbol": sym, "type": "step0", "limit": max(5, min(50, int(limit)))},
+        getter=getter,
+    )
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    if not isinstance(data, Mapping):
+        return {"bids": [], "asks": []}
+    bids = [(_f(x[0]), _f(x[1])) for x in (data.get("bids") or ()) if isinstance(x, (list, tuple)) and len(x) >= 2 and _f(x[0]) > 0]
+    asks = [(_f(x[0]), _f(x[1])) for x in (data.get("asks") or ()) if isinstance(x, (list, tuple)) and len(x) >= 2 and _f(x[0]) > 0]
+    return {"bids": bids, "asks": asks}

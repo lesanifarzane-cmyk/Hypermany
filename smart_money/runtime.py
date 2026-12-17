@@ -686,11 +686,22 @@ class SmartMoneyRuntime:
             kv_get=get_json,
             kv_set=set_json,
         )
+        from data.ourbit_spot import (
+            get_bitget_spot_deals,
+            get_bitget_spot_depth,
+            get_bitget_spot_klines,
+            get_bitget_spot_tickers,
+            get_gate_spot_deals,
+            get_gate_spot_depth,
+            get_gate_spot_klines,
+            get_gate_spot_tickers,
+        )
         cfg = SpotHunterConfig(
             enabled=True,
             interval_seconds=int(self.config.spot_hunter_interval_seconds),
             max_price_usd=float(self.config.spot_hunter_max_price_usd),
             min_score=int(self.config.spot_hunter_min_score),
+            use_default_watchlist=True,
         )
         worker = SpotHunterWorker(
             cfg=cfg,
@@ -699,6 +710,14 @@ class SmartMoneyRuntime:
             separator=separator,
             kv_get=get_json,
             kv_set=set_json,
+            gate_tickers_fn=get_gate_spot_tickers,
+            gate_klines_fn=get_gate_spot_klines,
+            gate_deals_fn=get_gate_spot_deals,
+            gate_depth_fn=get_gate_spot_depth,
+            bitget_tickers_fn=get_bitget_spot_tickers,
+            bitget_klines_fn=get_bitget_spot_klines,
+            bitget_deals_fn=get_bitget_spot_deals,
+            bitget_depth_fn=get_bitget_spot_depth,
         )
 
         def _loop() -> None:
@@ -714,6 +733,12 @@ class SmartMoneyRuntime:
                     self._inc(f"spot_hunter_cred_{src}")
                     if int(diag.get("bn_rolling") or 0) > 0:
                         self._inc("spot_hunter_rolling_ok")
+                    if int(diag.get("gate_raw") or 0) > 0:
+                        self._inc("spot_hunter_gate_ok")
+                    if int(diag.get("bitget_raw") or 0) > 0:
+                        self._inc("spot_hunter_bitget_ok")
+                    if int(diag.get("watchlist_checked") or 0) > 0:
+                        self._inc("spot_hunter_watchlist_ok")
                     for _ in range(int(diag.get("found") or 0)):
                         self._inc("spot_hunter_found")
                     if int(diag.get("bn_checked") or 0) == 0 and int(diag.get("ob_checked") or 0) == 0:
@@ -778,6 +803,7 @@ class SmartMoneyRuntime:
             kv_get=get_json,
             kv_set=set_json,
         )
+        from data.ourbit_spot import get_ourbit_spot_depth
         cfg = OurbitInnovationConfig(
             enabled=True,
             interval_seconds=int(self.config.ourbit_innovation_interval_seconds),
@@ -785,6 +811,7 @@ class SmartMoneyRuntime:
         worker = OurbitInnovationWorker(
             cfg=cfg, publisher=pub, separator=separator,
             kv_get=get_json, kv_set=set_json,
+            depth_fn=get_ourbit_spot_depth,
         )
 
         def _loop() -> None:

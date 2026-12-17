@@ -49,7 +49,47 @@ from data.ourbit_spot import (
 logger = logging.getLogger("smart_money.spot_hunter")
 _CARD_SEP = "━━━━━━━━━━━━━━━━━━"
 _KV_STATE_KEY = "sm_spot_hunter:state_v1"
+_KV_WATCHLIST_KEY = "sm_spot_hunter:watchlist_v1"
 _TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+# Owner's default manual watchlist (the historical sample coins + IRYS).
+# Overridden live by the ``sm_spot_hunter:watchlist_v1`` key in ``bot_kv``
+# (no redeploy or Railway env change needed; capped at 30 symbols).
+DEFAULT_WATCHLIST_BASES: tuple[str, ...] = (
+    "O", "JCT", "BTW", "AT", "EVAA", "ICNT", "SAPIEN",
+    "FIGHT", "INIT", "EDEN", "AKE", "ZAMA", "IRYS",
+)
+
+
+def normalize_watchlist(raw: Any, *, max_items: int = 30) -> list[str]:
+    """Normalize a list/dict/comma-string of tickers into clean base symbols."""
+    if raw is None:
+        return []
+    if isinstance(raw, Mapping):
+        items = raw.get("symbols") or raw.get("bases") or raw.get("tokens") or ()
+    elif isinstance(raw, str):
+        items = raw.replace("،", ",").replace("\n", ",").split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        s = str(it or "").strip().upper()
+        for suf in ("/USDT", "_USDT", "-USDT", "USDT"):
+            if s.endswith(suf) and len(s) > len(suf):
+                s = s[: -len(suf)]
+                break
+        if not s or not s.isalnum() or len(s) > 16 or s in seen:
+            continue
+        if not is_pure_crypto_spot_asset(s, exclude_megacaps=True):
+            continue
+        seen.add(s)
+        out.append(s)
+        if len(out) >= int(max_items):
+            break
+    return out
 
 
 @dataclass(frozen=True)
@@ -63,8 +103,15 @@ class SpotHunterConfig:
     max_alerts_per_2h: int = 4
     binance_top_k: int = 60
     ourbit_top_k: int = 24
-    max_mcap_rank: int = 300
-    min_mcap_usd: float = 50_000_000.0
+    # Tier 1 (CORE): rank <= 300 & mcap >= $50M.
+    core_max_mcap_rank: int = 300
+    core_min_mcap_usd: float = 50_000_000.0
+    # Tier 2 (HIGH-GROWTH): rank <= 1200 & mcap >= $5M (5 CoinGecko pages cached 6h).
+    max_mcap_rank: int = 1200
+    min_mcap_usd: float = 5_000_000.0
+    enable_high_growth_tier: bool = True
+    use_default_watchlist: bool = False
+    max_watchlist_size: int = 30
     require_credibility: bool = True
     binance_min_24h_usd: float = 500_000.0
     binance_max_24h_usd: float = 400_000_000.0
@@ -74,6 +121,10 @@ class SpotHunterConfig:
     ourbit_min_24h_usd: float = 250_000.0
     ourbit_max_24h_usd: float = 150_000_000.0
     ourbit_min_2h_vol_usd: float = 60_000.0
+    alt_min_24h_usd: float = 150_000.0
+    alt_min_2h_vol_usd: float = 45_000.0
+    watchlist_min_24h_usd: float = 50_000.0
+    watchlist_min_2h_vol_usd: float = 15_000.0
     ourbit_min_age_hours: float = 168.0
     min_vol_ratio_binance: float = 2.1
     min_taker_buy_ratio: float = 2.3
@@ -122,6 +173,8 @@ class SpotHunterSignal:
     mcap_rank: int = 0
     market_cap_usd: float = 0.0
     accum_mode: str = "SURGE"
+    market_tier: str = "CORE"       # "CORE", "HIGH_GROWTH", or "WATCHLIST"
+    is_watchlist: bool = False
     reasons: list[str] = field(default_factory=list)
 
 
@@ -491,6 +544,10 @@ def score_ourbit_candidate(
     now_ms: int,
     mcap_rank: int = 0,
     market_cap_usd: float = 0.0,
+    venue_name: str = "OURBIT",
+    also_on_ourbit: bool = True,
+    min_2h_vol_usd: float | None = None,
+    pair_override: str = "",
 ) -> SpotHunterSignal | None:
     bars_2h = aggregate_bars_to_2h(hourly_bars)
     if len(bars_2h) < 12:
@@ -510,7 +567,8 @@ def score_ourbit_candidate(
     vol_2h = float(cur.get("volume_quote") or 0.0)
     if c_px <= 0 or o_px <= 0 or c_px > cfg.max_price_usd:
         return None
-    if vol_2h < cfg.ourbit_min_2h_vol_usd:
+    vol_floor = float(cfg.ourbit_min_2h_vol_usd if min_2h_vol_usd is None else min_2h_vol_usd)
+    if vol_2h < vol_floor:
         return None
     prior_vols = [float(b.get("volume_quote") or 0.0) for b in prior if float(b.get("volume_quote") or 0.0) > 0]
     if len(prior_vols) < 8:
@@ -540,7 +598,8 @@ def score_ourbit_candidate(
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
 
     # Only finalists hit deals + depth endpoints!
-    pair = f"{base.upper()}_USDT"
+    pair = str(pair_override or f"{base.upper()}_USDT").strip().upper()
+    vname = str(venue_name or "OURBIT").strip().upper()
     try:
         deals = deals_loader(pair)
         depth = depth_loader(pair)
@@ -597,8 +656,8 @@ def score_ourbit_candidate(
     return SpotHunterSignal(
         base=base.upper(),
         symbol=f"{base.upper()}USDT",
-        primary_venue="OURBIT",
-        also_on_ourbit=True,
+        primary_venue=vname,
+        also_on_ourbit=bool(also_on_ourbit or vname == "OURBIT"),
         also_on_binance=False,
         price=c_px,
         entry_low=e_lo,
@@ -641,6 +700,10 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     _, price_tag = _price_tier_bonus(sig.price)
     if sig.also_on_binance and sig.also_on_ourbit:
         venue_txt = "Binance + Ourbit (موجود در اوربیت)"
+    elif sig.primary_venue == "GATE":
+        venue_txt = "Gate.io Spot (موجود در اوربیت)" if sig.also_on_ourbit else "Gate.io Spot"
+    elif sig.primary_venue == "BITGET":
+        venue_txt = "Bitget Spot (موجود در اوربیت)" if sig.also_on_ourbit else "Bitget Spot"
     elif sig.primary_venue == "OURBIT":
         venue_txt = "Ourbit Spot (ارز معتبر)"
     else:
@@ -670,6 +733,10 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     ]
     if mcap_line:
         lines.append(mcap_line)
+    if sig.is_watchlist:
+        lines.append("⭐ <b>WATCHLIST · واچ‌لیست اختصاصی شما</b>")
+    if sig.market_tier == "HIGH_GROWTH":
+        lines.append("⚡ رده پروژه: <b>HIGH-GROWTH (اسمال‌کپ · ریسک بالاتر)</b>")
     lines.extend([
         f"💵 رده قیمتی: <b>{_esc(price_tag)}</b>",
         f"🧭 الگو: <b>{mode_label}</b>",
@@ -722,6 +789,14 @@ class SpotHunterWorker:
         ourbit_deals_fn=get_ourbit_spot_deals,
         ourbit_depth_fn=get_ourbit_spot_depth,
         credibility_fn=get_credible_spot_metadata,
+        gate_tickers_fn=None,
+        gate_klines_fn=None,
+        gate_deals_fn=None,
+        gate_depth_fn=None,
+        bitget_tickers_fn=None,
+        bitget_klines_fn=None,
+        bitget_deals_fn=None,
+        bitget_depth_fn=None,
     ):
         self.cfg = cfg
         self.publisher = publisher
@@ -737,9 +812,50 @@ class SpotHunterWorker:
         self._ourbit_deals = ourbit_deals_fn
         self._ourbit_depth = ourbit_depth_fn
         self._credibility = credibility_fn
+        self._gate_tickers = gate_tickers_fn
+        self._gate_klines = gate_klines_fn
+        self._gate_deals = gate_deals_fn
+        self._gate_depth = gate_depth_fn
+        self._bitget_tickers = bitget_tickers_fn
+        self._bitget_klines = bitget_klines_fn
+        self._bitget_deals = bitget_deals_fn
+        self._bitget_depth = bitget_depth_fn
         self._state = self._load_state()
+        self._wl_cache: tuple[int, set[str]] = (0, set())
         self.last_error = ""
         self.last_diag: dict[str, Any] = {}
+
+    def _load_watchlist(self, now_ms: int) -> set[str]:
+        """Load manual watchlist from ``bot_kv`` (cached 10m in RAM; read-only)."""
+        cached_at, cached_set = self._wl_cache
+        if cached_at > 0 and (now_ms - cached_at) < 600_000:
+            return cached_set
+        raw = None
+        if self._kv_get is not None:
+            try:
+                raw = self._kv_get(_KV_WATCHLIST_KEY, None)
+            except Exception as exc:
+                logger.warning("spot_hunter_watchlist_read_failed error=%s", str(exc)[:140])
+                raw = None
+        if raw is not None:
+            wl = set(normalize_watchlist(raw, max_items=int(self.cfg.max_watchlist_size)))
+        elif self.cfg.use_default_watchlist:
+            wl = set(normalize_watchlist(DEFAULT_WATCHLIST_BASES, max_items=int(self.cfg.max_watchlist_size)))
+        else:
+            wl = set()
+        self._wl_cache = (now_ms, wl)
+        return wl
+
+    def _classify_tier(self, rank: int, mcap: float, *, is_watchlist: bool) -> str:
+        r = int(rank or 0)
+        m = float(mcap or 0.0)
+        if r > 0 and r <= int(self.cfg.core_max_mcap_rank) and (m <= 0 or m >= float(self.cfg.core_min_mcap_usd)):
+            return "CORE"
+        if r <= 0 and m >= float(self.cfg.core_min_mcap_usd):
+            return "CORE"
+        if (r > 0 and r <= int(self.cfg.max_mcap_rank) and m >= float(self.cfg.min_mcap_usd)):
+            return "HIGH_GROWTH"
+        return "WATCHLIST" if is_watchlist else "HIGH_GROWTH"
 
     def _load_state(self) -> dict[str, Any]:
         if self._kv_get is not None:
@@ -779,13 +895,25 @@ class SpotHunterWorker:
     def scan_once(self, *, now_ms: int | None = None) -> list[SpotHunterSignal]:
         """Run one 2-stage scan and return ranked signals passing all guards."""
         now = int(now_ms or time.time() * 1000)
+        watchlist = self._load_watchlist(now)
+        eff_max_rank = (
+            int(self.cfg.max_mcap_rank)
+            if self.cfg.enable_high_growth_tier
+            else int(self.cfg.core_max_mcap_rank)
+        )
+        eff_min_mcap = (
+            float(self.cfg.min_mcap_usd)
+            if self.cfg.enable_high_growth_tier
+            else float(self.cfg.core_min_mcap_usd)
+        )
+        seed_cap = eff_max_rank if self.cfg.enable_high_growth_tier else 200
         cred_map: dict[str, Mapping[str, Any]] = {}
         cred_source = "disabled"
         if self.cfg.require_credibility and self._credibility is not None:
             try:
                 raw_cred = self._credibility(
-                    max_rank=int(self.cfg.max_mcap_rank),
-                    min_mcap_usd=float(self.cfg.min_mcap_usd),
+                    max_rank=eff_max_rank,
+                    min_mcap_usd=eff_min_mcap,
                 )
                 if isinstance(raw_cred, Mapping):
                     cred_map = {str(k).upper(): v for k, v in raw_cred.items() if isinstance(v, Mapping)}
@@ -811,13 +939,28 @@ class SpotHunterWorker:
         except Exception as exc:
             logger.warning("spot_hunter_binance_tickers_failed error=%s", str(exc)[:160])
 
+        gate_rows: list[dict[str, Any]] = []
+        if self._gate_tickers is not None:
+            try:
+                gate_rows = list(self._gate_tickers() or ())
+            except Exception as exc:
+                logger.warning("spot_hunter_gate_tickers_failed error=%s", str(exc)[:160])
+
+        bitget_rows: list[dict[str, Any]] = []
+        if self._bitget_tickers is not None:
+            try:
+                bitget_rows = list(self._bitget_tickers() or ())
+            except Exception as exc:
+                logger.warning("spot_hunter_bitget_tickers_failed error=%s", str(exc)[:160])
+
         found: list[SpotHunterSignal] = []
 
-        # Stage A: Binance Vision native taker-buy scan (credible, active pairs only).
+        # Stage A: Binance Vision native taker-buy scan (credible + watchlist).
         eligible_bn: list[tuple[str, str, float, float, float, Mapping[str, Any]]] = []
         stale_dropped = 0
         for r in binance_rows:
             base = str(r.get("base") or "").upper()
+            in_wl = base in watchlist
             px = float(r.get("price") or 0.0)
             vq = float(r.get("volume_quote") or 0.0)
             rate = float(r.get("rate_24h") or 0.0)
@@ -825,37 +968,39 @@ class SpotHunterWorker:
             if close_ms > 0 and (now - close_ms) > 6 * 3_600_000:
                 stale_dropped += 1
                 continue
-            if "trade_count" in r and int(r.get("trade_count") or 0) < int(self.cfg.binance_min_trade_count_24h):
+            if not in_wl and "trade_count" in r and int(r.get("trade_count") or 0) < int(self.cfg.binance_min_trade_count_24h):
                 continue
             if not is_pure_crypto_spot_asset(base, exclude_megacaps=True):
                 continue
             cinfo = cred_map.get(base)
-            if self.cfg.require_credibility:
+            if self.cfg.require_credibility and not in_wl:
                 if cinfo is None:
                     continue
                 if str(cinfo.get("trading_status") or "").upper() == "BREAK":
                     continue
                 rank = int(cinfo.get("rank") or 0)
                 mcap = float(cinfo.get("market_cap") or 0.0)
-                if rank > 0 and rank > int(self.cfg.max_mcap_rank):
+                if rank > 0 and rank > eff_max_rank:
                     continue
-                if mcap > 0 and mcap < float(self.cfg.min_mcap_usd):
+                if mcap > 0 and mcap < eff_min_mcap:
                     continue
                 if not is_credible_spot_asset(
                     base,
                     tags=cinfo.get("tags") or (),
                     full_name=str(cinfo.get("name") or ""),
                     mcap_rank=rank,
+                    max_seed_rank=seed_cap,
                 ):
                     continue
-            else:
+            elif not in_wl:
                 if not is_credible_spot_asset(base, mcap_rank=100):
                     continue
-            if px <= 0 or px > self.cfg.max_price_usd:
+            if px <= 0 or (px > self.cfg.max_price_usd and not in_wl):
                 continue
-            if vq < self.cfg.binance_min_24h_usd or vq > self.cfg.binance_max_24h_usd:
+            min_bn_vq = float(self.cfg.watchlist_min_24h_usd) if in_wl else float(self.cfg.binance_min_24h_usd)
+            if vq < min_bn_vq or vq > self.cfg.binance_max_24h_usd:
                 continue
-            if rate < -0.14 or rate > 0.35:
+            if not in_wl and (rate < -0.14 or rate > 0.35):
                 continue
             sym = str(r.get("symbol") or f"{base}USDT")
             eligible_bn.append((base, sym, px, vq, rate, cinfo or {}))
@@ -903,105 +1048,188 @@ class SpotHunterWorker:
                 )
             bn_pool.append((rank_key, base, sym, cinfo))
         bn_pool.sort(key=lambda x: -x[0])
+        selected_bn = bn_pool[: int(self.cfg.binance_top_k)]
+        selected_bn_bases = {b for _, b, _, _ in selected_bn}
+        for item in bn_pool[int(self.cfg.binance_top_k):]:
+            if item[1] in watchlist and item[1] not in selected_bn_bases:
+                selected_bn.append(item)
+                selected_bn_bases.add(item[1])
 
         bn_checked = 0
-        for _, base, sym, cinfo in bn_pool[: int(self.cfg.binance_top_k)]:
+        wl_checked = 0
+        for _, base, sym, cinfo in selected_bn:
+            in_wl = base in watchlist
             try:
                 bars = self._binance_klines(sym, interval="2h", limit=32)
             except Exception:
                 continue
             bn_checked += 1
+            if in_wl:
+                wl_checked += 1
+            rank = int(cinfo.get("rank") or 0)
+            mcap = float(cinfo.get("market_cap") or 0.0)
             sig = score_binance_candidate(
                 base, bars, cfg=self.cfg, now_ms=now,
                 also_on_ourbit=(base in ourbit_bases),
-                mcap_rank=int(cinfo.get("rank") or 0),
-                market_cap_usd=float(cinfo.get("market_cap") or 0.0),
+                mcap_rank=rank,
+                market_cap_usd=mcap,
             )
             if sig is not None:
+                sig.is_watchlist = in_wl
+                sig.market_tier = self._classify_tier(rank, mcap, is_watchlist=in_wl)
                 found.append(sig)
 
-        # Stage B: Credible Ourbit Spot coins not listed on Binance.
-        ob_pool = []
-        min_age_ms = int(max(0.0, float(self.cfg.ourbit_min_age_hours)) * 3_600_000)
-        for r in ourbit_rows:
-            base = str(r.get("base") or "").upper()
+        # Stage B: Non-Binance Spot — pick the SINGLE highest-volume venue among
+        # Gate.io, Bitget, and Ourbit for each base so klines are fetched once.
+        ourbit_meta_by_base = {str(r.get("base") or "").upper(): r for r in ourbit_rows if r.get("base")}
+        best_alt: dict[str, dict[str, Any]] = {}
+
+        def _consider_alt(row: Mapping[str, Any], venue: str) -> None:
+            base = str(row.get("base") or "").upper()
             if not base or base in binance_bases:
-                continue
+                return
+            vq = float(row.get("volume_quote") or 0.0)
+            px = float(row.get("price") or 0.0)
+            if vq <= 0 or px <= 0:
+                return
+            prev = best_alt.get(base)
+            if prev is None or vq > float(prev.get("volume_quote") or 0.0):
+                best_alt[base] = {**dict(row), "venue": venue, "base": base}
+
+        for r in gate_rows:
+            _consider_alt(r, "GATE")
+        for r in bitget_rows:
+            _consider_alt(r, "BITGET")
+        for r in ourbit_rows:
             if int(r.get("status") or 0) not in {1, 2}:
                 continue
             if r.get("maintain_reason") or r.get("market_order_enabled") is False:
                 continue
-            assess_end = int(r.get("assess_end_time_ms") or 0)
-            if assess_end > now:
-                continue
+            _consider_alt(r, "OURBIT")
+
+        ob_pool = []
+        min_age_ms = int(max(0.0, float(self.cfg.ourbit_min_age_hours)) * 3_600_000)
+        for base, r in best_alt.items():
+            in_wl = base in watchlist
+            venue = str(r.get("venue") or "OURBIT").upper()
+            ob_meta = ourbit_meta_by_base.get(base) or {}
+            if venue == "OURBIT":
+                assess_end = int(ob_meta.get("assess_end_time_ms") or r.get("assess_end_time_ms") or 0)
+                if assess_end > now and not in_wl:
+                    continue
             if not is_pure_crypto_spot_asset(
                 base,
-                full_name=str(r.get("full_name") or ""),
-                concept_plate=r.get("concept_plate") or (),
-                etf=bool(r.get("etf")),
-                buy_fee_rate=float(r.get("buy_fee_rate") or 0.0),
+                full_name=str(ob_meta.get("full_name") or r.get("full_name") or ""),
+                concept_plate=ob_meta.get("concept_plate") or r.get("concept_plate") or (),
+                etf=bool(ob_meta.get("etf") or r.get("etf")),
+                buy_fee_rate=float(ob_meta.get("buy_fee_rate") or r.get("buy_fee_rate") or 0.0),
                 exclude_megacaps=True,
             ):
                 continue
             cinfo = cred_map.get(base)
             rank = int(cinfo.get("rank") or 0) if cinfo else 0
-            if self.cfg.require_credibility:
+            if self.cfg.require_credibility and not in_wl:
                 if cinfo is None:
                     continue
+                if str(cinfo.get("trading_status") or "").upper() == "BREAK":
+                    continue
                 mcap = float(cinfo.get("market_cap") or 0.0)
-                if rank > 0 and rank > int(self.cfg.max_mcap_rank):
+                if rank > 0 and rank > eff_max_rank:
                     continue
-                if mcap > 0 and mcap < float(self.cfg.min_mcap_usd):
+                if mcap > 0 and mcap < eff_min_mcap:
                     continue
-            if not is_credible_spot_asset(
+            if not in_wl and not is_credible_spot_asset(
                 base,
-                concept_plate=r.get("concept_plate") or (),
-                st_label=bool(r.get("st_label")),
-                full_name=str(r.get("full_name") or ""),
+                tags=(cinfo.get("tags") or ()) if cinfo else (),
+                concept_plate=ob_meta.get("concept_plate") or (),
+                st_label=bool(ob_meta.get("st_label")),
+                full_name=str((cinfo.get("name") if cinfo else "") or ob_meta.get("full_name") or ""),
                 mcap_rank=rank or 100,
+                max_seed_rank=seed_cap,
             ):
                 continue
             px = float(r.get("price") or 0.0)
             vq = float(r.get("volume_quote") or 0.0)
             rate = float(r.get("rate_24h") or 0.0)
-            if px <= 0 or px > self.cfg.max_price_usd:
+            if px <= 0 or (px > self.cfg.max_price_usd and not in_wl):
                 continue
-            if vq < self.cfg.ourbit_min_24h_usd or vq > self.cfg.ourbit_max_24h_usd:
+            if in_wl:
+                min_vq = float(self.cfg.watchlist_min_24h_usd)
+            elif venue == "OURBIT":
+                min_vq = float(self.cfg.ourbit_min_24h_usd)
+            else:
+                min_vq = float(self.cfg.alt_min_24h_usd)
+            if vq < min_vq or vq > self.cfg.ourbit_max_24h_usd:
                 continue
-            if rate < -0.14 or rate > 0.35:
+            if not in_wl and (rate < -0.14 or rate > 0.35):
                 continue
-            # Skip new listings (<7d) — covered by Ourbit Innovation Zone.
-            first_ms = int(r.get("first_open_time_ms") or r.get("open_time_ms") or 0)
-            if first_ms > 0 and (now - first_ms) < min_age_ms:
-                continue
-            vchg_pct = max(0.0, float(r.get("vol_change_24h_pct") or 0.0))
+            # Skip new Ourbit listings (<7d) — covered by Ourbit Innovation Zone.
+            if venue == "OURBIT" and not in_wl:
+                first_ms = int(ob_meta.get("first_open_time_ms") or ob_meta.get("open_time_ms") or 0)
+                if first_ms > 0 and (now - first_ms) < min_age_ms:
+                    continue
+            vchg_pct = max(0.0, float(r.get("vol_change_24h_pct") or ob_meta.get("vol_change_24h_pct") or 0.0))
             p_bonus, _ = _price_tier_bonus(px)
+            venue_bonus = 4.0 if venue in {"GATE", "BITGET"} else 0.0
             rank_key = (
                 min(80.0, vchg_pct * 0.25)
                 + max(0.0, min(20.0, rate * 100.0)) * 1.1
                 + _credibility_bonus(rank) * 1.2
                 + p_bonus * 0.5
                 + math.log10(max(1.0, vq)) * 2.0
+                + venue_bonus
             )
-            ob_pool.append((rank_key, base, str(r.get("symbol") or f"{base}_USDT"), cinfo or {}))
+            default_pair = f"{base}USDT" if venue == "BITGET" else f"{base}_USDT"
+            ob_pool.append((rank_key, base, venue, str(r.get("symbol") or default_pair), cinfo or {}))
         ob_pool.sort(key=lambda x: -x[0])
 
+        selected_alt = ob_pool[: int(self.cfg.ourbit_top_k)]
+        selected_alt_bases = {b for _, b, _, _, _ in selected_alt}
+        for item in ob_pool[int(self.cfg.ourbit_top_k):]:
+            if item[1] in watchlist and item[1] not in selected_alt_bases:
+                selected_alt.append(item)
+                selected_alt_bases.add(item[1])
+
         ob_checked = 0
-        for _, base, pair, cinfo in ob_pool[: int(self.cfg.ourbit_top_k)]:
+        for _, base, venue, pair, cinfo in selected_alt:
+            in_wl = base in watchlist
             try:
-                hourly = self._ourbit_klines(pair, interval="Min60", limit=48, now_ms=now)
+                if venue == "GATE" and self._gate_klines is not None and self._gate_deals is not None and self._gate_depth is not None:
+                    hourly = self._gate_klines(pair, interval="1h", limit=48)
+                    d_loader, dp_loader = self._gate_deals, self._gate_depth
+                    min_2h = self.cfg.watchlist_min_2h_vol_usd if in_wl else self.cfg.alt_min_2h_vol_usd
+                elif venue == "BITGET" and self._bitget_klines is not None and self._bitget_deals is not None and self._bitget_depth is not None:
+                    hourly = self._bitget_klines(pair, granularity="1h", limit=48)
+                    d_loader, dp_loader = self._bitget_deals, self._bitget_depth
+                    min_2h = self.cfg.watchlist_min_2h_vol_usd if in_wl else self.cfg.alt_min_2h_vol_usd
+                else:
+                    venue = "OURBIT"
+                    pair = f"{base}_USDT"
+                    hourly = self._ourbit_klines(pair, interval="Min60", limit=48, now_ms=now)
+                    d_loader, dp_loader = self._ourbit_deals, self._ourbit_depth
+                    min_2h = self.cfg.watchlist_min_2h_vol_usd if in_wl else self.cfg.ourbit_min_2h_vol_usd
             except Exception:
                 continue
             ob_checked += 1
+            if in_wl:
+                wl_checked += 1
+            rank = int(cinfo.get("rank") or 0)
+            mcap = float(cinfo.get("market_cap") or 0.0)
             sig = score_ourbit_candidate(
                 base, hourly,
-                deals_loader=self._ourbit_deals,
-                depth_loader=self._ourbit_depth,
+                deals_loader=d_loader,
+                depth_loader=dp_loader,
                 cfg=self.cfg, now_ms=now,
-                mcap_rank=int(cinfo.get("rank") or 0),
-                market_cap_usd=float(cinfo.get("market_cap") or 0.0),
+                mcap_rank=rank,
+                market_cap_usd=mcap,
+                venue_name=venue,
+                also_on_ourbit=(base in ourbit_bases),
+                min_2h_vol_usd=min_2h,
+                pair_override=pair,
             )
             if sig is not None:
+                sig.is_watchlist = in_wl
+                sig.market_tier = self._classify_tier(rank, mcap, is_watchlist=in_wl)
                 found.append(sig)
 
         self.last_diag = {
@@ -1014,11 +1242,22 @@ class SpotHunterWorker:
             "bn_rolling": len(rolling_2h),
             "bn_checked": bn_checked,
             "ob_raw": len(ourbit_rows),
+            "gate_raw": len(gate_rows),
+            "bitget_raw": len(bitget_rows),
             "ob_eligible": len(ob_pool),
             "ob_checked": ob_checked,
+            "watchlist_size": len(watchlist),
+            "watchlist_checked": wl_checked,
+            "hg_found": sum(1 for s in found if s.market_tier == "HIGH_GROWTH"),
             "found": len(found),
         }
-        found.sort(key=lambda s: (-s.score, -s.taker_buy_ratio, -s.vol_ratio))
+        found.sort(key=lambda s: (
+            -(1 if s.is_watchlist else 0),
+            -(1 if s.market_tier == "CORE" else 0),
+            -s.score,
+            -s.taker_buy_ratio,
+            -s.vol_ratio,
+        ))
         return found
 
     def step(self, *, now_ms: int | None = None, publish: bool = True) -> int:
@@ -1061,7 +1300,7 @@ class SpotHunterWorker:
             self._save_state()
         self.last_diag["sent"] = sent
         logger.info(
-            "spot_hunter_scan cred=%s(%d) bn=%d/%d/%d stale=%d roll=%d ob=%d/%d found=%d sent=%d",
+            "spot_hunter_scan cred=%s(%d) bn=%d/%d/%d stale=%d roll=%d alt=%d/%d gate=%d bg=%d wl=%d/%d hg=%d found=%d sent=%d",
             self.last_diag.get("cred_source", ""),
             int(self.last_diag.get("cred_count") or 0),
             int(self.last_diag.get("bn_checked") or 0),
@@ -1071,6 +1310,11 @@ class SpotHunterWorker:
             int(self.last_diag.get("bn_rolling") or 0),
             int(self.last_diag.get("ob_checked") or 0),
             int(self.last_diag.get("ob_eligible") or 0),
+            int(self.last_diag.get("gate_raw") or 0),
+            int(self.last_diag.get("bitget_raw") or 0),
+            int(self.last_diag.get("watchlist_checked") or 0),
+            int(self.last_diag.get("watchlist_size") or 0),
+            int(self.last_diag.get("hg_found") or 0),
             len(signals),
             sent,
         )
