@@ -402,6 +402,7 @@ class SmartMoneyRuntime:
                         "smart-money-gold-report",
                         lambda: self._gold_report_worker(details_publisher))
                 self._maybe_start_spot_hunter(shared_separator)
+                self._maybe_start_ourbit_innovation(shared_separator)
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
@@ -616,6 +617,60 @@ class SmartMoneyRuntime:
 
         self._start_worker("smart-money-spot-hunter", _loop)
         logger.info("smart_money_spot_hunter_started interval=%ss", cfg.interval_seconds)
+
+    def _maybe_start_ourbit_innovation(self, separator: ChannelSeparatorHelper | None) -> None:
+        """Start private Ourbit Innovation Zone monitor on CHAT_ID_TF_15M_1H."""
+        if not self.config.ourbit_innovation_enabled or self.config.publication_paused:
+            return
+        chat_id = str(self.config.ourbit_innovation_chat_id or "").strip()
+        token = str(self.config.ourbit_innovation_bot_token or "").strip()
+        if not chat_id or not token:
+            logger.info("smart_money_ourbit_innovation_skipped reason=missing_chat_or_token")
+            return
+        if chat_id in {
+            str(self.config.telegram_chat_id or "").strip(),
+            str(self.config.details_chat_id or "").strip(),
+            str(self.config.spot_hunter_chat_id or "").strip(),
+        }:
+            logger.warning("smart_money_ourbit_innovation_skipped reason=chat_collision")
+            return
+        try:
+            pub = SimpleChannelPublisher(token, chat_id, label="ourbit-innovation")
+            pub.verify_can_post()
+        except Exception as exc:
+            logger.warning("smart_money_ourbit_innovation_verify_failed error=%s", str(exc)[:180])
+            return
+        from database.bot_kv import get_json, set_json
+        from smart_money.ourbit_innovation import (
+            OurbitInnovationConfig,
+            OurbitInnovationWorker,
+        )
+        cfg = OurbitInnovationConfig(
+            enabled=True,
+            interval_seconds=int(self.config.ourbit_innovation_interval_seconds),
+        )
+        worker = OurbitInnovationWorker(
+            cfg=cfg, publisher=pub, separator=separator,
+            kv_get=get_json, kv_set=set_json,
+        )
+
+        def _loop() -> None:
+            if self.stop_event.wait(max(30, int(cfg.initial_delay_seconds))):
+                return
+            interval = max(60, int(cfg.interval_seconds))
+            while not self.stop_event.is_set():
+                try:
+                    sent = worker.step(publish=not self.config.publication_paused)
+                    for _ in range(int(sent or 0)):
+                        self._inc("ourbit_innovation_sent")
+                except Exception as exc:
+                    self.status.last_error = f"ourbit_innovation:{type(exc).__name__}:{exc}"[:500]
+                    logger.exception("smart_money_ourbit_innovation_step_failed")
+                if self.stop_event.wait(interval):
+                    return
+
+        self._start_worker("smart-money-ourbit-innovation", _loop)
+        logger.info("smart_money_ourbit_innovation_started interval=%ss", cfg.interval_seconds)
 
     def _aggregate_worker(self) -> None:
         """Monitor persisted ALBROX aggregates without enabling publication."""

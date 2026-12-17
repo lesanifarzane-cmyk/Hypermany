@@ -122,6 +122,11 @@ class SmartMoneyConfig:
     spot_hunter_interval_seconds: int = 900
     spot_hunter_max_price_usd: float = 5.0
     spot_hunter_min_score: int = 65
+    # Phase 3: private Ourbit Innovation Zone monitor (reuses CHAT_ID_TF_15M_1H).
+    ourbit_innovation_enabled: bool = True
+    ourbit_innovation_chat_id: str = ""
+    ourbit_innovation_bot_token: str = ""
+    ourbit_innovation_interval_seconds: int = 300
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -235,6 +240,20 @@ class SmartMoneyConfig:
                 "SPOT_HUNTER_MAX_PRICE_USD", 5.0, 0.01, 1000.0),
             spot_hunter_min_score=_int(
                 "SPOT_HUNTER_MIN_SCORE", 65, 30, 95),
+            ourbit_innovation_enabled=_bool(
+                "OURBIT_INNOVATION_ENABLED", True),
+            ourbit_innovation_chat_id=(
+                os.getenv("OURBIT_INNOVATION_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_TF_15M_1H", "").strip()
+                or os.getenv("CHAT_ID_SWING_SHORT", "").strip()
+            ),
+            ourbit_innovation_bot_token=(
+                os.getenv("OURBIT_INNOVATION_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN", "").strip()
+                or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
+            ourbit_innovation_interval_seconds=_int(
+                "OURBIT_INNOVATION_INTERVAL_SECONDS", 300, 60, 3600),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),
