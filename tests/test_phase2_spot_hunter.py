@@ -5,6 +5,10 @@ import pytest
 
 from data.ourbit_spot import (
     aggregate_bars_to_2h,
+    clear_spot_cache,
+    get_binance_spot_24h_tickers,
+    get_credible_spot_metadata,
+    is_credible_spot_asset,
     is_pure_crypto_spot_asset,
     normalize_ourbit_symbol_row,
 )
@@ -131,9 +135,17 @@ def test_binance_scoring_accepts_clean_surge_and_rejects_sell_or_wick():
     bars_chase, now_ms = _binance_bars(surge_close=0.073, surge_high=0.074)
     assert score_binance_candidate("AKE", bars_chase, cfg=cfg, now_ms=now_ms) is None
 
-    # Above max price ($5) -> rejected.
-    bars_hi, now_ms = _binance_bars(base_px=10.0, surge_close=10.8, surge_high=10.9)
+    # Above max price ($15) -> rejected.
+    bars_hi, now_ms = _binance_bars(base_px=25.0, surge_close=26.5, surge_high=26.8)
     assert score_binance_candidate("HIGH", bars_hi, cfg=cfg, now_ms=now_ms) is None
+
+    # Stale candle (>6h old) -> rejected.
+    bars_old, now_ms = _binance_bars()
+    assert score_binance_candidate("ARB", bars_old, cfg=cfg, now_ms=now_ms + 8 * 3_600_000) is None
+
+    # Zombie coin with tiny median 2h volume ($10K < $40K) -> rejected.
+    bars_thin, now_ms = _binance_bars(prior_vol=10_000.0, surge_vol=300_000.0, surge_tb=220_000.0)
+    assert score_binance_candidate("ARB", bars_thin, cfg=cfg, now_ms=now_ms) is None
 
 
 def test_ourbit_wash_trade_guard_and_scoring():
@@ -222,32 +234,210 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
             sent.append(text)
             return len(sent)
 
+    state_now = {"t": now_ms, "bars": bars}
     worker = SpotHunterWorker(
         cfg=SpotHunterConfig(min_score=65),
         publisher=_Pub(),
         next_code_fn=lambda: next(codes),
         kv_get=lambda k, d=None: kv.get(k, d),
         kv_set=lambda k, v: kv.__setitem__(k, v),
+        credibility_fn=lambda **_k: {
+            "ARB": {"rank": 74, "market_cap": 724_000_000.0, "name": "Arbitrum", "tags": ["layer1_layer2"], "source": "mock"},
+        },
         binance_tickers_fn=lambda: [
-            {"symbol": "AKEUSDT", "base": "AKE", "price": 0.054, "volume_quote": 3_000_000, "rate_24h": 0.08},
+            {"symbol": "ARBUSDT", "base": "ARB", "price": 0.103, "volume_quote": 5_000_000, "rate_24h": 0.06, "close_time_ms": state_now["t"] - 1000, "trade_count": 40_000},
+            {"symbol": "HMSTRUSDT", "base": "HMSTR", "price": 0.000098, "volume_quote": 8_000_000, "rate_24h": 0.18, "close_time_ms": state_now["t"] - 1000, "trade_count": 50_000},
+            {"symbol": "DOGSUSDT", "base": "DOGS", "price": 0.000021, "volume_quote": 8_000_000, "rate_24h": 0.15, "close_time_ms": state_now["t"] - 1000, "trade_count": 50_000},
             {"symbol": "USDTUSDT", "base": "USDT", "price": 1.0, "volume_quote": 9_000_000, "rate_24h": 0.0},
         ],
-        binance_klines_fn=lambda _s, **_k: bars,
-        ourbit_symbols_fn=lambda: [{"base": "AKE", "symbol": "AKE_USDT", "status": 1, "price": 0.054, "volume_quote": 200_000, "rate_24h": 0.08}],
+        binance_rolling_2h_fn=lambda syms, **_k: {
+            "ARB": {"symbol": "ARBUSDT", "price": 0.103, "volume_quote": 1_200_000.0, "rate": 0.04},
+        },
+        binance_klines_fn=lambda _s, **_k: state_now["bars"],
+        ourbit_symbols_fn=lambda: [{"base": "ARB", "symbol": "ARB_USDT", "status": 1, "price": 0.103, "volume_quote": 300_000, "rate_24h": 0.06}],
         ourbit_klines_fn=lambda *_a, **_k: [],
     )
     assert worker.step(now_ms=now_ms) == 1
     assert len(sent) == 1
     assert "VIVA-HYMY-S0000001" in sent[0]
+    assert "ARBUSDT" in sent[0]
+    assert "#74" in sent[0] and "$724.00M" in sent[0]
     assert "DIRECTION: BUY (SPOT)" in sent[0]
     assert "Binance + Ourbit" in sent[0]
+    assert worker.last_diag["cred_source"] == "mock"
+    assert worker.last_diag["bn_eligible"] == 1
     # Verify KV prefix is sm_spot_hunter:, NEVER spot_!
     assert all(k.startswith("sm_spot_hunter:") for k in kv)
     assert not any(k.startswith("spot_") for k in kv)
 
-    # Immediate re-scan respects 12h cooldown.
+    # Immediate re-scan respects 8h cooldown.
     assert worker.step(now_ms=now_ms + 60_000) == 0
 
-    # After 13h cooldown expires, can publish again.
-    assert worker.step(now_ms=now_ms + 13 * 3_600_000) == 1
+    # After 9h cooldown expires (with fresh candles), can publish again.
+    shift = 9 * 3_600_000
+    state_now["t"] = now_ms + shift
+    state_now["bars"] = [
+        {**b, "open_time_ms": b["open_time_ms"] + shift, "close_time_ms": b["close_time_ms"] + shift}
+        for b in bars
+    ]
+    assert worker.step(now_ms=now_ms + shift) == 1
     assert "VIVA-HYMY-S0000002" in sent[1]
+
+
+def test_binance_stale_delisted_filter_and_ourbit_iso_timestamp():
+    clear_spot_cache()
+    now_ms = 1_797_511_338_000
+    old_ms = now_ms - 28 * 86_400_000
+
+    class _Resp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self):
+            return [
+                {"symbol": "ARBUSDT", "openPrice": "0.10", "lastPrice": "0.105", "quoteVolume": "5000000", "count": 40000, "openTime": now_ms - 86_400_000, "closeTime": now_ms},
+                {"symbol": "EOSUSDT", "openPrice": "0.78", "lastPrice": "0.79", "quoteVolume": "924391", "count": 4001, "openTime": old_ms - 86_400_000, "closeTime": old_ms},
+                {"symbol": "LINAUSDT", "openPrice": "0.0003", "lastPrice": "0.00033", "quoteVolume": "176157", "count": 4001, "openTime": old_ms - 86_400_000, "closeTime": old_ms},
+                {"symbol": "ZEROUSDT", "openPrice": "1.0", "lastPrice": "1.0", "quoteVolume": "0", "count": 0, "openTime": now_ms - 86_400_000, "closeTime": now_ms},
+            ]
+
+    rows = get_binance_spot_24h_tickers(ttl_seconds=0, getter=lambda *_a, **_k: _Resp())
+    assert [r["base"] for r in rows] == ["ARB"]
+    assert rows[0]["close_time_ms"] == now_ms
+
+    # ISO-8601 openTime, ratio-to-pct percentChangeVolume24h, and ST flag.
+    ob = normalize_ourbit_symbol_row({
+        "currency": "USUAL",
+        "fullName": "USUAL",
+        "status": 1,
+        "openTime": "2026-12-07T08:00:00.000+00:00",
+        "firstOpenTime": "2026-12-07T08:00:00.000+00:00",
+        "percentChangeVolume24h": 0.0635,
+        "stLabelSwitch": 1,
+        "c": "0.01037",
+        "a": "31445",
+    })
+    assert ob["open_time_ms"] > 1_790_000_000_000
+    assert ob["vol_change_24h_pct"] == pytest.approx(6.35)
+    assert ob["st_label"] is True
+
+
+def test_credibility_and_symbol_classification_regressions():
+    # Legit tokens that previously hit false positives
+    assert is_pure_crypto_spot_asset("SYRUP", full_name="Maple Finance", exclude_megacaps=True) is True
+    assert is_pure_crypto_spot_asset("ONDO", full_name="Ondo", concept_plate=["ob_trade_zone_rwa"], exclude_megacaps=True) is True
+    assert is_pure_crypto_spot_asset("SUI", exclude_megacaps=True) is True
+    assert is_pure_crypto_spot_asset("LINK", exclude_megacaps=True) is True
+    assert is_pure_crypto_spot_asset("BTC", exclude_megacaps=True) is False
+    assert is_pure_crypto_spot_asset("ETHUP", exclude_megacaps=True) is False
+    # Tokenized Ondo stock still rejected
+    assert is_pure_crypto_spot_asset("MCDON", full_name="McDonald's (Ondo Tokenized)", concept_plate=["ob_trade_zone_ondo"]) is False
+
+    # Credibility gate rejects tap-to-earn, memes, fan tokens, ST, monitoring, low-rank seed
+    for bad in ("HMSTR", "DOGS", "NOT", "CATI", "PEPE", "DOGE", "LUNC", "ACM", "1000SATS"):
+        assert is_credible_spot_asset(bad, mcap_rank=50) is False
+    assert is_credible_spot_asset("ARB", tags=["monitoring"], mcap_rank=74) is False
+    assert is_credible_spot_asset("ARB", tags=["meme"], mcap_rank=74) is False
+    assert is_credible_spot_asset("ARB", st_label=True, mcap_rank=74) is False
+    assert is_credible_spot_asset("NEWX", tags=["seed"], mcap_rank=260) is False
+    # Top-200 credible seed & standard projects accepted
+    assert is_credible_spot_asset("ENA", tags=["seed", "defi"], mcap_rank=49) is True
+    assert is_credible_spot_asset("ARB", tags=["layer1_layer2"], mcap_rank=74) is True
+    assert is_credible_spot_asset("SUI", mcap_rank=35) is True
+
+
+def test_persistent_stealth_accumulation_and_rolling_2h_priority():
+    cfg = SpotHunterConfig()
+    start_ms = 1_797_200_000_000
+    bars = []
+    for i in range(28):
+        t = start_ms + i * 7_200_000
+        bars.append({
+            "open_time_ms": t, "close_time_ms": t + 7_200_000 - 1,
+            "open": 0.50, "high": 0.51, "low": 0.49, "close": 0.50,
+            "volume_quote": 500_000.0, "taker_buy_quote": 245_000.0,
+        })
+    # Two consecutive steady green buying bars (1.8x vol, 55% buy share)
+    for offset, (o, c, v, tb) in enumerate([
+        (0.50, 0.512, 800_000.0, 440_000.0),
+        (0.512, 0.526, 950_000.0, 525_000.0),
+    ]):
+        t = start_ms + (28 + offset) * 7_200_000
+        bars.append({
+            "open_time_ms": t, "close_time_ms": t + 7_200_000 - 1,
+            "open": o, "high": c * 1.003, "low": o * 0.997, "close": c,
+            "volume_quote": v, "taker_buy_quote": tb,
+        })
+    now_ms = start_ms + 30 * 7_200_000 + 1000
+    sig = score_binance_candidate("SUI", bars, cfg=cfg, now_ms=now_ms, also_on_ourbit=True, mcap_rank=35, market_cap_usd=2_340_000_000.0)
+    assert sig is not None
+    assert sig.accum_mode == "PERSISTENT"
+    assert sig.persistent_bars >= 2
+    assert sig.score >= 65
+
+    # Rolling 2h acceleration beats an exhausted +20% 24h gainer when binance_top_k=1.
+    checked = []
+    worker = SpotHunterWorker(
+        cfg=SpotHunterConfig(binance_top_k=1),
+        publisher=None,
+        next_code_fn=lambda: "VIVA-HYMY-S0000001",
+        credibility_fn=lambda **_k: {
+            "PUMPED": {"rank": 80, "market_cap": 500_000_000.0, "source": "mock"},
+            "FRESH": {"rank": 80, "market_cap": 500_000_000.0, "source": "mock"},
+        },
+        binance_tickers_fn=lambda: [
+            {"symbol": "PUMPEDUSDT", "base": "PUMPED", "price": 0.005, "volume_quote": 6_000_000, "rate_24h": 0.25, "close_time_ms": now_ms - 1000, "trade_count": 20_000},
+            {"symbol": "FRESHUSDT", "base": "FRESH", "price": 0.52, "volume_quote": 6_000_000, "rate_24h": 0.02, "close_time_ms": now_ms - 1000, "trade_count": 20_000},
+        ],
+        binance_rolling_2h_fn=lambda *_a, **_k: {
+            "PUMPED": {"volume_quote": 200_000.0, "rate": -0.01},
+            "FRESH": {"volume_quote": 2_500_000.0, "rate": 0.04},
+        },
+        binance_klines_fn=lambda sym, **_k: (checked.append(sym), [])[1],
+        ourbit_symbols_fn=lambda: [],
+    )
+    worker.scan_once(now_ms=now_ms)
+    assert checked == ["FRESHUSDT"]
+
+
+def test_credible_spot_metadata_merge_and_fallback():
+    clear_spot_cache()
+
+    def _fail_get(*_a, **_k):
+        raise RuntimeError("rate limited")
+
+    fb = get_credible_spot_metadata(max_rank=300, min_mcap_usd=50_000_000, ttl_seconds=60, getter=_fail_get)
+    assert "ARB" in fb and "SUI" in fb
+    assert "HMSTR" not in fb and "DOGS" not in fb and "BTC" not in fb and "DOGE" not in fb
+    assert fb["ARB"]["source"] == "static_fallback"
+
+    # CoinGecko + Binance product tags merge: drops synthetic USD stable, monitoring, memes, and rank > 300.
+    clear_spot_cache()
+
+    class _R:
+        def __init__(self, payload, status_code=200):
+            self._p = payload
+            self.status_code = status_code
+        def json(self):
+            return self._p
+
+    def _ok_get(url, params=None, **_k):
+        if "get-products" in url:
+            return _R({"data": [
+                {"b": "ARB", "q": "USDT", "st": "TRADING", "c": "0.10", "cs": 7_000_000_000, "tags": ["layer1_layer2"]},
+                {"b": "MON", "q": "USDT", "st": "TRADING", "c": "0.50", "cs": 500_000_000, "tags": ["monitoring"]},
+            ]})
+        if (params or {}).get("page", 1) == 1:
+            return _R([
+                {"symbol": "arb", "name": "Arbitrum", "market_cap_rank": 74, "market_cap": 724_000_000, "current_price": 0.10},
+                {"symbol": "ondo", "name": "Ondo", "market_cap_rank": 62, "market_cap": 1_020_000_000, "current_price": 0.21},
+                {"symbol": "avusd", "name": "Avant USD", "market_cap_rank": 190, "market_cap": 120_000_000, "current_price": 1.00},
+                {"symbol": "mon", "name": "MonCoin", "market_cap_rank": 120, "market_cap": 250_000_000, "current_price": 0.50},
+                {"symbol": "pepe", "name": "Pepe", "market_cap_rank": 40, "market_cap": 1_500_000_000, "current_price": 0.00001},
+                {"symbol": "hmstr", "name": "Hamster Kombat", "market_cap_rank": 1309, "market_cap": 6_200_000, "current_price": 0.000098},
+                {"symbol": "btc", "name": "Bitcoin", "market_cap_rank": 1, "market_cap": 920_000_000_000, "current_price": 45_700},
+            ])
+        return _R([])
+
+    merged = get_credible_spot_metadata(max_rank=300, min_mcap_usd=50_000_000, ttl_seconds=60, getter=_ok_get)
+    assert set(merged.keys()) == {"ARB", "ONDO"}
+    assert merged["ARB"]["source"] == "coingecko+binance"

@@ -35,10 +35,13 @@ from data.ourbit_spot import (
     aggregate_bars_to_2h,
     get_binance_spot_24h_tickers,
     get_binance_spot_klines,
+    get_binance_spot_rolling_tickers,
+    get_credible_spot_metadata,
     get_ourbit_spot_deals,
     get_ourbit_spot_depth,
     get_ourbit_spot_klines,
     get_ourbit_spot_symbols,
+    is_credible_spot_asset,
     is_pure_crypto_spot_asset,
 )
 
@@ -53,23 +56,33 @@ class SpotHunterConfig:
     enabled: bool = True
     interval_seconds: int = 900
     initial_delay_seconds: int = 120
-    max_price_usd: float = 5.0
+    max_price_usd: float = 15.0
     min_score: int = 65
-    cooldown_hours: float = 12.0
-    max_alerts_per_2h: int = 3
-    binance_top_k: int = 28
-    ourbit_top_k: int = 18
-    binance_min_24h_usd: float = 150_000.0
-    binance_max_24h_usd: float = 250_000_000.0
+    cooldown_hours: float = 8.0
+    max_alerts_per_2h: int = 4
+    binance_top_k: int = 60
+    ourbit_top_k: int = 24
+    max_mcap_rank: int = 300
+    min_mcap_usd: float = 50_000_000.0
+    require_credibility: bool = True
+    binance_min_24h_usd: float = 500_000.0
+    binance_max_24h_usd: float = 400_000_000.0
+    binance_min_trade_count_24h: int = 2_000
+    binance_min_median_2h_vol_usd: float = 40_000.0
     binance_min_2h_taker_buy_usd: float = 120_000.0
-    ourbit_min_24h_usd: float = 40_000.0
-    ourbit_max_24h_usd: float = 80_000_000.0
-    ourbit_min_2h_vol_usd: float = 40_000.0
-    min_vol_ratio_binance: float = 3.0
-    min_taker_buy_ratio: float = 3.5
-    min_taker_buy_share: float = 0.58
-    min_vol_ratio_ourbit: float = 3.5
-    min_ourbit_deal_buy_share: float = 0.60
+    ourbit_min_24h_usd: float = 250_000.0
+    ourbit_max_24h_usd: float = 150_000_000.0
+    ourbit_min_2h_vol_usd: float = 60_000.0
+    ourbit_min_age_hours: float = 168.0
+    min_vol_ratio_binance: float = 2.1
+    min_taker_buy_ratio: float = 2.3
+    min_taker_buy_share: float = 0.54
+    min_share_lift_binance: float = 0.03
+    persist_min_vol_ratio: float = 1.65
+    persist_min_taker_buy_ratio: float = 1.80
+    persist_min_buy_share: float = 0.52
+    min_vol_ratio_ourbit: float = 2.6
+    min_ourbit_deal_buy_share: float = 0.56
 
 
 @dataclass
@@ -105,6 +118,9 @@ class SpotHunterSignal:
     is_live_bar: bool = False
     detected_at_ms: int = 0
     public_code: str = ""
+    mcap_rank: int = 0
+    market_cap_usd: float = 0.0
+    accum_mode: str = "SURGE"
     reasons: list[str] = field(default_factory=list)
 
 
@@ -129,6 +145,8 @@ def _fmt_price(px: float) -> str:
 
 def _fmt_usd(val: float) -> str:
     v = abs(float(val or 0.0))
+    if v >= 1_000_000_000:
+        return f"${v / 1_000_000_000:.2f}B"
     if v >= 1_000_000:
         return f"${v / 1_000_000:.2f}M"
     if v >= 1_000:
@@ -163,13 +181,32 @@ def _select_eval_bar(bars: Sequence[Mapping[str, float]], now_ms: int,
 
 
 def _price_tier_bonus(price: float) -> tuple[int, str]:
+    # Modest preference for accessible unit prices without letting sub-cent
+    # high-supply tokens drown out credible mid-cap projects.
     if price < 0.01:
-        return 22, "زیر ۰.۰۱ دلار (ساب‌سنت)"
+        return 4, "زیر ۰.۰۱ دلار"
     if price < 0.10:
-        return 18, "زیر ۰.۱۰ دلار"
+        return 6, "زیر ۰.۱۰ دلار"
     if price < 1.00:
-        return 12, "زیر ۱ دلار"
-    return 0, "بین ۱ تا ۵ دلار"
+        return 6, "زیر ۱ دلار"
+    if price < 5.00:
+        return 4, "بین ۱ تا ۵ دلار"
+    return 0, "بالای ۵ دلار"
+
+
+def _credibility_bonus(mcap_rank: int) -> int:
+    r = int(mcap_rank or 0)
+    if r <= 0:
+        return 0
+    if r <= 100:
+        return 8
+    if r <= 150:
+        return 6
+    if r <= 200:
+        return 4
+    if r <= 300:
+        return 2
+    return 0
 
 
 def _compute_spot_levels(price: float, recent_low: float,
@@ -193,7 +230,7 @@ def evaluate_ourbit_wash_trade(
     vol_2h_usd: float,
     price: float,
     bar_return_pct: float,
-    min_buy_share: float = 0.60,
+    min_buy_share: float = 0.56,
 ) -> tuple[bool, dict[str, float | str]]:
     """Reject likely 0%-fee wash trading on Ourbit Spot using deals + orderbook."""
     if price <= 0 or abs(bar_return_pct) < 0.8:
@@ -223,7 +260,7 @@ def evaluate_ourbit_wash_trade(
         prev = d
 
     total_deals_usd = buy_usd + sell_usd
-    if total_deals_usd < 1_500.0:
+    if total_deals_usd < 1_000.0:
         return False, {"reason": "thin_recent_tape"}
     buy_share = buy_usd / total_deals_usd
     if buy_share < min_buy_share:
@@ -274,6 +311,8 @@ def score_binance_candidate(
     cfg: SpotHunterConfig,
     now_ms: int,
     also_on_ourbit: bool = False,
+    mcap_rank: int = 0,
+    market_cap_usd: float = 0.0,
 ) -> SpotHunterSignal | None:
     if len(bars) < 16:
         return None
@@ -281,6 +320,9 @@ def score_binance_candidate(
     if idx < 12:
         return None
     cur = bars[idx]
+    close_ms = int(cur.get("close_time_ms") or (int(cur.get("open_time_ms") or 0) + 7_200_000 - 1))
+    if close_ms > 0 and (now_ms - close_ms) > 6 * 3_600_000:
+        return None
     prior = bars[max(0, idx - 24):idx]
     o_px = float(cur.get("open") or 0.0)
     h_px = float(cur.get("high") or 0.0)
@@ -303,6 +345,8 @@ def score_binance_candidate(
     if len(prior_vols) < 10 or len(prior_tbs) < 10:
         return None
     base_vol = max(1_000.0, statistics.median(prior_vols))
+    if base_vol < float(cfg.binance_min_median_2h_vol_usd):
+        return None
     base_tb = max(500.0, statistics.median(prior_tbs))
     base_share = statistics.median(prior_ratios) if prior_ratios else 0.5
 
@@ -310,13 +354,6 @@ def score_binance_candidate(
     tb_ratio = tb_2h / base_tb
     buy_share = tb_2h / vol_2h
     share_lift = buy_share - base_share
-
-    if vol_ratio < cfg.min_vol_ratio_binance:
-        return None
-    if tb_ratio < cfg.min_taker_buy_ratio:
-        return None
-    if buy_share < cfg.min_taker_buy_share or share_lift < 0.05:
-        return None
 
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
     if bar_ret_pct < 0.5 or bar_ret_pct > 24.0:
@@ -327,6 +364,36 @@ def score_binance_candidate(
     if upper_wick > 0.45:
         return None
 
+    # Persistence: count consecutive immediately preceding green buying bars.
+    persistent = 1
+    for b in reversed(prior[-3:]):
+        bv = float(b.get("volume_quote") or 0.0)
+        btb = float(b.get("taker_buy_quote") or 0.0)
+        bo = float(b.get("open") or 0.0)
+        bc = float(b.get("close") or 0.0)
+        if bv > 0 and bc >= bo and (btb / bv) >= 0.515 and bv >= base_vol * 1.20:
+            persistent += 1
+        else:
+            break
+
+    is_surge = (
+        vol_ratio >= cfg.min_vol_ratio_binance
+        and tb_ratio >= cfg.min_taker_buy_ratio
+        and buy_share >= cfg.min_taker_buy_share
+        and share_lift >= cfg.min_share_lift_binance
+    )
+    is_persistent = (
+        persistent >= 2
+        and upper_wick <= 0.38
+        and vol_ratio >= cfg.persist_min_vol_ratio
+        and tb_ratio >= cfg.persist_min_taker_buy_ratio
+        and buy_share >= cfg.persist_min_buy_share
+        and share_lift >= 0.02
+    )
+    if not is_surge and not is_persistent:
+        return None
+    accum_mode = "SURGE" if is_surge else "PERSISTENT"
+
     lows_win = [float(b.get("low") or 0.0) for b in prior[-24:] if float(b.get("low") or 0.0) > 0]
     highs_12 = [float(b.get("high") or 0.0) for b in prior[-12:] if float(b.get("high") or 0.0) > 0]
     lows_12 = [float(b.get("low") or 0.0) for b in prior[-12:] if float(b.get("low") or 0.0) > 0]
@@ -334,26 +401,17 @@ def score_binance_candidate(
         return None
     win_low = min(lows_win)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if dist_low_pct > 38.0:
+    if dist_low_pct > 36.0:
         return None
     prior_range_pct = (max(highs_12) - min(lows_12)) / min(lows_12) * 100.0
 
-    # Persistence: count consecutive immediately preceding bars showing buy pressure.
-    persistent = 1
-    for b in reversed(prior[-3:]):
-        bv = float(b.get("volume_quote") or 0.0)
-        btb = float(b.get("taker_buy_quote") or 0.0)
-        if bv > 0 and (btb / bv) >= 0.53 and bv >= base_vol * 1.25:
-            persistent += 1
-        else:
-            break
-
-    # Composite score (0..100).
+    # Composite score (0..100), weighted toward buy-flow anomaly & credibility.
     score = 0
-    score += min(24, int(round(10 + 10 * math.log2(max(1.0, tb_ratio / 2.5)))))
-    score += min(18, int(round(8 + 8 * math.log2(max(1.0, vol_ratio / 2.2)))))
-    score += min(16, int(round((buy_share - 0.54) * 100)))
-    score += min(8, int(round(share_lift * 50)))
+    score += min(26, int(round(12 + 11 * math.log2(max(1.0, tb_ratio / 1.7)))))
+    score += min(20, int(round(10 + 9 * math.log2(max(1.0, vol_ratio / 1.5)))))
+    score += min(20, int(round(max(0.0, buy_share - 0.50) * 140)))
+    score += min(10, int(round(max(0.0, share_lift) * 85)))
+    score += _credibility_bonus(mcap_rank)
     p_bonus, _ = _price_tier_bonus(c_px)
     score += p_bonus
     if prior_range_pct <= 14.0:
@@ -361,11 +419,11 @@ def score_binance_candidate(
     elif prior_range_pct <= 22.0:
         score += 4
     if persistent >= 3:
-        score += 8
+        score += 14
     elif persistent == 2:
-        score += 5
+        score += 9
     if also_on_ourbit:
-        score += 4
+        score += 3
     if dist_low_pct > 25.0:
         score -= 6
     if upper_wick > 0.30:
@@ -415,6 +473,9 @@ def score_binance_candidate(
         wash_guard_note="داده رسمی Taker Buy بایننس",
         is_live_bar=is_live,
         detected_at_ms=now_ms,
+        mcap_rank=int(mcap_rank or 0),
+        market_cap_usd=float(market_cap_usd or 0.0),
+        accum_mode=accum_mode,
         reasons=reasons,
     )
 
@@ -427,6 +488,8 @@ def score_ourbit_candidate(
     depth_loader: Callable[[str], dict[str, list[tuple[float, float]]]],
     cfg: SpotHunterConfig,
     now_ms: int,
+    mcap_rank: int = 0,
+    market_cap_usd: float = 0.0,
 ) -> SpotHunterSignal | None:
     bars_2h = aggregate_bars_to_2h(hourly_bars)
     if len(bars_2h) < 12:
@@ -435,6 +498,9 @@ def score_ourbit_candidate(
     if idx < 10:
         return None
     cur = bars_2h[idx]
+    close_ms = int(cur.get("close_time_ms") or (int(cur.get("open_time_ms") or 0) + 7_200_000 - 1))
+    if close_ms > 0 and (now_ms - close_ms) > 6 * 3_600_000:
+        return None
     prior = bars_2h[max(0, idx - 20):idx]
     o_px = float(cur.get("open") or 0.0)
     h_px = float(cur.get("high") or 0.0)
@@ -499,9 +565,10 @@ def score_ourbit_candidate(
             break
 
     score = 0
-    score += min(24, int(round(10 + 10 * math.log2(max(1.0, vol_ratio / 2.5)))))
-    score += min(18, int(round((buy_share - 0.55) * 100)))
+    score += min(28, int(round(12 + 12 * math.log2(max(1.0, vol_ratio / 2.0)))))
+    score += min(20, int(round(max(0.0, buy_share - 0.52) * 105)))
     score += min(10, int(round(math.log10(max(1000.0, float(wash["bid_depth_2pct"]))) * 2.2)))
+    score += _credibility_bonus(mcap_rank)
     p_bonus, _ = _price_tier_bonus(c_px)
     score += p_bonus
     if prior_range_pct <= 15.0:
@@ -560,6 +627,9 @@ def score_ourbit_candidate(
         spread_pct=float(wash["spread_pct"]),
         is_live_bar=is_live,
         detected_at_ms=now_ms,
+        mcap_rank=int(mcap_rank or 0),
+        market_cap_usd=float(market_cap_usd or 0.0),
+        accum_mode="SURGE",
         reasons=reasons,
     )
 
@@ -571,13 +641,21 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     if sig.also_on_binance and sig.also_on_ourbit:
         venue_txt = "Binance + Ourbit (موجود در اوربیت)"
     elif sig.primary_venue == "OURBIT":
-        venue_txt = "Ourbit Spot (میکروکپ)"
+        venue_txt = "Ourbit Spot (ارز معتبر)"
     else:
         venue_txt = "Binance Spot"
     bar_mode = "در حال تشکیل (بالای ۴۵ دقیقه)" if sig.is_live_bar else "بسته‌شده"
     tb_label = "خرید واقعی" if sig.primary_venue == "BINANCE" else "برآورد خرید"
+    mode_label = "انباشت تدریجی پیوسته" if sig.accum_mode == "PERSISTENT" else "جهش خرید ۲ ساعته"
     inv_pct = (sig.invalidation - sig.price) / sig.price * 100.0 if sig.price > 0 else 0.0
     code = sig.public_code or "VIVA-HYMY-S0000000"
+    mcap_line = ""
+    if sig.mcap_rank > 0 and sig.market_cap_usd > 0:
+        mcap_line = f"رتبه بازار: <b>#{sig.mcap_rank}</b> · مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
+    elif sig.mcap_rank > 0:
+        mcap_line = f"رتبه بازار: <b>#{sig.mcap_rank}</b>"
+    elif sig.market_cap_usd > 0:
+        mcap_line = f"مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
 
     lines = [
         "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>",
@@ -589,6 +667,11 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         f"🕒 Tehran time: {_tehran_clock(sig.detected_at_ms)}",
         f"صرافی: <b>{_esc(venue_txt)}</b>",
         f"رده قیمتی: <b>{_esc(price_tag)}</b>",
+    ]
+    if mcap_line:
+        lines.append(mcap_line)
+    lines.extend([
+        f"الگو: <b>{mode_label}</b>",
         _CARD_SEP,
         "⚡ <b>ENTRY ZONE</b>",
         f"قیمت فعلی: <code>{_fmt_price(sig.price)}</code> ({sig.bar_return_pct:+.1f}٪ در ۲ ساعت)",
@@ -614,7 +697,7 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         "توجه: صرفاً فرصت خرید اسپات مبتنی بر جهش واقعی خرید است (بدون اهرم).",
         f"🆔 <code>{_esc(code)}</code>",
         "شکار اسمارت مانی · <b>VIVA-MON-SPOT</b> ⚡",
-    ]
+    ])
     return "\n".join(lines)
 
 
@@ -631,11 +714,13 @@ class SpotHunterWorker:
         kv_get: Callable[[str, Any], Any] | None = None,
         kv_set: Callable[[str, Any], Any] | None = None,
         binance_tickers_fn=get_binance_spot_24h_tickers,
+        binance_rolling_2h_fn=get_binance_spot_rolling_tickers,
         binance_klines_fn=get_binance_spot_klines,
         ourbit_symbols_fn=get_ourbit_spot_symbols,
         ourbit_klines_fn=get_ourbit_spot_klines,
         ourbit_deals_fn=get_ourbit_spot_deals,
         ourbit_depth_fn=get_ourbit_spot_depth,
+        credibility_fn=get_credible_spot_metadata,
     ):
         self.cfg = cfg
         self.publisher = publisher
@@ -644,13 +729,16 @@ class SpotHunterWorker:
         self._kv_get = kv_get
         self._kv_set = kv_set
         self._binance_tickers = binance_tickers_fn
+        self._binance_rolling_2h = binance_rolling_2h_fn
         self._binance_klines = binance_klines_fn
         self._ourbit_symbols = ourbit_symbols_fn
         self._ourbit_klines = ourbit_klines_fn
         self._ourbit_deals = ourbit_deals_fn
         self._ourbit_depth = ourbit_depth_fn
+        self._credibility = credibility_fn
         self._state = self._load_state()
         self.last_error = ""
+        self.last_diag: dict[str, Any] = {}
 
     def _load_state(self) -> dict[str, Any]:
         if self._kv_get is not None:
@@ -690,6 +778,22 @@ class SpotHunterWorker:
     def scan_once(self, *, now_ms: int | None = None) -> list[SpotHunterSignal]:
         """Run one 2-stage scan and return ranked signals passing all guards."""
         now = int(now_ms or time.time() * 1000)
+        cred_map: dict[str, Mapping[str, Any]] = {}
+        cred_source = "disabled"
+        if self.cfg.require_credibility and self._credibility is not None:
+            try:
+                raw_cred = self._credibility(
+                    max_rank=int(self.cfg.max_mcap_rank),
+                    min_mcap_usd=float(self.cfg.min_mcap_usd),
+                )
+                if isinstance(raw_cred, Mapping):
+                    cred_map = {str(k).upper(): v for k, v in raw_cred.items() if isinstance(v, Mapping)}
+                first_entry = next(iter(cred_map.values()), {})
+                cred_source = str(first_entry.get("source") or ("custom" if cred_map else "empty"))
+            except Exception as exc:
+                cred_source = "error"
+                logger.warning("spot_hunter_credibility_failed error=%s", str(exc)[:160])
+
         ourbit_rows: list[dict[str, Any]] = []
         ourbit_bases: set[str] = set()
         try:
@@ -708,46 +812,126 @@ class SpotHunterWorker:
 
         found: list[SpotHunterSignal] = []
 
-        # Stage A: Binance Vision native taker-buy scan.
-        bn_pool = []
+        # Stage A: Binance Vision native taker-buy scan (credible, active pairs only).
+        eligible_bn: list[tuple[str, str, float, float, float, Mapping[str, Any]]] = []
+        stale_dropped = 0
         for r in binance_rows:
             base = str(r.get("base") or "").upper()
             px = float(r.get("price") or 0.0)
             vq = float(r.get("volume_quote") or 0.0)
             rate = float(r.get("rate_24h") or 0.0)
+            close_ms = int(r.get("close_time_ms") or 0)
+            if close_ms > 0 and (now - close_ms) > 6 * 3_600_000:
+                stale_dropped += 1
+                continue
+            if "trade_count" in r and int(r.get("trade_count") or 0) < int(self.cfg.binance_min_trade_count_24h):
+                continue
             if not is_pure_crypto_spot_asset(base, exclude_megacaps=True):
                 continue
+            cinfo = cred_map.get(base)
+            if self.cfg.require_credibility:
+                if cinfo is None:
+                    continue
+                if str(cinfo.get("trading_status") or "").upper() == "BREAK":
+                    continue
+                rank = int(cinfo.get("rank") or 0)
+                mcap = float(cinfo.get("market_cap") or 0.0)
+                if rank > 0 and rank > int(self.cfg.max_mcap_rank):
+                    continue
+                if mcap > 0 and mcap < float(self.cfg.min_mcap_usd):
+                    continue
+                if not is_credible_spot_asset(
+                    base,
+                    tags=cinfo.get("tags") or (),
+                    full_name=str(cinfo.get("name") or ""),
+                    mcap_rank=rank,
+                ):
+                    continue
+            else:
+                if not is_credible_spot_asset(base, mcap_rank=100):
+                    continue
             if px <= 0 or px > self.cfg.max_price_usd:
                 continue
             if vq < self.cfg.binance_min_24h_usd or vq > self.cfg.binance_max_24h_usd:
                 continue
-            if rate < -0.14 or rate > 0.40:
+            if rate < -0.14 or rate > 0.35:
                 continue
+            sym = str(r.get("symbol") or f"{base}USDT")
+            eligible_bn.append((base, sym, px, vq, rate, cinfo or {}))
+
+        rolling_2h: Mapping[str, Mapping[str, Any]] = {}
+        if eligible_bn and self._binance_rolling_2h is not None:
+            try:
+                rolling_2h = self._binance_rolling_2h(
+                    [sym for _, sym, *_ in eligible_bn],
+                    window_size="2h",
+                ) or {}
+            except Exception as exc:
+                logger.warning("spot_hunter_rolling_2h_failed error=%s", str(exc)[:160])
+
+        bn_pool = []
+        for base, sym, px, vq, rate, cinfo in eligible_bn:
             p_bonus, _ = _price_tier_bonus(px)
-            ob_bonus = 8.0 if base in ourbit_bases else 0.0
-            rank_key = max(0.0, rate * 100.0) * 1.4 + p_bonus * 0.7 + math.log10(max(1.0, vq)) * 2.0 + ob_bonus
-            bn_pool.append((rank_key, base, str(r.get("symbol") or f"{base}USDT")))
+            ob_bonus = 4.0 if base in ourbit_bases else 0.0
+            rank = int(cinfo.get("rank") or 0)
+            cred_bonus = _credibility_bonus(rank)
+            r2 = rolling_2h.get(base)
+            if isinstance(r2, Mapping) and float(r2.get("volume_quote") or 0.0) > 0:
+                vol_2h = float(r2.get("volume_quote") or 0.0)
+                ret_2h_pct = float(r2.get("rate") or 0.0) * 100.0
+                avg_2h = max(1.0, vq / 12.0)
+                est_ratio = vol_2h / avg_2h
+                rank_key = (
+                    min(10.0, est_ratio) * 18.0
+                    + max(-3.0, min(12.0, ret_2h_pct)) * 2.5
+                    + max(0.0, min(15.0, rate * 100.0)) * 0.4
+                    + math.log10(max(1.0, vq)) * 2.5
+                    + cred_bonus * 0.8
+                    + p_bonus * 0.5
+                    + ob_bonus
+                )
+            else:
+                # Fallback if rolling 2h ticker is unavailable: avoid rewarding exhausted pumps.
+                early_rate = max(0.0, min(18.0, rate * 100.0))
+                rank_key = (
+                    early_rate * 1.1
+                    + math.log10(max(1.0, vq)) * 3.0
+                    + cred_bonus * 1.2
+                    + p_bonus * 0.5
+                    + ob_bonus
+                )
+            bn_pool.append((rank_key, base, sym, cinfo))
         bn_pool.sort(key=lambda x: -x[0])
 
-        for _, base, sym in bn_pool[: int(self.cfg.binance_top_k)]:
+        bn_checked = 0
+        for _, base, sym, cinfo in bn_pool[: int(self.cfg.binance_top_k)]:
             try:
                 bars = self._binance_klines(sym, interval="2h", limit=32)
             except Exception:
                 continue
+            bn_checked += 1
             sig = score_binance_candidate(
                 base, bars, cfg=self.cfg, now_ms=now,
                 also_on_ourbit=(base in ourbit_bases),
+                mcap_rank=int(cinfo.get("rank") or 0),
+                market_cap_usd=float(cinfo.get("market_cap") or 0.0),
             )
             if sig is not None:
                 found.append(sig)
 
-        # Stage B: Ourbit Spot micro-caps not already listed on Binance.
+        # Stage B: Credible Ourbit Spot coins not listed on Binance.
         ob_pool = []
+        min_age_ms = int(max(0.0, float(self.cfg.ourbit_min_age_hours)) * 3_600_000)
         for r in ourbit_rows:
             base = str(r.get("base") or "").upper()
             if not base or base in binance_bases:
                 continue
             if int(r.get("status") or 0) not in {1, 2}:
+                continue
+            if r.get("maintain_reason") or r.get("market_order_enabled") is False:
+                continue
+            assess_end = int(r.get("assess_end_time_ms") or 0)
+            if assess_end > now:
                 continue
             if not is_pure_crypto_spot_asset(
                 base,
@@ -758,6 +942,24 @@ class SpotHunterWorker:
                 exclude_megacaps=True,
             ):
                 continue
+            cinfo = cred_map.get(base)
+            rank = int(cinfo.get("rank") or 0) if cinfo else 0
+            if self.cfg.require_credibility:
+                if cinfo is None:
+                    continue
+                mcap = float(cinfo.get("market_cap") or 0.0)
+                if rank > 0 and rank > int(self.cfg.max_mcap_rank):
+                    continue
+                if mcap > 0 and mcap < float(self.cfg.min_mcap_usd):
+                    continue
+            if not is_credible_spot_asset(
+                base,
+                concept_plate=r.get("concept_plate") or (),
+                st_label=bool(r.get("st_label")),
+                full_name=str(r.get("full_name") or ""),
+                mcap_rank=rank or 100,
+            ):
+                continue
             px = float(r.get("price") or 0.0)
             vq = float(r.get("volume_quote") or 0.0)
             rate = float(r.get("rate_24h") or 0.0)
@@ -765,32 +967,56 @@ class SpotHunterWorker:
                 continue
             if vq < self.cfg.ourbit_min_24h_usd or vq > self.cfg.ourbit_max_24h_usd:
                 continue
-            if rate < -0.14 or rate > 0.40:
+            if rate < -0.14 or rate > 0.35:
                 continue
-            # Skip ultra-new tokens (<18h old) — covered by Ourbit Innovation Zone.
+            # Skip new listings (<7d) — covered by Ourbit Innovation Zone.
             first_ms = int(r.get("first_open_time_ms") or r.get("open_time_ms") or 0)
-            if first_ms > 0 and (now - first_ms) < 18 * 3_600_000:
+            if first_ms > 0 and (now - first_ms) < min_age_ms:
                 continue
-            vchg = max(0.0, float(r.get("vol_change_24h_pct") or 0.0))
+            vchg_pct = max(0.0, float(r.get("vol_change_24h_pct") or 0.0))
             p_bonus, _ = _price_tier_bonus(px)
-            rank_key = min(80.0, vchg * 0.2) + max(0.0, rate * 100.0) * 1.2 + p_bonus * 0.8 + math.log10(max(1.0, vq))
-            ob_pool.append((rank_key, base, str(r.get("symbol") or f"{base}_USDT")))
+            rank_key = (
+                min(80.0, vchg_pct * 0.25)
+                + max(0.0, min(20.0, rate * 100.0)) * 1.1
+                + _credibility_bonus(rank) * 1.2
+                + p_bonus * 0.5
+                + math.log10(max(1.0, vq)) * 2.0
+            )
+            ob_pool.append((rank_key, base, str(r.get("symbol") or f"{base}_USDT"), cinfo or {}))
         ob_pool.sort(key=lambda x: -x[0])
 
-        for _, base, pair in ob_pool[: int(self.cfg.ourbit_top_k)]:
+        ob_checked = 0
+        for _, base, pair, cinfo in ob_pool[: int(self.cfg.ourbit_top_k)]:
             try:
                 hourly = self._ourbit_klines(pair, interval="Min60", limit=48, now_ms=now)
             except Exception:
                 continue
+            ob_checked += 1
             sig = score_ourbit_candidate(
                 base, hourly,
                 deals_loader=self._ourbit_deals,
                 depth_loader=self._ourbit_depth,
                 cfg=self.cfg, now_ms=now,
+                mcap_rank=int(cinfo.get("rank") or 0),
+                market_cap_usd=float(cinfo.get("market_cap") or 0.0),
             )
             if sig is not None:
                 found.append(sig)
 
+        self.last_diag = {
+            "at_ms": now,
+            "cred_source": cred_source,
+            "cred_count": len(cred_map),
+            "bn_raw": len(binance_rows),
+            "bn_stale_dropped": stale_dropped,
+            "bn_eligible": len(eligible_bn),
+            "bn_rolling": len(rolling_2h),
+            "bn_checked": bn_checked,
+            "ob_raw": len(ourbit_rows),
+            "ob_eligible": len(ob_pool),
+            "ob_checked": ob_checked,
+            "found": len(found),
+        }
         found.sort(key=lambda s: (-s.score, -s.taker_buy_ratio, -s.vol_ratio))
         return found
 
@@ -832,4 +1058,19 @@ class SpotHunterWorker:
                 break
         if sent > 0:
             self._save_state()
+        self.last_diag["sent"] = sent
+        logger.info(
+            "spot_hunter_scan cred=%s(%d) bn=%d/%d/%d stale=%d roll=%d ob=%d/%d found=%d sent=%d",
+            self.last_diag.get("cred_source", ""),
+            int(self.last_diag.get("cred_count") or 0),
+            int(self.last_diag.get("bn_checked") or 0),
+            int(self.last_diag.get("bn_eligible") or 0),
+            int(self.last_diag.get("bn_raw") or 0),
+            int(self.last_diag.get("bn_stale_dropped") or 0),
+            int(self.last_diag.get("bn_rolling") or 0),
+            int(self.last_diag.get("ob_checked") or 0),
+            int(self.last_diag.get("ob_eligible") or 0),
+            len(signals),
+            sent,
+        )
         return sent

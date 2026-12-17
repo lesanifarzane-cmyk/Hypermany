@@ -607,9 +607,20 @@ class SmartMoneyRuntime:
             while not self.stop_event.is_set():
                 try:
                     sent = worker.step(publish=not self.config.publication_paused)
+                    self._inc("spot_hunter_scans")
+                    diag = worker.last_diag or {}
+                    src = str(diag.get("cred_source") or "unknown").replace("+", "_")
+                    self._inc(f"spot_hunter_cred_{src}")
+                    if int(diag.get("bn_rolling") or 0) > 0:
+                        self._inc("spot_hunter_rolling_ok")
+                    for _ in range(int(diag.get("found") or 0)):
+                        self._inc("spot_hunter_found")
+                    if int(diag.get("bn_checked") or 0) == 0 and int(diag.get("ob_checked") or 0) == 0:
+                        self._inc("spot_hunter_empty_scans")
                     for _ in range(int(sent or 0)):
                         self._inc("spot_hunter_sent")
                 except Exception as exc:
+                    self._inc("spot_hunter_errors")
                     self.status.last_error = f"spot_hunter:{type(exc).__name__}:{exc}"[:500]
                     logger.exception("smart_money_spot_hunter_step_failed")
                 if self.stop_event.wait(interval):
