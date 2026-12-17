@@ -383,24 +383,26 @@ class SmartMoneyRuntime:
                     ChannelSeparatorHelper()
                     if self.config.channel_separators_enabled else None
                 )
+                activity_reports_publisher = self._build_activity_reports_publisher()
                 if self.config.aggregate_enabled:
                     aggregate_outbox = AggregateOutboxWorker(
                         self.store, telegram_publisher,
                         details=details_publisher,
                         max_attempts=self.config.delivery_max_attempts,
-                        separator=shared_separator)
+                        separator=shared_separator,
+                        activity_reports=activity_reports_publisher)
                     self._start_worker(
                         "smart-money-aggregate-outbox",
                         lambda: aggregate_outbox.run(
                             self.stop_event, ready=self._can_publish_aggregate,
                             poll_seconds=10.0))
-                elif details_publisher is not None:
-                    # When aggregate mode is enabled, the unified 2-hour
-                    # ACTIVITY summary (including Gold/Diamond ratios and SPOT)
-                    # is delivered by AggregateCoordinator to VIVASMC-Chanel.
+                elif (activity_reports_publisher or details_publisher) is not None:
+                    # When aggregate mode is disabled, deliver 2-hour GOLD summary
+                    # to the dedicated reports board (falling back to VIVASMC-Chanel).
+                    gold_target = activity_reports_publisher or details_publisher
                     self._start_worker(
                         "smart-money-gold-report",
-                        lambda: self._gold_report_worker(details_publisher))
+                        lambda: self._gold_report_worker(gold_target))
                 self._maybe_start_spot_hunter(shared_separator)
                 self._maybe_start_ourbit_innovation(shared_separator)
             self._start_worker(
@@ -591,8 +593,52 @@ class SmartMoneyRuntime:
         logger.info("smart_money_%s_ping_sent chat=%s title=%s mid=%s", label, pub.chat_id, chat_title, mid)
         return True
 
+    def _build_activity_reports_publisher(self) -> SimpleChannelPublisher | None:
+        """Build the dedicated 2-hour cumulative ACTIVITY/GOLD report publisher."""
+        chat_id = str(self.config.activity_reports_chat_id or "").strip()
+        token = str(self.config.activity_reports_bot_token or "").strip()
+        if not chat_id or not token:
+            return None
+        if chat_id in {
+            str(self.config.telegram_chat_id or "").strip(),
+            str(self.config.details_chat_id or "").strip(),
+            str(self.config.spot_hunter_chat_id or "").strip(),
+            str(self.config.ourbit_innovation_chat_id or "").strip(),
+        }:
+            logger.info("smart_money_activity_reports_fallback reason=chat_collision")
+            return None
+        try:
+            pub = SimpleChannelPublisher(token, chat_id, label="activity-reports")
+            chat_info = pub.verify_can_post()
+        except Exception as exc:
+            logger.warning("smart_money_activity_reports_verify_failed error=%s", str(exc)[:180])
+            return None
+        chat_title = str((chat_info or {}).get("title") or "") if isinstance(chat_info, dict) else ""
+        from database.bot_kv import get_json, set_json
+        self._send_one_shot_channel_ping(
+            label="activity_reports",
+            tag="20261217-pr19",
+            pub=pub,
+            chat_title=chat_title,
+            text=(
+                "📊 <b>VIVA-HYPERMONEY-SIGNALS · 2H REPORT</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "✅ <b>تایید مسیر جدید گزارش‌های هر ۲ ساعت</b>\n"
+                "از این پس گزارش‌های تجمعی هر ۲ ساعت پوزیشن‌های اسمارت مانی (2H REPORT) در این کانال منتشر می‌شوند.\n"
+                "• هشدارهای Spot Hunter به کانال اصلی اسپات بازگردانده شدند.\n"
+                "• چارت‌ها و جزئیات هر پوزیشن همچنان در کانال VIVASMC-Chanel ارسال می‌شوند.\n"
+                "• پیام‌های قدیمی ALBROX / TL_BREAK در این کانال متوقف هستند.\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "⚡ <b>VIVA-MON-SIGNALS</b>"
+            ),
+            kv_get=get_json,
+            kv_set=set_json,
+        )
+        logger.info("smart_money_activity_reports_ready chat=%s title=%s", chat_id, chat_title)
+        return pub
+
     def _maybe_start_spot_hunter(self, separator: ChannelSeparatorHelper | None) -> None:
-        """Start the isolated Spot Hunter thread on CHAT_ID_TF_2H_4H (mid-TF board)."""
+        """Start the isolated Spot Hunter thread when CHAT_ID_SPOT is retired."""
         if not self.config.spot_hunter_enabled or self.config.publication_paused:
             return
         chat_id = str(self.config.spot_hunter_chat_id or "").strip()
@@ -605,10 +651,11 @@ class SmartMoneyRuntime:
         if legacy_spot_chat and chat_id == legacy_spot_chat and legacy_spot in {"1", "true", "on", "yes"}:
             logger.info("smart_money_spot_hunter_skipped reason=legacy_spot_enabled")
             return
-        # Never collide with Futures primary, details, or Innovation Zone channels.
+        # Never collide with Futures primary, details, 2H reports, or Innovation Zone channels.
         if chat_id in {
             str(self.config.telegram_chat_id or "").strip(),
             str(self.config.details_chat_id or "").strip(),
+            str(self.config.activity_reports_chat_id or "").strip(),
             str(self.config.ourbit_innovation_chat_id or "").strip(),
         }:
             logger.warning("smart_money_spot_hunter_skipped reason=chat_collision")
@@ -624,15 +671,14 @@ class SmartMoneyRuntime:
         from smart_money.spot_hunter import SpotHunterConfig, SpotHunterWorker
         self._send_one_shot_channel_ping(
             label="spot_hunter",
-            tag="20261217-pr18",
+            tag="20261217-pr19",
             pub=pub,
             chat_title=chat_title,
             text=(
                 "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "✅ <b>پیام تست اتصال کانال جدید</b>\n"
-                "از این لحظه هشدارهای شکار اسپات (Spot Hunter) در این کانال منتشر می‌شوند.\n"
-                "• پیام‌های قدیمی ALBROX / TL_BREAK در این کانال متوقف شده‌اند تا برد کاملاً تمیز بماند.\n"
+                "✅ <b>بازگشت مسیر Spot Hunter به کانال اسپات</b>\n"
+                "هشدارهای شکار اسپات (Spot Hunter) مجدداً در همین کانال اسپات منتشر می‌شوند.\n"
                 "• این یک پیام تست یک‌باره برای تایید مسیر است.\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
                 "⚡ <b>VIVA-MON-SPOT</b>"
@@ -696,6 +742,7 @@ class SmartMoneyRuntime:
         if chat_id in {
             str(self.config.telegram_chat_id or "").strip(),
             str(self.config.details_chat_id or "").strip(),
+            str(self.config.activity_reports_chat_id or "").strip(),
             str(self.config.spot_hunter_chat_id or "").strip(),
         }:
             logger.warning("smart_money_ourbit_innovation_skipped reason=chat_collision")

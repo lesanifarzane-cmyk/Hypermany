@@ -443,30 +443,34 @@ def test_credible_spot_metadata_merge_and_fallback():
     assert merged["ARB"]["source"] == "coingecko+binance"
 
 
-def test_spot_hunter_defaults_to_mid_tf_channel(monkeypatch):
+def test_spot_hunter_and_activity_reports_default_channels(monkeypatch):
     from smart_money.config import SmartMoneyConfig
 
     monkeypatch.delenv("SPOT_HUNTER_CHAT_ID", raising=False)
+    monkeypatch.delenv("ACTIVITY_REPORTS_CHAT_ID", raising=False)
     monkeypatch.delenv("CHAT_ID_SWING_MID", raising=False)
     monkeypatch.setenv("CHAT_ID_SPOT", "-100111")
     monkeypatch.setenv("CHAT_ID_TF_2H_4H", "-100222")
     monkeypatch.setenv("CHAT_ID_TF_15M_1H", "-100333")
     cfg = SmartMoneyConfig.from_env()
-    assert cfg.spot_hunter_chat_id == "-100222"
+    assert cfg.spot_hunter_chat_id == "-100111"
+    assert cfg.activity_reports_chat_id == "-100222"
     assert cfg.ourbit_innovation_chat_id == "-100333"
 
     monkeypatch.setenv("SPOT_HUNTER_CHAT_ID", "-100999")
-    assert SmartMoneyConfig.from_env().spot_hunter_chat_id == "-100999"
+    monkeypatch.setenv("ACTIVITY_REPORTS_CHAT_ID", "-100888")
+    cfg2 = SmartMoneyConfig.from_env()
+    assert cfg2.spot_hunter_chat_id == "-100999"
+    assert cfg2.activity_reports_chat_id == "-100888"
 
 
-def test_albrox_mid_tf_suppressed_only_when_sm_and_spot_hunter_enabled(monkeypatch):
+def test_albrox_mid_tf_suppressed_only_when_sm_enabled_on_mid_tf(monkeypatch):
     from analysis.models import SignalCandidate
     import bot.messages_v7 as mv7
 
     monkeypatch.setattr(mv7, "CHAT_ID_SWING_MID", "-100222")
-    monkeypatch.delenv("SPOT_HUNTER_CHAT_ID", raising=False)
+    monkeypatch.delenv("ACTIVITY_REPORTS_CHAT_ID", raising=False)
     monkeypatch.setenv("SMART_MONEY_ENABLED", "1")
-    monkeypatch.setenv("SMART_MONEY_SPOT_HUNTER_ENABLED", "1")
     cand = SignalCandidate(
         signal_id="a-test", symbol="BTCUSDT", style="SWING",
         setup_code="ALBROX", setup_name="ALBROX", strategy_fa="ALBROX",

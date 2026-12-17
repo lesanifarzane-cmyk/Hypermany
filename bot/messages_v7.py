@@ -10741,18 +10741,16 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
             in {"1", "true", "on", "yes"}):
         print(f"PINVAL short-TF announce suppressed {code}: channel reassigned to Ourbit Innovation Zone")
         return 0
-    # When Spot Hunter reuses the mid-TF confirmed board (ALBROX/TLBREAK),
-    # suppress legacy mid-TF posts unless explicitly targeted via chat_override
-    # or overridden to a different SPOT_HUNTER_CHAT_ID.
-    _sh_override = str(os.getenv("SPOT_HUNTER_CHAT_ID", "") or "").strip()
+    # When 2-hour cumulative Smart Money ACTIVITY reports reuse the mid-TF
+    # confirmed board (ALBROX/TLBREAK), suppress legacy mid-TF posts unless
+    # explicitly targeted via chat_override or redirected via ACTIVITY_REPORTS_CHAT_ID.
+    _ar_override = str(os.getenv("ACTIVITY_REPORTS_CHAT_ID", "") or "").strip()
     if (not chat_override and chat and CHAT_ID_SWING_MID
             and str(chat).strip() == str(CHAT_ID_SWING_MID).strip()
-            and (not _sh_override or _sh_override == str(CHAT_ID_SWING_MID).strip())
+            and (not _ar_override or _ar_override == str(CHAT_ID_SWING_MID).strip())
             and str(os.getenv("SMART_MONEY_ENABLED", "0") or "0").strip().lower()
-            in {"1", "true", "on", "yes"}
-            and str(os.getenv("SMART_MONEY_SPOT_HUNTER_ENABLED", "1") or "1").strip().lower()
             in {"1", "true", "on", "yes"}):
-        print(f"Mid-TF announce suppressed {code}: channel reassigned to Spot Hunter")
+        print(f"Mid-TF announce suppressed {code}: channel reassigned to 2H Smart Money reports")
         return 0
     if not chat or not code:
         # ── R99q32b ROUTING DIAGNOSTIC (his 10-20: «چندین سیگنال تایید شده

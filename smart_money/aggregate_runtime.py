@@ -2106,6 +2106,7 @@ class AggregateOutboxWorker:
     details: Any = None
     max_attempts: int = 8
     separator: Any = None
+    activity_reports: Any = None
 
     def _resolve_reply_to(self, row: Mapping[str, Any]) -> int:
         kind = str(row.get("kind") or "").upper()
@@ -2239,22 +2240,29 @@ class AggregateOutboxWorker:
         try:
             if not row.get("text_sent"):
                 if destination == "DETAILS":
-                    if self.details is None:
+                    target = (
+                        self.activity_reports
+                        if (kind == "ACTIVITY" and self.activity_reports is not None)
+                        else self.details
+                    )
+                    if target is None:
                         self.store.mark_aggregate_outbox_retry(
                             outbox_id, error="DETAILS_CHANNEL_NOT_CONFIGURED",
                             next_attempt_ms=now, terminal=True)
                         return True
+                    target_chat_id = str(getattr(target, "chat_id", "") or "")
                     if self.separator is not None:
                         self.separator.maybe_send_before(
-                            self.details,
-                            chat_id=str(getattr(self.details, "chat_id", "") or ""),
+                            target,
+                            chat_id=target_chat_id,
                             group_key=sep_group)
-                    sent_id = self.details.send_text(text)
+                    send_fn = getattr(target, "send_text", None) or target.send
+                    sent_id = send_fn(text)
                     text_message_id = int(sent_id or 0)
                     self.store.mark_aggregate_text_sent(outbox_id, text_message_id)
                     if self.separator is not None:
                         self.separator.mark_posted(
-                            str(getattr(self.details, "chat_id", "") or ""),
+                            target_chat_id,
                             group_key=sep_group)
                 else:
                     reply_to = self._resolve_reply_to(row)
