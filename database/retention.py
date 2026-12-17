@@ -443,8 +443,8 @@ def _upsert_kv(conn, key: str, payload: Dict[str, Any], stamp: str, pg: bool) ->
 
 def run_one_shot_cleanup_if_needed(
     *,
-    batch_limit: int = 2500,
-    max_passes: int = 80,
+    batch_limit: int = 5000,
+    max_passes: int = 12,
     vacuum: bool = True,
     purge_spot: bool | None = None,
     now: datetime | None = None,
@@ -490,6 +490,20 @@ def run_one_shot_cleanup_if_needed(
 
     # 1. Remove owner-approved replaceable deephist cache + retired spot KV.
     direct_deleted: Dict[str, int] = {}
+
+    def _drain_sql(label: str, delete_sql: str, params: Tuple[Any, ...],
+                   max_chunks: int = 30) -> None:
+        total = 0
+        for _ in range(max_chunks):
+            with _connection() as conn:
+                cur = conn.execute(delete_sql, params)
+                n = max(0, int(getattr(cur, "rowcount", 0) or 0))
+            total += n
+            if n <= 0:
+                break
+            time.sleep(0.02)
+        direct_deleted[label] = total
+
     with _connection() as conn:
         cur = conn.execute("DELETE FROM bot_kv WHERE key LIKE ?", ("deephist:%",))
         direct_deleted["deephist"] = max(0, int(getattr(cur, "rowcount", 0) or 0))
@@ -512,12 +526,59 @@ def run_one_shot_cleanup_if_needed(
         )
         direct_deleted["purged_candidates_3d"] = max(
             0, int(getattr(cur, "rowcount", 0) or 0))
+
+    # Fast single-family chunk drains (avoids repeating COUNT(*) full scans on
+    # already-empty bot_kv policies while draining 125k orphan registry rows).
+    registry_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_REGISTRY_HOURS", 168)))
+    _drain_sql(
+        "orphan_public_code_registry_fast",
+        "DELETE FROM signal_public_code_registry WHERE public_code IN ("
+        "SELECT r.public_code FROM signal_public_code_registry r "
+        "LEFT JOIN signals s ON s.signal_id=r.signal_id "
+        "LEFT JOIN signal_candidates c ON c.signal_id=r.signal_id "
+        "WHERE r.created_at < ? AND s.signal_id IS NULL AND c.signal_id IS NULL "
+        "LIMIT 25000)",
+        (registry_cutoff,),
+        max_chunks=20,
+    )
+    terminal_marks = ",".join("?" for _ in _TERMINAL_RESULTS)
+    _drain_sql(
+        "terminal_execution_mirrors_fast",
+        "DELETE FROM active_signals WHERE signal_id IN ("
+        "SELECT a.signal_id FROM active_signals a "
+        "LEFT JOIN signals s ON s.signal_id=a.signal_id "
+        "WHERE s.signal_id IS NULL OR s.closed_at IS NOT NULL "
+        f"OR s.result IN ({terminal_marks}) OR s.status IN ('CANCELLED','CLOSED') "
+        "LIMIT 25000)",
+        _TERMINAL_RESULTS,
+        max_chunks=10,
+    )
+    cache_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_EPHEMERAL_CACHE_HOURS", 720)))
+    counter_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_COUNTER_HOURS", 336)))
+    app_cutoff = _stamp(now - timedelta(hours=_hours("RETENTION_APP_RECEIPT_HOURS", 720)))
+    for lbl, pat, cut in (
+        ("zrefine_fast", "zrefine:%", cache_cutoff),
+        ("tcmint_fast", "TCMINT|%", cache_cutoff),
+        ("tg_del_attempt_fast", "telegram_delete_attempt:%", counter_cutoff),
+        ("tg_del_receipt_fast", "telegram_delete_receipt:%", counter_cutoff),
+        ("tier_hour_fast", "tier_hour_setup:%", counter_cutoff),
+        ("pub_hour_fast", "publication_hour_v1:%", counter_cutoff),
+        ("tier_day_fast", "tier_day_%", app_cutoff),
+        ("tier_sess_fast", "tier_session_count:%", app_cutoff),
+    ):
+        _drain_sql(
+            lbl,
+            "DELETE FROM bot_kv WHERE key IN ("
+            "SELECT key FROM bot_kv WHERE key LIKE ? AND updated_at < ? LIMIT 20000)",
+            (pat, cut),
+            max_chunks=10,
+        )
     summary["deleted"].update(direct_deleted)
 
-    # 2. Drain remaining retention backlog in bounded short transactions.
+    # 2. Drain remaining retention backlog (SM-guarded orphan KV, settled apps).
     totals: Dict[str, int] = dict(direct_deleted)
     limit = max(100, min(int(batch_limit or 2500), 5000))
-    for _ in range(max(1, int(max_passes or 80))):
+    for _ in range(max(1, min(int(max_passes or 15), 20))):
         rep = run_retention(dry_run=False, batch_limit=limit, now=now)
         summary["passes"] += 1
         for op_name, item in (rep.get("operations") or {}).items():
