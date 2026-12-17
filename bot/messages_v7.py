@@ -10731,6 +10731,16 @@ def tf_channel_publish_confirmed(candidate: SignalCandidate, chart=None,
         str(getattr(candidate, "setup_code", "") or ""))
     chat = (str(chat_override or "")
             or _candidate_announce_channel(candidate, default_chat=_setup_chat))
+    # When Ourbit Innovation Zone reuses the retired short-TF Pinwall channel,
+    # suppress legacy PINVAL posts unless explicitly targeted via chat_override.
+    if (not chat_override and chat and CHAT_ID_SWING_SHORT
+            and str(chat).strip() == str(CHAT_ID_SWING_SHORT).strip()
+            and str(os.getenv("SMART_MONEY_ENABLED", "0") or "0").strip().lower()
+            in {"1", "true", "on", "yes"}
+            and str(os.getenv("OURBIT_INNOVATION_ENABLED", "1") or "1").strip().lower()
+            in {"1", "true", "on", "yes"}):
+        print(f"PINVAL short-TF announce suppressed {code}: channel reassigned to Ourbit Innovation Zone")
+        return 0
     if not chat or not code:
         # ── R99q32b ROUTING DIAGNOSTIC (his 10-20: «چندین سیگنال تایید شده
         # داریم اما به کانال‌های مخصوص نمیاد»). A silent `return 0` made this
