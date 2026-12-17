@@ -120,7 +120,7 @@ class SmartMoneyConfig:
     spot_hunter_chat_id: str = ""
     spot_hunter_bot_token: str = ""
     spot_hunter_interval_seconds: int = 900
-    spot_hunter_max_price_usd: float = 5.0
+    spot_hunter_max_price_usd: float = 15.0
     spot_hunter_min_score: int = 65
     # Phase 3: private Ourbit Innovation Zone monitor (reuses CHAT_ID_TF_15M_1H).
     ourbit_innovation_enabled: bool = True
@@ -237,7 +237,7 @@ class SmartMoneyConfig:
             spot_hunter_interval_seconds=_int(
                 "SPOT_HUNTER_INTERVAL_SECONDS", 900, 120, 7200),
             spot_hunter_max_price_usd=_float(
-                "SPOT_HUNTER_MAX_PRICE_USD", 5.0, 0.01, 1000.0),
+                "SPOT_HUNTER_MAX_PRICE_USD", 15.0, 0.01, 1000.0),
             spot_hunter_min_score=_int(
                 "SPOT_HUNTER_MIN_SCORE", 65, 30, 95),
             ourbit_innovation_enabled=_bool(

@@ -22,10 +22,12 @@ tokenized stocks/RWAs, Ondo/bStocks/xStocks, leveraged ETFs, commodities
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 import requests
@@ -34,6 +36,8 @@ from urllib3.util.retry import Retry
 
 OURBIT_WEB_BASE = os.getenv("OURBIT_WEB_BASE_URL", "https://www.ourbit.com").rstrip("/")
 BINANCE_DATA_BASE = os.getenv("BINANCE_DATA_BASE_URL", "https://data-api.binance.vision").rstrip("/")
+BINANCE_PUBLIC_BASE = os.getenv("BINANCE_PUBLIC_BASE_URL", "https://www.binance.com").rstrip("/")
+COINGECKO_API_BASE = os.getenv("COINGECKO_API_BASE_URL", "https://api.coingecko.com/api/v3").rstrip("/")
 MEXC_API_BASE = os.getenv("MEXC_API_BASE_URL", "https://api.mexc.com").rstrip("/")
 _TIMEOUT = float(os.getenv("SPOT_HTTP_TIMEOUT_SECONDS", "12"))
 _OURBIT_MIN_INTERVAL = float(os.getenv("OURBIT_SPOT_MIN_INTERVAL", "0.14"))
@@ -74,6 +78,8 @@ _STABLECOINS = frozenset({
     "EUTBL", "TBILL", "STBT", "USYC", "USDA", "USDK", "USDV", "XUSD", "EURR",
     "USDRW", "PAX", "NUSD", "CEUR", "JEUR", "GBPT", "CHF", "EUR", "GBP", "JPY",
     "AUD", "CAD", "TRY", "BRL", "ARS", "UAH", "PLN", "RON", "ZAR", "NGN", "MXN",
+    "USDF", "AVUSD", "APYUSD", "JPYSC", "USDQ", "USDAT", "USDS", "FRXUSD",
+    "USD3", "YIELDUSD", "SAVUSD", "USR", "RLP",
 })
 
 _NON_CRYPTO_TICKERS = frozenset({
@@ -116,29 +122,69 @@ _NON_CRYPTO_PLATES = (
 )
 
 _NON_CRYPTO_NAME_RE = re.compile(
-    r"\b(?:ondo|tokenized|xstock|xstocks|bstock|bstocks|backed\s+fi|"
-    r"stock\s+token|equity|equities|etf|trust\s+token|s&p\s*500|nasdaq|"
-    r"dow\s+jones|treasury|t-bill|t\.bill|u\.s\.\s*dollar|us\s+dollar|"
-    r"euro\s+coin|stablecoin|crude\s+oil|wti|brent|gold\s+token|pax\s+gold|"
-    r"tether\s+gold|silver\s+token|kinesis\s+gold|kinesis\s+silver|"
-    r"commodity|shares|mcdonald|nvidia|apple\s+inc|microsoft|alphabet|"
-    r"tesla\s+inc|amazon\.com|meta\s+platforms|microstrategy|palantir|"
-    r"robinhood|coinbase\s+global|circle\s+internet|ishares|vanguard|"
-    r"spdr|invesco|berkshire|broadcom|taiwan\s+semiconductor|eli\s+lilly|"
-    r"netflix|jpmorgan|goldman\s+sachs|walmart|exxon|chevron|coca-cola|"
-    r"pepsico|pfizer|novo\s+nordisk|alibaba|disney|nike|shopify|uber|"
-    r"airbnb|salesforce|oracle\s+corp|crowdstrike|snowflake|gamestop)\b",
+    r"\b(?:ondo\s+(?:tokenized|global|markets|us)|tokenized|xstock|xstocks|"
+    r"bstock|bstocks|backed\s+fi|stock\s+token|equity|equities|etf|"
+    r"trust\s+token|s&p\s*500|nasdaq|dow\s+jones|treasury|t-bill|t\.bill|"
+    r"u\.s\.\s*dollar|us\s+dollar|euro\s+coin|stablecoin|crude\s+oil|wti|"
+    r"brent|gold\s+token|pax\s+gold|tether\s+gold|silver\s+token|"
+    r"kinesis\s+gold|kinesis\s+silver|commodity|shares|mcdonald|nvidia|"
+    r"apple\s+inc|microsoft|alphabet|tesla\s+inc|amazon\.com|meta\s+platforms|"
+    r"microstrategy|palantir|robinhood|coinbase\s+global|circle\s+internet|"
+    r"ishares|vanguard|spdr|invesco|berkshire|broadcom|"
+    r"taiwan\s+semiconductor|eli\s+lilly|netflix|jpmorgan|goldman\s+sachs|"
+    r"walmart|exxon|chevron|coca-cola|pepsico|pfizer|novo\s+nordisk|"
+    r"alibaba|disney|nike|shopify|uber|airbnb|salesforce|oracle\s+corp|"
+    r"crowdstrike|snowflake|gamestop)\b",
     re.IGNORECASE,
 )
 
-_LEVERAGED_SUFFIX_RE = re.compile(r"(?:[2345][LS]|UP|DOWN|BULL|BEAR)$")
+_LEVERAGED_SUFFIX_RE = re.compile(r"(?:[2345][LS]|DOWN|BULL|BEAR)$")
+_LEVERAGED_UP_BASES = frozenset({
+    "BTC", "ETH", "BNB", "SOL", "ADA", "XRP", "DOT", "LINK", "LTC", "TRX",
+    "EOS", "AAVE", "UNI", "SUSHI", "XLM", "BCH", "FIL", "SXP", "XTZ", "YFI",
+    "1INCH", "DOGE", "AVAX", "MATIC", "ATOM", "NEAR", "ARB", "OP", "SUI",
+    "PEPE", "SHIB", "TON", "APT", "WIF", "FTT", "BUSD", "XMR",
+})
 
+# Top-4 megacaps and wrapped/liquid-staked derivatives excluded from Spot Hunter.
+# Credible mid/large alts (SUI, ADA, XRP, DOT, AVAX, LINK, HBAR, XLM, TON, TRX)
+# remain eligible so Spot Hunter is not starved of real liquid assets.
 _MEGACAP_OR_WRAPPED = frozenset({
-    "BTC", "ETH", "BNB", "SOL", "XRP", "TRX", "DOGE", "ADA", "AVAX", "LINK",
-    "BCH", "LTC", "TON", "SHIB", "DOT", "SUI", "XLM", "HBAR", "WBTC", "WETH",
-    "STETH", "WSTETH", "BETH", "WBETH", "CBETH", "BNSOL", "JITOSOL", "MSOL",
-    "CBBTC", "BTCB", "RENBTC", "TBTC", "EZETH", "EETH", "RSETH", "WEETH",
-    "RETH", "FRXETH", "SFRXETH", "WBNB", "ASBNB", "SLISBNB", "WSOL", "WSUI",
+    "BTC", "ETH", "BNB", "SOL", "WBTC", "WETH", "STETH", "WSTETH", "BETH",
+    "WBETH", "CBETH", "BNSOL", "JITOSOL", "MSOL", "CBBTC", "BTCB", "RENBTC",
+    "TBTC", "EZETH", "EETH", "RSETH", "WEETH", "RETH", "FRXETH", "SFRXETH",
+    "WBNB", "ASBNB", "SLISBNB", "WSOL", "WSUI",
+})
+
+# Low-credibility assets (tap-to-earn/airdrop tokens, pure memes, collapsed
+# projects, fan tokens) excluded from public Spot Hunter recommendations.
+# Kept separate from ``is_pure_crypto_spot_asset`` so the private Ourbit
+# Innovation Zone monitor can still inspect meme listings there.
+_LOW_CREDIBILITY_SPOT_BASES = frozenset({
+    # Tap-to-earn / Telegram mini-app airdrop tokens
+    "HMSTR", "DOGS", "NOT", "CATI", "MAJOR", "MEMEFI", "TOMA", "BLUM", "PAWS",
+    "PIXFI", "X", "HOLDCOIN", "WAT", "RBTC", "NC", "GOATS",
+    # Pure memes / celebrity / micro-unit meme tokens
+    "DOGE", "SHIB", "PEPE", "BONK", "FLOKI", "WIF", "BOME", "NEIRO", "TURBO",
+    "BABYDOGE", "1MBABYDOGE", "1000SATS", "1000CAT", "1000CHEEMS", "1000PEPPER",
+    "1000WHY", "MEME", "TRUMP", "MELANIA", "YZY", "PNUT", "ACT", "FARTCOIN",
+    "SPX", "BRETT", "POPCAT", "MOG", "MEW", "GOAT", "MOODENG", "PENGU",
+    "CHILLGUY", "PEOPLE", "SUNDOG", "MUBARAK", "TST", "BROCCOLI714", "TUT",
+    "SLERF", "MYRO", "COQ", "TOSHI", "BAN", "HIPPO", "ANIME", "PUMP", "USELESS",
+    "GIGACHAD", "DEGEN", "PONKE", "BTTC", "XEC", "VINE", "AI16Z",
+    # Collapsed / bankruptcy / delisting-prone / legacy low-conviction
+    "LUNC", "USTC", "FTT", "VGX", "REEF", "WIN", "DENT", "MBL", "SLP", "LEVER",
+    "TROY", "KEY", "EPX", "CREAM", "PROS", "ALPACA", "LINA", "BNX",
+    "VIDT", "BURGER", "COMBO", "BETA", "HARD", "NULS", "FIRO", "KP3R", "OOKI",
+    "GFT", "WRX", "AKRO", "UNFI", "BLZ", "UFT", "VOXEL", "BSW", "BAKE", "HIFI",
+    # Fan tokens
+    "ACM", "LAZIO", "SANTOS", "PORTO", "ALPINE", "BAR", "PSG", "CITY", "JUV",
+    "ASR", "ATM", "OG", "INTER", "NAP", "ARG", "POR", "AFC", "TRA", "GAL",
+})
+
+_DISALLOWED_SPOT_TAGS = frozenset({
+    "monitoring", "meme", "memes", "fan_token", "fan-token", "fantoken",
+    "fan_tokens", "innovation_zone", "assessment",
 })
 
 
@@ -158,6 +204,26 @@ def _i(val: Any, default: int = 0) -> int:
         return int(float(val))
     except (TypeError, ValueError):
         return default
+
+
+def _parse_ts_ms(val: Any) -> int:
+    """Parse unix seconds/ms or ISO-8601 timestamps into UTC epoch milliseconds."""
+    if val is None or val == "":
+        return 0
+    num = _i(val, 0)
+    if num > 0:
+        return num * 1000 if num < 10_000_000_000 else num
+    text = str(val).strip()
+    if not text:
+        return 0
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0, int(dt.timestamp() * 1000))
+    except (ValueError, TypeError, OverflowError):
+        return 0
 
 
 def _cache_get(key: str, ttl: float) -> tuple[bool, Any]:
@@ -233,17 +299,58 @@ def is_pure_crypto_spot_asset(
         return False
     if exclude_megacaps and sym in _MEGACAP_OR_WRAPPED:
         return False
-    if len(sym) >= 4 and _LEVERAGED_SUFFIX_RE.search(sym):
-        return False
+    if len(sym) >= 4:
+        if _LEVERAGED_SUFFIX_RE.search(sym):
+            return False
+        if sym.endswith("UP") and sym[:-2] in _LEVERAGED_UP_BASES:
+            return False
     for plate in (concept_plate or ()):
         pl = str(plate or "").strip().lower()
-        if any(tok in pl for tok in _NON_CRYPTO_PLATES):
-            return False
+        for tok in _NON_CRYPTO_PLATES:
+            if tok in pl:
+                # Ondo Finance's native governance token (ONDO) is crypto, not a tokenized stock.
+                if sym == "ONDO" and tok == "rwa":
+                    continue
+                return False
     name = str(full_name or "").strip()
     if name:
         if _NON_CRYPTO_NAME_RE.search(name):
             return False
         if "(ondo)" in name.lower() or "(bstocks)" in name.lower() or "(xstocks)" in name.lower():
+            return False
+    return True
+
+
+def is_credible_spot_asset(
+    base: str,
+    *,
+    tags: Iterable[str] = (),
+    concept_plate: Iterable[str] = (),
+    st_label: bool = False,
+    full_name: str = "",
+    mcap_rank: int = 0,
+    max_seed_rank: int = 200,
+) -> bool:
+    """Return True iff ``base`` is suitable for public Spot Hunter (no memes/ST/tap-to-earn)."""
+    sym = str(base or "").strip().upper()
+    if not sym or st_label:
+        return False
+    if sym in _LOW_CREDIBILITY_SPOT_BASES:
+        return False
+    if sym.startswith(("1000", "1M")) and sym not in {"1INCH"}:
+        return False
+    name_low = str(full_name or "").strip().lower()
+    if "fan token" in name_low or "memecoin" in name_low or "meme coin" in name_low:
+        return False
+    for plate in (concept_plate or ()):
+        pl = str(plate or "").strip().lower()
+        if any(tok in pl for tok in ("meme", "fan_token", "fan-token", "fantoken", "assess")):
+            return False
+    for tag in (tags or ()):
+        tl = str(tag or "").strip().lower()
+        if tl in _DISALLOWED_SPOT_TAGS:
+            return False
+        if tl == "seed" and (mcap_rank <= 0 or mcap_rank > max_seed_rank):
             return False
     return True
 
@@ -254,12 +361,10 @@ def normalize_ourbit_symbol_row(row: Mapping[str, Any]) -> dict[str, Any]:
     symbol = str(row.get("symbol") or (f"{base}_{market}" if base else "")).strip().upper()
     plates_raw = row.get("conceptPlate") or row.get("conceptPlates") or ()
     plates = [str(p).strip().lower() for p in plates_raw if str(p).strip()] if isinstance(plates_raw, (list, tuple)) else []
-    open_ms = _i(row.get("openTime"))
-    first_ms = _i(row.get("firstOpenTime")) or open_ms
-    if 0 < open_ms < 10_000_000_000:
-        open_ms *= 1000
-    if 0 < first_ms < 10_000_000_000:
-        first_ms *= 1000
+    open_ms = _parse_ts_ms(row.get("openTime"))
+    first_ms = _parse_ts_ms(row.get("firstOpenTime")) or open_ms
+    # Ourbit returns ``percentChangeVolume24h`` as a decimal ratio (e.g. 0.0635 == +6.35%).
+    vchg_raw = _f(row.get("percentChangeVolume24h"))
     return {
         "symbol": symbol,
         "base": base,
@@ -277,12 +382,17 @@ def normalize_ourbit_symbol_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "volume_quote": _f(row.get("a")),
         "rate_24h": _f(row.get("rate")),
         "rate_12h": _f(row.get("rate12h")),
-        "vol_change_24h_pct": _f(row.get("percentChangeVolume24h")),
+        "vol_change_24h_pct": vchg_raw * 100.0,
         "etf": bool(row.get("etf")),
         "concept_plate": plates,
         "countdown_mark": _i(row.get("countDownMark")),
         "buy_fee_rate": _f(row.get("buyFeeRate")),
         "sell_fee_rate": _f(row.get("sellFeeRate")),
+        "st_label": bool(row.get("stLabelSwitch")),
+        "assess_end_time_ms": _parse_ts_ms(row.get("assessEndTime")),
+        "maintain_reason": str(row.get("maintainReason") or "").strip(),
+        "market_order_enabled": bool(row.get("marketOrderEnabled", True)),
+        "sort_rank": _i(row.get("sort"), 9999),
     }
 
 
@@ -509,6 +619,8 @@ def get_ourbit_article_html(url: str, *, getter: Callable | None = None) -> str:
 
 
 def get_binance_spot_24h_tickers(*, ttl_seconds: float = 180.0,
+                                 max_stale_seconds: float = 21_600.0,
+                                 now_ms: int | None = None,
                                  getter: Callable | None = None) -> list[dict[str, Any]]:
     hit, val = _cache_get("binance_spot_mini_24h", ttl_seconds)
     if hit:
@@ -517,16 +629,27 @@ def get_binance_spot_24h_tickers(*, ttl_seconds: float = 180.0,
         f"{BINANCE_DATA_BASE}/api/v3/ticker/24hr",
         params={"type": "MINI"}, getter=getter,
     )
+    raw_list = [r for r in (rows or ()) if isinstance(r, Mapping)]
+    max_close_ms = max((_i(r.get("closeTime")) for r in raw_list), default=0)
+    ref_ms = int(now_ms) if now_ms is not None else (max_close_ms or int(time.time() * 1000))
+    stale_ms = int(max(0.0, float(max_stale_seconds)) * 1000)
+
     out: list[dict[str, Any]] = []
-    for r in (rows or ()):
-        if not isinstance(r, Mapping):
-            continue
+    for r in raw_list:
         sym = str(r.get("symbol") or "").strip().upper()
         if not sym.endswith("USDT") or len(sym) <= 4:
             continue
         o_px = _f(r.get("openPrice"))
         c_px = _f(r.get("lastPrice"))
         if c_px <= 0:
+            continue
+        close_ms = _i(r.get("closeTime"))
+        # Binance Vision MINI ticker keeps delisted/BREAK pairs with frozen
+        # quoteVolume and weeks-old closeTime; drop them before ranking.
+        if stale_ms > 0 and close_ms > 0 and (ref_ms - close_ms) > stale_ms:
+            continue
+        t_cnt = _i(r.get("count"))
+        if "count" in r and t_cnt <= 0:
             continue
         rate = ((c_px - o_px) / o_px) if o_px > 0 else 0.0
         out.append({
@@ -538,10 +661,74 @@ def get_binance_spot_24h_tickers(*, ttl_seconds: float = 180.0,
             "low_24h": _f(r.get("lowPrice")),
             "volume_base": _f(r.get("volume")),
             "volume_quote": _f(r.get("quoteVolume")),
-            "trade_count": _i(r.get("count")),
+            "trade_count": t_cnt,
             "rate_24h": rate,
+            "open_time_ms": _i(r.get("openTime")),
+            "close_time_ms": close_ms,
         })
     return _cache_set("binance_spot_mini_24h", out)
+
+
+def get_binance_spot_rolling_tickers(
+    symbols: Iterable[str],
+    *,
+    window_size: str = "2h",
+    chunk_size: int = 80,
+    ttl_seconds: float = 120.0,
+    getter: Callable | None = None,
+) -> dict[str, dict[str, float]]:
+    """Fetch exact rolling-window MINI tickers (e.g. ``2h``) for Binance Spot pairs.
+
+    Uses ``GET /api/v3/ticker?windowSize=2h&type=MINI&symbols=[...]`` in chunks
+    of ``<=80`` (Binance's hard cap is 100), so ~120 credible pairs require
+    only 2 HTTP requests to measure live 2h volume acceleration.
+    """
+    clean = sorted({
+        (s.strip().upper() if s.strip().upper().endswith("USDT") else f"{s.strip().upper()}USDT")
+        for s in (symbols or ()) if str(s or "").strip()
+    })
+    if not clean:
+        return {}
+    cache_key = f"bn_roll:{window_size}:{len(clean)}:{clean[0]}:{clean[-1]}"
+    hit, val = _cache_get(cache_key, ttl_seconds)
+    if hit:
+        return val
+    step = max(1, min(100, int(chunk_size or 80)))
+    out: dict[str, dict[str, float]] = {}
+    for i in range(0, len(clean), step):
+        batch = clean[i:i + step]
+        try:
+            rows = _http_get_json(
+                f"{BINANCE_DATA_BASE}/api/v3/ticker",
+                params={
+                    "windowSize": window_size,
+                    "type": "MINI",
+                    "symbols": json.dumps(batch, separators=(",", ":")),
+                },
+                getter=getter,
+            )
+        except Exception:
+            continue
+        for r in (rows or ()):
+            if not isinstance(r, Mapping):
+                continue
+            sym = str(r.get("symbol") or "").strip().upper()
+            if not sym.endswith("USDT") or len(sym) <= 4:
+                continue
+            o_px = _f(r.get("openPrice"))
+            c_px = _f(r.get("lastPrice"))
+            if c_px <= 0:
+                continue
+            out[sym[:-4]] = {
+                "symbol": sym,
+                "price": c_px,
+                "open": o_px,
+                "volume_quote": _f(r.get("quoteVolume")),
+                "trade_count": _i(r.get("count")),
+                "rate": ((c_px - o_px) / o_px) if o_px > 0 else 0.0,
+                "close_time_ms": _i(r.get("closeTime")),
+            }
+    return _cache_set(cache_key, out) if out else {}
 
 
 def get_binance_spot_klines(
@@ -608,3 +795,195 @@ def get_binance_spot_base_set(*, ttl_seconds: float = 900.0,
         and len(str(r.get("symbol") or "")) > 4
     }
     return _cache_set("binance_spot_bases", bases)
+
+
+def _looks_like_synthetic_stable(base: str, name: str, price: float) -> bool:
+    if not (0.96 <= price <= 1.04):
+        return False
+    sym = base.upper()
+    if sym.endswith(("USD", "EUR", "GBP", "JPY", "CHF")) or sym.startswith(("USD", "EUR", "SUSD")):
+        return True
+    nl = name.lower()
+    return "usd" in nl or "dollar" in nl or "euro" in nl
+
+
+def get_binance_spot_product_meta(*, ttl_seconds: float = 21_600.0,
+                                  getter: Callable | None = None) -> dict[str, dict[str, Any]]:
+    """Best-effort Binance public product metadata (tags, TRADING status, mcap).
+
+    May be geo-blocked (HTTP 451) from some regions; always returns ``{}`` on
+    failure so callers fall back cleanly to CoinGecko + static whitelist.
+    """
+    hit, val = _cache_get("binance_product_meta", ttl_seconds)
+    if hit:
+        return val
+    try:
+        fn = getter or requests.get
+        resp = fn(
+            f"{BINANCE_PUBLIC_BASE}/bapi/asset/v2/public/asset-service/product/get-products",
+            params={"includeEtf": "false"},
+            timeout=min(10.0, _TIMEOUT),
+            headers={"User-Agent": _SESSION.headers["User-Agent"], "Accept": "application/json"},
+        )
+        if getattr(resp, "status_code", 200) != 200:
+            return _cache_set("binance_product_meta", {})
+        payload = resp.json()
+    except Exception:
+        return _cache_set("binance_product_meta", {})
+
+    rows = payload.get("data") if isinstance(payload, Mapping) else ()
+    out: dict[str, dict[str, Any]] = {}
+    for r in (rows or ()):
+        if not isinstance(r, Mapping):
+            continue
+        if str(r.get("q") or "").upper() != "USDT":
+            continue
+        base = str(r.get("b") or "").strip().upper()
+        if not base or bool(r.get("etf")):
+            continue
+        px = _f(r.get("c"))
+        cs = _f(r.get("cs"))
+        tags = [str(t).strip().lower() for t in (r.get("tags") or ()) if str(t).strip()]
+        out[base] = {
+            "status": str(r.get("st") or "").strip().upper(),
+            "name": str(r.get("an") or "").strip(),
+            "tags": tags,
+            "market_cap": (px * cs) if (px > 0 and cs > 0) else 0.0,
+        }
+    return _cache_set("binance_product_meta", out)
+
+
+def get_credible_spot_metadata(
+    *,
+    max_rank: int = 300,
+    min_mcap_usd: float = 50_000_000.0,
+    ttl_seconds: float = 21_600.0,
+    getter: Callable | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return cached ``{BASE: {rank, market_cap, tags, name, source}}`` for vetted coins.
+
+    Primary source is CoinGecko ``coins/markets`` (top 250 in 1 GET, plus
+    best-effort page 2 if ``max_rank > 250``). Merged with optional Binance
+    product tags (for ``monitoring``/``meme``/``fan_token``/``seed``). If live
+    sources fail, retains the last good snapshot (stale-while-revalidate) or
+    falls back to ``data.marketcap.fallback_crypto_bases()`` — never fails open
+    to unvetted micro-caps.
+    """
+    cache_key = f"credible_spot_meta:{int(max_rank)}:{int(min_mcap_usd)}"
+    stale_key = f"{cache_key}:stale"
+    hit, val = _cache_get(cache_key, ttl_seconds)
+    if hit:
+        return val
+
+    bn_meta = get_binance_spot_product_meta(ttl_seconds=ttl_seconds, getter=getter)
+    cg_rows: list[Mapping[str, Any]] = []
+    fn = getter or requests.get
+    pages = (1, 2) if int(max_rank) > 250 else (1,)
+    for page in pages:
+        if page > 1 and getter is None:
+            time.sleep(1.5)
+        try:
+            resp = fn(
+                f"{COINGECKO_API_BASE}/coins/markets",
+                params={
+                    "vs_currency": "usd",
+                    "order": "market_cap_desc",
+                    "per_page": 250,
+                    "page": page,
+                    "sparkline": "false",
+                },
+                timeout=min(10.0, _TIMEOUT),
+                headers={"User-Agent": "viva-signal-bot/9", "Accept": "application/json"},
+            )
+            if getattr(resp, "status_code", 200) != 200:
+                break
+            batch = resp.json()
+            if isinstance(batch, list) and batch:
+                cg_rows.extend(r for r in batch if isinstance(r, Mapping))
+            else:
+                break
+        except Exception:
+            break
+
+    meta: dict[str, dict[str, Any]] = {}
+    if cg_rows:
+        for r in sorted(cg_rows, key=lambda x: _i(x.get("market_cap_rank"), 999_999)):
+            rank = _i(r.get("market_cap_rank"), 0)
+            mcap = _f(r.get("market_cap"), 0.0)
+            if rank <= 0 or rank > int(max_rank) or mcap < float(min_mcap_usd):
+                continue
+            base = str(r.get("symbol") or "").strip().upper()
+            name = str(r.get("name") or "").strip()
+            px = _f(r.get("current_price"), 0.0)
+            if not base or base in meta:
+                continue
+            if _looks_like_synthetic_stable(base, name, px):
+                continue
+            if not is_pure_crypto_spot_asset(base, full_name=name, exclude_megacaps=True):
+                continue
+            bm = bn_meta.get(base) or {}
+            tags = list(bm.get("tags") or ())
+            if not is_credible_spot_asset(base, tags=tags, full_name=name, mcap_rank=rank):
+                continue
+            meta[base] = {
+                "rank": rank,
+                "market_cap": mcap,
+                "name": name,
+                "tags": tags,
+                "trading_status": str(bm.get("status") or ""),
+                "source": "coingecko+binance" if bm else "coingecko",
+            }
+
+    if not meta and bn_meta:
+        # Secondary live source: rank active Binance USDT products by c * cs.
+        ranked = sorted(
+            ((b, info) for b, info in bn_meta.items()
+             if info.get("status") == "TRADING" and float(info.get("market_cap") or 0.0) >= float(min_mcap_usd)),
+            key=lambda kv: -float(kv[1].get("market_cap") or 0.0),
+        )
+        for idx, (base, info) in enumerate(ranked[: int(max_rank)], start=1):
+            name = str(info.get("name") or "")
+            tags = list(info.get("tags") or ())
+            if not is_pure_crypto_spot_asset(base, full_name=name, exclude_megacaps=True):
+                continue
+            if not is_credible_spot_asset(base, tags=tags, full_name=name, mcap_rank=idx):
+                continue
+            meta[base] = {
+                "rank": idx,
+                "market_cap": float(info.get("market_cap") or 0.0),
+                "name": name,
+                "tags": tags,
+                "trading_status": "TRADING",
+                "source": "binance_products",
+            }
+
+    if meta:
+        _cache_set(stale_key, meta)
+        return _cache_set(cache_key, meta)
+
+    # Stale-while-revalidate if CoinGecko/Binance briefly rate-limited.
+    stale_hit, stale_val = _cache_get(stale_key, 7 * 86_400.0)
+    if stale_hit and stale_val:
+        return _cache_set(cache_key, stale_val)
+
+    # Cold-boot fallback: reuse repository's vetted static top-crypto whitelist.
+    try:
+        from data.marketcap import fallback_crypto_bases
+        fallback = fallback_crypto_bases()
+    except Exception:
+        fallback = set()
+    fb_meta: dict[str, dict[str, Any]] = {}
+    for idx, base in enumerate(sorted(fallback), start=1):
+        if is_pure_crypto_spot_asset(base, exclude_megacaps=True) and is_credible_spot_asset(base, mcap_rank=idx):
+            fb_meta[base] = {
+                "rank": 0,
+                "market_cap": 0.0,
+                "name": base,
+                "tags": [],
+                "trading_status": "",
+                "source": "static_fallback",
+            }
+    # Retry live metadata after 15 minutes instead of holding fallback for 6 hours.
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (time.monotonic() - max(0.0, ttl_seconds - 900.0), fb_meta)
+    return fb_meta
