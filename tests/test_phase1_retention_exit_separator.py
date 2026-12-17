@@ -510,3 +510,51 @@ def test_channel_separator_asset_caching_grouping_retry_and_fallback(tmp_path):
     assert worker.deliver_once(now_ms=101)
     assert worker.deliver_once(now_ms=201)
     assert [c[0] for c in pub2.calls] == ["msg", "sticker", "msg"]
+
+
+def test_activity_reports_route_to_dedicated_channel_while_details_stays(tmp_path):
+    store = SqlRadarStore(tmp_path / "act_route.sqlite", use_postgres=False)
+
+    class _Cap:
+        def __init__(self, cid):
+            self.chat_id = cid
+            self.texts = []
+            self.charts = []
+
+        def send(self, text, **_kw):
+            self.texts.append(text)
+            return len(self.texts)
+
+        def send_text(self, text, **_kw):
+            self.texts.append(text)
+            return len(self.texts)
+
+        def send_chart(self, png, caption, **_kw):
+            self.charts.append(caption)
+            return len(self.charts)
+
+    primary, details, reports = _Cap("-1001"), _Cap("-1002"), _Cap("-1003")
+    store.create_aggregate_outbox(
+        kind="ACTIVITY", trade_id="a1", asset="", market="ALL",
+        direction="", window_start_ms=1000, payload_text="2h-report-page-1",
+        destination="DETAILS", now_ms=1000)
+    store.create_aggregate_outbox(
+        kind="AGGREGATE", trade_id="t1", asset="BTC", market="PERP",
+        direction="LONG", window_start_ms=1000, payload_text="details-note",
+        destination="DETAILS", now_ms=1001)
+    worker = AggregateOutboxWorker(store, primary, details=details, activity_reports=reports)
+    assert worker.deliver_once(now_ms=1002)
+    assert worker.deliver_once(now_ms=1003)
+    assert reports.texts == ["2h-report-page-1"]
+    assert details.texts == ["details-note"]
+    assert primary.texts == []
+
+    # Fallback: when activity_reports is None, ACTIVITY goes to details.
+    store.create_aggregate_outbox(
+        kind="ACTIVITY", trade_id="a2", asset="", market="ALL",
+        direction="", window_start_ms=2000, payload_text="2h-fallback",
+        destination="DETAILS", now_ms=2000)
+    worker_fb = AggregateOutboxWorker(store, primary, details=details)
+    assert worker_fb.deliver_once(now_ms=2001)
+    assert details.texts == ["details-note", "2h-fallback"]
+

@@ -16,8 +16,8 @@ total 2-hour volume anomalies on low-priced pure-crypto Spot tokens (preferring
 
 All state lives in RAM plus a single compact ``bot_kv`` entry prefixed
 ``sm_spot_hunter:`` (never ``spot_`` so retired-Spot retention never clears it).
-Published text-only to the reused mid-TF confirmed board (``CHAT_ID_TF_2H_4H``,
-formerly ``ALBROX``/``TLBREAK``) with atomic ``VIVA-HYMY-S`` codes.
+Published text-only to the reused ``CHAT_ID_SPOT`` channel with atomic
+``VIVA-HYMY-S`` codes.
 ``VIVA-HYMY-S0000001`` IDs and silent ``ChannelSeparatorHelper`` dividers.
 """
 from __future__ import annotations

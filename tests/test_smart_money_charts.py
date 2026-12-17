@@ -181,3 +181,10 @@ def test_details_send_text_uses_html_parse_mode_and_sanitizes_angle_brackets():
     assert b'name="disable_web_page_preview"\r\n\r\ntrue' in raw
     assert b"(&gt;75%)" in raw
 
+    from smart_money.telegram import SimpleChannelPublisher
+    s_opener, s_calls = _opener_factory([{"ok": True, "result": {"message_id": 92}}])
+    simple = SimpleChannelPublisher("tok", "-1003", label="activity-reports", opener=s_opener)
+    assert simple.send_text("<b>2H</b> (>75%)") == 92
+    assert b"(&gt;75%)" in s_calls[0].data
+
+

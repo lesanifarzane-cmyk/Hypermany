@@ -664,7 +664,8 @@ def _telegram_post_file(
 class SimpleChannelPublisher:
     """Lightweight HTML/sticker Telegram publisher for auxiliary Smart Money channels.
 
-    Used by Spot Hunter (``CHAT_ID_TF_2H_4H``) and private Ourbit Innovation Zone
+    Used by Spot Hunter (``CHAT_ID_SPOT``), 2-hour cumulative activity reports
+    (``CHAT_ID_TF_2H_4H``), and private Ourbit Innovation Zone
     (``CHAT_ID_TF_15M_1H``) without tying their title to ``VIVA-MON-SIGNALS``.
     """
 
@@ -756,6 +757,9 @@ class SimpleChannelPublisher:
         if message_id <= 0:
             raise TelegramDeliveryError("Telegram response omitted message_id")
         return message_id
+
+    def send_text(self, text: str, *, disable_notification: bool = False) -> int:
+        return self.send(text, disable_notification=disable_notification)
 
     def send_sticker(self, *, file_id: str = "", sticker_bytes: bytes = b"",
                      filename: str = "separator.webp",

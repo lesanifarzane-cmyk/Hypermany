@@ -115,7 +115,11 @@ class SmartMoneyConfig:
     whale_flip_window_minutes: int = 30
     # Silent visual separator (.webp sticker w/ text fallback) between messages.
     channel_separators_enabled: bool = True
-    # Phase 2: Spot Smart-Money Hunter (reuses mid-TF confirmed board CHAT_ID_TF_2H_4H, text-only).
+    # Dedicated 2-hour cumulative ACTIVITY / GOLD report channel (reuses
+    # mid-TF confirmed board CHAT_ID_TF_2H_4H, keeping VIVASMC-Chanel chart-only).
+    activity_reports_chat_id: str = ""
+    activity_reports_bot_token: str = ""
+    # Phase 2: Spot Smart-Money Hunter (reuses retired CHAT_ID_SPOT, text-only).
     spot_hunter_enabled: bool = True
     spot_hunter_chat_id: str = ""
     spot_hunter_bot_token: str = ""
@@ -223,12 +227,21 @@ class SmartMoneyConfig:
                 "SMART_MONEY_WHALE_FLIP_WINDOW_MINUTES", 30, 1, 240),
             channel_separators_enabled=_bool(
                 "SMART_MONEY_CHANNEL_SEPARATORS", True),
+            activity_reports_chat_id=(
+                os.getenv("ACTIVITY_REPORTS_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_TF_2H_4H", "").strip()
+                or os.getenv("CHAT_ID_SWING_MID", "").strip()
+            ),
+            activity_reports_bot_token=(
+                os.getenv("ACTIVITY_REPORTS_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN", "").strip()
+                or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
             spot_hunter_enabled=_bool(
                 "SMART_MONEY_SPOT_HUNTER_ENABLED", True),
             spot_hunter_chat_id=(
                 os.getenv("SPOT_HUNTER_CHAT_ID", "").strip()
-                or os.getenv("CHAT_ID_TF_2H_4H", "").strip()
-                or os.getenv("CHAT_ID_SWING_MID", "").strip()
+                or os.getenv("CHAT_ID_SPOT", "").strip()
             ),
             spot_hunter_bot_token=(
                 os.getenv("SPOT_HUNTER_TELEGRAM_TOKEN", "").strip()
