@@ -269,14 +269,38 @@ class SmartMoneyRuntime:
             # so a second replica cannot activate a duplicate publisher.
             self._start_worker("smart-money-lease", self._lease_worker)
             if self.config.telegram_enabled:
+                def _verify_with_retry(fn, label: str) -> None:
+                    delays = (2.0, 4.0, 0.0)
+                    for attempt, delay in enumerate(delays, start=1):
+                        try:
+                            fn()
+                            return
+                        except Exception as exc:
+                            is_retryable = bool(getattr(exc, "retryable", False))
+                            if not is_retryable or delay <= 0:
+                                raise
+                            wait_s = max(delay, float(getattr(exc, "retry_after_seconds", 0) or 0))
+                            logger.warning(
+                                "smart_money_verify_retry label=%s attempt=%d wait=%ss error=%s",
+                                label, attempt, round(wait_s, 1), str(exc)[:180],
+                            )
+                            if self.stop_event.wait(min(wait_s, 15.0)):
+                                raise
+
                 telegram_publisher = DedicatedTelegramPublisher(
                     self.config.telegram_bot_token,
                     self.config.telegram_chat_id)
-                telegram_publisher.verify_destination()
+                _verify_with_retry(
+                    lambda: telegram_publisher.verify_destination(enforce_title=False),
+                    "primary",
+                )
                 self.status.telegram_destination_verified = True
                 details_publisher = DetailsChartPublisher(
                     self.config.telegram_bot_token, self.config.details_chat_id)
-                details_publisher.verify_destination()
+                _verify_with_retry(
+                    lambda: details_publisher.verify_destination(enforce_title=False),
+                    "details",
+                )
                 self._inc("telegram_destination_verified")
                 self._aggregate_publisher = telegram_publisher
                 self._aggregate_details_publisher = details_publisher

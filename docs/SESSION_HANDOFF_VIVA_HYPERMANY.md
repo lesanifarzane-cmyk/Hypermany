@@ -43,7 +43,8 @@
 | **PR #17** | `acd4f43` (`dbe3fc1`) | رفع باگ جفت‌ارزهای منقضی/تایم‌استمپ ISO در Spot Hunter، افزودن گیت اعتبار پروژه (CoinGecko + Binance `bapi`)، اولویت‌بندی بر اساس `rolling 2h` و حالت `PERSISTENT` (deploy `50058493332`). |
 | **PR #18** | `f49285d` (`f1e6dc0`, `402bb0e`) | رفع کامل نمایش تگ‌های HTML خام تلگرام (`sanitize_telegram_html` و `DetailsChartPublisher.send_text`)، سرکوب سیگنال‌های قدیمی `ALBROX`/`TLBREAK` در کانال میان‌مدت و `PINVAL` در کانال کوتاه‌مدت، ارتقای کشف Ourbit Innovation به ۳ لایه (اطلاعیه + `listedon.org` + کاتالوگ `catalog_probe_per_step=3`) + دیتکتور `VOLUME_IGNITION` (deploy `50109245892`). *(نکته: در این PR، Spot Hunter موقتاً به کانال میان‌مدت منتقل شد که در PR #19 طبق اصلاح کاربر به کانال اسپات بازگردانده شد.)* |
 | **PR #19** | `a557c7d` (`9b8d236`) | **تثبیت مسیریابی دقیق ۵ کانال:** بازگرداندن Spot Hunter به `CHAT_ID_SPOT` (`VIVA-MON-SPOT`) و انتقال گزارش‌های تجمعی ۲ ساعته (`ACTIVITY`/`GOLD`) از کانال چارت به `CHAT_ID_TF_2H_4H` (`VIVA-MON-AlboroxAndTLB`)، با حفظ سرکوب `ALBROX`/`TLBREAK` (deploy `50139969527`، تاییدشده با پینگ یک‌باره `20261217-pr19`). |
-| **PR #20 (فعلی)** | برنچ `arena/22ca46f5-hypermany` | اجرای هر **۵ پیشنهاد** تاییدشده کاربر با حداقل مصرف Railway و **۰ کلید env جدید**: (۱) Spot Hunter دو لایه `CORE` + `HIGH-GROWTH` + Gate.io/Bitget برای Stage B؛ (۲) واچ‌لیست دستی در `bot_kv`؛ (۳) رفع تله کندل اول (`real_launch_vwap`)؛ (۴) `STEALTH_ACCUM` + `DORMANCY_WAKEUP` + عمق بوک تنبل؛ (۵) پیام صمیمی «ویوا عزیز» در کارت پیش‌لیست/شمارش معکوس (فقط انحصاری اوربیت) + همین سند هندآف. |
+| **PR #20** | `d5126057` (`3c315d8`) | اجرای هر **۵ پیشنهاد** تاییدشده کاربر با حداقل مصرف Railway و **۰ کلید env جدید**: (۱) Spot Hunter دو لایه `CORE` + `HIGH-GROWTH` + Gate.io/Bitget برای Stage B؛ (۲) واچ‌لیست دستی در `bot_kv`؛ (۳) رفع تله کندل اول (`real_launch_vwap`)؛ (۴) `STEALTH_ACCUM` + `DORMANCY_WAKEUP` + عمق بوک تنبل؛ (۵) پیام صمیمی «ویوا عزیز» در کارت پیش‌لیست/شمارش معکوس (فقط انحصاری اوربیت) + همین سند هندآف. |
+| **PR #21 (فعلی)** | برنچ `arena/189e024d-hypermany` | رفع `FAILED_ISOLATED` ناشی از تغییر نام کانال‌ها در تلگرام: افزودن `enforce_title=False` در بوت `smart_money/runtime.py` (تایید سخت‌گیرانه `getMe` + `chat_id` عددی + `type == 'channel'` + `can_post_messages` حفظ شده، اما تغییر عنوان کانال فقط `warning` می‌زند؛ پیش‌فرض `enforce_title=True` برای تست‌های قدیمی دست‌نخورده) + retry تا ۳ بار برای خطاهای گذرای تلگرام هنگام `verify_destination()`. |
 
 ---
 
@@ -122,11 +123,11 @@
   - پیش‌فرض ۱۳ توکن پایه (`DEFAULT_WATCHLIST_BASES`): `O, JCT, BTW, AT, EVAA, ICNT, SAPIEN, FIGHT, INIT, EDEN, AKE, ZAMA, IRYS` (تا سقف ۳۰ نماد؛ کش ۱۰ دقیقه‌ای در RAM؛ بدون نیاز به ری‌استارت یا کلید Railway جدید).
   - نمادهای واچ‌لیست فیلترهای رتبه، مارکت‌کپ، `seed`، سقف `max_price_usd` و سقف `top_k` را دور می‌زنند (ولی همچنان ضدواش‌ترید و `is_pure_crypto_spot_asset` رعایت می‌شود؛ کف حجم ۲۴س `$50K` و ۲س `$15K`).
   - در کارت با **`⭐ WATCHLIST · واچ‌لیست اختصاصی شما`** برچسب می‌خورند و در مرتب‌سازی اولویت اول دارند (`WATCHLIST > CORE > HIGH_GROWTH > score`).
-  - **نحوه ویرایش زنده در Supabase (بدون دیپلوی):**
+  - **نحوه ویرایش زنده در Supabase (بدون دیپلوی — نکته: ستون `value` از نوع `text` است و فقط نقش مالک `viva_app` دسترسی `INSERT`/`UPDATE` دارد؛ کاربر `postgres` کانکتور خطای `42501` می‌دهد):**
     ```sql
-    INSERT INTO bot_kv(key, value)
-    VALUES ('sm_spot_hunter:watchlist_v1', '{"symbols": ["O","JCT","BTW","AT","EVAA","ICNT","SAPIEN","FIGHT","INIT","EDEN","AKE","ZAMA","IRYS"]}'::jsonb)
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+    INSERT INTO bot_kv(key, value, updated_at)
+    VALUES ('sm_spot_hunter:watchlist_v1', '{"symbols": ["O","JCT","BTW","AT","EVAA","ICNT","SAPIEN","FIGHT","INIT","EDEN","AKE","ZAMA","IRYS"]}', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;
     ```
 - **Stage A (بایننس — `binance_top_k=60`):**
   - حجم ۲۴س `$500K–$400M`، تعداد معامله `>= 2,000`، بازدهی ۲۴س `-14%..+35%`، تازگی `closeTime <= 6h`.

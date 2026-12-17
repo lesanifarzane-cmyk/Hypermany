@@ -683,6 +683,20 @@ def test_telegram_permission_preflight_is_read_only_and_exact_destination():
             "same-viva-token", "-100123", opener=wrong_title
         ).verify_destination()
 
+    def renamed_with_perm(request, timeout):
+        method = request.full_url.rsplit("/", 1)[-1]
+        if method == "getMe":
+            return Response({"id": 123, "is_bot": True})
+        if method == "getChat":
+            return Response({"id": -100123, "type": "channel", "title": "📈 VIVA-HYPE-PERP"})
+        return Response({"status": "administrator", "can_post_messages": True})
+
+    renamed_proof = DedicatedTelegramPublisher(
+        "same-viva-token", "-100123", opener=renamed_with_perm
+    ).verify_destination(enforce_title=False)
+    assert renamed_proof["chat_title"] == "📈 VIVA-HYPE-PERP"
+    assert renamed_proof["can_post_messages"] is True
+
     def denied(request, timeout):
         method = request.full_url.rsplit("/", 1)[-1]
         if method == "getMe":
