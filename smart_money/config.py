@@ -115,6 +115,13 @@ class SmartMoneyConfig:
     whale_flip_window_minutes: int = 30
     # Silent visual separator (.webp sticker w/ text fallback) between messages.
     channel_separators_enabled: bool = True
+    # Phase 2: Spot Smart-Money Hunter (reuses retired CHAT_ID_SPOT, text-only).
+    spot_hunter_enabled: bool = True
+    spot_hunter_chat_id: str = ""
+    spot_hunter_bot_token: str = ""
+    spot_hunter_interval_seconds: int = 900
+    spot_hunter_max_price_usd: float = 5.0
+    spot_hunter_min_score: int = 65
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -211,6 +218,23 @@ class SmartMoneyConfig:
                 "SMART_MONEY_WHALE_FLIP_WINDOW_MINUTES", 30, 1, 240),
             channel_separators_enabled=_bool(
                 "SMART_MONEY_CHANNEL_SEPARATORS", True),
+            spot_hunter_enabled=_bool(
+                "SMART_MONEY_SPOT_HUNTER_ENABLED", True),
+            spot_hunter_chat_id=(
+                os.getenv("SPOT_HUNTER_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_SPOT", "").strip()
+            ),
+            spot_hunter_bot_token=(
+                os.getenv("SPOT_HUNTER_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN", "").strip()
+                or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
+            spot_hunter_interval_seconds=_int(
+                "SPOT_HUNTER_INTERVAL_SECONDS", 900, 120, 7200),
+            spot_hunter_max_price_usd=_float(
+                "SPOT_HUNTER_MAX_PRICE_USD", 5.0, 0.01, 1000.0),
+            spot_hunter_min_score=_int(
+                "SPOT_HUNTER_MIN_SCORE", 65, 30, 95),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),
