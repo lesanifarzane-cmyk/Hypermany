@@ -441,3 +441,41 @@ def test_credible_spot_metadata_merge_and_fallback():
     merged = get_credible_spot_metadata(max_rank=300, min_mcap_usd=50_000_000, ttl_seconds=60, getter=_ok_get)
     assert set(merged.keys()) == {"ARB", "ONDO"}
     assert merged["ARB"]["source"] == "coingecko+binance"
+
+
+def test_spot_hunter_defaults_to_mid_tf_channel(monkeypatch):
+    from smart_money.config import SmartMoneyConfig
+
+    monkeypatch.delenv("SPOT_HUNTER_CHAT_ID", raising=False)
+    monkeypatch.delenv("CHAT_ID_SWING_MID", raising=False)
+    monkeypatch.setenv("CHAT_ID_SPOT", "-100111")
+    monkeypatch.setenv("CHAT_ID_TF_2H_4H", "-100222")
+    monkeypatch.setenv("CHAT_ID_TF_15M_1H", "-100333")
+    cfg = SmartMoneyConfig.from_env()
+    assert cfg.spot_hunter_chat_id == "-100222"
+    assert cfg.ourbit_innovation_chat_id == "-100333"
+
+    monkeypatch.setenv("SPOT_HUNTER_CHAT_ID", "-100999")
+    assert SmartMoneyConfig.from_env().spot_hunter_chat_id == "-100999"
+
+
+def test_albrox_mid_tf_suppressed_only_when_sm_and_spot_hunter_enabled(monkeypatch):
+    pytest.importorskip("matplotlib")
+    import bot.messages_v7 as mv7
+    from core.models import SignalCandidate
+
+    monkeypatch.setattr(mv7, "CHAT_ID_SWING_MID", "-100222")
+    monkeypatch.delenv("SPOT_HUNTER_CHAT_ID", raising=False)
+    monkeypatch.setenv("SMART_MONEY_ENABLED", "1")
+    monkeypatch.setenv("SMART_MONEY_SPOT_HUNTER_ENABLED", "1")
+    cand = SignalCandidate(
+        signal_id="a-test", symbol="BTCUSDT", style="SWING",
+        setup_code="ALBROX", setup_name="ALBROX", strategy_fa="ALBROX",
+        direction="LONG", score=95, status="CONFIRMED",
+        entry_zone_bottom=99.0, entry_zone_top=100.0, planned_entry=100.0,
+        sl=97.0, tp1=103.0, tp2=106.0, rr_tp1=1.0, rr_tp2=2.0,
+        bias="BULLISH", trigger_timeframe="2h",
+        metadata={"public_code": "VIVA-9998"},
+    )
+    assert mv7.tf_channel_publish_confirmed(cand) == 0
+

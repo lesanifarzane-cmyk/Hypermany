@@ -16,7 +16,8 @@ total 2-hour volume anomalies on low-priced pure-crypto Spot tokens (preferring
 
 All state lives in RAM plus a single compact ``bot_kv`` entry prefixed
 ``sm_spot_hunter:`` (never ``spot_`` so retired-Spot retention never clears it).
-Published text-only to the reused ``CHAT_ID_SPOT`` channel with atomic
+Published text-only to the reused mid-TF confirmed board (``CHAT_ID_TF_2H_4H``,
+formerly ``ALBROX``/``TLBREAK``) with atomic ``VIVA-HYMY-S`` codes.
 ``VIVA-HYMY-S0000001`` IDs and silent ``ChannelSeparatorHelper`` dividers.
 """
 from __future__ import annotations
@@ -651,52 +652,52 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     code = sig.public_code or "VIVA-HYMY-S0000000"
     mcap_line = ""
     if sig.mcap_rank > 0 and sig.market_cap_usd > 0:
-        mcap_line = f"رتبه بازار: <b>#{sig.mcap_rank}</b> · مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
+        mcap_line = f"🏷 رتبه بازار: <b>#{sig.mcap_rank}</b>  ·  مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
     elif sig.mcap_rank > 0:
-        mcap_line = f"رتبه بازار: <b>#{sig.mcap_rank}</b>"
+        mcap_line = f"🏷 رتبه بازار: <b>#{sig.mcap_rank}</b>"
     elif sig.market_cap_usd > 0:
-        mcap_line = f"مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
+        mcap_line = f"🏷 مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
 
     lines = [
         "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>",
-        f"<b>{badge}</b>",
-        f"امتیاز انباشت: <b>{sig.score}/100</b>",
+        f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",
         _CARD_SEP,
         f"🪙 <b>{_esc(sig.symbol)}</b>",
         "📈 <b>DIRECTION: BUY (SPOT)</b>",
-        f"🕒 Tehran time: {_tehran_clock(sig.detected_at_ms)}",
-        f"صرافی: <b>{_esc(venue_txt)}</b>",
-        f"رده قیمتی: <b>{_esc(price_tag)}</b>",
+        f"🕒 زمان تهران: <b>{_tehran_clock(sig.detected_at_ms)}</b>",
+        _CARD_SEP,
+        f"🏛 صرافی: <b>{_esc(venue_txt)}</b>",
     ]
     if mcap_line:
         lines.append(mcap_line)
     lines.extend([
-        f"الگو: <b>{mode_label}</b>",
+        f"💵 رده قیمتی: <b>{_esc(price_tag)}</b>",
+        f"🧭 الگو: <b>{mode_label}</b>",
         _CARD_SEP,
         "⚡ <b>ENTRY ZONE</b>",
-        f"قیمت فعلی: <code>{_fmt_price(sig.price)}</code> ({sig.bar_return_pct:+.1f}٪ در ۲ ساعت)",
-        f"محدوده ورود: <code>{_fmt_price(sig.entry_low)}</code> – <code>{_fmt_price(sig.entry_high)}</code>",
-        f"تایم‌فریم بررسی: <b>2H</b> ({bar_mode})",
+        f"• قیمت فعلی: <code>{_fmt_price(sig.price)}</code>  (<b>{sig.bar_return_pct:+.1f}٪</b> در ۲ ساعت)",
+        f"• محدوده ورود: <code>{_fmt_price(sig.entry_low)}</code> – <code>{_fmt_price(sig.entry_high)}</code>",
+        f"• تایم‌فریم بررسی: <b>2H</b> ({bar_mode})",
         _CARD_SEP,
-        "<b>داده‌های انباشت و خرید ۲ ساعته</b> 📊",
-        f"حجم کل ۲ ساعته: <b>{_fmt_usd(sig.vol_2h_usd)}</b> (<b>{sig.vol_ratio:.1f}×</b> میانگین)",
-        f"{tb_label} ۲ ساعته: <b>{_fmt_usd(sig.taker_buy_2h_usd)}</b> (<b>{sig.taker_buy_ratio:.1f}×</b> میانگین)",
-        f"سهم خریداران تهاجمی: <b>{sig.buy_share * 100:.1f}٪</b>",
-        f"فاصله از کف اخیر: <b>+{sig.dist_from_low_pct:.1f}٪</b> | نوسان قبلی: <b>{sig.prior_range_pct:.1f}٪</b>",
-        f"تداوم فشار خرید: <b>{sig.persistent_bars} کندل ۲ ساعته</b>",
-        f"فیلتر اصالت حجم: <b>{_esc(sig.wash_guard_note)}</b>",
+        "📊 <b>داده‌های انباشت و خرید ۲ ساعته</b>",
+        f"• حجم کل ۲ ساعته: <b>{_fmt_usd(sig.vol_2h_usd)}</b> (<b>{sig.vol_ratio:.1f}×</b> میانگین)",
+        f"• {tb_label} ۲ ساعته: <b>{_fmt_usd(sig.taker_buy_2h_usd)}</b> (<b>{sig.taker_buy_ratio:.1f}×</b> میانگین)",
+        f"• سهم خریداران تهاجمی: <b>{sig.buy_share * 100:.1f}٪</b>",
+        f"• فاصله از کف اخیر: <b>+{sig.dist_from_low_pct:.1f}٪</b>  ·  نوسان قبلی: <b>{sig.prior_range_pct:.1f}٪</b>",
+        f"• تداوم فشار خرید: <b>{sig.persistent_bars} کندل ۲ ساعته</b>",
+        f"• اصالت حجم: <b>{_esc(sig.wash_guard_note)}</b>",
         _CARD_SEP,
-        "<b>سطح بی‌اعتباری (اسپات)</b> 🛑",
-        f"حد بی‌اعتباری ساختاری: <code>{_fmt_price(sig.invalidation)}</code> ({inv_pct:.1f}٪)",
+        "🛑 <b>سطح بی‌اعتباری (اسپات)</b>",
+        f"• حد بی‌اعتباری ساختاری: <code>{_fmt_price(sig.invalidation)}</code> (<b>{inv_pct:.1f}٪</b>)",
         _CARD_SEP,
-        "<b>اهداف مرجع اسپات</b> 🎯",
-        f"• <b>TP1:</b> <code>{_fmt_price(sig.targets[0])}</code> (+15٪)",
-        f"• <b>TP2:</b> <code>{_fmt_price(sig.targets[1])}</code> (+35٪)",
-        f"• <b>TP3:</b> <code>{_fmt_price(sig.targets[2])}</code> (+65٪)",
+        "🎯 <b>اهداف مرجع اسپات</b>",
+        f"• 🥇 <b>TP1:</b> <code>{_fmt_price(sig.targets[0])}</code> (<b>+15٪</b>)",
+        f"• 🥈 <b>TP2:</b> <code>{_fmt_price(sig.targets[1])}</code> (<b>+35٪</b>)",
+        f"• 🥉 <b>TP3:</b> <code>{_fmt_price(sig.targets[2])}</code> (<b>+65٪</b>)",
         _CARD_SEP,
-        "توجه: صرفاً فرصت خرید اسپات مبتنی بر جهش واقعی خرید است (بدون اهرم).",
+        "ℹ️ صرفاً فرصت خرید اسپات مبتنی بر جریان واقعی خرید است (بدون اهرم).",
         f"🆔 <code>{_esc(code)}</code>",
-        "شکار اسمارت مانی · <b>VIVA-MON-SPOT</b> ⚡",
+        "⚡ شکار اسمارت مانی · <b>VIVA-MON-SPOT</b>",
     ])
     return "\n".join(lines)
 

@@ -557,34 +557,89 @@ class SmartMoneyRuntime:
             and self._publication_ready.is_set()
         )
 
+    def _send_one_shot_channel_ping(
+        self, *, label: str, tag: str, pub, chat_title: str, text: str,
+        kv_get, kv_set,
+    ) -> bool:
+        """Send a one-shot channel verification ping guarded by ``bot_kv``."""
+        if self.config.publication_paused:
+            return False
+        kv_key = f"sm_channel_test_ping_v1:{label}:{tag}"
+        try:
+            if kv_get(kv_key, None):
+                return False
+        except Exception as exc:
+            logger.warning("smart_money_%s_ping_kv_read_failed error=%s", label, str(exc)[:140])
+            return False
+        try:
+            mid = pub.send(text)
+        except Exception as exc:
+            self._inc(f"{label}_errors")
+            logger.warning("smart_money_%s_ping_failed error=%s", label, str(exc)[:160])
+            return False
+        try:
+            kv_set(kv_key, {
+                "ts_ms": int(time.time() * 1000),
+                "chat_id": str(getattr(pub, "chat_id", "")),
+                "title": str(chat_title or ""),
+                "message_id": int(mid or 0),
+                "tag": tag,
+            })
+        except Exception as exc:
+            logger.warning("smart_money_%s_ping_kv_write_failed error=%s", label, str(exc)[:140])
+        self._inc(f"{label}_test_sent")
+        logger.info("smart_money_%s_ping_sent chat=%s title=%s mid=%s", label, pub.chat_id, chat_title, mid)
+        return True
+
     def _maybe_start_spot_hunter(self, separator: ChannelSeparatorHelper | None) -> None:
-        """Start the isolated Spot Hunter thread when CHAT_ID_SPOT is retired."""
+        """Start the isolated Spot Hunter thread on CHAT_ID_TF_2H_4H (mid-TF board)."""
         if not self.config.spot_hunter_enabled or self.config.publication_paused:
-            return
-        legacy_spot = str(os.getenv("SPOT_ENGINE_ENABLED", "0") or "0").strip().lower()
-        if legacy_spot in {"1", "true", "on", "yes"}:
-            logger.info("smart_money_spot_hunter_skipped reason=legacy_spot_enabled")
             return
         chat_id = str(self.config.spot_hunter_chat_id or "").strip()
         token = str(self.config.spot_hunter_bot_token or "").strip()
         if not chat_id or not token:
             logger.info("smart_money_spot_hunter_skipped reason=missing_chat_or_token")
             return
-        # Never collide with the Futures primary or details channels.
+        legacy_spot_chat = str(os.getenv("CHAT_ID_SPOT", "") or "").strip()
+        legacy_spot = str(os.getenv("SPOT_ENGINE_ENABLED", "0") or "0").strip().lower()
+        if legacy_spot_chat and chat_id == legacy_spot_chat and legacy_spot in {"1", "true", "on", "yes"}:
+            logger.info("smart_money_spot_hunter_skipped reason=legacy_spot_enabled")
+            return
+        # Never collide with Futures primary, details, or Innovation Zone channels.
         if chat_id in {
             str(self.config.telegram_chat_id or "").strip(),
             str(self.config.details_chat_id or "").strip(),
+            str(self.config.ourbit_innovation_chat_id or "").strip(),
         }:
             logger.warning("smart_money_spot_hunter_skipped reason=chat_collision")
             return
         try:
             pub = SimpleChannelPublisher(token, chat_id, label="spot-hunter")
-            pub.verify_can_post()
+            chat_info = pub.verify_can_post()
         except Exception as exc:
             logger.warning("smart_money_spot_hunter_verify_failed error=%s", str(exc)[:180])
             return
+        chat_title = str((chat_info or {}).get("title") or "") if isinstance(chat_info, dict) else ""
         from database.bot_kv import get_json, set_json
         from smart_money.spot_hunter import SpotHunterConfig, SpotHunterWorker
+        self._send_one_shot_channel_ping(
+            label="spot_hunter",
+            tag="20261217-pr18",
+            pub=pub,
+            chat_title=chat_title,
+            text=(
+                "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "✅ <b>پیام تست اتصال کانال جدید</b>\n"
+                "از این لحظه هشدارهای شکار اسپات (Spot Hunter) در این کانال منتشر می‌شوند.\n"
+                "• پیام‌های قدیمی ALBROX / TL_BREAK در این کانال متوقف شده‌اند تا برد کاملاً تمیز بماند.\n"
+                "• این یک پیام تست یک‌باره برای تایید مسیر است.\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "⚡ <b>VIVA-MON-SPOT</b>"
+            ),
+            kv_get=get_json,
+            kv_set=set_json,
+        )
         cfg = SpotHunterConfig(
             enabled=True,
             interval_seconds=int(self.config.spot_hunter_interval_seconds),
@@ -647,14 +702,34 @@ class SmartMoneyRuntime:
             return
         try:
             pub = SimpleChannelPublisher(token, chat_id, label="ourbit-innovation")
-            pub.verify_can_post()
+            chat_info = pub.verify_can_post()
         except Exception as exc:
             logger.warning("smart_money_ourbit_innovation_verify_failed error=%s", str(exc)[:180])
             return
+        chat_title = str((chat_info or {}).get("title") or "") if isinstance(chat_info, dict) else ""
         from database.bot_kv import get_json, set_json
         from smart_money.ourbit_innovation import (
             OurbitInnovationConfig,
             OurbitInnovationWorker,
+        )
+        self._send_one_shot_channel_ping(
+            label="ourbit_innovation",
+            tag="20261217-pr18",
+            pub=pub,
+            chat_title=chat_title,
+            text=(
+                "🧪 <b>Ourbit Innovation Zone · TEST</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "✅ <b>پیام تست اتصال کانال توکن‌های انحصاری اوربیت</b>\n"
+                "اگر این پیام را می‌بینید، مسیر کانال به‌درستی انتخاب شده است.\n"
+                "• منابع پایش: اطلاعیه‌های Ourbit + صفحه لیستینگ‌های انحصاری ListedOn + کاتالوگ اسپات Ourbit.\n"
+                "• هشدارها: پیش‌لیست / شمارش معکوس / انباشت کف / جهش انفجاری حجم ۱۵م / تخلیه سقف.\n"
+                "• این یک پیام تست یک‌باره است و پس از ری‌استارت تکرار نمی‌شود.\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "⚡ <b>VIVA-MON · PRIVATE</b>"
+            ),
+            kv_get=get_json,
+            kv_set=set_json,
         )
         cfg = OurbitInnovationConfig(
             enabled=True,
@@ -672,9 +747,18 @@ class SmartMoneyRuntime:
             while not self.stop_event.is_set():
                 try:
                     sent = worker.step(publish=not self.config.publication_paused)
+                    self._inc("ourbit_innovation_scans")
+                    diag = worker.last_diag or {}
+                    if diag.get("listedon_ok"):
+                        self._inc("ourbit_innovation_listedon_ok")
+                    else:
+                        self._inc("ourbit_innovation_listedon_fail")
+                    for _ in range(int(diag.get("listedon_added") or 0) + int(diag.get("catalog_added") or 0)):
+                        self._inc("ourbit_innovation_added")
                     for _ in range(int(sent or 0)):
                         self._inc("ourbit_innovation_sent")
                 except Exception as exc:
+                    self._inc("ourbit_innovation_errors")
                     self.status.last_error = f"ourbit_innovation:{type(exc).__name__}:{exc}"[:500]
                     logger.exception("smart_money_ourbit_innovation_step_failed")
                 if self.stop_event.wait(interval):

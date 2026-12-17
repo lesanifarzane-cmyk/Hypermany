@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import json
 import logging
 import random
@@ -24,6 +25,41 @@ DEFAULT_SEPARATOR_STICKER_PATH = (
     Path(__file__).resolve().parents[1] / "assets" / "stickers" / "sm_separator.webp"
 )
 DEFAULT_SEPARATOR_TEXT = "✦ ━━━━━━━━━━━━━━ ✦"
+
+_TG_HTML_TAG_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler)>|"
+    r"<a\s+href=\"[^\"<>]+\">|</a>",
+    re.IGNORECASE,
+)
+_TG_HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot);")
+
+
+def sanitize_telegram_html(text: str) -> str:
+    """Escape stray ``<``, ``>``, ``&`` while preserving valid Telegram HTML tags."""
+    src = str(text or "")
+    out: list[str] = []
+    pos = 0
+    for m in _TG_HTML_TAG_RE.finditer(src):
+        chunk = src[pos:m.start()]
+        if chunk:
+            chunk = _TG_HTML_ENTITY_RE.sub(lambda em: f"\x00ENT:{em.group(0)}\x00", chunk)
+            chunk = chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            chunk = re.sub(r"\x00ENT:([^\x00]+)\x00", r"\1", chunk)
+            out.append(chunk)
+        out.append(m.group(0))
+        pos = m.end()
+    tail = src[pos:]
+    if tail:
+        tail = _TG_HTML_ENTITY_RE.sub(lambda em: f"\x00ENT:{em.group(0)}\x00", tail)
+        tail = tail.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        tail = re.sub(r"\x00ENT:([^\x00]+)\x00", r"\1", tail)
+        out.append(tail)
+    return "".join(out)
+
+
+def strip_telegram_html(text: str) -> str:
+    """Fallback plain-text renderer used only if Telegram rejects HTML entities."""
+    return _html.unescape(_TG_HTML_TAG_RE.sub("", str(text or "")))
 
 
 def telegram_message_link(chat_id: str, message_id: int, *,
@@ -257,8 +293,8 @@ class OutboxWorker:
             if not symbol:
                 if not silent:
                     self.details.send_text(
-                        f"⚠️ چارت در دسترس نیست: {event.asset} در Ourbit فهرست نشده "
-                        f"| شناسه: {event.event_id}")
+                        f"⚠️ چارت در دسترس نیست: {_html.escape(str(event.asset or ''), quote=False)} "
+                        f"در Ourbit فهرست نشده | شناسه: {_html.escape(str(event.event_id or ''), quote=False)}")
                 self.chart_failures += 1
                 return
             fetch = self.candle_fetcher or fetch_ourbit_candles
@@ -496,10 +532,28 @@ class DetailsChartPublisher:
         return chat
 
     def send_text(self, text: str, *, disable_notification: bool = False) -> int:
-        fields = {"chat_id": self.chat_id, "text": text}
+        fields = {
+            "chat_id": self.chat_id,
+            "text": sanitize_telegram_html(text),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": "true",
+        }
         if disable_notification:
             fields["disable_notification"] = "true"
-        result = self._post_multipart("sendMessage", fields)
+        try:
+            result = self._post_multipart("sendMessage", fields)
+        except TelegramDeliveryError as exc:
+            if "can't parse entities" not in str(exc).lower():
+                raise
+            logger.warning("smart_money_details_html_fallback error=%s", str(exc)[:160])
+            plain_fields = {
+                "chat_id": self.chat_id,
+                "text": strip_telegram_html(text),
+                "disable_web_page_preview": "true",
+            }
+            if disable_notification:
+                plain_fields["disable_notification"] = "true"
+            result = self._post_multipart("sendMessage", plain_fields)
         return int(result.get("message_id") or 0)
 
     def send_sticker(self, *, file_id: str = "", sticker_bytes: bytes = b"",
@@ -610,7 +664,7 @@ def _telegram_post_file(
 class SimpleChannelPublisher:
     """Lightweight HTML/sticker Telegram publisher for auxiliary Smart Money channels.
 
-    Used by Spot Hunter (``CHAT_ID_SPOT``) and private Ourbit Innovation Zone
+    Used by Spot Hunter (``CHAT_ID_TF_2H_4H``) and private Ourbit Innovation Zone
     (``CHAT_ID_TF_15M_1H``) without tying their title to ``VIVA-MON-SIGNALS``.
     """
 
@@ -677,7 +731,7 @@ class SimpleChannelPublisher:
              reply_to_message_id: int = 0) -> int:
         payload = {
             "chat_id": self.chat_id,
-            "text": str(text),
+            "text": sanitize_telegram_html(text),
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
@@ -688,7 +742,16 @@ class SimpleChannelPublisher:
                 "message_id": int(reply_to_message_id),
                 "allow_sending_without_reply": True,
             }
-        result = self._call("sendMessage", payload)
+        try:
+            result = self._call("sendMessage", payload)
+        except TelegramDeliveryError as exc:
+            if "can't parse entities" not in str(exc).lower():
+                raise
+            logger.warning("smart_money_%s_html_fallback error=%s", self.label, str(exc)[:160])
+            fallback = dict(payload)
+            fallback["text"] = strip_telegram_html(text)
+            fallback.pop("parse_mode", None)
+            result = self._call("sendMessage", fallback)
         message_id = int(result.get("message_id") or 0)
         if message_id <= 0:
             raise TelegramDeliveryError("Telegram response omitted message_id")
