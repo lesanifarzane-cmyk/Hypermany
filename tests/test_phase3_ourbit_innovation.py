@@ -160,6 +160,7 @@ def test_innovation_worker_lifecycle_timer_exclusivity_drop_and_delist():
         binance_bases_fn=lambda: set(),
         mexc_bases_fn=lambda: set(),
         listedon_fn=lambda b: listedon_state.get(b, (404, "")),
+        listedon_exchange_fn=lambda: (True, []),
     )
 
     # T0 (10:00): UBO emits PRE_LIST; CORA (on LBank) is rejected silently!
@@ -212,3 +213,103 @@ def test_pinval_short_tf_suppressed_only_when_sm_and_innovation_enabled(monkeypa
         metadata={"public_code": "VIVA-9999"},
     )
     assert mv7.tf_channel_publish_confirmed(cand) == 0
+
+
+def test_listedon_exchange_page_parsing_and_3layer_discovery():
+    from smart_money.ourbit_innovation import parse_listedon_ourbit_listings
+
+    now = int(datetime(2026, 12, 17, 15, 50, tzinfo=timezone.utc).timestamp() * 1000)
+    html_page = """
+    <h2>Listings on Ourbit</h2>
+    <div>Today Dec 17 09:30 GEN/USDT already on 4 exchanges</div>
+    <div>Dec 10 08:15 first anywhere MQX/USDT only here</div>
+    <div>Dec 7 12:00 PMM/USDT only here +138.8% after 7 d</div>
+    <div>Dec 6 10:00 BDM/USDT only here</div>
+    <div>Dec 5 05:00 OLD/USDT then: MEXC</div>
+    <h2>Cryptocurrencies Trading on Ourbit</h2>
+    <div>BTC/USDT only here</div>
+    """
+    rows = parse_listedon_ourbit_listings(html_page, now_ms=now)
+    by_base = {r["base"]: r for r in rows}
+    assert "BTC" not in by_base
+    assert by_base["PMM"]["only_here"] is True
+    assert by_base["MQX"]["only_here"] is True and by_base["MQX"]["first_anywhere"] is True
+    assert by_base["BDM"]["only_here"] is True
+    assert by_base["GEN"]["only_here"] is False
+    assert by_base["OLD"]["only_here"] is False
+
+    # Worker adds PMM silently (age > 48h -> no spam EXISTING_NEW card),
+    # and probes wakeup symbol ZWAKE via catalog without rejecting PENDING_VERIFY.
+    kv = {}
+    sent = []
+
+    class _Pub:
+        chat_id = "-100777"
+        def send(self, text, **_kw):
+            sent.append(text)
+            return len(sent)
+
+    symbols = [
+        {"base": "PMM", "symbol": "PMM_USDT", "open_time_ms": now - 10 * 86_400_000, "price": 35.0, "volume_quote": 985_000, "concept_plate": []},
+        {"base": "ZWAKE", "symbol": "ZWAKE_USDT", "open_time_ms": now - 60 * 86_400_000, "price": 2.0, "volume_quote": 500_000, "vol_change_24h_pct": 800.0, "rate_24h": 0.4, "concept_plate": []},
+        {"base": "ZTMP", "symbol": "ZTMP_USDT", "open_time_ms": now - 5 * 86_400_000, "price": 1.0, "volume_quote": 20_000, "concept_plate": []},
+        {"base": "ZMULTI", "symbol": "ZMULTI_USDT", "open_time_ms": now - 4 * 86_400_000, "price": 1.0, "volume_quote": 15_000, "concept_plate": []},
+    ]
+    lo_pages = {
+        "PMM": (200, "<h2>Where to Trade PMM Now</h2><div>Ourbit</div><h2>Traded Before</h2><div>MEXC</div>"),
+        "ZWAKE": (200, "<h2>Where to Trade ZWAKE Now</h2><div>Ourbit</div>"),
+        "ZTMP": (500, ""),  # temporary error -> must NOT be rejected
+        "ZMULTI": (200, "<h2>Where to Trade ZMULTI Now</h2><div>Ourbit, Gate</div>"),
+    }
+    w = OurbitInnovationWorker(
+        cfg=OurbitInnovationConfig(catalog_probe_per_step=3),
+        publisher=_Pub(),
+        kv_get=lambda k, d=None: kv.get(k, d),
+        kv_set=lambda k, v: kv.__setitem__(k, v),
+        notices_fn=lambda: [],
+        article_fn=lambda _u: "",
+        symbols_fn=lambda: symbols,
+        klines_fn=lambda *_a, **_k: [],
+        deals_fn=lambda *_a, **_k: [],
+        binance_bases_fn=lambda: set(),
+        mexc_bases_fn=lambda: set(),
+        listedon_fn=lambda b: lo_pages.get(b, (404, "")),
+        listedon_exchange_fn=lambda: (True, rows),
+    )
+    assert w.step(now_ms=now) == 0
+    assert "PMM" in w._state["tokens"]
+    assert "ZWAKE" in w._state["tokens"]
+    assert "ZTMP" not in w._state["rejected"]
+    assert "ZMULTI" in w._state["rejected"]
+    assert w.last_diag["listedon_ok"] is True
+
+
+def test_detect_15m_volume_ignition_pmm_wakeup_and_stale_guard():
+    t0 = int(datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    bars = []
+    for i in range(24):
+        bars.append({
+            "open_time_ms": t0 + i * 900_000,
+            "close_time_ms": t0 + (i + 1) * 900_000 - 1,
+            "open": 18.8, "high": 19.2, "low": 18.5, "close": 19.0,
+            "volume_quote": 36.18 + i * 5.0,
+        })
+    # PMM 2026-12-15 16:00 UTC bar: $19 -> $33.854, vol $1,213,845
+    bars.append({
+        "open_time_ms": t0 + 24 * 900_000,
+        "close_time_ms": t0 + 25 * 900_000 - 1,
+        "open": 19.0, "high": 35.0, "low": 19.0, "close": 33.854,
+        "volume_quote": 1_213_845.0,
+    })
+    now = t0 + 25 * 900_000 + 60_000
+    sp = detect_15m_volume_spike(bars, now_ms=now, high_24h=35.0, low_24h=17.62)
+    assert sp is not None
+    assert sp["kind"] == "VOLUME_IGNITION"
+    assert sp["thin_prior_book"] is True
+    card = format_innovation_spike_card({"base": "PMM"}, sp, buy_share=0.61)
+    assert "VOLUME IGNITION" in card and "واش‌ترید" in card
+
+    # Stale candle (>90 min old) must be rejected.
+    stale_now = t0 + 25 * 900_000 + 120 * 60_000
+    assert detect_15m_volume_spike(bars, now_ms=stale_now, high_24h=35.0, low_24h=17.62) is None
+

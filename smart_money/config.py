@@ -115,7 +115,7 @@ class SmartMoneyConfig:
     whale_flip_window_minutes: int = 30
     # Silent visual separator (.webp sticker w/ text fallback) between messages.
     channel_separators_enabled: bool = True
-    # Phase 2: Spot Smart-Money Hunter (reuses retired CHAT_ID_SPOT, text-only).
+    # Phase 2: Spot Smart-Money Hunter (reuses mid-TF confirmed board CHAT_ID_TF_2H_4H, text-only).
     spot_hunter_enabled: bool = True
     spot_hunter_chat_id: str = ""
     spot_hunter_bot_token: str = ""
@@ -227,7 +227,8 @@ class SmartMoneyConfig:
                 "SMART_MONEY_SPOT_HUNTER_ENABLED", True),
             spot_hunter_chat_id=(
                 os.getenv("SPOT_HUNTER_CHAT_ID", "").strip()
-                or os.getenv("CHAT_ID_SPOT", "").strip()
+                or os.getenv("CHAT_ID_TF_2H_4H", "").strip()
+                or os.getenv("CHAT_ID_SWING_MID", "").strip()
             ),
             spot_hunter_bot_token=(
                 os.getenv("SPOT_HUNTER_TELEGRAM_TOKEN", "").strip()

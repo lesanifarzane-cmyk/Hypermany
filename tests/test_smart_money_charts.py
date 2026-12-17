@@ -158,3 +158,26 @@ def test_telegram_message_link_and_reply_markup_support():
     assert b"reply_parameters" in raw and b'"message_id": 12' in raw
     assert b"allow_sending_without_reply" in raw
     assert b"reply_markup" in raw
+
+
+def test_details_send_text_uses_html_parse_mode_and_sanitizes_angle_brackets():
+    from smart_money.telegram import sanitize_telegram_html, strip_telegram_html
+
+    sample = "💎 الماس (>75%): <b>BTCUSDT</b> &amp; <code>A < B</code> & ok"
+    sanitized = sanitize_telegram_html(sample)
+    assert "<b>BTCUSDT</b>" in sanitized
+    assert "(&gt;75%)" in sanitized
+    assert "&amp;" in sanitized
+    assert "<code>A &lt; B</code>" in sanitized
+    assert "&amp; ok" in sanitized
+    assert strip_telegram_html("<b>Hi</b> &amp; &gt;75%") == "Hi & >75%"
+
+    opener, calls = _opener_factory([{"ok": True, "result": {"message_id": 91}}])
+    details = DetailsChartPublisher("tok", "-1002", opener=opener)
+    mid = details.send_text("📊 <b>2H REPORT</b>\n💎 الماس (>75%)")
+    assert mid == 91
+    raw = calls[0].data
+    assert b'name="parse_mode"\r\n\r\nHTML' in raw
+    assert b'name="disable_web_page_preview"\r\n\r\ntrue' in raw
+    assert b"(&gt;75%)" in raw
+

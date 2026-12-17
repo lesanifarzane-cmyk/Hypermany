@@ -77,11 +77,20 @@ class OurbitInnovationConfig:
     enabled: bool = True
     interval_seconds: int = 300
     initial_delay_seconds: int = 180
-    max_tracked_tokens: int = 12
-    max_token_age_days: int = 14
+    max_tracked_tokens: int = 25
+    max_token_age_days: int = 45
+    active_volume_keep_usd: float = 100_000.0
     recheck_exclusivity_minutes: int = 60
+    catalog_probe_per_step: int = 3
+    catalog_wakeup_min_24h_usd: float = 150_000.0
+    catalog_wakeup_min_vol_chg_pct: float = 300.0
+    catalog_wakeup_min_rate_24h: float = 0.25
     spike_vol_ratio: float = 3.5
     spike_min_vol_usd: float = 8_000.0
+    ignition_vol_ratio: float = 10.0
+    ignition_min_vol_usd: float = 25_000.0
+    ignition_big_vol_usd: float = 100_000.0
+    ignition_big_vol_ratio: float = 6.0
     spike_cooldown_hours: float = 3.0
     hour_stats_min_bars: int = 24
 
@@ -353,6 +362,121 @@ def fetch_listedon_ticker_html(base: str, *, ttl_seconds: float = 3600.0,
     return res
 
 
+_LISTEDON_DAY_RE = re.compile(
+    r"\b(Today|Yesterday|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2})\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_listedon_rel_date_ms(label: str, hhmm: str, now_ms: int) -> int:
+    ref = datetime.fromtimestamp(max(0, int(now_ms)) / 1000.0, tz=timezone.utc)
+    lbl = str(label or "").strip()
+    hh, mm = 0, 0
+    if hhmm and ":" in hhmm:
+        try:
+            hh, mm = (int(x) for x in hhmm.split(":", 1))
+        except ValueError:
+            hh, mm = 0, 0
+    low = lbl.lower()
+    if low == "today":
+        dt = ref.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        return int(dt.timestamp() * 1000)
+    if low == "yesterday":
+        dt = (ref - timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+        return int(dt.timestamp() * 1000)
+    parts = lbl.split()
+    if len(parts) == 2:
+        try:
+            mon = datetime.strptime(parts[0][:3], "%b").month
+            day = int(parts[1])
+            year = ref.year
+            cand = datetime(year, mon, day, hh, mm, tzinfo=timezone.utc)
+            if cand > ref + timedelta(days=3):
+                cand = datetime(year - 1, mon, day, hh, mm, tzinfo=timezone.utc)
+            return int(cand.timestamp() * 1000)
+        except ValueError:
+            pass
+    return 0
+
+
+def parse_listedon_ourbit_listings(
+    html_text: str, *, now_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Parse ``listedon.org/en/exchange/ourbit`` recent listings table.
+
+    Extracts USDT pairs from the ``Listings on Ourbit`` section with whether
+    ListedOn currently marks them ``only here`` (strictly exclusive to Ourbit)
+    and ``first anywhere``.
+    """
+    plain = _strip_html(html_text)
+    if not plain:
+        return []
+    m_start = re.search(r"listings\s+on\s+ourbit", plain, re.IGNORECASE)
+    if not m_start:
+        return []
+    sub = plain[m_start.end():]
+    m_stop = re.search(r"cryptocurrencies\s+trading\s+on\s+ourbit", sub, re.IGNORECASE)
+    section = sub[:m_stop.start()] if m_stop else sub[:20_000]
+    ref_ms = int(now_ms or time.time() * 1000)
+
+    pair_matches = list(re.finditer(r"\b([A-Z0-9]{2,14})/USDT\b", section))
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, pm in enumerate(pair_matches):
+        base = pm.group(1).strip().upper()
+        if not base or base in seen or base in _IGNORE_TICKERS:
+            continue
+        if not is_pure_crypto_spot_asset(base):
+            continue
+        prev_end = pair_matches[idx - 1].end() if idx > 0 else 0
+        next_start = pair_matches[idx + 1].start() if idx + 1 < len(pair_matches) else len(section)
+        before = section[prev_end:pm.start()]
+        after = section[pm.end():min(next_start, pm.end() + 220)]
+        after_low = after.lower()
+        only_here = ("only here" in after_low) and ("already on" not in after_low) and ("then:" not in after_low)
+        first_any = "first anywhere" in before.lower()
+        day_hits = list(_LISTEDON_DAY_RE.finditer(section[:pm.start()]))
+        time_hits = list(re.finditer(r"\b([01]\d|2[0-3]):([0-5]\d)\b", before))
+        listed_ms = 0
+        if day_hits:
+            hhmm = f"{time_hits[-1].group(1)}:{time_hits[-1].group(2)}" if time_hits else "00:00"
+            listed_ms = _parse_listedon_rel_date_ms(day_hits[-1].group(1), hhmm, ref_ms)
+        seen.add(base)
+        out.append({
+            "base": base,
+            "only_here": only_here,
+            "first_anywhere": first_any,
+            "listed_at_ms": listed_ms,
+        })
+    return out
+
+
+def fetch_listedon_ourbit_listings(
+    *, ttl_seconds: float = 3600.0, now_ms: int | None = None,
+    getter: Callable | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Fetch and parse ``listedon.org/en/exchange/ourbit`` (cached 1h)."""
+    url = f"{_LISTEDON_BASE}/en/exchange/ourbit"
+    now = time.monotonic()
+    cached = _HTML_CACHE.get(url)
+    if cached is not None and (now - cached[0]) < ttl_seconds:
+        code, body = cached[1]
+        if code == 200 and body:
+            return True, parse_listedon_ourbit_listings(body, now_ms=now_ms)
+        return False, []
+    fn = getter or _SESSION.get
+    try:
+        resp = fn(url, timeout=12)
+        code = int(resp.status_code)
+        body = str(resp.text or "") if code == 200 else ""
+    except Exception:
+        return False, []
+    _HTML_CACHE[url] = (now, (code, body))
+    if code == 200 and body:
+        return True, parse_listedon_ourbit_listings(body, now_ms=now_ms)
+    return False, []
+
+
 def check_ourbit_exclusivity(
     base: str,
     *,
@@ -400,8 +524,13 @@ def detect_15m_volume_spike(
     low_24h: float = 0.0,
     min_vol_ratio: float = 3.5,
     min_vol_usd: float = 8_000.0,
+    ignition_vol_ratio: float = 10.0,
+    ignition_min_vol_usd: float = 25_000.0,
+    ignition_big_vol_usd: float = 100_000.0,
+    ignition_big_vol_ratio: float = 6.0,
+    max_stale_minutes: float = 90.0,
 ) -> dict[str, Any] | None:
-    """Detect bottom-accumulation or top-dump spike on the latest closed 15m bar."""
+    """Detect bottom-accumulation, volume-ignition wakeup, or top-dump spike on 15m."""
     if len(bars_15m) < 16:
         return None
     last = bars_15m[-1]
@@ -410,6 +539,9 @@ def detect_15m_volume_spike(
     if idx < 12:
         return None
     cur = bars_15m[idx]
+    cur_close_ms = int(cur.get("close_time_ms") or (int(cur.get("open_time_ms") or 0) + 899_999))
+    if cur_close_ms > 0 and max_stale_minutes > 0 and (now_ms - cur_close_ms) > int(max_stale_minutes * 60_000):
+        return None
     prior = bars_15m[max(0, idx - 24):idx]
     o_px = float(cur.get("open") or 0.0)
     h_px = float(cur.get("high") or 0.0)
@@ -421,10 +553,12 @@ def detect_15m_volume_spike(
     p_vols = [float(b.get("volume_quote") or 0.0) for b in prior if float(b.get("volume_quote") or 0.0) > 0]
     if len(p_vols) < 10:
         return None
-    med_vol = max(200.0, statistics.median(p_vols))
+    raw_med_vol = statistics.median(p_vols)
+    med_vol = max(200.0, raw_med_vol)
     vol_ratio = vol / med_vol
     if vol_ratio < min_vol_ratio:
         return None
+    thin_prior_book = raw_med_vol < 2_000.0
 
     ref_low = min([x for x in [low_24h] + [float(b.get("low") or 0.0) for b in prior] if x > 0], default=l_px)
     ref_high = max([x for x in [high_24h] + [float(b.get("high") or 0.0) for b in prior] if x > 0], default=h_px)
@@ -436,17 +570,42 @@ def detect_15m_volume_spike(
     drawdown_pct = (ref_high - c_px) / ref_high * 100.0 if ref_high > 0 else 0.0
 
     # Bottom accumulation: green bar, low upper wick, near low & well below high.
-    if ret_pct >= 1.2 and upper_wick <= 0.42 and from_low_pct <= 28.0 and drawdown_pct >= 12.0:
+    if ret_pct >= 1.2 and upper_wick <= 0.42 and from_low_pct <= 35.0 and drawdown_pct >= 12.0:
         return {
             "kind": "BOTTOM_ACCUM",
             "bar_time_ms": int(cur.get("open_time_ms") or now_ms),
             "price": c_px,
             "vol_usd": vol,
-            "med_vol_usd": med_vol,
+            "med_vol_usd": raw_med_vol,
             "vol_ratio": vol_ratio,
             "ret_pct": ret_pct,
             "from_low_pct": from_low_pct,
             "drawdown_pct": drawdown_pct,
+            "thin_prior_book": thin_prior_book,
+        }
+
+    # Volume ignition (wakeup from dormancy / breakout, e.g. PMM $19->$33 on $1.2M):
+    # fires without requiring proximity to 24h low, carrying a thin-book warning.
+    if (
+        ret_pct >= 1.5
+        and upper_wick <= 0.45
+        and vol >= ignition_min_vol_usd
+        and (
+            vol_ratio >= ignition_vol_ratio
+            or (vol >= ignition_big_vol_usd and vol_ratio >= ignition_big_vol_ratio)
+        )
+    ):
+        return {
+            "kind": "VOLUME_IGNITION",
+            "bar_time_ms": int(cur.get("open_time_ms") or now_ms),
+            "price": c_px,
+            "vol_usd": vol,
+            "med_vol_usd": raw_med_vol,
+            "vol_ratio": vol_ratio,
+            "ret_pct": ret_pct,
+            "from_low_pct": from_low_pct,
+            "drawdown_pct": drawdown_pct,
+            "thin_prior_book": thin_prior_book,
         }
 
     # Top dump / rejection: near 24h high + sharp red bar or massive upper wick.
@@ -456,11 +615,12 @@ def detect_15m_volume_spike(
             "bar_time_ms": int(cur.get("open_time_ms") or now_ms),
             "price": c_px,
             "vol_usd": vol,
-            "med_vol_usd": med_vol,
+            "med_vol_usd": raw_med_vol,
             "vol_ratio": vol_ratio,
             "ret_pct": ret_pct,
             "from_high_pct": from_high_pct,
             "upper_wick": upper_wick,
+            "thin_prior_book": thin_prior_book,
         }
     return None
 
@@ -578,6 +738,9 @@ def format_innovation_spike_card(token: Mapping[str, Any], spike: Mapping[str, A
     if kind == "BOTTOM_ACCUM":
         hdr = "🟢 <b>Ourbit Innovation Zone · BOTTOM ACCUMULATION</b>"
         desc = "جهش حجم خرید در محدوده کف ۱۵ دقیقه‌ای"
+    elif kind == "VOLUME_IGNITION":
+        hdr = "🔥 <b>Ourbit Innovation Zone · VOLUME IGNITION</b>"
+        desc = "بیدار شدن ناگهانی حجم (جهش انفجاری ۱۵ دقیقه‌ای)"
     else:
         hdr = "🔴 <b>Ourbit Innovation Zone · TOP DUMP WARNING</b>"
         desc = "جهش حجم فروش / ریجکشن در محدوده سقف ۱۵ دقیقه‌ای"
@@ -587,17 +750,22 @@ def format_innovation_spike_card(token: Mapping[str, Any], spike: Mapping[str, A
         "<b>PRIVATE · ULTRA HIGH RISK</b> ⚠️",
         _CARD_SEP,
         f"🪙 <b>{_esc(base)}/USDT</b>",
-        f"نوع هشدار: <b>{desc}</b>",
-        f"زمان کندل (تهران): <b>{thr_s}</b>",
-        f"قیمت فعلی: <code>{_fmt_price(px)}</code> ({ret:+.1f}٪ در ۱۵ دقیقه)",
-        f"حجم ۱۵ دقیقه‌ای: <b>{_fmt_usd(vol)}</b> (<b>{vr:.1f}×</b> میانگین)",
+        f"• نوع هشدار: <b>{desc}</b>",
+        f"• زمان کندل (تهران): <b>{thr_s}</b>",
+        f"• قیمت فعلی: <code>{_fmt_price(px)}</code> (<b>{ret:+.1f}٪</b> در ۱۵ دقیقه)",
+        f"• حجم ۱۵ دقیقه‌ای: <b>{_fmt_usd(vol)}</b> (<b>{vr:.1f}×</b> میانگین)",
     ]
+    med_v = float(spike.get("med_vol_usd") or 0.0)
+    if med_v > 0:
+        lines.append(f"• میانه حجم قبلی (۱۵م): <b>{_fmt_usd(med_v)}</b>")
     if buy_share > 0:
-        lines.append(f"سهم خرید معاملات اخیر: <b>{buy_share * 100:.1f}٪</b>")
-    if kind == "BOTTOM_ACCUM":
-        lines.append(f"فاصله از کف: <b>+{float(spike.get('from_low_pct') or 0):.1f}٪</b> | افت از سقف: <b>-{float(spike.get('drawdown_pct') or 0):.1f}٪</b>")
+        lines.append(f"• سهم خرید معاملات اخیر: <b>{buy_share * 100:.1f}٪</b>")
+    if kind in {"BOTTOM_ACCUM", "VOLUME_IGNITION"}:
+        lines.append(f"• فاصله از کف: <b>+{float(spike.get('from_low_pct') or 0):.1f}٪</b>  ·  افت از سقف: <b>-{float(spike.get('drawdown_pct') or 0):.1f}٪</b>")
     else:
-        lines.append(f"فاصله تا سقف: <b>{float(spike.get('from_high_pct') or 0):.1f}٪</b>")
+        lines.append(f"• فاصله تا سقف: <b>{float(spike.get('from_high_pct') or 0):.1f}٪</b>")
+    if spike.get("thin_prior_book"):
+        lines.append("⚠️ <b>هشدار نقدشوندگی:</b> حجم قبلی بسیار ناچیز بوده — احتمال واش‌ترید، بوک نازک و اسلیپیج شدید بسیار بالاست.")
     if hour_stats and (hour_stats.get("pump_hours") or hour_stats.get("dump_hours")):
         lines.append(_CARD_SEP)
         lines.append("<b>الگوی ساعتی (تهران)</b> 🕒")
@@ -649,6 +817,7 @@ class OurbitInnovationWorker:
         binance_bases_fn=get_binance_spot_base_set,
         mexc_bases_fn=get_mexc_spot_base_set,
         listedon_fn=fetch_listedon_ticker_html,
+        listedon_exchange_fn=fetch_listedon_ourbit_listings,
     ):
         self.cfg = cfg
         self.publisher = publisher
@@ -663,8 +832,10 @@ class OurbitInnovationWorker:
         self._binance_bases = binance_bases_fn
         self._mexc_bases = mexc_bases_fn
         self._listedon = listedon_fn
+        self._listedon_exchange = listedon_exchange_fn
         self._state = self._load_state()
         self.last_error = ""
+        self.last_diag: dict[str, Any] = {}
 
     def _load_state(self) -> dict[str, Any]:
         if self._kv_get is not None:
@@ -734,18 +905,24 @@ class OurbitInnovationWorker:
         seen_notices: list[str] = self._state.setdefault("seen_notices", [])
         seen_set = set(seen_notices)
 
-        # Prune old rejected entries (>14d) & expired tokens (>max_token_age_days).
+        # Prune old rejected entries (>14d) & expired tokens (>max_token_age_days,
+        # unless the token still carries heavy active volume).
+        reject_ttl_ms = 14 * 86_400_000
         max_age_ms = int(self.cfg.max_token_age_days) * 86_400_000
-        for b in [b for b, ts in rejected.items() if now - int(ts or 0) > max_age_ms]:
+        for b in [b for b, ts in rejected.items() if now - int(ts or 0) > reject_ttl_ms]:
             rejected.pop(b, None)
             dirty = True
         for b in list(tokens):
             tinfo = tokens[b]
             ref_ts = int(tinfo.get("open_time_ms") or tinfo.get("discovered_ms") or now)
-            if tinfo.get("status") != "ACTIVE" or (ref_ts < now and now - ref_ts > max_age_ms):
-                if now - ref_ts > max_age_ms or tinfo.get("status") in {"ARCHIVED", "MULTI_EXCHANGE", "DELISTED"}:
-                    tokens.pop(b, None)
-                    dirty = True
+            row_vol = float((sym_by_base.get(b) or {}).get("volume_quote") or 0.0)
+            keep_active = row_vol >= float(self.cfg.active_volume_keep_usd)
+            if tinfo.get("status") in {"ARCHIVED", "MULTI_EXCHANGE", "DELISTED"}:
+                tokens.pop(b, None)
+                dirty = True
+            elif ref_ts < now and (now - ref_ts) > max_age_ms and not keep_active:
+                tokens.pop(b, None)
+                dirty = True
 
         # 1. Inspect announcements (listings + delistings).
         try:
@@ -838,6 +1015,160 @@ class OurbitInnovationWorker:
             seen_set.add(nid)
             dirty = True
 
+        # 1b. Layer 2: listedon.org/en/exchange/ourbit ("only here" listings)
+        # catches exclusive tokens that fell off Ourbit's 20-item notice feed
+        # (e.g. PMM listed Dec 7, MQX, BDM, etc.) without spamming old cards.
+        listedon_ok = False
+        listedon_added = 0
+        try:
+            lo_res = self._listedon_exchange()
+            if isinstance(lo_res, tuple) and len(lo_res) == 2:
+                listedon_ok, lo_rows = bool(lo_res[0]), list(lo_res[1] or ())
+            else:
+                lo_rows = list(lo_res or ())
+                listedon_ok = bool(lo_rows)
+        except Exception as exc:
+            logger.warning("ourbit_innovation_listedon_failed error=%s", str(exc)[:160])
+            lo_rows = []
+            listedon_ok = False
+
+        for item in lo_rows:
+            if not item.get("only_here"):
+                continue
+            b = str(item.get("base") or "").strip().upper()
+            if not b or b in tokens or b in rejected:
+                continue
+            if b in bn_bases or b in mx_bases:
+                rejected[b] = now
+                dirty = True
+                continue
+            row = sym_by_base.get(b)
+            if not row:
+                continue
+            if not is_pure_crypto_spot_asset(
+                b, full_name=str(row.get("full_name") or ""),
+                concept_plate=row.get("concept_plate") or (),
+                etf=bool(row.get("etf")),
+                buy_fee_rate=float(row.get("buy_fee_rate") or 0.0),
+            ):
+                rejected[b] = now
+                dirty = True
+                continue
+            open_ms = int(row.get("open_time_ms") or item.get("listed_at_ms") or 0)
+            row_vol = float(row.get("volume_quote") or 0.0)
+            if open_ms > 0 and (now - open_ms) > max_age_ms and row_vol < float(self.cfg.active_volume_keep_usd):
+                continue
+            ex = check_ourbit_exclusivity(
+                b, binance_bases=bn_bases, mexc_bases=mx_bases,
+                listedon_fetcher=self._listedon,
+            )
+            if ex["status"] == "MULTI_EXCHANGE":
+                rejected[b] = now
+                dirty = True
+                continue
+            tok = {
+                "base": b,
+                "status": "ACTIVE",
+                "exclusivity": "EXCLUSIVE" if ex["status"] == "EXCLUSIVE" else "PENDING_VERIFY",
+                "prior_exchanges": ex["prior_exchanges"],
+                "source": "listedon_exchange",
+                "discovered_ms": now,
+                "last_ex_check_ms": now,
+                "open_time_ms": open_ms,
+                "deposit_time_ms": 0,
+                "withdrawal_time_ms": 0,
+                "contract_chain": "",
+                "contract_address": "",
+                "is_initial_listing": bool(item.get("first_anywhere")),
+                "notice_url": f"{_LISTEDON_BASE}/en/ticker/{b.lower()}",
+                "price": float(row.get("price") or 0.0),
+                "sent_stages": [],
+                "last_spike_ms": {},
+                "last_hour_stats_ms": 0,
+                "hour_stats": {},
+            }
+            tokens[b] = tok
+            listedon_added += 1
+            is_fresh = open_ms > 0 and (now - open_ms) <= 48 * 3_600_000
+            if is_fresh:
+                card = format_innovation_listing_card(tok, stage="EXISTING_NEW", now_ms=now)
+                if self._send(card, f"INNOV:EXISTING_NEW:{b}", publish=publish):
+                    sent += 1
+            tok["sent_stages"].append("EXISTING_NEW")
+            dirty = True
+
+        # 1c. Layer 3: catalog probe for non-Binance/non-MEXC symbols that are
+        # either newly listed (<=30d) or suddenly waking up with heavy 24h volume.
+        catalog_probed = 0
+        catalog_added = 0
+        probe_budget = max(0, int(self.cfg.catalog_probe_per_step))
+        if probe_budget > 0 and sym_by_base:
+            probe_cands: list[tuple[float, str, dict[str, Any]]] = []
+            for b, row in sym_by_base.items():
+                if b in tokens or b in rejected or b in bn_bases or b in mx_bases:
+                    continue
+                if not is_pure_crypto_spot_asset(
+                    b, full_name=str(row.get("full_name") or ""),
+                    concept_plate=row.get("concept_plate") or (),
+                    etf=bool(row.get("etf")),
+                    buy_fee_rate=float(row.get("buy_fee_rate") or 0.0),
+                ):
+                    continue
+                open_ms = int(row.get("open_time_ms") or 0)
+                age_d = (now - open_ms) / 86_400_000.0 if (open_ms > 0 and now >= open_ms) else 9999.0
+                vol_24h = float(row.get("volume_quote") or 0.0)
+                vol_chg = float(row.get("vol_change_24h_pct") or 0.0)
+                rate_24h = float(row.get("rate_24h") or 0.0)
+                is_wakeup = (
+                    vol_24h >= float(self.cfg.catalog_wakeup_min_24h_usd)
+                    and (
+                        vol_chg >= float(self.cfg.catalog_wakeup_min_vol_chg_pct)
+                        or rate_24h >= float(self.cfg.catalog_wakeup_min_rate_24h)
+                    )
+                )
+                is_recent = age_d <= 30.0
+                if not (is_wakeup or is_recent):
+                    continue
+                priority = (1_000_000_000.0 if is_wakeup else 0.0) + vol_24h - age_d * 100.0
+                probe_cands.append((priority, b, row))
+            probe_cands.sort(key=lambda x: x[0], reverse=True)
+            for _prio, b, row in probe_cands[:probe_budget]:
+                catalog_probed += 1
+                ex = check_ourbit_exclusivity(
+                    b, binance_bases=bn_bases, mexc_bases=mx_bases,
+                    listedon_fetcher=self._listedon,
+                )
+                if ex["status"] == "MULTI_EXCHANGE":
+                    rejected[b] = now
+                    dirty = True
+                    continue
+                if ex["status"] != "EXCLUSIVE":
+                    continue
+                open_ms = int(row.get("open_time_ms") or 0)
+                tokens[b] = {
+                    "base": b,
+                    "status": "ACTIVE",
+                    "exclusivity": "EXCLUSIVE",
+                    "prior_exchanges": ex["prior_exchanges"],
+                    "source": "catalog_probe",
+                    "discovered_ms": now,
+                    "last_ex_check_ms": now,
+                    "open_time_ms": open_ms,
+                    "deposit_time_ms": 0,
+                    "withdrawal_time_ms": 0,
+                    "contract_chain": "",
+                    "contract_address": "",
+                    "is_initial_listing": False,
+                    "notice_url": f"{_LISTEDON_BASE}/en/ticker/{b.lower()}",
+                    "price": float(row.get("price") or 0.0),
+                    "sent_stages": ["EXISTING_NEW"],
+                    "last_spike_ms": {},
+                    "last_hour_stats_ms": 0,
+                    "hour_stats": {},
+                }
+                catalog_added += 1
+                dirty = True
+
         # 2. Enforce cap on actively tracked tokens (keep newest by open_time/discovered).
         active_items = [
             (b, t) for b, t in tokens.items() if t.get("status") == "ACTIVE"
@@ -928,6 +1259,10 @@ class OurbitInnovationWorker:
                 low_24h=float((row or {}).get("low_24h") or 0.0),
                 min_vol_ratio=float(self.cfg.spike_vol_ratio),
                 min_vol_usd=float(self.cfg.spike_min_vol_usd),
+                ignition_vol_ratio=float(self.cfg.ignition_vol_ratio),
+                ignition_min_vol_usd=float(self.cfg.ignition_min_vol_usd),
+                ignition_big_vol_usd=float(self.cfg.ignition_big_vol_usd),
+                ignition_big_vol_ratio=float(self.cfg.ignition_big_vol_ratio),
             )
             if spike is None:
                 continue
@@ -947,6 +1282,8 @@ class OurbitInnovationWorker:
                 pass
             if skind == "BOTTOM_ACCUM" and 0 < buy_share < 0.56:
                 continue
+            if skind == "VOLUME_IGNITION" and 0 < buy_share < 0.50:
+                continue
 
             card = format_innovation_spike_card(
                 tok, spike, buy_share=buy_share, hour_stats=tok.get("hour_stats"),
@@ -955,6 +1292,24 @@ class OurbitInnovationWorker:
                 sent += 1
             last_map[skind] = now
             dirty = True
+
+        self.last_diag = {
+            "notices": len(notices),
+            "listedon_ok": listedon_ok,
+            "listedon_added": listedon_added,
+            "catalog_probed": catalog_probed,
+            "catalog_added": catalog_added,
+            "tracked": len(active_items),
+            "tracked_bases": [b for b, _ in active_items],
+            "rejected": len(rejected),
+            "sent": sent,
+        }
+        logger.info(
+            "ourbit_innovation_scan notices=%d listedon_ok=%s listedon_added=%d "
+            "catalog_probed=%d catalog_added=%d tracked=%d sent=%d bases=%s",
+            len(notices), listedon_ok, listedon_added, catalog_probed,
+            catalog_added, len(active_items), sent, ",".join(b for b, _ in active_items),
+        )
 
         if dirty:
             self._save_state()

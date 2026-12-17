@@ -93,12 +93,13 @@ def gold_report_rows(positions: Iterable[WalletPosition],
 
 def format_gold_report_fa(rows: list[dict], *, window_label: str) -> str:
     """Persian 2-hour gold report: count of long/short out of total gold wallets."""
+    import html as _html
     sep = "━━━━━━━━━━━━━━━━━━━━"
     lines = [
         "📊 <b>VIVA-HYPERMONEY-SIGNALS · GOLD 2H</b>",
         "🥇 <b>DIAMOND &amp; GOLD</b>",
         sep,
-        f"🕒 Window: {window_label}",
+        f"🕒 Window: {_html.escape(str(window_label or ''), quote=False)}",
         sep,
     ]
     if not rows:
@@ -106,7 +107,7 @@ def format_gold_report_fa(rows: list[dict], *, window_label: str) -> str:
     else:
         lines.append("📌 <b>خلاصه فعالیت والت‌های برتر</b>")
         for r in rows:
-            sym = str(r["symbol"]).replace("_", "")
+            sym = _html.escape(str(r["symbol"]).replace("_", ""), quote=False)
             lines.append(
                 f"• نماد <b>{sym}</b>: لانگ {r['long']} از {r['total_gold_wallets']} | "
                 f"شورت {r['short']} از {r['total_gold_wallets']}")
