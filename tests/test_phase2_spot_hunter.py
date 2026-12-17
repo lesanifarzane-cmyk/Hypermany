@@ -460,9 +460,8 @@ def test_spot_hunter_defaults_to_mid_tf_channel(monkeypatch):
 
 
 def test_albrox_mid_tf_suppressed_only_when_sm_and_spot_hunter_enabled(monkeypatch):
-    pytest.importorskip("matplotlib")
+    from analysis.models import SignalCandidate
     import bot.messages_v7 as mv7
-    from core.models import SignalCandidate
 
     monkeypatch.setattr(mv7, "CHAT_ID_SWING_MID", "-100222")
     monkeypatch.delenv("SPOT_HUNTER_CHAT_ID", raising=False)
