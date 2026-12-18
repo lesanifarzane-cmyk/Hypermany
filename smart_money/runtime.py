@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -544,6 +545,23 @@ class SmartMoneyRuntime:
         decisions = self._quality_decisions(rows)
         decision_tiers = {
             decision.metrics.wallet: decision.tier for decision in decisions}
+
+        def _tier_compatible(row: Mapping[str, Any]) -> bool:
+            w = str(row.get("wallet") or "")
+            stored_tier = str(row.get("selection_tier") or "")
+            decided_tier = decision_tiers.get(w) or ""
+            if (stored_tier == decided_tier
+                    and stored_tier in {TIER_A_ALT_CORE, TIER_B_PROVEN_CRYPTO}):
+                return True
+            # When a Tier A wallet temporarily drops to rank_value=0 on a live
+            # analytics mismatch, rank_tiered_wallet_metrics promotes a qualified
+            # Tier B reserve wallet into the open core slot. Do not disarm
+            # Telegram publication (causing 10-25 min delivery lag) over that
+            # strictly upward promotion while every active wallet is eligible.
+            if stored_tier == TIER_B_PROVEN_CRYPTO and decided_tier == TIER_A_ALT_CORE:
+                return True
+            return False
+
         healthy = bool(
             self.config.telegram_enabled
             and self.status.telegram_destination_verified
@@ -553,9 +571,7 @@ class SmartMoneyRuntime:
                     for decision in decisions)
             and self.status.last_reconcile_ms > 0
             and len(decisions) == len(active_rows)
-            and all(decision_tiers.get(str(row.get("wallet") or ""))
-                    == str(row.get("selection_tier") or "")
-                    for row in active_rows)
+            and all(_tier_compatible(row) for row in active_rows)
         )
         now = int(now_ms or _now_ms())
         if not healthy:
@@ -1493,11 +1509,22 @@ class SmartMoneyRuntime:
                 self.stop_event.wait(5.0)
 
     def _bootstrap_discovery_active(self, completed: int) -> bool:
+        if self.status.qualified_registry_count >= self.config.registry_limit:
+            return False
+        if int(completed) >= self.config.discovery_bootstrap_cohorts:
+            # Once bootstrap cohorts have finished and a full registry is at
+            # >= 90% of target qualified (e.g. 95/100 due to a few transient
+            # unranked wallets), switch to weekly refresh instead of looping
+            # discovery every 15 minutes and cycling the registry.
+            stable_floor = max(
+                1, int(math.ceil(self.config.discovery_target_registry * 0.90)))
+            if (self.status.registry_count >= self.config.registry_limit
+                    and self.status.qualified_registry_count >= stable_floor):
+                return False
         return bool(
-            self.status.qualified_registry_count < self.config.registry_limit
-            and (int(completed) < self.config.discovery_bootstrap_cohorts
-                 or self.status.qualified_registry_count
-                 < self.config.discovery_target_registry))
+            int(completed) < self.config.discovery_bootstrap_cohorts
+            or self.status.qualified_registry_count
+            < self.config.discovery_target_registry)
 
     def _run_discovery_once(self, *, activate: bool = True) -> bool:
         with self._maintenance_lock:

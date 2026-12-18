@@ -992,3 +992,53 @@ def test_low_confidence_transition_advances_state_without_event_row(tmp_path):
 def test_publication_canary_default_is_zero_minutes():
     from smart_money.config import SmartMoneyConfig
     assert SmartMoneyConfig().publication_canary_minutes == 0
+
+
+def test_publication_gate_allows_upward_tier_b_promotion_without_disarm(tmp_path):
+    """Dropping one Tier A wallet to rank=0 promotes a qualified Tier B reserve
+    into the freed core slot; publication must stay armed instead of stalling."""
+    store = SqlRadarStore(tmp_path / "tier-promo.db", use_postgres=False)
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, telegram_enabled=True,
+            telegram_bot_token="token", telegram_chat_id="-1001",
+            publication_paused=False,
+            core_wallet_limit=1, minimum_publish_registry=1,
+            publication_canary_minutes=0),
+        store=store)
+    w_a = f"0x{1:040x}"
+    w_b = f"0x{2:040x}"
+    store.upsert_wallet(
+        w_a, rank=0, metrics=qualified_metrics(w_a, alt_core=True),
+        selection_tier=TIER_A_ALT_CORE, selection_reason="DROPPED_TEMP")
+    store.mark_baseline(w_a)
+    store.upsert_wallet(
+        w_b, rank=1, metrics=qualified_metrics(w_b, alt_core=True),
+        selection_tier=TIER_B_PROVEN_CRYPTO, selection_reason="STRICT_ALTCOIN_RESERVE")
+    store.mark_baseline(w_b)
+    runtime.status.telegram_destination_verified = True
+    runtime.status.last_reconcile_ms = 1
+    assert runtime._evaluate_publication_gate(now_ms=1_000) is True
+    assert runtime.status.telegram_publication_ready is True
+
+    # Conversely, a wallet stored as Tier A that is no longer eligible as Tier A must fail closed.
+    w_bad = f"0x{3:040x}"
+    store.upsert_wallet(
+        w_bad, rank=2, metrics=qualified_metrics(w_bad, alt_core=False),
+        selection_tier=TIER_A_ALT_CORE, selection_reason="STALE_TIER_A")
+    store.mark_baseline(w_bad)
+    assert runtime._evaluate_publication_gate(now_ms=2_000) is False
+
+
+def test_bootstrap_discovery_stops_when_full_registry_is_90pct_qualified(tmp_path):
+    runtime = SmartMoneyRuntime(
+        SmartMoneyConfig(
+            enabled=True, registry_limit=100, discovery_target_registry=100,
+            discovery_bootstrap_cohorts=40),
+        store=SqlRadarStore(tmp_path / "stable-bootstrap.db", use_postgres=False))
+    runtime.status.registry_count = 100
+    runtime.status.qualified_registry_count = 95
+    assert runtime._bootstrap_discovery_active(50) is False
+    assert runtime._bootstrap_discovery_active(10) is True
+    runtime.status.qualified_registry_count = 85
+    assert runtime._bootstrap_discovery_active(50) is True
