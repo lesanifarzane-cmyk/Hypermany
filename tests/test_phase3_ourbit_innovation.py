@@ -415,3 +415,165 @@ def test_stealth_accumulation_dormancy_wakeup_and_friendly_viva_card():
     assert "ویوا عزیز" in pre_card and "NEWX/USDT" in pre_card and "فقط در اوربیت" in pre_card
 
 
+def test_5m_base_ignition_pmm_ubo_and_depth_fix():
+    from data.ourbit_spot import get_ourbit_spot_depth, get_ourbit_spot_klines
+    from smart_money.ourbit_innovation import (
+        OurbitInnovationConfig,
+        OurbitInnovationWorker,
+        aggregate_bars_to_15m,
+        compute_orderbook_summary,
+        detect_5m_base_ignition,
+        detect_dormancy_wakeup,
+        format_innovation_spike_card,
+    )
+
+    cfg = OurbitInnovationConfig()
+    t0 = int(datetime(2026, 12, 18, 15, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    # 1. PMM-like quiet 5m band (~40 PMM/5m) then 206.9 PMM (+11.6%) ignition at $28.5 ($5.7K).
+    pmm_bars = []
+    for i in range(24):
+        q = 35.0 + (i % 5) * 2.0
+        pmm_bars.append({
+            "open_time_ms": t0 + i * 300_000,
+            "close_time_ms": t0 + (i + 1) * 300_000 - 1,
+            "open": 25.0, "high": 25.8, "low": 24.4, "close": 25.2,
+            "volume_base": q, "volume_quote": q * 25.1,
+        })
+    assert detect_5m_base_ignition(pmm_bars, now_ms=t0 + 24 * 300_000 + 10_000, cfg=cfg) is None
+    pmm_bars.append({
+        "open_time_ms": t0 + 24 * 300_000,
+        "close_time_ms": t0 + 25 * 300_000 - 1,
+        "open": 25.538, "high": 28.5, "low": 25.538, "close": 28.5,
+        "volume_base": 206.882, "volume_quote": 5729.57,
+    })
+    now_pmm = t0 + 25 * 300_000 + 30_000
+    sp = detect_5m_base_ignition(pmm_bars, now_ms=now_pmm, cfg=cfg)
+    assert sp is not None and sp["kind"] == "EARLY_IGNITION"
+    assert sp["is_forming"] is False and sp["confirmed_2bar"] is False
+    assert sp["base_ratio"] > 5.0
+
+    # Forming bar mid-candle (>60s elapsed, >=5x base ratio) triggers early.
+    sp_live = detect_5m_base_ignition(pmm_bars, now_ms=t0 + 24 * 300_000 + 120_000, cfg=cfg)
+    assert sp_live is not None and sp_live["is_forming"] is True
+
+    # 2. UBO-like red dump (6,699 UBO, -60%) is ignored; green bounce (2,045 UBO, $295) fires!
+    ubo_bars = []
+    for i in range(24):
+        ubo_bars.append({
+            "open_time_ms": t0 + i * 300_000,
+            "close_time_ms": t0 + (i + 1) * 300_000 - 1,
+            "open": 0.28, "high": 0.29, "low": 0.27, "close": 0.28,
+            "volume_base": 240.0, "volume_quote": 67.2,
+        })
+    ubo_bars.append({
+        "open_time_ms": t0 + 24 * 300_000,
+        "close_time_ms": t0 + 25 * 300_000 - 1,
+        "open": 0.279, "high": 0.30, "low": 0.112, "close": 0.112,
+        "volume_base": 6699.5, "volume_quote": 1184.5,
+    })
+    assert detect_5m_base_ignition(ubo_bars, now_ms=t0 + 25 * 300_000 + 10_000, cfg=cfg) is None
+    ubo_bars.append({
+        "open_time_ms": t0 + 25 * 300_000,
+        "close_time_ms": t0 + 26 * 300_000 - 1,
+        "open": 0.102, "high": 0.15, "low": 0.102, "close": 0.14,
+        "volume_base": 2045.88, "volume_quote": 295.4,
+    })
+    sp_ubo = detect_5m_base_ignition(ubo_bars, now_ms=t0 + 26 * 300_000 + 20_000, cfg=cfg)
+    assert sp_ubo is not None and sp_ubo["kind"] == "EARLY_IGNITION" and sp_ubo["base_ratio"] > 8.0
+
+    # 3. Dead token (MQX-like, only 1 non-zero prior bar) -> no alert.
+    dead_bars = [
+        {"open_time_ms": t0 + i * 300_000, "close_time_ms": t0 + (i + 1) * 300_000 - 1,
+         "open": 4.8, "high": 4.8, "low": 4.8, "close": 4.8,
+         "volume_base": 50.0 if i == 10 else 0.0, "volume_quote": 240.0 if i == 10 else 0.0}
+        for i in range(25)
+    ]
+    assert detect_5m_base_ignition(dead_bars, now_ms=t0 + 25 * 300_000 + 10_000, cfg=cfg) is None
+
+    # 4. Dormancy wake-up guard rejects stale alert when last 30m died out.
+    assert detect_dormancy_wakeup(
+        price=0.13, rate_24h=0.25, vol_24h_usd=729_000.0,
+        prev_day_vol_usd=15_700.0, recent_2h_vol_usd=250_000.0,
+        bar_time_ms=now_pmm, cfg=cfg, recent_30m_vol_usd=42.0,
+    ) is None
+
+    # 5. Min5 -> Min15 aggregation + Min5 step_sec + depth summary & limit param.
+    m15 = aggregate_bars_to_15m(pmm_bars)
+    assert len(m15) == 9
+    assert m15[0]["close_time_ms"] - m15[0]["open_time_ms"] == 899_999
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = body
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self._body
+
+    fake_kl = lambda _u, **_kw: _Resp({"data": {"t": [1797614700], "o": [25.5], "h": [28.5], "l": [25.5], "c": [28.5], "q": [206.9], "v": [5729.5]}})
+    got_m5 = get_ourbit_spot_klines("PMM_USDT", interval="Min5", limit=1, now_ms=now_pmm, getter=fake_kl)
+    assert got_m5[0]["close_time_ms"] - got_m5[0]["open_time_ms"] == 299_999
+
+    fake_dp = lambda _u, **_kw: _Resp({"data": {"data": {"bids": [{"p": "28.0", "q": "10"}, {"p": "24.0", "q": "100"}], "asks": [{"p": "29.0", "q": "5"}, {"p": "33.0", "q": "20"}]}}})
+    dp_all = get_ourbit_spot_depth("PMM_USDT", getter=fake_dp)
+    assert len(dp_all["bids"]) == 2
+    assert len(get_ourbit_spot_depth("PMM_USDT", limit=1, getter=fake_dp)["bids"]) == 1
+    ob = compute_orderbook_summary(dp_all, 28.5)
+    assert ob["bid_5pct_usd"] == pytest.approx(280.0)
+    assert ob["bid_20pct_usd"] == pytest.approx(280.0 + 2400.0)
+    assert ob["ask_20pct_usd"] == pytest.approx(145.0 + 660.0)
+    assert ob["bid_ask_ratio_20pct"] == pytest.approx((280.0 + 2400.0) / (145.0 + 660.0))
+
+    # 6. Worker fetches Min5 once (not Min15), calls depth_fn(pair) without limit=,
+    #    uses fresh kline close as live price, and formats the redesigned card.
+    kv = {"sm_ourbit_innovation:state_v1": {
+        "seen_notices": [], "rejected": {},
+        "tokens": {"PMM": {
+            "base": "PMM", "status": "ACTIVE", "exclusivity": "EXCLUSIVE",
+            "prior_exchanges": ["MEXC"], "discovered_ms": t0 - 86_400_000,
+            "last_ex_check_ms": now_pmm, "open_time_ms": t0 - 10 * 86_400_000,
+            "price": 23.0, "sent_stages": ["EXISTING_NEW"], "last_spike_ms": {},
+            "last_hour_stats_ms": now_pmm, "hour_stats": {"pump_hours": [19], "dump_hours": [14]},
+        }},
+    }}
+    calls = []
+    sent = []
+
+    class _Pub:
+        chat_id = "-100999"
+        def send(self, text, **_kw):
+            sent.append(text)
+            return len(sent)
+
+    def _kl(pair, *, interval="Min60", limit=50, now_ms=None):
+        calls.append(interval)
+        return pmm_bars if interval == "Min5" else []
+
+    def _depth_strict(pair):
+        return dp_all
+
+    w = OurbitInnovationWorker(
+        cfg=cfg, publisher=_Pub(),
+        kv_get=lambda k, d=None: kv.get(k, d),
+        kv_set=lambda k, v: kv.__setitem__(k, v),
+        notices_fn=lambda: [],
+        symbols_fn=lambda: [{"base": "PMM", "price": 23.0, "volume_quote": 50_000.0, "high_24h": 35.0, "low_24h": 20.0, "concept_plate": []}],
+        klines_fn=_kl,
+        deals_fn=lambda _p: [{"quote_usd": 60.0, "is_buy": True}, {"quote_usd": 40.0, "is_buy": False}],
+        depth_fn=_depth_strict,
+        binance_bases_fn=lambda: set(), mexc_bases_fn=lambda: set(),
+        listedon_fn=lambda _b: (200, ""), listedon_exchange_fn=lambda: (True, []),
+    )
+    assert w.step(now_ms=now_pmm) == 1
+    assert calls == ["Min5"]
+    assert w._state["tokens"]["PMM"]["last_bid_depth_20pct"] == pytest.approx(2680.0)
+    card = sent[0]
+    for needle in ("EARLY IGNITION", "PMM/USDT", "زمان (تهران)", "قیمت لحظه‌ای", "28.5", "حجم تکمیل‌شده", "عمق دفتر سفارش", "پیشنهاد قیمت ورود", "صرفاً"):
+        assert needle in card
+    for tag in ("b", "code", "i"):
+        assert card.count(f"<{tag}>") == card.count(f"</{tag}>")
+    assert format_innovation_spike_card({"base": "PMM"}, sp, live_price=28.5, now_ms=now_pmm)
+
+
+
