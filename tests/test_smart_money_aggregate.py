@@ -497,9 +497,14 @@ def test_every_line_starts_with_persian_word_and_mm_card_math():
         tier_label="PLATINUM", timeframe="4h", account=1000.0,
     )
     assert mm["account"] == 1000.0
+    assert mm["margin_mode"] == "CROSS"
+    assert mm["margin"] == 50.0
+    assert mm["margin_pct"] == 5.0
+    assert mm["margin_e1"] == 25.0 and mm["margin_e2"] == 25.0
     assert 1 <= mm["leverage"] <= 7
+    assert mm["position_size"] == round(50.0 * mm["leverage"], 2)
+    assert abs(mm["quantity"] - (mm["position_size"] / 100.0)) < 1e-6
     assert mm["liq_distance_pct"] > mm["sl_pct"] * 2.0
-    assert mm["max_loss_with_cost"] <= 15.10
     assert abs((mm["margin_e1"] + mm["margin_e2"]) - mm["margin"]) <= 0.02
     assert mm["total_profit_net"] > 0
 
@@ -557,3 +562,45 @@ def test_every_line_starts_with_persian_word_and_mm_card_math():
         tracked_wallet_count=100, generated_at_ms=1_797_379_200_000, limit=1200)
     for page in pages:
         _assert_rtl_lines(page)
+
+
+def test_cross_50_margin_qty_pnl_and_legacy_mm_upgrade():
+    from smart_money.aggregate import MM_PLAN_VERSION, _resolve_trade_mm, compute_smart_money_mm
+
+    # ETH 1H with SL=4.0% -> lev=10x, margin=$50 -> notional=$500, qty=500/1436.95≈0.348 ETH.
+    mm = compute_smart_money_mm(
+        entry=1436.95, stop=1379.47, direction="LONG",
+        targets=[1483.01, 1515.98, 1546.36], exit_weights=[50.0, 25.0, 25.0],
+        entry_weights=[50.0, 50.0], has_entry_2=True, entry_2=1400.0,
+        tier_label="PLATINUM", timeframe="1h",
+    )
+    assert mm["version"] == MM_PLAN_VERSION
+    assert mm["margin_mode"] == "CROSS"
+    assert mm["margin"] == 50.0
+    assert mm["leverage"] == 10
+    assert mm["position_size"] == 500.0
+    assert 0.34 < mm["quantity"] < 0.35
+    expected_tp1 = (500.0 / 1436.95) * (1483.01 - 1436.95) * 0.50
+    assert abs(mm["tp1_profit_gross"] - round(expected_tp1, 2)) <= 0.01
+
+    # Legacy isolated mm dict (no version) must automatically recompute to $50 Cross.
+    legacy_trade = {
+        "asset": "ETH", "market": "PERP", "direction": "LONG",
+        "planned_entry": "1436.95", "stop_price": "1329.18",
+        "targets": ["1483.01", "1515.98", "1546.36"],
+        "trigger_timeframe": "4h",
+        "candidate": {"metadata": {"smart_money_mm": {"margin": 32.55, "position_size": 195.0, "leverage": 6}}},
+        "ladder": {"original_sl": 1329.18, "targets": [1483.01, 1515.98, 1546.36],
+                   "weights": [50.0, 25.0, 25.0], "filled_weight_frac": 0.5,
+                   "effective_entry": 1436.95, "entry_1": 1436.95, "entry_2": 1353.58},
+    }
+    upgraded = _resolve_trade_mm(legacy_trade)
+    assert upgraded["version"] == MM_PLAN_VERSION
+    assert upgraded["margin"] == 50.0
+    assert upgraded["leverage"] == 6
+    assert upgraded["position_size"] == 300.0
+    entry_card = format_aggregate_trade_fa(legacy_trade)
+    assert "کراس" in entry_card and "$50.00" in entry_card and "ETH" in entry_card
+    tp1_card = format_tp_hit_fa(legacy_trade, tp_label="TP1", price="1483.01")
+    assert "$25.00" in tp1_card and "ETH" in tp1_card
+

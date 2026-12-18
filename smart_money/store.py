@@ -1085,6 +1085,10 @@ class SqlRadarStore:
         self.init_schema()
         mapping = {
             "status": "status", "ladder": "ladder_json",
+            "planned_entry": "planned_entry",
+            "stop_price": "stop_price",
+            "targets": "targets_json",
+            "candidate": "candidate_json",
             "last_candle_ms": "last_candle_ms",
             "last_event_check_ms": "last_event_check_ms",
             "root_text_message_id": "root_text_message_id",
@@ -1097,12 +1101,15 @@ class SqlRadarStore:
             column = mapping.get(key)
             if not column:
                 raise ValueError(f"unsupported aggregate-trade field: {key}")
-            if key == "ladder":
+            if key in {"ladder", "candidate"}:
                 value = json.dumps(value or {}, ensure_ascii=False,
                                    sort_keys=True, default=str)
+            elif key == "targets":
+                value = json.dumps(list(value or ()), ensure_ascii=False,
+                                   default=str)
             elif key in {"status", "exit_reason"}:
                 value = str(value or "").upper() if key == "status" else str(value or "")
-            elif key == "exit_price":
+            elif key in {"exit_price", "planned_entry", "stop_price"}:
                 value = "" if value is None else str(value)
             else:
                 value = int(value or 0)

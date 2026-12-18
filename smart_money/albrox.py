@@ -50,6 +50,47 @@ class AggregateCandidate:
 _HL_CANDLE_LOCK = threading.RLock()
 _HL_CANDLE_CACHE: dict[tuple[str, str], tuple[float, object]] = {}
 _HL_CLIENT = None
+_FRESH_TICKER_LOCK = threading.Lock()
+_FRESH_TICKER_CACHE: tuple[float, dict[str, float]] = (0.0, {})
+_FRESH_TICKER_TTL_SECONDS = 8.0
+
+
+def refresh_ourbit_live_price(asset: str, *, ref_price: float = 0.0) -> float:
+    """Return a near-real-time Ourbit contract last_price (8s shared micro-cache).
+
+    Used only when actually creating or dispatching an aggregate signal (~24/day)
+    so Entry 1 matches the live chart price instead of a 60s cached ticker.
+    """
+    global _FRESH_TICKER_CACHE
+    try:
+        symbol = _ourbit_symbol(asset)
+        if not symbol:
+            return 0.0
+        now_m = time.monotonic()
+        with _FRESH_TICKER_LOCK:
+            exp, prices = _FRESH_TICKER_CACHE
+            if exp <= now_m or not prices:
+                from data.ourbit import get_ourbit_tickers
+                fresh_map: dict[str, float] = {}
+                for row in get_ourbit_tickers(use_cache=False) or ():
+                    sym = str(row.get("symbol") or "").upper()
+                    try:
+                        lp = float(row.get("last_price") or 0.0)
+                    except Exception:
+                        lp = 0.0
+                    if sym and lp > 0:
+                        fresh_map[sym] = lp
+                if fresh_map:
+                    _FRESH_TICKER_CACHE = (now_m + _FRESH_TICKER_TTL_SECONDS, fresh_map)
+                    prices = fresh_map
+        val = float(prices.get(symbol) or 0.0)
+        if val <= 0:
+            return 0.0
+        if ref_price > 0 and abs(val - float(ref_price)) / float(ref_price) > 0.25:
+            return 0.0
+        return val
+    except Exception:
+        return 0.0
 
 
 def _ourbit_symbol(coin: str, catalogue: Mapping[str, object] | set[str] | None = None) -> str | None:
@@ -119,7 +160,7 @@ def fetch_ourbit_bundle(asset: str, *, catalogue=None,
             for row in get_ourbit_tickers(use_cache=True) or ():
                 if str(row.get("symbol") or "").upper() == symbol:
                     lp = float(row.get("last_price") or 0)
-                    if lp > 0 and ref_close > 0 and abs(lp - ref_close) / ref_close <= 0.08:
+                    if lp > 0 and ref_close > 0 and abs(lp - ref_close) / ref_close <= 0.25:
                         ticker["live_price"] = lp
                         ticker["live_price_source"] = "OURBIT_TICKER"
                     break
@@ -1736,6 +1777,7 @@ def adapt_candidate(candidate, cohort: OpenCohort, *, bundle=None,
         entry=entry, stop=stop, direction=direction,
         targets=targets, exit_weights=ladder.get("weights") or SM_EXIT_WEIGHTS,
         entry_weights=ew_plan, has_entry_2=(e2_val is not None),
+        entry_2=(float(e2_val) if e2_val is not None else None),
         tier_label=tier_label, timeframe=timeframe,
     )
 

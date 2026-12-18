@@ -1046,3 +1046,54 @@ def test_public_code_sequence_survives_prune_and_resource_optimizations(tmp_path
     assert rt._maybe_recompute_rankings(now_ms + 1_900_000) is True
     assert rt.status.counters.get("ranking_completed", 0) == first_count + 1
 
+
+def test_unsent_trade_reanchors_to_live_and_midcandle_ignores_prior_wick(tmp_path):
+    store = SqlRadarStore(tmp_path / "reanchor.sqlite", use_postgres=False)
+    positions = _seed_store(store, _positions("LONG", entries=(100, 100, 100)))
+    cohort = open_cohorts(positions)[0]
+    t_open = int(pd.Timestamp("2026-12-10 20:00:00", tz="UTC").timestamp() * 1000)
+    t_close = t_open + 14_400_000
+    created_ms = t_close - 16 * 60_000  # 23:44 UTC inside 20:00-00:00 4H bar
+    prior_ms = t_open - 14_400_000
+
+    base_bundle = _bundle(last_low=99.5, last_high=100.5, last_close=100.0,
+                          last_stamp="2026-12-10 16:00:00")
+    rec = _record(cohort, base_bundle, last_candle_ms=prior_ms,
+                  created_at_ms=created_ms, root_msg_id=0,
+                  trailing_stop_enabled=True)
+    rec["planned_entry"] = "100.0"
+    rec["stop_price"] = "94.0"
+    rec["targets"] = ["104.0", "107.0", "110.0"]
+    rec["ladder"].update({
+        "entry": 100.0, "entry_1": 100.0, "entry_2": None,
+        "effective_entry": 100.0, "original_sl": 94.0, "current_sl": 94.0,
+        "targets": [104.0, 107.0, 110.0], "hit_index": 0,
+    })
+    assert store.create_aggregate_trade(rec)
+
+    # 12 minutes later publication arms while live price moved to 101.5 -> must
+    # re-anchor to 101.5 instead of rejecting or posting stale 100.0.
+    dispatch_ms = created_ms + 12 * 60_000
+    live_bundle = _bundle(last_low=99.5, last_high=101.8, last_close=100.0,
+                          last_stamp="2026-12-10 16:00:00")
+    live_bundle.ticker["live_price"] = 101.5
+    coord = AggregateCoordinator(
+        store, bundle_loader=lambda _a: live_bundle,
+        candidate_builder=lambda **_k: None, details_enabled=False)
+    coord.step(now_ms=dispatch_ms, publication_ready=True)
+    updated = store.get_aggregate_trade(rec["trade_id"])
+    assert updated["status"] == "OPEN"
+    assert abs(float(updated["planned_entry"]) - 101.5) < 1e-6
+    assert int(updated["candidate"]["metadata"]["aggregate_published_at_ms"]) == dispatch_ms
+    store.update_aggregate_trade(rec["trade_id"], root_text_message_id=777)
+
+    # Now the 20:00-00:00 4H bar closes with a huge pre-entry high wick (106.0)
+    # but close=102.0 (below TP1). Must NOT trigger a fake TP1 from before 23:44!
+    wick_bundle = _bundle(last_low=99.5, last_high=106.0, last_close=102.0,
+                          last_stamp="2026-12-10 20:00:00")
+    coord.bundle_loader = lambda _a: wick_bundle
+    coord.step(now_ms=t_close + 5_000, publication_ready=True)
+    after_wick = store.get_aggregate_trade(rec["trade_id"])
+    assert int(after_wick["ladder"]["hit_index"]) == 0
+
+

@@ -237,7 +237,7 @@ def _resolve_live_price(
         if ts >= best_ts:
             best_ts = ts
             best_px = px
-    if best_px > 0 and (ref_close <= 0 or abs(best_px - ref_close) / ref_close <= 0.05):
+    if best_px > 0 and (ref_close <= 0 or abs(best_px - ref_close) / ref_close <= 0.20):
         return best_px
     return ref_close
 
@@ -1120,11 +1120,188 @@ class AggregateCoordinator:
                            outbox_id, str(exc)[:200])
             self.store.disable_aggregate_chart(outbox_id, error=f"CHART_ERROR:{exc}")
 
+    def _fresh_live_price(
+        self, asset: str, bundle, open_positions,
+        *, market: str = "PERP", now_ms: int = 0,
+    ) -> float:
+        """Resolve freshest live price, bypassing Ourbit's 60s ticker cache."""
+        lp = _resolve_live_price(
+            asset, bundle, open_positions, market=market, now_ms=now_ms)
+        ticker = getattr(bundle, "ticker", None) if bundle is not None else None
+        if isinstance(ticker, dict) and str(ticker.get("live_price_source") or "").upper() == "OURBIT_TICKER":
+            try:
+                from smart_money.albrox import refresh_ourbit_live_price
+                refreshed = refresh_ourbit_live_price(asset, ref_price=lp)
+                if refreshed > 0:
+                    ticker["live_price"] = refreshed
+                    return refreshed
+            except Exception:
+                pass
+        return lp
+
+    def _reanchor_trade_to_live(
+        self, trade: dict[str, Any], *, bundle, live_price: float, now_ms: int,
+    ) -> None:
+        """Re-anchor an unsent OPEN trade to the live dispatch price without rejecting it."""
+        if live_price <= 0 or not isinstance(trade, dict):
+            return
+        if int(trade.get("root_text_message_id") or 0) > 0:
+            return
+        trade_id = str(trade.get("trade_id") or "")
+        asset = str(trade.get("asset") or "")
+        market = str(trade.get("market") or "PERP").upper()
+        direction = str(trade.get("direction") or "LONG").upper()
+        tf = str(trade.get("trigger_timeframe") or "4h").lower()
+        old_cand = copy.deepcopy(trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {})
+        old_meta = copy.deepcopy(old_cand.get("metadata") if isinstance(old_cand.get("metadata"), Mapping) else {})
+        old_ladder = copy.deepcopy(trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {})
+        if int(old_ladder.get("hit_index") or 0) > 0 or old_ladder.get("e2_filled") or old_ladder.get("closed"):
+            return
+
+        # Reconstruct cohort metadata from the persisted trade so wallet bounds stay immutable.
+        wallets = tuple(str(w) for w in (trade.get("wallets") or ()))
+        pids = tuple(str(p) for p in (trade.get("position_ids") or ()))
+        entries = tuple(decimal_value(x) for x in (trade.get("entries") or ()) if decimal_value(x) > 0)
+        if not entries:
+            entries = (decimal_value(trade.get("average_entry") or trade.get("planned_entry") or live_price),)
+        entry_low = decimal_value(trade.get("entry_low") or min(entries))
+        entry_high = decimal_value(trade.get("entry_high") or max(entries))
+        avg_entry = decimal_value(trade.get("average_entry") or live_price)
+        anchor = decimal_value(trade.get("first_entry_anchor") or entry_low)
+        tc_raw = trade.get("tier_counts") if isinstance(trade.get("tier_counts"), Mapping) else {}
+        tc_tuple = tuple(sorted((str(k), int(v)) for k, v in tc_raw.items()))
+        cohort = OpenCohort(
+            asset=asset, market=market, direction=direction,
+            wallets=wallets, position_ids=pids, entries=entries,
+            entry_low=entry_low, entry_high=entry_high,
+            planned_entry=(entry_low + entry_high) / Decimal(2),
+            first_entry_anchor=anchor,
+            first_entry_ms=int(trade.get("first_entry_ms") or now_ms),
+            signature=str(trade.get("cohort_signature") or trade_id.replace("smagg-", "")),
+            total_notional_usd=decimal_value(trade.get("total_notional_usd") or 0),
+            average_entry=avg_entry,
+            tier_counts=tc_tuple,
+        )
+        rebuilt_agg = None
+        try:
+            from smart_money.albrox import adapt_candidate
+            base_agg = self._candidates.get(trade_id)
+            if base_agg is None:
+                base_agg = _reconstruct_aggregate_from_trade(trade, bundle)
+            if base_agg is not None and bundle is not None:
+                rebuilt_agg = adapt_candidate(
+                    copy.deepcopy(base_agg.candidate), cohort, bundle=bundle,
+                    trailing_stop_enabled=self.trailing_stop_enabled,
+                    live_price=live_price,
+                    cohort_style=str(old_meta.get("aggregate_style") or old_cand.get("style") or ""),
+                    cohort_style_meta=(old_meta.get("aggregate_style_meta")
+                                       if isinstance(old_meta.get("aggregate_style_meta"), Mapping) else None),
+                )
+        except Exception:
+            rebuilt_agg = None
+
+        updates: dict[str, Any] = {}
+        if rebuilt_agg is not None:
+            new_ladder = copy.deepcopy(rebuilt_agg.ladder or {})
+            if not self.trailing_stop_enabled:
+                new_ladder = _freeze_ladder_stop(new_ladder)
+            new_meta = getattr(rebuilt_agg.candidate, "metadata", None)
+            if not isinstance(new_meta, dict):
+                new_meta = {}
+                rebuilt_agg.candidate.metadata = new_meta
+            for keep_key in ("public_code", "artifact_signal_id", "member_notionals",
+                             "whale_flip_from", "whale_flip_opposite_usd",
+                             "whale_flip_source_trade_id", "albrox_pattern_detected",
+                             "aggregate_selected_trigger_tf", "aggregate_timeframe_candidates"):
+                if keep_key in old_meta and keep_key not in new_meta:
+                    new_meta[keep_key] = copy.deepcopy(old_meta[keep_key])
+            if old_ladder.get("member_notionals"):
+                new_ladder["member_notionals"] = copy.deepcopy(old_ladder["member_notionals"])
+            pub_code = trade_public_code(trade)
+            if pub_code:
+                new_meta["public_code"] = pub_code
+                new_meta["artifact_signal_id"] = pub_code
+                new_ladder["public_code"] = pub_code
+            new_meta["aggregate_published_at_ms"] = int(now_ms)
+            new_meta["aggregate_reanchored_from"] = float(decimal_value(trade.get("planned_entry") or 0))
+            if isinstance(new_meta.get("target_ladder"), dict):
+                new_meta["target_ladder"] = copy.deepcopy(new_ladder)
+            actual_entry = decimal_value(getattr(rebuilt_agg.candidate, "planned_entry", None) or live_price)
+            if actual_entry <= 0:
+                actual_entry = decimal_value(live_price)
+            snap = _candidate_snapshot(rebuilt_agg)
+            updates = {
+                "planned_entry": str(actual_entry),
+                "stop_price": str(rebuilt_agg.stop_price),
+                "targets": [str(x) for x in rebuilt_agg.targets],
+                "candidate": snap,
+                "ladder": new_ladder,
+            }
+            if bundle is not None:
+                lc = _latest_closed_ms(bundle, tf, now_ms=now_ms)
+                if lc > int(trade.get("last_candle_ms") or 0):
+                    updates["last_candle_ms"] = lc
+            self._candidates[trade_id] = _with_fields(rebuilt_agg, bundle=None)
+        else:
+            # Never reject an already-confirmed pattern on fallback; only shift
+            # Entry 1 to live_price when SL and TP1 remain on the valid sides.
+            stop_px = float(decimal_value(old_ladder.get("original_sl") or trade.get("stop_price")))
+            tgts = [float(decimal_value(t)) for t in (old_ladder.get("targets") or trade.get("targets") or ())]
+            side_ok = (
+                stop_px > 0 and len(tgts) >= 1
+                and ((stop_px < live_price < tgts[0]) if direction == "LONG"
+                     else (tgts[0] < live_price < stop_px))
+            )
+            old_meta["aggregate_published_at_ms"] = int(now_ms)
+            if side_ok:
+                from smart_money.aggregate import cohort_tier_label, compute_smart_money_mm
+                old_meta["aggregate_reanchored_from"] = float(decimal_value(trade.get("planned_entry") or 0))
+                old_meta["aggregate_entry_1"] = float(live_price)
+                old_meta["aggregate_planned_entry"] = float(live_price)
+                old_meta["aggregate_live_price"] = float(live_price)
+                old_meta["aggregate_live_anchored"] = True
+                old_ladder["entry"] = float(live_price)
+                old_ladder["entry_1"] = float(live_price)
+                old_ladder["effective_entry"] = float(live_price)
+                e2_val = old_meta.get("aggregate_entry_2")
+                ew_val = old_meta.get("aggregate_entry_weights") or old_ladder.get("entry_weights") or ()
+                old_meta["smart_money_mm"] = compute_smart_money_mm(
+                    entry=float(live_price), stop=stop_px, direction=direction,
+                    targets=tgts, exit_weights=old_ladder.get("weights") or (50.0, 25.0, 25.0),
+                    entry_weights=ew_val, has_entry_2=bool(e2_val and float(e2_val) > 0),
+                    entry_2=(float(e2_val) if e2_val and float(e2_val) > 0 else None),
+                    tier_label=cohort_tier_label(trade.get("tier_counts")), timeframe=tf,
+                )
+                old_cand["planned_entry"] = float(live_price)
+                updates["planned_entry"] = str(live_price)
+                updates["ladder"] = old_ladder
+                self._candidates.pop(trade_id, None)
+            old_cand["metadata"] = old_meta
+            updates["candidate"] = old_cand
+        if updates:
+            try:
+                self.store.update_aggregate_trade(trade_id, **updates)
+                trade.update(updates)
+            except Exception as exc:
+                logger.warning("smart_money_reanchor_failed trade_id=%s error=%s",
+                               trade_id, str(exc)[:160])
+
     def _enqueue_entry(self, trade: Mapping[str, Any], *, bundle,
                        now_ms: int) -> None:
         trade_id = str(trade.get("trade_id") or "")
         created_at = int(trade.get("created_at_ms") or now_ms)
-        text = format_aggregate_trade_fa(trade)
+        render_trade = trade
+        if now_ms > created_at + 60_000:
+            cand = trade.get("candidate")
+            meta = cand.get("metadata") if isinstance(cand, Mapping) else None
+            if not (isinstance(meta, Mapping) and meta.get("aggregate_published_at_ms")):
+                render_trade = copy.deepcopy(dict(trade))
+                rc = render_trade.get("candidate") if isinstance(render_trade.get("candidate"), dict) else {}
+                rm = rc.get("metadata") if isinstance(rc.get("metadata"), dict) else {}
+                rm["aggregate_published_at_ms"] = int(now_ms)
+                rc["metadata"] = rm
+                render_trade["candidate"] = rc
+        text = format_aggregate_trade_fa(render_trade)
         created, outbox_id = self.store.create_aggregate_outbox(
             kind="AGGREGATE", trade_id=trade_id,
             asset=str(trade.get("asset") or ""),
@@ -1380,13 +1557,37 @@ class AggregateCoordinator:
             for candle in candles:
                 stamp = int(candle["timestamp_ms"])
                 new_last_candle_ms = max(new_last_candle_ms, stamp)
+                candle_close_ms = stamp + tf_dur_ms
+                display_ts_ms = (
+                    max(created_at, candle_close_ms) if created_at > 0 else candle_close_ms
+                )
+                eval_high = float(candle["high"])
+                eval_low = float(candle["low"])
+                # When a trade opened mid-candle (e.g. 23:43 inside a 20:00-00:00 4H bar),
+                # never count wicks from BEFORE created_at_ms as E2/TP/SL touches.
+                if created_at > 0 and stamp < created_at < candle_close_ms:
+                    sub_bars = (
+                        _closed_candles_after(bundle, "1h", created_at - 1, now_ms=candle_close_ms)
+                        if (bundle is not None and tf_dur_ms > 3_600_000) else []
+                    )
+                    sub_bars = [
+                        sb for sb in sub_bars
+                        if int(sb["timestamp_ms"]) >= created_at
+                        and int(sb["timestamp_ms"]) < candle_close_ms
+                    ]
+                    if sub_bars:
+                        eval_high = max(max(float(sb["high"]) for sb in sub_bars), float(candle["close"]))
+                        eval_low = min(min(float(sb["low"]) for sb in sub_bars), float(candle["close"]))
+                    else:
+                        eval_high = float(candle["close"])
+                        eval_low = float(candle["close"])
                 # Track E2 limit-order fill strictly BEFORE TP1 hits (V3).
                 if (is_v3_ladder and int(ladder.get("hit_index") or 0) == 0
                         and not ladder.get("e2_filled")
                         and not ladder.get("e2_canceled")):
                     e2_px = float(ladder.get("entry_2") or 0.0)
                     if e2_px > 0:
-                        filled = (candle["low"] <= e2_px) if direction_u == "LONG" else (candle["high"] >= e2_px)
+                        filled = (eval_low <= e2_px) if direction_u == "LONG" else (eval_high >= e2_px)
                         if filled:
                             e1_px = float(ladder.get("entry_1") or ladder.get("entry") or 0.0)
                             ew = list(ladder.get("entry_weights") or (50.0, 50.0))
@@ -1406,7 +1607,7 @@ class AggregateCoordinator:
                 if not self.trailing_stop_enabled:
                     ladder = _freeze_ladder_stop(ladder)
                 step_out = advance_ladder(
-                    ladder, candle["high"], candle["low"])
+                    ladder, eval_high, eval_low)
                 updated = step_out.get("state") or ladder
                 ev_list = list(step_out.get("events") or ())
                 if updated != ladder or ev_list:
@@ -1444,7 +1645,7 @@ class AggregateCoordinator:
                         tp_price = float(ev.get("target") or (
                             targets[tp_num - 1] if tp_num <= len(targets)
                             else candle["close"]))
-                        new_tp_hits.append((tp_num, tp_price, stamp))
+                        new_tp_hits.append((tp_num, tp_price, display_ts_ms))
                     elif ev_name in {"STOP", "TRAIL_STOP"}:
                         exit_px = float(ev.get("stop")
                                         or ladder.get("current_sl")
@@ -1456,7 +1657,7 @@ class AggregateCoordinator:
                             else "STOP")
                         own_exit = {
                             "reason": norm_reason,
-                            "time_ms": stamp,
+                            "time_ms": display_ts_ms,
                             "price": exit_px,
                         }
                     elif ev_name == "LADDER_COMPLETE":
@@ -1466,14 +1667,14 @@ class AggregateCoordinator:
                             else "LADDER_COMPLETE")
                         own_exit = {
                             "reason": norm_reason,
-                            "time_ms": stamp,
+                            "time_ms": display_ts_ms,
                             "price": exit_px,
                         }
                 if ladder.get("closed"):
                     if own_exit is None:
                         own_exit = {
                             "reason": "LADDER_COMPLETE",
-                            "time_ms": stamp,
+                            "time_ms": display_ts_ms,
                             "price": float(targets[-1] if targets else candle["close"]),
                         }
                     break
@@ -2064,9 +2265,14 @@ class AggregateCoordinator:
             ):
                 continue
             bundle = self._load_bundle(cohort.asset, bundle_cache)
-            live_price = _resolve_live_price(
-                cohort.asset, bundle, open_positions,
-                market=cohort.market, now_ms=now)
+            live_price = (
+                self._fresh_live_price(
+                    cohort.asset, bundle, open_positions,
+                    market=cohort.market, now_ms=now)
+                if publication_ready else _resolve_live_price(
+                    cohort.asset, bundle, open_positions,
+                    market=cohort.market, now_ms=now)
+            )
             current_price = live_price or float(cohort.planned_entry)
             if self._blocked_by_existing(
                     cohort, active_trades, current_price=current_price):
@@ -2084,6 +2290,19 @@ class AggregateCoordinator:
             for trade in open_trades:
                 if not self._has_entry_outbox(trade):
                     bundle = self._load_bundle(str(trade["asset"]), bundle_cache)
+                    if bundle is not None and isinstance(trade, dict):
+                        fresh_lp = self._fresh_live_price(
+                            str(trade["asset"]), bundle, open_positions,
+                            market=str(trade.get("market") or "PERP"), now_ms=now)
+                        old_entry = float(decimal_value(trade.get("planned_entry") or 0))
+                        age_ms = now - int(trade.get("created_at_ms") or now)
+                        drifted = (
+                            fresh_lp > 0 and old_entry > 0
+                            and abs(fresh_lp - old_entry) / old_entry > 0.0025
+                        )
+                        if fresh_lp > 0 and (age_ms > 90_000 or drifted):
+                            self._reanchor_trade_to_live(
+                                trade, bundle=bundle, live_price=fresh_lp, now_ms=now)
                     self._enqueue_entry(trade, bundle=bundle, now_ms=now)
             self._publish_symbol_continuations(
                 open_trades, qualified_wallets=qualified_wallets, now_ms=now)

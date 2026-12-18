@@ -29,6 +29,9 @@ OPPOSITE_MOVE_THRESHOLD = Decimal("0.03")
 REPORT_SEP = "__________________________"
 CARD_SEP = "━━━━━━━━━━━━━━━━━━━━"
 DEFAULT_MM_ACCOUNT_USD = 1000.0
+DEFAULT_MM_POSITION_MARGIN_USD = 50.0
+DEFAULT_MM_MARGIN_MODE = "CROSS"
+MM_PLAN_VERSION = "SM_MM_CROSS_50_V2"
 _MM_TIER_RISK_PCT = {
     "DIAMOND": 2.0,
     "PLATINUM": 1.5,
@@ -1063,17 +1066,23 @@ def compute_smart_money_mm(
     exit_weights: Iterable[float] = (50.0, 25.0, 25.0),
     entry_weights: Iterable[float] = (),
     has_entry_2: bool = False,
+    entry_2: float | None = None,
     tier_label: str = "",
     timeframe: str = "4h",
     account: float = DEFAULT_MM_ACCOUNT_USD,
+    position_margin: float | None = None,
+    margin_mode: str = DEFAULT_MM_MARGIN_MODE,
     fee_rate_pct: float = 0.06,
     slippage_pct: float = 0.03,
 ) -> dict[str, Any]:
-    """Compute safe, isolated $1,000 capital-management numbers for Smart Money.
+    """Compute fixed-margin Cross $1,000 capital-management numbers for Smart Money.
 
-    Unlike the flat-20x VIVA table, leverage is scaled by ``0.45 / sl_fraction``
-    and capped per timeframe so estimated liquidation distance stays safely
-    beyond the wider anti-hunt structural stop (≥2.2× headroom).
+    Baseline: $1,000 account, CROSS margin mode, fixed $50 margin per position
+    (5% of account; split across tranches by ``entry_weights`` when 2-tranche,
+    e.g. $25 + $25). Leverage stays scaled by ``0.45 / sl_fraction`` and capped
+    per timeframe (1h <= 10x, 4h <= 7x, 1d <= 5x). Notional = ``margin * lev``,
+    coin quantity = ``notional / entry``, and all PnL figures derive directly
+    from that quantity.
     """
     try:
         e = float(entry)
@@ -1087,21 +1096,25 @@ def compute_smart_money_mm(
             return {}
         tf = str(timeframe or "4h").lower()
         tier = str(tier_label or "").upper()
-        risk_pct = float(_MM_TIER_RISK_PCT.get(tier, 1.5))
+        mode = str(margin_mode or DEFAULT_MM_MARGIN_MODE).strip().upper()
+        if mode not in {"CROSS", "ISOLATED"}:
+            mode = DEFAULT_MM_MARGIN_MODE
         rt_cost_frac = 2.0 * (float(fee_rate_pct) + float(slippage_pct)) / 100.0
-        eff_frac = sl_frac + rt_cost_frac
-        desired_risk = acct * risk_pct / 100.0
-        desired_notional = desired_risk / eff_frac
 
         tf_cap = int(_MM_TF_MAX_LEVERAGE.get(tf, 7))
         safe_lev = max(1, min(tf_cap, int(0.45 / sl_frac)))
-        max_margin = acct * _MM_MAX_MARGIN_PCT / 100.0
-        notional = min(desired_notional, max_margin * safe_lev)
-        margin = notional / safe_lev
+        if position_margin is not None and float(position_margin) > 0:
+            margin = float(position_margin)
+        else:
+            margin = acct * (DEFAULT_MM_POSITION_MARGIN_USD / DEFAULT_MM_ACCOUNT_USD)
+        notional = margin * safe_lev
+        quantity = notional / e
         margin_pct = (margin / acct) * 100.0
-        actual_risk = notional * sl_frac
+        actual_risk = quantity * sl_dist
         est_cost = notional * rt_cost_frac
-        liq_pct = 100.0 / safe_lev
+        # In Cross mode the full account backs the position; keep isolated
+        # formula only if explicitly requested.
+        liq_pct = (100.0 * acct / notional) if (mode == "CROSS" and notional > 0) else (100.0 / safe_lev)
 
         tgt_list = [float(t) for t in (targets or ()) if float(t) > 0]
         w_list = [float(w) for w in (exit_weights or ())]
@@ -1113,8 +1126,8 @@ def compute_smart_money_mm(
         d = str(direction or "").upper()
         leg_profits: list[float] = []
         for tgt, w in zip(tgt_list, w_list):
-            move = ((tgt - e) / e) if d == "LONG" else ((e - tgt) / e)
-            leg_profits.append(notional * move * (w / 100.0))
+            diff = (tgt - e) if d == "LONG" else (e - tgt)
+            leg_profits.append(quantity * diff * (w / 100.0))
         gross_total = sum(leg_profits)
         net_total = gross_total - est_cost
 
@@ -1126,10 +1139,18 @@ def compute_smart_money_mm(
         else:
             e1_share = 1.0
             e2_share = 0.0
+        notional_e1 = notional * e1_share
+        notional_e2 = notional * e2_share
+        e2_px = float(entry_2) if (has_entry_2 and entry_2 and float(entry_2) > 0) else 0.0
+        qty_e1 = notional_e1 / e
+        qty_e2 = (notional_e2 / e2_px) if (e2_px > 0 and notional_e2 > 0) else (notional_e2 / e if notional_e2 > 0 else 0.0)
 
         return {
+            "version": MM_PLAN_VERSION,
+            "margin_mode": mode,
             "account": round(acct, 2),
             "tier": tier,
+            "entry": round(e, 8),
             "risk_pct": round((actual_risk + est_cost) / acct * 100.0, 2),
             "risk_amount": round(actual_risk, 2),
             "max_loss_with_cost": round(actual_risk + est_cost, 2),
@@ -1143,6 +1164,9 @@ def compute_smart_money_mm(
             "e1_share": round(e1_share, 4),
             "e2_share": round(e2_share, 4),
             "position_size": round(notional, 2),
+            "quantity": round(quantity, 8),
+            "quantity_e1": round(qty_e1, 8),
+            "quantity_e2": round(qty_e2, 8),
             "estimated_roundtrip_cost": round(est_cost, 2),
             "rt_cost_frac": round(rt_cost_frac, 6),
             "exit_weights": [round(w, 1) for w in w_list],
@@ -1155,11 +1179,13 @@ def compute_smart_money_mm(
 
 
 def _resolve_trade_mm(trade: Mapping) -> dict[str, Any]:
-    """Return frozen ``smart_money_mm`` from metadata, or compute it on the fly."""
+    """Return frozen v2 ``smart_money_mm`` from metadata, or compute on the fly."""
     cand_snap = trade.get("candidate") if isinstance(trade.get("candidate"), Mapping) else {}
     meta = cand_snap.get("metadata") if isinstance(cand_snap.get("metadata"), Mapping) else {}
     stored = meta.get("smart_money_mm")
-    if isinstance(stored, Mapping) and float(stored.get("position_size") or 0) > 0:
+    if (isinstance(stored, Mapping)
+            and str(stored.get("version") or "") == MM_PLAN_VERSION
+            and float(stored.get("position_size") or 0) > 0):
         return dict(stored)
     ladder = trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {}
     entry = float(decimal_value(meta.get("aggregate_entry_1") or trade.get("planned_entry")))
@@ -1176,9 +1202,29 @@ def _resolve_trade_mm(trade: Mapping) -> dict[str, Any]:
         exit_weights=weights,
         entry_weights=ew,
         has_entry_2=e2 > 0,
+        entry_2=(e2 if e2 > 0 else None),
         tier_label=cohort_tier_label(trade.get("tier_counts")),
         timeframe=str(trade.get("trigger_timeframe") or "4h"),
     )
+
+
+def _fmt_qty(value: float) -> str:
+    """Format a coin/contract quantity cleanly without trailing noise."""
+    try:
+        q = abs(float(value))
+    except Exception:
+        return "0"
+    if q <= 0:
+        return "0"
+    if q >= 1000:
+        return f"{q:,.0f}"
+    if q >= 10:
+        return f"{q:,.2f}".rstrip("0").rstrip(".")
+    if q >= 1:
+        return f"{q:.3f}".rstrip("0").rstrip(".")
+    if q >= 0.01:
+        return f"{q:.4f}".rstrip("0").rstrip(".")
+    return f"{q:.6f}".rstrip("0").rstrip(".")
 
 
 def _fmt_signed_usd(value: float) -> str:
@@ -1263,7 +1309,9 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     trailing_on = bool(meta.get("aggregate_trailing_stop_enabled", True))
     is_v3 = str(ladder.get("schema") or "") == "SM_SD_LADDER_V3" or str(
         meta.get("smart_money_aggregate_schema") or "") == "SM_ALBROX_AGGREGATE_V3"
-    ts_ms = int(trade.get("created_at_ms") or trade.get("first_entry_ms") or 0)
+    ts_ms = int(meta.get("aggregate_published_at_ms")
+                or trade.get("created_at_ms")
+                or trade.get("first_entry_ms") or 0)
     clock = _tehran_clock(ts_ms)
 
     flip_from = str(meta.get("whale_flip_from") or "").strip()
@@ -1363,21 +1411,26 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     mm = _resolve_trade_mm(trade)
     if mm:
         acct_txt = f"{int(round(float(mm.get('account') or DEFAULT_MM_ACCOUNT_USD))):,}"
+        mode_fa = "کراس" if str(mm.get("margin_mode") or "CROSS").upper() == "CROSS" else "ایزوله"
+        base_coin = str(trade.get("asset") or "").strip().upper() or (
+            symbol[:-4] if symbol.endswith("USDT") and len(symbol) > 4 else symbol)
+        qty_val = float(mm.get("quantity") or 0.0)
+        if qty_val <= 0 and float(e1) > 0:
+            qty_val = float(mm["position_size"]) / float(e1)
+        qty_part = f" | مقدار: <b>{_fmt_qty(qty_val)} {_esc(base_coin)}</b>" if qty_val > 0 else ""
         lines.extend([
             CARD_SEP,
             f"💼 <b>مدیریت سرمایه (مبنای {acct_txt} دلار)</b>",
-            f"• ریسک: <b>{mm['risk_pct']:.2f}٪ (${mm['max_loss_with_cost']:.2f})</b> | "
-            f"اهرم ایمن: <b>{mm['leverage']}x</b> (لیکوئید ≈ {mm['liq_distance_pct']:.1f}٪)",
+            f"• حالت: <b>{mode_fa}</b> | مارجین: <b>${mm['margin']:.2f}</b> ({mm['margin_pct']:.1f}٪ حساب)",
         ])
         if e2 > 0 and float(mm.get("margin_e2") or 0) > 0:
             lines.append(
-                f"• مارجین: <b>${mm['margin']:.2f}</b> "
-                f"(پله ۱: ${mm['margin_e1']:.2f} | پله ۲: ${mm['margin_e2']:.2f})")
-        else:
-            lines.append(
-                f"• مارجین: <b>${mm['margin']:.2f}</b> ({mm['margin_pct']:.1f}٪ حساب)")
+                f"• تقسیم پله‌ها: پله ۱: <b>${mm['margin_e1']:.2f}</b> | "
+                f"پله ۲: <b>${mm['margin_e2']:.2f}</b>")
         lines.append(
-            f"• حجم کل: <b>${mm['position_size']:,.0f}</b> | "
+            f"• اهرم: <b>{mm['leverage']}x</b> | حجم کل: <b>${mm['position_size']:,.0f}</b>{qty_part}")
+        lines.append(
+            f"• ریسک استاپ: <b>{mm['risk_pct']:.2f}٪ (${mm['max_loss_with_cost']:.2f})</b> | "
             f"کارمزد تخمینی: <b>${mm['estimated_roundtrip_cost']:.2f}</b>")
         if mm.get("tp1_profit_gross") or mm.get("total_profit_net"):
             lines.append(
@@ -1479,13 +1532,26 @@ def format_tp_hit_fa(trade: Mapping, *, tp_label: str, price,
         active_notional = float(mm["position_size"]) * fill_frac
         active_margin = float(mm["margin"]) * fill_frac
         lev = int(mm["leverage"])
-        leg_gross = active_notional * (move_pct / 100.0) * (leg_weight / 100.0)
+        mode_fa = "کراس" if str(mm.get("margin_mode") or "CROSS").upper() == "CROSS" else "ایزوله"
+        base_coin = str(trade.get("asset") or "").strip().upper() or (
+            symbol[:-4] if symbol.endswith("USDT") and len(symbol) > 4 else symbol)
+        active_qty = (active_notional / eff_entry) if eff_entry > 0 else 0.0
+        closed_qty = active_qty * (leg_weight / 100.0)
+        if active_qty > 0 and p_hit > 0:
+            px_diff = (p_hit - eff_entry) if direction == "LONG" else (eff_entry - p_hit)
+            leg_gross = closed_qty * px_diff
+        else:
+            leg_gross = active_notional * (move_pct / 100.0) * (leg_weight / 100.0)
         leg_margin_roi = (leg_gross / active_margin * 100.0) if active_margin > 0 else 0.0
         lines.append(
             f"• سود ناخالص این پله: <b>{_fmt_signed_usd(leg_gross)}</b> "
             f"(روی مارجین: <b>{_fmt_signed_pct(leg_margin_roi)}</b>)")
+        if active_qty > 0:
+            lines.append(
+                f"• مقدار بسته‌شده: <b>{_fmt_qty(closed_qty)} {_esc(base_coin)}</b> "
+                f"(از {_fmt_qty(active_qty)} {_esc(base_coin)} فعال)")
         lines.append(
-            f"• مارجین فعال: <b>${active_margin:.2f}</b> | اهرم: <b>{lev}x</b> | "
+            f"• مارجین فعال: <b>${active_margin:.2f}</b> ({mode_fa}) | اهرم: <b>{lev}x</b> | "
             f"حجم: <b>${active_notional:,.0f}</b>")
     else:
         lines.append(f"• ورود موثر: <code>{_esc(_fmt_price(eff_entry))}</code>")
@@ -1611,18 +1677,22 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
             fill_frac = 1.0
         active_notional = float(mm["position_size"]) * fill_frac
         active_margin = float(mm["margin"]) * fill_frac
+        active_qty = active_notional / eff_entry
         lev = int(mm["leverage"])
+        mode_fa = "کراس" if str(mm.get("margin_mode") or "CROSS").upper() == "CROSS" else "ایزوله"
+        base_coin = str(trade.get("asset") or "").strip().upper() or (
+            symbol[:-4] if symbol.endswith("USDT") and len(symbol) > 4 else symbol)
         rt_cost = float(mm.get("estimated_roundtrip_cost") or 0.0) * fill_frac
         gross_usd = 0.0
         for i in range(hits):
             if i < len(targets) and float(targets[i]) > 0:
-                mv = ((float(targets[i]) - eff_entry) / eff_entry) if direction == "LONG" else ((eff_entry - float(targets[i])) / eff_entry)
+                diff = (float(targets[i]) - eff_entry) if direction == "LONG" else (eff_entry - float(targets[i]))
                 w = float(weights[i]) if i < len(weights) else 0.0
-                gross_usd += active_notional * mv * (w / 100.0)
+                gross_usd += active_qty * diff * (w / 100.0)
         rem_w = max(0.0, 100.0 - sum(float(weights[i]) for i in range(hits) if i < len(weights)))
         if rem_w > 1e-6 and p_exit > 0:
-            mv_rem = ((p_exit - eff_entry) / eff_entry) if direction == "LONG" else ((eff_entry - p_exit) / eff_entry)
-            gross_usd += active_notional * mv_rem * (rem_w / 100.0)
+            diff_rem = (p_exit - eff_entry) if direction == "LONG" else (eff_entry - p_exit)
+            gross_usd += active_qty * diff_rem * (rem_w / 100.0)
         net_usd = gross_usd - rt_cost
         margin_roi = (net_usd / active_margin * 100.0) if active_margin > 0 else 0.0
         acct = float(mm.get("account") or DEFAULT_MM_ACCOUNT_USD)
@@ -1632,6 +1702,7 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
             "💼 <b>نتیجه مدیریت سرمایه (مبنای 1,000 دلار)</b>",
             f"• سود/ضرر خالص نهایی: <b>{_fmt_signed_usd(net_usd)}</b> (کارمزد: ${rt_cost:.2f})",
             f"• بازده روی مارجین: <b>{_fmt_signed_pct(margin_roi)}</b> | کل حساب: <b>{_fmt_signed_pct(acct_roi)}</b>",
+            f"• مقدار فعال: <b>{_fmt_qty(active_qty)} {_esc(base_coin)}</b> | حالت: <b>{mode_fa}</b>",
             f"• مارجین فعال: <b>${active_margin:.2f}</b> | اهرم: <b>{lev}x</b> | حجم: <b>${active_notional:,.0f}</b>",
         ])
 
