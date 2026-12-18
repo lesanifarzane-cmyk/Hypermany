@@ -442,6 +442,7 @@ def get_ourbit_spot_klines(
     if "_" not in pair:
         pair = f"{pair}_USDT"
     step_sec = {
+        "Min1": 60, "Min5": 300,
         "Min15": 900, "Min30": 1800, "Min60": 3600,
         "Hour4": 14400, "Day1": 86400,
     }.get(interval, 3600)
@@ -544,7 +545,9 @@ def get_ourbit_spot_deals(symbol: str, *, getter: Callable | None = None) -> lis
     return out
 
 
-def get_ourbit_spot_depth(symbol: str, *, getter: Callable | None = None) -> dict[str, list[tuple[float, float]]]:
+def get_ourbit_spot_depth(
+    symbol: str, *, limit: int = 0, getter: Callable | None = None,
+) -> dict[str, list[tuple[float, float]]]:
     pair = str(symbol or "").strip().upper()
     if "_" not in pair:
         pair = f"{pair}_USDT"
@@ -567,7 +570,7 @@ def get_ourbit_spot_depth(symbol: str, *, getter: Callable | None = None) -> dic
                 continue
             if p > 0 and q > 0:
                 res.append((p, q))
-        return res
+        return res[:limit] if limit and limit > 0 else res
     return {"asks": _side(data.get("asks")), "bids": _side(data.get("bids"))}
 
 
