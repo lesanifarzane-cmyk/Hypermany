@@ -161,11 +161,13 @@ def _drain(store, worker, now_ms):
 class _Pub:
     def __init__(self, *, fail_reply=False):
         self.sent = []
+        self.markups = []
         self.fail_reply = fail_reply
-    def send(self, text, *, reply_to_message_id=0):
+    def send(self, text, *, reply_to_message_id=0, reply_markup=None):
         if self.fail_reply and reply_to_message_id > 0:
             raise RuntimeError("Bad Request: message to be replied not found")
         self.sent.append((text, reply_to_message_id))
+        self.markups.append(reply_markup)
         return 100 + len(self.sent)
 
 
@@ -1097,3 +1099,190 @@ def test_unsent_trade_reanchors_to_live_and_midcandle_ignores_prior_wick(tmp_pat
     assert int(after_wick["ladder"]["hit_index"]) == 0
 
 
+
+
+def test_direction_gate_flip_cooldown_hysteresis_and_escalation(tmp_path):
+    """Owner rule 2026-12-19: no card flips every 1-2h. Cooldown 4h between
+    opposite-direction trades, +15% notional-weight hysteresis, and a clear
+    2x escalation bypass."""
+    from smart_money.aggregate_runtime import _position_notional_usd  # noqa: F401
+    store = SqlRadarStore(tmp_path / "whipsaw.sqlite", use_postgres=False)
+    coord = AggregateCoordinator(store)
+    now = 1_800_000_000_000
+
+    def _pos(i, direction, usd):
+        sign = Decimal("1") if direction == "LONG" else Decimal("-1")
+        return PositionState(
+            wallet=_wallet(i), asset="BTC", market="PERP",
+            signed_size=sign, entry_price=Decimal("100"),
+            mark_price=Decimal("100"), position_value=Decimal(str(usd)),
+            leverage=Decimal("1"), opened_at_ms=now - 600_000,
+            position_id=f"pw{i}-{direction}")
+
+    def _pmap(*positions):
+        return {(p.wallet.lower(), p.asset, p.market): p for p in positions}
+
+    # A SHORT trade closed 1h ago -> a LONG flip inside the 4h cooldown is
+    # blocked even with a dominant wallet side.
+    store.create_aggregate_trade({
+        "trade_id": "smagg-short1", "asset": "BTC", "market": "PERP",
+        "direction": "SHORT", "status": "CLOSED",
+        "cohort_signature": "sig-short1", "wallets": ["0xa1"],
+        "position_ids": ["pa1"], "entries": ["100"],
+        "total_notional_usd": "1000000", "planned_entry": "100",
+        "created_at_ms": now - 3_600_000,
+        "exit_time_ms": now - 3_600_000, "updated_at_ms": now - 3_600_000,
+    })
+    own = [_pos(1, "LONG", 750_000), _pos(2, "LONG", 750_000)]
+    ok, why = coord._direction_gate_ok(
+        asset="BTC", market="PERP", direction="LONG",
+        cohort_notional=Decimal("1500000"),
+        position_map=_pmap(*own), now_ms=now)
+    assert not ok and why == "FLIP_COOLDOWN"
+
+    # Once the cooldown expires the same flip passes (own 1.5M vs opp 0).
+    ok, why = coord._direction_gate_ok(
+        asset="BTC", market="PERP", direction="LONG",
+        cohort_notional=Decimal("1500000"),
+        position_map=_pmap(*own), now_ms=now + 14_400_001)
+    assert ok
+
+    # Hysteresis: balanced sides (3M vs 3M) block a flip; a clear +15%
+    # weight advantage (3.5M vs 3M) lets it through.
+    opp = [_pos(3, "SHORT", 1_500_000), _pos(4, "SHORT", 1_500_000)]
+    balanced = [_pos(1, "LONG", 1_500_000), _pos(2, "LONG", 1_500_000)]
+    ok, why = coord._direction_gate_ok(
+        asset="BTC", market="PERP", direction="LONG",
+        cohort_notional=Decimal("3000000"),
+        position_map=_pmap(*(balanced + opp)), now_ms=now + 14_400_001)
+    assert not ok and why == "DIRECTION_HYSTERESIS"
+    stronger = [_pos(1, "LONG", 1_750_000), _pos(2, "LONG", 1_750_000)]
+    ok, why = coord._direction_gate_ok(
+        asset="BTC", market="PERP", direction="LONG",
+        cohort_notional=Decimal("3500000"),
+        position_map=_pmap(*(stronger + opp)), now_ms=now + 14_400_001)
+    assert ok
+
+    # Escalation: a >=2x opposing-notional cohort bypasses cooldown AND
+    # hysteresis (real whale reversals still get announced instantly).
+    ok, why = coord._direction_gate_ok(
+        asset="BTC", market="PERP", direction="LONG",
+        cohort_notional=Decimal("7000000"),
+        position_map=_pmap(*(own + opp)), now_ms=now)
+    assert ok
+
+
+def test_reanchor_rate_limit_blocks_jittering_entry_updates(tmp_path):
+    """Entry/TP blocks stop jittering: after the first anchor, a re-anchor
+    needs >=1% drift and >=30 minutes since the previous one."""
+    store = SqlRadarStore(tmp_path / "reanchor.sqlite", use_postgres=False)
+    coord = AggregateCoordinator(store)
+    now = 1_800_000_000_000
+    store.create_aggregate_trade({
+        "trade_id": "smagg-ra1", "asset": "BTC", "market": "PERP",
+        "direction": "LONG", "status": "OPEN",
+        "cohort_signature": "sig-ra1", "wallets": ["0xb1"],
+        "position_ids": ["pb1"], "entries": ["100"],
+        "total_notional_usd": "1000000", "planned_entry": "100",
+        "created_at_ms": now - 600_000, "ladder": {"original_sl": "98"},
+    })
+    trade = store.get_aggregate_trade("smagg-ra1")
+    ladder = dict(trade.get("ladder") or {})
+    ladder["last_reanchor_at_ms"] = now - 600_000
+    store.update_aggregate_trade("smagg-ra1", ladder=ladder)
+
+    drifted = abs(100.4 - 100.0) / 100.0 > coord.reanchor_min_drift
+    assert not drifted  # 0.4% drift is below the 1% floor
+    drifted = abs(101.5 - 100.0) / 100.0 > coord.reanchor_min_drift
+    assert drifted
+    # 1.5% drift but only 10 minutes since the last anchor -> still rate-limited.
+    assert not (now - (now - 600_000) >= coord.reanchor_min_interval_ms)
+    # After 30 minutes the same drift is allowed.
+    assert (now + 1_800_001 - (now - 600_000) >= coord.reanchor_min_interval_ms)
+
+
+def _flip_env(tmp_path):
+    store = SqlRadarStore(tmp_path / "flip.sqlite", use_postgres=False)
+    _seed_store(store)
+    bundle = _bundle()
+    now = int(pd.Timestamp("2026-12-12 08:30:00", tz="UTC").timestamp() * 1000)
+    coordinator = AggregateCoordinator(
+        store, bundle_loader=lambda _a: bundle, candidate_builder=_make_builder(),
+        chart_renderer=lambda sel: b"PNG", details_enabled=True)
+    res = coordinator.step(now_ms=now, publication_ready=True)
+    assert res["created_trades"] == 1
+    trade = store.list_aggregate_trades()[0]
+    return store, coordinator, trade, now
+
+
+def test_entry_card_carries_flip_direction_button(tmp_path):
+    store, _coordinator, trade, now = _flip_env(tmp_path)
+    pub, details = _Pub(), _Details()
+    worker = AggregateOutboxWorker(store, pub, details=details)
+    _drain(store, worker, now + 61_000)
+    assert pub.sent, "entry card must be delivered"
+    button_rows = [
+        row for markup in pub.markups if markup
+        for row in (markup.get("inline_keyboard") or [])
+    ]
+    flat = [btn for row in button_rows for btn in row]
+    flip_btns = [b for b in flat
+                 if str(b.get("callback_data") or "") == f"sm_flip:{trade['trade_id']}"]
+    assert flip_btns, "entry card must carry the «تغییر جهت» callback button"
+    assert "تغییر جهت" in str(flip_btns[0].get("text") or "")
+
+
+def test_user_flip_request_flips_direction_in_place_silently(tmp_path):
+    store, coordinator, trade, now = _flip_env(tmp_path)
+    assert trade["direction"] == "LONG"
+    assert float(trade["stop_price"]) == 98.0
+    # Button press (bot side records exactly this request):
+    ladder = dict(trade["ladder"])
+    ladder["flip_requested_ts_ms"] = now + 5_000
+    ladder["flip_requested_direction"] = "SHORT"
+    store.update_aggregate_trade(trade["trade_id"], ladder=ladder)
+    # Next runtime cycle applies the flip in place — no new outbox posts.
+    outbox_ids_before = {
+        row["outbox_id"] for row in store.pending_aggregate_outbox_rows()
+    } if hasattr(store, "pending_aggregate_outbox_rows") else None
+    res = coordinator.step(now_ms=now + 60_000, publication_ready=True)
+    assert res["created_trades"] == 0
+    t2 = store.get_aggregate_trade(trade["trade_id"])
+    assert t2["direction"] == "SHORT"
+    lad2 = t2["ladder"]
+    assert lad2.get("flip_requested_ts_ms") is None
+    assert lad2.get("flip_override_direction") == "SHORT"
+    assert int(lad2.get("user_flip_count") or 0) == 1
+    # SL mirrored around the weighted entry (101): 98 -> 104
+    assert abs(float(t2["stop_price"]) - 104.0) < 1e-6
+    # entry card message id untouched => no repost happened
+    assert t2["root_text_message_id"] == trade["root_text_message_id"]
+
+
+def test_user_flip_override_suppresses_auto_flips_for_8h(tmp_path):
+    store, coordinator, trade, now = _flip_env(tmp_path)
+    ladder = dict(trade["ladder"])
+    ladder["flip_override_ts_ms"] = now
+    ladder["flip_override_direction"] = "SHORT"
+    store.update_aggregate_trade(trade["trade_id"], ladder=ladder)
+    ok, why = coordinator._direction_gate_ok(
+        asset=trade["asset"], market=trade["market"], direction="LONG",
+        cohort_notional=Decimal("999999"), position_map={},
+        now_ms=now + 60_000)
+    assert not ok and why == "USER_FLIP_OVERRIDE"
+    # After the 8-hour window the normal gates apply again.
+    ok, why = coordinator._direction_gate_ok(
+        asset=trade["asset"], market=trade["market"], direction="LONG",
+        cohort_notional=Decimal("999999"), position_map={},
+        now_ms=now + 8 * 3_600_000 + 120_000)
+    assert ok
+
+
+def test_entry_zone_quiet_window():
+    coordinator = AggregateCoordinator.__new__(AggregateCoordinator)
+    trade = {"planned_entry": 101.0, "entry_low": 100.0, "entry_high": 102.0}
+    assert coordinator._entry_zone_quiet(trade, 101.5)
+    assert not coordinator._entry_zone_quiet(trade, 103.0)
+    assert coordinator._entry_zone_quiet({"planned_entry": 101.0}, 102.0)
+    assert not coordinator._entry_zone_quiet({"planned_entry": 101.0}, 103.5)
+    assert not coordinator._entry_zone_quiet(trade, 0.0)

@@ -430,6 +430,7 @@ class SmartMoneyRuntime:
                         lambda: self._gold_report_worker(gold_target))
                 self._maybe_start_spot_hunter(shared_separator)
                 self._maybe_start_ourbit_innovation(shared_separator)
+                self._maybe_start_futures_flow(shared_separator)
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
@@ -880,6 +881,84 @@ class SmartMoneyRuntime:
 
         self._start_worker("smart-money-ourbit-innovation", _loop)
         logger.info("smart_money_ourbit_innovation_started interval=%ss", cfg.interval_seconds)
+
+    def _maybe_start_futures_flow(self, separator: ChannelSeparatorHelper | None) -> None:
+        """Start the futures order-flow engine on the confirmed setups channel.
+
+        Owner rule 2026-12-19: executed buy/sell flow + order-book depth on the
+        top-500 pure-crypto universe (no BTC/ETH, no wallet-held coins), with
+        the ALBROX tool family and current MM rules, published to CHAT_ID_TF_1D.
+        """
+        if not self.config.futures_flow_enabled or self.config.publication_paused:
+            return
+        chat_id = str(self.config.futures_flow_chat_id or "").strip()
+        token = str(self.config.futures_flow_bot_token or "").strip()
+        if not chat_id or not token:
+            logger.info("smart_money_futures_flow_skipped reason=missing_chat_or_token")
+            return
+        try:
+            pub = SimpleChannelPublisher(token, chat_id, label="futures-flow")
+            pub.verify_can_post()
+        except Exception as exc:
+            logger.warning("smart_money_futures_flow_verify_failed error=%s",
+                           str(exc)[:180])
+            return
+        from database.bot_kv import get_json, set_json
+        from data.ourbit_spot import get_credible_spot_metadata
+        from smart_money.flow_engine import FlowEngineConfig, FlowEngineWorker
+
+        def _wallet_assets() -> set[str]:
+            try:
+                return {
+                    str(getattr(pos, "asset", "") or "").upper()
+                    for pos in self.store.list_positions(open_only=True)
+                    if str(getattr(pos, "asset", "") or "").strip()
+                }
+            except Exception:
+                return set()
+
+        cfg = FlowEngineConfig(
+            enabled=True,
+            interval_seconds=int(self.config.futures_flow_interval_seconds),
+        )
+        worker = FlowEngineWorker(
+            cfg=cfg,
+            publisher=pub,
+            next_code_fn=lambda: self.store.next_public_code("PERP"),
+            metadata_fn=lambda: get_credible_spot_metadata(
+                max_rank=int(cfg.max_rank), min_mcap_usd=8_000_000.0),
+            exclude_assets_fn=_wallet_assets,
+            kv_get=get_json,
+            kv_set=set_json,
+            separator=separator,
+        )
+
+        def _loop() -> None:
+            if self.stop_event.wait(max(15, int(cfg.initial_delay_seconds))):
+                return
+            interval = max(120, int(cfg.interval_seconds))
+            while not self.stop_event.is_set():
+                try:
+                    sent = worker.step(publish=not self.config.publication_paused)
+                    self._inc("futures_flow_scans")
+                    for _ in range(int(sent or 0)):
+                        self._inc("futures_flow_sent")
+                    diag = worker.last_diag or {}
+                    if int(diag.get("deep") or 0) > 0:
+                        self._inc("futures_flow_deep_ok")
+                    if int(diag.get("found") or 0) > 0:
+                        self._inc("futures_flow_found")
+                except Exception as exc:
+                    self._inc("futures_flow_errors")
+                    self.status.last_error = (
+                        f"futures_flow:{type(exc).__name__}:{exc}")[:500]
+                    logger.exception("smart_money_futures_flow_step_failed")
+                if self.stop_event.wait(interval):
+                    return
+
+        self._start_worker("smart-money-futures-flow", _loop)
+        logger.info("smart_money_futures_flow_started interval=%ss",
+                    cfg.interval_seconds)
 
     def _aggregate_worker(self) -> None:
         """Monitor persisted ALBROX aggregates without enabling publication."""

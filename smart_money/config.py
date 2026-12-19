@@ -124,6 +124,12 @@ class SmartMoneyConfig:
     spot_hunter_chat_id: str = ""
     spot_hunter_bot_token: str = ""
     spot_hunter_interval_seconds: int = 900
+    # Futures order-flow engine (owner rule 2026-12-19): reuses the confirmed
+    # setups channel CHAT_ID_TF_1D — no new Railway keys in the manifest.
+    futures_flow_enabled: bool = True
+    futures_flow_chat_id: str = ""
+    futures_flow_bot_token: str = ""
+    futures_flow_interval_seconds: int = 300
     spot_hunter_max_price_usd: float = 15.0
     spot_hunter_min_score: int = 65
     # Phase 3: private Ourbit Innovation Zone monitor (reuses CHAT_ID_TF_15M_1H).
@@ -256,6 +262,19 @@ class SmartMoneyConfig:
                 "SPOT_HUNTER_MAX_PRICE_USD", 15.0, 0.01, 1000.0),
             spot_hunter_min_score=_int(
                 "SPOT_HUNTER_MIN_SCORE", 65, 30, 95),
+            futures_flow_enabled=_bool(
+                "FUTURES_FLOW_ENABLED", True),
+            futures_flow_chat_id=(
+                os.getenv("FUTURES_FLOW_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_TF_1D", "").strip()
+            ),
+            futures_flow_bot_token=(
+                os.getenv("FUTURES_FLOW_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN", "").strip()
+                or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
+            futures_flow_interval_seconds=_int(
+                "FUTURES_FLOW_INTERVAL_SECONDS", 300, 120, 3600),
             ourbit_innovation_enabled=_bool(
                 "OURBIT_INNOVATION_ENABLED", True),
             ourbit_innovation_chat_id=(
