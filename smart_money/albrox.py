@@ -2176,6 +2176,46 @@ def build_best_candidate(cohort: OpenCohort, *, bundle=None,
     return selected
 
 
+def _append_live_candle(frame, live_price: float, timeframe: str):
+    """Append the forming (live) candle so tools anchor to the bar visible at
+    SEND time (LIVE-CANDLE-TOOL-ANCHOR-1H). Pattern detection and geometry stay
+    on the closed tape; only the rendered frame gains the live bar.
+    Volume/turnover are zeroed — the forming bar's flow is not final yet.
+    Implausible jumps (>35% from the last close) keep the closed tape."""
+    try:
+        import pandas as pd
+        if frame is None or getattr(frame, "empty", True) or len(frame) < 2:
+            return frame
+        px = float(live_price or 0.0)
+        if px <= 0:
+            return frame
+        last = frame.iloc[-1]
+        last_close = float(last.get("close") or 0.0)
+        if last_close <= 0 or abs(px - last_close) / last_close > 0.35:
+            return frame
+        step = _TF_MS_LOCAL.get(timeframe or "4h", 14_400_000)
+        last_ts = last.get("timestamp")
+        if isinstance(last_ts, bool):
+            return frame
+        if isinstance(last_ts, (int, float)):
+            new_ts = int(last_ts) + int(step)
+        else:
+            new_ts = pd.Timestamp(last_ts) + pd.Timedelta(milliseconds=int(step))
+        new_row = last.copy()
+        new_row["timestamp"] = new_ts
+        new_row["open"] = last_close
+        new_row["high"] = max(last_close, px)
+        new_row["low"] = min(last_close, px)
+        new_row["close"] = px
+        for zero_col in ("volume", "turnover", "taker_buy_volume",
+                         "taker_buy_turnover", "count"):
+            if zero_col in frame.columns:
+                new_row[zero_col] = 0.0
+        return pd.concat([frame, pd.DataFrame([new_row])], ignore_index=True)
+    except Exception:
+        return frame
+
+
 def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
     """Use the canonical VIVA renderer with the chosen timeframe's closed tape."""
     frame = (aggregate.bundle.get(aggregate.trigger_timeframe)
@@ -2184,6 +2224,12 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
         return None
     try:
         from bot.messages_v7 import generate_chart
+        live_px = 0.0
+        try:
+            tkr = aggregate.bundle.get("ticker")
+            live_px = float((tkr or {}).get("live_price") or 0.0)
+        except Exception:
+            live_px = 0.0
         frame_copy = frame.copy(deep=True)
         cand_copy = copy.deepcopy(aggregate.candidate)
         md = getattr(cand_copy, "metadata", None)
@@ -2196,7 +2242,12 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
             attach_chart_geometry(
                 cand_copy, frame_copy, timeframe=aggregate.trigger_timeframe,
                 replace_structural_label=False)
-        chart = generate_chart(frame_copy, cand_copy,
+        # LIVE-CANDLE-TOOL-ANCHOR-1H: append the forming bar AFTER geometry so
+        # patterns stay on closed data while the drawn chart anchors tools to
+        # the candle that is forming at send time.
+        render_frame = _append_live_candle(
+            frame_copy, live_px, aggregate.trigger_timeframe)
+        chart = generate_chart(render_frame, cand_copy,
                                confirmed=True, immutable_frame=True)
         if not chart and _has_paintable_pattern(md):
             # If VIVA-HONESTY-VETO dropped a clipped/off-canvas sloped pattern,
@@ -2209,8 +2260,10 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
             for key in _PATTERN_META_KEYS:
                 plain_md.pop(key, None)
             plain_md["pattern_type"] = "SMART_MONEY_STRUCTURAL"
-            chart = generate_chart(frame.copy(deep=True), plain_cand,
-                                   confirmed=True, immutable_frame=True)
+            chart = generate_chart(
+                _append_live_candle(frame.copy(deep=True), live_px,
+                                    aggregate.trigger_timeframe),
+                plain_cand, confirmed=True, immutable_frame=True)
         return bytes(chart) if chart else None
     except Exception:
         logger.exception("smart_money_chart_render_failed symbol=%s tf=%s",

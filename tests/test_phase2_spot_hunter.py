@@ -725,3 +725,74 @@ def test_global_funnel_gates_mcap_8m_and_volume_2m_strict():
     # gate and LOWCAP fails the $8M market-cap floor.
     assert worker.last_diag["bn_eligible"] == 1
     assert kline_calls == ["GOODUSDT"]
+def test_bottom_accum_v2_progressive_compression_squeeze():
+    """v2 (owner 2026-12-19): sustained multi-bar buying near a compressed
+    bottom is tracked BEFORE the explosion, not only single-bar spikes."""
+    cfg = SpotHunterConfig()
+    t0 = (1_797_200_000_000 // 7_200_000) * 7_200_000
+    n = 30
+    bars = []
+    for i in range(n - 3):
+        t = t0 + i * 7_200_000
+        bars.append({
+            "open_time_ms": t, "close_time_ms": t + 7_200_000 - 1,
+            "open": 0.05, "high": 0.0505, "low": 0.0495, "close": 0.05,
+            "volume_quote": 150_000.0, "taker_buy_quote": 75_000.0,
+        })
+    # 2 prior + current = progressive 3-bar accumulation at 1.6x volume,
+    # 56% buy share, small green bars inside a tight range.
+    for i in range(n - 3, n):
+        t = t0 + i * 7_200_000
+        bars.append({
+            "open_time_ms": t, "close_time_ms": t + 7_200_000 - 1,
+            "open": 0.05, "high": 0.0512, "low": 0.0498, "close": 0.0511,
+            "volume_quote": 240_000.0, "taker_buy_quote": 134_400.0,
+        })
+    now_ms = t0 + (n - 1) * 7_200_000 + 7_200_000 + 1000
+    sig = score_binance_candidate(
+        "ACCU2", bars, cfg=cfg, now_ms=now_ms,
+        mcap_rank=10, market_cap_usd=250_000_000.0, rate_24h=0.05)
+    assert sig is not None and sig.accum_mode == "BOTTOM_ACCUM"
+    assert any("تدریجی" in r for r in sig.reasons)
+
+
+def test_explosive_forming_fast_path_alerts_on_live_bar():
+    """v2: an anomalous move on the FORMING 2h bar alerts immediately."""
+    cfg = SpotHunterConfig()
+    bars, _closed_now = _binance_bars(
+        surge_vol=400_000.0, surge_tb=232_000.0,
+        surge_close=0.055, surge_high=0.0558, prior_vol=150_000.0)
+    # 45+ minutes into the still-open last bar (is_live=True).
+    t_last = bars[-1]["open_time_ms"]
+    now_ms = t_last + 50 * 60_000
+    sig = score_binance_candidate(
+        "FORMX", bars, cfg=cfg, now_ms=now_ms, rate_24h=0.10)
+    assert sig is not None and sig.accum_mode == "EXPLOSIVE"
+    assert sig.is_live_bar is True
+    assert any("شکل‌گیری" in r for r in sig.reasons)
+
+    # Same bar with weak buy share must NOT trip the fast path.
+    bars_weak, _ = _binance_bars(
+        surge_vol=400_000.0, surge_tb=180_000.0,
+        surge_close=0.055, surge_high=0.0558, prior_vol=150_000.0)
+    assert score_binance_candidate(
+        "FORMW", bars_weak, cfg=cfg, now_ms=now_ms, rate_24h=0.10) is None
+
+
+def test_pair_alert_budget_caps_escalation_escape_at_4_per_8h():
+    # Owner rule 2026-12-19: 8h cooldown OR max 4 alerts per pair per window —
+    # even the score-escalation escape can never flood one pair.
+    from smart_money.spot_hunter import SpotHunterConfig, SpotHunterWorker
+
+    w = SpotHunterWorker.__new__(SpotHunterWorker)
+    w.cfg = SpotHunterConfig()
+    w._state = {"recent_ms": [], "cooldowns": {}, "pair_ms": {}}
+    t0 = 1_700_000_000_000
+    # 4 alerts already logged for ABC inside the 8h window:
+    w._state["pair_ms"]["ABC"] = [t0 - 3_600_000, t0 - 2 * 3_600_000,
+                                  t0 - 3 * 3_600_000, t0 - 4 * 3_600_000]
+    assert not w._can_emit("ABC", 90, t0)          # 5th blocked
+    assert w._can_emit("XYZ", 90, t0)              # other pair unaffected
+    # After the window slides past the oldest hits, emission resumes.
+    w._state["cooldowns"]["ABC"] = {"ts": t0 - 5 * 3_600_000, "score": 70}
+    assert w._can_emit("ABC", 90, t0 + 5 * 3_600_000 + 1)

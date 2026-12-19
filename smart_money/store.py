@@ -1085,6 +1085,7 @@ class SqlRadarStore:
         self.init_schema()
         mapping = {
             "status": "status", "ladder": "ladder_json",
+            "direction": "direction",
             "planned_entry": "planned_entry",
             "stop_price": "stop_price",
             "targets": "targets_json",
@@ -1107,8 +1108,8 @@ class SqlRadarStore:
             elif key == "targets":
                 value = json.dumps(list(value or ()), ensure_ascii=False,
                                    default=str)
-            elif key in {"status", "exit_reason"}:
-                value = str(value or "").upper() if key == "status" else str(value or "")
+            elif key in {"status", "direction", "exit_reason"}:
+                value = str(value or "").upper() if key in {"status", "direction"} else str(value or "")
             elif key in {"exit_price", "planned_entry", "stop_price"}:
                 value = "" if value is None else str(value)
             else:

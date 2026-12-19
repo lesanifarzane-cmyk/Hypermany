@@ -968,6 +968,18 @@ class AggregateCoordinator:
     whale_flip_opposite_usd: float = 5_000_000.0
     whale_flip_exit_usd: float = 1_000_000.0
     whale_flip_window_ms: int = 1_800_000
+    # Anti-whipsaw guards (owner rule 2026-12-19): aggregate cards must not
+    # flip short->long->short every 1-2h. An opposite-direction trade needs
+    # (a) a cooldown since the last opposite-side trade's latest activity,
+    # (b) >= +15% notional-weight advantage over the opposing open wallet
+    # side (hysteresis), and bypasses both only when clearly escalating
+    # (>= 2x the opposing notional). Entry re-anchors are rate-limited so
+    # published entry/TP blocks stop jittering.
+    flip_cooldown_ms: int = 14_400_000
+    direction_hysteresis: float = 0.15
+    flip_escalation_ratio: float = 2.0
+    reanchor_min_interval_ms: int = 1_800_000
+    reanchor_min_drift: float = 0.01
     last_error: str = ""
     _candidates: dict[str, AggregateCandidate] = field(default_factory=dict)
     _wallet_cache: tuple[float, set[str], set[str], dict[str, str]] | None = None
@@ -1224,6 +1236,7 @@ class AggregateCoordinator:
                 new_ladder["public_code"] = pub_code
             new_meta["aggregate_published_at_ms"] = int(now_ms)
             new_meta["aggregate_reanchored_from"] = float(decimal_value(trade.get("planned_entry") or 0))
+            new_ladder["last_reanchor_at_ms"] = int(now_ms)
             if isinstance(new_meta.get("target_ladder"), dict):
                 new_meta["target_ladder"] = copy.deepcopy(new_ladder)
             actual_entry = decimal_value(getattr(rebuilt_agg.candidate, "planned_entry", None) or live_price)
@@ -1274,6 +1287,7 @@ class AggregateCoordinator:
                 )
                 old_cand["planned_entry"] = float(live_price)
                 updates["planned_entry"] = str(live_price)
+                old_ladder["last_reanchor_at_ms"] = int(now_ms)
                 updates["ladder"] = old_ladder
                 self._candidates.pop(trade_id, None)
             old_cand["metadata"] = old_meta
@@ -1323,6 +1337,77 @@ class AggregateCoordinator:
             self._ensure_chart(outbox_id, trade, bundle=bundle, now_ms=now_ms)
         finally:
             self.store.release_aggregate_outbox(outbox_id)
+
+    def _entry_zone_quiet(self, trade: Mapping[str, Any],
+                          current_price: float) -> bool:
+        """Entry-1/3 quiet window: while price stays inside the weighted-entry
+        zone, state updates are SILENT (persist/edit only — never a new post).
+        Once price leaves the zone, updates may announce again (2026-12-19)."""
+        lo = float(trade.get("entry_low") or trade.get("planned_entry") or 0)
+        hi = float(trade.get("entry_high") or trade.get("planned_entry") or 0)
+        px = float(current_price or 0)
+        if px <= 0:
+            return False
+        if lo > 0 and hi >= lo and lo <= px <= hi:
+            return True
+        mid = float(trade.get("planned_entry") or 0)
+        return bool(mid > 0 and abs(px - mid) / mid <= 0.015)
+
+    def _apply_user_flip_if_requested(self, trade: dict[str, Any],
+                                      *, now_ms: int) -> bool:
+        """Apply the «تغییر جهت» button request in place: mirror the ladder's
+        SL/TP prices around the weighted entry and flip the direction. Silent
+        by design — the entry card is edited by auto-edit; no new card posts."""
+        try:
+            ladder = dict(trade.get("ladder") or {})
+            req_ts = int(ladder.get("flip_requested_ts_ms") or 0)
+            req_dir = str(ladder.get("flip_requested_direction") or "").upper()
+            trade_id = str(trade.get("trade_id") or "")
+            if req_ts <= 0 or req_dir not in {"LONG", "SHORT"}:
+                return False
+            ladder.pop("flip_requested_ts_ms", None)
+            ladder.pop("flip_requested_direction", None)
+            cur = str(trade.get("direction") or "").upper()
+            if req_dir == cur:
+                trade["ladder"] = ladder
+                self.store.update_aggregate_trade(trade_id, ladder=ladder)
+                return False
+            entry = float(trade.get("planned_entry")
+                          or trade.get("entry_price") or 0.0)
+
+            def _mirror(value):
+                try:
+                    p = float(value or 0.0)
+                except (TypeError, ValueError):
+                    return value
+                if entry <= 0 or p <= 0:
+                    return value
+                return 2.0 * entry - p
+
+            changes: dict[str, Any] = {}
+            stop = trade.get("stop_price")
+            if stop not in (None, "", 0, 0.0):
+                changes["stop_price"] = _mirror(stop)
+            for key in ("targets", "trail_stops"):
+                seq = list(ladder.get(key) or ())
+                if seq:
+                    ladder[key] = [_mirror(v) for v in seq]
+            for key in ("original_sl", "current_sl"):
+                if ladder.get(key):
+                    ladder[key] = _mirror(ladder.get(key))
+            ladder["flip_override_ts_ms"] = int(now_ms)
+            ladder["flip_override_direction"] = req_dir
+            ladder["user_flip_count"] = int(ladder.get("user_flip_count") or 0) + 1
+            changes["ladder"] = ladder
+            changes["direction"] = req_dir
+            self.store.update_aggregate_trade(trade_id, **changes)
+            trade.update(changes)
+            logger.info("sm_user_flip_applied trade=%s %s->%s", trade_id, cur, req_dir)
+            return True
+        except Exception:
+            logger.exception("sm_user_flip_failed trade=%s",
+                             str(trade.get("trade_id") or ""))
+            return False
 
     def _has_entry_outbox(self, trade: Mapping[str, Any]) -> bool:
         if int(trade.get("root_text_message_id") or 0) > 0:
@@ -1409,6 +1494,75 @@ class AggregateCoordinator:
                 exit_reason=reason, exit_price=price)
         finally:
             self.store.release_aggregate_outbox(outbox_id)
+
+    def _direction_gate_ok(
+        self, *, asset: str, market: str, direction: str,
+        cohort_notional: Decimal, position_map: Mapping,
+        now_ms: int,
+    ) -> tuple[bool, str]:
+        """Anti-whipsaw gate for opening ``direction`` on one symbol.
+
+        Blocks an opposite-direction flip while the flip cooldown is active
+        or while the new side's wallet-notional weight does not beat the
+        opposing open side by ``direction_hysteresis`` (owner rule: a real
+        direction change needs a clear >= 15% weight advantage, not every
+        small wallet shuffle). A clearly escalating cohort (>= 2x the
+        opposing notional) bypasses both checks.
+        """
+        direction = str(direction or "").upper()
+        if direction not in {"LONG", "SHORT"}:
+            return True, ""
+        # User «تغییر جهت» override: after a manual flip the trade's direction
+        # is the owner's decision — suppress ALL auto flips for 8h.
+        opp_side = "SHORT" if direction == "LONG" else "LONG"
+        for t in self.store.list_aggregate_trades(
+                statuses=("OPEN", "EXITED_WAITING_COHORT_FLAT"),
+                asset=asset, market=market):
+            t_ladder = t.get("ladder") or {}
+            ov_ts = int(t_ladder.get("flip_override_ts_ms") or 0)
+            if ov_ts > 0 and now_ms - ov_ts <= 8 * 3_600_000:
+                return False, "USER_FLIP_OVERRIDE"
+        opp = opp_side
+        opp_weight = Decimal("0")
+        own_weight = Decimal("0")
+        for (_w, pos_asset, pos_market), pos in (position_map or {}).items():
+            if str(pos_asset) != asset or str(pos_market).upper() != market:
+                continue
+            if not getattr(pos, "is_open", False):
+                continue
+            side = direction_of_size(getattr(pos, "signed_size", 0))
+            val = decimal_value(_position_notional_usd(pos))
+            if side == opp:
+                opp_weight += val
+            elif side == direction:
+                own_weight += val
+        notional = max(decimal_value(cohort_notional), Decimal("0"))
+        recent = self.store.list_aggregate_trades(
+            statuses=("OPEN", "EXITED_WAITING_COHORT_FLAT", "CLOSED"),
+            asset=asset, market=market)
+        last_opp_ms = 0
+        last_opp_notional = Decimal("0")
+        for t in recent:
+            if str(t.get("direction") or "").upper() != opp:
+                continue
+            ts = max(int(t.get("exit_time_ms") or 0),
+                     int(t.get("updated_at_ms") or 0),
+                     int(t.get("created_at_ms") or 0))
+            if ts >= last_opp_ms:
+                last_opp_ms = ts
+                last_opp_notional = decimal_value(t.get("total_notional_usd") or 0)
+        escalation_ref = max(opp_weight, last_opp_notional)
+        if (escalation_ref > 0 and self.flip_escalation_ratio > 0
+                and notional >= Decimal(str(self.flip_escalation_ratio)) * escalation_ref):
+            return True, ""
+        if last_opp_ms > 0 and self.flip_cooldown_ms > 0:
+            if now_ms - last_opp_ms < int(self.flip_cooldown_ms):
+                return False, "FLIP_COOLDOWN"
+        if opp_weight > 0 and self.direction_hysteresis > 0:
+            need = opp_weight * (Decimal("1") + Decimal(str(self.direction_hysteresis)))
+            if own_weight < need:
+                return False, "DIRECTION_HYSTERESIS"
+        return True, ""
 
     def _blocked_by_existing(
         self, cohort: OpenCohort, active_trades: Iterable[Mapping[str, Any]],
@@ -2185,6 +2339,7 @@ class AggregateCoordinator:
         pending_flips: list[dict[str, Any]] = []
         sel_filter = selected_wallets or None
         for trade in active_trades:
+            self._apply_user_flip_if_requested(trade, now_ms=now)
             flip_req = self._monitor_trade(
                 trade, position_map,
                 qualified_wallets=qualified_wallets,
@@ -2223,6 +2378,12 @@ class AggregateCoordinator:
                 flip, position_map=position_map, wallet_tiers=wallet_tiers,
                 fallback_price=fb_px)
             if flip_cohort is None:
+                continue
+            gate_ok, _gate_why = self._direction_gate_ok(
+                asset=f_asset, market=f_market, direction=f_dir,
+                cohort_notional=flip_cohort.total_notional_usd,
+                position_map=position_map, now_ms=now)
+            if not gate_ok:
                 continue
             if self._open_trade_from_cohort(
                 flip_cohort, bundle=bundle, live_price=fb_px,
@@ -2277,6 +2438,13 @@ class AggregateCoordinator:
             if self._blocked_by_existing(
                     cohort, active_trades, current_price=current_price):
                 continue
+            gate_ok, _gate_why = self._direction_gate_ok(
+                asset=cohort.asset, market=cohort.market,
+                direction=cohort.direction,
+                cohort_notional=cohort.total_notional_usd,
+                position_map=position_map, now_ms=now)
+            if not gate_ok:
+                continue
             if self._open_trade_from_cohort(
                 cohort, bundle=bundle, live_price=(live_price if live_price > 0 else 0.0),
                 active_trades=active_trades, position_map=position_map,
@@ -2294,15 +2462,22 @@ class AggregateCoordinator:
                         fresh_lp = self._fresh_live_price(
                             str(trade["asset"]), bundle, open_positions,
                             market=str(trade.get("market") or "PERP"), now_ms=now)
-                        old_entry = float(decimal_value(trade.get("planned_entry") or 0))
-                        age_ms = now - int(trade.get("created_at_ms") or now)
-                        drifted = (
-                            fresh_lp > 0 and old_entry > 0
-                            and abs(fresh_lp - old_entry) / old_entry > 0.0025
-                        )
-                        if fresh_lp > 0 and (age_ms > 90_000 or drifted):
-                            self._reanchor_trade_to_live(
-                                trade, bundle=bundle, live_price=fresh_lp, now_ms=now)
+                    old_entry = float(decimal_value(trade.get("planned_entry") or 0))
+                    age_ms = now - int(trade.get("created_at_ms") or now)
+                    drifted = (
+                        fresh_lp > 0 and old_entry > 0
+                        and abs(fresh_lp - old_entry) / old_entry > self.reanchor_min_drift
+                    )
+                    ladder_map = trade.get("ladder") if isinstance(trade.get("ladder"), Mapping) else {}
+                    last_reanchor_ms = int(ladder_map.get("last_reanchor_at_ms") or 0)
+                    first_anchor = last_reanchor_ms <= 0
+                    anchor_allowed = (
+                        (first_anchor and (age_ms > 90_000 or drifted))
+                        or (drifted and (now - last_reanchor_ms) >= self.reanchor_min_interval_ms)
+                    )
+                    if fresh_lp > 0 and anchor_allowed:
+                        self._reanchor_trade_to_live(
+                            trade, bundle=bundle, live_price=fresh_lp, now_ms=now)
                     self._enqueue_entry(trade, bundle=bundle, now_ms=now)
             self._publish_symbol_continuations(
                 open_trades, qualified_wallets=qualified_wallets, now_ms=now)
@@ -2424,8 +2599,19 @@ class AggregateOutboxWorker:
         except TypeError:
             return int(self.details.send_chart(chart, caption) or 0)
 
+    def _flip_keyboard(self, trade_id: str) -> dict[str, Any] | None:
+        """«تغییر جهت» button (owner design 2026-12-19): pressing it flips the
+        trade's direction in place via the sm-runtime's user-flip machinery."""
+        if not trade_id:
+            return None
+        return {"inline_keyboard": [[{
+            "text": "🔄 تغییر جهت",
+            "callback_data": f"sm_flip:{trade_id}",
+        }]]}
+
     def _attach_primary_chart_link(self, text_message_id: int,
-                                   chart_message_id: int) -> None:
+                                   chart_message_id: int,
+                                   *, trade_id: str = "") -> None:
         if int(text_message_id or 0) <= 0 or int(chart_message_id or 0) <= 0:
             return
         editor = getattr(self.publisher, "edit_reply_markup", None)
@@ -2435,6 +2621,11 @@ class AggregateOutboxWorker:
         markup = self._link_keyboard(_LINK_TO_CHART_LABEL, url)
         if not markup:
             return
+        flip = self._flip_keyboard(str(trade_id or ""))
+        if flip:
+            rows = list(markup.get("inline_keyboard") or [])
+            rows.extend(flip.get("inline_keyboard") or [])
+            markup = {"inline_keyboard": rows}
         try:
             editor(int(text_message_id), markup)
         except Exception as exc:
@@ -2491,6 +2682,15 @@ class AggregateOutboxWorker:
                         initial_markup = self._link_keyboard(
                             _LINK_TO_CHART_LABEL,
                             self._message_link(self.details, root_chart))
+                    if kind == "AGGREGATE":
+                        # Entry card carries the «تغییر جهت» button (kept after
+                        # the chart link arrives via _attach_primary_chart_link).
+                        flip_markup = self._flip_keyboard(
+                            str(row.get("trade_id") or ""))
+                        if flip_markup:
+                            rows = list((initial_markup or {}).get("inline_keyboard") or [])
+                            rows.extend(flip_markup.get("inline_keyboard") or [])
+                            initial_markup = {"inline_keyboard": rows}
                     if self.separator is not None:
                         self.separator.maybe_send_before(
                             self.publisher,
@@ -2528,7 +2728,9 @@ class AggregateOutboxWorker:
                             str(getattr(self.details, "chat_id", "") or ""),
                             group_key=f"CHART:{outbox_id}")
                     if destination == "PRIMARY":
-                        self._attach_primary_chart_link(text_message_id, chart_id)
+                        self._attach_primary_chart_link(
+                            text_message_id, chart_id,
+                            trade_id=str(row.get("trade_id") or ""))
             self.store.finish_aggregate_outbox(outbox_id, delivered_at_ms=now)
             return True
         except Exception as exc:

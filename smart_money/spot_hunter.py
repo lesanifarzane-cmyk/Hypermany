@@ -152,8 +152,20 @@ class SpotHunterConfig:
     accum_min_buy_share: float = 0.55
     accum_min_share_lift: float = 0.03
     accum_max_dist_low_pct: float = 20.0
-    accum_max_rate_24h: float = 0.12
+    accum_max_rate_24h: float = 0.18
     accum_max_bar_ret_pct: float = 6.0
+    # BOTTOM_ACCUM v2 (owner rule 2026-12-19): pre-explosion hunt with
+    # sustained multi-bar buying and compression detection, tier-aware
+    # (HIGH-GROWTH 301-1200 need stronger buy share, looser vol spikes).
+    accum_progressive_bars: int = 3
+    accum_progressive_buy_share: float = 0.52
+    accum_progressive_vol_ratio: float = 1.3
+    accum_compression_range_pct: float = 12.0
+    # EXPLOSIVE forming fast-path: catch the explosion while the 2h bar is
+    # still forming (max speed), on a lower but still-anomalous bar.
+    explosive_forming_bar_ret_pct: float = 8.0
+    explosive_forming_vol_ratio: float = 2.5
+    explosive_forming_buy_share: float = 0.55
 
 
 @dataclass
@@ -459,6 +471,19 @@ def score_binance_candidate(
         else:
             break
 
+    # Progressive accumulation (v2): consecutive quiet buying bars BEFORE the
+    # current one — sustained institutional-style accumulation, not one spike.
+    progressive = 0
+    for b in prior[::-1][:4]:
+        bv = float(b.get("volume_quote") or 0.0)
+        btb = float(b.get("taker_buy_quote") or 0.0)
+        if (bv > 0
+                and (btb / bv) >= float(cfg.accum_progressive_buy_share)
+                and bv >= base_vol * float(cfg.accum_progressive_vol_ratio)):
+            progressive += 1
+        else:
+            break
+
     is_surge = (
         vol_ratio >= cfg.min_vol_ratio_binance
         and tb_ratio >= cfg.min_taker_buy_ratio
@@ -473,17 +498,33 @@ def score_binance_candidate(
         and buy_share >= cfg.persist_min_buy_share
         and share_lift >= 0.02
     )
-    is_explosive = (
+    # EXPLOSIVE forming fast-path (v2): the 2h bar is still forming and has
+    # already printed an anomalous 8%+ move on 2.5x+ volume and 55%+ buy
+    # share -> alert NOW instead of waiting for the bar to close.
+    forming_early = (
+        is_live
+        and not is_run
+        and bar_ret_pct >= float(cfg.explosive_forming_bar_ret_pct)
+        and bar_ret_pct <= float(cfg.explosive_max_bar_ret_pct)
+        and vol_ratio >= float(cfg.explosive_forming_vol_ratio)
+        and buy_share >= float(cfg.explosive_forming_buy_share)
+    )
+    is_explosive = forming_early or (
         is_run
         and vol_ratio >= float(cfg.explosive_min_vol_ratio)
         and buy_share >= float(cfg.explosive_min_buy_share)
     )
+    # BOTTOM_ACCUM v2: tier-aware admission (HIGH-GROWTH small caps need a
+    # stronger buyer share; their quiet volume bands are noisier).
+    accum_hg = int(mcap_rank or 0) > 300
+    accum_min_buy = float(cfg.accum_min_buy_share) + (0.03 if accum_hg else 0.0)
     is_bottom_accum = (
         not is_run
         and not is_surge
         and not is_persistent
-        and vol_ratio >= float(cfg.accum_min_vol_ratio)
-        and buy_share >= float(cfg.accum_min_buy_share)
+        and not is_explosive
+        and vol_ratio >= float(cfg.accum_progressive_vol_ratio)
+        and buy_share >= accum_min_buy
         and share_lift >= float(cfg.accum_min_share_lift)
         and 0.3 <= bar_ret_pct <= float(cfg.accum_max_bar_ret_pct)
         and float(rate_24h or 0.0) <= float(cfg.accum_max_rate_24h)
@@ -516,6 +557,38 @@ def score_binance_candidate(
     if accum_mode != "EXPLOSIVE" and dist_low_pct > 36.0:
         return None
     prior_range_pct = (max(highs_12) - min(lows_12)) / min(lows_12) * 100.0
+    accum_flags: list[str] = []
+    if accum_mode == "BOTTOM_ACCUM":
+        # v2 admission: single-bar spike OR sustained multi-bar buying with a
+        # compressed/squeezing structure OR compression + fresh buying lift.
+        single_ok = (
+            vol_ratio >= float(cfg.accum_min_vol_ratio)
+            and share_lift >= float(cfg.accum_min_share_lift)
+        )
+        progressive_ok = progressive >= (int(cfg.accum_progressive_bars) - 1)
+        compression_ok = prior_range_pct <= float(cfg.accum_compression_range_pct)
+        mid = max(1, len(highs_12) // 2)
+        squeeze_ok = (
+            len(highs_12) >= 6
+            and max(highs_12[mid:]) < max(highs_12[:mid]) * 0.99
+            and min(lows_12[mid:]) >= min(lows_12[:mid]) * 0.98
+        )
+        compression_buy_ok = (
+            compression_ok
+            and vol_ratio >= 1.6
+            and share_lift >= float(cfg.accum_min_share_lift)
+        )
+        if not (single_ok or (progressive_ok and (compression_ok or squeeze_ok))
+                or compression_buy_ok):
+            return None
+        if single_ok:
+            accum_flags.append("single_spike")
+        if progressive_ok:
+            accum_flags.append("progressive")
+        if compression_ok:
+            accum_flags.append("compression")
+        if squeeze_ok:
+            accum_flags.append("squeeze")
 
     # Composite score (0..100), weighted toward buy-flow anomaly & credibility.
     score = 0
@@ -552,9 +625,16 @@ def score_binance_candidate(
         f"سهم خریداران تهاجمی {buy_share * 100:.1f}٪",
     ]
     if accum_mode == "EXPLOSIVE":
-        reasons.append(f"🚀 حرکت انفجاری قیمت (بازدهی ۲۴س {rate_24h * 100.0:+.1f}٪)")
+        if forming_early and not is_run:
+            reasons.append(f"🚀 حرکت انفجاری در حال شکل‌گیری (بازدهی کندل {bar_ret_pct:+.1f}٪)")
+        else:
+            reasons.append(f"🚀 حرکت انفجاری قیمت (بازدهی ۲۴س {rate_24h * 100.0:+.1f}٪)")
     if accum_mode == "BOTTOM_ACCUM":
         reasons.append(f"انباشت واقعی در محدوده کف (فاصله از کف {dist_low_pct:.1f}٪)")
+        if "progressive" in accum_flags:
+            reasons.append(f"انباشت تدریجی {int(cfg.accum_progressive_bars)} کندله خریداران")
+        if "squeeze" in accum_flags:
+            reasons.append("فشردگی سقف‌های نزولی (squeeze پیش از حرکت)")
     if prior_range_pct <= 18.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
     if persistent >= 2:
@@ -691,6 +771,16 @@ def score_ourbit_candidate(
     est_buy_2h = vol_2h * buy_share
     est_base_buy = base_vol * 0.50
     tb_ratio = est_buy_2h / max(500.0, est_base_buy)
+    # EXPLOSIVE forming fast-path (v2): alert while the 2h bar is forming.
+    forming_early = (
+        is_live
+        and not is_run
+        and bar_ret_pct >= float(cfg.explosive_forming_bar_ret_pct)
+        and bar_ret_pct <= float(cfg.explosive_max_bar_ret_pct)
+        and vol_ratio >= float(cfg.explosive_forming_vol_ratio)
+        and buy_share >= float(cfg.explosive_forming_buy_share)
+    )
+    accum_flags: list[str] = []
     if is_run:
         if not (
             vol_ratio >= float(cfg.explosive_min_vol_ratio)
@@ -698,16 +788,23 @@ def score_ourbit_candidate(
         ):
             return None
         accum_mode = "EXPLOSIVE"
-    elif (
-        vol_ratio >= float(cfg.accum_min_vol_ratio)
-        and buy_share >= float(cfg.accum_min_buy_share)
-        and 0.3 <= bar_ret_pct <= float(cfg.accum_max_bar_ret_pct)
-        and float(rate_24h or 0.0) <= float(cfg.accum_max_rate_24h)
-        and dist_low_pct <= float(cfg.accum_max_dist_low_pct)
-    ):
-        accum_mode = "BOTTOM_ACCUM"
+    elif forming_early:
+        accum_mode = "EXPLOSIVE"
+        accum_flags.append("forming")
     else:
-        accum_mode = "SURGE"
+        accum_hg = int(mcap_rank or 0) > 300
+        accum_min_buy = float(cfg.accum_min_buy_share) + (0.03 if accum_hg else 0.0)
+        if (
+            vol_ratio >= float(cfg.accum_min_vol_ratio)
+            and buy_share >= accum_min_buy
+            and 0.3 <= bar_ret_pct <= float(cfg.accum_max_bar_ret_pct)
+            and float(rate_24h or 0.0) <= float(cfg.accum_max_rate_24h)
+            and dist_low_pct <= float(cfg.accum_max_dist_low_pct)
+        ):
+            accum_mode = "BOTTOM_ACCUM"
+            accum_flags.append("single_spike")
+        else:
+            accum_mode = "SURGE"
 
     persistent = 1
     for b in reversed(prior[-3:]):
@@ -743,9 +840,16 @@ def score_ourbit_candidate(
         f"سهم خرید معاملات اخیر {buy_share * 100:.1f}٪ (تایید فیلتر واش‌ترید)",
     ]
     if accum_mode == "EXPLOSIVE":
-        reasons.append(f"🚀 حرکت انفجاری قیمت (بازدهی ۲۴س {rate_24h * 100.0:+.1f}٪)")
+        if forming_early and not is_run:
+            reasons.append(f"🚀 حرکت انفجاری در حال شکل‌گیری (بازدهی کندل {bar_ret_pct:+.1f}٪)")
+        else:
+            reasons.append(f"🚀 حرکت انفجاری قیمت (بازدهی ۲۴س {rate_24h * 100.0:+.1f}٪)")
     if accum_mode == "BOTTOM_ACCUM":
         reasons.append(f"انباشت واقعی در محدوده کف (فاصله از کف {dist_low_pct:.1f}٪)")
+        if "progressive" in accum_flags:
+            reasons.append(f"انباشت تدریجی {int(cfg.accum_progressive_bars)} کندله خریداران")
+        if "squeeze" in accum_flags:
+            reasons.append("فشردگی سقف‌های نزولی (squeeze پیش از حرکت)")
     if prior_range_pct <= 20.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
 
@@ -981,6 +1085,14 @@ class SpotHunterWorker:
         recent = [int(t) for t in self._state.get("recent_ms", []) if now_ms - int(t) < 7_200_000]
         self._state["recent_ms"] = recent
         if len(recent) >= int(self.cfg.max_alerts_per_2h):
+            return False
+        # Owner rule 2026-12-19 (explosive-lane anti-spam): 8h cooldown OR at
+        # most 4 alerts per pair per window — the pair budget caps the
+        # score-escalation escape hatch so one pair can never flood the channel.
+        window_ms = int(self.cfg.cooldown_hours * 3_600_000)
+        pair_hits = [int(t) for t in (self._state.get("pair_ms", {}).get(base) or ())
+                     if now_ms - int(t) < window_ms]
+        if len(pair_hits) >= 4:
             return False
         prev = self._state.get("cooldowns", {}).get(base)
         if isinstance(prev, Mapping):
@@ -1380,6 +1492,11 @@ class SpotHunterWorker:
         cds = self._state.setdefault("cooldowns", {})
         for k in [k for k, v in cds.items() if now - int((v or {}).get("ts") or 0) > 72 * 3_600_000]:
             cds.pop(k, None)
+        pair_ms = self._state.setdefault("pair_ms", {})
+        for k in [k for k, v in pair_ms.items()
+                  if not [t for t in (v or ())
+                          if now - int(t) <= 72 * 3_600_000]]:
+            pair_ms.pop(k, None)
 
         for sig in signals:
             if not self._can_emit(sig.base, sig.score, now):
@@ -1402,6 +1519,11 @@ class SpotHunterWorker:
                         group_key=f"SPOT:{sig.public_code}",
                     )
                 cds[sig.base] = {"ts": now, "score": sig.score, "code": sig.public_code}
+                pair_ms = self._state.setdefault("pair_ms", {})
+                hits = [int(t) for t in (pair_ms.get(sig.base) or ())
+                        if now - int(t) < int(self.cfg.cooldown_hours * 3_600_000)]
+                hits.append(now)
+                pair_ms[sig.base] = hits
                 self._state.setdefault("recent_ms", []).append(now)
                 sent += 1
             except Exception as exc:

@@ -95,7 +95,7 @@ def _aggregate_daily(frame: pd.DataFrame, k: int) -> Optional[pd.DataFrame]:
         _ts = d["timestamp"]
         if getattr(_ts.dt, "tz", None) is not None:
             _ts = _ts.dt.tz_convert("UTC").dt.tz_localize(None)
-        _day_index = (_ts.astype("int64") // 86_400_000_000_000)
+        _day_index = ((_ts - pd.Timestamp("1970-01-01")) // pd.Timedelta(days=1)).astype("int64")
         # R63: 1970-01-01 was a THURSDAY — a plain epoch bucket made every
         # «1w» candle run Thu→Wed, while the venue/TradingView week runs
         # Mon→Sun (a different open/close than the chart he reads). Weekly
