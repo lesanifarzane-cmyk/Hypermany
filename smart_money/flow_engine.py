@@ -101,7 +101,7 @@ def fetch_binance_futures_tickers(*, opener=None) -> list[dict[str, Any]]:
             "symbol": symbol, "base": base, "price": price,
             "quote_volume": quote_vol, "taker_buy_quote": taker_buy,
             "rate_24h": rate,
-            "funding_rate": 0.0, "open_interest_usd": 0.0,
+            "funding_rate": None, "open_interest_usd": None,
         })
     return out
 
@@ -147,13 +147,7 @@ def fetch_binance_futures_depth(
     return {"bids": _side(rows.get("bids")), "asks": _side(rows.get("asks"))}
 
 
-# ── geo-free fallbacks (owner rule 2026-12-19): ``fapi.binance.com`` is
-# geo-blocked from the production egress — the whole project standardised on
-# ``data-api.binance.vision`` (no geo-block) and the Ourbit futures API. The
-# flow engine prefers fapi when reachable and falls back without losing the
-# executed-flow metrics (Vision spot klines carry the same taker-buy split).
-
-BINANCE_VISION_BASE = "https://data-api.binance.vision"
+# A failed futures endpoint trips a circuit breaker. Spot is not a substitute.
 _FAPI_DOWN_UNTIL_MS = 0
 
 
@@ -195,8 +189,7 @@ def fetch_ourbit_futures_tickers() -> list[dict[str, Any]]:
 
 
 def fetch_universe_tickers(*, opener=None) -> list[dict[str, Any]]:
-    """Futures 24h tickers: fapi first, Ourbit futures fallback (circuit
-    breaker keeps the relay budget clean once fapi proves unreachable)."""
+    """Binance futures tickers only; unavailable data must not mix venues."""
     if _fapi_available():
         try:
             rows = fetch_binance_futures_tickers(opener=opener)
@@ -204,18 +197,13 @@ def fetch_universe_tickers(*, opener=None) -> list[dict[str, Any]]:
                 return rows
         except Exception:
             _fapi_mark_down()
-            logger.warning("flow_fapi_tickers_down fallback=ourbit_futures")
-    return fetch_ourbit_futures_tickers()
+            logger.warning("flow_fapi_tickers_down no_safe_fallback=true")
+    raise RuntimeError("Futures flow unavailable: no coherent futures source")
 
 
 def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
                       opener=None) -> list[dict[str, float]]:
-    """Executed-flow klines: fapi first, Binance Vision spot fallback.
-
-    Both APIs share the same kline row layout (index 7 = quote volume,
-    index 10 = taker-buy quote), so the executed buy/sell split survives
-    the fallback unchanged.
-    """
+    """Binance futures candles; never substitute spot candles."""
     if _fapi_available():
         try:
             bars = fetch_binance_futures_klines(
@@ -224,31 +212,14 @@ def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
                 return bars
         except Exception:
             _fapi_mark_down()
-            logger.warning("flow_fapi_klines_down fallback=vision symbol=%s",
+            logger.warning("flow_fapi_klines_down no_safe_fallback=true symbol=%s",
                            symbol)
-    rows = _http_json(
-        f"{BINANCE_VISION_BASE}/api/v3/klines"
-        f"?symbol={symbol}&interval={interval}&limit={int(limit)}",
-        opener=opener)
-    bars = []
-    for row in rows or ():
-        try:
-            bars.append({
-                "open_time_ms": int(row[0]),
-                "open": float(row[1]), "high": float(row[2]),
-                "low": float(row[3]), "close": float(row[4]),
-                "volume_quote": float(row[7]),
-                "taker_buy_quote": float(row[10]),
-                "close_time_ms": int(row[6]),
-            })
-        except (TypeError, ValueError, IndexError):
-            continue
-    return bars
+    raise RuntimeError("Futures klines unavailable; spot data is not a substitute")
 
 
 def fetch_flow_depth(symbol: str, *, limit: int = 100,
                      opener=None) -> dict[str, list[tuple[float, float]]]:
-    """Order book: fapi first, Binance Vision spot fallback (same shape)."""
+    """Binance futures order book; never substitute spot depth."""
     if _fapi_available():
         try:
             book = fetch_binance_futures_depth(
@@ -257,21 +228,9 @@ def fetch_flow_depth(symbol: str, *, limit: int = 100,
                 return book
         except Exception:
             _fapi_mark_down()
-            logger.warning("flow_fapi_depth_down fallback=vision symbol=%s",
+            logger.warning("flow_fapi_depth_down no_safe_fallback=true symbol=%s",
                            symbol)
-    rows = _http_json(
-        f"{BINANCE_VISION_BASE}/api/v3/depth"
-        f"?symbol={symbol}&limit={int(limit)}", opener=opener)
-
-    def _side(raw) -> list[tuple[float, float]]:
-        out: list[tuple[float, float]] = []
-        for level in raw or ():
-            try:
-                out.append((float(level[0]), float(level[1])))
-            except (TypeError, ValueError, IndexError):
-                continue
-        return out
-    return {"bids": _side(rows.get("bids")), "asks": _side(rows.get("asks"))}
+    raise RuntimeError("Futures depth unavailable; spot data is not a substitute")
 
 
 # ─────────────────────────── metrics ───────────────────────────
@@ -398,11 +357,13 @@ def score_flow_candidate(
         return None
     rate_24h = float(row.get("rate_24h") or 0.0)
     vol_24h = float(row.get("quote_volume") or 0.0)
-    funding_rate = float(row.get("funding_rate") or 0.0)
-    oi_usd = float(row.get("open_interest_usd") or 0.0)
+    funding_rate = row.get("funding_rate")
+    funding_rate = float(funding_rate) if funding_rate is not None else None
+    oi_usd = row.get("open_interest_usd")
+    oi_usd = float(oi_usd) if oi_usd is not None else None
 
-    buy_5m, buy_usd_5m, sell_usd_5m = _executed_share(bars, 3)
-    buy_15m, buy_usd_15m, sell_usd_15m = _executed_share(bars, 3 * 3)
+    buy_5m, buy_usd_5m, sell_usd_5m = _executed_share(bars, 1)
+    buy_15m, buy_usd_15m, sell_usd_15m = _executed_share(bars, 3)
     buy_1h, buy_usd_1h, sell_usd_1h = _executed_share(bars, 12)
     cvd_1h = _cvd_usd(bars, 12)
     cvd_2h = _cvd_usd(bars, 24)
@@ -505,7 +466,7 @@ def score_flow_candidate(
     if depth_ok_notional:
         score += 4
     # Quality extras (funding + open interest): small bonuses only.
-    if 0.0 < oi_usd <= 1e12:
+    if oi_usd is not None and 0.0 < oi_usd <= 1e12:
         score += 2
     if funding_rate and abs(funding_rate) <= 0.001:
         score += 1
@@ -628,7 +589,7 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         f"<b>۲۰٪:</b> {float(sig.get('depth_ratio_20pct') or 0.0):.2f}",
         "",
         "📈 <b>کیفیت بازار (فاندینگ و باز)</b>",
-        f"• <b>نرخ فاندینگ:</b> {float(sig.get('funding_rate') or 0.0) * 100.0:.4f}٪"
+        f"• <b>نرخ فاندینگ:</b> " + (f"{float(sig['funding_rate']) * 100.0:.4f}٪" if sig.get("funding_rate") is not None else "ناموجود")
         + (f" · <b>بهره باز:</b> {_usd(float(sig.get('open_interest_usd') or 0.0))}"
            if float(sig.get('open_interest_usd') or 0.0) > 0 else ""),
         "",
@@ -812,7 +773,7 @@ class FlowEngineWorker:
                 continue
             info = meta.get(base) or {}
             rank = int(info.get("rank") or 0)
-            if rank > 0 and rank > int(self.cfg.max_rank):
+            if rank <= 0 or rank > int(self.cfg.max_rank):
                 continue
             if not info and self.metadata_fn is not None:
                 continue
@@ -824,7 +785,8 @@ class FlowEngineWorker:
                                                  concept_plate=list(tags)):
                     continue
             except Exception:
-                pass
+                logger.warning("flow_pure_crypto_filter_failed base=%s", base, exc_info=True)
+                continue
             price = float(row.get("price") or 0.0)
             if price <= 0 or price > float(self.cfg.max_price_usd):
                 continue
@@ -872,7 +834,7 @@ class FlowEngineWorker:
                             png, caption, reply_to_message_id=root_id) or 0)
                     elif hasattr(self.publisher, "send_photo"):
                         chart_id = int(self.publisher.send_photo(
-                            png, caption) or 0)
+                            png, caption, reply_to_message_id=root_id) or 0)
                 except Exception:
                     logger.warning("flow_engine_chart_failed symbol=%s",
                                    sig.get("symbol"), exc_info=True)

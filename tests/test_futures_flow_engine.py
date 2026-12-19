@@ -190,24 +190,20 @@ def test_vsm_code_series_and_dual_source_fallback(tmp_path):
     assert store.next_public_code("PERP").startswith("VIVA-HYMY-P")
     assert store.next_public_code("SPOT").startswith("VIVA-HYMY-S")
 
-    # Dual-source: fapi down -> Ourbit futures fallback keeps the universe fed.
+    # An unavailable futures venue must never be replaced with spot data.
+    import pytest
     import smart_money.flow_engine as fe
     fe._fapi_mark_down(30)
-
-    def _fake_ourbit():
-        return [{"symbol": "SOLUSDT", "base": "SOL", "price": 120.0,
-                 "quote_volume": 90_000_000.0, "taker_buy_quote": 0.0,
-                 "rate_24h": 0.01, "funding_rate": 0.0001,
-                 "open_interest_usd": 250_000_000.0}]
-    orig = fe.fetch_ourbit_futures_tickers
-    fe.fetch_ourbit_futures_tickers = _fake_ourbit
     try:
-        rows = fe.fetch_universe_tickers()
+        with pytest.raises(RuntimeError, match="no coherent futures source"):
+            fe.fetch_universe_tickers()
+        with pytest.raises(RuntimeError, match="spot data"):
+            fe.fetch_flow_klines("SOLUSDT")
+        with pytest.raises(RuntimeError, match="spot data"):
+            fe.fetch_flow_depth("SOLUSDT")
     finally:
-        fe.fetch_ourbit_futures_tickers = orig
         fe._FAPI_DOWN_UNTIL_MS = 0
-    assert rows and rows[0]["base"] == "SOL"
-    assert rows[0]["funding_rate"] == 0.0001
+
 
 
 def test_hit_engine_domino_replies_and_result_chart():
@@ -261,3 +257,39 @@ def test_hit_engine_domino_replies_and_result_chart():
     assert w.publisher.sent[-1][1] == 602  # close card domino to hit-2
     assert charts and charts[0][2] == st["last_msg_id"] == 603
     assert store_state["sm_flow:pos_index"] == []
+
+
+def test_windows_use_one_and_three_five_minute_bars():
+    bars = _bars(buy_share=0.62, vol=120_000.0)
+    bars[-1]["taker_buy_quote"] = 0.80 * 120_000
+    sig = score_flow_candidate(
+        "FLOW", bars, _depth(bid_mult=1.6), cfg=FlowEngineConfig(),
+        now_ms=T0 + 120 * 300_000, ticker_row=_ticker(rate=0.03), rank=120)
+    assert sig is not None
+    assert abs(sig["buy_share_5m"] - .8) < 1e-9
+    assert abs(sig["buy_share_15m"] - ((.62 * 2 + .8) / 3)) < 1e-9
+    assert sig["funding_rate"] is None
+    assert "ناموجود" in format_flow_signal_card_fa(sig, code="V1")
+
+
+def test_unranked_assets_are_rejected():
+    worker = FlowEngineWorker(cfg=FlowEngineConfig(), publisher=None, next_code_fn=lambda: "V1")
+    rows = [_ticker("UNKNOWN"), _ticker("KNOWN")]
+    meta = {"UNKNOWN": {"rank": 0, "name": "UNKNOWN"},
+            "KNOWN": {"rank": 100, "name": "KNOWN"}}
+    assert [item[1]["base"] for item in worker._eligible_universe(rows, meta, set())] == ["KNOWN"]
+
+
+def test_simple_publisher_chart_is_threaded_document(monkeypatch):
+    import smart_money.telegram as tg
+    calls = []
+    def fake(token, method, **kwargs):
+        calls.append((method, kwargs))
+        return {"message_id": 42}
+    monkeypatch.setattr(tg, "_telegram_post_file", fake)
+    pub = tg.SimpleChannelPublisher("token", "-123")
+    assert pub.send_chart(b"png", "chart", reply_to_message_id=9) == 42
+    method, kw = calls[0]
+    assert method == "sendDocument" and kw["file_field"] == "document"
+    import json
+    assert json.loads(kw["fields"]["reply_parameters"])["message_id"] == 9

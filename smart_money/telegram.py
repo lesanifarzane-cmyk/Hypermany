@@ -793,6 +793,27 @@ class SimpleChannelPublisher:
     def send_text(self, text: str, *, disable_notification: bool = False) -> int:
         return self.send(text, disable_notification=disable_notification)
 
+    def send_chart(self, png: bytes, caption: str, *, reply_to_message_id: int = 0,
+                   filename: str = "VIVA-chart.png") -> int:
+        """Upload the original PNG as a document, threaded to the alert."""
+        if not png:
+            raise TelegramDeliveryError("empty chart payload", retryable=False)
+        fields = {"chat_id": self.chat_id, "caption": sanitize_telegram_html(caption)[:1024],
+                  "parse_mode": "HTML"}
+        if int(reply_to_message_id or 0) > 0:
+            fields["reply_parameters"] = json.dumps({
+                "message_id": int(reply_to_message_id),
+                "allow_sending_without_reply": True,
+            })
+        result = _telegram_post_file(
+            self.token, "sendDocument", fields=fields, file_field="document",
+            file_bytes=png, filename=filename, content_type="image/png",
+            timeout_seconds=self.timeout_seconds, opener=self._opener)
+        message_id = int(result.get("message_id") or 0)
+        if message_id <= 0:
+            raise TelegramDeliveryError("Telegram sendDocument omitted message_id")
+        return message_id
+
     def send_photo(self, png: bytes, caption: str, *,
                    disable_notification: bool = False,
                    reply_to_message_id: int = 0) -> int:
