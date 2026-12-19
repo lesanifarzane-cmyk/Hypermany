@@ -937,6 +937,7 @@ def get_credible_spot_metadata(
             meta[base] = {
                 "rank": rank,
                 "market_cap": mcap,
+                "volume_24h": _f(r.get("total_volume"), 0.0),
                 "name": name,
                 "tags": tags,
                 "trading_status": str(bm.get("status") or ""),
@@ -962,6 +963,7 @@ def get_credible_spot_metadata(
             meta[base] = {
                 "rank": idx,
                 "market_cap": float(info.get("market_cap") or 0.0),
+                "volume_24h": 0.0,
                 "name": name,
                 "tags": tags,
                 "trading_status": "TRADING",
