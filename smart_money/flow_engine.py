@@ -35,9 +35,9 @@ TEHRAN = timezone(timedelta(hours=3, minutes=30))
 @dataclass
 class FlowEngineConfig:
     enabled: bool = True
-    interval_seconds: int = 300
-    initial_delay_seconds: int = 90
-    min_score: int = 65
+    interval_seconds: int = 120
+    initial_delay_seconds: int = 60
+    min_score: int = 58
     # Universe (owner rule): top-500 rank, pure crypto, high liquidity, and
     # never BTC/ETH or the coins permanently held by the wallet pipeline.
     max_rank: int = 500
@@ -45,8 +45,8 @@ class FlowEngineConfig:
     min_24h_quote_volume_usd: float = 30_000_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
     # Stage-2 deep-dive budget per cycle.
-    deep_top_k: int = 6
-    deep_symbol_cooldown_ms: int = 1_800_000
+    deep_top_k: int = 5
+    deep_symbol_cooldown_ms: int = 900_000
     # Publication gates.
     symbol_cooldown_ms: int = 21_600_000
     max_cards_per_hour: int = 3
@@ -55,11 +55,19 @@ class FlowEngineConfig:
     accum_min_depth_ratio: float = 1.10
     accum_max_rate_24h: float = 0.12
     breakout_min_buy_share: float = 0.62
-    breakout_min_vol_ratio: float = 2.5
+    breakout_min_vol_ratio: float = 2.2
     breakout_min_depth_ratio: float = 1.20
     breakout_max_rate_24h: float = 0.35
-    min_cvd_1h_usd: float = 250_000.0
-    min_depth_notional_usd: float = 200_000.0
+    min_cvd_1h_usd: float = 60_000.0
+    min_depth_notional_usd: float = 80_000.0
+    # Volume ignition (owner rule 2026-12-19: fire as soon as volume
+    # starts rising — spike OR two progressive rising bars).
+    ignition_min_vol_ratio: float = 1.9
+    ignition_progressive_vol_ratio: float = 1.25
+    # CVD gate is liquidity-relative so thin venues are never asked
+    # for Binance-sized dollars (absolute floor still applies).
+    cvd_min_rel_to_volume: float = 0.08
+    funding_bonus_max_rate_24h: float = 0.05
     # MM (current rules): fixed risk distance, R-multiple targets, trailing
     # stop activated after TP1.
     sl_buffer_pct: float = 0.004
@@ -194,18 +202,156 @@ def fetch_ourbit_futures_tickers() -> list[dict[str, Any]]:
     return out
 
 
+def fetch_vision_tickers(*, opener=None) -> list[dict[str, Any]]:
+    """Universe tier-2: Binance Vision spot 24h tickers (geo-safe mirror).
+
+    Same shape as the fapi rows minus taker-buy split (that comes from the
+    per-candidate klines). Enriched with Ourbit funding/OI when available so
+    the card keeps its funding and open-interest columns.
+    """
+    try:
+        rows = _http_json(f"{BINANCE_VISION_BASE}/api/v3/ticker/24hr",
+                          opener=opener)
+    except Exception as exc:
+        logger.warning("flow_vision_tickers_failed err=%s", exc)
+        return []
+    extra = _funding_oi_map()
+    out: list[dict[str, Any]] = []
+    for row in rows or ():
+        symbol = str(row.get("symbol") or "")
+        if not symbol.endswith("USDT"):
+            continue
+        base = symbol[:-4]
+        try:
+            price = float(row.get("lastPrice") or 0.0)
+            quote_vol = float(row.get("quoteVolume") or 0.0)
+            open_px = float(row.get("openPrice") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        rate = ((price - open_px) / open_px) if open_px > 0 else 0.0
+        fund, oi = extra.get(base, (0.0, 0.0))
+        out.append({
+            "symbol": symbol, "base": base, "price": price,
+            "quote_volume": quote_vol, "taker_buy_quote": 0.0,
+            "rate_24h": rate,
+            "funding_rate": fund, "open_interest_usd": oi,
+            "source": "vision",
+        })
+    out.sort(key=lambda r: -float(r.get("quote_volume") or 0.0))
+    return out[:160]
+
+
+def _funding_oi_map() -> dict[str, tuple[float, float]]:
+    """{BASE: (funding_rate, open_interest_usd)} from fapi premiumIndex or
+    the always-reachable Ourbit futures tickers."""
+    if _fapi_available():
+        try:
+            rows = _http_json(
+                f"{BINANCE_FUTURES_BASE}/fapi/v1/premiumIndex", timeout=12.0)
+            out: dict[str, tuple[float, float]] = {}
+            for row in rows or ():
+                symbol = str(row.get("symbol") or "")
+                if not symbol.endswith("USDT"):
+                    continue
+                out[symbol[:-4]] = (
+                    float(row.get("lastFundingRate") or 0.0), 0.0)
+            if out:
+                return out
+        except Exception:
+            _fapi_mark_down()
+            logger.warning("flow_funding_map_failed fallback=ourbit")
+    out = {}
+    try:
+        for row in fetch_ourbit_futures_tickers():
+            out[str(row.get("base") or "")] = (
+                float(row.get("funding_rate") or 0.0),
+                float(row.get("open_interest_usd") or 0.0))
+    except Exception:
+        logger.warning("flow_funding_map_ourbit_failed", exc_info=True)
+    return out
+
+
+def fetch_open_interest_usd(symbol: str, *, price: float = 0.0,
+                            opener=None) -> float:
+    """Live open-interest in USD for one symbol (fapi; 0.0 when unknown)."""
+    if not _fapi_available():
+        return 0.0
+    try:
+        data = _http_json(
+            f"{BINANCE_FUTURES_BASE}/fapi/v1/openInterest?symbol={symbol}",
+            timeout=10.0, opener=opener)
+        qty = float((data or {}).get("openInterest") or 0.0)
+        return qty * float(price or 0.0)
+    except Exception:
+        return 0.0
+
+
 def fetch_universe_tickers(*, opener=None) -> list[dict[str, Any]]:
-    """Futures 24h tickers: fapi first, Ourbit futures fallback (circuit
-    breaker keeps the relay budget clean once fapi proves unreachable)."""
+    """Universe ladder: fapi futures → Binance Vision spot → Ourbit futures.
+
+    Owner rule 2026-12-19: the data venue is flexible; what must NOT happen
+    is a silent gap. The circuit breaker keeps fapi probes cheap, Vision is
+    the geo-safe Binance mirror, and Ourbit is the always-reachable floor
+    (its thinner turnover uses a lower volume floor downstream via
+    ``source == "ourbit"`` rows).
+    """
     if _fapi_available():
         try:
             rows = fetch_binance_futures_tickers(opener=opener)
             if rows:
+                for row in rows:
+                    row.setdefault("source", "fapi")
                 return rows
         except Exception:
             _fapi_mark_down()
-            logger.warning("flow_fapi_tickers_down fallback=ourbit_futures")
-    return fetch_ourbit_futures_tickers()
+            logger.warning("flow_fapi_tickers_down fallback=vision")
+    rows = fetch_vision_tickers(opener=opener)
+    if rows:
+        return rows
+    logger.warning("flow_vision_tickers_down fallback=ourbit_futures")
+    out = fetch_ourbit_futures_tickers()
+    for row in out:
+        row.setdefault("source", "ourbit")
+    return out
+
+
+def fetch_flow_market(symbol: str, *, now_ms: int | None = None,
+                      opener=None,
+                      ) -> tuple[list[dict[str, float]],
+                                 dict[str, list[tuple[float, float]]]] | None:
+    """Candles + depth from ONE venue per call (fapi pair, else Vision pair).
+
+    A pair must never mix venues: Ourbit-futures ticker prices against
+    Binance-spot klines/depth (audit finding 2026-12-19) distort every share
+    and CVD number. Returns ``(bars, book)`` or ``None`` when both fail.
+    """
+    if _fapi_available():
+        bars: list[dict[str, float]] | None = None
+        book: dict[str, list[tuple[float, float]]] | None = None
+        failed = False
+        try:
+            bars = fetch_binance_futures_klines(
+                symbol, limit=120, opener=opener, now_ms=now_ms)
+        except Exception:
+            failed = True
+        if bars:
+            try:
+                book = fetch_binance_futures_depth(symbol, opener=opener)
+            except Exception:
+                failed = True
+        if bars and book and (book.get("bids") or book.get("asks")):
+            return bars, book
+        if failed:
+            _fapi_mark_down()
+            logger.warning("flow_fapi_pair_down fallback=vision symbol=%s",
+                           symbol)
+    bars = fetch_flow_klines(symbol, opener=opener, now_ms=now_ms)
+    book = fetch_flow_depth(symbol, opener=opener)
+    if bars and (book.get("bids") or book.get("asks")):
+        return bars, book
+    return None
 
 
 def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
@@ -389,7 +535,22 @@ def score_flow_candidate(
     ticker_row: Mapping[str, Any] | None = None,
     rank: int = 0,
 ) -> dict[str, Any] | None:
-    """Score one deep-dived symbol and return a flow signal dict or None."""
+    """Score one deep-dived symbol and return a flow signal dict or None.
+
+    Two-sided VSM design (owner gate review, 2026-12-19):
+    - DIRECTION is symmetric: the heavier executed side over the true 15m
+      window (3×5m bars) decides LONG or SHORT — «سهم خرید ۵۶٪» means the
+      buy side carries 56% of executed base volume; the sell mirror is the
+      same gate with the sides swapped.
+    - TRIGGER is volume ignition: the engine fires as soon as volume starts
+      rising — a spike (≥1.9× median) OR two progressive rising bars
+      (≥1.25× median and growing) — not after the move is over.
+    - CVD gate is liquidity-relative: max($60K, 8% of 1h executed volume),
+      so a venue with thin liquidity is never asked for Binance-sized dollars.
+    - Depth is precise: the strong side of the 5% band must carry ≥1.10× the
+      weak side, the 10% band must agree, and BOTH sides clear a notional
+      floor — real backing, not a single spoof level.
+    """
     if len(bars) < 24:
         return None
     row = ticker_row or {}
@@ -398,21 +559,33 @@ def score_flow_candidate(
         return None
     rate_24h = float(row.get("rate_24h") or 0.0)
     vol_24h = float(row.get("quote_volume") or 0.0)
-    funding_rate = float(row.get("funding_rate") or 0.0)
+    funding_rate = float(row.get("funding_rate")
+                         or row.get("funding_rate_24h") or 0.0)
     oi_usd = float(row.get("open_interest_usd") or 0.0)
 
-    buy_5m, buy_usd_5m, sell_usd_5m = _executed_share(bars, 3)
-    buy_15m, buy_usd_15m, sell_usd_15m = _executed_share(bars, 3 * 3)
+    # Aligned windows on 5m bars: 1 bar = 5m, 3 bars = 15m, 12 bars = 1h.
+    buy_5m, buy_usd_5m, sell_usd_5m = _executed_share(bars, 1)
+    buy_15m, buy_usd_15m, sell_usd_15m = _executed_share(bars, 3)
     buy_1h, buy_usd_1h, sell_usd_1h = _executed_share(bars, 12)
     cvd_1h = _cvd_usd(bars, 12)
     cvd_2h = _cvd_usd(bars, 24)
+    vol_1h = buy_usd_1h + sell_usd_1h
     bands = _depth_bands(depth, price)
     low_10h, high_10h = _pivot_extremes(bars[-120:])
 
+    # Volume ignition: spike OR progressive ramp (owner: fire at ignition).
     prior_vols = [float(b.get("volume_quote") or 0.0)
                   for b in bars[:-1][-24:] if float(b.get("volume_quote") or 0.0) > 0]
     base_vol = max(1.0, statistics.median(prior_vols)) if prior_vols else 1.0
-    vol_ratio = float(bars[-1].get("volume_quote") or 0.0) / base_vol
+    last_vol = float(bars[-1].get("volume_quote") or 0.0)
+    vol_ratio = last_vol / base_vol
+    prev_vol_ratio = (float(bars[-2].get("volume_quote") or 0.0) / base_vol
+                      if len(bars) >= 2 else 0.0)
+    ignition = (
+        vol_ratio >= float(cfg.ignition_min_vol_ratio)
+        or (prev_vol_ratio >= float(cfg.ignition_progressive_vol_ratio)
+            and vol_ratio >= float(cfg.ignition_progressive_vol_ratio)
+            and vol_ratio > prev_vol_ratio))
 
     last_open = float(bars[-1].get("open") or 0.0)
     bar_ret_pct = ((price - last_open) / last_open * 100.0) if last_open > 0 else 0.0
@@ -424,10 +597,29 @@ def score_flow_candidate(
         if lo12 > 0:
             range_12_pct = (hi12 - lo12) / lo12 * 100.0
 
+    # Precise depth: strong side at 5% must dominate AND 10% must agree,
+    # both sides must clear the notional floor.
     depth_ratio = float(bands.get("ratio_5pct") or 0.0)
+    ratio_10pct = float(bands.get("ratio_10pct") or 0.0)
+    strong_long = depth_ratio
+    strong_short = 1.0 / max(depth_ratio, 1e-9)
     depth_ok_notional = (
         float(bands.get("bid_5pct") or 0.0) >= float(cfg.min_depth_notional_usd)
         and float(bands.get("ask_5pct") or 0.0) >= float(cfg.min_depth_notional_usd))
+    depth_ok_long = (
+        strong_long >= float(cfg.accum_min_depth_ratio)
+        and ratio_10pct >= 1.0
+        and depth_ok_notional)
+    depth_ok_short = (
+        strong_short >= float(cfg.accum_min_depth_ratio)
+        and (1.0 / max(ratio_10pct, 1e-9)) >= 1.0
+        and depth_ok_notional)
+
+    # Liquidity-relative CVD floor (absolute floor still applies).
+    cvd_floor = max(float(cfg.min_cvd_1h_usd),
+                    float(cfg.cvd_min_rel_to_volume) * max(vol_1h, 0.0))
+    cvd_ok_long = cvd_1h >= cvd_floor and cvd_1h > cvd_2h * 0.25
+    cvd_ok_short = (-cvd_1h) >= cvd_floor and cvd_1h < cvd_2h * 0.25
 
     # Breakout detection: price leaving the 40-bar range on real flow.
     win = list(bars[-41:-1])
@@ -436,99 +628,79 @@ def score_flow_candidate(
     breakout_up = hi40 > 0 and price > hi40
     breakout_down = lo40 > 0 and price < lo40
 
+    side_long = buy_15m >= float(cfg.accum_min_buy_share_15m)
+    side_short = (1.0 - buy_15m) >= float(cfg.accum_min_buy_share_15m)
+
     lane = ""
     direction = ""
-    reasons: list[str] = []
-    score = 0
-
     accum_long = (
-        not breakout_down
-        and buy_15m >= float(cfg.accum_min_buy_share_15m)
-        and cvd_1h >= float(cfg.min_cvd_1h_usd)
-        and cvd_1h > cvd_2h * 0.25
-        and depth_ratio >= float(cfg.accum_min_depth_ratio)
-        and depth_ok_notional
-        and rate_24h <= float(cfg.accum_max_rate_24h)
-    )
+        not breakout_down and ignition and side_long
+        and cvd_ok_long and depth_ok_long
+        and rate_24h <= float(cfg.accum_max_rate_24h))
     accum_short = (
-        not breakout_up
-        and (1.0 - buy_15m) >= float(cfg.accum_min_buy_share_15m)
-        and cvd_1h <= -float(cfg.min_cvd_1h_usd)
-        and cvd_1h < cvd_2h * 0.25
-        and float(bands.get("ratio_5pct") or 0.0) > 0
-        and (1.0 / max(depth_ratio, 1e-9)) >= float(cfg.accum_min_depth_ratio)
-        and depth_ok_notional
-        and rate_24h >= -float(cfg.accum_max_rate_24h)
-    )
+        not breakout_up and ignition and side_short
+        and cvd_ok_short and depth_ok_short
+        and rate_24h >= -float(cfg.accum_max_rate_24h))
     breakout_long = (
-        breakout_up
-        and buy_15m >= float(cfg.breakout_min_buy_share)
+        breakout_up and side_long
         and vol_ratio >= float(cfg.breakout_min_vol_ratio)
-        and depth_ratio >= float(cfg.breakout_min_depth_ratio)
+        and strong_long >= float(cfg.breakout_min_depth_ratio)
         and depth_ok_notional
-        and rate_24h <= float(cfg.breakout_max_rate_24h)
-    )
+        and rate_24h <= float(cfg.breakout_max_rate_24h))
     breakout_short = (
-        breakout_down
-        and (1.0 - buy_15m) >= float(cfg.breakout_min_buy_share)
+        breakout_down and side_short
         and vol_ratio >= float(cfg.breakout_min_vol_ratio)
-        and (1.0 / max(depth_ratio, 1e-9)) >= float(cfg.breakout_min_depth_ratio)
+        and strong_short >= float(cfg.breakout_min_depth_ratio)
         and depth_ok_notional
-        and rate_24h >= -float(cfg.breakout_max_rate_24h)
-    )
+        and rate_24h >= -float(cfg.breakout_max_rate_24h))
 
-    if breakout_long:
-        lane, direction = "BREAKOUT_FLOW", "LONG"
-    elif breakout_short:
-        lane, direction = "BREAKOUT_FLOW", "SHORT"
+    if breakout_long or breakout_short:
+        lane = "BREAKOUT_FLOW"
+        direction = "LONG" if breakout_long else "SHORT"
     elif accum_long:
-        lane, direction = "ACCUM_FLOW", "LONG"
+        lane = "ACCUM_FLOW"
+        direction = "LONG"
     elif accum_short:
-        lane, direction = "DISTRIB_FLOW", "SHORT"
+        lane = "DISTRIB_FLOW"
+        direction = "SHORT"
     else:
         return None
 
-    # Composite score: executed flow first, book support second, structure third.
-    side_share = buy_15m if direction == "LONG" else (1.0 - buy_15m)
+    # Symmetric score: side dominance, |CVD| vs floor, strong-side depth,
+    # compression, funding neutrality, direct ignition weight, breakout +8.
+    dom_share = max(buy_15m, 1.0 - buy_15m)
     side_cvd = cvd_1h if direction == "LONG" else -cvd_1h
-    side_depth = depth_ratio if direction == "LONG" else (1.0 / max(depth_ratio, 1e-9))
-    score += min(30, int(round(max(0.0, side_share - 0.50) * 260)))
-    score += min(22, int(round(math.log10(max(10_000.0, abs(side_cvd))) * 3.6)))
-    score += min(18, int(round(min(3.0, side_depth) * 6.0)))
-    score += min(12, int(round(math.log10(max(1_000_000.0, vol_24h)) * 1.2)))
-    if lane == "BREAKOUT_FLOW":
-        score += 10
-    if range_12_pct <= 6.0:
-        score += 6
-    elif range_12_pct <= 12.0:
-        score += 3
-    if depth_ok_notional:
-        score += 4
-    # Quality extras (funding + open interest): small bonuses only.
-    if 0.0 < oi_usd <= 1e12:
-        score += 2
-    if funding_rate and abs(funding_rate) <= 0.001:
-        score += 1
-    score = max(0, min(100, score))
-    if score < int(cfg.min_score):
+    side_depth = strong_long if direction == "LONG" else strong_short
+    side_score = min(25.0, dom_share * 25.0)
+    cvd_score = min(25.0, (abs(side_cvd) / max(cvd_floor, 1.0)) * 20.0)
+    depth_score = min(18.0, (side_depth - 1.0) * 60.0)
+    compression_score = (max(0.0, 15.0 - max(0.0, range_12_pct - 8.0) * 1.2)
+                         if range_12_pct <= 12.0 else 0.0)
+    funding_bonus = (8.0 * (1.0 - min(abs(rate_24h), 0.34) / 0.35)
+                     if abs(rate_24h) <= float(cfg.funding_bonus_max_rate_24h)
+                     else 0.0)
+    ignition_bonus = min(8.0, max(0.0, vol_ratio - 1.0) * 4.0)
+    breakout_bonus = 8.0 if lane == "BREAKOUT_FLOW" else 0.0
+    score = (side_score + cvd_score + depth_score + compression_score
+             + funding_bonus + ignition_bonus + breakout_bonus)
+    if score < float(cfg.min_score):
         return None
 
-    if lane == "BREAKOUT_FLOW":
-        reasons.append(
-            "شکست محدوده ۴۰ کندله با جریان اجرایی واقعی")
-    elif lane == "ACCUM_FLOW":
-        reasons.append("انباشت خریدهای اجرایی (جریان ورود پول)")
-    else:
-        reasons.append("توزیع با فشار فروش اجرایی (جریان خروج پول)")
+    reasons: list[str] = []
+    side_word = "خریدار" if direction == "LONG" else "فروشنده"
     reasons.append(
-        f"حجم خرید اجرایی ۱۵ دقیقه: {side_share * 100.0:.1f}٪ "
+        f"فشار غالب {side_word} در ۱۵ دقیقه: سهم {max(buy_15m, 1.0 - buy_15m) * 100:.0f}٪ "
         f"(خرید ${buy_usd_15m:,.0f} / فروش ${sell_usd_15m:,.0f})")
     reasons.append(
-        f"دلتای حجم اجرایی ۱ ساعته: ${side_cvd:,.0f}")
+        f"دلتای حجم اجرایی ۱ ساعته: ${side_cvd:,.0f} (کف نسبی ${cvd_floor:,.0f})")
     reasons.append(
         f"عدالت دفتر سفارشات (۵٪): {side_depth:.2f} برابر")
+    if ignition:
+        reasons.append(f"حجم در حال شعله‌ور شدن: {vol_ratio:.1f}× میانه")
     if range_12_pct <= 12.0:
         reasons.append(f"فشردگی محدوده ۱۲ کندله ({range_12_pct:.1f}٪)")
+    if breakout_bonus:
+        reasons.append("خروج از محدوده ۴۰ کندله با حجم اجرایی")
 
     highs, lows = _swing_points(bars[-60:])
     zone_top = max((h for _, h in highs), default=high_10h)
@@ -560,7 +732,7 @@ def score_flow_candidate(
         "cvd_1h_usd": cvd_1h,
         "cvd_2h_usd": cvd_2h,
         "depth_ratio_5pct": depth_ratio,
-        "depth_ratio_10pct": float(bands.get("ratio_10pct") or 0.0),
+        "depth_ratio_10pct": ratio_10pct,
         "depth_ratio_20pct": float(bands.get("ratio_20pct") or 0.0),
         "bid_5pct_usd": float(bands.get("bid_5pct") or 0.0),
         "ask_5pct_usd": float(bands.get("ask_5pct") or 0.0),
@@ -665,11 +837,16 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
 
 def render_flow_chart(sig: Mapping[str, Any],
                       bars: Sequence[Mapping[str, float]]) -> bytes | None:
-    """Candles + ALBROX tools (zone band, trendline) + MM lines.
+    """Candles + ALBROX tools + MM lines — owner chart rules 2026-12-19.
 
-    Per owner rule 2026-12-19 the chart closes on the LIVE candle: a forming
-    candle built from the signal price is appended so tools are anchored to
-    what the user sees at send time.
+    Rules enforced here:
+    - the REAL live candle at render time is present (the forming bar is
+      refit to the live price, or a fresh slot is appended);
+    - the live candle is the FIRST candle inside the long/short tool — the
+      zone band and the trendline start at the live candle and project
+      forward into empty space;
+    - no label or text ever lands on candles or tools: MM labels live on the
+      right price axis, the LIVE tag sits above the whole price action.
     """
     try:
         import matplotlib
@@ -677,55 +854,88 @@ def render_flow_chart(sig: Mapping[str, Any],
         import matplotlib.pyplot as plt
     except Exception:
         return None
+    now_ms = int(time.time() * 1000)
     seq = [dict(b) for b in list(bars)[-60:]]
     if len(seq) < 12:
         return None
-    # Append the forming (live) candle anchored at send time.
-    last = seq[-1]
-    live_price = float(sig.get("price") or last.get("close") or 0.0)
-    seq.append({
-        "open_time_ms": int(last.get("open_time_ms") or 0) + 300_000,
-        "open": float(last.get("close") or live_price),
-        "high": max(float(last.get("close") or live_price), live_price),
-        "low": min(float(last.get("close") or live_price), live_price),
-        "close": live_price,
-        "volume_quote": 0.0,
-        "live": True,
-    })
-    fig, ax = plt.subplots(figsize=(10, 5.2), dpi=110)
+    # Real live candle at render time.
+    live_price = float(sig.get("price") or 0.0) or float(
+        seq[-1].get("close") or 0.0)
+    last_close_time = int(seq[-1].get("close_time_ms") or 0)
+    forming = last_close_time >= now_ms
+    if forming:
+        # The last row IS this timeframe's forming candle: refit it to the
+        # live price so the chart never shows a future synthetic candle.
+        last = seq[-1]
+        last["close"] = live_price
+        last["high"] = max(float(last.get("high") or 0.0), live_price)
+        last["low"] = min(float(last.get("low") or 0.0), live_price)
+        last["live"] = True
+    else:
+        slot = now_ms - (now_ms % 300_000)
+        last = seq[-1]
+        seq.append({
+            "open_time_ms": slot,
+            "open": float(last.get("close") or live_price),
+            "high": max(float(last.get("close") or live_price), live_price),
+            "low": min(float(last.get("close") or live_price), live_price),
+            "close": live_price,
+            "volume_quote": 0.0,
+            "live": True,
+        })
+    live_idx = len(seq) - 1
+    fig, ax = plt.subplots(figsize=(10.6, 5.8), dpi=170)
+    hi_all = 0.0
+    lo_all = 1e18
     for i, b in enumerate(seq):
         o = float(b.get("open") or 0.0)
         c = float(b.get("close") or 0.0)
         h = max(float(b.get("high") or 0.0), o, c)
         l = min(float(b.get("low") or 0.0), o, c)
+        hi_all = max(hi_all, h)
+        lo_all = min(lo_all, l) if l > 0 else lo_all
         live = bool(b.get("live"))
         color = "#1b9e4b" if c >= o else "#d62c2c"
         edge = "#111111" if live else color
-        width = 1.6 if live else 1.0
-        ax.plot([i, i], [l, h], color=edge, linewidth=width, zorder=3 if live else 2)
+        width = 1.8 if live else 1.0
+        ax.plot([i, i], [l, h], color=edge, linewidth=width,
+                zorder=3 if live else 2)
         ax.add_patch(plt.Rectangle(
             (i - 0.32, min(o, c)), 0.64, max(abs(c - o), 1e-12),
             facecolor=("#f2c94c" if live else color),
             edgecolor=edge, linewidth=width, zorder=4 if live else 3))
-    # Zone band (ALBROX handoff).
+    fwd = live_idx + 13          # forward room for tools + right-axis tags
+    ax.set_xlim(-2.2, fwd + 1.4)
+    pad = max((hi_all - lo_all) * 0.12, hi_all * 0.004, 1e-9)
+    ax.set_ylim(lo_all - pad * 1.6, hi_all + pad * 3.2)
+
+    # Zone band (ALBROX): STARTS at the live candle (first candle inside the
+    # tool) and projects forward — never painted over past candles.
     zt = float(sig.get("zone_top") or 0.0)
     zb = float(sig.get("zone_bottom") or 0.0)
     if zt > 0 and zb > 0 and zt > zb:
-        ax.axhspan(zb, zt, color="#2f80ed", alpha=0.10, zorder=1)
-        ax.axhline(zt, color="#2f80ed", linewidth=0.9, linestyle="--", zorder=2)
-        ax.axhline(zb, color="#2f80ed", linewidth=0.9, linestyle="--", zorder=2)
-    # Single trendline through the last two swing lows (LONG) or highs (SHORT).
+        ax.fill_between([live_idx, fwd], zb, zt,
+                        color="#2f80ed", alpha=0.10, zorder=1)
+        for lvl in (zt, zb):
+            ax.plot([live_idx, fwd], [lvl, lvl],
+                    color="#2f80ed", linewidth=1.0, linestyle="--", zorder=2)
+
+    # Trendline through the last two swing lows (LONG) / highs (SHORT),
+    # projected forward from the live candle into the tool area.
     highs, lows = _swing_points(seq[:-1])
     pts = lows[-2:] if str(sig.get("direction")) == "LONG" else highs[-2:]
     if len(pts) == 2:
         (i0, p0), (i1, p1) = pts
         if i1 > i0:
             slope = (p1 - p0) / (i1 - i0)
-            x_end = len(seq) - 1
+            x_end = fwd
             ax.plot([i0, x_end], [p0, p0 + slope * (x_end - i0)],
-                    color="#9b51e0", linewidth=1.3, zorder=3)
-    # MM lines.
+                    color="#9b51e0", linewidth=1.4, zorder=3)
+
+    # MM lines full width; labels ONLY on the right axis (never on candles
+    # or tools).
     mm = dict(sig.get("mm") or {})
+    marks: list[tuple[float, str, str]] = []
     for key, color, style in (("entry", "#f2994a", "-"),
                               ("sl", "#eb5757", "--"),
                               ("tp1", "#27ae60", ":"),
@@ -733,11 +943,42 @@ def render_flow_chart(sig: Mapping[str, Any],
                               ("tp3", "#27ae60", ":")):
         value = float(mm.get(key) or 0.0)
         if value > 0:
-            ax.axhline(value, color=color, linewidth=1.0, linestyle=style, zorder=2)
-            ax.text(len(seq) - 0.6, value, f" {key.upper()}",
-                    color=color, fontsize=7, va="center")
-    ax.set_title(f"{sig.get('symbol')} · {sig.get('direction')} · FLOW (live candle highlighted)")
-    ax.grid(alpha=0.25)
+            ax.axhline(value, color=color, linewidth=1.1, linestyle=style,
+                       zorder=2)
+            marks.append((value, key.upper(), color))
+    marks.append((live_price, "LIVE", "#b8860b"))
+    seen: set[float] = set()
+    ticks: list[float] = []
+    labels: list[str] = []
+    colors: list[str] = []
+    for value, label, color in sorted(marks):
+        if value in seen:
+            continue
+        seen.add(value)
+        ticks.append(value)
+        labels.append(f"{label} {value:,.6g}".replace(".0 ", " "))
+        colors.append(color)
+    ax.yaxis.tick_right()
+    ax.set_yticks(ticks)
+    ax.set_yticklabels(labels, fontsize=7.5)
+    for tick_label, color in zip(ax.get_yticklabels(), colors):
+        tick_label.set_color(color)
+        if tick_label.get_text().startswith("LIVE"):
+            tick_label.set_fontweight("bold")
+
+    # LIVE tag above the whole price action (no candle/tool overlap) with a
+    # thin pointer down to the live candle.
+    ax.annotate(
+        "⚡ LIVE", xy=(live_idx, hi_all + pad * 0.4),
+        xytext=(live_idx, hi_all + pad * 1.9),
+        color="#b8860b", fontsize=8.5, fontweight="bold",
+        ha="center", va="bottom",
+        arrowprops=dict(arrowstyle="-", color="#b8860b", linewidth=0.8))
+    ax.set_title(
+        f"{sig.get('symbol')} · {sig.get('direction')} · FLOW "
+        f"· {sig.get('lane') or ''}".strip(),
+        fontsize=10)
+    ax.grid(alpha=0.22)
     fig.tight_layout()
     buf = __import__("io").BytesIO()
     fig.savefig(buf, format="png")
@@ -746,18 +987,14 @@ def render_flow_chart(sig: Mapping[str, Any],
     return buf.read()
 
 
-# ─────────────────────────── worker ───────────────────────────
-
 @dataclass
 class FlowEngineWorker:
     cfg: FlowEngineConfig
     publisher: Any
     next_code_fn: Callable[[], str]
     tickers_fn: Callable[[], list[dict[str, Any]]] = fetch_universe_tickers
-    klines_fn: Callable[[str], list[dict[str, float]]] = (
-        lambda symbol: fetch_flow_klines(symbol))
-    depth_fn: Callable[[str], dict[str, list[tuple[float, float]]]] = (
-        lambda symbol: fetch_flow_depth(symbol))
+    klines_fn: Callable[[str], list[dict[str, float]]] | None = None
+    depth_fn: Callable[[str], dict[str, list[tuple[float, float]]]] | None = None
     metadata_fn: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None
     exclude_assets_fn: Callable[[], set[str]] | None = None
     kv_get: Callable[[str, Any], Any] | None = None
@@ -824,12 +1061,20 @@ class FlowEngineWorker:
                                                  concept_plate=list(tags)):
                     continue
             except Exception:
-                pass
+                # Fail CLOSED: a purity check that crashed must not wave
+                # the candidate through (audit finding 2026-12-19).
+                logger.warning("flow_purity_check_failed base=%s", base,
+                               exc_info=True)
+                continue
             price = float(row.get("price") or 0.0)
             if price <= 0 or price > float(self.cfg.max_price_usd):
                 continue
             vol_24h = float(row.get("quote_volume") or 0.0)
-            if vol_24h < float(self.cfg.min_24h_quote_volume_usd):
+            # Ourbit's futures turnover is venue-thin: its rows use a scaled
+            # floor so the Binance-calibrated gate never blanks the fallback.
+            vol_floor = (5_000_000.0 if str(row.get("source") or "") == "ourbit"
+                         else float(self.cfg.min_24h_quote_volume_usd))
+            if vol_24h < vol_floor:
                 continue
             tb = float(row.get("taker_buy_quote") or 0.0)
             buy_share = (tb / vol_24h) if vol_24h > 0 else 0.5
@@ -837,6 +1082,10 @@ class FlowEngineWorker:
             interest = abs(float(row.get("rate_24h") or 0.0))
             stage1 = (anomaly * 120.0) + (min(interest, 0.25) * 80.0) \
                 + math.log10(max(1.0, vol_24h)) * 1.5
+            if rank <= 0:
+                # Unknown rank (fallback metadata): keep eligible but sunk
+                # in priority so vetted candidates deep-dive first.
+                stage1 -= 25.0
             out.append((stage1, row, rank))
         out.sort(key=lambda item: -item[0])
         return out
@@ -872,7 +1121,8 @@ class FlowEngineWorker:
                             png, caption, reply_to_message_id=root_id) or 0)
                     elif hasattr(self.publisher, "send_photo"):
                         chart_id = int(self.publisher.send_photo(
-                            png, caption) or 0)
+                            png, caption,
+                            reply_to_message_id=root_id) or 0)
                 except Exception:
                     logger.warning("flow_engine_chart_failed symbol=%s",
                                    sig.get("symbol"), exc_info=True)
@@ -932,7 +1182,13 @@ class FlowEngineWorker:
                             now_ms: int) -> int:
         """Evaluate tracked signals against live prices; emit TP/SL hits as
         domino replies (each hit replies to the previous message) and the
-        final result chart replies to the last hit before it."""
+        final result chart replies to the last hit before it.
+
+        Reliability contract (audit finding 2026-12-19): a hit is REMEMBERED
+        only after Telegram accepted its domino card. A failed send retries
+        next cycle instead of silently losing the alert; every crossed TP in
+        a cycle posts its own card (no one-hit-per-cycle stall).
+        """
         sent = 0
         index = [c for c in (self._kv("pos_index", []) or []) if c]
         for code in index:
@@ -952,29 +1208,52 @@ class FlowEngineWorker:
             levels = [("TP1", float(state.get("tp1") or 0.0)),
                       ("TP2", float(state.get("tp2") or 0.0)),
                       ("TP3", float(state.get("tp3") or 0.0))]
-            hit_labels = [h[0] for h in (state.get("hits") or ())]
             new_state = dict(state)
             new_state["hits"] = list(state.get("hits") or ())
+            known = {h[0] for h in new_state["hits"]}
             close_price = 0.0
             close_reason = ""
             for label, level in levels:
-                if level <= 0 or label in hit_labels:
+                if level <= 0 or label in known:
                     continue
                 crossed = (px >= level) if long_side else (px <= level)
-                if crossed:
-                    new_state["hits"].append((label, float(px)))
-                    # trailing per MM rules: after TP1 the stop rides to entry,
-                    # after TP2 it rides to TP1.
-                    if label == "TP1" and entry > 0:
-                        new_state["sl"] = entry
-                    elif label == "TP2":
-                        tp1 = float(state.get("tp1") or 0.0)
-                        if tp1 > 0:
-                            new_state["sl"] = tp1
-                    if label == "TP3":
-                        close_price = float(px)
-                        close_reason = "CLOSED_TP3"
+                if not crossed:
+                    continue
+                # trailing per MM rules: after TP1 the stop rides to entry,
+                # after TP2 it rides to TP1 (visible on the hit card).
+                attempt = dict(new_state)
+                attempt["hits"] = list(new_state["hits"])
+                if label == "TP1" and entry > 0:
+                    attempt["sl"] = entry
+                elif label == "TP2":
+                    tp1 = float(state.get("tp1") or 0.0)
+                    if tp1 > 0:
+                        attempt["sl"] = tp1
+                final = (label == "TP3")
+                card = self._hit_card_fa(attempt, f"🎯 هدف {label}", float(px),
+                                         final=final)
+                try:
+                    reply_to = int(attempt.get("last_msg_id") or 0)
+                    msg_id = 0
+                    if reply_to > 0:
+                        msg_id = int(self.publisher.send(
+                            card, reply_to_message_id=reply_to) or 0)
+                    if msg_id <= 0:
+                        msg_id = int(self.publisher.send(card) or 0)
+                except Exception:
+                    logger.warning("flow_hit_send_failed code=%s label=%s",
+                                   code, label, exc_info=True)
+                    break  # nothing remembered — retry next cycle
+                if msg_id <= 0:
                     break
+                attempt["hits"].append((label, float(px)))
+                attempt["last_msg_id"] = msg_id
+                new_state = attempt
+                known.add(label)
+                sent += 1
+                if final:
+                    close_price = float(px)
+                    close_reason = "CLOSED_TP3"
             if not close_reason and sl > 0:
                 stopped = (px <= sl) if long_side else (px >= sl)
                 if stopped:
@@ -982,29 +1261,6 @@ class FlowEngineWorker:
                     close_reason = "CLOSED_SL"
             if close_reason:
                 new_state["status"] = close_reason
-            # Domino delivery: only NEW hit labels post.
-            old_labels = [h[0] for h in (state.get("hits") or ())]
-            for label, hit_px in new_state["hits"]:
-                if label in old_labels:
-                    continue
-                final = (label == "TP3")
-                card = self._hit_card_fa(new_state, f"🎯 هدف {label}", hit_px,
-                                         final=final)
-                try:
-                    reply_to = int(new_state.get("last_msg_id") or 0)
-                    msg_id = 0
-                    if reply_to > 0:
-                        msg_id = int(self.publisher.send(
-                            card, reply_to_message_id=reply_to) or 0)
-                    if msg_id <= 0:
-                        msg_id = int(self.publisher.send(card) or 0)
-                    if msg_id > 0:
-                        new_state["last_msg_id"] = msg_id
-                except Exception:
-                    logger.warning("flow_hit_send_failed code=%s label=%s",
-                                   code, label, exc_info=True)
-                sent += 1
-            if close_reason:
                 card = self._hit_card_fa(
                     new_state,
                     ("🏁 بستن معامله با هدف سوم" if close_reason == "CLOSED_TP3"
@@ -1022,8 +1278,11 @@ class FlowEngineWorker:
                         new_state["last_msg_id"] = msg_id
                     # Final result chart replies to the last hit before it.
                     try:
-                        close_bars = self.klines_fn(
-                            str(state.get("symbol") or "")) or []
+                        symbol_name = str(state.get("symbol") or "")
+                        if self.klines_fn is not None:
+                            close_bars = self.klines_fn(symbol_name) or []
+                        else:
+                            close_bars = fetch_flow_klines(symbol_name) or []
                     except Exception:
                         close_bars = []
                     png = render_flow_chart({"price": close_price,
@@ -1040,20 +1299,25 @@ class FlowEngineWorker:
                                              "high_10h": max(float(state.get("tp1") or px), close_price) * 1.05,
                                              "base": base}, close_bars)
                     if png:
-                        send_chart = getattr(self.publisher, "send_chart", None)
                         caption = (f"📉 <b>چارت نتیجه</b> · <code>{code}</code> · "
                                    f"{close_reason}")
-                        if callable(send_chart) and new_state.get("last_msg_id"):
+                        send_chart = getattr(self.publisher, "send_chart", None)
+                        reply_to_msg = int(new_state.get("last_msg_id") or 0)
+                        if callable(send_chart) and reply_to_msg:
                             send_chart(png, caption,
-                                       reply_to_message_id=int(
-                                           new_state["last_msg_id"]))
+                                       reply_to_message_id=reply_to_msg)
+                        elif hasattr(self.publisher, "send_photo"):
+                            self.publisher.send_photo(
+                                png, caption,
+                                reply_to_message_id=reply_to_msg)
                 except Exception:
                     logger.warning("flow_close_send_failed code=%s", code,
                                    exc_info=True)
                 sent += 1
                 index.remove(code)
                 self._kv_set("pos_index", index)
-            # Persist AFTER delivery so the domino tail (last_msg_id) survives.
+            # Persist AFTER delivery so the domino tail (last_msg_id) and
+            # only-delivered hits survive a Telegram outage.
             self._kv_set(f"pos:{code}", new_state)
         return sent
 
@@ -1109,9 +1373,24 @@ class FlowEngineWorker:
                 continue
             symbol = str(row.get("symbol") or f"{base}USDT")
             try:
-                bars = self.klines_fn(symbol)
-                depth = self.depth_fn(symbol)
+                if self.klines_fn is not None:
+                    bars = list(self.klines_fn(symbol) or [])
+                    depth = (dict(self.depth_fn(symbol) or {})
+                             if self.depth_fn is not None else {})
+                else:
+                    market = fetch_flow_market(symbol, now_ms=now_ms)
+                    if market is None:
+                        continue
+                    bars, depth = market
+                    # Live OI enrichment only on the real-data path (keeps
+                    # injected-fixture runs fully offline).
+                    row = dict(row)
+                    if not float(row.get("open_interest_usd") or 0.0):
+                        row["open_interest_usd"] = fetch_open_interest_usd(
+                            symbol, price=float(row.get("price") or 0.0))
             except Exception:
+                continue
+            if not bars:
                 continue
             self._deep_seen[base] = now_ms
             deep_done += 1
