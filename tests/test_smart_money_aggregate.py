@@ -163,8 +163,9 @@ def test_activity_report_dedupes_events_and_includes_gold_and_spot():
     assert "حجم تجمعی لانگها" in text
     assert "قیمت میانگین ورود شورت ها" in text
     assert "حجم تجمعی شورت ها" in text
-    assert "💎 الماس (>75%): لانگ 0 از 1 / شورت 1 از 1" in text
-    assert "🥇 طلایی (65–75%): لانگ 1 از 2 / شورت 0 از 2" in text
+    assert "💎 <b>الماس (&gt;75%):</b> لانگ 0 از 1 / شورت 1 از 1" in text or \
+        "💎 <b>الماس (>75%):</b> لانگ 0 از 1 / شورت 1 از 1" in text
+    assert "🥇 <b>طلایی (65–75%):</b> لانگ 1 از 2 / شورت 0 از 2" in text
 
     # market="PERP" excludes SPOT rows (Futures-only mode).
     perp_only = activity_summary(
@@ -378,7 +379,7 @@ def test_fresh_filter_excludes_legacy_shorts_from_entries_and_cohorts():
         fresh_window_hours=48, fresh_deviation_pct=8)
     assert "48 ساعت اخیر" in pages[0]
     assert "±8٪" in pages[0]
-    assert "🕰 قدیمی (خارج از میانگین): 0 لانگ / 2 شورت" in pages[0]
+    assert "🕰 <b>قدیمی (خارج از میانگین):</b> 0 لانگ / 2 شورت" in pages[0]
 
     cohorts = open_cohorts(
         positions, market="PERP", now_ms=now,
@@ -541,7 +542,7 @@ def test_every_line_starts_with_persian_word_and_mm_card_math():
     _assert_rtl_lines(tp1_msg)
     assert "مدیریت سرمایه" in format_aggregate_trade_fa(trade)
     assert "جزئیات این پله (مبنای 1,000 دلار)" in tp1_msg
-    assert "پله دوم: پر نشده و سفارش آن لغو شد" in tp1_msg
+    assert "<b>وضعیت پله دوم:</b> پر نشده و سفارش آن لغو شد" in tp1_msg
     for reason in ("TP3", "TRAIL_STOP", "CANDLE_REVERSAL", "WALLET_EXIT", "STOP"):
         ex_msg = format_exit_fa(
             trade, reason=reason, price="104", wallet_count=3, hit_tps=1,

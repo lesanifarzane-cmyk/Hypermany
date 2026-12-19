@@ -348,12 +348,13 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
     assert store.get_aggregate_trade(rec["trade_id"])["status"] == "OPEN"
 
     pub, details = _Pub(), _Details()
-    worker = AggregateOutboxWorker(store, pub, details=details)
+    worker = AggregateOutboxWorker(store, details=details, publisher=pub)
     _drain(store, worker, pb_ms + 14_400_100)
     assert len(pub.sent) == 1
     assert "TP1" in pub.sent[0][0] and pub.sent[0][1] == 555
-    assert len(details.charts) == 1 and details.charts[0][0] == b"TP1-PNG"
-    assert rendered_tags == [("TP1", 1)]
+    # Owner rule 2026-12-19: TP hits carry NO charts (domino text-only).
+    assert details.charts == []
+    assert rendered_tags == []
 
     # Next candle hits STOP at stamp T, while wallet exit occurred EARLIER at T-1000.
     # Wallet exit MUST win precedence and emit AGGREGATE_EXIT reply + 1 final chart.
@@ -380,9 +381,12 @@ def test_trailing_stop_disabled_and_tp1_exit_replies_with_precedence(tmp_path):
     assert exited["status"] == "EXITED_WAITING_COHORT_FLAT"
     _drain(store, worker, now2 + 100)
     assert len(pub.sent) == 2
-    assert "خروج" in pub.sent[1][0] and pub.sent[1][1] == 555
-    assert "تارگت‌های خورده: <b>1 از 3</b>" in pub.sent[1][0]
-    assert len(details.charts) == 2 and details.charts[1][0] == b"EXIT-PNG"
+    # Domino: the exit text replies to the LAST HIT message (TP1 = id 101).
+    assert "خروج" in pub.sent[1][0] and pub.sent[1][1] == 101
+    assert "<b>تارگت‌های خورده:</b> <b>1 از 3</b>" in pub.sent[1][0]
+    # Only the RESULT chart is rendered (hits carry none).
+    assert len(details.charts) == 1 and details.charts[0][0] == b"EXIT-PNG"
+    assert rendered_tags == [("EXIT", 1)]
 
 
 def test_opposite_gate_3pct_favorable_and_exited_does_not_block(tmp_path):
@@ -852,7 +856,7 @@ def test_v3_e2_cancel_on_tp1_and_post_tp1_reversal_candle_exit(tmp_path):
     worker = AggregateOutboxWorker(store, pub, details=details)
     _drain(store, worker, now_after + 100)
     assert len(pub.sent) == 2
-    assert "پله دوم: پر نشده و سفارش آن لغو شد" in pub.sent[0][0]
+    assert "<b>وضعیت پله دوم:</b> پر نشده و سفارش آن لغو شد" in pub.sent[0][0]
     assert "انگالف نزولی" in pub.sent[1][0]
     assert "نتیجه مدیریت سرمایه" in pub.sent[1][0]
 

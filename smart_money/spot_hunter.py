@@ -45,6 +45,7 @@ from data.ourbit_spot import (
     is_credible_spot_asset,
     is_pure_crypto_spot_asset,
 )
+from smart_money.card_text import bold_line_labels
 
 logger = logging.getLogger("smart_money.spot_hunter")
 _CARD_SEP = "━━━━━━━━━━━━━━━━━━"
@@ -970,7 +971,7 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         f"🆔 <code>{_esc(code)}</code>",
         "⚡ شکار اسمارت مانی · <b>VIVA-MON-SPOT</b>",
     ])
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 class SpotHunterWorker:

@@ -1900,10 +1900,12 @@ class SqlRadarStore:
         Uses a dedicated sentinel row inside ``smart_money_chart_budgets`` (which
         already carries PostgreSQL RLS grants for ``viva_app`` and is excluded from
         ``prune()``) so no extra schema migration is required.
-        Format: ``VIVA-HYMY-P0000001`` (perp) or ``VIVA-HYMY-S0000001`` (spot).
+        Format: ``VIVA-HYMY-P0000001`` (perp), ``VIVA-HYMY-S0000001`` (spot),
+        ``VIVA-HYMY-V0000001`` (VSM futures-flow series, owner rule 2026-12-19).
         """
         self.init_schema()
-        prefix = "S" if str(market or "PERP").strip().upper() == "SPOT" else "P"
+        market_u = str(market or "PERP").strip().upper()
+        prefix = "S" if market_u == "SPOT" else ("V" if market_u == "VSM" else "P")
         key = f"__SEQ_PUBLIC_CODE_{prefix}__"
         now = _now_ms()
         with self._connection() as db:

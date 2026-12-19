@@ -491,7 +491,8 @@ class DetailsChartPublisher:
         self.chat_username = ""
 
     def _post_multipart(self, method: str, fields: dict, *, photo: bytes = b"",
-                        photo_name: str = "chart.png") -> dict:
+                        photo_name: str = "chart.png",
+                        file_field: str = "photo") -> dict:
         boundary = "----vivasmc" + hashlib.sha256(
             (method + str(time.time())).encode()).hexdigest()[:16]
         parts = []
@@ -499,7 +500,7 @@ class DetailsChartPublisher:
             parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"'
                           f'\r\n\r\n{value}\r\n').encode("utf-8"))
         if photo:
-            parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+            parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
                           f'filename="{photo_name}"\r\nContent-Type: image/png\r\n\r\n')
                          .encode("utf-8") + photo + b"\r\n")
         parts.append(f"--{boundary}--\r\n".encode("utf-8"))
@@ -604,7 +605,14 @@ class DetailsChartPublisher:
 
     def send_chart(self, png: bytes, caption: str, *,
                    reply_to_message_id: int = 0,
-                   reply_markup: dict | None = None) -> int:
+                   reply_markup: dict | None = None,
+                   filename: str = "VIVA-chart.png") -> int:
+        """Send the chart as a DOCUMENT (lossless PNG).
+
+        Owner rule 2026-12-19 (chart quality): Telegram's sendPhoto converts
+        PNGs to JPEG capped at 1280px — labels and candles visibly blur.
+        sendDocument delivers the exact rendered pixels (2160x1224 at 144dpi).
+        """
         fields = {"chat_id": self.chat_id, "caption": caption}
         if int(reply_to_message_id or 0) > 0:
             fields["reply_parameters"] = json.dumps({
@@ -613,10 +621,12 @@ class DetailsChartPublisher:
             })
         if isinstance(reply_markup, dict) and reply_markup:
             fields["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
-        result = self._post_multipart("sendPhoto", fields, photo=png)
+        result = self._post_multipart("sendDocument", fields, photo=png,
+                                      photo_name=filename,
+                                      file_field="document")
         message_id = int(result.get("message_id") or 0)
         if message_id <= 0:
-            raise TelegramDeliveryError("Telegram sendPhoto omitted message_id")
+            raise TelegramDeliveryError("Telegram sendDocument omitted message_id")
         return message_id
 
     def edit_reply_markup(self, message_id: int, reply_markup: dict) -> bool:
