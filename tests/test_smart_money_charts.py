@@ -38,13 +38,15 @@ def test_render_position_chart_returns_png():
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
 
 
-def test_send_chart_posts_photo_and_returns_message_id():
+def test_send_chart_posts_document_lossless_and_returns_message_id():
+    # Owner rule 2026-12-19 (chart quality): sendDocument keeps the exact PNG
+    # pixels; sendPhoto's JPEG-1280 conversion blurred labels and candles.
     opener, calls = _opener_factory([{"ok": True, "result": {"message_id": 77}}])
     pub = DetailsChartPublisher("tok", "-1001", opener=opener)
     mid = pub.send_chart(b"\x89PNGfake", "caption")
     assert mid == 77
-    assert calls[0].full_url.endswith("/sendPhoto")
-    assert b'name="photo"' in calls[0].data and b"\x89PNGfake" in calls[0].data
+    assert calls[0].full_url.endswith("/sendDocument")
+    assert b'name="document"' in calls[0].data and b"\x89PNGfake" in calls[0].data
 
 
 def test_verify_destination_requires_exact_title():

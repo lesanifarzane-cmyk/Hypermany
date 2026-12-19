@@ -22,6 +22,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
+from smart_money.card_text import bold_line_labels
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ def fetch_binance_futures_tickers(*, opener=None) -> list[dict[str, Any]]:
             "symbol": symbol, "base": base, "price": price,
             "quote_volume": quote_vol, "taker_buy_quote": taker_buy,
             "rate_24h": rate,
+            "funding_rate": 0.0, "open_interest_usd": 0.0,
         })
     return out
 
@@ -134,6 +136,133 @@ def fetch_binance_futures_depth(
     rows = _http_json(
         f"{BINANCE_FUTURES_BASE}/fapi/v1/depth?symbol={symbol}&limit={int(limit)}",
         opener=opener)
+    def _side(raw) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for level in raw or ():
+            try:
+                out.append((float(level[0]), float(level[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        return out
+    return {"bids": _side(rows.get("bids")), "asks": _side(rows.get("asks"))}
+
+
+# ── geo-free fallbacks (owner rule 2026-12-19): ``fapi.binance.com`` is
+# geo-blocked from the production egress — the whole project standardised on
+# ``data-api.binance.vision`` (no geo-block) and the Ourbit futures API. The
+# flow engine prefers fapi when reachable and falls back without losing the
+# executed-flow metrics (Vision spot klines carry the same taker-buy split).
+
+BINANCE_VISION_BASE = "https://data-api.binance.vision"
+_FAPI_DOWN_UNTIL_MS = 0
+
+
+def _fapi_available() -> bool:
+    return time.time() * 1000 >= _FAPI_DOWN_UNTIL_MS
+
+
+def _fapi_mark_down(minutes: int = 30) -> None:
+    global _FAPI_DOWN_UNTIL_MS
+    _FAPI_DOWN_UNTIL_MS = time.time() * 1000 + minutes * 60_000
+
+
+def fetch_ourbit_futures_tickers() -> list[dict[str, Any]]:
+    """Ourbit futures 24h tickers (contract API — always reachable).
+
+    Adds the quality extras the mandate asks for: ``funding_rate`` and
+    ``open_interest_usd``. ``taker_buy_quote`` is unknown here (0.0) — the
+    executed share comes from the per-candidate klines.
+    """
+    from data.ourbit import get_ourbit_tickers
+    out: list[dict[str, Any]] = []
+    for row in get_ourbit_tickers(use_cache=True) or ():
+        symbol = str(row.get("symbol") or "").upper()
+        if not symbol.endswith("USDT"):
+            continue
+        base = symbol[:-4]
+        price = float(row.get("last_price") or 0.0)
+        if price <= 0:
+            continue
+        out.append({
+            "symbol": symbol, "base": base, "price": price,
+            "quote_volume": float(row.get("turnover24h") or 0.0),
+            "taker_buy_quote": 0.0,
+            "rate_24h": float(row.get("price_change_24h") or 0.0) / 100.0,
+            "funding_rate": float(row.get("funding_rate") or 0.0),
+            "open_interest_usd": float(row.get("open_interest") or 0.0),
+        })
+    return out
+
+
+def fetch_universe_tickers(*, opener=None) -> list[dict[str, Any]]:
+    """Futures 24h tickers: fapi first, Ourbit futures fallback (circuit
+    breaker keeps the relay budget clean once fapi proves unreachable)."""
+    if _fapi_available():
+        try:
+            rows = fetch_binance_futures_tickers(opener=opener)
+            if rows:
+                return rows
+        except Exception:
+            _fapi_mark_down()
+            logger.warning("flow_fapi_tickers_down fallback=ourbit_futures")
+    return fetch_ourbit_futures_tickers()
+
+
+def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
+                      opener=None) -> list[dict[str, float]]:
+    """Executed-flow klines: fapi first, Binance Vision spot fallback.
+
+    Both APIs share the same kline row layout (index 7 = quote volume,
+    index 10 = taker-buy quote), so the executed buy/sell split survives
+    the fallback unchanged.
+    """
+    if _fapi_available():
+        try:
+            bars = fetch_binance_futures_klines(
+                symbol, interval=interval, limit=limit, opener=opener)
+            if bars:
+                return bars
+        except Exception:
+            _fapi_mark_down()
+            logger.warning("flow_fapi_klines_down fallback=vision symbol=%s",
+                           symbol)
+    rows = _http_json(
+        f"{BINANCE_VISION_BASE}/api/v3/klines"
+        f"?symbol={symbol}&interval={interval}&limit={int(limit)}",
+        opener=opener)
+    bars = []
+    for row in rows or ():
+        try:
+            bars.append({
+                "open_time_ms": int(row[0]),
+                "open": float(row[1]), "high": float(row[2]),
+                "low": float(row[3]), "close": float(row[4]),
+                "volume_quote": float(row[7]),
+                "taker_buy_quote": float(row[10]),
+                "close_time_ms": int(row[6]),
+            })
+        except (TypeError, ValueError, IndexError):
+            continue
+    return bars
+
+
+def fetch_flow_depth(symbol: str, *, limit: int = 100,
+                     opener=None) -> dict[str, list[tuple[float, float]]]:
+    """Order book: fapi first, Binance Vision spot fallback (same shape)."""
+    if _fapi_available():
+        try:
+            book = fetch_binance_futures_depth(
+                symbol, limit=limit, opener=opener)
+            if book.get("bids") or book.get("asks"):
+                return book
+        except Exception:
+            _fapi_mark_down()
+            logger.warning("flow_fapi_depth_down fallback=vision symbol=%s",
+                           symbol)
+    rows = _http_json(
+        f"{BINANCE_VISION_BASE}/api/v3/depth"
+        f"?symbol={symbol}&limit={int(limit)}", opener=opener)
+
     def _side(raw) -> list[tuple[float, float]]:
         out: list[tuple[float, float]] = []
         for level in raw or ():
@@ -269,6 +398,8 @@ def score_flow_candidate(
         return None
     rate_24h = float(row.get("rate_24h") or 0.0)
     vol_24h = float(row.get("quote_volume") or 0.0)
+    funding_rate = float(row.get("funding_rate") or 0.0)
+    oi_usd = float(row.get("open_interest_usd") or 0.0)
 
     buy_5m, buy_usd_5m, sell_usd_5m = _executed_share(bars, 3)
     buy_15m, buy_usd_15m, sell_usd_15m = _executed_share(bars, 3 * 3)
@@ -373,6 +504,11 @@ def score_flow_candidate(
         score += 3
     if depth_ok_notional:
         score += 4
+    # Quality extras (funding + open interest): small bonuses only.
+    if 0.0 < oi_usd <= 1e12:
+        score += 2
+    if funding_rate and abs(funding_rate) <= 0.001:
+        score += 1
     score = max(0, min(100, score))
     if score < int(cfg.min_score):
         return None
@@ -413,6 +549,8 @@ def score_flow_candidate(
         "lane": lane,
         "price": price,
         "rate_24h": rate_24h,
+        "funding_rate": funding_rate,
+        "open_interest_usd": oi_usd,
         "vol_24h_usd": vol_24h,
         "buy_share_5m": buy_5m,
         "buy_share_15m": buy_15m,
@@ -470,40 +608,45 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     mm = dict(sig.get("mm") or {})
     side = "🟢" if direction_en == "LONG" else "🔴"
     lines = [
-        f"{side} <b>VIVA-HYPERMONEY · جریان سفارشات فیوچرز</b>",
+        f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
+        f"🏷 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b> (<b>{lane_fa}</b>)",
+        f"⚡️ <b>قیمت لایو:</b> <code>{float(sig.get('price') or 0.0):.6g}</code>",
         "━" * 20,
-        f"<b>{sig.get('symbol')}</b> · {direction_fa} ({lane_fa})",
-        f"قیمت مرجع: <code>{float(sig.get('price') or 0.0):.6g}</code>",
         "",
         "📊 <b>جریان اجرایی (انجام‌شده)</b>",
-        f"• خرید/فروش ۱۵ دقیقه: خرید {_usd(float(sig.get('executed_buy_15m_usd') or 0.0))} / "
+        f"• <b>خرید/فروش ۱۵ دقیقه:</b> خرید {_usd(float(sig.get('executed_buy_15m_usd') or 0.0))} / "
         f"فروش {_usd(float(sig.get('executed_sell_15m_usd') or 0.0))} "
         f"({float(sig.get('buy_share_15m') or 0.5) * 100.0:.1f}٪ خریدار)",
-        f"• دلتای حجم ۱ ساعته: <b>{_usd(float(sig.get('cvd_1h_usd') or 0.0))}</b>",
-        f"• نسبت حجم آخرین کندل به میانه: {float(sig.get('vol_ratio') or 0.0):.1f}×",
+        f"• <b>دلتای حجم ۱ ساعته:</b> {_usd(float(sig.get('cvd_1h_usd') or 0.0))}",
+        f"• <b>نسبت حجم آخرین کندل به میانه:</b> {float(sig.get('vol_ratio') or 0.0):.1f}×",
         "",
         "📖 <b>دفتر سفارشات</b>",
-        f"• عمق خرید/فروش ۵٪: {_usd(float(sig.get('bid_5pct_usd') or 0.0))} / "
+        f"• <b>عمق خرید/فروش ۵٪:</b> {_usd(float(sig.get('bid_5pct_usd') or 0.0))} / "
         f"{_usd(float(sig.get('ask_5pct_usd') or 0.0))} "
         f"(نسبت {float(sig.get('depth_ratio_5pct') or 0.0):.2f})",
-        f"• نسبت ۱۰٪: {float(sig.get('depth_ratio_10pct') or 0.0):.2f} · "
-        f"۲۰٪: {float(sig.get('depth_ratio_20pct') or 0.0):.2f}",
+        f"• <b>نسبت ۱۰٪:</b> {float(sig.get('depth_ratio_10pct') or 0.0):.2f} · "
+        f"<b>۲۰٪:</b> {float(sig.get('depth_ratio_20pct') or 0.0):.2f}",
+        "",
+        "📈 <b>کیفیت بازار (فاندینگ و باز)</b>",
+        f"• <b>نرخ فاندینگ:</b> {float(sig.get('funding_rate') or 0.0) * 100.0:.4f}٪"
+        + (f" · <b>بهره باز:</b> {_usd(float(sig.get('open_interest_usd') or 0.0))}"
+           if float(sig.get('open_interest_usd') or 0.0) > 0 else ""),
         "",
         "🧩 <b>ساختار البروکس</b>",
-        f"• ناحیه: سقف <code>{float(sig.get('zone_top') or 0.0):.6g}</code> / "
+        f"• <b>ناحیه:</b> سقف <code>{float(sig.get('zone_top') or 0.0):.6g}</code> / "
         f"کف <code>{float(sig.get('zone_bottom') or 0.0):.6g}</code>",
-        f"• محدوده ۱۲ کندله: {float(sig.get('range_12_pct') or 0.0):.1f}٪ · "
-        f"فاصله از کف ۱۰ ساعته: "
+        f"• <b>محدوده ۱۲ کندله:</b> {float(sig.get('range_12_pct') or 0.0):.1f}٪ · "
+        f"<b>فاصله از کف ۱۰ ساعته:</b> "
         f"{((float(sig.get('price') or 0.0) - float(sig.get('low_10h') or 1.0)) / max(float(sig.get('low_10h') or 1.0), 1e-9)) * 100.0:.1f}٪",
         "",
         "🎯 <b>ابزار ورود و خروج (قوانین فعلی مدیریت سرمایه)</b>",
-        f"• ورود: <code>{float(mm.get('entry') or 0.0):.6g}</code>",
-        f"• حد ضرر: <code>{float(mm.get('sl') or 0.0):.6g}</code>",
-        f"• اهداف: <code>{float(mm.get('tp1') or 0.0):.6g}</code> / "
+        f"• <b>ورود:</b> <code>{float(mm.get('entry') or 0.0):.6g}</code>",
+        f"• <b>حد ضرر:</b> <code>{float(mm.get('sl') or 0.0):.6g}</code>",
+        f"• <b>اهداف:</b> <code>{float(mm.get('tp1') or 0.0):.6g}</code> / "
         f"<code>{float(mm.get('tp2') or 0.0):.6g}</code> / "
         f"<code>{float(mm.get('tp3') or 0.0):.6g}</code>",
-        f"• حد ضرر شناور: {mm.get('trailing') or '—'}",
-        f"• اهرم پیشنهادی: حداکثر {int(mm.get('leverage') or 10)}×",
+        f"• <b>حد ضرر شناور:</b> {mm.get('trailing') or '—'}",
+        f"• <b>اهرم پیشنهادی:</b> حداکثر {int(mm.get('leverage') or 10)}×",
         "",
         "📋 <b>دلایل</b>",
     ]
@@ -511,11 +654,11 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         lines.append(f"• {reason}")
     lines += [
         "",
-        f"⏰ زمان تهران: {_tehran(int(sig.get('detected_at_ms') or 0))}",
-        f"🔢 <code>{code}</code>",
+        f"⏱ <b>زمان تهران:</b> {_tehran(int(sig.get('detected_at_ms') or 0))}",
+        f"🆔 <code>{code}</code>",
         "⚡ <b>VIVA-MON-1D</b>",
     ]
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 # ─────────────────────────── chart ───────────────────────────
@@ -610,11 +753,11 @@ class FlowEngineWorker:
     cfg: FlowEngineConfig
     publisher: Any
     next_code_fn: Callable[[], str]
-    tickers_fn: Callable[[], list[dict[str, Any]]] = fetch_binance_futures_tickers
+    tickers_fn: Callable[[], list[dict[str, Any]]] = fetch_universe_tickers
     klines_fn: Callable[[str], list[dict[str, float]]] = (
-        lambda symbol: fetch_binance_futures_klines(symbol))
+        lambda symbol: fetch_flow_klines(symbol))
     depth_fn: Callable[[str], dict[str, list[tuple[float, float]]]] = (
-        lambda symbol: fetch_binance_futures_depth(symbol))
+        lambda symbol: fetch_flow_depth(symbol))
     metadata_fn: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None
     exclude_assets_fn: Callable[[], set[str]] | None = None
     kv_get: Callable[[str, Any], Any] | None = None
@@ -706,31 +849,213 @@ class FlowEngineWorker:
         code = str(self.next_code_fn() or "")
         text = format_flow_signal_card_fa(sig, code=code)
         png = render_flow_chart(sig, bars)
+        chat_id = str(getattr(self.publisher, "chat_id", "") or "")
         try:
-            reply_to = 0
-            if png and hasattr(self.publisher, "send_photo"):
-                header = (
-                    f"{'🟢' if str(sig.get('direction')) == 'LONG' else '🔴'} "
-                    f"<b>{sig.get('symbol')}</b> · "
-                    f"{'لانگ' if str(sig.get('direction')) == 'LONG' else 'شورت'} · "
-                    f"جریان سفارشات فیوچرز\n<code>{code}</code>"
+            if self.separator is not None:
+                self.separator.maybe_send_before(
+                    self.publisher, chat_id=chat_id,
+                    group_key=f"VSM:{code}")
+            # Threading design (2026-12-19): the initial alert is the root;
+            # the confirmation carries ONLY the chart and replies to it.
+            root_id = int(self.publisher.send(text) or 0)
+            chart_id = 0
+            if png and root_id > 0:
+                caption = (
+                    f"📈 <b>تایید چارت</b> · <code>{code}</code> · "
+                    f"{sig.get('symbol')} · "
+                    f"{'لانگ' if str(sig.get('direction')) == 'LONG' else 'شورت'}"
                 )
                 try:
-                    reply_to = int(self.publisher.send_photo(png, header))
+                    send_chart = getattr(self.publisher, "send_chart", None)
+                    if callable(send_chart):
+                        chart_id = int(send_chart(
+                            png, caption, reply_to_message_id=root_id) or 0)
+                    elif hasattr(self.publisher, "send_photo"):
+                        chart_id = int(self.publisher.send_photo(
+                            png, caption) or 0)
                 except Exception:
-                    logger.warning("flow_engine_photo_failed symbol=%s",
+                    logger.warning("flow_engine_chart_failed symbol=%s",
                                    sig.get("symbol"), exc_info=True)
-            if reply_to > 0:
-                self.publisher.send(text, reply_to_message_id=reply_to)
-            else:
-                self.publisher.send(text)
+            if self.separator is not None:
+                self.separator.mark_posted(chat_id, group_key=f"VSM:{code}")
         except Exception:
             logger.exception("flow_engine_publish_failed symbol=%s",
                              sig.get("symbol"))
             return False
         self._mark_sent(str(sig.get("base") or ""), now_ms)
         self._sent_at.append(int(now_ms))
+        self._track_position(sig, code=code, root_id=root_id,
+                             chart_id=chart_id, now_ms=now_ms)
         return True
+
+    # ── position tracking (TP/SL domino hits) ──
+    def _track_position(self, sig: Mapping[str, Any], *, code: str,
+                        root_id: int, chart_id: int, now_ms: int) -> None:
+        mm = dict(sig.get("mm") or {})
+        state = {
+            "code": code,
+            "base": str(sig.get("base") or ""),
+            "symbol": str(sig.get("symbol") or ""),
+            "direction": str(sig.get("direction") or ""),
+            "entry": float(mm.get("entry") or 0.0),
+            "sl": float(mm.get("sl") or 0.0),
+            "tp1": float(mm.get("tp1") or 0.0),
+            "tp2": float(mm.get("tp2") or 0.0),
+            "tp3": float(mm.get("tp3") or 0.0),
+            "root_id": int(root_id or 0),
+            "chart_id": int(chart_id or 0),
+            "last_msg_id": int(root_id or 0),
+            "hits": [],
+            "opened_at_ms": int(now_ms),
+            "status": "OPEN",
+        }
+        index = [c for c in (self._kv("pos_index", []) or []) if c]
+        index.append(code)
+        self._kv_set("pos_index", index)
+        self._kv_set(f"pos:{code}", state)
+
+    def _hit_card_fa(self, state: Mapping[str, Any], label: str, price: float,
+                     *, final: bool = False) -> str:
+        direction_fa = "لانگ" if state.get("direction") == "LONG" else "شورت"
+        icon = "✅" if not final else ("🏁" if state.get("status") == "CLOSED_TP3"
+                                      else "🛑")
+        lines = [
+            f"{icon} <b>{label} · {state.get('symbol')} ({direction_fa})</b>",
+            f"⚡️ <b>قیمت لایو:</b> <code>{float(price):.6g}</code>",
+            f"🎯 <b>وضعیت:</b> {len(state.get('hits') or ())} هدف خورده · "
+            f"حد ضرر فعلی <code>{float(state.get('sl') or 0.0):.6g}</code>",
+            f"🆔 <code>{state.get('code')}</code>",
+        ]
+        return bold_line_labels("\n".join(lines))
+
+    def _check_open_signals(self, prices: Mapping[str, float],
+                            now_ms: int) -> int:
+        """Evaluate tracked signals against live prices; emit TP/SL hits as
+        domino replies (each hit replies to the previous message) and the
+        final result chart replies to the last hit before it."""
+        sent = 0
+        index = [c for c in (self._kv("pos_index", []) or []) if c]
+        for code in index:
+            state = self._kv(f"pos:{code}")
+            if not isinstance(state, Mapping):
+                continue
+            if str(state.get("status") or "") != "OPEN":
+                continue
+            base = str(state.get("base") or "")
+            px = float(prices.get(base) or 0.0)
+            if px <= 0:
+                continue
+            direction = str(state.get("direction") or "")
+            long_side = direction == "LONG"
+            entry = float(state.get("entry") or 0.0)
+            sl = float(state.get("sl") or 0.0)
+            levels = [("TP1", float(state.get("tp1") or 0.0)),
+                      ("TP2", float(state.get("tp2") or 0.0)),
+                      ("TP3", float(state.get("tp3") or 0.0))]
+            hit_labels = [h[0] for h in (state.get("hits") or ())]
+            new_state = dict(state)
+            new_state["hits"] = list(state.get("hits") or ())
+            close_price = 0.0
+            close_reason = ""
+            for label, level in levels:
+                if level <= 0 or label in hit_labels:
+                    continue
+                crossed = (px >= level) if long_side else (px <= level)
+                if crossed:
+                    new_state["hits"].append((label, float(px)))
+                    # trailing per MM rules: after TP1 the stop rides to entry,
+                    # after TP2 it rides to TP1.
+                    if label == "TP1" and entry > 0:
+                        new_state["sl"] = entry
+                    elif label == "TP2":
+                        tp1 = float(state.get("tp1") or 0.0)
+                        if tp1 > 0:
+                            new_state["sl"] = tp1
+                    if label == "TP3":
+                        close_price = float(px)
+                        close_reason = "CLOSED_TP3"
+                    break
+            if not close_reason and sl > 0:
+                stopped = (px <= sl) if long_side else (px >= sl)
+                if stopped:
+                    close_price = float(px)
+                    close_reason = "CLOSED_SL"
+            if close_reason:
+                new_state["status"] = close_reason
+            # Domino delivery: only NEW hit labels post.
+            old_labels = [h[0] for h in (state.get("hits") or ())]
+            for label, hit_px in new_state["hits"]:
+                if label in old_labels:
+                    continue
+                final = (label == "TP3")
+                card = self._hit_card_fa(new_state, f"🎯 هدف {label}", hit_px,
+                                         final=final)
+                try:
+                    reply_to = int(new_state.get("last_msg_id") or 0)
+                    msg_id = 0
+                    if reply_to > 0:
+                        msg_id = int(self.publisher.send(
+                            card, reply_to_message_id=reply_to) or 0)
+                    if msg_id <= 0:
+                        msg_id = int(self.publisher.send(card) or 0)
+                    if msg_id > 0:
+                        new_state["last_msg_id"] = msg_id
+                except Exception:
+                    logger.warning("flow_hit_send_failed code=%s label=%s",
+                                   code, label, exc_info=True)
+                sent += 1
+            if close_reason:
+                card = self._hit_card_fa(
+                    new_state,
+                    ("🏁 بستن معامله با هدف سوم" if close_reason == "CLOSED_TP3"
+                     else "🛑 حد ضرر فعال شد"),
+                    close_price, final=True)
+                try:
+                    reply_to = int(new_state.get("last_msg_id") or 0)
+                    msg_id = 0
+                    if reply_to > 0:
+                        msg_id = int(self.publisher.send(
+                            card, reply_to_message_id=reply_to) or 0)
+                    if msg_id <= 0:
+                        msg_id = int(self.publisher.send(card) or 0)
+                    if msg_id > 0:
+                        new_state["last_msg_id"] = msg_id
+                    # Final result chart replies to the last hit before it.
+                    try:
+                        close_bars = self.klines_fn(
+                            str(state.get("symbol") or "")) or []
+                    except Exception:
+                        close_bars = []
+                    png = render_flow_chart({"price": close_price,
+                                             "mm": {"entry": entry, "sl": sl,
+                                                    "tp1": state.get("tp1"),
+                                                    "tp2": state.get("tp2"),
+                                                    "tp3": state.get("tp3"),
+                                                    "trailing": "—",
+                                                    "leverage": 10},
+                                             "direction": direction,
+                                             "zone_top": max(float(state.get("tp1") or px), close_price) * 1.02,
+                                             "zone_bottom": min(float(state.get("tp3") or px), close_price) * 0.98,
+                                             "low_10h": min(float(state.get("tp3") or px), close_price) * 0.95,
+                                             "high_10h": max(float(state.get("tp1") or px), close_price) * 1.05,
+                                             "base": base}, close_bars)
+                    if png:
+                        send_chart = getattr(self.publisher, "send_chart", None)
+                        caption = (f"📉 <b>چارت نتیجه</b> · <code>{code}</code> · "
+                                   f"{close_reason}")
+                        if callable(send_chart) and new_state.get("last_msg_id"):
+                            send_chart(png, caption,
+                                       reply_to_message_id=int(
+                                           new_state["last_msg_id"]))
+                except Exception:
+                    logger.warning("flow_close_send_failed code=%s", code,
+                                   exc_info=True)
+                sent += 1
+                index.remove(code)
+                self._kv_set("pos_index", index)
+            # Persist AFTER delivery so the domino tail (last_msg_id) survives.
+            self._kv_set(f"pos:{code}", new_state)
+        return sent
 
     # ── main step ──
     def step(self, *, publish: bool = True) -> int:
@@ -741,12 +1066,28 @@ class FlowEngineWorker:
             self.last_diag = {"error": str(exc)[:160], "at_ms": now_ms}
             logger.warning("flow_engine_tickers_failed error=%s", str(exc)[:160])
             return 0
+        prices = {str(r.get("base") or "").upper(): float(r.get("price") or 0.0)
+                  for r in rows or ()}
+        hit_sent = 0
+        try:
+            hit_sent = self._check_open_signals(prices, now_ms)
+        except Exception:
+            logger.exception("flow_engine_hit_check_failed")
         meta: Mapping[str, Mapping[str, Any]] = {}
         if self.metadata_fn is not None:
             try:
                 meta = self.metadata_fn() or {}
-            except Exception:
+            except Exception as exc:
+                logger.warning("flow_engine_metadata_failed error=%s",
+                               str(exc)[:160])
                 meta = {}
+            if not meta:
+                # Never publish unvetted: an empty vetted map means the
+                # credibility source is down — loud log, skip the cycle.
+                logger.warning("flow_engine_metadata_empty cycle_skipped=true")
+                self.last_diag = {"error": "metadata_empty", "at_ms": now_ms,
+                                  "hits": hit_sent}
+                return hit_sent
         excluded: set[str] = set()
         if self.exclude_assets_fn is not None:
             try:
@@ -793,6 +1134,7 @@ class FlowEngineWorker:
             "deep": deep_done,
             "found": found,
             "sent": sent,
+            "hits": hit_sent,
             "excluded": len(excluded),
         }
-        return sent
+        return sent + hit_sent

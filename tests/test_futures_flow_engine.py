@@ -178,3 +178,86 @@ def test_chart_renders_with_live_candle():
     assert sig is not None
     png = render_flow_chart(sig, bars)
     assert png and png[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_vsm_code_series_and_dual_source_fallback(tmp_path):
+    from smart_money.store import SqlRadarStore
+    store = SqlRadarStore(tmp_path / "codes.sqlite", use_postgres=False)
+    code = store.next_public_code("VSM")
+    assert code.startswith("VIVA-HYMY-V") and code[11:].isdigit()
+    assert store.next_public_code("VSM") != code
+    # Perp/spot series keep their letters.
+    assert store.next_public_code("PERP").startswith("VIVA-HYMY-P")
+    assert store.next_public_code("SPOT").startswith("VIVA-HYMY-S")
+
+    # Dual-source: fapi down -> Ourbit futures fallback keeps the universe fed.
+    import smart_money.flow_engine as fe
+    fe._fapi_mark_down(30)
+
+    def _fake_ourbit():
+        return [{"symbol": "SOLUSDT", "base": "SOL", "price": 120.0,
+                 "quote_volume": 90_000_000.0, "taker_buy_quote": 0.0,
+                 "rate_24h": 0.01, "funding_rate": 0.0001,
+                 "open_interest_usd": 250_000_000.0}]
+    orig = fe.fetch_ourbit_futures_tickers
+    fe.fetch_ourbit_futures_tickers = _fake_ourbit
+    try:
+        rows = fe.fetch_universe_tickers()
+    finally:
+        fe.fetch_ourbit_futures_tickers = orig
+        fe._FAPI_DOWN_UNTIL_MS = 0
+    assert rows and rows[0]["base"] == "SOL"
+    assert rows[0]["funding_rate"] == 0.0001
+
+
+def test_hit_engine_domino_replies_and_result_chart():
+    class _Pub:
+        def __init__(self):
+            self.sent = []
+        def send(self, text, *, reply_to_message_id=0, **kw):
+            self.sent.append((text, reply_to_message_id))
+            return 600 + len(self.sent)
+    state0 = {
+        "code": "VIVA-HYMY-V0000007", "base": "AAA", "symbol": "AAAUSDT",
+        "direction": "LONG", "entry": 100.0, "sl": 95.0,
+        "tp1": 103.0, "tp2": 106.0, "tp3": 110.0,
+        "root_id": 501, "chart_id": 502, "last_msg_id": 501,
+        "hits": [], "opened_at_ms": 1, "status": "OPEN",
+    }
+    w = FlowEngineWorker.__new__(FlowEngineWorker)
+    w.cfg = FlowEngineConfig()
+    w.publisher = _Pub()
+    w.separator = None
+    w.next_code_fn = lambda: "X"
+    w.klines_fn = lambda symbol: []
+    w._sent_at = []
+    store_state = {"sm_flow:pos_index": ["VIVA-HYMY-V0000007"],
+                   "sm_flow:pos:VIVA-HYMY-V0000007": dict(state0)}
+    w.kv_get = lambda key, default=None: store_state.get(key, default)
+    w.kv_set = lambda key, value: store_state.__setitem__(key, value)
+
+    # TP1 crossed -> hit replies to the ROOT (501); SL moves to entry.
+    sent = w._check_open_signals({"AAA": 103.5}, now_ms=10_000)
+    assert sent == 1
+    assert w.publisher.sent[-1][1] == 501
+    st = store_state["sm_flow:pos:VIVA-HYMY-V0000007"]
+    assert st["sl"] == 100.0
+    # TP2 crossed -> domino: replies to hit-1's message id (601).
+    sent = w._check_open_signals({"AAA": 106.5}, now_ms=20_000)
+    assert sent == 1
+    assert w.publisher.sent[-1][1] == 601
+    # SL (breakeven 100) hit -> close card + result chart reply to last hit.
+    import smart_money.flow_engine as fe
+    charts = []
+    w.publisher.send_chart = lambda png, caption, **kw: (
+        charts.append((png, caption, kw.get("reply_to_message_id"))) or 900)
+    orig_render = fe.render_flow_chart
+    fe.render_flow_chart = lambda sig, bars: b"RESULT-PNG"
+    sent = w._check_open_signals({"AAA": 99.0}, now_ms=30_000)
+    assert sent == 1  # one close card (+ result chart attached to it)
+    fe.render_flow_chart = orig_render
+    st = store_state["sm_flow:pos:VIVA-HYMY-V0000007"]
+    assert st["status"] == "CLOSED_SL"
+    assert w.publisher.sent[-1][1] == 602  # close card domino to hit-2
+    assert charts and charts[0][2] == st["last_msg_id"] == 603
+    assert store_state["sm_flow:pos_index"] == []

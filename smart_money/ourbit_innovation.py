@@ -45,6 +45,7 @@ from data.ourbit_spot import (
     get_ourbit_spot_symbols,
     is_pure_crypto_spot_asset,
 )
+from smart_money.card_text import bold_line_labels
 
 logger = logging.getLogger("smart_money.ourbit_innovation")
 _CARD_SEP = "━━━━━━━━━━━━━━━━━━"
@@ -1230,7 +1231,7 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
             lines.append(f"• لینک اطلاعیه: {_esc(url)}")
 
     lines.extend(_private_footer())
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def format_innovation_spike_card(
@@ -1445,7 +1446,7 @@ def format_innovation_spike_card(
         ])
 
     lines.extend(_private_footer())
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def format_innovation_invalidation_card(base: str, *, reason: str,
@@ -1473,7 +1474,7 @@ def format_innovation_invalidation_card(base: str, *, reason: str,
         "🛑 وضعیت پایش: <b>از لیست انحصاری خارج و متوقف شد.</b>",
         *_private_footer(),
     ]
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 class OurbitInnovationWorker:

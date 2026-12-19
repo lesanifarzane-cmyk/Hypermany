@@ -69,6 +69,9 @@ _REPLY_KINDS = frozenset({
     "AGGREGATE_TP2",
     "AGGREGATE_EXIT",
 })
+# Owner rule 2026-12-19 (domino threading): TP hits carry NO charts — only the
+# final result chart is rendered. Legacy/manual TP rows may still hold charts;
+# when they do, keep them threaded under the trade's chart thread.
 _CHART_REPLY_KINDS = frozenset({
     "AGGREGATE_TP1",
     "AGGREGATE_TP2",
@@ -1449,10 +1452,10 @@ class AggregateCoordinator:
         )
         if not created:
             return
+        # Hits carry NO chart (domino text-only, 2026-12-19): release the row
+        # straight to PENDING without chart preparation.
         try:
-            self._ensure_chart(
-                outbox_id, trade, bundle=bundle, now_ms=now_ms,
-                tp_label=label, tp_price=price)
+            self.store.mark_aggregate_chart_sent(outbox_id, 0)
         finally:
             self.store.release_aggregate_outbox(outbox_id)
 
@@ -2506,10 +2509,20 @@ class AggregateOutboxWorker:
         kind = str(row.get("kind") or "").upper()
         if kind not in _REPLY_KINDS:
             return 0
+        trade_id = str(row.get("trade_id") or "")
+        # Domino design (2026-12-19): AGGREGATE hit/exit texts reply to the
+        # PREVIOUS message of their thread (entry card → hit1 → hit2 …).
+        if trade_id and kind.startswith("AGGREGATE"):
+            trade = self.store.get_aggregate_trade(trade_id)
+            if trade:
+                ladder = trade.get("ladder") or {}
+                chain_tail = int(ladder.get("last_msg_id") or 0)
+                if chain_tail > 0:
+                    return chain_tail
+                return int(trade.get("root_text_message_id") or 0)
         reply_to = int(row.get("reply_to_message_id") or 0)
         if reply_to > 0:
             return reply_to
-        trade_id = str(row.get("trade_id") or "")
         if trade_id:
             trade = self.store.get_aggregate_trade(trade_id)
             if trade:
@@ -2529,7 +2542,36 @@ class AggregateOutboxWorker:
         kind = str(row.get("kind") or "").upper()
         if kind not in _CHART_REPLY_KINDS:
             return 0
+        trade_id = str(row.get("trade_id") or "")
+        if trade_id and kind.startswith("AGGREGATE"):
+            trade = self.store.get_aggregate_trade(trade_id)
+            if trade:
+                ladder = trade.get("ladder") or {}
+                chart_tail = int(ladder.get("last_chart_msg_id") or 0)
+                if chart_tail > 0:
+                    return chart_tail
         return self._root_chart_message_id(row)
+
+    def _remember_chain(self, trade_id: str, *, text_id: int = 0,
+                        chart_id: int = 0) -> None:
+        """Track the domino thread tails (owner rule 2026-12-19): hits reply
+        to the previous message and the result chart replies to the last hit
+        or the last chart before it."""
+        if not trade_id or (int(text_id or 0) <= 0 and int(chart_id or 0) <= 0):
+            return
+        try:
+            trade = self.store.get_aggregate_trade(trade_id)
+            if not trade:
+                return
+            ladder = dict(trade.get("ladder") or {})
+            if int(text_id or 0) > 0:
+                ladder["last_msg_id"] = int(text_id)
+            if int(chart_id or 0) > 0:
+                ladder["last_chart_msg_id"] = int(chart_id)
+            self.store.update_aggregate_trade(trade_id, ladder=ladder)
+        except Exception:
+            logger.warning("sm_chain_track_failed trade=%s", trade_id,
+                           exc_info=True)
 
     @staticmethod
     def _message_link(sender: Any, message_id: int) -> str:
@@ -2699,6 +2741,10 @@ class AggregateOutboxWorker:
                     text_message_id = self._send_primary_text(
                         text, reply_to=reply_to, reply_markup=initial_markup)
                     self.store.mark_aggregate_text_sent(outbox_id, text_message_id)
+                    if kind.startswith("AGGREGATE"):
+                        self._remember_chain(
+                            str(row.get("trade_id") or ""),
+                            text_id=int(text_message_id or 0))
                     if self.separator is not None:
                         self.separator.mark_posted(
                             str(getattr(self.publisher, "chat_id", "") or ""),
@@ -2723,6 +2769,10 @@ class AggregateOutboxWorker:
                         reply_markup=chart_markup)
                     self.store.mark_aggregate_chart_sent(
                         outbox_id, int(chart_id or 0))
+                    if kind.startswith("AGGREGATE") and int(chart_id or 0) > 0:
+                        self._remember_chain(
+                            str(row.get("trade_id") or ""),
+                            chart_id=int(chart_id))
                     if self.separator is not None:
                         self.separator.mark_posted(
                             str(getattr(self.details, "chat_id", "") or ""),

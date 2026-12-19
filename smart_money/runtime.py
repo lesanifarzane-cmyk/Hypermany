@@ -924,7 +924,7 @@ class SmartMoneyRuntime:
         worker = FlowEngineWorker(
             cfg=cfg,
             publisher=pub,
-            next_code_fn=lambda: self.store.next_public_code("PERP"),
+            next_code_fn=lambda: self.store.next_public_code("VSM"),
             metadata_fn=lambda: get_credible_spot_metadata(
                 max_rank=int(cfg.max_rank), min_mcap_usd=8_000_000.0),
             exclude_assets_fn=_wallet_assets,

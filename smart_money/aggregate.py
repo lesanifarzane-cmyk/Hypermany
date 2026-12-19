@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from smart_money.models import PositionEvent, PositionState, decimal_value
 from smart_money.tiers import DIAMOND, GOLD, SILVER
+from smart_money.card_text import bold_line_labels
 
 MIN_COHORT_WALLETS = 3
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
@@ -824,7 +825,7 @@ def format_symbol_activity_fa(row: Mapping, *, window_label: str,
     if code:
         lines.append(f"🆔 <code>{_esc(code)}</code>")
     lines.append("⚡ <b>VIVA-MON-SIGNALS</b>")
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def _tehran_stamp(time_ms: int) -> str:
@@ -940,7 +941,7 @@ def _format_activity_block(index: int, row: Mapping, *,
     leg_s = int(row.get("legacy_short_open_positions") or 0)
     if leg_l > 0 or leg_s > 0:
         lines.append(f"🕰 قدیمی (خارج از میانگین): {leg_l} لانگ / {leg_s} شورت")
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def format_global_activity_pages_fa(
@@ -1344,7 +1345,7 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
                 drift_note = f" ({sign}{dv:.1f}٪)"
         except (TypeError, ValueError):
             drift_note = ""
-        lines.append(f"• وضعیت: <b>{_esc(status_fa)}{_esc(drift_note)}</b>")
+        lines.append(f"• <b>وضعیت:</b> <b>{_esc(status_fa)}{_esc(drift_note)}</b>")
     if e2 > 0:
         w1 = int(weights[0]) if len(weights) >= 2 else 50
         w2 = int(weights[1]) if len(weights) >= 2 else 50
@@ -1356,19 +1357,20 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
             e2_tag = f"ورود والت داخل محدوده · {w2}٪"
         else:
             e2_tag = f"پولبک امن · {w2}٪"
-        lines.append(f"• پله اول ({_esc(e1_tag)}): <code>{_esc(_fmt_price(e1))}</code>")
-        lines.append(f"• پله دوم ({_esc(e2_tag)}): <code>{_esc(_fmt_price(e2))}</code>")
+        live_icon = "⚡️" if live_anchored else "🔹"
+        lines.append(f"{live_icon} <b>پله اول ({_esc(e1_tag)}):</b> <code>{_esc(_fmt_price(e1))}</code>")
+        lines.append(f"🔹 <b>پله دوم ({_esc(e2_tag)}):</b> <code>{_esc(_fmt_price(e2))}</code>")
         lines.append(
-            f"• محدوده والت‌ها: <code>{_esc(_fmt_price(low))}</code> – "
+            f"🎯 <b>محدوده والت‌ها:</b> <code>{_esc(_fmt_price(low))}</code> – "
             f"<code>{_esc(_fmt_price(high))}</code>")
     else:
         lines.append(
-            f"• پله اول: <code>{_esc(_fmt_price(entry))}</code>")
+            f"⚡️ <b>پله اول:</b> <code>{_esc(_fmt_price(entry))}</code>")
         lines.append(
-            f"• محدوده والت‌ها: <code>{_esc(_fmt_price(low))}</code> – "
+            f"🎯 <b>محدوده والت‌ها:</b> <code>{_esc(_fmt_price(low))}</code> – "
             f"<code>{_esc(_fmt_price(high))}</code>")
-    lines.append(f"• تایم‌فریم: <b>{_esc(timeframe or '4H')}</b> ({style_fa})")
-    lines.append(f"• الگو: <b>{_esc(pattern_display)}</b>")
+    lines.append(f"⏱ <b>تایم‌فریم:</b> <b>{_esc(timeframe or '4H')}</b> ({style_fa})")
+    lines.append(f"🧩 <b>الگو:</b> <b>{_esc(pattern_display)}</b>")
 
     stop_extra = ""
     if e1 > 0 and stop > 0:
@@ -1386,7 +1388,7 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     lines.extend([
         CARD_SEP,
         "🛑 <b>STOP LOSS</b>",
-        f"• حد ضرر اولیه: <code>{_esc(_fmt_price(stop))}</code>{_esc(stop_extra)}",
+        f"• <b>حد ضرر اولیه:</b> <code>{_esc(_fmt_price(stop))}</code>{_esc(stop_extra)}",
         CARD_SEP,
         "🎯 <b>TAKE PROFIT</b>",
     ])
@@ -1448,13 +1450,13 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     elif not trailing_on:
         lines.extend([
             CARD_SEP,
-            "🔒 مدیریت استاپ: استاپ اولیه بدون تغییر (تریلینگ استاپ غیرفعال است).",
+            "🔒 <b>مدیریت استاپ:</b> استاپ اولیه بدون تغییر (تریلینگ استاپ غیرفعال است).",
         ])
     lines.append(CARD_SEP)
     if code:
         lines.append(f"🆔 <code>{_esc(code)}</code>")
     lines.append("⚡ <b>VIVA-MON-SIGNALS</b>")
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def format_tp_hit_fa(trade: Mapping, *, tp_label: str, price,
@@ -1578,7 +1580,7 @@ def format_tp_hit_fa(trade: Mapping, *, tp_label: str, price,
     if code:
         lines.append(f"🆔 <code>{_esc(code)}</code>")
     lines.append("⚡ <b>VIVA-MON-SIGNALS</b>")
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def format_exit_fa(trade: Mapping, *, reason: str, price=None,
@@ -1710,7 +1712,7 @@ def format_exit_fa(trade: Mapping, *, reason: str, price=None,
     if code:
         lines.append(f"🆔 <code>{_esc(code)}</code>")
     lines.append("⚡ <b>VIVA-MON-SIGNALS</b>")
-    return "\n".join(lines)
+    return bold_line_labels("\n".join(lines))
 
 
 def format_chart_caption(text: str, *, limit: int = 1024) -> str:
