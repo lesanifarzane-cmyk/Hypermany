@@ -130,7 +130,9 @@ class SmartMoneyConfig:
     ourbit_innovation_enabled: bool = True
     ourbit_innovation_chat_id: str = ""
     ourbit_innovation_bot_token: str = ""
-    ourbit_innovation_interval_seconds: int = 300
+    # 120s poll (owner rule 2026-12-19): catches the 5m forming-bar ignition
+    # within ~2-3 minutes instead of up to 5 minutes at the old 300s cadence.
+    ourbit_innovation_interval_seconds: int = 120
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -267,7 +269,7 @@ class SmartMoneyConfig:
                 or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
             ),
             ourbit_innovation_interval_seconds=_int(
-                "OURBIT_INNOVATION_INTERVAL_SECONDS", 300, 60, 3600),
+                "OURBIT_INNOVATION_INTERVAL_SECONDS", 120, 60, 3600),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

@@ -103,12 +103,16 @@ class SpotHunterConfig:
     max_alerts_per_2h: int = 4
     binance_top_k: int = 60
     ourbit_top_k: int = 24
-    # Tier 1 (CORE): rank <= 300 & mcap >= $50M.
+    # Tier 1 (CORE): rank <= 300 & mcap >= $8M (owner rule 2026-12-19: the old
+    # $50M floor hid good projects whose caps fell below $10M in the market crash).
     core_max_mcap_rank: int = 300
-    core_min_mcap_usd: float = 50_000_000.0
-    # Tier 2 (HIGH-GROWTH): rank <= 1200 & mcap >= $5M (5 CoinGecko pages cached 6h).
+    core_min_mcap_usd: float = 8_000_000.0
+    # Tier 2 (HIGH-GROWTH): rank <= 1200 & mcap >= $8M (5 CoinGecko pages cached 6h).
     max_mcap_rank: int = 1200
-    min_mcap_usd: float = 5_000_000.0
+    min_mcap_usd: float = 8_000_000.0
+    # Global funnel gate (owner rule 2026-12-19): CoinGecko 24h USD volume must be
+    # strictly greater than $2M so the 1200-token universe stays reviewable.
+    min_global_vol_usd: float = 2_000_000.0
     enable_high_growth_tier: bool = True
     use_default_watchlist: bool = False
     max_watchlist_size: int = 30
@@ -135,6 +139,21 @@ class SpotHunterConfig:
     persist_min_buy_share: float = 0.52
     min_vol_ratio_ourbit: float = 2.6
     min_ourbit_deal_buy_share: float = 0.56
+    # Explosive-run lane (owner rule: hunt real price explosions instead of
+    # hiding from them once the 24h return passes +35%).
+    explosive_min_rate_24h: float = 0.35
+    explosive_max_rate_24h: float = 3.0
+    explosive_max_price_usd: float = 60.0
+    explosive_min_vol_ratio: float = 3.0
+    explosive_min_buy_share: float = 0.52
+    explosive_max_bar_ret_pct: float = 70.0
+    # Bottom-accumulation lane (real accumulation at bottoms).
+    accum_min_vol_ratio: float = 2.0
+    accum_min_buy_share: float = 0.55
+    accum_min_share_lift: float = 0.03
+    accum_max_dist_low_pct: float = 20.0
+    accum_max_rate_24h: float = 0.12
+    accum_max_bar_ret_pct: float = 6.0
 
 
 @dataclass
@@ -367,6 +386,7 @@ def score_binance_candidate(
     also_on_ourbit: bool = False,
     mcap_rank: int = 0,
     market_cap_usd: float = 0.0,
+    rate_24h: float = 0.0,
 ) -> SpotHunterSignal | None:
     if len(bars) < 16:
         return None
@@ -382,7 +402,7 @@ def score_binance_candidate(
     h_px = float(cur.get("high") or 0.0)
     l_px = float(cur.get("low") or 0.0)
     c_px = float(cur.get("close") or 0.0)
-    if c_px <= 0 or o_px <= 0 or c_px > cfg.max_price_usd:
+    if c_px <= 0 or o_px <= 0:
         return None
 
     vol_2h = float(cur.get("volume_quote") or 0.0)
@@ -410,12 +430,21 @@ def score_binance_candidate(
     share_lift = buy_share - base_share
 
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
-    if bar_ret_pct < 0.5 or bar_ret_pct > 24.0:
+    # Explosive-run lane: a parabolic 24h/2h move is exactly what we hunt, so the
+    # normal anti-chase return band must not hide it (owner rule 2026-12-19).
+    is_run = (
+        float(rate_24h or 0.0) > float(cfg.explosive_min_rate_24h)
+        or bar_ret_pct > 24.0
+    )
+    if is_run:
+        if bar_ret_pct < 1.5 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
+            return None
+    elif bar_ret_pct < 0.5 or bar_ret_pct > 24.0:
         return None
 
     bar_span = max(h_px - l_px, c_px * 1e-6)
     upper_wick = max(0.0, h_px - max(o_px, c_px)) / bar_span
-    if upper_wick > 0.45:
+    if upper_wick > (0.50 if is_run else 0.45):
         return None
 
     # Persistence: count consecutive immediately preceding green buying bars.
@@ -444,9 +473,36 @@ def score_binance_candidate(
         and buy_share >= cfg.persist_min_buy_share
         and share_lift >= 0.02
     )
-    if not is_surge and not is_persistent:
+    is_explosive = (
+        is_run
+        and vol_ratio >= float(cfg.explosive_min_vol_ratio)
+        and buy_share >= float(cfg.explosive_min_buy_share)
+    )
+    is_bottom_accum = (
+        not is_run
+        and not is_surge
+        and not is_persistent
+        and vol_ratio >= float(cfg.accum_min_vol_ratio)
+        and buy_share >= float(cfg.accum_min_buy_share)
+        and share_lift >= float(cfg.accum_min_share_lift)
+        and 0.3 <= bar_ret_pct <= float(cfg.accum_max_bar_ret_pct)
+        and float(rate_24h or 0.0) <= float(cfg.accum_max_rate_24h)
+    )
+    if is_explosive:
+        accum_mode = "EXPLOSIVE"
+    elif is_surge:
+        accum_mode = "SURGE"
+    elif is_persistent:
+        accum_mode = "PERSISTENT"
+    elif is_bottom_accum:
+        accum_mode = "BOTTOM_ACCUM"
+    else:
         return None
-    accum_mode = "SURGE" if is_surge else "PERSISTENT"
+    # Price ceiling: $15 keeps the small-cap focus; only a verified explosive
+    # run may trade above it, up to the explosive ceiling.
+    if c_px > cfg.max_price_usd:
+        if accum_mode != "EXPLOSIVE" or c_px > float(cfg.explosive_max_price_usd):
+            return None
 
     lows_win = [float(b.get("low") or 0.0) for b in prior[-24:] if float(b.get("low") or 0.0) > 0]
     highs_12 = [float(b.get("high") or 0.0) for b in prior[-12:] if float(b.get("high") or 0.0) > 0]
@@ -455,7 +511,9 @@ def score_binance_candidate(
         return None
     win_low = min(lows_win)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if dist_low_pct > 36.0:
+    if accum_mode == "BOTTOM_ACCUM" and dist_low_pct > float(cfg.accum_max_dist_low_pct):
+        return None
+    if accum_mode != "EXPLOSIVE" and dist_low_pct > 36.0:
         return None
     prior_range_pct = (max(highs_12) - min(lows_12)) / min(lows_12) * 100.0
 
@@ -493,6 +551,10 @@ def score_binance_candidate(
         f"جهش حجم کل {vol_ratio:.1f} برابر میانگین",
         f"سهم خریداران تهاجمی {buy_share * 100:.1f}٪",
     ]
+    if accum_mode == "EXPLOSIVE":
+        reasons.append(f"🚀 حرکت انفجاری قیمت (بازدهی ۲۴س {rate_24h * 100.0:+.1f}٪)")
+    if accum_mode == "BOTTOM_ACCUM":
+        reasons.append(f"انباشت واقعی در محدوده کف (فاصله از کف {dist_low_pct:.1f}٪)")
     if prior_range_pct <= 18.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
     if persistent >= 2:
@@ -548,6 +610,7 @@ def score_ourbit_candidate(
     also_on_ourbit: bool = True,
     min_2h_vol_usd: float | None = None,
     pair_override: str = "",
+    rate_24h: float = 0.0,
 ) -> SpotHunterSignal | None:
     bars_2h = aggregate_bars_to_2h(hourly_bars)
     if len(bars_2h) < 12:
@@ -565,8 +628,17 @@ def score_ourbit_candidate(
     l_px = float(cur.get("low") or 0.0)
     c_px = float(cur.get("close") or 0.0)
     vol_2h = float(cur.get("volume_quote") or 0.0)
-    if c_px <= 0 or o_px <= 0 or c_px > cfg.max_price_usd:
+    if c_px <= 0 or o_px <= 0:
         return None
+    bar_ret_pct = (c_px - o_px) / o_px * 100.0
+    # Explosive-run lane: do not hide parabolic moves behind the anti-chase band.
+    is_run = (
+        float(rate_24h or 0.0) > float(cfg.explosive_min_rate_24h)
+        or bar_ret_pct > 25.0
+    )
+    if c_px > cfg.max_price_usd:
+        if not (is_run and c_px <= float(cfg.explosive_max_price_usd)):
+            return None
     vol_floor = float(cfg.ourbit_min_2h_vol_usd if min_2h_vol_usd is None else min_2h_vol_usd)
     if vol_2h < vol_floor:
         return None
@@ -579,11 +651,14 @@ def score_ourbit_candidate(
         return None
 
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
-    if bar_ret_pct < 1.0 or bar_ret_pct > 25.0:
+    if is_run:
+        if bar_ret_pct < 1.5 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
+            return None
+    elif bar_ret_pct < 0.3 or bar_ret_pct > 25.0:
         return None
     bar_span = max(h_px - l_px, c_px * 1e-6)
     upper_wick = max(0.0, h_px - max(o_px, c_px)) / bar_span
-    if upper_wick > 0.40:
+    if upper_wick > (0.50 if is_run else 0.40):
         return None
 
     lows = [float(b.get("low") or 0.0) for b in prior if float(b.get("low") or 0.0) > 0]
@@ -593,7 +668,7 @@ def score_ourbit_candidate(
         return None
     win_low = min(lows)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if dist_low_pct > 36.0:
+    if not is_run and dist_low_pct > 36.0:
         return None
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
 
@@ -616,6 +691,23 @@ def score_ourbit_candidate(
     est_buy_2h = vol_2h * buy_share
     est_base_buy = base_vol * 0.50
     tb_ratio = est_buy_2h / max(500.0, est_base_buy)
+    if is_run:
+        if not (
+            vol_ratio >= float(cfg.explosive_min_vol_ratio)
+            and buy_share >= float(cfg.explosive_min_buy_share)
+        ):
+            return None
+        accum_mode = "EXPLOSIVE"
+    elif (
+        vol_ratio >= float(cfg.accum_min_vol_ratio)
+        and buy_share >= float(cfg.accum_min_buy_share)
+        and 0.3 <= bar_ret_pct <= float(cfg.accum_max_bar_ret_pct)
+        and float(rate_24h or 0.0) <= float(cfg.accum_max_rate_24h)
+        and dist_low_pct <= float(cfg.accum_max_dist_low_pct)
+    ):
+        accum_mode = "BOTTOM_ACCUM"
+    else:
+        accum_mode = "SURGE"
 
     persistent = 1
     for b in reversed(prior[-3:]):
@@ -650,6 +742,10 @@ def score_ourbit_candidate(
         f"جهش حجم کل ۲ ساعته {vol_ratio:.1f} برابر میانگین",
         f"سهم خرید معاملات اخیر {buy_share * 100:.1f}٪ (تایید فیلتر واش‌ترید)",
     ]
+    if accum_mode == "EXPLOSIVE":
+        reasons.append(f"🚀 حرکت انفجاری قیمت (بازدهی ۲۴س {rate_24h * 100.0:+.1f}٪)")
+    if accum_mode == "BOTTOM_ACCUM":
+        reasons.append(f"انباشت واقعی در محدوده کف (فاصله از کف {dist_low_pct:.1f}٪)")
     if prior_range_pct <= 20.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
 
@@ -689,7 +785,7 @@ def score_ourbit_candidate(
         detected_at_ms=now_ms,
         mcap_rank=int(mcap_rank or 0),
         market_cap_usd=float(market_cap_usd or 0.0),
-        accum_mode="SURGE",
+        accum_mode=accum_mode,
         reasons=reasons,
     )
 
@@ -710,7 +806,11 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         venue_txt = "Binance Spot"
     bar_mode = "در حال تشکیل (بالای ۴۵ دقیقه)" if sig.is_live_bar else "بسته‌شده"
     tb_label = "خرید واقعی" if sig.primary_venue == "BINANCE" else "برآورد خرید"
-    mode_label = "انباشت تدریجی پیوسته" if sig.accum_mode == "PERSISTENT" else "جهش خرید ۲ ساعته"
+    mode_label = {
+        "PERSISTENT": "انباشت تدریجی پیوسته",
+        "EXPLOSIVE": "حرکت انفجاری قیمت",
+        "BOTTOM_ACCUM": "انباشت واقعی در کف",
+    }.get(sig.accum_mode, "جهش خرید ۲ ساعته")
     inv_pct = (sig.invalidation - sig.price) / sig.price * 100.0 if sig.price > 0 else 0.0
     code = sig.public_code or "VIVA-HYMY-S0000000"
     mcap_line = ""
@@ -984,6 +1084,9 @@ class SpotHunterWorker:
                     continue
                 if mcap > 0 and mcap < eff_min_mcap:
                     continue
+                vol24 = float(cinfo.get("volume_24h") or 0.0)
+                if vol24 > 0 and vol24 <= float(self.cfg.min_global_vol_usd):
+                    continue
                 if not is_credible_spot_asset(
                     base,
                     tags=cinfo.get("tags") or (),
@@ -1000,7 +1103,7 @@ class SpotHunterWorker:
             min_bn_vq = float(self.cfg.watchlist_min_24h_usd) if in_wl else float(self.cfg.binance_min_24h_usd)
             if vq < min_bn_vq or vq > self.cfg.binance_max_24h_usd:
                 continue
-            if not in_wl and (rate < -0.14 or rate > 0.35):
+            if not in_wl and (rate < -0.14 or rate > float(self.cfg.explosive_max_rate_24h)):
                 continue
             sym = str(r.get("symbol") or f"{base}USDT")
             eligible_bn.append((base, sym, px, vq, rate, cinfo or {}))
@@ -1046,10 +1149,10 @@ class SpotHunterWorker:
                     + p_bonus * 0.5
                     + ob_bonus
                 )
-            bn_pool.append((rank_key, base, sym, cinfo))
+            bn_pool.append((rank_key, base, sym, cinfo, rate))
         bn_pool.sort(key=lambda x: -x[0])
         selected_bn = bn_pool[: int(self.cfg.binance_top_k)]
-        selected_bn_bases = {b for _, b, _, _ in selected_bn}
+        selected_bn_bases = {b for _, b, _, _, _ in selected_bn}
         for item in bn_pool[int(self.cfg.binance_top_k):]:
             if item[1] in watchlist and item[1] not in selected_bn_bases:
                 selected_bn.append(item)
@@ -1057,7 +1160,7 @@ class SpotHunterWorker:
 
         bn_checked = 0
         wl_checked = 0
-        for _, base, sym, cinfo in selected_bn:
+        for _, base, sym, cinfo, rate in selected_bn:
             in_wl = base in watchlist
             try:
                 bars = self._binance_klines(sym, interval="2h", limit=32)
@@ -1073,6 +1176,7 @@ class SpotHunterWorker:
                 also_on_ourbit=(base in ourbit_bases),
                 mcap_rank=rank,
                 market_cap_usd=mcap,
+                rate_24h=rate,
             )
             if sig is not None:
                 sig.is_watchlist = in_wl
@@ -1138,6 +1242,9 @@ class SpotHunterWorker:
                     continue
                 if mcap > 0 and mcap < eff_min_mcap:
                     continue
+                vol24 = float(cinfo.get("volume_24h") or 0.0)
+                if vol24 > 0 and vol24 <= float(self.cfg.min_global_vol_usd):
+                    continue
             if not in_wl and not is_credible_spot_asset(
                 base,
                 tags=(cinfo.get("tags") or ()) if cinfo else (),
@@ -1151,8 +1258,12 @@ class SpotHunterWorker:
             px = float(r.get("price") or 0.0)
             vq = float(r.get("volume_quote") or 0.0)
             rate = float(r.get("rate_24h") or 0.0)
-            if px <= 0 or (px > self.cfg.max_price_usd and not in_wl):
+            is_run_px = rate > float(self.cfg.explosive_min_rate_24h)
+            if px <= 0:
                 continue
+            if px > self.cfg.max_price_usd and not in_wl:
+                if not (is_run_px and px <= float(self.cfg.explosive_max_price_usd)):
+                    continue
             if in_wl:
                 min_vq = float(self.cfg.watchlist_min_24h_usd)
             elif venue == "OURBIT":
@@ -1161,7 +1272,7 @@ class SpotHunterWorker:
                 min_vq = float(self.cfg.alt_min_24h_usd)
             if vq < min_vq or vq > self.cfg.ourbit_max_24h_usd:
                 continue
-            if not in_wl and (rate < -0.14 or rate > 0.35):
+            if not in_wl and (rate < -0.14 or rate > float(self.cfg.explosive_max_rate_24h)):
                 continue
             # Skip new Ourbit listings (<7d) — covered by Ourbit Innovation Zone.
             if venue == "OURBIT" and not in_wl:
@@ -1180,18 +1291,18 @@ class SpotHunterWorker:
                 + venue_bonus
             )
             default_pair = f"{base}USDT" if venue == "BITGET" else f"{base}_USDT"
-            ob_pool.append((rank_key, base, venue, str(r.get("symbol") or default_pair), cinfo or {}))
+            ob_pool.append((rank_key, base, venue, str(r.get("symbol") or default_pair), cinfo or {}, rate))
         ob_pool.sort(key=lambda x: -x[0])
 
         selected_alt = ob_pool[: int(self.cfg.ourbit_top_k)]
-        selected_alt_bases = {b for _, b, _, _, _ in selected_alt}
+        selected_alt_bases = {b for _, b, _, _, _, _ in selected_alt}
         for item in ob_pool[int(self.cfg.ourbit_top_k):]:
             if item[1] in watchlist and item[1] not in selected_alt_bases:
                 selected_alt.append(item)
                 selected_alt_bases.add(item[1])
 
         ob_checked = 0
-        for _, base, venue, pair, cinfo in selected_alt:
+        for _, base, venue, pair, cinfo, rate in selected_alt:
             in_wl = base in watchlist
             try:
                 if venue == "GATE" and self._gate_klines is not None and self._gate_deals is not None and self._gate_depth is not None:
@@ -1226,6 +1337,7 @@ class SpotHunterWorker:
                 also_on_ourbit=(base in ourbit_bases),
                 min_2h_vol_usd=min_2h,
                 pair_override=pair,
+                rate_24h=rate,
             )
             if sig is not None:
                 sig.is_watchlist = in_wl

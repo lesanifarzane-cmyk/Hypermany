@@ -131,9 +131,14 @@ def test_binance_scoring_accepts_clean_surge_and_rejects_sell_or_wick():
     bars_wick, now_ms = _binance_bars(surge_close=0.0505, surge_high=0.065)
     assert score_binance_candidate("AKE", bars_wick, cfg=cfg, now_ms=now_ms) is None
 
-    # Already pumped +45% in one bar -> rejected.
+    # Owner rule 2026-12-19: a parabolic +45% bar with strong buy flow is now a
+    # hunted EXPLOSIVE signal (was rejected by the old anti-chase band).
     bars_chase, now_ms = _binance_bars(surge_close=0.073, surge_high=0.074)
-    assert score_binance_candidate("AKE", bars_chase, cfg=cfg, now_ms=now_ms) is None
+    sig_chase = score_binance_candidate("AKE", bars_chase, cfg=cfg, now_ms=now_ms, rate_24h=0.6)
+    assert sig_chase is not None and sig_chase.accum_mode == "EXPLOSIVE"
+    # ...but a pumped bar without real buy support is still rejected.
+    bars_chase_sell, now_ms = _binance_bars(surge_close=0.073, surge_high=0.074, surge_tb=500_000.0)
+    assert score_binance_candidate("AKE", bars_chase_sell, cfg=cfg, now_ms=now_ms, rate_24h=0.6) is None
 
     # Above max price ($15) -> rejected.
     bars_hi, now_ms = _binance_bars(base_px=25.0, surge_close=26.5, surge_high=26.8)
@@ -630,3 +635,93 @@ def test_two_tier_high_growth_watchlist_and_single_best_alt_venue():
     assert "HIGH-GROWTH" in sent[1] and "Gate.io Spot (موجود در اوربیت)" in sent[1]
 
 
+def test_explosive_run_lane_hunts_parabolic_moves():
+    """Owner rule 2026-12-19: explosive runs must be hunted, not filtered out."""
+    cfg = SpotHunterConfig()
+
+    # A PMM-like run: price above the old $15 cap but inside the explosive
+    # ceiling ($60), 24h rate +150%, strong buy flow -> EXPLOSIVE signal.
+    bars_run, now_ms = _binance_bars(
+        base_px=25.0, surge_close=26.5, surge_high=26.8, prior_vol=150_000.0)
+    sig = score_binance_candidate("PMMX", bars_run, cfg=cfg, now_ms=now_ms, rate_24h=1.5)
+    assert sig is not None and sig.accum_mode == "EXPLOSIVE"
+    assert sig.price == pytest.approx(26.5)
+    assert any("انفجاری" in r for r in sig.reasons)
+
+    # Above the explosive ceiling ($60) -> still rejected.
+    bars_hot, now_ms = _binance_bars(
+        base_px=65.0, surge_close=68.0, surge_high=69.0, prior_vol=150_000.0)
+    assert score_binance_candidate("HOTX", bars_hot, cfg=cfg, now_ms=now_ms, rate_24h=1.5) is None
+
+    # An explosive-looking bar on sell-dominated flow -> rejected.
+    bars_dump, now_ms = _binance_bars(
+        surge_close=0.073, surge_high=0.074, surge_tb=400_000.0)
+    assert score_binance_candidate("DUMX", bars_dump, cfg=cfg, now_ms=now_ms, rate_24h=0.9) is None
+
+
+def test_bottom_accumulation_lane_tracks_real_accum_at_lows():
+    """Owner rule 2026-12-19: quiet accumulation at the bottom zone is tracked."""
+    cfg = SpotHunterConfig()
+    # Quiet green candle near the 24h low: vol 2.0x median, buy share 56.7%,
+    # tb ratio 2.27 (below the SURGE 2.3 gate) -> BOTTOM_ACCUM lane.
+    bars, now_ms = _binance_bars(
+        surge_vol=300_000.0, surge_tb=170_000.0,
+        surge_close=0.0515, surge_high=0.0518, prior_vol=150_000.0)
+    sig = score_binance_candidate(
+        "ACCU", bars, cfg=cfg, now_ms=now_ms,
+        mcap_rank=35, market_cap_usd=250_000_000.0, rate_24h=0.05)
+    assert sig is not None and sig.accum_mode == "BOTTOM_ACCUM"
+    assert sig.dist_from_low_pct <= 20.0
+    assert any("کف" in r for r in sig.reasons)
+
+
+def test_global_funnel_gates_mcap_8m_and_volume_2m_strict():
+    """Owner rule 2026-12-19: mcap floor $8M and 24h volume strictly > $2M."""
+    cfg = SpotHunterConfig()
+    assert cfg.core_min_mcap_usd == 8_000_000.0
+    assert cfg.min_mcap_usd == 8_000_000.0
+    assert cfg.min_global_vol_usd == 2_000_000.0
+
+    bars, now_ms = _binance_bars()
+    kv = {}
+    sent = []
+    kline_calls = []
+
+    class _Pub:
+        chat_id = "-100999"
+        def send(self, text, **_kw):
+            sent.append(text)
+            return len(sent)
+
+    def _tickers():
+        out = []
+        for base in ("GOOD", "LOWVOL", "LOWCAP"):
+            out.append({
+                "symbol": f"{base}USDT", "base": base, "price": 0.103,
+                "volume_quote": 5_000_000, "rate_24h": 0.06,
+                "close_time_ms": now_ms - 1000, "trade_count": 40_000,
+            })
+        return out
+
+    worker = SpotHunterWorker(
+        cfg=SpotHunterConfig(min_score=65),
+        publisher=_Pub(),
+        next_code_fn=lambda: "VIVA-HYMY-S0000009",
+        kv_get=lambda k, d=None: kv.get(k, d),
+        kv_set=lambda k, v: kv.__setitem__(k, v),
+        credibility_fn=lambda **_k: {
+            "GOOD": {"rank": 100, "market_cap": 9_000_000.0, "volume_24h": 3_000_000.0, "name": "Good Coin", "tags": [], "source": "mock"},
+            "LOWVOL": {"rank": 100, "market_cap": 9_000_000.0, "volume_24h": 1_500_000.0, "name": "Low Vol", "tags": [], "source": "mock"},
+            "LOWCAP": {"rank": 100, "market_cap": 6_000_000.0, "volume_24h": 5_000_000.0, "name": "Low Cap", "tags": [], "source": "mock"},
+        },
+        binance_tickers_fn=_tickers,
+        binance_rolling_2h_fn=lambda syms, **_k: {},
+        binance_klines_fn=lambda _s, **_k: (kline_calls.append(_s), bars)[1],
+        ourbit_symbols_fn=lambda: [],
+        ourbit_klines_fn=lambda *_a, **_k: [],
+    )
+    worker.step(now_ms=now_ms)
+    # Only GOOD clears both funnel gates; LOWVOL fails the strict $2M volume
+    # gate and LOWCAP fails the $8M market-cap floor.
+    assert worker.last_diag["bn_eligible"] == 1
+    assert kline_calls == ["GOODUSDT"]
