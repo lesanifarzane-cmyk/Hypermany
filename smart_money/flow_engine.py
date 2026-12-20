@@ -42,7 +42,7 @@ class FlowEngineConfig:
     # never BTC/ETH or the coins permanently held by the wallet pipeline.
     max_rank: int = 500
     max_price_usd: float = 5_000.0
-    min_24h_quote_volume_usd: float = 5_000_000.0
+    min_24h_quote_volume_usd: float = 3_000_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
     # Stage-2 deep-dive budget per cycle.
     deep_top_k: int = 8
@@ -139,7 +139,7 @@ def fetch_binance_futures_klines(
 
 
 def fetch_binance_futures_depth(
-        symbol: str, *, limit: int = 100, opener=None) -> dict[str, list[tuple[float, float]]]:
+        symbol: str, *, limit: int = 1000, opener=None) -> dict[str, list[tuple[float, float]]]:
     """Order book snapshot (price, qty) for bids and asks."""
     rows = _http_json(
         f"{BINANCE_FUTURES_BASE}/fapi/v1/depth?symbol={symbol}&limit={int(limit)}",
@@ -240,7 +240,7 @@ def fetch_vision_tickers(*, opener=None) -> list[dict[str, Any]]:
             "source": "vision",
         })
     out.sort(key=lambda r: -float(r.get("quote_volume") or 0.0))
-    return out[:300]
+    return out[:450]
 
 
 def _funding_oi_map() -> dict[str, tuple[float, float]]:
@@ -391,7 +391,7 @@ def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
     return bars
 
 
-def fetch_flow_depth(symbol: str, *, limit: int = 100,
+def fetch_flow_depth(symbol: str, *, limit: int = 1000,
                      opener=None) -> dict[str, list[tuple[float, float]]]:
     """Order book: fapi first, Binance Vision spot fallback (same shape)."""
     if _fapi_available():
@@ -630,7 +630,9 @@ def score_flow_candidate(
     # while the flow is underway — not only on a fresh 5m spike): a ≥70/30
     # executed-side imbalance over 15m is itself flow-underway evidence.
     trigger = (ignition or abs(cvd_1h) >= 2.0 * cvd_floor
-               or max(buy_15m, 1.0 - buy_15m) >= 0.70)
+               or max(buy_15m, 1.0 - buy_15m) >= 0.70
+               or (vol_ratio >= 1.3
+                   and max(buy_15m, 1.0 - buy_15m) >= 0.56))
 
     # Breakout detection: price leaving the 40-bar range on real flow.
     win = list(bars[-41:-1])
