@@ -23,7 +23,6 @@ def _bars(n=120, *, price=1.0, buy_share=0.5, vol=100_000.0,
             px = price * (1.03 + 0.01 * (i - (n - 2)))
         elif drift:
             px = price * (1.0 + drift * i / max(1, n - 1))
-        tb = vol * buy_share
         # Owner spec 2026-12-19: the trigger is VOLUME IGNITION — the last two
         # bars ramp (2.2×) so a qualifying fixture models volume that has
         # started rising, not a flat tape.
@@ -268,3 +267,75 @@ def test_hit_engine_domino_replies_and_result_chart():
     assert w.publisher.sent[-1][1] == 602  # close card domino to hit-2
     assert charts and charts[0][2] == st["last_msg_id"] == 603
     assert store_state["sm_flow:pos_index"] == []
+
+
+def test_fetch_flow_market_runs_real_loaders_on_both_venues():
+    """Regression for the 2026-12-19 total silence: fetch_flow_market called
+    the kline/depth loaders with a `now_ms` keyword they never accepted, so
+    EVERY deep check died with TypeError and VSM published nothing. This test
+    drives the REAL loader code paths against a stubbed HTTP layer — any
+    future call-signature mismatch fails here."""
+    import smart_money.flow_engine as fe
+    k_rows = [[T0 + i * 300_000, "1.0", "1.1", "0.9", "1.05", "10",
+               T0 + i * 300_000 + 299_999, "1000", 20, "600", "400", "0"]
+              for i in range(30)]
+    d_rows = {"bids": [["0.99", "100"]], "asks": [["1.01", "100"]]}
+
+    def fake_http(url, *, timeout=15.0, opener=None):
+        if "/klines" in str(url):
+            return k_rows
+        return d_rows
+
+    orig_http = fe._http_json
+    fe._http_json = fake_http
+    try:
+        # Vision pair path (fapi circuit open).
+        fe._fapi_mark_down(30)
+        market = fe.fetch_flow_market("FLOWUSDT")
+        assert market is not None
+        bars, book = market
+        assert len(bars) == 30 and float(bars[0]["close"]) == 1.05
+        assert book["bids"] and book["asks"]
+        # fapi pair path (circuit closed) must also run without TypeError.
+        fe._FAPI_DOWN_UNTIL_MS = 0
+        assert fe._fapi_available() is True
+        market2 = fe.fetch_flow_market("FLOWUSDT")
+        assert market2 is not None
+        bars2, book2 = market2
+        assert len(bars2) == 30 and book2["bids"]
+    finally:
+        fe._http_json = orig_http
+        fe._FAPI_DOWN_UNTIL_MS = 0
+
+
+def test_channel_liveness_card_is_throttled():
+    """The «تست اتصال VSM» card must reach the channel at most once per 24h
+    (owner 2026-12-19: prove the bot→channel wiring without spamming)."""
+    sent: list[str] = []
+    kv: dict[str, object] = {}
+
+    class _Pub:
+        chat_id = "-1001"
+
+        def send(self, text, **kw):
+            sent.append(text)
+            return len(sent)
+
+    worker = FlowEngineWorker(
+        cfg=FlowEngineConfig(), publisher=_Pub(),
+        next_code_fn=lambda: "VIVA-HYMY-V0000009",
+        tickers_fn=lambda: [],
+        klines_fn=lambda s: [],
+        depth_fn=lambda s: {"bids": [], "asks": []},
+        kv_get=lambda k, d=None: kv.get(k, d),
+        kv_set=lambda k, v: kv.__setitem__(k, v),
+    )
+    assert worker.step(publish=True) == 0
+    pings = [s for s in sent if "تست اتصال VSM" in s]
+    assert len(pings) == 1
+    assert worker.step(publish=True) == 0
+    assert len([s for s in sent if "تست اتصال VSM" in s]) == 1  # throttled
+    # After 24h the liveness card may renew once.
+    kv["sm_flow:boot_ping_ms"] = int(kv["sm_flow:boot_ping_ms"]) - 25 * 3_600_000
+    assert worker.step(publish=True) == 0
+    assert len([s for s in sent if "تست اتصال VSM" in s]) == 2

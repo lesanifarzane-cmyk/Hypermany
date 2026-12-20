@@ -235,7 +235,13 @@ class Settings:
     # (e.g. "SOLUSDT,ETHUSDT"); empty string = no symbol restriction.
     experimental_p1234_symbols: str = "SOLUSDT"
     # Experimental TLBREAK (trendline/channel breakout) detector.
-    experimental_tlbreak_enabled: bool = True
+    # Owner rule 2026-12-19: «تی البریک خاموش» must mean the whole family is
+    # OFF. The legacy experimental lane used to default ON and kept running
+    # (and publishing) behind VIVA_TLBREAK_ENABLED=false — hidden background
+    # burn. It is now opt-in: set EXPERIMENTAL_TLBREAK_ENABLED=1 explicitly
+    # only to run the legacy R&D lane; VIVA_TLBREAK_ENABLED drives the
+    # validated product lane.
+    experimental_tlbreak_enabled: bool = False
     viva_tlbreak_enabled: bool = True
     # TechnoClassic (stage 5): intraday Setup lifecycle; 1d is context only.
     # Real candidates use the governed futures trigger frames, while the
