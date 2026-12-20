@@ -29,6 +29,37 @@ if not _BOOT_SHA:
     except Exception:
         _BOOT_SHA = "unknown"
 _BOOT_AT = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+_BOOT_EPOCH = time.time()
+
+
+def _process_diag() -> dict:
+    """Constant-time process telemetry (owner 2026-12-21 RAM audit).
+
+    Railway's only rising metric was RAM; this block makes the answer visible
+    from /health forever: current/peak RSS plus the LIVE thread-name inventory
+    (bounded), so any extra engine or leak shows up as a name or a growth line.
+    """
+    proc: dict = {
+        "uptime_s": int(time.time() - _BOOT_EPOCH),
+        "threads": int(threading.active_count()),
+        "thread_names": sorted({str(th.name or "?")
+                                for th in threading.enumerate()})[:48],
+    }
+    try:
+        with open("/proc/self/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    proc["rss_mb"] = round(int(line.split()[1]) / 1024.0, 1)
+                elif line.startswith("VmHWM:"):
+                    proc["peak_rss_mb"] = round(int(line.split()[1]) / 1024.0, 1)
+    except Exception:
+        try:
+            import resource
+            proc["peak_rss_mb"] = round(
+                resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+        except Exception:
+            pass
+    return proc
 
 # ``/health`` is public only for bounded release diagnostics.  Without a
 # cache, an internet scanner could turn every GET into one PostgreSQL probe and
@@ -82,6 +113,10 @@ def _health_core() -> tuple[str, dict]:
                               CONFIRMED_POSITION_CAP),
                 CONFIRMED_POSITION_CAP),
         },
+        # Owner 2026-12-21: RAM is the only rising Railway metric — keep the
+        # live thread inventory and RSS on /health so nothing extra can run
+        # unnoticed and no leak can grow silently.
+        "process": _process_diag(),
     }
 
 

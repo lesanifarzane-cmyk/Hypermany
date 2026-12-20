@@ -60,6 +60,7 @@ _TIMEOUT = float(os.getenv("OURBIT_TIMEOUT_SECONDS", "10"))
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: Dict[Tuple, Tuple[float, object]] = {}
+_CACHE_MAX_ENTRIES = 2048
 _CONTRACT_LOCK = threading.Lock()
 _CONTRACT_SYMBOLS: Optional[set] = None
 _CONTRACT_DETAILS: Optional[Dict[str, Dict]] = None
@@ -102,6 +103,15 @@ def _cache_get(key: Tuple):
 def _cache_set(key: Tuple, value, ttl: int) -> None:
     stored = value.copy(deep=True) if isinstance(value, pd.DataFrame) else value
     with _CACHE_LOCK:
+        # Leak guard (owner 2026-12-21: «هیچ نشتی نباید در منابع وجود داشته
+        # باشه»): expire stale entries first, then evict oldest-inserted until
+        # the cache fits its hard cap.  Reads already drop expired keys.
+        if len(_CACHE) >= _CACHE_MAX_ENTRIES:
+            now = time.monotonic()
+            for stale in [k for k, (exp, _v) in _CACHE.items() if exp <= now]:
+                _CACHE.pop(stale, None)
+            while len(_CACHE) >= _CACHE_MAX_ENTRIES:
+                _CACHE.pop(next(iter(_CACHE)), None)
         _CACHE[key] = (time.monotonic() + ttl, stored)
 
 
