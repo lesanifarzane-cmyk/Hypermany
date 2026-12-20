@@ -948,6 +948,11 @@ class SmartMoneyRuntime:
                         self._inc("futures_flow_deep_ok")
                     if int(diag.get("found") or 0) > 0:
                         self._inc("futures_flow_found")
+                    if int(diag.get("meta_empty") or 0):
+                        self._inc("futures_flow_meta_empty")
+                    for key, amount in (diag.get("rejects") or {}).items():
+                        if int(amount or 0) > 0:
+                            self._inc(f"futures_flow_{key}", int(amount))
                 except Exception as exc:
                     self._inc("futures_flow_errors")
                     self.status.last_error = (
@@ -1908,9 +1913,10 @@ class SmartMoneyRuntime:
             last_ok_ms = _now_ms()
             wait_s = 30.0
 
-    def _inc(self, name: str) -> None:
+    def _inc(self, name: str, amount: int = 1) -> None:
         with self._status_lock:
-            self.status.counters[name] = self.status.counters.get(name, 0) + 1
+            self.status.counters[name] = (
+                self.status.counters.get(name, 0) + int(amount))
 
 
 def _now_ms() -> int:
