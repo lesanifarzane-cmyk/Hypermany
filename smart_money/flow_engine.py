@@ -1141,8 +1141,49 @@ class FlowEngineWorker:
         if not self._hourly_cap_ok(now_ms):
             return False
         code = str(self.next_code_fn() or "")
-        text = format_flow_signal_card_fa(sig, code=code)
-        png = render_flow_chart(sig, bars)
+        # ALBROX setup handoff (owner 2026-12-20): VSM chose symbol+entry only;
+        # the analytical chart, TP ladder, stop, trailing and money management
+        # now come from the ALBROX setup engines — the very wallet-chart
+        # pipeline (find_structural_stop / target zones / ladder / smart-money
+        # MM / attach_chart_geometry / render_viva_chart).  On ANY failure the
+        # legacy flow plan + chart keep the signal alive.
+        sig_out: dict[str, Any] = dict(sig)
+        plan = None
+        bundle = None
+        try:
+            from smart_money.vsm_albrox import build_albrox_plan, plan_mm
+            built = build_albrox_plan(
+                sig_out, klines_loader=(self.klines_fn or fetch_flow_klines))
+            if built is not None:
+                plan, bundle = built
+                sig_out["mm"] = plan_mm(plan)
+                sig_out["albrox"] = {
+                    k: plan[k] for k in (
+                        "base", "symbol", "direction", "entry", "e2", "stop",
+                        "sl_info", "ladder", "tp_sources", "render_zones",
+                        "tf", "style", "risk")}
+        except Exception:
+            logger.warning("vsm_albrox_plan_failed symbol=%s",
+                           sig.get("symbol"), exc_info=True)
+            plan = None
+        if plan is not None:
+            self._albrox_ok_n = int(getattr(self, "_albrox_ok_n", 0)) + 1
+        else:
+            self._albrox_fallback_n = int(
+                getattr(self, "_albrox_fallback_n", 0)) + 1
+        text = format_flow_signal_card_fa(sig_out, code=code)
+        png = None
+        if plan is not None:
+            try:
+                from smart_money.vsm_albrox import render_albrox_chart
+                png = render_albrox_chart(
+                    plan, bundle, code=code,
+                    live_price=float(sig.get("price") or 0.0))
+            except Exception:
+                logger.warning("vsm_albrox_render_failed symbol=%s",
+                               sig.get("symbol"), exc_info=True)
+        if not png:
+            png = render_flow_chart(sig_out, bars)
         chat_id = str(getattr(self.publisher, "chat_id", "") or "")
         try:
             if self.separator is not None:
@@ -1179,7 +1220,7 @@ class FlowEngineWorker:
             return False
         self._mark_sent(str(sig.get("base") or ""), now_ms)
         self._sent_at.append(int(now_ms))
-        self._track_position(sig, code=code, root_id=root_id,
+        self._track_position(sig_out, code=code, root_id=root_id,
                              chart_id=chart_id, now_ms=now_ms)
         return True
 
@@ -1203,6 +1244,9 @@ class FlowEngineWorker:
             "hits": [],
             "opened_at_ms": int(now_ms),
             "status": "OPEN",
+            # ALBROX plan snapshot: the result chart must redraw the ORIGINAL
+            # tools (entry/stop/TP ladder) even days later.
+            "albrox": dict(sig.get("albrox") or {}),
         }
         index = [c for c in (self._kv("pos_index", []) or []) if c]
         index.append(code)
@@ -1330,7 +1374,27 @@ class FlowEngineWorker:
                             close_bars = fetch_flow_klines(symbol_name) or []
                     except Exception:
                         close_bars = []
-                    png = render_flow_chart({"price": close_price,
+                    png = None
+                    albrox_plan = state.get("albrox")
+                    if isinstance(albrox_plan, Mapping) and albrox_plan.get("ladder"):
+                        # Result chart = the ORIGINAL ALBROX tools redrawn on
+                        # fresh bars with the real live candle at send time.
+                        try:
+                            from smart_money.vsm_albrox import (
+                                load_albrox_frames, render_albrox_chart)
+                            bundle = load_albrox_frames(
+                                symbol_name,
+                                klines_loader=(self.klines_fn or fetch_flow_klines))
+                            if bundle is not None:
+                                png = render_albrox_chart(
+                                    albrox_plan, bundle, code=code,
+                                    live_price=float(close_price or 0.0))
+                        except Exception:
+                            logger.warning(
+                                "vsm_albrox_close_chart_failed code=%s",
+                                code, exc_info=True)
+                    if not png:
+                        png = render_flow_chart({"price": close_price,
                                              "mm": {"entry": entry, "sl": sl,
                                                     "tp1": state.get("tp1"),
                                                     "tp2": state.get("tp2"),
@@ -1478,5 +1542,7 @@ class FlowEngineWorker:
             "sent": sent,
             "hits": hit_sent,
             "excluded": len(excluded),
+            "albrox_ok": int(getattr(self, "_albrox_ok_n", 0)),
+            "albrox_fallback": int(getattr(self, "_albrox_fallback_n", 0)),
         }
         return sent + hit_sent

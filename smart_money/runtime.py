@@ -950,6 +950,13 @@ class SmartMoneyRuntime:
                         self._inc("futures_flow_found")
                     if int(diag.get("meta_empty") or 0):
                         self._inc("futures_flow_meta_empty")
+                    # ALBROX handoff telemetry (owner 2026-12-20): how many
+                    # signals got the ALBROX plan/chart vs. the legacy flow
+                    # fallback.  Cumulative on the worker -> absolute set.
+                    self.status.counters["futures_flow_albrox_ok"] = int(
+                        diag.get("albrox_ok") or 0)
+                    self.status.counters["futures_flow_albrox_fallback"] = int(
+                        diag.get("albrox_fallback") or 0)
                     for key, amount in (diag.get("rejects") or {}).items():
                         if int(amount or 0) > 0:
                             self._inc(f"futures_flow_{key}", int(amount))
