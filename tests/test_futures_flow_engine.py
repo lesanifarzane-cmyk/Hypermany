@@ -24,10 +24,14 @@ def _bars(n=120, *, price=1.0, buy_share=0.5, vol=100_000.0,
         elif drift:
             px = price * (1.0 + drift * i / max(1, n - 1))
         tb = vol * buy_share
+        # Owner spec 2026-12-19: the trigger is VOLUME IGNITION — the last two
+        # bars ramp (2.2×) so a qualifying fixture models volume that has
+        # started rising, not a flat tape.
+        vv = vol * (2.2 if i >= n - 2 else 1.0)
         rows.append({
             "open_time_ms": t, "close_time_ms": t + 299_999,
             "open": px * 0.999, "high": px * 1.002, "low": px * 0.998,
-            "close": px, "volume_quote": vol, "taker_buy_quote": tb,
+            "close": px, "volume_quote": vv, "taker_buy_quote": vv * buy_share,
         })
     return rows
 
@@ -201,10 +205,13 @@ def test_vsm_code_series_and_dual_source_fallback(tmp_path):
                  "open_interest_usd": 250_000_000.0}]
     orig = fe.fetch_ourbit_futures_tickers
     fe.fetch_ourbit_futures_tickers = _fake_ourbit
+    orig_vision = fe.fetch_vision_tickers
+    fe.fetch_vision_tickers = lambda **kw: []  # keep the test offline
     try:
         rows = fe.fetch_universe_tickers()
     finally:
         fe.fetch_ourbit_futures_tickers = orig
+        fe.fetch_vision_tickers = orig_vision
         fe._FAPI_DOWN_UNTIL_MS = 0
     assert rows and rows[0]["base"] == "SOL"
     assert rows[0]["funding_rate"] == 0.0001

@@ -129,7 +129,7 @@ class SmartMoneyConfig:
     futures_flow_enabled: bool = True
     futures_flow_chat_id: str = ""
     futures_flow_bot_token: str = ""
-    futures_flow_interval_seconds: int = 300
+    futures_flow_interval_seconds: int = 120
     spot_hunter_max_price_usd: float = 15.0
     spot_hunter_min_score: int = 65
     # Phase 3: private Ourbit Innovation Zone monitor (reuses CHAT_ID_TF_15M_1H).

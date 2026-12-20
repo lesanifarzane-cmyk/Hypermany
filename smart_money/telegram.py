@@ -853,6 +853,72 @@ class SimpleChannelPublisher:
             raise TelegramDeliveryError("Telegram response omitted message_id")
         return message_id
 
+    def send_chart(self, png: bytes, caption: str, *,
+                   reply_to_message_id: int = 0,
+                   disable_notification: bool = False,
+                   filename: str = "VIVA-chart.png") -> int:
+        """Send a chart as a lossless PNG DOCUMENT with reply support.
+
+        Owner rule 2026-12-19: sendPhoto converts PNGs to 1280px JPEG (labels
+        and candles blur). sendDocument delivers the exact rendered pixels.
+        Charts thread under their alert card via ``reply_to_message_id``.
+        """
+        if not png:
+            raise TelegramDeliveryError("empty chart payload", retryable=False)
+        boundary = "----VivaSmartMoneyDoc7MA4YWxk"
+        body = bytearray()
+
+        def _part(name: str, value: str) -> None:
+            body.extend(f"--{boundary}\r\n".encode("utf-8"))
+            body.extend(
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+            body.extend(value.encode("utf-8"))
+            body.extend(b"\r\n")
+
+        _part("chat_id", self.chat_id)
+        _part("caption", sanitize_telegram_html(caption)[:1024])
+        _part("parse_mode", "HTML")
+        if disable_notification:
+            _part("disable_notification", "true")
+        if int(reply_to_message_id or 0) > 0:
+            _part("reply_parameters", json.dumps({
+                "message_id": int(reply_to_message_id),
+                "allow_sending_without_reply": True,
+            }))
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(
+            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+            .encode("utf-8"))
+        body.extend(b"Content-Type: image/png\r\n\r\n")
+        body.extend(bytes(png))
+        body.extend(b"\r\n")
+        body.extend(f"--{boundary}--\r\n".encode("utf-8"))
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/sendDocument",
+            data=bytes(body), method="POST",
+            headers={"Content-Type":
+                     f"multipart/form-data; boundary={boundary}",
+                     "User-Agent": "VIVA-Smart-Money-Radar/1"})
+        try:
+            with self._opener(request, timeout=self.timeout_seconds) as response:
+                result_body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise TelegramDeliveryError(
+                f"Telegram HTTP {exc.code}: chart upload failed",
+                retryable=(exc.code == 429 or exc.code >= 500)) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TelegramDeliveryError(
+                f"Telegram transport failed: {exc}", retryable=True) from exc
+        if not result_body.get("ok"):
+            raise TelegramDeliveryError(
+                str(result_body.get("description") or "Telegram rejected chart"),
+                retryable=False)
+        result = result_body.get("result")
+        message_id = int(result.get("message_id") or 0) if isinstance(result, dict) else 0
+        if message_id <= 0:
+            raise TelegramDeliveryError("Telegram response omitted message_id")
+        return message_id
+
     def send_sticker(self, *, file_id: str = "", sticker_bytes: bytes = b"",
                      filename: str = "separator.webp",
                      disable_notification: bool = True) -> tuple[int, str]:

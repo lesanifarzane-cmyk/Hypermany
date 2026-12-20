@@ -4451,6 +4451,133 @@ def _renderer_cost_boundary(fn):
 
 
 @_renderer_cost_boundary
+def _ensure_render_time_live_candle(frame: pd.DataFrame,
+                                    candidate: SignalCandidate,
+                                    *, interval: str,
+                                    fetched: dict | None = None) -> pd.DataFrame:
+    """Owner chart rule 2026-12-19 («قبلا در همه ستاپ‌ها داشتیم» — restore it
+    UNIVERSALLY): every chart sent to every channel in every setup shows the
+    REAL live candle at render time, tagged with the chart's own timeframe.
+
+    Dialect-safe: works with ``timestamp`` or ``time`` frames; the candle step
+    is inferred from the frame's own diffs so every timeframe tag is exact.
+    If the last row is that timeframe's FORMING candle it is refit to the live
+    price; otherwise the current slot's REAL candle is fetched from the venue
+    (``get_klines(closed_only=False)``), falling back to a synthetic forming
+    bar built from the live price (albrox LIVE-CANDLE-TOOL-ANCHOR style).
+    The caller's frame is never mutated (render purity).
+    """
+    try:
+        import pandas as pd
+        if frame is None or getattr(frame, "empty", True) or len(frame) < 5:
+            return frame
+        time_col = ("timestamp" if "timestamp" in frame.columns
+                    else ("time" if "time" in frame.columns else ""))
+        if not time_col or "close" not in frame.columns:
+            return frame
+        live_price = float(_live_price_for_message(candidate, None) or 0.0)
+        if live_price <= 0:
+            try:
+                live_price = float(frame["close"].iloc[-1] or 0.0)
+            except Exception:
+                live_price = 0.0
+        if live_price <= 0:
+            return frame
+        try:
+            diffs = pd.to_numeric(frame[time_col], errors="coerce").diff().dropna()
+            diffs = diffs[diffs > 0]
+            step = int(diffs.median()) if not diffs.empty else 0
+        except Exception:
+            step = 0
+        if step <= 0:
+            return frame
+        try:
+            last_ts_num = int(frame[time_col].iloc[-1])
+        except Exception:
+            return frame
+        now_ms = int(time.time() * 1000)
+        slot = now_ms - (now_ms % step)
+        if slot <= last_ts_num:
+            # The last row IS this timeframe's forming candle: refit its
+            # close/high/low to the real live price at render time.
+            out = frame.copy(deep=True)
+            out.iloc[-1, out.columns.get_loc("close")] = live_price
+            if "high" in out.columns:
+                hi_c = out.columns.get_loc("high")
+                out.iloc[-1, hi_c] = max(float(out.iloc[-1, hi_c]), live_price)
+            if "low" in out.columns:
+                lo_c = out.columns.get_loc("low")
+                out.iloc[-1, lo_c] = min(float(out.iloc[-1, lo_c]), live_price)
+            return out
+        # New timeframe slot: take the venue's REAL forming candle when
+        # fetchable, else synthesize it from the live price.
+        row = None
+        try:
+            from data.fetcher import get_klines
+            market = ("spot" if str((candidate.metadata or {}).get("market")
+                                    or "").upper() == "SPOT" else "linear")
+            tf = str(interval or "").strip() or {
+                60_000: "1m", 300_000: "5m", 900_000: "15m", 1_800_000: "30m",
+                3_600_000: "1h", 7_200_000: "2h", 14_400_000: "4h",
+                21_600_000: "6h", 43_200_000: "12h", 86_400_000: "1d",
+                259_200_000: "3d", 604_800_000: "1w",
+            }.get(step, "")
+            if not tf:
+                kfr = None
+            else:
+                kfr = get_klines(str(getattr(candidate, "symbol", "") or ""),
+                                 tf, limit=3,
+                                 closed_only=False, use_cache=True,
+                                 category=market)
+            if kfr is not None and not getattr(kfr, "empty", True):
+                kcol = ("timestamp" if "timestamp" in kfr.columns
+                        else ("time" if "time" in kfr.columns else ""))
+                if kcol:
+                    for _, krow in kfr.iterrows():
+                        try:
+                            if int(krow[kcol]) == slot:
+                                row = dict(krow)
+                                break
+                        except Exception:
+                            continue
+        except Exception:
+            row = None
+        if row is None:
+            last = frame.iloc[-1]
+            last_close = float(last.get("close") or 0.0)
+            if last_close <= 0 or abs(live_price - last_close) / last_close > 0.35:
+                return frame  # implausible jump — keep the closed tape
+            row = dict(last)
+            row[time_col] = slot
+            row["open"] = last_close
+            row["high"] = max(last_close, live_price)
+            row["low"] = min(last_close, live_price)
+            for zero_col in ("volume", "turnover", "taker_buy_volume",
+                             "taker_buy_turnover", "count", "quote_volume",
+                             "taker_buy_quote_volume", "trades"):
+                if zero_col in frame.columns:
+                    row[zero_col] = 0.0
+        # The close of a live candle must be the live price at render time.
+        row["close"] = live_price
+        try:
+            if float(row.get("high") or 0.0) > 0:
+                row["high"] = max(float(row["high"]), live_price)
+            if float(row.get("low") or 0.0) > 0:
+                row["low"] = min(float(row["low"]), live_price)
+        except Exception:
+            pass
+        add = pd.DataFrame([{c: row.get(c) for c in frame.columns}])
+        return pd.concat([frame, add], ignore_index=True)
+    except Exception:
+        try:
+            import logging
+            logging.getLogger(__name__).warning(
+                "render_live_candle_failed", exc_info=True)
+        except Exception:
+            pass
+        return frame
+
+
 def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool = False,
                    preconfirm_tool: bool = False,
                    immutable_frame: bool = False) -> Optional[bytes]:
@@ -4475,6 +4602,13 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         df = df.copy(deep=True)
     except Exception:
         pass
+    # Owner rule 2026-12-19: the REAL live candle at render time belongs on
+    # EVERY chart in EVERY setup, tagged with this chart's timeframe.
+    df = _ensure_render_time_live_candle(
+        df, candidate,
+        interval=str((candidate.metadata or {}).get("timeframe")
+                     or (candidate.metadata or {}).get("interval") or ""),
+        fetched=None)
     _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
     candidate = _final_stop_guard(candidate)
     # ── R99q19: the ALERT'S OWN geometry, snapshotted BEFORE any enrichment —
