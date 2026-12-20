@@ -274,7 +274,7 @@ class SmartMoneyConfig:
                 or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
             ),
             futures_flow_interval_seconds=_int(
-                "FUTURES_FLOW_INTERVAL_SECONDS", 300, 120, 3600),
+                "FUTURES_FLOW_INTERVAL_SECONDS", 120, 60, 3600),
             ourbit_innovation_enabled=_bool(
                 "OURBIT_INNOVATION_ENABLED", True),
             ourbit_innovation_chat_id=(

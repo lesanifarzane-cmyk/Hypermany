@@ -332,8 +332,7 @@ def fetch_flow_market(symbol: str, *, now_ms: int | None = None,
         book: dict[str, list[tuple[float, float]]] | None = None
         failed = False
         try:
-            bars = fetch_binance_futures_klines(
-                symbol, limit=120, opener=opener, now_ms=now_ms)
+            bars = fetch_binance_futures_klines(symbol, limit=120, opener=opener)
         except Exception:
             failed = True
         if bars:
@@ -347,7 +346,7 @@ def fetch_flow_market(symbol: str, *, now_ms: int | None = None,
             _fapi_mark_down()
             logger.warning("flow_fapi_pair_down fallback=vision symbol=%s",
                            symbol)
-    bars = fetch_flow_klines(symbol, opener=opener, now_ms=now_ms)
+    bars = fetch_flow_klines(symbol, opener=opener)
     book = fetch_flow_depth(symbol, opener=opener)
     if bars and (book.get("bids") or book.get("asks")):
         return bars, book
@@ -1324,6 +1323,22 @@ class FlowEngineWorker:
     # ── main step ──
     def step(self, *, publish: bool = True) -> int:
         now_ms = int(time.time() * 1000)
+        # Channel liveness card (owner 2026-12-19: «به کانال VSM یه پیام تست
+        # بفرست»): at most once per 24h, proving the bot→channel wiring
+        # end-to-end even on quiet market days. Throttled in kv state.
+        try:
+            last_ping = int(self._kv("boot_ping_ms", 0) or 0)
+            if now_ms - last_ping >= 24 * 3_600_000:
+                self._kv_set("boot_ping_ms", now_ms)
+                self.publisher.send(
+                    "✅ <b>تست اتصال VSM</b>\n"
+                    "موتور جریان سفارشات فیوچرز (VSM) فعال است و به این "
+                    "کانال متصل است.\n"
+                    "سیگنال‌ها به‌محض برآورده شدن گیت‌ها همین‌جا ارسال می‌شوند.\n"
+                    f"⏱ <b>زمان تهران:</b> {_tehran(now_ms)}\n"
+                    "⚡ <b>VIVA-MON-1D</b>")
+        except Exception:
+            logger.warning("flow_channel_ping_failed", exc_info=True)
         try:
             rows = self.tickers_fn()
         except Exception as exc:
