@@ -58,7 +58,7 @@ class FlowEngineConfig:
     breakout_min_vol_ratio: float = 2.2
     breakout_min_depth_ratio: float = 1.20
     breakout_max_rate_24h: float = 0.35
-    min_cvd_1h_usd: float = 45_000.0
+    min_cvd_1h_usd: float = 25_000.0
     min_depth_notional_usd: float = 60_000.0
     # Volume ignition (owner rule 2026-12-19: fire as soon as volume
     # starts rising — spike OR two progressive rising bars).
