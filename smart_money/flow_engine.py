@@ -37,36 +37,36 @@ class FlowEngineConfig:
     enabled: bool = True
     interval_seconds: int = 120
     initial_delay_seconds: int = 60
-    min_score: int = 58
+    min_score: int = 55
     # Universe (owner rule): top-500 rank, pure crypto, high liquidity, and
     # never BTC/ETH or the coins permanently held by the wallet pipeline.
     max_rank: int = 500
     max_price_usd: float = 5_000.0
-    min_24h_quote_volume_usd: float = 30_000_000.0
+    min_24h_quote_volume_usd: float = 8_000_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
     # Stage-2 deep-dive budget per cycle.
-    deep_top_k: int = 5
-    deep_symbol_cooldown_ms: int = 900_000
+    deep_top_k: int = 6
+    deep_symbol_cooldown_ms: int = 600_000
     # Publication gates.
     symbol_cooldown_ms: int = 21_600_000
     max_cards_per_hour: int = 3
     # Lane gates (balanced — see module docstring).
     accum_min_buy_share_15m: float = 0.56
-    accum_min_depth_ratio: float = 1.10
-    accum_max_rate_24h: float = 0.12
+    accum_min_depth_ratio: float = 1.05
+    accum_max_rate_24h: float = 0.20
     breakout_min_buy_share: float = 0.62
     breakout_min_vol_ratio: float = 2.2
     breakout_min_depth_ratio: float = 1.20
     breakout_max_rate_24h: float = 0.35
-    min_cvd_1h_usd: float = 60_000.0
-    min_depth_notional_usd: float = 80_000.0
+    min_cvd_1h_usd: float = 45_000.0
+    min_depth_notional_usd: float = 60_000.0
     # Volume ignition (owner rule 2026-12-19: fire as soon as volume
     # starts rising — spike OR two progressive rising bars).
     ignition_min_vol_ratio: float = 1.9
     ignition_progressive_vol_ratio: float = 1.25
     # CVD gate is liquidity-relative so thin venues are never asked
     # for Binance-sized dollars (absolute floor still applies).
-    cvd_min_rel_to_volume: float = 0.08
+    cvd_min_rel_to_volume: float = 0.06
     funding_bonus_max_rate_24h: float = 0.05
     # MM (current rules): fixed risk distance, R-multiple targets, trailing
     # stop activated after TP1.
@@ -533,6 +533,7 @@ def score_flow_candidate(
     *, cfg: FlowEngineConfig, now_ms: int,
     ticker_row: Mapping[str, Any] | None = None,
     rank: int = 0,
+    rejects: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Score one deep-dived symbol and return a flow signal dict or None.
 
@@ -541,20 +542,28 @@ def score_flow_candidate(
       window (3×5m bars) decides LONG or SHORT — «سهم خرید ۵۶٪» means the
       buy side carries 56% of executed base volume; the sell mirror is the
       same gate with the sides swapped.
-    - TRIGGER is volume ignition: the engine fires as soon as volume starts
-      rising — a spike (≥1.9× median) OR two progressive rising bars
-      (≥1.25× median and growing) — not after the move is over.
-    - CVD gate is liquidity-relative: max($60K, 8% of 1h executed volume),
-      so a venue with thin liquidity is never asked for Binance-sized dollars.
-    - Depth is precise: the strong side of the 5% band must carry ≥1.10× the
-      weak side, the 10% band must agree, and BOTH sides clear a notional
-      floor — real backing, not a single spoof level.
+    - TRIGGER (owner 2026-12-20: fire while flow is underway): volume
+      ignition (spike ≥1.9× median OR two rising bars ≥1.25×) OR heavy real
+      flow (|CVD 1h| ≥ 2× the liquidity floor).
+    - CVD gate is liquidity-relative: max($45K, 6% of 1h executed volume).
+    - Depth: the strong side of the 5% band must carry ≥1.05× the weak side
+      and BOTH sides clear a $60K notional floor — real backing, no spoofs.
+    - Every rejected candidate is attributed to one gate in ``rejects`` so
+      /health shows exactly where the funnel leaks or clogs.
     """
+    if rejects is None:
+        rejects = {}
+
+    def _deny(reason: str) -> None:
+        rejects[reason] = rejects.get(reason, 0) + 1
+
     if len(bars) < 24:
+        _deny("g_bars")
         return None
     row = ticker_row or {}
     price = float(row.get("price") or bars[-1].get("close") or 0.0)
     if price <= 0:
+        _deny("g_bars")
         return None
     rate_24h = float(row.get("rate_24h") or 0.0)
     vol_24h = float(row.get("quote_volume") or 0.0)
@@ -596,8 +605,8 @@ def score_flow_candidate(
         if lo12 > 0:
             range_12_pct = (hi12 - lo12) / lo12 * 100.0
 
-    # Precise depth: strong side at 5% must dominate AND 10% must agree,
-    # both sides must clear the notional floor.
+    # Precise depth: the strong side of the 5% band must dominate and BOTH
+    # sides must clear the notional floor (10% ratios stay as score context).
     depth_ratio = float(bands.get("ratio_5pct") or 0.0)
     ratio_10pct = float(bands.get("ratio_10pct") or 0.0)
     strong_long = depth_ratio
@@ -607,11 +616,9 @@ def score_flow_candidate(
         and float(bands.get("ask_5pct") or 0.0) >= float(cfg.min_depth_notional_usd))
     depth_ok_long = (
         strong_long >= float(cfg.accum_min_depth_ratio)
-        and ratio_10pct >= 1.0
         and depth_ok_notional)
     depth_ok_short = (
         strong_short >= float(cfg.accum_min_depth_ratio)
-        and (1.0 / max(ratio_10pct, 1e-9)) >= 1.0
         and depth_ok_notional)
 
     # Liquidity-relative CVD floor (absolute floor still applies).
@@ -619,6 +626,9 @@ def score_flow_candidate(
                     float(cfg.cvd_min_rel_to_volume) * max(vol_1h, 0.0))
     cvd_ok_long = cvd_1h >= cvd_floor and cvd_1h > cvd_2h * 0.25
     cvd_ok_short = (-cvd_1h) >= cvd_floor and cvd_1h < cvd_2h * 0.25
+    # Trigger: volume ignition OR heavy real flow (owner 2026-12-20: fire
+    # while the flow is underway — not only on a fresh 5m spike).
+    trigger = ignition or abs(cvd_1h) >= 2.0 * cvd_floor
 
     # Breakout detection: price leaving the 40-bar range on real flow.
     win = list(bars[-41:-1])
@@ -633,11 +643,11 @@ def score_flow_candidate(
     lane = ""
     direction = ""
     accum_long = (
-        not breakout_down and ignition and side_long
+        not breakout_down and trigger and side_long
         and cvd_ok_long and depth_ok_long
         and rate_24h <= float(cfg.accum_max_rate_24h))
     accum_short = (
-        not breakout_up and ignition and side_short
+        not breakout_up and trigger and side_short
         and cvd_ok_short and depth_ok_short
         and rate_24h >= -float(cfg.accum_max_rate_24h))
     breakout_long = (
@@ -663,6 +673,17 @@ def score_flow_candidate(
         lane = "DISTRIB_FLOW"
         direction = "SHORT"
     else:
+        # Attribute the dominant side's first failing gate for /health.
+        dom_long = buy_15m >= 0.5
+        _deny(
+            "g_trigger" if not trigger else
+            "g_side" if not (side_long if dom_long else side_short) else
+            "g_cvd" if not (cvd_ok_long if dom_long else cvd_ok_short) else
+            "g_depth" if not (depth_ok_long if dom_long else depth_ok_short) else
+            "g_rate" if not (
+                rate_24h <= float(cfg.accum_max_rate_24h) if dom_long
+                else rate_24h >= -float(cfg.accum_max_rate_24h)) else
+            "g_other")
         return None
 
     # Symmetric score: side dominance, |CVD| vs floor, strong-side depth,
@@ -683,6 +704,7 @@ def score_flow_candidate(
     score = (side_score + cvd_score + depth_score + compression_score
              + funding_bonus + ignition_bonus + breakout_bonus)
     if score < float(cfg.min_score):
+        _deny("g_score")
         return None
 
     reasons: list[str] = []
@@ -1038,42 +1060,61 @@ class FlowEngineWorker:
     def _eligible_universe(self, rows: Sequence[Mapping[str, Any]],
                            meta: Mapping[str, Mapping[str, Any]],
                            excluded: set[str],
-                           ) -> list[tuple[float, Mapping[str, Any], int]]:
+                           ) -> tuple[list[tuple[float, Mapping[str, Any], int]],
+                                      dict[str, int]]:
+        """Stage-1 funnel. Owner 2026-12-20: the funnel must stay WIDE.
+
+        The credibility metadata is a seed-hunter vetting list (it excludes
+        megacaps/memes by design) — demanding membership starved the futures
+        universe to ~1 symbol/cycle (production: 179 scans → 22 deeps). A row
+        without vetted metadata is now eligible with a priority penalty; the
+        hard gates are the owner's real universe rules (pure crypto, rank
+        when known, price cap, liquidity floor) and every rejection is
+        counted so /health names exactly what kills candidates.
+        """
+        rejects: dict[str, int] = {}
         out: list[tuple[float, Mapping[str, Any], int]] = []
+
+        def _deny(reason: str) -> None:
+            rejects[reason] = rejects.get(reason, 0) + 1
+
         for row in rows:
             base = str(row.get("base") or "").upper()
             if not base or base in excluded:
+                _deny("u_excl")
                 continue
             if base in {str(x).upper() for x in self.cfg.exclude_assets}:
+                _deny("u_excl")
                 continue
             info = meta.get(base) or {}
             rank = int(info.get("rank") or 0)
             if rank > 0 and rank > int(self.cfg.max_rank):
+                _deny("u_rank")
                 continue
-            if not info and self.metadata_fn is not None:
-                continue
+            if not info:
+                _deny("u_nometa")  # informational: eligible but penalized
             tags = info.get("tags") or ()
             name = str(info.get("name") or "")
             try:
                 from data.ourbit_spot import is_pure_crypto_spot_asset
                 if not is_pure_crypto_spot_asset(base, full_name=name,
                                                  concept_plate=list(tags)):
+                    _deny("u_purity")
                     continue
             except Exception:
-                # Fail CLOSED: a purity check that crashed must not wave
-                # the candidate through (audit finding 2026-12-19).
                 logger.warning("flow_purity_check_failed base=%s", base,
                                exc_info=True)
+                _deny("u_purity")
                 continue
             price = float(row.get("price") or 0.0)
             if price <= 0 or price > float(self.cfg.max_price_usd):
+                _deny("u_price")
                 continue
             vol_24h = float(row.get("quote_volume") or 0.0)
-            # Ourbit's futures turnover is venue-thin: its rows use a scaled
-            # floor so the Binance-calibrated gate never blanks the fallback.
-            vol_floor = (5_000_000.0 if str(row.get("source") or "") == "ourbit"
+            vol_floor = (3_000_000.0 if str(row.get("source") or "") == "ourbit"
                          else float(self.cfg.min_24h_quote_volume_usd))
             if vol_24h < vol_floor:
+                _deny("u_vol")
                 continue
             tb = float(row.get("taker_buy_quote") or 0.0)
             buy_share = (tb / vol_24h) if vol_24h > 0 else 0.5
@@ -1082,12 +1123,13 @@ class FlowEngineWorker:
             stage1 = (anomaly * 120.0) + (min(interest, 0.25) * 80.0) \
                 + math.log10(max(1.0, vol_24h)) * 1.5
             if rank <= 0:
-                # Unknown rank (fallback metadata): keep eligible but sunk
-                # in priority so vetted candidates deep-dive first.
-                stage1 -= 25.0
+                # Unknown/unvetted rank: eligible, but vetted candidates
+                # deep-dive first.
+                stage1 -= 20.0
             out.append((stage1, row, rank))
         out.sort(key=lambda item: -item[0])
-        return out
+        rejects["u_ok"] = len(out)
+        return out, rejects
 
     # ── publication ──
     def _publish(self, sig: Mapping[str, Any], bars: Sequence[Mapping[str, float]],
@@ -1360,25 +1402,24 @@ class FlowEngineWorker:
                 logger.warning("flow_engine_metadata_failed error=%s",
                                str(exc)[:160])
                 meta = {}
-            if not meta:
-                # Never publish unvetted: an empty vetted map means the
-                # credibility source is down — loud log, skip the cycle.
-                logger.warning("flow_engine_metadata_empty cycle_skipped=true")
-                self.last_diag = {"error": "metadata_empty", "at_ms": now_ms,
-                                  "hits": hit_sent}
-                return hit_sent
+        meta_empty = self.metadata_fn is not None and not meta
+        if meta_empty:
+            # Owner 2026-12-20: a dead credibility source must NOT kill the
+            # cycle. Run flow-only this cycle with a bounded deep budget.
+            logger.warning("flow_engine_metadata_empty flow_only=true")
         excluded: set[str] = set()
         if self.exclude_assets_fn is not None:
             try:
                 excluded = {str(x).upper() for x in (self.exclude_assets_fn() or ())}
             except Exception:
                 excluded = set()
-        universe = self._eligible_universe(rows, meta, excluded)
+        universe, rejects = self._eligible_universe(rows, meta, excluded)
+        deep_budget = 3 if meta_empty else int(self.cfg.deep_top_k)
         deep_done = 0
         found = 0
         sent = 0
         for _stage1, row, rank in universe:
-            if deep_done >= int(self.cfg.deep_top_k):
+            if deep_done >= deep_budget:
                 break
             base = str(row.get("base") or "").upper()
             if not self._cooldown_ok(base, now_ms):
@@ -1415,18 +1456,21 @@ class FlowEngineWorker:
                                    if v >= cutoff}
             sig = score_flow_candidate(
                 base, bars, depth, cfg=self.cfg, now_ms=now_ms,
-                ticker_row=row, rank=rank)
+                ticker_row=row, rank=rank, rejects=rejects)
             if sig is None:
                 continue
             found += 1
             if publish and self._publish(sig, bars, now_ms):
                 sent += 1
+        rejects["g_deep"] = deep_done
         self.last_diag = {
             "at_ms": now_ms,
             "universe": len(rows or ()),
             "eligible": len(universe),
             "deep": deep_done,
             "found": found,
+            "meta_empty": 1 if meta_empty else 0,
+            "rejects": rejects,
             "sent": sent,
             "hits": hit_sent,
             "excluded": len(excluded),

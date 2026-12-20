@@ -339,3 +339,52 @@ def test_channel_liveness_card_is_throttled():
     kv["sm_flow:boot_ping_ms"] = int(kv["sm_flow:boot_ping_ms"]) - 25 * 3_600_000
     assert worker.step(publish=True) == 0
     assert len([s for s in sent if "تست اتصال VSM" in s]) == 2
+
+
+def test_meta_empty_cycle_runs_flow_only_and_attributes_gates():
+    """A dead credibility source must NOT kill the cycle (owner 2026-12-20)
+    and every rejected candidate names the gate that killed it in the diag
+    rejects map (surfaced as /health futures_flow_* counters)."""
+    kv: dict[str, object] = {}
+    bars_cache = {"GOODUSDT": _bars(buy_share=0.50, vol=120_000.0)}
+
+    class _Pub:
+        chat_id = "-1001"
+
+        def send(self, text, **kw):
+            return 1
+
+    worker = FlowEngineWorker(
+        cfg=FlowEngineConfig(), publisher=_Pub(),
+        next_code_fn=lambda: "VIVA-HYMY-V0000011",
+        tickers_fn=lambda: [_ticker("GOOD", rate=0.03)],
+        klines_fn=lambda s: bars_cache.get(s, []),
+        depth_fn=lambda s: _depth(bid_mult=1.0),
+        metadata_fn=lambda: {},   # credibility source down
+        kv_get=lambda k, d=None: kv.get(k, d),
+        kv_set=lambda k, v: kv.__setitem__(k, v),
+    )
+    assert worker.step(publish=True) == 0
+    diag = worker.last_diag
+    assert diag["meta_empty"] == 1
+    assert diag["deep"] == 1          # flow-only cycle still deep-dives
+    rejects = diag["rejects"]
+    assert rejects.get("u_ok") == 1   # unvetted row stays eligible
+    assert rejects.get("g_side") == 1  # balanced 0.50 share -> side gate kill
+
+
+def test_heavy_cvd_without_spike_still_fires():
+    """Owner 2026-12-20: heavy real flow (|CVD| ≥ 2× floor) fires even when
+    the 5m volume spike is absent — the trigger is 'flow underway', not only
+    'fresh spike'."""
+    cfg = FlowEngineConfig()
+    bars = _bars(buy_share=0.66, vol=120_000.0)
+    for b in bars:                     # flatten the ignition ramp
+        b["volume_quote"] = 120_000.0
+        b["taker_buy_quote"] = 120_000.0 * 0.66
+    sig = score_flow_candidate(
+        "FLOW", bars, _depth(bid_mult=1.6),
+        cfg=cfg, now_ms=T0 + 120 * 300_000,
+        ticker_row=_ticker(rate=0.03), rank=120)
+    assert sig is not None and sig["lane"] == "ACCUM_FLOW"
+    assert sig["direction"] == "LONG"
