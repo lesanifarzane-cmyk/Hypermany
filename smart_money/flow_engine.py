@@ -42,10 +42,10 @@ class FlowEngineConfig:
     # never BTC/ETH or the coins permanently held by the wallet pipeline.
     max_rank: int = 500
     max_price_usd: float = 5_000.0
-    min_24h_quote_volume_usd: float = 8_000_000.0
+    min_24h_quote_volume_usd: float = 5_000_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
     # Stage-2 deep-dive budget per cycle.
-    deep_top_k: int = 6
+    deep_top_k: int = 8
     deep_symbol_cooldown_ms: int = 600_000
     # Publication gates.
     symbol_cooldown_ms: int = 21_600_000
@@ -240,7 +240,7 @@ def fetch_vision_tickers(*, opener=None) -> list[dict[str, Any]]:
             "source": "vision",
         })
     out.sort(key=lambda r: -float(r.get("quote_volume") or 0.0))
-    return out[:160]
+    return out[:300]
 
 
 def _funding_oi_map() -> dict[str, tuple[float, float]]:
@@ -627,8 +627,10 @@ def score_flow_candidate(
     cvd_ok_long = cvd_1h >= cvd_floor and cvd_1h > cvd_2h * 0.25
     cvd_ok_short = (-cvd_1h) >= cvd_floor and cvd_1h < cvd_2h * 0.25
     # Trigger: volume ignition OR heavy real flow (owner 2026-12-20: fire
-    # while the flow is underway — not only on a fresh 5m spike).
-    trigger = ignition or abs(cvd_1h) >= 2.0 * cvd_floor
+    # while the flow is underway — not only on a fresh 5m spike): a ≥70/30
+    # executed-side imbalance over 15m is itself flow-underway evidence.
+    trigger = (ignition or abs(cvd_1h) >= 2.0 * cvd_floor
+               or max(buy_15m, 1.0 - buy_15m) >= 0.70)
 
     # Breakout detection: price leaving the 40-bar range on real flow.
     win = list(bars[-41:-1])
