@@ -286,7 +286,11 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
         for b in bars
     ]
     assert worker.step(now_ms=now_ms + shift) == 1
-    assert "VIVA-HYMY-S0000002" in sent[1]
+    # Owner 2026-12-21 domino law: a repeat of the same symbol keeps the
+    # FIRST unique code and becomes an UPDATE reply — never a new card with
+    # a fresh code.
+    assert "VIVA-HYMY-S0000001" in sent[1]
+    assert "UPDATE #2" in sent[1]
 
 
 def test_binance_stale_delisted_filter_and_ourbit_iso_timestamp():
@@ -591,7 +595,7 @@ def test_two_tier_high_growth_watchlist_and_single_best_alt_venue():
     sent = []
 
     class _Pub:
-        def send(self, txt): sent.append(txt)
+        def send(self, txt, **_kw): sent.append(txt)
 
     seq = {"n": 0}
     def _next_code():

@@ -110,10 +110,22 @@ _NON_CRYPTO_TICKERS = frozenset({
     "GLDX", "SLVX", "HOODX", "CRCLX", "BABAX", "ORCLX", "INTCX", "IBMX",
     "CSCOX", "GSX", "JPMX", "KOX", "PEPX", "WMTX", "XOMX", "PFEX", "LLYX",
     "NVOX", "UNHX", "JNJX", "CRWDX", "DFDVX", "TONX", "VIXON",
+    # 2026-12-21 leak fix: venue tokenized listings that data/universe.py's
+    # TOKENIZED_NONCRYPTO_BASES knew but this gate missed (SNXX/SOLX/NVDA
+    # variants reached published cards).
+    "BA", "KORU", "SAMSUNG", "SKHYNIX", "SNDK", "SNXX", "SPCX", "MU",
+    "SOLX", "SOLAX", "TSLA1", "NVDA1", "SPY500X",
     "AAPLON", "MSFTON", "GOOGLON", "AMZNON", "NVDAON", "TSLAON", "METAON",
     "NFLXON", "AMDON", "COINON", "MSTRON", "PLTRON", "SPYON", "QQQON", "IWM",
     "TLTON", "HOODON", "CRCLON", "BABAON", "ORCLON", "INTCON", "IBMON",
     "SPY500", "SPYX", "CSPX", "ACWI", "SCHD", "SGOVON",
+})
+
+# Fan tokens (football/club tokens) — owner 2026-12-21: never crypto signals.
+_FAN_TOKENS = frozenset({
+    "JUV", "PSG", "ATM", "ACM", "BAR", "CITY", "SANTOS", "LAZIO", "PORTO",
+    "ALPINE", "MENGO", "NAVI", "TRA", "FTC", "SPAIN", "POR", "ARG", "BRA",
+    "GER", "ITA", "FRA", "ENG", "TUR", "CHZ", "ASR", "CITY1", "AFTV",
 })
 
 _NON_CRYPTO_PLATES = (
@@ -136,7 +148,8 @@ _NON_CRYPTO_NAME_RE = re.compile(
     r"taiwan\s+semiconductor|eli\s+lilly|netflix|jpmorgan|goldman\s+sachs|"
     r"walmart|exxon|chevron|coca-cola|pepsico|pfizer|novo\s+nordisk|"
     r"alibaba|disney|nike|shopify|uber|airbnb|salesforce|oracle\s+corp|"
-    r"crowdstrike|snowflake|gamestop)\b",
+    r"crowdstrike|snowflake|gamestop|fan\s+token|football\s+token|"
+    r"chiliz|soccer)\b",
     re.IGNORECASE,
 )
 
@@ -297,7 +310,16 @@ def is_pure_crypto_spot_asset(
     if _f(buy_fee_rate) >= 0.005:
         # Ourbit flags prediction/special markets with >=0.5%-1% taker fees.
         return False
-    if sym in _STABLECOINS or sym in _NON_CRYPTO_TICKERS:
+    # Bybit-style numeric multipliers ("1000NVDA") name the SAME non-crypto
+    # underlying — strip every known prefix before the set checks.
+    sym_variants = {sym}
+    for _pfx in ("10000", "1000", "100", "1M", "10M"):
+        if sym.startswith(_pfx) and len(sym) > len(_pfx):
+            sym_variants.add(sym[len(_pfx):])
+    if any(v in _STABLECOINS or v in _NON_CRYPTO_TICKERS or v in _FAN_TOKENS
+           for v in sym_variants):
+        return False
+    if sym in _FAN_TOKENS:
         return False
     if exclude_megacaps and sym in _MEGACAP_OR_WRAPPED:
         return False

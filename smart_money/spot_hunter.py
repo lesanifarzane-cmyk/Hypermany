@@ -208,6 +208,18 @@ class SpotHunterSignal:
     market_tier: str = "CORE"       # "CORE", "HIGH_GROWTH", or "WATCHLIST"
     is_watchlist: bool = False
     reasons: list[str] = field(default_factory=list)
+    # Domino threading (owner 2026-12-21): repeats of the same base stay in
+    # ONE signal thread — same unique code, reply to the previous message,
+    # growth shown vs the FIRST alert.
+    is_repeat: bool = False
+    repeat_seq: int = 0
+    first_code: str = ""
+    first_alert_ms: int = 0
+    first_alert_price: float = 0.0
+    prev_alert_price: float = 0.0
+    # Golden-signal label (owner 2026-12-21): SKYAI/STRK/VIRTUAL signature.
+    golden: bool = False
+    golden_score: float = 0.0
 
 
 def _esc(val: Any) -> str:
@@ -928,6 +940,29 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     }.get(sig.accum_mode, "جهش خرید ۲ ساعته")
     inv_pct = (sig.invalidation - sig.price) / sig.price * 100.0 if sig.price > 0 else 0.0
     code = sig.public_code or "VIVA-HYMY-S0000000"
+    growth_line = ""
+    first_line = ""
+    if sig.is_repeat and sig.first_alert_price > 0:
+        delta = sig.price - sig.first_alert_price
+        pct = delta / sig.first_alert_price * 100.0
+        arrow = "📈" if delta >= 0 else "📉"
+        word = "رشد" if delta >= 0 else "کاهش"
+        growth_line = (
+            f"{arrow} {word} نسبت به هشدار اول (<code>{_esc(sig.first_code)}</code>): "
+            f"<b>{pct:+.1f}٪</b> ({_esc(_fmt_price(abs(delta)))})"
+        )
+        if sig.prev_alert_price > 0 and abs(
+                sig.prev_alert_price - sig.first_alert_price) > 1e-12:
+            d_prev = sig.price - sig.prev_alert_price
+            p_prev = d_prev / sig.prev_alert_price * 100.0
+            growth_line += (
+                f"  |  نسبت به هشدار قبلی: <b>{p_prev:+.1f}٪</b>"
+            )
+        if sig.first_alert_ms > 0:
+            first_line = (
+                f"🕓 هشدار اول: <b>{_tehran_clock(sig.first_alert_ms)}</b> · "
+                f"قیمت اول: <code>{_fmt_price(sig.first_alert_price)}</code>"
+            )
     mcap_line = ""
     if sig.mcap_rank > 0 and sig.market_cap_usd > 0:
         mcap_line = f"🏷 رتبه بازار: <b>#{sig.mcap_rank}</b>  ·  مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
@@ -936,8 +971,11 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     elif sig.market_cap_usd > 0:
         mcap_line = f"🏷 مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
 
+    head = ("➕ <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER · UPDATE "
+            f"#{max(1, int(sig.repeat_seq))}</b>"
+            if sig.is_repeat else "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>")
     lines = [
-        "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>",
+        head,
         f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",
         _CARD_SEP,
         f"🪙 <b>{_esc(sig.symbol)}</b>",
@@ -947,6 +985,15 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         _CARD_SEP,
         f"🏛 صرافی: <b>{_esc(venue_txt)}</b>",
     ]
+    extra_head: list[str] = []
+    if sig.golden:
+        extra_head.append("🥇 <b>GOLDEN SIGNAL</b>  ·  امضای حجم/گردش/شتاب SKYAI-STRK")
+    if growth_line:
+        extra_head.append(growth_line)
+    if first_line:
+        extra_head.append(first_line)
+    for _idx, _line in enumerate(extra_head):
+        lines.insert(2 + _idx, _line)
     if mcap_line:
         lines.append(mcap_line)
     if sig.is_watchlist:
@@ -1511,26 +1558,92 @@ class SpotHunterWorker:
             pair_ms.pop(k, None)
 
         for sig in signals:
+            # Golden signature (owner 2026-12-21, SKYAI/STRK/VIRTUAL audit).
+            try:
+                from smart_money.golden import (
+                    GOLDEN_SCORE_BOOST, golden_from_spot_metrics)
+                gsig = golden_from_spot_metrics(
+                    vol_ratio=float(sig.vol_ratio or 0.0),
+                    taker_buy_ratio=float(sig.taker_buy_ratio or 0.0),
+                    buy_share=float(sig.buy_share or 0.0),
+                    bar_return_pct=float(sig.bar_return_pct or 0.0),
+                    persist_ratio=max(1.0, float(sig.persistent_bars or 1) / 2.0),
+                )
+                sig.golden = bool(gsig.get("is_golden"))
+                sig.golden_score = float(gsig.get("score") or 0.0)
+                if sig.golden:
+                    sig.score = min(100, int(sig.score) + int(GOLDEN_SCORE_BOOST))
+            except Exception:
+                sig.golden = False
             if not self._can_emit(sig.base, sig.score, now):
                 continue
             if not publish or self.publisher is None:
                 continue
-            sig.public_code = self.next_code_fn()
+            # Domino threading (owner 2026-12-21): a repeat of the same base
+            # keeps the FIRST unique code and replies to the previous message
+            # of the same thread — never a new standalone card.
+            first_rec = cds.get(sig.base) if isinstance(cds.get(sig.base), Mapping) else {}
+            reply_to = 0
+            if first_rec.get("code"):
+                sig.is_repeat = True
+                sig.first_code = str(first_rec.get("code") or "")
+                sig.first_alert_price = float(first_rec.get("first_price")
+                                              or first_rec.get("price") or 0.0)
+                sig.prev_alert_price = float(first_rec.get("price") or 0.0)
+                sig.first_alert_ms = int(first_rec.get("first_ts")
+                                         or first_rec.get("ts") or 0)
+                sig.repeat_seq = int(first_rec.get("seq") or 1) + 1
+                sig.public_code = sig.first_code
+                reply_to = int(first_rec.get("last_msg_id")
+                               or first_rec.get("msg_id") or 0)
+                # Growth vs the FIRST alert can upgrade the update to 🥇.
+                if sig.first_alert_price > 0:
+                    growth_pct = ((sig.price - sig.first_alert_price)
+                                  / sig.first_alert_price * 100.0)
+                    try:
+                        from smart_money.golden import golden_signature
+                        g2 = golden_signature(
+                            vol_expansion=float(sig.vol_ratio or 0.0),
+                            vol_sustain=1.0,
+                            token_turnover=float(sig.taker_buy_ratio or 0.0),
+                            price_impulse_pct=growth_pct,
+                            taker_buy_share=float(sig.buy_share or 0.0),
+                        )
+                        if g2.get("is_golden"):
+                            sig.golden = True
+                    except Exception:
+                        pass
+            else:
+                sig.public_code = self.next_code_fn()
             text = format_spot_hunter_card_fa(sig)
             try:
-                if self.separator is not None:
+                if self.separator is not None and not sig.is_repeat:
                     self.separator.maybe_send_before(
                         self.publisher,
                         chat_id=str(getattr(self.publisher, "chat_id", "") or ""),
                         group_key=f"SPOT:{sig.public_code}",
                     )
-                self.publisher.send(text)
-                if self.separator is not None:
+                msg_id = int(self.publisher.send(
+                    text, reply_to_message_id=reply_to) or 0)
+                if self.separator is not None and not sig.is_repeat:
                     self.separator.mark_posted(
                         str(getattr(self.publisher, "chat_id", "") or ""),
                         group_key=f"SPOT:{sig.public_code}",
                     )
-                cds[sig.base] = {"ts": now, "score": sig.score, "code": sig.public_code}
+                cds[sig.base] = {
+                    "ts": now,
+                    "first_ts": int(first_rec.get("first_ts")
+                                    or first_rec.get("ts") or now),
+                    "score": sig.score,
+                    "code": sig.public_code,
+                    "price": float(sig.price or 0.0),
+                    "first_price": float(first_rec.get("first_price")
+                                         or first_rec.get("price")
+                                         or sig.price or 0.0),
+                    "seq": max(1, int(sig.repeat_seq or 1)),
+                    "msg_id": int(first_rec.get("msg_id") or msg_id or 0) or msg_id,
+                    "last_msg_id": msg_id,
+                }
                 pair_ms = self._state.setdefault("pair_ms", {})
                 hits = [int(t) for t in (pair_ms.get(sig.base) or ())
                         if now - int(t) < int(self.cfg.cooldown_hours * 3_600_000)]

@@ -813,10 +813,25 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     }.get(lane, lane)
     mm = dict(sig.get("mm") or {})
     side = "🟢" if direction_en == "LONG" else "🔴"
+    # Owner 2026-12-21: after the direction show SCALP/SWING + the analysis
+    # timeframe, both in English («بعد از دایرکشن … اسکلپ یا سوئینگ و تایم
+    # فریم البته انگلیسی»).
+    albrox_meta = sig.get("albrox") if isinstance(sig.get("albrox"), Mapping) else {}
+    style_tf = ""
+    if albrox_meta:
+        style_en = str(albrox_meta.get("style") or "").upper()
+        tf_en = str(albrox_meta.get("tf") or "")
+        if style_en in {"SCALP", "SWING"} and tf_en:
+            style_tf = f" · <b>{style_en} · {tf_en}</b>"
+    golden_line = "🥇 <b>GOLDEN SIGNAL</b>" if sig.get("golden") else ""
     lines = [
         f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
-        f"🏷 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b> (<b>{lane_fa}</b>)",
+        f"🏷 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b>{style_tf} (<b>{lane_fa}</b>)",
         f"⚡️ <b>قیمت لایو:</b> <code>{_fresh_price(str(sig.get('symbol') or ''), float(sig.get('price') or 0.0)):.6g}</code>",
+    ]
+    if golden_line:
+        lines.append(golden_line)
+    lines.extend([
         "━" * 20,
         "",
         "📊 <b>جریان اجرایی (انجام‌شده)</b>",
@@ -855,7 +870,7 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         f"• <b>اهرم پیشنهادی:</b> حداکثر {int(mm.get('leverage') or 10)}×",
         "",
         "📋 <b>دلایل</b>",
-    ]
+    ])
     for reason in list(sig.get("reasons") or ()):
         lines.append(f"• {reason}")
     lines += [
@@ -1180,6 +1195,21 @@ class FlowEngineWorker:
         else:
             self._albrox_fallback_n = int(
                 getattr(self, "_albrox_fallback_n", 0)) + 1
+        # Golden-signal signature (owner 2026-12-21): SKYAI/STRK/VIRTUAL
+        # volume-turnover-impulse pattern earns the 🥇 badge + score boost.
+        try:
+            from smart_money.golden import golden_from_flow_metrics
+            gsig = golden_from_flow_metrics(
+                vol_ratio=float(sig_out.get("vol_ratio") or 0.0),
+                buy_share=float(sig_out.get("buy_share_15m") or 0.0),
+                cvd_1h_usd=float(sig_out.get("cvd_1h_usd") or 0.0),
+                vol_24h_usd=float(sig_out.get("vol_24h_usd") or 1.0),
+                price_impulse_pct=float(sig_out.get("price_impulse_pct") or 0.0),
+            )
+            sig_out["golden"] = bool(gsig.get("is_golden"))
+            sig_out["golden_score"] = float(gsig.get("score") or 0.0)
+        except Exception:
+            sig_out["golden"] = False
         text = format_flow_signal_card_fa(sig_out, code=code)
         png = None
         if plan is not None:
@@ -1191,8 +1221,20 @@ class FlowEngineWorker:
             except Exception:
                 logger.warning("vsm_albrox_render_failed symbol=%s",
                                sig.get("symbol"), exc_info=True)
-        if not png:
-            png = render_flow_chart(sig_out, bars)
+        if not png and plan is not None:
+            # ONE retry with the stored price; the legacy flow chart is BANNED
+            # (owner 2026-12-21: «چارتهای غیر از استاندارد آلبروکس» — never).
+            try:
+                from smart_money.vsm_albrox import render_albrox_chart
+                png = render_albrox_chart(plan, bundle, code=code)
+            except Exception:
+                logger.warning("vsm_albrox_render_retry_failed symbol=%s",
+                               sig.get("symbol"), exc_info=True)
+        if not png and plan is None:
+            self._albrox_plan_miss_n = int(
+                getattr(self, "_albrox_plan_miss_n", 0)) + 1
+            logger.warning("vsm_albrox_plan_none_chartless symbol=%s",
+                           sig.get("symbol"))
         chat_id = str(getattr(self.publisher, "chat_id", "") or "")
         try:
             if self.separator is not None:
