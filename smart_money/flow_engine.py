@@ -793,6 +793,15 @@ def _usd(value: float) -> str:
     return f"${value:.0f}"
 
 
+def _fresh_price(symbol: str, fallback: float) -> float:
+    """Real live price at SEND time (owner 2026-12-21)."""
+    try:
+        from smart_money.card_text import fetch_live_price
+        return fetch_live_price(symbol, fallback=fallback)
+    except Exception:
+        return float(fallback or 0.0)
+
+
 def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     direction_fa = "لانگ" if str(sig.get("direction")) == "LONG" else "شورت"
     direction_en = str(sig.get("direction") or "LONG")
@@ -807,7 +816,7 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     lines = [
         f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
         f"🏷 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b> (<b>{lane_fa}</b>)",
-        f"⚡️ <b>قیمت لایو:</b> <code>{float(sig.get('price') or 0.0):.6g}</code>",
+        f"⚡️ <b>قیمت لایو:</b> <code>{_fresh_price(str(sig.get('symbol') or ''), float(sig.get('price') or 0.0)):.6g}</code>",
         "━" * 20,
         "",
         "📊 <b>جریان اجرایی (انجام‌شده)</b>",

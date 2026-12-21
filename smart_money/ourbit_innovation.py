@@ -1173,15 +1173,25 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
         else "اولیه (در لیست صرافی‌های دیگر یافت نشد — بررسی مجدد خودکار)"
     )
 
+    live_px = 0.0
+    try:
+        from smart_money.card_text import fetch_live_price, live_price_line_fa
+        live_px = fetch_live_price(f"{base}USDT", fallback=price)
+    except Exception:
+        live_price_line_fa = None
     lines = [
         f"{badge} <b>Ourbit Innovation Zone · {tag}</b>",
         "🔒 <b>PRIVATE · ULTRA HIGH RISK</b>",
         "",
         _CARD_SEP,
         f"💎  <b>🪙 {_esc(base)}/USDT</b>  ·  <code>{_esc(base)}_USDT</code>",
+    ]
+    if live_px > 0 and live_price_line_fa is not None:
+        lines.append(live_price_line_fa(base, live_px))
+    lines.extend([
         f"📌 <i>{subtitle}</i>",
         _CARD_SEP,
-    ]
+    ])
     if stage in {"PRE_LIST", "REMINDER_30M"} and open_ms > now_ms:
         cd_txt = _fmt_countdown(open_ms - now_ms)
         lines.extend([

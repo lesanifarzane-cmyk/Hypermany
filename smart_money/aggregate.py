@@ -849,6 +849,16 @@ def _tehran_clock(time_ms: int) -> str:
         return ""
 
 
+def _live_price_line(symbol: str) -> str:
+    """💰 real live price at SEND time (owner 2026-12-21); "" when unknown."""
+    try:
+        from smart_money.card_text import fetch_live_price, live_price_line_fa
+        px = fetch_live_price(str(symbol or ""))
+        return live_price_line_fa(symbol, px) if px > 0 else ""
+    except Exception:
+        return ""
+
+
 def _format_activity_block(index: int, row: Mapping, *,
                            total_gold_wallets: int = 0) -> str:
     symbol = public_symbol(str(row.get("asset") or ""),
@@ -883,7 +893,11 @@ def _format_activity_block(index: int, row: Mapping, *,
         icon = "⚪"
         headline = f"🔰 روی نماد {symbol} در ۲ ساعت اخیر پوزیشن‌ها بسته شدند (باز فعلی: 0)"
 
-    lines = [CARD_SEP, f"ردیف {index} - {icon} <b>{_esc(symbol)}</b>", headline]
+    lines = [CARD_SEP, f"ردیف {index} - {icon} <b>{_esc(symbol)}</b>"]
+    _live_row = _live_price_line(symbol)
+    if _live_row:
+        lines.append(_live_row)
+    lines.append(headline)
     delta_parts = []
     if new_c > 0:
         delta_parts.append(f"➕ ورود {new_c}")
@@ -1327,6 +1341,7 @@ def format_aggregate_trade_fa(trade: Mapping) -> str:
     lines.extend([
         CARD_SEP,
         f"{_symbol_icon(symbol)} <b>{_esc(symbol)}</b>",
+        _live_price_line(symbol),
         f"{dir_icon} <b>DIRECTION: {direction}</b>",
     ])
     if clock:

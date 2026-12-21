@@ -895,6 +895,16 @@ def score_ourbit_candidate(
     )
 
 
+def _live_line(symbol: str, fallback: float) -> str:
+    """💰 live price at SEND time (owner 2026-12-21: real, moment-accurate)."""
+    try:
+        from smart_money.card_text import fetch_live_price, live_price_line_fa
+        return live_price_line_fa(symbol, fetch_live_price(
+            str(symbol or ""), fallback=float(fallback or 0.0)))
+    except Exception:
+        return f"💰 <b>قیمت لایو:</b> <code>{float(fallback or 0.0):,.2f}</code>"
+
+
 def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     """Format a text-only Spot Hunter card matching ``VIVA-HYPERMONEY-SIGNALS``."""
     badge = "🔥 ACCUMULATION A+" if sig.grade == "A+" else "⚡ ACCUMULATION A"
@@ -931,6 +941,7 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",
         _CARD_SEP,
         f"🪙 <b>{_esc(sig.symbol)}</b>",
+        _live_line(sig.symbol, sig.price),
         "📈 <b>DIRECTION: BUY (SPOT)</b>",
         f"🕒 زمان تهران: <b>{_tehran_clock(sig.detected_at_ms)}</b>",
         _CARD_SEP,

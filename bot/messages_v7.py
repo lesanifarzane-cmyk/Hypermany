@@ -4450,6 +4450,28 @@ def _renderer_cost_boundary(fn):
     return wrapped
 
 
+_KLINE_PROBE_STATE: dict = {"misses": 0, "paused_until": 0.0}
+
+
+def _kline_probe_allowed() -> bool:
+    return time.monotonic() >= float(_KLINE_PROBE_STATE.get("paused_until", 0.0))
+
+
+def _kline_probe_result(ok: bool) -> None:
+    """Circuit breaker for the forming-candle venue probe (2026-12-21):
+    three consecutive misses pause the probe 5 minutes so a dead venue can
+    never stall chart rendering (the synth fallback draws the live candle)."""
+    state = _KLINE_PROBE_STATE
+    if ok:
+        state["misses"] = 0
+        state["paused_until"] = 0.0
+    else:
+        state["misses"] = int(state.get("misses", 0)) + 1
+        if state["misses"] >= 3:
+            state["paused_until"] = time.monotonic() + 300.0
+            state["misses"] = 0
+
+
 @_renderer_cost_boundary
 def _ensure_render_time_live_candle(frame: pd.DataFrame,
                                     candidate: SignalCandidate,
@@ -4477,23 +4499,39 @@ def _ensure_render_time_live_candle(frame: pd.DataFrame,
             return frame
         live_price = float(_live_price_for_message(candidate, None) or 0.0)
         if live_price <= 0:
-            try:
-                live_price = float(frame["close"].iloc[-1] or 0.0)
-            except Exception:
-                live_price = 0.0
-        if live_price <= 0:
+            # Owner 2026-12-21 («کندل لایو … کلوز کندل قبل نشون داده»): NEVER
+            # fake the live candle with the last close — an unknown price
+            # keeps the closed tape untouched instead of lying about LIVE.
             return frame
-        try:
-            diffs = pd.to_numeric(frame[time_col], errors="coerce").diff().dropna()
-            diffs = diffs[diffs > 0]
-            step = int(diffs.median()) if not diffs.empty else 0
-        except Exception:
-            step = 0
+
+        def _ts_ms(value) -> int:
+            """Timestamp in ms regardless of dialect (s / ms / us / ns)."""
+            try:
+                if hasattr(value, "value"):
+                    n = int(value.value)
+                else:
+                    n = int(float(value))
+            except Exception:
+                return 0
+            if n > 10**17:
+                return n // 1_000_000
+            if n > 10**14:
+                return n // 1_000
+            if n < 10**11:
+                return n * 1000
+            return n
+
+        # Owner 2026-12-21 root cause: production frames carry DATETIME
+        # timestamps (nanoseconds); the old int()/diffs math mixed ns with ms
+        # so every production chart silently took the "refit last closed bar"
+        # path and never built the real forming candle.  Normalize to ms.
+        ts_vals = [_ts_ms(v) for v in frame[time_col].tolist()]
+        diffs = sorted(b - a for a, b in zip(ts_vals, ts_vals[1:]) if b > a)
+        step = int(diffs[len(diffs) // 2]) if diffs else 0
         if step <= 0:
             return frame
-        try:
-            last_ts_num = int(frame[time_col].iloc[-1])
-        except Exception:
+        last_ts_num = ts_vals[-1]
+        if last_ts_num <= 0:
             return frame
         now_ms = int(time.time() * 1000)
         slot = now_ms - (now_ms % step)
@@ -4522,7 +4560,9 @@ def _ensure_render_time_live_candle(frame: pd.DataFrame,
                 21_600_000: "6h", 43_200_000: "12h", 86_400_000: "1d",
                 259_200_000: "3d", 604_800_000: "1w",
             }.get(step, "")
-            if not tf:
+            if (not tf or not _kline_probe_allowed()
+                    or __import__("os").environ.get(
+                        "HYPERMANY_LIVE_PRICE_NET", "1") == "0"):
                 kfr = None
             else:
                 kfr = get_klines(str(getattr(candidate, "symbol", "") or ""),
@@ -4535,20 +4575,24 @@ def _ensure_render_time_live_candle(frame: pd.DataFrame,
                 if kcol:
                     for _, krow in kfr.iterrows():
                         try:
-                            if int(krow[kcol]) == slot:
+                            if _ts_ms(krow[kcol]) == slot:
                                 row = dict(krow)
                                 break
                         except Exception:
                             continue
         except Exception:
             row = None
+        _kline_probe_result(row is not None)
         if row is None:
             last = frame.iloc[-1]
             last_close = float(last.get("close") or 0.0)
             if last_close <= 0 or abs(live_price - last_close) / last_close > 0.35:
                 return frame  # implausible jump — keep the closed tape
             row = dict(last)
-            row[time_col] = slot
+            if str(frame[time_col].dtype).startswith("datetime64"):
+                row[time_col] = pd.Timestamp(slot, unit="ms")
+            else:
+                row[time_col] = slot
             row["open"] = last_close
             row["high"] = max(last_close, live_price)
             row["low"] = min(last_close, live_price)
@@ -4607,7 +4651,8 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
     df = _ensure_render_time_live_candle(
         df, candidate,
         interval=str((candidate.metadata or {}).get("timeframe")
-                     or (candidate.metadata or {}).get("interval") or ""),
+                     or (candidate.metadata or {}).get("interval")
+                     or (candidate.metadata or {}).get("trigger_timeframe") or ""),
         fetched=None)
     _cfm73 = bool(confirmed or preconfirm_tool)  # 10-10 READY-mode: a pre-confirm chart draws confirm-grade tools
     candidate = _final_stop_guard(candidate)
@@ -11402,9 +11447,12 @@ def _live_price_for_message(candidate, chart_df=None) -> float:
     time — never the frozen entry. ZECUSDT·K259097 printed 1,109.43 (the entry)
     while the chart box read 1,150.21.
 
-    Priority: the fresh chart close → the venue ticker → the stored live_price.
-    A missing ticker returns 0.0 so the caller can say «نامعلوم» instead of
-    silently printing the entry.
+    Owner 2026-12-21 («قیمت کندل لایو اشتباهه … کلوز کندل قبل»): the venue scan
+    is now the shared robust ``card_text.fetch_live_price`` (Ourbit + Bybit
+    with camelCase keys, cached + bounded fresh retry) and the stored fallback
+    also reads ``aggregate_live_price``.  Priority: fresh chart close → venue
+    ticker → stored live prices.  A missing ticker returns 0.0 so the caller
+    can say «نامعلوم» — never the frozen entry and NEVER the last close.
     """
     try:
         if chart_df is not None and not getattr(chart_df, "empty", True) and "close" in chart_df.columns:
@@ -11414,25 +11462,19 @@ def _live_price_for_message(candidate, chart_df=None) -> float:
     except Exception:
         pass
     _sym = str(getattr(candidate, "symbol", "") or "").upper()
-    for _fn, _path in (("get_ourbit_tickers", "data.ourbit"), ("get_tickers", "data.fetcher")):
-        try:
-            import importlib as _il
-            _mod = _il.import_module(_path)
-            _n = getattr(_mod, _fn, None)
-            if _n is None:
-                continue
-            for _row in _n(use_cache=True) if _fn == "get_ourbit_tickers" else _n():
-                if str(_row.get("symbol") or "").upper() != _sym:
-                    continue
-                _p = float(_row.get("last_price") or 0)
-                if _p > 0:
-                    return _p
-        except Exception:
-            continue
     try:
-        _stored = float((candidate.metadata or {}).get("live_price") or 0.0)
-        if _stored > 0:
-            return _stored
+        from smart_money.card_text import fetch_live_price
+        _p = fetch_live_price(_sym)
+        if _p > 0:
+            return _p
+    except Exception:
+        pass
+    try:
+        _md = getattr(candidate, "metadata", None) or {}
+        for _key in ("live_price", "aggregate_live_price"):
+            _stored = float(_md.get(_key) or 0.0)
+            if _stored > 0:
+                return _stored
     except Exception:
         pass
     return 0.0

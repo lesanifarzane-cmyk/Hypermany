@@ -106,11 +106,22 @@ def format_gold_report_fa(rows: list[dict], *, window_label: str) -> str:
         lines.append("هیچ نمادی با فعالیت کیف‌پول طلایی ثبت نشد.")
     else:
         lines.append("📌 <b>خلاصه فعالیت والت‌های برتر</b>")
+        try:
+            from smart_money.card_text import fetch_live_price, live_price_line_fa
+        except Exception:
+            fetch_live_price, live_price_line_fa = None, None
         for r in rows:
             sym = _html.escape(str(r["symbol"]).replace("_", ""), quote=False)
             lines.append(
                 f"• نماد <b>{sym}</b>: لانگ {r['long']} از {r['total_gold_wallets']} | "
                 f"شورت {r['short']} از {r['total_gold_wallets']}")
+            if fetch_live_price is not None:
+                try:
+                    px = fetch_live_price(sym)
+                except Exception:
+                    px = 0.0
+                if px > 0:
+                    lines.append("  " + live_price_line_fa(sym, px))
     lines.extend([sep, "⚡ <b>VIVA-MON-SIGNALS</b>"])
     return "\n".join(lines)
 
