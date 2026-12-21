@@ -24,3 +24,14 @@ def _charts_on_for_law_tests(monkeypatch):
         _mv.SETTINGS = _prev
     except Exception:
         yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _live_price_layer_offline():
+    """The live-price/venue-probe layer must never touch real venues inside
+    the suite (owner 2026-12-21).  Tests exercising that layer stub the venue
+    functions themselves and opt back in with this env var."""
+    import os
+    os.environ["HYPERMANY_LIVE_PRICE_NET"] = "0"
+    yield
+    os.environ.pop("HYPERMANY_LIVE_PRICE_NET", None)
