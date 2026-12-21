@@ -209,3 +209,17 @@ fresh-retry محدود، کش منفی)؛ حذف fallback دروغین (قیمت
 `tests/test_live_price_render_contract.py` (۹ تست، مسیر datetime = مسیر تولید).
 مجموعه کامل: **۲۵۷۹ سبز / ۶ skip** (۱۴ دقیقه؛ هارنس تست‌ها offline شد —
 متغیر `HYPERMANY_LIVE_PRICE_NET=0` در conftest).
+
+---
+
+## ضمیمه ۶ (۲۰۲۶-۱۲-۲۱) — گلدن سیگنال + دومینوی اسپات + خلوص + VSM
+
+آودیت واقعی بازار (SKYAI +۱۱۲٪، STRK +۳۰٪، VIRTUAL +۲۴٪ — داده Bybit/Gate) فرمول
+`smart_money/golden.py` را ساخت (انفجار حجم + تداوم + گردش توکن + شتاب قیمت؛
+≥۷۰ = 🥇 + امتیاز). دومینوی اسپات: تکرار نماد = همان شناسه + ریپلای زنجیره‌ای +
+رشد نسبت به اول/قبلی (`spot_hunter.step` + رکورد در state KV). خلوص نماد سفت
+شد (توکن سهامی/فن‌توکن/استیبل/اهرمی + پیشوند 1000X — پاسخ «سولکس و انویدیا»).
+VSM: PICK_TFS=30m/1h/4h، `classify_style` حجمی (SCALP/SWING + TF انگلیسی بعد از
+دایرکشن)، `load_albrox_frames` تحمل‌خطای هر TF (رفع ریشه «چارت غیرآلبروکس»)،
+رندر legacy ممنوع. واچ‌لیست ۳۰تایی: `sm_spot_hunter:watchlist_v1` (آماده؛ لیست
+با پیام بعدی مالک). تست‌ها: `tests/test_golden_signal_and_dedup.py` (۳۱).
