@@ -1,6 +1,6 @@
-"""Futures order-flow engine (owner rule 2026-12-19).
+"""Futures order-flow engine (owner rule 2026-12-19, widened 2026-12-22).
 
-Scans the top-500 crypto universe (pure crypto only — no stable/fan/tokenized
+Scans the top-1200 crypto universe (pure crypto only — no stable/fan/tokenized
 coins, no BTC/ETH and no assets held by the tracked wallets) on Binance USDT-M
 futures, hunts REAL executed buy/sell flow (taker volumes) plus order-book
 depth, and hands the candidate to the ALBROX tool family (zone / pattern /
@@ -39,9 +39,10 @@ class FlowEngineConfig:
     interval_seconds: int = 120
     initial_delay_seconds: int = 60
     min_score: int = 55
-    # Universe (owner rule): top-500 rank, pure crypto, high liquidity, and
-    # never BTC/ETH or the coins permanently held by the wallet pipeline.
-    max_rank: int = 500
+    # Universe (owner rule 2026-12-22): top-1200 rank, pure crypto, high
+    # liquidity, and never BTC/ETH or the coins permanently held by the
+    # wallet pipeline.
+    max_rank: int = 1200
     max_price_usd: float = 5_000.0
     min_24h_quote_volume_usd: float = 3_000_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
@@ -130,6 +131,7 @@ def fetch_binance_futures_klines(
                 "open_time_ms": int(row[0]),
                 "open": float(row[1]), "high": float(row[2]),
                 "low": float(row[3]), "close": float(row[4]),
+                "volume_base": float(row[5]),
                 "volume_quote": float(row[7]),
                 "taker_buy_quote": float(row[10]),
                 "close_time_ms": int(row[6]),
@@ -383,6 +385,7 @@ def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
                 "open_time_ms": int(row[0]),
                 "open": float(row[1]), "high": float(row[2]),
                 "low": float(row[3]), "close": float(row[4]),
+                "volume_base": float(row[5]),
                 "volume_quote": float(row[7]),
                 "taker_buy_quote": float(row[10]),
                 "close_time_ms": int(row[6]),

@@ -1073,12 +1073,23 @@ def get_gate_spot_klines(pair: str, *, interval: str = "1h", limit: int = 48,
     hit, val = _cache_get(ck, ttl_seconds)
     if hit:
         return val
+    # Gate expects "1min"/"5min"/..., not "1m".
+    gate_interval = (
+        (interval[:-1] + "min") if interval.endswith("m") else interval
+    )
     raw = _http_get_json(
         f"{GATE_API_BASE}/api/v4/spot/candlesticks",
-        params={"currency_pair": sym, "interval": interval, "limit": max(2, min(200, int(limit)))},
+        params={"currency_pair": sym, "interval": gate_interval,
+                "limit": max(2, min(200, int(limit)))},
         getter=getter,
     )
-    step_ms = 3_600_000 if interval == "1h" else (7_200_000 if interval == "2h" else 3_600_000)
+    step_ms = {
+        "1m": 60_000, "1min": 60_000,
+        "5m": 300_000, "5min": 300_000,
+        "15m": 900_000, "15min": 900_000,
+        "30m": 1_800_000, "30min": 1_800_000,
+        "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000,
+    }.get(str(interval or "").lower(), 3_600_000)
     bars: list[dict[str, float]] = []
     for r in (raw or ()):
         if not isinstance(r, (list, tuple)) or len(r) < 7:
@@ -1197,7 +1208,11 @@ def get_bitget_spot_klines(symbol: str, *, granularity: str = "1h", limit: int =
         getter=getter,
     )
     rows = payload.get("data") if isinstance(payload, Mapping) else ()
-    step_ms = 3_600_000 if granularity == "1h" else (7_200_000 if granularity == "2h" else 3_600_000)
+    step_ms = {
+        "1min": 60_000, "1m": 60_000, "5min": 300_000, "5m": 300_000,
+        "15min": 900_000, "15m": 900_000, "30min": 1_800_000, "30m": 1_800_000,
+        "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000,
+    }.get(str(granularity or "").lower(), 3_600_000)
     bars: list[dict[str, float]] = []
     for r in (rows or ()):
         if not isinstance(r, (list, tuple)) or len(r) < 7:

@@ -135,7 +135,7 @@ def test_worker_universe_gates_cooldown_and_hourly_cap():
         _ticker("BTC", vol24=9e9),       # BTC -> excluded
         _ticker("USDC", rate=0.01),      # stable -> excluded
         _ticker("THIN", vol24=1_000_000.0),  # low liquidity -> excluded
-        _ticker("LOWRANK", rate=0.9),    # rank 900 -> excluded
+        _ticker("LOWRANK", rate=0.9),    # rank 1500 -> out of the top-1200 universe
     ]
     meta = {
         "GOOD": {"rank": 100, "market_cap": 500e6, "name": "Good Coin",
@@ -146,7 +146,7 @@ def test_worker_universe_gates_cooldown_and_hourly_cap():
                  "tags": [], "source": "mock"},
         "THIN": {"rank": 120, "market_cap": 50e6, "name": "Thin Coin",
                  "tags": [], "source": "mock"},
-        "LOWRANK": {"rank": 900, "market_cap": 80e6, "name": "Low Rank",
+        "LOWRANK": {"rank": 1500, "market_cap": 80e6, "name": "Low Rank",
                     "tags": [], "source": "mock"},
     }
     bars_cache = {"GOODUSDT": _bars(buy_share=0.62, vol=120_000.0)}

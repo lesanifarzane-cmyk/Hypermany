@@ -188,3 +188,113 @@ def test_confirm_card_text():
         "buy_tokens": 320.0, "sell_tokens": 80.0, "label_code": "VIVA-HYMY-I0000123",
     }, lane="SPOT")
     assert "تایید ورود فوری" in text and "320" in text and "VIVA-HYMY-I0000123" in text
+
+
+# ── 2026-12-22: widening/no-outage regression suite ─────────────────────
+
+def test_registry_normalizes_symbols():
+    from smart_money.volume_ignite import _norm_sym
+    assert _norm_sym("aaa_usdt") == "AAAUSDT"
+    assert _norm_sym("AaAUSDT") == "AAAUSDT"
+    assert _norm_sym("aaa") == "AAAUSDT"
+    assert _norm_sym("") == ""
+
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("aaa_usdt", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+    out = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+                         ts_ms=ts + 12 * 300_000)
+    assert out is not None and out["symbol"] == "AAAUSDT"
+    assert reg.transparency_line("aaa_usdt").startswith("🔥")
+
+
+def test_engine_arm_runs_once_per_window():
+    calls = []
+
+    def tickers():
+        calls.append(1)
+        return []
+
+    def now_fn():
+        return 999_910.0  # 10s into the 5m window → inside the arm
+
+    eng = IgnitionEngine(
+        ticker_fns={"SPOT": tickers},
+        now_fn=now_fn,
+        sleep_fn=lambda _s: None,
+    )
+    eng._tick()
+    eng._tick()
+    assert len(calls) == 1  # the double-tick must not double-scan
+
+
+def test_burst_scans_use_per_lane_klines_and_deals():
+    from smart_money.volume_ignite import _norm_sym
+
+    reg = _reg()
+    snaps = []
+    now_ms = 10_000_000  # mid-window; burst started_ms is synthetic
+
+    label_ts = now_ms - 30_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0,
+                       ts_ms=label_ts - (12 - i) * 300_000)
+    reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0, ts_ms=label_ts)
+
+    published = []
+
+    def vsm_klines(sym, interval, limit):
+        return [{
+            "open_time_ms": now_ms - 60_000,
+            "close_time_ms": now_ms - 1,
+            "volume_base": 5_000.0,
+            "volume_quote": 40_000.0,
+        }]
+
+    def vsm_deals(sym):
+        return []  # VSM burst carries no spot buy/sell split
+
+    eng = IgnitionEngine(
+        ticker_fns={"VSM": lambda: []},
+        klines_fn=lambda *_a, **_k: [],
+        deals_fn=lambda *_a, **_k: [],
+        publish=lambda text, lane: published.append((text, lane)),
+        registry=reg,
+        lane_klines={"VSM": vsm_klines},
+        lane_deals={"VSM": vsm_deals},
+    )
+    eng._burst_lane["AAAUSDT"] = "VSM"
+    eng._scan_bursts(now_ms)
+    assert published, "VSM burst confirm must publish on the VSM lane"
+    text, lane = published[0]
+    assert lane == "VSM" and "تایید ورود فوری" in text
+    assert "خرید/فروش" not in text  # no fabricated spot split on futures flow
+
+
+def test_gate_klines_five_minute_step_ms():
+    from data.ourbit_spot import get_gate_spot_klines
+
+    class _Resp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return [[1_000_000, "100", "0.99", "1.02", "0.98", "1.01", "500", "true"]]
+
+    rows = get_gate_spot_klines("AAA_USDT", interval="5m", limit=5, ttl_seconds=0,
+                                getter=lambda *a, **k: _Resp())
+    assert rows and rows[0]["close_time_ms"] - rows[0]["open_time_ms"] == 300_000 - 1
+
+
+def test_bitget_klines_granularity_map():
+    from data.ourbit_spot import get_bitget_spot_klines
+
+    class _Resp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return {"code": "00000", "data": [
+            [str(1_000_000), "1.01", "1.02", "0.99", "1.00", "900", "100", "150"],
+        ]}
+
+    rows = get_bitget_spot_klines("AAAUSDT", granularity="5min", limit=5, ttl_seconds=0,
+                                   getter=lambda *a, **k: _Resp())
+    assert rows and rows[0]["close_time_ms"] - rows[0]["open_time_ms"] == 300_000 - 1

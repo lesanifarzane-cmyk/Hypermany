@@ -1253,7 +1253,7 @@ class SpotHunterWorker:
             if not is_pure_crypto_spot_asset(base, exclude_megacaps=True):
                 continue
             cinfo = cred_map.get(base)
-            if self.cfg.require_credibility and not in_wl:
+            if (self.cfg.require_credibility and not in_wl and cred_map):
                 if cinfo is None:
                     continue
                 if str(cinfo.get("trading_status") or "").upper() == "BREAK":
@@ -1276,6 +1276,9 @@ class SpotHunterWorker:
                 ):
                     continue
             elif not in_wl:
+                # Credibility source is down/empty — fall back to the hard
+                # gates (purity/rank-if-known/volume) instead of starving
+                # the engine into the small fixed watchlist.
                 if not is_credible_spot_asset(base, mcap_rank=100):
                     continue
             if px <= 0 or (px > self.cfg.max_price_usd and not in_wl):
@@ -1412,7 +1415,7 @@ class SpotHunterWorker:
                 continue
             cinfo = cred_map.get(base)
             rank = int(cinfo.get("rank") or 0) if cinfo else 0
-            if self.cfg.require_credibility and not in_wl:
+            if self.cfg.require_credibility and not in_wl and cred_map:
                 if cinfo is None:
                     continue
                 if str(cinfo.get("trading_status") or "").upper() == "BREAK":
