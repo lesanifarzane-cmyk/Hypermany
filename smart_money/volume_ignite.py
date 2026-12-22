@@ -46,6 +46,52 @@ MIN_MINUTE_USD = 3_000.0     # dollar-volume floor on the burst minute
 DEPTH_MIN_USD = 50_000.0     # book-size bonus threshold (bid side)
 
 
+def _norm_sym(raw: Any) -> str:
+    """Normalise a symbol to the canonical ``AAAAUSDT`` form (no underscore).
+
+    The registry, the spot card, the VSM card and the exclusives card all
+    key off this ONE form — a base like ``AAA`` or ``AAA_USDT`` must never
+    miss the cache line.
+    """
+    s = str(raw or "").strip().upper().replace("_", "")
+    if not s:
+        return ""
+    if not s.endswith("USDT"):
+        s += "USDT"
+    return s
+
+
+def _row_token_24h(row: Mapping[str, Any]) -> float:
+    """24h token/USD turnover from ANY ticker row shape.
+
+    The three setups feed different ticker payloads (Binance/Vision 24h rows,
+    Gate/Bitget rows, Bybit linear rows, Ourbit tickers) — reading only one
+    key silently starves the pre-screen (the 2026-12-22 outage).
+    """
+    for key in ("volume_24h", "volume24h", "turnover_24h", "turnover_24h",
+                "turnover24h", "quote_volume", "volume_quote",
+                "volume", "turnover"):
+        try:
+            v = float(row.get(key) or 0.0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > 0:
+            return v
+    return 0.0
+
+
+def _row_usd_24h(row: Mapping[str, Any], token_24h: float) -> float:
+    for key in ("turnover_24h", "turnover24h", "quote_volume",
+                "volume_quote"):
+        try:
+            v = float(row.get(key) or 0.0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > 0:
+            return v
+    return float(token_24h or 0.0)
+
+
 def quiet_baseline(values: Sequence[float]) -> tuple[float, float]:
     """(quiet_level, mad): median of the LOWER HALF of the window.
 
@@ -153,7 +199,7 @@ class VolumeIgnitionRegistry:
                    ts_ms: int) -> dict[str, Any] | None:
         """Feed one CLOSED 5m candle; returns the label payload when the
         completed volume meaningfully beats the quiet baseline."""
-        sym = str(symbol or "").upper()
+        sym = _norm_sym(symbol)
         if not sym or base_vol <= 0:
             return None
         with self._lock:
@@ -208,8 +254,9 @@ class VolumeIgnitionRegistry:
                                  quiet_1m_usd: float = 0.0) -> None:
         """Refine the burst's 1m baseline from a 1m-kline snapshot taken at
         burst entry (before the burst pollutes anything)."""
+        sym = _norm_sym(symbol)
         with self._lock:
-            st = self._states.get(str(symbol or "").upper())
+            st = self._states.get(sym)
             if st is not None and st.burst is not None and quiet_1m > 0:
                 st.burst.quiet_1m = float(quiet_1m)
 
@@ -220,7 +267,7 @@ class VolumeIgnitionRegistry:
         """One closed 1m bar during burst mode; >3× either per-minute
         baseline (owner: «بیش از ۳ برابر میانگین‌های ۱ یا ۵ دقیقه‌ای») →
         the immediate entry confirmation payload."""
-        sym = str(symbol or "").upper()
+        sym = _norm_sym(symbol)
         with self._lock:
             st = self._states.get(sym)
             if st is None or st.burst is None or st.burst.confirmed:
@@ -258,7 +305,7 @@ class VolumeIgnitionRegistry:
     def burst_active(self, symbol: str, *, now_ms: int | None = None) -> bool:
         now = int(now_ms or time.time() * 1000)
         with self._lock:
-            st = self._states.get(str(symbol or "").upper())
+            st = self._states.get(_norm_sym(symbol))
             if st is None or st.burst is None:
                 return False
             if st.burst.confirmed:
@@ -270,7 +317,7 @@ class VolumeIgnitionRegistry:
         baseline (owner: شفافیت در کارت‌های هر ۳ ستاپ)."""
         sym = str(symbol or "").upper()
         with self._lock:
-            st = self._states.get(sym)
+            st = self._states.get(_norm_sym(symbol))
             if st is None or not st.window or st.last_ratio <= 0:
                 return ""
             ratio = st.last_ratio
@@ -315,11 +362,15 @@ class IgnitionEngine(threading.Thread):
                  log: Callable[[str], None] | None = None,
                  fetch_limiter: Callable[[], None] | None = None,
                  now_fn: Callable[[], float] | None = None,
-                 sleep_fn: Callable[[float], None] | None = None):
+                 sleep_fn: Callable[[float], None] | None = None,
+                 lane_klines: Mapping[str, Callable[[str, str, int], Sequence[Mapping[str, Any]]]] | None = None,
+                 lane_deals: Mapping[str, Callable[[str], Sequence[Mapping[str, Any]]]] | None = None):
         super().__init__(name="volume-ignite-engine", daemon=True)
         self._ticker_fns = dict(ticker_fns or {})
         self._klines_fn = klines_fn
+        self._lane_klines = dict(lane_klines or {})
         self._deals_fn = deals_fn
+        self._lane_deals = dict(lane_deals or {})
         self._depth_fn = depth_fn
         self._publish = publish
         self.registry = registry or REGISTRY
@@ -330,6 +381,32 @@ class IgnitionEngine(threading.Thread):
         self._stop = threading.Event()
         # symbol -> {"vol24": last bulk amount, "usd24": last turnover, "lane": str}
         self._prev: dict[str, dict[str, float | str]] = {}
+        # symbol -> lane that labelled it (drives per-lane klines/deals)
+        self._burst_lane: dict[str, str] = {}
+        # 5m floor already scanned (avoids double-counting two ticks in one window)
+        self._last_floor: int = -1
+
+    # ── per-lane venue dispatch ─────────────────────────────────────────
+    def _lane_of(self, sym: str) -> str:
+        burst = self._burst_lane.get(sym)
+        if burst:
+            return burst
+        prev = self._prev.get(sym) or {}
+        return str(prev.get("lane") or "SPOT")
+
+    def _klines_fn_for(self, sym: str):
+        lane = self._lane_of(sym)
+        fn = self._lane_klines.get(lane)
+        if fn is not None:
+            return fn
+        return self._klines_fn
+
+    def _deals_fn_for(self, sym: str):
+        lane = self._lane_of(sym)
+        fn = self._lane_deals.get(lane)
+        if fn is not None:
+            return fn
+        return self._deals_fn
 
     def stop(self) -> None:
         self._stop.set()
@@ -346,9 +423,14 @@ class IgnitionEngine(threading.Thread):
     def _tick(self) -> None:
         now = self._now()
         now_ms = int(now * 1000)
-        minute_ok = (now % 300) < 65 or (now % 300) > 295   # 5m-close ± window
-        if minute_ok and int(now) % 300 < 65:
-            self._scan_5m(now_ms)
+        # One 5m-arm run per 5m window — the FIRST tick inside the first
+        # minute of the live candle (close+5s).  A skipped window means a
+        # delta-cliff: refuse to run and let the next window self-correct.
+        floor = int(now // 300)
+        if floor != self._last_floor:
+            self._last_floor = floor
+            if int(now) % 300 < 65:
+                self._scan_5m(now_ms)
         self._scan_bursts(now_ms)
 
     # ── 5m arm: bulk deltas → observe_5m → labels + bursts ─────────────
@@ -362,11 +444,11 @@ class IgnitionEngine(threading.Thread):
                 continue
             for row in rows:
                 try:
-                    sym = str(row.get("symbol") or "").upper().replace("_", "")
-                    if not sym or "-" in sym or sym.endswith("USDT") is False and "USDT" not in sym:
-                        pass
-                    vol24 = float(row.get("volume_24h") or row.get("turnover_24h") or 0.0)
-                    usd24 = float(row.get("turnover_24h") or 0.0) or vol24
+                    sym = _norm_sym(row.get("symbol") or "")
+                    if not sym or len(sym) < 5 or "-" in sym:
+                        continue
+                    vol24 = _row_token_24h(row)
+                    usd24 = _row_usd_24h(row, float(vol24))
                     if vol24 <= 0:
                         continue
                     prev = self._prev.get(sym)
@@ -385,7 +467,8 @@ class IgnitionEngine(threading.Thread):
                     continue
 
     def _on_label(self, sym: str, payload: dict[str, Any], *, lane: str) -> None:
-        if self._klines_fn is not None:
+        self._burst_lane[sym] = lane
+        if self._klines_fn_for(sym) is not None:
             quiet_1m = self._snapshot_1m(sym)
             if quiet_1m > 0:
                 self.registry.snapshot_burst_baselines(sym, quiet_1m=quiet_1m)
@@ -395,15 +478,19 @@ class IgnitionEngine(threading.Thread):
     def _snapshot_1m(self, sym: str) -> float:
         """Quiet 1m baseline from the last ~90 CLOSED 1m bars (taken at
         burst entry, before the burst itself pollutes the snapshot)."""
+        fn = self._klines_fn_for(sym)
+        if fn is None:
+            return 0.0
         try:
             self._fetch_limiter()
-            rows = self._klines_fn(sym, "1m", 100) or ()
+            rows = fn(sym, "1m", 100) or ()
         except Exception as exc:
             self._log(f"volume-ignite 1m snapshot[{sym}] failed: {exc}")
             return 0.0
         vols: list[float] = []
         for r in rows:
-            v = float(r.get("vol_base") or r.get("volume") or 0.0)
+            v = float(r.get("vol_base") or r.get("volume_base")
+                      or r.get("volume") or 0.0)
             if v > 0:
                 vols.append(v)
         if len(vols) >= 30:
@@ -419,11 +506,12 @@ class IgnitionEngine(threading.Thread):
                 continue
             if (now_ms - burst.started_ms) > self.registry.burst_minutes * 60_000:
                 continue
-            if self._klines_fn is None:
+            fn = self._klines_fn_for(sym)
+            if fn is None:
                 continue
             try:
                 self._fetch_limiter()
-                rows = self._klines_fn(sym, "1m", 3) or ()
+                rows = fn(sym, "1m", 3) or ()
             except Exception as exc:
                 self._log(f"volume-ignite burst klines[{sym}] failed: {exc}")
                 continue
@@ -432,9 +520,10 @@ class IgnitionEngine(threading.Thread):
                 continue
             base_1m, usd_1m, bar_ms = closed
             buy = sell = 0.0
-            if self._deals_fn is not None:
+            deals_fn = self._deals_fn_for(sym)
+            if deals_fn is not None:
                 try:
-                    split = buy_sell_split(self._deals_fn(sym) or (),
+                    split = buy_sell_split(deals_fn(sym) or (),
                                            since_ms=bar_ms, until_ms=bar_ms + 60_000)
                     buy, sell = split["buy_tokens"], split["sell_tokens"]
                 except Exception as exc:
@@ -452,19 +541,18 @@ class IgnitionEngine(threading.Thread):
         «کندل قبلی کلی و تکمیل» rule)."""
         for r in reversed(list(rows)):
             try:
-                bar_ms = int(r.get("ts_ms") or r.get("ts") or 0)
-                close_ms = int(r.get("close_time_ms") or (bar_ms + 60_000))
+                bar_ms = int(r.get("ts_ms") or r.get("ts") or r.get("open_time_ms")
+                              or r.get("time_ms") or r.get("timestamp_ms") or 0)
+                close_ms = int(r.get("close_time_ms") or 0) or (bar_ms + 60_000)
                 if bar_ms and close_ms <= now_ms:
-                    return (float(r.get("vol_base") or r.get("volume") or 0.0),
-                            float(r.get("vol_usd") or r.get("turnover") or 0.0),
-                            bar_ms)
+                    vol_base = float(r.get("vol_base") or r.get("volume_base")
+                                      or r.get("volume") or 0.0)
+                    vol_usd = float(r.get("vol_usd") or r.get("volume_quote")
+                                     or r.get("turnover") or r.get("quote_volume") or 0.0)
+                    return (vol_base, vol_usd, bar_ms)
             except (TypeError, ValueError):
                 continue
         return None
-
-    def _lane_of(self, sym: str) -> str:
-        prev = self._prev.get(sym) or {}
-        return str(prev.get("lane") or "SPOT")
 
     # ── card texts (per the 2026-12-21 card contract) ──────────────────
     @staticmethod

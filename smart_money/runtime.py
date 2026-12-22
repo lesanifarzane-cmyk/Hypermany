@@ -915,6 +915,7 @@ class SmartMoneyRuntime:
                 get_gate_spot_klines,
                 get_gate_spot_tickers,
             )
+            from smart_money.flow_engine import fetch_flow_klines as _vsm_klines
             from smart_money.volume_ignite import IgnitionEngine
 
             routes: dict[str, SimpleChannelPublisher] = {}
@@ -974,11 +975,22 @@ class SmartMoneyRuntime:
                     rows = None
                 if not rows:
                     try:
-                        rows = get_bitget_spot_klines(pair, interval=interval,
+                        # Bitget granularity uses "1min"/"15min"/"1h", not "1m".
+                        gran = (interval.replace("m", "min")
+                                if interval.endswith("m") else interval)
+                        rows = get_bitget_spot_klines(pair, granularity=gran,
                                                       limit=limit)
                     except Exception:
                         rows = None
                 return rows or []
+
+            def _vsm_klines(sym: str, interval: str, limit: int):
+                # VSM runs on futures venues (fapi→Vision fallback) — same
+                # venue rule as the futures-side flow engine itself.
+                try:
+                    return _vsm_klines(sym, interval=interval, limit=limit) or []
+                except Exception:
+                    return []
 
             def _deals(sym: str):
                 pair = f"{sym[:-4]}_USDT" if sym.upper().endswith("USDT") else sym
@@ -990,6 +1002,11 @@ class SmartMoneyRuntime:
                     except Exception:
                         return ()
 
+            def _no_deals(sym: str):
+                # VSM burst runs on the futures venue — a spot buy/sell split
+                # would be fabricated data; no split line on the confirm card.
+                return ()
+
             engine = IgnitionEngine(
                 ticker_fns=ticker_fns,
                 klines_fn=_klines,
@@ -998,6 +1015,8 @@ class SmartMoneyRuntime:
                 if lane in routes else None,
                 log=lambda m: logger.info("volume_ignite: %s", m[:200]),
                 fetch_limiter=lambda: self.stop_event.wait(0.05),
+                lane_klines={"SPOT": _klines, "INNOV": _klines, "VSM": _vsm_klines},
+                lane_deals={"SPOT": _deals, "INNOV": _deals, "VSM": _no_deals},
             )
             engine.start()
             logger.info("volume_ignite_started routes=%s", ",".join(sorted(routes)))
