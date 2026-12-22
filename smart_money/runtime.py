@@ -428,10 +428,18 @@ class SmartMoneyRuntime:
                     self._start_worker(
                         "smart-money-gold-report",
                         lambda: self._gold_report_worker(gold_target))
-                self._maybe_start_spot_hunter(shared_separator)
-                self._maybe_start_ourbit_innovation(shared_separator)
-                self._maybe_start_volume_ignite()
-                self._maybe_start_futures_flow(shared_separator)
+                # Each feature starts independently: one failure must never
+                # take the sibling workers down with it (2026-12-22).
+                for _starter in (
+                    lambda: self._maybe_start_spot_hunter(shared_separator),
+                    lambda: self._maybe_start_ourbit_innovation(shared_separator),
+                    lambda: self._maybe_start_volume_ignite(),
+                    lambda: self._maybe_start_futures_flow(shared_separator),
+                ):
+                    try:
+                        _starter()
+                    except Exception:
+                        logger.exception("smart_money_starter_failed")
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
@@ -923,14 +931,15 @@ class SmartMoneyRuntime:
                 if not chat or not tok:
                     continue
                 try:
-                    pub = SimpleChannelPublisher(tok, chat,
-                                                 label=f"volume-ignite-{lane.lower()}")
-                    pub.verify_can_post()
+                    # No boot-time verify burst: publishing is lazy and the
+                    # publisher logs send failures on its own (2026-12-22 —
+                    # a verify storm at boot must never block worker starts).
+                    routes[lane] = SimpleChannelPublisher(
+                        tok, chat, label=f"volume-ignite-{lane.lower()}")
                 except Exception as exc:
                     logger.warning("volume_ignite_route_failed lane=%s error=%s",
                                    lane, str(exc)[:140])
                     continue
-                routes[lane] = pub
             if not routes:
                 logger.info("volume_ignite_skipped reason=no_routes")
                 return
