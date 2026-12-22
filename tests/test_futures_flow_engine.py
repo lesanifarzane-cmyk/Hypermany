@@ -236,23 +236,26 @@ def test_hit_engine_domino_replies_and_result_chart():
     w.separator = None
     w.next_code_fn = lambda: "X"
     w.klines_fn = lambda symbol: []
+    w.monitor_klines_fn = lambda *a, **k: []
     w._sent_at = []
     store_state = {"sm_flow:pos_index": ["VIVA-HYMY-V0000007"],
                    "sm_flow:pos:VIVA-HYMY-V0000007": dict(state0)}
     w.kv_get = lambda key, default=None: store_state.get(key, default)
     w.kv_set = lambda key, value: store_state.__setitem__(key, value)
 
-    # TP1 crossed -> hit replies to the ROOT (501); SL moves to entry.
+    # TP1 crossed -> hit replies to the ROOT (501); the SL rides to just
+    # above entry (+0.20% buffer — ALBROX trailing policy, owner 2026-12-22).
     sent = w._check_open_signals({"AAA": 103.5}, now_ms=10_000)
     assert sent == 1
     assert w.publisher.sent[-1][1] == 501
     st = store_state["sm_flow:pos:VIVA-HYMY-V0000007"]
-    assert st["sl"] == 100.0
+    assert st["sl"] == 100.2
     # TP2 crossed -> domino: replies to hit-1's message id (601).
     sent = w._check_open_signals({"AAA": 106.5}, now_ms=20_000)
     assert sent == 1
     assert w.publisher.sent[-1][1] == 601
-    # SL (breakeven 100) hit -> close card + result chart reply to last hit.
+    # The trailing stop (breakeven 100.2) is hit after TP1+TP2 -> the position
+    # is a WIN ("خروج در نقطه ورود بعد از تاچ تی پی یک"), never a loss.
     import smart_money.flow_engine as fe
     charts = []
     w.publisher.send_chart = lambda png, caption, **kw: (
@@ -263,7 +266,8 @@ def test_hit_engine_domino_replies_and_result_chart():
     assert sent == 1  # one close card (+ result chart attached to it)
     fe.render_flow_chart = orig_render
     st = store_state["sm_flow:pos:VIVA-HYMY-V0000007"]
-    assert st["status"] == "CLOSED_SL"
+    # TP1+TP2 both hit -> trailing stop started at TP1 (sl=103.0).
+    assert st["status"] == "CLOSED_WIN_TRAIL_TP2"
     assert w.publisher.sent[-1][1] == 602  # close card domino to hit-2
     assert charts and charts[0][2] == st["last_msg_id"] == 603
     assert store_state["sm_flow:pos_index"] == []

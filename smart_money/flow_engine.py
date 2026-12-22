@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
 from smart_money.card_text import bold_line_labels
+from smart_money import position_money
 
 logger = logging.getLogger(__name__)
 
@@ -495,24 +496,36 @@ def _swing_points(bars: Sequence[Mapping[str, float]], *, window: int = 4):
 
 def compute_flow_mm(*, price: float, direction: str, low_10h: float,
                     high_10h: float, cfg: FlowEngineConfig) -> dict[str, Any]:
-    """Long/short tool per current MM rules: entry, SL, TP1-3, trailing."""
+    """Long/short tool per current MM rules: entry, SL, TP1-3, trailing.
+
+    Owner rule 2026-12-22 («استاپها خیلی کوچک هستن گاهی اوقات»): the legacy
+    fallback SL is STRUCTURAL — banded [2.5%, 5.0%] of entry behind the swing —
+    never the old 0.4% buffer.  The structural ALBROX stop
+    (``find_structural_stop``) remains the primary path; this fallback only
+    fires when the ALBROX plan fails, and it must not publish a too-tight stop.
+    """
     direction = str(direction or "LONG").upper()
     price = float(price)
-    buffer_abs = max(price * float(cfg.sl_buffer_pct), 1e-9)
+    RISK_MIN_PCT = 0.025
+    RISK_MAX_PCT = 0.050
     if direction == "LONG":
-        base_sl = low_10h if low_10h > 0 else price * 0.97
-        sl = min(base_sl, price * (1.0 - float(cfg.sl_buffer_pct))) - buffer_abs * 0.0
-        if sl >= price:
+        swing = float(low_10h or 0.0)
+        swing_pct = ((price - swing) / price) if (price > 0 and 0 < swing < price) else 0.0
+        risk_pct = min(max(swing_pct, RISK_MIN_PCT), RISK_MAX_PCT)
+        sl = price * (1.0 - risk_pct)
+        if sl >= price:  # sanity: LONG stop strictly below entry
             sl = price * 0.97
         risk = price - sl
     else:
-        base_sl = high_10h if high_10h > 0 else price * 1.03
-        sl = max(base_sl, price * (1.0 + float(cfg.sl_buffer_pct)))
-        if sl <= price:
+        swing = float(high_10h or 0.0)
+        swing_pct = ((swing - price) / price) if (price > 0 and swing > price > 0) else 0.0
+        risk_pct = min(max(swing_pct, RISK_MIN_PCT), RISK_MAX_PCT)
+        sl = price * (1.0 + risk_pct)
+        if sl <= price:  # sanity: SHORT stop strictly above entry
             sl = price * 1.03
         risk = sl - price
     if risk <= 0:
-        risk = price * 0.02
+        risk = price * 0.03
     sign = 1.0 if direction == "LONG" else -1.0
     tp1 = price + sign * risk * float(cfg.tp1_r)
     tp2 = price + sign * risk * float(cfg.tp2_r)
@@ -874,12 +887,32 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         f"<code>{float(mm.get('tp2') or 0.0):.6g}</code> / "
         f"<code>{float(mm.get('tp3') or 0.0):.6g}</code>",
         f"• <b>حد ضرر شناور:</b> {mm.get('trailing') or '—'}",
-        f"• <b>اهرم پیشنهادی:</b> حداکثر {int(mm.get('leverage') or 10)}×",
         "",
         "📋 <b>دلایل</b>",
     ])
     for reason in list(sig.get("reasons") or ()):
         lines.append(f"• {reason}")
+    # ── money-management section (owner 2026-12-22) ──
+    # $1,000 cross capital · $100 entry (10%) per position · 60% at the live
+    # price + 40% at the safe entry (e2) · $/% profit on each target.
+    try:
+        entry = float(mm.get("entry") or sig.get("price") or 0.0)
+        stop = float(mm.get("sl") or 0.0)
+        risk_abs = abs(entry - stop)
+        targets = [float(mm.get(k) or 0.0) for k in ("tp1", "tp2", "tp3")]
+        targets = [t for t in targets if t > 0]
+        e2 = float(mm.get("entry2") or 0.0)
+        if e2 <= 0 and risk_abs > 0 and entry > 0:
+            # Legacy/fallback plan: safe pullback inside the entry↔stop corridor.
+            e2 = entry - (1.0 if direction_en == "LONG" else -1.0) * 0.55 * risk_abs
+        money = position_money.money_block_lines(
+            entry=entry, stop=stop, targets=targets,
+            direction=direction_en,
+            e2=e2 if e2 > 0 else None,
+            leverage=int(mm.get("leverage") or 0) or None)
+        lines.extend([""] + money + [""])
+    except Exception:
+        pass
     lines += [
         "",
         f"⏱ <b>زمان تهران:</b> {_tehran(int(sig.get('detected_at_ms') or 0))}",
@@ -1296,6 +1329,11 @@ class FlowEngineWorker:
             "tp1": float(mm.get("tp1") or 0.0),
             "tp2": float(mm.get("tp2") or 0.0),
             "tp3": float(mm.get("tp3") or 0.0),
+            # Money management (owner 2026-12-22): $1,000 cross capital ·
+            # $100 entry (10%) · 60% live / 40% safe-entry (e2) split.
+            "capital": float(position_money.ACCOUNT_USD),
+            "position_usd": float(position_money.POSITION_USD),
+            "e2": float(mm.get("entry2") or 0.0),
             "root_id": int(root_id or 0),
             "chart_id": int(chart_id or 0),
             "last_msg_id": int(root_id or 0),
@@ -1311,18 +1349,211 @@ class FlowEngineWorker:
         self._kv_set("pos_index", index)
         self._kv_set(f"pos:{code}", state)
 
+    # ── emergency-exit helpers (owner 2026-12-22) ─────────────────────
+    # While a position is in profit, an immediate emergency exit fires when
+    # the alert-side flow fades (sell-heavy in a LONG / buy-heavy in a SHORT)
+    # OR a closed-candle reversal pattern appears on the monitor timeframe.
+    EMERGENCY_BUY_SHARE_FLOOR = 0.50
+
+    def _monitor_bars(self, symbol, mon_tf, limit):
+        """Monitor-TF kline rows (15m/30m/...) for the reversal detector.
+
+        Prefers an injected loader (tests), else the flow loader
+        (fapi→Vision fallback — same venue rule as the engine itself).
+        """
+        klines = getattr(self, "monitor_klines_fn", None)
+        if callable(klines):
+            try:
+                return list(klines(symbol, interval=mon_tf, limit=int(limit)) or [])
+            except Exception:
+                return []
+        try:
+            return fetch_flow_klines(symbol, interval=str(mon_tf or "15m"),
+                                     limit=int(limit)) or []
+        except Exception:
+            return []
+
+    def _monitor_frame(self, symbol, mon_tf, limit):
+        bars = self._monitor_bars(symbol, mon_tf, limit)
+        if not bars:
+            return None
+        try:
+            import pandas as pd
+            rows = []
+            for bar in bars:
+                try:
+                    ts = int(bar.get("open_time_ms") or 0)
+                    if ts <= 0:
+                        continue
+                    o = float(bar.get("open") or 0.0)
+                    h = float(bar.get("high") or 0.0)
+                    l = float(bar.get("low") or 0.0)
+                    c = float(bar.get("close") or 0.0)
+                    if min(o, h, l, c) <= 0:
+                        continue
+                    rows.append({
+                        "timestamp": pd.to_datetime(ts, unit="ms", utc=True),
+                        "open": o, "high": h, "low": l, "close": c,
+                        "volume": float(bar.get("volume_quote") or 0.0),
+                    })
+                except (TypeError, ValueError):
+                    continue
+            if len(rows) < 22:
+                return None
+            return (pd.DataFrame(rows).drop_duplicates("timestamp")
+                    .sort_values("timestamp").reset_index(drop=True))
+        except Exception:
+            return None
+
+    def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float):
+        """Alert-side flow fade: sell-heavy (LONG) / buy-heavy (SHORT)."""
+        symbol = str(state.get("symbol") or "")
+        direction = str(state.get("direction") or "LONG").upper()
+        try:
+            if self.klines_fn is not None:
+                bars = list(self.klines_fn(symbol) or [])
+            else:
+                bars = fetch_flow_klines(symbol, interval="5m", limit=8) or []
+        except Exception:
+            return None
+        if len(bars) < 3:
+            return None
+        buy = 0.0
+        total = 0.0
+        for b in list(bars)[-4:]:
+            vol = float(b.get("volume_quote") or 0.0)
+            tb = float(b.get("taker_buy_quote") or 0.0)
+            buy += tb
+            total += vol
+        if total <= 0:
+            return None
+        buy_share = buy / total
+        if direction == "LONG" and buy_share < self.EMERGENCY_BUY_SHARE_FLOOR:
+            return {"reason": "FLOW_FADE", "buy_share": buy_share,
+                    "detail_fa": "فروش سنگینی گرفته (خرید<۵۰٪)"}
+        if direction == "SHORT" and buy_share > self.EMERGENCY_BUY_SHARE_FLOOR:
+            return {"reason": "FLOW_FADE", "buy_share": buy_share,
+                    "detail_fa": "خرید سنگینی گرفته (فروش<۵۰٪)"}
+        return None
+
+    def _reversal_emergency(self, state, now_ms: int, px: float):
+        """Closed-candle reversal pattern on the monitor timeframe.
+
+        Same engine as the wallet pipeline (``detect_reversal_candle`` on
+        the ALBROX-side monitor frames).  Only fires while in profit.
+        """
+        symbol = str(state.get("symbol") or "")
+        direction = str(state.get("direction") or "LONG").upper()
+        try:
+            from smart_money.albrox import detect_reversal_candle
+        except Exception:
+            return None
+        ladder = (state.get("albrox") if isinstance(state.get("albrox"), Mapping) else {})
+        ladder = ladder.get("ladder") if isinstance(ladder, Mapping) else None
+        mon_tf = "15m"
+        if isinstance(ladder, Mapping):
+            mon_tf = str(ladder.get("reversal_monitor_tf") or "15m").lower()
+        try:
+            frame = self._monitor_frame(symbol, mon_tf, 34)
+        except Exception:
+            return None
+        if frame is None:
+            return None
+        entry = float(state.get("entry") or 0.0)
+        in_profit = (float(px) > entry) if direction == "LONG" else (float(px) < entry)
+        if not in_profit:
+            return None
+        tp1 = float(state.get("tp1") or 0.0)
+        sl = float(state.get("sl") or 0.0)
+        try:
+            opened = int(state.get("opened_at_ms") or 0)
+            rev = detect_reversal_candle(
+                frame, direction,
+                after_ms=max(opened, 0),
+                now_ms=now_ms,
+                timeframe=mon_tf,
+                tp1=tp1,
+                current_sl=sl)
+        except Exception:
+            return None
+        if rev is None:
+            return None
+        return {"reason": "REVERSAL",
+                "pattern": str(rev.get("pattern") or ""),
+                "pattern_fa": str(rev.get("pattern_fa") or ""),
+                "monitor_tf": str(rev.get("monitor_tf") or mon_tf),
+                "detail_fa": f"پاترن ریورسال {mon_tf}"}
+
+    def _emergency_exit_check(self, state, px: float, now_ms: int, *,
+                             tp1_hit: bool):
+        """Whole evaluation — returns a dict or None."""
+        direction = str(state.get("direction") or "LONG").upper()
+        entry = float(state.get("entry") or 0.0)
+        if entry <= 0:
+            return None
+        in_profit = (float(px) > entry) if direction == "LONG" else (float(px) < entry)
+        if not in_profit:
+            return None
+        em = self._flow_fade_emergency(state, float(px))
+        kind = "flow"
+        if em is None:
+            em = self._reversal_emergency(state, now_ms, float(px))
+            kind = "reversal"
+        if em is None:
+            return None
+        win = bool(tp1_hit)
+        return {
+            **em, "kind": kind, "win": win,
+            "reason_code": ("CLOSED_WIN_EMERGENCY" if win else "CLOSED_EMERGENCY"),
+        }
+
     def _hit_card_fa(self, state: Mapping[str, Any], label: str, price: float,
-                     *, final: bool = False) -> str:
+                     *, final: bool = False,
+                     just_hit_count: int | None = None) -> str:
         direction_fa = "لانگ" if state.get("direction") == "LONG" else "شورت"
-        icon = "✅" if not final else ("🏁" if state.get("status") == "CLOSED_TP3"
-                                      else "🛑")
+        direction = str(state.get("direction") or "LONG")
+        hits = list(state.get("hits") or ())
+        count = just_hit_count if just_hit_count is not None else len(hits)
+        status = str(state.get("status") or "")
+        if not final:
+            icon = "✅"
+        else:
+            icon = {
+                "CLOSED_TP3": "🏁",
+                "CLOSED_WIN_TRAIL": "🏁",
+                "CLOSED_WIN_TRAIL_TP2": "🏁",
+                "CLOSED_WIN_EMERGENCY": "🚨",
+                "CLOSED_EMERGENCY": "🚨",
+                "CLOSED_SL": "🛑",
+            }.get(status, "🏁")
         lines = [
             f"{icon} <b>{label} · {state.get('symbol')} ({direction_fa})</b>",
             f"⚡️ <b>قیمت لایو:</b> <code>{float(price):.6g}</code>",
-            f"🎯 <b>وضعیت:</b> {len(state.get('hits') or ())} هدف خورده · "
+            f"🎯 <b>وضعیت:</b> {count} هدف خورده · "
             f"حد ضرر فعلی <code>{float(state.get('sl') or 0.0):.6g}</code>",
-            f"🆔 <code>{state.get('code')}</code>",
         ]
+        # Money-management lines (owner 2026-12-22): $1,000 cross · $100
+        # entry (10%) · 60% live / 40% safe-entry split · $/% PnL.
+        try:
+            entry = float(state.get("entry") or 0.0)
+            if not final:
+                lines.append(position_money.hit_money_line(
+                    direction=direction, entry=entry,
+                    price=float(price or 0.0)))
+            else:
+                tp1_px = None
+                tp1_hit = False
+                for lbl, px_ in hits:
+                    if str(lbl) == "TP1":
+                        tp1_px = float(px_)
+                        tp1_hit = True
+                        break
+                lines.extend(position_money.close_money_lines(
+                    direction, entry, tp1_px=tp1_px, tp1_hit=tp1_hit,
+                    exit_px=float(price or 0.0), reason=status))
+        except Exception:
+            pass
+        lines.append(f"🆔 <code>{state.get('code')}</code>")
         return bold_line_labels("\n".join(lines))
 
     def _check_open_signals(self, prices: Mapping[str, float],
@@ -1366,19 +1597,22 @@ class FlowEngineWorker:
                 crossed = (px >= level) if long_side else (px <= level)
                 if not crossed:
                     continue
-                # trailing per MM rules: after TP1 the stop rides to entry,
-                # after TP2 it rides to TP1 (visible on the hit card).
+                # trailing per MM rules (ALBROX ladder): after TP1 the stop
+                # rides to just above entry (+0.20% buffer), after TP2 it
+                # rides to TP1 — visible on the hit card.
                 attempt = dict(new_state)
                 attempt["hits"] = list(new_state["hits"])
                 if label == "TP1" and entry > 0:
-                    attempt["sl"] = entry
+                    attempt["sl"] = position_money.be_gap_sl(
+                        entry, direction)
                 elif label == "TP2":
                     tp1 = float(state.get("tp1") or 0.0)
                     if tp1 > 0:
                         attempt["sl"] = tp1
                 final = (label == "TP3")
-                card = self._hit_card_fa(attempt, f"🎯 هدف {label}", float(px),
-                                         final=final)
+                card = self._hit_card_fa(
+                    attempt, f"🎯 هدف {label}", float(px), final=final,
+                    just_hit_count=len(attempt["hits"]) + 1)
                 try:
                     reply_to = int(attempt.get("last_msg_id") or 0)
                     msg_id = 0
@@ -1405,14 +1639,54 @@ class FlowEngineWorker:
                 stopped = (px <= sl) if long_side else (px >= sl)
                 if stopped:
                     close_price = float(px)
-                    close_reason = "CLOSED_SL"
+                    if "TP1" in known:
+                        # The stop now rides from breakeven/TP1 — a WIN, not
+                        # an initial stop-out.  Legacy «استاپ» name is gone.
+                        if "TP2" in known:
+                            close_reason = "CLOSED_WIN_TRAIL_TP2"
+                        else:
+                            close_reason = "CLOSED_WIN_TRAIL"
+                    else:
+                        close_reason = "CLOSED_SL"
+            # Emergency exit only fires on a clean cycle (no TP hit this
+            # cycle) — the TP hit card carries its own money line and the
+            # domino chain must not double up.
+            close_detail = None
+            position_hits = len(new_state["hits"]) - len(state.get("hits") or ())
+            if not close_reason and position_hits == 0:
+                # ── emergency exit (owner 2026-12-22) ──
+                # While in profit, an alert-side flow fade or a closed-candle
+                # reversal pattern on the monitor timeframe triggers an
+                # immediate exit (same engines as the wallet pipeline).
+                try:
+                    close_detail = self._emergency_exit_check(
+                        new_state, px=float(px), now_ms=int(now_ms),
+                        tp1_hit=("TP1" in known))
+                except Exception:
+                    close_detail = None
+                if close_detail is not None:
+                    close_price = float(px)
+                    close_reason = close_detail.get("reason_code") or "CLOSED_EMERGENCY"
             if close_reason:
                 new_state["status"] = close_reason
+                if close_reason == "CLOSED_TP3":
+                    close_label = "🏁 بستن معامله با هدف سوم"
+                elif close_reason == "CLOSED_SL":
+                    close_label = "🛑 حد ضرر فعال شد"
+                elif close_reason == "CLOSED_WIN_TRAIL":
+                    close_label = "🏁 خروج در نقطه ورود بعد از تاچ تی پی یک"
+                elif close_reason == "CLOSED_WIN_TRAIL_TP2":
+                    close_label = "🏁 خروج با استاپ تریلینگ بعد از تی پی یک"
+                elif close_reason == "CLOSED_WIN_EMERGENCY":
+                    detail = str(close_detail.get("detail_fa") or "") if close_detail else ""
+                    close_label = f"🚨 خروج اضطراری بعد از تی پی یک" + (f" — {detail}" if detail else "")
+                elif close_reason == "CLOSED_EMERGENCY":
+                    detail = str(close_detail.get("detail_fa") or "") if close_detail else ""
+                    close_label = f"🚨 خروج اضطراری" + (f" — {detail}" if detail else "")
+                else:
+                    close_label = "🏁 بستن پوزیشن"
                 card = self._hit_card_fa(
-                    new_state,
-                    ("🏁 بستن معامله با هدف سوم" if close_reason == "CLOSED_TP3"
-                     else "🛑 حد ضرر فعال شد"),
-                    close_price, final=True)
+                    new_state, close_label, close_price, final=True)
                 try:
                     reply_to = int(new_state.get("last_msg_id") or 0)
                     msg_id = 0
