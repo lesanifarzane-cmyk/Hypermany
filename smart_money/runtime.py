@@ -1007,12 +1007,25 @@ class SmartMoneyRuntime:
                 # would be fabricated data; no split line on the confirm card.
                 return ()
 
+            def _delete(msg_id: int, lane: str):
+                # Owner 2026-12-22: the confirm message replaces the burst
+                # label in the channel — delete the old label, send the
+                # confirm with the SAME code.
+                publisher = routes.get(lane)
+                if publisher is None:
+                    return False
+                try:
+                    return publisher.delete_message(int(msg_id or 0))
+                except Exception:
+                    return False
+
             engine = IgnitionEngine(
                 ticker_fns=ticker_fns,
                 klines_fn=_klines,
                 deals_fn=_deals,
                 publish=lambda text, lane: routes[lane].send_text(text)
                 if lane in routes else None,
+                delete=_delete,
                 log=lambda m: logger.info("volume_ignite: %s", m[:200]),
                 fetch_limiter=lambda: self.stop_event.wait(0.05),
                 lane_klines={"SPOT": _klines, "INNOV": _klines, "VSM": _vsm_klines},
