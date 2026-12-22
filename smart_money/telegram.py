@@ -793,6 +793,19 @@ class SimpleChannelPublisher:
     def send_text(self, text: str, *, disable_notification: bool = False) -> int:
         return self.send(text, disable_notification=disable_notification)
 
+    def delete_message(self, message_id: int) -> bool:
+        """Delete a live message (owner 2026-12-22: replace the burst-label
+        message with its confirmation card; same channel, no duplicate)."""
+        mid = int(message_id or 0)
+        if mid <= 0:
+            return False
+        try:
+            self._call("deleteMessage", {"chat_id": self.chat_id,
+                                         "message_id": mid})
+            return True
+        except Exception:
+            return False
+
     def send_photo(self, png: bytes, caption: str, *,
                    disable_notification: bool = False,
                    reply_to_message_id: int = 0) -> int:

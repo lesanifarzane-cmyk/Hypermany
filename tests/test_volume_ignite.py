@@ -298,3 +298,227 @@ def test_bitget_klines_granularity_map():
     rows = get_bitget_spot_klines("AAAUSDT", granularity="5min", limit=5, ttl_seconds=0,
                                    getter=lambda *a, **k: _Resp())
     assert rows and rows[0]["close_time_ms"] - rows[0]["open_time_ms"] == 300_000 - 1
+
+
+# ── 2026-12-22: 15×→60-min dedup + tiers + purity gate ──────────────────
+
+def test_burst_code_reused_within_window_new_code_after_expiry():
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+    first = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+                          ts_ms=ts + 12 * 300_000)
+    assert first is not None and first["burst_active"] is False
+    # Same window: a SECOND 5m bar must NOT re-label (same code, same burst).
+    second = reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=250_000.0,
+                           ts_ms=ts + 13 * 300_000)
+    assert second is not None and second["burst_active"] is True
+    assert second["label_code"] == first["label_code"]
+    # After the window expires, a fresh label mints a new code.
+    third = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+                          ts_ms=ts + 12 * 300_000 + 61 * 60_000)
+    assert third is not None and third["burst_active"] is False
+    assert third["label_code"] != first["label_code"]
+
+
+def test_per_symbol_unique_label_codes():
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+        reg.observe_5m("BBBUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+    a = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0, ts_ms=ts + 12 * 300_000)
+    b = reg.observe_5m("BBBUSDT", base_vol=400.0, usd_vol=200_000.0, ts_ms=ts + 12 * 300_000)
+    assert a is not None and b is not None
+    assert a["label_code"] != b["label_code"]  # one-burst-per-symbol unique
+
+
+def test_confirm_5m_path_deletes_label_and_reuses_code():
+    from smart_money.volume_ignite import IgnitionEngine, VolumeIgnitionRegistry
+    reg = VolumeIgnitionRegistry(min_window_usd=0.0, min_minute_usd=0.0)
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+    published: list[tuple[str, str]] = []
+    deleted: list[int] = []
+
+    def publish(text, lane):
+        published.append((text, lane))
+        return 100 + len(published)
+
+    def delete(msg_id, lane):
+        deleted.append(msg_id)
+        return True
+
+    def tickers():
+        # Always return the arm window row for the fresh label (12 warm cycles)
+        return [{"symbol": "AAAUSDT", "price": 1.23,
+                 "volume_24h": 1_100_000.0 + 5_000.0 * arm["n"],
+                 "turnover_24h": 2_200_000.0 + 10_000.0 * arm["n"]}]
+
+    arm = {"n": 0}
+    eng = IgnitionEngine(
+        ticker_fns={"SPOT": tickers},
+        publish=publish,
+        delete=delete,
+        registry=reg,
+        now_fn=lambda: (ts + 23 * 300_000) / 1000,
+        sleep_fn=lambda s: None,
+    )
+    # warm-up 12 calls with 100.0-ish deltas → baseline registers
+    for i in range(12):
+        eng._scan_5m(ts + i * 300_000)
+    # Fresh label: delta +120k → label published (new code, msg 101)
+    arm["n"] = 13
+    eng._scan_5m(ts + 12 * 300_000)
+    assert published and published[0][1] == "SPOT"
+    label_msg = 101
+    assert published[0][0].startswith("━━━")
+    # New 5m bar in the same window — activity confirms at the 5m level
+    arm["n"] = 14
+    eng._scan_5m(ts + 13 * 300_000)
+    assert deleted == [label_msg]
+    confirm_text = published[-1][0]
+    assert "تایید ورود فوری" in confirm_text
+    code_label = published[0][0].split("🆔 ")[-1].strip()
+    code_confirm = confirm_text.split("🆔 ")[-1].strip()
+    assert code_label == code_confirm  # SAME code on confirm
+
+
+def test_1m_confirm_deletes_label_and_publishes_targets():
+    from smart_money.volume_ignite import IgnitionEngine, VolumeIgnitionRegistry
+    reg = VolumeIgnitionRegistry(min_window_usd=0.0, min_minute_usd=0.0)
+    ts = 1_000_000
+    now_ms = 1_700_000
+
+    ticks = {"n": 0}
+
+    def tickers():
+        ticks["n"] += 1
+        n = ticks["n"]
+        return [{"symbol": "AAAUSDT", "price": 1.23,
+                 "volume_24h": 1_000_000.0 + 5_000.0 * (n if n <= 12 else 13 + 1 * n),
+                 "turnover_24h": 2_000_000.0 + 10_000.0 * n}]
+
+    published: list[tuple[str, str]] = []
+    deleted: list[int] = []
+
+    def publish(text, lane):
+        published.append((text, lane))
+        return 100 + len(published)
+
+    def delete(msg_id, lane):
+        deleted.append(msg_id)
+        return True
+
+    eng = IgnitionEngine(
+        ticker_fns={"SPOT": tickers},
+        publish=publish,
+        delete=delete,
+        registry=reg,
+        lane_klines={"SPOT": lambda sym, interval, limit: [{
+            "open_time_ms": now_ms - 120_000,
+            "close_time_ms": now_ms - 61_000,
+            "volume_base": 20.0,
+            "volume_quote": 100.0,
+            "close": 2.5,
+        }, {"open_time_ms": now_ms - 60_000,
+             "close_time_ms": now_ms - 1,
+             "volume_base": 5_000.0,
+             "volume_quote": 40_000.0,
+             "close": 2.5}]},
+        lane_deals={"SPOT": lambda sym: []},
+        now_fn=lambda: now_ms / 1000,
+        sleep_fn=lambda s: None,
+    )
+    # 12 quiet warm-up cycles → label, then the pump delta
+    for i in range(12):
+        eng._scan_5m(ts + i * 300_000)
+    # 13th cycle registers the fresh 5m delta → label
+    arm_n = 14
+    eng._scan_5m(now_ms)
+    assert published, "expected fresh label"
+    assert published[0][1] == "SPOT"
+    # 1m confirm flow: deletes the label and publishes the confirm with targets
+    eng._scan_bursts(now_ms)
+    confirms = [p for p in published if "تایید" in p[0]]
+    assert confirms, "expected 1m confirm"
+    assert deleted == [101]
+    last = confirms[-1][0]
+    assert "TP1" in last and "TP2" in last and "TP3" in last
+
+
+def test_golden_badge_and_high_tier():
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+    # golden tier: 5m ratio 400/100 = 4.0 (base) at label time is NOT golden
+    out = reg.observe_5m("AAAUSDT", base_vol=1_000.0, usd_vol=500_000.0,
+                        ts_ms=ts + 12 * 300_000)
+    assert out is not None and out["ratio"] >= 7.0  # 10× → high tier
+    assert reg._tier_for(out["ratio"])[0] == "HIGH"
+    p_ratio = reg._tier_for(out["ratio"])[1]
+    assert abs(p_ratio - 0.60) < 1e-9
+
+
+def test_label_codes_prefix_kept():
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
+    out = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+                        ts_ms=ts + 12 * 300_000)
+    assert out["label_code"].startswith("VIVA-HYMY-I")
+
+
+def test_purity_gate_rejects_non_crypto_rows():
+    from smart_money.volume_ignite import IgnitionEngine, VolumeIgnitionRegistry
+
+    reg = VolumeIgnitionRegistry(min_window_usd=0.0, min_minute_usd=0.0)
+    published: list[tuple[str, str]] = []
+    ts = 1_000_000
+
+    def tickers():
+        # warm-up slowly (+5k per cycle) until AAA has 12 quiet bars, then a
+        # pump delta (+120k) — NVDA only grows too, but is rejected up front.
+        n = len(published) + 1
+        return [{"symbol": "NVDAUSDT", "price": 100.0,
+                 "volume_24h": 9_000_000.0 + 5_000.0 * n,
+                 "turnover_24h": 9_000_000.0 + 5_000.0 * n},
+                {"symbol": "AAAUSDT", "price": 1.0,
+                 "volume_24h": 1_000_000.0 + 1_000.0 * n,
+                 "turnover_24h": 2_000_000.0 + 2_000.0 * n}]
+
+    # publish returns the marker; the actual label count is derived from _prev
+    ticks = {"n": 0}
+
+    def ticker_fn():
+        ticks["n"] += 1
+        if ticks["n"] > 12:
+            return [{"symbol": "NVDAUSDT", "price": 100.0,
+                     "volume_24h": 9_060_000.0,
+                     "turnover_24h": 9_060_000.0},
+                    {"symbol": "AAAUSDT", "price": 1.0,
+                     "volume_24h": 1_120_000.0,
+                     "turnover_24h": 2_240_000.0}]
+        return [{"symbol": "NVDAUSDT", "price": 100.0,
+                 "volume_24h": 9_000_000.0 + 5_000.0 * ticks["n"],
+                 "turnover_24h": 9_000_000.0 + 5_000.0 * ticks["n"]},
+                {"symbol": "AAAUSDT", "price": 1.0,
+                 "volume_24h": 1_000_000.0 + 1_000.0 * ticks["n"],
+                 "turnover_24h": 2_000_000.0 + 2_000.0 * ticks["n"]}]
+
+    eng = IgnitionEngine(
+        ticker_fns={"SPOT": ticker_fn},
+        publish=lambda text, lane: published.append((text, lane)),
+        registry=reg,
+        now_fn=lambda: 1_700_000 / 1000,
+        sleep_fn=lambda s: None,
+    )
+    for i in range(14):
+        eng._scan_5m(ts + i * 300_000)
+    texts = [t for t, _l in published]
+    assert not any("NVDAUSDT" in t for t in texts)
+    assert any("AAAUSDT" in t for t in texts)
