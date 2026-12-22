@@ -939,6 +939,11 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         "BOTTOM_ACCUM": "انباشت واقعی در کف",
     }.get(sig.accum_mode, "جهش خرید ۲ ساعته")
     inv_pct = (sig.invalidation - sig.price) / sig.price * 100.0 if sig.price > 0 else 0.0
+    try:
+        from smart_money.volume_ignite import transparency_line as _vol_ignite_line
+        vol_ignite_line = _vol_ignite_line(sig.symbol)
+    except Exception:
+        vol_ignite_line = ""
     code = sig.public_code or "VIVA-HYMY-S0000000"
     growth_line = ""
     first_line = ""
@@ -1003,6 +1008,10 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     lines.extend([
         f"💵 رده قیمتی: <b>{_esc(price_tag)}</b>",
         f"🧭 الگو: <b>{mode_label}</b>",
+    ])
+    if vol_ignite_line:
+        lines.append(vol_ignite_line)
+    lines.extend([
         _CARD_SEP,
         "⚡ <b>ENTRY ZONE</b>",
         f"• قیمت فعلی: <code>{_fmt_price(sig.price)}</code>  (<b>{sig.bar_return_pct:+.1f}٪</b> در ۲ ساعت)",

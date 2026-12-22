@@ -430,6 +430,7 @@ class SmartMoneyRuntime:
                         lambda: self._gold_report_worker(gold_target))
                 self._maybe_start_spot_hunter(shared_separator)
                 self._maybe_start_ourbit_innovation(shared_separator)
+                self._maybe_start_volume_ignite()
                 self._maybe_start_futures_flow(shared_separator)
             self._start_worker(
                 "smart-money-websocket", self._websocket_worker)
@@ -881,6 +882,119 @@ class SmartMoneyRuntime:
 
         self._start_worker("smart-money-ourbit-innovation", _loop)
         logger.info("smart_money_ourbit_innovation_started interval=%ss", cfg.interval_seconds)
+
+    def _maybe_start_volume_ignite(self) -> None:
+        """Owner 2026-12-21: the «حجم تکمیل‌شده» generation-2 engine — an
+        EVIDENCE-based universe pre-screen (bulk 24h-amount deltas every 5m)
+        + burst mode (60 one-minute scans after a label) for ALL three
+        setups.  This is the defined selection mechanism the owner demanded
+        after HOMEUSDT slipped through every static seat/vetting list."""
+        if self.config.publication_paused:
+            logger.info("volume_ignite_skipped reason=publication_paused")
+            return
+        if os.getenv("VOLUME_IGNITE_ENABLED", "1").strip().lower() not in {"1", "true", "on", "yes"}:
+            logger.info("volume_ignite_skipped reason=disabled")
+            return
+        try:
+            from itertools import chain
+
+            from data.fetcher import get_tickers as get_bybit_tickers
+            from data.ourbit_spot import (
+                get_bitget_spot_deals,
+                get_bitget_spot_klines,
+                get_bitget_spot_tickers,
+                get_gate_spot_deals,
+                get_gate_spot_klines,
+                get_gate_spot_tickers,
+            )
+            from smart_money.volume_ignite import IgnitionEngine
+
+            routes: dict[str, SimpleChannelPublisher] = {}
+            for lane, chat_id, token in (
+                ("SPOT", self.config.spot_hunter_chat_id,
+                 self.config.spot_hunter_bot_token),
+                ("INNOV", self.config.ourbit_innovation_chat_id,
+                 self.config.ourbit_innovation_bot_token),
+                ("VSM", os.getenv("CHAT_ID_TF_1D", "") or "",
+                 self.config.futures_flow_bot_token),
+            ):
+                chat = str(chat_id or "").strip()
+                tok = str(token or "").strip()
+                if not chat or not tok:
+                    continue
+                try:
+                    pub = SimpleChannelPublisher(tok, chat,
+                                                 label=f"volume-ignite-{lane.lower()}")
+                    pub.verify_can_post()
+                except Exception as exc:
+                    logger.warning("volume_ignite_route_failed lane=%s error=%s",
+                                   lane, str(exc)[:140])
+                    continue
+                routes[lane] = pub
+            if not routes:
+                logger.info("volume_ignite_skipped reason=no_routes")
+                return
+
+            def _gate_rows():
+                return get_gate_spot_tickers() or ()
+
+            def _bitget_rows():
+                return get_bitget_spot_tickers() or ()
+
+            def _bybit_rows(category: str):
+                def _fn():
+                    try:
+                        return get_bybit_tickers(category) or ()
+                    except Exception:
+                        return ()
+                return _fn
+
+            ticker_fns: dict[str, Any] = {}
+            if "SPOT" in routes:
+                ticker_fns["SPOT"] = lambda: chain(_gate_rows(), _bitget_rows())
+            if "VSM" in routes:
+                ticker_fns["VSM"] = _bybit_rows("linear")
+            if "INNOV" in routes:
+                ticker_fns["INNOV"] = _gate_rows()
+
+            def _klines(sym: str, interval: str, limit: int):
+                pair = f"{sym[:-4]}_USDT" if sym.upper().endswith("USDT") else sym
+                try:
+                    rows = get_gate_spot_klines(pair, interval=interval, limit=limit)
+                except Exception:
+                    rows = None
+                if not rows:
+                    try:
+                        rows = get_bitget_spot_klines(pair, interval=interval,
+                                                      limit=limit)
+                    except Exception:
+                        rows = None
+                return rows or []
+
+            def _deals(sym: str):
+                pair = f"{sym[:-4]}_USDT" if sym.upper().endswith("USDT") else sym
+                try:
+                    return get_gate_spot_deals(pair) or ()
+                except Exception:
+                    try:
+                        return get_bitget_spot_deals(pair) or ()
+                    except Exception:
+                        return ()
+
+            engine = IgnitionEngine(
+                ticker_fns=ticker_fns,
+                klines_fn=_klines,
+                deals_fn=_deals,
+                publish=lambda text, lane: routes[lane].send_text(text)
+                if lane in routes else None,
+                log=lambda m: logger.info("volume_ignite: %s", m[:200]),
+                fetch_limiter=lambda: self.stop_event.wait(0.05),
+            )
+            engine.start()
+            logger.info("volume_ignite_started routes=%s", ",".join(sorted(routes)))
+        except Exception as exc:
+            self.status.last_error = f"volume_ignite:{type(exc).__name__}:{exc}"[:500]
+            logger.exception("volume_ignite_start_failed")
 
     def _maybe_start_futures_flow(self, separator: ChannelSeparatorHelper | None) -> None:
         """Start the futures order-flow engine on the confirmed setups channel.
