@@ -1347,6 +1347,13 @@ def format_innovation_spike_card(
 
     # Section 3: Filled base-token volume + USD volume + buy share
     lines.extend(["", "📊 <b>حجم و جریان معاملات</b>"])
+    try:
+        from smart_money.volume_ignite import transparency_line as _vol_ignite_line
+        _vi = _vol_ignite_line(base)
+        if _vi:
+            lines.append(_vi)
+    except Exception:
+        pass
     if vol_base > 0:
         if med_base > 0 and base_ratio > 0:
             lines.append(

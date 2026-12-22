@@ -831,6 +831,13 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     ]
     if golden_line:
         lines.append(golden_line)
+    try:
+        from smart_money.volume_ignite import transparency_line as _vol_ignite_line
+        _vi = _vol_ignite_line(str(sig.get("symbol") or ""))
+        if _vi:
+            lines.append(_vi)
+    except Exception:
+        pass
     lines.extend([
         "━" * 20,
         "",
