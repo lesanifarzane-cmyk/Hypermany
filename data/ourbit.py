@@ -60,6 +60,7 @@ _TIMEOUT = float(os.getenv("OURBIT_TIMEOUT_SECONDS", "10"))
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: Dict[Tuple, Tuple[float, object]] = {}
+_CACHE_MAX_ENTRIES = 2048
 _CONTRACT_LOCK = threading.Lock()
 _CONTRACT_SYMBOLS: Optional[set] = None
 _CONTRACT_DETAILS: Optional[Dict[str, Dict]] = None
@@ -102,10 +103,19 @@ def _cache_get(key: Tuple):
 def _cache_set(key: Tuple, value, ttl: int) -> None:
     stored = value.copy(deep=True) if isinstance(value, pd.DataFrame) else value
     with _CACHE_LOCK:
+        # Leak guard (owner 2026-12-21: «هیچ نشتی نباید در منابع وجود داشته
+        # باشه»): expire stale entries first, then evict oldest-inserted until
+        # the cache fits its hard cap.  Reads already drop expired keys.
+        if len(_CACHE) >= _CACHE_MAX_ENTRIES:
+            now = time.monotonic()
+            for stale in [k for k, (exp, _v) in _CACHE.items() if exp <= now]:
+                _CACHE.pop(stale, None)
+            while len(_CACHE) >= _CACHE_MAX_ENTRIES:
+                _CACHE.pop(next(iter(_CACHE)), None)
         _CACHE[key] = (time.monotonic() + ttl, stored)
 
 
-def _get(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
+def _get_impl(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
     try:
         _throttle()
         response = _SESSION.get(f"{BASE_URL}{path}", params=params or {}, timeout=_TIMEOUT)
@@ -116,6 +126,12 @@ def _get(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
     if not isinstance(payload, dict) or not payload.get("success"):
         return None
     return payload.get("data")
+
+
+def _get(path: str, params: Optional[Dict] = None) -> Optional[Dict]:
+    from runtime_cost_guard import cost_span
+    with cost_span("network_fetch", lane="ourbit", operation=str(path or "get")):
+        return _get_impl(path, params)
 
 
 def to_ourbit_symbol(symbol: str) -> Optional[str]:
@@ -171,16 +187,33 @@ def get_contract_details(force: bool = False) -> Dict[str, Dict]:
 
 
 def get_contract_symbols(force: bool = False) -> set:
-    """Cached set of tradeable perpetual symbols (e.g. {'BTC_USDT', ...})."""
-    details = get_contract_details(force=force)
-    if details:
-        return {to_ourbit_symbol(symbol) for symbol in details if to_ourbit_symbol(symbol)}
-    return set(_CONTRACT_SYMBOLS or set())
+    """Cached tradeable raw symbols (e.g. ``BTC_USDT``), returned by value.
+
+    Do not rebuild this set through ``get_contract_details`` on every candle
+    request: that historical path copied the full catalogue and every nested
+    contract dict hundreds of times per discovery pass.
+    """
+    with _CONTRACT_LOCK:
+        fresh = (_CONTRACT_SYMBOLS is not None
+                 and time.monotonic() - _CONTRACT_FETCHED_AT < 6 * 3600)
+    if force or not fresh:
+        get_contract_details(force=force)
+    with _CONTRACT_LOCK:
+        return set(_CONTRACT_SYMBOLS or set())
 
 
 def ourbit_listed(symbol: str) -> bool:
+    """O(1) membership check against the six-hour contract snapshot."""
     ob = to_ourbit_symbol(symbol)
-    return bool(ob) and ob in get_contract_symbols()
+    if not ob:
+        return False
+    with _CONTRACT_LOCK:
+        fresh = (_CONTRACT_SYMBOLS is not None
+                 and time.monotonic() - _CONTRACT_FETCHED_AT < 6 * 3600)
+    if not fresh:
+        get_contract_details()
+    with _CONTRACT_LOCK:
+        return ob in (_CONTRACT_SYMBOLS or set())
 
 
 def _parse_klines(data: Dict) -> Optional[pd.DataFrame]:
