@@ -13,6 +13,13 @@ import os
 # dashed continuation.
 PROJECTION_SOLID_FORWARD_BARS = 6
 
+# One visual weight for every detector-owned trendline and pattern edge on
+# every public canvas (all futures setup families and Spot).  Distance,
+# hierarchy and projected continuations may be expressed with alpha/dashes,
+# never by making one rail thicker than its twin or one setup heavier than
+# another.
+STRUCTURE_LINE_WIDTH = 2.20
+
 
 # Railway production has a 1 GB cgroup limit. A measured 16×9 canvas at 240
 # DPI peaked around 756 MB RSS in an otherwise 101 MB process; the live service
