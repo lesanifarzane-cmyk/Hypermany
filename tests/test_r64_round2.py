@@ -277,9 +277,11 @@ def test_open_zone_guard_sits_before_reservation_and_marks_after_send():
     duplicate never burns a code) and the registry is written only after a
     successful send (handoff law: never mark before success)."""
     src = open("main.py", encoding="utf-8").read()
-    guard = src.index("_open_zone_dup(candidate)")
+    guard = src.index("if _open_zone_dup(candidate):")
     reserve = src.index("reserve_public_code(candidate)")
     assert guard < reserve
+    guard_line = src[guard:src.index("\n", guard)]
+    assert "_STRUCTURAL_QUALITY_LANES" not in guard_line
     send = src.index("_sent = send_educational_setup(cand, frame)")
     mark = src.index("_open_zone_mark(cand)", send)   # the CALL, not the def
     assert send < mark

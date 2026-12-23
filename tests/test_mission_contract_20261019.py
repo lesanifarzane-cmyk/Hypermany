@@ -114,14 +114,22 @@ def test_scan_universe_reserves_three_exact_macro_seats(monkeypatch):
     from data import marketcap, ourbit, ranking, universe as u
 
     rows = _ourbit_rows()
+    details = {
+        f"C{i:03d}USDT": {"symbol": f"C{i:03d}_USDT",
+                           "baseCoin": f"C{i:03d}", "quoteCoin": "USDT"}
+        for i in range(120)
+    }
+    native_bases = {f"C{i:03d}" for i in range(120)}
     monkeypatch.setattr(ourbit, "get_ourbit_tickers", lambda use_cache=True: copy.deepcopy(rows))
-    monkeypatch.setattr(ourbit, "get_contract_details", lambda force=False: {})
+    monkeypatch.setattr(ourbit, "get_contract_details",
+                        lambda force=False: copy.deepcopy(details))
     monkeypatch.setattr(ourbit, "get_ourbit_hot_contracts",
                         lambda limit=100, use_cache=True: [])
     monkeypatch.setattr(ourbit, "ourbit_listed", lambda symbol: True)
     monkeypatch.setattr(ranking, "get_global_ranking", lambda: {})
     monkeypatch.setattr(ranking, "get_ranked_symbols", lambda: [])
-    monkeypatch.setattr(marketcap, "top_crypto_bases", lambda limit=100: set())
+    monkeypatch.setattr(marketcap, "top_crypto_bases",
+                        lambda limit=100: set(native_bases))
     monkeypatch.setattr(u, "get_instruments", lambda: [])
     monkeypatch.setattr(u, "get_tickers", lambda use_cache=False: [])
     monkeypatch.setattr(u, "get_klines", lambda *args, **kwargs: None)
@@ -185,30 +193,31 @@ def test_futures_and_spot_ladders_are_three_equal_price_steps_with_60_20_20():
     )
 
 
-def test_every_lifecycle_stage_uses_trigger_tf_inside_and_one_adjacent_tf_after_escape(monkeypatch):
+def test_owned_open_1h_futures_tool_has_exactly_one_2h_escape_rung(monkeypatch):
     from bot import messages_v7 as m
 
     candidate = SimpleNamespace(
-        trigger_timeframe="15m",
-        metadata={"tool_entry_ts": "2026-01-01T00:00:00+00:00"},
+        trigger_timeframe="1h", setup_code="TECHCLASSIC", status="CONFIRMED",
+        market={},
+        metadata={
+            "market": "FUTURES",
+            "tool_entry_ts": "2026-01-01T00:00:00+00:00",
+            "target_ladder": {"targets": [1, 2, 3], "weights": [60, 20, 20],
+                              "hit_index": 0, "closed": False},
+        },
     )
     data = _frame(80)
-    stages = ["TP1", "TP2", "TP3", "STOP", "WIN", "LOSS", "FINAL"]
 
     monkeypatch.setattr(m, "_tool_escape", lambda *_a, **_k: 0)
-    for _stage in stages:
-        view, escaped, note = m._lifecycle_view_plan(candidate, frame=data)
-        assert (view, escaped, note) == ("15m", 0, "")
+    assert m._lifecycle_view_plan(candidate, frame=data) == ("1h", 0, "")
 
     monkeypatch.setattr(m, "_tool_escape", lambda *_a, **_k: 1)
-    for _stage in stages:
-        view, escaped, note = m._lifecycle_view_plan(candidate, frame=data)
-        assert view == "1h"
-        assert escaped == 1
-        assert "تایم تریگر" in note
+    view, escaped, note = m._lifecycle_view_plan(candidate, frame=data)
+    assert view == "2h" and escaped == 1
+    assert "تایم تریگر" in note
 
     src = (ROOT / "bot/messages_v7.py").read_text(encoding="utf-8")
-    assert "allow_higher_tf=False" not in src
+    assert 'LIFECYCLE_VIEW_LADDER = {"1h": ["2h"]}' in src
     assert "return str(ladder[0]) if ladder else base" in src
 
 
@@ -244,7 +253,8 @@ def test_confirmed_snapshot_restores_detached_geometry_anchors_ladder_and_trigge
     assert candidate.metadata["target_ladder"] == original["target_ladder"]
     assert candidate.metadata["render_patterns"] == original["render_patterns"]
     assert candidate.metadata["render_zones"] == original["render_zones"]
-    assert candidate.metadata["tool_entry_ts"] == original["tool_entry_ts"]
+    assert pd.Timestamp(candidate.metadata["tool_entry_ts"]) == pd.Timestamp(
+        original["tool_entry_ts"]).tz_convert("UTC").tz_localize(None)
     assert candidate.metadata["owned_pattern"] == original["owned_pattern"]
 
 

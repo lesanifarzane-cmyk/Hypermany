@@ -1,4 +1,4 @@
-"""Regression law: no public signal publication below score 8."""
+"""Regression law: only score 9/10 may cross a public signal boundary."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from analysis.models import SignalCandidate
 
 
-def _candidate(score=8, signal_id="SCORE-FLOOR-1"):
+def _candidate(score=9, signal_id="SCORE-FLOOR-1"):
     now = datetime(2026, 10, 19, tzinfo=timezone.utc).isoformat()
     return SignalCandidate(
         signal_id=signal_id, symbol="BNBUSDT", style="SWING",
@@ -19,17 +19,64 @@ def _candidate(score=8, signal_id="SCORE-FLOOR-1"):
     )
 
 
-def test_policy_fails_closed_for_missing_invalid_and_sub_eight_scores():
+def test_policy_fails_closed_for_missing_invalid_and_every_sub_nine_score():
     from analysis.publication_policy import publication_decision
 
-    assert publication_decision({"score": 8}, stage="alert").allowed is True
+    assert publication_decision({"score": 9}, stage="alert").allowed is True
     assert publication_decision({"score": 10}, stage="confirmation").allowed is True
-    for subject in ({}, {"score": None}, {"score": "nan"}, {"score": 7.999},
-                    {"score": 7}, {"score": 6}, {"score": 0}):
-        assert publication_decision(subject, stage="alert").allowed is False
+    for subject in ({}, {"score": None}, {"score": "nan"}, {"score": 8.999},
+                    {"score": 8}, {"score": 7}, {"score": 6}, {"score": 0}):
+        decision = publication_decision(subject, stage="alert")
+        assert decision.allowed is False
+        assert decision.minimum == 9
 
 
-def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monkeypatch):
+def test_techclassic_15m_is_private_until_post_confirmation_golden(monkeypatch):
+    from analysis.publication_policy import publication_decision
+    from analysis.setup_timeframes import mark_techclassic_private_15m
+
+    candidate = _candidate(score=9, signal_id="TC15-PRIVATE-GOLDEN")
+    candidate.setup_code = "TECHCLASSIC"
+    candidate.setup_name = "TECHCLASSIC"
+    candidate.trigger_timeframe = "15m"
+    candidate.status = "QUALITY_HOLD"
+    assert mark_techclassic_private_15m(candidate) is True
+
+    assert publication_decision(
+        candidate, stage="private_admission").allowed is True
+    alert = publication_decision(candidate, stage="alert")
+    assert alert.allowed is False
+    assert alert.reason == "TECHCLASSIC_15M_PRIVATE_NOT_GOLDEN"
+    assert publication_decision(candidate, stage="confirmation").allowed is False
+
+    candidate.metadata["signal_tier"] = "GOLDEN"
+    assert publication_decision(candidate, stage="confirmation").allowed is True
+    # Before the atomic confirmation owns a receipt, no update/cancel card can
+    # become the private chain's accidental first public message.
+    assert publication_decision(candidate, stage="update").allowed is False
+    candidate.metadata["confirmation_chart_message_id"] = 501
+    assert publication_decision(candidate, stage="update").allowed is True
+
+    # One restart-only switch restores the old ordinary 15m publication path.
+    monkeypatch.setenv("VIVA_TECHCLASSIC_15M_GOLDEN_ONLY", "0")
+    candidate.metadata.pop("confirmation_chart_message_id", None)
+    candidate.metadata.pop("signal_tier", None)
+    assert publication_decision(candidate, stage="alert").allowed is True
+
+
+def test_existing_public_techclassic_15m_chain_is_grandfathered_but_no_new_alert():
+    from analysis.publication_policy import publication_decision
+
+    candidate = _candidate(score=9, signal_id="TC15-GRANDFATHER")
+    candidate.setup_code = "TECHCLASSIC"
+    candidate.trigger_timeframe = "15m"
+    candidate.metadata["public_code"] = "VIVA-TECE-T000001"
+    assert publication_decision(candidate, stage="alert").allowed is False
+    assert publication_decision(candidate, stage="confirmation").allowed is True
+    assert publication_decision(candidate, stage="verdict").allowed is True
+
+
+def test_tehran_clock_is_diagnostic_and_score_nine_is_valid_at_all_times(monkeypatch):
     from analysis.publication_policy import (
         publication_decision, score10_window_active,
     )
@@ -37,7 +84,8 @@ def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monke
     monkeypatch.setenv("VIVA_SCORE10_WINDOW_ENABLED", "1")
     monkeypatch.setenv("VIVA_SCORE10_WINDOW_TZ", "Asia/Tehran")
     # Tehran is UTC+03:30 on these dates: 18:30 UTC == 22:00 local,
-    # 08:30 UTC == 12:00 local.
+    # 08:30 UTC == 12:00 local. The clock remains observable, but may not
+    # convert the permanent 9/10 publication law into a score-10-only window.
     before = datetime(2026, 10, 19, 18, 29, tzinfo=timezone.utc)
     start = datetime(2026, 10, 19, 18, 30, tzinfo=timezone.utc)
     morning = datetime(2026, 10, 20, 5, 0, tzinfo=timezone.utc)
@@ -47,32 +95,23 @@ def test_tehran_22_to_12_requires_ten_and_never_delays_lower_score_to_noon(monke
     assert score10_window_active(morning) is True
     assert score10_window_active(noon) is False
 
-    blocked = publication_decision({"score": 9}, stage="confirmation", now=start)
-    assert blocked.allowed is False
-    assert blocked.minimum == 10
-    assert blocked.reason == "SCORE_BELOW_SCORE10_WINDOW"
-    assert publication_decision({"score": 10}, stage="confirmation", now=start).allowed
-    assert not publication_decision({"score": 9}, stage="spot_watch", now=morning).allowed
+    for instant in (before, start, morning, noon):
+        for stage in ("alert", "spot_watch", "approach", "ready",
+                      "confirmation", "tp1", "verdict"):
+            allowed = publication_decision({"score": 9}, stage=stage, now=instant)
+            assert allowed.allowed is True
+            assert allowed.minimum == 9
+            blocked = publication_decision({"score": 8}, stage=stage, now=instant)
+            assert blocked.allowed is False
+            assert blocked.minimum == 9
 
-    # Position-management traffic always gets through the time law.
-    assert publication_decision({"score": 8}, stage="tp1", now=morning).allowed
-    assert publication_decision({"score": 8}, stage="verdict", now=morning).allowed
-
-    # A lower score first seen at night remains internal after noon; the clock
-    # alone may not release a stale message. A real upgrade to 10 may release it.
+    # Durable markers from the retired score-10 window cannot keep a genuine
+    # score-9 row private after cut-over.
+    watched = {"score": 9, "metadata": {"score10_watch_only": True}}
+    assert publication_decision(watched, stage="ready", now=start).allowed
     held = {"score": 9, "metadata": {"score10_window_hold": True}}
-    held_after_noon = publication_decision(held, stage="alert", now=noon)
-    assert held_after_noon.allowed is False
-    assert held_after_noon.reason == "SCORE10_HOLD_BELOW_REQUIRED"
-    held["score"] = 10
     assert publication_decision(held, stage="alert", now=noon).allowed
-
-    # A never-public private holder must also expire silently. Once an initial
-    # receipt exists, cancellation/TP/stop messages remain unrestricted.
-    private = {"score": 9, "metadata": {"score10_window_hold": True}}
-    assert not publication_decision(private, stage="verdict", now=noon).allowed
-    private["metadata"]["education_message_id"] = 123
-    assert publication_decision(private, stage="verdict", now=noon).allowed
+    assert publication_decision(held, stage="confirmation", now=start).allowed
 
 
 def test_unposted_but_staged_confirmation_remains_recoverable():
@@ -99,8 +138,8 @@ def test_environment_cannot_lower_either_publication_floor(monkeypatch):
     monkeypatch.setenv("EDUCATIONAL_MIN_SCORE", "1")
     monkeypatch.setenv("EXECUTION_MIN_SCORE", "2")
     settings = Settings.from_env()
-    assert settings.educational_min_score == 8
-    assert settings.execution_min_score == 8
+    assert settings.educational_min_score == 9
+    assert settings.execution_min_score == 9
 
 
 def test_initial_and_confirmation_boundaries_have_no_side_effect_below_floor(monkeypatch):
@@ -145,7 +184,7 @@ def test_spot_watch_builder_is_scored_and_boundary_rechecks_it(monkeypatch):
         "close": 1.0, "edge": 1.01, "atr": 0.02,
         "pattern": "TRENDLINE", "pattern_commands": [],
     }
-    assert spot.build_spot_alert_candidate(item).score == 8
+    assert spot.build_spot_alert_candidate(item).score == 9
 
     low = _candidate(score=0, signal_id="SPOT-LOW")
     monkeypatch.setattr(spot, "build_spot_alert_candidate", lambda item: low)

@@ -2,11 +2,9 @@
 
 His four fronts, locked as tests:
 
-① «قوانین استاپ ۳ تا ۵ درصد کجا رفت؟؟ … دوباره برگشتیم با هفته های قبل؟؟»
-   — ETC-15M K473183 printed a 0.70% stop, ENA-15M K627135 1.80%. The
-   10-01 amendment-① risk ladder had been wired into the TC/TLBREAK break
-   lane ONLY. The pin family now carries the same corridor: 3.5% floor,
-   +1TF swing anchor inside the corridor, 5% cap, pin-extreme sanctity.
+① Superseding setup-owned stop law: PINWALL invalidation remains behind its
+   own wick + latest causal swing. The retired 3.5/5% portfolio corridor may
+   not move that structural level.
 ② «قوانین اولین کلوز بعد از شکست کجا رفته؟؟» — ETC/ENA confirmed seconds
    after the alert on a 5m micro-BOS printed as «کندل 15M». A frame finer
    than the trigger TF may confirm the pin family ONLY via the pin-level
@@ -27,64 +25,65 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-# ── ① the corridor ──────────────────────────────────────────────────────────
-def test_corridor_floors_the_etc_micro_stop():
-    # ETC K473183: entry 8.855, structural stop 8.793 = 0.70% → corridor 3.5%
-    from analysis.risk_ladder import pin_corridor_stop
-    stop, meta = pin_corridor_stop(8.855, "LONG", 8.79315, None)
-    assert meta["final_pct"] == pytest.approx(3.5)
-    assert meta["basis"] == "CORRIDOR"
-    assert stop == pytest.approx(8.855 * (1 - 0.035))
+# ── ① detector-owned PIN stop; percentage corridor is retired ────────────────
+def _pin_owner(stop, entry):
+    return {
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": float(stop),
+        "detector_stop_entry": float(entry),
+    }
 
 
-def test_corridor_mirrors_for_short():
-    # ENA K627135: entry 0.2337, stop 0.237888 = 1.79% SHORT
-    from analysis.risk_ladder import pin_corridor_stop
-    stop, meta = pin_corridor_stop(0.2337, "SHORT", 0.237888, None)
-    assert meta["final_pct"] == pytest.approx(3.5)
-    assert stop == pytest.approx(0.2337 * (1 + 0.035))
+@pytest.mark.parametrize("entry,direction,structural_stop", [
+    (8.855, "LONG", 8.79315),
+    (0.2337, "SHORT", 0.237888),
+])
+def test_canonical_policy_preserves_pin_geometry_in_both_directions(
+        entry, direction, structural_stop):
+    from analysis.trade_management import canonical_stop_price
+    stop, changed, cap, policy = canonical_stop_price(
+        entry, direction, structural_stop, "15m",
+        _pin_owner(structural_stop, entry),
+    )
+    assert stop == pytest.approx(structural_stop)
+    assert changed is False
+    assert cap == 0.0
+    assert policy == "PIN_EXTREME_SWING"
 
 
-def test_corridor_uses_swing_anchor_inside_it():
-    from analysis.risk_ladder import pin_corridor_stop
-    # a +1TF swing 4.2% away → the swing IS the stop (inside 3.5–5%)
-    stop, meta = pin_corridor_stop(100.0, "LONG", 99.0,
-                                   {"stop": 95.8, "tf": "1h", "hop": 1})
-    assert meta["final_pct"] == pytest.approx(4.2)
-    assert meta["basis"] == "SWING_1H"
-    assert stop == pytest.approx(95.8)
-    # a swing TIGHTER than the corridor still floors at 3.5%
-    stop2, meta2 = pin_corridor_stop(100.0, "LONG", 99.0,
-                                     {"stop": 98.0, "tf": "1h", "hop": 1})
-    assert meta2["final_pct"] == pytest.approx(3.5)
-    assert meta2["basis"] == "SWING_LT_CORRIDOR"
+def test_higher_tf_audit_packet_cannot_replace_pin_geometry():
+    from analysis.trade_management import canonical_stop_price
+    metadata = _pin_owner(99.0, 100.0)
+    metadata["stop_ladder"] = {
+        "stop": 95.8, "tf": "1h", "hop": 1, "basis": "SWING",
+    }
+    stop, changed, cap, policy = canonical_stop_price(
+        100.0, "LONG", 99.0, "15m", metadata)
+    assert stop == pytest.approx(99.0)
+    assert changed is False and cap == 0.0
+    assert policy == "PIN_EXTREME_SWING"
 
 
-def test_corridor_never_wider_than_five_and_keeps_pin_sanctity():
-    from analysis.risk_ladder import pin_corridor_stop
-    # a swing 7% away is out of corridor → floor wins, not the wide swing
-    _, meta = pin_corridor_stop(100.0, "LONG", 99.0,
-                                {"stop": 93.0, "tf": "1h", "hop": 1})
-    assert meta["final_pct"] == pytest.approx(3.5)
-    # the pin's own extreme wider than 5% is never cut
-    stop, meta2 = pin_corridor_stop(100.0, "LONG", 92.0, None)
-    assert meta2["basis"] == "PIN_EXTREME_WIDE"
+def test_wide_pin_geometry_is_preserved_without_a_five_percent_cap():
+    from analysis.trade_management import canonical_stop_price
+    stop, changed, cap, policy = canonical_stop_price(
+        100.0, "LONG", 92.0, "15m", _pin_owner(92.0, 100.0))
     assert stop == pytest.approx(92.0)
+    assert changed is False and cap == 0.0
+    assert policy == "PIN_EXTREME_SWING"
 
 
-def test_corridor_metadata_reaches_the_candidate_and_skips_the_round14_clamp():
-    """The detect lane must store stop_corridor, and the confirm gate must
-    NOT cut a 3.5% 15m stop back to the round-14 2.0% ceiling."""
-    src = open(os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), "analysis", "quality_engine.py"),
-        encoding="utf-8").read()
-    assert 'get("stop_corridor")' in src, "confirm-side clamp exemption missing"
-    # and the corridor only arms for DAYTRADE/SWING pins (SCALP keeps micro)
-    src2 = open(os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), "analysis", "setups_experimental.py"),
-        encoding="utf-8").read()
-    assert '{"DAYTRADE", "SWING"}' in src2
-    assert 'stop_corridor' in src2
+def test_pin_runtime_has_no_corridor_or_style_branch():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    detector = open(os.path.join(root, "analysis", "setups_experimental.py"),
+                    encoding="utf-8").read()
+    ladder = open(os.path.join(root, "analysis", "risk_ladder.py"),
+                  encoding="utf-8").read()
+    assert "pin_corridor_stop(" not in detector + ladder
+    assert "stop_corridor" not in detector + ladder
+    assert "PCT_FALLBACK" not in ladder
 
 
 # ── ② the first-close law on finer frames ───────────────────────────────────
@@ -138,7 +137,17 @@ def test_trigger_frame_micro_bos_still_confirms_the_pin(monkeypatch):
     """The MSS candle vocabulary stays valid on the trigger TF's OWN frame —
     only the finer-frame abuse is banned."""
     import data.fetcher as fetcher
+    import analysis.execution_integrity_r29 as integrity
     monkeypatch.setattr(fetcher, "get_klines", lambda *a, **k: None)
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 1.4,
+                  "stop": float(entry) - 1.5, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     from analysis.quality_engine import evaluate_confirmation
     cand = _pin15_candidate()
     frame = _m_frame([99.0, 99.6], freq="15min")
@@ -282,7 +291,8 @@ def test_far_edges_keep_their_hue_never_gray():
         os.path.abspath(__file__))), "bot", "messages_v7.py"),
         encoding="utf-8").read()
     assert 'CHART_THEME.get("muted", color) if _far9' not in src, "FAR still grays the edge"
-    assert "_lw9, _al9 = (1.6, 0.72) if _far9 else (2.3, 0.95)" in src
+    assert "_lw9 = STRUCTURE_LINE_WIDTH" in src
+    assert "_al9 = 0.72 if _far9 else 0.95" in src
 
 
 def test_renderer_has_no_refit_partner_path():

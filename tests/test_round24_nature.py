@@ -53,29 +53,20 @@ def test_directional_triangles_and_channels_are_one_nature():
     assert _EDGE_RULES["WEDGE_RISING"] == {"lower": "SHORT"}
 
 
-def test_falling_wedge_wrong_side_break_warns_and_never_signals():
-    """r54 (Viva 09-28, superseding the 09-24 warn-only): a falling wedge that
-    CLOSES below its lower edge now emits a confirmable COUNTER-DOCTRINE
-    SHORT — «اگر نزولی قراره بده اون هم با بریکِ ترند پایین و کلوز باید تایید
-    بشه». A live-only cross (wick, no close) stays a WARN-ONLY violation."""
+def test_falling_wedge_wrong_side_close_is_silent_and_never_signals():
+    """Final doctrine: a falling wedge owns only its UPPER/LONG break. Even a
+    closed lower-edge cross cannot be promoted into a counter setup."""
     low_touches = [(10, 0.2040), (40, 0.1930), (70, 0.1820), (100, 0.1715), (130, 0.1610)]
     high_touches = [(20, 0.2270), (52, 0.2115), (84, 0.1965), (114, 0.1820), (140, 0.1680)]
     mid = _zigzag(sorted(low_touches + high_touches))
     mid[146:] = [0.1570, 0.1550, 0.1532, 0.1515]      # close breaks the LOWER edge
     df = _frame(mid)
     events = scan_edges(df.tail(150).reset_index(drop=True), df.tail(6).reset_index(drop=True), "15m")
-    counter = [e for e in events
-               if e.get("side") == "lower" and e.get("direction") == "SHORT"
-               and e.get("counter_doctrine")]
-    assert counter, events
-    c = counter[0]
-    assert c["doctrine_direction"] == "LONG"           # the wedge's own nature
-    assert not [e for e in events if e.get("warn_only")],         "a CLOSE-cross takes the counter path, not the warn path"
+    assert not [e for e in events
+                if e.get("side") == "lower" and e.get("direction") == "SHORT"]
+    assert not [e for e in events if e.get("counter_doctrine")]
     src = open("analysis/pattern_engine.py", encoding="utf-8").read()
-    assert "_cc54" in src                                # the close test stays
-    # R99q (Viva 10-15, verbatim: «اون ۲۴.۹ برای اسپات بود نه ستاپها … ورود به
-    # پوزیشن و تایید بعد از شکست پترنها یا ترندلاینها در جهت شکسته»): the
-    # perp engines emit NO warn-only violation events at all any more.
+    assert "_cc54" not in src
     assert '"warn_only": True' not in src
 
 

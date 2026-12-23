@@ -117,7 +117,11 @@ def test_spot_universe_does_not_wait_for_deep_discovery_lock(monkeypatch):
 
     source = open("main.py", encoding="utf-8").read()
     spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]
-    assert "current_ourbit_composition(100)" in spot_body
+    # The active lane owns an exact-100 Bybit Spot composition. The legacy
+    # Ourbit composition remains testable above but is no longer the Spot route.
+    assert "current_spot_composition(SPOT_SYMBOL_LIMIT)" in spot_body
+    assert "current_ourbit_composition" not in spot_body
+    assert 'category="spot"' in spot_body
     assert "UNIVERSE.get()" not in spot_body
 
 
@@ -146,16 +150,56 @@ def test_spot_receipts_commit_per_successful_symbol():
     assert calls == []
 
 
+def test_spot_failure_receipt_preserves_exact_identity_reason_and_resolution(monkeypatch):
+    import main
+    from database import bot_kv
+
+    stored = {}
+    monkeypatch.setattr(bot_kv, "get_json",
+                        lambda key, default=None: stored.get(key, default))
+    monkeypatch.setattr(bot_kv, "set_json",
+                        lambda key, value: not stored.__setitem__(key, value))
+
+    assert main._spot_failure_receipt(
+        "pieverseusdt", "3d", stage="break_watch",
+        reason="CHART_MISSING", geometry_id="789940b498799179",
+        public_code="VIVA-SPOT-Y954601", detail="renderer returned None")
+    key = ("spot_failure|PIEVERSEUSDT|3D|LIVE|BREAK_WATCH|"
+           "789940B498799179")
+    assert stored[key]["status"] == "OPEN"
+    assert stored[key]["reason"] == "CHART_MISSING"
+    assert stored[key]["geometry_id"] == "789940b498799179"
+    assert stored[key]["public_code"] == "VIVA-SPOT-Y954601"
+    assert stored[key]["attempt_count"] == 1
+
+    assert main._spot_failure_receipt(
+        "PIEVERSEUSDT", "3D", stage="BREAK_WATCH",
+        reason="SEND_FAILED", geometry_id="789940b498799179")
+    assert stored[key]["attempt_count"] == 2
+    assert stored[key]["first_at"]
+    assert stored[key]["reason"] == "SEND_FAILED"
+
+    assert main._spot_failure_resolve(
+        "PIEVERSEUSDT", "3D", stage="BREAK_WATCH",
+        geometry_id="789940b498799179", resolution="PUBLISHED:12560")
+    assert stored[key]["status"] == "RESOLVED"
+    assert stored[key]["resolution"] == "PUBLISHED:12560"
+
+
 def test_spot_quality_gate_runs_before_artifact_reservation():
     source = open("main.py", encoding="utf-8").read()
     spot_body = source.split("def run_spot_scan()", 1)[1].split("\ndef ", 1)[0]
     confirm_gate = spot_body.index('_spot_score_decision(cand, stage="confirmation_announce")')
+    confirmation_snapshot = spot_body.index(
+        'confirm_frame = _spot_atomic_chart_frame(')
     confirmation_render = spot_body.index(
-        '_stage_chart(cand, "confirmation", frame, confirmed=True)')
-    alert_gate = spot_body.index('_alert_score_decision(cand, stage="spot_watch")')
-    alert_render = spot_body.index('chart, file_id = _stage_chart(\n                            cand, f"spot_')
-    assert confirm_gate < confirmation_render
-    assert alert_gate < alert_render
+        'cand, "confirmation", confirm_frame, confirmed=True')
+    alert_gate = spot_body.index(
+        '_alert_score_decision(\n                        candidate, stage="spot_watch")')
+    alert_publish = spot_body.index(
+        '_spot_publish_domino_alert_stage(\n                        aitem, bundles, stage_name)')
+    assert confirm_gate < confirmation_snapshot < confirmation_render
+    assert alert_gate < alert_publish
 
 
 def test_spot_aggregate_receipt_is_explicit_two_phase(monkeypatch):
@@ -307,22 +351,32 @@ def test_confirmation_plan_repairs_empty_snapshot_ladder():
     assert cand.metadata["target_ladder"]["targets"] == snap["targets"]
 
 
-def test_final_stop_guard_is_non_mutating_and_respects_corridor():
+def test_final_stop_guard_is_non_mutating_and_respects_detector_ownership():
     from bot.messages_v7 import _final_stop_guard
 
     cand = _candidate(tf="30m", sl=90.0)
     out = _final_stop_guard(cand)
     assert cand.sl == 90.0
     assert out.sl == pytest.approx(97.75)
-    corridor = _candidate("REL-CORRIDOR", tf="30m", sl=95.0,
-                          metadata={"stop_corridor": {"floor": 3.5, "cap": 5.0}})
-    corridor_out = _final_stop_guard(corridor)
-    assert corridor_out.sl == 95.0 and corridor.sl == 95.0
+    owned = _candidate("REL-OWNED", tf="30m", sl=95.0, metadata={
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": 95.0,
+        "detector_stop_entry": 100.0,
+    })
+    owned_out = _final_stop_guard(owned)
+    assert owned_out.sl == 95.0 and owned.sl == 95.0
 
     # Exact production defect: caption-only rendering must not slide this
-    # frozen SKHYNIX stop from 812.05196 to 813.45595.
-    sk = _candidate("SKHYNIX-STOP", tf="15m", sl=812.05196,
-                    metadata={"stop_corridor": {"floor": 2.0, "cap": 5.0}})
+    # frozen SKHYNIX detector stop from 812.05196 to 813.45595.
+    sk = _candidate("SKHYNIX-STOP", tf="15m", sl=812.05196, metadata={
+        "stop_owner": "PINVAL_DETECTOR",
+        "stop_owner_policy": "PIN_EXTREME_SWING",
+        "stop_owner_locked": True,
+        "detector_stop": 812.05196,
+        "detector_stop_entry": 830.0570918367347,
+    })
     sk.planned_entry = 830.0570918367347
     sk_out = _final_stop_guard(sk)
     assert sk.sl == pytest.approx(812.05196)
@@ -435,7 +489,9 @@ def test_ourbit_composition_is_97_crypto_plus_three_macro_seats():
         details[symbol] = {"symbol": symbol, "baseCoin": base,
                            "quoteCoin": "USDT", "conceptPlate": plate}
 
-    selected = compose_ourbit_priority(rows, details, 100)
+    native_bases = {f"C{i:03d}" for i in range(110)}
+    selected = compose_ourbit_priority(
+        rows, details, 100, native_crypto_bases=native_bases)
     roles = [item["universe_role"] for item in selected]
     assert len(selected) == 100
     assert roles.count("CRYPTO") == 97

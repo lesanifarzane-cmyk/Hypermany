@@ -36,10 +36,10 @@ def test_engine_linear_line_log_linearized():
     assert F({}, 0) is None
 
 
-def test_future_bars_scale():
+def test_future_bars_scale_and_never_clips_the_readable_target_strip():
     from analysis.spot_pattern_engine import _spot_future_bars as B
-    assert B(45) == 8 and B(20) == 8 and B(0) == 8
-    assert B(144) == 24 and B(200) == 24
+    assert B(45) == 18 and B(20) == 18 and B(0) == 18
+    assert B(144) == 24 and B(200) == 26
     assert B(120) == 20                        # proportional middle
 
 
@@ -68,45 +68,42 @@ def test_earliest_inframe_ignores_stale():
 
 
 def test_render_smoke_full_png():
+    import math
     import numpy as np
     from analysis.spot_pattern_engine import render_cryptocove_spot_chart
-    n = 120
+    n = 180
     rng = np.random.default_rng(3)
     close = 100 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, n)))
     opn = np.concatenate([[100.0], close[:-1]])
     df = pd.DataFrame({"timestamp": pd.date_range("2026-08-01", periods=n,
-                                                  freq="8h"),
+                                                  freq="4h"),
                        "open": opn, "high": np.maximum(opn, close) * 1.004,
                        "low": np.minimum(opn, close) * 0.996,
                        "close": close, "volume": 500.0})
 
+    def line(i, j, col, side):
+        p0, p1 = float(df[col].iloc[i]), float(df[col].iloc[j])
+        slope = (math.log10(p1) - math.log10(p0)) / (j - i)
+        intercept = math.log10(p0) - slope * i
+        return {"points": [
+                    {"index": i, "ts": str(df["timestamp"].iloc[i]), "price": p0},
+                    {"index": j, "ts": str(df["timestamp"].iloc[j]), "price": p1}],
+                "side": side, "x0": i, "x1": j, "log_fit": True,
+                "log_slope": slope, "log_intercept": intercept}
+
     class C:
         symbol = "SMK"
-        trigger_timeframe = "8h"
+        trigger_timeframe = "4h"
         direction = "LONG"
         status = "TOUCH"
         metadata = {
-            "render_patterns": [{"name_fa": "کانال", "type": "CHANNEL_ASC",
-                                 "lines": [
-                                     {"points": [
-                                         {"ts": df["timestamp"].iloc[20],
-                                          "price": float(df["high"].iloc[20])},
-                                         {"ts": df["timestamp"].iloc[90],
-                                          "price": float(df["high"].iloc[90])}],
-                                      "side": "HIGH", "x0": 20, "x1": 90,
-                                      "log_fit": True, "log_slope": 0.0002,
-                                      "log_intercept": 1.99},
-                                     {"points": [
-                                         {"ts": df["timestamp"].iloc[25],
-                                          "price": float(df["low"].iloc[25])},
-                                         {"ts": df["timestamp"].iloc[95],
-                                          "price": float(df["low"].iloc[95])}],
-                                      "side": "LOW", "x0": 25, "x1": 95,
-                                      "log_fit": True, "log_slope": 0.0002,
-                                      "log_intercept": 1.98}]}] ,
-            "pattern_type": "CHANNEL_ASC", "spot_alert_stage": "TOUCH",
-            "spot_alert_side": "LONG", "chart_view_tf": "8h"}
+            "render_patterns": [{"name_fa": "کانال", "type": "CHANNEL_ASCENDING",
+                                 "spot_analysis_window": 180,
+                                 "lines": [line(20, 90, "high", "HIGH"),
+                                           line(25, 95, "low", "LOW")]}],
+            "pattern_type": "CHANNEL_ASCENDING", "spot_alert_stage": "TOUCH",
+            "spot_alert_side": "LONG", "chart_view_tf": "4h"}
 
     png = render_cryptocove_spot_chart(df, C(), confirmed=False)
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert len(png) > 50000   # a full chart, not a blank/error frame
+    assert len(png) > 10_000

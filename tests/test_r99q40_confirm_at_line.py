@@ -50,17 +50,32 @@ def _cand(edge=1147.69, atr=16.71, created_idx=24):
         # execution-quality floor enforced after a technical confirmation.
         direction="LONG", score=8, status="EDUCATIONAL",
         entry_zone_bottom=edge - 2.0, entry_zone_top=edge + 2.0,
-        planned_entry=edge, sl=edge - 12.0, tp1=edge + 11.5, tp2=edge + 57.4,
-        rr_tp1=1.0, rr_tp2=2.0, bias="BULLISH", trigger_timeframe="30m",
+        # Keep the fixture inside the 30m horizon budget so it isolates the
+        # at-line versus far-past-line confirmation anatomy.
+        planned_entry=edge, sl=edge - 8.0, tp1=edge + 6.5, tp2=edge + 20.0,
+        rr_tp1=0.8125, rr_tp2=2.5, bias="BULLISH", trigger_timeframe="30m",
         mandatory_gates={"zone": True},
         metadata={"atr": atr, "touched": False, "viva_breakout_line": edge,
                   "tl_context_tf": "30m"},
     )
 
 
-def test_far_from_line_close_confirms_on_one_close_law():
+def test_far_from_line_close_confirms_on_one_close_law(monkeypatch):
     """ZEC's exact shape: a counter-colour bar 7 ATR past the line is NO
     fake-out — it must confirm at that close (14 minutes, not never)."""
+    import analysis.execution_integrity_r29 as integrity
+
+    # The synthetic tape intentionally jumps straight past the edge and does
+    # not model its lower-TF base. Supply that independent production contract
+    # explicitly so this test remains about far-past-line candle anatomy.
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 7.5,
+                  "stop": float(entry) - 8.0, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     closes = [1100.0] * 24 + [1264.37, 1260.19]
     # the confirming bar closes BELOW its open → «خلاف‌جهت، نیمهٔ مخالف»
     opens = [c - 0.5 for c in closes]

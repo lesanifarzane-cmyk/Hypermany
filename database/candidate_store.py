@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from analysis.models import SignalCandidate, iso_now
+from analysis.setup_identity import (canonicalize_candidate_identity,
+                                     identity_contract)
 
 # Supabase egress guard (2026-10-22): an active payload is ~30 KB and the
 # 10-second confirmation loop used to download every active payload afresh on
@@ -33,10 +35,11 @@ _ACTIVE_CACHE_NAMESPACE = None
 _ACTIVE_CACHE_LOADED_AT = 0.0
 _ACTIVE_CACHE_ROWS = None  # {signal_id: (created_at, payload_json)} once loaded
 
-# QUALITY_HOLD is an internally monitored, never-yet-public position found
-# below score 10 during the 22:00–12:00 Tehran window.  It deliberately does
-# not consume a public concurrency seat, but remains active until it upgrades
-# to 10 or reaches its ordinary expiry/invalidation.
+# QUALITY_HOLD is internally monitored and never-yet-public. Historical rows
+# came from the former Tehran score window; the active dedicated use is private
+# TECHCLASSIC 15m research, released only when its first valid confirmation is
+# GOLDEN. It consumes no public concurrency seat and retains ordinary expiry /
+# invalidation hygiene.
 _ACTIVE_MONITOR_STATES = frozenset({"EDUCATIONAL", "APPROACHING", "QUALITY_HOLD"})
 _PUBLIC_CHAIN_STATES = frozenset({"EDUCATIONAL", "APPROACHING"})
 
@@ -101,9 +104,13 @@ def _candidate_needs_publication(candidate: SignalCandidate) -> bool:
     status string—owns recovery. Terminal invalidations remain excluded.
     """
     status = str(getattr(candidate, "status", "") or "").upper()
-    if status in {"CANCELLED", "EXPIRED", "SUPERSEDED", "INVALIDATED"}:
+    if status in {"CANCELLED", "EXPIRED", "SUPERSEDED", "INVALIDATED",
+                  "PUBLICATION_FAILED"}:
         return False
     md = dict(getattr(candidate, "metadata", {}) or {})
+    # Terminal publication metadata deliberately remains recoverable here until
+    # the runtime owner atomically transitions the row to PUBLICATION_FAILED.
+    # That pre-market transition is retryable after a CAS race and never sends.
     if not md.get("technical_confirmation_complete"):
         return False
     staged = bool(md.get("persistence_staged") or md.get("publication_pending")
@@ -183,7 +190,7 @@ CONFIRMED_RETENTION_HOURS = int(os.getenv("CANDIDATE_CONFIRMED_RETENTION_HOURS",
 
 
 @contextmanager
-def _connection():
+def _connection_raw():
     if _use_pg():
         # Reuse the same bounded client pool as repository/web queries.  The
         # Supabase shared pooler is server-side; without this client pool every
@@ -220,6 +227,16 @@ def _connection():
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def _connection():
+    """Profile pooled PostgreSQL/SQLite wall, CPU and wait time."""
+    from runtime_cost_guard import cost_span
+    lane = "postgres" if _use_pg() else "sqlite"
+    with cost_span("db_kv", lane=lane, operation="transaction"):
+        with _connection_raw() as conn:
+            yield conn
 
 
 def _pg_column_exists(conn, table: str, column: str) -> bool:
@@ -617,6 +634,11 @@ def add_candidate(candidate: SignalCandidate) -> bool:
     """
     from analysis.semantic_identity import reservation_key
 
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        candidate.metadata["identity_block_reason"] = identity_reason
+        return False
     now = iso_now()
     payload = candidate.to_json()
     scenario = reservation_key(candidate)
@@ -691,6 +713,11 @@ def update_candidate(candidate: SignalCandidate, status: Optional[str] = None) -
     advance it.  This prevents a slow monitor worker from writing an old status
     or old snapshot over a newer confirmation/terminal transition.
     """
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        candidate.metadata["identity_block_reason"] = identity_reason
+        return False
     if status:
         candidate.status = status
     try:
@@ -757,14 +784,8 @@ def get_candidate(signal_id: str) -> Optional[SignalCandidate]:
         return None
 
 
-def get_active_candidates() -> List[SignalCandidate]:
-    """Return active chains without re-downloading their 30 KB payloads.
-
-    The cache contains serialized JSON, not mutable candidate objects, so a
-    caller cannot accidentally alter another thread's state.  All writes in
-    this module update it synchronously; the periodic durable reconciliation is
-    only a safety net for manual SQL or a future second process.
-    """
+def _active_payload_snapshot() -> List[str]:
+    """Return an ordered immutable snapshot of cached active/recovery JSON."""
     global _ACTIVE_CACHE_NAMESPACE, _ACTIVE_CACHE_LOADED_AT, _ACTIVE_CACHE_ROWS
     namespace = _active_cache_namespace()
     now_mono = time.monotonic()
@@ -793,15 +814,141 @@ def get_active_candidates() -> List[SignalCandidate]:
                 str(row["signal_id"]): (str(row["created_at"] or ""), row["payload"])
                 for row in rows
             }
-        payloads = [
-            payload for _, payload in sorted(_ACTIVE_CACHE_ROWS.values(), key=lambda item: item[0])
+        return [
+            payload for _, payload in sorted(
+                _ACTIVE_CACHE_ROWS.values(), key=lambda item: item[0])
         ]
+
+
+def _monitorable_candidates(payloads) -> List[SignalCandidate]:
     candidates = [SignalCandidate.from_json(payload) for payload in payloads]
     return [
         candidate for candidate in candidates
         if (str(candidate.status or "").upper() in _ACTIVE_MONITOR_STATES
             or _candidate_needs_publication(candidate))
     ]
+
+
+def _payload_status_hint(payload: str) -> str:
+    """Read the top-level status without expanding a 24–50 KB candidate.
+
+    ``SignalCandidate.to_json`` preserves dataclass field order and writes the
+    top-level status before metadata.  The conservative fallback is an empty
+    hint, which makes the caller decode normally rather than dropping a row.
+    """
+    try:
+        import re
+        match = re.search(r'"status"\s*:\s*"([^"\\]+)"', str(payload)[:4096])
+        return str(match.group(1) or "").upper() if match else ""
+    except Exception:
+        return ""
+
+
+def get_active_candidates() -> List[SignalCandidate]:
+    """Return active chains without re-downloading their 30 KB payloads.
+
+    The cache contains serialized JSON, not mutable candidate objects, so a
+    caller cannot accidentally alter another thread's state.  All writes in
+    this module update it synchronously; the periodic durable reconciliation is
+    only a safety net for manual SQL or a future second process.
+    """
+    return _monitorable_candidates(_active_payload_snapshot())
+
+
+def get_active_candidate_book() -> List[dict]:
+    """Lightweight active-book projection for discovery/slot scheduling.
+
+    Heavy lanes need only symbol/setup/status—not each row's 24–50 KB geometry
+    payload. One small projection query per deep pass avoids materializing the
+    entire monitor book merely to build a set and four counters.
+    """
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT signal_id, symbol, setup_code, status, trigger_tf, created_at
+            FROM signal_candidates
+            WHERE status IN ('EDUCATIONAL', 'APPROACHING', 'QUALITY_HOLD')
+            ORDER BY created_at
+            """
+        ).fetchall()
+    return [
+        {"signal_id": str(row["signal_id"] or ""),
+         "symbol": str(row["symbol"] or ""),
+         "setup_code": str(row["setup_code"] or ""),
+         "status": str(row["status"] or ""),
+         "trigger_tf": str(row["trigger_tf"] or ""),
+         "created_at": str(row["created_at"] or "")}
+        for row in rows
+    ]
+
+
+def active_candidate_status_counts() -> dict:
+    """Count cached active rows by status without decoding heavy payloads.
+
+    Runtime cost telemetry calls this every heartbeat. Reading the top-level
+    status hint from the immutable active snapshot is bounded and avoids a new
+    SQL query or expansion of hundreds of 24–50 KB candidate objects.
+    """
+    counts: dict = {}
+    for payload in _active_payload_snapshot():
+        status = _payload_status_hint(payload) or "UNKNOWN"
+        counts[status] = int(counts.get(status, 0) or 0) + 1
+    counts["TOTAL"] = sum(
+        int(value or 0) for key, value in counts.items() if key != "TOTAL")
+    return counts
+
+
+def iter_active_candidate_batches(
+    batch_size: int = 64,
+    *,
+    include_statuses=None,
+    exclude_statuses=None,
+    include_metadata_markers=None,
+    exclude_metadata_markers=None,
+):
+    """Yield monitorable candidates in bounded-memory, creation-order batches.
+
+    Production accumulated 635 active/private rows averaging ~24 KB serialized;
+    materializing all of their nested metadata plus a second fingerprint copy
+    during every 10-second monitor pass was a major part of the 1 GiB crash.
+    The JSON cache remains immutable and complete, while only one batch is
+    expanded into Python objects at a time. Optional status and immutable-marker
+    filters inspect the serialized payload *before* object expansion; an
+    unreadable status hint fails open. Marker matching is exact ASCII substring
+    membership and is used only for namespaced contract stamps.
+    """
+    size = max(1, int(batch_size or 64))
+    wanted = ({str(value or "").upper() for value in include_statuses}
+              if include_statuses is not None else None)
+    blocked = {str(value or "").upper() for value in (exclude_statuses or ())}
+    marker_wanted = tuple(
+        str(value or "") for value in (include_metadata_markers or ()) if value)
+    marker_blocked = tuple(
+        str(value or "") for value in (exclude_metadata_markers or ()) if value)
+    batch: List[SignalCandidate] = []
+    for payload in _active_payload_snapshot():
+        hint = _payload_status_hint(payload)
+        if wanted is not None and hint and hint not in wanted:
+            continue
+        if hint and hint in blocked:
+            continue
+        raw_payload = str(payload or "")
+        if marker_wanted and not any(marker in raw_payload for marker in marker_wanted):
+            continue
+        if marker_blocked and any(marker in raw_payload for marker in marker_blocked):
+            continue
+        for candidate in _monitorable_candidates((payload,)):
+            status = str(candidate.status or "").upper()
+            if wanted is not None and status not in wanted:
+                continue
+            if status in blocked:
+                continue
+            batch.append(candidate)
+            if len(batch) >= size:
+                yield batch
+                batch = []
+    if batch:
+        yield batch
 
 
 def open_chains_for(symbol: str, setup_code: str, trigger_tf: str | None = None) -> List[SignalCandidate]:
@@ -1250,7 +1397,9 @@ def retire_open_duplicate_chains() -> int:
             _rows = conn.execute(
                 "SELECT signal_id, symbol, setup_code, trigger_tf, direction,"
                 " created_at, payload FROM signal_candidates "
-                "WHERE status IN ('EDUCATIONAL','APPROACHING') AND expires_at>?",
+                "WHERE status IN ('EDUCATIONAL','APPROACHING','QUALITY_HOLD') "
+                "AND (expires_at>? OR (status='QUALITY_HOLD' "
+                "AND COALESCE(expires_at,'')=''))",
                 (_now,)).fetchall()
         _dicts = []
         for _r in _rows:

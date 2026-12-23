@@ -118,7 +118,10 @@ def test_official_trending_precedes_turnover_fallback_without_tokenized_assets()
         details[symbol] = {"symbol": symbol, "baseCoin": base,
                            "quoteCoin": "USDT", "conceptPlate": plate}
 
-    selected = compose_ourbit_priority(rows, details, 100, hot_rows=hot)
+    native_bases = {f"C{index:03d}" for index in range(220)} | {"JCT"}
+    selected = compose_ourbit_priority(
+        rows, details, 100, hot_rows=hot,
+        native_crypto_bases=native_bases)
     selected_by_symbol = {item["symbol"]: item for item in selected}
     assert len(selected) == 100
     assert "JCTUSDT" in selected_by_symbol
@@ -162,7 +165,9 @@ def test_macro_seats_are_exact_and_never_use_gold_silver_or_oil_aliases():
         details[symbol] = {"symbol": symbol, "baseCoin": base,
                            "quoteCoin": "USDT", "conceptPlate": plate}
 
-    selected = compose_ourbit_priority(rows, details, 100, hot_rows=rows[:100])
+    selected = compose_ourbit_priority(
+        rows, details, 100, hot_rows=rows[:100],
+        native_crypto_bases={f"C{index:03d}" for index in range(110)})
     symbols = {item["symbol"] for item in selected}
     assert {"XAUUSDT", "SILVERUSDT", "BRENTOILUSDT"} <= symbols
     assert not {"XAUTUSDT", "PAXGUSDT", "XAGUSDT", "OILUSDT"}.intersection(symbols)
@@ -240,7 +245,7 @@ def test_all_protected_exit_cards_replace_first_stop_with_trailing_stop(monkeypa
         return 501, 502
 
     monkeypatch.setattr(messages, "_post_stage_chart_then_text", post)
-    monkeypatch.setattr(messages, "_stage_file_id", lambda _sid, _stage: "FILE-ID")
+    monkeypatch.setattr(messages, "_stage_file_id", lambda _sid, _stage, _event=None: "FILE-ID")
     monkeypatch.setattr(messages, "_stage_delivered", lambda *args, **kwargs: True)
     monkeypatch.setattr(messages, "_published_lifecycle_event", lambda _event: True)
     monkeypatch.setattr(messages, "_final_lifecycle_anchor", lambda _event: 400)
@@ -440,7 +445,7 @@ def test_png_encoder_preserves_true_colour_instead_of_indexed_palette():
         assert image.getbands() == ("R", "G", "B")
 
 
-def test_stage_a_and_b_have_distinct_user_language_and_receipt_aliases():
+def test_stage_b_is_retired_and_performs_no_public_io(monkeypatch):
     from types import SimpleNamespace
     import bot.messages_v7 as messages
 
@@ -452,16 +457,23 @@ def test_stage_a_and_b_have_distinct_user_language_and_receipt_aliases():
         metadata={"public_code": "VIVA-TC-1"},
     )
     watch = messages._approaching_caption(candidate, 99.8, 0.2, stage="watch_a")
-    ready = messages._approaching_caption(candidate, 100.4, 0.0, stage="ready_b")
     assert "مرحله A" in watch and "مرحله B" not in watch
-    assert "مرحله B" in ready and "هنوز Confirmed" in ready
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("retired Stage B attempted public I/O")
+
+    monkeypatch.setattr(messages, "generate_chart", forbidden)
+    monkeypatch.setattr(messages, "send_message", forbidden)
+    monkeypatch.setattr(messages, "_post_stage_chart_then_text", forbidden)
+    assert messages.send_stage_b_ready(candidate, None, 100.4, 0.0) is False
+    assert candidate.metadata["stage_b_retired"] is True
 
     source = open("bot/messages_v7.py", encoding="utf-8").read()
     stage_b = source[source.index("def send_stage_b_ready"):source.index(
         "def _latest_preconfirmation_anchor")]
-    assert 'chain["ready"]' in stage_b
-    assert 'chain["approach"] = int(text_mid)' not in stage_b
-    assert '_store_alert_message_id(candidate, "approaching_message_id"' not in stage_b
+    assert 'md["stage_b_retired"] = True' in stage_b
+    assert "_post_stage_chart_then_text(" not in stage_b
+    assert "generate_chart(" not in stage_b
 
 
 def test_live_spot_renderer_has_one_hires_logo_and_no_footer_duplicate():

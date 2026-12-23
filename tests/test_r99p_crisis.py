@@ -142,7 +142,8 @@ def test_far_faint_paint_key():
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _mv = open(os.path.join(_root, "bot", "messages_v7.py"),
                encoding="utf-8").read()
-    assert _mv.count("far_faint99p") >= 3  # setter + width + alpha
+    assert _mv.count("far_faint99p") >= 2  # setter + alpha hierarchy
+    assert '_pat["_lw36"] = STRUCTURE_LINE_WIDTH' in _mv
 
 
 def test_albrox_zoom_pure():
@@ -177,7 +178,7 @@ def test_r99q_spot_single_render_path():
     assert ("from tools.render_spot_cryptocove import (render as _rs2,\n"
             "                                                      pattern_title as _spt18)" in _seg)
     assert "render_cryptocove_spot_chart" not in _seg   # old renderer off-path
-    assert "return b\"\"" in _seg                       # no chart → text-only
+    assert "return b\"\"" in _seg
 
 
 def test_r99q_spot_renderer_design_guards():
@@ -194,16 +195,19 @@ def test_r99q_spot_renderer_design_guards():
 
 
 def test_r99q_spot_major_pivot_window():
-    """His «به پیوت ماژور داخل اون تایم‌فریم احترام بذار» — the spot analyzer
-    window is bounded per TF, and the best-pattern score rewards the pattern
-    whose BOTH edges live to the live end (the 6-week half-dead road dies)."""
+    """Spot compares adaptive major-pivot windows from 150 through >350 while
+    leaving the shared/futures geometry liveness law intact."""
     from analysis import engine_spot as es
-    assert es.SPOT_LOOKBACK["4h"] == 150
-    assert max(es.SPOT_LOOKBACK.values()) < 300
+    assert es.SPOT_ANALYSIS_WINDOWS == (
+        150, 210, 280, 350, 420, 560, 700, 800)
+    assert set(es.SPOT_LOOKBACK) == {"4h", "1d", "3d", "1w"}
+    assert set(es.SPOT_LOOKBACK.values()) == {800}
+    assert es.spot_analysis_windows(145) == ()
+    assert es.spot_analysis_windows(500)[-1] == 500
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _vg = open(os.path.join(_root, "analysis", "viva_geometry.py"),
                encoding="utf-8").read()
-    assert "_weak >= x0 + 0.75 * _span9" in _vg      # both-edges liveness rank
+    assert "_weak >= x0 + 0.75 * _span9" in _vg      # shared liveness rank
     assert "_fresh = 2.5" in _vg
     assert "_leg_local" in _vg                      # latent flag_stats crash fixed
 
@@ -223,38 +227,29 @@ def test_r99q_drying_gate_removed():
 def test_r99q_spot_shape_name_from_geometry():
     from analysis.engine_spot import _shape_name
 
-    class _L:
-        def __init__(self, s, i):
-            self.slope, self.intercept = s, i
-
-        def price_at(self, x):
-            return math.exp(self.slope * x + self.intercept)
-
     class _R:
-        def __init__(self, u, lo, x0, x1):
-            self.upper, self.lower, self.x0, self.x1, self.slug = u, lo, x0, x1, "CHANNEL_DESCENDING_BROAD"
+        def __init__(self, slug):
+            self.slug = slug
 
-    # converging downward (the ENA hand-drawn shape) → wedge, not «broad»
-    conv = _shape_name(_R(_L(-0.0021, -0.60), _L(-0.0012, -1.15), 321, 419))
-    assert conv == "WEDGE_FALLING"
-    # parallel downward → plain channel
-    par = _shape_name(_R(_L(-0.0021, -0.60), _L(-0.0021, -1.00), 321, 419))
-    assert par == "CHANNEL_DESCENDING"
-    # diverging downward → the broad label is honest
-    div = _shape_name(_R(_L(-0.0005, -0.70), _L(-0.0021, -0.60), 321, 419))
-    assert div == "CHANNEL_DESCENDING_BROAD"
+    # Public names are now exactly the eleven canonical families. Legacy broad
+    # aliases map once; slope heuristics cannot rename detector-owned geometry.
+    assert _shape_name(_R("CHANNEL_DESCENDING_BROAD")) == "BROADENING_DESCENDING"
+    assert _shape_name(_R("CHANNEL_DESCENDING")) == "CHANNEL_DESCENDING"
+    assert _shape_name(_R("WEDGE_FALLING")) == "WEDGE_FALLING"
+    assert _shape_name(_R("FLAG_BULL")) == ""
 
 
 def test_r99q_spot_prefers_real_channel():
     import inspect
     from analysis import engine_spot as es
     src = inspect.getsource(es.best_pattern)
-    assert "_up * _lo > 0" in src and ">= top.score - 4.0" in src
+    # Geometry evidence, not a legacy score-nearness/channel heuristic, owns
+    # adaptive-window selection; every candidate passes the strict contract.
+    assert "_spot_pattern_contract" in src
+    assert "exact_anchors=True" in src and "strict_envelope=True" in src
+    assert "principal_strength_ranking=True" in src
+    assert "spot_geometry_quality" in src
     assert "name_slug" in inspect.getsource(es.analyze)
-    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    _rs = open(os.path.join(_root, "tools", "render_spot_cryptocove.py"),
-               encoding="utf-8").read()
-    assert 'a.get("name_slug") or a.get("slug")' in _rs
 
 
 # ── R99q: axis density law + signature (his 10-15 dictation) ────────────
@@ -372,12 +367,13 @@ def test_r99q_albrox_under_touched_noise_wedge_dropped():
 
 
 # ── R99q7: weekly setup licence (his 10-15 «قانون موقت جدید») ──────────
-def test_r99q7_trigger_grid_and_bias_rule():
-    """Five trigger frames everywhere; the daily is bias-only in futures and
-    a legal trigger in spot (his «روزانه هم در اسپات داریم ... فقط بایاس»)."""
+def test_futures_setup_trigger_grid_excludes_macro_frames_and_spot_is_separate():
+    """Setup entry triggers stay intraday; Spot retains its own four-frame grid."""
     from analysis import tiered_scan as _ts
-    assert _ts.trigger_tfs("futures") == ("15m", "30m", "1h", "2h", "4h")
-    assert _ts.trigger_tfs("spot") == ("15m", "30m", "1h", "2h", "4h", "1d")
+    expected_setup = ("15m", "30m", "1h", "2h", "4h")
+    expected_spot = ("4h", "1d", "3d", "1w")
+    assert _ts.trigger_tfs("futures") == expected_setup
+    assert _ts.trigger_tfs("spot") == expected_spot
     assert "1d" not in _ts.trigger_tfs("futures")
     assert _ts.LICENCE_TF_COUNT == 5
 
@@ -431,15 +427,15 @@ def test_r99q7_week_wallet_spends_and_resets():
     assert _snap[_setup]["used"] == 3 + _cap and _snap[_setup]["left"] == 0
 
 
-def test_r99q7_gates_are_wired_in_main():
-    """Both publish lanes consult the wallet, and the futures lane refuses a
-    1d trigger (bias-only law)."""
+def test_r99q7_wallet_is_now_spot_only_but_trigger_grid_survives():
+    """The futures weekly wallet is retired; the Spot wallet and trigger guard remain."""
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _mn = open(os.path.join(_root, "main.py"), encoding="utf-8").read()
-    assert _mn.count("weekly_licence_ok(") == 2          # futures + spot
-    assert _mn.count("weekly_licence_incr(") == 2
-    assert "not in _tier99j.SETUP_TRIGGER_TFS" in _mn   # bias-only refusal
-    assert '"licence": _lic99' in _mn                   # DB-readable wallet
+    assert _mn.count("weekly_licence_ok(") == 1          # unchanged Spot lane
+    assert _mn.count("weekly_licence_incr(") == 1
+    assert "not in _tier99j.SETUP_TRIGGER_TFS" in _mn   # retired-trigger refusal
+    assert '"licence": _lic99' in _mn                   # legacy/Spot diagnostics
+    assert "_candidate_cadence_reservation = reserve_publication(" in _mn
 
 
 def test_r99q7_all_four_engines_own_their_frame():
@@ -641,6 +637,25 @@ def _confirm_cand(setup, direction="LONG", entry=100.3, tp1=100.9, tp2=104.0,
     cand.metadata.update({"atr": 0.60, "confirm_tf": "15m", "touched": True,
                           "viva_break_line": line, "viva_breakout_line": line,
                           "break_edge": "UPPER", "viva_state": "S2_BREAKOUT_CLOSED"})
+    # Timing fixtures are not geometry-bypass fixtures.  PINVAL is now strict:
+    # give it one independent detector-owned 4-contact TRENDLINE so these tests
+    # continue to isolate first-close timing rather than fail at the earlier
+    # structural publication boundary.
+    if str(setup).upper() in {"PINVAL", "PINWALL", "PINWALLQ"}:
+        cand.metadata["owned_pattern"] = {
+            "type": "TRENDLINE", "law_slug": "TRENDLINE",
+            "geometry_owner": "PINVAL_DETECTOR", "pinval_owned": True,
+            "pin_association": True,
+            "lines": [{
+                "side": "HIGH", "touch_count": 4,
+                "touch_indices": [1, 3, 5, 7],
+                "points": [
+                    {"index": 1, "price": float(line) + 0.4},
+                    {"index": 7, "price": float(line)},
+                ],
+            }],
+        }
+        cand.metadata["geometry_owner"] = "PINVAL_DETECTOR"
     if extra:
         cand.metadata.update(extra)
     return cand
@@ -821,7 +836,7 @@ def _pb_event(setup="TECHCLASSIC", side="upper", edge=100.5, dist=0.40, tf="1h",
           "pattern_tf": tf, "side": side, "direction": direction,
           "pattern": "WEDGE_FALLING", "pattern_fa": "گوه نزولی",
           "edge": edge, "distance_atr": dist, "atr": 0.6,
-          "state": "EDGE_NEAR", "score": 7,
+          "state": "EDGE_NEAR", "score": 9,
           "upper_points": [{"timestamp": "2026-10-15 04:00", "price": 101.4},
                            {"timestamp": "2026-10-15 08:00", "price": 100.9}],
           "lower_points": [{"timestamp": "2026-10-15 05:00", "price": 99.2},
@@ -1141,16 +1156,20 @@ def test_r99q14_pinval_chains_use_principal_detector_geometry_not_point_refits()
     assert "len(_fits9) < 2" not in _src
 
 
-# ── R99q15 (his 10-16 four questions) ───────────────────────────────────────
-def test_r99q15_every_setup_watches_every_trigger_frame():
-    """«مهم‌ترین قسمت اینه که همه چارت‌ها در تایم‌فریم‌های همه ستاپ‌ها قبل از
-    شکست تشخیص داده بشن» — the early lane answers on the FULL trigger grid
-    (15m/30m/1h/2h/4h) for EVERY setup, env-overridable per setup."""
+# ── R99q15 + 2026-11-27 timeframe surgery ───────────────────────────────────
+def test_r99q15_prebreak_obeys_each_setups_surgical_trigger_contract():
+    """The early lane still covers every LEGAL trigger before its break, but a
+    retired low-quality frame cannot return through pre-break or an env widen."""
     import os as _os
     import analysis.prebreak_lane as pb
-    _grid = ("15m", "30m", "1h", "2h", "4h")
-    for _setup in ("TECHCLASSIC", "ALBROX", "PINVAL", "PINWALLQ", "TLBREAK"):
-        assert pb.setup_tfs(_setup) == _grid, _setup
+    expected = {
+        "TECHCLASSIC": ("15m", "1h", "4h"),
+        "PINVAL": ("15m", "1h", "4h"),
+        "ALBROX": ("30m", "1h", "2h", "4h"),
+        "TLBREAK": ("30m", "1h", "4h"),
+    }
+    for _setup, _legal in expected.items():
+        assert pb.setup_tfs(_setup) == _legal, _setup
         assert _os.getenv(f"VIVA_PREBREAK_TFS_{_setup}") is None
         _os.environ[f"VIVA_PREBREAK_TFS_{_setup}"] = "1h,4h"
         try:
@@ -1159,11 +1178,12 @@ def test_r99q15_every_setup_watches_every_trigger_frame():
             _os.environ.pop(f"VIVA_PREBREAK_TFS_{_setup}", None)
     _os.environ["VIVA_PREBREAK_TFS"] = "30m,1h"
     try:
-        assert pb.setup_tfs("PINVAL") == ("30m", "1h")
+        # 30m is retired for PINVAL, so the global selector can only narrow to 1h.
+        assert pb.setup_tfs("PINVAL") == ("1h",)
     finally:
         _os.environ.pop("VIVA_PREBREAK_TFS", None)
-    # the lane actually walks the grid for every provider
-    assert all(pb.SETUP_TFS[_s] == _grid for _s in pb.SETUP_TFS)
+    assert pb.setup_tfs("PINWALLQ") == ()  # compatibility name, no live lane
+    assert pb.SETUP_TFS == expected
 
 
 def test_r99q15_watches_run_first_on_their_own_budget():
@@ -1223,36 +1243,53 @@ def test_r99q15_mplfinance_and_evictions_did_not_regress_the_ladder():
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# R99q15b — his 10-16 laws (seven-chart spot journey, one unique id, adaptive
-# deep cadence, per-TF spot gate, the headless/apex chart laws)
+# R99q15b / local one-chart Spot journey — eight semantic text stages may
+# progress under one id, but one geometry owns only one physical image.
 # ══════════════════════════════════════════════════════════════════════════
-def test_r99q15_journey_claims_seven_chart_slots_and_never_more(monkeypatch):
-    """«هر شناسه از لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً بیشتر نشه»."""
+def test_spot_domino_has_eight_text_slots_but_one_physical_chart():
     from analysis import spot_engine as SE
-    monkeypatch.delenv("VIVA_SPOT_CHAIN_CHARTS", raising=False)
-    assert SE.spot_chain_chart_cap() == 7
+    assert SE.spot_chain_chart_cap() == 1
     meta = {}
-    for slot in ("s1", "s2", "s3", "s4", "h1", "h2", "h3"):
+    for slot in SE.SPOT_JOURNEY_SLOTS:
         assert SE._spot_journey_slot(meta, slot, 1000.0) == slot
     assert SE._spot_journey_slot(meta, "s5", 1000.0) is None
-    assert SE._spot_journey_slot({"charts": 7}, "s1", 1000.0) is None
-    # a taken slot is spent, a fresh pending claim blocks reuse for 10 minutes
-    assert SE._spot_journey_slot({"s2": 55}, "s2", 1000.0) is None
-    assert SE._spot_journey_slot({"s3p": 999.0}, "s3", 1000.0) is None
-    assert SE._spot_journey_slot({"s3p": 100.0}, "s3", 1000.0) == "s3"
-    assert SE.spot_chain_chart_commit({"charts": 1})["charts"] == 2
+    assert SE._spot_journey_slot({"charts": 1}, "initial", 1000.0) is None
+    # A taken slot is spent; a fresh pending claim blocks reuse for 10 minutes.
+    assert SE._spot_journey_slot({"touch": 55}, "touch", 1000.0) is None
+    assert SE._spot_journey_slot(
+        {"pending": {"break_close": {"at": 999.0}}},
+        "break_close", 1000.0) is None
+    assert SE._spot_journey_slot(
+        {"pending": {"break_close": {"at": 100.0}}},
+        "break_close", 1000.0) == "break_close"
+    assert SE.spot_chain_chart_commit({"charts": 1})["charts"] == 1
 
 
 def test_r99q15_the_confirmation_is_chart_four_of_the_same_id():
     """«چارت چهارم همراه پیام تایید ورود به پوزیشن میاد» — with the SAME code."""
     import database.bot_kv as kv
-    mem = {"spot_chain|UNIUSDT|30M": {"code": "VIVA-SPOT-Y123456", "charts": 3}}
+    from analysis.spot_engine import build_spot_candidate, spot_pattern_fingerprint
+    shape = {
+        "type": "WEDGE_FALLING", "shape": "converging",
+        "lines": [
+            {"side": "HIGH", "points": [
+                {"ts": "2026-11-01", "price": 7.60},
+                {"ts": "2026-11-20", "price": 7.42}]},
+            {"side": "LOW", "points": [
+                {"ts": "2026-11-02", "price": 7.10},
+                {"ts": "2026-11-19", "price": 7.30}]},
+        ],
+    }
+    fingerprint = spot_pattern_fingerprint(shape)
+    mem = {"spot_chain|UNIUSDT|30M": {
+        "code": "VIVA-SPOT-Y123456", "charts": 3,
+        "geometry_id": fingerprint}}
     kv.get_json = lambda k, d=None: mem.get(k, d)
     kv.set_json = lambda k, v: mem.__setitem__(k, v)
-    from analysis.spot_engine import build_spot_candidate
     base = {"symbol": "UNIUSDT", "tf": "30m", "entry": 7.391, "sl": 7.225,
             "targets": [7.492, 7.593, 7.694], "atr": 0.05,
-            "pattern": "WEDGE_FALLING", "weights": [0.4, 0.3, 0.3]}
+            "pattern": "WEDGE_FALLING", "weights": [0.4, 0.3, 0.3],
+            "pattern_commands": [shape], "spot_pattern_id": fingerprint}
     c = build_spot_candidate(dict(base))
     assert c.metadata["public_code"] == "VIVA-SPOT-Y123456"
     assert c.metadata["spot_chain_one_id"] is True
@@ -1364,8 +1401,9 @@ def test_r99q17_edge_identity_law_no_duplicated_trendline():
     assert "_tol9 = max(0.9 * _atr_ov9, 0.02 * float(frame[\"close\"].iloc[-1]))" in _src
     assert "if _covered9(key, _y_now9, _y_prev9):" in _src
     assert "_y_prev9 = (10 ** (slope * max(0, count - 60) + intercept))" in _src
-    # A headless immutable edge may be demoted to context, but no synthetic
-    # REFIT partner is generated in the renderer.
-    assert "_lw9, _al9 = 1.15, 0.5" in _src
+    # A headless immutable edge may be demoted by alpha, but every setup keeps
+    # the same structure weight and no synthetic REFIT partner is generated.
+    assert "_lw9 = STRUCTURE_LINE_WIDTH" in _src
+    assert "_al9 = 0.5" in _src
     assert "_y61" not in _src
     assert "len(_fits9) < 2" not in _src

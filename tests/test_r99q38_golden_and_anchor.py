@@ -61,7 +61,8 @@ def test_the_tier_is_written_on_confirmation_and_stamped_on_the_card():
     assert 'notes.insert(0, ("◆ GOLDEN SIGNAL", "#B7791F"))' in msg
 
 
-def test_the_tool_starts_on_the_live_candle():
+def test_the_tool_uses_two_immutable_time_anchors():
     msg = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert 'tool_start = int(_anchored_x(_entry_ts, max(0, count)))' in msg
-    assert 'tool_start = int(_anchored_x(_entry_ts, max(0, count - 20)))' not in msg
+    assert "tool_start, tool_end = _position_tool_x_bounds(candidate, frame.index)" in msg
+    assert "tool_end = count + 4.5" not in msg
+    assert "tool_start = int(_zone_left_edge(tool_end" not in msg

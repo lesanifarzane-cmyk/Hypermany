@@ -11,6 +11,7 @@ Viva 09-28, verbatim anchors:
 """
 import os
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -106,23 +107,84 @@ def test_scan_selects_the_superior_reference():
 
 
 # ── 3. the urgent watch (positions never lost, Railway cost flat) ─────────
-def test_urgent_watch_exists_and_is_bounded():
+def test_urgent_watch_is_fingerprint_scoped_fair_and_closed_slot_bounded():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
     assert "_spot_urgent_recheck" in src
-    seg = src.split("def _spot_urgent_recheck")[1].split("\ndef ")[0]  # the whole fn
+    seg = src.split("def _spot_urgent_recheck")[1].split("\ndef ")[0]
     assert "spot_urgent_watch" in seg
-    assert "[:6]" in seg, "the mini-pass is bounded (Railway-friendly)"
-    assert "_pin_ttl_sec" in seg, ("R64.4: pins expire by their TF's breakout "
-                                   "window — the flat 1h died before a slow break")
-    assert "SYMBOL|TF" in seg, "r59.3: pins are per (symbol, tf)"
-    # the full pass pins NEAR_BREAK/TOUCH symbols (R65 added the per-pin SHAPE
-    # snapshot — the window grows with the contract, not around it);
-    # R64.4: BREAK_DOWN pins too — the confirm lane must be awake at the break
+    assert "_spot_urgent_due" in seg, "unchanged closed bars spend no fetch budget"
+    assert "last_checked_slot" in seg and 'mutate_json as _mut58' in seg
+    assert "due_rows.sort" in seg and "syms = [row[1] for row in due_rows]" in seg
+    assert "[:6]" not in seg and "SPOT_URGENT_MAX_KEYS_PER_CYCLE" not in seg
+    assert "_pin_ttl_sec" in seg, ("pins expire by their TF breakout window, "
+                                   "not a flat one-hour clock")
+    assert "Symbol+TF+fingerprint" in seg
+    # The full pass pins each detector-owned geometry independently.
     seg2 = src.split("# the ladder rides the SAME fetched frames")[1].split("# r57:")[0]
     assert "spot_urgent_watch" in seg2 and "NEAR_BREAK" in seg2
-    assert "BREAK_DOWN" in seg2, "R64.4: the break itself pins the confirm lane"
-    assert '"shape"' in seg2      # R65: the pinned shape itself, not just the symbol
-    assert "line_watch" in seg2   # R64.4: pins feed the ticker line-watch
+    assert "BREAK_DOWN" in seg2, "the break itself pins the confirm lane"
+    assert '"shape"' in seg2
+    assert 'f"{symbol}|{_tf58}|{_pid58}"' in seg2
+    assert "line_watch" in seg2
+
+
+def test_urgent_recheck_checks_every_due_geometry_and_persists_slot(monkeypatch):
+    monkeypatch.setenv("SPOT_ENGINE_ENABLED", "1")
+    import main
+    import analysis.spot_engine as engine
+    import data.fetcher as fetcher
+    import database.bot_kv as kv
+
+    watch = {
+        f"COIN{i}USDT|4h|geometry-{i}": {
+            "ts": time.time(), "geometry_id": f"geometry-{i}",
+            "spot_lane": "LIVE", "shape": {"type": "WEDGE_FALLING"},
+            "market_facts": {"symbol": f"COIN{i}USDT"},
+        }
+        for i in range(8)
+    }
+    memory = {"spot_urgent_watch": watch}
+    monkeypatch.setattr(kv, "get_json",
+                        lambda key, default=None: memory.get(key, default))
+    monkeypatch.setattr(kv, "set_json",
+                        lambda key, value: memory.__setitem__(key, value))
+
+    def mutate(key, updater, default=None):
+        memory[key] = updater(memory.get(key, default))
+        return memory[key]
+
+    monkeypatch.setattr(kv, "mutate_json", mutate)
+    monkeypatch.setattr(engine, "scan_spot_urgent_confirms",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(engine, "scan_spot_tohom_confirms",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(engine, "spot_signals_for",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(engine, "spot_fetch_limits", lambda: {})
+
+    fetched = []
+
+    class Bundle:
+        ticker = {}
+
+        @staticmethod
+        def get(_tf):
+            return None
+
+    def fake_bundle(symbol, tfs, **kwargs):
+        assert kwargs.get("category") == "spot"
+        fetched.append((symbol, tuple(tfs)))
+        return Bundle()
+
+    monkeypatch.setattr(fetcher, "get_market_bundle", fake_bundle)
+    assert main._spot_urgent_recheck() == 0
+    assert len(fetched) == 8, "the seventh/eighth pins must not starve"
+    assert all("last_checked_slot" in row for row in memory[
+        "spot_urgent_watch"].values())
+
+    # Same immutable lower-frame slot: a second monitor tick spends no bundle.
+    assert main._spot_urgent_recheck() == 0
+    assert len(fetched) == 8
 
 
 def test_urgent_recheck_uses_the_reply_chain():
@@ -181,44 +243,35 @@ def test_spot_event_candidate_is_spot_and_lawful():
     assert c.planned_entry == 0.5407                 # anchored on the LIVE close
 
 
-def test_send_spot_event_uses_photo_with_chart():
-    from unittest import mock
+def test_send_spot_event_routes_chart_into_main_domino(monkeypatch):
     import bot.messages_v7 as M
     ev = {"symbol": "NEAR", "tf": "4h", "kind": "touch_high",
-          "text_fa": "برخورد به سقف ساختاری", "close": 2.0}
+          "text_fa": "برخورد به سقف ساختاری", "close": 2.0,
+          "geometry_id": "geo-near"}
     captured = {}
-    with mock.patch.object(M, "CHAT_ID_SPOT", "@spot"), \
-         mock.patch.object(M, "send_photo",
-                           lambda img, cap, chat, reply_to_message_id=None,
-                           reply_markup=None, caption_limit=1000:
-                           captured.update(img=img, cap=cap, chat=chat,
-                                           photo_reply=reply_to_message_id,
-                                           photo_markup=reply_markup) or 777), \
-         mock.patch.object(M, "send_message",
-                           lambda text, chat, reply_to_message_id=None,
-                           reply_markup=None:
-                           captured.update(text=text, text_chat=chat,
-                                           text_reply=reply_to_message_id,
-                                           text_markup=reply_markup) or 778), \
-         mock.patch("database.bot_kv.get_json", return_value={"last": 55}), \
-         mock.patch("database.bot_kv.set_json") as sj:
-        assert M.send_spot_event(ev, chart=b"\x89PNG-fake") is True
-    assert captured["img"].startswith(b"\x89PNG")
-    assert "رویداد مهم اسپات" in captured["cap"]
-    assert captured["photo_reply"] is None and captured["photo_markup"] is None
-    assert captured["text_reply"] == 55               # text owns the reply chain
-    sj.assert_called_once()                            # chain updated to text mid 778
-    assert sj.call_args.args[1]["last"] == 778
+
+    def alert(item, chart, **kwargs):
+        captured.update(item=item, chart=chart)
+        return 778
+
+    monkeypatch.setattr(M, "send_spot_alert", alert)
+    assert M.send_spot_event(ev, chart=b"\x89PNG-fake") is True
+    assert captured["chart"].startswith(b"\x89PNG")
+    assert captured["item"]["stage"] == "TOUCH"
+    assert captured["item"]["spot_pattern_id"] == "geo-near"
+    assert captured["item"]["_event_source"] == "live"
+    assert M.send_spot_event(ev, chart=None) is False
 
 
-def test_main_renders_update_chart_from_same_bundle():
-    """R64.4 REVERSED by Viva 10-03 («آپدیت‌ها هنوز همگی با چارت لایو میان و
-    مصرف بشدت بالا بردن») — the r57 generic update events are TEXT-ONLY
-    replies; charts render only at a chain's key stages."""
+def test_legacy_update_scanner_cannot_publish_chartless_spot_events():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    # 10-11: window widened past the env-gate lines (block is OFF by
-    # default now); the text-only law itself still holds.
-    seg = src.split("R64.4 THE SPOT CHART ECONOMY")[1][:1300]
+    seg = src.split("Generic volume/displacement chatter stays disabled")[1][:1300]
     assert "_spot_update_events_enabled" in seg
     assert "send_spot_event(_ev57)" in seg
     assert "generate_chart" not in seg and "_chart57" not in seg
+    sender = open(os.path.join(ROOT, "bot", "messages_v7.py"),
+                  encoding="utf-8").read()
+    event_body = sender.split("def send_spot_event(", 1)[1].split("\ndef ", 1)[0]
+    assert "if not chart:" in event_body
+    assert "return False" in event_body
+    assert "send_spot_alert(item, chart" in event_body

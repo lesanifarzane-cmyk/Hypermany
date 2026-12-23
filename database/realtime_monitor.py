@@ -199,7 +199,8 @@ def _pending_filled_rows() -> list:
         return list(_PENDING_ROWS)
 
 
-def monitor_realtime_prices(prices: Dict[str, float]) -> List[Dict]:
+def monitor_realtime_prices(prices: Dict[str, float], *,
+                            price_source: str = "REALTIME_VENUE_TICKER") -> List[Dict]:
     """Advance durable filled ladders using one fresh last-price snapshot."""
     try:
         if _phantom_sweep_due():
@@ -240,7 +241,8 @@ def monitor_realtime_prices(prices: Dict[str, float]) -> List[Dict]:
             "pro_message_id":int(pro_message_id or 0),"public_code":public_code,
             "entry":float(entry),"original_sl":float(original_sl),"sl":float(ladder["current_sl"]),
             "leverage":int(leverage or 1),"margin":float(margin or 0),"live_price":price,
-            "event_at":now,"trigger_timeframe":str(trigger_tf or ""),
+            "event_at":now,"price_source":str(price_source or "REALTIME_VENUE_TICKER"),
+            "trigger_timeframe":str(trigger_tf or ""),
             "targets":list(ladder["targets"]),"hit_index":int(ladder["hit_index"]),
         }
         emitted = []

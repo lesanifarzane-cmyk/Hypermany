@@ -78,25 +78,54 @@ def is_terminal(symbol: str, tf: str, code: str) -> bool:
         return False
 
 
-def current_chain_code(symbol: str, tf: str) -> str:
-    """Resolve the code currently owning ``spot_chain|SYMBOL|TF`` freshly."""
+def current_chain_code(symbol: str, tf: str, lane: str = "LIVE",
+                       geometry_id: str = "") -> str:
+    """Resolve the exact geometry code, with a narrow legacy compatibility read."""
     sym, frame = _symbol(symbol), _tf(tf)
     if not sym or not frame:
         return ""
-    key = f"spot_chain|{sym}|{frame}"
+    suffix = "|MACRO" if str(lane or "").upper() == "MACRO" else ""
+    base = f"spot_chain|{sym}|{frame}{suffix}"
+    geometry = str(geometry_id or "").strip().lower()
     try:
         from database.bot_kv import get_json, get_json_fresh
 
-        state = get_json_fresh(key, None)
-        if not isinstance(state, dict):
-            state = get_json(key, {}) or {}
-        return _code(state.get("code") or "")
+        def _read(key: str) -> dict:
+            state = get_json_fresh(key, None)
+            if not isinstance(state, dict):
+                state = get_json(key, {}) or {}
+            return dict(state or {})
+
+        if geometry:
+            exact = _read(f"{base}|G|{geometry}")
+            code = _code(exact.get("code") or "")
+            if code:
+                return code
+            # During a rolling deploy, an old base row is admissible only when
+            # it proves ownership of this same fingerprint.  An unqualified or
+            # sibling legacy row may never close a new geometry.
+            legacy = _read(base)
+            if str(legacy.get("geometry_id") or "").strip().lower() == geometry:
+                return _code(legacy.get("code") or "")
+            return ""
+
+        index_key = f"spot_chain_index|{sym}|{frame}{suffix}"
+        index = _read(index_key)
+        indexed_key = str(index.get("key") or "")
+        if indexed_key:
+            code = _code(_read(indexed_key).get("code") or "")
+            if code:
+                return code
+        return _code(_read(base).get("code") or "")
     except Exception:
         return ""
 
 
 def current_chain_is_terminal(symbol: str, tf: str,
-                              code: Optional[str] = None) -> bool:
-    """True only when the current/exact public code has a terminal marker."""
-    public_code = _code(code or current_chain_code(symbol, tf))
+                              code: Optional[str] = None,
+                              lane: str = "LIVE",
+                              geometry_id: str = "") -> bool:
+    """True only when this exact/latest public code is terminal."""
+    public_code = _code(code or current_chain_code(
+        symbol, tf, lane, geometry_id))
     return bool(public_code and is_terminal(symbol, tf, public_code))

@@ -1,19 +1,11 @@
-"""r54 — pattern-doctrine law (Viva 09-28, the LIT falling-wedge short).
-
-His verbatim law: «این الگو ذاتا صعودی است و با بریک ضلع بالا تایید میشه …
-اگر نزولی قراره بده اون هم با بریکِ ترند پایین و کلوز یا سیستم توهم باید
-تایید بشه .. مگر اینکه در مولتی تایم فریم به این جمع بندی رسیده باشه یا
-تحلیل فاندا یا ججمنت سفارشات در سمت تایید و عوامل دیگه که باید بگه و توضیح
-بده در پیام تایید».
+"""Final pattern-doctrine law and retained contextual fade evidence.
 
 Covered here:
-1. Every one-nature pattern has a DOCTRINE direction (falling wedge → LONG).
-2. Counter FADE with zero supporting judgment → never minted; with support →
-   allowed and the factors travel on metadata.
-3. Wrong-side CLOSE-break of a one-nature pattern → confirmable counter
-   BREAK (one-close law / TOHOM on that edge); a live-only cross stays a
-   warn-only violation.
-4. The confirmation message shows «چرا این جهت» for counter trades.
+1. Every one-nature pattern has one DOCTRINE direction.
+2. A counter FADE remains contextual only with supporting judgment.
+3. A wrong-side CLOSE-break is rejected at source and again at candidate
+   lifecycle boundaries; it never becomes a counter breakout setup.
+4. Legacy counter-context copy remains render-safe for historical rows.
 5. Converging trendline pairs are clipped at their apex in the renderer.
 """
 import os
@@ -81,9 +73,9 @@ def test_counter_gate_allows_doctrine_and_break_blocks_bare_fade():
     assert not ok2, f2
     assert doc2 == "LONG"
 
-    # counter BREAK (opposite side closed through): allowed even without factors
+    # counter BREAK is forbidden even when a close crossed the opposite edge.
     ok3, f3, doc3 = _counter_doctrine_gate("WEDGE_FALLING", "SHORT", True, flat, calm)
-    assert ok3 and doc3 == "LONG"
+    assert not ok3 and doc3 == "LONG"
 
 
 def test_counter_support_factors_pick_htf_and_pressure():
@@ -96,16 +88,15 @@ def test_counter_support_factors_pick_htf_and_pressure():
 
 
 # ── 3. wrong-side break events ─────────────────────────────────────────────
-def test_wrong_side_close_break_is_a_counter_event_in_source():
+def test_wrong_side_close_break_is_blocked_in_both_lifecycle_paths():
     src = open(os.path.join(ROOT, "analysis", "pattern_engine.py"),
                encoding="utf-8").read()
-    # the close-cross promotion exists (not just warn-only)
-    assert "_cc54" in src and "_counter54 = True" in src
-    assert 'direction = "LONG" if side == "upper" else "SHORT"' in src
-    # fades never run on the counter side
-    assert "fade_enabled and not _counter54 and is_parallel" in src
-    # events carry the flags
-    assert '"counter_doctrine": bool(_counter54)' in src
+    assert "_cc54" not in src and "_counter54 = True" not in src
+    assert "def pattern_break_doctrine_eligibility(" in src
+    # Fitted-edge source, detector-owned native path and final candidate
+    # boundary all consult the same one-nature doctrine.
+    assert src.count("pattern_break_doctrine_eligibility(") >= 4
+    assert "if not direction:" in src and "_counter54 = False" in src
 
 
 def test_candidate_metadata_carries_counter_and_factors():
@@ -162,11 +153,17 @@ def test_render_still_works_with_converging_pair(monkeypatch):
     cand.symbol = "LITUSDT"
     cand.entry_zone_bottom = 1.24
     cand.entry_zone_top = 1.28
+    cand.direction = "SHORT"
+    cand.bias = "BEARISH"
     cand.planned_entry = 1.26
     cand.sl = 1.30
-    cand.tp1 = 1.22
+    cand.tp1 = 1.2333333333333334
     cand.tp2 = 1.18
     cand.trigger_timeframe = "15m"
+    cand.metadata["target_ladder"] = {
+        "targets": [1.2333333333333334, 1.2066666666666666, 1.18],
+        "weights": [60, 20, 20], "hit_index": 0,
+    }
     cand.metadata["viva_upper_points"] = [
         {"timestamp": str(ts[10]), "price": float(up[10])},
         {"timestamp": str(ts[100]), "price": float(up[100])}]

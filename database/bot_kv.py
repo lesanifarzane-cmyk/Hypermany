@@ -25,6 +25,7 @@ from typing import Any
 from database.candidate_store import _active_cache_namespace, _connection, _use_pg
 
 _TABLE_READY = {"done": False}
+_TABLE_READY_LOCK = threading.Lock()
 _KV_CACHE_LOCK = threading.RLock()
 _KV_CACHE_NAMESPACE = None
 _KV_CACHE = OrderedDict()  # key -> (raw JSON or None, loaded monotonic time)
@@ -64,11 +65,12 @@ def _cache_put_locked(key: str, blob: Any, loaded_at: float) -> None:
 
 
 def _reset_cache() -> None:
-    """Force storage reconciliation on the next read (tests/maintenance)."""
+    """Force storage/schema reconciliation on the next access."""
     global _KV_CACHE_NAMESPACE, _KV_CACHE
     with _KV_CACHE_LOCK:
         _KV_CACHE_NAMESPACE = None
         _KV_CACHE = OrderedDict()
+        _TABLE_READY["done"] = False
 
 
 def _decode(blob: Any, default: Any) -> Any:
@@ -83,16 +85,19 @@ def _decode(blob: Any, default: Any) -> Any:
 def _ensure_table(conn) -> None:
     if _TABLE_READY["done"]:
         return
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS bot_kv (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+    with _TABLE_READY_LOCK:
+        if _TABLE_READY["done"]:
+            return
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    _TABLE_READY["done"] = True
+        _TABLE_READY["done"] = True
 
 
 def get_json(key: str, default: Any = None) -> Any:
@@ -210,6 +215,65 @@ def delete_keys(keys) -> int:
     except Exception as exc:
         print(f"bot_kv delete degraded: {exc}")
         return removed
+
+
+def mutate_json(key: str, updater, default: Any = None) -> Any:
+    """Atomically read/modify/write one JSON document across all workers.
+
+    ``get_json`` + ``set_json`` is intentionally cheap for independent stamps,
+    but it is not a transaction: two Railway workers can read the same Spot
+    chain head and both reserve the next lifecycle stage.  This helper locks
+    the exact row (``FOR UPDATE`` on PostgreSQL; ``BEGIN IMMEDIATE`` on SQLite),
+    calls ``updater`` once with the decoded value, and commits its return value
+    in the same transaction.  The returned object is the value that was stored.
+
+    Exceptions fail closed and return ``default``.  Callers that reserve an
+    external side effect must therefore verify their unique token in the
+    returned document before contacting Telegram.
+    """
+    from analysis.models import iso_now
+
+    key = str(key)
+    fallback = default
+    try:
+        initial_blob = json.dumps(default, ensure_ascii=False, default=str)
+        with _KV_CACHE_LOCK:
+            _cache_namespace_locked()
+        with _connection() as conn:
+            _ensure_table(conn)
+            if not _use_pg():
+                # Acquire SQLite's writer lock before the missing-row insert;
+                # otherwise two test/runtime threads could both read the old
+                # value and the later UPDATE would silently clobber the first.
+                conn.execute("BEGIN IMMEDIATE")
+            insert_sql = (
+                """INSERT INTO bot_kv (key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT (key) DO NOTHING"""
+                if _use_pg() else
+                """INSERT OR IGNORE INTO bot_kv (key, value, updated_at)
+                   VALUES (?, ?, ?)"""
+            )
+            conn.execute(insert_sql, (key, initial_blob, iso_now()))
+            select_sql = ("SELECT value FROM bot_kv WHERE key=? FOR UPDATE"
+                          if _use_pg() else
+                          "SELECT value FROM bot_kv WHERE key=?")
+            row = conn.execute(select_sql, (key,)).fetchone()
+            raw = str(row["value"]) if row else initial_blob
+            current = _decode(raw, default)
+            updated = updater(current)
+            blob = json.dumps(updated, ensure_ascii=False, default=str)
+            conn.execute(
+                "UPDATE bot_kv SET value=?, updated_at=? WHERE key=?",
+                (blob, iso_now(), key),
+            )
+        with _KV_CACHE_LOCK:
+            _cache_namespace_locked()
+            _cache_put_locked(key, blob, time.monotonic())
+        # Decode a copy: callers cannot mutate the process cache by reference.
+        return _decode(blob, default)
+    except Exception as exc:
+        print(f"bot_kv mutate {key} degraded: {exc}")
+        return fallback
 
 
 def set_json(key: str, value: Any) -> bool:

@@ -12,7 +12,7 @@ from analysis.risk import build_money_management
 from bot.messages_v7 import build_confirmed_message, build_educational_message
 
 
-def make_candidate(status="EDUCATIONAL", score=8):
+def make_candidate(status="EDUCATIONAL", score=9):
     return SignalCandidate(
         signal_id=generate_viva_signal_id("BTCUSDT", "SWING", "LSR"),
         symbol="BTCUSDT",
@@ -59,7 +59,7 @@ class V7ModelTests(unittest.TestCase):
 
     def test_public_code_has_k_prefix_and_six_digits(self):
         from analysis.models import generate_viva_public_code
-        self.assertRegex(generate_viva_public_code("PINVAL"), r"^VIVA-PINWALL-K\d{6}$")
+        self.assertRegex(generate_viva_public_code("PINVAL"), r"^VIVA-PINVAL-K\d{6}$")
 
     def test_educational_label_is_unambiguous(self):
         text = build_educational_message(make_candidate())
@@ -69,7 +69,7 @@ class V7ModelTests(unittest.TestCase):
         self.assertNotIn("ENTRY CONFIRMED", text)
 
     def test_confirmed_message_has_numbered_reason_and_risk(self):
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         text = build_confirmed_message(candidate)
         self.assertIn("ENTRY CONFIRMED", text)
@@ -80,7 +80,7 @@ class V7ModelTests(unittest.TestCase):
     def test_lifecycle_chart_stays_on_trigger_tf_while_tool_is_young(self):
         from unittest.mock import patch
         from bot.messages_v7 import _lifecycle_chart_frame
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.trigger_timeframe = "15m"
         candidate.confirmed_at = iso_now()
         candidate.metadata["tool_anchor_ts"] = iso_now()
@@ -95,49 +95,52 @@ class V7ModelTests(unittest.TestCase):
         self.assertEqual(candidate.metadata["chart_view_tf"], "15m")
         self.assertEqual(candidate.metadata["chart_view_note"], "")
 
-    def test_only_final_chart_steps_up_once_candles_left_the_tool(self):
-        """Non-final lifecycle stages stay native; the final-result preservation
-        view alone may move one timeframe higher after candles leave the tool."""
+    def test_opted_final_chart_uses_the_single_1h_to_2h_temporal_step(self):
         from unittest.mock import patch
         from bot.messages_v7 import _lifecycle_chart_frame
-        candidate = make_candidate("CONFIRMED", 8)
-        candidate.trigger_timeframe = "15m"
-        entry = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+        candidate = make_candidate("CONFIRMED", 9)
+        candidate.setup_code = "TECHCLASSIC"
+        candidate.trigger_timeframe = "1h"
+        entry = datetime.now(timezone.utc).replace(
+            tzinfo=None, minute=0, second=0, microsecond=0)
         candidate.confirmed_at = entry.isoformat(sep=" ")
-        candidate.metadata["tool_anchor_ts"] = str(entry - timedelta(minutes=55 * 15))
-        candidate.metadata["tool_entry_ts"] = str(entry)
-        candidate.metadata["target_ladder"] = {
-            "targets": [106.0, 110.0, 113.0, 116.0, 119.0],
-            "weights": [40, 30, 30, 0, 0], "hit_index": 1}
-        rows = [{"timestamp": entry + timedelta(minutes=15 * (i + 1)),
+        candidate.metadata.update({
+            "market": "FUTURES",
+            "tool_anchor_ts": str(entry - timedelta(hours=55)),
+            "tool_entry_ts": str(entry),
+            "target_ladder": {
+                "targets": [106.0, 110.0, 114.0],
+                "weights": [60, 20, 20], "hit_index": 1, "closed": False},
+        })
+        rows = [{"timestamp": entry + timedelta(hours=i + 1),
                  "open": 101.0, "high": 101.4, "low": 100.7, "close": 101.0,
                  "volume": 1000} for i in range(55)]
-        narrow = pd.DataFrame(rows)
-        hourly = pd.DataFrame({
-            "timestamp": pd.date_range("2026-09-20 00:00", periods=40, freq="1h"),
+        hourly = pd.DataFrame(rows)
+        two_hour = pd.DataFrame({
+            "timestamp": pd.date_range(entry - timedelta(hours=78), periods=40,
+                                       freq="2h"),
             "open": [101.0] * 40, "high": [101.4] * 40, "low": [100.7] * 40,
             "close": [101.0] * 40, "volume": [4000] * 40})
         with patch("data.fetcher.get_klines",
-                   side_effect=lambda _s, tf, *_a, **_k: hourly if tf == "1h" else narrow):
-            native = _lifecycle_chart_frame(
-                candidate, [], now=entry + timedelta(minutes=15 * 56))
-            self.assertIs(native, narrow)
-            self.assertEqual(candidate.metadata["chart_view_tf"], "15m")
+                   side_effect=lambda _s, tf, *_a, **_k: two_hour if tf == "2h" else hourly):
+            native = _lifecycle_chart_frame(candidate, [], now=entry + timedelta(hours=56))
+            self.assertIs(native, hourly)
+            self.assertEqual(candidate.metadata["chart_view_tf"], "1h")
             frame = _lifecycle_chart_frame(
-                candidate, [], now=entry + timedelta(minutes=15 * 56),
+                candidate, [], now=entry + timedelta(hours=56),
                 allow_higher_tf=True)
-        self.assertIs(frame, hourly)
-        self.assertEqual(candidate.metadata["chart_view_tf"], "1h")
-        self.assertEqual(candidate.metadata["chart_tf_scale"], 0.25)
+        self.assertIs(frame, two_hour)
+        self.assertEqual(candidate.metadata["chart_view_tf"], "2h")
+        self.assertEqual(candidate.metadata["chart_tf_scale"], 0.5)
         self.assertIn("نمایش داده شده است", candidate.metadata["chart_view_note"])
-        self.assertIn("۱ ساعته", candidate.metadata["chart_view_note"])
+        self.assertIn("۲ ساعته", candidate.metadata["chart_view_note"])
 
     def test_branded_confirmed_chart_is_a_full_resolution_png(self):
         """The aspect stays and the source remains high resolution, while the
         empirically safe 144-DPI cap avoids Railway's transient OOM peak."""
         from bot.messages_v7 import generate_chart
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         timestamps = pd.date_range("2026-01-01", periods=100, freq="15min")
         closes = [99.0 + index * 0.01 for index in range(100)]
@@ -161,7 +164,7 @@ class V7ModelTests(unittest.TestCase):
     def test_money_management_caps_margin(self):
         # «مدیریت سرمایه استاندارد» math → pin the profile flag off
         # («مدیریت ویوا» is the live default since 09-20).
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         from tests.test_trade_management import _forced_profile
         with _forced_profile(False):
             plan = build_money_management(candidate, account=1000)
@@ -287,14 +290,14 @@ class V7ModelTests(unittest.TestCase):
         rows[-2].update({"open": 99.9, "high": 100.3, "low": 99.4, "close": 100.0, "volume": 1000})
         rows[-1].update({"open": 99.8, "high": 101.5, "low": 99.5, "close": 101.2, "volume": 2500})
         frame = pd.DataFrame(rows)
-        candidate = make_candidate(score=7)
+        candidate = make_candidate(score=8)
         # This fixture represents a 1.2 ATR context; the confirmation is close
         # enough to the POI and must not be classified as a chased entry.
         candidate.metadata["atr"] = 2.2
         confirmed, candidate, _ = evaluate_confirmation(candidate, frame)
         self.assertTrue(confirmed)
         self.assertEqual(candidate.status, "CONFIRMED")
-        self.assertGreaterEqual(candidate.score, 8)
+        self.assertGreaterEqual(candidate.score, 9)
 
         first_score = candidate.score
         first_confirmed_at = candidate.confirmed_at
@@ -306,10 +309,10 @@ class V7ModelTests(unittest.TestCase):
 
 
 class V7PublicationFlowTests(unittest.TestCase):
-    def test_failed_telegram_confirmation_never_arms_result_monitoring(self):
+    def test_late_confirmation_is_cancelled_before_telegram_or_result_monitoring(self):
         import main as scanner_main
 
-        candidate = make_candidate("APPROACHING", 8)
+        candidate = make_candidate("APPROACHING", 9)
         candidate.confirmed_at = iso_now()
         candidate.metadata["technical_confirmation_complete"] = True
         frame = pd.DataFrame({"close": [100.0]})
@@ -331,8 +334,13 @@ class V7PublicationFlowTests(unittest.TestCase):
 
         mark_mock.assert_not_called()
         self.assertEqual(stats["confirmed"], 0)
-        self.assertEqual(candidate.status, "APPROACHING")
-        self.assertTrue(candidate.metadata["publication_pending"])
+        self.assertEqual(stats["confirmation_timing_missed"], 1)
+        self.assertEqual(candidate.status, "CANCELLED")
+        self.assertTrue(candidate.metadata["confirmation_consumed"])
+        self.assertEqual(
+            candidate.metadata["cancel_reason"],
+            "ENTRY_CROSSED_BEFORE_CONFIRMATION_PUBLICATION")
+        self.assertFalse(candidate.metadata.get("publication_pending", False))
 
 
 class V7PersistenceTests(unittest.TestCase):
@@ -379,12 +387,12 @@ class V7PersistenceTests(unittest.TestCase):
         cand.signal_id = "viva-familyguard-cross-0001"
         cand.metadata["public_code"] = "VIVA-TLBREAK-K999999"
         code = reserve_public_code(cand)
-        self.assertRegex(code, r"^VIVA-TECHCLASSIC-T\d{6}$")
+        self.assertRegex(code, r"^VIVA-TECE-T\d{6}$")
         same = make_candidate()
         same.setup_code = "TECHCLASSIC"
         same.signal_id = "viva-familyguard-same-0002"
-        same.metadata["public_code"] = "VIVA-TECHCLASSIC-T222222"
-        self.assertEqual(reserve_public_code(same), "VIVA-TECHCLASSIC-T222222")
+        same.metadata["public_code"] = "VIVA-TECE-T222222"
+        self.assertEqual(reserve_public_code(same), "VIVA-TECE-T222222")
 
     def test_unconfirmed_cannot_enter_signal_history(self):
         from database.repository_v7 import save_confirmed_signal
@@ -395,11 +403,11 @@ class V7PersistenceTests(unittest.TestCase):
         from database.candidate_store import add_candidate
 
         first = make_candidate("EDUCATIONAL", 7)
-        independent = make_candidate("EDUCATIONAL", 8)
+        independent = make_candidate("EDUCATIONAL", 9)
         independent.style = "SCALP"
         independent.setup_code = "TLR"
         independent.direction = "SHORT"
-        duplicate = make_candidate("EDUCATIONAL", 8)
+        duplicate = make_candidate("EDUCATIONAL", 9)
         # Reservation dedupe is evidence-based by design. Geometry-less legacy
         # rows are ID-isolated, so give the true twin a shared detector lineage
         # while leaving the independent scenario genuinely independent.
@@ -413,7 +421,7 @@ class V7PersistenceTests(unittest.TestCase):
         from database.repository_v7 import acquire_symbol_lock, release_symbol_lock
 
         first = make_candidate("EDUCATIONAL", 7)
-        second = make_candidate("EDUCATIONAL", 8)
+        second = make_candidate("EDUCATIONAL", 9)
         self.assertTrue(acquire_symbol_lock(first))
         self.assertTrue(acquire_symbol_lock(second))
         release_symbol_lock(first.symbol, first.signal_id)
@@ -423,7 +431,7 @@ class V7PersistenceTests(unittest.TestCase):
     def test_staged_confirmation_is_hidden_until_publication_is_committed(self):
         from database.repository_v7 import mark_confirmation_published, save_confirmed_signal
         from database.db import get_active_signals, get_recent_signals
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         self.assertTrue(save_confirmed_signal(candidate))
 
@@ -445,7 +453,7 @@ class V7PersistenceTests(unittest.TestCase):
             save_confirmed_signal,
         )
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         save_confirmed_signal(candidate)
         # One pending position must not consume Viva's configured 3-position
@@ -459,7 +467,7 @@ class V7PersistenceTests(unittest.TestCase):
         from database.repository_v7 import mark_confirmation_published, save_confirmed_signal
         from database.db import get_recent_signals
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         confirmed_time = utc_now().replace(microsecond=0)
         candidate.confirmed_at = confirmed_time.isoformat(timespec="seconds")
         self.assertTrue(save_confirmed_signal(candidate))
@@ -509,9 +517,9 @@ class V7PersistenceTests(unittest.TestCase):
         from database.db import get_dashboard_summary, get_recent_signals, get_strategy_performance
         from database.repository_v7 import save_confirmed_signal
 
-        unpublished = make_candidate("CONFIRMED", 8)
+        unpublished = make_candidate("CONFIRMED", 9)
         unpublished.confirmed_at = iso_now()
-        legacy = make_candidate("CONFIRMED", 8)
+        legacy = make_candidate("CONFIRMED", 9)
         legacy.confirmed_at = iso_now()
         self.assertTrue(save_confirmed_signal(unpublished))
         self.assertTrue(save_confirmed_signal(legacy))
@@ -544,7 +552,7 @@ class V7PersistenceTests(unittest.TestCase):
         from database import db
         from database.repository_v7 import mark_confirmation_published, save_confirmed_signal
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         save_confirmed_signal(candidate)
         mark_confirmation_published(candidate.signal_id)
@@ -586,7 +594,7 @@ class V7PersistenceTests(unittest.TestCase):
     def test_confirmed_publication_resumes_without_duplicate_chart(self):
         from bot import messages_v7
 
-        candidate = make_candidate("CONFIRMED", 8)
+        candidate = make_candidate("CONFIRMED", 9)
         candidate.confirmed_at = iso_now()
         def _photo(*args, **kwargs):
             messages_v7._LAST_PHOTO_FILE[101] = "CONFIRM-FILE"

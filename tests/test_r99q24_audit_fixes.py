@@ -159,14 +159,14 @@ def test_a_weekly_wallet_must_last_the_week(monkeypatch):
     assert ts.weekly_pace_ok("PINVAL", now=sat) is True
 
 
-def test_the_pace_rule_is_wired_into_both_lanes():
-    """R99q30: the futures lane now spends an HOURLY slot instead of the flat
-    pace (his «باید ساعتی کنیم»); the spot lane keeps its wallet-gated path, and
-    the daily counter is still written by both lanes."""
+def test_legacy_pace_is_retired_from_futures_and_spot_is_unchanged():
+    """The atomic five-slot book supersedes every futures time/wallet gate."""
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    assert src.count("weekly_pace_ok(") >= 1          # spot (wallet-gated)
-    assert src.count("hourly_pace_ok(") >= 1          # futures cadence
-    assert src.count("daily_setup_incr(") >= 2
+    assert "hourly_pace_ok(" not in src
+    assert src.count("daily_setup_incr(") == 1         # unchanged Spot lane
+    assert "session_licence_ok(" not in src
+    assert src.count("weekly_licence_ok(") == 1       # unchanged Spot lane
+    assert "reserve_publication(candidate, \"confirmation\")" in src
 
 
 def test_pace_reads_todays_counter_through_the_real_helper(monkeypatch):

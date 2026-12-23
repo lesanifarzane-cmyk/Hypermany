@@ -29,8 +29,8 @@ PINVAL_ENGINES = {
                       "notes": "pin close + own polarity; instant on trigger"},
     "trailing": {"entry": "analysis.pinval.pinval_trailing_check", "status": "wired",
                  "notes": "live beyond stop => STOPPED; 5% runner alarm"},
-    "tohom": {"entry": "analysis.pinval.pinval_tohom_fired", "status": "wired",
-              "notes": "early-confirm hook on the shared TOHOM evaluator"},
+    "tohom": {"entry": "analysis.pinval.pinval_tohom_confirmation", "status": "wired",
+              "notes": "setup-owned early confirmation on PINVAL's pin extreme; no foreign zone fallback"},
     "entry_rules": {"entry": "analysis.pinval.pinval_entry_check", "status": "wired",
                     "separate": True,
                     "notes": "SEPARATE; own polarity may delay, foreign veto refused"},
@@ -38,6 +38,7 @@ PINVAL_ENGINES = {
 
 PINVAL_ENTRY_RULES = {
     "own_polarity_gate": True,
+    "own_polarity_admission_guard": True,
                   # R99j (r40 09-26): this lane IS legacy PINWALL -
                   # users see it under the display name PINWALL.
                   "legacy_display_name": "PINWALL",
@@ -50,6 +51,43 @@ PINVAL_ENTRY_RULES = {
     "zones_may_draw": False,
     "zones_may_gate": False,
 }
+
+
+# PINVAL polarity admission v1 (2026-11-27 surgical replay).
+# These are not score bands and not foreign trend filters.  They are two exact
+# setup-owned location contracts whose resolved paper outcomes were 2W/16L
+# together (15m LONG/SUPPLY_FLIP 1W/10L; 4h SHORT/AT_SUPPLY 1W/6L), with
+# -45.89 percentage points of recorded PnL.  Even if every unresolved row had
+# become a win, the combined cohort would still be only 11W/16L.  Neighbouring
+# PINVAL polarity/TF/direction combinations are deliberately untouched.
+_PINVAL_POLARITY_ADMISSION_BLOCKS = {
+    ("15m", "LONG", "SUPPLY_FLIP"): "PINVAL_ADMISSION_15M_LONG_SUPPLY_FLIP",
+    ("4h", "SHORT", "AT_SUPPLY"): "PINVAL_ADMISSION_4H_SHORT_AT_SUPPLY",
+}
+
+
+def pinval_admission_decision(trigger_tf: str, direction: str,
+                              polarity_reason: str) -> dict:
+    """Return PINVAL's detector-admission verdict for one polarity cohort.
+
+    The guard is intentionally tiny and reversible.
+    ``PINVAL_POLARITY_ADMISSION_GUARD=0`` disables only this v1 cohort filter; the underlying
+    polarity engine and every already-persisted/public chain keep running.
+    """
+    import os
+
+    enabled = str(os.getenv("PINVAL_POLARITY_ADMISSION_GUARD", "1") or "1").strip().lower() \
+        not in {"0", "false", "no", "off"}
+    key = (str(trigger_tf or "").lower(), str(direction or "").upper(),
+           str(polarity_reason or "").upper())
+    code = _PINVAL_POLARITY_ADMISSION_BLOCKS.get(key, "") if enabled else ""
+    return {
+        "allowed": not bool(code),
+        "code": code,
+        "policy": "PINVAL_POLARITY_ADMISSION_V1",
+        "key": key,
+        "enabled": enabled,
+    }
 
 
 def get_pinval_engine(name):
@@ -255,25 +293,46 @@ def pinval_trailing_check(*, entry, stop, live, direction="LONG", trail=None,
     return {"state": "HEALTHY", "alarms": alarms, "reasons": reasons}
 
 
-def pinval_tohom_fired(candidate, lower_closed_df=None, **kw):
-    """PINVAL OWNS the zone lanes (his 10-20: «نواحی رو به پین‌وال بسپری»).
+def pinval_tohom_confirmation(candidate, lower_closed_df=None, **kw):
+    """PINVAL-owned early confirmation, preserving the proven pin-edge law.
 
-    A zone is reacted to, not broken. The engine judges the candidate by
-    PINVAL's own anatomy first (touch + rejection + volume, no break needed)
-    and only then lets the generic edge engine try — never twice, never a
-    veto in either direction.
+    Detection already proves the important authorising zone and its polarity.
+    Confirmation therefore belongs to the pin's own extreme (``pin_high`` for
+    LONG, ``pin_low`` for SHORT), exactly like the normal one-close path.  The
+    dormant ``tohom_policy`` zone judge is intentionally not used here: it read
+    ``entry_zone_*`` (the pin candle's body) rather than the detector-owned
+    ``pin_authorizing_zone`` and its generic fallback was the real production
+    path anyway.  Routing through this home makes ownership explicit without
+    changing the successful lower-TF evidence contract.
     """
+    from analysis.publication_policy import geometry_publication_decision
+    from analysis.tohom import evaluate_tohom_confirmation as _evaluate
+
+    geometry = geometry_publication_decision(candidate, stage="confirmation")
+    if not geometry.allowed:
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        md["last_reject_code"] = geometry.reason
+        candidate.metadata = md
+        return (False, candidate,
+                "هندسهٔ بومی PINVAL ناقص است؛ پترن یا TRENDLINE مستقل با بیش از ۳ برخورد لازم است.")
+    ok, candidate, reason = _evaluate(candidate, lower_closed_df, **kw)
+    if ok:
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        md["tohom_owner"] = "PINVAL"
+        md["tohom_policy"] = "PINVAL_PIN_EDGE_V1"
+        md["tohom_foreign_fallback"] = False
+        candidate.metadata = md
+    return ok, candidate, reason
+
+
+def pinval_tohom_fired(candidate, lower_closed_df=None, **kw):
+    """Boolean compatibility view over :func:`pinval_tohom_confirmation`."""
     try:
-        from analysis.tohom_policy import confirm_by_policy as _cbp
-        _ok, _c, _reason = _cbp(candidate, lower_closed_df, **kw)
-        return bool(_ok)
+        ok, _candidate, _reason = pinval_tohom_confirmation(
+            candidate, lower_closed_df, **kw)
+        return bool(ok)
     except Exception:
-        try:
-            from analysis.tohom import evaluate_tohom_confirmation as _ev
-            _ok, _c, _reason = _ev(candidate, lower_closed_df, **kw)
-            return bool(_ok)
-        except Exception:
-            return False
+        return False
 
 
 # ── R99q14 PRE-BREAK EARLY ALERT — PINVAL's OWN pin lines (Viva 10-15: the first
@@ -306,10 +365,11 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                           patterns=None):
     """Attach one strong native-TF shape only when the pin touches its boundary.
 
-    This is association, not a generic decoration scan: both calibrated edges
-    must exist, the shape must be live/valid, and the relevant pin wick must be
-    within the calibrated 0.75 ATR edge band while the candle overlaps the
-    bounded pattern. Geometry is never refit or weakened.
+    This is association, not a generic decoration scan. A named pattern needs
+    both calibrated 3-contact rails; a native one-rail TRENDLINE needs more
+    than three contacts on the direction-consistent wick side. The relevant pin wick must
+    reach the calibrated 0.75 ATR edge band. Geometry is never refit, completed,
+    or weakened for appearance.
     """
     try:
         import copy
@@ -331,17 +391,16 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
             # when the pin wick itself proves the boundary interaction.
             if not isinstance(raw, dict) or raw.get("law_valid") is False:
                 continue
-            if canonical_pattern_slug(raw.get("law_slug") or raw.get("type")) is None:
+            raw_slug = str(raw.get("law_slug") or raw.get("type") or "").upper()
+            is_trendline = raw_slug == "TRENDLINE"
+            if canonical_pattern_slug(raw_slug) is None and not is_trendline:
                 continue
             lines = [line for line in (raw.get("lines") or []) if isinstance(line, dict)]
-            if len(lines) < 2 or any(len(line.get("points") or []) < 2 for line in lines[:2]):
-                continue
+
             # Optional PIN geometry must be genuinely strong, not merely a
             # complete-looking 2+2 stub minted around the signal candle.  The
             # detector's defining pair stays in ``points``; additional valid
-            # contacts live in ``touch_evidence``/``touch_count``.  Both rails
-            # need at least three detector-owned contacts or PIN fails closed
-            # to its authorising zone only.
+            # contacts live in ``touch_evidence``/``touch_count``.
             def _touches(line):
                 try:
                     return max(int(line.get("touch_count") or 0),
@@ -349,7 +408,85 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
                                len(line.get("points") or []))
                 except Exception:
                     return 0
-            if min(_touches(lines[0]), _touches(lines[1])) < 3:
+
+            def _alive(line):
+                """Native close-envelope proof; missing break metadata cannot bypass it."""
+                try:
+                    side = str(line.get("side") or "").upper()
+                    if side not in {"HIGH", "LOW"}:
+                        return False
+                    anchor_indices = []
+                    for point in (line.get("points") or []):
+                        if isinstance(point, dict) and point.get("index") is not None:
+                            anchor_indices.append(int(point["index"]))
+                    if len(anchor_indices) < 2:
+                        return False
+                    start = max(anchor_indices)
+                    # A serialized break that occurs *after* the immutable
+                    # defining pair is authoritative. A break_x older than a
+                    # later defining pivot is stale serializer metadata (the
+                    # strict envelope may have repaired/re-anchored the line);
+                    # in that case the close scan below re-proves life from the
+                    # newer anchor instead of accepting or rejecting by label.
+                    raw_break = line.get("break_x")
+                    if raw_break not in (None, "") and int(raw_break) > start:
+                        return False
+                    if start >= idx:
+                        return True
+                    closes = df["close"].astype(float).reset_index(drop=True)
+                    for bar in range(start + 1, min(idx, len(closes) - 1) + 1):
+                        projected = float(line_y(line, bar))
+                        close_at = float(closes.iloc[bar])
+                        if side == "HIGH" and close_at > projected + 0.35 * atr_v:
+                            return False
+                        if side == "LOW" and close_at < projected - 0.35 * atr_v:
+                            return False
+                    return True
+                except Exception:
+                    return False
+
+            if is_trendline:
+                # A real one-rail trendline is valid PINWALL structure too. It
+                # was previously discarded solely because this association
+                # path demanded a two-edge named pattern, even when the native
+                # fitter supplied 4+ contacts on the exact wick-facing side.
+                # Keep only the direction-consistent boundary: support/LOW for
+                # LONG, resistance/HIGH for SHORT. Never complete a second rail
+                # and never accept a weak two/three-touch chart stub.
+                wanted_side = "LOW" if str(direction).upper() == "LONG" else "HIGH"
+                eligible = [line for line in lines
+                            if str(line.get("side") or "").upper() == wanted_side
+                            and len(line.get("points") or []) >= 2
+                            and _touches(line) > 3
+                            and _alive(line)]
+                if not eligible:
+                    continue
+                line = max(eligible, key=_touches)
+                value = float(line_y(line, idx))
+                touch = abs(anchor - value)
+                if touch > PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v:
+                    continue
+                # The calibrated tolerance describes the thickness of the
+                # market edge. The actual candle must still reach that band;
+                # a remote extrapolation on the same tape is not association.
+                if float(pin_high) < value - PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v \
+                        or float(pin_low) > value + PIN_PATTERN_TOUCH_TOLERANCE_ATR * atr_v:
+                    continue
+                candidate = copy.deepcopy(raw)
+                candidate["lines"] = [copy.deepcopy(line)]
+                candidate["type"] = "TRENDLINE"
+                candidate["law_slug"] = "TRENDLINE"
+                relevant.append((pattern_strength(candidate) - 250.0 * touch / atr_v,
+                                 candidate, "SINGLE_VALIDATED_TRENDLINE",
+                                 wanted_side, touch / atr_v))
+                continue
+
+            if len(lines) < 2 or any(len(line.get("points") or []) < 2 for line in lines[:2]):
+                continue
+            # Named patterns remain stricter: both detector-owned rails need at
+            # least three contacts. A 2+2 pair is not promoted for appearance.
+            if (min(_touches(lines[0]), _touches(lines[1])) < 3
+                    or not _alive(lines[0]) or not _alive(lines[1])):
                 continue
             vals = [float(line_y(line, idx)) for line in lines[:2]]
             lo_edge, hi_edge = min(vals), max(vals)
@@ -361,13 +498,21 @@ def associate_pin_pattern(df, *, pin_index: int, direction: str,
             if float(pin_high) < lo_edge - PIN_PATTERN_OVERLAP_TOLERANCE_ATR * atr_v \
                     or float(pin_low) > hi_edge + PIN_PATTERN_OVERLAP_TOLERANCE_ATR * atr_v:
                 continue
-            relevant.append((pattern_strength(raw) - 250.0 * touch / atr_v, raw))
+            relevant.append((pattern_strength(raw) - 250.0 * touch / atr_v,
+                             raw, "TWO_EDGE_PATTERN", "", touch / atr_v))
         if not relevant:
             return None
-        selected = copy.deepcopy(max(relevant, key=lambda pair: pair[0])[1])
+        _score, raw_selected, association_kind, association_side, touch_atr = max(
+            relevant, key=lambda item: item[0])
+        selected = copy.deepcopy(raw_selected)
         selected["geometry_owner"] = "PINVAL_NATIVE_ASSOCIATION"
+        selected["pinval_owned"] = True
         selected["pin_association"] = True
         selected["pin_association_state"] = "BOUNDARY_TOUCH"
+        selected["pin_association_kind"] = association_kind
+        if association_side:
+            selected["pin_association_side"] = association_side
+        selected["pin_association_touch_atr"] = round(float(touch_atr), 6)
         selected["near_break_at_association"] = bool(selected.get("near_break"))
         selected["pin_index"] = idx
         return selected
@@ -502,6 +647,8 @@ def attach_routed_tlbreak_pin_geometry(candidate, line, frame, *, direction: str
         import copy
         from analysis.tlbreak import validated_tlbreak_line_pattern
 
+        if int(getattr(line, "touch_count", 0) or 0) <= 3:
+            return False
         side = "LOW" if str(direction or "").upper() == "LONG" else "HIGH"
         pattern = validated_tlbreak_line_pattern(
             line, frame, side=side, pattern_tf=pattern_tf)
@@ -556,14 +703,13 @@ def attach_routed_tlbreak_pin_geometry(candidate, line, frame, *, direction: str
 def pinval_apply_render_contract(candidate, frame):
     """Keep only geometry that participated in this PINVAL detection.
 
-    PINVAL is zone-first.  The exact FVG/context/polarity zone that authorised
-    the pin is retained with its immutable detector-owned bias. A generic
-    post-selection scan may discover an unrelated wedge/channel on the same
-    tape, but that shape did not mint the pin and may not appear as its
-    explanation. When the pin was accepted on a validated line edge—or a
-    complete native pattern is strictly associated with its wick—the exact
-    timestamped line/pair is retained; otherwise no pattern trendline is drawn.
-    Higher-timeframe context remains prose only.
+    The exact FVG/context/polarity zone remains useful context, but it cannot
+    authorise public geometry by itself. A generic post-selection scan may
+    discover an unrelated wedge/channel on the same tape; that shape did not
+    mint the pin and may not appear as its explanation. Only a complete native
+    pattern strictly associated with the wick, or the exact independent 4+
+    touch line accepted by the detector, is retained. Higher-timeframe context
+    remains prose only.
     """
     try:
         md = getattr(candidate, "metadata", None)
@@ -605,6 +751,9 @@ def pinval_apply_render_contract(candidate, frame):
                  "ts0": ((ln.get("points") or [{}])[0].get("ts")),
                  "p0": ((ln.get("points") or [{}])[0]),
                  "p1": ((ln.get("points") or [{}])[-1]),
+                 "touch_count": int(ln.get("touch_count") or 0),
+                 "touch_evidence": list(ln.get("touch_evidence") or []),
+                 "touch_indices": list(ln.get("touch_indices") or []),
                  "break_x": ln.get("break_x")}
                 for ln in lines
             ]

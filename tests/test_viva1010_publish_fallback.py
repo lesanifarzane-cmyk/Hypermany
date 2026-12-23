@@ -31,13 +31,17 @@ def _cand():
     code = f"PUB-{uuid.uuid4().hex[:10]}"
     return _SC(signal_id=code, symbol="TSTUSDT", style="DAYTRADE",
                setup_code="PINVAL", setup_name="VIVA-PINVAL", strategy_fa="x",
-               direction="LONG", score=8, status="CONFIRMED",
+               direction="LONG", score=9, status="CONFIRMED",
                entry_zone_bottom=99.9, entry_zone_top=100.0, planned_entry=99.95,
                sl=98.5, tp1=102.0, tp2=104.0, rr_tp1=2.0, rr_tp2=4.0, bias="BULLISH",
                trigger_timeframe="15m",
                evidence=[_EV("pin", "t", "d", True, 2)],
                confirmations=[], warnings=[], mandatory_gates={"rr": True},
-               market={"turnover24h": 1e9, "spread_pct": 0.02, "tick_size": 0.01},
+               market={"turnover24h": 1e9, "spread_pct": 0.02, "tick_size": 0.01,
+                       "asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                       "native_crypto": True,
+                       "eligibility_schema": "OURBIT_NATIVE_ROLE_V1",
+                       "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
                metadata={"atr": 1.0, "public_code": code, "touched": True},
                created_at=now, confirmed_at=now)
 

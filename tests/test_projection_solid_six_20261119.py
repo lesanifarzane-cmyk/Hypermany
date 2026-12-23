@@ -1,4 +1,4 @@
-"""Regression contract: Spot and every setup stay solid through LIVE+6."""
+"""Projection contracts: setups keep LIVE+6; restored Spot stops at LIVE+5."""
 from __future__ import annotations
 
 import io
@@ -20,10 +20,10 @@ from analysis.render_contract import (
 
 @pytest.mark.parametrize(
     "lane",
-    ["SPOT", "PINVAL", "ALBROX", "TECHCLASSIC", "TLBREAK"],
+    ["PINVAL", "ALBROX", "TECHCLASSIC", "TLBREAK"],
 )
-def test_shared_boundary_is_exactly_the_sixth_candle_after_live(lane):
-    """The lane parameter proves there is one contract, not setup overrides."""
+def test_setup_boundary_is_exactly_the_sixth_candle_after_live(lane):
+    """Setup canvases retain their shared post-baseline LIVE+6 contract."""
     assert lane
     assert PROJECTION_SOLID_FORWARD_BARS == 6
     assert projection_solid_end(139, 200) == 145
@@ -67,20 +67,20 @@ def _spot_tape(n=140):
     )
 
 
-def test_real_spot_canvas_splits_solid_and_dashed_at_live_plus_six(monkeypatch):
-    """Inspect actual Matplotlib commands emitted by the one Spot renderer."""
+
+def test_real_spot_canvas_stops_every_rail_at_live_plus_five(monkeypatch):
+    """The restored Spot canvas owns the explicit owner correction: LIVE+5."""
     from tools import render_spot_cryptocove as spot
 
     monkeypatch.setenv("SPOT_CHART_DPI", "240")  # unsafe request must be capped
     n = 140
     live_x = n - 1
-    expected = live_x + PROJECTION_SOLID_FORWARD_BARS
+    expected = spot.spot_trend_terminal(n)
+    assert expected == pytest.approx(live_x + 5.0)
     analysis = {
         "tf": "15m",
         "x0": 20,
         "direction": "UP",
-        # Latest touches are deliberately far behind LIVE.  The old defect
-        # switched to dashes at 70/75; the new contract must stay solid to 145.
         "upper": _Line(20, [20, 45, 70]),
         "lower": _Line(25, [25, 50, 75], slope=0.005, intercept=98.0),
         "breakout": {"edge": "UPPER", "status": "BREAK"},
@@ -109,18 +109,24 @@ def test_real_spot_canvas_splits_solid_and_dashed_at_live_plus_six(monkeypatch):
     assert isinstance(png, (bytes, bytearray)) and len(png) > 10_000
     from PIL import Image
     with Image.open(io.BytesIO(png)) as image:
-        assert image.size == (16 * 144, 9 * 144)  # safe, still 2304×1296
+        assert image.size == (16 * 144, 9 * 144)
 
-    owned_solids = [c for c in calls if c["style"] == "-" and c["width"] in (2.55, 2.0)]
-    owned_dashes = [c for c in calls if c["style"] != "-" and c["width"] in (0.82, 0.72)]
-    assert len(owned_solids) == 2 and len(owned_dashes) == 2
+    owned_solids = [c for c in calls
+                    if c["style"] == "-" and c["width"] in (2.55, 2.0)]
+    owned_dashes = [c for c in calls
+                    if c["style"] != "-" and c["width"] in (0.82, 0.72)]
+    assert len(owned_solids) == 2
+    assert owned_dashes == []
     assert all(c["x"][-1] == pytest.approx(expected) for c in owned_solids)
-    assert all(c["x"][0] == pytest.approx(expected) for c in owned_dashes)
-    assert all(c["x"][0] > live_x for c in owned_dashes)
+    assert all(c["x"][-1] <= live_x + 5.0 for c in owned_solids)
 
 
-def test_spot_and_setup_import_the_same_contract_module():
+
+def test_restored_spot_keeps_safe_dpi_contract_but_owns_five_bar_terminal():
     setup = open("bot/messages_v7.py", encoding="utf-8").read()
     spot = open("tools/render_spot_cryptocove.py", encoding="utf-8").read()
     assert "from analysis.render_contract import (" in setup
     assert "from analysis.render_contract import chart_render_dpi, projection_solid_end" in spot
+    assert "STRUCTURE_LINE_WIDTH" not in spot
+    assert "SPOT_TREND_FUTURE_BARS = 5" in spot
+    assert "_projection_terminal = spot_trend_terminal(n)" in spot

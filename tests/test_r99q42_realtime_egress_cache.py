@@ -74,3 +74,16 @@ def test_every_local_plan_writer_invalidates_the_cache():
     assert "invalidate_pending_rows()" in realtime_source
     assert "invalidate_pending_rows()" in candle_source
     assert "invalidate_pending_rows()" in phantom_source
+
+
+def test_confirmed_trade_monitor_obeys_closed_candle_cache_deadline():
+    """Three-minute scheduler ticks must not fresh-sync immutable 5m/15m bars.
+
+    The canonical tape expires at the actual candle boundary; using its closed
+    cache therefore preserves first-close lifecycle detection while removing a
+    venue request for every pending symbol/TF between closes.
+    """
+    candle_source = inspect.getsource(repository.monitor_confirmed_trades)
+
+    assert "closed_only=True, use_cache=False" not in candle_source
+    assert candle_source.count("closed_only=True, use_cache=True") == 2

@@ -74,8 +74,9 @@ def test_chart_fetch_size_map():
 def test_lifecycle_and_update_fetches_use_the_map():
     src = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
     m1 = src.index("def _lifecycle_chart_frame")
-    seg1 = src[m1:m1 + 2600]
-    assert "_chart_fetch_size(base)" in seg1 and "_chart_fetch_size(view)" in seg1
+    seg1 = src[m1:src.index("\ndef ", m1 + 1)]
+    assert "_chart_fetch_size(tf)" in seg1
+    assert "frame = _fetch(base)" in seg1 and "_stepped = _fetch(view)" in seg1
     m2 = src.index("def send_setup_update")
     seg2 = src[m2:m2 + 5000]
     # r61.1: updates are TEXT-ONLY («هشدار نهایی است بدون چارت») — no chart

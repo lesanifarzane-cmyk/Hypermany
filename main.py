@@ -21,18 +21,24 @@ from typing import Dict, Optional, Tuple
 import pandas as pd
 
 from analysis.models import SignalCandidate
+from analysis.pattern_engine import candidate_pattern_doctrine_eligibility
 from analysis.quality_engine import (
     approach_stage,
+    detect_bundle,
+    enrich_bundle_candidates,
     evaluate_confirmation,
     is_expired,
     is_invalidated,
     scan_bundle,
 )
 from bot.commands import start_command_listener
+from bot.delivery_policy import (
+    final_to_main_enabled, intermediate_results_enabled, policy_snapshot,
+    stage_a_enabled,
+)
 from bot.messages_v7 import (
     CHAT_ID_EXECUTION,
     send_stage_a_watch,
-    send_stage_b_ready,
     send_candidate_cancelled,
     send_confirmed,
     send_educational_setup,
@@ -52,8 +58,10 @@ from bot.messages_v7 import (
     send_no_fill_event,
 )
 from config import env_int, get_settings
+from runtime_cost_guard import cost_span
 from data.fetcher import get_klines, get_market_bundle
-from data.universe import UNIVERSE
+from data.universe import (UNIVERSE, eligible_crypto_symbols,
+                           universe_market_eligibility)
 from database.candidate_store import (
     add_candidate,
     absorb_update_into_chain,
@@ -62,6 +70,7 @@ from database.candidate_store import (
     recent_lineage_zone,
     same_alert_lineage,
     cleanup_candidates,
+    get_active_candidate_book,
     get_active_candidates,
     init_candidate_store,
     update_candidate,
@@ -74,8 +83,6 @@ from database.repository_v7 import (
     acquire_symbol_lock,
     cancel_staged_confirmation,
     hold_staged_confirmation,
-    has_unresolved_symbol,
-    has_open_pre_tp1_signal,
     last_confirmed_entry,
     init_v7_schema,
     is_confirmation_published,
@@ -94,6 +101,10 @@ from database.repository_v7 import (
 )
 
 SETTINGS = get_settings()
+# Product contract: the Spot lane owns exactly one 100-seat Bybit Spot book.
+# Legacy environment values are clamped rather than allowed to silently change
+# venue coverage or runtime cost.
+SPOT_SYMBOL_LIMIT = env_int("SPOT_SYMBOL_LIMIT", 100, minimum=100, maximum=100)
 _SHUTDOWN = False
 _BACKGROUND_THREADS: Dict[str, threading.Thread] = {}
 _BACKGROUND_THREADS_LOCK = threading.Lock()
@@ -105,6 +116,188 @@ _SCHEDULED_MONITOR_THREAD = [None]
 _TELEGRAM_RETENTION_THREAD = [None]
 _DATA_RETENTION_THREAD = [None]
 _SINGLEFLIGHT_LOCK = threading.Lock()
+# Discovery and Spot each build hundreds of pandas frames.  Their heavy bodies
+# are serialized, and the guard below derives its safety thresholds from the
+# *current cgroup limit* (the migrated service is 750,000,000 bytes, not the old
+# 1-GiB container the original constants assumed).
+_HEAVY_SCAN_LOCK = threading.Lock()
+
+
+def _resident_memory_mb() -> float:
+    """Current RSS on Linux, best-effort and dependency-free."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as stream:
+            resident_pages = int(stream.read().split()[1])
+        return resident_pages * int(os.sysconf("SC_PAGE_SIZE")) / (1024.0 ** 2)
+    except Exception:
+        return 0.0
+
+
+def _memory_limit_mb() -> float:
+    """Finite cgroup memory ceiling in MiB (0 when unavailable/unbounded)."""
+    for path in ("/sys/fs/cgroup/memory.max",
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = open(path, encoding="ascii").read().strip()
+            if not raw or raw.lower() == "max":
+                continue
+            value = int(raw)
+            # Kernel v1 often reports a huge sentinel when memory is unlimited.
+            if value <= 0 or value >= (1 << 60):
+                continue
+            return value / (1024.0 ** 2)
+        except Exception:
+            continue
+    return 0.0
+
+
+def _ram_guard_mb(name: str, legacy_default: float,
+                  cap_ratio: float) -> float:
+    """Read an override, but clamp stale 1-GiB values below today's cgroup.
+
+    An explicit lower value remains authoritative.  An old higher value such as
+    780/860 MiB can no longer place eviction above a 715-MiB hard kill limit.
+    """
+    try:
+        configured = float(os.getenv(name, "") or legacy_default)
+    except (TypeError, ValueError):
+        configured = float(legacy_default)
+    cap = _memory_limit_mb()
+    if cap > 0:
+        configured = min(configured, cap * float(cap_ratio))
+    return max(64.0, configured)
+
+
+def _release_transient_memory(lane: str = "") -> Dict[str, float]:
+    """Release pass-local arenas before sacrificing useful market history.
+
+    The previous guard inspected the *high-water* RSS first and immediately
+    cut the 500-key discovery working set to 128 tapes. A sequential next pass
+    then cold-fetched every symbol again. We now collect/``malloc_trim`` first,
+    inspect the settled RSS, and evict caches only above a real soft boundary;
+    both tiers are clamped to the live cgroup ceiling.
+    """
+    before = _resident_memory_mb()
+    collected = 0
+    trimmed = False
+    cache_removed = 0
+    tape_removed = 0
+    history_removed = 0
+
+    def _collect_once() -> None:
+        nonlocal collected, trimmed
+        try:
+            import gc
+            collected += int(gc.collect())
+        except Exception:
+            pass
+        try:
+            import ctypes
+            trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+            if trim is not None:
+                trim.argtypes = [ctypes.c_size_t]
+                trim.restype = ctypes.c_int
+                trimmed = bool(trim(0)) or trimmed
+        except Exception:
+            pass
+
+    def _evict(cache_keep: int, tape_keep: int, history_keep: int) -> None:
+        nonlocal cache_removed, tape_removed, history_removed
+        try:
+            from data.fetcher import trim_market_cache
+            cache_stats = trim_market_cache(
+                max_cache_entries=max(0, int(cache_keep)),
+                max_tapes=max(0, int(tape_keep)),
+            )
+            cache_removed += int(cache_stats.get("cache_removed", 0) or 0)
+            tape_removed += int(cache_stats.get("tape_removed", 0) or 0)
+        except Exception:
+            pass
+        try:
+            from data.history_store import trim_history_memory
+            history_stats = trim_history_memory(max_symbols=max(
+                0, int(history_keep)))
+            history_removed += int(history_stats.get("removed", 0) or 0)
+        except Exception:
+            pass
+
+    def _keep(name: str, default: int, floor: int) -> int:
+        try:
+            return max(floor, int(os.getenv(name, str(default)) or default))
+        except (TypeError, ValueError):
+            return max(floor, int(default))
+
+    # 84% / 92% leave enough room for one pandas copy and Python allocator
+    # slack below Railway's SIGKILL edge.  On the migrated 750,000,000-byte
+    # service these resolve to about 601 / 658 MiB instead of 780 / 860 MiB.
+    pressure_mb = _ram_guard_mb("RAM_GUARD_TRIM_MB", 780.0, 0.84)
+    emergency_mb = _ram_guard_mb("RAM_GUARD_EMERGENCY_MB", 860.0, 0.92)
+    cap_mb = _memory_limit_mb()
+
+    _collect_once()
+    settled = _resident_memory_mb()
+    if settled >= pressure_mb:
+        # Preserve the normal 100×5 discovery tapes and a top-200 daily-history
+        # set. Route DataFrames are disabled by default, so 64 entries are ample
+        # for ticker/instrument metadata and explicit legacy opt-ins.
+        _evict(
+            _keep("RAM_GUARD_ROUTE_CACHE_KEEP", 64, 16),
+            _keep("RAM_GUARD_TAPE_KEEP", 560, 32),
+            _keep("RAM_GUARD_HISTORY_KEEP", 224, 8),
+        )
+        _collect_once()
+    after_soft = _resident_memory_mb()
+    emergency = False
+    if after_soft >= emergency_mb:
+        emergency = True
+        _evict(
+            _keep("RAM_GUARD_EMERGENCY_ROUTE_KEEP", 24, 8),
+            _keep("RAM_GUARD_EMERGENCY_TAPE_KEEP", 256, 32),
+            _keep("RAM_GUARD_EMERGENCY_HISTORY_KEEP", 64, 8),
+        )
+        _collect_once()
+    after = _resident_memory_mb()
+    print(
+        f"RAM_GUARD lane={str(lane or 'unknown')} "
+        f"rss_before_mb={before:.1f} rss_settled_mb={settled:.1f} "
+        f"rss_after_mb={after:.1f} cap_mb={cap_mb:.1f} "
+        f"soft_mb={pressure_mb:.1f} emergency_mb={emergency_mb:.1f} "
+        f"gc={collected} trim={int(trimmed)} emergency={int(emergency)} "
+        f"cache_drop={cache_removed} tape_drop={tape_removed} "
+        f"history_drop={history_removed}"
+    )
+    return {"before_mb": before, "settled_mb": settled, "after_mb": after,
+            "cap_mb": cap_mb, "soft_mb": pressure_mb,
+            "emergency_mb": emergency_mb,
+            "collected": float(collected), "trimmed": float(trimmed),
+            "emergency": float(emergency),
+            "cache_removed": float(cache_removed),
+            "tape_removed": float(tape_removed),
+            "history_removed": float(history_removed)}
+
+
+def _release_if_memory_pressure(lane: str) -> bool:
+    """Run the expensive collector only near the cgroup safety boundary."""
+    # ~558 MiB on the migrated service: early enough that collection can
+    # settle before the 601-MiB soft eviction tier, but not on every iteration.
+    threshold = _ram_guard_mb("RAM_GUARD_PRESSURE_MB", 700.0, 0.78)
+    if _resident_memory_mb() < threshold:
+        return False
+    _release_transient_memory(lane)
+    return True
+
+
+def _run_heavy_lane(name: str, target):
+    """Run one memory-heavy lane at a time, then release transient RSS."""
+    wait_started = time.monotonic()
+    with _HEAVY_SCAN_LOCK:
+        waited = time.monotonic() - wait_started
+        if waited >= 0.05:
+            print(f"RAM_GUARD lane={name} waited_s={waited:.1f}")
+        try:
+            return target()
+        finally:
+            _release_transient_memory(name)
 
 
 def _start_singleflight(slot: list, name: str, target) -> Optional[threading.Thread]:
@@ -210,6 +403,17 @@ def _open_zone_key(cand) -> str:
             f"{str(getattr(cand, 'direction', '') or '').upper()}")
 
 
+def _open_zone_lineage(cand) -> str:
+    """Stable lifecycle identity used to avoid merging independent structures.
+
+    ``alert_lineage_key`` deliberately ignores a one-candle re-fit of the same
+    pattern, while changing when the detector has genuinely selected another
+    pivot lifecycle.  Legacy rows without the key retain the zone-only guard.
+    """
+    metadata = getattr(cand, "metadata", None) or {}
+    return str(metadata.get("alert_lineage_key") or "").strip()
+
+
 def _open_zone_mark(cand) -> None:
     """R64.5 OPEN-ZONE registry: written ONLY after a successful initial-alert
     send (handoff law) — this zone now belongs to that chain until it resolves
@@ -229,7 +433,8 @@ def _open_zone_mark(cand) -> None:
                   "ts": _now,
                   "ttl_h": float(expiry_hours_for(getattr(cand, "style", ""),
                                                   getattr(cand, "trigger_timeframe", ""))),
-                  "sid": str(getattr(cand, "signal_id", "") or "")}
+                  "sid": str(getattr(cand, "signal_id", "") or ""),
+                  "lineage": _open_zone_lineage(cand)}
     _s("open_alert_zone", state)
 
 
@@ -248,6 +453,13 @@ def _open_zone_dup(cand) -> bool:
     ttl = float(e.get("ttl_h") or 0) * 3600.0
     if ttl > 0 and now - float(e.get("ts") or 0) > ttl:
         return False                     # chain's resolution window elapsed
+    # A nearby but independently selected pivot lifecycle is not a duplicate.
+    # When either side is a legacy row without lineage evidence, retain the
+    # conservative zone-only behavior that originally stopped alert floods.
+    stored_lineage = str(e.get("lineage") or "").strip()
+    candidate_lineage = _open_zone_lineage(cand)
+    if stored_lineage and candidate_lineage and stored_lineage != candidate_lineage:
+        return False
     level = float(getattr(cand, "zone_mid") or 0.0)
     band = max(float(e.get("band") or 0.0), _zone_band(cand, level))
     return abs(level - float(e.get("mid") or 0.0)) <= band
@@ -292,11 +504,43 @@ _QUIET_RUN = 0
 _STRUCTURAL_QUALITY_LANES = frozenset()
 
 
+# Primary (mutually exclusive) discovery exits. Auxiliary diagnostics such as
+# ``add_failed`` and ``chain_slot`` accompany ``dup``/``absorbed`` and are not
+# included, otherwise reconciliation would double-count candidates.
+_FUNNEL_TERMINAL_KEYS = (
+    "low_score", "dead_gate", "suppressed_pre_tp1", "dup",
+    "ready_new", "absorbed", "license_cap", "same_zone_quiet",
+    "sep2pct", "budget_deferred", "educate_failed", "open_zone_dup",
+    "control_gated", "stale_at_publication", "freshness_error",
+    "score10_private_hold", "score10_hold_refreshed",
+    "score10_hold_error", "private_golden_hold", "reservation_failed",
+    "funnel_exception",
+    "tier_deferred", "bias_only_skip", "weekly_deferred",
+    "session_deferred", "weekly_pace_deferred", "hourly_cadence_deferred",
+)
+
+
+def _funnel_terminal_count(setup_tally: dict) -> int:
+    return sum(int((setup_tally or {}).get(key, 0) or 0)
+               for key in _FUNNEL_TERMINAL_KEYS)
+
+
+def _reconcile_funnel_tally(tally: dict) -> dict:
+    """Persist whether every detector candidate has an accountable exit."""
+    for setup_tally in (tally or {}).values():
+        accounted = _funnel_terminal_count(setup_tally)
+        setup_tally["accounted"] = accounted
+        setup_tally["unaccounted"] = max(
+            0, int(setup_tally.get("seen", 0) or 0) - accounted)
+    return tally
+
+
 # ── Round-15 cost guard (Viva 09-21: «ببین استفاده الکی نداشته باشیم»).
-# A symbol whose four detection timeframes produced no new CLOSED candle cannot
+# A symbol whose trigger timeframes produced no new CLOSED candle cannot
 # yield a new detection — re-analysing it every 5 minutes was pure waste. The
 # guard keeps a 15-minute freshness window so a budget-deferred scenario is
 # still retried, and it never skips a symbol that has an open chain.
+_DISCOVERY_TRIGGER_TFS = ("15m", "30m", "1h", "2h", "4h")
 _LAST_CLOSED_STAMPS: Dict[str, tuple] = {}
 _LAST_FULL_SCAN_AT: Dict[str, float] = {}
 _UNCHANGED_RETRY_SECONDS = 900
@@ -304,7 +548,7 @@ _UNCHANGED_RETRY_SECONDS = 900
 
 def _closed_stamp(bundle) -> tuple:
     out = []
-    for tf in ("15m", "30m", "1h", "2h", "4h", "1d"):
+    for tf in _DISCOVERY_TRIGGER_TFS:
         try:
             df = bundle.get(tf)
             out.append(str(df["timestamp"].iloc[-1]) if df is not None and len(df) else "-")
@@ -313,8 +557,148 @@ def _closed_stamp(bundle) -> tuple:
     return tuple(out)
 
 
+def _fastest_scan_tf_seconds() -> float:
+    """Seconds of the fastest timeframe this pass actually analyses.
+
+    Discovery hands the bundle 1d/4h/2h/1h/30m/15m/5m. A symbol whose entire
+    detection stack closed no new candle cannot yield a new candidate, however
+    often the clock fires — so the skip window is one bar of the fastest TF,
+    not a fixed 15 minutes.
+    """
+    try:
+        from data.fetcher import _TF_SECONDS as _TFS
+        return float(_TFS.get("5m", 300) or 300.0)
+    except Exception:
+        return 300.0
+
+
+def _discovery_stamp_map(symbol: str) -> Dict[str, str]:
+    previous = _LAST_CLOSED_STAMPS.get(str(symbol or "").upper())
+    if not isinstance(previous, (tuple, list)) or \
+            len(previous) != len(_DISCOVERY_TRIGGER_TFS):
+        return {}
+    return {tf: str(previous[index] or "")
+            for index, tf in enumerate(_DISCOVERY_TRIGGER_TFS)}
+
+
+def _discovery_due_tfs(symbol: str, now=None, *, force: bool = False) -> list:
+    """Trigger bars due before bundle allocation; open chains fail open.
+
+    ``force`` preserves the pre-prefetch no-loss contract: a symbol with an
+    active lifecycle chain is always scanned, even when its closed-bar receipt
+    is unchanged.  The optimization may remove duplicate work only for symbols
+    with no open chain.
+    """
+    if force:
+        return list(_DISCOVERY_TRIGGER_TFS)
+    previous = _discovery_stamp_map(symbol)
+    if not previous:
+        return list(_DISCOVERY_TRIGGER_TFS)   # first process pass: fail open
+    out = []
+    try:
+        from analysis.tiered_scan import (expected_closed_bar_stamp,
+                                          _stamp_equal)
+        for tf in _DISCOVERY_TRIGGER_TFS:
+            expected = expected_closed_bar_stamp(tf, now=now)
+            if not expected or not _stamp_equal(previous.get(tf), expected):
+                out.append(tf)
+    except Exception:
+        return list(_DISCOVERY_TRIGGER_TFS)
+    return out
+
+
+def _discovery_detection_tfs(due_tfs) -> tuple:
+    """Smallest exact detector/context bundle for the due trigger profiles."""
+    due = ({str(tf).lower() for tf in (due_tfs or ())}
+           & set(_DISCOVERY_TRIGGER_TFS))
+    required = set()
+    profiles = {
+        "15m": ("4h", "1h", "15m", "5m"),
+        "30m": ("2h", "1h", "30m", "15m"),
+        "1h": ("1d", "4h", "1h", "15m"),
+        "2h": ("1d", "4h", "2h", "30m"),
+        "4h": ("1d", "4h", "1h"),
+    }
+    for tf in due:
+        required.update(profiles.get(tf, (tf,)))
+    order = ("1d", "4h", "2h", "1h", "30m", "15m", "5m")
+    return tuple(tf for tf in order if tf in required)
+
+
+def _discovery_actual_due_tfs(symbol: str, bundle, planned_tfs, *,
+                              force: bool = False) -> list:
+    """Validate venue bars; an open chain remains due on unchanged receipts."""
+    previous = _discovery_stamp_map(symbol)
+    out = []
+    try:
+        from analysis.tiered_scan import _stamp_equal
+    except Exception:
+        _stamp_equal = lambda left, right: str(left or "") == str(right or "")
+    for tf in (planned_tfs or ()):
+        try:
+            frame = bundle.get(tf)
+            actual = str(frame["timestamp"].iloc[-1]) \
+                if frame is not None and len(frame) else ""
+            if actual and (force or tf not in previous
+                           or not _stamp_equal(previous.get(tf), actual)):
+                out.append(tf)
+        except Exception:
+            continue
+    return out
+
+
+def _discovery_mark_processed(symbol: str, bundle, processed_tfs) -> None:
+    """Commit in-process receipts only after the symbol completed successfully."""
+    symbol = str(symbol or "").upper()
+    merged = _discovery_stamp_map(symbol)
+    for tf in (processed_tfs or ()):
+        try:
+            frame = bundle.get(tf)
+            if frame is not None and len(frame):
+                merged[str(tf)] = str(frame["timestamp"].iloc[-1])
+        except Exception:
+            pass
+    if merged:
+        _LAST_CLOSED_STAMPS[symbol] = tuple(
+            merged.get(tf, "-") for tf in _DISCOVERY_TRIGGER_TFS)
+        _LAST_FULL_SCAN_AT[symbol] = time.monotonic()
+
+
+def _extend_discovery_bundle(bundle, timeframes):
+    """Load optional enrichment frames only for symbols that found a core."""
+    missing = []
+    for tf in (timeframes or ()):
+        try:
+            frame = bundle.get(tf)
+        except Exception:
+            frame = None
+        if frame is None or not len(frame):
+            missing.append(tf)
+    if not missing:
+        return bundle
+    extra = get_market_bundle(
+        bundle.symbol, tuple(missing), ticker=dict(bundle.ticker or {}))
+    for tf in missing:
+        try:
+            frame = extra.get(tf)
+            if frame is not None and len(frame):
+                bundle.frames[tf] = frame
+        except Exception:
+            pass
+    return bundle
+
+
 def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
-    """True when this symbol has no new closed candle and no open chain."""
+    """True when this symbol has no new closed candle and no open chain.
+
+    Pure duplicate-work guard (owner 2026-12-02 «هرجا هدر رفتن و مصرف بیهوده
+    داریم جلوش رو بگیر»): if not one detection timeframe produced a new CLOSED
+    candle since the last analysis AND the last analysis already ran inside this
+    bar, re-running the same detectors over the same candles can only reproduce
+    the same answer. A symbol with an open chain, a symbol whose frames moved,
+    and every first-seen symbol are always analysed — so nothing can be missed,
+    only repeated work is dropped.
+    """
     try:
         stamp = _closed_stamp(bundle)
         prev = _LAST_CLOSED_STAMPS.get(symbol)
@@ -323,36 +707,181 @@ def _symbol_may_skip(symbol: str, bundle, open_symbols: set) -> bool:
             return False
         if symbol in open_symbols:
             return False
-        return (time.monotonic() - _LAST_FULL_SCAN_AT.get(symbol, 0.0)) < _UNCHANGED_RETRY_SECONDS
+        _bar = _fastest_scan_tf_seconds()
+        _window = min(float(_UNCHANGED_RETRY_SECONDS), max(120.0, _bar))
+        return (time.monotonic() - _LAST_FULL_SCAN_AT.get(symbol, 0.0)) < _window
     except Exception:
         return False
+
+
+def _score10_cadence_bypass(candidate) -> bool:
+    """Only the canonical finite publication score can bypass hourly cadence."""
+    try:
+        from analysis.publication_policy import publication_score
+        score = publication_score(candidate)
+        return score is not None and score >= 10.0
+    except Exception:
+        return False
+
+
+def _has_cadence_public_receipt(candidate, publication_kind: str) -> bool:
+    """Whether an attempted package produced any user-visible Telegram owner.
+
+    A multi-destination sender can return false after Main succeeded but a
+    required mirror failed. That publication has already spent its slot; its
+    retry must resume idempotently rather than release capacity to a sixth
+    signal in the same hour.
+    """
+    md = getattr(candidate, "metadata", None)
+    md = md if isinstance(md, dict) else {}
+    kind = str(publication_kind or "").strip().lower()
+    if kind == "alert":
+        keys = (
+            "education_message_id", "education_chart_message_id",
+            "alerts_short_message_id", "education_separator_message_id",
+            "pro_separator_message_id",
+        )
+    elif kind == "confirmation":
+        keys = (
+            "confirmation_chart_message_id", "confirmation_photo_message_id",
+            "confirmation_message_sent", "confirmation_chart_sent",
+        )
+    else:
+        return False
+    return any(bool(md.get(key)) for key in keys)
+
+
+def _settle_publication_cadence(candidate, publication_kind: str,
+                                reservation, sent: bool) -> bool:
+    """Commit a real/partial publication; release a receipt-free failure."""
+    try:
+        from analysis.publication_cadence import (commit_publication,
+                                                  release_publication)
+        if bool(sent) or _has_cadence_public_receipt(candidate, publication_kind):
+            committed = commit_publication(candidate, reservation)
+            if not committed:
+                print(f"PUBLICATION_CADENCE_COMMIT_PENDING | "
+                      f"{getattr(candidate, 'signal_id', '?')} | "
+                      f"{publication_kind}")
+            return bool(committed)
+        released = release_publication(candidate, reservation)
+        if not released and not getattr(reservation, "bypassed", False):
+            print(f"PUBLICATION_CADENCE_RELEASE_PENDING | "
+                  f"{getattr(candidate, 'signal_id', '?')} | "
+                  f"{publication_kind}")
+        return False
+    except Exception as exc:
+        print(f"PUBLICATION_CADENCE_SETTLE_ERROR | "
+              f"{getattr(candidate, 'signal_id', '?')} | "
+              f"{publication_kind} | {exc}")
+        return False
+
+
+def _send_confirmed_with_cadence(candidate, chart_df) -> bool:
+    """Apply the atomic confirmation book at the final Telegram boundary."""
+    try:
+        from analysis.publication_cadence import reserve_publication
+        reservation = reserve_publication(candidate, "confirmation")
+    except Exception as exc:
+        candidate.metadata["publication_cadence_last_reason"] = "STORAGE_ERROR"
+        print(f"PUBLICATION_CADENCE_RESERVE_ERROR | "
+              f"{getattr(candidate, 'signal_id', '?')} | confirmation | {exc}")
+        return False
+    candidate.metadata["publication_cadence_last_reason"] = reservation.reason
+    if not reservation.allowed:
+        print(f"PUBLICATION_CADENCE_BLOCK | "
+              f"{getattr(candidate, 'setup_code', '?')} | confirmation | "
+              f"{reservation.reason} | {getattr(candidate, 'signal_id', '?')}")
+        return False
+    try:
+        sent = bool(send_confirmed(candidate, chart_df))
+    except Exception:
+        _settle_publication_cadence(
+            candidate, "confirmation", reservation, False)
+        raise
+    _settle_publication_cadence(
+        candidate, "confirmation", reservation, sent)
+    return sent
+
+
+def _discovery_universe():
+    """Discovery symbols: Radar-nominated when enabled, else top-100 list.
+
+    SMART_MONEY_UNIVERSE_SOURCE=radar switches the source. Any other value
+    (including unset) keeps the existing UNIVERSE behaviour unchanged.
+    """
+    if str(os.getenv("SMART_MONEY_UNIVERSE_SOURCE", "") or "").strip().lower() != "radar":
+        return UNIVERSE.get()
+    try:
+        from smart_money.store import SqlRadarStore
+        from smart_money.universe_feed import load_radar_universe
+        symbols, metrics = load_radar_universe(SqlRadarStore())
+        from data.universe import RADAR_NOMINATED_SYMBOLS as _nominated
+        _nominated.clear()
+        _nominated.update(symbols)
+        print(f"RADAR_UNIVERSE | symbols={len(symbols)}")
+        return symbols, metrics
+    except Exception as exc:
+        print(f"RADAR_UNIVERSE_FAILED | {exc}")
+        return [], {}
 
 
 def run_discovery_scan() -> Dict[str, int]:
     """Find educational setups; never writes unconfirmed rows to Supabase."""
     started = time.monotonic()
-    symbols, metrics = UNIVERSE.get()
-    # Viva's priority rule: symbols with an open alert get scanned FIRST (in
-    # the order their alerts were issued) so follow-up scenarios on them
-    # surface before anything else.
     try:
+        from data.fetcher import cost_counters as _cost_snapshot
+        _market_cost_before = _cost_snapshot()
+    except Exception:
+        _market_cost_before = {}
+    try:
+        from data.history_store import history_cost_counters as _hist_snapshot
+        _history_cost_before = _hist_snapshot()
+    except Exception:
+        _history_cost_before = {}
+    symbols, metrics = _discovery_universe()
+    # Non-bypassable pre-fetch boundary: a venue suffix/rank cannot spend a
+    # scanner seat. Every crypto symbol must carry independent native proof and
+    # the CRYPTO role; the three explicit macro roles remain futures-only and
+    # are admitted by universe_market_eligibility below when needed.
+    _raw_symbols = list(symbols)
+    symbols = [
+        symbol for symbol in _raw_symbols
+        if universe_market_eligibility(symbol, metrics.get(symbol, {}))[0]
+    ]
+    _universe_blocked = len(_raw_symbols) - len(symbols)
+    if _universe_blocked:
+        print(f"UNIVERSE_PRE_SCAN_BLOCK | count={_universe_blocked}")
+    # Load only the lightweight active-book projection ONCE. Production had
+    # 635 live/private rows averaging ~24 KB each; rebuilding every full nested
+    # candidate merely to collect symbols/counters inflated one discovery pass
+    # until the 1 GiB Railway cgroup killed it.
+    _open_syms: set = set()
+    _scan_open_by_setup: Dict[str, int] = {}
+    try:
+        _active_book = get_active_candidate_book() or []
         active_symbols = []
-        for candidate in get_active_candidates():
-            if candidate.setup_code == "PINVAL":
+        for row in _active_book:
+            symbol = str(row.get("symbol") or "").upper()
+            setup = str(row.get("setup_code") or "").upper()
+            status = str(row.get("status") or "").upper()
+            if symbol:
+                _open_syms.add(symbol)
+            if status in {"EDUCATIONAL", "APPROACHING"} and setup:
+                _scan_open_by_setup[setup] = int(
+                    _scan_open_by_setup.get(setup, 0) or 0) + 1
+            if setup == "PINVAL":
                 continue
-            if candidate.symbol in symbols and candidate.symbol not in active_symbols:
-                active_symbols.append(candidate.symbol)
+            if symbol in symbols and symbol not in active_symbols:
+                active_symbols.append(symbol)
         if active_symbols:
             symbols = active_symbols + [s for s in symbols if s not in active_symbols]
     except Exception:
-        pass
-    stats = {"symbols": len(symbols), "detected": 0, "new": 0, "errors": 0}
-    _open_syms: set = set()
-    try:
-        for _c in get_active_candidates():
-            _open_syms.add(_c.symbol)
-    except Exception:
-        pass
+        _scan_open_by_setup = {}
+    finally:
+        _active_book = []
+    stats = {"symbols": len(symbols), "detected": 0, "new": 0, "errors": 0,
+             "universe_blocked": _universe_blocked}
     # Viva 2026-09-11 («یهو ۱۰۰۰ تا هشدار میاد»): one scan cycle may open only a
     # bounded number of NEW detailed alerts; everything beyond that defers to
     # the next scan instead of flooding the channels in a single burst.
@@ -382,14 +911,13 @@ def run_discovery_scan() -> Dict[str, int]:
 
     def _budget_ok(cand, relaxed: bool = False) -> bool:
         _sc = str(getattr(cand, "setup_code", "") or "").upper()
-        # ── R99q31h FAIR SHARE (his 10-20: the `budget` gate was throttling
-        # PINVAL — funnel `PINVAL seen=66 ready_new=4 budget=58`). The per-setup
-        # share was a hard wall: a family with 60 ready candidates posted 4 and
-        # the remaining 56 were counted and DROPPED, never retried. In the
-        # end-of-cycle retry pass (relaxed=True) the cap doubles, so leftover
-        # cycle budget flows to whichever family still has demand. Volume is
-        # unchanged in the sweep and still bounded by the hourly cap (10 per
-        # setup per clock hour) and the weekly wallet above it.
+        # Score 10 is exceptional by product law: neither the five-slot hourly
+        # book nor this process-local burst smoother may delay it. Quality,
+        # ownership, duplicate and persistence gates still run normally.
+        if _score10_cadence_bypass(cand):
+            return True
+        # The scan budget is only an in-process anti-burst/fair-share smoother.
+        # Durable publication volume is owned solely by publication_cadence.
         _cap = _per_setup_cap * 2 if relaxed else _per_setup_cap
         if _setup_used.get(_sc, 0) >= _cap:
             return False
@@ -401,42 +929,84 @@ def run_discovery_scan() -> Dict[str, int]:
         _md9 = getattr(cand, "metadata", None) or {}
         _is_watch = str(_md9.get("viva_state") or "").upper().startswith("S0_WATCH")
         _sc9 = str(getattr(cand, "setup_code", "") or "").upper()
-        if not _is_watch and not _budget_ok(cand, relaxed):
-            stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
-            return False
-        _b9 = _watch_budget if _is_watch else _edu_budget
-        if _is_watch and _b9["left"] <= 0:
-            stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
-            return False
-        if not _is_watch:
-            _setup_used[_sc9] = _setup_used.get(_sc9, 0) + 1
-            if _edu_budget["left"] <= 0:
-                _b9 = _break_reserve
-        _b9["left"] -= 1
-        # ── r60.2 send-idempotency (his duplicate-post reports: INJ×2, OKB×2,
-        # LINK 1d×2, ALGO PINVAL K795612×2 within one minute): two lanes can
-        # carry the SAME candidate id (main scan + pinned mini-pass) and each
-        # posts its own message. ONE Telegram post per signal id, ever — the
-        # guard is set only AFTER a successful send, so budget-deferred
-        # candidates still retry on the next pass.
+        _exceptional9 = _score10_cadence_bypass(cand)
+
+        # r60.2 send idempotency runs before either budget. A retry that already
+        # owns a complete alert is a no-op and must not consume another slot.
         _post_key = ""
         try:
-            from database.bot_kv import get_json as _gj60
+            from database.bot_kv import get_json_fresh as _gj60
             import time as _t60
             _post_key = f"posted|{str(getattr(cand, 'signal_id', '') or '')}"
             _prev = _gj60(_post_key, {}) or {}
             if float(_prev.get("ts") or 0) > _t60.time() - 36 * 3600:
                 stats["dup_send_blocked"] = stats.get("dup_send_blocked", 0) + 1
-                return True   # already posted — treat as success, no second post
+                # Discovery may have pre-reserved immediately before entering
+                # this helper. The durable posted marker proves this is a no-op,
+                # so that fresh pending token must not consume an hourly slot.
+                try:
+                    from analysis.publication_cadence import (
+                        release_publication, reserve_publication)
+                    _dup_res9 = reserve_publication(cand, "alert")
+                    if (_dup_res9.allowed
+                            and _dup_res9.reason not in {
+                                "ALREADY_COMMITTED",
+                                "SCORE10_BYPASS_COMMITTED",
+                            }):
+                        release_publication(cand, _dup_res9)
+                except Exception:
+                    pass
+                return True
         except Exception:
             _post_key = ""
-        _sent = send_educational_setup(cand, frame)
+
+        if not _exceptional9:
+            if not _is_watch and not _budget_ok(cand, relaxed):
+                stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
+                return False
+            _b9 = _watch_budget if _is_watch else _edu_budget
+            if _is_watch and _b9["left"] <= 0:
+                stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
+                return False
+            if not _is_watch:
+                _setup_used[_sc9] = _setup_used.get(_sc9, 0) + 1
+                if _edu_budget["left"] <= 0:
+                    _b9 = _break_reserve
+            _b9["left"] -= 1
+
+        # Exact cross-worker boundary: reserve atomically immediately before the
+        # Telegram package. Alert and confirmation own separate five-slot books.
+        try:
+            from analysis.publication_cadence import reserve_publication
+            _cadence9 = reserve_publication(cand, "alert")
+        except Exception as _cadence_exc9:
+            print(f"PUBLICATION_CADENCE_RESERVE_ERROR | "
+                  f"{getattr(cand, 'signal_id', '?')} | alert | {_cadence_exc9}")
+            return False
+        if not _cadence9.allowed:
+            stats["hourly_cadence_deferred"] = int(
+                stats.get("hourly_cadence_deferred", 0)) + 1
+            try:
+                _t(cand)["hourly_cadence_deferred"] = int(
+                    _t(cand).get("hourly_cadence_deferred", 0)) + 1
+            except Exception:
+                pass
+            print(f"PUBLICATION_CADENCE_BLOCK | {_sc9} | alert | "
+                  f"{_cadence9.reason} | {getattr(cand, 'signal_id', '?')}")
+            return False
+
+        try:
+            _sent = send_educational_setup(cand, frame)
+        except Exception:
+            _settle_publication_cadence(cand, "alert", _cadence9, False)
+            raise
         if _sent and _post_key:
             try:
                 from database.bot_kv import set_json as _sj60
                 _sj60(_post_key, {"ts": _t60.time()})
             except Exception:
                 pass
+        _settle_publication_cadence(cand, "alert", _cadence9, bool(_sent))
         if _sent:
             # R64.5: the zone now belongs to this chain — register it so no
             # follow-up detection of the same zone opens a second alert.
@@ -457,46 +1027,93 @@ def run_discovery_scan() -> Dict[str, int]:
             "absorbed": 0, "license_cap": 0, "same_zone_quiet": 0, "sep2pct": 0,
             "budget_deferred": 0, "add_failed": 0, "educate_failed": 0, "chain_slot": 0,
             "open_zone_dup": 0,
+            # Branches below used to have only global counters (or none), so a
+            # setup could read seen>0 / ready_new=0 with no accountable exit.
+            "control_gated": 0, "freshness_error": 0,
+            "score10_private_hold": 0, "score10_hold_refreshed": 0,
+            "score10_hold_error": 0, "private_golden_hold": 0,
+            "reservation_failed": 0,
+            "hourly_cadence_deferred": 0, "funnel_exception": 0,
         })
-    # ── R99q28 SESSION GATE (his 10-19 «بقیه اوقات بین سشن ها کلا اسکن قطع
-    # بشه .. از ۱۵ دقیقه قبل از هر سشن اسکن پیدا کردن موقعیت رو اعمال بکنه»):
-    # discovery only looks for NEW positions inside a session window. The
-    # monitor loop is a different function and keeps confirming, hitting and
-    # stopping exactly as before — nothing open is ever abandoned.
-    try:
-        from analysis import tiered_scan as _tsess
-        if not _tsess.in_scan_window():
-            _nxt = _tsess.next_session()
-            print(f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC] "
-                  f"Discovery paused between sessions — next: {_nxt[0]} "
-                  f"in {_nxt[1]} min (VIVA_SESSION_SCAN_GATE=0 to disable)")
-            stats["session_scan_paused"] = stats.get("session_scan_paused", 0) + 1
-            return stats
-    except Exception:
-        pass
+    # Discovery no longer closes between trading sessions. Quality/ownership
+    # filters decide what is publishable; the atomic hourly cadence below is
+    # the only time-shaped publication quota for futures setup alerts.
     print(
         f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC] "
         f"Discovery scan started for {len(symbols)} dynamic symbols"
     )
+    # Closed-bar moat: the first symbol syncs normally, the rest of the pass
+    # waits out a candle boundary that is only seconds away instead of buying a
+    # bar twice (see data.fetcher._pair_boundary_gate).
+    try:
+        from data.fetcher import set_tape_pass as _set_tape_pass
+        _set_tape_pass(("1d", "4h", "2h", "1h", "30m", "15m", "5m"))
+    except Exception:
+        pass
+    _boundary_waited = False
     for index, symbol in enumerate(symbols, start=1):
         if _SHUTDOWN:
             break
+        _candidate_in_funnel = None
+        _candidate_cadence_reservation = None
+        _candidate_terminal_before = 0
         try:
-            # r48 (Viva 09-27): the futures discovery bundle carries the two
-            # NEW trigger frames (30m, 2h) — derived locally, zero extra calls.
-            bundle = get_market_bundle(
-                symbol, ("1d", "4h", "2h", "1h", "30m", "15m", "5m"),
-                ticker=metrics.get(symbol, {}))
-            # ── Round-15: no new closed candle on any detection timeframe and no
-            # open chain on this symbol ⇒ nothing can be detected that the last
-            # pass did not already see. (Guarded, fail-open, 15-min window.)
-            if _symbol_may_skip(symbol, bundle, _open_syms):
-                stats["skipped_unchanged"] = stats.get("skipped_unchanged", 0) + 1
+            # No-loss prefetch gate: immutable closed bars are compared with the
+            # last successfully processed receipts *before* any pandas bundle,
+            # copy, resample or venue sync is allocated.  An active lifecycle
+            # chain keeps the old fail-open behaviour and is never optimized
+            # away merely because the closed-bar receipt is unchanged.
+            _open_chain = str(symbol or "").upper() in _open_syms
+            _planned_due = _discovery_due_tfs(symbol, force=_open_chain)
+            if not _planned_due:
+                stats["prefetch_unchanged"] = \
+                    stats.get("prefetch_unchanged", 0) + 1
                 if index % 10 == 0:
+                    _release_if_memory_pressure("discovery-pressure")
                     print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
                 continue
-            _LAST_FULL_SCAN_AT[symbol] = time.monotonic()
-            candidates = scan_bundle(bundle)
+            # One boundary wait per pass, only when there is real work. Re-read
+            # the expected stamps afterwards in case the wait crossed a close.
+            if index > 1 and not _boundary_waited:
+                _boundary_waited = True
+                try:
+                    from data.fetcher import wait_for_pass_boundary as _wait_boundary
+                    _waited = _wait_boundary()
+                    if _waited:
+                        print(f"  boundary wait {_waited:.0f}s — rest of the pass "
+                              f"reads the fresh candle once")
+                        _planned_due = _discovery_due_tfs(
+                            symbol, force=_open_chain)
+                except Exception:
+                    pass
+            _fetch_tfs = _discovery_detection_tfs(_planned_due)
+            bundle = get_market_bundle(
+                symbol, _fetch_tfs, ticker=metrics.get(symbol, {}))
+            # Clock preflight is never trusted as a receipt. Provider lag is
+            # checked against the actual returned bars; unchanged data is left
+            # unmarked so the next pass retries it.
+            _actual_due = _discovery_actual_due_tfs(
+                symbol, bundle, _planned_due, force=_open_chain)
+            if not _actual_due:
+                stats["provider_lag_skip"] = \
+                    stats.get("provider_lag_skip", 0) + 1
+                continue
+            stats["trigger_tfs_scanned"] = int(
+                stats.get("trigger_tfs_scanned", 0)) + len(_actual_due)
+            with cost_span("detector", lane="discovery",
+                           operation="detect_bundle"):
+                _core_candidates = detect_bundle(
+                    bundle, trigger_tfs=_actual_due)
+            # Shared score/context adapters retain their exact historical full
+            # bundle, but those optional frames are loaded only for the small
+            # minority of symbols whose detector actually produced a core.
+            if _core_candidates:
+                bundle = _extend_discovery_bundle(
+                    bundle,
+                    ("1d", "4h", "2h", "1h", "30m", "15m", "5m"))
+                candidates = enrich_bundle_candidates(bundle, _core_candidates)
+            else:
+                candidates = []
             # ── R99q14 PRE-BREAK EARLY-ALERT LAW (Viva 10-15, verbatim: «باید قبل
             # از اینکه قیمت به اضلاع الگوها … برسه اولین هشدار ابتدایی بده .. و
             # بعد از بریک تایید بده … در همه ستاپ‌ها یکسانه … فقط بدون هر ستاپ
@@ -508,7 +1125,7 @@ def run_discovery_scan() -> Dict[str, int]:
             try:
                 from analysis.prebreak_lane import prebreak_candidates
                 _pb14 = prebreak_candidates(
-                    bundle,
+                    bundle, trigger_tfs=_actual_due,
                     skip_setups={str(getattr(_c, "setup_code", "") or "").upper()
                                  for _c in candidates})
                 if _pb14:
@@ -530,15 +1147,62 @@ def run_discovery_scan() -> Dict[str, int]:
                     print(f"TECHCLASSIC prebreak skipped {symbol}: {exc}")
             stats["detected"] += len(candidates)
             for candidate in candidates:
+                _candidate_in_funnel = candidate
+                _candidate_cadence_reservation = None
                 _t(candidate)["seen"] += 1
+                _candidate_terminal_before = _funnel_terminal_count(_t(candidate))
+                _eligible, _eligibility_reason = universe_market_eligibility(
+                    candidate.symbol, getattr(candidate, "market", {}) or {})
+                if not _eligible:
+                    _t(candidate)["universe_blocked"] = \
+                        _t(candidate).get("universe_blocked", 0) + 1
+                    stats["universe_candidate_blocked"] = \
+                        stats.get("universe_candidate_blocked", 0) + 1
+                    print(f"CANDIDATE_UNIVERSE_BLOCK | "
+                          f"{getattr(candidate, 'signal_id', '?')} | "
+                          f"{candidate.symbol} | {_eligibility_reason}")
+                    continue
                 # r30 anti-flood: this exact scenario was cancelled/expired
                 # recently — do NOT resurrect it as a «new» chain (the LTC
                 # invalidate→re-find→invalidate loop flooded 113 msgs/20min).
                 if _tombstone_hit(candidate):
                     _t(candidate)["dup"] += 1
                     continue
-                if candidate.score < SETTINGS.educational_min_score:
+                # TECHCLASSIC 15m remains detectable only as a private research
+                # chain.  Stamp it before similarity/absorb so the durable holder
+                # can never lose its publication boundary on a fresh scan.
+                try:
+                    from analysis.setup_timeframes import (
+                        mark_techclassic_private_15m,
+                        techclassic_private_15m_candidate,
+                    )
+                    _tc15_private = techclassic_private_15m_candidate(candidate)
+                    if _tc15_private:
+                        mark_techclassic_private_15m(candidate)
+                except Exception as _tc15_admission_exc:
+                    _tc15_private = False
+                    print(f"TECHCLASSIC_15M_ADMISSION_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | "
+                          f"{_tc15_admission_exc}")
+                # The permanent score-9 boundary owns both public admission and
+                # the internal 15m research lane.  Private admission performs no
+                # Telegram/public-code side effect; ordinary candidates enter at
+                # the public alert stage.
+                try:
+                    from analysis.publication_policy import publication_decision
+                    _initial_quality = publication_decision(
+                        candidate,
+                        stage=("private_admission" if _tc15_private else "alert"))
+                except Exception as _quality_exc:
+                    _t(candidate)["publication_policy_error"] = \
+                        _t(candidate).get("publication_policy_error", 0) + 1
+                    print(f"INITIAL_PUBLICATION_POLICY_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {_quality_exc}")
+                    continue
+                if not _initial_quality.allowed:
                     _t(candidate)["low_score"] += 1
+                    _t(candidate)["publication_block"] = \
+                        _t(candidate).get("publication_block", 0) + 1
                     continue
                 # ── Viva 09-23: the mobile-app CONTROL gate (master pause +
                 # per-setup switches from bot_kv['webapp_control']). Fail-open:
@@ -547,6 +1211,8 @@ def run_discovery_scan() -> Dict[str, int]:
                     from webapp_viva import publish_allowed
                     if not publish_allowed(candidate):
                         stats["gated"] = stats.get("gated", 0) + 1
+                        _t(candidate)["control_gated"] = \
+                            _t(candidate).get("control_gated", 0) + 1
                         continue
                 except Exception:
                     pass
@@ -570,6 +1236,8 @@ def run_discovery_scan() -> Dict[str, int]:
                         continue
                 except Exception as _pub_exc:
                     stats["freshness_error"] = stats.get("freshness_error", 0) + 1
+                    _t(candidate)["freshness_error"] = \
+                        _t(candidate).get("freshness_error", 0) + 1
                     print(f"PUBLICATION_FRESHNESS_ERROR | "
                           f"{getattr(candidate, 'signal_id', '?')} | {_pub_exc}")
                     continue
@@ -578,44 +1246,42 @@ def run_discovery_scan() -> Dict[str, int]:
                 # r32: publish-time score snapshot — the chart info box of
                 # lifecycle/legacy renders reads this when the row score is 0.
                 try:
-                    candidate.metadata["publish_score"] = int(candidate.score or 0)
+                    if not _tc15_private:
+                        candidate.metadata["publish_score"] = int(candidate.score or 0)
                 except Exception:
                     pass
-                # 22:00–12:00 Asia/Tehran law: score-8/9 detections remain a
-                # private monitored row and may never leak merely because noon
-                # arrives.  A later genuine score-10 upgrade can release the
-                # same scenario immediately; TP/stop/closed traffic is outside
-                # this policy.  Geometry/capacity/dedupe checks below still run.
-                _score10_private_hold = False
+                # Historical score-10 clock metadata is retained only for a
+                # future deliberately-higher law.  The active permanent floor is
+                # 9 at every time, so score 9 must never receive a watch-only
+                # marker that could block its later confirmation.
                 try:
-                    from analysis.publication_policy import publication_decision
-                    _score10_decision = publication_decision(candidate, stage="alert")
-                    if (not _score10_decision.allowed
-                            and _score10_decision.reason == "SCORE_BELOW_SCORE10_WINDOW"):
-                        candidate.metadata["score10_window_hold"] = True
-                        candidate.metadata["score10_window_hold_reason"] = \
-                            _score10_decision.reason
+                    from analysis.publication_policy import (
+                        PUBLICATION_MIN_SCORE, SCORE10_WINDOW_MIN_SCORE,
+                        score10_window_active,
+                    )
+                    _watch_score = float(getattr(candidate, "score", 0) or 0)
+                    if (SCORE10_WINDOW_MIN_SCORE > PUBLICATION_MIN_SCORE
+                            and score10_window_active()
+                            and _watch_score < SCORE10_WINDOW_MIN_SCORE
+                            and _initial_quality.allowed and not _tc15_private):
+                        candidate.metadata["score10_watch_only"] = True
+                        candidate.metadata["score10_watch_only_reason"] = \
+                            "QUIET_WINDOW_PUBLIC_WATCH_ONLY"
                         candidate.metadata["score10_window_tz"] = "Asia/Tehran"
-                        candidate.metadata["score10_window_hold_started_at"] = \
-                            datetime.now(timezone.utc).isoformat(timespec="seconds")
-                        _score10_private_hold = True
+                        candidate.metadata.setdefault(
+                            "score10_watch_only_started_at",
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 except Exception as _score10_exc:
-                    # Fail closed only for a proven policy decision.  A policy
-                    # import/runtime fault is observable and leaves the legacy
-                    # score>=8 boundary in control rather than killing scans.
-                    print(f"SCORE10_WINDOW_POLICY_ERROR | "
+                    print(f"SCORE_WINDOW_POLICY_ERROR | "
                           f"{getattr(candidate, 'signal_id', '?')} | {_score10_exc}")
-                # ── R64.5 OPEN-ZONE LAW (his 10-03, ALBROX K884147 vs K948189,
-                # two initial alerts one zone apart in <40min): the structural
-                # lanes are exempt from the generic chain gates, so their ONLY
-                # dedupe was float-exact keys. Before ANY publication (and
-                # before a public code is even reserved): if this lane already
-                # posted the initial alert for this (setup, symbol, trigger-TF,
-                # direction) ZONE and the chain is unresolved — stay silent.
-                # The ORIGINAL chain resolves by update / confirm / abort at
-                # its own (correct) level; nothing else in its flow changes.
-                if (str(getattr(candidate, "setup_code", "") or "").upper() in _STRUCTURAL_QUALITY_LANES
-                        and _open_zone_dup(candidate)):
+                # ── R64.5 OPEN-ZONE LAW (his 10-03 and the production ZEC
+                # 2026-12-11 pair): this is common anti-flood infrastructure,
+                # not a setup-entry exemption.  It therefore runs for EVERY
+                # setup before identity reservation.  The key keeps setup,
+                # symbol, trigger-TF and direction independent, while an
+                # explicit lineage mismatch preserves genuinely separate pivot
+                # lifecycles in the same price neighborhood.
+                if _open_zone_dup(candidate):
                     stats["open_zone_dup"] = stats.get("open_zone_dup", 0) + 1
                     _t(candidate)["open_zone_dup"] = _t(candidate).get("open_zone_dup", 0) + 1
                     print(f"OPEN_ZONE_DUP | {candidate.setup_code} | {candidate.symbol} | "
@@ -648,7 +1314,8 @@ def run_discovery_scan() -> Dict[str, int]:
                     # seat immediately; no «سقف هشدار و تایید» exists.
                     _trig = str(candidate.trigger_timeframe or "").lower()
                     _concmax = max(1, int(getattr(
-                        SETTINGS, "chains_per_symbol_setup_24h", 3) or 3))
+                        SETTINGS, "preconfirm_chains_per_symbol_setup_tf",
+                        getattr(SETTINGS, "chains_per_symbol_setup_24h", 3)) or 3))
                     try:
                         live_chains = [
                             c for c in open_chains_for(candidate.symbol, candidate.setup_code, _trig)
@@ -766,6 +1433,11 @@ def run_discovery_scan() -> Dict[str, int]:
                     t = _t(candidate); t["dead_gate"] += 1
                     for g in blocked:
                         t["blocked"][g] = t["blocked"].get(g, 0) + 1
+                    # A private 15m candidate with a dead mandatory gate can
+                    # never become GOLDEN/executable.  It is neither persisted
+                    # nor converted into the public DEAD_GATE analysis card.
+                    if _tc15_private:
+                        continue
                     # Viva 2026-09-13 «فقط سیگنال‌های به‌دیتابیس‌رسیده هشدار
                     # و آپدیت می‌گیرند»: a dead-on-arrival alert is recorded as
                     # a DEAD_GATE row (tracks the lineage, consumes NO licence,
@@ -788,18 +1460,10 @@ def run_discovery_scan() -> Dict[str, int]:
                     if _dead_saved and not _dead_gate_recently_alerted(candidate):
                         _educate(candidate, _chart_frame(candidate, bundle))
                     continue
-                # Paper research permits several independent positions on a
-                # symbol/trigger. Capacity is counted in confirmed positions;
-                # it must never cause symbol-wide deletion of alerts.
-                if has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,
-                                                  candidate.setup_code):
-                    stats["suppressed_pre_tp1"] = stats.get("suppressed_pre_tp1", 0) + 1
-                    _t(candidate)["suppressed_pre_tp1"] += 1
-                    # A capacity-rejected detector row is neither persisted nor
-                    # monitored.  Publishing it created an untracked Telegram
-                    # package and an orphan public-code reservation, so it now
-                    # stays internal until a real slot exists.
-                    continue
+                # Execution capacity is intentionally NOT checked here. Public
+                # watches and pre-confirmation ready chains consume no confirmed
+                # seat; the confirmation persistence boundary is the sole place
+                # where a third (symbol, trigger, setup) position may be refused.
                 previous = find_similar(candidate)
                 # A private score-window holder owns this semantic scenario but
                 # no Telegram identity.  Refresh it in place so a detector-side
@@ -808,9 +1472,14 @@ def run_discovery_scan() -> Dict[str, int]:
                 if previous and str(previous.status or "").upper() == "QUALITY_HOLD":
                     try:
                         absorb_update_into_chain(previous, candidate)
+                        _mark_quality_hold_dirty(previous.signal_id)
                         stats["score10_hold_refreshed"] = int(
                             stats.get("score10_hold_refreshed", 0)) + 1
+                        _t(candidate)["score10_hold_refreshed"] = \
+                            _t(candidate).get("score10_hold_refreshed", 0) + 1
                     except Exception as _hold_absorb_exc:
+                        _t(candidate)["score10_hold_error"] = \
+                            _t(candidate).get("score10_hold_error", 0) + 1
                         print(f"SCORE10_HOLD_REFRESH_ERROR | "
                               f"{candidate.signal_id} | {_hold_absorb_exc}")
                     continue
@@ -821,24 +1490,41 @@ def run_discovery_scan() -> Dict[str, int]:
                 if previous and not is_material_update(previous, candidate):
                     _t(candidate)["dup"] += 1
                     continue  # identical state: leave the visible alert alone
-                if _score10_private_hold:
-                    # Internal-only by explicit user choice: no public code,
-                    # Telegram post, publication quota or concurrent public seat.
+
+                # New TECHCLASSIC 15m work is intentionally the only active
+                # private-admission lane.  It acquires durable semantic identity
+                # without a display code, cadence slot, Telegram message or
+                # public concurrency seat; the monitor will release one atomic
+                # confirmation package only if the first valid confirmation is
+                # graded GOLDEN.
+                if _tc15_private:
                     candidate.status = "QUALITY_HOLD"
+                    candidate.metadata["techclassic_private_admitted_at"] = \
+                        datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    candidate.metadata["techclassic_private_release_rule"] = \
+                        "FIRST_VALID_CONFIRMATION_MUST_BE_GOLDEN"
                     try:
-                        if add_candidate(candidate):
-                            stats["score10_private_hold"] = int(
-                                stats.get("score10_private_hold", 0)) + 1
-                            print(f"SCORE10_WINDOW_HOLD | {candidate.setup_code} | "
-                                  f"{candidate.symbol} | score={candidate.score} | "
-                                  f"{candidate.signal_id}")
-                        else:
-                            _t(candidate)["dup"] += 1
-                    except Exception as _hold_store_exc:
-                        stats["errors"] += 1
-                        print(f"SCORE10_HOLD_STORE_ERROR | "
-                              f"{candidate.signal_id} | {_hold_store_exc}")
+                        _private_saved = bool(add_candidate(candidate))
+                    except Exception as _private_add_exc:
+                        _private_saved = False
+                        print(f"TECHCLASSIC_15M_PRIVATE_STORE_ERROR | "
+                              f"{candidate.signal_id} | {_private_add_exc}")
+                    if not _private_saved:
+                        _t(candidate)["add_failed"] = \
+                            _t(candidate).get("add_failed", 0) + 1
+                        _t(candidate)["dup"] += 1
+                        continue
+                    stats["techclassic_15m_private_admitted"] = int(
+                        stats.get("techclassic_15m_private_admitted", 0)) + 1
+                    _t(candidate)["private_golden_hold"] = int(
+                        _t(candidate).get("private_golden_hold", 0)) + 1
+                    print(f"TECHCLASSIC_15M_PRIVATE_ADMIT | {candidate.symbol} | "
+                          f"score={candidate.score} | {candidate.signal_id}")
                     continue
+
+                # New rows continue as public WATCH chains. The historical
+                # score-window QUALITY_HOLD branch is retired; legacy holders
+                # above remain refreshable/releasable after reaching the active floor.
                 # Delete Telegram posts only for a proven update of this same
                 # scenario lineage. Same-symbol / same-trigger setups can be
                 # independent and must remain visible.
@@ -846,7 +1532,9 @@ def run_discovery_scan() -> Dict[str, int]:
                 # lineage is superseded — a deferred replacement used to delete
                 # the live chain's posts and then never publish its successor.
                 _is_watch62 = str((candidate.metadata or {}).get("viva_state") or "").upper().startswith("S0_WATCH")
-                if (not _is_watch62 and not _budget_ok(candidate)) or (_is_watch62 and _watch_budget["left"] <= 0):
+                if (not _score10_cadence_bypass(candidate)
+                        and ((not _is_watch62 and not _budget_ok(candidate))
+                             or (_is_watch62 and _watch_budget["left"] <= 0))):
                     stats["edu_cycle_deferred"] = stats.get("edu_cycle_deferred", 0) + 1
                     _t(candidate)["budget_deferred"] = _t(candidate).get("budget_deferred", 0) + 1
                     # ── R99q31h: the same rule the educate path already follows
@@ -859,88 +1547,67 @@ def run_discovery_scan() -> Dict[str, int]:
                     except Exception as _de31:
                         print(f"deferral queue warning {getattr(candidate, 'signal_id', '?')}: {_de31}")
                     continue  # not persisted; next scan retries when budget frees
-                # R99j TIER DAILY CAP (futures): the R99c cap never counted --
-                # nothing incremented the counter, so daily_budget_ok() was
-                # always True. Gate here (BEFORE add_candidate: a persisted
-                # row without a post is a GHOST chain) + incr after _educate.
-                # Not persisted; next scan retries when budget frees. Fail-open.
+                # Keep concurrency ownership and the futures trigger grid. The
+                # retired weekly wallet, session licence and legacy hourly pace
+                # no longer participate in futures publication.
                 try:
-                    # R99n (Viva 10-15): per-setup slots — EACH setup owns 30
-                    # concurrent chains; the global first-come pool is retired.
-                    # R99q (Viva 10-15, verbatim «گیت خشک‌کننده سیگنال‌های
-                    # ستاپ‌ها رو بردارررر»): the 25/day TOTAL budget no longer
-                    # gates anything — only the setup's own slots remain.
                     from analysis import tiered_scan as _tier99j
-                    try:
-                        _open99j = _tier99j.count_open_by_setup(
-                            get_active_candidates() or [])
-                    except Exception:
-                        _open99j = {}
                     if not _tier99j.concurrent_ok_for_setup(
                             str(getattr(candidate, "setup_code", "") or ""),
-                            _open99j):
+                            _scan_open_by_setup):
                         stats["tier_cap_skip"] = stats.get("tier_cap_skip", 0) + 1
                         _t(candidate)["tier_deferred"] = _t(candidate).get("tier_deferred", 0) + 1
                         continue
-                    # R99q7 (Viva 10-15 «قانون موقت جدید»): the daily frame is
-                    # BIAS ONLY in futures — it is never a setup trigger
-                    # («روزانه هم در اسپات داریم ... فقط جهت دیدن بایاس چک
-                    # می‌کنیم»). The 1d chart still prices the bias score.
                     _trig7 = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
                     if _trig7 not in _tier99j.SETUP_TRIGGER_TFS:
                         stats["bias_only_skip"] = stats.get("bias_only_skip", 0) + 1
                         _t(candidate)["bias_only_skip"] = _t(candidate).get("bias_only_skip", 0) + 1
                         continue
-                    # R99q7 weekly licence wallet: one pool PER SETUP across the
-                    # five trigger frames, refreshed at the ISO-week start.
-                    if not _tier99j.weekly_licence_ok(
-                            str(getattr(candidate, "setup_code", "") or "")):
-                        stats["weekly_licence_skip"] = stats.get("weekly_licence_skip", 0) + 1
-                        _t(candidate)["weekly_deferred"] = _t(candidate).get("weekly_deferred", 0) + 1
-                        continue
-                    # ── R99q24 WEEKLY PACE (his 10-17 «خشک شد»): a 200-licence
-                    # wallet must LAST the week instead of being burnt in one
-                    # burst night. Today may spend the honest daily share of
-                    # what is LEFT (VIVA_WEEKLY_PACE=0 switches it off).
-                    # ── R99q28 TRADING SESSIONS (his 10-19 «سشن های معاملاتی
-                    # را مشخص بکنی ... نیویورک ۱۵ ... لندن ۱۵ ... توکیو ۱۰»):
-                    # the flat daily pace is replaced by a per-session
-                    # licence book. VIVA_SESSION_LICENCES=0 falls back to it.
-                    if not _tier99j.session_licence_ok(
-                            str(getattr(candidate, "setup_code", "") or "")):
-                        stats["session_licence_skip"] = stats.get("session_licence_skip", 0) + 1
-                        _t(candidate)["session_deferred"] = _t(candidate).get("session_deferred", 0) + 1
-                        continue
-                    # R99q28: the session book REPLACES the flat daily pace.
-                    # Stacking both meant the tighter one always won — and on
-                    # 10-19 the flat pace was already at 25/25 for every setup,
-                    # so the funnel read ready_new=0 and pace=<everything> even
-                    # with the sessions switched on.
-                    # ── R99q30 (his 10-20). The TWO quota gates that were
-                    # meant to protect the wallet became the drought: the
-                    # session book and the flat weekly pace stacked, so the
-                    # tighter one always won, and the funnel read
-                    # pace=<every candidate>, ready_new=0, on every scan.
-                    # The cadence he asked for replaces BOTH sub-gates:
-                    # at most VIVA_HOURLY_CAP (10) alerts per setup per clock
-                    # hour. The weekly wallet above stays the outer bound, so
-                    # nothing about the 200-licence ceiling changes.
-                    if not _tier99j.hourly_pace_ok(
-                            str(getattr(candidate, "setup_code", "") or "")):
-                        stats["weekly_pace_skip"] = stats.get("weekly_pace_skip", 0) + 1
-                        _t(candidate)["weekly_pace_deferred"] = _t(candidate).get("weekly_pace_deferred", 0) + 1
-                        continue
                 except Exception:
                     pass
+
+                # Reserve the exact cross-worker slot BEFORE superseding an old
+                # lineage or minting public identity. A full book therefore
+                # cannot delete/replace a visible chain and leave a ghost.
+                try:
+                    from analysis.publication_cadence import reserve_publication
+                    _candidate_cadence_reservation = reserve_publication(
+                        candidate, "alert")
+                except Exception as _cadence_reserve_exc:
+                    _candidate_cadence_reservation = None
+                    print(f"PUBLICATION_CADENCE_RESERVE_ERROR | "
+                          f"{candidate.signal_id} | alert | {_cadence_reserve_exc}")
+                if (_candidate_cadence_reservation is None
+                        or not _candidate_cadence_reservation.allowed):
+                    stats["hourly_cadence_deferred"] = int(
+                        stats.get("hourly_cadence_deferred", 0)) + 1
+                    _t(candidate)["hourly_cadence_deferred"] = int(
+                        _t(candidate).get("hourly_cadence_deferred", 0)) + 1
+                    continue
+
                 # Every gate has passed and this candidate is about to acquire
-                # durable/public state.  Reserve exactly once at that boundary.
+                # durable/public state. Reserve public identity exactly once.
                 try:
                     reserve_public_code(candidate)
                 except Exception as exc:
                     stats["errors"] += 1
+                    _t(candidate)["reservation_failed"] = \
+                        _t(candidate).get("reservation_failed", 0) + 1
+                    try:
+                        from analysis.publication_cadence import release_publication
+                        release_publication(candidate, _candidate_cadence_reservation)
+                    except Exception:
+                        pass
                     print(f"Public-code reservation failed {candidate.signal_id}: {exc}")
                     continue  # fail closed; never publish an unreserved code
                 for prior in supersede_alert_lineage(candidate):
+                    try:
+                        _prior_setup = str(getattr(prior, "setup_code", "") or "").upper()
+                        if _prior_setup:
+                            _scan_open_by_setup[_prior_setup] = max(
+                                0, int(_scan_open_by_setup.get(_prior_setup, 0) or 0) - 1)
+                    except Exception:
+                        pass
                     try:
                         release_symbol_lock(prior.symbol, prior.signal_id)
                     except Exception:
@@ -956,14 +1623,28 @@ def run_discovery_scan() -> Dict[str, int]:
                         release_unattached_public_code(candidate.signal_id)
                     except Exception:
                         pass
+                    try:
+                        from analysis.publication_cadence import release_publication
+                        release_publication(candidate, _candidate_cadence_reservation)
+                    except Exception:
+                        pass
                     continue
+                _new_setup = str(getattr(candidate, "setup_code", "") or "").upper()
+                if _new_setup:
+                    _scan_open_by_setup[_new_setup] = int(
+                        _scan_open_by_setup.get(_new_setup, 0) or 0) + 1
                 # Advisory is asynchronous and isolated: a Gemini timeout can
                 # never block detection, confirmation, risk or Telegram send.
-                try:
-                    from ai.gemini_advisor import request_advisory_async
-                    request_advisory_async(candidate)
-                except Exception as exc:
-                    print(f"Gemini advisory enqueue warning {candidate.signal_id}: {exc}")
+                # Gemini is an optional non-execution advisory. Keep its provider
+                # import, thread-pool work and persistence fully off unless the
+                # operator explicitly enables GEMINI_ADVISOR_ENABLED=1.
+                if str(os.getenv("GEMINI_ADVISOR_ENABLED", "0") or "0").strip().lower() \
+                        in {"1", "true", "on", "yes"}:
+                    try:
+                        from ai.gemini_advisor import request_advisory_async
+                        request_advisory_async(candidate)
+                    except Exception as exc:
+                        print(f"Gemini advisory enqueue warning {candidate.signal_id}: {exc}")
                 # the detailed alert must exist BEFORE the row counts as a new
                 # chain — when the cycle budget is exhausted the candidate is
                 # left unpersisted so the very next scan retries it (nothing
@@ -985,29 +1666,34 @@ def run_discovery_scan() -> Dict[str, int]:
                     continue
                 stats["new"] += 1
                 _t(candidate)["ready_new"] += 1
-                try:  # R99j: the missing half of the tiered cap -- count it
-                    from analysis import tiered_scan as _tier99j2
-                    _tier99j2.daily_count_incr("futures")
-                except Exception:
-                    pass
-                try:  # R99q7: spend ONE weekly licence for this setup
-                    from analysis import tiered_scan as _tier99j3
-                    _tier99j3.weekly_licence_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                    _tier99j3.daily_setup_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                    # R99q30: and ONE slot in the current clock hour
-                    _tier99j3.hourly_pace_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                    # R99q28: and ONE session licence (fail-open)
-                    _tier99j3.session_licence_incr(
-                        str(getattr(candidate, "setup_code", "") or ""))
-                except Exception:
-                    pass
+                # Quota accounting is already atomically committed by
+                # _educate(). Legacy weekly/daily/session/hourly books are not
+                # spent by futures publications anymore.
+            # Receipt commit is deliberately after detector + funnel work. A
+            # symbol-level exception above leaves the bar due for replay.
+            _discovery_mark_processed(symbol, bundle, _actual_due)
             if index % 10 == 0:
+                _release_if_memory_pressure("discovery-pressure")
                 print(f"  scanned {index}/{len(symbols)} • new educational setups: {stats['new']}")
         except Exception as exc:
             stats["errors"] += 1
+            if _candidate_in_funnel is not None:
+                try:
+                    _failed_tally = _t(_candidate_in_funnel)
+                    # Do not double-count a candidate that already reached a
+                    # terminal branch and was followed by an unrelated symbol-
+                    # level failure (for example, the progress logger).
+                    if _funnel_terminal_count(_failed_tally) \
+                            <= _candidate_terminal_before:
+                        _failed_tally["funnel_exception"] = \
+                            _failed_tally.get("funnel_exception", 0) + 1
+                except Exception:
+                    pass
+            if (_candidate_in_funnel is not None
+                    and _candidate_cadence_reservation is not None):
+                _settle_publication_cadence(
+                    _candidate_in_funnel, "alert",
+                    _candidate_cadence_reservation, False)
             print(f"Discovery error {symbol}: {exc}")
     # ── R99q15 DEFERRED-EDUCATION RETRY (see the deferral above): every chain
     # the cycle budget could not post gets ONE more chance with the freed
@@ -1020,19 +1706,8 @@ def run_discovery_scan() -> Dict[str, int]:
             if _educate(_dc, _dfr, relaxed=True):
                 stats["edu_retry_posted"] = stats.get("edu_retry_posted", 0) + 1
                 stats["new"] += 1
-                # ── R99q31h: a RETRY posts for real, so it must SPEND for real.
-                # The retry pass used to publish without touching the quota
-                # book — no weekly licence, no daily set counter, no hourly
-                # pace, no session slot. Those alerts were invisible to the
-                # cadence that is supposed to bound them, so the hourly cap
-                # could be exceeded through the back door. Same accounting as
-                # the sweep, fail-open.
-                try:
-                    from analysis import tiered_scan as _tier31h
-                    _tier31h.spend_publish_licence(
-                        str(getattr(_dc, "setup_code", "") or ""), "futures")
-                except Exception as _ac31h:
-                    print(f"retry accounting warning {getattr(_dc, 'signal_id', '?')}: {_ac31h}")
+                # _educate owns the same atomic reservation/commit boundary in
+                # both the first pass and retry pass; no back-door spend exists.
                 continue
         except Exception as _dr_exc:
             print(f"deferred education retry error {getattr(_dc, 'signal_id', '?')}: {_dr_exc}")
@@ -1051,13 +1726,12 @@ def run_discovery_scan() -> Dict[str, int]:
             _streams = "?"
         try:
             from analysis import tiered_scan as _tier99s
-            _by99 = _tier99s.count_open_by_setup(
-                get_active_candidates() or [])
+            _by99 = dict(_scan_open_by_setup)
             _slots99 = {str(_k): {"open": int(_v),
                                   "cap": int(_tier99s.setup_cap(_k))}
                         for _k, _v in _by99.items()}
-            # R99q7: the weekly wallet must be readable from the DB summary
-            # («چند از ۲۰۰ مجوز این هفته خرج شد؟» without log diving).
+            # Legacy/Spot wallet remains readable for diagnostics. Futures
+            # publication no longer consults or spends this book.
             _lic99 = _tier99s.weekly_licence_snapshot(
                 list(_slots99.keys()) + ["PINVAL", "ALBROX", "TLBREAK",
                                          "TECHCLASSIC", "SPOT"])
@@ -1066,6 +1740,10 @@ def run_discovery_scan() -> Dict[str, int]:
                                          "cap": int(_tier99s.setup_cap(_k))})
         except Exception:
             _slots99, _lic99 = {}, {}
+        # Every ``seen`` candidate must finish in exactly one primary funnel
+        # outcome. A non-zero remainder is itself persisted, so the next silent
+        # setup can be located without production-log archaeology.
+        _reconcile_funnel_tally(tally)
         _summary = {
             "when": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "streams": _streams,
@@ -1171,16 +1849,40 @@ def run_discovery_scan() -> Dict[str, int]:
         rec = _exp.drain_polarity_recovers()
         if rec:
             print("  polarity-recovers: " + ", ".join(f"{k}:{n}" for k, n in sorted(rec.items())))
+        admission = _exp.drain_pinval_admission_rejects()
+        if admission:
+            print("  pinval-admission-rejects: "
+                  + ", ".join(f"{k}:{n}" for k, n in sorted(admission.items())))
     except Exception as _e:
         print(f"polarity-rejects diagnostic unavailable: {_e}")
-    try:   # round-68 TAPE: one cost line per pass — Railway-log proof of savings
-        from data.fetcher import cost_counters as _cc68
-        _c68 = _cc68()
-        print(f"  tape-cost venue_req={_c68.get('kline_calls',0)} "
-              f"route_hits={_c68.get('kline_cache_hits',0)} "
-              f"tape_serves={_c68.get('tape_serves',0)} "
-              f"tape_syncs={_c68.get('tape_syncs',0)} "
-              f"candles_dl={_c68.get('candles_downloaded',0)}")
+    try:   # one per-pass cost line — cumulative totals hid LRU regressions
+        from data.fetcher import cost_delta as _cd68, market_cache_stats as _mcs68
+        _c68 = _cd68(_market_cost_before)
+        _m68 = _mcs68()
+        try:
+            from data.history_store import history_cost_counters as _hc68
+            _hnow68 = _hc68()
+            _h68 = {k: int(v or 0) - int(_history_cost_before.get(k, 0) or 0)
+                    for k, v in _hnow68.items()}
+        except Exception:
+            _h68 = {}
+        stats["venue_req"] = _c68.get("kline_calls", 0)
+        stats["cold_tapes"] = _c68.get("tape_cold_fetches", 0)
+        stats["candles_dl"] = _c68.get("candles_downloaded", 0)
+        stats["tape_evictions"] = _c68.get("tape_evictions", 0)
+        print(f"  tape-cost pass venue_req={_c68.get('kline_calls',0)} "
+              f"cache_hits={_c68.get('kline_cache_hits',0)} "
+              f"cold={_c68.get('tape_cold_fetches',0)} "
+              f"growth={_c68.get('tape_growth_fetches',0)} "
+              f"small_sync={_c68.get('tape_small_syncs',0)} "
+              f"fresh_coalesced={_c68.get('tape_fresh_coalesced',0)} "
+              f"idle_skip={_c68.get('tape_idle_skips',0)} "
+              f"evict={_c68.get('tape_evictions',0)} "
+              f"candles_dl={_c68.get('candles_downloaded',0)} "
+              f"resident={_m68.get('tapes',0)}/{_m68.get('tape_cap',0)} "
+              f"route_frames={_m68.get('route_entries',0)} "
+              f"deep_mem_hit={_h68.get('memory_hits',0)} "
+              f"deep_kv={_h68.get('kv_loads',0)}")
     except Exception:
         pass
     # ── R99q15 ADAPTIVE DEEP CADENCE (his 10-16 verbatim: «هر ۶۰ دقیقه نیازه که
@@ -1197,6 +1899,11 @@ def run_discovery_scan() -> Dict[str, int]:
         print(f"  deep-cadence: good_finds={_good} interval_now={_deep_min15()}m")
     except Exception as _e15:
         print(f"deep-cadence mark skipped: {_e15}")
+    try:
+        from data.fetcher import set_tape_pass as _clear_tape_pass
+        _clear_tape_pass(())
+    except Exception:
+        pass
     return stats
 
 
@@ -1208,9 +1915,29 @@ def run_discovery_scan() -> Dict[str, int]:
 # signals — NO daily budget (Viva 09-28, r56: «محدودیت اسپات نداریم … هر وقت
 # موقعیت بود بیام بده»): a symbol may break an important pattern/trend area in
 # SEVERAL timeframes the same day and every one of them is delivered. The only
-# anti-spam layer is the per (symbol, tf, shape) stamp window.
+# anti-spam layer is the per (symbol, tf, shape) stamp window. Cost-control
+# default is off (SPOT_ENGINE_ENABLED=0); the product contract below remains
+# unchanged and can be re-enabled explicitly without losing its 1d frame.
+def _setup_deep_scan_enabled() -> bool:
+    """Whether the broad setup deep scan (discovery pass) may run.
+
+    Owner decision (Hypermany, 2026-12-13): setup deep scan is OFF until the
+    per-wallet replacement is live. Default is OFF in code, so a missing or
+    stale Railway variable can never re-enable the scan. Set
+    SETUP_DEEP_SCAN_ENABLED=1 only by explicit owner instruction.
+    """
+    return str(os.getenv("SETUP_DEEP_SCAN_ENABLED", "0") or "0").strip().lower() \
+        in {"1", "true", "on", "yes"}
+
+
 def _spot_enabled() -> bool:
-    return str(os.getenv("SPOT_ENGINE_ENABLED", "1")).strip().lower() in {"1", "true", "on", "yes"}
+    """Whether any Spot discovery/urgent-watch/line-watch work may run.
+
+    Cost-control default is OFF. Set SPOT_ENGINE_ENABLED=1 to resume the lane;
+    this local default does not change any already-running deployment's env.
+    """
+    return str(os.getenv("SPOT_ENGINE_ENABLED", "0") or "0").strip().lower() \
+        in {"1", "true", "on", "yes"}
 
 
 def _spot_stamp(key: str, window_hours: float, commit: bool = True) -> bool:
@@ -1244,54 +1971,283 @@ def _spot_tf_position_hours() -> float:
         return 24.0
 
 
-def _spot_tf_position_open(symbol: str, tf: str) -> bool:
-    """10-11 spam surgery (his one-position-per-trigger-TF law): True when
-    this (symbol, trigger-TF) already published a spot POSITION inside the
-    window -- a second confirm (ANY pattern) is then a dup. Read-only;
-    the marker is written by _spot_tf_position_commit AFTER success."""
+def _spot_lane(value: str = "") -> str:
+    """Normalize ownership to the legacy LIVE lane or an explicit MACRO lane."""
+    return "MACRO" if str(value or "").strip().upper() == "MACRO" else "LIVE"
+
+
+def _spot_tf_position_key(symbol: str, tf: str, lane: str = "LIVE",
+                          geometry_id: str = "") -> str:
+    base = f"{str(symbol or '').upper()}|{str(tf or '').upper()}"
+    if _spot_lane(lane) == "MACRO":
+        base += "|MACRO"
+    geometry = str(geometry_id or "").strip().lower()
+    return f"{base}|G|{geometry}" if geometry else base
+
+
+def _spot_tf_position_open(symbol: str, tf: str, lane: str = "LIVE",
+                           geometry_id: str = "") -> bool:
+    """Return whether this exact Symbol+TF+fingerprint owns a live position.
+
+    The three-argument form keeps rolling-deploy compatibility with historical
+    symbol/TF markers. Current detector rows always pass their fingerprint, so
+    valid sibling geometries do not suppress one another.
+    """
     try:
         from database.bot_kv import get_json as _g
         import time as _t
         data = _g("spot_tf_position", {}) or {}
-        ts = float(data.get(
-            f"{str(symbol or '').upper()}|{str(tf or '').upper()}") or 0)
+        ts = float(data.get(_spot_tf_position_key(
+            symbol, tf, lane, geometry_id)) or 0)
         return bool(ts and _t.time() - ts < _spot_tf_position_hours() * 3600.0)
     except Exception:
         return False
 
 
-def _spot_tf_position_commit(symbol: str, tf: str) -> None:
-    """Stamp the (symbol, TF) position -- call ONLY after a successful
-    publish (handoff law: never store a dedup marker before success)."""
+def _spot_tf_position_commit(symbol: str, tf: str, lane: str = "LIVE",
+                             geometry_id: str = "") -> None:
+    """Stamp an exact geometry only after a successful Telegram publish."""
     try:
         from database.bot_kv import get_json as _g, set_json as _s
         import time as _t
         data = {k: v for k, v in (_g("spot_tf_position", {}) or {}).items()
                 if _t.time() - float(v or 0) < 10 * 24 * 3600.0}
-        data[f"{str(symbol or '').upper()}|{str(tf or '').upper()}"] = _t.time()
+        data[_spot_tf_position_key(symbol, tf, lane, geometry_id)] = _t.time()
         _s("spot_tf_position", data)
     except Exception:
         pass
 
 
-def _spot_tf_position_clear(symbol: str, tf: str) -> None:
-    """Release the one-position-per-TF marker after that Spot trade is terminal."""
+def _spot_tf_position_clear(symbol: str, tf: str, lane: str = "LIVE",
+                            geometry_id: str = "") -> None:
+    """Release only the terminal fingerprint's active-position marker."""
     try:
         from database.bot_kv import get_json as _g, set_json as _s
-        key = f"{str(symbol or '').upper()}|{str(tf or '').upper()}"
         data = dict(_g("spot_tf_position", {}) or {})
-        data.pop(key, None)
+        exact = _spot_tf_position_key(symbol, tf, lane, geometry_id)
+        legacy = _spot_tf_position_key(symbol, tf, lane)
+        data.pop(exact, None)
+        # A lone pre-fingerprint marker can only belong to this rolling-deploy
+        # position. Never remove it when exact sibling seats exist.
+        exact_prefix = legacy + "|G|"
+        if geometry_id and not any(str(key).startswith(exact_prefix) for key in data):
+            data.pop(legacy, None)
+        elif not geometry_id:
+            data.pop(legacy, None)
         _s("spot_tf_position", data)
     except Exception:
         pass
+
+
+def _spot_symbol_owner_hours() -> float:
+    """At least two hourly rounds share one owner; live positions hold longer."""
+    try:
+        return max(3.0, float(os.getenv("SPOT_SYMBOL_OWNER_HOURS", "6") or 6))
+    except Exception:
+        return 6.0
+
+
+def _spot_symbol_position_key(symbol: str, tf: str = "", lane: str = "LIVE",
+                              geometry_id: str = "") -> str:
+    from analysis.spot_engine import spot_symbol_owner_key
+    base = spot_symbol_owner_key(symbol, tf, _spot_lane(lane))
+    geometry = str(geometry_id or "").strip().lower()
+    return (f"{base}|TF|{str(tf or '').upper()}|G|{geometry}"
+            if geometry else base)
+
+
+def _spot_symbol_position_open(symbol: str, tf: str = "",
+                               lane: str = "LIVE",
+                               geometry_id: str = "") -> bool:
+    """Duplicate guard scoped to the exact current geometry when available."""
+    sym = str(symbol or "").upper()
+    owner_lane = _spot_lane(lane)
+    owner_tf = str(tf or "").lower()
+    fingerprint = str(geometry_id or "").strip().lower()
+    if not sym:
+        return False
+    try:
+        from analysis.spot_engine import spot_positions_open
+        for row in (spot_positions_open() or {}).values():
+            if not isinstance(row, dict) or row.get("closed"):
+                continue
+            if str(row.get("symbol") or "").upper() != sym:
+                continue
+            row_lane = _spot_lane(row.get("spot_lane")
+                                  or ("MACRO" if row.get("spot_macro") else "LIVE"))
+            if row_lane != owner_lane:
+                continue
+            if fingerprint:
+                if (str(row.get("tf") or "").lower() == owner_tf
+                        and str(row.get("spot_pattern_id") or "").lower()
+                        == fingerprint):
+                    return True
+            elif owner_lane == "LIVE" or str(row.get("tf") or "").lower() == owner_tf:
+                return True
+        from database.bot_kv import get_json
+        marker = get_json("spot_symbol_owner", {}) or {}
+        key = _spot_symbol_position_key(sym, owner_tf, owner_lane, fingerprint)
+        ts = float(marker.get(key) or 0.0)
+        return bool(ts and time.time() - ts < _spot_symbol_owner_hours() * 3600.0)
+    except Exception:
+        # A dedupe-store fault must not manufacture a fresh public identity.
+        return True
+
+
+def _spot_symbol_position_commit(symbol: str, tf: str = "",
+                                 lane: str = "LIVE",
+                                 geometry_id: str = "") -> None:
+    """Commit this exact owner only after Telegram accepted the package."""
+    try:
+        from database.bot_kv import get_json, set_json
+        now = time.time()
+        state = {k: float(v or 0) for k, v in
+                 (get_json("spot_symbol_owner", {}) or {}).items()
+                 if now - float(v or 0) < 10 * 24 * 3600.0}
+        state[_spot_symbol_position_key(
+            symbol, tf, lane, geometry_id)] = now
+        set_json("spot_symbol_owner", state)
+    except Exception:
+        pass
+
+
+def _spot_symbol_position_clear(symbol: str, tf: str = "",
+                                lane: str = "LIVE",
+                                geometry_id: str = "") -> None:
+    try:
+        from database.bot_kv import get_json, set_json
+        state = dict(get_json("spot_symbol_owner", {}) or {})
+        state.pop(_spot_symbol_position_key(
+            symbol, tf, lane, geometry_id), None)
+        set_json("spot_symbol_owner", state)
+    except Exception:
+        pass
+
+
+def _spot_geometry_owner_key(symbol: str, tf: str, geometry_id: str,
+                             spot_lane: str = "LIVE") -> str:
+    """Exact owner seat: Symbol+TF+fingerprint, never a symbol-wide lock."""
+    from analysis.spot_engine import spot_symbol_owner_key
+    base = spot_symbol_owner_key(symbol, tf, _spot_lane(spot_lane))
+    return (f"{base}|TF|{str(tf or '').upper()}|G|"
+            f"{str(geometry_id or '').strip().lower()}")
+
+
+def _spot_geometry_owner_allows(symbol: str, tf: str, pattern: str,
+                                geometry_id: str = "",
+                                spot_lane: str = "LIVE") -> bool:
+    """Validate only the exact Symbol+TF+fingerprint ownership seat."""
+    sym = str(symbol or "").upper()
+    lane = str(tf or "").lower()
+    family = str(pattern or "").upper()
+    fingerprint = str(geometry_id or "").strip().lower()
+    if not (sym and lane and family):
+        return False
+    try:
+        from analysis.spot_engine import spot_symbol_owner_key
+        from database.bot_kv import get_json
+        state = dict(get_json("spot_geometry_owner", {}) or {})
+        if fingerprint:
+            owner = state.get(_spot_geometry_owner_key(
+                sym, lane, fingerprint, spot_lane))
+            # Legacy symbol-wide rows remain audit evidence but cannot suppress
+            # a current detector-owned fingerprint or its valid sibling.
+            if owner is None:
+                return True
+        else:
+            owner = state.get(spot_symbol_owner_key(
+                sym, lane, _spot_lane(spot_lane)))
+            if owner is None:
+                return True
+        if not isinstance(owner, dict):
+            return False
+        if time.time() - float(owner.get("ts") or 0.0) >= \
+                _spot_symbol_owner_hours() * 3600.0:
+            return True
+        return bool(
+            str(owner.get("tf") or "").lower() == lane
+            and str(owner.get("pattern") or "").upper() == family
+            and (not fingerprint or
+                 str(owner.get("geometry_id") or "").strip().lower()
+                 == fingerprint))
+    except Exception:
+        # Store uncertainty must not mint an unowned public chain.
+        return False
+
+
+def _spot_geometry_owner_commit(symbol: str, tf: str, pattern: str,
+                                geometry_id: str = "",
+                                spot_lane: str = "LIVE") -> bool:
+    """Commit one exact fingerprint only after Telegram accepts its package."""
+    sym = str(symbol or "").upper()
+    lane = str(tf or "").lower()
+    family = str(pattern or "").upper()
+    fingerprint = str(geometry_id or "").strip().lower()
+    if not (sym and lane and family and fingerprint):
+        return False
+    try:
+        from database.bot_kv import get_json, set_json
+        now = time.time()
+        ttl = _spot_symbol_owner_hours() * 3600.0
+        raw = dict(get_json("spot_geometry_owner", {}) or {})
+        state = {
+            key: value for key, value in raw.items()
+            if isinstance(value, dict)
+            and now - float(value.get("ts") or 0.0) < ttl
+        }
+        key = _spot_geometry_owner_key(sym, lane, fingerprint, spot_lane)
+        current = state.get(key)
+        if current and not (
+                str(current.get("tf") or "").lower() == lane
+                and str(current.get("pattern") or "").upper() == family
+                and str(current.get("geometry_id") or "").lower() == fingerprint):
+            return False
+        state[key] = {"tf": lane, "pattern": family,
+                      "geometry_id": fingerprint, "ts": now}
+        return set_json("spot_geometry_owner", state) is not False
+    except Exception:
+        return False
+
+
+def _spot_geometry_owner_clear(symbol: str, tf: str = "",
+                               spot_lane: str = "LIVE",
+                               geometry_id: str = "") -> None:
+    try:
+        from analysis.spot_engine import spot_symbol_owner_key
+        from database.bot_kv import get_json, set_json
+        state = dict(get_json("spot_geometry_owner", {}) or {})
+        if geometry_id:
+            state.pop(_spot_geometry_owner_key(
+                symbol, tf, geometry_id, spot_lane), None)
+        else:
+            # Rolling-deploy compatibility: only the old broad key is removed.
+            state.pop(spot_symbol_owner_key(
+                symbol, tf, _spot_lane(spot_lane)), None)
+        set_json("spot_geometry_owner", state)
+    except Exception:
+        pass
+
+
+def _spot_candidate_owner_lane(candidate) -> str:
+    md = getattr(candidate, "metadata", None) or {}
+    return _spot_lane(md.get("spot_lane")
+                      or ("MACRO" if md.get("spot_macro") else "LIVE"))
+
+
+def _spot_item_owner_lane(item: dict) -> str:
+    return _spot_lane((item or {}).get("spot_lane")
+                      or ("MACRO" if (item or {}).get("spot_macro") else "LIVE"))
 
 
 def _spot_candidate_stamp_key(candidate) -> str:
     md = getattr(candidate, "metadata", None) or {}
+    lane_suffix = ("|MACRO" if _spot_lane(md.get("spot_lane")
+                                           or ("MACRO" if md.get("spot_macro") else "LIVE"))
+                   == "MACRO" else "")
     return (f"spot|{str(getattr(candidate, 'symbol', '') or '').upper()}|"
             f"{str(getattr(candidate, 'trigger_timeframe', '') or '').upper()}|"
             f"{str(md.get('pattern_type') or '').upper()}|"
-            f"{str(md.get('spot_pattern_id') or 'legacy')}")
+            f"{str(md.get('spot_pattern_id') or 'legacy')}{lane_suffix}")
 
 
 def _spot_candidate_pattern_retired(candidate) -> bool:
@@ -1305,140 +2261,416 @@ def _spot_candidate_pattern_retired(candidate) -> bool:
         return False
 
 
-def _spot_hit_pass(bundles: dict) -> int:
-    """R99q15 SPOT HIT LANE (charts five…seven of a unique id, his 10-16 law:
-    «بعد ۳ تا هیت شدن .. هر شناسه از لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً
-    بیشتر نشه»).
+_SPOT_DOMINO_ALERT_PREFIX = {
+    # Strongest-only publication: when the scanner first sees a later stage,
+    # weaker unsent stages are obsolete and must never be backfilled in the
+    # same minute.  Already-published stages remain immutable receipts.
+    "initial": ("initial",),
+    "touch": ("touch",),
+    "break_watch": ("break_watch",),
+    "break_close": ("break_close",),
+}
 
-    Runs inside the spot pass and spends NO extra request: the live price of
-    each open position is the last (in-progress) close of the frame the pass
-    already fetched. Each rung is claimed through the journey ledger, so a
-    position can never grow past its unique id's 7-chart budget; when the
-    budget is spent the hit still posts — as a numbered TEXT-ONLY reply.
+
+def _spot_domino_alert_prefix(stage: str) -> tuple:
+    """Return only the strongest currently observed pre-confirmation stage."""
+    return _SPOT_DOMINO_ALERT_PREFIX.get(str(stage or "").lower(), ())
+
+
+def _spot_warning_publication_plan(items) -> list[tuple]:
+    """Freeze the one-stage scan plan before any claim/render side effect."""
+    from analysis.spot_engine import spot_domino_stage
+
+    plan = []
+    for item in list(items or []):
+        observed = spot_domino_stage(item)
+        for stage in _spot_domino_alert_prefix(observed):
+            plan.append((item, stage))
+    return plan
+
+
+def _spot_domino_display_stage(item: dict, domino_stage: str) -> str:
+    """Give synthetic/observed nodes truthful, unambiguous public labels."""
+    stage = str(domino_stage or "").lower()
+    raw = str((item or {}).get("stage") or "").upper()
+    if stage == "initial":
+        return "INSIDE"
+    if stage == "touch":
+        return "TOUCH"
+    if stage == "break_watch":
+        return "RETEST" if raw == "RETEST" else "NEAR_BREAK"
+    if stage == "break_close":
+        return "BREAK_DOWN" if raw == "BREAK_DOWN" else "BREAK_UP"
+    return raw or "INITIAL"
+
+
+def _spot_atomic_chart_frame(candidate, frame, *, price: float = 0.0,
+                             observed_at: str = "", event: str = "SPOT_STAGE",
+                             source: str = "SPOT_FRAME_SNAPSHOT"):
+    """Materialize one Spot quote that owns candle, tags, card and receipt."""
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    try:
+        quote = float(price or frame["close"].iloc[-1])
+    except Exception:
+        return None
+    clock = str(observed_at or datetime.now(timezone.utc).isoformat())
+    try:
+        from bot.messages_v7 import _materialize_lifecycle_event_snapshot
+        return _materialize_lifecycle_event_snapshot(
+            candidate, frame, {
+                "event": str(event or "SPOT_STAGE"),
+                "event_at": clock,
+                "live_price": quote,
+                "price_source": str(source or "SPOT_FRAME_SNAPSHOT"),
+            })
+    except Exception:
+        return None
+
+
+def _spot_publish_domino_alert_stage(item: dict, bundles: dict,
+                                     domino_stage: str) -> dict:
+    """Reserve, render and publish one required Spot alert stage.
+
+    Reservation happens before rendering so every artifact is keyed by the one
+    durable public id.  A render failure releases the claim because Telegram
+    was never contacted; a send failure remains owned by the publication-state
+    machine and is not blindly replayed here.
     """
+    result = {"ok": False, "posted": False, "mid": 0, "reason": ""}
+    try:
+        from analysis.spot_engine import (
+            build_spot_alert_candidate, spot_chain_abort_stage,
+            spot_chain_claim_stage,
+        )
+        from bot.messages_v7 import (
+            _publication_score_gate, _stage_chart, send_spot_alert,
+        )
+        payload = dict(item or {})
+        payload["_domino_stage"] = str(domino_stage or "").lower()
+        payload["stage"] = _spot_domino_display_stage(
+            payload, payload["_domino_stage"])
+        symbol = str(payload.get("symbol") or "").upper()
+        tf = str(payload.get("tf") or "").lower()
+        lane = _spot_item_owner_lane(payload)
+        geometry = str(payload.get("spot_pattern_id") or "").strip().lower()
+        # The complete public boundary (universe + score + geometry) must run
+        # before a durable claim and before a 2304×1296 render.  Production
+        # evidence showed 86 policy vetoes being labelled SEND_FAILED, leaving
+        # 86 pending initial claims and replaying 63 symbols every Spot pass.
+        candidate = build_spot_alert_candidate(payload)
+        if not _publication_score_gate(candidate, "spot_watch"):
+            result["reason"] = "POLICY_BLOCKED"
+            return result
+        claim = spot_chain_claim_stage(
+            symbol, tf, lane, geometry, payload["_domino_stage"],
+            public_code=str(payload.get("chain_code") or ""),
+            event_at=(payload.get("detected_at") or payload.get("bar_ts")),
+            independent_geometry=True)
+        if claim.get("committed"):
+            result.update({"ok": True, "mid": int(claim.get("message_id") or 0),
+                           "reason": "COMMITTED"})
+            return result
+        if not claim.get("acquired"):
+            result["reason"] = str(claim.get("reason") or "CLAIM_BLOCKED")
+            return result
+        payload["_domino_claim"] = claim
+        payload["chain_code"] = str(claim.get("code") or "")
+        candidate.signal_id = str(claim.get("code") or candidate.signal_id)
+        candidate.metadata = dict(candidate.metadata or {})
+        candidate.metadata["public_code"] = candidate.signal_id
+        candidate.metadata["spot_domino_stage"] = payload["_domino_stage"]
+        if claim.get("chart_required") is False:
+            mid = int(send_spot_alert(
+                payload, None, signal_id=candidate.signal_id,
+                artifact_stage=f"spot_{payload['_domino_stage']}") or 0)
+            if not mid:
+                result["reason"] = "SEND_FAILED"
+                return result
+            result.update({"ok": True, "posted": True, "mid": mid,
+                           "reason": "TEXT_PROGRESSION",
+                           "code": candidate.signal_id,
+                           "chart_reused": True})
+            return result
+        bundle = (bundles or {}).get(symbol)
+        frame = bundle.get(tf) if bundle is not None else None
+        if frame is None or not len(frame):
+            spot_chain_abort_stage(
+                symbol, tf, lane, geometry, payload["_domino_stage"],
+                str(claim.get("token") or ""))
+            result["reason"] = "FRAME_MISSING"
+            return result
+        ticker_event = bool(payload.get("_event_source") in {"ticker", "live"})
+        frame = _spot_atomic_chart_frame(
+            candidate, frame,
+            price=float(payload.get("close") or 0.0),
+            observed_at=str(payload.get("detected_at") or ""),
+            event=str(payload.get("stage") or "SPOT_STAGE"),
+            source=("SPOT_REALTIME_TICKER" if ticker_event
+                    else "SPOT_DETECTION_SNAPSHOT"),
+        )
+        if frame is None:
+            spot_chain_abort_stage(
+                symbol, tf, lane, geometry, payload["_domino_stage"],
+                str(claim.get("token") or ""))
+            result["reason"] = "ATOMIC_SNAPSHOT_MISSING"
+            return result
+        artifact_stage = f"spot_{payload['_domino_stage']}"
+        chart, file_id = _stage_chart(
+            candidate, artifact_stage, frame, confirmed=False,
+            live_snapshot=True)
+        if not chart and not file_id:
+            spot_chain_abort_stage(
+                symbol, tf, lane, geometry, payload["_domino_stage"],
+                str(claim.get("token") or ""))
+            result["reason"] = "CHART_MISSING"
+            return result
+        mid = int(send_spot_alert(
+            payload, chart, file_id=file_id, signal_id=candidate.signal_id,
+            artifact_stage=artifact_stage) or 0)
+        if not mid:
+            result["reason"] = "SEND_FAILED"
+            return result
+        try:
+            from analysis.spot_engine import spot_chart_budget_commit
+            spot_chart_budget_commit(lane, required_lifecycle=True)
+        except Exception:
+            pass
+        result.update({"ok": True, "posted": True, "mid": mid,
+                       "reason": "PUBLISHED", "code": candidate.signal_id})
+        return result
+    except Exception as exc:
+        result["reason"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+
+def _spot_adopt_current_chain_code(candidate) -> str:
+    """Adopt the durable geometry-bound Spot id after warning publication."""
+    try:
+        from analysis.spot_engine import spot_chain_snapshot
+        md = dict(getattr(candidate, "metadata", None) or {})
+        lane = _spot_candidate_owner_lane(candidate)
+        book = spot_chain_snapshot(
+            getattr(candidate, "symbol", ""),
+            getattr(candidate, "trigger_timeframe", ""), lane)
+        pid = str(md.get("spot_pattern_id") or "").lower()
+        if (str(book.get("geometry_id") or "").lower() == pid
+                and str(book.get("code") or "")):
+            md["public_code"] = str(book["code"])
+            md["spot_chain_one_id"] = True
+            candidate.metadata = md
+            candidate.signal_id = str(book["code"])
+        return str(md.get("public_code")
+                   or getattr(candidate, "signal_id", "") or "")
+    except Exception:
+        return str(getattr(candidate, "signal_id", "") or "")
+
+
+def _spot_confirmation_alert_item(candidate, frame) -> dict:
+    """Build the truthful closed-break warning that must parent confirmation."""
+    md = dict(getattr(candidate, "metadata", None) or {})
+    patterns = list(md.get("render_patterns") or md.get("pattern_commands") or [])
+    pattern = patterns[0] if patterns else {}
+    kind = str(md.get("pattern_type") or pattern.get("type") or "EDGE").upper()
+    fa = rule = ""
+    try:
+        from analysis.patterns import pattern_info
+        info = pattern_info(kind) or {}
+        fa, rule = str(info.get("fa") or ""), str(info.get("rule_fa") or "")
+    except Exception:
+        pass
+    close = float(getattr(candidate, "planned_entry", 0) or 0.0)
+    edge = float(md.get("spot_broken_level") or close)
+    atr = float(md.get("atr") or 0.0)
+    try:
+        if atr <= 0 and frame is not None and len(frame):
+            atr = float((frame["high"].astype(float) - frame["low"].astype(float))
+                        .tail(14).mean() or 0.0)
+    except Exception:
+        pass
+    return {
+        "stage": "BREAK_UP", "_event_source": "closed",
+        "symbol": str(getattr(candidate, "symbol", "") or "").upper(),
+        "tf": str(getattr(candidate, "trigger_timeframe", "") or "").lower(),
+        "side": "HIGH", "pattern": kind, "pattern_fa": fa, "rule_fa": rule,
+        "close": close, "edge": edge, "atr": atr,
+        "market": dict(getattr(candidate, "market", None) or {}),
+        "distance_pct": ((edge - close) / close * 100.0 if close else 0.0),
+        "vol_ratio": 0.0, "pattern_commands": patterns,
+        "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
+        "spot_macro": bool(md.get("spot_macro")),
+        "spot_lane": _spot_candidate_owner_lane(candidate),
+        "spot_macro_window": int(md.get("spot_macro_window") or 0),
+        "chain_code": str(md.get("public_code")
+                          or getattr(candidate, "signal_id", "") or ""),
+        "bar_ts": str(md.get("spot_break_bar") or md.get("confirm_bar") or ""),
+        "detected_at": str(getattr(candidate, "confirmed_at", "") or ""),
+        "sig": (f"{str(getattr(candidate, 'symbol', '') or '').upper()}|"
+                f"{str(getattr(candidate, 'trigger_timeframe', '') or '').lower()}|"
+                f"{kind}|HIGH|CONFIRM_CLOSE"),
+    }
+
+
+def _spot_ensure_confirmation_predecessor(candidate, bundle) -> bool:
+    """Validate the confirmation frame without backfilling obsolete alerts.
+
+    A confirmation may attach to the strongest stage that was genuinely
+    published earlier, or start directly when no warning was published.  It
+    must never manufacture initial/touch/break messages retrospectively.
+    """
+    try:
+        tf = str(getattr(candidate, "trigger_timeframe", "") or "").lower()
+        frame = bundle.get(tf) if bundle is not None else None
+        return bool(frame is not None and len(frame))
+    except Exception as exc:
+        print(f"spot confirmation frame warning: {exc}")
+        return False
+
+
+def _spot_hit_pass(bundles: dict) -> int:
+    """Publish TP1/TP2/TP3 as text progression under the geometry's one chart."""
     posted = 0
     try:
-        from analysis.spot_engine import (spot_positions_open as _spo,
-                                          spot_hit_scan as _shs,
-                                          spot_position_commit as _spc,
-                                          spot_hit_candidate as _shc,
-                                          _spot_journey_slot as _js15)
-        # E1 (audit 2026-10-19): `generate_chart` was never imported in this
-        # scope — every spot TP-hit that won a journey slot died on a NameError
-        # swallowed by the `except Exception` below, so the hit message was
-        # silently dropped. Bound here, once, for the whole pass.
-        from bot.messages_v7 import send_spot_hit as _ssh15, _stage_chart as _sc15
-        from database.bot_kv import get_json as _g15
-        import time as _t15
-        _open = _spo()
-        if not _open:
-            return 0
-        for _code, _pos in list(_open.items()):
+        from analysis.spot_engine import (
+            spot_chain_abort_stage, spot_chain_claim_stage,
+            spot_hit_scan, spot_position_commit, spot_positions_open,
+        )
+        from bot.messages_v7 import send_spot_hit
+        for code, pos in list((spot_positions_open() or {}).items()):
             try:
-                if _pos.get("closed"):
+                if not isinstance(pos, dict) or pos.get("closed"):
                     continue
-                _b = bundles.get(str(_pos.get("symbol") or "").upper())
-                if _b is None:
+                symbol = str(pos.get("symbol") or "").upper()
+                tf = str(pos.get("tf") or "").lower()
+                bundle = (bundles or {}).get(symbol)
+                frame = bundle.get(tf) if bundle is not None else None
+                if frame is None or not len(frame):
                     continue
-                _frame = _b.get(str(_pos.get("tf") or ""))
-                if _frame is None or not len(_frame):
+                price = float(frame["close"].iloc[-1])
+                hit = spot_hit_scan(pos, price)
+                if not hit:
                     continue
-                _price15 = float(_frame["close"].iloc[-1])
-                _hit15 = _shs(_pos, _price15)
-                if not _hit15:
+                index = max(1, min(3, int(hit.get("index") or 1)))
+                stage = f"h{index}"
+                lane = _spot_lane(pos.get("spot_lane")
+                                  or ("MACRO" if pos.get("spot_macro") else "LIVE"))
+                geometry = str(pos.get("spot_pattern_id") or "").strip().lower()
+                claim = spot_chain_claim_stage(
+                    symbol, tf, lane, geometry, stage,
+                    public_code=str(pos.get("code") or code),
+                    event_at=(str(frame["timestamp"].iloc[-1])
+                              if "timestamp" in frame.columns else None),
+                    independent_geometry=True)
+                if claim.get("acquired"):
+                    if claim.get("chart_required") is not False:
+                        spot_chain_abort_stage(
+                            symbol, tf, lane, geometry, stage,
+                            str(claim.get("token") or ""))
+                        print(f"spot hit visual receipt unavailable {code}/{stage} — deferred")
+                        continue
+                elif not claim.get("committed"):
+                    print(f"spot hit claim blocked {code}/{stage}: {claim.get('reason')}")
                     continue
-                _key15 = (f"spot_chain|{str(_pos.get('symbol') or '').upper()}"
-                          f"|{str(_pos.get('tf') or '').upper()}")
-                _m15 = dict(_g15(_key15, {}) or {})
-                _slot15 = _js15(_m15, f"h{int(_hit15.get('index') or 1)}", _t15.time())
-                _chart15, _file15 = None, ""
-                _cand15 = _shc(_pos)
-                if _cand15 is not None:
-                    _chart15, _file15 = _sc15(
-                        _cand15, str(_hit15.get("kind") or "tp1"),
-                        _frame, confirmed=True)
-                if not _chart15 and not _file15:
-                    print(f"spot hit artifact blocked {_code}/{_hit15.get('kind')}")
+                mid = int(send_spot_hit(
+                    pos, hit, chart=None, file_id="",
+                    slot=stage, chain_claim=claim) or 0)
+                if not mid:
                     continue
-                _mid15 = _ssh15(
-                    _pos, _hit15, chart=_chart15, file_id=_file15,
-                    slot=str(_slot15 or ""))
-                if _mid15:
-                    _pos_after = _spc(_code, str(_hit15.get("kind") or ""), int(_mid15))
-                    posted += 1
-                    print(f"🪙 spot hit {_hit15.get('kind')} {_pos.get('symbol')} "
-                          f"{_pos.get('tf')} slot={_slot15 or 'text-only'} mid={_mid15}")
-                    if str((_pos_after or {}).get("closed") or "").upper() == "ALL_TARGETS":
-                        _release_terminal_spot_event({
-                            "event": "CLOSED", "source": "SPOTBREAK",
-                            "public_code": str(_pos.get("code") or _code),
-                            "symbol": str(_pos.get("symbol") or ""),
-                            "trigger_timeframe": str(_pos.get("tf") or ""),
-                            "close_reason": "ALL_TARGETS",
-                        })
-            except Exception as _he15:
-                print(f"spot hit skip {_code}: {_he15}")
+                pos_after = spot_position_commit(
+                    code, str(hit.get("kind") or ""), mid)
+                posted += 1
+                print(f"🪙 spot hit {hit.get('kind')} {symbol} {tf} "
+                      f"stage={stage} mid={mid}")
+                if str((pos_after or {}).get("closed") or "").upper() == "ALL_TARGETS":
+                    _release_terminal_spot_event({
+                        "event": "CLOSED", "source": "SPOTBREAK",
+                        "public_code": str(pos.get("code") or code),
+                        "symbol": symbol, "trigger_timeframe": tf,
+                        "close_reason": "ALL_TARGETS",
+                    })
+            except Exception as exc:
+                print(f"spot hit skip {code}: {exc}")
         return posted
-    except Exception as _e15:
-        print(f"spot hit lane skipped: {_e15}")
+    except Exception as exc:
+        print(f"spot hit lane skipped: {exc}")
         return posted
-
 
 def _spot_journey_book(symbol: str, tf: str, slot: str = "", chart: bool = False,
-                       mid: int = 0, alert_mid: int = 0) -> dict:
-    """R99q15 SEVEN-CHART JOURNEY ledger (his 10-16 law, verbatim: «چارت چهارم
-    همراه پیام تایید ورود به پوزیشن میاد و بعد ۳ تا هیت شدن یعنی هر شناسه از
-    لحظه شناسایی تا پایان مسیر ۷ چارت نهایتاً بیشتر نشه»).
+                       mid: int = 0, alert_mid: int = 0,
+                       geometry_id: str = "", public_code: str = "",
+                       spot_lane: str = "LIVE") -> dict:
+    """Deprecated flat-ledger adapter, retained atomically for old receipts.
 
-    One unique id owns: s1 recognition → s2 touch → s3 break → s4 confirmation
-    → h1/h2/h3 hits = at most 7 charts; every other update is a numbered
-    TEXT-ONLY reply. The ledger lives in `spot_chain|SYM|TF`, the same key the
-    ladder sender and the number counter already use.
+    Runtime V2 publication uses ``spot_chain_claim_stage/commit_stage`` with
+    photo+text ids.  This adapter only adopts legacy s1…s4 records during a
+    rolling deployment and may never clobber a newer public code.
     """
     try:
-        from database.bot_kv import get_json as _g, set_json as _s
         import time as _t
-        key = f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
-        m = dict(_g(key, {}) or {})
-        if not m.get("code"):
-            return {}
-        if slot and mid:
-            m[str(slot)] = int(mid)
-        if chart:
-            m["charts"] = int(m.get("charts") or 0) + 1
-        if mid:
-            _mid = int(mid)
-            m["mid"] = _mid
-            m["head"] = int(m.get("head") or 0) or _mid
-            m["n"] = int(m.get("n") or 0) + 1
-            if str(slot) == "s4":
-                m["confirm"] = _mid
-            else:
-                m["last"] = _mid
-        if alert_mid:
-            m["alert"] = int(alert_mid)
-        m["ts"] = _t.time()
-        _s(key, m)
-        return m
+        from analysis.spot_engine import spot_chain_bind_geometry
+        from database.bot_kv import mutate_json
+        key = (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
+               + ("|MACRO" if _spot_lane(spot_lane) == "MACRO" else ""))
+        fingerprint = str(geometry_id or "").strip().lower()
+        code = str(public_code or "").strip()
+        conflict = {"value": False}
+
+        def _update(raw):
+            meta, _ = spot_chain_bind_geometry(dict(raw or {}), fingerprint)
+            if code and meta.get("code") and str(meta.get("code")) != code:
+                conflict["value"] = True
+                return meta
+            if code and not meta.get("code"):
+                meta["code"] = code
+            if not meta.get("code"):
+                conflict["value"] = True
+                return meta
+            if slot and mid:
+                meta[str(slot)] = int(mid)
+            if chart:
+                meta["charts"] = int(meta.get("charts") or 0) + 1
+            if mid:
+                value = int(mid)
+                meta["mid"] = value
+                meta["head"] = int(meta.get("head") or 0) or value
+                meta["n"] = int(meta.get("n") or 0) + 1
+                if str(slot) in {"s4", "confirm"}:
+                    meta["confirm"] = value
+                else:
+                    meta["last"] = value
+            if alert_mid:
+                meta["alert"] = int(alert_mid)
+            meta["ts"] = _t.time()
+            return meta
+
+        stored = dict(mutate_json(key, _update, {}) or {})
+        return {} if conflict["value"] else stored
     except Exception:
         return {}
 
 
 def _spot_confirm_book(cand, mid: int, alert_mid: int = 0) -> None:
-    """Chart #4 = the confirmation of the SAME unique id (slot s4)."""
-    _spot_journey_book(getattr(cand, "symbol", ""), getattr(cand, "trigger_timeframe", ""),
-                       slot="s4", chart=True, mid=int(mid or 0),
-                       alert_mid=int(alert_mid or 0))
-    # the position is now OPEN: the hit lane (h1/h2/h3) needs its ladder
+    """Open hit monitoring only after the V2 confirmation node is durable."""
+    md = dict(getattr(cand, "metadata", None) or {})
+    expected_code = str(md.get("public_code")
+                        or getattr(cand, "signal_id", "") or "")
+    lane = _spot_candidate_owner_lane(cand)
     try:
-        from analysis.spot_engine import spot_position_open as _spo65
-        md = cand.metadata or {}
-        _lad = (md.get("target_ladder") or {}).get("targets") or []
-        if _lad:
-            _spo65(cand, [float(x) for x in _lad], int(mid or 0))
-    except Exception as _spe65:
-        print(f"spot position store skipped: {_spe65}")
-
+        from analysis.spot_engine import (
+            spot_chain_snapshot, spot_chain_stage_mid, spot_position_open,
+        )
+        book = spot_chain_snapshot(
+            getattr(cand, "symbol", ""),
+            getattr(cand, "trigger_timeframe", ""), lane)
+        if (str(book.get("code") or "") != expected_code
+                or int(spot_chain_stage_mid(book, "confirm") or 0) != int(mid or 0)):
+            print("spot confirmation ledger rejected stale geometry/code")
+            return
+        targets = (md.get("target_ladder") or {}).get("targets") or []
+        if targets:
+            spot_position_open(cand, [float(x) for x in targets], int(mid or 0))
+    except Exception as exc:
+        print(f"spot position store skipped: {exc}")
 
 def _spot_update_events_enabled() -> bool:
     """10-11 (his kill-useless-updates law): the r57 update events
@@ -1448,7 +2680,8 @@ def _spot_update_events_enabled() -> bool:
     return str(os.getenv("SPOT_UPDATE_EVENTS_ENABLED", "0") or "0").strip() == "1"
 
 
-def _spot_sym_tf_stamped(symbol: str, tf: str) -> bool:
+def _spot_sym_tf_stamped(symbol: str, tf: str,
+                         spot_lane: str = "LIVE") -> bool:
     """10-10: True when ANY pattern of this (symbol, tf) holds a fresh spot
     confirm stamp — the ladder's BREAK_UP is then a dup of a published
     CONFIRM chart (kindless + case-proof on purpose)."""
@@ -1459,12 +2692,42 @@ def _spot_sym_tf_stamped(symbol: str, tf: str) -> bool:
         now = _t.time()
         want = f"spot|{str(symbol or '').upper()}|{str(tf or '').upper()}|"
         data = _g("spot_published", {}) or {}
+        want_macro = _spot_lane(spot_lane) == "MACRO"
         for k, v in data.items():
-            if str(k).upper().startswith(want) and now - float(v) < window_h * 3600.0:
+            key_text = str(k).upper()
+            if not key_text.startswith(want):
+                continue
+            if key_text.endswith("|MACRO") != want_macro:
+                continue
+            if now - float(v) < window_h * 3600.0:
                 return True
         return False
     except Exception:
         return False
+
+
+def _spot_receipt_snapshot(bundle):
+    """Keep only four legal-TF timestamps for the deferred Spot receipt.
+
+    The former batch retained every 300–2,000-row derived frame for every
+    symbol until publication ended, duplicating the whole Spot pass's live
+    working set. Receipt writers read only the last timestamp.
+    """
+    try:
+        from data.fetcher import MarketBundle
+        frames = {}
+        for tf in ("4h", "1d", "3d", "1w"):
+            try:
+                frame = bundle.get(tf)
+                frames[tf] = (pd.DataFrame({"timestamp": [frame["timestamp"].iloc[-1]]})
+                              if frame is not None and len(frame) else None)
+            except Exception:
+                frames[tf] = None
+        return MarketBundle(
+            symbol=str(getattr(bundle, "symbol", "") or "").upper(),
+            frames=frames, ticker={})
+    except Exception:
+        return bundle   # fail-open: preserve the old receipt contract
 
 
 def _commit_spot_receipts(batch, failed_symbols, *, global_failure: bool = False) -> Dict[str, int]:
@@ -1487,6 +2750,80 @@ def _commit_spot_receipts(batch, failed_symbols, *, global_failure: bool = False
     return result
 
 
+def _spot_failure_key(symbol: str, tf: str, stage: str,
+                      geometry_id: str = "", spot_lane: str = "LIVE") -> str:
+    """Stable, queryable identity for one Spot publication failure lane."""
+    def clean(value, default):
+        text = "".join(
+            char for char in str(value or "").strip().upper()
+            if char.isalnum() or char in {"_", "-"})
+        return (text or default)[:96]
+
+    return "|".join((
+        "spot_failure",
+        clean(symbol, "UNKNOWN"),
+        clean(tf, "ALL"),
+        clean(spot_lane, "LIVE"),
+        clean(stage, "UNKNOWN"),
+        clean(geometry_id, "NO_GEOMETRY"),
+    ))
+
+
+def _spot_failure_receipt(symbol: str, tf: str, *, stage: str, reason: str,
+                          geometry_id: str = "", public_code: str = "",
+                          spot_lane: str = "LIVE", detail: str = "",
+                          retryable: bool = True) -> bool:
+    """Persist exact Spot failure identity/reason without blocking the lane."""
+    try:
+        from database.bot_kv import get_json, set_json
+        key = _spot_failure_key(
+            symbol, tf, stage, geometry_id=geometry_id, spot_lane=spot_lane)
+        previous = get_json(key, {}) or {}
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        payload = {
+            "schema": "SPOT_FAILURE_RECEIPT_V1",
+            "status": "OPEN" if retryable else "TERMINAL",
+            "symbol": str(symbol or "").upper(),
+            "tf": str(tf or "").upper(),
+            "spot_lane": _spot_lane(spot_lane),
+            "stage": str(stage or "").upper(),
+            "reason": str(reason or "UNKNOWN")[:160],
+            "detail": str(detail or "")[:400],
+            "geometry_id": str(geometry_id or "").strip().lower(),
+            "public_code": str(public_code or "").strip()[:96],
+            "retryable": bool(retryable),
+            "attempt_count": int(previous.get("attempt_count") or 0) + 1,
+            "first_at": str(previous.get("first_at") or now),
+            "last_at": now,
+        }
+        return bool(set_json(key, payload))
+    except Exception:
+        return False
+
+
+def _spot_failure_resolve(symbol: str, tf: str, *, stage: str,
+                          geometry_id: str = "", spot_lane: str = "LIVE",
+                          resolution: str = "PUBLISHED") -> bool:
+    """Close an earlier receipt only after that exact stage succeeds."""
+    try:
+        from database.bot_kv import get_json, set_json
+        key = _spot_failure_key(
+            symbol, tf, stage, geometry_id=geometry_id, spot_lane=spot_lane)
+        previous = get_json(key, {}) or {}
+        if not previous:
+            return True
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        payload = dict(previous)
+        payload.update({
+            "status": "RESOLVED",
+            "resolved_at": now,
+            "resolution": str(resolution or "PUBLISHED")[:160],
+        })
+        return bool(set_json(key, payload))
+    except Exception:
+        return False
+
+
 def _spot_status_write(reason: str, stats: Optional[Dict[str, int]] = None) -> None:
     """Viva 09-23/24 («چرا اسپات رو فعال نمیکنی؟؟»): the lane's liveness is
     VISIBLE — reason + last-pass counters in KV, surfaced in the app."""
@@ -1502,26 +2839,56 @@ def _spot_status_write(reason: str, stats: Optional[Dict[str, int]] = None) -> N
         pass
 
 
-def _spot_alert_mid_kv(symbol: str, tf: str, pattern: str) -> dict:
-    """The stored mid of this lane's FIRST WARNING (r57 reply-chain law)."""
+def _spot_alert_mid_kv(symbol: str, tf: str, pattern: str,
+                       geometry_id: str = "", public_code: str = "",
+                       spot_lane: str = "LIVE") -> dict:
+    """Return a warning target only for the exact geometry and public id."""
     try:
         from database.bot_kv import get_json
-        return get_json(f"spot_alert_mid|{str(symbol or '').upper()}|"
-                        f"{str(tf or '').lower()}|{str(pattern or '').upper()}",
-                        {}) or {}
+        fingerprint = str(geometry_id or "").strip().lower()
+        key = (f"spot_alert_mid|{str(symbol or '').upper()}|"
+               f"{str(tf or '').lower()}|{str(pattern or '').upper()}")
+        if fingerprint:
+            key += f"|{fingerprint}"
+        if _spot_lane(spot_lane) == "MACRO":
+            key += "|MACRO"
+        value = get_json(key, {}) or {}
+        if fingerprint and str(value.get("geometry_id") or "").lower() != fingerprint:
+            return {}
+        code = str(public_code or "").strip()
+        if code and str(value.get("code") or "").strip() != code:
+            return {}
+        return value
     except Exception:
         return {}
 
 
 def run_spot_scan() -> Dict[str, int]:
-    """One full spot pass: 4h/8h short · 12h/1d mid · 3d/1w long."""
+    """One full Spot pass: 4h short · 1d mid · 3d/1w long.
+
+    Spot scanning is off by default. Returning before cost-counter imports,
+    status writes, universe reads or market/history fetches keeps this lane idle.
+    The generic candidate/confirmed-result monitors are not changed here.
+    """
     stats: Dict[str, int] = {"symbols": 0, "found": 0, "published": 0,
                              "alerts": 0, "errors": 0}
     if not _spot_enabled():
-        _spot_status_write("disabled", stats)
+        stats["disabled"] = 1
         return stats
     try:
-        from analysis.spot_engine import spot_signals_for, SPOT_TRIGGERS
+        from data.fetcher import cost_counters as _spot_cost_snapshot
+        _spot_market_cost_before = _spot_cost_snapshot()
+    except Exception:
+        _spot_market_cost_before = {}
+    try:
+        from data.history_store import history_cost_counters as _spot_hist_snapshot
+        _spot_history_cost_before = _spot_hist_snapshot()
+    except Exception:
+        _spot_history_cost_before = {}
+    try:
+        from analysis.spot_engine import (
+            prioritize_spot_macro_items, select_best_spot_timeframe,
+            spot_fetch_limits, spot_signals_for, SPOT_TRIGGERS)
         from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
@@ -1534,121 +2901,119 @@ def run_spot_scan() -> Dict[str, int]:
         _spot_status_write("no_spot_channel", stats)
         return stats
     try:
-        # Never wait on DynamicUniverse's deep discovery lock.  The lightweight
-        # composition uses the same Ourbit taxonomy/97+3 contract but downloads
-        # no candles, so Spot can actually start two minutes after boot.
-        from data.universe import current_ourbit_composition
-        symbols, _metrics = current_ourbit_composition(100)
+        # Exact production contract: Ourbit Hot/Trending may prioritize seats,
+        # but every instrument/ticker/candle fact is owned by Bybit Spot. This
+        # lightweight catalogue never waits on DynamicUniverse's deep lock.
+        from data.universe import current_spot_composition
+        symbols, _metrics = current_spot_composition(SPOT_SYMBOL_LIMIT)
     except Exception as exc:
-        print(f"spot lightweight universe fallback: {exc}")
-        symbols, _metrics = UNIVERSE.peek()
-    # The shared production universe deliberately reserves GOLD/SILVER/OIL
-    # seats. Spot remains native-crypto only; filter from taxonomy metadata.
-    symbols = [symbol for symbol in symbols
-               if str((_metrics.get(symbol) or {}).get("asset_class")
-                      or "CRYPTO").upper() == "CRYPTO"]
-    # R99q15 (his 10-16: «هر ۶۰ دقیقه … بین ۲۰۰ کوین برتر اول مارکت کپ بجز
-    # استیبل‌کوین ها و توکنیزه ها»): the spot deep pass now covers the TOP-200
-    # by default — affordable because the per-TF closed-bar gate below stops
-    # re-fitting frames that had no new candle (see tiered_scan.spot_due_tfs).
-    limit = env_int("SPOT_SYMBOL_LIMIT", 200, minimum=5, maximum=10_000)
-    # stablecoins and tokenized metals are not patterns — never spend a frame on
-    # them (env SPOT_EXCLUDE extra csv is appended).
-    _spot_excl = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "DAIUSDT", "USDEUSDT",
-                  "USDPUSDT", "PYUSDUSDT", "USD1USDT", "EURUSDT", "XAUTUSDT",
-                  "PAXGUSDT", "USDDUSDT", "BUSDUSDT", "USDTUSDT", "BFUSDUSDT"}
-    try:
-        _spot_excl |= {x.strip().upper() for x in
-                       str(os.getenv("SPOT_EXCLUDE", "") or "").split(",") if x.strip()}
-    except Exception:
-        pass
-    try:
-        _before_excl = len(symbols)
-        symbols = [s for s in symbols if str(s).upper() not in _spot_excl]
-        if len(symbols) != _before_excl:
-            stats["excluded"] = _before_excl - len(symbols)
-    except Exception:
-        pass
-    # ── free flow context (fail-open, never a gate) ──────────────────────
-    # The spot pass owns a small symbol budget, so it is the one lane where
-    # ORDER decides what gets looked at. The first few names of the watchlist
-    # keep their place (the classics never starve); the rest is ordered by 24h
-    # turnover so an active tape can win a seat. Nothing here can confirm,
-    # reject, delay or resize a signal — a dead API just returns today's list.
+        stats["errors"] += 1
+        stats["last_error"] = f"spot universe: {exc}"[:200]
+        print(f"spot exact-100 universe failed closed: {exc}")
+        _spot_status_write("exact_100_universe_failed", stats)
+        return stats
+    # Free on-chain context is observability only. The exact 100 venue seats are
+    # immutable for this pass and may never be reshuffled by a secondary API.
     _flow_note = ""
     try:
         from analysis import onchain_free as _oc
-        _head = max(0, int(os.getenv("SPOT_FLOW_HEAD", "6") or 6))
-        _ordered = _oc.order_symbols(symbols, head=_head)
-        if _ordered and _ordered != list(symbols):
-            _promoted = [s for s in _ordered[:limit] if s not in list(symbols)[:limit]]
-            symbols = _ordered
-            stats["flow_ranked"] = len(_promoted)
-            if _promoted:
-                _flow_note = f" · flow promoted: {', '.join(_promoted[:4])}"
         _ctx = _oc.context_line_fa()
         if _ctx:
-            _flow_note = f" · {_ctx}" + _flow_note
+            _flow_note = f" · {_ctx}"
     except Exception as _oc_exc:
-        print(f"spot flow order skipped: {_oc_exc}")
-    symbols = list(symbols)[:limit]
+        print(f"spot flow context skipped: {_oc_exc}")
+    symbols = list(symbols)
     stats["symbols"] = len(symbols)
+    try:
+        from data.fetcher import set_tape_pass as _set_tape_pass_spot
+        _set_tape_pass_spot(("4h", "1d", "3d", "1w"))
+    except Exception:
+        pass
     if _flow_note:
-        print(f"Spot lane order (context only, never a gate){_flow_note}")
+        print(f"Spot flow context (context only, never a gate){_flow_note}")
     started = time.monotonic()
     _tfs_due = []
     pending = []
     ladder = []          # round 16: TOUCH / NEAR_BREAK / BREAK_DOWN warnings
-    bundles = {}         # one fetched bundle per symbol; charts reuse it
+    # Retain full bundles only for an artifact candidate/alert or an already
+    # open Spot position. Deferred receipts carry timestamp-only snapshots.
+    bundles = {}
+    try:
+        from analysis.spot_engine import spot_positions_open as _spot_open_for_hits
+        _spot_hit_symbols = {
+            str((row or {}).get("symbol") or "").upper()
+            for row in (_spot_open_for_hits() or {}).values()
+            if isinstance(row, dict) and not row.get("closed")
+        }
+        _spot_hit_registry_known = True
+    except Exception:
+        # If the registry was temporarily unreadable, retain all bundles so a
+        # later successful hit read cannot lose its frame.
+        _spot_hit_symbols = set()
+        _spot_hit_registry_known = False
     # Closed-bar receipts are a transaction boundary. They are committed only
     # after detection *and* all publication attempts finish; a crash anywhere
     # before that deliberately replays the pass (downstream sends are idempotent).
     _spot_mark_batch = []
     _spot_failed_symbols = set()
     _spot_global_receipt_failure = False
-    for symbol in symbols:
+    # One cached document read per pass, not one JSON decode/search per symbol.
+    try:
+        from database.bot_kv import get_json as _spot_get_watch
+        _spot_watch_snapshot = _spot_get_watch("spot_urgent_watch", {}) or {}
+    except Exception:
+        _spot_watch_snapshot = {}
+    _spot_pins_by_symbol = {}
+    try:
+        for _watch_key in _spot_watch_snapshot:
+            _watch_parts = str(_watch_key).split("|")
+            if len(_watch_parts) >= 2 and _watch_parts[0] and _watch_parts[1]:
+                _spot_pins_by_symbol.setdefault(
+                    _watch_parts[0].upper(), set()).add(_watch_parts[1])
+    except Exception:
+        _spot_pins_by_symbol = {}
+    for _spot_index, symbol in enumerate(symbols, start=1):
+        bundle = None
+        _pending_before = len(pending)
+        _ladder_before = len(ladder)
         try:
+            # Decide due/closed bars before deserialising deep daily history or
+            # copying/resampling any frame. The post-fetch gate remains the
+            # authority, and receipts are still committed at successful end.
+            from analysis import tiered_scan as _tier15
+            _pins15 = tuple(_spot_pins_by_symbol.get(
+                str(symbol).upper(), set()))
+            _force_spot_bundle = (not _spot_hit_registry_known
+                                  or str(symbol).upper() in _spot_hit_symbols)
+            _prefetch_due = _tier15.spot_due_tfs_preflight(
+                symbol, tfs=tuple(SPOT_TRIGGERS),
+                force=_force_spot_bundle, pinned=_pins15)
+            if not _prefetch_due:
+                stats["spot_prefetch_skip"] = \
+                    stats.get("spot_prefetch_skip", 0) + 1
+                continue
+            _spot_fetch = _tier15.spot_fetch_tfs(_prefetch_due)
             bundle = get_market_bundle(
-                symbol, tuple(SPOT_TRIGGERS),
-                # r50 CryptoCove counts: the chart must HAVE as many candles
-                # as it renders (1w:140 needs ~985 daily bars — inside the
-                # venue's 1000-bar single call, per the round-15 aggregator).
-                # r52 CryptoCove counts (his dictation 09-28): 4h/8h→170,
-                # 12h/1d→210, 3d→300, 1w→210 candles — the deep dailies come
-                # from the one-time history store, not per-scan downloads.
-                # R64 (his 10-02 «۲۵۰ تا ۳۵۰ کندل … هم اسپات»): the ONE map.
-                limits=__import__("analysis.candle_counts", fromlist=["fetch_limits"]).fetch_limits())
-            bundles[symbol.upper()] = bundle
-            # Do not use the legacy aggregate pre-stamp here.  The per-TF gate
-            # below is crash-safe and its receipts are committed as one batch at
-            # the successful end of this pass.
-            # ── R99q15 PER-TF CLOSED-BAR GATE (cost): only the frames whose
-            # newest CLOSED candle is new are handed to the engine this pass;
-            # frames with an open watch pin stay in as well. First pass after
-            # boot (and any unreadable stamp) scans everything — fail-open.
-            _tfs_due = list(SPOT_TRIGGERS)
-            try:
-                from analysis import tiered_scan as _tier15
-                _pins15 = []
-                try:
-                    from database.bot_kv import get_json as _g15
-                    _w15 = _g15("spot_urgent_watch", {}) or {}
-                    _pins15 = [str(k).partition("|")[2] for k in _w15
-                               if str(k).startswith(f"{symbol.upper()}|")]
-                except Exception:
-                    _pins15 = []
-                _tfs_due = _tier15.spot_due_tfs(symbol, bundle,
-                                                tfs=tuple(SPOT_TRIGGERS),
-                                                force=False,
-                                                pinned=_pins15)
-                if not _tfs_due:
-                    stats["spot_tf_gate_skip"] = stats.get("spot_tf_gate_skip", 0) + 1
-                    continue
-                stats["spot_tfs_scanned"] = stats.get("spot_tfs_scanned", 0) + len(_tfs_due)
-                _view15 = _tier15._TfSubset(bundle, _tfs_due)
-            except Exception:
-                _view15 = bundle
-            for cand in spot_signals_for(symbol, _view15):
+                symbol, _spot_fetch,
+                ticker=_metrics.get(symbol, {}), category="spot",
+                # Deep aggregate history is loaded only when 3d/1w is due.
+                limits=spot_fetch_limits())
+            _tfs_due = _tier15.spot_due_tfs(
+                symbol, bundle, tfs=tuple(_prefetch_due),
+                force=_force_spot_bundle, pinned=_pins15)
+            if not _tfs_due:
+                # Provider has not exposed the expected bar yet. No receipt is
+                # written, so the next pass retries instead of losing the close.
+                stats["spot_provider_lag_skip"] = \
+                    stats.get("spot_provider_lag_skip", 0) + 1
+                continue
+            stats["spot_tfs_scanned"] = \
+                stats.get("spot_tfs_scanned", 0) + len(_tfs_due)
+            _view15 = _tier15._TfSubset(bundle, _tfs_due)
+            with cost_span("detector", lane="spot_full",
+                           operation="spot_signals_for"):
+                _spot_candidates = list(spot_signals_for(symbol, _view15))
+            for cand in _spot_candidates:
                 stats["found"] += 1
                 pending.append(cand)
             # ── R99q38c: 3d/1w confirm lane. Their buckets are complete-only,
@@ -1676,6 +3041,13 @@ def run_spot_scan() -> Dict[str, int]:
             try:
                 from analysis.spot_engine import scan_spot_alerts
                 _items58 = scan_spot_alerts(symbol, _view15)
+                # Preserve the independently verified Ourbit universe contract
+                # through the render-only warning path.  Dropping these facts
+                # made newly listed native coins fail the final boundary only
+                # after an expensive chart/chain reservation.
+                _market58 = dict(_metrics.get(symbol, {}) or {})
+                for _item58 in _items58:
+                    _item58["market"] = dict(_market58)
                 ladder.extend(_items58)
                 # pin per SYMBOL|TF so the recheck scans one TF, not six
                 import time as _time      # R62: `_time` was undefined → spot pins never saved
@@ -1692,10 +3064,27 @@ def run_spot_scan() -> Dict[str, int]:
                     # lane was simply asleep at the break. (his 10-03)
                     if str(_i58.get("stage")) not in ("NEAR_BREAK", "TOUCH", "BREAK_DOWN", "BREAK_UP"):
                         continue
-                    _k58 = f"{symbol}|{str(_i58.get('tf') or '')}"
+                    _pid58 = str(_i58.get("spot_pattern_id") or "").strip().lower()
+                    _lane58 = _spot_item_owner_lane(_i58)
+                    _tf58 = str(_i58.get("tf") or "")
+                    if _spot_symbol_position_open(
+                            symbol, _tf58, _lane58, _pid58):
+                        stats["pin_symbol_owner_skip"] = \
+                            stats.get("pin_symbol_owner_skip", 0) + 1
+                        continue
+                    if not _spot_geometry_owner_allows(
+                            symbol, _tf58,
+                            str(_i58.get("pattern") or ""), _pid58, _lane58):
+                        stats["pin_geometry_owner_skip"] = \
+                            stats.get("pin_geometry_owner_skip", 0) + 1
+                        continue
+                    _k58 = (f"{symbol}|{_tf58}|{_pid58}"
+                            + ("|MACRO" if _lane58 == "MACRO" else ""))
                     _pin58[_k58] = {
                         "ts": _time.time(), "stage": str(_i58.get("stage") or ""),
                         "shape": (_i58.get("pattern_commands") or [None])[0],
+                        "geometry_id": _pid58, "spot_lane": _lane58,
+                        "market_facts": dict(_i58.get("market") or _market58),
                         "level": float(_i58.get("edge") or 0.0) or None,
                         "side": str(_i58.get("side") or "")}
                 if _pin58:
@@ -1704,7 +3093,7 @@ def run_spot_scan() -> Dict[str, int]:
                     _w58 = {
                         k: v for k, v in (_g58("spot_urgent_watch", {}) or {}).items()
                         if _now58 - float((v or {}).get("ts", 0))
-                           < _pin_ttl_sec(str(k).partition("|")[2])
+                           < _pin_ttl_sec((str(k).split("|") + [""])[1])
                     }
                     _w58.update(_pin58)
                     _s58("spot_urgent_watch", _w58)
@@ -1714,13 +3103,18 @@ def run_spot_scan() -> Dict[str, int]:
                     try:
                         from analysis.line_watch import upsert as _lwu
                         for _k58, _v58 in _pin58.items():
-                            _sym58, _, _tf58 = _k58.partition("|")
+                            _parts58 = str(_k58).split("|")
+                            _sym58 = _parts58[0] if _parts58 else ""
+                            _tf58 = _parts58[1] if len(_parts58) > 1 else ""
                             if _v58.get("level"):
                                 _lwu(_sym58, _tf58,
                                      level=float(_v58["level"]),
                                      side=str(_v58.get("side") or "HIGH"),
                                      stage=str(_v58.get("stage") or ""),
-                                     pattern=str((_v58.get("shape") or {}).get("type") or ""))
+                                     pattern=str((_v58.get("shape") or {}).get("type") or ""),
+                                     geometry_id=str(_v58.get("geometry_id") or ""),
+                                     spot_lane=str(_v58.get("spot_lane") or "LIVE"),
+                                     market_facts=dict(_v58.get("market_facts") or {}))
                     except Exception as _lw58:
                         print(f"line watch pin warning {symbol}: {_lw58}")
             except Exception as exc:
@@ -1736,42 +3130,255 @@ def run_spot_scan() -> Dict[str, int]:
             try:
                 if _tfs_due:
                     _spot_mark_batch.append(
-                        (symbol, bundle, tuple(_tfs_due), _tier15))
+                        (symbol, _spot_receipt_snapshot(bundle),
+                         tuple(_tfs_due), _tier15))
             except Exception:
                 pass
         except Exception as exc:
             _spot_failed_symbols.add(str(symbol).upper())
             stats["errors"] += 1
             print(f"spot scan warning {symbol}: {exc}")
-    # strongest path first — the daily budget only ever spends on the best
-    pending.sort(key=lambda c: float(((c.metadata or {}).get("target_ladder") or {})
-                                     .get("path_pct") or 0.0), reverse=True)
-    for cand in pending:   # 10-11: ONE position per (symbol, trigger-TF)
+        finally:
+            try:
+                _needs_artifact = (len(pending) > _pending_before
+                                   or len(ladder) > _ladder_before)
+                _needs_hit_frame = (not _spot_hit_registry_known
+                                    or str(symbol).upper() in _spot_hit_symbols)
+                if bundle is not None and (_needs_artifact or _needs_hit_frame):
+                    bundles[str(symbol).upper()] = bundle
+            except Exception:
+                pass
+        if _spot_index % 10 == 0:
+            _release_if_memory_pressure("spot-pressure")
+    # One mutually-exclusive owner seat spans warnings *and* confirmations.
+    # Arbitration finishes before any frozen-frame copy or figure allocation;
+    # geometry evidence breaks ties only after lifecycle strength.
+    from analysis.spot_engine import select_strongest_spot_scan_items
+    ladder, pending = select_strongest_spot_scan_items(ladder, pending)
+    pending = prioritize_spot_macro_items(pending)
+    ladder = prioritize_spot_macro_items(ladder)
+    # Strongest-only Spot publication: warnings run before confirmations, but
+    # one scan may publish only the strongest observed stage for a geometry.
+    # There is no budget gate for required lifecycle charts; earlier unsent
+    # stages are superseded, never backfilled as extra charts.
+    try:
+        from analysis.spot_engine import (
+            build_spot_alert_candidate, spot_alert_check, spot_alert_commit,
+            spot_break_lock_check, spot_break_lock_commit, spot_domino_stage,
+        )
+        for aitem, actual_stage in _spot_warning_publication_plan(ladder):
+            try:
+                raw_stage = str(aitem.get("stage") or "").upper()
+                lane = _spot_item_owner_lane(aitem)
+                symbol = str(aitem.get("symbol") or "").upper()
+                tf = str(aitem.get("tf") or "")
+                _warning_geometry = str(
+                    aitem.get("spot_pattern_id") or "").strip().lower()
+                try:
+                    from analysis.spot_terminal import current_chain_is_terminal
+                    if current_chain_is_terminal(
+                            symbol, tf, lane=lane,
+                            geometry_id=_warning_geometry):
+                        stats["terminal_warning_skip"] = \
+                            stats.get("terminal_warning_skip", 0) + 1
+                        continue
+                except Exception:
+                    pass
+                if not _spot_geometry_owner_allows(
+                        symbol, tf, str(aitem.get("pattern") or ""),
+                        _warning_geometry, lane):
+                    stats["geometry_owner_warning_skip"] = \
+                        stats.get("geometry_owner_warning_skip", 0) + 1
+                    continue
+                if _spot_symbol_position_open(
+                        symbol, tf, lane, _warning_geometry):
+                    stats["symbol_owner_warning_skip"] = \
+                        stats.get("symbol_owner_warning_skip", 0) + 1
+                    continue
+                if raw_stage == "BREAK_UP" and _spot_sym_tf_stamped(symbol, tf, lane):
+                    stats["up_dup_skip"] = stats.get("up_dup_skip", 0) + 1
+                    continue
+                if not spot_break_lock_check(aitem) or not spot_alert_check(aitem):
+                    continue
+
+                candidate = build_spot_alert_candidate(aitem)
+                try:
+                    from analysis.publication_policy import (
+                        geometry_publication_decision as _alert_geometry_decision,
+                        publication_decision as _alert_score_decision,
+                    )
+                    score_gate = _alert_score_decision(
+                        candidate, stage="spot_watch")
+                    geometry_gate = _alert_geometry_decision(
+                        candidate, stage="spot_watch")
+                    if not score_gate.allowed or not geometry_gate.allowed:
+                        stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
+                        reason = (score_gate.reason if not score_gate.allowed
+                                  else geometry_gate.reason)
+                        reasons = stats.setdefault("quality_gate_reasons", {})
+                        reasons[reason] = int(reasons.get(reason, 0)) + 1
+                        continue
+                except Exception as exc:
+                    _spot_failed_symbols.add(symbol)
+                    stats["errors"] += 1
+                    print(f"spot alert publication gate warning {symbol}: {exc}")
+                    continue
+
+                # ``actual_stage`` came from the frozen owner-wide plan above;
+                # never recompute/backfill a weaker node after quality checks.
+                plan = (actual_stage,)
+                complete = True
+                for stage_name in plan:
+                    outcome = _spot_publish_domino_alert_stage(
+                        aitem, bundles, stage_name)
+                    if not outcome.get("ok"):
+                        complete = False
+                        reason = str(outcome.get("reason") or "UNKNOWN")
+                        _failure_geometry = str(
+                            aitem.get("spot_pattern_id") or "").strip().lower()
+                        _failure_code = str(
+                            (getattr(candidate, "metadata", None) or {}).get(
+                                "public_code")
+                            or getattr(candidate, "signal_id", "") or "")
+                        if not _spot_failure_receipt(
+                                symbol, tf, stage=stage_name, reason=reason,
+                                geometry_id=_failure_geometry,
+                                public_code=_failure_code, spot_lane=lane,
+                                detail=str(outcome.get("detail") or ""),
+                                retryable=reason != "POLICY_BLOCKED"):
+                            stats["failure_receipt_write_fail"] = \
+                                stats.get("failure_receipt_write_fail", 0) + 1
+                        stats["domino_deferred"] = stats.get("domino_deferred", 0) + 1
+                        if reason == "POLICY_BLOCKED":
+                            stats["quality_gate_skip"] = \
+                                stats.get("quality_gate_skip", 0) + 1
+                            reasons = stats.setdefault("quality_gate_reasons", {})
+                            reasons["SPOT_WARNING_POLICY_BLOCKED"] = \
+                                int(reasons.get("SPOT_WARNING_POLICY_BLOCKED", 0)) + 1
+                        if reason in {"FRAME_MISSING", "ATOMIC_SNAPSHOT_MISSING",
+                                      "CHART_MISSING", "SEND_FAILED"} \
+                                or reason.startswith(("RuntimeError", "ValueError")):
+                            _spot_failed_symbols.add(symbol)
+                            if reason == "CHART_MISSING":
+                                stats["chart_fail"] = stats.get("chart_fail", 0) + 1
+                            elif reason == "ATOMIC_SNAPSHOT_MISSING":
+                                stats["atomic_snapshot_fail"] = \
+                                    stats.get("atomic_snapshot_fail", 0) + 1
+                            elif reason == "SEND_FAILED":
+                                stats["alert_send_fail"] = \
+                                    stats.get("alert_send_fail", 0) + 1
+                        print(f"spot domino deferred {symbol}|{tf}|{stage_name}: {reason}")
+                        break
+                    if not _spot_failure_resolve(
+                            symbol, tf, stage=stage_name,
+                            geometry_id=str(
+                                aitem.get("spot_pattern_id") or "").strip().lower(),
+                            spot_lane=lane,
+                            resolution=("PUBLISHED" if outcome.get("posted")
+                                        else "ALREADY_COMMITTED")):
+                        stats["failure_receipt_write_fail"] = \
+                            stats.get("failure_receipt_write_fail", 0) + 1
+                    if outcome.get("posted"):
+                        stats["alerts"] = stats.get("alerts", 0) + 1
+                if not complete:
+                    continue
+                spot_alert_commit(aitem)
+                if raw_stage in {"BREAK_UP", "BREAK_DOWN"}:
+                    spot_break_lock_commit(aitem)
+                _spot_geometry_owner_commit(
+                    symbol, tf, str(aitem.get("pattern") or ""),
+                    str(aitem.get("spot_pattern_id") or ""), lane)
+            except Exception as exc:
+                _alert_failure_symbol = str(aitem.get("symbol") or "").upper()
+                _spot_failed_symbols.add(_alert_failure_symbol)
+                stats["errors"] += 1
+                if not _spot_failure_receipt(
+                        _alert_failure_symbol, str(aitem.get("tf") or ""),
+                        stage=str(aitem.get("stage") or "SPOT_WATCH"),
+                        reason=f"{type(exc).__name__}",
+                        geometry_id=str(
+                            aitem.get("spot_pattern_id") or "").strip().lower(),
+                        public_code=str(aitem.get("public_code") or ""),
+                        spot_lane=_spot_item_owner_lane(aitem), detail=str(exc)):
+                    stats["failure_receipt_write_fail"] = \
+                        stats.get("failure_receipt_write_fail", 0) + 1
+                print(f"spot alert warning {aitem.get('symbol')}: {exc}")
+    except ImportError as exc:
+        _spot_global_receipt_failure = True
+        stats["errors"] += 1
+        print(f"spot ladder import failed: {exc}")
+
+    _spot_open_by_setup = None
+    for cand in pending:   # 10-11: ONE position per symbol across all TFs
+        # The legacy law above governs LIVE; explicit MACRO owners are isolated
+        # per 1d/3d/1w timeframe and therefore do not suppress the LIVE owner.
+        # Audit-compatible LIVE forms: _spot_tf_position_open(cand.symbol, cand.trigger_timeframe)
+        # and _spot_symbol_position_open(cand.symbol); calls below add the lane.
+        _cand_lane = _spot_candidate_owner_lane(cand)
+        _cand_geometry = str(
+            (getattr(cand, "metadata", None) or {}).get(
+                "spot_pattern_id") or "").strip().lower()
+        # Warnings are published first in this pass.  A candidate was built
+        # earlier during detection, so adopt the chain's now-durable one id
+        # before rendering/claiming confirmation.
+        try:
+            from analysis.spot_engine import spot_chain_snapshot
+            _md_chain = dict(getattr(cand, "metadata", None) or {})
+            _book_chain = spot_chain_snapshot(
+                cand.symbol, cand.trigger_timeframe, _cand_lane)
+            _pid_chain = str(_md_chain.get("spot_pattern_id") or "").lower()
+            if (str(_book_chain.get("geometry_id") or "").lower() == _pid_chain
+                    and str(_book_chain.get("code") or "")):
+                _md_chain["public_code"] = str(_book_chain["code"])
+                _md_chain["spot_chain_one_id"] = True
+                cand.metadata = _md_chain
+                cand.signal_id = str(_book_chain["code"])
+        except Exception:
+            pass
         if _spot_candidate_pattern_retired(cand):
             stats["retired_geometry_skip"] = stats.get("retired_geometry_skip", 0) + 1
+            continue
+        if not _spot_geometry_owner_allows(
+                cand.symbol, cand.trigger_timeframe,
+                str((cand.metadata or {}).get("pattern_type") or ""),
+                str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                _cand_lane):
+            stats["geometry_owner_skip"] = stats.get("geometry_owner_skip", 0) + 1
             continue
         key = _spot_candidate_stamp_key(cand)
         window = 72.0 if str(cand.trigger_timeframe) == "3d" else 36.0
         if _spot_stamp(key, window, commit=False):
             stats["stamp_skip"] = stats.get("stamp_skip", 0) + 1
             continue
-        if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe):
+        if _spot_tf_position_open(
+                cand.symbol, cand.trigger_timeframe, _cand_lane, _cand_geometry):
             stats["tf_position_skip"] = stats.get("tf_position_skip", 0) + 1
+            continue
+        if _spot_symbol_position_open(
+                cand.symbol, cand.trigger_timeframe, _cand_lane, _cand_geometry):
+            stats["symbol_owner_skip"] = stats.get("symbol_owner_skip", 0) + 1
             continue
         try:
             # R99n (Viva 10-15): spot owns its own 30 slots (was choked by
             # the same global pool as futures).
             from analysis import tiered_scan as _tier99
-            try:
-                _open99 = _tier99.count_open_by_setup(
-                    get_active_candidates() or [])
-            except Exception:
-                _open99 = {}
+            if _spot_open_by_setup is None:
+                try:
+                    _spot_open_by_setup = {}
+                    for _row99 in (get_active_candidate_book() or []):
+                        _status99 = str(_row99.get("status") or "").upper()
+                        _setup99 = str(_row99.get("setup_code") or "").upper()
+                        if (_status99 in {"EDUCATIONAL", "APPROACHING"}
+                                and _setup99):
+                            _spot_open_by_setup[_setup99] = int(
+                                _spot_open_by_setup.get(_setup99, 0) or 0) + 1
+                except Exception:
+                    _spot_open_by_setup = {}
             # R99q: the daily TOTAL budget is retired (his «گیت خشک‌کننده») —
             # spot obeys only its own concurrent slots.
             if not _tier99.concurrent_ok_for_setup(
                     str(getattr(cand, "setup_code", "") or "SPOT"),
-                    _open99):
+                    _spot_open_by_setup):
                 stats["tier_cap_skip"] = stats.get("tier_cap_skip", 0) + 1
                 continue
             # R99q28 (his 10-19, verbatim: «سهمیه اسپات کلا باید باز باشه .. 
@@ -1847,6 +3454,32 @@ def run_spot_scan() -> Dict[str, int]:
             stats["errors"] += 1
             print(f"spot publication gate warning {cand.symbol}: {_gate_exc}")
             continue
+        try:
+            from bot.messages_v7 import _publication_score_gate
+            if not _publication_score_gate(cand, "confirmation_announce"):
+                stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
+                _reasons = stats.setdefault("quality_gate_reasons", {})
+                _reasons["FINAL_PUBLICATION_BOUNDARY"] = \
+                    int(_reasons.get("FINAL_PUBLICATION_BOUNDARY", 0)) + 1
+                continue
+        except Exception as _gate_exc:
+            _spot_failed_symbols.add(str(cand.symbol).upper())
+            stats["errors"] += 1
+            print(f"spot final publication gate warning {cand.symbol}: {_gate_exc}")
+            continue
+        try:
+            from analysis.spot_engine import spot_chart_budget_available
+            # Confirmation is a required domino node; the optional ten-chart
+            # discovery pool may never starve it (or Macro work).
+            if not spot_chart_budget_available(
+                    _cand_lane, required_lifecycle=True):
+                stats["required_chart_guard_error"] = \
+                    stats.get("required_chart_guard_error", 0) + 1
+                continue
+        except Exception:
+            stats["required_chart_guard_error"] = \
+                stats.get("required_chart_guard_error", 0) + 1
+            continue
         # R65 SNAPSHOT AT DETECTION (spot): the shape/trend is frozen the
         # moment its chain is born, so the confirmation or the rejection is
         # always judged and drawn on the SAME geometry.
@@ -1859,26 +3492,119 @@ def run_spot_scan() -> Dict[str, int]:
             _bundle_for_chart = bundles.get(cand.symbol.upper())
             frame = (_bundle_for_chart.get(cand.trigger_timeframe)
                      if _bundle_for_chart is not None else None)
-            chart, file_id = (_stage_chart(cand, "confirmation", frame, confirmed=True)
-                              if frame is not None else (None, ""))
-            if not chart and not file_id:
+            if not _spot_ensure_confirmation_predecessor(
+                    cand, _bundle_for_chart):
+                stats["confirmation_chain_deferred"] = \
+                    stats.get("confirmation_chain_deferred", 0) + 1
+                continue
+            # Reserve the mutually-exclusive strongest node before copying the
+            # frame or allocating matplotlib.  The sender receives this exact
+            # token and only rechecks it; it must not claim after rendering.
+            from analysis.spot_engine import (
+                spot_chain_abort_stage as _abort_confirm_claim,
+                spot_chain_claim_stage as _claim_confirm_stage,
+            )
+            _confirm_md = dict(getattr(cand, "metadata", None) or {})
+            _confirm_geometry = str(
+                _confirm_md.get("spot_pattern_id") or "").strip().lower()
+            _confirm_claim = _claim_confirm_stage(
+                cand.symbol, cand.trigger_timeframe, _cand_lane,
+                _confirm_geometry, "confirm",
+                public_code=str(_confirm_md.get("public_code")
+                                or getattr(cand, "signal_id", "") or ""),
+                event_at=(getattr(cand, "confirmed_at", "")
+                          or getattr(cand, "created_at", "")),
+                independent_geometry=True)
+            if _confirm_claim.get("committed"):
+                stats["confirmation_duplicate_skip"] = \
+                    stats.get("confirmation_duplicate_skip", 0) + 1
+                continue
+            if not _confirm_claim.get("acquired"):
+                stats["confirmation_claim_skip"] = \
+                    stats.get("confirmation_claim_skip", 0) + 1
+                continue
+            _confirm_reuses_chart = bool(
+                _confirm_claim.get("chart_required") is False
+                and int(_confirm_claim.get("reuse_photo_mid") or 0) > 0)
+            if _confirm_reuses_chart:
+                chart, file_id = None, ""
+            else:
+                confirm_frame = _spot_atomic_chart_frame(
+                    cand, frame, event="SPOT_CONFIRM",
+                    source="SPOT_CONFIRMATION_SNAPSHOT")
+                chart, file_id = (_stage_chart(
+                    cand, "confirmation", confirm_frame, confirmed=True,
+                    live_snapshot=True)
+                    if confirm_frame is not None else (None, ""))
+            if not chart and not file_id and not _confirm_reuses_chart:
+                _abort_confirm_claim(
+                    cand.symbol, cand.trigger_timeframe, _cand_lane,
+                    _confirm_geometry, "confirm",
+                    str(_confirm_claim.get("token") or ""))
                 _spot_failed_symbols.add(str(cand.symbol).upper())
                 stats["chart_fail"] = stats.get("chart_fail", 0) + 1
+                _confirm_failure_reason = (
+                    "ATOMIC_SNAPSHOT_MISSING" if confirm_frame is None
+                    else "CHART_MISSING")
+                if not _spot_failure_receipt(
+                        cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                        reason=_confirm_failure_reason,
+                        geometry_id=_confirm_geometry,
+                        public_code=str(
+                            _confirm_md.get("public_code")
+                            or getattr(cand, "signal_id", "") or ""),
+                        spot_lane=_cand_lane,
+                        detail="confirmation artifact was not available"):
+                    stats["failure_receipt_write_fail"] = \
+                        stats.get("failure_receipt_write_fail", 0) + 1
                 stats["last_error"] = f"chart None {cand.symbol}:{cand.trigger_timeframe}"
-            if chart or file_id:
+            if chart or file_id or _confirm_reuses_chart:
                 # r57 (Viva: «آپدیتهای شکست و تایید به اولین هشدار ریپلای
                 # بشه، بعدی با قبلی و همینجوری»): the spot confirm QUOTES its
                 # own first ladder warning; the returned mid becomes the
                 # chain head that every later spot update quotes.
                 _alert_kv = _spot_alert_mid_kv(
                     cand.symbol, cand.trigger_timeframe,
-                    str((cand.metadata or {}).get("pattern_type") or ""))
+                    str((cand.metadata or {}).get("pattern_type") or ""),
+                    str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                    str((cand.metadata or {}).get("public_code")
+                        or getattr(cand, "signal_id", "") or ""),
+                    _cand_lane)
                 _pub_mid = tf_channel_publish_confirmed(
                     cand, chart=chart, file_id=file_id,
                     chat_override=CHAT_ID_SPOT,
-                    reply_to=int(_alert_kv.get("mid") or 0))
+                    reply_to=int(_alert_kv.get("mid") or 0),
+                    chain_claim=_confirm_claim)
                 if _pub_mid:
+                    if not _spot_failure_resolve(
+                            cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                            geometry_id=_confirm_geometry, spot_lane=_cand_lane,
+                            resolution=f"PUBLISHED:{int(_pub_mid)}"):
+                        stats["failure_receipt_write_fail"] = \
+                            stats.get("failure_receipt_write_fail", 0) + 1
+                    # Reusing the immutable initial chart consumes no new chart
+                    # budget; a newly rendered confirmation still does.
+                    if not _confirm_reuses_chart:
+                        try:
+                            from analysis.spot_engine import spot_chart_budget_commit
+                            spot_chart_budget_commit(
+                                _cand_lane, required_lifecycle=True)
+                        except Exception:
+                            pass
+                    _spot_symbol_position_commit(
+                        cand.symbol, cand.trigger_timeframe, _cand_lane,
+                        _cand_geometry)
+                    _spot_geometry_owner_commit(
+                        cand.symbol, cand.trigger_timeframe,
+                        str((cand.metadata or {}).get("pattern_type") or ""),
+                        str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                        _cand_lane)
                     stats["published"] += 1
+                    if _spot_open_by_setup is not None:
+                        _published_setup = str(
+                            getattr(cand, "setup_code", "") or "SPOT").upper()
+                        _spot_open_by_setup[_published_setup] = int(
+                            _spot_open_by_setup.get(_published_setup, 0) or 0) + 1
                     try:  # R99q28: spot is unlimited by his 10-19 law, so it
                         # does not burn the shared weekly wallet either.
                         from analysis import tiered_scan as _tier99w
@@ -1891,7 +3617,9 @@ def run_spot_scan() -> Dict[str, int]:
                     except Exception:
                         pass
                     _spot_stamp(key, window)      # marker ONLY after success
-                    _spot_tf_position_commit(cand.symbol, cand.trigger_timeframe)
+                    _spot_tf_position_commit(
+                        cand.symbol, cand.trigger_timeframe, _cand_lane,
+                        _cand_geometry)
                     try:
                         from analysis import tiered_scan as _tier99b
                         _tier99b.daily_count_incr("spot")
@@ -1914,6 +3642,16 @@ def run_spot_scan() -> Dict[str, int]:
                 else:
                     _spot_failed_symbols.add(str(cand.symbol).upper())
                     stats["send_fail"] = stats.get("send_fail", 0) + 1
+                    if not _spot_failure_receipt(
+                            cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                            reason="SEND_FAILED", geometry_id=_confirm_geometry,
+                            public_code=str(
+                                _confirm_md.get("public_code")
+                                or getattr(cand, "signal_id", "") or ""),
+                            spot_lane=_cand_lane,
+                            detail="tf_channel_publish_confirmed returned no message id"):
+                        stats["failure_receipt_write_fail"] = \
+                            stats.get("failure_receipt_write_fail", 0) + 1
                     stats["last_error"] = f"publish returned 0 {cand.symbol} code={str((cand.metadata or {}).get('public_code') or cand.signal_id)[:28]}"
                     # round 16: a SEND FAILURE does not close the ladder for
                     # its shape (only a real publish does, via the stamp)
@@ -1923,153 +3661,22 @@ def run_spot_scan() -> Dict[str, int]:
         except Exception as exc:
             _spot_failed_symbols.add(str(cand.symbol).upper())
             stats["errors"] += 1
+            _exception_md = dict(getattr(cand, "metadata", None) or {})
+            if not _spot_failure_receipt(
+                    cand.symbol, cand.trigger_timeframe, stage="CONFIRM",
+                    reason=f"{type(exc).__name__}",
+                    geometry_id=str(
+                        _exception_md.get("spot_pattern_id") or "").strip().lower(),
+                    public_code=str(
+                        _exception_md.get("public_code")
+                        or getattr(cand, "signal_id", "") or ""),
+                    spot_lane=_cand_lane, detail=str(exc)):
+                stats["failure_receipt_write_fail"] = \
+                    stats.get("failure_receipt_write_fail", 0) + 1
             stats["last_error"] = f"{type(exc).__name__}: {exc}"[:160]
             print(f"spot publish warning {cand.symbol}: {exc}")
-    # ── round 16: the ladder — warnings are analysis, they never spend the
-    # signal budget, but they carry their own daily cap and their own dedup.
-    # Order: strongest stage first so the cap never eats a BREAK_DOWN to feed
-    # a TOUCH.
-    _stage_rank = {"BREAK_UP": 4, "BREAK_DOWN": 3, "NEAR_BREAK": 2, "TOUCH": 1}
-    ladder.sort(key=lambda it: _stage_rank.get(str(it.get("stage") or ""), 0),
-                reverse=True)
-    try:
-        from bot.messages_v7 import send_spot_alert as _send_spot_alert
-        from analysis.spot_engine import (spot_alert_check, spot_alert_commit,
-                                          build_spot_alert_candidate,
-                                          spot_break_lock_check,
-                                          spot_break_lock_commit)
-        for aitem in ladder:   # r56: no budget — cooldown stamps are the layer
-            try:
-                _stage73s = str(aitem.get('stage') or '').upper()
-                # Public journey terminal guard (fresh DB read): geometric alert
-                # signatures may keep changing after confirmation, but the
-                # symbol|TF|code chain is closed and may emit no later warning.
-                try:
-                    from analysis.spot_terminal import current_chain_is_terminal as _spot_term
-                    if _spot_term(str(aitem.get('symbol') or ''),
-                                  str(aitem.get('tf') or '')):
-                        stats["terminal_warning_skip"] = \
-                            stats.get("terminal_warning_skip", 0) + 1
-                        continue
-                except Exception:
-                    pass
-                # ── 10-10 (ii): BREAK_UP is a dup when the confirm lane
-                # already published this (symbol, tf) — the CONFIRM chart
-                # owns the event (DOWN has no confirm lane: never skipped).
-                if _stage73s == 'BREAK_UP' and _spot_sym_tf_stamped(
-                        str(aitem.get('symbol') or ''),
-                        str(aitem.get('tf') or '')):
-                    stats["up_dup_skip"] = stats.get("up_dup_skip", 0) + 1
-                    continue
-                # ── 10-10 (i): kindless BREAK lock — KIND/bucket flip-flops
-                # collapse to one warning per sym|tf|side per 1xTF.
-                if not spot_break_lock_check(aitem):
-                    stats["break_lock_skip"] = stats.get("break_lock_skip", 0) + 1
-                    continue
-                if not spot_alert_check(aitem):
-                    continue
-                cand = build_spot_alert_candidate(aitem)
-                try:
-                    from analysis.publication_policy import (
-                        geometry_publication_decision as _alert_geometry_decision,
-                        publication_decision as _alert_score_decision,
-                    )
-                    _alert_score = _alert_score_decision(cand, stage="spot_watch")
-                    _alert_geometry = _alert_geometry_decision(cand, stage="spot_watch")
-                    if not _alert_score.allowed or not _alert_geometry.allowed:
-                        stats["quality_gate_skip"] = stats.get("quality_gate_skip", 0) + 1
-                        _reason = (_alert_score.reason if not _alert_score.allowed
-                                   else _alert_geometry.reason)
-                        _reasons = stats.setdefault("quality_gate_reasons", {})
-                        _reasons[_reason] = int(_reasons.get(_reason, 0)) + 1
-                        continue
-                except Exception as _gate_exc:
-                    _spot_failed_symbols.add(str(cand.symbol).upper())
-                    stats["errors"] += 1
-                    print(f"spot alert publication gate warning {cand.symbol}: {_gate_exc}")
-                    continue
-                # ── 10-12 journey: each chain charts at most twice — s1 the
-                # first warning (TOUCH/NEAR/BREAK alike), s2 the first break
-                # after it. Every other ladder send is SKIPPED (no per-scan
-                # chartless texts — his final law).
-                _slot73 = None
-                try:
-                    from database.bot_kv import get_json as _gj73, set_json as _sj73
-                    from bot.messages_v7 import _spot_ladder_chain_key as _ck73
-                    from analysis.spot_engine import _spot_journey_slot as _js73f
-                    import time as _t73
-                    _ckey73 = _ck73(str(aitem.get('symbol') or ''), str(aitem.get('tf') or ''), str(aitem.get('pattern') or ''))
-                    _jm73 = _gj73(_ckey73, {}) or {}
-                    _now73 = _t73.time()
-                    # R99q15 SEVEN-CHART JOURNEY (his 10-16 law): the FIRST
-                    # warning of a chain is the recognition chart (s1), a later
-                    # press to either side is the touch chart (s2) and the break
-                    # is the third (s3); the confirmation claims s4 and the three
-                    # hits claim h1…h3 — seven charts for one unique id, and
-                    # never more (spot_engine.spot_chain_chart_cap).
-                    _want73 = []
-                    if not int(_jm73.get("charts") or 0):
-                        _want73 = ["s1"]
-                    elif _stage73s in ("BREAK_UP", "BREAK_DOWN"):
-                        _want73 = ["s3"]
-                    else:
-                        _want73 = ["s2"]
-                    if not int(_jm73.get("s1") or 0):
-                        _want73 = ["s1"] + [x for x in _want73 if x != "s1"]
-                    _slot73 = None
-                    for _w73 in _want73:
-                        _slot73 = _js73f(_jm73, _w73, _now73)
-                        if _slot73 is not None:
-                            break
-                    if _slot73 is not None:
-                        _jm73[f"{_slot73}p"] = _now73
-                        _sj73(_ckey73, _jm73)
-                        aitem["_journey_slot"] = _slot73
-                        aitem["_artifact_signal_id"] = str(
-                            _jm73.get("code") or getattr(cand, "signal_id", ""))
-                except Exception as _je73:
-                    print(f"spot journey claim skipped ({_je73})")
-                    _slot73 = None
-                if _slot73 is None:
-                    stats["journey_skip"] = stats.get("journey_skip", 0) + 1
-                    continue
-                chart, file_id = None, ""
-                if _slot73 is not None:
-                    _bundle_for_alert = bundles.get(cand.symbol.upper())
-                    frame = (_bundle_for_alert.get(cand.trigger_timeframe)
-                             if _bundle_for_alert is not None else None)
-                    if frame is not None:
-                        cand.signal_id = str(aitem.get("_artifact_signal_id")
-                                             or cand.signal_id)
-                        chart, file_id = _stage_chart(
-                            cand, f"spot_{str(_slot73).lower()}", frame,
-                            confirmed=False)
-                if chart is None and not file_id:
-                    # journey slots are charted — a failed render burns
-                    # nothing (the pending claim expires in 10 min).
-                    _spot_failed_symbols.add(str(cand.symbol).upper())
-                    stats["chart_fail"] = stats.get("chart_fail", 0) + 1
-                    continue
-                if _send_spot_alert(
-                        aitem, chart, file_id=file_id,
-                        signal_id=str(aitem.get("_artifact_signal_id") or cand.signal_id),
-                        artifact_stage=f"spot_{str(_slot73).lower()}"):
-                    spot_alert_commit(aitem)      # marker only AFTER the send
-                    spot_break_lock_commit(aitem)  # 10-10: kindless BREAK lock
-                    stats["alerts"] = stats.get("alerts", 0) + 1
-                else:
-                    _spot_failed_symbols.add(str(cand.symbol).upper())
-                    stats["alert_send_fail"] = stats.get("alert_send_fail", 0) + 1
-            except Exception as exc:
-                _spot_failed_symbols.add(str(aitem.get("symbol") or "").upper())
-                stats["errors"] += 1
-                print(f"spot alert warning {aitem.get('symbol')}: {exc}")
-    except ImportError as exc:
-        _spot_global_receipt_failure = True
-        stats["errors"] += 1
-        print(f"spot ladder import failed: {exc}")
-    # ── R99q15 SPOT HIT LANE (charts five…seven of each unique id, his 10-16
-    # law). Rides the frames this pass already holds — zero extra requests.
+    # ── SPOT HIT DOMINO: h1/h2/h3 are required chart nodes and ride the
+    # frames this pass already holds — zero extra requests.
     try:
         stats["hits_posted"] = _spot_hit_pass(bundles)
     except Exception as _hp15:
@@ -2098,6 +3705,20 @@ def run_spot_scan() -> Dict[str, int]:
     stats["spot_failed_symbols"] = len([s for s in _spot_failed_symbols if s])
 
     stats["dur_s"] = round(time.monotonic() - started, 1)
+    try:
+        from data.fetcher import cost_delta as _spot_cost_delta, market_cache_stats as _spot_mcs
+        _scost = _spot_cost_delta(_spot_market_cost_before)
+        _scache = _spot_mcs()
+        from data.history_store import history_cost_counters as _spot_hc
+        _shnow = _spot_hc()
+        _shist = {k: int(v or 0) - int(_spot_history_cost_before.get(k, 0) or 0)
+                  for k, v in _shnow.items()}
+        # Persist the same per-pass evidence printed below into spot_lane_status.
+        stats["venue_req"] = _scost.get("kline_calls", 0)
+        stats["cold_tapes"] = _scost.get("tape_cold_fetches", 0)
+        stats["candles_dl"] = _scost.get("candles_downloaded", 0)
+    except Exception:
+        _scost, _scache, _shist = {}, {}, {}
     if _blocking_failures:
         _spot_status_write("retry_pending", stats)
     elif (stats["found"] and not stats["published"] and not stats.get("alerts")
@@ -2116,7 +3737,33 @@ def run_spot_scan() -> Dict[str, int]:
           f"up_dup_skip={stats.get('up_dup_skip', 0)} "
           f"journey_skip={stats.get('journey_skip', 0)} "
           f"send_fail={stats.get('send_fail', 0)} chart_fail={stats.get('chart_fail', 0)} "
-          f"errors={stats['errors']}")
+          f"errors={stats['errors']} • venue_req={_scost.get('kline_calls',0)} "
+          f"cold={_scost.get('tape_cold_fetches',0)} "
+          f"small_sync={_scost.get('tape_small_syncs',0)} "
+          f"candles_dl={_scost.get('candles_downloaded',0)} "
+          f"resident={_scache.get('tapes',0)}/{_scache.get('tape_cap',0)} "
+          f"deep_mem_hit={_shist.get('memory_hits',0)} "
+          f"deep_kv={_shist.get('kv_loads',0)}")
+    # A deep lane is the only place real spend happens; the 5-minute scheduler
+    # line reports the *loop*, so without this the operator sees 0/0 while the
+    # pass itself bought thousands of candles. Report the lane's own delta.
+    try:
+        from data.fetcher import cost_delta as _spot_cost_delta
+        _sd = _spot_cost_delta(_spot_market_cost_before)
+        try:
+            from data.fetcher import set_tape_pass as _clear_tape_pass_spot
+            _clear_tape_pass_spot(())
+        except Exception:
+            pass
+        print(f"📉 SPOT COST · kline calls={_sd.get('kline_calls', 0)} "
+              f"cache hits={_sd.get('kline_cache_hits', 0)} "
+              f"coalesced={_sd.get('tape_fresh_coalesced', 0)} "
+              f"idle_skip={_sd.get('tape_idle_skips', 0)} "
+              f"cold={_sd.get('tape_cold_fetches', 0)} "
+              f"small_sync={_sd.get('tape_small_syncs', 0)} "
+              f"candles={_sd.get('candles_downloaded', 0)}")
+    except Exception:
+        pass
     return stats
 
 
@@ -2573,6 +4220,16 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
         if md.get("technical_confirmation_complete"):
             return confirmed, candidate, reason
+        _setup_code = str(getattr(candidate, "setup_code", "") or "").upper()
+        if _setup_code in {"PINVAL", "PINWALL", "PINWALLQ"}:
+            from analysis.publication_policy import geometry_publication_decision
+            _pin_geometry = geometry_publication_decision(
+                candidate, stage="confirmation")
+            if not _pin_geometry.allowed:
+                md["last_reject_code"] = _pin_geometry.reason
+                candidate.metadata = md
+                return (False, candidate,
+                        "هندسهٔ بومی پین ناقص است؛ TOHOM بدون پترن/ترندلاین معتبر تأیید نمی‌کند.")
         from analysis.tohom import evaluate_tohom_confirmation, tohom_frame_tf
         sub = tohom_frame_tf(candidate)
         if not sub:
@@ -2631,8 +4288,17 @@ def _r62_tohom_attempt(candidate, current_price, stats, confirmed=False, reason=
         # reject-code changes and every successful confirmation remain durable.
         _missing = object()
         _prior_sub_bar = md.get("tohom_last_sub_bar", _missing)
+        # PINVAL confirmation is routed through its discipline home.  The home
+        # preserves the proven pin-extreme TOHOM verdict but stamps explicit
+        # ownership; the dormant generic zone-policy fallback is not allowed to
+        # become production implicitly. Neighbour setups retain byte-for-byte
+        # use of the shared evaluator until their own ordered surgeries.
+        _tohom_evaluator = evaluate_tohom_confirmation
+        if _setup_code in {"PINVAL", "PINWALL", "PINWALLQ"}:
+            from analysis.pinval import pinval_tohom_confirmation
+            _tohom_evaluator = pinval_tohom_confirmation
         try:
-            ok, candidate, why = evaluate_tohom_confirmation(
+            ok, candidate, why = _tohom_evaluator(
                 candidate, closed_sub, sub_tf=sub)
         except Exception:
             if _prior_sub_bar is _missing:
@@ -2686,6 +4352,8 @@ def _tf_fetch_window(tf: str) -> bool:
     now = datetime.now(timezone.utc)
     m = now.minute
     tf = str(tf or "").lower()
+    if tf in {"8h", "12h"}:
+        return False              # retired; never a monitor fetch lane
     if tf in ("1m", "3m", "5m"):
         return True
     if tf == "15m":
@@ -2700,12 +4368,8 @@ def _tf_fetch_window(tf: str) -> bool:
         return m < 20 and now.hour % 4 == 0
     if tf == "1d":
         return now.hour == 0 and m < 45
-    # R63 (audit W5): the spot/HTF frames used to fall through to «always» —
-    # a fetch on EVERY monitor cycle for a candle that closes every 8h–1w.
-    if tf == "8h":
-        return m < 25 and now.hour % 8 == 0
-    if tf == "12h":
-        return m < 30 and now.hour % 12 == 0
+    # Only Spot's supported macro frames retain a bounded close window;
+    # retired 8h/12h have already failed closed above.
     if tf in ("3d", "1w"):
         return now.hour == 0 and m < 45
     return True
@@ -2815,13 +4479,18 @@ def _confirmation_stale_minutes(candidate, closed_df) -> Optional[int]:
         return None
 
 
-def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]]:
+def _candidate_market_frames(
+        candidates, frames=None,
+) -> Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]]:
     """One Bybit request per active symbol/TF for monitor and confirmation.
 
     Confirmation now runs on the candidate's finer `confirm_tf` (1m scalp /
     5m swing) when present, so a valid retest is confirmed inside minutes;
-    charts keep using the trigger TF (see `_chart_frame`)."""
-    frames: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
+    charts keep using the trigger TF (see `_chart_frame`). ``frames`` is a
+    pass-local shared map used by bounded candidate batches, never a global.
+    """
+    if frames is None:
+        frames = {}
     for candidate in candidates:
         # R62-ARENA (audit C7): every chain listens ONE step below its TRIGGER
         # TF (1h←15m, 4h←1h …) — old chains re-pointed from pattern-keyed TFs.
@@ -2833,11 +4502,40 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
         confirm_tf = candidate.metadata.get("confirm_tf") or candidate.trigger_timeframe
         from analysis.setups_v7 import confirm_late_tf as _late_tf
         _late = _late_tf(candidate.trigger_timeframe)
-        for tf in {confirm_tf, candidate.trigger_timeframe, _late} - {None}:
+        try:
+            from analysis.publication_policy import PUBLICATION_MIN_SCORE
+            from analysis.setup_timeframes import techclassic_private_15m_hold
+            _tc15_private = techclassic_private_15m_hold(candidate)
+            _floor = float(PUBLICATION_MIN_SCORE)
+        except Exception:
+            _tc15_private, _floor = False, 9.0
+        _subfloor_private_hold = (
+            str(getattr(candidate, "status", "") or "").upper() == "QUALITY_HOLD"
+            and float(getattr(candidate, "score", 0) or 0) < _floor
+            and not _tc15_private
+            and not bool((candidate.metadata or {}).get("technical_confirmation_complete"))
+        )
+        # A legacy sub-floor holder has no possible public side effect, so its
+        # trigger close is enough for expiry/invalidation.  The dedicated 15m
+        # GOLDEN lane is the opposite: it MUST fetch its lower confirmation and
+        # TOHOM frames or a valid pre-trigger-close confirmation would be lost.
+        _monitor_tfs = ({candidate.trigger_timeframe} if _subfloor_private_hold
+                        else {confirm_tf, candidate.trigger_timeframe, _late})
+        for tf in _monitor_tfs - {None}:
             if not _tf_fetch_window(tf):
                 continue   # Viva 09-17 cost ruling: fetch only near candle close
             key = (candidate.symbol, tf)
             if key in frames:
+                # A prior bounded batch fetched this exact frame. Reuse it and
+                # stamp this candidate too, otherwise the next 10-second cycle
+                # would refetch merely because the candidate lived later in the
+                # creation-order stream.
+                try:
+                    _shared_closed = frames[key][1]
+                    _SEEN_CLOSED[(str(candidate.signal_id), str(tf))] = \
+                        _bar_key63(_shared_closed["timestamp"].iloc[-1])
+                except Exception:
+                    pass
                 continue
             # R63 RAILWAY DIET (audit W5 + «مصرف Railway خیلی بالا رفته»): the
             # window spans several monitor cycles; once THIS chain has already
@@ -2891,6 +4589,44 @@ def _candidate_market_frames(candidates) -> Dict[Tuple[str, str], Tuple[pd.DataF
 # R63 (W5): (signal_id, tf) → newest CLOSED bar already evaluated.
 _SEEN_CLOSED: Dict[Tuple[str, str], str] = {}
 
+# Legacy score-window rows do not need a ten-second market evaluation. A new
+# detector write is checked promptly; otherwise that backlog runs once per newly
+# closed 15-minute candle in bounded batches. The namespaced TECHCLASSIC 15m
+# GOLDEN lane is selected separately from serialized metadata and stays fast so
+# its lower-TF confirmation cannot be missed.
+_QUALITY_HOLD_DIRTY_IDS = set()
+_QUALITY_HOLD_DIRTY_LOCK = threading.Lock()
+_QUALITY_HOLD_SWEEP_BAR = ""
+
+
+def _mark_quality_hold_dirty(signal_id: str) -> None:
+    sid = str(signal_id or "")
+    if not sid:
+        return
+    with _QUALITY_HOLD_DIRTY_LOCK:
+        _QUALITY_HOLD_DIRTY_IDS.add(sid)
+
+
+def _take_quality_hold_dirty_ids() -> set:
+    with _QUALITY_HOLD_DIRTY_LOCK:
+        pending = set(_QUALITY_HOLD_DIRTY_IDS)
+        _QUALITY_HOLD_DIRTY_IDS.clear()
+    return pending
+
+
+def _quality_hold_candle_sweep_due() -> bool:
+    """Exactly one private-book sweep for each newly closed 15m bar."""
+    global _QUALITY_HOLD_SWEEP_BAR
+    key = _expected_closed_bar("15m")
+    if not key:
+        return False
+    if key == _QUALITY_HOLD_SWEEP_BAR:
+        return False
+    # Observe the key even outside the short fetch window. The next bar gets a
+    # fresh chance; this avoids retrying the same private book every ten seconds.
+    _QUALITY_HOLD_SWEEP_BAR = key
+    return bool(_tf_fetch_window("15m"))
+
 
 def _bar_key63(ts) -> str:
     t = pd.Timestamp(ts)
@@ -2915,18 +4651,21 @@ def _expected_closed_bar(tf: str) -> str:
 
 
 def _candidate_persist_fingerprint(candidate) -> str:
-    """Canonical lifecycle payload, excluding the SQL compare-and-swap token.
+    """Digest the canonical lifecycle payload, excluding the SQL CAS token.
 
-    ``update_candidate`` increments ``lifecycle_version`` itself.  Treating that
+    ``update_candidate`` increments ``lifecycle_version`` itself. Treating that
     mechanical token as a business mutation made one legitimate write trigger a
-    second write at the end of the same monitor pass.  Every actual candidate
-    field and metadata value remains in this fingerprint.
+    second write at the end of the same monitor pass. The old fingerprint kept
+    a second ~24–50 KB JSON copy for every active candidate (635 in the crash
+    incident); a SHA-256 digest preserves exact change detection in 64 bytes.
     """
     try:
+        import hashlib
         payload = candidate.to_dict()
         payload.pop("lifecycle_version", None)
-        return json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                          separators=(",", ":"), default=str)
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     except Exception:
         return ""
 
@@ -2960,6 +4699,184 @@ def _candidate_has_public_chain(candidate) -> bool:
         "confirmation_chart_message_id", "confirmation_photo_message_id",
         "confirmation_message_sent", "confirmation_chart_sent",
     ))
+
+
+def _backfill_quality_hold_expiry(candidate, now: Optional[datetime] = None) -> bool:
+    """Give legacy private rows the ordinary trigger/style hygiene deadline.
+
+    Some ALBROX holders were created with an empty expiry and therefore became
+    immortal. The deadline is derived from ``created_at``—never from the repair
+    time—so deploying this fix cannot grant a stale row a brand-new lifetime.
+    """
+    if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
+        return False
+    if str(getattr(candidate, "expires_at", "") or "").strip():
+        return False
+    clock = now or datetime.now(timezone.utc)
+    try:
+        created = datetime.fromisoformat(
+            str(getattr(candidate, "created_at", "") or "").replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        created = created.astimezone(timezone.utc)
+        if created > clock + timedelta(minutes=5):
+            created = clock
+    except Exception:
+        created = clock
+    try:
+        from analysis.setups_v7 import expiry_hours_for
+        hours = max(1, int(expiry_hours_for(
+            getattr(candidate, "style", ""),
+            getattr(candidate, "trigger_timeframe", ""))))
+    except Exception:
+        hours = 96
+    candidate.expires_at = (created + timedelta(hours=hours)).isoformat(
+        timespec="seconds")
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    md["expiry_backfilled_at"] = clock.isoformat(timespec="seconds")
+    md["expiry_backfilled_from_created_at"] = True
+    md["expiry_backfilled_hours"] = int(hours)
+    candidate.metadata = md
+    return True
+
+
+def _retire_terminal_publication(candidate, fingerprints=None) -> bool:
+    """Close an operator-owned terminal publication without replaying it."""
+    md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+    if not md.get("publication_terminal"):
+        return False
+    if str(getattr(candidate, "status", "") or "").upper() == "PUBLICATION_FAILED":
+        return False
+    candidate.status = "PUBLICATION_FAILED"
+    md["runtime_retired_reason"] = "PUBLICATION_TERMINAL"
+    md.setdefault("runtime_retired_at",
+                  datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    md["manual_publication_reconciliation_required"] = True
+    candidate.metadata = md
+    try:
+        if fingerprints is None:
+            changed = bool(update_candidate(candidate))
+        else:
+            changed = bool(_persist_candidate_transition(candidate, fingerprints))
+    except Exception as exc:
+        print(f"PUBLICATION_TERMINAL_RETIRE_ERROR | "
+              f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+        return False
+    if changed:
+        try:
+            release_symbol_lock(candidate.symbol, candidate.signal_id)
+        except Exception as exc:
+            print(f"PUBLICATION_TERMINAL_LOCK_RELEASE_ERROR | "
+                  f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+    return changed
+
+
+def _retire_private_runtime_backlog() -> Dict[str, int]:
+    """One boot pass: terminal publications + immortal/expired private holds.
+
+    Never-public QUALITY_HOLD rows on a surgically retired trigger frame are
+    closed here. Existing public EDUCATIONAL/APPROACHING chains are deliberately
+    untouched and continue to confirmation on their original evidence.
+    """
+    stats = {"examined": 0, "publication_terminal": 0,
+             "expiry_backfilled": 0, "expired_quality_hold": 0,
+             "disabled_tf_quality_hold": 0, "universe_retired": 0,
+             "doctrine_retired": 0}
+    try:
+        candidates = list(get_active_candidates())
+    except Exception as exc:
+        print(f"runtime backlog hygiene read skipped: {exc}")
+        return stats
+    fingerprints = {
+        str(candidate.signal_id): _candidate_persist_fingerprint(candidate)
+        for candidate in candidates
+    }
+    now = datetime.now(timezone.utc)
+    for candidate in candidates:
+        stats["examined"] += 1
+        md = candidate.metadata if isinstance(getattr(candidate, "metadata", None), dict) else {}
+        eligible, eligibility_reason = universe_market_eligibility(
+            getattr(candidate, "symbol", ""),
+            getattr(candidate, "market", {}) or {})
+        if not eligible:
+            candidate.status = "CANCELLED"
+            md["runtime_retired_reason"] = "UNIVERSE_ELIGIBILITY_REJECTED"
+            md["universe_eligibility_reason"] = eligibility_reason
+            md["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            candidate.metadata = md
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["universe_retired"] += 1
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception:
+                pass
+            continue
+        doctrine_ok, doctrine_reason = \
+            candidate_pattern_doctrine_eligibility(candidate)
+        if not doctrine_ok:
+            candidate.status = "CANCELLED"
+            md["runtime_retired_reason"] = "PATTERN_DOCTRINE_REJECTED"
+            md["pattern_doctrine_reason"] = doctrine_reason
+            md["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            candidate.metadata = md
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["doctrine_retired"] += 1
+            if _candidate_has_public_chain(candidate):
+                try:
+                    purge_candidate_alert_posts(candidate)
+                    purge_pro_watch_post(candidate)
+                except Exception as exc:
+                    print(f"DOCTRINE_RETIRE_PURGE_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception:
+                pass
+            continue
+        if md.get("publication_terminal"):
+            if _retire_terminal_publication(candidate, fingerprints):
+                stats["publication_terminal"] += 1
+            continue
+        if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
+            continue
+        try:
+            from analysis.setup_timeframes import (
+                setup_trigger_enabled, techclassic_private_15m_hold,
+            )
+            _setup_tf_live = (
+                techclassic_private_15m_hold(candidate)
+                or setup_trigger_enabled(
+                    str(getattr(candidate, "setup_code", "") or ""),
+                    str(getattr(candidate, "trigger_timeframe", "") or ""))
+            )
+        except Exception:
+            _setup_tf_live = True
+        if not _setup_tf_live:
+            candidate.status = "EXPIRED"
+            _retired_md = (candidate.metadata
+                           if isinstance(candidate.metadata, dict) else {})
+            _retired_md["runtime_retired_reason"] = \
+                "QUALITY_HOLD_TRIGGER_TIMEFRAME_RETIRED"
+            _retired_md["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            candidate.metadata = _retired_md
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["disabled_tf_quality_hold"] += 1
+            continue
+        repaired = _backfill_quality_hold_expiry(candidate, now)
+        if repaired:
+            stats["expiry_backfilled"] += 1
+        if is_expired(candidate):
+            candidate.status = "EXPIRED"
+            candidate.metadata["runtime_retired_reason"] = "QUALITY_HOLD_EXPIRED"
+            candidate.metadata["runtime_retired_at"] = now.isoformat(timespec="seconds")
+            if _persist_candidate_transition(candidate, fingerprints):
+                stats["expired_quality_hold"] += 1
+            continue
+        if repaired:
+            _persist_candidate_transition(candidate, fingerprints)
+    return stats
 
 
 # Confirmation publication is a durable transaction, but a failed Telegram or
@@ -3018,9 +4935,25 @@ def _clear_confirmation_publication_retry(candidate) -> None:
 
 
 def _release_private_score10_hold(candidate) -> bool:
-    """Attach public identity only after a private holder genuinely reaches 10."""
+    """Release legacy clock-held rows at the permanent score-9 floor.
+
+    The dedicated TECHCLASSIC 15m lane is never released here: its only legal
+    first public package is a post-confirmation GOLDEN chart.
+    """
     if str(getattr(candidate, "status", "") or "").upper() != "QUALITY_HOLD":
         return True
+    try:
+        from analysis.setup_timeframes import techclassic_private_15m_hold
+        if techclassic_private_15m_hold(candidate):
+            return False
+    except Exception:
+        return False
+    try:
+        from analysis.publication_policy import PUBLICATION_MIN_SCORE
+        if float(getattr(candidate, "score", 0) or 0) < PUBLICATION_MIN_SCORE:
+            return False
+    except Exception:
+        return False
     try:
         from analysis.publication_policy import publication_decision
         decision = publication_decision(candidate, stage="alert")
@@ -3040,9 +4973,15 @@ def _release_private_score10_hold(candidate) -> bool:
         return False
 
 
-def monitor_candidates() -> Dict[str, int]:
-    """Approaching → closed-candle confirmation → confirmed persistence."""
-    candidates = get_active_candidates()
+def monitor_candidates(candidates=None, *, shared_frames=None) -> Dict[str, int]:
+    """Approaching → closed-candle confirmation → confirmed persistence.
+
+    ``candidates``/``shared_frames`` let the production loop expand the durable
+    book in bounded batches. Calls without arguments retain the historical API
+    used by tests, commands and one-shot maintenance.
+    """
+    candidates = (get_active_candidates() if candidates is None
+                  else list(candidates or []))
     # Supabase egress/transaction guard (2026-10-22): this loop runs every 10s.
     # It used to rewrite every ~30 KB candidate and its lock even when not one
     # byte changed: measured totals were 3,226,798 candidate UPDATEs and
@@ -3067,6 +5006,69 @@ def monitor_candidates() -> Dict[str, int]:
     monitorable = []
     for candidate in candidates:
         _md_pub = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        _eligible, _eligibility_reason = universe_market_eligibility(
+            getattr(candidate, "symbol", ""),
+            getattr(candidate, "market", {}) or {})
+        if not _eligible:
+            # No further candle fetch, TOHOM, READY or Telegram side effect is
+            # legal for an invalid underlying. Persist a terminal audit reason
+            # and release every staged/portfolio ownership record.
+            candidate.status = "CANCELLED"
+            _md_pub["runtime_retired_reason"] = "UNIVERSE_ELIGIBILITY_REJECTED"
+            _md_pub["universe_eligibility_reason"] = _eligibility_reason
+            _md_pub["runtime_retired_at"] = \
+                datetime.now(timezone.utc).isoformat(timespec="seconds")
+            candidate.metadata = _md_pub
+            _persist_candidate_transition(candidate, _persisted_payload)
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception as exc:
+                print(f"UNIVERSE_RETIRE_RELEASE_ERROR | "
+                      f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            stats["universe_retired"] = int(stats.get("universe_retired", 0)) + 1
+            print(f"RUNTIME_UNIVERSE_RETIRE | "
+                  f"{getattr(candidate, 'signal_id', '?')} | "
+                  f"{getattr(candidate, 'symbol', '?')} | {_eligibility_reason}")
+            continue
+        _doctrine_ok, _doctrine_reason = \
+            candidate_pattern_doctrine_eligibility(candidate)
+        if not _doctrine_ok:
+            candidate.status = "CANCELLED"
+            _md_pub["runtime_retired_reason"] = "PATTERN_DOCTRINE_REJECTED"
+            _md_pub["pattern_doctrine_reason"] = _doctrine_reason
+            _md_pub["runtime_retired_at"] = \
+                datetime.now(timezone.utc).isoformat(timespec="seconds")
+            candidate.metadata = _md_pub
+            _persist_candidate_transition(candidate, _persisted_payload)
+            if _candidate_has_public_chain(candidate):
+                try:
+                    purge_candidate_alert_posts(candidate)
+                    purge_pro_watch_post(candidate)
+                except Exception as exc:
+                    print(f"DOCTRINE_RETIRE_PURGE_ERROR | "
+                          f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            try:
+                cancel_staged_confirmation(candidate.signal_id)
+                release_symbol_lock(candidate.symbol, candidate.signal_id)
+            except Exception as exc:
+                print(f"DOCTRINE_RETIRE_RELEASE_ERROR | "
+                      f"{getattr(candidate, 'signal_id', '?')} | {exc}")
+            stats["doctrine_retired"] = int(stats.get("doctrine_retired", 0)) + 1
+            print(f"RUNTIME_DOCTRINE_RETIRE | "
+                  f"{getattr(candidate, 'signal_id', '?')} | "
+                  f"{getattr(candidate, 'symbol', '?')} | {_doctrine_reason}")
+            continue
+        # A terminal Telegram outcome is immutable operator evidence. Retire the
+        # runtime row before any price/candle work while preserving its payload
+        # for manual reconciliation and audit.
+        if _md_pub.get("publication_terminal"):
+            if _retire_terminal_publication(candidate, _persisted_payload):
+                stats["publish_terminal_retired"] = int(
+                    stats.get("publish_terminal_retired", 0)) + 1
+            stats["publish_terminal"] = int(stats.get("publish_terminal", 0)) + 1
+            continue
+        _expiry_repaired = _backfill_quality_hold_expiry(candidate)
         _awaiting_owner = bool(
             _md_pub.get("technical_confirmation_complete")
             and not _md_pub.get("confirmation_sent"))
@@ -3075,23 +5077,32 @@ def monitor_candidates() -> Dict[str, int]:
         # because status=CONFIRMED fell out of the active query and then expiry
         # could retire it before any owner receipt existed.
         if _awaiting_owner or not is_expired(candidate):
+            if _expiry_repaired:
+                _persist_candidate_transition(candidate, _persisted_payload)
             monitorable.append(candidate)
             continue
+        _had_public_chain = _candidate_has_public_chain(candidate)
         candidate.status = "EXPIRED"
+        candidate.metadata["runtime_retired_reason"] = "CANDIDATE_EXPIRED"
+        candidate.metadata["runtime_retired_at"] = \
+            datetime.now(timezone.utc).isoformat(timespec="seconds")
         _persist_candidate_transition(candidate, _persisted_payload)
         try:
             cancel_staged_confirmation(candidate.signal_id)
             release_symbol_lock(candidate.symbol, candidate.signal_id)
         except Exception as exc:
             print(f"Could not release staged symbol {candidate.signal_id}: {exc}")
-        send_candidate_cancelled(
-            candidate, "زمان اعتبار Setup به پایان رسید و تأیید ورود تشکیل نشد.")
-        try:
-            from bot.messages_v7 import send_verdict_reply
-            send_verdict_reply(candidate, None,
-                               "مهلت ستاپ تمام شد؛ کندل تأییدکننده شکل نگرفت.")
-        except Exception:
-            pass
+        # Private QUALITY_HOLD rows never had Telegram artifacts; retiring one
+        # must not manufacture a cancellation package.
+        if _had_public_chain:
+            send_candidate_cancelled(
+                candidate, "زمان اعتبار Setup به پایان رسید و تأیید ورود تشکیل نشد.")
+            try:
+                from bot.messages_v7 import send_verdict_reply
+                send_verdict_reply(candidate, None,
+                                   "مهلت ستاپ تمام شد؛ کندل تأییدکننده شکل نگرفت.")
+            except Exception:
+                pass
         stats["cancelled"] += 1
     candidates = monitorable
     if not candidates:
@@ -3116,7 +5127,9 @@ def monitor_candidates() -> Dict[str, int]:
     if not candidates:
         return stats
 
-    frames = _candidate_market_frames(candidates)
+    frames = (_candidate_market_frames(candidates)
+              if shared_frames is None
+              else _candidate_market_frames(candidates, shared_frames))
     prices = _live_price_map()
     # ── Viva 09-21/22: every cycle, a confirmed plan is re-frozen/re-applied so
     # no absorb, update or restart can slide its entry/stop/ladder.
@@ -3279,19 +5292,22 @@ def monitor_candidates() -> Dict[str, int]:
                 _public_stage_allowed = _release_private_score10_hold(candidate)
                 if (_public_stage_allowed and _st73 == "A"
                         and not candidate.metadata.get("stage_a_sent")):
-                    if send_stage_a_watch(candidate, current_price, _datr73, _dpct73):
-                        candidate.metadata["stage_a_sent"] = True
-                        candidate.approaching_sent = True
-                        candidate.status = "APPROACHING"
-                        stats["watch_a"] = stats.get("watch_a", 0) + 1
-                if (_public_stage_allowed and _st73 == "B"
-                        and not candidate.metadata.get("stage_b_sent")):
-                    _bdf73 = (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1]
-                    if send_stage_b_ready(candidate, _bdf73, current_price, _datr73):
-                        candidate.metadata["stage_b_sent"] = True
-                        candidate.approaching_sent = True
-                        candidate.status = "APPROACHING"
-                        stats["approaching"] += 1
+                    if stage_a_enabled(candidate):
+                        if send_stage_a_watch(
+                                candidate, current_price, _datr73, _dpct73):
+                            candidate.metadata["stage_a_sent"] = True
+                            candidate.approaching_sent = True
+                            candidate.status = "APPROACHING"
+                            stats["watch_a"] = stats.get("watch_a", 0) + 1
+                    elif not candidate.metadata.get("stage_a_internal_seen"):
+                        # Active compact policy retains only an internal
+                        # diagnostic transition.  No pre-confirmation stage
+                        # allocates a frame or contacts Telegram.
+                        candidate.metadata["stage_a_internal_seen"] = True
+                        candidate.metadata["stage_a_internal_price"] = float(
+                            current_price or 0)
+                        stats["watch_a_internal"] = \
+                            stats.get("watch_a_internal", 0) + 1
 
             # ── 10-12 STALE-BAR PACK (F3): the F3 live-vs-entry veto judges
             # FRESH confirms only — a retry re-publishes the ORIGINAL candle's
@@ -3436,10 +5452,49 @@ def monitor_candidates() -> Dict[str, int]:
             except Exception as _tc99e:
                 print(f'own-engine consult skipped: {_tc99e}')
             if confirmed:
-                # Explicit 22:00–12:00 Asia/Tehran law.  Apply it BEFORE
-                # freezing/staging so score-8/9 rows remain internal and cannot
-                # consume portfolio capacity.  The held bar is disarmed; only a
-                # fresh evaluation that genuinely reaches score 10 may publish.
+                # The private TECHCLASSIC 15m lane has exactly one promotion
+                # boundary: its FIRST valid confirmation must already carry the
+                # post-confirmation GOLDEN grade.  An ordinary confirmation is
+                # terminal and silent; it may not wait for a later candle to
+                # relabel the same 15m scenario as GOLDEN.
+                try:
+                    from analysis.setup_timeframes import techclassic_private_15m_hold
+                    _tc15_private_confirm = techclassic_private_15m_hold(candidate)
+                except Exception as _tc15_private_check_exc:
+                    _tc15_private_confirm = bool(
+                        (candidate.metadata or {}).get("techclassic_private_lane"))
+                    candidate.metadata["techclassic_private_policy_error"] = \
+                        str(_tc15_private_check_exc)[:240]
+                if _tc15_private_confirm:
+                    _tc15_tier = str(
+                        (candidate.metadata or {}).get("signal_tier") or "").upper()
+                    if _tc15_tier != "GOLDEN":
+                        candidate.status = "CANCELLED"
+                        candidate.metadata["techclassic_private_terminal_reason"] = \
+                            "FIRST_VALID_CONFIRMATION_NOT_GOLDEN"
+                        candidate.metadata["techclassic_private_terminal_at"] = \
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        candidate.metadata["confirmation_consumed"] = True
+                        _persist_candidate_transition(candidate, _persisted_payload)
+                        try:
+                            cancel_staged_confirmation(candidate.signal_id)
+                        except Exception:
+                            pass
+                        stats["techclassic_15m_non_golden_suppressed"] = int(
+                            stats.get("techclassic_15m_non_golden_suppressed", 0)) + 1
+                        print(f"TECHCLASSIC_15M_PRIVATE_SUPPRESS | "
+                              f"{candidate.symbol} | tier={_tc15_tier or 'NONE'} | "
+                              f"{candidate.signal_id}")
+                        continue
+                    candidate.metadata["techclassic_private_golden_release_pending"] = True
+                    candidate.metadata.setdefault(
+                        "techclassic_private_golden_confirmed_at",
+                        str(getattr(candidate, "confirmed_at", "") or
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")))
+
+                # Permanent score-9 law. Apply it BEFORE freezing/staging so a
+                # sub-floor row remains internal and cannot consume portfolio
+                # capacity; there is no stricter clock window for score 9.
                 _score10_policy_error = ""
                 try:
                     from analysis.publication_policy import publication_decision
@@ -3507,7 +5562,7 @@ def monitor_candidates() -> Dict[str, int]:
                         # fresh score-10 close owns the confirmation clock.
                         _existing_snap["confirmed_at"] = str(candidate.confirmed_at)
                     from analysis.quality_engine import freeze_confirmed_snapshot
-                    freeze_confirmed_snapshot(candidate)
+                    freeze_confirmed_snapshot(candidate, new_position_tool=True)
                 except Exception as _snap_exc:
                     print(f"snapshot freeze skipped: {_snap_exc}")
                 try:
@@ -3518,6 +5573,67 @@ def monitor_candidates() -> Dict[str, int]:
                         candidate.metadata["activation_price"] = float(current_price)
                 except Exception:
                     pass
+
+                # Confirmation timing is a publication boundary, not a shortcut
+                # around technical evidence.  The closed-candle evaluator has
+                # already completed above; now wait until live price is inside
+                # the established near band on the PRE-entry side.  If Entry was
+                # crossed first, consume/disarm and close the watch rather than
+                # emitting a late chart from an already-missed Entry.
+                try:
+                    from analysis.publication_policy import \
+                        confirmation_timing_decision
+                    _timing = confirmation_timing_decision(
+                        candidate, current_price)
+                except Exception as _timing_exc:
+                    _timing = None
+                    candidate.metadata["confirmation_timing_error"] = \
+                        str(_timing_exc)[:240]
+                if _timing is None or not _timing.allowed:
+                    _timing_reason = (_timing.reason if _timing is not None
+                                      else "TIMING_POLICY_ERROR")
+                    candidate.metadata["confirmation_timing_hold_reason"] = \
+                        _timing_reason
+                    if _timing is not None:
+                        candidate.metadata["confirmation_timing_live"] = \
+                            _timing.live
+                        candidate.metadata["confirmation_timing_entry"] = \
+                            _timing.entry
+                        candidate.metadata["confirmation_timing_gap_pct"] = \
+                            _timing.gap_pct
+                        candidate.metadata["confirmation_timing_gap_atr"] = \
+                            _timing.gap_atr
+                    if _timing_reason == "ENTRY_ALREADY_CROSSED":
+                        candidate.metadata["confirmation_consumed"] = True
+                        candidate.metadata["confirmation_timing_missed_at"] = \
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        _r62_reset_stale(candidate)
+                        candidate.status = "CANCELLED"
+                        candidate.metadata["cancel_reason"] = \
+                            "ENTRY_CROSSED_BEFORE_CONFIRMATION_PUBLICATION"
+                        _persist_candidate_transition(candidate, _persisted_payload)
+                        try:
+                            cancel_staged_confirmation(candidate.signal_id)
+                        except Exception:
+                            pass
+                        send_candidate_cancelled(
+                            candidate,
+                            "قیمت پیش از انتشار از Entry عبور کرد؛ تأییدِ دیرهنگام صادر نشد.")
+                        stats["confirmation_timing_missed"] = int(
+                            stats.get("confirmation_timing_missed", 0)) + 1
+                        stats["cancelled"] = int(stats.get("cancelled", 0)) + 1
+                        continue
+                    candidate.status = "APPROACHING"
+                    stats["confirmation_timing_hold"] = int(
+                        stats.get("confirmation_timing_hold", 0)) + 1
+                    _persist_candidate_transition(candidate, _persisted_payload)
+                    continue
+                candidate.metadata.pop("confirmation_timing_hold_reason", None)
+                candidate.metadata["confirmation_timing_release"] = {
+                    "entry": _timing.entry, "live": _timing.live,
+                    "gap_pct": _timing.gap_pct, "gap_atr": _timing.gap_atr,
+                    "direction": _timing.direction,
+                }
             if (not confirmed and have_frames
                     and str(candidate.metadata.get("last_reject_code") or "") == "BREAK_RECLAIMED"
                     and not candidate.metadata.get("technical_confirmation_complete")):
@@ -3726,6 +5842,33 @@ def monitor_candidates() -> Dict[str, int]:
                     stats["cancelled"] += 1
                     _persist_candidate_transition(candidate, _persisted_payload)
                     continue
+                # The private GOLDEN candidate acquires its public identity only
+                # now: technical grade, score, timing and reward have all passed.
+                # A failed reservation stays private and retries with the same
+                # bounded publication backoff—no orphan display code or message.
+                if candidate.metadata.get(
+                        "techclassic_private_golden_release_pending") \
+                        and not candidate.metadata.get("public_code"):
+                    try:
+                        reserve_public_code(candidate)
+                        candidate.metadata["publish_score"] = int(
+                            candidate.score or 0)
+                        candidate.metadata["techclassic_private_golden_released_at"] = \
+                            datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        candidate.metadata.pop(
+                            "techclassic_private_golden_release_pending", None)
+                    except Exception as _tc15_reserve_exc:
+                        candidate.status = "QUALITY_HOLD"
+                        delay = _defer_confirmation_publication(
+                            candidate, f"private GOLDEN identity: {_tc15_reserve_exc}")
+                        _persist_candidate_transition(candidate, _persisted_payload)
+                        stats["techclassic_15m_golden_release_retry"] = int(
+                            stats.get("techclassic_15m_golden_release_retry", 0)) + 1
+                        print(f"TECHCLASSIC_15M_GOLDEN_RELEASE_RETRY | "
+                              f"{candidate.signal_id} | {delay}s | "
+                              f"{_tc15_reserve_exc}")
+                        continue
+
                 was_staged = bool(candidate.metadata.get("persistence_staged"))
                 try:
                     # Ensure candidate is marked CONFIRMED before persistence
@@ -3762,9 +5905,16 @@ def monitor_candidates() -> Dict[str, int]:
                         candidate.metadata["confirmation_sent"] = True
                         candidate.metadata.pop("publication_pending", None)
                         _clear_confirmation_publication_retry(candidate)
-                        if candidate.metadata.pop("score10_window_hold", None):
+                        try:
+                            from analysis.publication_cadence import forget_publication_reservation
+                            forget_publication_reservation(candidate, "confirmation")
+                        except Exception:
+                            pass
+                        if any((candidate.metadata.pop("score10_window_hold", None),
+                                candidate.metadata.pop("score10_watch_only", None))):
                             candidate.metadata["score10_window_completed_at"] = \
                                 datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        candidate.metadata.pop("score10_watch_only_reason", None)
                         candidate.metadata.pop("score10_confirmation_hold_reason", None)
                         candidate.metadata.pop("score10_confirmation_hold_score", None)
                         # 10-10 PHOTO-FOLLOWUP: text-first fallback published the
@@ -3779,7 +5929,10 @@ def monitor_candidates() -> Dict[str, int]:
                                 print(f"Confirmed photo followup hook skipped {candidate.signal_id}: {_ph72_exc}")
                     elif not gate_lookup_ok:
                         pass  # Fail closed; never republish while DB state is unknown.
-                    elif send_confirmed(candidate, (frames.get((candidate.symbol, candidate.trigger_timeframe)) or (None, closed, None))[1]):
+                    elif _send_confirmed_with_cadence(
+                            candidate,
+                            (frames.get((candidate.symbol, candidate.trigger_timeframe))
+                             or (None, closed, None))[1]):
                         # send_confirmed sets durable component receipts in metadata;
                         # result monitoring remains disarmed until this DB update commits.
                         candidate.status = "APPROACHING"
@@ -3808,9 +5961,16 @@ def monitor_candidates() -> Dict[str, int]:
                             candidate.metadata["confirmation_sent"] = True
                             candidate.metadata.pop("publication_pending", None)
                             _clear_confirmation_publication_retry(candidate)
-                            if candidate.metadata.pop("score10_window_hold", None):
+                            try:
+                                from analysis.publication_cadence import forget_publication_reservation
+                                forget_publication_reservation(candidate, "confirmation")
+                            except Exception:
+                                pass
+                            if any((candidate.metadata.pop("score10_window_hold", None),
+                                    candidate.metadata.pop("score10_watch_only", None))):
                                 candidate.metadata["score10_window_completed_at"] = \
                                     datetime.now(timezone.utc).isoformat(timespec="seconds")
+                            candidate.metadata.pop("score10_watch_only_reason", None)
                             candidate.metadata.pop("score10_confirmation_hold_reason", None)
                             candidate.metadata.pop("score10_confirmation_hold_score", None)
                             try:
@@ -3834,8 +5994,16 @@ def monitor_candidates() -> Dict[str, int]:
                                 "(manual reconciliation required; no blind replay)"
                             )
                         else:
+                            _cadence_reason = str(candidate.metadata.get(
+                                "publication_cadence_last_reason") or "")
+                            _retry_error = ("hourly publication cadence full"
+                                            if _cadence_reason == "HOURLY_NORMAL_CAP"
+                                            else "confirmation package incomplete")
+                            if _cadence_reason == "HOURLY_NORMAL_CAP":
+                                stats["hourly_cadence_deferred"] = int(
+                                    stats.get("hourly_cadence_deferred", 0)) + 1
                             delay = _defer_confirmation_publication(
-                                candidate, "confirmation package incomplete")
+                                candidate, _retry_error)
                             stats["publish_retry"] = stats.get("publish_retry", 0) + 1
                             print(
                                 f"CONFIRM_PUBLISH_FAILED | {candidate.symbol} | "
@@ -3864,8 +6032,180 @@ def monitor_candidates() -> Dict[str, int]:
     return stats
 
 
+def _merge_monitor_stats(total: Dict, part: Dict) -> Dict:
+    """Merge one bounded monitor batch without losing reject diagnostics."""
+    for key, value in (part or {}).items():
+        if isinstance(value, dict):
+            bucket = total.setdefault(key, {})
+            for subkey, count in value.items():
+                try:
+                    bucket[subkey] = int(bucket.get(subkey, 0) or 0) + int(count or 0)
+                except Exception:
+                    bucket[subkey] = count
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            total[key] = total.get(key, 0) + value
+        else:
+            total[key] = value
+    return total
+
+
+def _publish_runtime_cost_guard(verdict: dict) -> None:
+    """Emit and persist one bounded cost verdict; never break scanning."""
+    try:
+        state = {key: value for key, value in dict(verdict or {}).items()
+                 if key not in {"alert_due", "state_changed", "new_sample"}}
+        if verdict.get("alert_due"):
+            print(
+                "🚨 RUNTIME_COST_GUARD • "
+                f"reasons={','.join(state.get('reasons') or [state.get('reason')])} "
+                f"kline_15m={state.get('normalized_kline_calls_15m')}"
+                f"/{state.get('threshold_kline_calls_15m')} "
+                f"cold_15m={state.get('normalized_cold_fetches_15m')}"
+                f"/{state.get('threshold_cold_fetches_15m')} "
+                f"evict_15m={state.get('normalized_tape_evictions_15m')}"
+                f"/{state.get('threshold_tape_evictions_15m')} "
+                f"quality_hold={state.get('quality_hold_count')} "
+                f"growth_15m={state.get('normalized_quality_hold_growth_15m')} "
+                f"tapes={state.get('tape_entries')}/{state.get('tape_cap')} "
+                f"owner={state.get('last_owner_thread') or '-'}"
+            )
+        elif verdict.get("state_changed") and state.get("status") == "ok":
+            print(
+                "✅ RUNTIME_COST_GUARD recovered • "
+                f"kline_15m={state.get('normalized_kline_calls_15m')} "
+                f"cold_15m={state.get('normalized_cold_fetches_15m')} "
+                f"evict_15m={state.get('normalized_tape_evictions_15m')} "
+                f"quality_hold={state.get('quality_hold_count')}"
+            )
+        if (verdict.get("new_sample") or verdict.get("alert_due")
+                or verdict.get("state_changed") or state.get("owner_violations")):
+            from database.bot_kv import set_json
+            set_json("runtime_cost_guard", state)
+    except Exception as exc:
+        print(f"runtime cost guard publish warning: {exc}")
+
+
+def _monitor_candidates_batched() -> Dict[str, int]:
+    """Production monitor with fast public/GOLDEN lanes and bounded old holds.
+
+    Public/recovery chains and the explicitly marked TECHCLASSIC 15m private
+    GOLDEN lane retain the ten-second cadence.  The latter must hear each lower
+    sub-candle before the trigger closes. Other legacy ``QUALITY_HOLD`` rows are
+    expanded only once per newly closed 15m candle (or after a detector write).
+    Market frames remain shared across every bounded batch in this pass.
+    """
+    # Runtime circuit lock: even if a future refactor adds another call site,
+    # a scheduler/retention thread cannot become a second full-book owner. CI
+    # also enforces the single call-site invariant through an AST test.
+    from runtime_cost_guard import (candidate_book_owner_allowed,
+                                    register_candidate_owner_violation)
+    if not candidate_book_owner_allowed():
+        verdict = register_candidate_owner_violation()
+        _publish_runtime_cost_guard(verdict)
+        return {"active": 0, "approaching": 0, "confirmed": 0,
+                "cancelled": 0, "cost_guard_blocked": 1}
+    try:
+        import inspect
+        from database.candidate_store import (get_candidate,
+                                              iter_active_candidate_batches)
+        size = max(16, min(256, int(
+            os.getenv("CANDIDATE_MONITOR_BATCH_SIZE", "64") or 64)))
+        _batch_parameters = inspect.signature(
+            iter_active_candidate_batches).parameters
+        supports_filters = "include_statuses" in _batch_parameters
+        supports_marker_filters = "include_metadata_markers" in _batch_parameters
+    except Exception:
+        return monitor_candidates()
+    total: Dict = {"active": 0, "approaching": 0,
+                   "confirmed": 0, "cancelled": 0,
+                   "quality_hold_sweep": 0, "quality_hold_dirty": 0,
+                   "private_golden_fast": 0}
+    shared_frames: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
+
+    def _run_batches(batches) -> None:
+        for batch in batches:
+            if not batch:
+                continue
+            _merge_monitor_stats(
+                total, monitor_candidates(batch, shared_frames=shared_frames))
+            del batch
+
+    if supports_filters:
+        public_batches = iter_active_candidate_batches(
+            size, exclude_statuses={"QUALITY_HOLD"})
+    else:
+        # Backward-compatible test/maintenance shim. The historical iterator
+        # already returns every lane, so do not run a second private sweep.
+        public_batches = iter_active_candidate_batches(size)
+    _run_batches(public_batches)
+
+    if supports_filters:
+        # Marker filtering happens on the cached JSON before object expansion.
+        # This keeps the exceptional private lane responsive without decoding
+        # the historical QUALITY_HOLD backlog every ten seconds.
+        from analysis.setup_timeframes import TECHCLASSIC_PRIVATE_MARKER
+        if supports_marker_filters:
+            golden_batches = iter_active_candidate_batches(
+                size, include_statuses={"QUALITY_HOLD"},
+                include_metadata_markers={TECHCLASSIC_PRIVATE_MARKER})
+            for batch in golden_batches:
+                total["private_golden_fast"] += len(batch)
+                _merge_monitor_stats(
+                    total, monitor_candidates(batch, shared_frames=shared_frames))
+                del batch
+
+        full_private_sweep = _quality_hold_candle_sweep_due()
+        if full_private_sweep:
+            _private_kwargs = {"include_statuses": {"QUALITY_HOLD"}}
+            if supports_marker_filters:
+                _private_kwargs["exclude_metadata_markers"] = {
+                    TECHCLASSIC_PRIVATE_MARKER}
+            private_batches = iter_active_candidate_batches(
+                size, **_private_kwargs)
+            for batch in private_batches:
+                total["quality_hold_sweep"] += len(batch)
+                _merge_monitor_stats(
+                    total, monitor_candidates(batch, shared_frames=shared_frames))
+                del batch
+            # A full sweep necessarily covered every dirty legacy holder. The
+            # fast marker lane is independently complete on every pass.
+            _take_quality_hold_dirty_ids()
+        else:
+            dirty_ids = _take_quality_hold_dirty_ids()
+            dirty = []
+            for signal_id in sorted(dirty_ids):
+                try:
+                    candidate = get_candidate(signal_id)
+                except Exception:
+                    candidate = None
+                if (candidate is not None
+                        and str(getattr(candidate, "status", "") or "").upper()
+                            == "QUALITY_HOLD"):
+                    try:
+                        from analysis.setup_timeframes import \
+                            techclassic_private_15m_hold
+                        if (supports_marker_filters
+                                and techclassic_private_15m_hold(candidate)):
+                            continue  # already evaluated in the fast lane
+                    except Exception:
+                        pass
+                    dirty.append(candidate)
+            total["quality_hold_dirty"] = len(dirty)
+            for start in range(0, len(dirty), size):
+                _merge_monitor_stats(
+                    total, monitor_candidates(
+                        dirty[start:start + size], shared_frames=shared_frames))
+
+    shared_frames.clear()
+    _release_if_memory_pressure("candidate-monitor-pressure")
+    return total
+
+
 _EXECUTION_PUBLISH_LOCK = threading.Lock()
 _CANDIDATE_MONITOR_LOCK = threading.Lock()
+_LATEST_CANDIDATE_MONITOR_STATS: Dict = {
+    "active": 0, "approaching": 0, "confirmed": 0, "cancelled": 0,
+}
 
 
 def _telegram_retention_job() -> None:
@@ -3886,9 +6226,21 @@ def _telegram_retention_job() -> None:
 def _data_retention_job() -> None:
     """Run database retention outside the scheduler clock lane, single-flight."""
     try:
-        from database.retention import run_retention
-        apply = str(os.getenv("RETENTION_APPLY", "0") or "0").lower() \
+        from database.retention import run_one_shot_cleanup_if_needed, run_retention
+        apply = str(os.getenv("RETENTION_APPLY", "1") or "1").lower() \
             in {"1", "true", "on", "yes"}
+        if apply:
+            try:
+                oneshot = run_one_shot_cleanup_if_needed()
+                if not oneshot.get("skipped"):
+                    print(f"Data retention phase1 cleanup: "
+                          f"passes={oneshot.get('passes')} "
+                          f"before={oneshot.get('db_bytes_before')} "
+                          f"after={oneshot.get('db_bytes_after')} "
+                          f"deleted={oneshot.get('deleted')} "
+                          f"vacuum={oneshot.get('vacuum')}")
+            except Exception as exc:
+                print(f"Data retention phase1 cleanup warning: {exc}")
         with _CANDIDATE_MONITOR_LOCK, _EXECUTION_PUBLISH_LOCK:
             result = run_retention(dry_run=not apply, batch_limit=500)
         print(f"Data retention {'apply' if apply else 'dry-run'}: "
@@ -3898,7 +6250,12 @@ def _data_retention_job() -> None:
 
 
 def _publish_trade_events(events) -> int:
-    """Publish lifecycle events from a durable, idempotent retry outbox."""
+    """Publish lifecycle events with policy-aware required destinations.
+
+    In cost-saver mode TP/stop require one text-only Main receipt and CLOSED
+    requires one chart+message in Results.  Legacy/full mode restores the old
+    mirrors. Disabled destinations never become retry obligations.
+    """
     incoming = list(events or [])
     try:
         from bot.publication_outbox import (acknowledge, enqueue, event_id,
@@ -3972,10 +6329,11 @@ def _publish_trade_events(events) -> int:
                     set_first_tp_message_id(event["signal_id"],
                                             event["pro_event_message_id"])
                     event["first_tp_message_id"] = event["pro_event_message_id"]
-                results_mid = int(send_tp1_event(event) or 0)
-                if not results_mid:
-                    raise RuntimeError("results TP stage package incomplete")
-                attach_results_link(pro_tp_mid, results_mid)
+                if intermediate_results_enabled(event):
+                    results_mid = int(send_tp1_event(event) or 0)
+                    if not results_mid:
+                        raise RuntimeError("results TP stage package incomplete")
+                    attach_results_link(pro_tp_mid, results_mid)
                 success = True
             elif kind in {"TRAIL_STOP", "STOP"}:
                 lifecycle_mid = int(send_ladder_event(event) or 0)
@@ -3985,11 +6343,12 @@ def _publish_trade_events(events) -> int:
                     event["signal_id"], kind,
                     str(CHAT_ID_EXECUTION or ""), lifecycle_mid,
                 )
-                results_mid = int(send_stop_event_to_results(event,
-                                                             lifecycle_mid) or 0)
-                if not results_mid:
-                    raise RuntimeError("results stop stage package incomplete")
-                attach_results_link(lifecycle_mid, results_mid)
+                if intermediate_results_enabled(event):
+                    results_mid = int(send_stop_event_to_results(
+                        event, lifecycle_mid) or 0)
+                    if not results_mid:
+                        raise RuntimeError("results stop stage package incomplete")
+                    attach_results_link(lifecycle_mid, results_mid)
                 success = True
             elif kind in {"PROFIT_FLOOR", "EXIT_WARNING"}:
                 success = bool(send_trailing_note(event))
@@ -3998,13 +6357,16 @@ def _publish_trade_events(events) -> int:
             elif kind == "NO_FILL":
                 success = bool(send_no_fill_event(event))
             elif kind == "CLOSED":
-                close_mid = int(send_trade_close_event(event) or 0)
-                if not close_mid:
-                    raise RuntimeError("main final stage package incomplete")
+                close_mid = 0
+                if final_to_main_enabled(event):
+                    close_mid = int(send_trade_close_event(event) or 0)
+                    if not close_mid:
+                        raise RuntimeError("main final stage package incomplete")
                 results_mid = int(send_trade_result(event) or 0)
                 if not results_mid:
                     raise RuntimeError("results final stage package incomplete")
-                attach_results_link(close_mid, results_mid)
+                if close_mid:
+                    attach_results_link(close_mid, results_mid)
                 success = True
             else:
                 success = True
@@ -4050,26 +6412,63 @@ def _release_terminal_spot_event(event: dict) -> None:
             pos = spot_position_close(
                 code, str(event.get("close_reason") or event.get("reason")
                           or event.get("event") or "CLOSED")) or {}
-        _spot_tf_position_clear(symbol, tf)
-        # A resolved journey may not lend its id/chart counter to the next
-        # pattern. Reset only when this terminal event owns the current chain.
+        owner_lane = _spot_lane((pos or {}).get("spot_lane")
+                                or (event or {}).get("spot_lane"))
+        fingerprint = str(
+            (pos or {}).get("spot_pattern_id")
+            or (event or {}).get("spot_pattern_id") or "").strip().lower()
+        _spot_tf_position_clear(symbol, tf, owner_lane, fingerprint)
+        _spot_symbol_position_clear(symbol, tf, owner_lane, fingerprint)
+        _spot_geometry_owner_clear(
+            symbol, tf, owner_lane, geometry_id=fingerprint)
+        # Terminal cleanup is fingerprint-exact. Legacy public receipts remain
+        # immutable audit evidence; a current exact chain is released without
+        # touching a valid sibling geometry on the same Symbol+TF.
         try:
             from database.bot_kv import get_json as _g, set_json as _s
-            chain_key = f"spot_chain|{symbol}|{tf}"
+            base_chain_key = (f"spot_chain|{symbol}|{tf}"
+                              + ("|MACRO" if owner_lane == "MACRO" else ""))
+            chain_key = (f"{base_chain_key}|G|{fingerprint}"
+                         if fingerprint else base_chain_key)
             chain = dict(_g(chain_key, {}) or {})
-            if code and str(chain.get("code") or "") == code:
+            if (fingerprint and code
+                    and str(chain.get("code") or "") == code):
                 _s(chain_key, {})
-            pattern = str(pos.get("pattern") or "").upper()
+                index_key = (f"spot_chain_index|{symbol}|{tf}"
+                             + ("|MACRO" if owner_lane == "MACRO" else ""))
+                index = dict(_g(index_key, {}) or {})
+                if (str(index.get("geometry_id") or "").lower() == fingerprint
+                        and str(index.get("code") or "") == code):
+                    _s(index_key, {})
+            pattern = str((pos or {}).get("pattern") or "").upper()
+            lane_suffix = "|MACRO" if owner_lane == "MACRO" else ""
             if pattern:
-                _s(f"spot_alert_mid|{symbol}|{tf.lower()}|{pattern}", {})
-            watch_key = f"{symbol}|{tf.lower()}"
+                alert_key = f"spot_alert_mid|{symbol}|{tf.lower()}|{pattern}"
+                if fingerprint:
+                    _s(f"{alert_key}|{fingerprint}{lane_suffix}", {})
+                else:
+                    _s(alert_key + lane_suffix, {})
+
+            def _owns_terminal_geometry(key, value) -> bool:
+                row = value if isinstance(value, dict) else {}
+                parts = str(key).split("|")
+                same_symbol_tf = (len(parts) >= 2
+                                  and parts[0].upper() == symbol
+                                  and parts[1].lower() == tf.lower())
+                if not same_symbol_tf:
+                    return False
+                if _spot_lane(row.get("spot_lane")) != owner_lane:
+                    return False
+                return (not fingerprint or
+                        str(row.get("geometry_id") or "").lower() == fingerprint)
+
             watch = dict(_g("spot_urgent_watch", {}) or {})
-            if watch.pop(watch_key, None) is not None:
-                _s("spot_urgent_watch", watch)
-            lw_prefix = f"{symbol}|{tf.lower()}|"
+            watch = {key: value for key, value in watch.items()
+                     if not _owns_terminal_geometry(key, value)}
+            _s("spot_urgent_watch", watch)
             lw_state = dict(_g("line_watch", {}) or {})
-            lw_state = {k: v for k, v in lw_state.items()
-                        if not str(k).startswith(lw_prefix)}
+            lw_state = {key: value for key, value in lw_state.items()
+                        if not _owns_terminal_geometry(key, value)}
             _s("line_watch", lw_state)
         except Exception:
             pass
@@ -4110,20 +6509,26 @@ def run_realtime_execution_cycle() -> int:
         from data.fetcher import get_tickers
         from database.realtime_monitor import monitor_realtime_prices
         prices = {}
+        price_source = ""
         try:
             for row in get_ourbit_tickers(use_cache=False):
                 if float(row.get("last_price") or 0) > 0:
                     prices[str(row.get("symbol") or "").upper()] = float(row["last_price"])
+            if prices:
+                price_source = "OURBIT_REALTIME_TICKER"
         except Exception as exc:
             print(f"Realtime Ourbit ticker warning: {exc}")
         if not prices:
             for row in get_tickers(use_cache=False):
                 if float(row.get("lastPrice") or 0) > 0:
                     prices[str(row.get("symbol") or "").upper()] = float(row["lastPrice"])
+            if prices:
+                price_source = "FALLBACK_REALTIME_TICKER"
         if not prices:
             return 0
         with _EXECUTION_PUBLISH_LOCK:
-            events = monitor_realtime_prices(prices)
+            events = monitor_realtime_prices(
+                prices, price_source=price_source or "REALTIME_VENUE_TICKER")
             return _publish_trade_events(events)
     except Exception as exc:
         print(f"Realtime execution monitor error: {exc}")
@@ -4135,8 +6540,8 @@ def _pin_ttl_sec(tf: str) -> float:
     the pattern's approach phase, not the clock of a 15m chart."""
     return {"15m": 2 * 3600.0, "30m": 2 * 3600.0,
             "1h": 8 * 3600.0, "2h": 8 * 3600.0,
-            "4h": 36 * 3600.0, "8h": 60 * 3600.0, "12h": 60 * 3600.0,
-            "1d": 96 * 3600.0, "3d": 216 * 3600.0, "1w": 384 * 3600.0,
+            "4h": 36 * 3600.0, "1d": 96 * 3600.0,
+            "3d": 216 * 3600.0, "1w": 384 * 3600.0,
             }.get(str(tf or "").lower(), 3600.0)
 
 
@@ -4146,35 +6551,81 @@ def _spot_urgent_recheck() -> int:
     in kv; every monitor cycle (5 min) a MINI-pass re-scans ONLY those few
     symbols, so a confirmation lands within ≤5 min of its close instead of
     waiting up to an hour for the full pass. Railway cost stays flat: 2-6
-    symbols × 6 TFs (history store), not 24. Dedup stamps prevent doubles."""
+    symbols × 6 TFs (history store), not 24. Dedup stamps prevent doubles.
+
+    The whole Spot lane is opt-in/off by default, including urgent pins; return
+    before even reading the watch registry when disabled.
+    """
+    if not _spot_enabled():
+        return 0
     try:
-        from database.bot_kv import get_json as _g, set_json as _s
+        from database.bot_kv import (get_json as _g, set_json as _s,
+                                     mutate_json as _mut58)
         import time as _t
-        # r59.3 Railway-diet: pins are per (SYMBOL|TF) and live 1h — the
-        # mini-pass re-scans ONLY the alerting timeframe (6× less detector
-        # work) instead of all six TFs of the symbol.
-        # R64.4: the pin lives as long as its TF's breakout window (was a flat
-        # 1h — the confirm lane slept through every slow break).
+        # Pins are per Symbol+TF+fingerprint and live for their TF breakout
+        # window. Every due geometry is processed oldest-first; there is no
+        # six-key cap that can permanently starve the seventh sibling.
         _watch_raw = dict(_g("spot_urgent_watch", {}) or {})
         watch = {k: v for k, v in _watch_raw.items()
-                 if _t.time() - float((v or {}).get("ts", 0)) < _pin_ttl_sec(k.partition("|")[2])}
-        # The old code filtered only its local copy: the 388 KB stale registry
-        # remained in Supabase and was rewritten wholesale by every spot pass.
+                 if _t.time() - float((v or {}).get("ts", 0))
+                 < _pin_ttl_sec((str(k).split("|") + [""])[1])}
         if len(watch) != len(_watch_raw):
             _s("spot_urgent_watch", watch)
         if not watch:
             return 0
-        syms = sorted(watch.keys())[:6]   # keys are "SYMBOL|TF"
-        from analysis.spot_engine import (spot_signals_for, scan_spot_urgent_confirms,
-                                          scan_spot_tohom_confirms, spot_confirm_tf,
-                                          spot_tohom_tf, build_spot_candidate,
-                                          SPOT_TRIGGERS)
+        from analysis.spot_engine import (
+            build_spot_candidate, scan_spot_tohom_confirms,
+            scan_spot_urgent_confirms, spot_confirm_tf, spot_fetch_limits,
+            spot_signals_for, spot_tohom_tf, SPOT_TRIGGERS)
+
+        def _spot_urgent_due(key, row):
+            parts = str(key).split("|")
+            trigger_tf = parts[1].lower() if len(parts) > 1 else ""
+            receipt_tf = (spot_tohom_tf(trigger_tf)
+                          or spot_confirm_tf(trigger_tf) or trigger_tf)
+            seconds = {
+                "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
+                "1h": 3600, "2h": 7200, "4h": 14400,
+                "1d": 86400, "3d": 259200, "1w": 604800,
+            }.get(str(receipt_tf or "").lower(), 300)
+            slot = int(_t.time() // max(60, seconds))
+            return int((row or {}).get("last_checked_slot") or -1) != slot, slot
+
+        due_rows = []
+        for key58, row58 in watch.items():
+            due, slot = _spot_urgent_due(key58, row58)
+            if due:
+                due_rows.append((float((row58 or {}).get("last_checked_at")
+                                       or (row58 or {}).get("ts") or 0.0),
+                                 key58, slot))
+        due_rows.sort(key=lambda row: (row[0], row[1]))
+        syms = [row[1] for row in due_rows]
+        if not syms:
+            return 0
+        _slot_by_key58 = {row[1]: row[2] for row in due_rows}
         from bot.messages_v7 import (CHAT_ID_SPOT, _stage_chart,
                                      tf_channel_publish_confirmed)
         from data.fetcher import get_market_bundle
         published = 0
         for key58 in syms:
-            symbol, _, _want_tf = key58.partition("|")
+            _parts58 = str(key58).split("|")
+            symbol = _parts58[0] if _parts58 else ""
+            _want_tf = _parts58[1] if len(_parts58) > 1 else ""
+            _pin_geometry58 = (_parts58[2] if len(_parts58) > 2 else
+                               str((watch.get(key58) or {}).get(
+                                   "geometry_id") or ""))
+            _pin_lane58 = _spot_lane(
+                _parts58[3] if len(_parts58) > 3 else
+                (watch.get(key58) or {}).get("spot_lane"))
+            if _want_tf and _want_tf not in SPOT_TRIGGERS:
+                # Drain persisted 8h/12h pins from older deployments. They may
+                # not fetch, confirm, mint an ID, or render after retirement.
+                watch.pop(key58, None)
+                try:
+                    _s("spot_urgent_watch", watch)
+                except Exception:
+                    pass
+                continue
             _tfs58 = (_want_tf,) if _want_tf else tuple(SPOT_TRIGGERS)
             # R65: the pinned SHAPE (snapshot) of this symbol|TF, if any
             _pin_entry58 = watch.get(key58) or {}
@@ -4202,7 +6653,23 @@ def _spot_urgent_recheck() -> int:
             try:
                 bundle = get_market_bundle(
                     symbol, _tfs58,
-                    limits=__import__("analysis.candle_counts", fromlist=["fetch_limits"]).fetch_limits())
+                    ticker=dict(_pin_entry58.get("market_facts") or {}),
+                    limits=spot_fetch_limits(), category="spot")
+
+                def _mark_checked_slot58(raw):
+                    state = dict(raw or {})
+                    current = dict(state.get(key58) or {})
+                    # Never let a delayed worker stamp a replacement geometry.
+                    if (str(current.get("geometry_id") or "").lower()
+                            not in {"", str(_pin_geometry58).lower()}):
+                        return state
+                    current["last_checked_slot"] = int(
+                        _slot_by_key58.get(key58) or 0)
+                    current["last_checked_at"] = _t.time()
+                    state[key58] = current
+                    return state
+
+                _mut58("spot_urgent_watch", _mark_checked_slot58, {})
                 _urgent58 = []
                 if _want_tf:
                     try:
@@ -4220,6 +6687,9 @@ def _spot_urgent_recheck() -> int:
                         print(f"spot tohom confirm warning {symbol}: {_t58}")
                 for _u58item in _urgent58:
                     try:
+                        _u58item["market"] = dict(
+                            _pin_entry58.get("market_facts")
+                            or getattr(bundle, "ticker", None) or {})
                         _uc58 = build_spot_candidate(_u58item)
                     except Exception as _ub58:
                         print(f"spot urgent candidate warning {symbol}: {_ub58}")
@@ -4233,28 +6703,88 @@ def _spot_urgent_recheck() -> int:
                         pass
                     if _spot_candidate_pattern_retired(_uc58):
                         continue
+                    _uc_lane58 = _spot_candidate_owner_lane(_uc58)
+                    _uc_geometry58 = str(
+                        (_uc58.metadata or {}).get(
+                            "spot_pattern_id") or "").strip().lower()
+                    _spot_adopt_current_chain_code(_uc58)
+                    if not _spot_geometry_owner_allows(
+                            _uc58.symbol, _uc58.trigger_timeframe,
+                            str((_uc58.metadata or {}).get("pattern_type") or ""),
+                            str((_uc58.metadata or {}).get("spot_pattern_id") or ""),
+                            _uc_lane58):
+                        continue
                     key = _spot_candidate_stamp_key(_uc58)
                     window = 72.0 if str(_uc58.trigger_timeframe) == "3d" else 36.0
                     if _spot_stamp(key, window, commit=False):
                         continue
-                    if _spot_tf_position_open(_uc58.symbol, _uc58.trigger_timeframe):
-                        continue   # 10-11: one position per (symbol, TF)
+                    if _spot_tf_position_open(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58,
+                            _uc_geometry58):
+                        continue
+                    if _spot_symbol_position_open(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58,
+                            _uc_geometry58):
+                        continue
+                    try:
+                        from bot.messages_v7 import _publication_score_gate
+                        if not _publication_score_gate(
+                                _uc58, "confirmation_announce"):
+                            continue
+                    except Exception as _gate58:
+                        print(f"spot urgent publication gate warning {symbol}: {_gate58}")
+                        continue
+                    try:
+                        from analysis.spot_engine import spot_chart_budget_available
+                        # Urgent confirmation is a required domino stage; it
+                        # cannot consume or be blocked by the optional pool.
+                        if not spot_chart_budget_available(
+                                _uc_lane58, required_lifecycle=True):
+                            continue
+                    except Exception:
+                        continue
                     _frame58 = bundle.get(_uc58.trigger_timeframe)
+                    if not _spot_ensure_confirmation_predecessor(_uc58, bundle):
+                        continue
+                    _confirm_frame58 = _spot_atomic_chart_frame(
+                        _uc58, _frame58, event="SPOT_CONFIRM",
+                        source="SPOT_CONFIRMATION_SNAPSHOT")
                     chart, file_id = (_stage_chart(
-                        _uc58, "confirmation", _frame58, confirmed=True)
-                        if _frame58 is not None else (None, ""))
+                        _uc58, "confirmation", _confirm_frame58, confirmed=True,
+                        live_snapshot=True)
+                        if _confirm_frame58 is not None else (None, ""))
                     if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
                         _uc58.symbol, _uc58.trigger_timeframe,
-                        str((_uc58.metadata or {}).get("pattern_type") or ""))
+                        str((_uc58.metadata or {}).get("pattern_type") or ""),
+                        str((_uc58.metadata or {}).get("spot_pattern_id") or ""),
+                        str((_uc58.metadata or {}).get("public_code")
+                            or getattr(_uc58, "signal_id", "") or ""),
+                        _uc_lane58)
                     mid = tf_channel_publish_confirmed(
                         _uc58, chart=chart, file_id=file_id,
                         chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
-                        _spot_tf_position_commit(_uc58.symbol, _uc58.trigger_timeframe)
+                        _spot_tf_position_commit(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58,
+                            _uc_geometry58)
+                        _spot_symbol_position_commit(
+                            _uc58.symbol, _uc58.trigger_timeframe, _uc_lane58,
+                            _uc_geometry58)
+                        _spot_geometry_owner_commit(
+                            _uc58.symbol, _uc58.trigger_timeframe,
+                            str((_uc58.metadata or {}).get("pattern_type") or ""),
+                            str((_uc58.metadata or {}).get("spot_pattern_id") or ""),
+                            _uc_lane58)
+                        try:
+                            from analysis.spot_engine import spot_chart_budget_commit
+                            spot_chart_budget_commit(
+                                _uc_lane58, required_lifecycle=True)
+                        except Exception:
+                            pass
                         published += 1
                         print(f"🪙 spot urgent confirm published {_uc58.symbol} "
                               f"{_uc58.trigger_timeframe} (confirm "
@@ -4271,10 +6801,10 @@ def _spot_urgent_recheck() -> int:
                             pass
                         _spot_confirm_book(_uc58, mid,
                                            alert_mid=int(_alert_kv.get("mid") or 0))
-                # R64.4 THE SPOT CHART ECONOMY (Viva 10-03: «آپدیت‌ها هنوز همگی
-                # با چارت لایو میان و مصرف بشدت بالا بردن»): generic r57 update
-                # events are TEXT-ONLY replies; charts render only at the
-                # chain's key stages (alert / confirm / TP / stop / result).
+                # Generic volume/displacement chatter stays disabled.  Even if
+                # an operator enables this legacy scanner, send_spot_event now
+                # rejects chartless posts and routes only geometry-bound
+                # touch/break events into the main Spot domino.
                 try:
                     # 10-11: OFF by default (his kill-useless-updates law +
                     # r51 update-event law) -- Railway may opt back in via
@@ -4294,28 +6824,86 @@ def _spot_urgent_recheck() -> int:
                 for cand in spot_signals_for(symbol, bundle):
                     if _spot_candidate_pattern_retired(cand):
                         continue
+                    _cand_lane58 = _spot_candidate_owner_lane(cand)
+                    _cand_geometry58 = str(
+                        (cand.metadata or {}).get(
+                            "spot_pattern_id") or "").strip().lower()
+                    _spot_adopt_current_chain_code(cand)
+                    if not _spot_geometry_owner_allows(
+                            cand.symbol, cand.trigger_timeframe,
+                            str((cand.metadata or {}).get("pattern_type") or ""),
+                            str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                            _cand_lane58):
+                        continue
                     key = _spot_candidate_stamp_key(cand)
                     window = 72.0 if str(cand.trigger_timeframe) == "3d" else 36.0
                     if _spot_stamp(key, window, commit=False):
                         continue
-                    if _spot_tf_position_open(cand.symbol, cand.trigger_timeframe):
-                        continue   # 10-11: one position per (symbol, TF)
+                    if _spot_tf_position_open(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58,
+                            _cand_geometry58):
+                        continue
+                    if _spot_symbol_position_open(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58,
+                            _cand_geometry58):
+                        continue
+                    try:
+                        from bot.messages_v7 import _publication_score_gate
+                        if not _publication_score_gate(
+                                cand, "confirmation_announce"):
+                            continue
+                    except Exception as _gate58:
+                        print(f"spot urgent publication gate warning {symbol}: {_gate58}")
+                        continue
+                    try:
+                        from analysis.spot_engine import spot_chart_budget_available
+                        if not spot_chart_budget_available(
+                                _cand_lane58, required_lifecycle=True):
+                            continue
+                    except Exception:
+                        continue
                     frame = bundle.get(cand.trigger_timeframe)
+                    if not _spot_ensure_confirmation_predecessor(cand, bundle):
+                        continue
+                    _confirm_frame58 = _spot_atomic_chart_frame(
+                        cand, frame, event="SPOT_CONFIRM",
+                        source="SPOT_CONFIRMATION_SNAPSHOT")
                     chart, file_id = (_stage_chart(
-                        cand, "confirmation", frame, confirmed=True)
-                        if frame is not None else (None, ""))
+                        cand, "confirmation", _confirm_frame58, confirmed=True,
+                        live_snapshot=True)
+                        if _confirm_frame58 is not None else (None, ""))
                     if not chart and not file_id:
                         continue
                     _alert_kv = _spot_alert_mid_kv(
                         cand.symbol, cand.trigger_timeframe,
-                        str((cand.metadata or {}).get("pattern_type") or ""))
+                        str((cand.metadata or {}).get("pattern_type") or ""),
+                        str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                        str((cand.metadata or {}).get("public_code")
+                            or getattr(cand, "signal_id", "") or ""),
+                        _cand_lane58)
                     mid = tf_channel_publish_confirmed(
                         cand, chart=chart, file_id=file_id,
                         chat_override=CHAT_ID_SPOT,
                         reply_to=int(_alert_kv.get("mid") or 0))
                     if mid:
                         _spot_stamp(key, window)
-                        _spot_tf_position_commit(cand.symbol, cand.trigger_timeframe)
+                        _spot_tf_position_commit(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58,
+                            _cand_geometry58)
+                        _spot_symbol_position_commit(
+                            cand.symbol, cand.trigger_timeframe, _cand_lane58,
+                            _cand_geometry58)
+                        _spot_geometry_owner_commit(
+                            cand.symbol, cand.trigger_timeframe,
+                            str((cand.metadata or {}).get("pattern_type") or ""),
+                            str((cand.metadata or {}).get("spot_pattern_id") or ""),
+                            _cand_lane58)
+                        try:
+                            from analysis.spot_engine import spot_chart_budget_commit
+                            spot_chart_budget_commit(
+                                _cand_lane58, required_lifecycle=True)
+                        except Exception:
+                            pass
                         published += 1
                         try:
                             from bot.messages_v7 import (_public_code as _pc,
@@ -4339,41 +6927,56 @@ def _spot_urgent_recheck() -> int:
         return 0
 
 
-def run_monitor_cycle() -> None:
+def run_monitor_cycle() -> Dict:
+    """Scheduled trade/Spot maintenance; candidate ownership is elsewhere.
+
+    The dedicated ten-second candidate thread is the sole full-book owner.
+    Historically this scheduled lane invoked the same 635-row monitor again
+    every three minutes, duplicating candle/network/DB work. It now consumes an
+    in-process stats snapshot only and cannot call ``_monitor_candidates_batched``.
+    """
     try:
         trade_events = monitor_confirmed_results()
     except Exception as exc:
         print(f"Confirmed trade monitor error: {exc}")
         trade_events = 0
-    try:   # r58: pinned near-break symbols confirm within the 5-min cycle
-        _spot_urgent_recheck()
+    try:   # r58: pinned near-break symbols confirm within the scheduled cycle
+        spot_published = int(_spot_urgent_recheck() or 0)
+    except Exception:
+        spot_published = 0
+    stats = dict(_LATEST_CANDIDATE_MONITOR_STATS or {})
+    if int(stats.get("active", 0) or 0) or trade_events or spot_published:
+        print(
+            f"Monitor • candidates={int(stats.get('active', 0) or 0)} "
+            f"quality_hold={int(stats.get('quality_hold_count', 0) or 0)} "
+            f"book={int(stats.get('active_book_count', 0) or 0)} "
+            f"approaching={int(stats.get('approaching', 0) or 0)} "
+            f"confirmed={int(stats.get('confirmed', 0) or 0)} "
+            f"cancelled={int(stats.get('cancelled', 0) or 0)} "
+            f"trade_events={trade_events} spot={spot_published} "
+            f"rejects={stats.get('rejects', {})}"
+        )
+    try:  # Viva 2026-09-14: live proof of the watch/heartbeat machine
+        from datetime import timezone as _tz
+        from database.bot_kv import set_json as _skv
+        _skv("monitor_summary", {
+            "when": datetime.now(_tz.utc).isoformat(timespec="seconds"),
+            "active": int(stats.get("active", 0) or 0),
+            "live_break": int(stats.get("live_break", 0) or 0),
+            "heartbeat": int(stats.get("heartbeat", 0) or 0),
+            "confirmed": int(stats.get("confirmed", 0) or 0),
+            "cancelled": int(stats.get("cancelled", 0) or 0),
+            "quality_hold_sweep": int(stats.get("quality_hold_sweep", 0) or 0),
+            "quality_hold_dirty": int(stats.get("quality_hold_dirty", 0) or 0),
+            "quality_hold_count": int(stats.get("quality_hold_count", 0) or 0),
+            "active_book_count": int(stats.get("active_book_count", 0) or 0),
+            "rejects": stats.get("rejects", {}),
+        })
     except Exception:
         pass
-    try:
-        with _CANDIDATE_MONITOR_LOCK:
-            stats = monitor_candidates()
-        if stats["active"] or trade_events:
-            print(
-                f"Monitor • candidates={stats['active']} approaching={stats['approaching']} "
-                f"confirmed={stats['confirmed']} cancelled={stats['cancelled']} trade_events={trade_events} "
-                f"rejects={stats.get('rejects', {})}"
-            )
-        try:  # Viva 2026-09-14: live proof of the watch/heartbeat machine
-            from datetime import timezone as _tz
-            from database.bot_kv import set_json as _skv
-            _skv("monitor_summary", {
-                "when": datetime.now(_tz.utc).isoformat(timespec="seconds"),
-                "active": int(stats.get("active", 0)),
-                "live_break": int(stats.get("live_break", 0)),
-                "heartbeat": int(stats.get("heartbeat", 0)),
-                "confirmed": int(stats.get("confirmed", 0)),
-                "cancelled": int(stats.get("cancelled", 0)),
-                "rejects": stats.get("rejects", {}),
-            })
-        except Exception:
-            pass
-    except Exception as exc:
-        print(f"Candidate monitor cycle error: {exc}")
+    return {"trade_events": int(trade_events or 0),
+            "spot_published": int(spot_published or 0),
+            "candidate_snapshot": stats}
 
 
 def _next_aligned(now: datetime, interval: int, offset: int) -> datetime:
@@ -4411,7 +7014,9 @@ def _realtime_execution_loop() -> None:
     interval = max(2, int(SETTINGS.realtime_execution_seconds))
     while not _SHUTDOWN:
         started = time.monotonic()
-        run_realtime_execution_cycle()
+        with cost_span("background_loop", lane="realtime_execution",
+                       operation="cycle"):
+            run_realtime_execution_cycle()
         time.sleep(max(0.2, interval - (time.monotonic() - started)))
 
 
@@ -4423,14 +7028,27 @@ def _candidate_monitor_loop() -> None:
     (default 20s). The instant any chain exists the cadence snaps back to
     the full 10s; a confirmation waits for CLOSED candles anyway, and
     discovery (not this loop) mints candidates, so no alert can be delayed."""
+    global _LATEST_CANDIDATE_MONITOR_STATS
     interval = max(5, int(SETTINGS.candidate_monitor_seconds))
     idle_interval = max(interval, int(os.getenv("CANDIDATE_MONITOR_IDLE_SECONDS", "20") or 20))
     _idle_ticks = 0
     while not _SHUTDOWN:
         started = time.monotonic()
         try:
-            with _CANDIDATE_MONITOR_LOCK:
-                _stats67 = monitor_candidates()
+            with cost_span("background_loop", lane="candidate_monitor",
+                           operation="cycle"):
+                with _CANDIDATE_MONITOR_LOCK:
+                    _stats67 = _monitor_candidates_batched()
+            _stats67 = dict(_stats67 or {})
+            try:
+                from database.candidate_store import active_candidate_status_counts
+                _book67 = active_candidate_status_counts()
+                _stats67["quality_hold_count"] = int(
+                    _book67.get("QUALITY_HOLD", 0) or 0)
+                _stats67["active_book_count"] = int(_book67.get("TOTAL", 0) or 0)
+            except Exception:
+                pass
+            _LATEST_CANDIDATE_MONITOR_STATS = dict(_stats67)
             _idle_ticks = 0 if int((_stats67 or {}).get("active") or 0) else _idle_ticks + 1
         except Exception as exc:
             print(f"Realtime candidate monitor error: {exc}")
@@ -4480,6 +7098,8 @@ def main() -> None:
         signal.signal(signal.SIGINT, _request_shutdown)
     if not os.getenv("TELEGRAM_TOKEN"):
         print("WARNING: TELEGRAM_TOKEN is not set")
+    print("📦 Futures delivery policy: "
+          + json.dumps(policy_snapshot(), sort_keys=True))
 
     # ── Viva 09-21 (round-12 incident): a schema hiccup at boot used to kill the
     # scanner thread → the container restarted in a loop → detections, updates
@@ -4521,7 +7141,16 @@ def main() -> None:
     # scenarios flow again. Loud-but-never-fatal like every boot step.
     try:
         from database.candidate_store import retire_open_duplicate_chains as _rd99p
-        _rd99p()
+        _duplicate_retired = int(_rd99p() or 0)
+        _runtime_hygiene = _retire_private_runtime_backlog()
+        print(
+            "🧹 Runtime backlog hygiene: "
+            f"duplicates={_duplicate_retired} "
+            f"terminal={_runtime_hygiene['publication_terminal']} "
+            f"quality_expired={_runtime_hygiene['expired_quality_hold']} "
+            f"disabled_tf={_runtime_hygiene['disabled_tf_quality_hold']} "
+            f"expiry_backfilled={_runtime_hygiene['expiry_backfilled']}"
+        )
     except Exception as _rd99p_exc:
         print(f"⚠️ Boot hygiene skipped: {_rd99p_exc}")
     # Viva 2026-09-11: deploy heartbeat — the DB becomes proof-of-life, so we
@@ -4574,8 +7203,8 @@ def main() -> None:
 
     now = datetime.now(timezone.utc)
     # The scheduler owns clocks only; every potentially long lane has an
-    # independent single-flight worker.  This is what lets Spot start two
-    # minutes after boot even when the startup discovery is still scanning.
+    # independent single-flight worker. Discovery/Spot keep independent due
+    # clocks, while their memory-heavy bodies share the 1-GiB safety gate.
     _hb = {"next": 0.0, "loops": 0, "scans": 0, "monitors": 0,
            "spot_runs": 0, "last_scan": None, "last_monitor": None,
            "stats": {}, "mon_stats": {}, "spot_stats": {}}
@@ -4599,11 +7228,16 @@ def main() -> None:
               f"spot_running={int(payload['spot_running'])}")
 
     def _launch_discovery(trigger: str) -> bool:
+        if not _setup_deep_scan_enabled():
+            # Hypermany: setup deep scan is off (no discovery pass, no cost).
+            _hb["setup_deep_skipped"] = _hb.get("setup_deep_skipped", 0) + 1
+            return False
         started_at = datetime.now(timezone.utc)
 
         def _job():
             try:
-                _hb["stats"] = dict(run_discovery_scan() or {})
+                _hb["stats"] = dict(
+                    _run_heavy_lane("discovery", run_discovery_scan) or {})
                 _hb["last_scan_finished"] = datetime.now(timezone.utc).strftime("%H:%M")
             except Exception as exc:
                 _hb["stats"] = {"errors": 1, "last_error": str(exc)[:240]}
@@ -4641,7 +7275,8 @@ def main() -> None:
     def _launch_spot() -> bool:
         def _job():
             try:
-                _hb["spot_stats"] = dict(run_spot_scan() or {})
+                _hb["spot_stats"] = dict(
+                    _run_heavy_lane("spot", run_spot_scan) or {})
             except Exception as exc:
                 _hb["spot_stats"] = {"errors": 1, "last_error": str(exc)[:240]}
                 print(f"spot pass thread failed: {exc}")
@@ -4674,11 +7309,16 @@ def main() -> None:
             300.0, float(os.getenv("TELEGRAM_RETENTION_SWEEP_SECONDS", "1800") or 1800))
     except (TypeError, ValueError):
         _tg_retention_interval = 1800.0
-    _next_data_retention = time.monotonic() + 300.0
+    _next_data_retention = time.monotonic() + (
+        60.0 if str(os.getenv("RETENTION_APPLY", "1") or "1").lower()
+        in {"1", "true", "on", "yes"} else 300.0
+    )
     _data_retention_interval = 24.0 * 3600.0
+    _spot_schedule_note = ("spot disabled" if not _spot_enabled()
+                           else "spot clock in 2m (RAM-serialized)")
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
-        f"spot independent in 2m • monitor every {SETTINGS.monitor_minutes} minutes"
+        f"{_spot_schedule_note} • monitor every {SETTINGS.monitor_minutes} minutes"
     )
 
     # Heartbeat is durable proof that the scheduler keeps ticking even while
@@ -4687,21 +7327,24 @@ def main() -> None:
         now = datetime.now(timezone.utc)
         _hb["loops"] += 1
         if now >= next_monitor:
-            _launch_scheduled_monitor()
+            with cost_span("scheduler", lane="monitor",
+                           operation="dispatch"):
+                _launch_scheduled_monitor()
             next_monitor = _next_aligned(
                 datetime.now(timezone.utc), SETTINGS.monitor_minutes, SETTINGS.monitor_offset_minute
             )
         if now >= next_scan:
             _launch_discovery("scheduled")
             next_scan = _next_aligned_scan(datetime.now(timezone.utc))
-        # ── spot lane on its own cadence (never blocks the futures scan).
+        # ── Spot keeps its own due clock/single-flight slot. Its heavy body is
+        # RAM-serialized with discovery; scheduler/monitor/exits never block.
         # r56 RAILWAY OPTIMISATION (his «بهینه‌سازی ریلوی فراموش نشه»): the
         # pass takes ~8.5 min (24 symbols × 6 TFs) and used to run INLINE in
         # this loop — every monitor/confirm cycle stalled for it («ستاپ‌ها
         # کم‌کار شدند» had a second, mechanical cause). It now runs in its
         # own single-flight thread; a still-running pass skips its slot
         # instead of stacking.
-        if now >= next_spot:
+        if now >= next_spot and _spot_enabled():
             _launch_spot()
             try:
                 from analysis.tiered_scan import spot_deep_minutes as _tier_spot_deep
@@ -4721,12 +7364,33 @@ def main() -> None:
                 "spot_stats": _hb["spot_stats"],
             })
             try:
-                from data.fetcher import cost_counters as _cc
+                from data.fetcher import (cost_counters as _cc,
+                                          market_cache_stats as _mcs)
                 _c = _cc()
+                _cache = _mcs()
                 print(f"📉 COST · kline calls={_c['kline_calls']} "
-                      f"(cache hits={_c['kline_cache_hits']}) • "
+                      f"(cache hits={_c['kline_cache_hits']} "
+                      f"fresh_coalesced={_c.get('tape_fresh_coalesced', 0)} "
+                      f"idle_skip={_c.get('tape_idle_skips', 0)}) • "
                       f"last scan skipped_unchanged={_hb['stats'].get('skipped_unchanged', 0)}"
                       f"/{_hb['stats'].get('symbols', 0)}")
+                _qhold = _LATEST_CANDIDATE_MONITOR_STATS.get(
+                    "quality_hold_count")
+                if _qhold is None:
+                    try:
+                        from database.candidate_store import active_candidate_status_counts
+                        _qhold = active_candidate_status_counts().get("QUALITY_HOLD", 0)
+                    except Exception:
+                        _qhold = None
+                from runtime_cost_guard import observe_runtime_metrics
+                _publish_runtime_cost_guard(observe_runtime_metrics(
+                    int(_c.get("kline_calls", 0) or 0),
+                    tape_cold_fetches=int(_c.get("tape_cold_fetches", 0) or 0),
+                    tape_evictions=int(_c.get("tape_evictions", 0) or 0),
+                    quality_hold_count=_qhold,
+                    tape_entries=int(_cache.get("tapes", 0) or 0),
+                    tape_cap=int(_cache.get("tape_cap", 0) or 0),
+                ))
             except Exception:
                 pass
             print(f"   last discovery={_hb['last_scan']} {_hb['stats']} • "

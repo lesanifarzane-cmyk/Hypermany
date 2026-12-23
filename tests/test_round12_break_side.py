@@ -105,11 +105,15 @@ def test_pinval_stop_uses_the_last_swing_not_the_six_pivot_extreme():
     assert '_above = [pt for pt in list(_ph)[-8:] if float(pt["price"]) > entry]' in src
 
 
-def test_tlbreak_stop_never_widens_with_the_generic_stop():
+def test_tlbreak_uses_its_pattern_stop_without_generic_merge_or_clamp():
     src = io.open("analysis/setups_experimental.py", encoding="utf-8").read()
-    assert "min(candidate.sl, pattern_sl)" not in src
-    assert "max(candidate.sl, pattern_sl)" not in src
-    assert "candidate.sl = pattern_sl if pattern_sl" in src
+    lane = src[src.index("def detect_viva_tlbreak"):src.index(
+        "def detect_trendline_breakout")]
+    assert "min(candidate.sl, pattern_sl)" not in lane
+    assert "max(candidate.sl, pattern_sl)" not in lane
+    assert "candidate.sl = float(pattern_sl)" not in lane
+    assert '"policy": "TLBREAK_PATTERN_SWING"' in lane
+    assert "stop_spec=_tl_stop_spec" in lane
 
 
 def test_a_far_structural_stop_is_clamped_not_deleted():

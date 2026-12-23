@@ -1,6 +1,6 @@
 """Round 16 phase 2 — decoupling + his format laws (Viva 09-22):
 
-* spot triggers = current R30 set: 4h · 8h · 12h · 1d · 3d · 1w
+* spot triggers = quality set: 4h · 1d · 3d · 1w (8h/12h retired)
 * spot setup identity = SPOTBREAK — NEVER the futures TLBREAK/TECHCLASSIC
   codes («هیچ ارتباطی بین ستاپ‌های فیوچرز و اسپات نباید وجود داشته باشه»)
 * unique id format VIVA-SPOT-E000000
@@ -19,14 +19,18 @@ import pytest
 
 def test_spot_triggers_are_his_set():
     from analysis.spot_engine import SPOT_TRIGGERS
-    assert SPOT_TRIGGERS == ("4h", "8h", "12h", "1d", "3d", "1w")
+    assert SPOT_TRIGGERS == ("4h", "1d", "3d", "1w")
     assert "1w" in SPOT_TRIGGERS
 
 
-def test_8h_12h_exist_in_fetcher_maps():
-    from data.fetcher import TF_MAP, _TF_SECONDS
+def test_8h_12h_maps_are_generic_not_a_spot_fetch_contract():
+    """Legacy maps stay for non-Spot compatibility; Spot guards reject these TFs."""
+    from data.fetcher import TF_MAP, _TF_SECONDS, _spot_frame_retired
     assert TF_MAP["8h"] == "360" and TF_MAP["12h"] == "720"
     assert _TF_SECONDS["8h"] == 28800 and _TF_SECONDS["12h"] == 43200
+    assert _spot_frame_retired("8h", "spot") is True
+    assert _spot_frame_retired("12h", "spot") is True
+    assert _spot_frame_retired("8h", "linear") is False
 
 
 def test_spot_setup_identity_is_decoupled():
@@ -94,8 +98,9 @@ def test_spot_confirmed_text_carries_label_and_invalidation():
     text = _tf_channel_text(cand, "🔗 آخرین نتیجه: —")
     assert "VIVA-SPOT-MON" in text
     assert "ابطال پوزیشن" in text
-    # R99q32c: Persian digits, Persian decimal separator kept as «.»
-    assert "۸.۰٪" in text or "8.0٪" in text or "۸٫۰٪" in text
+    # Owner correction 2026-10-19: setup-channel numbers are English digits.
+    assert "8.0٪" in text
+    assert not any(ch in text for ch in "۰۱۲۳۴۵۶۷۸۹")
 
 
 def test_log_wherever_it_matters_default_on():

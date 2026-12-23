@@ -92,11 +92,12 @@ def test_cryptocove_lookbacks():
 
 def test_spot_bundle_fetches_the_depths():
     src = open(os.path.join(REPO, "main.py"), encoding="utf-8").read()
-    # R64: the spot bundle reads the ONE candle-count map (+40 warm-up)
-    assert src.count('fromlist=["fetch_limits"]).fetch_limits()') == 2
-    from analysis.candle_counts import fetch_limits
-    lim = fetch_limits()
-    assert lim["3d"] == 340 and lim["1w"] == 290 and lim["4h"] == 340
+    # Spot now owns deeper adaptive limits without changing futures defaults.
+    assert src.count("limits=spot_fetch_limits()") == 2
+    from analysis.spot_engine import spot_fetch_limits
+    lim = spot_fetch_limits()
+    assert lim["4h"] >= 420 and lim["1d"] >= 420
+    assert lim["3d"] > 350 and lim["1w"] > 350
     src2 = open(os.path.join(REPO, "data", "fetcher.py"), encoding="utf-8").read()
     assert 'limits.get("4h", 200)' in src2
     assert 'limits.get("1w", 210)) * 7 + 7' in src2
@@ -104,6 +105,6 @@ def test_spot_bundle_fetches_the_depths():
     assert 'get_deep_daily' in src2
 
 
-def test_spot_triggers_already_cover_the_high_lanes():
+def test_spot_triggers_are_the_four_quality_lanes_only():
     from analysis.spot_engine import SPOT_TRIGGERS
-    assert set(("4h", "8h", "12h", "1d", "3d", "1w")).issubset(set(SPOT_TRIGGERS))
+    assert SPOT_TRIGGERS == ("4h", "1d", "3d", "1w")

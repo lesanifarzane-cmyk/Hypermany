@@ -16,8 +16,9 @@ SPOT = open(os.path.join(ROOT, "analysis", "spot_pattern_engine.py"), encoding="
 MSG = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
 
 
-def test_spot_resolution_went_up():
-    assert "dpi=220" in SPOT
+def test_spot_resolution_matches_the_safe_2304_by_1296_reference():
+    assert 'dpi=chart_render_dpi("SPOT_CHART_DPI")' in SPOT
+    assert "dpi=220" not in SPOT
     assert "dpi=180" not in SPOT
 
 
@@ -31,10 +32,10 @@ def test_spot_candles_are_green_and_red():
     assert "c_dn = '#DC2626'" in SPOT
 
 
-def test_the_trendline_is_thinner_and_solid_for_six_bars_past_live():
+def test_the_trendline_uses_the_shared_weight_and_is_solid_six_bars_past_live():
     assert "projection_solid_end(float(n - 1), _terminal)" in SPOT
-    assert "linewidth=1.5" in SPOT          # pattern line
-    assert "linewidth=2.0" not in SPOT      # the old fat stroke is gone
+    assert "linewidth=STRUCTURE_LINE_WIDTH" in SPOT
+    assert "STRUCTURE_LINE_WIDTH" in MSG
 
 
 def test_the_logo_is_resampled_high_quality():
@@ -62,15 +63,27 @@ def test_setups_show_the_full_brand_line_top_right():
     assert "VAHID LESANI — VIVA SIGNALS PRO" in MSG
 
 
-def test_complete_author_credit_group_moves_two_physical_cm_left_everywhere():
-    # 2026-10-27: translate logo + adjacent name/brand as one group; sizes and
-    # their internal gap are deliberately untouched on setup and spot canvases.
+def test_spot_logo_owns_far_top_right_and_author_credit_sits_before_it():
+    # Setup keeps its established shift; Spot now carries the SAME physical
+    # shift (owner 2026-12-02: «دوسانت از منتهی الیه چارت به سمت چپ بکش»).
     assert "_credit_shift_cm = 2.0" in MSG
     assert "_right36 = 0.9955 - _credit_shift_x" in MSG
-    assert "_brand_shift_cm = 2.0" in SPOT
-    assert "0.958 - _brand_shift_x" in SPOT       # logo
-    assert "0.940 - _brand_shift_x" in SPOT       # adjacent text
-    assert "0.030, 0.040" in SPOT                 # logo dimensions unchanged
+    from analysis.spot_pattern_engine import (
+        SPOT_HEADER_LOGO_WIDTH,
+        SPOT_HEADER_RIGHT,
+        SPOT_PRICE_AXIS_RIGHT,
+        _spot_header_credit_positions,
+    )
+    assert 0.90 < SPOT_HEADER_RIGHT < 0.97, "spot credit shifted 2 cm off the edge"
+    logo_left, brand_right = _spot_header_credit_positions(16.0)
+    logo_right = logo_left + SPOT_HEADER_LOGO_WIDTH
+    assert abs(logo_right - SPOT_HEADER_RIGHT) < 1e-12
+    # Ref.png's gradient reaches x=0.9955; after the 2 cm shift the credit block
+    # ends at 0.926, still well inside the gradient and never on the ladder.
+    assert logo_right < SPOT_PRICE_AXIS_RIGHT
+    assert logo_right <= 0.9955 - (2.0 / 2.54) / 16.0 + 1e-9
+    assert brand_right < logo_left
+    assert "SPOT_HEADER_LOGO_HEIGHT" in SPOT
 
 
 def test_setups_dropped_the_bottom_right_footer_logo():

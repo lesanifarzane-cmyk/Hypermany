@@ -5,7 +5,8 @@ These regressions lock the user's rules:
 * geometry, not trade/entry direction, owns the slug;
 * one detached principal geometry owns one alert for its whole lifecycle;
 * an explicit pivot lineage is never absorbed/quieted by a nearby old lineage;
-* PINWALL can associate one strong native pattern that the pin actually touches;
+* PINWALL can associate one strong native pattern—or one real 3-contact
+  direction-consistent trendline—that the pin actually touches;
 * TLBREAK presentation may prefer a complete stronger shape without changing
   its trade detector; standard wicks remain exact anchors;
 * bearish Spot alerts are first-close events and render a downward target.
@@ -366,15 +367,15 @@ def test_spot_break_down_requires_first_close_and_builds_short_display_candidate
     assert cand.metadata["spot_box_target"] < cand.planned_entry
 
 
-def test_albrox_trend_style_is_slightly_darker_and_thicker_than_default():
+def test_albrox_trend_style_matches_the_uniform_setup_reference_stroke():
     from bot.messages_v7 import _setup_pattern_line_style
 
     default = _setup_pattern_line_style("PINVAL", "HIGH", "#F23645")
-    albrox = _setup_pattern_line_style("ALBROX", "HIGH", "#F23645")
-    assert albrox[1] > default[1]
-    # Red-channel luminance proxy: darker means lower sum of RGB channels.
-    rgb = lambda h: sum(int(h[i:i + 2], 16) for i in (1, 3, 5))
-    assert rgb(albrox[0]) < rgb(default[0])
+    albrox_high = _setup_pattern_line_style("ALBROX", "HIGH", "#F23645")
+    albrox_low = _setup_pattern_line_style("ALBROX", "LOW", "#089981")
+    assert default == ("#F23645", 2.20)
+    assert albrox_high == ("#F23645", 2.20)
+    assert albrox_low == ("#089981", 2.20)
 
 
 def test_chart_renderer_uses_a_detached_candidate_clone(monkeypatch):

@@ -24,13 +24,13 @@ def _frame(periods: int, freq: str) -> pd.DataFrame:
 
 
 def test_spot_horizons_are_short_mid_long():
-    assert SPOT_SHORT_TFS == ("4h", "8h")
-    assert SPOT_MID_TFS == ("12h", "1d")
+    assert SPOT_SHORT_TFS == ("4h",)
+    assert SPOT_MID_TFS == ("1d",)
     assert SPOT_LONG_TFS == ("3d", "1w")
-    assert SPOT_TRIGGERS == ("4h", "8h", "12h", "1d", "3d", "1w")
+    assert SPOT_TRIGGERS == ("4h", "1d", "3d", "1w")
     assert _SPOT_STYLE_BY_TF["4h"] == "SWING"
-    assert _SPOT_STYLE_BY_TF["8h"] == "SWING"
-    assert _SPOT_STYLE_BY_TF["12h"] == "SWING"
+    assert "8h" not in _SPOT_STYLE_BY_TF
+    assert "12h" not in _SPOT_STYLE_BY_TF
     assert _SPOT_STYLE_BY_TF["1d"] == "GRAND"
     assert _SPOT_STYLE_BY_TF["3d"] == "GRAND"
     assert _SPOT_STYLE_BY_TF["1w"] == "GRAND"

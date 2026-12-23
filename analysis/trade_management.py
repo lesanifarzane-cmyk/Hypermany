@@ -77,6 +77,50 @@ def target_distance_floor_pct(trigger_tf: str) -> float:
                                            TARGET_BAND_PCT_BY_TF["15m"])[0])
 
 
+def trade_geometry_horizon(entry: float, stop: float, trigger_tf: str,
+                           minimum_reward_r: float = MIN_FINAL_REWARD_R) -> Dict:
+    """Reconcile structural risk with the timeframe's hard target horizon.
+
+    A detector-owned stop is never rewritten merely to make a prettier tool.
+    Equally, the minimum-reward rule may not stretch TP3 beyond the timeframe
+    ceiling.  If both truths cannot coexist, the setup remains analysis-only:
+    position sizing cannot make an implausible price path geometrically valid.
+    """
+    try:
+        entry_f = float(entry)
+        stop_f = float(stop)
+        reward_f = float(minimum_reward_r)
+    except (TypeError, ValueError, OverflowError):
+        entry_f = stop_f = reward_f = 0.0
+    tf = str(trigger_tf or "").lower()
+    cap_pct = target_distance_cap_pct(tf or "15m")
+    risk = abs(entry_f - stop_f)
+    cap_distance = abs(entry_f) * cap_pct / 100.0 if entry_f > 0 else 0.0
+    minimum_path = risk * reward_f
+    valid = bool(entry_f > 0 and stop_f > 0 and risk > 0
+                 and reward_f > 0 and cap_distance > 0)
+    allowed = bool(valid and minimum_path <= cap_distance + max(
+        1e-12, abs(entry_f) * 1e-12))
+    return {
+        "allowed": allowed,
+        "valid": valid,
+        "trigger_tf": tf or "15m",
+        "entry": entry_f,
+        "stop": stop_f,
+        "risk": risk,
+        "risk_pct": (risk / abs(entry_f) * 100.0 if entry_f else 0.0),
+        "minimum_reward_r": reward_f,
+        "minimum_path": minimum_path,
+        "minimum_path_pct": (minimum_path / abs(entry_f) * 100.0
+                             if entry_f else 0.0),
+        "cap_pct": cap_pct,
+        "cap_distance": cap_distance,
+        "reason": ("" if allowed else
+                   "STOP_TARGET_HORIZON_CONFLICT" if valid else
+                   "TRADE_GEOMETRY_INVALID"),
+    }
+
+
 # Viva 09-20 round 11 (verbatim): «بدون atr / پشت آخرین سویینگ با بافر» +
 # «هم سقف و هم کف ۳ تا ۵ درصد بسته با موقعیت پوزیشن و سقف و کف قبلی» +
 # «اگر سطح معتبر در سقف یا کف وجود داشت همان فاصله به ۵ قسمت» → the shared
@@ -246,13 +290,46 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
                          market: str = "") -> tuple:
     """Single initial-stop policy used by engines, snapshots and publishers.
 
-    Returns ``(stop, changed, cap_pct, regime)``. Latest LocalBase and the PIN
-    corridor are structural regimes and are never cut by legacy percentage
-    ceilings. Spot keeps its 10% compatibility ceiling only when no LocalBase
-    packet exists; other legacy futures plans use :func:`clamp_stop_price`.
+    Returns ``(stop, changed, cap_pct, regime)``. Explicit detector ownership
+    and Latest LocalBase are structural regimes and are never cut by legacy
+    percentage ceilings. Spot keeps its 10% compatibility ceiling only when no
+    owned structural packet exists; unowned legacy plans use
+    :func:`clamp_stop_price`.
     """
     md = metadata if isinstance(metadata, dict) else {}
     market_name = str(md.get("market") or market or "").upper()
+    # A setup's own detector can explicitly own its invalidation.  This check
+    # precedes LocalBase because legacy rows may still carry a generic overwrite
+    # packet whose ``previous_stop`` is the recoverable detector value.
+    try:
+        from analysis.stop_ownership import owned_stop_contract
+        class _StopSubject:
+            pass
+        _subject = _StopSubject()
+        _subject.metadata = md
+        _subject.setup_code = str(md.get("stop_owner") or "").split("_", 1)[0]
+        _subject.direction = str(direction or "").upper()
+        _subject.planned_entry = float(entry or 0.0)
+        _subject.sl = float(stop or 0.0)
+        _owned = owned_stop_contract(_subject)
+        if _owned.get("valid"):
+            owned_stop = float(_owned["stop"])
+            return (owned_stop,
+                    abs(owned_stop - float(stop or 0.0)) > 1e-12,
+                    0.0, str(_owned.get("policy") or "DETECTOR_OWNED"))
+        if md.get("stop_owner_locked") and md.get("stop_owner"):
+            # Never turn a malformed detector contract into permission for a
+            # percentage/LocalBase rewrite. Preserve it for the owning funnel
+            # or confirmation gate to reject explicitly.
+            md["stop_contract_error"] = str(
+                _owned.get("reason") or "OWNED_STOP_CONTRACT_INVALID")
+            return float(stop or 0.0), False, 0.0, "OWNED_STOP_INVALID"
+    except Exception:
+        if md.get("stop_owner_locked") and md.get("stop_owner"):
+            # Ownership resolution itself must also fail closed. An import or
+            # parser fault is not permission to manufacture a generic stop.
+            md["stop_contract_error"] = "STOP_OWNER_CHECK_FAILED"
+            return float(stop or 0.0), False, 0.0, "OWNED_STOP_INVALID"
     # Latest LocalBase is the canonical invalidation.  A legacy percentage cap
     # would pull a wide stop *inside* the structure and turn normal noise into
     # a false invalidation; preserve the base and size the position instead.
@@ -275,8 +352,6 @@ def canonical_stop_price(entry: float, direction: str, stop: float,
                     float(cap), "LATEST_LOCAL_BASE"
         except Exception:
             pass
-    if md.get("stop_corridor"):
-        return float(stop or 0.0), False, 0.0, "PIN_CORRIDOR"
     if market_name == "SPOT":
         # Runtime import avoids coupling the futures primitive to spot startup.
         try:
@@ -318,6 +393,14 @@ def apply_initial_stop_policy(candidate):
                 md.pop("stop_clamped_fa", None)
                 md.pop("stop_clamp_note", None)
                 md["stop_restored_from_local_base"] = True
+            elif cap <= 0 or regime not in {"FUTURES_TF", "SPOT"}:
+                # Recovery of a detector-owned value is not a percentage clamp.
+                # Labelling it "0.00%" made the message/chart claim the exact
+                # opposite of what happened.
+                md.pop("stop_clamped", None)
+                md.pop("stop_clamped_fa", None)
+                md.pop("stop_clamp_note", None)
+                md["stop_restored_from_detector"] = True
             else:
                 md["stop_clamped"] = f"{cap:.2f}%"
                 md["stop_clamped_fa"] = (

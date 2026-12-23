@@ -1,7 +1,7 @@
 """r63 risk pack — his 10-01 amendment laws ① and ⑥.
 
-* Law ① stop ladder: initial stop behind the last swing of trigger-TF+1,
-  else +2 TFs, else the nearest-of-3.5/5%-to-structural fallback (cap 5%).
+* Current stop ladder: use a real trigger-TF+1 / +2 protective swing; when
+  neither exists, keep the detector-owned stop (no percentage fallback).
 * Law ⑥ trailing v2: the trail sits at the INITIAL stop distance behind the
   closed-candle price (ratchet-only); TP1 already banks 40%; the immediate
   exit flag = reverse pin OR engulfing WITH a close beyond the last swing
@@ -45,28 +45,32 @@ def test_ladder_uses_plus_one_tf_swing():
     assert out and out["hop"] == 1 and out["tf"] == "1h" and out["basis"] == "SWING"
     assert out["stop"] < 98.0                       # behind the swing + buffer
     assert 96.0 < out["stop"] < 98.0
+    assert out["stop"] == pytest.approx(out["anchor"] - out["buffer"])
 
 
-def test_ladder_falls_to_second_tf_then_pct():
+def test_ladder_without_a_real_higher_tf_swing_returns_none():
     from analysis.risk_ladder import ladder_stop
     # hop1 (4h): the transition pivot sits ~15% below entry → the 12% sanity
-    # guard skips it; hop2 (1d): frame missing → pct fallback
+    # guard skips it; hop2 (1d): frame missing. The detector stop must remain.
     bad = _swing_df([90.0, 92.0, 91.0, 93.0, 92.5, 94.0])
     frames = {"4h": bad}
     def fetch(sym, tf, n, **kw):
         return frames.get(tf)
     out = ladder_stop("XUSDT", "LONG", 105.0, "1h", 2.0, fetch)
-    assert out["basis"] == "PCT"
-    # structural 2.0% → nearest of (3.5, 5) is 3.5 → stop = entry·0.965
-    assert abs(out["stop"] - 105.0 * 0.965) < 1e-6
+    assert out is None
 
 
-def test_pct_tiebreak_nearest_to_structural_and_cap5():
-    from analysis.risk_ladder import _pct_fallback
-    # structural 4.6% → 5% is nearer; structural 9% → capped 5%
-    assert abs(_pct_fallback(100.0, "LONG", 4.6) - 95.0) < 1e-9
-    assert abs(_pct_fallback(100.0, "LONG", 9.0) - 95.0) < 1e-9
-    assert abs(_pct_fallback(100.0, "SHORT", 1.0) - 103.5) < 1e-9
+@pytest.mark.parametrize("direction,structural_pct", [
+    ("LONG", 1.0), ("LONG", 4.6), ("LONG", 9.0), ("SHORT", 4.6),
+])
+def test_structural_pct_never_manufactures_a_fallback_stop(
+        direction, structural_pct):
+    from analysis.risk_ladder import ladder_stop
+    out = ladder_stop(
+        "XUSDT", direction, 100.0, "15m", structural_pct,
+        lambda *_args, **_kwargs: None,
+    )
+    assert out is None
 
 
 # ── law ⑥ · trailing v2 ─────────────────────────────────────────────────────
