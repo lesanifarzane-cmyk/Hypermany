@@ -1,0 +1,389 @@
+"""VSM → ALBROX setup handoff (owner 2026-12-20).
+
+«وقتی یک نماد انتخاب میشه برای سیگنال باید بقیه کارها به ستاپ البروکس
+سپرده بشه» — VSM chooses ONLY the symbol and the entry; the analytical chart,
+the TP ladder, the stop, the trailing policy and the money management are
+produced by the ALBROX setup engines, exactly as the wallet charts do.
+
+This module CALLS those engines; it never changes their settings:
+
+- ``find_structural_stop``          -> anti-hunt structural stop (1h/4h bands)
+- ``collect_target_zones``          -> Supply/Demand + swing target zones
+- ``build_smart_money_ladder``      -> 3-target ladder + trailing policy
+- ``_select_chart_render_zones``    -> zone bands painted on the chart
+- ``compute_smart_money_mm``        -> leverage/margin/PnL money management
+- ``attach_chart_geometry``         -> patterns / trendlines / pivots (inside
+                                       ``render_viva_chart``)
+- ``render_viva_chart``             -> the canonical VIVA renderer — the very
+                                       pipeline behind the wallet charts
+
+Everything here is offline-pure given a klines loader, so tests can drive the
+REAL ALBROX engines with synthetic tapes and production uses the flow klines
+fetcher (Ourbit futures — Ourbit-only venue).
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+from typing import Any, Callable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
+
+# The ALBROX setup context tape (1d = engine context) and the VSM analysis
+# timeframes.  Owner 2026-12-21: «تایم فریمهای VSM فقط ۱ ساعته .. ۳۰ دقیقه و
+# ۴ ساعته» — plans are evaluated on 30m/1h/4h and the BEST of them (structure
+# score + volume behaviour) decides the chart and the SCALP/SWING label.
+CHART_TFS: tuple[str, ...] = ("30m", "1h", "4h", "1d")
+PICK_TFS: tuple[str, ...] = ("30m", "1h", "4h")
+
+_TF_LIMIT = {"30m": 240, "1h": 240, "4h": 240, "1d": 180}
+_BAR_HOURS = {"30m": 0.5, "1h": 1.0, "4h": 4.0, "1d": 24.0}
+
+
+# ── frames ──────────────────────────────────────────────────────────────
+def _bars_to_frame(bars: Sequence[Mapping[str, Any]]):
+    """Closed-candle DataFrame in the exact wallet-frame schema.
+
+    The last Binance row is the FORMING bar and is dropped — the canonical
+    renderer appends the real live candle itself at send time
+    (LIVE-CANDLE-TOOL-ANCHOR law).
+    """
+    import pandas as pd
+
+    rows: list[dict[str, Any]] = []
+    for bar in bars or ():
+        try:
+            close = float(bar.get("close") or 0.0)
+            quote = float(bar.get("volume_quote") or 0.0)
+            rows.append({
+                "timestamp": pd.to_datetime(int(bar.get("open_time_ms") or 0),
+                                            unit="ms"),
+                "open": float(bar.get("open") or 0.0),
+                "high": float(bar.get("high") or 0.0),
+                "low": float(bar.get("low") or 0.0),
+                "close": close,
+                "volume": (quote / close) if close > 0 else 0.0,
+                "turnover": quote,
+            })
+        except (TypeError, ValueError):
+            continue
+    if len(rows) < 2:
+        return None
+    df = pd.DataFrame(rows)
+    df = df.drop_duplicates("timestamp").sort_values("timestamp")
+    df = df.iloc[:-1].reset_index(drop=True)  # closed-only
+    return df if len(df) >= 40 else None
+
+
+def load_albrox_frames(symbol: str, *,
+                       klines_loader: Callable[..., Any]) -> dict[str, Any] | None:
+    """Fetch 1h/4h/1d closed tapes via the flow klines loader."""
+    bundle: dict[str, Any] = {}
+    for tf in CHART_TFS:
+        try:
+            bars = klines_loader(symbol, interval=tf,
+                                 limit=_TF_LIMIT.get(tf, 200))
+        except Exception:
+            # One dead timeframe must never sink the plan (2026-12-21: this
+            # exact path fell back to the non-ALBROX legacy chart).
+            logger.warning("vsm_albrox_klines_failed symbol=%s tf=%s",
+                           symbol, tf, exc_info=True)
+            continue
+        frame = _bars_to_frame(bars)
+        if frame is None:
+            continue
+        bundle[tf] = frame
+    if not any(tf in bundle for tf in PICK_TFS):
+        return None
+    live = 0.0
+    for _tf in ("1h", "30m", "4h"):
+        if _tf in bundle:
+            try:
+                live = float((bundle[_tf]["close"].iloc[-1]))
+            except Exception:
+                live = 0.0
+            if live > 0:
+                break
+    bundle["ticker"] = {"live_price": live, "source": "BINANCE"}
+    return bundle
+
+
+# ── plan (ALBROX engines) ───────────────────────────────────────────────
+def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
+                 direction: str) -> dict[str, Any] | None:
+    """One timeframe's structural evaluation (ALBROX engines, unmodified)."""
+    from smart_money.albrox import (
+        _frame_atr,
+        _timeframe_structural_score,
+        build_smart_money_ladder,
+        collect_target_zones,
+        find_structural_stop,
+    )
+
+    atr = _frame_atr(frame)
+    stop_val, sl_info = find_structural_stop(
+        frame, entry, direction, atr=atr, timeframe=tf)
+    risk = abs(entry - stop_val)
+    if risk <= 0 or stop_val <= 0:
+        return None
+    e2_est = (entry - 0.55 * risk) if direction == "LONG" \
+        else (entry + 0.55 * risk)
+    target_cands, all_trig_rz = collect_target_zones(
+        bundle, tf, entry, direction, atr=atr,
+        entry_low=min(entry, e2_est), entry_high=max(entry, e2_est))
+    ladder, tp_sources, matched_rz = build_smart_money_ladder(
+        entry, stop_val, direction, tf,
+        target_candidates=target_cands, atr=atr,
+        trailing_stop_enabled=True)
+    zone_hits = sum(1 for src in tp_sources if src.get("is_zone"))
+    stop_atr = (risk / atr) if atr > 0 else 0.0
+    near_pct = float(sl_info.get("nearest_swing_pct") or 0.0)
+    base_score = _timeframe_structural_score(
+        str(sl_info.get("source") or ""), stop_atr, zone_hits, tf,
+        cohort_style="", is_long_swing=False, nearest_swing_pct=near_pct)
+    return {
+        "tf": tf, "frame": frame, "atr": atr, "stop": stop_val,
+        "sl_info": sl_info, "ladder": ladder, "tp_sources": tp_sources,
+        "matched_rz": matched_rz, "all_trig_rz": all_trig_rz,
+        "base_score": base_score, "e2": e2_est, "risk": risk,
+    }
+
+
+def classify_style(best: Mapping[str, Any], entry: float) -> str:
+    """SCALP vs SWING from analytical behaviour (owner 2026-12-21): «از روی
+    رفتار تحلیلی حجم توکن تکمیل شده .. حجم معاملات … بررسی کنند آیا این
+    پوزیشن اسکلپ است یا سوئینگ».
+
+    Deterministic rules (locked by tests):
+    - 30m structure with tight ATR/risk → SCALP;
+    - 4h structure with wide targets → SWING;
+    - 1h (and ties) decided by VELOCITY (risk/ATR per bar hour) and the
+      volume-expansion slope of the chosen frame: explosive + tight = SCALP,
+      sustained + wide = SWING.
+    """
+    tf = str(best.get("tf") or "")
+    try:
+        risk = float(best.get("risk") or 0.0)
+        targets = [float(t) for t in (best.get("ladder") or {}).get("targets") or ()]
+        span_pct = (abs(targets[-1] - targets[0]) / entry * 100.0
+                    if targets and entry > 0 else 0.0)
+        bar_h = _BAR_HOURS.get(tf, 1.0)
+        vel = (risk / entry * 100.0 / bar_h) if entry > 0 and bar_h else 0.0
+        frame = best.get("frame")
+        vol_slope = 0.0
+        if frame is not None and "turnover" in frame.columns and len(frame) >= 24:
+            recent = float(frame["turnover"].iloc[-4:].mean() or 0.0)
+            prior = float(frame["turnover"].iloc[-24:-4].mean() or 0.0)
+            if prior > 0:
+                vol_slope = recent / prior
+    except Exception:
+        return "SWING"
+    if tf == "4h" and span_pct >= 6.0:
+        return "SWING"
+    if tf == "30m" and vel >= 0.35:
+        return "SCALP"
+    if vel >= 1.2 or (vol_slope >= 2.5 and span_pct <= 8.0):
+        return "SCALP"
+    return "SWING"
+
+
+def build_albrox_plan(sig: Mapping[str, Any], *,
+                      klines_loader: Callable[..., Any],
+                      ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Symbol+entry from VSM, everything else from the ALBROX plan engines.
+
+    Returns ``(plan, frames_bundle)`` or ``None`` (the signal still goes out —
+    chartless, NEVER with the banned legacy chart; a transient fetch failure
+    must not drop a signal nor demote it to a non-ALBROX chart).
+    """
+    from smart_money.albrox import _select_chart_render_zones
+
+    base = str(sig.get("base") or "").upper()
+    symbol = str(sig.get("symbol") or f"{base}USDT")
+    direction = str(sig.get("direction") or "").upper()
+    entry = float(sig.get("price") or 0.0)
+    if not base or direction not in {"LONG", "SHORT"} or entry <= 0:
+        return None
+    bundle = load_albrox_frames(symbol, klines_loader=klines_loader)
+    if bundle is None:
+        return None
+
+    evaluated: list[dict[str, Any]] = []
+    for tf in PICK_TFS:
+        frame = bundle.get(tf)
+        if frame is None:
+            continue
+        try:
+            evaluated.append(_evaluate_tf(
+                bundle, tf, frame, entry, direction))
+        except Exception:
+            logger.warning("vsm_albrox_tf_failed symbol=%s tf=%s",
+                           symbol, tf, exc_info=True)
+            continue
+    evaluated = [e for e in evaluated if e]
+    if not evaluated:
+        return None
+    evaluated.sort(key=lambda r: (r["base_score"], r["tf"] == "4h",
+                                  r["tf"] == "1h"), reverse=True)
+    best = evaluated[0]
+    tf = best["tf"]
+
+
+    stop_val = best["stop"]
+    targets = [float(t) for t in (best["ladder"].get("targets") or ())]
+    if not targets:
+        return None
+    render_zones = _select_chart_render_zones(
+        best["matched_rz"], best["all_trig_rz"], direction=direction,
+        entry=entry, stop=stop_val, tp1=float(targets[0]))
+    style = classify_style(best, entry)
+    plan = {
+        "base": base, "symbol": symbol, "direction": direction,
+        "entry": entry, "e2": float(best["e2"]), "stop": stop_val,
+        "sl_info": best["sl_info"], "ladder": best["ladder"],
+        "tp_sources": best["tp_sources"], "render_zones": render_zones,
+        "tf": tf, "style": style, "risk": float(best["risk"]),
+        "base_score": float(best["base_score"]), "atr": float(best["atr"]),
+    }
+    return plan, bundle
+
+
+def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Flow-shaped ``mm`` dict whose numbers are the ALBROX plan's."""
+    from smart_money.aggregate import compute_smart_money_mm
+
+    entry = float(plan["entry"])
+    stop = float(plan["stop"])
+    direction = str(plan["direction"])
+    targets = [float(t) for t in (plan["ladder"].get("targets") or ())]
+    risk = abs(entry - stop) or 1e-9
+    mm_plan = compute_smart_money_mm(
+        entry=entry, stop=stop, direction=direction,
+        targets=targets, exit_weights=plan["ladder"].get("weights"),
+        entry_weights=(50.0, 50.0), has_entry_2=True,
+        entry_2=float(plan["e2"]), timeframe=str(plan["tf"]))
+    trailing_on = bool(plan["ladder"].get("trail_stops"))
+    return {
+        "entry": entry, "sl": stop,
+        "tp1": targets[0], "tp2": targets[1], "tp3": targets[2],
+        "risk_abs": risk,
+        "rr_tp2": abs(targets[1] - entry) / risk,
+        "trailing": "فعال پس از TP1 (حد ضرر روی ورود)" if trailing_on else "—",
+        "leverage": int(mm_plan.get("leverage") or 10),
+        "entry2": float(plan["e2"]),
+        "albrox": True, "albrox_tf": str(plan["tf"]),
+    }
+
+
+# ── chart candidate (the exact wallet-chart contract) ───────────────────
+def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
+    """SignalCandidate carrying the ALBROX aggregate metadata contract."""
+    from analysis.models import SignalCandidate
+
+    entry = float(plan["entry"])
+    stop = float(plan["stop"])
+    targets = [float(t) for t in (plan["ladder"].get("targets") or ())]
+    direction = str(plan["direction"])
+    risk = abs(entry - stop) or 1e-9
+    e2 = float(plan["e2"])
+    tf = str(plan["tf"])
+    style = str(plan["style"])
+    candidate = SignalCandidate(
+        signal_id=str(code or ""),
+        symbol=str(plan["symbol"]),
+        style=style,
+        setup_code="ALBROX",
+        setup_name="VSM Flow",
+        strategy_fa="جریان هوشمند ورود پول",
+        direction=direction,
+        score=8,
+        status="CONFIRMED",
+        entry_zone_bottom=float(min(entry, e2)),
+        entry_zone_top=float(max(entry, e2)),
+        planned_entry=entry,
+        sl=stop,
+        tp1=targets[0],
+        tp2=targets[-1],
+        rr_tp1=abs(targets[0] - entry) / risk,
+        rr_tp2=abs(targets[-1] - entry) / risk,
+        bias="BULLISH" if direction == "LONG" else "BEARISH",
+        trigger_timeframe=tf,
+        mandatory_gates={"flow": True, "structure": True},
+        market={"venue": "BINANCE", "asset_class": "CRYPTO"},
+        metadata={},
+    )
+    from smart_money.aggregate import compute_smart_money_mm
+    mm_plan = compute_smart_money_mm(
+        entry=entry, stop=stop, direction=direction,
+        targets=targets, exit_weights=plan["ladder"].get("weights"),
+        entry_weights=(50.0, 50.0), has_entry_2=True,
+        entry_2=e2, timeframe=tf)
+    sl_info = dict(plan.get("sl_info") or {})
+    ladder = copy.deepcopy(plan["ladder"])
+    metadata = {
+        "smart_money_aggregate": True,
+        "smart_money_aggregate_schema": "SM_ALBROX_AGGREGATE_V3",
+        "smart_money_ohlcv_source": "BINANCE",
+        "aggregate_tier_label": "",
+        "aggregate_style": style,
+        "aggregate_style_meta": {"style": style},
+        "aggregate_reversal_monitor_tf": "15m",
+        "smart_money_mm": mm_plan,
+        "aggregate_entry_low": float(min(entry, e2)),
+        "aggregate_entry_high": float(max(entry, e2)),
+        "aggregate_planned_entry": entry,
+        "aggregate_entry_1": entry,
+        "aggregate_entry_2": e2,
+        "aggregate_entry_2_source": "VSM_ALBROX_E2",
+        "aggregate_entry_weights": [50.0, 50.0],
+        "aggregate_entry_blended": (entry + e2) / 2.0,
+        "aggregate_live_price": entry,
+        "aggregate_trailing_stop_enabled": True,
+        "aggregate_stop_meta": sl_info,
+        "aggregate_stop_pct": round(risk / entry * 100.0, 2) if entry else 0.0,
+        "aggregate_tp_sources": copy.deepcopy(plan.get("tp_sources") or []),
+        "trigger_timeframe": tf,
+        "timeframe": tf,
+        "target_ladder": ladder,
+        "initial_sl": stop,
+        "original_sl": stop,
+        "pattern_type": "SMART_MONEY_STRUCTURAL",
+        "analysis_mode": "STRUCTURAL_SWING_SD_V3",
+    }
+    metadata["render_zones"] = copy.deepcopy(plan.get("render_zones") or [])
+    metadata["smart_money_zones_locked"] = True
+    candidate.metadata = metadata
+    return candidate
+
+
+def render_albrox_chart(plan: Mapping[str, Any], bundle: Mapping[str, Any], *,
+                        code: str, live_price: float = 0.0) -> bytes | None:
+    """Render through the canonical VIVA renderer (the wallet-chart path)."""
+    from smart_money.albrox import AggregateCandidate, render_viva_chart
+
+    candidate = build_chart_candidate(plan, code=code)
+    try:
+        from smart_money.albrox import _stamp_tool_anchors
+        frame = bundle.get(str(plan["tf"]))
+        if frame is not None:
+            _stamp_tool_anchors(candidate, frame, str(plan["tf"]))
+    except Exception:
+        pass
+    live = float(live_price or 0.0)
+    if live <= 0:
+        try:
+            live = float((bundle.get("ticker") or {}).get("live_price") or 0.0)
+        except Exception:
+            live = 0.0
+    bundle2 = dict(bundle)
+    bundle2["ticker"] = {"live_price": live, "source": "BINANCE"}
+    agg = AggregateCandidate(
+        candidate=candidate, bundle=bundle2, trigger_timeframe=str(plan["tf"]),
+        pattern_name="", stop_price=float(plan["stop"]),
+        targets=(float(plan["ladder"]["targets"][0]),
+                 float(plan["ladder"]["targets"][1]),
+                 float(plan["ladder"]["targets"][2])),
+        ladder=copy.deepcopy(plan["ladder"]),
+        score_key=())
+    return render_viva_chart(agg)

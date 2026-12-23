@@ -1,0 +1,350 @@
+"""مدیریت سرمایه VSM — قوانین مالک ۲۰۲۶-۱۲-۲۲ و ۲۰۲۶-۱۲-۲۴.
+
+مجموعه قواعد هر معامله (کارت‌های VSM):
+- سرمایه کل: $1,000 (کراس).
+- ورود هر معامله: ۱۰٪ از سرمایه = $100.
+- ورود (بخش خرید، دو ناحیه): ۶۰٪ از ورود ($60) در ناحیه‌ی زنده/محرک و ۴۰٪ ($40)
+  در ناحیه‌ی امن/ورود دوم (e2).
+- خروج (بخش خروج، سه هدف): ۶۰٪ از سطح معامله ($60) در هدف اول (TP1)، ۲۰٪ ($20)
+  در هدف دوم (TP2) و ۲۰٪ ($20) در هدف سوم (TP3) — فرمت ۲۰۲۶-۱۲-۲۴.
+- نتیجه: هر معامله‌ای که به هدف اول رسید (یا به‌طور کلی در سود بسته شود)
+  «وین» است — از جمله خروج در نقطه ورود بعد از تاچ تی پی یک.
+- خروج اضطراری: در سود، اگر جریان جانب سفارشی قوی بخوابد (فروش سنگین در
+  لانگ / خرید سنگین در شورت) یا پترن برگشت کندل بسته‌شده روی تایم‌فریم
+  پایش ظاهر شود → خروج فوری.
+
+همه‌ی محاسبات خالص روی اعداد شناورند تا کاملاً قابل تست واحد باشند.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Sequence
+
+# ── owner rules (2026-12-22 + 2026-12-24) ────────────────────────────────
+ACCOUNT_USD = 1_000.0
+POSITION_PCT = 0.10            # 10% of the capital per position
+POSITION_USD = 100.0           # $1,000 × 10%
+LIVE_LEG_PCT = 60.0            # 60% of the position at the live zone
+SAFE_LEG_PCT = 40.0            # 40% of the position at the safe zone
+EXIT_LEG_PCTS = (60.0, 20.0, 20.0)  # 60/20/20 exit across TP1/TP2/TP3
+BREAKEVEN_BUFFER_PCT = 0.0020  # +0.20% breakeven buffer after TP1 (ALBROX)
+
+__all__ = [
+    "ACCOUNT_USD", "POSITION_PCT", "POSITION_USD",
+    "LIVE_LEG_PCT", "SAFE_LEG_PCT", "EXIT_LEG_PCTS", "BREAKEVEN_BUFFER_PCT",
+    "position_usd", "live_leg_usd", "safe_leg_usd",
+    "exit_leg_usd", "exit_leg_pct", "be_gap_sl", "sl_distance_pct",
+    "total_pnl", "expected_pnl_at", "exit_plan",
+    "fmt_usd", "fmt_signed_usd", "fmt_pct",
+    "money_block_lines", "hit_money_line", "close_money_lines",
+]
+
+
+def position_usd() -> float:
+    """Notional $ per position (10% of the capital)."""
+    return float(POSITION_USD)
+
+
+def live_leg_usd() -> float:
+    return float(POSITION_USD * LIVE_LEG_PCT / 100.0)
+
+
+def safe_leg_usd() -> float:
+    return float(POSITION_USD * SAFE_LEG_PCT / 100.0)
+
+
+def exit_leg_pct(index: int) -> float:
+    """Exit leg percentage (0–2 → TP1/TP2/TP3)."""
+    if 0 <= int(index) < len(EXIT_LEG_PCTS):
+        return float(EXIT_LEG_PCTS[int(index)])
+    return 0.0
+
+
+def exit_leg_usd(index: int, position: float | None = None) -> float:
+    pos = float(position or position_usd())
+    return float(pos * exit_leg_pct(index) / 100.0)
+
+
+def _sign(direction: str) -> float:
+    return 1.0 if str(direction or "").upper() == "LONG" else -1.0
+
+
+def be_gap_sl(entry: float, direction: str) -> float:
+    """Trailing-stop breakeven level = just above entry (ALBROX: +0.20%)."""
+    e = float(entry or 0.0)
+    if e <= 0:
+        return 0.0
+    return e * (1.0 + _sign(direction) * BREAKEVEN_BUFFER_PCT)
+
+
+def sl_distance_pct(direction: str, entry: float, sl: float) -> float:
+    """Risk distance as a fraction of entry (0.0 when impossible)."""
+    e = float(entry or 0.0)
+    s = float(sl or 0.0)
+    if e <= 0 or s <= 0:
+        return 0.0
+    dist = (e - s) if _sign(direction) > 0 else (s - e)
+    if dist <= 0:
+        return 0.0
+    return dist / e
+
+
+def realized_leg_pnl(direction: str, entry: float, exit_px: float,
+                     usd_amount: float) -> float:
+    """Signed $ PnL for ``usd_amount`` of notional moved entry→exit_px."""
+    e = float(entry or 0.0)
+    px = float(exit_px or 0.0)
+    usd = float(usd_amount or 0.0)
+    if e <= 0 or px <= 0 or usd <= 0:
+        return 0.0
+    return usd * _sign(direction) * (px - e) / e
+
+
+def exit_plan(direction: str, entry: float, targets: Sequence[float],
+              *, position: float | None = None) -> list[dict[str, Any]]:
+    """The exit plan: 60% at TP1, 20% at TP2, 20% at TP3 (owner 2026-12-24).
+
+    Returns per-target rows: ``{target, leg_pct, leg_usd, pnl_usd, pnl_pct,
+    cum_usd, cum_pct}`` — the cumulative PnL after that leg, for the card's
+    «سود/زیان تقریبی هر هدف» line.
+    """
+    pos = float(position or position_usd())
+    e = float(entry or 0.0)
+    rows: list[dict[str, Any]] = []
+    cum_usd = 0.0
+    for i, tgt in enumerate(targets or ()):
+        t = float(tgt or 0.0)
+        if t <= 0 or i >= len(EXIT_LEG_PCTS):
+            continue
+        leg_pct = exit_leg_pct(i)
+        leg_usd = pos * leg_pct / 100.0
+        pnl = realized_leg_pnl(direction, e, t, leg_usd)
+        cum_usd += pnl
+        rows.append({
+            "target": t,
+            "leg_pct": leg_pct,
+            "leg_usd": leg_usd,
+            "pnl_usd": pnl,
+            "pnl_pct": (pnl / leg_usd * 100.0) if leg_usd > 0 else 0.0,
+            "cum_usd": cum_usd,
+            "cum_pct": (cum_usd / pos * 100.0) if pos > 0 else 0.0,
+        })
+    return rows
+
+
+def total_pnl(direction: str, entry: float, *,
+              tp1_px: float | None = None, tp2_px: float | None = None,
+              tp3_px: float | None = None, exit_px: float = 0.0,
+              position: float | None = None, **_compat) -> dict[str, Any]:
+    """Total-position PnL with the 60/20/20 exit split.
+
+    Each TP that was hit realizes its own leg (60% / 20% / 20% of the
+    position) at the TP price; the remainder of the position realizes at the
+    final exit price.  Backward-compatible with the pre-2026-12-24 call
+    signature (``tp1_hit=True`` was implied by ``tp1_px`` being given).
+    """
+    pos = float(position or position_usd())
+    e = float(entry or 0.0)
+    exit_px = float(exit_px or 0.0)
+    legs_hit: list[dict[str, Any]] = []
+    realized = 0.0
+    remaining = 1.0
+    for i, px in enumerate((tp1_px, tp2_px, tp3_px)):
+        v = float(px or 0.0)
+        if v <= 0:
+            continue
+        leg_pct = exit_leg_pct(i)
+        amt = pos * leg_pct / 100.0
+        pnl = realized_leg_pnl(direction, e, v, amt)
+        realized += pnl
+        legs_hit.append({"index": i, "price": v, "pct": leg_pct,
+                         "usd": amt, "pnl": pnl})
+        remaining -= leg_pct / 100.0
+    remainder_usd = pos * remaining
+    remainder_pnl = realized_leg_pnl(direction, e, exit_px, remainder_usd) \
+        if remaining > 1e-9 and exit_px > 0 else 0.0
+    realized += remainder_pnl
+    total = realized
+    return {
+        "tp1_hit": bool(tp1_px and float(tp1_px) > 0),
+        "legs": legs_hit,
+        # Backward-compatible keys (pre-2026-12-24 close cards): the 60% live
+        # leg + the remainder.
+        "live_usd": legs_hit[0]["usd"] if legs_hit else (pos if not legs_hit else 0.0),
+        "safe_usd": remainder_usd,
+        "live_leg_pnl": legs_hit[0]["pnl"] if legs_hit else (total if exit_px > 0 else 0.0),
+        "safe_leg_pnl": remainder_pnl,
+        "total_usd": total,
+        "total_pct": (total / pos * 100.0) if pos > 0 else 0.0,
+    }
+
+
+def expected_pnl_at(direction: str, entry: float, targets: Sequence[float],
+                    *, position: float | None = None) -> list[dict[str, Any]]:
+    """Gross $/% PnL of the FULL position (60%+40% notional) at each target."""
+    pos = float(position or position_usd())
+    out: list[dict[str, Any]] = []
+    for tgt in targets or ():
+        t = float(tgt or 0.0)
+        if t <= 0:
+            continue
+        pnl = realized_leg_pnl(direction, entry, t, pos)
+        out.append({
+            "target": t,
+            "pnl_usd": pnl,
+            "pnl_pct": (pnl / pos * 100.0) if pos > 0 else 0.0,
+        })
+    return out
+
+
+# ── formatting ──────────────────────────────────────────────────────────
+
+def fmt_usd(value: float) -> str:
+    v = float(value or 0.0)
+    return f"${abs(v):,.2f}"
+
+
+def fmt_signed_usd(value: float) -> str:
+    v = float(value or 0.0)
+    return f"{'+' if v >= 0 else '-'}${abs(v):,.2f}"
+
+
+def fmt_pct(value: float) -> str:
+    v = float(value or 0.0)
+    return f"{'+' if v >= 0 else ''}{v:.2f}%"
+
+
+def _fmt_e2(e2: float | None) -> str:
+    v = float(e2 or 0.0)
+    return f" @ <code>{v:.6g}</code>" if v > 0 else ""
+
+
+def _leg_pct_fa(pct: float) -> str:
+    return f"{int(round(float(pct)))}٪"
+
+
+def money_block_lines(*, entry: float, stop: float,
+                      targets: Sequence[float] = (),
+                      direction: str, e2: float | None = None,
+                      leverage: int | None = None,
+                      position: float | None = None) -> list[str]:
+    """The «مدیریت سرمایه» section of the initial VSM card — Persian-only.
+
+    Shows the two-zone BUY plan (60% live zone + 40% safe zone) and the
+    three-target EXIT plan (60% at TP1 + 20% at TP2 + 20% at TP3).
+    """
+    pos = float(position or position_usd())
+    e = float(entry or 0.0)
+    live_amt = pos * LIVE_LEG_PCT / 100.0
+    safe_amt = pos * SAFE_LEG_PCT / 100.0
+    risk_pct = sl_distance_pct(direction, e, float(stop or 0.0))
+    lines = [
+        "💰 <b>مدیریت سرمایه (کراس)</b>",
+        f"💵 <b>سرمایه کل:</b> <code>{int(ACCOUNT_USD):,}</code> دلار · "
+        f"<b>ورود به هر معامله:</b> ۱۰٪ (<code>{fmt_usd(pos)}</code>)",
+        "",
+        "🟢 <b>ورود — دو ناحیه (۶۰٪ / ۴۰٪):</b>",
+        f"• <b>بخش اول — ناحیه‌ی زنده (۶۰٪ · {fmt_usd(live_amt)}):</b> "
+        f"<b><code>{fmt_usd(live_amt)}</code></b>",
+        f"• <b>بخش دوم — ناحیه‌ی امن / ورود دوم (۴۰٪ · {fmt_usd(safe_amt)}):</b> "
+        f"<b><code>{fmt_usd(safe_amt)}</code></b>{_fmt_e2(e2)}",
+        "",
+        f"🧮 <b>ریسک ورود تا استاپ:</b> <code>{risk_pct * 100.0:.2f}٪</code>"
+        f" ≈ <code>{fmt_usd(pos * risk_pct)}</code>"
+        + (f" · <b>اهرم پیشنهادی:</b> {int(leverage)}×" if leverage else ""),
+    ]
+    plan = exit_plan(direction, e, targets, position=pos)
+    if plan:
+        lines.append("")
+        lines.append("🎯 <b>خروج — سه هدف (۶۰٪ / ۲۰٪ / ۲۰٪):</b>")
+        for i, row in enumerate(plan):
+            label = f"TP{i + 1}"
+            lines.append(
+                f"• <b>{label}</b> <code>{row['target']:.6g}</code> · "
+                f"{_leg_pct_fa(row['leg_pct'])} (<b>{fmt_usd(row['leg_usd'])}</b>) · "
+                f"<b>{fmt_signed_usd(row['pnl_usd'])}</b> ({fmt_pct(row['pnl_pct'])}) · "
+                f"<b>جمع:</b> {fmt_signed_usd(row['cum_usd'])} ({fmt_pct(row['cum_pct'])})")
+    return lines
+
+
+def hit_money_line(*, direction: str, entry: float, price: float,
+                   tp_index: int = 1, position: float | None = None) -> str:
+    """One line on TP-hit cards: the leg that closes at that TP (60% / 20% / 20%)."""
+    pos = float(position or position_usd())
+    e = float(entry or 0.0)
+    px = float(price or 0.0)
+    idx = max(0, min(int(tp_index or 1) - 1, 2))
+    leg_usd = pos * exit_leg_pct(idx) / 100.0
+    pnl = realized_leg_pnl(direction, e, px, leg_usd)
+    pct = (pnl / leg_usd * 100.0) if leg_usd > 0 else 0.0
+    leg_fa = f"۶۰٪" if exit_leg_pct(idx) >= 60.0 else "۲۰٪"
+    return (
+        f"💸 <b>سود/زیان معامله (۱۰٪ · {fmt_usd(pos)} · بخش {leg_fa}):</b> "
+        f"<b>{fmt_signed_usd(pnl)}</b> ({fmt_pct(pct)})"
+    )
+
+
+def close_money_lines(direction: str, entry: float, *,
+                      tp1_px: float | None = None, tp2_px: float | None = None,
+                      tp3_px: float | None = None, tp1_hit: bool = False,
+                      exit_px: float, reason: str,
+                      position: float | None = None) -> list[str]:
+    """The money-management lines of the final close card — Persian-only.
+
+    The 60/20/20 exit structure: the 60% leg realizes at TP1, the 20% legs
+    at TP2/TP3, and the remainder at the final exit price.
+    """
+    pos = float(position or position_usd())
+    total = total_pnl(direction, entry, tp1_px=tp1_px, tp2_px=tp2_px,
+                      tp3_px=tp3_px, exit_px=exit_px, position=pos)
+    tp1_px_v = float(tp1_px or 0.0)
+    tp1_hit_eff = bool(tp1_hit or tp1_px_v > 0)
+    # Owner 2026-12-22: a position that touched TP1 (or was in profit when it
+    # closed) is a WIN — including the breakeven trailing exit after TP1.
+    win = (_is_win_reason(reason)
+           or (tp1_hit_eff and tp1_px_v > 0)
+           or float(total.get("total_usd") or 0.0) > 0)
+    lines = [
+        f"💰 <b>سود/زیان نهایی معامله (کراس · {fmt_usd(pos)}):</b> "
+        f"<b>{fmt_signed_usd(total['total_usd'])}</b> ({fmt_pct(total['total_pct'])})",
+    ]
+    leg_names = ("بخش اول — قیمت زنده (۶۰٪)", "بخش دوم — هدف دوم (۲۰٪)",
+                 "بخش سوم — هدف سوم (۲۰٪)")
+    parts: list[str] = []
+    for leg in total["legs"]:
+        idx = int(leg["index"])
+        name = leg_names[idx] if idx < len(leg_names) else f"بخش {idx + 1}"
+        parts.append(f"<b>{name}</b> · <b>{fmt_signed_usd(leg['pnl'])}</b>")
+    remainder = float(total["safe_usd"] or 0.0)
+    if remainder > 0:
+        parts.append(
+            f"<b>بخش دوم — نقطه‌ی امن / باقی‌مانده ({remainder:.0f}$)</b> · "
+            f"<b>{fmt_signed_usd(total['safe_leg_pnl'])}</b>")
+    if parts:
+        lines.append("▪️ " + " · ".join(parts))
+    outcome = "🟢 <b>وین پوزیشن</b>" if win else "🔴 <b>لوز پوزیشن</b>"
+    lines.append(f"{outcome} · {reason_fa(reason)}")
+    return lines
+
+
+# ── close-reason labels (Persian) ────────────────────────────────────────
+_REASON_FA = {
+    "CLOSED_TP3": "بستن با هدف سوم (TP3)",
+    "CLOSED_WIN_TRAIL": "خروج در نقطه ورود بعد از تاچ هدف اول (TP1)",
+    "CLOSED_WIN_TRAIL_TP2": "خروج تریلینگ بعد از هدف اول و دوم (TP1 + TP2)",
+    "CLOSED_WIN_EMERGENCY": "خروج اضطراری بعد از هدف اول",
+    "CLOSED_EMERGENCY": "خروج اضطراری",
+    "CLOSED_SL": "حد ضرر",
+}
+
+
+def reason_fa(reason: str) -> str:
+    """Persian label for a close reason code (raw code kept when unknown)."""
+    r = str(reason or "").strip().upper()
+    if not r:
+        return "بستن معامله"
+    return _REASON_FA.get(r, r)
+
+
+def _is_win_reason(reason: str) -> bool:
+    r = str(reason or "").upper()
+    return (r.startswith("CLOSED_TP3") or r.startswith("CLOSED_WIN"))
