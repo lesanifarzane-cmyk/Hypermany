@@ -79,16 +79,16 @@ def _norm_sym(raw: Any) -> str:
 
 
 def _row_token_24h(row: Mapping[str, Any]) -> float:
-    """24h token/USD turnover from ANY ticker row shape.
+    """24h BASE-token turnover from a ticker row shape (Ourbit: ``volume_base``).
 
-    The three setups feed different ticker payloads (Ourbit 24h rows are the
-    only live source now — Binance/Vision/Gate/Bitget/Bybit rows were dropped
-    by owner direction 2026-12-22) — reading only one key silently starves the
-    pre-screen (the 2026-12-22 outage).
+    Owner 2026-12-24 (ZEC investigation): a token volume must only ever be read
+    from token-ish keys; reading a USD field (``quote_volume`` / ``volume_quote``
+    / ``turnover_24h`` / ...) as a token amount makes the card report the number
+    in the wrong unit (~651K tokens shown next to ~78K$).  Ourbit rows carry the
+    honest split: ``volume_base`` (base tokens) + ``volume_quote`` (USD).
     """
-    for key in ("volume_base", "volume_24h", "volume24h", "turnover_24h",
-                "turnover_24h", "turnover24h", "quote_volume",
-                "volume_quote", "volume", "turnover"):
+    for key in ("volume_base", "volume_24h", "volume24h", "volume_24h_base",
+                "volume24h_base", "base_volume", "base_volume_24h", "baseVolume24h"):
         try:
             v = float(row.get(key) or 0.0)
         except (TypeError, ValueError):
@@ -99,15 +99,21 @@ def _row_token_24h(row: Mapping[str, Any]) -> float:
 
 
 def _row_usd_24h(row: Mapping[str, Any], token_24h: float) -> float:
-    for key in ("turnover_24h", "turnover24h", "quote_volume",
-                "volume_quote"):
+    """24h QUOTE/USD turnover from a ticker row shape (Ourbit: ``volume_quote``).
+
+    Token-unit fields are never read here — the token/USD units must stay
+    separate (2026-12-24).  The fallback returns 0.0 (honest absence) rather
+    than ever printing a token volume as dollars.
+    """
+    for key in ("volume_quote", "quote_volume", "turnover_quote",
+                "turnover_24h", "turnover24h", "volume_quote_24h"):
         try:
             v = float(row.get(key) or 0.0)
         except (TypeError, ValueError):
             v = 0.0
         if v > 0:
             return v
-    return float(token_24h or 0.0)
+    return 0.0
 
 
 def quiet_baseline(values: Sequence[float]) -> tuple[float, float]:

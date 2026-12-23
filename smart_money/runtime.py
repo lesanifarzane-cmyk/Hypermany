@@ -430,10 +430,17 @@ class SmartMoneyRuntime:
                         lambda: self._gold_report_worker(gold_target))
                 # Each feature starts independently: one failure must never
                 # take the sibling workers down with it (2026-12-22).
+                # Owner 2026-12-18: the volume-ignite engine (SPOT + INNOV
+                # lanes) is KILLED COMPLETELY — it flooded channels with junk
+                # cards (meme/leveraged/collapsed tokens, penny volumes,
+                # wrong token/USD units) and burned heavy Railway CPU.  The
+                # SPOT channel carries exactly ONE family of cards — Spot
+                # Hunter (new format, Ourbit spot) — and the INNOVATION zone
+                # carries the separate OurbitInnovationWorker.  Only the new
+                # format and rules run.
                 for _starter in (
                     lambda: self._maybe_start_spot_hunter(shared_separator),
                     lambda: self._maybe_start_ourbit_innovation(shared_separator),
-                    lambda: self._maybe_start_volume_ignite(),
                     lambda: self._maybe_start_futures_flow(shared_separator),
                 ):
                     try:
@@ -872,162 +879,16 @@ class SmartMoneyRuntime:
         logger.info("smart_money_ourbit_innovation_started interval=%ss", cfg.interval_seconds)
 
     def _maybe_start_volume_ignite(self) -> None:
-        """Owner 2026-12-21: the «حجم تکمیل‌شده» generation-2 engine — an
-        EVIDENCE-based universe pre-screen (bulk 24h-amount deltas every 5m)
-        + burst mode (60 one-minute scans after a label) for ALL three
-        setups.  This is the defined selection mechanism the owner demanded
-        after HOMEUSDT slipped through every static seat/vetting list."""
-        if self.config.publication_paused:
-            logger.info("volume_ignite_skipped reason=publication_paused")
-            return
-        if os.getenv("VOLUME_IGNITE_ENABLED", "1").strip().lower() not in {"1", "true", "on", "yes"}:
-            logger.info("volume_ignite_skipped reason=disabled")
-            return
-        try:
-            from data.ourbit_spot import (
-                get_ourbit_spot_deals,
-                get_ourbit_spot_klines,
-                get_ourbit_spot_symbols,
-            )
-            from smart_money.volume_ignite import IgnitionEngine
+        """Owner 2026-12-18 — the volume-ignite engine is KILLED completely.
 
-            def _ourbit_spot_klines(sym, interval, limit):
-                pair = f"{sym[:-4]}_USDT" if str(sym).upper().endswith("USDT") else str(sym).upper()
-                # Ourbit spot uses "Min1"/"Min5"/"Min60" — not "1m"/"5m"/"1h".
-                interval_key = {"1m": "Min1", "5m": "Min5", "15m": "Min15",
-                                  "30m": "Min30", "1h": "Min60",
-                                  "2h": "Hour4", "4h": "Hour4"}.get(str(interval or "").lower(), "Min1")
-                return get_ourbit_spot_klines(pair, interval=interval_key, limit=int(limit)) or []
-
-            routes: dict[str, SimpleChannelPublisher] = {}
-            for lane, chat_id, token in (
-                ("SPOT", self.config.spot_hunter_chat_id,
-                 self.config.spot_hunter_bot_token),
-                ("INNOV", self.config.ourbit_innovation_chat_id,
-                 self.config.ourbit_innovation_bot_token),
-            ):
-                chat = str(chat_id or "").strip()
-                tok = str(token or "").strip()
-                if not chat or not tok:
-                    continue
-                try:
-                    # No boot-time verify burst: publishing is lazy and the
-                    # publisher logs send failures on its own (2026-12-22 —
-                    # a verify storm at boot must never block worker starts).
-                    routes[lane] = SimpleChannelPublisher(
-                        tok, chat, label=f"volume-ignite-{lane.lower()}")
-                except Exception as exc:
-                    logger.warning("volume_ignite_route_failed lane=%s error=%s",
-                                   lane, str(exc)[:140])
-                    continue
-            if not routes:
-                logger.info("volume_ignite_skipped reason=no_routes")
-                return
-
-            def _ourbit_spot_rows():
-                """Ourbit spot universe (price, token volume, USD volume)."""
-                try:
-                    rows = get_ourbit_spot_symbols() or ()
-                except Exception:
-                    rows = ()
-                out = []
-                for row in rows:
-                    try:
-                        symbol = str(row.get("symbol") or "").upper().replace("_", "")
-                        if not symbol.endswith("USDT"):
-                            continue
-                        out.append({
-                            "symbol": symbol,
-                            "price": float(row.get("price") or 0.0),
-                            "volume_base": float(row.get("volume_base") or 0.0),
-                            "volume_quote": float(row.get("volume_quote") or 0.0),
-                            "rate_24h": float(row.get("rate_24h") or 0.0),
-                            "etf": bool(row.get("etf")),
-                            "concept_plate": list(row.get("concept_plate") or ()),
-                            "buy_fee_rate": float(row.get("buy_fee_rate") or 0.0),
-                        })
-                    except (TypeError, ValueError):
-                        continue
-                return out
-
-            ticker_fns: dict[str, Any] = {}
-            if "SPOT" in routes:
-                ticker_fns["SPOT"] = _ourbit_spot_rows
-            if "INNOV" in routes:
-                ticker_fns["INNOV"] = _ourbit_spot_rows
-
-            def _klines(sym: str, interval: str, limit: int):
-                try:
-                    return _ourbit_spot_klines(sym, interval, limit) or []
-                except Exception:
-                    return []
-
-            def _deals(sym: str):
-                pair = f"{sym[:-4]}_USDT" if sym.upper().endswith("USDT") else sym
-                try:
-                    return get_ourbit_spot_deals(pair) or ()
-                except Exception:
-                    return ()
-
-            def _delete(msg_id: int, lane: str):
-                # Owner 2026-12-22: the confirm message replaces the burst
-                # label in the channel — delete the old label, send the
-                # confirm with the SAME code.
-                publisher = routes.get(lane)
-                if publisher is None:
-                    return False
-                try:
-                    return publisher.delete_message(int(msg_id or 0))
-                except Exception:
-                    return False
-
-            def _chart_publish(png, caption, text, lane):
-                # Chart-first card (owner 2026-12-23): the chart is the ROOT
-                # message; the text card replies under it.  Returns
-                # (chart_id, text_id); (0, 0) when the chart fails.
-                publisher = routes.get(lane)
-                if publisher is None:
-                    return 0, 0
-                chart_id = 0
-                try:
-                    chart_id = int(publisher.send_chart(png, caption) or 0)
-                except Exception as exc:
-                    logger.warning("volume_ignite_chart_failed lane=%s error=%s",
-                                   lane, str(exc)[:140])
-                    chart_id = 0
-                if chart_id <= 0:
-                    try:
-                        text_id = int(publisher.send(text) or 0)
-                    except Exception:
-                        text_id = 0
-                    return 0, text_id
-                try:
-                    text_id = int(
-                        publisher.send(text, reply_to_message_id=chart_id) or 0)
-                except Exception as exc:
-                    logger.warning("volume_ignite_chart_text_failed lane=%s error=%s",
-                                   lane, str(exc)[:140])
-                    text_id = 0
-                return chart_id, text_id
-
-            engine = IgnitionEngine(
-                ticker_fns=ticker_fns,
-                klines_fn=_klines,
-                deals_fn=_deals,
-                publish=lambda text, lane: routes[lane].send_text(text)
-                if lane in routes else None,
-                delete=_delete,
-                chart_publish=_chart_publish,
-                log=lambda m: logger.info("volume_ignite: %s", m[:200]),
-                fetch_limiter=lambda: self.stop_event.wait(0.05),
-                lane_klines={"SPOT": _klines, "INNOV": _klines},
-                lane_deals={"SPOT": _deals, "INNOV": _deals},
-            )
-            engine.start()
-            logger.info("volume_ignite_started routes=%s", ",".join(sorted(routes)))
-        except Exception as exc:
-            self.status.last_error = f"volume_ignite:{type(exc).__name__}:{exc}"[:500]
-            logger.exception("volume_ignite_start_failed")
+        This method is kept ONLY as a hard guard: nothing may start it again.
+        No SPOT lane, no INNOV lane, no 5m arm, no burst arm, no ignition
+        engine — the SPOT channel carries exactly one family of cards (Spot
+        Hunter, new format, Ourbit spot) and the innovation zone carries the
+        separate OurbitInnovationWorker.  Do not restore this method's
+        previous body: the owner killed it.
+        """
+        logger.info("volume_ignite_skipped reason=owner_kill_complete_2026-12-18")
 
     def _maybe_start_futures_flow(self, separator: ChannelSeparatorHelper | None) -> None:
         """Start the VSM futures order-flow engine on Ourbit futures.

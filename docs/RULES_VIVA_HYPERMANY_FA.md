@@ -293,3 +293,66 @@ SKYAI/STRK/VIRTUAL: ① انفجار حجم دلاری (≥۲.۵× مبنا، ا
   بقیهٔ مزخرفه‌ها بلاک می‌شوند (ZEC — ZCash — واقعی و $651K — درست عبور می‌کند).
 - **تست:** `tests/test_volume_ignite.py::test_junk_tokens_never_label`،
   `test_unconditional_dollar_floor_blocks_tiny_quiet_baseline`، `test_junk_plates_never_label`.
+
+### ۶۵) ضمیمهٔ ۲۰۲۶-۱۲-۲۴ — عملیات فاز ۲ (money block + zones + charts-first + completed-volume 5m/1m + SPOT lane off)
+
+> **حکم مالک ۲۰۲۶-۱۲-۲۳/۲۴ و ۲۰۲۶-۱۲-۱۸:** این ضمیمه جزئیات فاز ۲ (عملیات Smart
+> Money) را تثبیت می‌کند — همهٔ قوانین جدید از ابتدای این سشن:
+
+- **مدیریت سرمایه (money block) — 2026-12-24:**
+  - ورود به دو ناحیه: **۶۰٪ ناحیه‌ی زنده (entry live، $60/$100) + ۴۰٪ ناحیه‌ی امن
+    / ورود دوم (e2، $40/$100)** — نباید text را تغییر داد.
+  - خروج به سه هدف: **۶۰٪ در TP1 ($60) / ۲۰٪ در TP2 ($20) / ۲۰٪ در TP3 ($20)** —
+    فرمت تازه (پیش از آن ۵۰/۳۰/۲۰ بود).
+  - بخش مدیریت سرمایه **فقط فارسی** (Persian-only money section)؛ money block **در
+    کارت حفظ می‌شود** (حذف نشود).
+  - Risk distance تا استاپ / اهرم پیشنهادی / breakeven buffer (+0.20٪ بعد از TP1).
+- **حجم تکمیل‌شده — 5m+1m فقط (2026-12-24):** در همهٔ کارت‌ها، بخش حجم تکمیل‌شده در
+  راس کارت و فقط با ۵m + ۱m (از رجیستری volume-ignite / burst) — ۲ ساعته از بخش حجم
+  تکمیل‌شده حذف شده؛ خودش $۲ ساعته به عنوان label خودش نگه‌داری می‌شود.
+- **اسپات — text-only (2026-12-24، بازگشت به قانون قدیم):** کارت اسپات **بدون چارت
+  و بدون پُتو** ارسال می‌شود. چارت برای **همهٔ کارت‌های غیر-اسپات** (VSM + volume-ignite
+  label/confirm/review) با چارت-از-بالا — چارت بعنوان پیام ریشه، متن کارت به‌عنوان
+  reply زیر چارت.
+- **زون انباشت/توزیع (2026-12-24):** ماژول `smart_money/zone_module.py` (هندسه خالص،
+  بدون جعل) در کارت futures (VSM) و spot (Spot Hunter) — شناسایی نواحی انباشت
+  (ACCUMULATION) و توزیع (DISTRIBUTION) با حمایت/مقاومت/اطمینان.
+- **bypass 60-scan (2026-12-24):** رشد ۵m + تراز (net_buy≥5% + depth≥bid) → تأیید
+  مستقیم بدون label (کد تازه)؛ ۱ بار در پنجره (suppression) — هیچ ریدی‌اُفعالتی دیگر.
+- **Volume-ignite — KILLED COMPLETELY (2026-12-18، مالک):** موتور Volume-Ignite
+  **کامل و دقیق کشته** است (SPOT lane + INNOV lane + 5m/burst/label/confirm همه).
+  کانال اسپات فقط **Spot Hunter** (فرمت جدید) را می‌بیند؛ INNOVATION zone فقط
+  `ourbit_innovation.py` (مستقل) را می‌بیند. حجم تکمیل‌شده در کارت‌های spot/VSM/
+  نوآوری (از helpers volume_ignite) دیگر پر نمی‌شود (registry مرده — absence صادق).
+- **VSM universe (2026-12-24):** top-100 Ourbit hot-contracts (USDT-M + Meme)؛ بدون
+  rank، بدون top-1200؛ فقط کریپتوی خالص (سهام/فن/استیبل/RWA حذف).
+- **تست:** `tests/test_volume_ignite.py`، `tests/test_phase2_spot_hunter.py`، `tests/test_futures_flow_engine.py`،
+  `tests/test_position_money_20261222.py`، `tests/test_zone_module_20261224.py`،
+  `tests/test_live_price_render_contract.py`.
+
+### ۶۶) ضمیمهٔ ۲۰۲۶-۱۲-۱۸ (مالک، اجباری) — قطع کامل موتور Volume-Ignite
+
+> **حکم مالک ۲۰۲۶-۱۲-۱۸:** موتور **Volume-Ignite** **کامل و دقیق قطع** شود —
+> نه فقط lane SPOT (که حذف شده) بلکه کل موتور (5m arm + burst 60 + label/confirm).
+> فقط فرمت و قوانین جدید اجرا شود.
+>
+> **ممنوع در آینده:** هیچ منبعی نباید `_maybe_start_volume_ignite` را مجدداً فعال کند
+> (starter از حلقه‌ی workers حذف شده؛ روش نگه‌داری فقط سخت‌ترین guard است —
+> نادیده گرفتن آن منجر به ۵ بار زائد/هزینه می‌شود).
+
+- **SPOT channel:** فقط کارت Spot Hunter (فرمت جدید: زون انباشت/توزیع، live price،
+  امتیاز انباشت، داده‌های ۲ ساعته، money block فارسی) — **هیچ کارت volume-ignite‌ای**.
+- **INNOVATION zone** (`smart_money/ourbit_innovation.py` — OurbitInnovationWorker) —
+  یک موتور **مستقل** است و زنده است؛ volume-ignite INNOV lane کشته شده است اما
+  Innovation zone دست‌نخورده است.
+- **Universe و گیت‌های spot:** Ourbit Spot (`get_ourbit_spot_symbols`) + Tier core
+  (rank ≤ 300, mcap ≥ $8M, age ≥ 168h, 24h vol ∈ [250K, 150M]) + Tier2 (rank ≤ 1200)؛
+  خلوص فقط کریپتوی واقعی (قانون ۵۷ + junk plates + low-credibility bases).
+- **Futures / VSM:** Ourbit hot-contracts top-100 (USDT-M + Meme، فقط کریپتوی خالص،
+  بدون rank/top-1200) + ۵۸-نقطه (قیمت لایو: Ourbit Futures → Ourbit Spot؛ Bybit حذف).
+- **ZEC unit discipline:** `_row_token_24h` فقط token-only keys؛ `_row_usd_24h` فقط
+  USD-only keys؛ Fallback توکن↔USD ممنوع (در ZEC: 651K tokens را هرگز به‌عنوان USD
+  نشان نمی‌دهد و بالعکس).
+- **تست:** `tests/test_volume_ignite.py` (40 passed) + `tests/test_phase2_spot_hunter.py`
+  + `tests/test_position_money_20261222.py` + `tests/test_zone_module_20261224.py`
+  + `tests/test_live_price_render_contract.py` + `tests/test_futures_flow_engine.py`.

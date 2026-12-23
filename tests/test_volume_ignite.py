@@ -936,3 +936,33 @@ def test_junk_plates_never_label():
     eng._scan_5m(1_000_000)
     eng._scan_5m(2_000_000)
     assert published == []
+
+
+def test_token_usd_unit_separation_yec_regression():
+    """Owner 2026-12-24 — ZEC: a row carrying base tokens (volume_base) +
+    quote USD (quote_volume) must keep its units.  A row missing the token
+    keys must NOT report a USD number as base tokens (no cross-unit fallback).
+    """
+    from smart_money.volume_ignite import _row_token_24h, _row_usd_24h
+
+    ourbit_row = {
+        "symbol": "ZECUSDT",
+        "volume_base": 651_234.0,   # base tokens
+        "volume_quote": 78_000.0,   # USD
+    }
+    assert _row_token_24h(ourbit_row) == 651_234.0
+    assert _row_usd_24h(ourbit_row, 651_234.0) == 78_000.0
+
+    # token-less row: USD-only fields must never leak into the token read
+    usd_only_row = {
+        "symbol": "ZECUSDT",
+        "quote_volume": 78_000.0,
+        "turnover_24h": 78_000.0,
+    }
+    assert _row_token_24h(usd_only_row) == 0.0
+    assert _row_usd_24h(usd_only_row, 0.0) == 78_000.0
+
+    # token-only row: USD read must not fall back to the token amount
+    token_only_row = {"symbol": "ZECUSDT", "volume_base": 651_234.0}
+    assert _row_token_24h(token_only_row) == 651_234.0
+    assert _row_usd_24h(token_only_row, 651_234.0) == 0.0

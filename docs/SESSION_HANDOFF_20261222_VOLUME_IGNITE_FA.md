@@ -96,3 +96,38 @@
 release** + dispatch صریح deploy منتشر می‌شود (workflow `railway-deploy.yml`).
 تا استقرار به release نرسد، کانال‌های production هنوز با کم‌بازده/قدیمی کار می‌کنند؛
 در فاز کنونی نمی‌توان بدون dispatch صریح مالک، deploy را فعال کرد.
+
+---
+
+## ۵. ضمیمهٔ ۲۰۲۶-۱۲-۱۸ (مالک اُِرِژ>) — قطع کامل موتور Volume-Ignite + ZEC unit fix
+
+> **حکم مالک ۲۰۲۶-۱۲-۱۸ (بالاترین اولویت، اجباری):** موتور **Volume-Ignite**
+> **کامل و دقیق قطع** شود؛ فقط فرمت و قوانین جدید اجرا شود. دلیل: کانال SPOT
+> (حجم تکمیل‌شده) کارت‌های اشتباهی می‌فرستاد (حجم‌های سرسام‌آور برای توکن‌های
+> مزخرف، واحدهای tokens/USD متناقض، بدون منبع از Ourbit، و مصرف سنگین CPU در
+> Railway).
+
+### چه چیزی قطع شد
+- `smart_money/runtime.py`: `_maybe_start_volume_ignite` **حذف کامل** شد —
+  نسخه‌ی بدون هیچ راهی از starterها؛ روش نگه‌داری شده فقط یک guard سخت است
+  («owner kill») و تابعی اجرا نمی‌شود.
+- دیگر lane SPOT روی volume-ignite وجود ندارد — کانال اسپات فقط کارت‌های
+  **Spot Hunter** (فرمت جدید: 5m/1m/زون/قیمت زنده/امتیاز انباشت/USD) می‌بیند.
+- Innovation Zone (`ourbit_innovation.py` — OurbitInnovationWorker) همچنان زنده است
+  (نسخه مستقل، غیر از volume-ignite).
+- `smart_money/volume_ignite.py` هنوز فایل است (برای تست‌ها و helpers) ولی **کار اجرا نمی‌کند**.
+
+### ZEC unit fix (`smart_money/volume_ignite.py`)
+- **ریشه‌ی suspected mismatch:** `_row_token_24h` زمانی token را از «تاولی توکن» و
+  USD را از کلید `quote_volume`/`turnover_24h` تشخیص می‌داد — یعنی عدد توکن ممکن بود
+  از یک کلید USD برگردانده شود (651K tokens نمایش داده می‌شد در حالی که حجم واقعی
+  USD جایش بود / بالعکس).
+- **رفع:** token فقط از کلیدهای token-only (volume_base/volume_24h/volume24h/
+  base_volume/...) و USD فقط از کلیدهای USD-only (volume_quote/quote_volume/
+  turnover_24h/turnover24h/...) خوانده می‌شوند؛ fallback از توکن → USD ممنوع.
+- **تست جدید:** `tests/test_volume_ignite.py::test_token_usd_unit_separation_yec_regression`
+
+### نتیجه‌ی تست‌ها
+- `tests/test_volume_ignite.py`: 40 passed
+- مجموعه کامل card renderers: 170 passed (volume_ignite + phase2 + zone +
+  position_money + golden + live_price + runtime_futures + innovation + futures)
