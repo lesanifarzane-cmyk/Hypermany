@@ -295,7 +295,10 @@ class VolumeIgnitionRegistry:
             st.last_ratio = ratio
             if ratio < self.label_ratio:
                 return None
-            if usd_vol < self.min_window_usd and usd_vol < max(quiet_usd * 2.0, 1.0):
+            # Owner 2026-12-18: NO quiet-baseline escape hatch — a tiny quiet
+            # level must never let a $35 penny-noise card through.  The absolute
+            # floor applies unconditionally.
+            if usd_vol < self.min_window_usd:
                 return None
             now_ms = int(ts_ms or 0)
             burst_active = (
@@ -717,7 +720,16 @@ class IgnitionEngine(threading.Thread):
         return net_side, depth_ok
 
     def _scan_5m(self, now_ms: int) -> None:
-        from data.ourbit_spot import is_pure_crypto_spot_asset
+        from data.ourbit_spot import (
+            _LOW_CREDIBILITY_SPOT_BASES, is_pure_crypto_spot_asset)
+
+        # Owner 2026-12-18: meme/tap-to-earn/collapsed/leveraged tokens must
+        # never reach the SPOT channel.  The shared purity gate only knows the
+        # explicit lists — it misses most meme tokens.  Add the low-credibility
+        # set + meme/fan/assess plates outright (the innovation zone keeps its
+        # own unified gate and does NOT inherit this stricter check).
+        _junk_plates = ("meme", "fan_token", "fan-token", "fantoken",
+                      "assess", "tap_to_earn", "tappable", "airdrop")
 
         for lane, fn in self._ticker_fns.items():
             try:
@@ -735,6 +747,11 @@ class IgnitionEngine(threading.Thread):
                     plates = row.get("concept_plate") or row.get("conceptPlate") or ()
                     if not isinstance(plates, (list, tuple)):
                         plates = (plates,)
+                    plates = [str(p).strip().lower() for p in plates if str(p).strip()]
+                    if base in _LOW_CREDIBILITY_SPOT_BASES:
+                        continue
+                    if any(any(tok in pl for tok in _junk_plates) for pl in plates):
+                        continue
                     if not is_pure_crypto_spot_asset(
                             base,
                             concept_plate=plates,

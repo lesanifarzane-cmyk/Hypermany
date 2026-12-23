@@ -868,3 +868,71 @@ def test_confirm_deletes_chart_and_text_label_messages():
                              "sell_tokens": 0.0, "price": 1.5, "ratio": 4.0},
                  lane="SPOT")
     assert (900, "SPOT") in deleted and (901, "SPOT") in deleted
+
+
+# ── 2026-12-18: junk-card block ─────────────────────────────────────────
+
+def test_junk_tokens_never_label():
+    # Owner 2026-12-18: meme/low-credibility/wrapped tokens must never reach
+    # the SPOT channel — the old gate let DOGELONMARS/SOXLG/ETHW/LUNC through.
+    reg = _reg()
+    snap1 = [{"symbol": "LUNCUSDT", "volume_24h": 40_000.0,
+              "turnover_24h": 40_000.0, "concept_plate": ["meme"]},
+             {"symbol": "ZECUSDT", "volume_24h": 1_000_000.0,
+              "turnover_24h": 1_000_000.0}]
+    snap2 = [{"symbol": "LUNCUSDT", "volume_24h": 400_000.0,
+              "turnover_24h": 400_000.0, "concept_plate": ["meme"]},
+             {"symbol": "ZECUSDT", "volume_24h": 1_200_000.0,
+              "turnover_24h": 1_200_000.0}]
+    seq = iter([snap1, snap2])
+
+    def tickers():
+        return next(seq)
+
+    published = []
+    eng = IgnitionEngine(
+        ticker_fns={"SPOT": tickers},
+        klines_fn=lambda _s, _i, _n: [{"ts_ms": 1_000_000, "close_time_ms": 1_059_000,
+                                       "vol_base": 20.0, "vol_usd": 40.0}] * 40,
+        publish=lambda text, lane: published.append((text, lane)),
+        registry=reg,
+    )
+    eng._scan_5m(1_000_000)
+    eng._scan_5m(2_000_000)
+    assert published == []
+
+
+def test_unconditional_dollar_floor_blocks_tiny_quiet_baseline():
+    # Owner 2026-12-18: a quiet baseline of $15/bar must never let a $1,578
+    # card through as "×106" — the floor applies unconditionally.
+    reg = VolumeIgnitionRegistry(min_window_usd=30_000.0, min_minute_usd=0.0)
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=0.5, usd_vol=15.0, ts_ms=ts + i * 300_000)
+    assert reg.observe_5m("AAAUSDT", base_vol=53.0, usd_vol=1_578.0,
+                         ts_ms=ts + 12 * 300_000) is None
+
+
+def test_junk_plates_never_label():
+    # Meme/fan/assess plates must be rejected even if the base name passes.
+    reg = _reg()
+    snap1 = [{"symbol": "AAAMEMEUSDT", "volume_24h": 100_000.0,
+              "turnover_24h": 100_000.0, "concept_plate": ["meme"]}]
+    snap2 = [{"symbol": "AAAMEMEUSDT", "volume_24h": 400_000.0,
+              "turnover_24h": 400_000.0, "concept_plate": ["meme"]}]
+    seq = iter([snap1, snap2])
+
+    def tickers():
+        return next(seq)
+
+    published = []
+    eng = IgnitionEngine(
+        ticker_fns={"SPOT": tickers},
+        klines_fn=lambda _s, _i, _n: [{"ts_ms": 1_000_000, "close_time_ms": 1_059_000,
+                                       "vol_base": 20.0, "vol_usd": 40.0}] * 40,
+        publish=lambda text, lane: published.append((text, lane)),
+        registry=reg,
+    )
+    eng._scan_5m(1_000_000)
+    eng._scan_5m(2_000_000)
+    assert published == []
