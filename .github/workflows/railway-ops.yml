@@ -10,8 +10,8 @@ on:
     paths: ["ops/railway/request.json"]
   workflow_dispatch:
     inputs:
-      action: {description: "access | usage | backup | runtime-audit | set-deep-cadence-15 | stop-sandbox (deploy is separate)", default: access}
-      confirmation: {description: "Exact guard: SET-DEEP-CADENCE-15 or STOP-MON-SETUP-SANDBOX", default: ""}
+      action: {description: "access | usage | backup | migration-backup | runtime-audit | set-deep-cadence-15 | activate-smart-money (deploy is separate)", default: access}
+      confirmation: {description: "Exact guard for protected operations", default: ""}
 permissions:
   contents: read
 concurrency: {group: railway-ops, cancel-in-progress: false}
@@ -24,10 +24,25 @@ jobs:
       cadence_deployment_id: ${{ steps.operation.outputs.cadence_deployment_id }}
       cadence_mode: ${{ steps.operation.outputs.cadence_mode }}
       cadence_error: ${{ steps.operation.outputs.cadence_error }}
+      activation_deployment_id: ${{ steps.operation.outputs.activation_deployment_id }}
+      activation_variable_count: ${{ steps.operation.outputs.activation_variable_count }}
+      activation_mode: ${{ steps.operation.outputs.activation_mode }}
+      activation_channel_title: ${{ steps.operation.outputs.activation_channel_title }}
+      activation_error: ${{ steps.operation.outputs.activation_error }}
     env:
       RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_PROJECT_NAME: ${{ vars.RAILWAY_PROJECT_NAME }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      SETUP4_MIGRATION_PASSPHRASE: ${{ secrets.SETUP4_MIGRATION_PASSPHRASE }}
+      # The legacy journal destination was deliberately cleared in Railway;
+      # this owner-approved source value is used only by activate-smart-money.
+      SMART_MONEY_EXISTING_VIVA_CHAT_ID: ${{ secrets.SMART_MONEY_EXISTING_VIVA_CHAT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+      RAILWAY_ENVIRONMENT_NAME: production
+      RAILWAY_SERVICE_NAME: Setup 4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,15 +58,19 @@ jobs:
             S=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('service',''))")
             C=$(python3 -c "import json;print(json.load(open('ops/railway/request.json')).get('confirmation',''))")
           fi
-          case "$A" in access|usage|backup|runtime-audit|set-deep-cadence-15|stop-sandbox) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
-          echo "RAILWAY_STOP_CONFIRM=" >> "$GITHUB_ENV"
+          case "$A" in access|usage|backup|migration-backup|runtime-audit|set-deep-cadence-15|activate-smart-money) ;; *) echo "bad or non-ops action $A"; exit 2;; esac
           echo "RAILWAY_CADENCE_CONFIRM=" >> "$GITHUB_ENV"
-          if [ "$A" = "stop-sandbox" ]; then
-            [ "$C" = "STOP-MON-SETUP-SANDBOX" ] || {
-              echo "::error::stop-sandbox requires exact confirmation STOP-MON-SETUP-SANDBOX"; exit 2;
+          echo "SMART_MONEY_ACTIVATION_CONFIRM=" >> "$GITHUB_ENV"
+          if [ "$A" = "migration-backup" ]; then
+            [ "$C" = "BACKUP-CURRENT-SETUP4-FOR-MIGRATION" ] || {
+              echo "::error::migration-backup requires its exact confirmation"; exit 2;
             }
-            echo "RAILWAY_STOP_CONFIRM=STOP-MON-SETUP-SANDBOX" >> "$GITHUB_ENV"
-          elif [ "$A" = "set-deep-cadence-15" ]; then
+            [ -n "$SETUP4_MIGRATION_PASSPHRASE" ] || {
+              echo "::error::SETUP4_MIGRATION_PASSPHRASE secret is missing"; exit 2;
+            }
+            echo "::add-mask::$SETUP4_MIGRATION_PASSPHRASE"
+          fi
+          if [ "$A" = "set-deep-cadence-15" ]; then
             [ "$GITHUB_REF_NAME" = "release" ] || {
               echo "::error::set-deep-cadence-15 is release-branch only"; exit 2;
             }
@@ -60,10 +79,19 @@ jobs:
             }
             echo "RAILWAY_CADENCE_CONFIRM=SET-DEEP-CADENCE-15" >> "$GITHUB_ENV"
           fi
+          if [ "$A" = "activate-smart-money" ]; then
+            [ "$GITHUB_REF_NAME" = "release" ] || {
+              echo "::error::activate-smart-money is release-branch only"; exit 2;
+            }
+            [ "$C" = "ACTIVATE-SMART-MONEY-VIVA-MON-SIGNALS" ] || {
+              echo "::error::activate-smart-money requires its exact confirmation"; exit 2;
+            }
+            echo "SMART_MONEY_ACTIVATION_CONFIRM=ACTIVATE-SMART-MONEY-VIVA-MON-SIGNALS" >> "$GITHUB_ENV"
+          fi
           echo "action=$A" >> "$GITHUB_OUTPUT"; echo "service=$S" >> "$GITHUB_OUTPUT"
           [ -n "$RAILWAY_TOKEN$RAILWAY_API_TOKEN" ] || { echo "::error::RAILWAY_TOKEN secret is missing"; exit 1; }
       - name: install railway cli
-        if: steps.req.outputs.action != 'set-deep-cadence-15'
+        if: steps.req.outputs.action != 'set-deep-cadence-15' && steps.req.outputs.action != 'activate-smart-money' && steps.req.outputs.action != 'migration-backup'
         run: npm i -g @railway/cli >/dev/null && railway --version
       - name: run
         id: operation
@@ -79,6 +107,16 @@ jobs:
               echo "cadence_error=$err" >> "$GITHUB_OUTPUT"
               exit "$rc"
             fi
+          elif [ "${{ steps.req.outputs.action }}" = "activate-smart-money" ]; then
+            set +e
+            python3 ops/railway/activate_smart_money.py 2>&1 | tee /tmp/smart-money-activation.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              err=$(tail -n 8 /tmp/smart-money-activation.log | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g' | cut -c1-900)
+              echo "activation_error=$err" >> "$GITHUB_OUTPUT"
+              exit "$rc"
+            fi
           else
             bash ops/railway/ops.sh "${{ steps.req.outputs.action }}" "${{ steps.req.outputs.service }}"
           fi
@@ -87,6 +125,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: viva-railway-backup-encrypted
+          path: backup-out/
+          retention-days: 7
+          if-no-files-found: error
+      - name: upload identity-locked migration backup
+        if: steps.req.outputs.action == 'migration-backup'
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup4-current-secure-migration-backup
           path: backup-out/
           retention-days: 7
           if-no-files-found: error
@@ -111,7 +157,7 @@ jobs:
             [ -n "$DEPLOYMENT_ID" ] || { echo "::error::cadence proof has no deployment id"; exit 1; }
             tag="ops/deep-cadence-15-${GITHUB_SHA}"
             proof="cadence=15/15
-          manifest_keys=84
+          manifest=exact-reviewed-key-set
           unrelated_values=unchanged
           skip_deploys=true
           preserved_deployment_id=$DEPLOYMENT_ID
@@ -127,7 +173,57 @@ jobs:
           fi
           git config user.name "Arena Railway Ops"
           git config user.email "agent@arena.ai"
-          git tag -a "$tag" "$GITHUB_SHA" -m "target=mon.setup/production
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=Setup 4/production
+          result=$OPS_RESULT
+          $proof
+          workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push origin "refs/tags/$tag"
+
+  smart-money-activation-proof:
+    needs: ops
+    if: always() && needs.ops.outputs.action == 'activate-smart-money'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      OPS_RESULT: ${{ needs.ops.result }}
+      DEPLOYMENT_ID: ${{ needs.ops.outputs.activation_deployment_id }}
+      VARIABLE_COUNT: ${{ needs.ops.outputs.activation_variable_count }}
+      ACTIVATION_MODE: ${{ needs.ops.outputs.activation_mode }}
+      CHANNEL_TITLE: ${{ needs.ops.outputs.activation_channel_title }}
+      ACTIVATION_ERROR: ${{ needs.ops.outputs.activation_error }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: publish immutable Smart Money activation-preflight tag
+        run: |
+          set -euo pipefail
+          if [ "$OPS_RESULT" = "success" ]; then
+            [ -n "$DEPLOYMENT_ID" ] && [ "$VARIABLE_COUNT" = "95" ] \
+              && [ "$CHANNEL_TITLE" = "VIVA-MON-SIGNALS" ] || {
+              echo "::error::activation proof inputs are incomplete"; exit 1;
+            }
+            tag="ops/smart-money-activation-${GITHUB_SHA}"
+            proof="channel=VIVA-MON-SIGNALS
+          telegram_read_only_preflight=getMe,getChat,getChatMember
+          telegram_probe_message_sent=0
+          legacy_journal=disabled
+          variables=$VARIABLE_COUNT
+          unrelated_values=unchanged
+          skip_deploys=true
+          preserved_deployment_id=$DEPLOYMENT_ID
+          mode=$ACTIVATION_MODE"
+          else
+            tag="ops/smart-money-activation-failed-${GITHUB_SHA}"
+            proof="activation_proof=not-established
+          error=$ACTIVATION_ERROR"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "proof tag already exists: $tag"
+            exit 0
+          fi
+          git config user.name "Arena Railway Ops"
+          git config user.email "agent@arena.ai"
+          git tag -a "$tag" "$GITHUB_SHA" -m "target=Setup 4/production
           result=$OPS_RESULT
           $proof
           workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

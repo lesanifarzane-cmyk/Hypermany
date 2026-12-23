@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "755641928c513ee8c08a8c23aacd6af9f7193d44",
-  "nonce": 4,
-  "note": "Urgent one-time deploy: remove the unrequested public results dashboard and verify every former results route returns HTTP 404."
+  "base_sha": "c28131571d51ad4ad16356863739841072b91527",
+  "nonce": 47,
+  "note": "Boot-time ranking refresh before live selection (publication gate arms after registry cap change). Smart Money rules: tier labels, SPOT label, 3-wallet gate, 2h gold report, VIVASMC chart channel."
 }

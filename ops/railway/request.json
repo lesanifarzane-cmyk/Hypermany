@@ -1,7 +1,7 @@
 {
   "action": "access",
-  "service": "",
-  "confirmation": "",
-  "nonce": 12,
-  "note": "Cadence 15/15 completed with immutable proof; return the standing ops request to read-only access."
+  "service": "Setup 4",
+  "nonce": 2,
+  "requested_at": "2026-12-02T00:20:00Z",
+  "note": "Idle: the guarded ops file is back to its neutral action after the usage review."
 }
