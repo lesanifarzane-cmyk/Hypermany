@@ -24,6 +24,44 @@ from smart_money.card_text import bold_line_labels
 
 MIN_COHORT_WALLETS = 3
 ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1000
+
+# Owner rules (2026-12-24, "قوانین جدید" — value gates):
+#   • a "valuable position" needs a real notional: BTC ≥ $1M, ETH ≥ $500k,
+#     XRP/SOL/DOGE and every other alt ≥ $300k — a $4 position is never
+#     worth an alert ("۴ دلار اسمارت مانی است؟");
+#   • a cohort alert needs ≥3 same-direction wallets with cumulative
+#     > $1,000,000, OR — for already-valuable positions — ≥2 wallets with
+#     cumulative ≥ the asset floor;
+#   • a symbol may appear in a 2h report only when its same-direction
+#     window volume exceeds $200,000.
+COHORT_MIN_TOTAL_USD = 1_000_000.0
+REPORT_MIN_SYMBOL_USD = 200_000.0
+
+
+def position_value_floor_usd(asset: str) -> float:
+    """Minimum notional that makes a single position on ``asset`` valuable."""
+    sym = str(asset or "").strip().upper()
+    root = sym[:-4] if sym.endswith("USDT") else sym
+    if root == "BTC":
+        return 1_000_000.0
+    if root == "ETH":
+        return 500_000.0
+    return 300_000.0  # XRP/SOL/DOGE and every other alt
+
+
+def cohort_value_qualifies(asset: str, wallet_count: int,
+                           total_notional_usd) -> bool:
+    """Owner rule (2026-12-24): does this cohort clear the value bar?"""
+    try:
+        total = float(total_notional_usd or 0.0)
+    except (TypeError, ValueError):
+        total = 0.0
+    wallets = int(wallet_count or 0)
+    if wallets >= 3 and total > COHORT_MIN_TOTAL_USD:
+        return True
+    if wallets >= 2 and total >= position_value_floor_usd(asset):
+        return True
+    return False
 FRESH_POSITION_MAX_AGE_MS = 48 * 60 * 60 * 1000
 FRESH_ENTRY_MAX_DEVIATION = Decimal("0.08")
 OPPOSITE_MOVE_THRESHOLD = Decimal("0.03")
@@ -539,6 +577,9 @@ def activity_summary(
             "active_wallets": set(),
             "new": 0, "increase": 0, "reduce": 0, "close": 0,
             "long_2h": 0, "short_2h": 0,
+            # Owner rule (2026-12-24): same-direction TRADED volume in this
+            # window — the $200k 2h-report gate reads these two.
+            "long_window_usd": 0.0, "short_window_usd": 0.0,
         })
     seen_events: set[str] = set()
     for event in events or ():
@@ -568,6 +609,8 @@ def activity_summary(
         side = direction_of_size(getattr(event, "new_size", 0))
         prev_side = direction_of_size(getattr(event, "previous_size", 0))
         effective_side = side or prev_side or str(getattr(event, "direction", "") or "").upper()
+        # Owner rule (2026-12-24): money that ENTERED this window, per side.
+        ev_notional = abs(decimal_value(getattr(event, "notional_usd", 0)))
         if ev_type in {"OPEN", "REVERSE"}:
             sym_bucket["new"] += 1
             if side in {"LONG", "SHORT"}:
@@ -575,10 +618,16 @@ def activity_summary(
                 sym_bucket[side]["wallets"].add(wallet)
                 sym_bucket[side]["positions"].add((wallet, identity))
                 sym_bucket["long_2h" if side == "LONG" else "short_2h"] += 1
+                if ev_notional > 0:
+                    sym_bucket["long_window_usd" if side == "LONG"
+                               else "short_window_usd"] += float(ev_notional)
         elif ev_type == "INCREASE":
             sym_bucket["increase"] += 1
             if effective_side in {"LONG", "SHORT"}:
                 sym_bucket["long_2h" if effective_side == "LONG" else "short_2h"] += 1
+                if ev_notional > 0:
+                    sym_bucket["long_window_usd" if effective_side == "LONG"
+                               else "short_window_usd"] += float(ev_notional)
         elif ev_type == "REDUCE":
             sym_bucket["reduce"] += 1
         elif ev_type in {"CLOSE", "LIQUIDATION"}:
@@ -680,6 +729,8 @@ def activity_summary(
             "active_2h_wallets": len(sides["active_wallets"]),
             "long_2h_count": sides["long_2h"],
             "short_2h_count": sides["short_2h"],
+            "long_window_usd": sides["long_window_usd"],
+            "short_window_usd": sides["short_window_usd"],
             "legacy_long_open_positions": legacy_counts[(asset, market)]["LONG"],
             "legacy_short_open_positions": legacy_counts[(asset, market)]["SHORT"],
             "diamond_long_wallets": len(open_sides["LONG"]["diamond"]),
@@ -958,8 +1009,22 @@ def _format_activity_block(index: int, row: Mapping, *,
     return bold_line_labels("\n".join(lines))
 
 
+def format_activity_quiet_fa(window_label: str) -> str:
+    """Owner rule (2026-12-24): a quiet 2h window gets ONE short card —
+    "no significant long/short volume" — instead of a dust report."""
+    return (
+        "📉 <b>VIVA-HYPERMONEY-SIGNALS · 2H REPORT</b>\n"
+        "__________________________\n"
+        f"🕒 {_esc(str(window_label or ''))}\n"
+        "در ۲ ساعت اخیر حجم بالایی در جهت لانگ و شورت نمادها وارد نشده است.\n"
+        "__________________________\n"
+        "⚡ <b>VIVA-MON-SIGNALS</b>"
+    )
+
+
 def format_global_activity_pages_fa(
     rows: Iterable[Mapping], *, window_label: str,
+    report_title: str | None = None,
     total_gold_wallets: int = 0,
     active_wallet_count: int | None = None,
     open_wallet_count: int | None = None,
@@ -975,7 +1040,8 @@ def format_global_activity_pages_fa(
     time_line = (f"🕒 Tehran time: {clock}" if clock
                  else f"🕒 Window: {_esc(window_label)}")
     header_lines = [
-        "📊 <b>VIVA-HYPERMONEY-SIGNALS · 2H REPORT</b>",
+        str(report_title) if report_title
+        else "📊 <b>VIVA-HYPERMONEY-SIGNALS · 2H REPORT</b>",
         CARD_SEP,
         "⚡ <b>هشدار معاملات فیوچرز اسمارت مانی</b>",
         time_line,

@@ -175,6 +175,28 @@ def _fallback_purity(symbol: str, *, interval: str, futures: bool,
         return None
 
 
+def _trimmed_baseline_mean(values: list[float]) -> float:
+    """Owner rule (2026-12-24): baseline = MEAN of the prior 50–100 closed
+    candles with sharp moves excluded.
+
+    Any bar above 2× the window median is a pump/spike and must not drag
+    the average up — otherwise a quiet-then-spike candle hides behind its
+    own echo (the exact failure the old plain-median baseline had).
+    """
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    median = ordered[len(ordered) // 2]
+    if median <= 0:
+        return 0.0
+    keep = [v for v in values if 0.0 < v <= 2.0 * median]
+    if not keep:
+        keep = [v for v in values if v > 0.0]
+    if not keep:
+        return 0.0
+    return sum(keep) / len(keep)
+
+
 def completed_volume_section(symbol: str, *, futures: bool = True,
                              now_ms: Optional[int] = None,
                              opener=None) -> str:
@@ -182,6 +204,11 @@ def completed_volume_section(symbol: str, *, futures: bool = True,
 
     Returns an empty string when nothing real is available — the card then
     says nothing rather than inventing a number.
+
+    Baseline (owner rule 2026-12-24): trimmed mean of the prior 96 closed
+    5m bars / 60 closed 1m bars on the SAME exchange as the candle (Ourbit
+    both sides), sharp moves (>2× median) excluded — never a cross-exchange
+    average.
     """
     sym_in = str(symbol or "").upper().strip()
     if not sym_in:
@@ -193,13 +220,13 @@ def completed_volume_section(symbol: str, *, futures: bool = True,
         lines: list[str] = ["🔥 <b>حجم تکمیل‌شده (۵m / ۱m)</b>"]
 
         # ── 5m ──
-        rows5m = _ourbit_closed_bars(sym, futures=futures, interval="5m", limit=30)
+        rows5m = _ourbit_closed_bars(sym, futures=futures, interval="5m", limit=96)
         rows5m = [r for r in rows5m if r["close_time_ms"] <= now_ms]
         purity5m = _fallback_purity(sym, interval="5m", futures=futures, opener=opener)
         vol5m_base = float(rows5m[-1].get("volume_base") or 0.0) if rows5m else 0.0
         vol5m_quote = float(rows5m[-1].get("volume_quote") or 0.0) if rows5m else 0.0
         prior5m = [float(r["volume_base"]) for r in rows5m[:-1] if r["volume_base"] > 0]
-        baseline5m = float(sorted(prior5m)[len(prior5m) // 2]) if prior5m else 0.0
+        baseline5m = _trimmed_baseline_mean(prior5m)
         usd5m = float((purity5m or {}).get("volume_quote") or 0.0) or vol5m_quote
         buy5m = float((purity5m or {}).get("taker_buy_quote") or 0.0)
         sell5m = float((purity5m or {}).get("taker_sell_quote") or 0.0)
@@ -211,13 +238,13 @@ def completed_volume_section(symbol: str, *, futures: bool = True,
                          f" (<b>{_fmt_usd(usd5m)}</b>){ratio_txt}")
 
         # ── 1m ──
-        rows1m = _ourbit_closed_bars(sym, futures=futures, interval="1m", limit=15)
+        rows1m = _ourbit_closed_bars(sym, futures=futures, interval="1m", limit=60)
         rows1m = [r for r in rows1m if r["close_time_ms"] <= now_ms]
         purity1m = _fallback_purity(sym, interval="1m", futures=futures, opener=opener)
         vol1m_base = float(rows1m[-1].get("volume_base") or 0.0) if rows1m else 0.0
         vol1m_quote = float(rows1m[-1].get("volume_quote") or 0.0) if rows1m else 0.0
         prior1m = [float(r["volume_base"]) for r in rows1m[:-1] if r["volume_base"] > 0]
-        baseline1m = float(sorted(prior1m)[len(prior1m) // 2]) if prior1m else 0.0
+        baseline1m = _trimmed_baseline_mean(prior1m)
         usd1m = float((purity1m or {}).get("volume_quote") or 0.0) or vol1m_quote
         has1m = vol1m_base > 0 or usd1m > 0
         if has1m:

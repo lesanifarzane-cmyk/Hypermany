@@ -271,11 +271,13 @@ def test_tiered_selection_relaxes_only_alt_identity_and_never_unsafe_exposure():
 def test_candidate_screen_rejects_internal_position_chain_mismatch():
     now = 2_000_000_000_000
     coherent = [
-        {"coin": "SOL", "side": "B", "sz": "1",
+        # px/sz sized so the wallet clears the owner's $100k/day screen
+        # (2026-12-24) — volume is incidental to what this test exercises.
+        {"coin": "SOL", "side": "B", "sz": "1", "px": "100000",
          "startPosition": "0", "time": now - 3_000, "tid": 1},
-        {"coin": "SOL", "side": "A", "sz": ".5",
+        {"coin": "SOL", "side": "A", "sz": ".5", "px": "100000",
          "startPosition": "1", "time": now - 2_000, "tid": 2},
-        {"coin": "SOL", "side": "A", "sz": ".5",
+        {"coin": "SOL", "side": "A", "sz": ".5", "px": "100000",
          "startPosition": ".5", "time": now - 1_000, "tid": 3},
     ]
 
@@ -327,7 +329,7 @@ def test_candidate_screen_rejects_internal_position_chain_mismatch():
 def test_capped_recent_screen_is_uncertain_not_a_false_negative():
     now = 2_000_000_000_000
     rows = [{
-        "coin": "BTC", "side": "B", "sz": "1",
+        "coin": "BTC", "side": "B", "sz": "1", "px": "50000",
         "startPosition": str(index), "time": now - 2_000 + index,
         "tid": index + 1,
     } for index in range(2_000)]

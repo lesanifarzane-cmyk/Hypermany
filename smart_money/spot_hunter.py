@@ -102,12 +102,14 @@ class SpotHunterConfig:
     min_mcap_usd: float = 8_000_000.0
     # Global funnel gate: 24h USD volume must be strictly greater than $2M
     # so the universe stays reviewable.
-    min_global_vol_usd: float = 2_000_000.0
+    # Owner rule (2026-12-24): selection needs Ourbit 24h volume > $1M
+    # (was $2M global / $250k Ourbit — the new law is ">۱ میلیون دلار").
+    min_global_vol_usd: float = 1_000_000.0
     enable_high_growth_tier: bool = True
     use_default_watchlist: bool = False
     max_watchlist_size: int = 40
     require_credibility: bool = True
-    ourbit_min_24h_usd: float = 250_000.0
+    ourbit_min_24h_usd: float = 1_000_000.0
     ourbit_max_24h_usd: float = 150_000_000.0
     ourbit_min_2h_vol_usd: float = 60_000.0
     watchlist_min_24h_usd: float = 50_000.0
@@ -797,7 +799,7 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         _CARD_SEP,
         "ℹ️ صرفاً فرصت خرید اسپات مبتنی بر جریان واقعی خرید است (بدون اهرم).",
         f"🆔 <code>{_esc(code)}</code>",
-        "⚡ شکار اسمارت مانی · <b>VIVA-MON-SPOT</b>",
+        "⚡ <b>VSMS</b> · Viva Smart Money Spot · شکار اسمارت مانی",
     ])
     return bold_line_labels("\n".join(lines))
 
