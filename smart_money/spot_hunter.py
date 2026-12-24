@@ -733,16 +733,17 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     head = ("➕ <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER · UPDATE "
             f"#{max(1, int(sig.repeat_seq))}</b>"
             if sig.is_repeat else "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>")
-    lines = [
-        head,
+    lines = [head]
+    # Completed-volume section at the top of the card (owner 2026-12-24) —
+    # directly under the header and ABOVE the symbol/live-price pair, so the
+    # live price still sits directly under the symbol (the spot card's law).
+    if vol_ignite_line:
+        lines.append(vol_ignite_line)
+        lines.append(_CARD_SEP)
+    lines += [
         f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",
         _CARD_SEP,
         f"🪙 <b>{_esc(sig.symbol)}</b>",
-    ]
-    # Completed-volume section at the START of the card (owner 2026-12-24).
-    if vol_ignite_line:
-        lines.append(vol_ignite_line)
-    lines += [
         _live_line(sig.symbol, sig.price),
         "📈 <b>DIRECTION: BUY (SPOT)</b>",
         f"🕒 زمان تهران: <b>{_tehran_clock(sig.detected_at_ms)}</b>",
