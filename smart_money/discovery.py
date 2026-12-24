@@ -290,6 +290,7 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
     chain_mismatches = 0
     alt_assets: set[str] = set()
     newest = 0
+    vol3d_usd = 0.0
     expected_by_asset: dict[str, Decimal] = {}
     for row in order_fill_rows(fills):
         try:
@@ -322,6 +323,15 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
                              or abs(end) < abs(start)):
                 exit_samples += 1
             newest = max(newest, int(row.get("time") or 0))
+            # Owner rule (2026-12-24 answers, Q3): the volume screen is
+            # ≥$100k traded within AT MOST 3 trading days — a direct window
+            # sum over these same official fills (px × sz), never from
+            # leaderboard hints and never a per-day average.
+            px = Decimal(str(row.get("px") or 0))
+            fill_ms = int(row.get("time") or 0)
+            if (fill_ms >= int(now_ms) - 3 * 86_400_000
+                    and px.is_finite() and px > 0):
+                vol3d_usd += float(px * size)
         except Exception:
             parse_errors += 1
     alt_ratio = alt_fills / len(fills) if fills else 0.0
@@ -352,6 +362,14 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
         reasons.append("SCREEN_UNSAFE_OR_OPAQUE_EXPOSURE")
     if freshness_days > 21.0:
         reasons.append("SCREEN_STALE_ACTIVITY")
+    # Owner rule (2026-12-24 answers, Q3 — supersedes the per-day average):
+    # a tracked wallet must trade ≥ $100k within AT MOST 3 trading days.
+    # Direct window sum of official-fill notional; win rate has precedence
+    # over volume elsewhere — this only screens out tiny accounts before
+    # 95-day verification.
+    if vol3d_usd < 100_000.0:
+        reasons.append(
+            f"SCREEN_LOW_3D_VOLUME (${vol3d_usd:,.0f}/3d)")
     if chain_mismatches:
         if capped:
             # Ordering inside the right-censored 2,000-row aggregate can be
@@ -384,6 +402,7 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
         "discovery_lane_hint": (
             TIER_A_ALT_CORE if alt_focus_hint else TIER_B_PROVEN_CRYPTO),
         "newest_fill_ms": newest,
+        "volume_3d_usd": round(vol3d_usd, 2),
         "position_chain_mismatches": chain_mismatches,
         "parse_errors": parse_errors,
         "passed": not reasons,

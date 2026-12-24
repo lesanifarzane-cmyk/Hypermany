@@ -27,25 +27,27 @@ def test_quiet_baseline_empty():
     assert quiet_baseline([0, 0]) == (0.0, 0.0)
 
 
-def test_label_fires_at_3x_and_starts_burst():
+def test_label_fires_above_1_5x_and_starts_burst():
+    # Owner 2026-12-24: label when the prev closed 5m > 1.5× quiet.
     reg = _reg()
     ts = 1_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
-    out = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+    out = reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0,
                          ts_ms=ts + 12 * 300_000)
     assert out is not None
-    assert out["ratio"] >= 3.0
+    assert out["ratio"] >= 1.5
     assert out["label_code"].startswith("VIVA-HYMY-I")
     assert reg.burst_active("AAAUSDT", now_ms=ts + 13 * 300_000)
 
 
 def test_no_label_below_threshold():
+    # Owner 2026-12-24: below 1.5× quiet there is no label (1.4× shown).
     reg = _reg()
     ts = 1_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
-    assert reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=50_000.0,
+    assert reg.observe_5m("AAAUSDT", base_vol=140.0, usd_vol=50_000.0,
                           ts_ms=ts + 12 * 300_000) is None
 
 
@@ -59,42 +61,47 @@ def test_usd_floor_blocks_penny_noise():
     assert out is None  # ratio ok but dollar volume nowhere near the floor
 
 
-def test_burst_confirm_dual_baseline():
+def test_burst_confirm_meets_starter_1_5x():
+    # Owner 2026-12-24: any 1m ≥1.5× the STARTER 5m candle confirms —
+    # measured against the starter's own volume, never the rolling average.
     reg = _reg()
     ts = 1_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=300.0, usd_vol=90_000.0, ts_ms=ts + i * 300_000)
-    reg.observe_5m("AAAUSDT", base_vol=1_000.0, usd_vol=300_000.0,
-                   ts_ms=ts + 12 * 300_000)  # label + burst (300 quiet → 60/min rate)
+    reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=150_000.0,
+                   ts_ms=ts + 12 * 300_000)  # label (1.67× quiet), starter=500
     reg.snapshot_burst_baselines("AAAUSDT", quiet_1m=55.0)
-    # quiet_5m_rate = 300/5 = 60 tokens/min → 3× = 180; 1m 3× = 165.
-    # 140 beats neither → no confirm (OR semantics: either may confirm).
-    assert reg.burst_tick("AAAUSDT", base_1m=140.0, usd_1m=50_000.0,
+    # 700 < 1.5×500=750 → no confirm.
+    assert reg.burst_tick("AAAUSDT", base_1m=700.0, usd_1m=50_000.0,
                           ts_ms=ts + 13 * 300_000) is None
-    hit = reg.burst_tick("AAAUSDT", base_1m=400.0, usd_1m=120_000.0,
+    hit = reg.burst_tick("AAAUSDT", base_1m=800.0, usd_1m=120_000.0,
                          ts_ms=ts + 14 * 300_000, buy_tokens=320.0, sell_tokens=80.0)
     assert hit is not None
-    assert hit["ratio_5m"] >= 3.0 and hit["ratio_1m"] >= 3.0
+    assert hit["starter_5m_vol"] == 500.0
+    assert hit["ratio_1m"] >= 1.5
     assert hit["buy_tokens"] == 320.0
-    # confirmed once only
+    # confirmed once only — the burst is cleared on confirm (owner:
+    # «بعد از تایید، برگرد به حالت عادی مانیتورینگ کندل ۵ دقیقه»).
     assert reg.burst_tick("AAAUSDT", base_1m=10_000.0, usd_1m=900_000.0,
                           ts_ms=ts + 15 * 300_000) is None
     assert not reg.burst_active("AAAUSDT", now_ms=ts + 15 * 300_000)
 
 
-def test_burst_secondary_1m_baseline_alone_can_confirm():
+def test_burst_legacy_1m_quiet_baseline_no_longer_confirms():
+    # The legacy secondary path (5× the tight 1m snapshot) is retired by
+    # the owner's 2026-12-24 answer — ONLY ≥1.5× the starter confirms.
     reg = _reg()
     ts = 1_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=300.0, usd_vol=90_000.0, ts_ms=ts + i * 300_000)
-    reg.observe_5m("AAAUSDT", base_vol=1_000.0, usd_vol=300_000.0,
+    reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=150_000.0,
                    ts_ms=ts + 12 * 300_000)
-    reg.snapshot_burst_baselines("AAAUSDT", quiet_1m=20.0)  # tighter 1m view
-    # 100 tokens/min: below 3× the 5m rate (180) but above 3× the 1m (60).
-    hit = reg.burst_tick("AAAUSDT", base_1m=100.0, usd_1m=40_000.0,
-                         ts_ms=ts + 13 * 300_000)
-    assert hit is not None
-    assert hit["ratio_1m"] >= 3.0
+    reg.snapshot_burst_baselines("AAAUSDT", quiet_1m=20.0)  # very tight 1m view
+    # 100 would beat 5× the 1m snapshot (100) under the old OR-semantics —
+    # but it is far below 1.5× the starter (750) → NO confirm.
+    assert reg.burst_tick("AAAUSDT", base_1m=100.0, usd_1m=40_000.0,
+                          ts_ms=ts + 13 * 300_000) is None
+    assert reg.burst_active("AAAUSDT", now_ms=ts + 13 * 300_000)
 
 
 def test_burst_expires_after_window():
@@ -102,7 +109,8 @@ def test_burst_expires_after_window():
     ts = 1_000_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=300.0, usd_vol=90_000.0, ts_ms=ts + i * 300_000)
-    reg.observe_5m("AAAUSDT", base_vol=1_000.0, usd_vol=300_000.0,
+    # 500/300 = 1.67× → label + burst (below the 3× direct-confirm law).
+    reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=150_000.0,
                    ts_ms=ts + 12 * 300_000)
     assert reg.burst_active("AAAUSDT", now_ms=ts + 13 * 300_000)
     assert not reg.burst_active("AAAUSDT", now_ms=ts + 12 * 300_000 + 61 * 60_000)
@@ -139,7 +147,10 @@ def test_engine_prescreen_uses_bulk_deltas_and_labels():
     reg = _reg()
     snap1 = [{"symbol": "HOTUSDT", "volume_24h": 1_000_000.0, "turnover_24h": 2_000_000.0},
              {"symbol": "CALMUSDT", "volume_24h": 500_000.0, "turnover_24h": 900_000.0}]
-    snap2 = [{"symbol": "HOTUSDT", "volume_24h": 1_120_000.0, "turnover_24h": 2_240_000.0},
+    # Pump delta = +2_000 tokens over the quiet +1_000/cycle → 2× quiet:
+    # inside the [1.5×, 3×) label band (owner 2026-12-24), NOT the 3×
+    # direct-confirm band.
+    snap2 = [{"symbol": "HOTUSDT", "volume_24h": 1_013_000.0, "turnover_24h": 2_028_000.0},
              {"symbol": "CALMUSDT", "volume_24h": 500_100.0, "turnover_24h": 900_180.0}]
     snaps = {"n": 0}
     warm = [[{"symbol": "HOTUSDT", "volume_24h": 1_000_000.0 + 1000.0 * i,
@@ -240,7 +251,8 @@ def test_burst_scans_use_per_lane_klines_and_deals():
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0,
                        ts_ms=label_ts - (12 - i) * 300_000)
-    reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0, ts_ms=label_ts)
+    # 200/100 = 2× → label + burst (below the 3× direct-confirm band).
+    reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0, ts_ms=label_ts)
 
     published = []
 
@@ -279,11 +291,11 @@ def test_burst_code_reused_within_window_new_code_after_expiry():
     ts = 1_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
-    first = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+    first = reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0,
                           ts_ms=ts + 12 * 300_000)
     assert first is not None and first["burst_active"] is False
     # Same window: a SECOND 5m bar must NOT re-label (same code, same burst).
-    second = reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=250_000.0,
+    second = reg.observe_5m("AAAUSDT", base_vol=250.0, usd_vol=125_000.0,
                            ts_ms=ts + 13 * 300_000)
     assert second is not None and second["burst_active"] is True
     assert second["label_code"] == first["label_code"]
@@ -324,10 +336,22 @@ def test_confirm_5m_path_deletes_label_and_reuses_code():
         return True
 
     def tickers():
-        # Always return the arm window row for the fresh label (12 warm cycles)
+        # The registry is warmed directly (quiet = 100 tokens).  The label
+        # candle jumps +250 (2.5× quiet → label band, NOT the 3× bypass);
+        # the refresh candle adds +400 (4× quiet → ≥3× → 5m-level confirm
+        # under owner 2026-12-24).  Warm cycles stay flat (zero delta).
+        n = arm["n"]
+        if n == 13:
+            vol = 1_100_000.0 + 250.0
+            to = 2_200_000.0 + 500.0
+        elif n == 14:
+            vol = 1_100_000.0 + 650.0
+            to = 2_200_000.0 + 1_300.0
+        else:
+            vol = 1_100_000.0
+            to = 2_200_000.0
         return [{"symbol": "AAAUSDT", "price": 1.23,
-                 "volume_24h": 1_100_000.0 + 5_000.0 * arm["n"],
-                 "turnover_24h": 2_200_000.0 + 10_000.0 * arm["n"]}]
+                 "volume_24h": vol, "turnover_24h": to}]
 
     arm = {"n": 0}
     eng = IgnitionEngine(
@@ -369,8 +393,13 @@ def test_1m_confirm_deletes_label_and_publishes_targets():
     def tickers():
         ticks["n"] += 1
         n = ticks["n"]
+        if n <= 12:
+            vol = 1_000_000.0 + 5_000.0 * n
+        else:
+            # Label candle: +10k over the quiet +5k → 2× quiet (label band).
+            vol = 1_000_000.0 + 5_000.0 * 12 + 10_000.0
         return [{"symbol": "AAAUSDT", "price": 1.23,
-                 "volume_24h": 1_000_000.0 + 5_000.0 * (n if n <= 12 else 13 + 1 * n),
+                 "volume_24h": vol,
                  "turnover_24h": 2_000_000.0 + 10_000.0 * n}]
 
     published: list[tuple[str, str]] = []
@@ -397,8 +426,10 @@ def test_1m_confirm_deletes_label_and_publishes_targets():
             "close": 2.5,
         }, {"open_time_ms": now_ms - 60_000,
              "close_time_ms": now_ms - 1,
-             "volume_base": 5_000.0,
-             "volume_quote": 40_000.0,
+             # ≥1.5× the starter 5m candle (10_000) → owner 2026-12-24
+             # 1m confirm law.
+             "volume_base": 20_000.0,
+             "volume_quote": 80_000.0,
              "close": 2.5}]},
         lane_deals={"SPOT": lambda sym: []},
         now_fn=lambda: now_ms / 1000,
@@ -408,7 +439,6 @@ def test_1m_confirm_deletes_label_and_publishes_targets():
     for i in range(12):
         eng._scan_5m(ts + i * 300_000)
     # 13th cycle registers the fresh 5m delta → label
-    arm_n = 14
     eng._scan_5m(now_ms)
     assert published, "expected fresh label"
     assert published[0][1] == "SPOT"
@@ -528,7 +558,8 @@ def _label_and_growth(reg, ts=1_000_000):
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0,
                        ts_ms=ts + i * 300_000)
-    reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+    # 200/100 = 2× → label + burst (owner 2026-12-24 label band).
+    reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0,
                    ts_ms=ts + 12 * 300_000)
     return reg._states["AAAUSDT"].burst  # noqa: SLF001
 
@@ -633,23 +664,26 @@ def test_review_card_posted_on_expiry_after_growth_scan():
         registry=reg,
         lane_klines={"SPOT": lambda s, i, n: [{
             "open_time_ms": 60_000, "close_time_ms": 119_999,
-            "volume_base": 400.0, "volume_quote": 160_000.0, "close": 2.5,
+            # Growth above the quiet per-minute rate (20) but BELOW 1.5×
+            # the starter (300) → growth counts, no confirm (owner 2026-12-24).
+            "volume_base": 100.0, "volume_quote": 400.0, "close": 2.5,
         }]},
     )
-    # a growth scan runs while the window is still open (ratio ~4x baseline)
+    # a growth scan runs while the window is still open (5× the quiet rate)
     now_ms = ts + 12 * 300_000 + 30_000
     eng._scan_bursts(now_ms)
     assert burst.growth_scans == 1
     assert burst.latest_growth_ratio > 1.0
-    # the growth scan hit the confirm threshold (4.0x ≥ 3x) → confirm card posted
-    assert any("تایید" in t for t, _ in published)
-    # window expiry → the review card re-posts the normal cards + marks مرور ۶۰ دقیقه
+    # the scan stayed below 1.5× the starter → no confirm card
+    assert not any("تایید" in t for t, _ in published)
+    # window expiry → the review card re-posts the warning + marks مرور ۶۰ دقیقه
     published.clear()
     eng._scan_bursts(ts + 12 * 300_000 + 61 * 60_000)
     texts = [t for t, _ in published]
-    assert len(texts) == 2  # label + confirm re-posted as the review card
+    assert len(texts) == 1  # label re-posted as the review card (unconfirmed)
     assert all("مرور ۶۰ دقیقه" in t for t in texts)
-    assert any("هشدار" in t for t in texts) and any("تایید" in t for t in texts)
+    assert any("هشدار" in t for t in texts)
+    assert not any("تایید" in t for t in texts)  # never fabricated
     assert all("حجم تکمیل‌شده" in t for t in texts)
     assert all("قیمت لایو" in t for t in texts)
     assert reg.burst_active("AAAUSDT", now_ms=ts + 12 * 300_000 + 61 * 60_000) is False
@@ -676,17 +710,28 @@ def test_registry_bypass_mints_code_without_starting_burst():
     assert again is None or again.get("burst_active") is False
 
 
-def test_registry_bypass_not_armed_without_alignment():
+def test_registry_bypass_armed_by_volume_ratio_alone():
+    # Owner 2026-12-24 (clarified): the direct-confirm bypass is
+    # VOLUME-ONLY — no alignment/net-side/depth input exists anymore.
+    # 2× quiet → normal label path; 3× quiet → direct bypass.
     reg = _reg()
     ts = 1_000_000
     for i in range(12):
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0,
                        ts_ms=ts + i * 300_000)
-    # No bypass_ok → the normal label/burst path (owner rule unchanged).
-    out = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
+    # 2× → label + burst (below the bypass band).
+    out = reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0,
                          ts_ms=ts + 12 * 300_000)
     assert out is not None and not out.get("bypass")
     assert reg._states["AAAUSDT"].burst is not None
+    # A fresh symbol at exactly 3× → direct bypass with NO alignment input.
+    for i in range(12):
+        reg.observe_5m("BBBUSDT", base_vol=100.0, usd_vol=50_000.0,
+                       ts_ms=ts + i * 300_000)
+    hit = reg.observe_5m("BBBUSDT", base_vol=300.0, usd_vol=150_000.0,
+                         ts_ms=ts + 12 * 300_000)
+    assert hit is not None and hit.get("bypass") is True
+    assert reg._states["BBBUSDT"].burst is None
 
 
 def test_engine_bypass_publishes_confirm_without_label_or_burst():
@@ -757,7 +802,10 @@ def test_engine_bypass_suppresses_follow_up_ticks():
     assert len(confirms) == 1 and not labels
 
 
-def test_engine_bypass_blocked_by_sell_side_alignment():
+def test_engine_bypass_is_volume_only_ignores_sell_side():
+    # Owner 2026-12-24 (clarified): ≥3× quiet completed volume confirms
+    # DIRECTLY — volume-only.  Sell-side/ask-heavy alignment no longer
+    # blocks the bypass (the old alignment condition is retired).
     reg = _reg()
     now_ms = 10_000_000_000
     for i in range(12):
@@ -780,14 +828,70 @@ def test_engine_bypass_blocked_by_sell_side_alignment():
         publish=lambda text, lane: published.append((text, lane)),
         registry=reg,
     )
-    # Sell-heavy + ask-heavy → bypass refused → normal label path.
+    # Even a hostile book (sell-heavy + ask-heavy) cannot block a volume-
+    # only bypass — the monkeypatch proves the scan no longer consults it.
     eng._alignment_of = lambda sym, ts: (-0.4, False)
     eng._scan_5m(now_ms)
     eng._scan_5m(now_ms + 300_000)
     texts = [t for t, _ in published]
-    assert any("هشدار" in t for t in texts), texts  # label posted (60-scan path)
-    assert not any("تایید" in t for t in texts), texts
-    assert reg._states["HOTUSDT"].burst is not None
+    assert any("تایید" in t for t in texts), texts  # direct confirm anyway
+    assert not any("هشدار" in t for t in texts), texts  # no label card
+    assert reg._states["HOTUSDT"].burst is None
+
+
+# ── 2026-12-24 clarified law: 1.5× label / 1.5× starter confirm /
+# 3× direct-confirm / confirm → back to normal 5m monitoring ────────────
+
+def test_law_label_at_exactly_1_5x():
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0,
+                       ts_ms=ts + i * 300_000)
+    out = reg.observe_5m("AAAUSDT", base_vol=150.0, usd_vol=75_000.0,
+                         ts_ms=ts + 12 * 300_000)
+    assert out is not None and out["ratio"] == 1.5
+    assert not out.get("bypass")  # exactly 1.5× labels, never bypasses
+    assert reg.burst_active("AAAUSDT", now_ms=ts + 13 * 300_000)
+
+
+def test_law_confirm_at_exactly_1_5x_starter():
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=300.0, usd_vol=90_000.0,
+                       ts_ms=ts + i * 300_000)
+    reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=150_000.0,
+                   ts_ms=ts + 12 * 300_000)  # starter = 500
+    hit = reg.burst_tick("AAAUSDT", base_1m=750.0, usd_1m=60_000.0,
+                         ts_ms=ts + 13 * 300_000)
+    assert hit is not None and hit["ratio_1m"] == 1.5
+
+
+def test_law_confirm_returns_to_normal_5m_monitoring():
+    # After a confirm the burst is cleared and NO re-label fires for the
+    # rest of the hour (owner: «بعد از تایید، برگرد به حالت عادی
+    # مانیتورینگ کندل ۵ دقیقه»).
+    reg = _reg()
+    ts = 1_000_000
+    for i in range(12):
+        reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0,
+                       ts_ms=ts + i * 300_000)
+    reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0,
+                   ts_ms=ts + 12 * 300_000)
+    hit = reg.burst_tick("AAAUSDT", base_1m=400.0, usd_1m=60_000.0,
+                         ts_ms=ts + 13 * 300_000)
+    assert hit is not None
+    assert reg._states["AAAUSDT"].burst is None  # cleared on confirm
+    # Within the hour a fresh ≥1.5× 5m candle must NOT re-label.
+    blocked = reg.observe_5m("AAAUSDT", base_vol=500.0, usd_vol=250_000.0,
+                             ts_ms=ts + 14 * 300_000)
+    assert blocked is None
+    # After the lockout (61 min past the CONFIRM) a fresh label mints a
+    # new code.
+    fresh = reg.observe_5m("AAAUSDT", base_vol=200.0, usd_vol=100_000.0,
+                           ts_ms=ts + 13 * 300_000 + 61 * 60_000)
+    assert fresh is not None and fresh["burst_active"] is False
 
 
 # ── 2026-12-24: charts at the START of every card ──
