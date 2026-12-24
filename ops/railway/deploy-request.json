@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6d943f3c580d07ac0e388b6b8edda0e49c94fbd6",
-  "nonce": 48,
-  "note": "Boot-time ranking refresh before live selection (publication gate arms after registry cap change). Smart Money rules: tier labels, SPOT label, 3-wallet gate, 2h gold report, VIVASMC chart channel."
+  "base_sha": "ba129aec403ed67460ea1b4b0d61c01ca542f96a",
+  "nonce": 49,
+  "note": "Deploy merged PR #44 (Task A + Task B): position-tool laws, Binance->Bitget fallback wiring, CI layout fix."
 }
