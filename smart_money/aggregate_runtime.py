@@ -28,10 +28,13 @@ from smart_money.aggregate import (
     FRESH_POSITION_MAX_AGE_MS,
     MIN_COHORT_WALLETS,
     OPPOSITE_MOVE_THRESHOLD,
+    REPORT_MIN_SYMBOL_USD,
     OpenCohort,
     activity_summary,
     closes_direction,
+    cohort_value_qualifies,
     direction_of_size,
+    format_activity_quiet_fa,
     format_aggregate_trade_fa,
     format_chart_caption,
     format_exit_fa,
@@ -2031,6 +2034,14 @@ class AggregateCoordinator:
             self._checked_activity_windows.add(key)
             if summary is None:
                 continue
+            # Owner rule (2026-12-24): a symbol continuation is part of the
+            # 2h report flow — only when same-direction window volume > $200k.
+            try:
+                cont_vol = float(summary.get("total_notional_usd") or 0.0)
+            except (TypeError, ValueError):
+                cont_vol = 0.0
+            if cont_vol <= REPORT_MIN_SYMBOL_USD:
+                continue
             text = format_symbol_activity_fa(
                 summary, window_label=label,
                 trade_id=str(trade.get("trade_id") or ""),
@@ -2090,7 +2101,54 @@ class AggregateCoordinator:
             ref_prices=ref_map,
         )
         self._checked_activity_windows.add(key)
+        # Owner rules (2026-12-24, «قوانین جدید» + Q4 answer):
+        #   • ONE general report per STANDARD/GLOBAL (UTC) day — the first
+        #     window after the UTC day boundary is titled as the daily
+        #     report and recaps the previous full UTC day (owner: «بهصورت
+        #     استاندارد و جهانی — فرقی نمی‌کنه کدوم ساعت در تهران باشه»;
+        #     the Tehran +3:30 boundary is dropped);
+        #   • every other window may only list symbols whose same-direction
+        #     window volume exceeds $200,000;
+        #   • a window with nothing meaningful gets ONE short "no significant
+        #     long/short volume" card instead of an empty/dust report.
+        day_offset = int(prev_start) % 86_400_000
+        is_general = day_offset < 2 * 3_600_000
+        if is_general:
+            # Previous FULL UTC day recap: re-read events since the
+            # previous UTC midnight.  The window-scoped ``events`` list
+            # above stays untouched so the active-2h counters remain
+            # window-true.
+            day_start_ms = int(prev_start) - day_offset - 86_400_000
+            day_events = [
+                ev for ev in self.store.events_between(
+                    start_ms=day_start_ms, end_ms=int(prev_start))
+                if str(getattr(ev, "market", "PERP") or "PERP").upper()
+                == target_market
+            ]
+            rows = activity_summary(
+                day_events, start_ms=day_start_ms, end_ms=int(prev_start),
+                open_positions=open_list, wallet_tiers=wallet_tiers,
+                allowed_wallets=allowed, market=target_market,
+                max_position_age_ms=self.max_position_age_ms,
+                max_entry_deviation=self.max_entry_deviation,
+                ref_prices=ref_map,
+            )
+        rows = [
+            row for row in rows
+            if max(float(row.get("long_window_usd") or 0.0),
+                   float(row.get("short_window_usd") or 0.0))
+            > REPORT_MIN_SYMBOL_USD
+        ]
         if not rows:
+            self.store.create_aggregate_outbox(
+                kind="ACTIVITY", trade_id="", asset="", market="",
+                direction="", window_start_ms=prev_start,
+                payload_text=format_activity_quiet_fa(
+                    _window_label(prev_start, current_start),
+                    period=("در ۲۴ ساعت گذشته" if is_general
+                            else "در ۲ ساعت اخیر")),
+                destination="DETAILS", initial_status="PENDING",
+                now_ms=now_ms)
             return
         active_2h_wallets = len({
             str(getattr(ev, "wallet", "") or "").strip().lower()
@@ -2125,6 +2183,8 @@ class AggregateCoordinator:
                          if self.max_entry_deviation else 0)
         pages = format_global_activity_pages_fa(
             rows, window_label=_window_label(prev_start, current_start),
+            report_title=("📊 <b>VIVA-HYPERMONEY-SIGNALS · گزارش کلی روز</b>"
+                          if is_general else None),
             total_gold_wallets=total_gold,
             active_wallet_count=active_2h_wallets,
             open_wallet_count=open_wallets,
@@ -2418,6 +2478,13 @@ class AggregateCoordinator:
             max_entry_deviation=self.max_entry_deviation,
         )
         for cohort in cohorts:
+            # Owner rule (2026-12-24): dust cohorts are never trades — a
+            # cohort needs ≥3 wallets & > $1M cumulative, or ≥2 wallets &
+            # cumulative ≥ the asset floor (BTC $1M / ETH $500k / alts $300k).
+            if not cohort_value_qualifies(
+                    cohort.asset, cohort.wallet_count,
+                    cohort.total_notional_usd):
+                continue
             # Skip candle loading/copying when an active same-direction trade
             # already blocks this cohort (reduces Railway CPU/RAM on every tick).
             if any(

@@ -41,7 +41,9 @@ class FlowEngineConfig:
     # wallet pipeline.
     max_rank: int = 10**9  # no rank cap — Ourbit trends only (owner 2026-12-24)
     max_price_usd: float = 5_000.0
-    min_24h_quote_volume_usd: float = 3_000_000.0
+    # Owner 2026-12-24 answers: futures/VSM selection ≥$500k 24h volume,
+    # NO upper cap (replaces the $3M floor).
+    min_24h_quote_volume_usd: float = 500_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
     # Ourbit futures sections the engine subscribes to (owner 2026-12-24).
     # The venue exposes no explicit "section" field — sections are split by
@@ -1234,8 +1236,9 @@ class FlowEngineWorker:
                 _deny("u_price")
                 continue
             vol_24h = float(row.get("quote_volume") or 0.0)
-            vol_floor = (3_000_000.0 if str(row.get("source") or "") == "ourbit"
-                         else float(self.cfg.min_24h_quote_volume_usd))
+            # Owner 2026-12-24 answers: uniform ≥$500k 24h floor, no cap —
+            # the legacy ourbit-specific $3M branch is retired.
+            vol_floor = float(self.cfg.min_24h_quote_volume_usd)
             if vol_24h < vol_floor:
                 _deny("u_vol")
                 continue

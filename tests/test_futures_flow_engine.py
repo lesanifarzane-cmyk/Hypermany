@@ -134,7 +134,7 @@ def test_worker_universe_gates_cooldown_and_hourly_cap():
         _ticker("HELD", rate=0.05),      # wallet-held -> excluded
         _ticker("BTC", vol24=9e9),       # BTC -> excluded
         _ticker("USDC", rate=0.01),      # stable -> excluded
-        _ticker("THIN", vol24=1_000_000.0),  # low liquidity -> excluded
+        _ticker("THIN", vol24=400_000.0),  # below the $500k floor -> excluded
         _ticker("LOWRANK", rate=0.9),    # rank 1500 -> out of the top-1200 universe
     ]
     meta = {

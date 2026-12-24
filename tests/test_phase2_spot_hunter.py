@@ -581,7 +581,7 @@ def test_two_tier_high_growth_watchlist_and_single_best_alt_venue():
         },
         ourbit_symbols_fn=lambda: [
             {"base": "EVAA", "symbol": "EVAA_USDT", "status": 1, "price": 0.52,
-             "volume_quote": 300_000, "rate_24h": 0.05},
+             "volume_quote": 1_200_000, "rate_24h": 0.05},
             {"base": "JCT", "symbol": "JCT_USDT", "status": 1, "price": 0.52,
              "volume_quote": 60_000, "rate_24h": 0.05},
         ],
@@ -638,12 +638,12 @@ def test_bottom_accumulation_lane_tracks_real_accum_at_lows():
     assert any("کف" in r for r in sig.reasons)
 
 
-def test_global_funnel_gates_mcap_8m_and_volume_2m_strict():
-    """Owner rule 2026-12-19: mcap floor $8M and 24h volume strictly > $2M."""
+def test_global_funnel_gates_mcap_8m_and_volume_500k():
+    """Owner 2026-12-24 answers: mcap floor $8M, 24h volume ≥ $500k (no cap)."""
     cfg = SpotHunterConfig()
     assert cfg.core_min_mcap_usd == 8_000_000.0
     assert cfg.min_mcap_usd == 8_000_000.0
-    assert cfg.min_global_vol_usd == 2_000_000.0
+    assert cfg.min_global_vol_usd == 500_000.0
 
     bars, now_ms = _bars()
     kv = {}
@@ -675,7 +675,7 @@ def test_global_funnel_gates_mcap_8m_and_volume_2m_strict():
         credibility_fn=lambda **_k: {
             "GOOD": {"rank": 100, "market_cap": 9_000_000.0, "volume_24h": 3_000_000.0,
                      "name": "Good Coin", "tags": [], "trading_status": "TRADING", "source": "mock"},
-            "LOWVOL": {"rank": 100, "market_cap": 9_000_000.0, "volume_24h": 1_500_000.0,
+            "LOWVOL": {"rank": 100, "market_cap": 9_000_000.0, "volume_24h": 400_000.0,
                        "name": "Low Vol", "tags": [], "trading_status": "TRADING", "source": "mock"},
             "LOWCAP": {"rank": 100, "market_cap": 6_000_000.0, "volume_24h": 5_000_000.0,
                        "name": "Low Cap", "tags": [], "trading_status": "TRADING", "source": "mock"},
@@ -686,8 +686,9 @@ def test_global_funnel_gates_mcap_8m_and_volume_2m_strict():
         ourbit_depth_fn=lambda _p: _depth(),
     )
     worker.step(now_ms=now_ms)
-    # Only GOOD clears both funnel gates; LOWVOL fails the strict $2M volume
-    # gate and LOWCAP fails the $8M market-cap floor.
+        # Only GOOD clears both funnel gates; LOWVOL fails the $500k
+        # volume floor (owner answers 2026-12-24) and LOWCAP fails the
+        # $8M market-cap floor.
     assert worker.last_diag["ob_eligible"] == 1
     assert kline_calls == ["GOOD_USDT"]
 

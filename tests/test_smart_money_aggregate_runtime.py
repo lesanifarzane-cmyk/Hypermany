@@ -35,7 +35,12 @@ def _positions(direction="LONG", *, start_idx=1, count=3, market="PERP",
             wallet=_wallet(start_idx + offset), asset=asset, market=market,
             signed_size=sign,
             entry_price=Decimal(str(entries[offset % len(entries)])),
-            mark_price=Decimal("101"), position_value=Decimal("1000"),
+            mark_price=Decimal("101"),
+            # Owner rule 2026-12-24: cohorts need real notional (≥3 wallets
+            # & > $1M cumulative) — $400k × 3 = $1.2M clears the rule while
+            # staying under the $500k member-notional whale-backfill floor
+            # (which would otherwise dirty the heartbeat write tests).
+            position_value=Decimal("400000"),
             leverage=Decimal("2"),
             opened_at_ms=int(pd.Timestamp("2026-12-12 07:00:00", tz="UTC").timestamp() * 1000) + (start_idx + offset) * 60_000,
             position_id=f"p{start_idx + offset}-{market}-{direction}")
@@ -216,6 +221,33 @@ def test_single_entry_post_no_2h_repeat_and_preparing_race_guard(tmp_path):
     created = coordinator.step(now_ms=now, publication_ready=False)
     assert created["created_trades"] == 1
     assert chart_calls == []
+
+    # Owner rule 2026-12-24: the 2h report only lists symbols whose
+    # same-direction WINDOW volume exceeds $200k — seed real OPEN events in
+    # the report window so the full report path stays covered (a window with
+    # no qualifying volume now renders the quiet card instead).
+    cur_start = (now // ACTIVITY_WINDOW_MS) * ACTIVITY_WINDOW_MS
+    prev_start = cur_start - ACTIVITY_WINDOW_MS
+
+    def _mk_open_ev(i: int) -> PositionEvent:
+        return PositionEvent(
+            event_id=f"open-{i}", event_type=EventType.OPEN,
+            base_event_type=EventType.OPEN, origin=EventOrigin.LIVE,
+            wallet=_wallet(i), asset="BTC", market="PERP",
+            direction="LONG", style=TradeStyle.SWING,
+            event_time_ms=prev_start + 60_000 + i,
+            source_fill_id=f"f-open-{i}", position_id=f"p{i}-PERP-LONG",
+            previous_position_id="", parent_event_id="",
+            previous_size=Decimal("0"), new_size=Decimal("15000"),
+            entry_price=Decimal("100"), event_price=Decimal("101"),
+            notional_usd=Decimal("1500000"), leverage=Decimal("2"),
+            closed_pnl=Decimal("0"), fee=Decimal("0"), recovered=False)
+
+    _win_events = [_mk_open_ev(1), _mk_open_ev(2), _mk_open_ev(3)]
+    store.events_between = lambda **kw: [
+        ev for ev in _win_events
+        if int(kw.get("start_ms", 0)) <= ev.event_time_ms
+        < int(kw.get("end_ms", 0))]
 
     # Fresh restart coordinator publishes once with chart prepared before PENDING.
     second = AggregateCoordinator(
@@ -553,7 +585,8 @@ def test_two_hour_symbol_continuation_reply_sent_only_on_new_entries(tmp_path):
         position_id=positions[0].position_id, previous_position_id=positions[0].position_id,
         parent_event_id="", previous_size=Decimal("1"), new_size=Decimal("3"),
         entry_price=Decimal("100"), event_price=Decimal("102"),
-        notional_usd=Decimal("5000"), leverage=Decimal("2"),
+        # Owner rule 2026-12-24: continuations need > $200k window volume.
+        notional_usd=Decimal("500000"), leverage=Decimal("2"),
         closed_pnl=Decimal("0"), fee=Decimal("0"), recovered=False)
     store.events_for_asset_since = lambda *a, **k: [add_ev]
 
@@ -567,7 +600,7 @@ def test_two_hour_symbol_continuation_reply_sent_only_on_new_entries(tmp_path):
     _drain(store, worker, win0 + ACTIVITY_WINDOW_MS + 11_000)
     assert len(pub.sent) == 1
     assert pub.sent[0][1] == 888
-    assert "$5,000" in pub.sent[0][0] and "102" in pub.sent[0][0]
+    assert "$500,000" in pub.sent[0][0] and "102" in pub.sent[0][0]
 
 
 def test_aggregate_outbox_worker_and_lease_worker_survive_transient_errors(monkeypatch, tmp_path):

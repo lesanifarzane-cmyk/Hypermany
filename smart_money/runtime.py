@@ -442,6 +442,7 @@ class SmartMoneyRuntime:
                     lambda: self._maybe_start_spot_hunter(shared_separator),
                     lambda: self._maybe_start_ourbit_innovation(shared_separator),
                     lambda: self._maybe_start_futures_flow(shared_separator),
+                    lambda: self._maybe_start_volume_ignite(shared_separator),
                 ):
                     try:
                         _starter()
@@ -882,17 +883,256 @@ class SmartMoneyRuntime:
         self._start_worker("smart-money-ourbit-innovation", _loop)
         logger.info("smart_money_ourbit_innovation_started interval=%ss", cfg.interval_seconds)
 
-    def _maybe_start_volume_ignite(self) -> None:
-        """Owner 2026-12-18 — the volume-ignite engine is KILLED completely.
+    def _maybe_start_volume_ignite(
+            self, separator: ChannelSeparatorHelper | None) -> None:
+        """Owner 2026-12-24 — RE-AUTHORIZED volume-ignition engine.
 
-        This method is kept ONLY as a hard guard: nothing may start it again.
-        No SPOT lane, no INNOV lane, no 5m arm, no burst arm, no ignition
-        engine — the SPOT channel carries exactly one family of cards (Spot
-        Hunter, new format, Ourbit spot) and the innovation zone carries the
-        separate OurbitInnovationWorker.  Do not restore this method's
-        previous body: the owner killed it.
+        Supersedes the 2026-12-18 kill guard: the owner's clarified
+        2026-12-24 answers re-enable ignition with the new law —
+        • LABEL: previous closed 5m completed volume > 1.5× quiet →
+          60 minutes of per-minute 1m scans;
+        • CONFIRM: any 1m completed volume ≥ 1.5× the STARTER (مبدا) 5m
+          candle's completed volume;
+        • DIRECT CONFIRM: a closed 5m candle ≥ 3× quiet → confirm
+          immediately, volume-only (no net-side/depth condition, no 1m
+          scans); after any confirm the symbol returns to normal 5m
+          monitoring for the rest of the hour.
+        The same law runs on all three lanes: SPOT, INNOVATION, VSM.
         """
-        logger.info("volume_ignite_skipped reason=owner_kill_complete_2026-12-18")
+        if not self.config.volume_ignite_enabled or self.config.publication_paused:
+            return
+        from smart_money.volume_ignite import IgnitionEngine
+
+        lane_specs = (
+            ("SPOT", self.config.spot_hunter_chat_id,
+             self.config.spot_hunter_bot_token, "spot-hunter"),
+            ("INNOV", self.config.ourbit_innovation_chat_id,
+             self.config.ourbit_innovation_bot_token, "ourbit-innovation"),
+            ("VSM", self.config.futures_flow_chat_id,
+             self.config.futures_flow_bot_token, "futures-flow"),
+        )
+        lanes: dict[str, SimpleChannelPublisher] = {}
+        seen_chats: set[str] = set()
+        for lane, chat, token, label in lane_specs:
+            chat = str(chat or "").strip()
+            token = str(token or "").strip()
+            if not chat or not token:
+                logger.info(
+                    "volume_ignite_lane_skipped lane=%s reason=missing_chat_or_token",
+                    lane)
+                continue
+            if chat in seen_chats:
+                logger.warning(
+                    "volume_ignite_lane_skipped lane=%s reason=chat_collision", lane)
+                continue
+            try:
+                pub = SimpleChannelPublisher(
+                    token, chat, label=f"volume-ignite-{label}")
+                pub.verify_can_post()
+            except Exception as exc:
+                logger.warning(
+                    "volume_ignite_lane_verify_failed lane=%s error=%s",
+                    lane, str(exc)[:160])
+                continue
+            seen_chats.add(chat)
+            lanes[lane] = pub
+        if not lanes:
+            logger.info("volume_ignite_skipped reason=no_valid_lane")
+            return
+
+        # ── venue adapters (engine contract: fn(sym, interval, limit)) ──
+        from data.ourbit import get_ourbit_klines, get_ourbit_tickers
+        from data.ourbit_spot import (
+            get_ourbit_spot_deals, get_ourbit_spot_klines, get_ourbit_spot_symbols)
+
+        _SPOT_IV = {"5m": "Min5", "1m": "Min1"}
+
+        def _spot_klines(sym: str, interval: str, limit: int):
+            return get_ourbit_spot_klines(
+                sym,
+                interval=_SPOT_IV.get(str(interval), str(interval)),
+                limit=int(limit))
+
+        def _vsm_klines(sym: str, interval: str, limit: int):
+            frame = get_ourbit_klines(sym, str(interval).lower(), int(limit),
+                                      closed_only=True)
+            if frame is None or getattr(frame, "empty", True):
+                return []
+            step_ms = 60_000 if str(interval).lower() == "1m" else 300_000
+            rows: list[dict[str, Any]] = []
+            for _, r in frame.iterrows():
+                try:
+                    ts = r["timestamp"]
+                    ts_ms = (int(ts.timestamp() * 1000)
+                             if hasattr(ts, "timestamp") else int(ts))
+                    o, h = float(r["open"]), float(r["high"])
+                    low, c = float(r["low"]), float(r["close"])
+                    v = float(r["volume"])
+                    rows.append({
+                        "open_time_ms": ts_ms,
+                        "close_time_ms": ts_ms + step_ms - 1,
+                        "open": o, "high": h, "low": low, "close": c,
+                        "volume_base": v, "volume_quote": v * c,
+                    })
+                except Exception:
+                    continue
+            return rows
+
+        def _innov_bases() -> set[str]:
+            # Innovation universe = the innovation worker's persisted token
+            # list (kv state).
+            from database.bot_kv import get_json
+            from smart_money.ourbit_innovation import _KV_STATE_KEY
+            try:
+                state = get_json(_KV_STATE_KEY, None)
+            except Exception:
+                state = None
+            tokens = (state or {}).get("tokens") or {}
+            if not isinstance(tokens, dict):
+                return set()
+            return {str(b).strip().upper() for b in tokens if str(b).strip()}
+
+        def _innov_tickers():
+            bases = _innov_bases()
+            if not bases:
+                return []
+            return [r for r in (get_ourbit_spot_symbols() or ())
+                    if str(r.get("base") or "").strip().upper() in bases]
+
+        def _spot_tickers():
+            # SPOT and INNOV must stay disjoint: an innovation token labels
+            # into the INNOVATION channel, never the SPOT channel.
+            excluded = _innov_bases()
+            rows = get_ourbit_spot_symbols() or ()
+            if not excluded:
+                return list(rows)
+            return [r for r in rows
+                    if str(r.get("base") or "").strip().upper() not in excluded]
+
+        def _vsm_tickers():
+            # Whole 24h-volume-ranked futures universe, restricted to the
+            # CRYPTO asset class (tokenized stocks/commodities never enter).
+            from smart_money.flow_engine import fetch_ourbit_futures_metadata
+            try:
+                meta = fetch_ourbit_futures_metadata() or {}
+            except Exception:
+                meta = {}
+            out: list[dict[str, Any]] = []
+            for r in (get_ourbit_tickers() or ()):
+                sym = str(r.get("symbol") or "").strip().upper()
+                base = str(r.get("base") or "").strip().upper() or (
+                    sym[:-4] if sym.endswith("USDT") else sym)
+                cls = str((meta.get(base) or {}).get("class") or "CRYPTO").upper()
+                if cls != "CRYPTO":
+                    continue
+                out.append(r)
+            return out
+
+        ticker_fns: dict[str, Any] = {}
+        lane_klines: dict[str, Any] = {}
+        lane_deals: dict[str, Any] = {}
+        if "SPOT" in lanes:
+            ticker_fns["SPOT"] = _spot_tickers
+            lane_klines["SPOT"] = _spot_klines
+            lane_deals["SPOT"] = get_ourbit_spot_deals
+        if "INNOV" in lanes:
+            ticker_fns["INNOV"] = _innov_tickers
+            lane_klines["INNOV"] = _spot_klines
+            lane_deals["INNOV"] = get_ourbit_spot_deals
+        if "VSM" in lanes:
+            ticker_fns["VSM"] = _vsm_tickers
+            lane_klines["VSM"] = _vsm_klines
+
+        def _publish(text: str, lane: str):
+            if self.config.publication_paused:
+                return 0
+            pub = lanes.get(lane)
+            if pub is None:
+                return 0
+            try:
+                return int(pub.send(text) or 0)
+            except Exception as exc:
+                logger.warning(
+                    "volume_ignite_publish_failed lane=%s error=%s",
+                    lane, str(exc)[:160])
+                return 0
+
+        def _delete(msg_id: int, lane: str):
+            if self.config.publication_paused:
+                return False
+            pub = lanes.get(lane)
+            if pub is None:
+                return False
+            try:
+                return bool(pub.delete_message(int(msg_id or 0)))
+            except Exception:
+                return False
+
+        def _chart_publish(png: bytes, title: str, text: str, lane: str):
+            # Chart ROOT + text reply (owner chart-first contract); any
+            # failure returns None so the engine falls back to text-only —
+            # a chart must never lose a card.
+            if self.config.publication_paused or not png:
+                return None
+            pub = lanes.get(lane)
+            if pub is None:
+                return None
+            try:
+                chart_id = int(pub.send_photo(png, title) or 0)
+                text_id = (int(pub.send(text, reply_to_message_id=chart_id) or 0)
+                           if chart_id > 0 else int(pub.send(text) or 0))
+                if chart_id > 0 or text_id > 0:
+                    return (chart_id, text_id)
+            except Exception as exc:
+                logger.warning(
+                    "volume_ignite_chart_failed lane=%s error=%s",
+                    lane, str(exc)[:160])
+            return None
+
+        import time as _time
+        _last_fetch = {"t": 0.0}
+
+        def _fetch_limiter() -> None:
+            # ≥0.2s spacing between the engine's venue fetches (bulk tickers
+            # are cached by the venue getters; klines/deals are not).
+            now = _time.monotonic()
+            held = now - _last_fetch["t"]
+            if held < 0.2:
+                _time.sleep(0.2 - held)
+            _last_fetch["t"] = _time.monotonic()
+
+        engine = IgnitionEngine(
+            ticker_fns=ticker_fns,
+            lane_klines=lane_klines,
+            lane_deals=lane_deals,
+            publish=_publish,
+            delete=_delete,
+            chart_publish=_chart_publish,
+            fetch_limiter=_fetch_limiter,
+            log=lambda m: logger.info("volume_ignite %s", str(m)[:200]),
+        )
+
+        def _loop() -> None:
+            # First tick ~30s after start, then every 60s — the engine's own
+            # _tick arms only in the first minute of a 5m window and reads
+            # the CLOSED candle (owner: «کندل قبلی باید کلی و تکمیل بشه»).
+            if self.stop_event.wait(30):
+                return
+            while not self.stop_event.is_set():
+                try:
+                    engine._tick()
+                    self._inc("volume_ignite_ticks")
+                except Exception as exc:
+                    self._inc("volume_ignite_errors")
+                    self.status.last_error = (
+                        f"volume_ignite:{type(exc).__name__}:{exc}")[:500]
+                    logger.exception("smart_money_volume_ignite_tick_failed")
+                if self.stop_event.wait(60):
+                    return
+
+        self._start_worker("smart-money-volume-ignite", _loop)
+        logger.info("volume_ignite_started lanes=%s",
+                    ",".join(sorted(lanes)))
 
     def _maybe_start_futures_flow(self, separator: ChannelSeparatorHelper | None) -> None:
         """Start the VSM futures order-flow engine on Ourbit futures.

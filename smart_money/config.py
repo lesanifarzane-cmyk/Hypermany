@@ -139,6 +139,10 @@ class SmartMoneyConfig:
     # 120s poll (owner rule 2026-12-19): catches the 5m forming-bar ignition
     # within ~2-3 minutes instead of up to 5 minutes at the old 300s cadence.
     ourbit_innovation_interval_seconds: int = 120
+    # Volume-ignition engine (owner 2026-12-24 re-authorization, superseding
+    # the 2026-12-18 kill): label >1.5× quiet, confirm ≥1.5× starter 5m,
+    # direct volume-only confirm at ≥3× quiet; SPOT + INNOV + VSM lanes.
+    volume_ignite_enabled: bool = True
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -289,6 +293,8 @@ class SmartMoneyConfig:
             ),
             ourbit_innovation_interval_seconds=_int(
                 "OURBIT_INNOVATION_INTERVAL_SECONDS", 120, 60, 3600),
+            volume_ignite_enabled=_bool(
+                "SMART_MONEY_VOLUME_IGNITE_ENABLED", True),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),
