@@ -694,8 +694,8 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     }.get(sig.accum_mode, "جهش خرید ۲ ساعته")
     inv_pct = (sig.invalidation - sig.price) / sig.price * 100.0 if sig.price > 0 else 0.0
     try:
-        from smart_money.volume_ignite import transparency_section as _vol_ignite_line
-        vol_ignite_line = _vol_ignite_line(sig.symbol)
+        from smart_money.completed_volume import completed_volume_section
+        vol_ignite_line = completed_volume_section(sig.symbol, futures=False)
     except Exception:
         vol_ignite_line = ""
     code = sig.public_code or "VIVA-HYMY-S0000000"

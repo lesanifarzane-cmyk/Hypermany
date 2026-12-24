@@ -5414,6 +5414,17 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
         zone_start = max(int(zone_start), int(count) - 1)
         if zone_start >= zone_end:
             zone_start = int(count) - 1
+        # The drawn tool span (futures path) — computed here so that no zone or
+        # area label ever lands on the tool.  Pure: no mutation of state.
+        _tool_span38 = None
+        try:
+            if not _is_spot:
+                _ts38, _te38 = _position_tool_x_bounds(candidate, frame.index)
+                _te38_span = min(float(_te38), float(zone_end))
+                if _te38_span > float(_ts38):
+                    _tool_span38 = (float(_ts38), float(_te38_span))
+        except Exception:
+            _tool_span38 = None
         # r58: an update chart is analysis, not a trade — no POI/entry band
         # (Viva: «آپدیت‌ها هم با چارت زنده» + spot no-trade-tools r37), so its
         # chip can never sit on the live candles.
@@ -5633,13 +5644,22 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                 # centred in the future strip, so on a short strip it landed
                 # over the live candles. It now sits at the RIGHT end of its
                 # own box, hard against the price ladder — always in the empty
-                # strip, never on a candle.
-                ax.text(zone_end - 0.35, 0.5 * (_zb9 + _zt9),
-                        _lbl9, color=_t8, fontsize=6.5,
-                        va="center", ha="right", fontweight="bold", zorder=12,
-                        bbox={"boxstyle": "round,pad=0.24",
-                              "facecolor": CHART_THEME["panel"],
-                              "edgecolor": "none", "alpha": 0.82})
+                # strip, never on a candle.  R99q38a: it must never land on
+                # the Long/Short tool either — the label is dropped when its
+                # x-range overlaps the drawn tool span (the zone fill stays).
+                _lbl_wb9 = 1.4 + 0.52 * len(str(_lbl9))
+                _lbl_x0 = float(zone_end) - 0.35 - _lbl_wb9
+                _lbl_ok = True
+                if _tool_span38 is not None:
+                    _lbl_ok = bool(float(zone_end) - 0.35 < _tool_span38[0]
+                                   or _lbl_x0 > _tool_span38[1])
+                if _lbl_ok:
+                    ax.text(zone_end - 0.35, 0.5 * (_zb9 + _zt9),
+                            _lbl9, color=_t8, fontsize=6.5,
+                            va="center", ha="right", fontweight="bold", zorder=12,
+                            bbox={"boxstyle": "round,pad=0.24",
+                                  "facecolor": CHART_THEME["panel"],
+                                  "edgecolor": "none", "alpha": 0.82})
             else:
                 _zone_items.append({"x0": float(_x0), "x1": float(zone_end),
                                     "bottom": _zb9, "top": _zt9,
@@ -6857,6 +6877,19 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             # the candles.  Projecting persisted timestamps makes later candles
             # enter and eventually leave the original rectangle instead.
             tool_start, tool_end = _position_tool_x_bounds(candidate, frame.index)
+            # R99q38i/j (his 10-21, verbatim: «ابزار لانگ و شورت در ابتدای تایید
+            # باید به کندل لایو لنگر بشه»): at CONFIRMATION the immutable
+            # anchors still own the WIDTH, but the drawn tool is anchored to
+            # the live candle — the frame's last row is the forming bar, so the
+            # live candle is the FIRST candle inside the tool.  Later lifecycle
+            # charts keep the immutable confirmation-bucket rectangle.
+            if bool(confirmed) and not (candidate.metadata or {}).get("update_event"):
+                _live_x38 = float(count - 1)
+                _min_start38 = _live_x38 - 0.5
+                if _live_x38 >= 0 and float(tool_start) < _min_start38:
+                    _w38 = max(0.5, float(tool_end) - float(tool_start))
+                    tool_start = _min_start38
+                    tool_end = _min_start38 + _w38
             # Persisted time anchors still own the left edge/width, but no
             # position rectangle may enter the price-ladder guard columns.
             tool_end = min(float(tool_end), float(zone_end))
@@ -8039,6 +8072,19 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
             for _chip in _deferred_chips:
                 _cx = float(_chip["x"])
                 _wb2 = 1.4 + 0.52 * len(str(_chip["text"]))
+                # R99q38a: no zone/area label may land on the Long/Short tool —
+                # drop the chip when its x-range overlaps the DRAWN tool.
+                _span_chip = (
+                    (float(tool_start), float(tool_end))
+                    if 'tool_start' in locals() and 'tool_end' in locals()
+                    else _tool_span38
+                )
+                if _span_chip is not None:
+                    _cx_lo = max(0.0, _cx)
+                    _cx_hi = _cx_lo + _wb2
+                    _ov = min(_cx_hi, _span_chip[1]) - max(_cx_lo, _span_chip[0])
+                    if _ov > 0.25:
+                        continue
                 # ── R99q33d (his 10-20 ZEC: «TARGET · FVG» / «TARGET · FLIP»
                 # chips land on the 1/2/3 rank pills and the LIVE tag). A zone
                 # chip is drawn ha="left", so one sitting near the box's right
@@ -8156,6 +8202,27 @@ def generate_chart(df: pd.DataFrame, candidate: SignalCandidate, confirmed: bool
                     for _lv9, _pv9, _cv9 in sorted(_axis_tags, key=lambda t: float(t[0])):
                         _rows9.append([min(max(float(_lv9), _lo2), _hi2), _pv9, _cv9])
                     _relayout_pills(_rows9, _lo2, _hi2, _gap9)
+                    # R99q39 (his 10-21: value tags must not pile toward the
+                    # top rim of the panel): the gap-guaranteeing relayout
+                    # pins the stack to the window's top rail whenever levels
+                    # run tight-to-the-top — recenter the stack around the
+                    # median of the ORIGINAL levels so the spine stays under
+                    # the tape rather than climbing the axis.
+                    if len(_rows9) >= 2:
+                        # Center the stack on the median of the ORIGINAL
+                        # levels when there is room — the whole spine stays
+                        # under the tape instead of climbing the axis rim.
+                        _med9 = float(sorted(
+                            float(_lv9_) for _lv9_, _pv9_, _cv9_ in
+                            sorted(_axis_tags, key=lambda t: float(t[0])))[len(_axis_tags) // 2])
+                        _shift9 = _med9 - float(_rows9[len(_rows9) // 2][0])
+                        if _shift9:
+                            _sh9 = [[_r[0] + _shift9, _r[1], _r[2]]
+                                    for _r in _rows9]
+                            _lo9 = _lo2 + _gap9 * 0.6
+                            _hi9 = _hi2 - _gap9
+                            if (_sh9[0][0] >= _lo9 and _sh9[-1][0] <= _hi9):
+                                _rows9 = _sh9
                 except Exception:
                     _rows9 = [[min(max(float(_l), _lo2), _hi2), _pp, _cc]
                               for _l, _pp, _cc in _axis_tags]

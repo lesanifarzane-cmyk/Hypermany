@@ -370,3 +370,21 @@ def depth_bands(depth: Mapping[str, list[tuple[float, float]]] | None,
         out[f"ask_{label}"] = ask_n
         out[f"ratio_{label}"] = (bid_n / ask_n) if ask_n > 0 else 0.0
     return out
+
+
+def fallback_depth_book(symbol: str, *, futures: bool = False,
+                        limit: int = 100, opener=None) -> dict[str, list[tuple[float, float]]]:
+    """Depth book from the Binance → Bitget fallback chain.
+
+    Ourbit carries no order book at all; every depth/purity read on ourbit-
+    adjacent cards comes from here (Binance futures/spot → Bitget).  Honest
+    empty on any failure — never fabricated.
+    """
+    try:
+        data = fetch_depth(symbol, futures=futures, limit=limit, opener=opener)
+        if data and (data.get("bids") or data.get("asks")):
+            return {"bids": list(data.get("bids") or ()),
+                    "asks": list(data.get("asks") or ())}
+    except Exception:
+        pass
+    return {"bids": [], "asks": []}

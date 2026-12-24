@@ -752,6 +752,7 @@ class SmartMoneyRuntime:
             min_score=int(self.config.spot_hunter_min_score),
             use_default_watchlist=True,
         )
+        from data.venue_fallback import fallback_depth_book
         worker = SpotHunterWorker(
             cfg=cfg,
             publisher=pub,
@@ -760,6 +761,7 @@ class SmartMoneyRuntime:
             kv_get=get_json,
             kv_set=set_json,
             ourbit_symbols_fn=get_ourbit_spot_symbols,
+            ourbit_depth_fn=lambda pair: fallback_depth_book(pair, futures=False, limit=100),
             credibility_fn=get_ourbit_spot_credibility,
         )
 
@@ -840,7 +842,9 @@ class SmartMoneyRuntime:
             kv_get=get_json,
             kv_set=set_json,
         )
-        from data.ourbit_spot import get_ourbit_spot_depth
+        # Depth comes from the Binance spot → Bitget fallback chain
+        # (Ourbit carries symbols + completed volume only).
+        from data.venue_fallback import fallback_depth_book
         cfg = OurbitInnovationConfig(
             enabled=True,
             interval_seconds=int(self.config.ourbit_innovation_interval_seconds),
@@ -848,7 +852,7 @@ class SmartMoneyRuntime:
         worker = OurbitInnovationWorker(
             cfg=cfg, publisher=pub, separator=separator,
             kv_get=get_json, kv_set=set_json,
-            depth_fn=get_ourbit_spot_depth,
+            depth_fn=lambda pair: fallback_depth_book(pair, futures=False, limit=100),
         )
 
         def _loop() -> None:

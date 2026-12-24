@@ -60,11 +60,21 @@ def _render(confirmed=True):
         figs.append(self)
         return orig(self, *a, **k)
 
+    # Chart-cache isolation: the law wants a FRESH canvas every render. A cache
+    # hit would return identical bytes without ever calling savefig, and the
+    # pixel assertions would read an empty `figs` list (the second render of a
+    # byte-identical frame is exactly what the cache is for in production).
+    orig_get = V._chart_cache_get
+    orig_set = V._chart_cache_set
+    V._chart_cache_get = lambda k: None
+    V._chart_cache_set = lambda k, v: None
     Figure.savefig = _cap
     try:
         png = V.generate_chart(df, cand, confirmed=confirmed)
     finally:
         Figure.savefig = orig
+        V._chart_cache_get = orig_get
+        V._chart_cache_set = orig_set
     assert png and len(png) > 1000
     fig = figs[-1]
     # Matplotlib 3.10 detaches the backend canvas when production correctly

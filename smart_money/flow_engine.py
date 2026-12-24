@@ -874,9 +874,11 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     golden_line = "🥇 <b>GOLDEN SIGNAL</b>" if sig.get("golden") else ""
     # Completed-volume section at the START of the card (owner 2026-12-24:
     # the 5m/1m completed-volume section sits at the top of every card).
+    # Real data only: Ourbit carries symbols + completed base volume; the
+    # USD split comes from the Binance futures → Bitget fallback.
     try:
-        from smart_money.volume_ignite import transparency_section as _vol_ignite_line
-        _vi = _vol_ignite_line(str(sig.get("symbol") or ""))
+        from smart_money.completed_volume import completed_volume_section
+        _vi = completed_volume_section(str(sig.get("symbol") or ""), futures=True)
     except Exception:
         _vi = ""
     lines = [
