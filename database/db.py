@@ -2,6 +2,7 @@
 # v6: Multi-signal flow, partial TP, strategy tracking, MTF
 import os
 import json
+import time
 import uuid
 import threading
 from datetime import datetime, timedelta, timezone
@@ -125,13 +126,24 @@ def _pg_pool():
         return _PG_POOL
 
 
-def _borrow_pg_connection():
+def _borrow_pg_connection(wait_seconds: float = 5.0):
+    from psycopg2.pool import PoolError
     pool = _pg_pool()
-    conn = pool.getconn()
-    if getattr(conn, "closed", 1):
-        pool.putconn(conn, close=True)
-        conn = pool.getconn()
-    return conn
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        try:
+            conn = pool.getconn()
+        except PoolError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+            continue
+        if getattr(conn, "closed", 1):
+            pool.putconn(conn, close=True)
+            if time.monotonic() >= deadline:
+                raise PoolError("connection pool returned only closed connections")
+            continue
+        return conn
 
 
 def _return_pg_connection(conn, *, broken: bool = False) -> None:

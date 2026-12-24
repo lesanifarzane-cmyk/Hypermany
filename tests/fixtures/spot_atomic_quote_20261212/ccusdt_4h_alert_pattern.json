@@ -1,0 +1,128 @@
+{
+  "type": "TRIANGLE_ASCENDING",
+  "shape": "converging",
+  "x0": 389,
+  "x1": 408,
+  "score": 37.019999999999996,
+  "touches": 5,
+  "law_slug": "TRIANGLE_ASCENDING",
+  "law_valid": true,
+  "spot_lane": "LIVE",
+  "pattern_tf": "4h",
+  "spot_macro": false,
+  "break_state": "INSIDE",
+  "select_state": "INSIDE",
+  "spot_breakout": {
+    "edge": null,
+    "status": "INSIDE",
+    "quality": null,
+    "event_index": null,
+    "bars_since_break": null
+  },
+  "spot_raw_slug": "TRIANGLE_ASCENDING",
+  "geometry_owner": "SPOT_ENGINE",
+  "spot_direction": "UP",
+  "spot_name_slug": "TRIANGLE_ASCENDING",
+  "trade_geometry": true,
+  "engine_geometry": true,
+  "spot_pivot_radius": 2,
+  "spot_live_supported": true,
+  "spot_live_width_atr": 2.3644817366010495,
+  "spot_analysis_window": 150,
+  "spot_inside_envelope": true,
+  "spot_dedicated_engine": true,
+  "spot_evidence_quality": 382.8224989470728,
+  "spot_geometry_quality": 271.4639905097705,
+  "spot_geometry_contract": "ELEVEN_3_PLUS_2_WICK_V1",
+  "spot_complete_structure": true,
+  "spot_weak_edge_age_bars": 11,
+  "spot_evidence_union_bars": 34,
+  "spot_touch_tolerance_atr": 0.6,
+  "spot_active_edge_age_bars": 6,
+  "spot_local_geometry_metrics": {
+    "tf": "4h",
+    "contract": "SPOT_LOCAL_TECHCLASSIC_V1",
+    "edge_ages": [6, 11],
+    "evidence_span": 34,
+    "overlap_ratio": 1,
+    "live_width_atr": 2.3644817366010495,
+    "live_distances_atr": [2.227170168746064, 0.13731156785498572]
+  },
+  "spot_local_geometry_contract": "SPOT_LOCAL_TECHCLASSIC_V1",
+  "spot_active_edge_distance_atr": 2.227170168746046,
+  "target_price": 0.08998462301518478,
+  "lines": [
+    {
+      "x0": 379,
+      "x1": 408,
+      "side": "HIGH",
+      "slope": -4.993236466429585e-05,
+      "points": [
+        {
+          "ts": "2026-12-07 04:00:00",
+          "timestamp": "2026-12-07 04:00:00",
+          "index": 399,
+          "price": 0.07442999999999998,
+          "anchor_role": "DEFINING",
+          "anchor_basis": "STANDARD_WICK_TIP"
+        },
+        {
+          "ts": "2026-12-09 12:00:00",
+          "timestamp": "2026-12-09 12:00:00",
+          "index": 413,
+          "price": 0.07372999999999999,
+          "anchor_role": "DEFINING",
+          "anchor_basis": "STANDARD_WICK_TIP"
+        }
+      ],
+      "log_fit": true,
+      "intercept": 0.0943516458060934,
+      "log_slope": -0.0002931275063409326,
+      "touch_count": 3,
+      "log_intercept": -1.0112941059780964,
+      "touch_indices": [379, 399, 413],
+      "exact_anchor_pair": true,
+      "body_adjusted_upper": false,
+      "body_anchor_indices": [],
+      "spot_dedicated_line": true,
+      "live_contact_indices": [],
+      "strict_extension_envelope": true
+    },
+    {
+      "x0": 389,
+      "x1": 408,
+      "side": "LOW",
+      "slope": 0.00027193210965235367,
+      "points": [
+        {
+          "ts": "2026-12-05 12:00:00",
+          "timestamp": "2026-12-05 12:00:00",
+          "index": 389,
+          "price": 0.061149999999999996,
+          "anchor_role": "DEFINING",
+          "anchor_basis": "STANDARD_WICK_TIP"
+        },
+        {
+          "ts": "2026-12-08 16:00:00",
+          "timestamp": "2026-12-08 16:00:00",
+          "index": 408,
+          "price": 0.06611999999999998,
+          "anchor_role": "DEFINING",
+          "anchor_basis": "STANDARD_WICK_TIP"
+        }
+      ],
+      "log_fit": true,
+      "intercept": -0.04482830073816031,
+      "log_slope": 0.0017861254487950274,
+      "touch_count": 2,
+      "log_intercept": -1.9084063382089613,
+      "touch_indices": [389, 408],
+      "exact_anchor_pair": true,
+      "body_adjusted_upper": false,
+      "body_anchor_indices": [],
+      "spot_dedicated_line": true,
+      "live_contact_indices": [],
+      "strict_extension_envelope": true
+    }
+  ]
+}

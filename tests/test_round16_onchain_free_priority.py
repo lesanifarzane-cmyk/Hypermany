@@ -154,12 +154,13 @@ def _main_src() -> str:
                              "main.py"), encoding="utf-8").read()
 
 
-def test_spot_lane_uses_the_flow_order():
+def test_spot_lane_reports_flow_context_without_reshuffling_exact_seats():
     src = _main_src()
     start = src.index("def run_spot_scan")
     body = src[start:src.index("\ndef ", start + 5)]
-    assert "_oc.order_symbols(symbols, head=_head)" in body
-    assert "SPOT_FLOW_HEAD" in body
+    assert "_oc.context_line_fa()" in body
+    assert "_oc.order_symbols" not in body
+    assert "SPOT_FLOW_HEAD" not in body
     assert "context only, never a gate" in body
 
 

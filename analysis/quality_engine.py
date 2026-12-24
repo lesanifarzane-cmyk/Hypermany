@@ -20,7 +20,8 @@ class SwingEngine:
     name = "SWING"
     required_frames = ("1d", "4h", "1h")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
         # mid-term swing trigger streams. Viva 09-16 gave TWO (1h, 4h);
         # r48 (Viva 09-27, «۳۰ دقیقه و ۲ ساعته بعنوان تریگر جدید به ۴ ستاپ
         # فیوچرز اضافه بشه») adds 30m and 2h. The zones come from the SAME
@@ -29,10 +30,14 @@ class SwingEngine:
         # are resampled locally from the 15m/4h bases (zero extra requests).
         from analysis import setups_v7
         out: List[SignalCandidate] = []
+        allowed = ({str(tf).lower() for tf in trigger_tfs}
+                   if trigger_tfs is not None else None)
         for trig, profile in (("30m", ("2h", "1h", "30m")),
                               ("1h", ("1d", "4h", "1h")),
                               ("2h", ("1d", "4h", "2h")),
                               ("4h", ("1d", "4h", "4h"))):
+            if allowed is not None and trig not in allowed:
+                continue
             setups_v7.PROFILE_OVERRIDE["SWING"] = profile
             try:
                 out.extend(scan_setups(bundle, self.name))
@@ -46,7 +51,11 @@ class DayTradeEngine:
     name = "DAYTRADE"
     required_frames = ("4h", "1h", "15m")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
+        if trigger_tfs is not None and "15m" not in {
+                str(tf).lower() for tf in trigger_tfs}:
+            return []
         return scan_setups(bundle, self.name)
 
 
@@ -54,7 +63,11 @@ class ScalpEngine:
     name = "SCALP"
     required_frames = ("1h", "15m", "5m", "1m")
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
+        if trigger_tfs is not None and "15m" not in {
+                str(tf).lower() for tf in trigger_tfs}:
+            return []
         turnover = float((bundle.ticker or {}).get("turnover24h", 0) or 0)
         spread = float((bundle.ticker or {}).get("spread_pct", 999) or 999)
         if turnover < SETTINGS.scalp_min_turnover_usd or spread > SETTINGS.scalp_max_spread_percent:
@@ -63,13 +76,19 @@ class ScalpEngine:
 
 
 class GrandEngine:
-    """Viva 2026-09-13: 1D long-term swing stream — pattern on the daily
-    chart, context 4H, one closed 4H candle confirms."""
-    name = "GRAND"
-    required_frames = ("1d", "4h", "1h")
+    """Retired legacy daily trigger; the style key stays for old-chain reads.
 
-    def scan(self, bundle: MarketBundle) -> List[SignalCandidate]:
-        return scan_setups(bundle, self.name)
+    The 2026-12-12 timeframe correction removes 1d Setup entries everywhere,
+    including one-off ``scan_bundle()`` calls with no explicit trigger filter.
+    Other active styles may still read 1d as context; this engine never mints a
+    new daily candidate. Existing persisted/public chains remain monitorable.
+    """
+    name = "GRAND"
+    required_frames = ()
+
+    def scan(self, bundle: MarketBundle,
+             trigger_tfs=None) -> List[SignalCandidate]:
+        return []
 
 
 ENGINES = {"GRAND": GrandEngine(), "SWING": SwingEngine(),
@@ -106,12 +125,43 @@ def _apply_pattern_naming(bundle: MarketBundle,
                   f"{getattr(candidate, 'signal_id', '?')}: {exc}")
 
 
-def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
-    """Run only the explicitly enabled tiers. Lower TF may still confirm a
-    DAYTRADE/SWING entry even while standalone SCALP discovery is paused."""
+def detect_bundle(bundle: MarketBundle,
+                  trigger_tfs=None) -> List[SignalCandidate]:
+    """Run detector cores only, optionally for newly closed trigger frames.
+
+    ``trigger_tfs=None`` is the historical full-scan contract.  A concrete set
+    is used by the deep-lane preflight: immutable trigger frames that have not
+    closed cannot produce a different detector result, while every newly closed
+    frame is still processed exactly once.
+    """
     candidates: List[SignalCandidate] = []
     for style in _live_styles():
-        candidates.extend(ENGINES[style].scan(bundle))
+        engine = ENGINES[style]
+        if trigger_tfs is None:
+            produced = engine.scan(bundle)
+        else:
+            produced = engine.scan(bundle, trigger_tfs=trigger_tfs)
+        # Last futures discovery boundary, including direct/instant
+        # ``scan_bundle()`` callers: 1d may be present on the bundle as context,
+        # but no engine result on 1d is a new Setup candidate.
+        candidates.extend(
+            candidate for candidate in (produced or [])
+            if (
+                str(getattr(candidate, "trigger_timeframe", "") or "")
+                .strip().lower() != "1d"
+                and str(getattr(candidate, "style", "") or "")
+                .strip().upper() != "GRAND"
+                and str(getattr(candidate, "setup_code", "") or "")
+                .strip().upper() != "GRAND"
+            )
+        )
+    return candidates
+
+
+def enrich_bundle_candidates(bundle: MarketBundle,
+                             candidates) -> List[SignalCandidate]:
+    """Apply the unchanged shared post-detector context/quality adapters."""
+    candidates = list(candidates or [])
     from analysis.setups_v7 import enrich_candidate_context
     for candidate in candidates:
         try:
@@ -275,6 +325,14 @@ def scan_bundle(bundle: MarketBundle) -> List[SignalCandidate]:
         print(f"[R99o] geometry consult skipped: {_e99o}")
     return candidates
 
+
+def scan_bundle(bundle: MarketBundle,
+                trigger_tfs=None) -> List[SignalCandidate]:
+    """Backward-compatible complete scan (detectors, then shared enrichment)."""
+    return enrich_bundle_candidates(
+        bundle, detect_bundle(bundle, trigger_tfs=trigger_tfs))
+
+
 def _as_utc(value: str) -> datetime:
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -320,7 +378,7 @@ def is_invalidated(candidate: SignalCandidate, current_price: float) -> bool:
 
 
 def _approach_gaps(candidate, current_price):
-    """Shared distance math for the staged watch (A/B). Returns
+    """Shared distance math for internal approach proximity. Returns
     (inside_zone, distance, distance_atr, distance_pct). Fail-safe: garbage
     in -> FAR out, never an exception."""
     try:
@@ -347,13 +405,15 @@ def approaching_entry(candidate: SignalCandidate, current_price: float) -> Tuple
 
 
 def approach_stage(candidate, current_price: float) -> Tuple[str, float, float]:
-    """10-10 STAGED WATCH (his A/B/C design): A = final-watch text at 0.5%,
-    B = chart+tools+freeze at 0.3%. Inside the zone is B (at entry: chart
-    NOW). ATR legs preserve slow/high-TF behavior (B's is half of A's).
-    Returns (stage, distance_atr, distance_pct); stage in FAR/A/B."""
+    """Internal proximity classification after retirement of public Stage B.
+
+    ``NEAR`` retains the calibrated 0.3% / 0.15 ATR measurement for timing and
+    diagnostics but owns no message, chart, artifact or chain key. ``A`` is the
+    wider 0.5% / 0.30 ATR diagnostic band. Returns FAR/A/NEAR.
+    """
     _inside, _d, distance_atr, distance_pct = _approach_gaps(candidate, current_price)
     if _inside or distance_pct <= 0.003 or distance_atr <= 0.15:
-        return "B", distance_atr, distance_pct
+        return "NEAR", distance_atr, distance_pct
     if distance_pct <= 0.005 or distance_atr <= 0.30:
         return "A", distance_atr, distance_pct
     return "FAR", distance_atr, distance_pct
@@ -418,8 +478,12 @@ CONFIRMED_SNAPSHOT_KEYS = (
     "tlbreak_display_owner", "owned_pattern", "principal_geometry_locked",
     "geometry_owner", "selected_pattern_pid", "pattern_pid",
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
+    "pin_zone_locked", "pin_setup_owned_zones", "pin_render_contract_locked",
+    "pinval_render_contract", "pinval_detected_pattern",
     "tl_a_ts", "tl_a_price", "tl_b_ts", "tl_b_price",
-    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "pattern_type",
+    "tool_entry_ts", "tool_anchor_ts", "tool_right_ts", "tool_confirmation_ts",
+    "tool_width_bars", "tool_width_origin", "tool_geometry_schema",
+    "pattern_type",
     "pattern_bias", "break_edge", "break_direction", "pattern_state_label",
     "break_line_geo", "pattern_geo",
 )
@@ -447,13 +511,51 @@ def _ladder_is_canonical(ladder: dict, entry: float, direction: str) -> bool:
         weights = [float(x) for x in (ladder.get("weights") or [])]
         if len(targets) != 3 or len(weights) != 3 or entry <= 0:
             return False
-        if abs(sum(weights) - 100.0) > 1e-6 or any(x <= 0 for x in weights):
+        expected_weights = (60.0, 20.0, 20.0)
+        if (abs(sum(weights) - 100.0) > 1e-6 or any(x <= 0 for x in weights)
+                or any(abs(a - b) > 1e-9
+                       for a, b in zip(weights, expected_weights))):
             return False
         if str(direction or "").upper() == "LONG":
-            return entry < targets[0] < targets[1] < targets[2]
-        return entry > targets[0] > targets[1] > targets[2]
+            side_ok = entry < targets[0] < targets[1] < targets[2]
+        else:
+            side_ok = entry > targets[0] > targets[1] > targets[2]
+        steps = [targets[0] - entry,
+                 targets[1] - targets[0],
+                 targets[2] - targets[1]]
+        tolerance = max(abs(targets[-1] - entry), abs(entry), 1.0) * 1e-9
+        return bool(side_ok and max(steps) - min(steps) <= tolerance)
     except Exception:
         return False
+
+
+def _sync_canonical_reward_readout(candidate, entry: float, stop: float,
+                                    targets: list[float]) -> None:
+    """Keep legacy scalar RR fields derived from the canonical price plan.
+
+    Publication and lifecycle correctly trust the frozen ladder rather than
+    these compatibility scalars, but repository/result readers still persist
+    ``rr_tp1`` and ``rr_tp2``.  Entry rebases (notably TOHOM sub-close entry)
+    used to rebuild all three targets while leaving those two fields on the
+    detector's pre-confirmation values.  Derive them from Entry/Stop/TP1/TP3
+    at the same atomic plan boundary so every representation tells one truth.
+    """
+    try:
+        risk = abs(float(entry) - float(stop))
+        values = [float(value) for value in targets]
+        if risk <= 0 or len(values) != 3:
+            return
+        rr1 = abs(values[0] - float(entry)) / risk
+        rr_final = abs(values[-1] - float(entry)) / risk
+        candidate.rr_tp1 = float(rr1)
+        candidate.rr_tp2 = float(rr_final)
+        md = (candidate.metadata
+              if isinstance(getattr(candidate, "metadata", None), dict) else {})
+        md["rr_readout"] = (
+            f"R/R (فقط گزارش): {rr1:.2f}R / {rr_final:.2f}R — مبنای تصمیم نیست")
+        candidate.metadata = md
+    except Exception:
+        pass
 
 
 def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) -> dict:
@@ -493,6 +595,16 @@ def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) ->
         ladder["targets"] = [float(x) for x in snap.get("targets") or []]
     if snap and not force_rebuild and snap.get("weights"):
         ladder["weights"] = [float(x) for x in snap.get("weights") or []]
+    if snap and not force_rebuild and ladder.get("targets"):
+        try:
+            # In historical rows scalar ``tp2`` sometimes meant the middle leg
+            # while targets[-1] was the real final path boundary. Preserve that
+            # frozen final boundary when repairing into equal thirds.
+            _frozen_targets = [float(x) for x in ladder.get("targets") or []]
+            candidate.tp1 = _frozen_targets[0]
+            candidate.tp2 = _frozen_targets[-1]
+        except Exception:
+            pass
     _reward_r = ladder_final_reward_r(
         ladder, entry=entry, stop=float(getattr(candidate, "sl", 0) or 0))
     # A complete public READY/confirmed snapshot is immutable and is assessed by
@@ -542,6 +654,8 @@ def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) ->
         candidate.tp1 = targets[0]
         candidate.tp2 = targets[-1]
         md["target_ladder"] = copy.deepcopy(ladder)
+        _sync_canonical_reward_readout(
+            candidate, entry, float(getattr(candidate, "sl", 0) or 0), targets)
         if snap is not None and not force_rebuild:
             snap["entry"] = entry
             snap["sl"] = float(getattr(candidate, "sl", 0) or 0)
@@ -556,15 +670,18 @@ def canonicalize_confirmation_plan(candidate, *, force_rebuild: bool = False) ->
     return copy.deepcopy(dict(md.get("target_ladder") or {}))
 
 
-def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRMED) -> dict:
+def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRMED,
+                              new_position_tool: bool = False) -> dict:
     """Freeze READY evidence or the final executable confirmation package.
 
     Stage B owns an immutable *pre-confirmation* artifact, but it must not steal
     the confirmation event's Entry or prevent the latest causal LocalBase from
     setting Stop.  Its snapshot is therefore marked ``READY`` and may transition
-    exactly once to ``CONFIRMED``.  Legacy/unmarked snapshots are treated as
-    final forever.  The final phase remains fully immutable across absorbs,
-    retries and lifecycle updates.
+    exactly once to ``CONFIRMED``. ``new_position_tool=True`` is set only by the
+    live mint boundary and persists the post-cutover twelve-candle width; repair
+    or legacy backfill callers omit it and retain their frozen width (or the
+    4.5-candle fallback). The final
+    phase remains fully immutable across absorbs, retries and lifecycle updates.
     """
     requested = str(phase or SNAPSHOT_PHASE_CONFIRMED).strip().upper()
     if requested not in {SNAPSHOT_PHASE_READY, SNAPSHOT_PHASE_CONFIRMED}:
@@ -595,12 +712,29 @@ def freeze_confirmed_snapshot(candidate, *, phase: str = SNAPSHOT_PHASE_CONFIRME
     if ready_source is not None:
         md.pop("confirmed_snapshot", None)
         md["ready_snapshot_promoted_from"] = str(ready_source.get("frozen_at") or "")
+        # READY may have been drawn before a confirmation minute existed.  At
+        # the sole READY→CONFIRMED transition, hand temporal ownership to the
+        # real confirmation; after this persist it is immutable again.
+        if getattr(candidate, "confirmed_at", ""):
+            md["tool_confirmation_ts"] = str(candidate.confirmed_at)
 
     local_base = md.get("local_base_stop") or {}
     force_rebuild = bool(
         requested == SNAPSHOT_PHASE_CONFIRMED
         and (ready_source is not None or md.get("entry_rebased")
              or (isinstance(local_base, dict) and local_base.get("valid"))))
+    # Freeze both horizontal tool anchors with the decision.  The right edge is
+    # derived once from the entry timestamp and trigger timeframe; no chart is
+    # allowed to rebuild it in front of a later live candle.
+    _market = str(md.get("market") or getattr(candidate, "market", "") or "").upper()
+    if not md.get("is_spot") and _market != "SPOT":
+        if new_position_tool:
+            from analysis.position_tool import initialize_new_tool_time_anchors
+            initialize_new_tool_time_anchors(candidate)
+        else:
+            from analysis.position_tool import ensure_tool_time_anchors
+            ensure_tool_time_anchors(candidate)
+
     # Stop, scalar TPs and the three-stage ladder must agree before any bytes or
     # rows are frozen.  A final first-close/LocalBase package always rebuilds the
     # ladder so stale READY targets cannot survive merely because they remained
@@ -653,11 +787,22 @@ def apply_confirmed_snapshot(candidate) -> bool:
     """Re-impose the frozen decision after any absorb/update. True when applied."""
     md = candidate.metadata or {}
     snap = md.get("confirmed_snapshot")
-    if isinstance(snap, dict) and (not snap.get("targets") or not snap.get("weights")):
+    _snap_plan_ok = False
+    if isinstance(snap, dict):
         try:
-            # Repair only incomplete legacy snapshots. A complete READY plan may
-            # already be public and therefore remains immutable; all newly
-            # frozen plans enter through canonicalize_confirmation_plan above.
+            _snap_plan_ok = _ladder_is_canonical(
+                {"targets": snap.get("targets") or [],
+                 "weights": snap.get("weights") or []},
+                float(snap.get("entry") or getattr(candidate, "planned_entry", 0) or 0),
+                str(snap.get("direction") or getattr(candidate, "direction", "")))
+        except Exception:
+            _snap_plan_ok = False
+    if isinstance(snap, dict) and not _snap_plan_ok:
+        try:
+            # Deterministic schema repair: every legacy two-target or unequal-
+            # segment snapshot is rebuilt into the shared equal-third contract.
+            # This does not use later market data; it derives solely from the
+            # snapshot's frozen entry/stop/final-plan inputs.
             canonicalize_confirmation_plan(candidate)
             md = candidate.metadata or {}
             snap = md.get("confirmed_snapshot")
@@ -681,6 +826,12 @@ def apply_confirmed_snapshot(candidate) -> bool:
             ladder["weights"] = [float(x) for x in snap["weights"]]
         if ladder:
             md["target_ladder"] = ladder
+        _sync_canonical_reward_readout(
+            candidate,
+            float(getattr(candidate, "planned_entry", 0) or 0),
+            float(getattr(candidate, "sl", 0) or 0),
+            [float(x) for x in (snap.get("targets") or ladder.get("targets") or [])],
+        )
         for key in CONFIRMED_SNAPSHOT_KEYS:
             if key in snap:
                 md[key] = copy.deepcopy(snap[key])
@@ -701,6 +852,27 @@ def apply_confirmed_snapshot(candidate) -> bool:
                      or md.get("technical_confirmation_complete")
                      or md.get("confirmation_sent"))):
             candidate.confirmed_at = copy.deepcopy(snap["confirmed_at"])
+
+        # Deterministic legacy backfill: old snapshots froze only the left tool
+        # timestamp. Add the missing right timestamp from that same frozen left
+        # edge + trigger TF—never from the current candle or wall clock.
+        _market = str(md.get("market") or getattr(candidate, "market", "") or "").upper()
+        if not md.get("is_spot") and _market != "SPOT":
+            from analysis.position_tool import ensure_tool_time_anchors
+            candidate.metadata = md
+            ensure_tool_time_anchors(candidate)
+            md = candidate.metadata
+            # Geometry V2 is an intentional deterministic migration of old
+            # snapshots: confirmation bucket + candle-count width replace the
+            # former absolute-duration projection.  Overwrite these temporal
+            # fields in the snapshot itself so the next re-apply cannot revive
+            # V1; Entry/Stop/TP price fields remain untouched.
+            for key in ("tool_entry_ts", "tool_right_ts", "tool_confirmation_ts",
+                        "tool_width_bars", "tool_geometry_schema"):
+                if key in md:
+                    snap[key] = copy.deepcopy(md[key])
+            md["confirmed_snapshot"] = snap
+
         # Do not stamp wall-clock time here. This function runs every monitor
         # tick; a changing ``snapshot_reapplied_at`` forced a full ~30 KB CAS
         # UPDATE even when every protected value was already identical.  The
@@ -957,6 +1129,22 @@ def evaluate_confirmation(
 
     if closed_df is None or len(closed_df) < 20:
         return reject("NO_DATA", "داده کافی برای تأیید وجود ندارد.")
+
+    # PINWALL quality is carried under PINVAL in production; historical
+    # PINWALL/PINWALLQ rows also remain monitor-readable.  None may obtain a
+    # technical confirmation from a pin/zone alone: the detector must have
+    # frozen a native named pattern or one independent 4+ touch TRENDLINE.
+    if str(getattr(candidate, "setup_code", "") or "").upper() in {
+            "PINVAL", "PINWALL", "PINWALLQ"}:
+        try:
+            from analysis.publication_policy import geometry_publication_decision
+            _pin_geometry = geometry_publication_decision(
+                candidate, stage="confirmation")
+        except Exception as exc:
+            return reject("PIN_GEOMETRY_CONTRACT_ERROR", str(exc)[:240])
+        if not _pin_geometry.allowed:
+            return reject(_pin_geometry.reason,
+                          "هندسهٔ بومی پین ناقص است؛ پترن معتبر یا ترندلاین مستقل با بیش از ۳ برخورد لازم است.")
 
     # 2026-10-27 TECHCLASSIC identity boundary.  This runs before every market
     # confirmation gate and stamps a terminal invalidation: a retry, alternate
@@ -1946,7 +2134,9 @@ def evaluate_confirmation(
     # ALBROX lane-A (same variant) keeps its exact old path.
     _tlbreak_inner = _is_internal and str(
         getattr(candidate, "setup_code", "") or "").upper() == "TLBREAK"
-    if candidate.metadata.get("strategy_variant") == "VIVA_TLBREAK" and not _tlbreak_inner:
+    from analysis.setup_identity import uses_viva_state_machine
+    _viva_machine = uses_viva_state_machine(candidate.metadata)
+    if _viva_machine and not _tlbreak_inner:
         from analysis.viva_tlbreak import advance_live_state
         atr_state = float(candidate.metadata.get("atr", 0) or 0)
         if atr_state <= 0:
@@ -2070,7 +2260,7 @@ def evaluate_confirmation(
     )
     alt_only = False
     if not trigger_valid and str(candidate.metadata.get("viva_state") or "") == "S6_CONFIRMED" \
-            and candidate.metadata.get("strategy_variant") == "VIVA_TLBREAK":
+            and _viva_machine:
         trigger_valid = True  # the valid close that set S6 was the trigger
     if not trigger_valid and candidate.metadata.get("tl_fast_break"):
         trigger_valid = True
@@ -2205,14 +2395,10 @@ def evaluate_confirmation(
 
     risk = abs(executable_entry - candidate.sl)
     # Legacy percentage-cap adapter.  A valid latest-LocalBase packet now owns
-    # the stop and canonical_stop_price deliberately preserves it.  The named
-    # clamp import keeps backward-compatible source contracts for legacy plans.
+    # the stop and canonical_stop_price deliberately preserves it. Unowned
+    # legacy plans still use the canonical policy's compatibility clamp.
     try:
-        from analysis.trade_management import (
-            canonical_stop_price as _stop_policy_q,
-            clamp_stop_price as _clamp_stop_price_contract,
-        )
-        _q_corridor = (candidate.metadata or {}).get("stop_corridor")
+        from analysis.trade_management import canonical_stop_price as _stop_policy_q
         _q_sl, _q_clamped, _q_cap, _q_regime = _stop_policy_q(
             executable_entry, candidate.direction, candidate.sl,
             str(candidate.trigger_timeframe or ""), candidate.metadata,
@@ -2223,6 +2409,10 @@ def evaluate_confirmation(
             if _q_regime == "LATEST_LOCAL_BASE":
                 candidate.metadata.pop("stop_clamped", None)
                 candidate.metadata.pop("stop_clamp_note", None)
+            elif _q_cap <= 0 or _q_regime not in {"FUTURES_TF", "SPOT"}:
+                candidate.metadata.pop("stop_clamped", None)
+                candidate.metadata.pop("stop_clamp_note", None)
+                candidate.metadata["stop_restored_from_detector"] = True
             else:
                 candidate.metadata["stop_clamped"] = f"{_q_cap:.2f}%"
                 candidate.metadata["stop_clamp_note"] = (
@@ -2240,7 +2430,12 @@ def evaluate_confirmation(
     try:
         from analysis.trade_management import initial_stop_is_valid
         _base_owned = bool(((candidate.metadata or {}).get("local_base_stop") or {}).get("valid"))
-        if (not _base_owned and not initial_stop_is_valid(
+        try:
+            from analysis.stop_ownership import has_owned_stop as _has_owned_stop
+            _detector_stop_owned = bool(_has_owned_stop(candidate))
+        except Exception:
+            _detector_stop_owned = False
+        if (not _base_owned and not _detector_stop_owned and not initial_stop_is_valid(
                 executable_entry, candidate.direction, float(candidate.sl),
                 str(candidate.trigger_timeframe or "15m"))):
             return reject("STOP_TOO_TIGHT",
@@ -2287,13 +2482,42 @@ def evaluate_confirmation(
                 candidate.tp1 = executable_entry - (executable_entry - candidate.tp2) / 3.0
     except Exception:
         pass
-    # The 2026-11-21 contract supersedes the old cap whenever it would leave
-    # TP3 below 2.5R.  Keep scalar TP fields coherent now; canonicalization will
-    # persist the identical three-step 60/20/20 ladder at freeze time.
+    # For horizon-compatible geometry, enforce the 2.5R floor and keep scalar
+    # TP fields coherent; canonicalization will persist the identical
+    # three-step 60/20/20 ladder at freeze time.  The hard horizon check below
+    # means this expansion can no longer overrule the timeframe ceiling.
+    # Preserve the detector's pre-expansion path for the later rounding-error
+    # sanity gate: a 0.5% toy target must not become valid merely because the
+    # synthesizer draws a longer replacement ladder.
+    try:
+        _pre_min_reward_path = abs(float(candidate.tp2) - float(executable_entry))
+    except Exception:
+        _pre_min_reward_path = 0.0
+    # 2026-12-12 production correction (LTC B969, BNB FLIP, ADA OB): detector
+    # ownership preserves a structural stop, but it does not authorize TP3 to
+    # explode past the timeframe horizon.  Keep both laws honest: never clamp
+    # the owned stop and never draw a synthetic out-of-horizon 2.5R path; when
+    # they conflict, this chain remains analysis-only.
+    try:
+        from analysis.trade_management import trade_geometry_horizon
+        _horizon = trade_geometry_horizon(
+            executable_entry, float(candidate.sl),
+            str(candidate.trigger_timeframe or "15m"))
+        candidate.metadata["trade_geometry_horizon"] = dict(_horizon)
+        if not _horizon.get("allowed"):
+            return reject("STOP_TARGET_HORIZON_CONFLICT", (
+                f"استاپ ساختاری {_horizon.get('risk_pct', 0.0):.2f}% از ورود فاصله دارد؛ "
+                f"حداقل مسیر ۲.۵R به {_horizon.get('minimum_path_pct', 0.0):.2f}% "
+                f"می‌رسد و از سقف {_horizon.get('cap_pct', 0.0):.2f}% این تایم‌فریم "
+                "عبور می‌کند. استاپ دستکاری نمی‌شود و هدف غیرواقعی هم ساخته نمی‌شود؛ "
+                "سناریو فقط تحلیل می‌ماند."))
+    except Exception as _horizon_exc:
+        return reject("TRADE_GEOMETRY_HORIZON_ERROR",
+                      f"اعتبارسنجی افق Stop/Target نامعتبر شد: {str(_horizon_exc)[:100]}")
     try:
         from analysis.trade_management import MIN_FINAL_REWARD_R
         _min_path = float(risk) * float(MIN_FINAL_REWARD_R)
-        _current_path = abs(float(candidate.tp2) - float(executable_entry))
+        _current_path = _pre_min_reward_path
         if _current_path + 1e-12 < _min_path:
             _sign = 1.0 if candidate.direction == "LONG" else -1.0
             candidate.tp2 = float(executable_entry + _sign * _min_path)
@@ -2403,8 +2627,20 @@ def evaluate_confirmation(
                 "حرکت ندارد ابزار نیست؛ سناریو فقط هشدار/تحلیل می‌ماند."))
         _tol_cap_abs = _cap_abs * 1.20 if _cap_abs > 0 else 0.0   # legacy tolerance
         _base_owned = bool(((candidate.metadata or {}).get("local_base_stop") or {}).get("valid"))
-        if (_span_frac < _span_floor
-                or (_tol_cap_abs > 0 and risk > _tol_cap_abs and not _base_owned)):
+        try:
+            from analysis.stop_ownership import has_owned_stop as _has_owned_stop_g
+            _detector_stop_owned = bool(_has_owned_stop_g(candidate))
+        except Exception:
+            _detector_stop_owned = False
+        _pre_min_span_frac = float(_pre_min_reward_path or 0.0) / max(
+            executable_entry, 1e-12)
+        _owned_pre_min_too_small = bool(
+            _detector_stop_owned
+            and candidate.metadata.get("minimum_reward_applied")
+            and _pre_min_span_frac < _span_floor)
+        if (_span_frac < _span_floor or _owned_pre_min_too_small
+                or (_tol_cap_abs > 0 and risk > _tol_cap_abs
+                    and not _base_owned and not _detector_stop_owned)):
             return reject("DEGENERATE_GEOMETRY", (
                 f"هندسهٔ ابزار بی‌معنی است: استاپ {_sl_frac * 100:.1f}% از ورود دور است "
                 f"در حالی که افق همین تایم‌فریم "
@@ -2454,7 +2690,7 @@ def evaluate_confirmation(
             from analysis.trigger_patterns import describe as describe_alt_trigger
             trigger_type = describe_alt_trigger(alt, candidate.direction)
         elif str(candidate.metadata.get("viva_state") or "") == "S6_CONFIRMED" \
-                and candidate.metadata.get("strategy_variant") == "VIVA_TLBREAK":
+                and _viva_machine:
             trigger_type = "کلوز معتبرِ سازندهٔ S6 (Retest→Rejection→BOS)"
         else:
             trigger_type = "اولین کلوز معتبر پشت خط/لبه (بدون پولبک)"

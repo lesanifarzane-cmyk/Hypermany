@@ -60,6 +60,10 @@ LIFECYCLE_STEPS = (
 
 _LOCK = threading.Lock()
 _SEQ = {"n": 0}
+# (step, gate, decision, reason, symbol, tf, pid) -> {first, last, n}
+_DEDUPE: Dict[tuple, Dict[str, float]] = {}
+_DEDUPE_WINDOW = float(os.getenv("VIVA_TRACE_DEDUPE_WINDOW", "900") or 900)
+_DEDUPE_REPORT_EVERY = int(os.getenv("VIVA_TRACE_DEDUPE_EVERY", "25") or 25)
 
 
 def trace_enabled() -> bool:
@@ -103,6 +107,31 @@ def emit(*, step: str, decision: str = "", reason_code: str = "",
     """
     if not trace_enabled():
         return None
+    # ── DEDUPLICATION (owner 2026-12-02, «۳۷ بار» ) ──────────────────────────
+    # The same rejection was printed once per retry (37 identical lines in one
+    # scan), which is pure log and CPU churn and buries the real events. One
+    # line per (step, gate, decision, reason, symbol, tf, pid) per process,
+    # with a `repeats` count appended when the same decision recurs inside the
+    # reporting window. Distinct gates/reasons/symbols are never suppressed.
+    try:
+        _key = (str(step or ""), str(gate_name or ""), str(decision or ""),
+                str(reason_code or ""), str(symbol or "").upper(),
+                str(trigger_tf or ""), str(pattern_instance_id or ""))
+        _now = time.time()
+        with _LOCK:
+            _seen = _DEDUPE.setdefault(_key, {"first": _now, "n": 0, "last": 0.0})
+            _seen["n"] += 1
+            repeat = _seen["n"]
+            suppress = (repeat > 1 and (_now - _seen["last"]) < _DEDUPE_WINDOW
+                        and repeat % _DEDUPE_REPORT_EVERY != 0)
+            _seen["last"] = _now
+            if len(_DEDUPE) > 4096:          # never grow without bound
+                _DEDUPE.clear()
+            _seen = dict(_seen)
+        if suppress:
+            return None
+    except Exception:
+        repeat = 1
     try:
         with _LOCK:
             _SEQ["n"] += 1
@@ -119,6 +148,8 @@ def emit(*, step: str, decision: str = "", reason_code: str = "",
             "trigger_tf": str(trigger_tf or ""),
             "pattern_instance_id": str(pattern_instance_id or ""),
         }
+        if repeat > 1:
+            record["repeats"] = int(repeat)
         if input_values:
             record["input_values"] = _clip(input_values)
         if extra:

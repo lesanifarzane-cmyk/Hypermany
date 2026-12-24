@@ -55,7 +55,8 @@ def test_the_entry_band_starts_at_the_live_candle():
 
 # ── 3) solid six bars past live, then dashed ─────────────────────────────
 def test_both_edge_paths_run_solid_past_the_live_bar():
-    assert "PROJECTION_SOLID_FORWARD_BARS, chart_render_dpi, projection_solid_end" in MSG
+    assert "PROJECTION_SOLID_FORWARD_BARS, STRUCTURE_LINE_WIDTH, chart_render_dpi" in MSG
+    assert "projection_solid_end" in MSG
     assert "else projection_solid_end(float(count) - 1.0, float(_xe)))" in MSG
     assert "_solid_to36 = projection_solid_end(float(count) - 1.0, x_edge)" in MSG
     assert "ax.plot([_xr, x_edge], [_fy9(_xr), _fy9(x_edge)]," in MSG
@@ -91,10 +92,11 @@ def test_the_guard_opens_a_too_tall_block_to_seventy_two_percent():
     assert lo < 1.0 and hi > 3.0                            # air, never a crop
 
 
-# ── 5) one weight per pattern ────────────────────────────────────────────
-def test_a_pattern_owns_one_line_weight_for_both_sides():
-    assert '_pat.setdefault("_lw36", 1.3 if _faint_major8 else (' in MSG
+# ── 5) one weight per pattern and setup family ───────────────────────────
+def test_a_pattern_owns_the_shared_line_weight_for_both_sides():
+    assert '_pat["_lw36"] = STRUCTURE_LINE_WIDTH' in MSG
     assert '_lw8 = float(_pat["_lw36"])' in MSG
+    assert 'linewidth=2.45 if _tl_target else 1.65' not in MSG
 
 
 # ── 6) the real setups canvas, measured ───────────────────────────────────
@@ -126,15 +128,20 @@ def setup_canvas(tmp_path_factory):
     df = _tape()
     lo = float(df["low"].tail(60).min())
     hi = float(df["high"].tail(60).max())
+    entry = lo * 1.002
+    final = hi * 1.08
+    step = (final - entry) / 3.0
+    targets = [entry + step, entry + 2.0 * step, final]
     c = SignalCandidate(
         signal_id="q36", symbol="BTCUSDT", style="PINWALL", setup_code="PINVAL",
         setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
         status="CONFIRMED", entry_zone_bottom=lo, entry_zone_top=lo * 1.004,
-        planned_entry=lo * 1.002, sl=lo * 0.95, tp1=hi, tp2=hi * 1.04,
+        planned_entry=entry, sl=lo * 0.95, tp1=targets[0], tp2=targets[-1],
         rr_tp1=1.2, rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",
         market={"asset_class": "CRYPTO", "venue": "BYBIT"},
         metadata={"market": "FUTURES", "engine": "SWING", "public_code": "Q36-1",
-                  "target_ladder": {"targets": [hi, hi * 1.04, hi * 1.08]}})
+                  "target_ladder": {"targets": targets,
+                                    "weights": [60, 20, 20]}})
     png = generate_chart(df, c, confirmed=True)
     assert isinstance(png, (bytes, bytearray)) and len(png) > 20_000
     out = str(tmp_path_factory.mktemp("q36") / "setup.png")
@@ -208,10 +215,22 @@ def test_the_retest_zone_is_drawn_only_for_the_zone_family():
 # «یک آیدی یکتا در فاصلهٔ چند دقیقه دو هندسهٔ کاملاً متفاوت» — the same id
 # rendered through analysis / ready / confirmed must land on the identical
 # x-window, y-window and panel. This is the law the three levers below serve.
-def test_the_future_strip_is_a_fraction_never_a_bar_count():
-    assert ("future = 45 if _is_spot else max(8, int(round(0.093 * float(count))))"
-            in MSG)
-    assert "future = 45 if _is_spot else (18 if _cfm73 else 16)" not in MSG
+def test_the_future_strip_guarantees_live_gap_and_box_columns():
+    import bot.messages_v7 as M
+
+    for count in (20, 60, 95, 120, 145, 300, 600):
+        future = M._setup_future_space_bars(count)
+        # x-right is count+future while live is count-1.
+        assert (count + future) - (count - 1) \
+            >= M.SETUP_LIVE_AXIS_MIN_CANDLE_WIDTHS
+        # Boxes end two columns before the axis and still own sixteen columns.
+        assert future - M.SETUP_BOX_AXIS_GUARD_COLUMNS \
+            >= M.SETUP_BOX_FUTURE_COLUMNS
+    # Deep tapes retain the proportional screen-space law.
+    assert M._setup_future_space_bars(600) >= round(0.093 * 600)
+    # A legacy per-id freeze below the new floor is upgraded, never trusted.
+    assert M._setup_future_space_bars(120, 8) >= 18
+    assert "future = 45 if _is_spot else _setup_future_space_bars(count)" in MSG
 
 
 def test_the_price_window_is_frozen_per_id_not_per_message_kind():
@@ -263,15 +282,20 @@ def test_same_id_same_geometry_through_every_path(monkeypatch):
     hi = float(df["high"].tail(60).max())
 
     def _cand():
+        entry = hi
+        final = lo * 0.97
+        step = (final - entry) / 3.0
+        targets = [entry + step, entry + 2.0 * step, final]
         return SignalCandidate(
             signal_id="onegeom", symbol="BTCUSDT", style="SWING", setup_code="TECHCLASSIC",
             setup_name="TECHCLASSIC", strategy_fa="f", direction="SHORT", score=8,
             status="READY", entry_zone_bottom=hi, entry_zone_top=hi * 1.002,
-            planned_entry=hi, sl=hi * 1.01, tp1=lo * 1.01, tp2=lo * 0.99,
+            planned_entry=entry, sl=hi * 1.01, tp1=targets[0], tp2=targets[-1],
             rr_tp1=1.2, rr_tp2=2.0, bias="SHORT", trigger_timeframe="4h",
             market={"asset_class": "CRYPTO", "venue": "BYBIT"},
             metadata={"market": "FUTURES", "engine": "SWING", "public_code": "ONE-1",
-                      "target_ladder": {"targets": [lo * 1.01, lo * 0.99, lo * 0.97]}})
+                      "target_ladder": {"targets": targets,
+                                        "weights": [60, 20, 20]}})
 
     for conf, pre in ((False, False), (False, True), (True, False)):
         assert M.generate_chart(df, _cand(), confirmed=conf, preconfirm_tool=pre)

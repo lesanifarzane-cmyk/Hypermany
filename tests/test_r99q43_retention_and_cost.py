@@ -52,6 +52,8 @@ def _seed(path: Path) -> None:
         c.execute("INSERT INTO signal_telegram_events VALUES (?,?,?)",
                   ("missing", "APPROACH", old))
         c.execute("INSERT INTO bot_kv VALUES (?,?,?)", ("zrefine:missing:x", "{}", old))
+        c.execute("INSERT INTO bot_kv VALUES (?,?,?)",
+                  ("publication_hour_v1:2026-01-01T00:PINVAL:alert", "{}", old))
         # Canonical geometry stays attached to the public signal.
         c.execute("INSERT INTO bot_kv VALUES (?,?,?)",
                   ("render_identity:published", "{}", old))
@@ -97,6 +99,9 @@ def test_retention_apply_is_bounded_and_preserves_canonical_history(tmp_path, mo
         assert c.execute(
             "SELECT COUNT(*) FROM bot_kv WHERE key='render_identity:published'"
         ).fetchone()[0] == 1
+        assert c.execute(
+            "SELECT COUNT(*) FROM bot_kv WHERE key LIKE 'publication_hour_v1:%'"
+        ).fetchone()[0] == 0
 
 
 def test_candidate_package_merges_logical_lanes_sharing_one_chat(monkeypatch):

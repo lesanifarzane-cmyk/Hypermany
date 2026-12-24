@@ -10,22 +10,22 @@ What he reported, in his words:
   «پترن کج و داغون بی هویت»
   «فعلا که خشکه باید ساعتی کنیم»
 
-Root cause found while fixing: the R99q28 design tests were pinned to
-`analysis/spot_pattern_engine.py`, which is NO LONGER in the render path — the
-live renderer is `tools/render_spot_cryptocove.py`. Every spot fix he asked for
-on 10-19 was applied to the dead file.
+The 2026-11 Spot quality contract supersedes the legacy live path: the
+immutable-command renderer in `analysis/spot_pattern_engine.py` is now wired to
+publication, while `tools/render_spot_cryptocove.py` remains legacy-only.
 """
 import os
-
-import numpy as np
-import pandas as pd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPOT = open(os.path.join(ROOT, "tools", "render_spot_cryptocove.py"),
             encoding="utf-8").read()
+QUALITY = open(os.path.join(ROOT, "analysis", "spot_pattern_engine.py"),
+               encoding="utf-8").read()
 MSG = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
 TIER = open(os.path.join(ROOT, "analysis", "tiered_scan.py"),
             encoding="utf-8").read()
+CADENCE = open(os.path.join(ROOT, "analysis", "publication_cadence.py"),
+               encoding="utf-8").read()
 MAIN = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
 
 
@@ -42,13 +42,32 @@ def test_the_spot_canvas_prints_at_the_same_oom_safe_setup_resolution():
     assert "figsize=(16, 9), dpi=240" not in SPOT
 
 
-def test_the_mark_is_resampled_and_the_brand_sits_beside_it():
+def test_small_header_mark_is_final_rgb_while_centre_watermark_is_unchanged():
+    import numpy as np
+    from tools import render_spot_cryptocove as renderer
+
     assert "VAHID LESANI — VIVA SIGNALS PRO" in SPOT
-    # Header credit + chart watermark. The old third occurrence was a duplicate
-    # bottom-right logo, now deliberately removed by the one-logo contract.
-    assert SPOT.count("interpolation=\"lanczos\"") == 2
-    assert "_logo_img()" in SPOT                       # the 4× asset loader
-    assert "_lh30 = 0.062" in SPOT                    # bigger than the old 0.055
+    watermark = np.asarray(renderer._logo_img())
+    header = np.asarray(renderer._header_logo_img())
+    # The accepted centre watermark keeps its independent full @4x RGBA route.
+    assert watermark.ndim == 3 and watermark.shape[2] == 4
+    assert watermark.shape[0] > 900
+    assert "_w_ax.imshow(_logo_img(), alpha=0.10" in SPOT
+    # Only the small mark is prepared before the canvas: exact 81px final RGB,
+    # LANCZOS + white composite, with no second interpolation or alpha blend.
+    assert header.shape == (81, 77, 3)
+    assert header.dtype == np.uint8
+    assert np.array_equal(header[0, 0], [255, 255, 255])
+    assert np.array_equal(header[-1, -1], [255, 255, 255])
+    assert "opaque_header_logo_rgb" in SPOT
+    assert "_header_logo_img()" in SPOT
+    # Position and rounded physical size are unchanged; the former ~81px slot
+    # is now expressed as the exact native 81px raster to avoid a second scale.
+    assert "float(_lim.shape[0])" in SPOT and "float(fig.dpi)" in SPOT
+    assert "_right30 = 0.982" in SPOT
+    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT
+    assert 'interpolation="none", resample=False' in SPOT
+    assert "frameon=False" in SPOT and "patch.set_visible(False)" in SPOT
 
 
 def test_the_credit_cannot_land_on_the_price_axis():
@@ -125,55 +144,41 @@ def test_the_candidate_supplies_the_strip():
     assert "target_ladder" in MSG
 
 
-# ── hourly cadence (his «باید ساعتی کنیم») ────────────────────────────────
-def test_the_hourly_cap_exists_and_defaults_to_ten():
-    assert 'os.getenv("VIVA_HOURLY_CAP", "10")' in TIER
+# ── hourly cadence (superseding five-slot contract) ───────────────────────
+def test_the_hourly_cap_is_fixed_at_five_and_uses_atomic_mutation():
+    assert "NORMAL_PUBLICATIONS_PER_HOUR = 5" in CADENCE
+    assert "mutate_json" in CADENCE
+    assert 'frozenset({"alert", "confirmation"})' in CADENCE
+    assert "publication_score(subject)" in CADENCE
+    assert "score >= SCORE10_BYPASS" in CADENCE
+
+
+def test_the_scan_retires_stacked_legacy_quotas():
+    assert "reserve_publication(cand, \"alert\")" in MAIN
+    assert "reserve_publication(candidate, \"confirmation\")" in MAIN
+    assert "_tier99j.hourly_pace_ok(" not in MAIN
+    assert "_tier99j.session_licence_ok(" not in MAIN
+    assert "_tier99j.weekly_licence_ok(" not in MAIN
+
+
+def test_the_old_ten_slot_helper_is_not_a_futures_publication_boundary():
+    # Kept as backward-compatible historical API, but production futures has no
+    # call site. Spot remains outside this surgery.
     assert "def hourly_pace_ok(" in TIER
-    assert "def hourly_pace_incr(" in TIER
-
-
-def test_the_scan_gate_is_the_hourly_cap_not_the_stacked_pace():
-    assert "_tier99j.hourly_pace_ok(" in MAIN
-    # the stacked gate that produced pace=92 / ready_new=0 is retired
-    assert "if not _tier99j.sessions_enabled():" not in MAIN
-    assert "_tier99j3.hourly_pace_incr(" in MAIN
-
-
-def test_hourly_cap_behaves():
-    from analysis import tiered_scan as t
-    seen = {}
-
-    class _KV:
-        def get_json(self, k, d=None):
-            return seen.get(k, d)
-
-        def set_json(self, k, v):
-            seen[k] = v
-            return True
-
-    old = t._kv
-    t._kv = lambda: _KV()
-    try:
-        os.environ.pop("VIVA_HOURLY_CAP", None)
-        assert t.hourly_cap() == 10
-        code = "ZZTEST"
-        for i in range(10):
-            assert t.hourly_pace_ok(code) is True
-            t.hourly_pace_incr(code)
-        assert t.hourly_pace_ok(code) is False        # the 11th waits
-        os.environ["VIVA_HOURLY_CAP"] = "0"
-        assert t.hourly_pace_ok(code) is True         # kill switch
-    finally:
-        os.environ.pop("VIVA_HOURLY_CAP", None)
-        t._kv = old
+    assert "hourly_pace_ok(" not in MAIN
+    assert "hourly_pace_incr(" not in MAIN
 
 
 # ── R99q31b: geometry of the spot chrome ───────────────────────────────────
-def test_the_credit_stays_inside_the_frame():
-    """His 10-20: «گوشه سمت راست بالا اسم و برند و لوگو من از کادر خارج شده»."""
+def test_the_credit_and_approved_watermark_stay_inside_the_frame():
+    """Lock the accepted small header mark plus translucent centre watermark."""
+    assert "float(_lim.shape[0])" in SPOT and "float(fig.dpi)" in SPOT
     assert "_right30 = 0.982" in SPOT
     assert "_lx30 = _right30 - _lw30" in SPOT
-    assert "0.990 - _lw30" not in SPOT          # the clipped placement is gone
+    assert "fig.add_axes([_lx30, 0.958 - _lh30 / 2.0" in SPOT
+    assert "ax.inset_axes([0.40, 0.30, 0.20, 0.38]" in SPOT
+    assert 'alpha=0.10, interpolation="lanczos", resample=True' in SPOT
+    assert "0.990 - _lw30" not in SPOT
 
 
 def test_the_panel_leaves_a_column_for_the_trade_box():

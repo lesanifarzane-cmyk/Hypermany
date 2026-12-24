@@ -45,12 +45,13 @@ def _render(confirmed=True):
         setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
         status="CONFIRMED" if confirmed else "WATCH",
         entry_zone_bottom=1148.0, entry_zone_top=1152.0, planned_entry=1150.0,
-        sl=1099.0, tp1=1197.0, tp2=1220.0, rr_tp1=1.0, rr_tp2=2.0, bias="LONG",
+        sl=1099.0, tp1=1151.65, tp2=1154.95, rr_tp1=1.0, rr_tp2=2.0, bias="LONG",
         trigger_timeframe="4h", market={"asset_class": "CRYPTO", "venue": "BYBIT"},
         metadata={"market": "FUTURES", "engine": "SWING", "log_scale": True,
                   "render_patterns": [{"type": "CHANNEL_DESCENDING",
                                        "name_fa": "کانال نزولی", "lines": [line]}],
-                  "target_ladder": {"targets": [1151.65, 1174.68, 1197.72, 1220.75]},
+                  "target_ladder": {"targets": [1151.65, 1153.30, 1154.95],
+                                    "weights": [60, 20, 20]},
                   "public_code": "Z"})
     figs = []
     orig = Figure.savefig
@@ -59,11 +60,21 @@ def _render(confirmed=True):
         figs.append(self)
         return orig(self, *a, **k)
 
+    # Chart-cache isolation: the law wants a FRESH canvas every render. A cache
+    # hit would return identical bytes without ever calling savefig, and the
+    # pixel assertions would read an empty `figs` list (the second render of a
+    # byte-identical frame is exactly what the cache is for in production).
+    orig_get = V._chart_cache_get
+    orig_set = V._chart_cache_set
+    V._chart_cache_get = lambda k: None
+    V._chart_cache_set = lambda k, v: None
     Figure.savefig = _cap
     try:
         png = V.generate_chart(df, cand, confirmed=confirmed)
     finally:
         Figure.savefig = orig
+        V._chart_cache_get = orig_get
+        V._chart_cache_set = orig_set
     assert png and len(png) > 1000
     fig = figs[-1]
     # Matplotlib 3.10 detaches the backend canvas when production correctly

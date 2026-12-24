@@ -5,6 +5,31 @@
 
 ---
 
+## 🟩 ۲۰۲۶-۱۲-۲۳ — بازگشت VSM روی اوربیت فیوچرز + بخش 💰 فی Persian-only + کارت‌های ۶۰ دقیقه‌ای زنده
+
+- **VSM (Flow) بازگشت:** `runtime._maybe_start_futures_flow` مجدداً سیم‌کشی شد — راست‌چینی قدیمی (stub با `reason=owner_direction_ourbit_only`) لغو شد. مسیر: گارد برخورد چت → `SimpleChannelPublisher` + `verify_can_post()` → پیک یک‌باری kv-guarded (`20261223-vsm-restore`) → `FlowEngineConfig` → `FlowEngineWorker(metadata_fn=fetch_ourbit_futures_metadata, exclude_assets_fn=lambda: set())` → `_loop()` با شمارنده‌های `futures_flow_scans/sent/hits/...`. **هیچ fapi/Vision یا fallback خارجی دوباره رانده نمی‌شود.**
+- **عمق سفارشات Ourbit futures وجود ندارد** — دفتر صادقانه خالی است (`depth_unknown=True`): گیت‌های عمق رد می‌شوند (امتیاز ۰)، گیت‌های breakout/accumulation عمق را رد می‌کنند، و کارت صادقانه «عمق دفتر سفارشات در اوربیت فیوچرز در دسترس نیست» را می‌نویسد. هیچ سطحی جعل نمی‌شود.
+- **جهان VSM خالص کریپتو:** استثنای دامنه «سهام/ETF/کالا/دارایی توکنایز‌شده» با `_asset_class` (`u_purity`) سخت شده؛ گیت خلوص اسپات به‌عنوان ثانویه باقی ماند.
+- **کارت‌های ۶۰ دقیقه‌ای (حجم تکمیل‌شده):** کارت label و کارت تایید هر دو قیمت لایو (از چین live_price در لحظه رندر، نه قیمت ۵ دقیقه‌ای snapshot)، انتساب صریح «هشدار»/«تایید»، بخش `حجم تکمیل‌شده` (`حجم تکمیل‌شده ×N میانهٔ آرام · خرید/فروش: X/Y`)، و اگر هر یک از ۶۰ اسکن ۱ دقیقه‌ای رشد تکمیل‌شده را نشان دهد، کارت‌های عادی (label + تایید) به عنوان **کارت مرور ۶۰ دقیقه** در پایان پنجره دوباره منتشر می‌شوند (header «⏱ مرور ۶۰ دقیقه»).
+- **بخش 💰 موقعیت‌بندی (Money) — فارسی‌only:** `money_block_lines`/`hit_money_line`/`close_money_lines` بازنویسی شده‌اند؛ انتساب‌ها Persian (`بخش اول — قیمت زنده (۶۰٪)` / `بخش دوم — نقطه‌ی امن / ورود دوم (۴۰٪)`)، سود/زیان ۱۰٪ مشخص؛ breakeven بعد از TP1/خروج اضطراری به عنوان **وین** حساب می‌شود.
+- **تست‌ها:** `test_futures_flow_engine.py` (11)، `test_position_money_20261222.py` (13 — تست‌ها با متن فارسی‌only جدید به‌روز شدند)، `test_volume_ignite.py` (29 — ۶ تست جدید)، `test_vsm_albrox_handoff.py`، `test_golden_signal_and_dedup.py` — سبز. سوئیت کامل: **2642 passed / 6 skipped** (۵ Fail پیش‌پا‌افتاده allowlist git/geometry + flaky محور — دست نخورده).
+- **⚠️ نکته مهم:** `_maybe_start_futures_flow` هنوز پیک زنده (ping واقعی + deploy) دریافت نکرده؛ کانال/توکن واقعی مالک هنوز متصل نشده — متغیرها `FUTURES_FLOW_CHAT_ID` و `FUTURES_FLOW_TELEGRAM_TOKEN` باید در env فراهم شود.
+
+---
+
+## 🟩 Ourbit-only venue migration (۲۰۲۶-۱۲-۲۲) — فقط اوربیت
+
+- **حکم مالک ۲۰۲۶-۱۲-۲۲:** فقط Venue اوربیت (`ourbit.com` Spot + Futures) زنده است؛ همهٔ Gate/Bitget/Binance/CoinGecko/CoinGecko-MarketCap از سیم‌کشی داغ حذف شدند (نه «fallback»).
+- **حجم تکمیل‌شده:** Lane VSM حذف شد → SPOT + INNOV فقط؛ `_ourbit_spot_klines` مناسب `Min1/Min5/Min60/Hour4`؛ کارت‌ها `[SPOT]`/`[INNOV]`.
+- **موتور جریان فیوچرز (VSM):** `runtime._maybe_start_futures_flow` به stub کاهش یافت (`smart_money_futures_flow_skipped reason=owner_direction_ourbit_only`)؛ import های FlowEngineWorker و get_credible_spot_metadata حذف شدند. `flow_engine.py` روی دیسک دست‌نخورده (dead-code) است.
+- **Spot Hunter:** استیج binance/gate/bitget حذف شد → یک stage اوربیت: گیت خلوص → گیت اعتبار (`get_ourbit_spot_credibility`) → واچ‌لیست → `ob_pool` rank → top-24 → klines/deals/depth. `score_binance_candidate` حذف شد؛ `score_ourbit_candidate` تنها مسیر باقی است.
+- **بازتأیید (regression رفع شده):** حذف stage binance، منطق «انباشت تدریجی پیوسته» (v2) را هم حذف کرد — این سشن آن را روی pipeline اوربیت دوباره سیم‌کشی کرد (progressive compression squeeze: ۳ کندل سبز ≥ base×1.3، بازهٔ §12%، پیش از دروازهٔ حجم تک‌کندلی). شفافاً: این رفع از قرارداد تست ساخته شده و نه از کد قدیم (حذفِ فایل untracked بود).
+- **قیمت لایو کارت (`card_text.fetch_live_price`):** step 1 Ourbit Futures → step 2 Ourbit Spot → Bybit fallback حذف.
+- **تست‌ها:** `test_phase2_spot_hunter.py` (45)، `test_volume_ignite.py` (23)، `test_live_price_render_contract.py` (9)، `test_futures_flow_engine.py` / phase3 / radar / golden / position_money / vsm_albrox handoff — همه سبز (محیط: venv تازه با deps با version-cap؛ ده failure پیش‌پا‌افتاده از آزمایش‌های git/geometry/flaky هستند، دست نگرفته).
+- **جزئیات:** `docs/SESSION_HANDOFF_20261222_OURBIT_ONLY_FA.md` + قانون ۶۳ در `docs/RULES_VIVA_HYPERMANY_FA.md`.
+
+---
+
 ## 🟩 R69d — پک ۷فیکس stale-bar ساخته و سبز شد (۱۰-۱۲، grant ساخت «بساز»؛ پوش نشده)
 
 - فیکس‌ها (کد + تست، بدون پوش): F1 آستانهٔ stale فقط با کندل تایم کانفرم (`VIVA_STALE_CONFIRM_BARS`)؛ F2 حذف فریمِ کهنه از `_candidate_market_frames` (`VIVA_FRAME_MAX_AGE_MULT`)؛ F3 وتوی live-vs-entry در evaluate (`VIVA_LIVECLOSE_MAX_PCT=3.0`، فقط کانفرم تازه، نه retry)؛ F4 وتوی send-side قانون ۰.۲٪ (`VIVA_CONFIRM_LIVE_TOL_PCT`، نردبان→annotation)؛ F5 fail-closed برای مُهرِ موجودِ ناخوانا (شاخهٔ پیامی جدا، چاپ 1e9 هرگز)؛ F6 انتقال مُهر CONFIRMED به بعد از وتوهای 09-19/20؛ F7 قرص HTF با تایم واقعی فریم (`render_htf_tf`، رفع هاردکد «4H»).

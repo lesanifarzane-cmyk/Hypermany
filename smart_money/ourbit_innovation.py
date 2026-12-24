@@ -1348,8 +1348,8 @@ def format_innovation_spike_card(
     # Section 3: Filled base-token volume + USD volume + buy share
     lines.extend(["", "📊 <b>حجم و جریان معاملات</b>"])
     try:
-        from smart_money.volume_ignite import transparency_section as _vol_ignite_line
-        _vi = _vol_ignite_line(base)
+        from smart_money.completed_volume import completed_volume_section
+        _vi = completed_volume_section(base, futures=False)
         if _vi:
             lines.append(_vi)
     except Exception:
@@ -2089,13 +2089,14 @@ class OurbitInnovationWorker:
             if now - int(last_map.get(skind) or 0) < spike_cd_ms:
                 continue
 
+            # Net buy/sell purity from the Binance spot → Bitget fallback
+            # chain (Ourbit is symbols + completed volume only).
             buy_share = 0.0
             try:
-                deals = list(self._deals(pair) or ())
-                b_usd = sum(float(d.get("quote_usd") or 0.0) for d in deals if d.get("is_buy"))
-                t_usd = sum(float(d.get("quote_usd") or 0.0) for d in deals)
-                if t_usd > 0:
-                    buy_share = b_usd / t_usd
+                from smart_money.completed_volume import latest_completed_purity
+                _purity = latest_completed_purity(pair, futures=False, interval="5m")
+                if _purity:
+                    buy_share = float(_purity.get("buy_share") or 0.0)
             except Exception:
                 pass
             if skind == "BOTTOM_ACCUM" and 0 < buy_share < 0.56:

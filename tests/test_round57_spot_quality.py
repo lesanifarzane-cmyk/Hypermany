@@ -103,8 +103,9 @@ def test_log_axis_is_unconditional_law():
 def test_tf_proportional_paths():
     from analysis.spot_engine import MIN_PATH_PCT_BY_TF
     assert MIN_PATH_PCT_BY_TF["3d"] >= 18.0, "a 3d break is not a 1h move"
-    assert MIN_PATH_PCT_BY_TF["1w"] > MIN_PATH_PCT_BY_TF["3d"] > MIN_PATH_PCT_BY_TF["1d"] \
-        > MIN_PATH_PCT_BY_TF["12h"] > MIN_PATH_PCT_BY_TF["8h"] > MIN_PATH_PCT_BY_TF["4h"]
+    assert MIN_PATH_PCT_BY_TF["1w"] > MIN_PATH_PCT_BY_TF["3d"] \
+        > MIN_PATH_PCT_BY_TF["1d"] > MIN_PATH_PCT_BY_TF["4h"]
+    assert "8h" not in MIN_PATH_PCT_BY_TF and "12h" not in MIN_PATH_PCT_BY_TF
 
 
 def test_3d_targets_are_never_one_sun():
@@ -133,13 +134,14 @@ def test_3d_targets_are_never_one_sun():
 
 
 # ── 4. the reply-chain law ─────────────────────────────────────────────────
-def test_spot_confirm_replies_to_first_warning():
+def test_spot_confirm_replies_to_closed_break_domino_node():
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    assert "reply_to=int(_alert_kv.get(\"mid\") or 0))" in src
-    assert "_spot_alert_mid_kv(" in src
+    assert "_spot_ensure_confirmation_predecessor" in src
+    assert '"break_close"' in src
     src2 = open(os.path.join(ROOT, "bot", "messages_v7.py"), encoding="utf-8").read()
-    assert "spot_alert_mid|" in src2                      # the warning stores its mid
-    assert 'reply_to=int(reply_to or 0) or None)' in src2  # publish passes it
+    assert "spot_chain_claim_stage(" in src2
+    assert '"confirm"' in src2
+    assert "spot_domino=_is_spot_confirm" in src2
     assert '_sc57.get("last") or _sc57.get("confirm")' in src2  # updates → newest
 
 
@@ -163,6 +165,9 @@ def test_update_events_only_on_majors():
                           "high": base + 0.1, "low": base - 0.1, "volume": vol})
     frame.loc[frame.index[-1], "close"] = base[-1] + 2.0   # 1.33→ big body vs ATR 0.2
     frame.loc[frame.index[-1], "open"] = base[-1]
+    # Keep the synthetic candle exchange-valid; all-four-price sanitation now
+    # correctly drops a close above its declared high.
+    frame.loc[frame.index[-1], "high"] = base[-1] + 2.1
     evs = scan_spot_update_events("TESTUSDT", {"4h": frame})
     kinds = {e["kind"] for e in evs}
     assert "vol" in kinds and "disp" in kinds

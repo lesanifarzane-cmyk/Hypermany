@@ -21,6 +21,13 @@ _IN_FLIGHT: set[str] = set()
 _BREAKER = {"fails": 0, "until": 0.0}
 _BREAKER_COOLDOWN = 1800
 _BREAKER_THRESHOLD = 4
+_ADVISOR_ENABLED_VALUES = {"1", "true", "on", "yes"}
+
+
+def _advisor_enabled() -> bool:
+    """Cost-control kill switch. Advisory is optional and OFF by default."""
+    return str(os.getenv("GEMINI_ADVISOR_ENABLED", "0") or "0").strip().lower() \
+        in _ADVISOR_ENABLED_VALUES
 
 
 def breaker_state() -> dict:
@@ -43,6 +50,8 @@ ATR: {md.get('atr','n/a')} | ADX: {md.get('adx','n/a')} | zone: {md.get('pin_zon
 
 
 def _generate(candidate) -> Optional[str]:
+    if not _advisor_enabled():
+        return None
     key = os.getenv("GEMINI_API_KEY", "").strip()
     model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip()
     if not key:
@@ -83,7 +92,14 @@ def _generate(candidate) -> Optional[str]:
 
 
 def request_advisory_async(candidate) -> None:
-    """Generate after candidate persistence; never blocks scanner or Telegram."""
+    """Generate after candidate persistence; never blocks scanner or Telegram.
+
+    The optional provider call is disabled unless GEMINI_ADVISOR_ENABLED=1.
+    This default-off guard prevents API requests and advisory DB writes when the
+    feature is not explicitly needed.
+    """
+    if not _advisor_enabled():
+        return
     if not os.getenv("GEMINI_API_KEY") or (candidate.metadata or {}).get("gemini_advisory"):
         return
     signal_id = str(candidate.signal_id)

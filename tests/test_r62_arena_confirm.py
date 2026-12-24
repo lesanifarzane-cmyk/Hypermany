@@ -303,9 +303,10 @@ def test_budget_checked_before_supersede_and_ghost_retired():
     import inspect
     import main
     src = inspect.getsource(main)
-    i_budget = src.index('if (not _is_watch62 and not _budget_ok(candidate))')  # R63 W3
+    i_budget = src.index("if (not _score10_cadence_bypass(candidate)")
+    i_cadence = src.index("_candidate_cadence_reservation = reserve_publication(")
     i_super = src.index("for prior in supersede_alert_lineage(candidate):")
-    assert i_budget < i_super
+    assert i_budget < i_cadence < i_super
     # R99q15: a BUDGET deferral no longer ghost-retires the chain on the spot.
     # The candidate is queued and retried at the end of the cycle; only a chain
     # that fails BOTH passes is retired as UNPOSTED (the old instant retire is

@@ -5,7 +5,9 @@ setup. It reads public exchange data and stores a compact evidence packet in
 candidate.metadata["market_intelligence"]. Telegram templates can render that
 packet without changing IDs, separators, fonts, headings, or setup geometry.
 
-Primary free source: Bybit public V5 market endpoints.
+Execution ticker/volume provenance comes from ``bundle.ticker`` (normally
+Ourbit). Order book, OI, funding and positioning are optional Bybit public V5
+enrichment only; they never define universe eligibility or candle geometry.
 Optional external providers are intentionally not required; premium/limited
 services such as Glassnode/CoinGlass can be added later behind adapters.
 """
@@ -272,10 +274,18 @@ def build_market_intelligence(bundle) -> Dict[str, Any]:
     liquidity_map = _liquidity_map(depth)
 
     volume_24h = _num(ticker.get("turnover24h") or ticker.get("volume24h"))
+    execution_venue = str(ticker.get("venue") or "EXECUTION_VENUE").upper()
     result = {
         "status": "OK",
-        "version": "MI-1",
-        "source": "Bybit public market data",
+        "version": "MI-2",
+        "source": f"{execution_venue} ticker + Bybit public enrichment",
+        "sources": {
+            "candles": "OURBIT_PRIMARY_BYBIT_FALLBACK",
+            "ticker_volume": execution_venue,
+            "orderbook_oi_funding_positioning": "BYBIT_PUBLIC_V5",
+            "eligibility": "UNIVERSE_NATIVE_ROLE_GATE",
+        },
+        "volume_24h_source": execution_venue,
         "volume_24h_usd": round(volume_24h, 2),
         "orderbook": depth,
         "derivatives": oi,

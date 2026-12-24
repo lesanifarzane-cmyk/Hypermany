@@ -28,6 +28,10 @@ def test_health_carries_boot_fingerprint(monkeypatch):
         "tier_deep_minutes": 15,
         "tier_spot_deep_minutes": 15,
     }
+    assert body["diag"]["database"] == {
+        "status": "ok",
+        "durable": False,  # local tests use SQLite; production must be Postgres
+    }
 
     # Railway probes the constant-time endpoint; diagnostics stay on /health.
     light = client.get("/healthz")

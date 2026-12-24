@@ -66,8 +66,18 @@ def test_pattern_bias_table_speaks_his_language():
     assert pattern_bias_of("") == "NEUTRAL"
 
 
-def test_falling_wedge_broken_up_confirms_as_long_with_full_metadata():
+def test_falling_wedge_broken_up_confirms_as_long_with_full_metadata(monkeypatch):
     from analysis.quality_engine import evaluate_confirmation
+    import analysis.execution_integrity_r29 as integrity
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 0.65,
+                  "stop": float(entry) - 0.70, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     # 10-09 pure-break law: production TLBREAK always carries its validated
     # break line — the fixture now does too (102.0 = the broken wedge edge,
     # same value the zone fallback supplied, so the fire bar is unchanged).
@@ -125,10 +135,20 @@ def test_detector_contract_rejects_opposite_trade_direction():
     assert c2.metadata.get("last_reject_code") == "BREAK_SIDE_MISMATCH", reason
 
 
-def test_break_against_the_bias_keeps_its_own_state_name():
+def test_break_against_the_bias_keeps_its_own_state_name(monkeypatch):
     """His rule: a falling wedge broken DOWN is not a bullish reversal — it is a
     BREAKDOWN and must be published under that state name."""
     from analysis.quality_engine import evaluate_confirmation
+    import analysis.execution_integrity_r29 as integrity
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) + 0.65,
+                  "stop": float(entry) + 0.70, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     cand = _cand("SHORT", sl=98.6, tp1=96.8, tp2=95.5, bias="BEAR",
                  entry_zone_bottom=97.5, entry_zone_top=98.2,
                  metadata={"atr": 1.0, "touched": True, "tl_fast_break": "stale",

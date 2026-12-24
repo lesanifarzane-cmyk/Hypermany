@@ -209,6 +209,7 @@ def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
     import pandas as pd
 
     import analysis.setups_experimental as setups
+    import analysis.pinval as pinval
     import data.fetcher as fetcher
     from config import get_settings
     from data.fetcher import MarketBundle
@@ -227,6 +228,7 @@ def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
         full_scan_minutes=10**9,
         pinwall_quality_enabled=True,
         pinwall_quality_min_score=60.0,
+        pinv_polarity_gate_enabled=False,
     )
     monkeypatch.setattr(setups, "get_settings", lambda: settings)
     monkeypatch.setattr(fetcher, "get_klines",
@@ -242,6 +244,40 @@ def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
              "bias": 7.0, "total": 67.0},
         ),
     )
+    # Keep this test focused on quality identity while satisfying the current
+    # non-negotiable PINVAL admission boundary: one detector-owned independent
+    # TRENDLINE with four real contacts.
+    contact_indices = (5, 15, 25, 35)
+    contact_price = float(trigger["low"].iloc[contact_indices[0]])
+    strong_pattern = {
+        "type": "TRENDLINE", "law_slug": "TRENDLINE",
+        "law_valid": True, "geometry_owner": "PINVAL_NATIVE_ASSOCIATION",
+        "pinval_owned": True, "pin_association": True,
+        "lines": [{
+            "side": "LOW", "slope": 0.0, "intercept": contact_price,
+            "points": [
+                {"index": contact_indices[0], "price": contact_price},
+                {"index": contact_indices[-1], "price": contact_price},
+            ],
+            "touch_count": 4,
+            "touch_evidence": [
+                {"index": index, "price": contact_price}
+                for index in contact_indices
+            ],
+        }],
+    }
+    association_calls = []
+    monkeypatch.setattr(
+        pinval, "associate_pin_pattern",
+        lambda *_args, **_kwargs: association_calls.append(_kwargs) or strong_pattern)
+    # Force a genuinely one-rail-only admission: no FVG/context zone and no
+    # two-rail channel tuple may rescue the detector. The native 4-contact
+    # association itself must make TL_SUPPORT reachable.
+    monkeypatch.setattr(setups, "_channel_zone_geometry",
+                        lambda _df: (None, "", 0.0, 0.0, None))
+    monkeypatch.setattr(setups, "_unmitigated_fvg_edge",
+                        lambda *_a, **_k: None)
+    monkeypatch.setattr(setups, "_context_zone", lambda *_a, **_k: None)
 
     candidate = setups.detect_pinbar_zone(
         MarketBundle("ETCUSDT", frames, {}), "DAYTRADE")
@@ -252,6 +288,10 @@ def test_live_pin_detector_keeps_quality_winner_in_pinval_identity(monkeypatch):
     assert candidate.metadata["pinwall_quality_identity"] == "PINVAL"
     assert candidate.metadata["pinwall_quality_total"] == pytest.approx(67.0)
     assert candidate.metadata["public_code"] == "VIVA-PINVAL-K123456"
+    assert candidate.metadata["pin_zone_kind"] == "TL_SUPPORT"
+    assert candidate.metadata["pinval_detected_pattern"] is not None
+    assert len(candidate.metadata["pinval_detected_pattern"]["lines"]) == 1
+    assert association_calls, "one-rail association must run before zone admission"
     assert setups.PINWALL_QUALITY_DETECTORS == []
 
 

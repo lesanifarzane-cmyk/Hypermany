@@ -99,8 +99,18 @@ def test_long_toward_untouched_supply_is_rejected_ceiling_ahead():
     assert c2.metadata.get("last_reject_code") == "CEILING_AHEAD", reason
 
 
-def test_long_beyond_the_wall_confirms():
+def test_long_beyond_the_wall_confirms(monkeypatch):
     from analysis.quality_engine import evaluate_confirmation
+    import analysis.execution_integrity_r29 as integrity
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 0.45,
+                  "stop": float(entry) - 0.50, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     # confirming close 29.05 clears the 28.615 wall-top by a ≥0.5·ATR body
     # → the wall is VALIDLY BROKEN → the break is the law
     cand = _cand()

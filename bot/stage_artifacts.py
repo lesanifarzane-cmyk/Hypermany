@@ -16,6 +16,7 @@ import base64
 import gzip
 import hashlib
 import json
+import math
 import threading
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -109,6 +110,22 @@ def _frame_stamp(frame) -> str:
         return ""
 
 
+def _frame_last_close(frame) -> float:
+    """Exact price represented by the lifecycle chart's youngest candle.
+
+    This value is part of the immutable publication receipt.  Captions read it
+    back from the same receipt instead of probing an independent venue ticker
+    seconds later (the TAOUSDT chart/caption split-brain regression).
+    """
+    try:
+        if frame is None or getattr(frame, "empty", True) or "close" not in frame.columns:
+            return 0.0
+        value = float(frame["close"].iloc[-1])
+        return value if math.isfinite(value) and value > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
 def _trim_to_stamp(frame, stamp: str):
     if frame is None or getattr(frame, "empty", True) or not stamp:
         return frame
@@ -199,6 +216,45 @@ def _frame_json(frame) -> str:
         orient="split", date_format="iso", date_unit="ns", double_precision=15)
 
 
+def _same_utc_instant(left, right) -> bool:
+    try:
+        a, b = pd.Timestamp(str(left)), pd.Timestamp(str(right))
+        a = a.tz_localize("UTC") if a.tzinfo is None else a.tz_convert("UTC")
+        b = b.tz_localize("UTC") if b.tzinfo is None else b.tz_convert("UTC")
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _assert_snapshot_receipt_matches(
+        signal_id: str, stage: str, requested: dict, stored: dict
+) -> None:
+    """Fail closed before reusing cached bytes/file IDs for another quote."""
+    if not requested:
+        return
+    if not stored:
+        raise ArtifactConflict(
+            f"atomic snapshot receipt missing for {signal_id}/{stage}")
+    try:
+        wanted_price = float(requested.get("live_price") or 0.0)
+        stored_price = float(stored.get("live_price") or 0.0)
+    except (TypeError, ValueError):
+        wanted_price = stored_price = 0.0
+    wanted_at = str(requested.get("observed_at") or "")
+    stored_at = str(stored.get("observed_at") or "")
+    wanted_source = str(requested.get("source") or "")
+    stored_source = str(stored.get("source") or "")
+    if (wanted_price <= 0 or stored_price <= 0
+            or not math.isclose(wanted_price, stored_price,
+                                rel_tol=1e-10, abs_tol=1e-12)
+            or not wanted_at or not stored_at
+            or not _same_utc_instant(wanted_at, stored_at)
+            or (wanted_source and stored_source
+                and wanted_source != stored_source)):
+        raise ArtifactConflict(
+            f"atomic snapshot receipt mismatch for {signal_id}/{stage}")
+
+
 def _frame_hash(frame) -> str:
     try:
         payload = _frame_json(frame)
@@ -238,6 +294,8 @@ def _decode_frame(value: str):
 
 def render_once(signal_id: str, stage: str, frame,
                 renderer: Callable, *, chart_tf: str = "", evidence=None,
+                publication_snapshot=None,
+                frame_policy: str = "CLOSED_ONLY_PERSISTED_V1",
                 kv_get=None, kv_set=None) -> Tuple[Optional[bytes], str, dict]:
     """Return ``(png_bytes_or_none, file_id, record)`` for one frozen stage.
 
@@ -254,10 +312,61 @@ def render_once(signal_id: str, stage: str, frame,
         if is_cross_stage_artifact(record):
             raise ArtifactConflict(
                 f"cross-stage artifact refused for {sid}/{stage_name}")
+        requested_snapshot = dict(publication_snapshot or {})
+        evidence_sha = _stable_hash(evidence or {})
         file_id = str(record.get("file_id") or "")
-        if file_id:
-            return None, file_id, record
-        if key in _BYTES:
+        # One-time release migration: pre-atomic Spot/lifecycle renders that
+        # never reached Telegram must not strand their public stage forever.
+        # They are safe to replace because there is no file_id and no delivery
+        # receipt. Published/ambiguous external artifacts remain immutable and
+        # fail closed in the normal validation path below.
+        _stored_snapshot = dict(record.get("publication_snapshot") or {})
+        _requested_schema = str(requested_snapshot.get("schema") or "")
+        _stored_schema = str(_stored_snapshot.get("schema") or "")
+        _no_external_receipt = bool(
+            not file_id and not (record.get("deliveries") or {}))
+        _pre_atomic_upgrade = bool(
+            requested_snapshot
+            and _requested_schema.startswith("ATOMIC_EVENT_QUOTE")
+            and not _stored_schema.startswith("ATOMIC_EVENT_QUOTE")
+            and _no_external_receipt
+            and str(record.get("status") or "") in {"", "RESERVED", "RENDERED"}
+            and (record.get("frame_last_ts") or record.get("frame_snapshot_gzip")
+                 or record.get("sha256")))
+        if _pre_atomic_upgrade:
+            previous = {
+                "status": str(record.get("status") or ""),
+                "frame_sha256": str(record.get("frame_sha256") or ""),
+                "evidence_sha256": str(record.get("evidence_sha256") or ""),
+                "png_sha256": str(record.get("sha256") or ""),
+                "snapshot_schema": _stored_schema,
+            }
+            for field in (
+                    "frame_last_ts", "frame_sha256", "evidence_sha256",
+                    "chart_tf", "frame_last_close", "publication_snapshot",
+                    "frame_policy", "frame_snapshot_gzip", "reserved_at",
+                    "sha256", "byte_size", "rendered_at"):
+                record.pop(field, None)
+            record.update({
+                "status": "",
+                "pre_atomic_recovery": previous,
+                "recovered_at": datetime.now(timezone.utc).isoformat(),
+                "recovery_reason": "UNDELIVERED_PRE_ATOMIC_ARTIFACT",
+            })
+            _BYTES.pop(key, None)
+            _set(key, record, kv_set=kv_set)
+        if file_id or key in _BYTES:
+            expected_evidence = str(record.get("evidence_sha256") or "")
+            if expected_evidence and expected_evidence != evidence_sha:
+                raise ArtifactConflict(
+                    f"immutable evidence mismatch for {sid}/{stage_name}: "
+                    f"{expected_evidence} != {evidence_sha}")
+            _assert_snapshot_receipt_matches(
+                sid, stage_name, requested_snapshot,
+                dict(record.get("publication_snapshot") or {}),
+            )
+            if file_id:
+                return None, file_id, record
             return _BYTES[key], "", record
 
         stamp = str(record.get("frame_last_ts") or "")
@@ -279,7 +388,31 @@ def render_once(signal_id: str, stage: str, frame,
                 return None, "", record
 
         frame_sha = _frame_hash(frozen)
-        evidence_sha = _stable_hash(evidence or {})
+        frame_last_close = _frame_last_close(frozen)
+        try:
+            requested_price = float(
+                requested_snapshot.get("live_price") or frame_last_close or 0.0)
+        except (TypeError, ValueError):
+            requested_price = 0.0
+        # An event receipt is valid only when its quote was materialized into
+        # the youngest candle.  Never store one price in the immutable frame
+        # and another in the publication receipt (DOT TP1 split-brain).
+        if requested_snapshot and (
+                requested_price <= 0 or frame_last_close <= 0
+                or not math.isclose(requested_price, frame_last_close,
+                                    rel_tol=1e-10, abs_tol=1e-12)):
+            raise ArtifactConflict(
+                f"atomic snapshot price mismatch for {sid}/{stage_name}: "
+                f"{requested_price} != {frame_last_close}")
+        publication_receipt = {
+            "schema": str(requested_snapshot.get("schema")
+                          or "CLOSED_STAGE_FRAME_PRICE_V1"),
+            "live_price": requested_price or frame_last_close,
+            "frame_last_ts": stamp,
+            "observed_at": str(requested_snapshot.get("observed_at") or stamp),
+            "source": str(requested_snapshot.get("source") or "CLOSED_STAGE_FRAME"),
+            "chart_tf": str(chart_tf or record.get("chart_tf") or "").lower(),
+        }
         expected_frame = str(record.get("frame_sha256") or "")
         expected_evidence = str(record.get("evidence_sha256") or "")
         _status = str(record.get("status") or "")
@@ -331,7 +464,9 @@ def render_once(signal_id: str, stage: str, frame,
                 "frame_sha256": frame_sha,
                 "evidence_sha256": evidence_sha,
                 "chart_tf": str(chart_tf or "").lower(),
-                "frame_policy": "CLOSED_ONLY_PERSISTED_V1",
+                "frame_last_close": frame_last_close,
+                "publication_snapshot": publication_receipt,
+                "frame_policy": str(frame_policy or "CLOSED_ONLY_PERSISTED_V1"),
                 "frame_snapshot_gzip": snapshot,
                 "reserved_at": datetime.now(timezone.utc).isoformat(),
                 "status": "RESERVED",
@@ -350,7 +485,16 @@ def render_once(signal_id: str, stage: str, frame,
                 changed = True
             if snapshot and not record.get("frame_snapshot_gzip"):
                 record["frame_snapshot_gzip"] = snapshot
-                record["frame_policy"] = "CLOSED_ONLY_PERSISTED_V1"
+                record["frame_policy"] = str(
+                    frame_policy or "CLOSED_ONLY_PERSISTED_V1")
+                changed = True
+            # Safe additive upgrade: these values are derived from the already
+            # reserved/persisted frame, never from a newer ticker or wall clock.
+            if frame_last_close > 0 and not record.get("frame_last_close"):
+                record["frame_last_close"] = frame_last_close
+                changed = True
+            if frame_last_close > 0 and not record.get("publication_snapshot"):
+                record["publication_snapshot"] = publication_receipt
                 changed = True
             if recovered:
                 record["recovered_at"] = datetime.now(timezone.utc).isoformat()
@@ -360,22 +504,55 @@ def render_once(signal_id: str, stage: str, frame,
             if changed:
                 _set(key, record, kv_set=kv_set)
 
-        png = renderer(frozen)
-        if not png:
-            return None, "", record
-        png = bytes(png)
+        try:
+            png = renderer(frozen)
+            if not png:
+                raise RuntimeError("EMPTY_RENDER_OUTPUT")
+            png = bytes(png)
+        except Exception as exc:
+            # Reservation precedes rendering by design, so a crash or a falsy
+            # painter result must leave a durable diagnosis beside the frozen
+            # frame rather than an indistinguishable RESERVED tombstone.  The
+            # reservation remains retryable and no external receipt is minted.
+            try:
+                _kind = ("EMPTY_RENDER_OUTPUT"
+                         if isinstance(exc, RuntimeError)
+                         and str(exc) == "EMPTY_RENDER_OUTPUT"
+                         else type(exc).__name__)
+                _detail = (_kind if _kind == "EMPTY_RENDER_OUTPUT"
+                           else f"{_kind}: {exc}")
+                record.update({
+                    "status": "RESERVED",
+                    "last_error": str(_detail)[:1000],
+                    "last_error_kind": _kind,
+                    "last_error_at": datetime.now(timezone.utc).isoformat(),
+                    "render_failure_count": int(
+                        record.get("render_failure_count") or 0) + 1,
+                })
+                _set(key, record, kv_set=kv_set)
+            except Exception:
+                pass
+            if isinstance(exc, RuntimeError) and str(exc) == "EMPTY_RENDER_OUTPUT":
+                return None, "", record
+            raise
         digest = hashlib.sha256(png).hexdigest()
         expected = str(record.get("sha256") or "")
         if expected and expected != digest:
             raise ArtifactConflict(
                 f"immutable artifact mismatch for {sid}/{stage_name}: "
                 f"{expected} != {digest}")
+        _previous_render_error = str(record.pop("last_error", "") or "")
+        record.pop("last_error_kind", None)
+        record.pop("last_error_at", None)
         record.update({
             "sha256": digest,
             "byte_size": len(png),
             "status": "RENDERED",
             "rendered_at": record.get("rendered_at") or datetime.now(timezone.utc).isoformat(),
         })
+        if _previous_render_error:
+            record["previous_render_error"] = _previous_render_error
+            record["render_error_cleared_at"] = datetime.now(timezone.utc).isoformat()
         _set(key, record, kv_set=kv_set)
         _BYTES[key] = png
         return png, "", record

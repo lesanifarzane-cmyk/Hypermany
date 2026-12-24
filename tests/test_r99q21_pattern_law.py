@@ -129,11 +129,13 @@ def test_every_drawing_site_in_the_renderer_is_stamped():
     assert '"type": "RANGE"' in src and "df, {\"slope\": 0.0, \"intercept\": float(rhi)}" in src
 
 
-def test_spot_lane_reads_the_same_gate():
+def test_spot_lane_uses_local_contract_and_can_truthfully_report_inside():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "analysis", "spot_engine.py"), encoding="utf-8").read()
-    assert "near_break_gate_on" in src
-    assert 'pat.get("near_break") is False' in src
+    assert "spot_local_geometry_contract" in src
+    assert '"stage": "INSIDE"' in src
+    assert "near_break_gate_on" not in src
+    assert 'pat.get("near_break") is False' not in src
 
 
 def test_alert_time_and_confirmation_time_cannot_diverge():

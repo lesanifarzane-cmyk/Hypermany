@@ -44,10 +44,12 @@ def test_confirmed_chain_keeps_stop_ownership():
     assert is_invalidated(c, 69.0) is True  # lifecycle stop still governs
 
 
-def test_builder_clamps_stop_outside_zone():
+def test_builder_anchors_stop_outside_zone_with_canonical_buffer():
     src = open(os.path.join(REPO, "analysis", "pattern_engine.py"), encoding="utf-8").read()
     assert "must sit BEYOND the entry zone" in src
-    assert "candidate.sl = round(_zb30 - buffer, 8)" in src
+    assert "_buf30 = float(structural_buffer(_zb30))" in src
+    assert "candidate.sl = round(_zb30 - _buf30, 8)" in src
+    assert '_final_stop_anchor_kind = "ENTRY_ZONE_FAR_EDGE"' in src
 
 
 # ── law 2: OUT_OF_REACH must never cancel a breakout in progress ─────────
@@ -106,7 +108,7 @@ def test_final_result_message_uses_the_final_stage_artifact():
     src = open(os.path.join(REPO, "bot", "messages_v7.py"), encoding="utf-8").read()
     seg = src[src.index("def send_trade_close_event"):]
     seg = seg[:seg.index("\ndef ", 1)]
-    assert '_stage_file_id(sid, "final")' in seg
+    assert '_stage_file_id(sid, "final", event)' in seg
     assert '_stage_chart(candidate, "final"' in seg
     assert "allow_higher_tf=True" in seg  # sole authorized TF step-up case
     assert "generate_chart(" not in seg   # stage owner, never ad-hoc rendering
@@ -120,9 +122,10 @@ def test_chart_text_pair_is_lock_atomic():
     assert "_CHAT_SEND_LOCKS" in src and "_chat_send_lock(target)" in src
 
 
-# ── law 8: approved trigger TFs — 30m + 2h join TechnoClassic ─────────────
-def test_technoclassic_pattern_tfs_include_30m_2h():
-    from config import get_settings
-    settings = get_settings()
+# ── law 8: intraday TechnoClassic frames; 1d remains context-only ────────
+def test_technoclassic_pattern_tfs_include_intraday_and_exclude_daily():
+    from config import Settings
+    settings = Settings()
     tfs = [t.strip() for t in settings.technoclassic_pattern_tfs.split(",")]
-    assert "30m" in tfs and "2h" in tfs and "1h" in tfs and "4h" in tfs and "1d" in tfs
+    assert {"30m", "2h", "1h", "4h"} <= set(tfs)
+    assert "1d" not in tfs

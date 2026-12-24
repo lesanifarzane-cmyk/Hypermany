@@ -2,7 +2,7 @@
   H1  spot axis: dense version-proof ticks on sub-decade views (his ETC).
   H2  _spot_is_breakdown: ONDO (desc-channel LONG) keeps its box; ETHFI skips.
   H3  box ceiling bounded to the pattern window (ancient highs ignored).
-  H4  far boxes clip without squashing candles; near boxes fit whole.
+  H4  far targets clip before the visible tape falls below 60%.
   H5  extend_line_to_new_base: cross+base extends; wick fakeout ignored.
 """
 import io
@@ -119,17 +119,22 @@ def test_ceiling_bounded_to_pattern_window():
 
 
 # ── H4 ────────────────────────────────────────────────────────────────
-def test_far_box_clips_without_squash_near_box_fits():
+def test_far_target_clips_and_near_target_fits_with_tape_at_least_sixty_percent():
     fr = _frame()
     ts = list(fr["timestamp"])
     line = {"side": "HIGH", "slope": -0.03, "intercept": 11.0, "x0": 5,
             "x1": 89, "points": [{"ts": str(ts[5]), "price": 10.9}]}
-    dtop = float(fr["high"].max())
-    fig = _render_capture(fr, _cand(box_top=dtop * 2.0, lines=[line]))
-    assert fig.axes[0].get_ylim()[1] < dtop * 1.5     # candles fill
-    assert any("%" in (t.get_text() or "") for t in fig.axes[0].texts)
-    fig2 = _render_capture(fr, _cand(box_top=dtop * 1.1, lines=[line]))
-    assert fig2.axes[0].get_ylim()[1] >= dtop * 1.1   # whole box fits
+    data_low = float(fr["low"].min())
+    data_high = float(fr["high"].max())
+    for multiple, clipped in ((2.0, True), (1.1, False)):
+        target = data_high * multiple
+        fig = _render_capture(fr, _cand(box_top=target, lines=[line]))
+        y_low, y_high = fig.axes[0].get_ylim()
+        tape_fraction = np.log((data_high * 1.05) / (data_low * 0.96)) / \
+            np.log(y_high / y_low)
+        assert bool(y_high < target) == clipped
+        assert tape_fraction >= 0.60 - 1e-9
+        assert any("%" in (t.get_text() or "") for t in fig.axes[0].texts)
 
 
 # ── H5 ────────────────────────────────────────────────────────────────

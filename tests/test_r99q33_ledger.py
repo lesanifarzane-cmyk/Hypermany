@@ -37,12 +37,13 @@ def _render(confirmed=True):
         setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
         status="CONFIRMED" if confirmed else "WATCH",
         entry_zone_bottom=1148.0, entry_zone_top=1152.0, planned_entry=1150.0,
-        sl=1099.0, tp1=1197.0, tp2=1220.0, rr_tp1=1.0, rr_tp2=2.0, bias="LONG",
+        sl=1099.0, tp1=1151.65, tp2=1154.95, rr_tp1=1.0, rr_tp2=2.0, bias="LONG",
         trigger_timeframe="4h", market={"asset_class": "CRYPTO", "venue": "BYBIT"},
         metadata={"market": "FUTURES", "engine": "SWING", "log_scale": True,
                   "render_patterns": [{"type": "CHANNEL_DESCENDING",
                                        "name_fa": "کانال نزولی", "lines": [line]}],
-                  "target_ladder": {"targets": [1151.65, 1174.68, 1197.72, 1220.75]},
+                  "target_ladder": {"targets": [1151.65, 1153.30, 1154.95],
+                                    "weights": [60, 20, 20]},
                   "public_code": "Z"})
     figs = []
     orig = Figure.savefig

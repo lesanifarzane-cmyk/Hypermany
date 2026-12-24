@@ -11,9 +11,7 @@ def _mod():
 
 
 def _wedge_frames(n=140):
-    """Same geometry as test_pattern_engine._wedge_frames: descending
-    triangle (falling upper + near-flat lower) with a closing upper break in
-    the trigger frame → warn-only STATE_VIOLATED on the upper edge."""
+    """Descending triangle with a doctrine-valid closing LOWER break."""
     U = lambda i: 100.0 - 0.10 * i
     L = lambda i: 60.0 - 0.01 * i
     wick = 0.6
@@ -32,14 +30,14 @@ def _wedge_frames(n=140):
                             "volume": np.full(n, 100.0)})
     atr_ref = float(np.mean((high - low)[-14:]))
     trig_n = 40
-    ref = U(n - 1)
-    t_mid = np.full(trig_n, ref - 1.0 * max(atr_ref, 1e-9))
+    ref = L(n - 1)
+    t_mid = np.full(trig_n, ref + 1.0 * max(atr_ref, 1e-9))
     t_open = t_mid.copy(); t_close = t_mid.copy()
     t_high = t_mid + 0.3 * atr_ref; t_low = t_mid - 0.3 * atr_ref
-    t_open[-1] = ref - 0.2 * atr_ref
-    t_close[-1] = ref + 1.1 * atr_ref
-    t_high[-1] = t_close[-1] + 0.05 * atr_ref
-    t_low[-1] = t_open[-1] - 0.05 * atr_ref
+    t_open[-1] = ref + 0.2 * atr_ref
+    t_close[-1] = ref - 1.1 * atr_ref
+    t_high[-1] = t_open[-1] + 0.05 * atr_ref
+    t_low[-1] = t_close[-1] - 0.05 * atr_ref
     trigger = pd.DataFrame({"timestamp": pd.date_range("2026-08-01", periods=trig_n,
                                                        freq="15min"),
                             "open": t_open, "high": t_high, "low": t_low,
@@ -90,20 +88,19 @@ def test_dedupe_drops_exact_duplicates_only():
     assert m.dedupe_events([]) == [] and m.dedupe_events(None) == []
 
 
-def test_violation_marks_invalidated_with_reason_and_persists():
-    # r54: the close-cross fixture now takes the COUNTER path (ACTIVE break,
-    # pattern_id still stamped + persisted); the INVALIDATED lifecycle stays
-    # wired to the warn-only branch (source law) for wick-only crosses.
+def test_lifecycle_persists_for_legal_edge_and_counter_edge_is_never_emitted():
     m = _mod(); m.lifecycle_reset()
     pattern, trigger = _wedge_frames()
     events = m.scan_edges(pattern, trigger, "4h")
-    assert events, "fixture must still emit edge events"
+    assert events, "doctrine-valid lower break must emit edge events"
+    assert all(e["side"] == "lower" and e["direction"] == "SHORT"
+               for e in events)
     for e in events:
         assert e.get("pattern_id") and e.get("lifecycle")
         rec = m.lifecycle_get(e["pattern_id"])
         assert rec, "§28: records are never deleted silently"
     src = open("analysis/pattern_engine.py", encoding="utf-8").read()
-    assert 'reason="opposite_side_break_close"' in src
+    assert "if not direction:\n            continue" in src
     assert "STATE_VIOLATED" in src
 
 

@@ -74,30 +74,22 @@ def _pattern_line(df, side):
     return fit_edge_line(df, side, cfg, len(df) - 1)
 
 
-def test_scan_edges_finds_break_on_descending_triangle():
-    """Round-24 nature law (his sheets): this fixture (falling upper + flat
-    lower) is a DESCENDING triangle = ONE-NATURE. The legacy upper-break LONG
-    is now a WARN-ONLY violation; the LOWER-edge break confirms a SHORT."""
+def test_scan_edges_enforces_descending_triangle_lower_break_only():
+    """This fixture (falling upper + flat lower) is a DESCENDING triangle.
+    Its upper close-cross is silent; only the LOWER edge can emit SHORT."""
     m = _mod()
     pattern, trigger = _wedge_frames()
     events = m.scan_edges(pattern, trigger, "4h")
-    assert events, "expected at least one edge event on a validated pattern"
-    # r54: the upper CLOSE-cross is a confirmable COUNTER-DOCTRINE LONG (the
-    # descending triangle's nature is SHORT); the warn-only path is now only
-    # for live-only crosses.
-    upper_ev = [e for e in events if e["side"] == "upper"]
-    assert upper_ev and upper_ev[0].get("direction") == "LONG"
-    assert upper_ev[0].get("counter_doctrine") is True
-    assert upper_ev[0].get("doctrine_direction") == "SHORT"
-    assert not [e for e in events if e.get("warn_only")]
+    assert not [e for e in events if e["side"] == "upper"], events
     # the nature side: lower-edge break + close → SHORT only
     line = float(_pattern_line(pattern, "LOWER").price_at(len(pattern) - 1))
     atr_p = float((pattern["high"] - pattern["low"]).tail(14).mean())
     trig = trigger.copy()
-    trig["open"].iloc[-1] = line + 0.2 * atr_p
-    trig["close"].iloc[-1] = line - 1.1 * atr_p
-    trig["high"].iloc[-1] = trig["open"].iloc[-1] + 0.05 * atr_p
-    trig["low"].iloc[-1] = trig["close"].iloc[-1] - 0.05 * atr_p
+    last = trig.index[-1]
+    trig.loc[last, "open"] = line + 0.2 * atr_p
+    trig.loc[last, "close"] = line - 1.1 * atr_p
+    trig.loc[last, "high"] = trig.loc[last, "open"] + 0.05 * atr_p
+    trig.loc[last, "low"] = trig.loc[last, "close"] - 0.05 * atr_p
     short = [e for e in m.scan_edges(pattern, trig, "4h")
              if e["side"] == "lower" and e.get("direction") == "SHORT"]
     assert short, "lower-edge break must confirm a SHORT"
@@ -186,8 +178,9 @@ def test_detector_enabled_builds_or_cleanly_skips(tmp_path, monkeypatch):
         assert cand.direction == "LONG"
         assert cand.score >= 6 and cand.score <= 10
         md = cand.metadata
-        assert md["strategy_variant"] == "VIVA_TLBREAK"
-        assert md["public_code"].startswith("VIVA-TECHCLASSIC-")
+        assert md["strategy_variant"] == "TECHCLASSIC_NATIVE"
+        assert md["public_family"] == "TECE"
+        assert md["public_code"].startswith("VIVA-TECE-T")
         assert md["public_setup_owner"] == "TECHCLASSIC"
         assert md["viva_state"] == "S2_BREAKOUT_CLOSED"
         assert md["viva_retest_window_bars"] == 32  # DAYTRADE window
@@ -240,10 +233,11 @@ def test_reaction_history_and_fade_plan():
     trig = trigger.copy()
     # mirrored to the NATURE side (lower edge): wick below the line, close
     # back inside — the classic rejection/overshoot bar
-    trig["open"].iloc[-1] = line + 0.4 * atr_p
-    trig["close"].iloc[-1] = line + 0.15 * atr_p
-    trig["high"].iloc[-1] = line + 0.5 * atr_p
-    trig["low"].iloc[-1] = line - 0.5 * atr_p
+    last = trig.index[-1]
+    trig.loc[last, "open"] = line + 0.4 * atr_p
+    trig.loc[last, "close"] = line + 0.15 * atr_p
+    trig.loc[last, "high"] = line + 0.5 * atr_p
+    trig.loc[last, "low"] = line - 0.5 * atr_p
     events = [e for e in m.scan_edges(pattern, trig, "4h") if e["side"] == "lower"]
     assert events, "expected a lower-edge event on the overshoot bar"
     ev = events[0]
@@ -283,7 +277,8 @@ def test_other_setups_stay_pristine():
     """TLBREAK/ALBROX must carry NO TechnoClassic score surgery (stats purity,
     Viva 2026-09-10): the pattern intelligence lives in TECHCLASSIC itself and
     in the score-only HTF layer outside the detectors."""
-    src = open("analysis/setups_experimental.py", encoding="utf-8").read()
+    from pathlib import Path
+    src = Path("analysis/setups_experimental.py").read_text(encoding="utf-8")
     for forbidden in ("viva_tc_compression_bonus", "albrox_tc_compression_bonus",
                       "viva_tc_base_bonus", "compression_bonus(refine_df)",
                       "_tc_comp_bonus + _tc_base_bonus"):
@@ -443,27 +438,21 @@ def test_parallel_channel_fade_has_mid_target():
     assert "کانال" in fades[0]["scenarios"]["hold"]
 
 
-def test_crossed_line_never_fades():
-    """The ETHFI nonsense: price CLOSED above the ceiling without a rejection.
-    A line that is already broken must never spawn a fade — only break watch."""
+def test_wrong_side_cross_is_silent_and_never_fades():
+    """A close above a descending triangle's ceiling is neither a breakout
+    setup nor a rejection fade; the one-nature doctrine makes it silent."""
     m = _mod()
     pattern, trigger = _wedge_frames()
     n = len(pattern) - 1
     line = 100.0 - 0.10 * n
     trig = trigger.copy()
-    trig["open"].iloc[-1] = line
-    trig["close"].iloc[-1] = line + 0.36          # small body -> no displacement
-    trig["high"].iloc[-1] = line + 1.68
-    trig["low"].iloc[-1] = line - 0.12
+    trig.loc[trig.index[-1], "open"] = line
+    trig.loc[trig.index[-1], "close"] = line + 0.36
+    trig.loc[trig.index[-1], "high"] = line + 1.68
+    trig.loc[trig.index[-1], "low"] = line - 0.12
     events = m.scan_edges(pattern, trig, "4h", live_price=float(trig["close"].iloc[-1]))
-    up = [e for e in events if e["side"] == "upper"]
-    assert up, "upper-edge event expected on the crossed line"
-    assert up[0]["state"] != m.STATE_FADE
-    assert "fade" not in up[0]
-    # r54: the crossed upper line of a one-nature pattern is now the counter
-    # LONG break edge — never a fade, and its close-cross is confirmable.
-    if up[0].get("counter_doctrine"):
-        assert up[0].get("direction") == "LONG"
+    assert not [e for e in events if e["side"] == "upper"]
+    assert not [e for e in events if e.get("state") == m.STATE_FADE]
 
 
 def test_choose_primary_keeps_nearest_edge():

@@ -48,43 +48,43 @@ PROVIDERS: Dict[str, tuple] = {
     "TLBREAK": ("analysis.tlbreak", "tlbreak_prebreak"),
 }
 
-# ── R99q15 ONE GRID LAW (Viva 10-16, verbatim: «مهم‌ترین قسمت اینه که همه
-# چارت‌ها در تایم‌فریم های همه ستاپ ها قبل از شکست تشخیص داده بشن تا با شکست و
-# کلوز سریع تایید بشه»): EVERY setup answers on EVERY trigger frame of the
-# weekly-licence law (15m/30m/1h/2h/4h — the 1d is BIAS only in futures, R99q7).
-# The old per-setup subsets made a 2h ALBROX edge or a 4h PINVAL pin invisible
-# to the early lane, so those charts only ever spoke AFTER the break.
-# Tunable per setup: VIVA_PREBREAK_TFS_<SETUP>="15m,30m,1h" (csv), and the whole
-# grid with VIVA_PREBREAK_TFS. Never a fetch of its own — the scan bundle feeds
-# every frame (derived ones included).
-_DEFAULT_SETUP_TFS = ("15m", "30m", "1h", "2h", "4h")
+# ── 2026-11-27 setup-specific trigger surgery.  Pre-break watches the exact
+# same frames as NEW detection.  This intentionally includes TECHCLASSIC 15m's
+# private lane: creating the chain before the break is what lets its valid 5m
+# confirmation arrive before the first 15m close.  Publication still stays
+# fail-closed until that private chain grades GOLDEN.  Environment selectors may
+# NARROW these frames, never re-enable a retired detector lane.
+# No fetch is added here—the discovery bundle still feeds every retained frame.
+from analysis.setup_timeframes import setup_detection_tfs as _legal_setup_tfs
 
 
-def _grid_tfs() -> tuple:
-    _raw = str(os.getenv("VIVA_PREBREAK_TFS", "") or "").strip()
-    if _raw:
-        _tfs = tuple(x.strip().lower() for x in _raw.split(",") if x.strip())
-        if _tfs:
-            return _tfs
-    return _DEFAULT_SETUP_TFS
+def _requested_tfs(raw: str) -> tuple:
+    return tuple(dict.fromkeys(
+        x.strip().lower() for x in str(raw or "").split(",") if x.strip()))
 
 
 def setup_tfs(setup) -> tuple:
-    """The trigger frames this setup is watched on (env-overridable)."""
+    """Legal pre-break frames, optionally narrowed by an environment selector."""
     _code = str(setup or "").strip().upper()
+    _base = tuple(_legal_setup_tfs(_code))
+    if not _base:
+        return ()
     try:
         _raw = str(os.getenv(f"VIVA_PREBREAK_TFS_{_code}", "") or "").strip()
+        if not _raw:
+            _raw = str(os.getenv("VIVA_PREBREAK_TFS", "") or "").strip()
         if _raw:
-            _tfs = tuple(x.strip().lower() for x in _raw.split(",") if x.strip())
-            if _tfs:
-                return _tfs
+            _wanted = set(_requested_tfs(_raw))
+            _narrowed = tuple(tf for tf in _base if tf in _wanted)
+            if _narrowed:
+                return _narrowed
     except Exception:
         pass
-    return _grid_tfs()
+    return _base
 
 
-# kept for callers that still read the table (it always mirrors the law grid)
-SETUP_TFS: Dict[str, tuple] = {_k: _DEFAULT_SETUP_TFS for _k in PROVIDERS}
+# Compatibility table for callers that inspect the lane contract.
+SETUP_TFS: Dict[str, tuple] = {_k: tuple(_legal_setup_tfs(_k)) for _k in PROVIDERS}
 
 
 def _env_float(name: str, default: float) -> float:
@@ -398,12 +398,152 @@ def _render_patterns(ev: Dict[str, Any], edge_ts: str = "") -> list:
     return [{"type": str(ev.get("pattern") or "PATTERN"), "lines": lns}]
 
 
+def _watch_stop_contract(ev: Dict[str, Any], frame=None) -> Optional[Dict[str, Any]]:
+    """Resolve a pre-break watch's stop from its owning setup evidence.
+
+    A WATCH is not yet an entry, but its chart and later one-close confirmation
+    must already agree on the premise that would be invalidated.  No shared
+    ``edge ± ATR`` stop is legal:
+
+    * PINVAL uses the pin wick;
+    * ALBROX uses the far edge of its own zone;
+    * TECHCLASSIC uses the opposite native pattern rail (then last swing);
+    * TLBREAK uses the latest protective swing behind its watched line.
+    """
+    try:
+        setup = str(ev.get("setup") or "").upper()
+        direction = str(ev.get("direction") or "").upper()
+        entry = float(ev.get("edge") or 0.0)
+        if setup not in PROVIDERS or direction not in {"LONG", "SHORT"} or entry <= 0:
+            return None
+        anchor = 0.0
+        anchor_kind = ""
+        anchor_index = -1
+        policy = ""
+
+        # Explicit provider authority, when supplied, wins.
+        try:
+            raw = float(ev.get("stop_anchor") or 0.0)
+        except Exception:
+            raw = 0.0
+        if raw > 0:
+            anchor = raw
+            anchor_kind = str(ev.get("stop_anchor_kind") or "PROVIDER_STOP_ANCHOR")
+            policy = str(ev.get("stop_policy") or f"{setup}_WATCH_PROVIDER_ANCHOR")
+
+        if anchor <= 0 and setup == "PINVAL":
+            raw = ev.get("pin_low") if direction == "LONG" else ev.get("pin_high")
+            try:
+                anchor = float(raw or 0.0)
+            except Exception:
+                anchor = 0.0
+            anchor_kind = "PIN_WICK_EXTREME"
+            policy = "PIN_WATCH_WICK_EXTREME"
+
+        if anchor <= 0 and setup == "ALBROX":
+            zones = [z for z in (ev.get("zones") or []) if isinstance(z, dict)]
+            if zones:
+                z = zones[0]
+                try:
+                    anchor = float(z.get("bottom") if direction == "LONG"
+                                   else z.get("top"))
+                except Exception:
+                    anchor = 0.0
+            anchor_kind = "ALBROX_ZONE_FAR_EDGE"
+            policy = "ALBROX_WATCH_ZONE_FAR_EDGE"
+
+        # Current projected opposite rail from the native pattern command.
+        if anchor <= 0 and setup == "TECHCLASSIC":
+            geo = ev.get("pattern_geo") if isinstance(ev.get("pattern_geo"), dict) else {}
+            opposite = geo.get("lower" if direction == "LONG" else "upper")
+            if isinstance(opposite, dict):
+                try:
+                    anchor = float(opposite.get("price") or 0.0)
+                except Exception:
+                    anchor = 0.0
+            if anchor > 0:
+                anchor_kind = "TECHCLASSIC_OPPOSITE_PATTERN_RAIL"
+                policy = "TECHCLASSIC_WATCH_OPPOSITE_RAIL"
+
+        # Timestamped detector points are the non-refitted fallback for TC and
+        # synthetic/legacy PIN watches. Never use the traded edge's own points
+        # as a fake opposite rail for a one-line TLBREAK watch.
+        if anchor <= 0 and setup in {"TECHCLASSIC", "PINVAL"}:
+            points = (ev.get("lower_points") if direction == "LONG"
+                      else ev.get("upper_points")) or []
+            for point in reversed(points):
+                try:
+                    price = float(point.get("price") or 0.0)
+                    if ((direction == "LONG" and 0 < price < entry)
+                            or (direction == "SHORT" and price > entry)):
+                        anchor = price
+                        anchor_index = int(point.get("index", -1) or -1)
+                        break
+                except Exception:
+                    continue
+            if anchor > 0:
+                anchor_kind = ("TECHCLASSIC_OPPOSITE_PATTERN_RAIL"
+                               if setup == "TECHCLASSIC" else "PIN_PROTECTIVE_EDGE")
+                policy = ("TECHCLASSIC_WATCH_OPPOSITE_RAIL"
+                          if setup == "TECHCLASSIC" else "PIN_WATCH_PROTECTIVE_EDGE")
+
+        # A single-line TLBREAK (or TC without a complete opposite rail) is
+        # invalidated by the latest confirmed protective swing on that frame.
+        if anchor <= 0 and setup in {"TLBREAK", "TECHCLASSIC"} \
+                and frame is not None and len(frame) >= 7:
+            try:
+                from analysis.indicators import pivots as _pivots
+                highs, lows = _pivots(frame.reset_index(drop=True), 3, 3)
+                points = lows if direction == "LONG" else highs
+                causal = [p for p in points
+                          if ((direction == "LONG" and 0 < float(p["price"]) < entry)
+                              or (direction == "SHORT" and float(p["price"]) > entry))]
+                if causal:
+                    p = causal[-1]
+                    anchor = float(p["price"])
+                    anchor_index = int(p.get("index", -1) or -1)
+            except Exception:
+                anchor = 0.0
+            if anchor > 0:
+                anchor_kind = f"{setup}_WATCH_LAST_SWING"
+                policy = f"{setup}_WATCH_LAST_SWING"
+
+        # Missing setup evidence fails closed. The traded edge is not an
+        # opposite rail, wick, zone far edge, or protective swing, so using it
+        # would manufacture a stop and let an unauditable WATCH later confirm.
+        if anchor <= 0:
+            return None
+
+        if not ((0 < anchor <= entry) if direction == "LONG"
+                else (anchor >= entry > 0)):
+            return None
+        from analysis.trade_management import structural_buffer
+        buffer_value = float(structural_buffer(anchor))
+        stop = anchor - buffer_value if direction == "LONG" else anchor + buffer_value
+        if not ((0 < stop < entry) if direction == "LONG" else (stop > entry > 0)):
+            return None
+        return {
+            "owner": f"{setup}_DETECTOR",
+            "policy": policy,
+            "anchor": float(anchor),
+            "anchor_kind": anchor_kind,
+            "anchor_index": int(anchor_index),
+            "anchor_tf": str(ev.get("pattern_tf") or ev.get("tf") or "").lower(),
+            "buffer": float(buffer_value),
+            "stop": float(stop),
+        }
+    except Exception:
+        return None
+
+
 def build_watch_candidate(ev: Dict[str, Any], frame=None):
     """The pre-break WATCH chain — the anchor the confirmation later replies to."""
     from analysis.models import SignalCandidate, generate_viva_public_code
     _sym = str(ev.get("symbol") or "").upper()
     _setup = str(ev.get("setup") or "").upper()
     _tf = str(ev.get("tf") or "1h").lower()
+    if _setup == "GRAND" or _tf == "1d":
+        raise ValueError(f"retired futures pre-break trigger: {_setup} {_tf}")
     _edge = float(ev.get("edge") or 0.0)
     _atr = float(ev.get("atr") or 0.0) or max(_edge * 0.004, 1e-9)
     _dir = str(ev.get("direction") or "LONG").upper()
@@ -421,6 +561,30 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
     except Exception:
         _ts = ""
     _sgn = 1.0 if _dir == "LONG" else -1.0
+    _native_edge_unbroken = False
+    _native_checked_close = 0.0
+    if _setup == "TLBREAK":
+        # The score adapter is legal only when this exact frozen frame proves
+        # the detector edge is still unbroken. Provider labels alone are never
+        # trusted: recheck both the two-close lane rule and the latest close.
+        try:
+            _native_checked_close = float(frame["close"].iloc[-1])
+            _native_edge_unbroken = not edge_broken(ev, frame)
+            if _side == "upper":
+                _native_edge_unbroken = bool(
+                    _native_edge_unbroken
+                    and _native_checked_close <= _edge + 0.10 * _atr)
+            else:
+                _native_edge_unbroken = bool(
+                    _native_edge_unbroken
+                    and _native_checked_close >= _edge - 0.10 * _atr)
+        except Exception:
+            _native_edge_unbroken = False
+        if not _native_edge_unbroken:
+            raise ValueError("TLBREAK native WATCH evidence is missing or already broken")
+    _stop_contract = _watch_stop_contract(ev, frame)
+    if not _stop_contract:
+        raise ValueError(f"{_setup} pre-break watch has no valid owned stop anchor")
     cand = SignalCandidate(
         signal_id=f"viva-pb-{_sym}-{_setup}-{_tf}-{time.strftime('%y%m%d%H%M', time.gmtime())}",
         symbol=_sym, style=("DAYTRADE" if _tf in ("15m", "30m") else "SWING"),
@@ -436,7 +600,7 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         entry_zone_bottom=(float(_edge) if _dir == "LONG" else float(_edge) - 0.30 * _atr),
         entry_zone_top=(float(_edge) + 0.30 * _atr if _dir == "LONG" else float(_edge)),
         planned_entry=float(_edge),
-        sl=float(_edge) - _sgn * 1.5 * _atr,
+        sl=float(_stop_contract["stop"]),
         tp1=float(_edge) + _sgn * 0.8 * _height,
         tp2=float(_edge) + _sgn * 1.5 * _height,
         rr_tp1=0.0, rr_tp2=0.0,
@@ -481,7 +645,44 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         "measured": dict(_measured),
         "render_patterns": _render_patterns(ev, _geom_ts),
         "prebreak_note_fa": str(ev.get("note_fa") or ""),
+        "stop_owner": str(_stop_contract["owner"]),
+        "stop_owner_policy": str(_stop_contract["policy"]),
+        "stop_owner_locked": True,
+        "detector_stop": float(_stop_contract["stop"]),
+        "detector_stop_entry": float(_edge),
+        "stop_anchor": float(_stop_contract["anchor"]),
+        "stop_anchor_kind": str(_stop_contract["anchor_kind"]),
+        "stop_anchor_index": int(_stop_contract["anchor_index"]),
+        "stop_anchor_tf": str(_stop_contract["anchor_tf"]),
+        "stop_buffer": float(_stop_contract["buffer"]),
+        "stop_contract_version": "SETUP_OWNED_V1",
     })
+    if _setup == "TLBREAK":
+        _native = dict(ev.get("tlbreak_watch_evidence") or {})
+        _native.update({
+            "schema": "TLBREAK_TWO_PIVOT_PREBREAK_V1",
+            "owner": "TLBREAK_DETECTOR",
+            "edge_unbroken": bool(_native_edge_unbroken),
+            "checked_close": float(_native_checked_close),
+            "checked_bar_ts": str(_ts or _native.get("checked_bar_ts") or ""),
+            "edge": float(_edge),
+            "distance_atr": float(ev.get("distance_atr") or 0.0),
+            "atr": float(_atr),
+            "defining_pivots": len(list(ev.get("trendline_points") or [])),
+            "provider_score": float(ev.get("score") or 0.0),
+            "stop_policy": str(_stop_contract["policy"]),
+            "stop_anchor": float(_stop_contract["anchor"]),
+            "stop": float(_stop_contract["stop"]),
+        })
+        md["tlbreak_watch_evidence"] = _native
+        md["publication_score_adapter"] = {
+            "schema": "TLBREAK_NATIVE_WATCH_PUBLICATION_V1",
+            "applies_to": "PUBLIC_WATCH_ONLY",
+            "generic_floor_replaced": 8.0,
+            "activation_confirmation_floor": 10.0,
+            "detector_score": float(ev.get("score") or 0.0),
+            "evidence_schema": _native["schema"],
+        }
     # One pre-break identifier owns exactly one detached geometry command. For
     # PINVAL/PINWALLQ this is the strong native pattern associated with the pin
     # when one exists; otherwise it remains the pin's own one-line evidence.
@@ -526,6 +727,19 @@ def build_watch_candidate(ev: Dict[str, Any], frame=None):
         md["pin_high"] = float(ev.get("pin_high") or 0.0)
         md["pin_low"] = float(ev.get("pin_low") or 0.0)
     cand.metadata = md
+    if _setup == "TLBREAK":
+        # Geometry publication consumes the same exact two provider pivots. No
+        # fitter/render fallback may replace them at the Telegram boundary.
+        try:
+            from analysis.tlbreak import lock_tlbreak_display_pattern
+            _patterns = list(md.get("render_patterns") or [])
+            if not _patterns or not isinstance(_patterns[0], dict):
+                raise ValueError("native two-pivot render command missing")
+            lock_tlbreak_display_pattern(
+                cand, _patterns[0], owner="TLBREAK_DETECTOR",
+                reason="native_two_pivot_prebreak_watch")
+        except Exception as exc:
+            raise ValueError(f"TLBREAK native WATCH geometry invalid: {exc}") from exc
     return cand
 
 def enabled() -> bool:
@@ -557,7 +771,8 @@ def due(symbol: str) -> bool:
         return True
 
 def prebreak_candidates(bundle, *, cap: Optional[int] = None,
-                        skip_setups: Optional[Any] = None) -> List[Any]:
+                        skip_setups: Optional[Any] = None,
+                        trigger_tfs: Optional[Any] = None) -> List[Any]:
     """Mint the pre-break WATCH candidates for one symbol (the scan's own
     education lane posts them, with the chart and the standard watch budget).
 
@@ -575,6 +790,8 @@ def prebreak_candidates(bundle, *, cap: Optional[int] = None,
     if not due(symbol):
         return out
     _skip = {str(x).upper() for x in (skip_setups or ())}
+    _due_tfs = ({str(x).lower() for x in trigger_tfs}
+                if trigger_tfs is not None else None)
     _all: List[Dict[str, Any]] = []
     for setup in list(PROVIDERS.keys()):
         if len(out) >= _cap:
@@ -588,6 +805,8 @@ def prebreak_candidates(bundle, *, cap: Optional[int] = None,
             continue
         _minted: List[Dict[str, Any]] = []
         for tf in setup_tfs(setup):
+            if _due_tfs is not None and str(tf).lower() not in _due_tfs:
+                continue
             try:
                 df = bundle.get(tf)
             except Exception:

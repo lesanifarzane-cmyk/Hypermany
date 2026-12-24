@@ -312,7 +312,13 @@ def fetch_smart_money_bundle(asset: str, *, ourbit_loader: Callable | None = Non
         return None
 
 
-_TF_MS_LOCAL = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
+_TF_MS_LOCAL = {
+    "1m": 60_000, "3m": 180_000, "5m": 300_000,
+    "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+    "2h": 7_200_000, "4h": 14_400_000, "8h": 28_800_000,
+    "12h": 43_200_000, "1d": 86_400_000, "3d": 259_200_000,
+    "1w": 604_800_000,
+}
 _HTF_MAP = {"1h": "4h", "4h": "1d", "1d": None}
 _INVALID_PATTERN_SLUGS = frozenset({"", "NONE", "NULL", "UNKNOWN", "N/A"})
 _BULLISH_PATTERN_TOKENS = (

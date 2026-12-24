@@ -28,10 +28,11 @@ def test_publish_score_snapshot_written_at_discovery():
     assert src.index('publish_score') < src.index('reserve_public_code(candidate)')
 
 
-# ── 2. tool column = numbers only; ledger carries the words ───────────────
-def test_tool_pills_numeric_only_and_ledger_exists():
+# ── 2. tool column = explicit TP1/TP2/TP3; ledger carries other words ─────
+def test_tool_pills_are_explicit_tp_ranks_and_ledger_exists():
     src = open(f"{REPO}/bot/messages_v7.py", encoding="utf-8").read()
-    assert "if all(str(_lb).isdigit() for _lb, _pc, _c in _items):" in src
+    assert "if all(_is_tp_rank(_lb) for _lb, _pc, _c in _items):" in src
+    assert 'label = f"TP{_rank}"' in src
     # r34: ENGLISH abbreviations in the bottom-right ledger (Viva 09-26)
     assert "ENTRY  " in src and "INITIAL STOP  " in src and "TRAILING  " in src
     assert "LIVE  " in src and "fontsize=7.6" in src
@@ -40,9 +41,10 @@ def test_tool_pills_numeric_only_and_ledger_exists():
     assert " LIVE " in src  # still exists for unconfirmed
 
 
-def test_tool_lines_are_faint_dashed_connectors():
+def test_tool_lines_are_faint_dashed_connectors_on_the_fixed_rectangle():
     src = open(f"{REPO}/bot/messages_v7.py", encoding="utf-8").read()
-    assert "count + 4.9, color=color" in src
+    assert "ax.hlines(level, tool_start, tool_end, color=color" in src
+    assert "count + 4.9, color=color" not in src
     assert 'linestyle=(0, (3, 2)), alpha=0.55' in src
 
 

@@ -9,6 +9,7 @@ import dataclasses
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 
 def _frame(n: int = 90) -> pd.DataFrame:
@@ -190,3 +191,117 @@ def test_one_sided_detector_edge_is_drawable_and_confirmation_publishable():
         break_age_bars=0, candidate=candidate,
     )
     assert verdict["decision"] == "CONFIRM"
+
+
+def test_discovery_tally_exposes_the_five_post_detection_exits():
+    """Production read seen=7 / low_score=2 / ready_new=0 while five rows had
+    no recorded branch. Reconciliation must keep that gap visible, then close
+    it once a newly instrumented branch accounts for the same five rows."""
+    from main import _reconcile_funnel_tally
+
+    tally = {"TLBREAK": {"seen": 7, "low_score": 2, "ready_new": 0}}
+    _reconcile_funnel_tally(tally)
+    assert tally["TLBREAK"]["accounted"] == 2
+    assert tally["TLBREAK"]["unaccounted"] == 5
+
+    tally["TLBREAK"]["freshness_error"] = 3
+    tally["TLBREAK"]["score10_private_hold"] = 2
+    _reconcile_funnel_tally(tally)
+    assert tally["TLBREAK"]["accounted"] == 7
+    assert tally["TLBREAK"]["unaccounted"] == 0
+
+
+def test_frozen_ena_native_watch_substitutes_score_floor_but_not_confirmation(monkeypatch):
+    """Provider → unbroken edge → owned stop → publication, without score inflation."""
+    from pathlib import Path
+
+    from analysis.prebreak_lane import build_watch_candidate, edge_broken, normalize
+    from analysis.publication_policy import (geometry_publication_decision,
+                                             publication_decision,
+                                             tlbreak_native_watch_evidence)
+    from analysis.tlbreak import tlbreak_prebreak
+
+    fixture = (Path(__file__).resolve().parent / "fixtures" /
+               "regression_20261029" / "tlbreak" /
+               "tlbreak_ENAUSDT_1h_to_0300.csv")
+    full = pd.read_csv(fixture)
+    full["timestamp"] = pd.to_datetime(full["timestamp"])
+    # Frozen endpoint: 2026-10-22 16:00. Exactly this prefix produced the
+    # production-grade lower/SHORT pre-break edge in the forensic replay.
+    frame = full.iloc[:369].reset_index(drop=True)
+    assert frame["timestamp"].iloc[-1] == pd.Timestamp("2026-10-22 16:00:00")
+
+    events = tlbreak_prebreak(frame, "1h", symbol="ENAUSDT")
+    raw = next(event for event in events
+               if event["side"] == "lower" and event["direction"] == "SHORT")
+    event = normalize(raw, symbol="ENAUSDT", setup="TLBREAK", tf="1h")
+    assert event is not None
+    assert event["edge"] == pytest.approx(0.1975210638)
+    assert event["distance_atr"] == pytest.approx(0.094)
+    assert edge_broken(event, frame) is False
+
+    candidate = build_watch_candidate(event, frame)
+    assert candidate.score == 6  # no artificial score upgrade
+    assert candidate.sl == pytest.approx(0.20368348)
+    assert candidate.metadata["stop_anchor"] == pytest.approx(0.20348)
+    assert candidate.metadata["stop_owner"] == "TLBREAK_DETECTOR"
+    assert candidate.metadata["stop_owner_locked"] is True
+    assert candidate.metadata["tlbreak_watch_evidence"]["edge_unbroken"] is True
+
+    valid, reason = tlbreak_native_watch_evidence(candidate)
+    assert (valid, reason) == (True, "TLBREAK_NATIVE_WATCH_EVIDENCE_VALID")
+    watch = publication_decision(candidate, stage="alert")
+    assert watch.allowed is False
+    assert watch.score == 6
+    assert watch.minimum == 9
+    assert watch.reason == "SCORE_BELOW_PUBLICATION_FLOOR"
+    assert geometry_publication_decision(candidate, stage="alert").allowed is True
+
+    # Native geometry remains valid evidence, but no setup/evidence adapter may
+    # substitute for the permanent 9/10 public floor at any stage or time.
+    monkeypatch.setenv("VIVA_SCORE10_WINDOW_ENABLED", "0")
+    blocked = publication_decision(candidate, stage="confirmation")
+    assert blocked.allowed is False
+    assert blocked.minimum == 9
+    candidate.metadata["education_message_id"] = 123
+    assert publication_decision(candidate, stage="verdict").allowed is False
+    assert publication_decision(candidate, stage="approach").allowed is False
+    candidate.score = 9
+    assert publication_decision(candidate, stage="confirmation").allowed is True
+
+
+def test_tlbreak_native_watch_adapter_fails_closed_when_stop_or_edge_is_tampered():
+    from pathlib import Path
+
+    from analysis.prebreak_lane import build_watch_candidate, normalize
+    from analysis.publication_policy import (
+        publication_decision, tlbreak_native_watch_evidence,
+    )
+    from analysis.tlbreak import tlbreak_prebreak
+
+    fixture = (Path(__file__).resolve().parent / "fixtures" /
+               "regression_20261029" / "tlbreak" /
+               "tlbreak_ENAUSDT_1h_to_0300.csv")
+    frame = pd.read_csv(fixture).iloc[:369].reset_index(drop=True)
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"])
+    raw = next(event for event in tlbreak_prebreak(frame, "1h", symbol="ENAUSDT")
+               if event["side"] == "lower")
+    event = normalize(raw, symbol="ENAUSDT", setup="TLBREAK", tf="1h")
+    candidate = build_watch_candidate(event, frame)
+
+    candidate.sl = candidate.planned_entry - 0.001  # wrong side for SHORT
+    stopped_ok, stopped_reason = tlbreak_native_watch_evidence(candidate)
+    assert stopped_ok is False
+    assert stopped_reason in {
+        "STOP_FIELD_DIVERGENCE", "SHORT_STOP_NOT_BEHIND_STRUCTURE"}
+    stopped = publication_decision(candidate, stage="alert")
+    assert stopped.allowed is False
+    assert stopped.reason == "SCORE_BELOW_PUBLICATION_FLOOR"
+
+    candidate = build_watch_candidate(event, frame)
+    candidate.metadata["tlbreak_watch_evidence"]["edge_unbroken"] = False
+    broken_ok, broken_reason = tlbreak_native_watch_evidence(candidate)
+    assert (broken_ok, broken_reason) == (False, "UNBROKEN_FRAME_PROOF_MISSING")
+    broken = publication_decision(candidate, stage="alert")
+    assert broken.allowed is False
+    assert broken.reason == "SCORE_BELOW_PUBLICATION_FLOOR"

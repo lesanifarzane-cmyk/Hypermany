@@ -124,12 +124,12 @@ def test_tc_gate_blocks_a_chase_and_keeps_a_fresh_break():
 def test_spot_confirm_ladder_is_one_step_below():
     from analysis.spot_engine import spot_confirm_tf, spot_tohom_tf
     assert spot_confirm_tf("4h") == "1h"
-    assert spot_confirm_tf("8h") == "4h"  # R66 (Viva ruling): 8h confirms on 4h
-    assert spot_tohom_tf("8h") == "1h"    # and TOHOM reads 1h (one step below 4h)
-    assert spot_confirm_tf("12h") == "4h"
     assert spot_confirm_tf("1d") == "4h"
     assert spot_confirm_tf("3d") == "1d"
     assert spot_confirm_tf("1w") == "1d"
+    # Retired trigger views cannot retain a hidden confirmation/TOHOM lane.
+    assert spot_confirm_tf("8h") is None and spot_tohom_tf("8h") is None
+    assert spot_confirm_tf("12h") is None and spot_tohom_tf("12h") is None
 
 
 def test_find_break_bar_returns_the_first_clearing_close():
@@ -669,16 +669,15 @@ def test_spot_chart_never_refits_its_snapshot():
 
 # ── 13. R66 standardized ladders & TOHOM ────────────────────────────────────
 def test_r66_ladders_standardized():
-    """Viva 10-03: Every timeframe confirms on the TF one step below, and
-    TOHOM reads one step below that.
-    Spot 8h -> confirm 4h -> TOHOM 1h.
-    Futures 2h -> confirm 30m -> TOHOM 15m.
-    DAYTRADE PINVAL includes 15m trigger."""
+    """Legal Spot frames retain their lower confirmation lane; retired 8h/12h
+    cannot leak back in. Futures confirmation and PINVAL laws stay untouched."""
     from analysis.spot_engine import spot_confirm_tf, spot_tohom_tf
     from analysis.confirm_r62 import tohom_sub_tf
     from analysis.setups_experimental import PINVAL_TF_BY_STYLE
-    assert spot_confirm_tf("8h") == "4h"
-    assert spot_tohom_tf("8h") == "1h"
+    assert spot_confirm_tf("1d") == "4h"
+    assert spot_tohom_tf("1d") == "1h"
+    assert spot_confirm_tf("8h") is None and spot_tohom_tf("8h") is None
+    assert spot_confirm_tf("12h") is None and spot_tohom_tf("12h") is None
     assert tohom_sub_tf("2h") == "15m"
     assert "15m" in PINVAL_TF_BY_STYLE["DAYTRADE"]
 

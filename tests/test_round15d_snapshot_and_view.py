@@ -3,9 +3,9 @@
 1. «اون اسنپ‌شات که گفتی چی شد؟ انجام بده» → the confirmation moment freezes
    entry / stop / target ladder / render commands (confirmed_snapshot) and every
    later absorb or update must re-impose it — only trailing and hit-index move.
-2. «ابزار لانگ و شورت مثل چارت لینک کش اومده … به‌جاش یه تایم بالاتر بره» →
-   a tool that spans more than its own designed tape (42 forward bars) is
-   re-rendered ONE timeframe up with the ordered note, shape and place intact.
+2. Temporal clarification → price contact never changes TF; only an owned 1H
+   futures tool may step once to 2H after a fully closed candle passes its
+   right-time edge, preserving the accepted candle-column count.
 """
 
 import os
@@ -25,12 +25,12 @@ def _confirmed():
         setup_code="PINWALLQ", setup_name="t", strategy_fa="t",
         direction="SHORT", score=8, status="CONFIRMED",
         entry_zone_bottom=91.4, entry_zone_top=92.0, planned_entry=91.8,
-        sl=93.4, tp1=90.2, tp2=88.9, rr_tp1=1.0, rr_tp2=2.0, bias="BEAR",
+        sl=93.4, tp1=90.2, tp2=87.0, rr_tp1=1.0, rr_tp2=3.0, bias="BEAR",
         trigger_timeframe="15m", mandatory_gates={"zone": True},
         created_at="2026-09-21T09:03:00+00:00",
         confirmed_at="2026-09-21T09:05:00+00:00",
         metadata={"atr": 0.8, "touched": True,
-                  "target_ladder": {"targets": [90.2, 88.9, 87.1],
+                  "target_ladder": {"targets": [90.2, 88.6, 87.0],
                                     "weights": [60.0, 20.0, 20.0],
                                     "path_pct": 4.2},
                   "tool_entry_ts": "2026-09-21T09:04:00+00:00",
@@ -44,9 +44,14 @@ def test_confirmation_freezes_the_whole_plan():
     cand = _confirmed()
     snap = freeze_confirmed_snapshot(cand)
     assert snap["entry"] == 91.8 and snap["sl"] == 93.4
-    assert snap["targets"] == [90.2, 88.9, 87.1]
+    assert snap["targets"] == [90.2, 88.6, 87.0]
     assert snap["weights"] == [60.0, 20.0, 20.0]
-    assert snap["tool_entry_ts"] == "2026-09-21T09:04:00+00:00"
+    assert pd.Timestamp(snap["tool_confirmation_ts"]) == pd.Timestamp(
+        "2026-09-21 09:05:00")
+    assert pd.Timestamp(snap["tool_entry_ts"]) == pd.Timestamp("2026-09-21 09:00:00")
+    assert pd.Timestamp(snap["tool_right_ts"]) == pd.Timestamp("2026-09-21 10:07:30")
+    assert snap["tool_width_bars"] == 4.5
+    assert snap["tool_geometry_schema"] == "CONFIRMATION_BUCKET_CANDLE_COUNT_V2"
     assert snap["pattern_band"]["kind"] == "WEDGE_FALLING"
     assert cand.metadata["confirmed_snapshot_fa"]
 
@@ -62,15 +67,20 @@ def test_an_update_or_absorb_can_never_slide_a_confirmed_plan():
     cand.tp2 = 60.0
     cand.metadata["target_ladder"] = {"targets": [70.0, 60.0], "weights": [60.0, 40.0]}
     cand.metadata["tool_entry_ts"] = "2026-09-22T00:00:00+00:00"
+    cand.metadata["tool_right_ts"] = "2030-01-01T00:00:00+00:00"
     assert apply_confirmed_snapshot(cand) is True
     assert cand.planned_entry == 91.8 and cand.sl == 93.4
     # Scalar TP2 is the final executable leg of the same canonical 3-target
     # plan; it may not retain the old second-leg value beside a different
     # lifecycle ladder.
-    assert cand.tp1 == 90.2 and cand.tp2 == 87.1
-    assert cand.metadata["target_ladder"]["targets"] == [90.2, 88.9, 87.1]
+    assert cand.tp1 == 90.2 and cand.tp2 == 87.0
+    assert cand.metadata["target_ladder"]["targets"] == [90.2, 88.6, 87.0]
     assert cand.metadata["target_ladder"]["weights"] == [60.0, 20.0, 20.0]
-    assert cand.metadata["tool_entry_ts"] == "2026-09-21T09:04:00+00:00"
+    assert pd.Timestamp(cand.metadata["tool_entry_ts"]) == pd.Timestamp(
+        "2026-09-21 09:00:00")
+    assert pd.Timestamp(cand.metadata["tool_right_ts"]) == pd.Timestamp(
+        "2026-09-21 10:07:30")
+    assert cand.metadata["tool_width_bars"] == 4.5
     # Re-applying an already-correct snapshot must be byte-stable; the old
     # wall-clock stamp forced a full Supabase payload UPDATE every monitor tick.
     repaired = cand.to_json()
@@ -127,16 +137,14 @@ def _quiet_frame(entry_ts, bars=150):
                          "close": [11.2] * bars, "volume": [1000] * bars})
 
 
-def test_a_days_old_tool_is_never_shown_stretched_on_the_trigger_tf():
-    """The LINK case: a 15m tool that has been alive for days must come out on
-    ONE TF up with its own shape — never as a canvas-wide stretched box."""
+def test_a_days_old_15m_tool_has_no_generalized_timeframe_step():
+    """Age/canvas pressure cannot recreate the retired 15m→1h ladder."""
     import bot.messages_v7 as M
     cand = _view_candidate(tool_entry_ts="2026-09-17T05:00:00+00:00")
     frame = _quiet_frame(pd.Timestamp("2026-09-17 05:00"), bars=150)
-    now = pd.Timestamp("2026-09-21 12:00")          # ~430 bars of 15m later
-    view, escaped, note = M._lifecycle_view_plan(cand, now=now, frame=frame)
-    assert view == "1h", (view, note)
-    assert escaped >= 1 and note
+    now = pd.Timestamp("2026-09-21 12:00")
+    assert M._lifecycle_view_plan(cand, now=now, frame=frame) == (
+        "15m", 0, "")
 
 
 def test_a_wide_tool_without_escape_never_steps_up(monkeypatch):
@@ -157,9 +165,9 @@ def test_a_wide_tool_without_escape_never_steps_up(monkeypatch):
 def test_inside_the_designed_tape_the_view_stays_on_the_trigger_tf():
     import bot.messages_v7 as M
     cand = _view_candidate(tool_entry_ts="2026-09-21T09:00:00+00:00")
-    frame = _quiet_frame(pd.Timestamp("2026-09-21 09:00"), bars=43)
+    frame = _quiet_frame(pd.Timestamp("2026-09-21 09:00"), bars=5)
     view, escaped, note = M._lifecycle_view_plan(
-        cand, now=pd.Timestamp("2026-09-21 19:30"), frame=frame)   # 42 bars
+        cand, now=pd.Timestamp("2026-09-21 10:00"), frame=frame)   # 4 bars
     assert (view, escaped) == ("15m", 0), (view, note)
 
 

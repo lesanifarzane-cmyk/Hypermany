@@ -1,10 +1,10 @@
 """Viva 09-20 time-axis law — regression guards.
 
 The tool (entry / stop / TP ladder / trendline) must NEVER slide along the
-time axis. The alerts and confirmation charts stay pinned to the trigger TF;
-the lifecycle renders (TP hits, live charts, final results) step the SAME
-anchored tool up to a higher TF once candles have outrun it, and the message
-carries the one/two-line Persian explanation he ordered.
+time axis. Alerts and confirmation charts stay pinned to Trigger TF.  Under the
+clarified policy only owned futures tools born on 1H may step once to 2H after
+a fully closed temporal escape; price contact and every other Trigger TF stay
+native.
 """
 import unittest
 from datetime import datetime, timezone
@@ -49,16 +49,18 @@ def _candidate(tf="15m", anchor_min_ago=20.0, entry_min_ago=20.0):
     cand.metadata = {
         "tool_anchor_ts": str(now - pd.Timedelta(minutes=anchor_min_ago)),
         "tool_entry_ts": str(now - pd.Timedelta(minutes=entry_min_ago)),
-        "target_ladder": {"targets": [106.0, 110.0, 113.0, 116.0, 119.0],
-                          "weights": [40, 30, 30, 0, 0], "hit_index": 0},
+        "target_ladder": {"targets": [104.0, 108.5, 113.0],
+                          "weights": [60, 20, 20], "hit_index": 0},
     }
     return cand
 
 
 class ViewPlanTests(unittest.TestCase):
-    """His clarified rule: the 40 bars were an example — ANY number of candles
-    that left the tool triggers the higher-TF live chart, and while price is
-    still inside the long/short tool the trigger TF stays."""
+    """Legacy 15m fixtures prove that no generalized/price-based ladder remains.
+
+    The positive 1H→2H acceptance cases live in
+    test_position_tool_temporal_step_20261128.py.
+    """
 
     def _frame_after_entry(self, entry_ts, bars, price=None):
         """Trigger-TF tape: `bars` closed candles after the entry candle."""
@@ -76,71 +78,63 @@ class ViewPlanTests(unittest.TestCase):
     def test_inside_tool_stays_on_trigger_tf(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        frame = self._frame_after_entry(_NOW_REF, bars=10, price=101.0)
+        frame = self._frame_after_entry(_NOW_REF, bars=4, price=101.0)
         view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=150), frame=frame)
+            cand, now=_NOW_REF + pd.Timedelta(minutes=60), frame=frame)
         self.assertEqual(view, "15m")
         self.assertEqual(escaped, 0)
         self.assertEqual(note, "")
 
-    def test_one_candle_past_the_tool_edge_is_enough(self):
+    def test_15m_candle_past_edge_has_no_authorized_step(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        rows = []  # 45 candles after entry: the tool edge is 42 bars out
-        for i in range(45):
+        rows = []
+        for i in range(5):
             _t = _NOW_REF + pd.Timedelta(minutes=15 * (i + 1))
             rows.append({"timestamp": _t, "open": 101.0, "high": 101.3,
                          "low": 100.8, "close": 101.0, "volume": 1000})
         frame = pd.DataFrame(rows)
-        view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 46), frame=frame)
-        self.assertEqual(view, "1h")
-        self.assertGreaterEqual(escaped, 1)
-        self.assertIn("پس از خروج", note)
-        self.assertIn("تایم فریم ۱ ساعته", note)
-        self.assertIn("جابه‌جا نشده", note)
+        self.assertEqual(_lifecycle_view_plan(
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 6), frame=frame),
+            ("15m", 0, ""))
 
-    def test_exactly_42_candles_is_still_the_trigger_tf(self):
+    def test_four_candles_are_still_inside_the_4_5_bar_tool(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
+        inside_bars = int(TOOL_FORWARD_BARS)
         rows = [{"timestamp": _NOW_REF + pd.Timedelta(minutes=15 * (i + 1)),
                  "open": 101.0, "high": 101.3, "low": 100.8, "close": 101.0,
-                 "volume": 1000} for i in range(TOOL_FORWARD_BARS)]
+                 "volume": 1000} for i in range(inside_bars)]
         frame = pd.DataFrame(rows)
         view, escaped, _note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * (TOOL_FORWARD_BARS + 1)),
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * inside_bars),
             frame=frame)
         self.assertEqual((view, escaped), ("15m", 0))
 
-    def test_price_out_of_the_band_steps_up_even_early(self):
-        """A stop-out candle is OUTSIDE the tool price band → higher TF."""
+    def test_price_out_of_the_band_never_steps_up(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        frame = self._frame_after_entry(_NOW_REF, bars=6, price=101.0)
-        frame.loc[frame.index[-1], "close"] = 97.4   # through the 98.0 stop
-        view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 7), frame=frame)
-        self.assertEqual(view, "1h")
-        self.assertGreaterEqual(escaped, 1)
-        self.assertTrue(note)
+        frame = self._frame_after_entry(_NOW_REF, bars=2, price=101.0)
+        frame.loc[frame.index[-1], "low"] = 97.4
+        self.assertEqual(_lifecycle_view_plan(
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 3), frame=frame),
+            ("15m", 0, ""))
 
-    def test_above_the_top_pill_steps_up(self):
+    def test_above_the_top_pill_stays_on_trigger_tf(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        frame = self._frame_after_entry(_NOW_REF, bars=5, price=120.0)  # > 119
-        view, _escaped, _note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 6), frame=frame)
-        self.assertEqual(view, "1h")
+        frame = self._frame_after_entry(_NOW_REF, bars=2, price=120.0)  # > TP3
+        self.assertEqual(_lifecycle_view_plan(
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 3), frame=frame),
+            ("15m", 0, ""))
 
-    def test_very_old_tool_still_steps_exactly_once_to_1h(self):
+    def test_very_old_15m_tool_still_has_no_step_rung(self):
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
         frame = self._frame_after_entry(_NOW_REF, bars=900, price=101.0)
-        view, escaped, note = _lifecycle_view_plan(
-            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 901), frame=frame)
-        self.assertEqual(view, "1h")
-        self.assertGreaterEqual(escaped, 1)
-        self.assertIn("۱ ساعته", note)
+        self.assertEqual(_lifecycle_view_plan(
+            cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 901), frame=frame),
+            ("15m", 0, ""))
 
     def test_1d_tool_has_nowhere_to_step(self):
         cand = _candidate(tf="1d", anchor_min_ago=0.0, entry_min_ago=0.0)
@@ -153,14 +147,13 @@ class ViewPlanTests(unittest.TestCase):
         self.assertEqual(view, "1d")
         self.assertEqual(note, "")
 
-    def test_no_tape_falls_back_to_the_clock(self):
-        """No frame available: the clock alone decides (never stalls)."""
+    def test_no_tape_cannot_invent_an_escape_from_the_clock(self):
+        """No candle evidence means no authorized timeframe step-up."""
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata["tool_entry_ts"] = str(_NOW_REF)
-        view, escaped, _note = _lifecycle_view_plan(
+        view, escaped, note = _lifecycle_view_plan(
             cand, now=_NOW_REF + pd.Timedelta(minutes=15 * 50), frame=None)
-        self.assertEqual(view, "1h")
-        self.assertGreaterEqual(escaped, 1)
+        self.assertEqual((view, escaped, note), ("15m", 0, ""))
 
     def test_missing_anchors_fail_safe_to_trigger_tf(self):
         cand = _candidate()
@@ -204,7 +197,7 @@ class RenderCommandAnchorTests(unittest.TestCase):
 
 
 class EventAnchorTests(unittest.TestCase):
-    def test_event_candidate_carries_fill_time_as_tool_entry(self):
+    def test_event_candidate_anchors_tool_to_confirmation_not_later_fill(self):
         cand = _event_chart_candidate({
             "signal_id": "viva-BTC-SC-LSR-0920-TEST", "symbol": "BTCUSDT",
             "direction": "LONG", "entry": 99.5, "original_sl": 98.0,
@@ -213,7 +206,8 @@ class EventAnchorTests(unittest.TestCase):
             "confirmed_at": "2026-09-20 10:00:00",
             "entry_filled_at": "2026-09-20 10:15:00",
         })
-        self.assertEqual(cand.metadata["tool_entry_ts"], "2026-09-20 10:15:00")
+        self.assertEqual(cand.metadata["tool_entry_ts"], "2026-09-20 10:00:00")
+        self.assertEqual(cand.metadata["tool_confirmation_ts"], "2026-09-20 10:00:00")
         self.assertEqual(cand.metadata["tool_anchor_ts"], "2026-09-20 10:00:00")
 
     def test_event_candidate_falls_back_to_confirmed_at(self):
@@ -246,7 +240,7 @@ class LifecycleFrameFallbackTests(unittest.TestCase):
         self.assertEqual(cand.metadata["chart_view_note"], "")
         self.assertEqual(cand.metadata["chart_tf_scale"], 1.0)
 
-    def test_stage_opt_in_steps_up_and_default_remains_native(self):
+    def test_stage_opt_in_cannot_invent_a_15m_to_1h_rung(self):
         from bot.messages_v7 import generate_chart, _lifecycle_chart_frame
         cand = _candidate(anchor_min_ago=0.0, entry_min_ago=0.0)
         cand.metadata.update({
@@ -258,21 +252,18 @@ class LifecycleFrameFallbackTests(unittest.TestCase):
                  "open": 101.0, "high": 101.3, "low": 100.8, "close": 101.0,
                  "volume": 1000} for i in range(55)]
         narrow = pd.DataFrame(rows)
-        hourly = _frame(150, "1h")
-        with patch("data.fetcher.get_klines",
-                   side_effect=lambda _s, tf, *_a, **_k: hourly if tf == "1h" else narrow):
+        with patch("data.fetcher.get_klines", return_value=narrow):
             native = _lifecycle_chart_frame(
                 cand, [], now=_NOW_REF + pd.Timedelta(minutes=15 * 56))
             self.assertIs(native, narrow)
-            self.assertEqual(cand.metadata["chart_view_tf"], "15m")
             final = _lifecycle_chart_frame(
                 cand, [], now=_NOW_REF + pd.Timedelta(minutes=15 * 56),
                 allow_higher_tf=True)
             image = generate_chart(final, cand, confirmed=True)
-        self.assertIs(final, hourly)
-        self.assertEqual(cand.metadata["chart_view_tf"], "1h")
-        self.assertEqual(cand.metadata["chart_tf_scale"], 0.25)
-        self.assertTrue(cand.metadata["chart_view_note"])
+        self.assertIs(final, narrow)
+        self.assertEqual(cand.metadata["chart_view_tf"], "15m")
+        self.assertEqual(cand.metadata["chart_tf_scale"], 1.0)
+        self.assertEqual(cand.metadata["chart_view_note"], "")
         self.assertIsNotNone(image)
         self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
 

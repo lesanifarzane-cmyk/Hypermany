@@ -13,6 +13,11 @@ from functools import lru_cache
 
 _LOGGER = logging.getLogger(__name__)
 
+# Product law: at most two simultaneously confirmed pre-TP1 positions for one
+# (symbol, trigger timeframe, setup). Discovery/pre-confirm chains own separate
+# seats and must never be counted against this execution boundary.
+CONFIRMED_POSITION_CAP = 2
+
 
 def env_int(
     name: str,
@@ -68,11 +73,13 @@ class Settings:
     # Viva 2026-09-11 (final chain doctrine): per scan cycle only this many
     # NEW detailed alerts may be published — the rest defer to the next scan.
     education_max_per_scan: int = 16
-    # R99q (Viva 10-15, verbatim): the licence is a CONCURRENCY seat count,
-    # not a 24h publish quota — «۳ سیگنال همزمان روی یک نماد در یک تایم
-    # فریم … هر ستاپ … کلا ۱۸ سیگنال همزمان». Three live unfolding chains
-    # per (symbol, setup, trigger-TF); the seat frees when a chain resolves.
-    chains_per_symbol_setup_24h: int = 3
+    # Pre-confirm WATCH capacity (not an execution-position permission): three
+    # unfolding analyses may coexist per (symbol, setup, trigger-TF).  The old
+    # ``*_24h`` name is retained only as an environment/config compatibility
+    # alias; confirmed pre-TP1 execution is independently hard-clamped to two
+    # by CONFIRMED_POSITION_CAP at the persistence boundary.
+    preconfirm_chains_per_symbol_setup_tf: int = 3
+    chains_per_symbol_setup_24h: int = 3  # deprecated alias; never position cap
     # …and the turn-taking («نقش نوبتی») holds per chain: a detection inside
     # the ZONE of a live chain feeds that chain's UPDATE slot; a detection in
     # a new zone takes the next free seat.
@@ -155,10 +162,10 @@ class Settings:
     # simply more truthful for pivots, trendlines and zones.
     chart_log_all: bool = True
     # Public signal law: diagnostics may retain weaker rows, but Telegram
-    # publication and execution both start at 8/10.  Environment variables may
-    # tighten this floor; they may never weaken it.
-    educational_min_score: int = 8
-    execution_min_score: int = 8
+    # publication and execution both start permanently at 9/10. Environment
+    # variables may tighten this floor; they may never weaken it.
+    educational_min_score: int = 9
+    execution_min_score: int = 9
     candidate_expiry_hours_swing: int = 168    # 4H stream: live until resolved (Viva 2026-09-14)
     candidate_expiry_hours_scalp: int = 12
     candidate_expiry_hours_grand: int = 336    # 1D stream: every day until break/invalidation
@@ -228,11 +235,17 @@ class Settings:
     # (e.g. "SOLUSDT,ETHUSDT"); empty string = no symbol restriction.
     experimental_p1234_symbols: str = "SOLUSDT"
     # Experimental TLBREAK (trendline/channel breakout) detector.
-    experimental_tlbreak_enabled: bool = True
+    # Owner rule 2026-12-19: «تی البریک خاموش» must mean the whole family is
+    # OFF. The legacy experimental lane used to default ON and kept running
+    # (and publishing) behind VIVA_TLBREAK_ENABLED=false — hidden background
+    # burn. It is now opt-in: set EXPERIMENTAL_TLBREAK_ENABLED=1 explicitly
+    # only to run the legacy R&D lane; VIVA_TLBREAK_ENABLED drives the
+    # validated product lane.
+    experimental_tlbreak_enabled: bool = False
     viva_tlbreak_enabled: bool = True
-    # TechnoClassic (stage 5): 4H/1D classical-pattern lifecycle. NEAR/READY
-    # pre-break previews + real TECHCLASSIC candidates on confirmed breaks
-    # (retest + lower-TF BOS via the shared VIVA_TLBREAK state machine).
+    # TechnoClassic (stage 5): intraday Setup lifecycle; 1d is context only.
+    # Real candidates use the governed futures trigger frames, while the
+    # optional legacy pre-break preview must not mint a daily pattern alert.
     technoclassic_enabled: bool = True
     technoclassic_preview_alerts: bool = True
     technoclassic_cooldown_hours: float = 8.0
@@ -240,7 +253,7 @@ class Settings:
     # reality build (Viva bug report 2026-09-10)
     # r30 (Viva 09-26 verdict): «۳۰ دقیقه و ۲ ساعته هم بد نیست، خوبه —
     # کیفیت بهتری داره» → 30m and 2h join the TechnoClassic pattern TFs.
-    technoclassic_pattern_tfs: str = "30m,1h,2h,4h,1d"
+    technoclassic_pattern_tfs: str = "30m,1h,2h,4h"
     technoclassic_reject_rate: float = 0.6
     technoclassic_stale_atr: float = 1.5
     technoclassic_htf_scoring: bool = True
@@ -274,9 +287,10 @@ class Settings:
     # Paper/test mode must never drop a technically-confirmed signal because
     # a portfolio allocation cap is full. Turn on explicitly for live execution.
     portfolio_guard_enabled: bool = False
-    # Paper-research capacity per symbol/trigger. Correlated samples are tagged
-    # separately in analytics and do not imply live portfolio sizing.
-    max_signals_per_symbol_trigger: int = 3
+    # Confirmed-position capacity per (symbol, trigger, setup). This is an
+    # execution boundary only; public watches and pre-confirm chains are not
+    # consumed by it.
+    max_signals_per_symbol_trigger: int = CONFIRMED_POSITION_CAP
     max_open_trades: int = 5
     max_correlated_trades: int = 2
     daily_loss_limit_percent: float = 3.0
@@ -303,7 +317,10 @@ class Settings:
     watchlist_max_spread_percent: float = 0.25
     watchlist_min_listing_days: int = 14
     # Current product universe: global liquid crypto plus oil/gold/silver only.
-    watchlist_allowed_asset_classes: str = "CRYPTO,METAL,COMMODITY"
+    # Generic scanner lanes are native crypto only. The exact XAU/SILVER/BRENT
+    # macro seats are admitted by their explicit universe roles, never by this
+    # broad class switch.
+    watchlist_allowed_asset_classes: str = "CRYPTO"
     watchlist_max_forex_symbols: int = 0
     watchlist_max_tradfi_symbols: int = 15
     scalp_min_turnover_usd: float = 20_000_000.0
@@ -329,7 +346,13 @@ class Settings:
             channel_name=os.getenv("CHANNEL_NAME", cls.channel_name),
             full_scan_minutes=_int("FULL_SCAN_MINUTES", cls.full_scan_minutes),
             education_max_per_scan=_int("EDUCATION_MAX_PER_SCAN", cls.education_max_per_scan),
-            chains_per_symbol_setup_24h=_int("CHAINS_PER_SYMBOL_SETUP_24H", cls.chains_per_symbol_setup_24h),
+            preconfirm_chains_per_symbol_setup_tf=_int(
+                "PRECONFIRM_CHAINS_PER_SYMBOL_SETUP_TF",
+                _int("CHAINS_PER_SYMBOL_SETUP_24H",
+                     cls.preconfirm_chains_per_symbol_setup_tf)),
+            chains_per_symbol_setup_24h=_int(
+                "CHAINS_PER_SYMBOL_SETUP_24H",
+                cls.chains_per_symbol_setup_24h),
             chain_slot_gate_enabled=_bool("CHAIN_SLOT_GATE_ENABLED", cls.chain_slot_gate_enabled),
             monitor_minutes=_int("MONITOR_MINUTES", cls.monitor_minutes),
             live_styles=os.getenv("LIVE_STYLES", cls.live_styles),
@@ -370,9 +393,9 @@ class Settings:
             chart_log_all=_bool("CHART_LOG_ALL", cls.chart_log_all),
             scan_offset_minute=_int("SCAN_OFFSET_MINUTE", cls.scan_offset_minute),
             educational_min_score=max(
-                8, _int("EDUCATIONAL_MIN_SCORE", cls.educational_min_score)),
+                9, _int("EDUCATIONAL_MIN_SCORE", cls.educational_min_score)),
             execution_min_score=max(
-                8, _int("EXECUTION_MIN_SCORE", cls.execution_min_score)),
+                9, _int("EXECUTION_MIN_SCORE", cls.execution_min_score)),
             candidate_expiry_hours_swing=_int("CANDIDATE_EXPIRY_HOURS_SWING", cls.candidate_expiry_hours_swing),
             candidate_expiry_hours_grand=_int("CANDIDATE_EXPIRY_HOURS_GRAND", cls.candidate_expiry_hours_grand),
             candidate_expiry_hours_daytrade=_int("CANDIDATE_EXPIRY_HOURS_DAYTRADE", cls.candidate_expiry_hours_daytrade),
@@ -432,7 +455,10 @@ class Settings:
             max_risk_percent=_float("MAX_RISK_PERCENT", cls.max_risk_percent),
             max_margin_percent=_float("MAX_MARGIN_PERCENT", cls.max_margin_percent),
             portfolio_guard_enabled=_bool("PORTFOLIO_GUARD_ENABLED", cls.portfolio_guard_enabled),
-            max_signals_per_symbol_trigger=_int("MAX_SIGNALS_PER_SYMBOL_TRIGGER", cls.max_signals_per_symbol_trigger),
+            max_signals_per_symbol_trigger=max(
+                1, min(CONFIRMED_POSITION_CAP,
+                       _int("MAX_SIGNALS_PER_SYMBOL_TRIGGER",
+                            cls.max_signals_per_symbol_trigger))),
             max_open_trades=_int("MAX_OPEN_TRADES", cls.max_open_trades),
             max_correlated_trades=_int("MAX_CORRELATED_TRADES", cls.max_correlated_trades),
             daily_loss_limit_percent=_float("DAILY_LOSS_LIMIT_PERCENT", cls.daily_loss_limit_percent),

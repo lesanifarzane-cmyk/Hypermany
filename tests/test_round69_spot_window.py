@@ -18,7 +18,7 @@ def _df(n):
                          "low": 99.0, "close": 100.5, "volume": 10.0})
 
 
-def _cand(spot=True):
+def _cand(spot=True, frame=None):
     c = SignalCandidate(
         signal_id="W69", symbol="QQQUSDT", style="SWING",
         setup_code="SPOTBREAK", setup_name="SPOTBREAK", strategy_fa="SPOT",
@@ -29,7 +29,33 @@ def _cand(spot=True):
         metadata={}, created_at="2026-10-11T00:00:00",
         expires_at="2027-10-11T00:00:00")
     if spot:
-        c.metadata = {"market": "SPOT", "is_spot": True, "chart_view_tf": "4h"}
+        frame = frame if frame is not None else _df(180)
+        n = len(frame)
+        touches = [n - 100, n - 70, n - 40, n - 10]
+        level = float(frame["high"].iloc[touches[0]])
+        line = {
+            "side": "HIGH", "log_fit": False, "slope": 0.0,
+            "intercept": level, "x0": touches[0], "x1": touches[-1],
+            "touch_indices": touches, "touch_count": len(touches),
+            "points": [
+                {"index": touches[0], "price": level},
+                {"index": touches[-1], "price": level},
+            ],
+            "exact_anchor_pair": True,
+        }
+        c.metadata = {
+            "market": "SPOT", "is_spot": True, "chart_view_tf": "4h",
+            "spot_lane": "LIVE", "spot_macro": False,
+            "spot_alert_stage": "TOUCH", "spot_alert_side": "HIGH",
+            "pattern_type": "TRENDLINE",
+            "render_patterns": [{
+                "type": "TRENDLINE", "law_slug": "TRENDLINE",
+                "trendline_direction": "HORIZONTAL",
+                "shape": "single", "pattern_tf": "4h",
+                "spot_geometry_contract": "SINGLE_4_TOUCH_WICK_V2",
+                "lines": [line],
+            }],
+        }
     return c
 
 
@@ -52,11 +78,60 @@ def test_spot_chart_trims_to_scan_window_before_live_row(monkeypatch):
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    full = _df(340)
-    out = M.generate_chart(full, _cand(spot=True), confirmed=False)
+    full = _df(460)
+    render_frame = full.tail(_spot_count("4h")).reset_index(drop=True)
+    out = M.generate_chart(full, _cand(spot=True, frame=render_frame),
+                           confirmed=False)
     assert out is not None
-    assert seen["n"] == _spot_count("4h") == 300
+    assert seen["n"] == _spot_count("4h") == 420
     assert seen["last_ts"] == pd.Timestamp(full["timestamp"].iloc[-1])
+
+
+def test_spot_atomic_quote_keeps_detector_indices_and_appends_row_n(monkeypatch):
+    """A cap-sized detector tape plus event quote is N+1, not tail(N)."""
+    import bot.messages_v7 as M
+    from analysis.spot_engine import _spot_count
+    seen = {}
+
+    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
+        seen["n"] = len(df)
+        seen["first"] = pd.Timestamp(df["timestamp"].iloc[0])
+        seen["last"] = pd.Timestamp(df["timestamp"].iloc[-1])
+        seen["first_index"] = int(a["upper"].first_index)
+        return b"PNG" * 400
+
+    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
+    monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
+    prefix = _df(_spot_count("4h"))
+    candidate = _cand(spot=True, frame=prefix)
+    event_at = pd.Timestamp(prefix["timestamp"].iloc[-1]) + pd.Timedelta(minutes=17)
+    quote = 100.5
+    candidate.metadata.update({
+        "chart_snapshot_schema": "ATOMIC_EVENT_QUOTE_V2",
+        "chart_snapshot_price": quote,
+        "chart_snapshot_at": event_at.isoformat(),
+    })
+    event = prefix.iloc[[-1]].copy(deep=True)
+    previous_close = float(prefix["close"].iloc[-1])
+    event["timestamp"] = event_at
+    event["open"] = previous_close
+    event["close"] = quote
+    event["high"] = max(previous_close, quote)
+    event["low"] = min(previous_close, quote)
+    event["volume"] = 0.0
+    if "turnover" in event.columns:
+        event["turnover"] = 0.0
+    atomic = pd.concat([prefix, event], ignore_index=True)
+
+    out = M.generate_chart(atomic, candidate, confirmed=True,
+                           immutable_frame=True)
+
+    assert out == b"PNG" * 400
+    assert seen["n"] == _spot_count("4h") + 1 == 421
+    assert seen["first"] == pd.Timestamp(prefix["timestamp"].iloc[0])
+    assert seen["last"] == pd.Timestamp(event["timestamp"].iloc[0])
+    assert seen["first_index"] == _spot_count("4h") - 100
 
 
 def test_spot_chart_keeps_short_frames_untouched(monkeypatch):
@@ -73,9 +148,33 @@ def test_spot_chart_keeps_short_frames_untouched(monkeypatch):
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    out = M.generate_chart(_df(120), _cand(spot=True), confirmed=False)
+    frame = _df(120)
+    out = M.generate_chart(frame, _cand(spot=True, frame=frame), confirmed=False)
     assert out is not None
-    assert seen["n"] == 120   # new listing: detection used all 120 too
+    assert seen["n"] == 120
+
+
+
+def test_detector_owned_complete_rail_reaches_public_spot_renderer(monkeypatch):
+    """A current complete detector-owned rail survives the render bridge."""
+    import bot.messages_v7 as M
+    seen = {}
+
+    def fake_render(df, a, path=None, symbol="", stage="", title="", trade=None, uid=""):
+        seen["analysis"] = a
+        return b"PNG" * 400
+
+    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr("analysis.engine_spot.analyze", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("alert-owned body rail must not be redetected")))
+    monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
+    monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
+    monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
+    frame = _df(180)
+    candidate = _cand(spot=True, frame=frame)
+
+    assert M.generate_chart(frame, candidate, confirmed=False) == b"PNG" * 400
+    assert seen["analysis"]["upper"].price_at(179) == 101.0
 
 
 def test_futures_chart_frame_untouched(monkeypatch):
@@ -98,7 +197,7 @@ def test_futures_chart_frame_untouched(monkeypatch):
         M.generate_chart(_df(340), _cand(spot=False), confirmed=False)
     except Exception:
         pass
-    assert "n" not in seen   # spot renderer never called for futures
+    assert "n" not in seen
 
 
 def test_spot_alert_geometry_never_calls_the_second_engine(monkeypatch):
@@ -122,14 +221,34 @@ def test_spot_alert_geometry_never_calls_the_second_engine(monkeypatch):
     monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
     monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
     monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
-    c = _cand(spot=True)
-    c.metadata = {**c.metadata, "pattern_type": "DOUBLE_BOTTOM",
-                  "spot_alert_stage": "TOUCH", "spot_alert_side": "HIGH",
-                  "render_patterns": [{"type": "DOUBLE_BOTTOM", "lines": [
-                      {"side": "HIGH", "log_fit": False, "slope": 0.0,
-                       "intercept": 100.0, "x0": 5, "x1": 100,
-                       "points": [{"ts": "2026-06-01 00:00:00", "price": 100.0},
-                                  {"ts": "2026-06-20 00:00:00", "price": 100.0}]}]}]}
-    assert M.generate_chart(_df(300), c, confirmed=False) is not None
-    assert seen["title"] == "Double Bottom"
-    assert seen["a"]["level"] == 100.0          # the alert's own line, not a refit
+    frame = _df(300)
+    c = _cand(spot=True, frame=frame)
+    assert M.generate_chart(frame, c, confirmed=False) is not None
+    assert seen["title"] == "Major Trendline"
+    assert seen["a"]["level"] == 101.0
+
+
+
+def test_spot_without_alert_geometry_fails_closed_without_redetection(monkeypatch):
+    import bot.messages_v7 as M
+    seen = {}
+
+    def fake_analyze(*args, **kwargs):
+        seen["engine"] = True
+        raise AssertionError("renderer must not redetect missing geometry")
+
+    def fake_render(*args, **kwargs):
+        seen["render"] = True
+        return b"PNG" * 400
+
+    monkeypatch.setattr("analysis.engine_spot.analyze", fake_analyze)
+    monkeypatch.setattr("tools.render_spot_cryptocove.render", fake_render)
+    monkeypatch.setattr(M, "_frame_with_live_candle", lambda df, c: (df, None))
+    monkeypatch.setattr(M, "_chart_cache_get", lambda k: None)
+    monkeypatch.setattr(M, "_chart_cache_set", lambda k, v: None)
+    frame = _df(180)
+    candidate = _cand(spot=True, frame=frame)
+    candidate.metadata["render_patterns"] = []
+
+    assert M.generate_chart(frame, candidate, confirmed=False) == b""
+    assert seen == {}

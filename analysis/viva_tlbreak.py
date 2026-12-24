@@ -965,6 +965,7 @@ class PatternPlan:
     breakout_price: float
     pattern_height: float
     stop_anchor: float
+    stop_anchor_kind: str
     measured_target: float
     structural_target: Optional[float]
 
@@ -998,36 +999,44 @@ def build_pattern_plan(
         height = max(2.0 * atr, abs(float(df["high"].tail(30).max()) - float(df["low"].tail(30).min())) * .25)
     if height <= 0:
         return None
-    atr_val = _atr(df)
+    # Stop geometry is detector-owned and must come from a real protective
+    # pivot. For a complete pattern, use the latest pivot on the opposite rail;
+    # for a native one-line break, use the latest confirmed opposite-side swing
+    # from this same frame. The traded rail's own highs/lows are not a substitute,
+    # and there is no ATR/percentage fallback when structural evidence is absent.
+    protective = []
+    if direction == "LONG" and lower is not None:
+        protective = [p for p in (getattr(lower, "points", None) or ())
+                      if float(p.get("price") or 0.0) < price]
+    elif direction == "SHORT" and upper is not None:
+        protective = [p for p in (getattr(upper, "points", None) or ())
+                      if float(p.get("price") or 0.0) > price]
+    stop_anchor_kind = "TLBREAK_OPPOSITE_RAIL_LAST_PIVOT"
+    if not protective:
+        try:
+            highs, lows = pivots(df.reset_index(drop=True), 5, 5)
+            raw = lows if direction == "LONG" else highs
+            protective = [p for p in raw if (
+                (direction == "LONG" and 0 < float(p["price"]) < price)
+                or (direction == "SHORT" and float(p["price"]) > price))]
+        except Exception:
+            protective = []
+        stop_anchor_kind = "TLBREAK_LAST_PROTECTIVE_SWING"
+    if not protective:
+        return None
+    protective.sort(key=lambda p: int(p.get("index", -1) or -1))
+    stop_anchor = float(protective[-1]["price"])
+
     if direction == "LONG":
-        # Stop anchor must ALWAYS be strictly BELOW the entry price for a LONG!
-        candidate_stops = []
-        if lower is not None and getattr(lower, 'points', None):
-            candidate_stops.extend(float(p["price"]) for p in lower.points if float(p["price"]) < price)
-        if upper is not None and getattr(upper, 'points', None):
-            candidate_stops.extend(float(p["price"]) for p in upper.points if float(p["price"]) < price)
-        if candidate_stops:
-            stop_anchor = max(candidate_stops)  # nearest swing low below entry
-        else:
-            stop_anchor = price - max(1.5 * atr_val, 0.015 * price)
         measured = price + height
         valid_structural = structural_target if structural_target and structural_target > price else None
     else:
-        # Stop anchor must ALWAYS be strictly ABOVE the entry price for a SHORT!
-        candidate_stops = []
-        if upper is not None and getattr(upper, 'points', None):
-            candidate_stops.extend(float(p["price"]) for p in upper.points if float(p["price"]) > price)
-        if lower is not None and getattr(lower, 'points', None):
-            candidate_stops.extend(float(p["price"]) for p in lower.points if float(p["price"]) > price)
-        if candidate_stops:
-            stop_anchor = min(candidate_stops)  # nearest swing high above entry
-        else:
-            stop_anchor = price + max(1.5 * atr_val, 0.015 * price)
         measured = price - height
         valid_structural = structural_target if structural_target and structural_target < price else None
     return PatternPlan(
         pattern=pattern, direction=direction, breakout_price=price,
         pattern_height=height, stop_anchor=stop_anchor,
+        stop_anchor_kind=stop_anchor_kind,
         measured_target=measured, structural_target=valid_structural,
     )
 

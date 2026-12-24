@@ -112,14 +112,17 @@ def _candidate(command: dict, sid: str = "audit-snapshot"):
     )
 
 
-def test_taxonomy_is_exactly_owner_approved_11_plus_3():
+def test_taxonomy_keeps_eleven_patterns_and_canonical_trendline_identity():
     from analysis.geometry_contract import (
         CANONICAL_PATTERN_FAMILIES, CANONICAL_SINGLE_LINE_TYPES,
     )
     assert len(CANONICAL_PATTERN_FAMILIES) == 11
-    assert len(CANONICAL_SINGLE_LINE_TYPES) == 3
-    assert len(set(CANONICAL_PATTERN_FAMILIES + CANONICAL_SINGLE_LINE_TYPES)) == 14
-    assert {"RANGE", "TRENDLINE", "FLAG_BULL", "PENNANT_BEAR"}.isdisjoint(
+    assert set(CANONICAL_SINGLE_LINE_TYPES) == {
+        "TRENDLINE", "DYNAMIC_ASCENDING", "DYNAMIC_DESCENDING",
+        "STATIC_HORIZONTAL"}
+    assert len(set(CANONICAL_PATTERN_FAMILIES + CANONICAL_SINGLE_LINE_TYPES)) == 15
+    assert "TRENDLINE" in CANONICAL_SINGLE_LINE_TYPES
+    assert {"RANGE", "FLAG_BULL", "PENNANT_BEAR"}.isdisjoint(
         CANONICAL_PATTERN_FAMILIES + CANONICAL_SINGLE_LINE_TYPES)
 
 

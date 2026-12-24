@@ -172,10 +172,18 @@ class PatternResult:
 # ═══════════════════════════ پیوت‌ها ═══════════════════════════
 def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
                   confirmed_only: bool = True,
-                  spikes: Optional[np.ndarray] = None) -> List[Dict]:
-    """پیوت‌های تأییدشده با نوسان ≥ ZIGZAG_ATR؛ پیوت انتهایی بدون k کندل تأییدِ
-    راست، confirmed=False و اگر confirmed_only باشد حذف می‌شود. اسپایک‌ها لنگر
-    نمی‌شوند (از high/low به بدنهٔ معادل تنزل می‌یابند)."""
+                  spikes: Optional[np.ndarray] = None,
+                  preserve_wick_tips: bool = False,
+                  standard_wick_tips_only: bool = False) -> List[Dict]:
+    """پیوت‌های تأییدشده با نوسان ≥ ZIGZAG_ATR.
+
+    Generic consumers keep the established hybrid spike doctrine: a
+    demonstrably abnormal shadow is represented by its body.  Diagnostics may
+    opt into ``preserve_wick_tips``.  Spot's public path instead uses
+    ``standard_wick_tips_only``: ordinary wick tips remain exact, while a wick
+    proven abnormal by both shared robust rulers is removed from the anchor /
+    touch pool rather than being promoted or silently body-anchored.
+    """
     h, l = L["high"].copy(), L["low"].copy()
     n = len(h)
     _ts = L.get("_ts")
@@ -214,20 +222,28 @@ def zigzag_pivots(L: Dict[str, np.ndarray], atr: float, k: int = 3,
                 piv.append({"index": cand, "price": float(h[cand]), "kind": "H", "confirmed": False,
                             "timestamp": str(_ts[cand]) if _ts is not None and cand < len(_ts) else ""})
     # r58 hybrid — نسخهٔ پایدار: ویکِ پیوت فقط وقتی اسپایک است که نسبت به ویکِ
-    # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱٫۵×ATR)؛ در آن
-    # صورت لنگر به بدنه تنزل می‌کند. تماس‌های مشروع الگو دست‌نخورده می‌مانند.
-    body_hi = np.maximum(L["open"], L["close"])
-    body_lo = np.minimum(L["open"], L["close"])
-    for kind, body in (("H", body_hi), ("L", body_lo)):
-        ps = [p for p in piv if p["kind"] == kind]
-        if len(ps) < 3:
-            continue
-        wicks = np.array([abs(p["price"] - float(body[p["index"]])) for p in ps])
-        med = float(np.median(wicks)) or 1e-9
-        for p, wk in zip(ps, wicks):
-            if is_nonstandard_wick(float(wk), med, atr):
-                p["price"] = float(body[p["index"]])
-                p["spike_adj"] = True
+    # سایر پیوت‌های همان سمت پرت باشد (≥۳×میانهٔ ویک پیوت‌ها و ≥۱٫۵×ATR).
+    # Generic geometry demotes it to the body.  Exact public Spot geometry
+    # removes it: an abnormal shadow is neither a standard-wick anchor nor a
+    # legitimate contact, but ordinary wick tips stay byte-for-byte exact.
+    if standard_wick_tips_only or not preserve_wick_tips:
+        body_hi = np.maximum(L["open"], L["close"])
+        body_lo = np.minimum(L["open"], L["close"])
+        for kind, body in (("H", body_hi), ("L", body_lo)):
+            ps = [p for p in piv if p["kind"] == kind]
+            if len(ps) < 3:
+                continue
+            wicks = np.array([abs(p["price"] - float(body[p["index"]])) for p in ps])
+            med = float(np.median(wicks)) or 1e-9
+            for p, wk in zip(ps, wicks):
+                if is_nonstandard_wick(float(wk), med, atr):
+                    if standard_wick_tips_only:
+                        p["nonstandard_wick"] = True
+                    else:
+                        p["price"] = float(body[p["index"]])
+                        p["spike_adj"] = True
+    if standard_wick_tips_only:
+        piv = [p for p in piv if not p.get("nonstandard_wick")]
     if confirmed_only:
         piv = [p for p in piv if p["confirmed"]]
     return piv
@@ -451,7 +467,9 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 atr: float, n: int, spikes: Optional[np.ndarray] = None,
                 max_cand: int = 10, robust: bool = False,
                 exact_anchors: bool = False,
-                strict_envelope: bool = False) -> List[Line]:
+                strict_envelope: bool = False,
+                touch_tolerance_atr: float = TOUCH_TOL_ATR,
+                start_at_first_touch: bool = False) -> List[Line]:
     want = "H" if side == "upper" else "L"
     vals = L["high"] if side == "upper" else L["low"]
     pts = [p for p in pivots if p["kind"] == want and p["confirmed"]]
@@ -480,29 +498,44 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
                 while j > p["index"] + 1 and cs[j - 1] < lv[j - 1] - CLOSE_VIOL_ATR * atr:
                     j -= 1
             tail_cut = j
+            touch = [t["index"] for t in pts
+                     if abs(t["price"] - (sl * t["index"] + ic))
+                     <= float(touch_tolerance_atr) * atr]
+            if len(touch) < 2 or p["index"] not in touch or q["index"] not in touch:
+                continue
+            # Spot may define an equation with a later exact pair while an
+            # earlier standard pivot already proves the same rail.  That path
+            # starts at the earliest real contact.  Generic/perp callers retain
+            # the established defining-pair start unless they opt in.
+            line_start = (int(min(touch)) if start_at_first_touch
+                          else int(p["index"]))
             # Spot's exact-edge contract: a resistance is an envelope above
             # every standard high pivot and a support is an envelope below
             # every standard low pivot.  This prevents a distant two-pivot
             # chord from cutting a nearer, still-valid swing.  The currently
             # sustained break tail remains lifecycle evidence, not a fit error.
             if strict_envelope and not _strict_pivot_envelope_ok(
-                    sl, ic, pts, side, int(p["index"]), int(tail_cut)):
+                    sl, ic, pts, side, line_start, int(tail_cut)):
                 continue
             if side == "upper":
-                close_out = int(np.sum(L["close"][p["index"]:tail_cut] > lv[p["index"]:tail_cut] + CLOSE_VIOL_ATR * atr))
-                wick_out = int(np.sum(dev[p["index"]:tail_cut] > WICK_VIOL_ATR * atr))
+                close_out = int(np.sum(
+                    L["close"][line_start:tail_cut]
+                    > lv[line_start:tail_cut] + CLOSE_VIOL_ATR * atr))
+                wick_out = int(np.sum(
+                    dev[line_start:tail_cut] > WICK_VIOL_ATR * atr))
             else:
-                close_out = int(np.sum(L["close"][p["index"]:tail_cut] < lv[p["index"]:tail_cut] - CLOSE_VIOL_ATR * atr))
-                wick_out = int(np.sum(dev[p["index"]:tail_cut] < -WICK_VIOL_ATR * atr))
+                close_out = int(np.sum(
+                    L["close"][line_start:tail_cut]
+                    < lv[line_start:tail_cut] - CLOSE_VIOL_ATR * atr))
+                wick_out = int(np.sum(
+                    dev[line_start:tail_cut] < -WICK_VIOL_ATR * atr))
             if close_out > 0 or wick_out > WICK_VIOL_MAX:
                 continue
-            touch = [t["index"] for t in pts
-                     if abs(t["price"] - (sl * t["index"] + ic)) <= TOUCH_TOL_ATR * atr]
-            if len(touch) < 2 or p["index"] not in touch or q["index"] not in touch:
-                continue
-            span = q["index"] - p["index"]
+            span = (max(touch) - min(touch) if start_at_first_touch
+                    else q["index"] - p["index"])
             # پاداش تازگیِ تماس تا انتخابِ خط با برش تاریخچه پایدار بماند
-            scores.append((len(touch) ** 2 * span + 4.0 * max(touch), p, q, sl, ic, touch))
+            scores.append((len(touch) ** 2 * span + 4.0 * max(touch),
+                           p, q, sl, ic, touch))
     scores.sort(key=lambda t: -t[0])
     for _, p, q, sl, ic, touch in scores[:max_cand]:
         if exact_anchors:
@@ -512,7 +545,8 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
             _anchors = ((int(p["index"]), float(math.exp(float(p["price"])))),
                         (int(q["index"]), float(math.exp(float(q["price"])))))
             out.append(Line(
-                float(sl), float(ic), side, tuple(touch), int(p["index"]),
+                float(sl), float(ic), side, tuple(touch),
+                int(min(touch) if start_at_first_touch else p["index"]),
                 _anchors,
                 pivot_timestamps=(str(p.get("timestamp") or ""),
                                   str(q.get("timestamp") or "")),
@@ -522,10 +556,12 @@ def _side_lines(L: Dict[str, np.ndarray], pivots: Sequence[Dict], side: str,
             ))
         else:
             _tp = [t for t in pts if t["index"] in touch]
-            out.append(_fit_line(np.array([t["index"] for t in _tp]),
-                                 np.array([t["price"] for t in _tp]),
-                                 side, touch, p["index"], robust=robust,
-                                 pivot_ts=[t.get("timestamp", "") for t in _tp]))
+            out.append(_fit_line(
+                np.array([t["index"] for t in _tp]),
+                np.array([t["price"] for t in _tp]), side, touch,
+                min(touch) if start_at_first_touch else p["index"],
+                robust=robust,
+                pivot_ts=[t.get("timestamp", "") for t in _tp]))
     return out
 
 
@@ -546,7 +582,13 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
                  max_results: int = 6, robust: bool = False,
                  exact_anchors: bool = False,
                  strict_envelope: bool = False,
-                 principal_strength_ranking: bool = False) -> List[PatternResult]:
+                 principal_strength_ranking: bool = False,
+                 preserve_wick_tips: bool = False,
+                 standard_wick_tips_only: bool = False,
+                 pivot_radius: int = 3,
+                 touch_tolerance_atr: float = TOUCH_TOL_ATR,
+                 side_candidate_limit: int = 10,
+                 start_at_first_touch: bool = False) -> List[PatternResult]:
     """کشف دوخطی پایدار: برش lookback فقط پنجرهٔ تحلیل است؛ offset ایندکس جهانی
     را حفظ می‌کند تا خطوط با تغییر زوم/TF جابه‌جا نشوند."""
     if lookback is not None and lookback < len(df):
@@ -558,13 +600,22 @@ def fit_patterns(df: pd.DataFrame, offset: int = 0, lookback: Optional[int] = No
         return []
     atr = atr_log(L)
     sp = spike_mask(L, atr)
-    piv = zigzag_pivots(L, atr, spikes=sp, confirmed_only=True)
-    ups = _side_lines(L, piv, "upper", atr, n, robust=robust,
-                       exact_anchors=exact_anchors,
-                       strict_envelope=strict_envelope)
-    lows = _side_lines(L, piv, "lower", atr, n, robust=robust,
-                        exact_anchors=exact_anchors,
-                        strict_envelope=strict_envelope)
+    piv = zigzag_pivots(
+        L, atr, k=max(1, int(pivot_radius or 3)), spikes=sp,
+        confirmed_only=True,
+        preserve_wick_tips=bool(preserve_wick_tips),
+        standard_wick_tips_only=bool(standard_wick_tips_only))
+    _side_limit = max(2, int(side_candidate_limit or 10))
+    ups = _side_lines(
+        L, piv, "upper", atr, n, max_cand=_side_limit, robust=robust,
+        exact_anchors=exact_anchors, strict_envelope=strict_envelope,
+        touch_tolerance_atr=float(touch_tolerance_atr),
+        start_at_first_touch=bool(start_at_first_touch))
+    lows = _side_lines(
+        L, piv, "lower", atr, n, max_cand=_side_limit, robust=robust,
+        exact_anchors=exact_anchors, strict_envelope=strict_envelope,
+        touch_tolerance_atr=float(touch_tolerance_atr),
+        start_at_first_touch=bool(start_at_first_touch))
     results: List[PatternResult] = []
     for u_l in ups:
         for lo_l in lows:

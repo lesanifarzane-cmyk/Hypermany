@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -81,6 +82,33 @@ def test_publication_revalidates_immutable_frame_and_never_moves_its_clock():
     assert candidate.metadata["source_candle_close_utc"] == close.isoformat()
 
 
+def test_techclassic_watch_uses_lower_tf_wallclock_not_four_hour_floor():
+    from analysis.publication_freshness import initial_publication_freshness
+
+    close = pd.Timestamp("2026-12-10 08:00:00", tz="UTC")
+    candidate = SimpleNamespace(
+        setup_code="TECHCLASSIC", trigger_timeframe="4h",
+        created_at=close.isoformat(),
+        metadata={"initial_freshness_tf": "4h",
+                  "source_candle_close_utc": close.isoformat(),
+                  "initial_break_age_bars": 0,
+                  "initial_timing_state": "BREAK_CLOSED"})
+
+    # One 1h confirmation step remains legal; VIVA-TECE-T709455's measured
+    # 159.081-minute delay must fail even though floor(159/240) is still zero.
+    ok, edge = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=60))
+    assert ok is True
+    assert edge["max_initial_late_minutes"] == 60
+    late, evidence = initial_publication_freshness(
+        candidate, now=close + pd.Timedelta(minutes=159.081))
+    assert late is False
+    assert evidence["immutable_frame_age_bars"] == 0
+    assert evidence["reason"] == "TECHCLASSIC_WATCH_WALLCLOCK_EXPIRED"
+    assert evidence["setup_freshness_policy"] == \
+        "TECHCLASSIC_ONE_LOWER_TF_WALLCLOCK_V1"
+
+
 def test_age_one_break_expires_as_soon_as_one_more_bar_closes():
     from types import SimpleNamespace
     from analysis.publication_freshness import initial_publication_freshness
@@ -117,55 +145,35 @@ def test_sui_k131379_locked_albrox_flag_is_not_suppressed_as_generic_mini():
     assert _suppress_mini_pattern_rails(child, principal_only=False) is True
 
 
-def test_exact_spot_production_frames_choose_complete_canonical_structures():
-    from analysis import viva_geometry as vg
+def test_legacy_spot_production_frames_obey_four_tf_and_fail_closed(monkeypatch):
+    from analysis import spot_adapter
     from analysis.engine_spot import analyze as analyze_spot
     from analysis.render_kit import line_y
-    from analysis.spot_adapter import detect_spot_patterns
-    from analysis.spot_engine import _atr, _stage_for_pattern
 
-    cases = {
-        "spot_TRXUSDT_12h_production_frame.csv": ("12h", "WEDGE_FALLING", "NEAR_BREAK"),
-        "spot_ETHUSDT_8h_production_frame.csv": ("8h", "WEDGE_FALLING", None),
-        "spot_HYPEUSDT_8h_production_frame.csv": ("8h", "BROADENING", None),
-        "spot_SHIBUSDT_8h_production_frame.csv": ("8h", "BROADENING", None),
-        "spot_SHIBUSDT_12h_production_frame.csv": ("12h", "CHANNEL_DESCENDING", None),
-        "spot_SHIBUSDT_1d_production_frame.csv": ("1d", "TRIANGLE_ASCENDING", "TOUCH"),
+    # The historical fixtures remain frozen, but their synthetic trigger views
+    # are retired: no detector, adapter, alert, ID, or chart can revive 8h/12h.
+    retired = {
+        "spot_TRXUSDT_12h_production_frame.csv": "12h",
+        "spot_ETHUSDT_8h_production_frame.csv": "8h",
+        "spot_HYPEUSDT_8h_production_frame.csv": "8h",
+        "spot_SHIBUSDT_8h_production_frame.csv": "8h",
+        "spot_SHIBUSDT_12h_production_frame.csv": "12h",
     }
-    for name, (tf, expected, expected_stage) in cases.items():
+    for name, tf in retired.items():
         frame = pd.read_csv(_FIXTURES / "spot" / name,
                             parse_dates=["timestamp"])
-        patterns = detect_spot_patterns(frame, tf)
-        assert len(patterns) == 1
-        pattern = patterns[0]
-        raw = analyze_spot(frame, tf)
-        assert raw is not None
-        assert raw["name_slug"] == expected
-        assert pattern["type"] == expected
-        assert pattern["type"] != "TRENDLINE"
-        assert pattern["spot_complete_structure"] is True
-        assert len(pattern["lines"]) == 2
-        for line in pattern["lines"]:
-            assert line["spot_dedicated_line"] is True
-            assert line["exact_anchor_pair"] is True
-            assert len(line["points"]) == 2
-            assert int(line["touch_count"]) >= 2
-            for point in line["points"]:
-                assert abs(float(point["price"]) - line_y(line, int(point["index"]))) \
-                    <= max(1e-12, abs(float(point["price"])) * 1e-9)
-        log_frame = vg.log_ohlc(frame)
-        atr_log = vg.atr_log(log_frame)
-        pivots = vg.zigzag_pivots(log_frame, atr_log, confirmed_only=True)
-        for side, kind in (("upper", "H"), ("lower", "L")):
-            detector_line = raw[side]
-            assert len(detector_line.anchor_points) == 2
-            side_pivots = [point for point in pivots if point["kind"] == kind]
-            assert vg._strict_pivot_envelope_ok(
-                detector_line.slope, detector_line.intercept, side_pivots,
-                side, detector_line.first_index, len(frame),
-            )
-        stage = _stage_for_pattern(pattern, frame, _atr(frame), len(frame) - 1)
-        assert (stage or {}).get("stage") == expected_stage
+        assert spot_adapter.detect_spot_patterns(frame, tf) == []
+        with pytest.raises(ValueError, match="TF اسپات نامعتبر"):
+            analyze_spot(frame, tf)
+
+    # This legal-timeframe SHIB fixture is historical but no longer local:
+    # its rails do not satisfy the near-live same-episode contract.  It must be
+    # silent at detection rather than surviving until a renderer veto.
+    frame = pd.read_csv(
+        _FIXTURES / "spot" / "spot_SHIBUSDT_1d_production_frame.csv",
+        parse_dates=["timestamp"])
+    assert analyze_spot(frame, "1d") is None
+    assert spot_adapter.detect_spot_patterns(frame, "1d") == []
 
 
 def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_policy():
@@ -218,10 +226,12 @@ def test_exact_ena_tlbreak_trade_line_keeps_detector_authority_over_renderer_pol
         candidate, stage="confirmation").allowed is True
 
 
-def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypatch):
+def test_exact_pin_production_frames_keep_zone_and_only_qualifying_native_line(monkeypatch):
     import dataclasses
 
     import analysis.setups_experimental as setups
+    import analysis.setup_timeframes as setup_timeframes
+    import analysis.setups_v7 as setups_v7
     import data.fetcher as fetcher
     from config import get_settings
     from data.fetcher import MarketBundle
@@ -230,22 +240,24 @@ def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypat
     cases = {
         "K119619": ("ETCUSDT", "15m", "DAYTRADE", "K119619_ETCUSDT_15m.csv",
                     "4h", "pin_ETCUSDT_4h_context_to_20261028_0400.csv",
-                    "DEMAND", "DEMAND"),
+                    "DEMAND", "DEMAND", None),
         "K130700": ("SOLUSDT", "30m", "SWING", "K130700_SOLUSDT_30m.csv",
                     "1d", "pin_SOLUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "DEMAND"),
+                    "FVG", "DEMAND", None),
         "K240648": ("ENAUSDT", "2h", "SWING", "pin_ENAUSDT_2h_to_20261028_0800.csv",
                     "1d", "pin_ENAUSDT_1d_context_to_20261027_0000.csv",
-                    "SUPPLY", "SUPPLY"),
+                    "SUPPLY", "SUPPLY", None),
         "K648295": ("VVVUSDT", "30m", "SWING", "K648295_VVVUSDT_30m.csv",
                     "1d", "pin_VVVUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "DEMAND"),
+                    "FVG", "DEMAND", None),
         "K719698": ("LINKUSDT", "4h", "SWING", "K719698_LINKUSDT_4h.csv",
                     "1d", "pin_LINKUSDT_1d_context_to_20261027_0000.csv",
-                    "FLIP", "SUPPLY"),
+                    "FLIP", "SUPPLY", None),
+        # This frozen SHORT pin has only three native HIGH-line contacts. A
+        # second rail must not be invented, and >3 means it now stays internal.
         "K857666": ("ETCUSDT", "2h", "SWING", "pin_ETCUSDT_2h_to_20261028_1000.csv",
                     "1d", "pin_ETCUSDT_1d_context_to_20261027_0000.csv",
-                    "FVG", "SUPPLY"),
+                    "FVG", "SUPPLY", None),
     }
     replay_settings = dataclasses.replace(get_settings(), full_scan_minutes=10**9)
     holder = {"frames": {}}
@@ -257,31 +269,30 @@ def test_exact_pin_production_frames_restore_only_the_authorising_zone(monkeypat
     monkeypatch.setattr(setups, "generate_viva_public_code",
                         lambda *_a, **_k: "VIVA-PINWALL-REPLAY")
     monkeypatch.setattr(fetcher, "get_klines", local_klines)
+    # Geometry regression includes archived 30m/2h examples. The production
+    # scanner retires those triggers, but the setup-owned detector must remain
+    # replayable when an audit explicitly supplies that historical profile.
+    monkeypatch.setattr(setup_timeframes, "setup_trigger_enabled",
+                        lambda _setup, _tf: True)
 
     for code, (symbol, tf, style, trigger_name, context_tf, context_name,
-               zone_kind, zone_bias) in cases.items():
+               zone_kind, zone_bias, expected_pattern) in cases.items():
         trigger = pd.read_csv(pin / trigger_name, parse_dates=["timestamp"])
         context = pd.read_csv(pin / context_name, parse_dates=["timestamp"])
         holder["trigger"] = trigger
         holder["frames"] = {tf: trigger, context_tf: context}
-        candidate = setups.detect_pinbar_zone(
-            MarketBundle(symbol, dict(holder["frames"]), {}), style,
-        )
-        assert candidate is not None, code
-        md = candidate.metadata
-        assert md["pinval_render_contract"] == "SETUP_OWNED_NATIVE_V2"
-        assert md["pin_render_contract_locked"] is True
-        assert md["pin_setup_owned_zones"] is True
-        assert md["render_patterns"] == []
-        assert md["render_htf_pattern"] is None
-        assert md["render_line_watch"] == []
-        assert md["pattern_type"] == "ZONE_REACTION"
-        assert len(md["render_zones"]) == 1
-        assert md["render_zones"][0] == md["pin_authorizing_zone"] | {
-            "setup_owned": True, "pin_authorizing": True,
-        }
-        assert md["render_zones"][0]["kind"] == zone_kind
-        assert md["render_zones"][0]["bias"] == zone_bias
+        setups_v7.PROFILE_OVERRIDE[style] = (context_tf, context_tf, tf)
+        try:
+            candidate = setups.detect_pinbar_zone(
+                MarketBundle(symbol, dict(holder["frames"]), {}), style,
+            )
+        finally:
+            setups_v7.PROFILE_OVERRIDE.pop(style, None)
+        # Every frozen row is zone-only or carries only a three-contact line.
+        # Under the current PINWALL/PINVAL contract none may mint a candidate:
+        # a native named pattern or an independent 4+ contact TRENDLINE is
+        # mandatory before publication and technical confirmation.
+        assert candidate is None, code
 
 
 def test_exact_pin_frames_with_wrong_current_polarity_fail_closed(monkeypatch):

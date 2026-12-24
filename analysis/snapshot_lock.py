@@ -64,6 +64,10 @@ SNAPSHOT_KEYS = (
     "pin_authorizing_zone", "pin_zone_bias", "pin_zone_source",
     "pin_zone_locked", "pin_setup_owned_zones",
     "pin_render_contract_locked",
+    # PINVAL/PINWALL confirmation must restore the complete detector-owned
+    # contract atomically.  Freezing only zone keys allowed a later scan to
+    # replace/remove the pattern while the authorising zone stayed old.
+    "pinval_render_contract", "pinval_detected_pattern",
     # Canonical v2 identity and immutable tool coordinates.
     "pattern_instance_id", "pattern_identity_version", "pattern_identity_status",
     "pattern_type", "tl_pattern", "viva_pattern", "law_slug", "law_state",
@@ -116,7 +120,8 @@ def unify_trade_geometry(md: Dict[str, Any]) -> bool:
             md["render_patterns"] = [_clone(owned)]
             md["render_patterns_trade"] = [_clone(owned)]
         return False
-    if str(md.get("strategy_variant") or "").upper() != "VIVA_TLBREAK":
+    from analysis.setup_identity import uses_viva_state_machine
+    if not uses_viva_state_machine(md):
         if md.get("render_patterns") or md.get("render_zones"):
             md["render_geometry_source"] = "DETECTOR"
         return False

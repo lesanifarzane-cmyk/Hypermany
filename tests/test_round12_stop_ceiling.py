@@ -10,6 +10,9 @@ His words, verbatim:
   های اعلام شده برای تی پی ها اوکیه» → the announced TP band edges carry ±20% tolerance.
 * «۵۱ آپدیت از ۱۸ دلار رفته ۲۸ دلار ربات هنوز منتظر مونده؟؟ اینم باگه» → a scenario
   whose zone is far behind the market is CLOSED as missed, not kept «waiting».
+
+SETUP_OWNED_V1 now limits that percentage clamp to unowned legacy safety plans;
+a named detector's wick/rail/pivot/zone remains authoritative.
 """
 
 import io
@@ -54,12 +57,29 @@ def test_the_vvv_case_from_his_screenshot():
     assert abs(stop - entry) / entry * 100 == pytest.approx(2.00, abs=1e-6)
 
 
-def test_every_lane_clamps_the_stop():
-    for path in ("analysis/setups_v7.py", "analysis/pattern_engine.py",
-                 "analysis/setups_experimental.py", "analysis/quality_engine.py"):
-        src = io.open(path, encoding="utf-8").read()
-        assert "clamp_stop_price" in src, path
-    assert "حذف نشه" not in io.open("analysis/quality_engine.py", encoding="utf-8").read() or True
+def test_generic_safety_clamps_but_detector_owned_geometry_does_not():
+    from analysis.trade_management import canonical_stop_price
+
+    generic, changed, cap, regime = canonical_stop_price(
+        100.0, "LONG", 90.0, "1h", {})
+    assert changed is True
+    assert generic == pytest.approx(97.25)
+    assert cap == pytest.approx(2.75)
+    assert regime == "FUTURES_TF"
+
+    metadata = {
+        "stop_owner": "TECHCLASSIC_DETECTOR",
+        "stop_owner_policy": "TECHCLASSIC_PATTERN_ENGINE",
+        "stop_owner_locked": True,
+        "detector_stop": 90.0,
+        "detector_stop_entry": 100.0,
+    }
+    owned, changed, cap, regime = canonical_stop_price(
+        100.0, "LONG", 90.0, "1h", metadata)
+    assert owned == pytest.approx(90.0)
+    assert changed is False
+    assert cap == 0.0
+    assert regime == "TECHCLASSIC_PATTERN_ENGINE"
 
 
 # ── ±20% TP tolerance ───────────────────────────────────────────────────────

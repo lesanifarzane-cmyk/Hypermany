@@ -64,10 +64,9 @@ STATE_FADE = "REJECTION_FADE"
 # never be created or confirmed. Internal کف→سقف / سقف→کف candidates stay
 # legal ONLY in parallel channels (the is_parallel fade gate below) —
 # channels and rectangles, exactly as he defined.
-# Viva Law (rounds 21/24/25 + r54, verbatim «رایزینگ وج ماهیت نزولی داره …»):
-# ONE-NATURE shapes trade their NATURE ONLY — the opposite edge carries NO
-# rule (a wrong-side close is a VIOLATION warn, or a counter-doctrine trade
-# through the r54 gates, never a bare signal). Continuation shapes
+# Viva Law (rounds 21/24/25, final doctrine): ONE-NATURE shapes trade their
+# NATURE ONLY. The opposite edge carries NO setup rule and can never mint or
+# confirm a candidate, even if it closed through the line. Continuation shapes
 # (symmetrical triangle, flat channels, range, trendline, HORIZONTAL_SR,
 # broadening) stay two-sided («از هر طرف بشکنه و کلوز بده سیگنال تایید میشه»).
 # The 10-06 «Universal Breakout Direction» override that made every shape
@@ -150,21 +149,20 @@ def _counter_support_factors(bundle, direction: str, trigger_df):
 
 def _counter_doctrine_gate(pattern: str, direction: str, is_break: bool,
                            bundle, trigger_df):
-    """Pure r54 gate: returns (allowed, factors, doctrine_direction).
+    """Defense-in-depth doctrine gate.
 
-    * counter BREAK (the opposite side closed through its line): allowed by
-      the (a)/(b) paths — the one-close law / TOHOM confirm on that edge.
-    * counter FADE (rejection-based, no break): allowed ONLY with at least
-      one supporting factor — the (c) path — which the confirm message must
-      display; otherwise the candidate is never minted."""
+    Breaks against a one-nature pattern are always illegal. A supported
+    rejection/fade can remain contextual for parallel-channel logic, but it is
+    not allowed to turn an opposite-edge close into a breakout setup.
+    """
     doctrine = _DOCTRINE_DIRECTION.get(str(pattern or "").upper())
     if not doctrine or str(direction).upper() == doctrine:
         return True, [], doctrine
     factors = _counter_support_factors(bundle, direction, trigger_df)
     if is_break:
-        return True, factors, doctrine
+        return False, factors, doctrine
     return bool(factors), factors, doctrine
-# patterns whose ONLY valid break is their nature side; the other side warns
+# patterns whose ONLY valid break is their nature side; the other side is silent
 def alert_lineage_key(setup: str, symbol: str, trigger_tf: str, pattern_tf: str,
                       side, direction: str, points, is_break: bool = True) -> str:
     """R31.7 (cherry-pick r29e): stable identity of one edge scenario across
@@ -194,6 +192,75 @@ _ONE_NATURE = frozenset((
     "FLAG_BULL", "FLAG_BEAR", "CHANNEL_ASCENDING", "CHANNEL_DESCENDING",
     "HEAD_SHOULDERS", "INV_HEAD_SHOULDERS", "DOUBLE_TOP", "DOUBLE_BOTTOM",
 ))
+
+
+def _doctrine_break_direction(pattern: str, side: str) -> str:
+    """Return the only legal direction for ``pattern`` on ``side``.
+
+    An empty value is a hard veto for a known one-nature shape. Keeping this
+    decision in one helper prevents the fitted-edge and detector-owned native
+    lifecycle paths from drifting apart again.
+    """
+    kind = str(pattern or "").upper()
+    edge = "upper" if str(side or "").upper() in {"UPPER", "HIGH", "UP"} \
+        else "lower" if str(side or "").upper() in {"LOWER", "LOW", "DOWN"} \
+        else ""
+    if kind not in _ONE_NATURE or not _EDGE_RULES.get(kind):
+        return ""
+    return str(_EDGE_RULES[kind].get(edge) or "").upper()
+
+
+def pattern_break_doctrine_eligibility(pattern: str, side: str,
+                                        direction: str) -> tuple[bool, str]:
+    """Pure fail-closed break doctrine shared by every lifecycle boundary."""
+    kind = str(pattern or "").upper()
+    rules = _EDGE_RULES.get(kind) or {}
+    if kind not in _ONE_NATURE or not rules:
+        return True, "TWO_SIDED_OR_UNSCOPED_PATTERN"
+    edge = "upper" if str(side or "").upper() in {"UPPER", "HIGH", "UP"} \
+        else "lower" if str(side or "").upper() in {"LOWER", "LOW", "DOWN"} \
+        else ""
+    expected = str(rules.get(edge) or "").upper()
+    if not expected:
+        legal_edge = next(iter(rules)).upper()
+        return False, f"WRONG_PATTERN_BREAK_EDGE:{kind}:{edge.upper() or 'MISSING'}!={legal_edge}"
+    actual = str(direction or "").upper()
+    if actual != expected:
+        return False, f"WRONG_PATTERN_BREAK_DIRECTION:{kind}:{actual or 'MISSING'}!={expected}"
+    return True, f"DOCTRINE_BREAK:{kind}:{edge.upper()}:{expected}"
+
+
+def candidate_pattern_doctrine_eligibility(candidate) -> tuple[bool, str]:
+    """Validate persisted/new candidate facts, including pre-fix active rows.
+
+    Rejection/fade rows are not breakout rows. Everything else that cites a
+    one-nature pattern and an observed break edge must obey the same rule used
+    by the detector. This retires historical CASHCAT-style rising-wedge
+    UPPER/LONG tools instead of letting the monitor keep advancing them.
+    """
+    if isinstance(candidate, dict):
+        md = candidate.get("metadata")
+        direction_value = candidate.get("direction")
+    else:
+        md = getattr(candidate, "metadata", None)
+        direction_value = getattr(candidate, "direction", "")
+    md = md if isinstance(md, dict) else {}
+    tech = md.get("technoclassic")
+    tech = tech if isinstance(tech, dict) else {}
+    if str(tech.get("kind") or "").lower() in {"fade", "rejection"}:
+        return True, "CONTEXTUAL_FADE"
+    owned = md.get("owned_pattern")
+    owned = owned if isinstance(owned, dict) else {}
+    kind = str(md.get("law_slug") or md.get("viva_pattern")
+               or md.get("pattern_type") or owned.get("law_slug")
+               or owned.get("type") or tech.get("pattern") or "").upper()
+    if kind not in _ONE_NATURE or not _EDGE_RULES.get(kind):
+        return True, "TWO_SIDED_OR_UNSCOPED_PATTERN"
+    side = str(md.get("observed_break_edge") or md.get("break_edge")
+               or tech.get("side") or owned.get("break_side") or "")
+    direction = str(direction_value or md.get("trade_direction") or "")
+    return pattern_break_doctrine_eligibility(kind, side, direction)
+
 
 from analysis.patterns16 import PATTERN16_LIBRARY as _P16_LIB
 
@@ -645,7 +712,15 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         return events
     # V3 §27/§28: stable identity for this pattern + expiration sweep tick
     pid = pattern_id_for(pattern, pattern_tf, upper, lower, n)
-    _lifecycle_scan_tick()
+    # Smart Money ALBROX is an analysis-only adapter. Its lifecycle belongs
+    # to the durable aggregate-trade store, never VIVA's in-memory registry.
+    try:
+        from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+        _sm_analysis9 = smart_money_albrox_analysis_enabled()
+    except Exception:
+        _sm_analysis9 = False
+    if not _sm_analysis9:
+        _lifecycle_scan_tick()
     atr_p = _atr(pattern_df)
     atr_t = _atr(trigger_df) or atr_p
     if atr_p <= 0 or atr_t <= 0:
@@ -693,33 +768,22 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
     _role9, _rolec9 = _ROLE9.get(str(pattern).upper(), ("UNKNOWN", 30))
     ev_ref9 = str(trigger_df["timestamp"].iloc[-1])
     for side, line in (("upper", upper), ("lower", lower)):
+        # TECHCLASSIC keeps its native engine calibration.  The stricter 4+
+        # standalone-line rule belongs to PINVAL/PINWALL publication ownership
+        # (analysis.publication_policy), not this unrelated detector family.
         if not _line_alive(line, n):
             continue
         direction = rules.get(side)
-        _nat = _NATURAL_EDGE.get(pattern)
-        _counter54 = bool(_nat and _nat != side)
+        # Final one-nature doctrine: an opposite edge is analysis context, not
+        # a setup. Do not create a READY/BREAK event that a later lifecycle
+        # stage could accidentally promote (the old r54 counter path).
         if not direction:
-            # R99q (Viva 10-15, verbatim: «اون ۲۴.۹ برای اسپات بود نه ستاپ‌ها …
-            # ورود به پوزیشن و تایید بعد از شکست پترن‌ها یا ترندلاین‌ها در جهت
-            # شکسته»): the PERP setups no longer emit any «هشدار نقض». A
-            # one-nature shape is crossed both ways intraday; the alert storm
-            # the 09-24 spot sheet spawned is not a setup law. The trade book
-            # is the r54 rule below — a wrong-side CLOSE-break runs the normal
-            # counter machinery; a live-only wick cross stays SILENT.
-            if str(pattern).upper() not in _ONE_NATURE:
-                continue
-            _ln9 = float(line.price_at(n))
-            _cc54 = (last_close > _ln9) if side == "upper" else (last_close < _ln9)
-            if not _cc54:
-                continue
-            # r54: a wrong-side CLOSE-cross falls through to the normal break
-            # machinery below with the counter direction (SHORT via the lower
-            # line of a falling wedge / LONG via the upper line of a
-            # descending triangle).
-        if direction is None:
-            # close-cross confirmed above — promote to the counter direction
-            _counter54 = True
-            direction = "LONG" if side == "upper" else "SHORT"
+            continue
+        _doctrine_ok, _doctrine_reason = pattern_break_doctrine_eligibility(
+            str(pattern), side, str(direction))
+        if not _doctrine_ok:
+            continue
+        _counter54 = False
         line_now = float(line.price_at(n))
         if side == "upper":
             dist = (line_now - live) / atr_p
@@ -800,9 +864,12 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
             struct_note = (f"میله‌ی پرچم: حرکتِ {abs(_fp)}×ATRِ بلافاصله قبل از "
                            "فشردگی — شکست در جهتِ میله ادامه‌دهنده است (ادواردز/مجی)")
         # A relabelled shape owns its own edge rule; never retain direction
-        # calculated before the structural/flag overlay.
-        _canonical_direction = _EDGE_RULES.get(pattern, {}).get(side)
-        if pattern in {"FLAG_BULL", "FLAG_BEAR"} and not _canonical_direction:
+        # calculated before the structural/flag overlay. This veto applies to
+        # every one-nature family, not only flags.
+        _kind_after = str(pattern).upper()
+        _canonical_direction = _EDGE_RULES.get(_kind_after, {}).get(side)
+        if (_kind_after in _ONE_NATURE and _EDGE_RULES.get(_kind_after)
+                and not _canonical_direction):
             continue
         direction = (_canonical_direction or direction).upper()
         target = line_now + height if direction == "LONG" else line_now - height
@@ -941,12 +1008,14 @@ def scan_edges(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
         ev.setdefault("pattern_id", pid)
         if ev.get("warn_only"):
             ev["lifecycle"] = "INVALIDATED"
-            lifecycle_observe(pid, "INVALIDATED",
-                              reason="opposite_side_break_close", meta=_meta9)
+            if not _sm_analysis9:
+                lifecycle_observe(pid, "INVALIDATED",
+                                  reason="opposite_side_break_close", meta=_meta9)
         else:
             ev["lifecycle"] = _LIFECYCLE_STATE_OF_EVENT.get(
                 str(ev.get("state") or ""), "ACTIVE")
-            lifecycle_observe(pid, ev["lifecycle"], meta=_meta9)
+            if not _sm_analysis9:
+                lifecycle_observe(pid, ev["lifecycle"], meta=_meta9)
     return dedupe_events(events)
 
 
@@ -980,6 +1049,14 @@ def _seen_store() -> None:
 
 
 def _cooldown_ok(key: str, state: str) -> bool:
+    # Smart Money uses the ALBROX detector as an analysis engine, not as a
+    # public signal mint. Never read/write the scanner's durable cooldown KV.
+    try:
+        from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+        if smart_money_albrox_analysis_enabled():
+            return True
+    except Exception:
+        pass
     hours = float(getattr(_s(), "technoclassic_cooldown_hours", 8.0) or 8.0)
     now = time.time()
     seen = _seen()
@@ -1139,15 +1216,21 @@ def pivot_pattern_events(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
             if abs(live - neck) > 0.60 * height:
                 continue
             target = neck - height if short else neck + height
+            # Keep the raw named-pattern invalidation separate from the legacy
+            # ATR-buffered display hint. The candidate builder applies the one
+            # canonical price/tick buffer to this actual handle/shoulder/top.
             buf = 0.15 * atr_p
             if kind == "CUP_HANDLE":
-                hl = float(pdf["low"].iloc[last_i:].min())
-                stop_hint = hl - buf
+                stop_anchor_hint = float(pdf["low"].iloc[last_i:].min())
+                stop_anchor_kind = "CUP_HANDLE_HANDLE_LOW"
             elif kind in ("HEAD_SHOULDERS", "INV_HEAD_SHOULDERS"):
-                rs = float(piv[-1]["price"])                # right shoulder
-                stop_hint = rs + buf if short else rs - buf
+                stop_anchor_hint = float(piv[-1]["price"])   # right shoulder
+                stop_anchor_kind = "HEAD_SHOULDERS_RIGHT_SHOULDER"
             else:
-                stop_hint = (max(extremes) + buf) if short else (min(extremes) - buf)
+                stop_anchor_hint = (max(extremes) if short else min(extremes))
+                stop_anchor_kind = "NAMED_PATTERN_OUTER_PIVOT"
+            stop_hint = (stop_anchor_hint + buf if short
+                         else stop_anchor_hint - buf)
             if kind == "CUP_HANDLE":
                 # the rim IS the neckline (left lip → right lip)
                 neck_pts = [_pt(first_i, neck), _pt(last_i, neck)]
@@ -1198,6 +1281,8 @@ def pivot_pattern_events(pattern_df: pd.DataFrame, trigger_df: pd.DataFrame,
                 "ref_ts": str(tdf["timestamp"].iloc[-1]) if "timestamp" in tdf.columns else "",
                 "base_box": [float(tdf["low"].tail(8).min()), float(tdf["high"].tail(8).max())],
                 "stop_hint": float(stop_hint),
+                "stop_anchor_hint": float(stop_anchor_hint),
+                "stop_anchor_hint_kind": stop_anchor_kind,
                 "pivot_pattern": {
                     "type": kind, "role": role, "neckline": neck, "height": height,
                     "pivots_ts": [_pt(p["index"], p["price"]) for p in piv],
@@ -1317,7 +1402,19 @@ def _native_classic_shape_events(frame: pd.DataFrame, pattern_tf: str) -> tuple:
         if state not in ("FRESH_BREAK", "RETEST_BE") or break_direction not in ("UP", "DOWN"):
             return True, []
         direction = "LONG" if break_direction == "UP" else "SHORT"
-        side = "upper" if break_side in ("UPPER", "HIGH", "UP") else "lower"
+        side = "upper" if break_direction == "UP" else "lower"
+        declared_side = ("upper" if break_side in ("UPPER", "HIGH", "UP")
+                         else "lower" if break_side in ("LOWER", "LOW", "DOWN")
+                         else "")
+        # The detector's direction and side must identify the same physical
+        # edge. More importantly, a one-nature native shape may only complete
+        # on its doctrinal edge (ascending triangle=UPPER, descending=LOWER).
+        if declared_side and declared_side != side:
+            return True, []
+        _doctrine_ok, _doctrine_reason = pattern_break_doctrine_eligibility(
+            kind, side, direction)
+        if not _doctrine_ok:
+            return True, []
         edge = None
         upper = None
         lower = None
@@ -1467,6 +1564,56 @@ def initial_break_is_timely(event: Dict, max_age_bars: int = INITIAL_BREAK_MAX_A
         return False
 
 
+def _finalize_technoclassic_detection(candidate, bundle, setup_code: str,
+                                       trigger_tf: str, context_tf: str):
+    """Lock and validate TECHCLASSIC identity before the first public chart.
+
+    Confirmation already applies the terminal geometry veto, but that is too
+    late for an educational alert: a mismatched generic/HTF picture may already
+    have been posted.  The detector boundary now runs the same immutable
+    contract before minting its guard or returning the candidate.  ALBROX can
+    reuse the shared builder without being reclassified as TECHCLASSIC.
+    """
+    if candidate is None:
+        return None
+    md = getattr(candidate, "metadata", None)
+    if not isinstance(md, dict):
+        md = {}
+        candidate.metadata = md
+    tc_event = md.get("technoclassic") if isinstance(
+        md.get("technoclassic"), dict) else {}
+    # Preserve the detector's actual origin.  Stamping the requested trigger TF
+    # over an older/different ``pattern_tf`` would launder the exact mismatch
+    # this contract exists to catch.
+    origin_tf = str(tc_event.get("pattern_tf") or trigger_tf or "").lower()
+    md["pattern_origin_tf"] = origin_tf
+    md["mtf_context_tf"] = str(context_tf or "").lower()
+    md["geometry_timeframe_contract"] = "TRIGGER_NATIVE_V1"
+    md["render_htf_pattern"] = None
+    md["render_htf_tf"] = None
+    if str(setup_code or "").upper() != "TECHCLASSIC":
+        return candidate
+    try:
+        from analysis.techclassic import tc_refine_geometry
+        refined = tc_refine_geometry(candidate, bundle)
+        if refined is None:
+            # The frozen validator may normalize display aliases while proving
+            # the mismatch. Restore the detector's origin for the terminal
+            # audit packet; no invalid row should claim a laundered timeframe.
+            md["pattern_origin_tf"] = origin_tf
+        return refined
+    except Exception as exc:
+        try:
+            md["geometry_terminal_veto"] = True
+            md["geometry_terminal_veto_code"] = "TC_GEOMETRY_CONTRACT_ERROR"
+            md["geometry_terminal_veto_reason"] = str(exc)[:240]
+            md["last_reject_code"] = "TC_GEOMETRY_CONTRACT_ERROR"
+            candidate.status = "INVALIDATED"
+        except Exception:
+            pass
+        return None
+
+
 def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
     """TECHCLASSIC live detector: only this setup issues pattern signals
     (breakouts AND confirmed edge-fades). Other setups untouched.
@@ -1483,6 +1630,12 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
 
     cfg = _fit_cfg()
     context_tf, _refine_tf, trigger_tf = timeframe_profile(style)
+    # Direct legacy calls bypass the shared setups_v7 dispatcher. Apply the
+    # same futures timeframe policy here so 1d (including GRAND's old profile)
+    # can be context only, never the trigger that mints TECHCLASSIC/ALBROX.
+    from analysis.setup_timeframes import setup_detection_enabled
+    if not setup_detection_enabled(setup_code, trigger_tf):
+        return None
     # HTF is explanatory context only; absence of that optional text layer may
     # not block or redefine a complete native trigger-frame event.
     if not _ensure_frames(bundle, (trigger_tf,)):
@@ -1637,68 +1790,69 @@ def detect_technoclassic(bundle, style: str, setup_code: str = "TECHCLASSIC"):
         # trig-15m two hours later) must not post twice. The guard key lives
         # at PATTERN level (no trigger TF), so any lane meeting the same
         # pivots within the freshness window stays silent.
-        _guard = _mint_guard_key(bundle, ev)
         try:
-            from database.bot_kv import get_json as _gj
-            _seen = _gj(_guard, {}) or {}
-            if float(_seen.get("ts") or 0) > __import__("time").time() - _MINT_GUARD_TTL_S:
-                # ── r60.5 (his «یعنی چی هر الگو در هر ۱۲ ساعت یکبار؟؟»): the
-                # 12h window is only a BACKSTOP. The real rule is one LIVE
-                # chain per pattern: while the previous alert for this exact
-                # pattern still lives (alert/trade running), stay silent; the
-                # moment it RESOLVES (cancelled / expired / closed), a fresh
-                # break of the same pattern may alert again immediately.
-                _sid60 = str(_seen.get("signal_id") or "")
-                _st60 = ""
-                if _sid60:
-                    try:
-                        from database.candidate_store import candidate_status as _cs60
-                        _st60 = _cs60(_sid60)
-                    except Exception:
-                        _st60 = ""
-                # R62-ARENA (audit P10): the guard is stamped when the
-                # candidate is BUILT, before it is stored/posted. A candidate
-                # that never reached the store (budget-deferred, dedup, license
-                # gate) left status "" and silenced its pattern for 12h. An
-                # unknown id older than one discovery cycle (20 min) is a
-                # never-persisted mint → allowed again.
-                _age62 = __import__("time").time() - float(_seen.get("ts") or 0)
-                if _st60 in ("CANCELLED", "EXPIRED", "CLOSED", "DEAD_GATE", "SUPERSEDED",
-                             "UNPOSTED"):
-                    pass                                   # resolved → allow re-mint
-                elif _st60 == "" and _sid60 and _age62 > 20 * 60:
-                    pass                                   # never persisted → allow
-                elif not _sid60 or _st60 in ("", "EDUCATIONAL", "APPROACHING",
-                                             "CONFIRMED", "NEAR_CONFIRM"):
-                    continue                               # live or unknown → silent
-                else:
-                    pass                                   # any other terminal state → allow
+            from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+            _smart_money_analysis = smart_money_albrox_analysis_enabled()
         except Exception:
-            _seen = {}
+            _smart_money_analysis = False
+        _guard = "" if _smart_money_analysis else _mint_guard_key(bundle, ev)
+        if not _smart_money_analysis:
+            try:
+                from database.bot_kv import get_json as _gj
+                _seen = _gj(_guard, {}) or {}
+                if float(_seen.get("ts") or 0) > __import__("time").time() - _MINT_GUARD_TTL_S:
+                    # ── r60.5 (his «یعنی چی هر الگو در هر ۱۲ ساعت یکبار؟؟»): the
+                    # 12h window is only a BACKSTOP. The real rule is one LIVE
+                    # chain per pattern: while the previous alert for this exact
+                    # pattern still lives (alert/trade running), stay silent; the
+                    # moment it RESOLVES (cancelled / expired / closed), a fresh
+                    # break of the same pattern may alert again immediately.
+                    _sid60 = str(_seen.get("signal_id") or "")
+                    _st60 = ""
+                    if _sid60:
+                        try:
+                            from database.candidate_store import candidate_status as _cs60
+                            _st60 = _cs60(_sid60)
+                        except Exception:
+                            _st60 = ""
+                    # R62-ARENA (audit P10): the guard is stamped when the
+                    # candidate is BUILT, before it is stored/posted. A candidate
+                    # that never reached the store (budget-deferred, dedup, license
+                    # gate) left status "" and silenced its pattern for 12h. An
+                    # unknown id older than one discovery cycle (20 min) is a
+                    # never-persisted mint → allowed again.
+                    _age62 = __import__("time").time() - float(_seen.get("ts") or 0)
+                    if _st60 in ("CANCELLED", "EXPIRED", "CLOSED", "DEAD_GATE", "SUPERSEDED",
+                                 "UNPOSTED"):
+                        pass                                   # resolved → allow re-mint
+                    elif _st60 == "" and _sid60 and _age62 > 20 * 60:
+                        pass                                   # never persisted → allow
+                    elif not _sid60 or _st60 in ("", "EDUCATIONAL", "APPROACHING",
+                                                 "CONFIRMED", "NEAR_CONFIRM"):
+                        continue                               # live or unknown → silent
+                    else:
+                        pass                                   # any other terminal state → allow
+            except Exception:
+                _seen = {}
         candidate = _build_candidate(bundle, style, ev, pat, trig, structure_tf, trigger_tf, cfg,
                                      setup_code=setup_code)
         if candidate is not None:
-            _cmd = getattr(candidate, "metadata", None)
-            if not isinstance(_cmd, dict):
-                _cmd = {}
+            candidate = _finalize_technoclassic_detection(
+                candidate, bundle, setup_code, trigger_tf, context_tf)
+            if candidate is None:
+                # Identity/geometry contradictions are terminal for this event,
+                # but another independently valid event in the same scan may
+                # still be considered.  Do not burn the mint guard for a row
+                # that was correctly stopped before publication.
+                continue
+            if not _smart_money_analysis:
                 try:
-                    candidate.metadata = _cmd
+                    from database.bot_kv import set_json as _sj
+                    import time as _t60
+                    _sj(_guard, {"ts": _t60.time(),
+                                 "signal_id": str(getattr(candidate, "signal_id", "") or "")})
                 except Exception:
                     pass
-            _cmd["pattern_origin_tf"] = str(trigger_tf).lower()
-            _cmd["mtf_context_tf"] = str(context_tf).lower()
-            _cmd["geometry_timeframe_contract"] = "TRIGGER_NATIVE_V1"
-            # HTF may be cited in one or two text lines, never painted as if it
-            # were native geometry on this candidate's chart.
-            _cmd["render_htf_pattern"] = None
-            _cmd["render_htf_tf"] = None
-            try:
-                from database.bot_kv import set_json as _sj
-                import time as _t60
-                _sj(_guard, {"ts": _t60.time(),
-                             "signal_id": str(getattr(candidate, "signal_id", "") or "")})
-            except Exception:
-                pass
             return candidate
     return None
 
@@ -1739,10 +1893,17 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         return None
     fade = ev.get("fade") or {}
     direction = (ev["direction"] if is_break else str(fade.get("direction") or ev["direction"])).upper()
-    # ── r54 DOCTRINE GATE (Viva 09-28, LIT falling-wedge short): a trade
-    # against the pattern's own nature exists only via the opposite-side
-    # close-break / TOHOM, or with stated supporting judgment; a counter
-    # FADE with zero support is never minted.
+    # Final lifecycle boundary: source detectors are not trusted to enforce
+    # doctrine. An injected/stale native event on the wrong edge of a known
+    # one-nature shape dies here before risk geometry or candidate creation.
+    _event_kind = str(ev.get("pattern") or "").upper()
+    if is_break:
+        _doctrine_ok, _doctrine_reason = pattern_break_doctrine_eligibility(
+            _event_kind, str(ev.get("side") or ""), direction)
+        if not _doctrine_ok:
+            return None
+    # Contextual counter-fade gate. Counter BREAKS are unconditionally denied;
+    # a parallel-channel rejection still needs explicit supporting evidence.
     try:
         _ok54, _factors54, _doc54 = _counter_doctrine_gate(
             str(ev.get("pattern") or ""), direction, bool(is_break), bundle, trig)
@@ -1815,19 +1976,26 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     # Viva 09-20 round 11: «بدون atr … پشت آخرین سویینگ با بافر» → the buffer
     # is the standard price allowance, never an ATR multiple.
     from analysis.trade_management import (structural_buffer, clamp_path_to_band,
-                                           clamp_stop_price, target_distance_cap_pct)
+                                           target_distance_cap_pct)
     buffer = structural_buffer(live)
     stop = None
+    _native_stop_anchor = 0.0
+    _native_stop_anchor_kind = ""
     if opp is not None:
         cands = []
         for p in (opp.points or ()):
             pr = float(p["price"])
             if direction == "LONG" and pr < live - 0.1 * atr_p:
-                cands.append(pr)
+                cands.append((int(p.get("index", -1) or -1), pr))
             elif direction == "SHORT" and pr > live + 0.1 * atr_p:
-                cands.append(pr)
+                cands.append((int(p.get("index", -1) or -1), pr))
         if cands:
-            stop = (max(cands) if direction == "LONG" else min(cands)) + (-buffer if direction == "LONG" else buffer)
+            cands.sort(key=lambda item: item[0])
+            _native_stop_anchor = float(cands[-1][1])
+            _native_stop_anchor_kind = "NATIVE_OPPOSITE_RAIL_LAST_PIVOT"
+            buffer = structural_buffer(_native_stop_anchor)
+            stop = (_native_stop_anchor - buffer if direction == "LONG"
+                    else _native_stop_anchor + buffer)
     if is_break:
         entry = live
         # ── Viva 09-21 (round 12): the measured-move projection is NOT a live
@@ -1840,20 +2008,27 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                                                           trigger_tf, _measured_to)
         if final_target <= 0:
             return None
-        # ── his 09-21 ruling: a far structural swing never deletes the scenario;
-        # the stop is CUT at 1.25% of price (the VVV 1h case carried a 19%-away
-        # swing for two days because the old code refused to publish it at all).
-        # R63 P4: the pivot family's stop is its structural doctrine stop
-        # (right shoulder / the tops / the handle low) — Bulkowski, E&M.
+        # Named pivot families own their raw handle/shoulder/outer-pivot
+        # invalidation. Apply only the canonical price/tick buffer; the legacy
+        # ATR-buffered ``stop_hint`` is audit history and is not executable.
         try:
-            _sh63 = float(ev.get("stop_hint") or 0.0)
+            _sh63 = float(ev.get("stop_anchor_hint") or 0.0)
             if _sh63 > 0 and ((direction == "LONG" and _sh63 < entry)
                               or (direction == "SHORT" and _sh63 > entry)):
-                stop = _sh63
+                _native_stop_anchor = _sh63
+                _native_stop_anchor_kind = str(
+                    ev.get("stop_anchor_hint_kind") or "NAMED_PATTERN_PIVOT")
+                buffer = structural_buffer(_native_stop_anchor)
+                stop = (_native_stop_anchor - buffer if direction == "LONG"
+                        else _native_stop_anchor + buffer)
         except Exception:
             pass
         if stop is None:
-            stop = (line_now - buffer) if direction == "LONG" else (line_now + buffer)
+            _native_stop_anchor = float(line_now)
+            _native_stop_anchor_kind = "NATIVE_BROKEN_RAIL_RECROSS"
+            buffer = structural_buffer(_native_stop_anchor)
+            stop = (_native_stop_anchor - buffer if direction == "LONG"
+                    else _native_stop_anchor + buffer)
     else:
         entry = float(fade.get("entry") or live)
         _wall = float(fade.get("target") or 0.0)
@@ -1875,8 +2050,13 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         stop = float(fade.get("stop") or stop or 0.0)
         if stop <= 0:
             return None
-    stop, _stop_was_clamped = clamp_stop_price(entry, direction, stop,
-                                               str(trigger_tf or ""))
+        _native_stop_anchor = (stop + buffer if direction == "LONG"
+                               else stop - buffer)
+        _native_stop_anchor_kind = "NATIVE_FADE_EDGE_OR_REJECTION_WICK"
+    # Native pattern geometry owns invalidation. A timeframe percentage cap
+    # would move the stop inside the opposite rail / named pivot and falsify
+    # the setup; position sizing handles a wide structural stop instead.
+    _stop_was_clamped = False
     risk = (entry - stop) if direction == "LONG" else (stop - entry)
     reward = (final_target - entry) if direction == "LONG" else (entry - final_target)
     # Viva 09-20 round 11: no ATR limits and NO R:R gate on the stop/targets
@@ -1901,9 +2081,23 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
           f"برخوردِ دفع‌شده در ضلع؛ نرخ دفع تاریخی {int(float(ev['reactions']['reject_rate'])*100)}٪ (قانون آلفونسو).")),
         True, 2, level=line_now, timeframe=structure_tf)
     gate = f"{setup_code.lower()}_break_closed" if is_break else f"{setup_code.lower()}_rejection_confirmed"
-    candidate = _base_candidate(bundle, style, setup_code, direction, structure_tf,
-                               trigger_tf, context, poi, impulse,
-                               special, gate, True)
+    if _native_stop_anchor <= 0:
+        _native_stop_anchor = (float(stop) + float(buffer) if direction == "LONG"
+                               else float(stop) - float(buffer))
+    _native_stop_spec = {
+        "owner": f"{str(setup_code).upper()}_DETECTOR",
+        "policy": f"{str(setup_code).upper()}_PATTERN_ENGINE",
+        "anchor": float(_native_stop_anchor),
+        "anchor_kind": _native_stop_anchor_kind or "NATIVE_PATTERN_RAIL_PIVOT_OR_BASE",
+        "anchor_index": -1,
+        "anchor_tf": str(structure_tf).lower(),
+        "zone_far_edge": float(poi["bottom"] if direction == "LONG" else poi["top"]),
+        "setup_code": str(setup_code).upper(),
+    }
+    candidate = _base_candidate(
+        bundle, style, setup_code, direction, structure_tf,
+        trigger_tf, context, poi, impulse,
+        special, gate, True, stop_spec=_native_stop_spec)
     if candidate is None:
         return None
     # ── r60 bug-D: TC/ALBROX candidates now carry the same stable alert
@@ -1923,13 +2117,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
     # must quote the edge-alert that announced this level — persisted in KV so
     # it survives the 5-minute gap and any restart.
     try:
-        import time as _t
-        from database.bot_kv import get_json
-        link = get_json(f"tc_link|{str(bundle.symbol).upper()}|{structure_tf}", {}) or {}
-        if link.get("mid") and float(link.get("ts") or 0) > _t.time() - 40 * 3600:
-            candidate.metadata["approaching_message_id"] = int(link["mid"])
+        from analysis.setup_timeframes import smart_money_albrox_analysis_enabled
+        _smart_money_analysis = smart_money_albrox_analysis_enabled()
     except Exception:
-        pass
+        _smart_money_analysis = False
+    if not _smart_money_analysis:
+        try:
+            import time as _t
+            from database.bot_kv import get_json
+            link = get_json(f"tc_link|{str(bundle.symbol).upper()}|{structure_tf}", {}) or {}
+            if link.get("mid") and float(link.get("ts") or 0) > _t.time() - 40 * 3600:
+                candidate.metadata["approaching_message_id"] = int(link["mid"])
+        except Exception:
+            pass
     if _choch60:
         candidate.evidence.append(EvidenceItem(
             "choch", "تغییر کاراکتر (CHoCH)",
@@ -1938,6 +2138,11 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
              "(تغییر کاراکتر تقویت است، نه خلاف‌روند)."),
             True, 1, level=line_now, timeframe=str(structure_tf)))
     candidate.sl = float(stop)
+    _final_stop_anchor = float(_native_stop_anchor)
+    _final_stop_anchor_kind = (_native_stop_anchor_kind
+                               or "NATIVE_PATTERN_RAIL_PIVOT_OR_BASE")
+    _final_stop_anchor_tf = str(structure_tf or trigger_tf).lower()
+    _final_stop_buffer = float(abs(float(stop) - _final_stop_anchor))
     # ── Viva 09-23 (his chart ruling, verbatim): «استاپ باید از کف بیس ۴
     # ساعته در بیاد … اگر استاپ و تی‌پی‌ها رو از نواحی تایم پایین‌تر از تایم
     # تریگر در بیاریم خیلی بهتر بشه» — the LTF base hosts the stop and the
@@ -1952,11 +2157,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         _ltf_df = get_klines(str(bundle.symbol), _ltf, 60, closed_only=False, use_cache=True)
         _lstop = ltf_structural_stop(entry, direction, _ltf_df)
         if _lstop > 0:
-            _lstop2, _clamp2 = clamp_stop_price(entry, direction, _lstop, str(trigger_tf or ""))
-            if abs(entry - _lstop2) > abs(entry - stop) * 0.8:   # materially behind
-                stop = float(_lstop2)
+            if abs(entry - _lstop) > abs(entry - stop) * 0.8:   # materially behind
+                stop = float(_lstop)
                 candidate.sl = stop
                 _ltf_note = f"LTF{_ltf}"
+                if direction == "LONG":
+                    _final_stop_anchor = float(
+                        _ltf_df["low"].astype(float).tail(12).min())
+                else:
+                    _final_stop_anchor = float(
+                        _ltf_df["high"].astype(float).tail(12).max())
+                _final_stop_anchor_kind = "LOWER_TF_PROTECTIVE_BASE"
+                _final_stop_anchor_tf = str(_ltf).lower()
+                _final_stop_buffer = abs(stop - _final_stop_anchor)
     except Exception as _exc:
         print(f"TECHCLASSIC LTF stop skipped {getattr(bundle, 'symbol', '?')}: {_exc}")
     tp2 = float(final_target)
@@ -2023,12 +2236,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                 _pedge60 = (float(_prot60[0].get("top", 0) or 0) + _buf60) if _prot60 else 0.0
                 _between = _prot60 and entry < _pedge60 < stop
             if _between:
-                _sl60 = clamp_stop_price(entry, direction, float(_pedge60),
-                                         str(trigger_tf or ""))[0]
+                _sl60 = float(_pedge60)
                 if 0.45 * _risk60 <= abs(entry - _sl60) <= 1.10 * _risk60:
                     stop = float(_sl60)
+                    _final_stop_anchor = float(
+                        _prot60[0].get("bottom" if direction == "LONG" else "top")
+                        or 0.0)
+                    _final_stop_anchor_kind = "PROTECTIVE_ZONE_FAR_EDGE"
+                    _final_stop_anchor_tf = str(
+                        _prot60[0].get("tf") or trigger_tf).lower()
+                    _final_stop_buffer = abs(stop - _final_stop_anchor)
     except Exception:
         pass
+    candidate.sl = float(stop)
     _path_full = abs(tp2 - entry)
     tp1 = entry + (tp2 - entry) / 5.0 if direction == "LONG" else entry - (entry - tp2) / 5.0
     try:
@@ -2096,8 +2316,17 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                               f"دفع از ضلعِ کانالِ موازی در {structure_tf} — کمک‌تأییدِ قانون آلفونسو؛ "
                               f"ورودِ بازگشتی فقط با کندلِ دفع/تأییدِ تایم‌پایین"))
     stage = "S2_BREAKOUT" if is_break else "S3_RETEST"
+    from analysis.setup_identity import (native_strategy_variant,
+                                         public_board_name,
+                                         public_setup_name)
+    _setup_owner = str(setup_code or "TECHCLASSIC").upper()
     candidate.metadata.update({
-        "strategy_variant": "VIVA_TLBREAK",
+        "strategy_variant": native_strategy_variant(_setup_owner),
+        "public_family": public_setup_name(_setup_owner),
+        "public_board": public_board_name(_setup_owner),
+        # Shared behavior is explicit and private; it can no longer masquerade
+        # as the public/storage identity of TECHCLASSIC, ALBROX or TLBREAK.
+        "viva_state_machine_contract": "CLASSIC_EDGE_V1",
         "tc_clean": True,
         "technoclassic": {"kind": "break" if is_break else "fade", "pattern": ev["pattern"],
                           "pattern_tf": structure_tf, "side": ev["side"],
@@ -2182,9 +2411,19 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
         _zt30 = float(candidate.entry_zone_top)
         _sl30 = float(candidate.sl or 0)
         if _sl30 > 0 and direction == "LONG" and _sl30 >= _zb30:
-            candidate.sl = round(_zb30 - buffer, 8)
+            _buf30 = float(structural_buffer(_zb30))
+            candidate.sl = round(_zb30 - _buf30, 8)
+            _final_stop_anchor = _zb30
+            _final_stop_anchor_kind = "ENTRY_ZONE_FAR_EDGE"
+            _final_stop_anchor_tf = str(trigger_tf).lower()
+            _final_stop_buffer = _buf30
         elif _sl30 > 0 and direction == "SHORT" and 0 < _sl30 <= _zt30:
-            candidate.sl = round(_zt30 + buffer, 8)
+            _buf30 = float(structural_buffer(_zt30))
+            candidate.sl = round(_zt30 + _buf30, 8)
+            _final_stop_anchor = _zt30
+            _final_stop_anchor_kind = "ENTRY_ZONE_FAR_EDGE"
+            _final_stop_anchor_tf = str(trigger_tf).lower()
+            _final_stop_buffer = _buf30
     except Exception:
         pass
     # ── r61.1 SANE-ZONE LAW (Viva 09-30: «ناحیه های بررسی و ابطال عقلانی و
@@ -2210,14 +2449,11 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                 return None
     except Exception:
         pass
-    # ── r63 RISK-LADDER STOP (his 10-01 amendment, law ①, verbatim: «استاپ
-    # اولیه پشتِ آخرین سوینگِ یک تایم‌فریم بالاتر از تایم‌فریم تریگر؛ نبود →
-    # دو TF بالاتر؛ نبود → ۳٫۵ تا ۵٪، سقف ۵٪») — replaces the structural stop
-    # for the break/structure lanes (newest law wins over the 09-23 LTF-base
-    # stop; the LTF law keeps hosting TP1). Pin/reject lanes are exempt
-    # (law ④ keeps them exactly behind the same-TF extreme + last swing).
-    # The r30 sane-zone guard is re-applied after the ladder so the stop
-    # never lands inside the entry zone. Fail-open everywhere.
+    # Optional higher-TF structural refinement: a real +1/+2-TF swing may move
+    # the native pattern stop farther behind structure. A percentage fallback
+    # is not setup geometry and is ignored; if no swing exists, the pattern's
+    # own rail/pivot/base stop remains authoritative. The zone guard is then
+    # re-applied so invalidation never lands inside the entry zone.
     try:
         # R64 (found by the TC probe): ``config`` exposes get_settings(), not
         # SETTINGS — the old import raised on EVERY build and the fail-open
@@ -2235,25 +2471,38 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
                 if (_entry63 > 0 and _sl063 > 0) else 0.0
             _lad63 = _ls63(str(bundle.symbol), direction, _entry63,
                            str(trigger_tf or ""), _struct_pct63, _gk63)
-            if _lad63 and _lad63.get("stop") and _sl063 > 0:
+            if (_lad63 and str(_lad63.get("basis") or "").upper() == "SWING"
+                    and _lad63.get("stop") and _sl063 > 0):
                 _new63 = float(_lad63["stop"])
-                # r30 sane-zone guard: invalidation stays BEYOND the zone
+                _lad_anchor63 = float(_lad63.get("anchor") or 0.0)
+                _lad_buffer63 = float(_lad63.get("buffer") or 0.0)
+                _lad_kind63 = "HIGHER_TF_PROTECTIVE_SWING"
+                # r30 sane-zone guard: invalidation stays BEYOND the zone.
                 _zb63 = float(candidate.entry_zone_bottom)
                 _zt63 = float(candidate.entry_zone_top)
                 if direction == "LONG" and _new63 >= _zb63:
-                    _new63 = round(_zb63 - float(buffer), 8)
+                    _lad_anchor63 = _zb63
+                    _lad_buffer63 = float(structural_buffer(_zb63))
+                    _lad_kind63 = "ENTRY_ZONE_FAR_EDGE"
+                    _new63 = round(_zb63 - _lad_buffer63, 8)
                 elif direction == "SHORT" and 0 < _new63 <= _zt63:
-                    _new63 = round(_zt63 + float(buffer), 8)
+                    _lad_anchor63 = _zt63
+                    _lad_buffer63 = float(structural_buffer(_zt63))
+                    _lad_kind63 = "ENTRY_ZONE_FAR_EDGE"
+                    _new63 = round(_zt63 + _lad_buffer63, 8)
                 if ((direction == "LONG" and _new63 < _sl063)
-                        or (direction == "SHORT" and _new63 > _sl063)
-                        or _lad63.get("basis") == "PCT"):
-                    # take the ladder when it is materially behind the old
-                    # stop, or when it IS the approved pct fallback
-                    if abs(_entry63 - _new63) / max(_entry63, 1e-12) > 0.001:
-                        candidate.sl = _new63
-                candidate.metadata["stop_ladder"] = {
-                    "tf": _lad63.get("tf"), "hop": _lad63.get("hop"),
-                    "basis": _lad63.get("basis")}
+                        or (direction == "SHORT" and _new63 > _sl063)) \
+                        and abs(_entry63 - _new63) / max(_entry63, 1e-12) > 0.001:
+                    candidate.sl = _new63
+                    _final_stop_anchor = _lad_anchor63
+                    _final_stop_anchor_kind = _lad_kind63
+                    _final_stop_anchor_tf = str(_lad63.get("tf") or "").lower()
+                    _final_stop_buffer = _lad_buffer63
+                    candidate.metadata["stop_ladder"] = {
+                        "tf": _lad63.get("tf"), "hop": _lad63.get("hop"),
+                        "basis": _lad63.get("basis"),
+                        "anchor": _lad_anchor63, "buffer": _lad_buffer63,
+                    }
     except Exception as _lad63_exc:
         print(f"risk-ladder stop skipped {getattr(bundle, 'symbol', '?')}: {_lad63_exc}")
     # ── Viva 09-23 (round 20 ENTRY LAW): remember the MAJOR-pivot trendline
@@ -2269,6 +2518,41 @@ def _build_candidate(bundle, style: str, ev: Dict, pat, trig, structure_tf: str,
             candidate.metadata["viva_major_break_line_tf"] = str(_maj_cands[0]["tf"])
     except Exception:
         pass
+
+    # Freeze the final detector-owned stop only after all native rail/pivot,
+    # LTF-base, protective-zone and optional real HTF-swing refinements.  No
+    # generic LocalBase or percentage cap may become authoritative downstream.
+    try:
+        _owner_code = str(setup_code or "TECHCLASSIC").upper()
+        _final_stop = float(candidate.sl or 0.0)
+        _final_risk = abs(float(entry) - _final_stop)
+        if _final_risk <= 0 or not (
+                (direction == "LONG" and 0 < _final_stop < entry)
+                or (direction == "SHORT" and _final_stop > entry)):
+            return None
+        _has_htf_swing = (
+            str(_final_stop_anchor_kind).upper()
+            == "HIGHER_TF_PROTECTIVE_SWING")
+        _policy = (f"{_owner_code}_HTF_SWING"
+                   if _has_htf_swing else f"{_owner_code}_PATTERN_ENGINE")
+        candidate.metadata.update({
+            "stop_owner": f"{_owner_code}_DETECTOR",
+            "stop_owner_policy": _policy,
+            "stop_owner_locked": True,
+            "detector_stop": _final_stop,
+            "detector_stop_entry": float(entry),
+            "stop_anchor": float(_final_stop_anchor),
+            "stop_anchor_kind": str(_final_stop_anchor_kind),
+            "stop_anchor_tf": str(_final_stop_anchor_tf).lower(),
+            "stop_buffer": float(_final_stop_buffer),
+            "stop_contract_version": "SETUP_OWNED_V1",
+        })
+        candidate.metadata.pop("stop_clamped", None)
+        candidate.metadata.pop("stop_clamp_note", None)
+        candidate.rr_tp1 = abs(float(candidate.tp1) - float(entry)) / _final_risk
+        candidate.rr_tp2 = abs(float(candidate.tp2) - float(entry)) / _final_risk
+    except Exception:
+        return None
     _attach_r63_geometry(candidate, ev, structure_tf)
     return candidate
 
@@ -2514,8 +2798,14 @@ def send_prebreak_alerts(bundle) -> Dict[str, int]:
         live = float((getattr(bundle, "ticker", None) or {}).get("last_price") or 0.0)
     except Exception:
         live = 0.0
-    tfs = [x.strip() for x in str(getattr(settings, "technoclassic_pattern_tfs", "1h,4h,1d")).split(",")
-           if x.strip() in _FIT_WINDOW]
+    # This optional legacy preview path used to accept 1d as a pattern frame.
+    # Keep it context-only even if an old environment variable still lists it.
+    tfs = list(dict.fromkeys(
+        tf for tf in (x.strip().lower() for x in str(
+            getattr(settings, "technoclassic_pattern_tfs", "1h,4h")
+        ).split(","))
+        if tf in _FIT_WINDOW and tf != "1d"
+    ))
     trig = None
     for tf in ("15m", "1h"):
         trig = bundle.get(tf)
@@ -2538,6 +2828,7 @@ def send_prebreak_alerts(bundle) -> Dict[str, int]:
         pdf = pdf.tail(_FIT_WINDOW.get(pattern_tf, 140)).reset_index(drop=True)
         for ev in evaluate_prebreak(str(bundle.symbol), pdf, trig, pattern_tf,
                                     live_price=(live if live > 0 else None)):
+            ev["market"] = dict(getattr(bundle, "ticker", None) or {})
             if ev.get("warn_only"):
                 # R99q: the perp engines never emit warn-only events any more
                 # (see evaluate_prebreak) — a legacy shape, if it ever slips

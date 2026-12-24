@@ -127,16 +127,16 @@ def generate_viva_signal_id(symbol: str, style: str, setup_code: str) -> str:
 def generate_viva_public_code(setup_code: str = "", style: str = "") -> str:
     """Stable human-facing lineage code; never embeds update time or symbol."""
     import secrets
+    # Internal setup codes remain stable database keys.  Public family labels
+    # follow the board naming contract without merging the underlying owners.
     label_map = {
-        "PINVAL": "PINWALL", "PINWALLQ": "PINWALLQ", "TLBREAK": "TLBREAK",
+        "PINVAL": "PINVAL", "PINWALLQ": "PINVALQ", "TLBREAK": "ALBOROX-TLB",
         "ALBROX": "ALBROX", "P1234": "P1234", "LSR": "LSR", "SDR": "SDR",
         "BOS1": "BOS", "IFVG": "IFVG", "TLR": "TLR",
-        # Viva 2026-09-12: TechnoClassic keeps its OWN family code.
-        # r31 (Viva 09-26, screenshot PYTH T676953): «VIVA-TECLASSIC» was a
-        # 09-12 typo missing the H — the family code is «VIVA-TECHCLASSIC-T######»
-        # (different letter, unique digits reserved atomically by
-        # reserve_public_code, never the randomness).
-        "TECHCLASSIC": "TECHCLASSIC",
+        # Public board rename: the stable detector/storage key remains
+        # TECHCLASSIC, while new human-facing IDs use TECE. Historical
+        # VIVA-TECHCLASSIC codes remain valid registry identities.
+        "TECHCLASSIC": "TECE",
         # R64.2 (his 10-02 dictation): the spot lane gets its own family code
         # «VIVA-SPOT-Y######» from the SAME engine.
         "SPOT": "SPOT",

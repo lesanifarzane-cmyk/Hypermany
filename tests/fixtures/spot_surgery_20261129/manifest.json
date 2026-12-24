@@ -1,0 +1,23 @@
+{
+  "contract": "SPOT_SURGERY_20261129_V1",
+  "source": {
+    "images": "four user-supplied acceptance references",
+    "ohlcv": "closed public venue candles frozen at each chart timestamp"
+  },
+  "acceptance": {
+    "ASTERUSDT": "layout, real unique ID footer, quality reference; geometry unchanged",
+    "PIPPINUSDT": "keep upper rail; reject lower rail and two-edge classification",
+    "NESUSDT": "keep upper rail; reject lower rail and channel classification",
+    "BMTUSDT": "single upper rail only; severe opening wick must use detector-owned body anchor",
+    "box_width_candles": 16
+  },
+  "files": [
+    {"file": "ASTERUSDT_12h_reference.jpg", "bytes": 415381, "sha256": "cc1a0d77ae5401e65eda9671f9356baae647c6c0106f726797905154d5373643"},
+    {"file": "BMTUSDT_1d_body_upper_only.jpg", "bytes": 200654, "sha256": "a9c73f5b8caa0368849575622bd866f6bceac67294b8665f7e7cb6fcc8293384"},
+    {"file": "BMTUSDT_1d_through_20261127.csv", "bytes": 7988, "sha256": "c189363445710b18e09379201e4a1051cb40514ed336b640956dd20a2143079b"},
+    {"file": "NESUSDT_4h_invalid_lower.jpg", "bytes": 199632, "sha256": "65483217bd07e0e0591440257783bd45838b8d497a561550effebe01fe590247"},
+    {"file": "NESUSDT_4h_through_20261128.csv", "bytes": 12021, "sha256": "f1720e0cb2dbfa27a92b5388625acbf93a890be28fdbce97cc9e9d758be36ab5"},
+    {"file": "PIPPINUSDT_1d_invalid_lower.jpg", "bytes": 208812, "sha256": "56d9b71590d8b6f5e7144f9ab95b1cb4ba6061e8cd35263047e2b103442f59b5"},
+    {"file": "PIPPINUSDT_1d_through_20261127.csv", "bytes": 11054, "sha256": "ac394ed454d2c6bda87435039d33124952db01e43d15bf93c66c2e5141d58345"}
+  ]
+}

@@ -142,7 +142,7 @@ def test_pin_contract_keeps_exact_authorising_zone_and_immutable_supply_bias():
     assert pin_setup_owned_zone_contract(cand.metadata, "ALBROX") is False
 
 
-def test_spot_adapter_serializes_complete_broad_structure_not_major_trendline():
+def test_spot_adapter_rejects_retired_broad_alias_and_non_wick_anchors():
     from analysis.spot_adapter import analysis_to_render_pattern
     from analysis.viva_geometry import Line, PatternResult, Leg
 
@@ -163,18 +163,9 @@ def test_spot_adapter_serializes_complete_broad_structure_not_major_trendline():
         "upper": upper, "lower": lower, "x0": 15, "x1": 110,
         "direction": "DOWN", "breakout": {"status": "INSIDE"},
     }
-    command = analysis_to_render_pattern(analysis, frame)
-    assert command is not None
-    assert command["type"] == "BROADENING"
-    assert command["spot_complete_structure"] is True
-    assert command["geometry_owner"] == "SPOT_ENGINE"
-    assert len(command["lines"]) == 2
-    assert {line["side"] for line in command["lines"]} == {"HIGH", "LOW"}
-    assert all(line["log_fit"] for line in command["lines"])
-    assert all(line["exact_anchor_pair"] for line in command["lines"])
-    assert all(len(line["points"]) == 2 for line in command["lines"])
-    assert all(line["touch_count"] == 3 for line in command["lines"])
-    assert "TRENDLINE" not in {command["type"], command["law_slug"]}
+    # 8h is retired, generic BROADENING is outside the exact eleven-family
+    # vocabulary, and these synthetic prices are not the frame's wick tips.
+    assert analysis_to_render_pattern(analysis, frame) is None
 
 
 def test_spot_principal_selector_does_not_compete_retired_pivot_families(monkeypatch):
@@ -195,7 +186,9 @@ def test_spot_principal_selector_does_not_compete_retired_pivot_families(monkeyp
             AssertionError("retired pivot families must not enter Spot selection")
         ),
     )
-    assert engine_spot.best_pattern(_frame(100, "8h"), "8h", 100) is complete
+    # Sub-150 frames and the retired 8h trigger fail closed; the pivot-family
+    # fallback is still never consulted.
+    assert engine_spot.best_pattern(_frame(100, "8h"), "8h", 100) is None
 
 
 def test_spot_adapter_fails_closed_when_detector_anchor_pair_is_missing():
@@ -239,7 +232,7 @@ def test_spot_alert_scanner_consumes_only_dedicated_principal_hook(monkeypatch):
     monkeypatch.setattr(generic, "detect_patterns", forbidden_generic)
     monkeypatch.setattr(spot, "_fresh", lambda *_: True)
     monkeypatch.setattr(spot, "_spot_principal_patterns", lambda *_: [copy.deepcopy(complete)])
+    # A retired 12h frame is analytical data only and can never publish even
+    # when a monkeypatched detector offers a shape.
     items = spot.scan_spot_alerts("TESTUSDT", {"12h": frame})
-    assert len(items) == 1
-    assert items[0]["pattern"] == "RECTANGLE"
-    assert len(items[0]["pattern_commands"][0]["lines"]) == 2
+    assert items == []

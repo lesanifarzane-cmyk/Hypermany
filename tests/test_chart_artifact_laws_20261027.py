@@ -26,11 +26,16 @@ def _candidate(signal_id="LAW-1", setup="PINVAL", tf="15m", status="CONFIRMED"):
     return SignalCandidate(
         signal_id=signal_id, symbol="LAWUSDT", style="DAYTRADE",
         setup_code=setup, setup_name=setup, strategy_fa=setup,
-        direction="LONG", score=8, status=status,
+        direction="LONG", score=9, status=status,
         entry_zone_bottom=99.8, entry_zone_top=100.2,
         planned_entry=100.0, sl=98.0, tp1=103.0, tp2=106.0,
         rr_tp1=1.5, rr_tp2=3.0, bias="BULLISH",
-        trigger_timeframe=tf, metadata={
+        trigger_timeframe=tf,
+        market={"asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                "native_crypto": True,
+                "eligibility_schema": "OURBIT_NATIVE_ROLE_V1",
+                "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
+        metadata={
             "public_code": f"VIVA-{setup}-K000001",
             "target_ladder": {
                 "entry": 100.0, "original_sl": 98.0,

@@ -39,6 +39,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import FuncFormatter
 
 from analysis import viva_geometry as vg
+from analysis.brand_assets import opaque_header_logo_rgb
 from analysis.render_contract import chart_render_dpi, projection_solid_end
 
 GREEN, RED = "#26A69A", "#EF5350"
@@ -87,6 +88,24 @@ SPOT_ENVELOPE_TARGET = 0.72
 # targets clip honestly at the frame edge while candles retain the complement.
 SPOT_TARGET_BOX_MIN_BARS = 10
 SPOT_TARGET_BOX_MAX_PANEL_FRAC = 0.34
+
+# Latest owner correction (2026-12-06): future pattern rails stop exactly five
+# candle columns after the closed live candle.  The target box starts two
+# columns after live, so its fill can never cover the live candle/price action.
+SPOT_TREND_FUTURE_BARS = 5
+SPOT_BOX_LIVE_GAP_BARS = 2
+
+
+def spot_trend_terminal(n: int) -> float:
+    """Last legal display x for every Spot rail: closed LIVE + exactly 5."""
+    live_x = float(max(0, int(n) - 1))
+    return live_x + float(SPOT_TREND_FUTURE_BARS)
+
+
+def spot_target_box_start(n: int) -> float:
+    """First target-box x, strictly outside the live candle and price tape."""
+    live_x = float(max(0, int(n) - 1))
+    return live_x + float(SPOT_BOX_LIVE_GAP_BARS)
 
 
 def spot_spike_band(low, high, open_, close, sl, lo: float, hi: float,
@@ -307,6 +326,23 @@ def spot_candle_colors(is_up: bool) -> tuple:
 
 # ── R99q30 brand mark loader ────────────────────────────────────────────────
 _LOGO_CACHE: dict = {}
+# The existing 0.062-high header slot rounds to 81 pixels on the production
+# 16×9/144-DPI canvas.  Lock that intended final size before matplotlib sees
+# the small mark; its approved right edge and vertical centre stay unchanged.
+SPOT_HEADER_LOGO_HEIGHT_PX = 81
+
+
+def _header_logo_img():
+    """Final top-right pixels: @4x → LANCZOS 81px → white → opaque RGB.
+
+    This is intentionally separate from ``_logo_img``.  The latter remains the
+    high-resolution translucent centre watermark and must never be downsampled
+    to the small header slot.
+    """
+    source = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets", "vivasignals-logo@4x.png")
+    return opaque_header_logo_rgb(source, SPOT_HEADER_LOGO_HEIGHT_PX)
 
 
 def _logo_img():
@@ -692,7 +728,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         # Shared Spot/setup projection law: the live candle is x=n-1.  The
         # owned edge remains solid through LIVE+6 even when its latest defining
         # touch is old; only the remainder of the future strip is dashed.
-        _projection_terminal = float(x_to - 1)
+        _projection_terminal = spot_trend_terminal(n)
         _solid_boundary = projection_solid_end(float(n - 1), _projection_terminal)
         _span_end = min(_projection_terminal,
                         max(float(_last_t), float(_first_i + 1), _solid_boundary))
@@ -710,7 +746,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     if a.get("neckline") is not None and a.get("kind") == "pivot_pattern":
         nk = a["neckline"]
         _nx0 = float(max(int(getattr(nk, "first_index", x_from)), x_from))
-        _nterminal = float(x_to - 1)
+        _nterminal = spot_trend_terminal(n)
         _nsolid = projection_solid_end(float(n - 1), _nterminal)
         xs = np.array([_nx0, _nsolid], dtype=float)
         ax.plot(xs, [nk.price_at(x) for x in xs], color=INK, lw=1.6,
@@ -731,7 +767,7 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     #     لانگ = سبز با پیکان بالا؛ شکست نزولی = قرمز با پیکان پایین (قانون
     #     به‌روز ۱۰-۱۵: «برای شکست‌ها در اسپات هم باکس قرمز بذار»).
     if box_drawn:
-        bx0 = n + 1
+        bx0 = spot_target_box_start(n)
         # Six bars rendered as a needle on 4H–1W screenshots.  Keep a readable
         # ten-bar minimum, bounded by the already-empty future strip so the
         # candle tape and the ≤20% right-space contract remain untouched.
@@ -756,13 +792,16 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
         except Exception:
             _lvl14 = float(level)
         _tgt14 = float(target)
-        _min_h14 = abs(_lvl14) * max(d_span * 0.35, 0.012)
+        # Keep the readability floor, but never let a volatile log span make a
+        # synthetic minimum taller than 35% of its structural edge.  In
+        # particular a bearish box must remain strictly positive on a log axis.
+        _min_h14 = abs(_lvl14) * min(max(d_span * 0.35, 0.012), 0.35)
         if up_dir:
-            lo_ = _lvl14
+            lo_ = max(_lvl14, 1e-12)
             hi_ = max(_tgt14, _lvl14 + _min_h14)          # box sits ON/above the edge
         else:
-            hi_ = _lvl14
-            lo_ = min(_tgt14, _lvl14 - _min_h14)          # box hangs UNDER the edge
+            hi_ = max(_lvl14, 1e-12)
+            lo_ = max(1e-12, min(_tgt14, _lvl14 - _min_h14))  # box hangs UNDER the edge; valid on log axis
         _fce, _ece, _tcol = (("#A8D49B", "#388E3C", "#1B5E20") if up_dir
                              else ("#F2B8B0", "#C0392B", "#8E2418"))
         ax.add_patch(Rectangle((bx0, lo_), bx1 - bx0, max(hi_ - lo_, 1e-12),
@@ -886,18 +925,30 @@ def render(df: pd.DataFrame, a: dict, path: str = None, symbol: str = "",
     # it clipped. The block is now measured INSIDE a safe right margin and sits
     # lower, level with the header's second line instead of over the title.
     _brand30 = "VAHID LESANI — VIVA SIGNALS PRO"
-    _lh30 = 0.062
     _right30 = 0.982                 # hard right edge, inside the canvas
     if os.path.isfile(logo_path):
         try:
-            _lim = _logo_img()
-            _lw30 = _lh30 * (float(_lim.shape[1]) / float(_lim.shape[0])) \
-                * (float(fig.get_figheight()) / float(fig.get_figwidth()))
+            _lim = _header_logo_img()
+            # Exact native-pixel axes: 77×81 on the production canvas.  The
+            # right edge and centre remain 0.982/0.958, so placement and visible
+            # size stay put while Agg performs no hidden second rescale.
+            _lh30 = (float(_lim.shape[0])
+                     / (float(fig.get_figheight()) * float(fig.dpi)))
+            _lw30 = (float(_lim.shape[1])
+                     / (float(fig.get_figwidth()) * float(fig.dpi)))
             _lx30 = _right30 - _lw30
-            _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0, _lw30, _lh30], zorder=12)
-            _lax.imshow(_lim, alpha=1.0, interpolation="lanczos", resample=True)
+            _lax = fig.add_axes([_lx30, 0.958 - _lh30 / 2.0,
+                                 _lw30, _lh30], zorder=12, frameon=False)
+            # Pixels already ARE the final 81px opaque mark. Any interpolation,
+            # alpha blend, padding or second resize here makes it muddy again.
+            _lax.imshow(_lim, interpolation="none", resample=False,
+                        aspect="auto", extent=(0.0, 1.0, 0.0, 1.0))
+            _lax.set_xlim(0.0, 1.0)
+            _lax.set_ylim(0.0, 1.0)
+            _lax.margins(0.0)
+            _lax.set_frame_on(False)
+            _lax.patch.set_visible(False)
             _lax.axis("off")
-            _lax.patch.set_alpha(0)
             fig.text(_lx30 - 0.008, 0.958, _brand30, fontsize=11.5,
                      fontweight="bold", color=INK, ha="right", va="center")
         except Exception as _e23:

@@ -14,19 +14,21 @@ def _cand():
     from analysis.models import SignalCandidate
     return SignalCandidate(
         signal_id="r99q34", symbol="ZECUSDT", style="x", setup_code="PINVAL",
-        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
+        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=9,
         status="WATCH", entry_zone_bottom=1148.0, entry_zone_top=1152.0,
-        planned_entry=1150.0, sl=1099.0, tp1=1192.5, tp2=1277.5,
-        rr_tp1=1.0, rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",
+        # Horizon-coherent 4h plan: this file tests destination fan-out, not
+        # the independent far-stop/target quality veto.
+        planned_entry=1150.0, sl=1120.0, tp1=1175.0, tp2=1225.0,
+        rr_tp1=0.8333333333, rr_tp2=2.5, bias="LONG", trigger_timeframe="4h",
         market={"asset_class": "CRYPTO", "venue": "BYBIT"},
         metadata={"market": "FUTURES", "engine": "SWING",
                   "public_code": "Z1", "stage_b_sent": True,
                   "stage_b_text_mid": 77,
                   "target_ladder": {
-                      "entry": 1150.0, "original_sl": 1099.0,
-                      "targets": [1192.5, 1235.0, 1277.5],
+                      "entry": 1150.0, "original_sl": 1120.0,
+                      "targets": [1175.0, 1200.0, 1225.0],
                       "weights": [60.0, 20.0, 20.0],
-                      "final_reward_r": 2.5,
+                      "final_reward_r": 2.5, "trigger_tf": "4h",
                       "plan_schema": "CANONICAL_3X_60_20_20_MIN_2_5R_V2",
                   }},
     )
@@ -107,7 +109,7 @@ def _real_card():
     from analysis.models import SignalCandidate
     c = SignalCandidate(
         signal_id="tick1", symbol="WLDUSDT", style="x", setup_code="PINVAL",
-        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=8,
+        setup_name="PINVAL", strategy_fa="f", direction="LONG", score=9,
         status="CONFIRMED", entry_zone_bottom=107.5, entry_zone_top=107.5,
         planned_entry=107.5, sl=96.75, tp1=110.0, tp2=112.0, rr_tp1=1.0,
         rr_tp2=2.0, bias="LONG", trigger_timeframe="4h",
@@ -117,18 +119,18 @@ def _real_card():
     return M._tf_channel_text(c, "🔗 آخرین نتیجه: <i>در انتظار نتیجه</i>")
 
 
-def test_the_real_card_uses_persian_target_rows():
+def test_the_real_card_uses_persian_labels_and_english_digits():
     card = _real_card()
-    assert "• هدف ۱: <b>" in card          # what the ticker must understand
+    assert "• هدف 1: <b>" in card          # what the ticker must understand
 
 
 def test_ticking_a_real_card_hits_the_right_row():
     import bot.messages_v7 as M
     card = _real_card()
     ticked = M._tf_channel_apply_mark(card, "tp2", "https://t.me/x/2")
-    assert "• ✅ هدف ۲: <a href=\"https://t.me/x/2\"><b>" in ticked
-    assert "• ✅ هدف ۱:" not in ticked        # only TP2 ticked
-    assert "• هدف ۱: <b>" in ticked           # TP1 untouched
+    assert "• ✅ هدف 2: <a href=\"https://t.me/x/2\"><b>" in ticked
+    assert "• ✅ هدف 1:" not in ticked        # only TP2 ticked
+    assert "• هدف 1: <b>" in ticked           # TP1 untouched
     # idempotent: a second hit never double-ticks
     assert M._tf_channel_apply_mark(ticked, "tp2", "https://t.me/x/2") == ticked
 

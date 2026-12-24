@@ -364,6 +364,16 @@ def evaluate_tohom_confirmation(
     from analysis.models import iso_now
     if not getattr(candidate, "confirmed_at", None):
         candidate.confirmed_at = iso_now()
+    # GOLDEN is a post-confirmation grade, not a detector privilege.  The early
+    # lower-TF lane must stamp it from the exact closed sub-frame it used;
+    # otherwise a valid GOLDEN confirmation before the trigger candle close
+    # would be silently indistinguishable from an ordinary 15m signal.
+    try:
+        from analysis.quality_engine import _grade_signal_tier
+        md["signal_tier"] = _grade_signal_tier(candidate, lower_closed_df)
+    except Exception as exc:
+        md.setdefault("signal_tier", "")
+        md["signal_tier_error"] = str(exc)[:120]
     reason = (f"⚡ تأیید زودهنگام توهم{' در First Time Back (FTB)' if _ftb60 else ''}: "
               f"{need} کلوزِ پیوستهٔ تایم {sub_tf.upper()} در جهت "
               f"{'صعودی' if direction > 0 else 'نزولی'} با رشد حجم {vol_ratio:.1f}× و الگوی {pattern}، "

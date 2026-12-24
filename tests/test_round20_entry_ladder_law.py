@@ -65,10 +65,22 @@ def test_ltf_tp1_respects_cap_and_direction():
     ("LONG", 99.0, 101.0, False),    # already beyond the major line → no change
     ("LONG", 140.0, 101.0, False),   # absurd distance → sane-bound keeps the tool edge
 ])
-def test_major_tl_entry_gate(direction, major, edge, expect_block):
+def test_major_tl_entry_gate(direction, major, edge, expect_block, monkeypatch):
     from analysis.models import SignalCandidate
     from analysis.quality_engine import evaluate_confirmation
-    idx = pd.date_range(end="2026-09-23 12:00", periods=40, freq="15m")
+    import analysis.execution_integrity_r29 as integrity
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {
+            "valid": True, "boundary": float(entry) - 1.4,
+            "stop": float(entry) - 1.5, "source_tf": source_tf,
+        }
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
+    idx = pd.date_range(end="2026-09-23 12:00", periods=40, freq="15min")
     close = np.full(40, 100.0)
     # Keep every prior bar below the tool edge: this test owns the major-line
     # selection law, not delayed-entry behavior.  The final candle is therefore
@@ -82,7 +94,10 @@ def test_major_tl_entry_gate(direction, major, edge, expect_block):
         signal_id="r20-maj", symbol="MAJUSDT", style="SWING", setup_code="TECHCLASSIC",
         setup_name="تست", strategy_fa="تست", direction=direction, score=8,
         status="PENDING", entry_zone_bottom=99.0, entry_zone_top=101.0,
-        planned_entry=101.0, sl=90.0, tp1=108.0, tp2=118.0, rr_tp1=2.5, rr_tp2=4.5, bias="BULLISH",
+        # Keep this fixture's stop/target horizon coherent; the test owns only
+        # major-line selection, not the far-stop quality veto.
+        planned_entry=105.6, sl=103.5, tp1=108.0, tp2=118.0,
+        rr_tp1=2.5, rr_tp2=4.5, bias="BULLISH",
         trigger_timeframe="15m", metadata={}, mandatory_gates={"zone": True},
     )
     cand.created_at = idx[-12]

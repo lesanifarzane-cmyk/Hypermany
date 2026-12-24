@@ -174,7 +174,7 @@ def test_trade_close_event_is_a_distinct_final_stage_despite_ladder_exit(monkeyp
     calls = []
     monkeypatch.setattr(M, "_published_lifecycle_event", lambda e: True)
     monkeypatch.setattr(M, "_final_lifecycle_anchor", lambda e: 777)
-    monkeypatch.setattr(M, "_stage_file_id", lambda sid, stage: "FINAL-FILE")
+    monkeypatch.setattr(M, "_stage_file_id", lambda sid, stage, event=None: "FINAL-FILE")
     monkeypatch.setattr(M, "CHAT_ID_VIVA_SIGNALS", "")
     monkeypatch.setattr(
         M, "_post_stage_chart_then_text",

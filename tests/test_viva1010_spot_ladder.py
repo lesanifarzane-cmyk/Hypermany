@@ -1,17 +1,15 @@
 """10-10 spot ladder surgery (his ENA 20x/day + chain/box laws).
 
 Covers, with zero network use:
-  T1  _best_break_per_tf — one BREAK per tf per pass (r58 for the ladder),
-      TOUCH/NEAR untouched.
+  T1  _best_break_per_tf — independently owned BREAK geometries survive on the
+      same timeframe; TOUCH/NEAR remain untouched.
   T2  spot_break_lock_check/commit — kindless BREAK suppression per
       sym|tf|side per 1xTF; other side + non-BREAK passthrough; expiry.
   T4' _STAGE_COOLDOWN_H — DOWN 24h (re-breaks warn), UP 0 (confirm owns UP).
   T5  _spot_box_target — structural ceiling wins; dust/virgin air falls back
       to the TF size (never a flat 25%).
-  T6  send_spot_alert chain — chartless updates REPLACE the previous text,
-      reply to the FIRST post, numbered #1/#2/...
-  T7  send_spot_alert chart-once — a stage charts once per chain; the repeat
-      goes text-only quoting the first chart.
+  T6  send_spot_alert rejects every chartless lifecycle update.
+  T7  each semantic stage is committed once in the atomic Domino V2 ledger.
 """
 import time
 
@@ -29,17 +27,17 @@ def _mk(stage, tf, x0, x1, npts):
                                              "points": [{"a": 1}] * npts}]}]}
 
 
-def test_best_break_per_tf_keeps_strongest_break_only():
+def test_best_break_per_tf_keeps_independent_break_geometries():
     from analysis.spot_engine import _best_break_per_tf
-    items = [_mk("BREAK_DOWN", "4h", 0, 10, 2),    # weight 10*2 = 20
-             _mk("BREAK_UP", "4h", 0, 50, 4),      # weight 50*4 = 200 → wins
+    items = [_mk("BREAK_DOWN", "4h", 0, 10, 2),
+             _mk("BREAK_UP", "4h", 0, 50, 4),
              _mk("TOUCH", "4h", 0, 5, 2),
              _mk("NEAR_BREAK", "4h", 0, 6, 2),
              _mk("BREAK_DOWN", "8h", 0, 10, 2)]
     got = _best_break_per_tf(items)
     breaks4 = [i for i in got if i["tf"] == "4h"
                and str(i["stage"]).startswith("BREAK")]
-    assert len(breaks4) == 1 and breaks4[0]["stage"] == "BREAK_UP"
+    assert {item["stage"] for item in breaks4} == {"BREAK_DOWN", "BREAK_UP"}
     assert any(i["stage"] == "TOUCH" for i in got)
     assert any(i["stage"] == "NEAR_BREAK" for i in got)
     assert any(i["tf"] == "8h" for i in got)
@@ -77,8 +75,6 @@ def test_spot_box_target_ceiling_first_tf_fallback():
     assert box(100.0, "4h", 180.0) == 180.0     # structural ceiling wins
     assert box(100.0, "1d", 100.2) == 175.0     # dust → 1d fallback 1.75x
     assert box(100.0, "4h", 0) == 125.0
-    assert box(100.0, "8h", None) == 135.0
-    assert box(100.0, "12h", None) == 150.0
     assert box(100.0, "3d", None) == 250.0
     assert box(100.0, "1w", None) == 300.0
 
@@ -120,44 +116,29 @@ def _item(sym, stage):
             "rule_fa": "قانون", "vol_ratio": 0.0, "distance_pct": 0.1}
 
 
-def test_chain_text_updates_replace_reply_first_numbered():
+def test_chartless_spot_lifecycle_update_is_rejected():
     import bot.messages_v7 as M
-    calls = {"msgs": [], "photos": [], "dels": []}
-    orig = _mock_tg(M, calls)
+    original = M.CHAT_ID_SPOT
+    M.CHAT_ID_SPOT = "test-spot"
     try:
         sym = _uniq("C73")
-        m1 = M.send_spot_alert(_item(sym, "NEAR_BREAK"), chart=None)
-        m2 = M.send_spot_alert(_item(sym, "NEAR_BREAK"), chart=None)
-        assert m1 and m2 and m1 != m2
-        assert calls["photos"] == []
-        assert calls["dels"] == [m1]            # previous text replaced
-        assert calls["msgs"][1]["reply"] == m1  # quotes the FIRST post
-        assert "#1" in calls["msgs"][0]["text"]
-        assert "#2" in calls["msgs"][1]["text"]
-        meta = KV.get_json(f"spot_chain|{sym}|4H", {})  # 10-11: TF-wide journey
-        assert meta.get("n") == 2 and meta.get("last_text") == m2
-        assert meta.get("head") == m1 and meta.get("first") == 0
+        assert M.send_spot_alert(_item(sym, "NEAR_BREAK"), chart=None) is False
     finally:
-        _restore_tg(M, orig)
+        M.CHAT_ID_SPOT = original
 
 
-def test_chain_stage_charts_once_repeat_goes_text():
-    import bot.messages_v7 as M
-    calls = {"msgs": [], "photos": [], "dels": []}
-    orig = _mock_tg(M, calls)
-    try:
-        sym = _uniq("D73")
-        m1 = M.send_spot_alert(_item(sym, "BREAK_DOWN"), chart=b"fake-png")
-        m2 = M.send_spot_alert(_item(sym, "BREAK_DOWN"), chart=b"fake-png-2")
-        assert m1 and m2
-        assert len(calls["photos"]) == 1        # second BREAK: no new chart
-        assert calls["photos"][0]["reply"] is None  # photo stays standalone
-        assert len(calls["msgs"]) == 2          # every chart has its text card
-        assert calls["msgs"][0]["reply"] is None
-        assert calls["msgs"][1]["reply"] == m1  # quotes the first chart's text
-        assert calls["dels"] == []              # no pure-text to replace yet
-        meta = KV.get_json(f"spot_chain|{sym}|4H", {})  # 10-11: TF-wide journey
-        assert meta.get("chart_stages") == ["BREAK_DOWN"]
-        assert meta.get("first") == m1 and meta.get("n") == 2
-    finally:
-        _restore_tg(M, orig)
+def test_each_semantic_stage_can_be_claimed_only_once():
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage,
+    )
+    sym = _uniq("D73")
+    initial = spot_chain_claim_stage(sym, "4h", "LIVE", "geo-d73", "initial")
+    assert initial["acquired"]
+    spot_chain_commit_stage(
+        sym, "4h", "LIVE", "geo-d73", "initial", initial["code"],
+        token=initial["token"], photo_mid=701, text_mid=702)
+    duplicate = spot_chain_claim_stage(
+        sym, "4h", "LIVE", "geo-d73", "initial",
+        public_code=initial["code"])
+    assert duplicate["committed"] and not duplicate["acquired"]
+    assert duplicate["message_id"] == 702

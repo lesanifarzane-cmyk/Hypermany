@@ -6,7 +6,7 @@ Rules he fixed for spot, verbatim:
 * **LONG only**; only **bullish** patterns (falling wedge · descending trendline
   break · ascending/continuation triangle · bullish rectangle) «دقیقا دقیق همین»
   CryptoCove shapes;
-* timeframes **4h · 8h · 12h · 1d · 3d · 1w**; 4h/8h are short-term, 12h/1d mid-term, 3d/1w long-term (3d/1w are aggregated from the daily tape);
+* Spot trigger timeframes are **4h · 1d · 3d · 1w**; legacy 8h/12h views are retired from every public Spot path;
 * **LOG scale** chart; pivots extended; supply/demand boxes; a green vertical
   measured-move box (upward, with value + % label) — the box he wants on SPOT
   only (futures charts carry none);
@@ -28,13 +28,37 @@ from typing import Dict, List, Optional
 import os
 import hashlib
 import json
+import math
 import pandas as pd
 
-SPOT_SHORT_TFS = ("4h", "8h")
-SPOT_MID_TFS = ("12h", "1d")
+# Spot-only quality contract: synthetic 8h/12h trigger views are retired.
+SPOT_SHORT_TFS = ("4h",)
+SPOT_MID_TFS = ("1d",)
 SPOT_LONG_TFS = ("3d", "1w")
 SPOT_TRIGGERS = SPOT_SHORT_TFS + SPOT_MID_TFS + SPOT_LONG_TFS
 SPOT_SETUPS = ("TLBREAK", "TECHCLASSIC")
+
+# Quality beats quantity, but LIVE (4h/1d) and MACRO (1d/3d/1w) are two
+# independent products.  Each owns its own hard daily optional-artwork budget;
+# spending one lane can never consume, reserve, lend, or borrow the other lane's
+# seats.  Required Domino lifecycle charts bypass both optional budgets below.
+def _spot_optional_chart_cap(env_name: str, fallback: int = 10) -> int:
+    try:
+        return max(1, min(10, int(os.getenv(env_name, str(fallback)) or fallback)))
+    except Exception:
+        return int(fallback)
+
+
+# Backward-compatible name: it now means the LIVE lane ceiling only.
+SPOT_NEW_CHART_DAILY_CAP = _spot_optional_chart_cap(
+    "SPOT_LIVE_CHART_DAILY_CAP",
+    _spot_optional_chart_cap("SPOT_NEW_CHART_DAILY_CAP", 10),
+)
+SPOT_LIVE_CHART_DAILY_CAP = SPOT_NEW_CHART_DAILY_CAP
+SPOT_MACRO_CHART_DAILY_CAP = _spot_optional_chart_cap(
+    "SPOT_MACRO_CHART_DAILY_CAP", 10)
+# Compatibility export for old imports; there is no shared pool/reservation.
+SPOT_MACRO_CHART_DAILY_RESERVE = SPOT_MACRO_CHART_DAILY_CAP
 
 # ── ROUND 16 DECOUPLING (Viva 09-22, verbatim: «هیچ ارتباطی بین ستاپ‌های
 # فیوچرز و اسپات نباید وجود داشته باشه»): the spot engine must never share a
@@ -46,17 +70,16 @@ SPOT_SETUPS = ("TLBREAK", "TECHCLASSIC")
 # shared setup).
 SPOT_SETUP_CODE = "SPOTBREAK"
 
-# Spot horizon law: 4h/8h = short, 12h/1d = medium, 3d/1w = long.
-# 8h/12h may be locally derived from the 4h structural tape; 3d/1w from 1d.
-# This preserves the requested six spot views without changing message IDs/chains.
+# Spot horizon law: 4h = short, 1d = medium, 3d/1w = long.
+# The retired synthetic 8h/12h views remain available to non-Spot consumers in
+# shared fetcher maps, but cannot enter this detector, ID, chart, or alert lane.
 
 # his band law for these timeframes (round 15): the ladder never sits closer
 # than this to the entry, whatever the structure says
 # r57 (Viva: «ترند ۳ روزه شکسته واسش ۳ تا تی پی یک سنی اعلام شده؟؟ تناسب
 # کجاست؟»): the path must be PROPORTIONAL to the timeframe — a 3d break
 # cannot promise a one-hour move. Bigger candle → bigger honest path.
-MIN_PATH_PCT_BY_TF = {"4h": 6.0, "8h": 8.0, "12h": 10.0,
-                      "1d": 14.0, "3d": 20.0, "1w": 28.0}
+MIN_PATH_PCT_BY_TF = {"4h": 6.0, "1d": 14.0, "3d": 20.0, "1w": 28.0}
 # Same canonical contract as futures: three equal price steps, 60/20/20 exits.
 SPOT_WEIGHTS = (60.0, 20.0, 20.0)
 
@@ -64,8 +87,8 @@ SPOT_WEIGHTS = (60.0, 20.0, 20.0)
 # never stretches beyond 10% even on the daily/3-day tape
 SPOT_STOP_CAP_PCT = 10.0
 
-_SPOT_STYLE_BY_TF = {"4h": "SWING", "8h": "SWING", "12h": "SWING",
-                     "1d": "GRAND", "3d": "GRAND", "1w": "GRAND"}
+_SPOT_STYLE_BY_TF = {"4h": "SWING", "1d": "GRAND",
+                     "3d": "GRAND", "1w": "GRAND"}
 
 
 def _atr(df: pd.DataFrame, k: int = 14) -> float:
@@ -84,7 +107,15 @@ def _spot_principal_patterns(df: pd.DataFrame, tf: str) -> list:
     """
     try:
         from analysis.spot_adapter import detect_spot_patterns
-        return detect_spot_patterns(df, str(tf or "").lower())
+        try:
+            return detect_spot_patterns(
+                df, str(tf or "").lower(), include_macro=False)
+        except TypeError as exc:
+            # Rolling-test/rolling-deploy compatibility for old two-argument
+            # adapter shims. Real adapter defects are not hidden.
+            if "include_macro" not in str(exc):
+                raise
+            return detect_spot_patterns(df, str(tf or "").lower())
     except Exception as exc:
         print(f"Spot principal geometry skipped {str(tf).upper()}: {exc}")
         return []
@@ -145,13 +176,12 @@ def _fresh(d: pd.DataFrame, tf: str) -> bool:
         _last = pd.Timestamp(d["timestamp"].iloc[-1])
         if _last.tzinfo is not None:
             _last = _last.tz_convert("UTC").tz_localize(None)
-        _tf_hours = {"4h": 4, "8h": 8, "12h": 12, "1d": 24, "3d": 72,
-                     "1w": 168}.get(tf, 24)
+        _tf_hours = {"4h": 4, "1d": 24, "3d": 72, "1w": 168}.get(tf, 24)
         _bucket_end = _last + pd.Timedelta(hours=_tf_hours)
         _age_h = (_now - _bucket_end).total_seconds() / 3600.0
         # R62-ARENA (audit S3): «just-closed» = until the NEXT close of the
-        # same TF (4h → 4h, 8h → 8h, 12h → 12h, 1d → 24h); 3d/1w keep 30h.
-        _limit_h = float(_tf_hours) if tf in ("4h", "8h", "12h", "1d") else 30.0
+        # same TF (4h → 4h, 1d → 24h); 3d/1w keep 30h.
+        _limit_h = float(_tf_hours) if tf in ("4h", "1d") else 30.0
         return _age_h <= _limit_h
     except Exception:
         return True
@@ -241,6 +271,309 @@ def _structural_weight(pat: dict) -> float:
         return span * max(1.0, float(touches))
     except Exception:
         return 0.0
+
+
+def spot_fetch_limits() -> dict:
+    """Spot-only deep history budget; futures candle depths stay untouched."""
+    from analysis.candle_counts import fetch_limits
+    limits = fetch_limits(SPOT_TRIGGERS)
+    # Eight hundred daily bars preserve the requested October-2024 context at
+    # the frozen November-2026 edge.  Derived 3d/1w frames ride the one-time
+    # durable daily store, so this does not paginate on every scan.
+    limits.update({"4h": 420, "1d": 800, "3d": 420, "1w": 420})
+    return limits
+
+
+def _item_pattern(item) -> dict:
+    try:
+        if isinstance(item, dict):
+            return dict((item.get("pattern_commands") or [{}])[0] or {})
+        md = getattr(item, "metadata", None) or {}
+        return dict((md.get("render_patterns") or md.get("pattern_commands")
+                     or [{}])[0] or {})
+    except Exception:
+        return {}
+
+
+def spot_geometry_quality(item) -> float:
+    """Comparable strength of public geometry; target distance is irrelevant."""
+    pattern = _item_pattern(item)
+    try:
+        precomputed = float(pattern.get("spot_geometry_quality") or 0.0)
+        if precomputed > 0:
+            return precomputed
+        lines = list(pattern.get("lines") or [])
+        if not lines:
+            return 0.0
+        counts, spans, last = [], [], []
+        for line in lines:
+            touches = sorted({int(x) for x in (line.get("touch_indices") or [])})
+            count = int(line.get("touch_count") or len(touches))
+            counts.append(count)
+            spans.append((max(touches) - min(touches)) if len(touches) >= 2 else 0)
+            last.append(max(touches) if touches else 0)
+        weak = min(counts)
+        total = sum(counts)
+        span = min(spans)
+        balance = min(spans) / max(spans) if max(spans) > 0 else 0.0
+        recency = min(last)
+        return float(100.0 * weak + 18.0 * total + 0.35 * min(span, 420)
+                     + 35.0 * balance + 0.05 * recency)
+    except Exception:
+        return 0.0
+
+
+def _item_geometry_id(item) -> str:
+    """Return the detector-owned fingerprint used to isolate one Spot chain."""
+    if isinstance(item, dict):
+        fingerprint = str(item.get("spot_pattern_id")
+                          or item.get("geometry_id") or "").strip().lower()
+    else:
+        metadata = getattr(item, "metadata", None) or {}
+        fingerprint = str(metadata.get("spot_pattern_id")
+                          or metadata.get("geometry_id") or "").strip().lower()
+    if fingerprint:
+        return fingerprint
+    pattern = _item_pattern(item)
+    fingerprint = str(pattern.get("spot_pattern_id")
+                      or pattern.get("geometry_id") or "").strip().lower()
+    if fingerprint:
+        return fingerprint
+    try:
+        return str(spot_pattern_fingerprint(pattern) or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def select_best_spot_timeframe(items: List) -> List:
+    """Keep the strongest observed stage of every exact Spot geometry.
+
+    A seat is ``Symbol+TF+fingerprint``. Distinct valid geometries therefore
+    each retain an independent Initial and lifecycle chain; only duplicate
+    observations of the *same* geometry compete. Retired MACRO rows remain
+    excluded, and target distance never participates in ranking.
+    """
+    best: Dict[str, tuple] = {}
+    for item in list(items or []):
+        if isinstance(item, dict):
+            symbol = str(item.get("symbol") or "").upper()
+            stage = str(item.get("stage") or "")
+            tf = str(item.get("tf") or "").lower()
+            pattern = _item_pattern(item)
+            is_macro = bool(item.get("spot_macro") or pattern.get("spot_macro"))
+        else:
+            symbol = str(getattr(item, "symbol", "") or "").upper()
+            metadata = getattr(item, "metadata", None) or {}
+            stage = str(metadata.get("spot_alert_stage")
+                        or getattr(item, "status", "") or "")
+            tf = str(getattr(item, "trigger_timeframe", "") or "").lower()
+            is_macro = bool(metadata.get("spot_macro"))
+        if not symbol or is_macro:
+            continue
+        geometry_id = _item_geometry_id(item)
+        # Fingerprint-less rows cannot prove chain identity. Keep a deterministic
+        # legacy bucket for read compatibility, but current detector rows always
+        # carry a detector-owned fingerprint before publication.
+        owner = f"{symbol}|LIVE|{tf}|{geometry_id or 'legacy'}"
+        quality = spot_geometry_quality(item)
+        rank = int(STAGE_RANK.get(stage.upper(), 0)) if "STAGE_RANK" in globals() else 0
+        current = best.get(owner)
+        if current is None or (rank, quality) > (current[0], current[1]):
+            best[owner] = (rank, quality, item)
+    return [entry[2] for entry in sorted(
+        best.values(), key=lambda entry: (entry[0], entry[1]), reverse=True)]
+
+
+def select_strongest_spot_scan_items(warnings: List,
+                                      confirmations: List) -> tuple[List, List]:
+    """Arbitrate each exact geometry before any render or side effect.
+
+    Warning and confirmation observations of one fingerprint compete, while
+    separate Symbol+TF+fingerprint chains never suppress one another.
+    """
+    warning_ids = {id(item) for item in list(warnings or [])}
+    confirmation_ids = {id(item) for item in list(confirmations or [])}
+    selected = select_best_spot_timeframe(
+        list(warnings or []) + list(confirmations or []))
+    selected_warnings = [item for item in selected if id(item) in warning_ids]
+    selected_confirmations = [
+        item for item in selected if id(item) in confirmation_ids]
+    return selected_warnings, selected_confirmations
+
+
+def spot_symbol_owner_key(symbol: str, tf: str = "", window: str = "") -> str:
+    """Owner key: live stays cross-TF; an explicit macro TF is independent."""
+    sym = str(symbol or "").upper()
+    if str(window or "").upper() == "MACRO":
+        return f"SPOT_SYMBOL_OWNER|{sym}|MACRO|{str(tf or '').upper()}"
+    return f"SPOT_SYMBOL_OWNER|{sym}"
+
+
+def _spot_budget_day() -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Tehran")).date().isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).date().isoformat()
+
+
+def _spot_budget_counts(raw) -> dict:
+    """Normalize legacy receipts into two independent lane counters.
+
+    A pre-isolation integer had no lane identity, so it is conservatively
+    attributed to LIVE only.  It must never make MACRO look spent.
+    """
+    try:
+        if isinstance(raw, dict):
+            live = max(0, min(int(raw.get("live") or 0),
+                              SPOT_LIVE_CHART_DAILY_CAP))
+            macro = max(0, min(int(raw.get("macro") or 0),
+                               SPOT_MACRO_CHART_DAILY_CAP))
+            legacy_total = max(0, int(raw.get("total") or 0))
+            if legacy_total > live + macro:
+                live = min(SPOT_LIVE_CHART_DAILY_CAP,
+                           live + legacy_total - live - macro)
+            return {"total": live + macro, "live": live, "macro": macro}
+        live = max(0, min(int(raw or 0), SPOT_LIVE_CHART_DAILY_CAP))
+        return {"total": live, "live": live, "macro": 0}
+    except Exception:
+        # Corrupt accounting fails closed within each lane, never across lanes.
+        return {"total": (SPOT_LIVE_CHART_DAILY_CAP
+                          + SPOT_MACRO_CHART_DAILY_CAP),
+                "live": SPOT_LIVE_CHART_DAILY_CAP,
+                "macro": SPOT_MACRO_CHART_DAILY_CAP}
+
+
+def _spot_budget_lane(value: str) -> str:
+    return "MACRO" if str(value or "").upper() == "MACRO" else "LIVE"
+
+
+def _spot_budget_lane_cap(value: str) -> int:
+    return (SPOT_MACRO_CHART_DAILY_CAP
+            if _spot_budget_lane(value) == "MACRO"
+            else SPOT_LIVE_CHART_DAILY_CAP)
+
+
+def spot_chart_budget_available(lane: str = "LIVE", *,
+                                allow_reserved_live: bool = False,
+                                required_lifecycle: bool = False) -> bool:
+    """Admission for optional art, isolated by LIVE/MACRO owner.
+
+    ``allow_reserved_live`` remains only for call compatibility and has no
+    effect: there is no shared pool to borrow from.  Required Domino lifecycle
+    nodes are integrity obligations and always bypass optional-art ceilings.
+    """
+    del allow_reserved_live
+    if _spot_budget_lane(lane) == "MACRO":
+        return False
+    if required_lifecycle:
+        return True
+    try:
+        from database.bot_kv import get_json
+        state = dict(get_json("spot_quality_chart_budget", {}) or {})
+        counts = _spot_budget_counts(state.get(_spot_budget_day()))
+        owner = _spot_budget_lane(lane).lower()
+        return int(counts[owner]) < _spot_budget_lane_cap(lane)
+    except Exception:
+        return False
+
+
+def spot_chart_budget_commit(lane: str = "LIVE", *,
+                             required_lifecycle: bool = False) -> int:
+    """Record one local chart; retired MACRO accounting is immutable."""
+    if _spot_budget_lane(lane) == "MACRO":
+        return 0
+    try:
+        from database.bot_kv import get_json, set_json
+        day = _spot_budget_day()
+        owner = _spot_budget_lane(lane).lower()
+        if required_lifecycle:
+            state = dict(get_json("spot_required_chart_receipts", {}) or {})
+            state = {str(k): v for k, v in state.items() if str(k) >= day}
+            counts = dict(state.get(day) or {})
+            counts[owner] = int(counts.get(owner) or 0) + 1
+            counts["total"] = int(counts.get("live") or 0) + int(
+                counts.get("macro") or 0)
+            counts["schema"] = "REQUIRED_LIFECYCLE_UNCAPPED_V2"
+            state[day] = counts
+            set_json("spot_required_chart_receipts", state)
+            return int(counts["total"])
+        state = dict(get_json("spot_quality_chart_budget", {}) or {})
+        state = {str(k): v for k, v in state.items() if str(k) >= day}
+        counts = _spot_budget_counts(state.get(day))
+        if int(counts[owner]) < _spot_budget_lane_cap(lane):
+            counts[owner] = int(counts[owner]) + 1
+        counts["total"] = int(counts["live"]) + int(counts["macro"])
+        counts["schema"] = "LANE_ISOLATED_V2"
+        state[day] = counts
+        set_json("spot_quality_chart_budget", state)
+        return int(counts["total"])
+    except Exception:
+        return 0 if required_lifecycle else _spot_budget_lane_cap(lane)
+
+
+def spot_chart_budget_slots_left(lane: str = "") -> int:
+    """Remaining optional slots; no lane can reduce the other's result."""
+    try:
+        from database.bot_kv import get_json
+        state = dict(get_json("spot_quality_chart_budget", {}) or {})
+        counts = _spot_budget_counts(state.get(_spot_budget_day()))
+        if str(lane or "").strip():
+            if _spot_budget_lane(lane) == "MACRO":
+                return 0
+            return max(0, SPOT_LIVE_CHART_DAILY_CAP - int(counts["live"]))
+        return max(0, SPOT_LIVE_CHART_DAILY_CAP - int(counts["live"]))
+    except Exception:
+        return 0
+
+
+def _spot_item_is_macro(item) -> bool:
+    if isinstance(item, dict):
+        pattern = _item_pattern(item)
+        return bool(item.get("spot_macro")
+                    or str(item.get("spot_lane") or "").upper() == "MACRO"
+                    or pattern.get("spot_macro")
+                    or str(pattern.get("spot_lane") or "").upper() == "MACRO")
+    md = getattr(item, "metadata", None) or {}
+    return bool(md.get("spot_macro")
+                or str(md.get("spot_lane") or "").upper() == "MACRO")
+
+
+def prioritize_spot_macro_items(items: List) -> List:
+    """Compatibility name: rank local rows and discard every retired MACRO row."""
+    live = [item for item in list(items or []) if not _spot_item_is_macro(item)]
+    return sorted(live, key=spot_geometry_quality, reverse=True)
+
+
+def prioritize_spot_chart_items(confirmations: List, warnings: List,
+                                slots: Optional[int] = None) -> List:
+    """Confirmation-first scheduler with independent LIVE/MACRO allowances.
+
+    A scalar ``slots`` is interpreted per lane for backward-compatible tests;
+    production reads each lane's own remaining count.  Thus a full LIVE wallet
+    can never trim a MACRO item (and vice versa).
+    """
+    confirmations_ranked = prioritize_spot_macro_items(
+        select_best_spot_timeframe(list(confirmations or [])))
+    warnings_ranked = prioritize_spot_macro_items(
+        select_best_spot_timeframe(list(warnings or [])))
+    ordered = confirmations_ranked + warnings_ranked
+    if slots is None:
+        rooms = {"LIVE": spot_chart_budget_slots_left("LIVE"),
+                 "MACRO": spot_chart_budget_slots_left("MACRO")}
+    else:
+        try:
+            room = max(0, int(slots))
+        except Exception:
+            room = 0
+        rooms = {"LIVE": min(SPOT_LIVE_CHART_DAILY_CAP, room),
+                 "MACRO": min(SPOT_MACRO_CHART_DAILY_CAP, room)}
+    selected_ids = set()
+    for owner in ("LIVE", "MACRO"):
+        owned = [item for item in ordered
+                 if ("MACRO" if _spot_item_is_macro(item) else "LIVE") == owner]
+        selected_ids.update(id(item) for item in owned[:rooms[owner]])
+    return [item for item in ordered if id(item) in selected_ids]
 
 
 def _frac_index_at(d: pd.DataFrame, when) -> Optional[float]:
@@ -359,28 +692,55 @@ def confirm_frame_break(d: pd.DataFrame, cf: Optional[pd.DataFrame], pat: dict,
 
 
 def _spot_count(tf: str) -> int:
-    """R64: the dictated candle count of a spot TF (analysis.candle_counts)."""
-    try:
-        from analysis.candle_counts import candle_count
-        return candle_count(tf, 300)
-    except Exception:
-        return 300
+    """Maximum sane history supplied to the adaptive Spot detector.
+
+    Daily structures need 800 bars to preserve October-2024 context at the
+    frozen November-2026 edge.  Intraday, 3-day and weekly paths stay capped at
+    420; the renderer crops from winning geometry rather than this ceiling.
+    """
+    return {"4h": 420, "1d": 800, "3d": 420, "1w": 420}.get(
+        str(tf or "").lower(), 420)
+
+
+def _spot_analysis_frame(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    """Keep every available sane candle up to the Spot history budget.
+
+    ``engine_spot`` compares adaptive tails and returns the window chosen by
+    pivot geometry.  This function only enforces a memory/venue ceiling; it
+    does not impose a detector lookback or a render crop.
+    """
+    d = _sane_ohlcv(df.reset_index(drop=True))
+    cap = max(_spot_count(tf), 1)
+    return d.tail(cap).reset_index(drop=True) if len(d) > cap else d.reset_index(drop=True)
 
 
 def _sane_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
-    """r57 (the WLD 3d blank chart): corrupt near-zero placeholder candles
-    (OHLC ≈ 1e-9 with real volume) pass every >0 filter, draw invisible
-    zero-height candles and crush the price axis. Rows beyond a median band
-    are dead data — dropped before ANY scan or render touches them."""
+    """Drop corrupt Spot candles before detection *and* rendering.
+
+    Checking only ``close`` let a real incident through: an otherwise normal
+    INJ candle carried ``low=0.1`` and collapsed the logarithmic chart axis.
+    All four prices must therefore be finite, positive and inside the same
+    conservative median band.  Ordinary exchange rounding is retained with a
+    0.1% OHLC-order tolerance; values are never clipped or rewritten.
+    """
     try:
         d = df.copy()
-        med = float(pd.Series(d["close"]).astype(float).median() or 0.0)
-        if med > 0:
-            d = d[(d["close"].astype(float) > 0.02 * med)
-                  & (d["close"].astype(float) < 50.0 * med)]
-        return d if len(d) else df
+        cols = ("open", "high", "low", "close")
+        px = d.loc[:, cols].apply(pd.to_numeric, errors="coerce")
+        med = float(px["close"].median() or 0.0)
+        if not math.isfinite(med) or med <= 0:
+            return d.iloc[0:0].copy()
+        finite = px.apply(lambda col: col.map(math.isfinite)).all(axis=1)
+        band = ((px > 0.02 * med) & (px < 50.0 * med)).all(axis=1)
+        # Some venues round OHLC fields independently.  A one-tick mismatch is
+        # harmless; a placeholder tail many orders away is not.
+        tol = 0.001
+        high_ok = px["high"] * (1.0 + tol) >= px[["open", "close", "low"]].max(axis=1)
+        low_ok = px["low"] * (1.0 - tol) <= px[["open", "close", "high"]].min(axis=1)
+        good = finite & band & high_ok & low_ok
+        return d.loc[good].copy()
     except Exception:
-        return df
+        return df.iloc[0:0].copy()
 
 
 def _mtf_bias_fa(frames: Dict[str, pd.DataFrame]) -> List[str]:
@@ -444,6 +804,59 @@ def spot_pattern_fingerprint(pattern: dict) -> str:
         return ""
 
 
+def spot_chain_bind_geometry(chain_meta: dict, geometry_id: str,
+                             incoming_stage: str = ""):
+    """Bind one public journey to one immutable detector geometry.
+
+    Geometry may rotate only when the incoming detector state can own the
+    *initial* node of a new public journey.  Later stages (touch/live break/
+    closed break) are never allowed to erase a healthy predecessor merely
+    because the rolling detector window produced a slightly different shape
+    fingerprint.  They stay bound to the current chain until a fresh initial
+    warning starts the replacement journey.
+
+    The physical KV key remains ``spot_chain|SYMBOL|TF`` to preserve the
+    one-position/one-timeframe spam guard.  Legacy callers that omit a stage
+    retain the strict historical rotation rule for rolling-deploy safety.
+
+    Returns ``(metadata, rotated)`` and never mutates the caller's mapping.
+    """
+    meta = dict(chain_meta or {})
+    incoming = str(geometry_id or "").strip().lower()
+    if not incoming:
+        return meta, False
+    stored = str(meta.get("geometry_id") or "").strip().lower()
+    occupied = any(meta.get(key) for key in (
+        "code", "mid", "first", "head", "last", "last_text", "alert",
+        "confirm", "charts", "chart_stages", "n", "nodes", "pending",
+        "stage_sequence", "domino_schema",
+        "initial", "touch", "break_watch", "break_close",
+        "s1", "s2", "s3", "s4", "h1", "h2", "h3",
+        "initialp", "touchp", "break_watchp", "break_closep", "confirmp",
+        "s1p", "s2p", "s3p", "s4p", "h1p", "h2p", "h3p",
+    ))
+    mismatch = ((stored and stored != incoming) or
+                (not stored and occupied))
+    stage = str(incoming_stage or "").strip().upper()
+    starts_new_journey = stage in {"NEAR", "NEAR_BREAK", "INITIAL", "S1"}
+    if mismatch and (not stage or starts_new_journey):
+        replacement = {"geometry_id": incoming}
+        # Calendar receipts are owner-level anti-spam evidence, not geometry
+        # artwork.  Preserve them across a legitimate journey rotation so a
+        # rolling fingerprint cannot remint the same stage on the same day.
+        if isinstance(meta.get("publication_days"), dict):
+            replacement["publication_days"] = dict(meta["publication_days"])
+        return replacement, True
+    if mismatch:
+        # Preserve predecessor and public identity for an in-flight journey.
+        # The caller's item is rebound to this stored fingerprint below.
+        meta["incoming_geometry_id"] = incoming
+        meta["geometry_rebind_stage"] = stage
+        return meta, False
+    meta["geometry_id"] = incoming
+    return meta, False
+
+
 def spot_pattern_is_retired(symbol: str, tf: str, fingerprint: str) -> bool:
     """True after a Spot position on this exact geometry has terminally closed."""
     try:
@@ -457,7 +870,7 @@ def spot_pattern_is_retired(symbol: str, tf: str, fingerprint: str) -> bool:
 
 def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
                      buffer_pct: float = 0.10) -> List[dict]:
-    """Confirmed spot setups for one symbol across 4h/8h/12h/1d/3d/1w.
+    """Confirmed Spot setups for one symbol across 4h/1d/3d/1w.
 
     Returns plain dicts (the caller turns them into SignalCandidate rows), each
     already past the «first valid close above the shape» law.
@@ -471,10 +884,7 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
         if df is None or len(df) < 45:
             continue
         try:
-            d = _sane_ohlcv(df.reset_index(drop=True))
-            # R64 CANDLE-COUNT LAW: detect on EXACTLY the candles the chart
-            # shows (1d used to scan ~1,480 bars under a 210-bar picture).
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)
+            d = _spot_analysis_frame(df, tf)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -609,17 +1019,9 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
         except Exception as exc:
             print(f"spot scan warning {symbol} {tf}: {exc}")
             continue
-    # one setup per (symbol, tf): r58 SUPERIORITY — the most VALID structure
-    # (span × touches) is the reference; path breaks the tie. «معتبرتر ملاک».
-    best: Dict[tuple, dict] = {}
-    for item in out:
-        key = (item["symbol"], item["tf"])
-        _w = _structural_weight((item.get("pattern_commands") or [{}])[0])
-        item["_weight"] = _w
-        if key not in best or (_w, item["path_pct"]) > (
-                best[key]["_weight"], best[key]["path_pct"]):
-            best[key] = item
-    return [b for b in best.values()]
+    # One best geometry per symbol across every legal Spot timeframe.  Target
+    # path is deliberately absent from the ranking contract.
+    return select_best_spot_timeframe(out)
 
 
 # ── R65 SPOT URGENCY (Viva 10-02, verbatim): «ترند سه روزه چرا بعد از بریک
@@ -629,9 +1031,8 @@ def scan_spot_symbol(symbol: str, frames: Dict[str, pd.DataFrame],
 # بریک شده باشه، تایید پوزیشن داده».
 # ONE step below every spot timeframe — the frame whose close is allowed to
 # confirm the break without waiting for the pattern TF's own close:
-#   4h←1h · 8h←1h · 12h←4h · 1d←4h · 3d←1d · 1w←1d
-SPOT_CONFIRM_TF = {"4h": "1h", "8h": "4h", "12h": "4h", "1d": "4h",
-                   "3d": "1d", "1w": "1d"}
+#   4h←1h · 1d←4h · 3d←1d · 1w←1d
+SPOT_CONFIRM_TF = {"4h": "1h", "1d": "4h", "3d": "1d", "1w": "1d"}
 
 
 # R65 BREAK-RECENCY LEDGER: spot breaks refused because the break was old
@@ -712,7 +1113,7 @@ def _edge_at_frac_index(pat: dict, x: float) -> Optional[float]:
         return None
 
 
-SPOT_TF_MIN = {"4h": 240.0, "8h": 480.0, "12h": 720.0, "1d": 1440.0,
+SPOT_TF_MIN = {"4h": 240.0, "1d": 1440.0,
                "3d": 4320.0, "1w": 10080.0}
 
 
@@ -798,8 +1199,7 @@ def scan_spot_tohom_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
     sub_df = frames.get(sub_tf)
     if pat_df is None or sub_df is None or len(pat_df) < 45 or len(sub_df) < 25:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(
-        _spot_count(want_tf)).reset_index(drop=True)
+    d = _spot_analysis_frame(pat_df, want_tf)
     atr = _atr(d)
     if atr <= 0 or len(d) < 45:
         return out
@@ -934,7 +1334,7 @@ def scan_spot_urgent_confirms(symbol: str, frames: Dict[str, pd.DataFrame],
         from analysis.confirm_r62 import valid_break_candle, frame_minutes
     except Exception:
         return out
-    d = _sane_ohlcv(pat_df.reset_index(drop=True)).tail(_spot_count(want_tf)).reset_index(drop=True)
+    d = _spot_analysis_frame(pat_df, want_tf)
     atr = _atr(d)
     if atr <= 0 or len(d) < 45:
         return out
@@ -1070,6 +1470,14 @@ def build_spot_candidate(item: dict):
     trade tool anchors at the confirming candle. A latest-LocalBase stop is
     never pulled inside structure by the legacy 10% compatibility ceiling.
     """
+    if (not isinstance(item, dict)
+            or item.get("spot_macro")
+            or str(item.get("spot_lane") or "").upper() == "MACRO"
+            or any(bool(command.get("spot_macro"))
+                   or str(command.get("spot_lane") or "").upper() == "MACRO"
+                   for command in (item.get("pattern_commands") or [])
+                   if isinstance(command, dict))):
+        return None
     from analysis.models import SignalCandidate
     tf = str(item.get("tf") or "4h").lower()
     entry = float(item["entry"])
@@ -1115,12 +1523,22 @@ def build_spot_candidate(item: dict):
     # unique id the three pre-break charts carried — the old builder minted a
     # FRESH VIVA-SPOT-Y code for it, so the confirm read as a different signal
     # and its numbered replies never attached to the alert's chart.
+    _pattern15 = (item.get("pattern_commands") or [{}])[0]
+    _item_pid15 = str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
+        _pattern15)).strip().lower()
+    _macro15 = False
+    _lane15 = "LIVE"
+    _macro_window15 = 0
     _one_id15 = ""
     try:
         from database.bot_kv import get_json as _g15
-        _m15 = _g15(f"spot_chain|{str(item.get('symbol') or '').upper()}"
-                    f"|{str(tf or '').upper()}", {}) or {}
-        _one_id15 = str(_m15.get("code") or "").strip()
+        _chain_key15 = (f"spot_chain|{str(item.get('symbol') or '').upper()}"
+                        f"|{str(tf or '').upper()}"
+                        + ("|MACRO" if _macro15 else ""))
+        _m15 = _g15(_chain_key15, {}) or {}
+        _bound15, _rotated15 = spot_chain_bind_geometry(_m15, _item_pid15)
+        if not _rotated15 and str(_bound15.get("geometry_id") or "") == _item_pid15:
+            _one_id15 = str(_bound15.get("code") or "").strip()
     except Exception:
         _one_id15 = ""
     meta = {
@@ -1130,12 +1548,27 @@ def build_spot_candidate(item: dict):
         "spot_chain_one_id": bool(_one_id15),
         "atr": float(item.get("atr") or 0.0),
         "pattern_type": str(item.get("pattern") or ""),
-        "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
-            (item.get("pattern_commands") or [{}])[0])),
+        # Confirmed Spot trades are born only from the valid close above the
+        # detector's upper edge. Persist that doctrine fact so the final
+        # publication boundary can distinguish a legal LONG from an unscoped
+        # historical row.
+        "observed_break_edge": "HIGH",
+        "break_edge": "HIGH",
+        "spot_pattern_id": _item_pid15,
+        "spot_alert_stage": "CLOSED_BREAK",
+        "spot_public_chart_state": "CLOSED_BREAK",
+        "spot_local_geometry_contract": "SPOT_LOCAL_TECHCLASSIC_V1",
+        "spot_macro": _macro15,
+        "spot_lane": _lane15,
+        "spot_macro_window": _macro_window15,
         "spot_horizon": str(item.get("horizon") or ""),
         "pattern_state_label": str(item.get("label") or ""),
         "pattern_rule_fa": str(item.get("rule_fa") or ""),
         "render_patterns": list(item.get("pattern_commands") or []),
+        "spot_analysis_window": int((item.get("pattern_commands") or [{}])[0].get(
+            "spot_analysis_window") or 0),
+        "spot_geometry_quality": float((item.get("pattern_commands") or [{}])[0].get(
+            "spot_geometry_quality") or 0.0),
         "spot_break_bar": str(item.get("break_bar_ts") or ""),
         "spot_break_close": float(item.get("break_close") or item.get("entry") or 0.0),
         "spot_bars_since_break": item.get("bars_since_break"),
@@ -1177,7 +1610,7 @@ def build_spot_candidate(item: dict):
         setup_code=SPOT_SETUP_CODE,
         setup_name=f"Spot {item.get('pattern_fa') or ''}".strip(),
         strategy_fa=str(item.get("rule_fa") or ""),
-        direction="LONG", score=8, status="CONFIRMED",
+        direction="LONG", score=9, status="CONFIRMED",
         entry_zone_bottom=float(item.get("broken_level") or entry),
         entry_zone_top=entry,
         planned_entry=entry, sl=float(sl),
@@ -1187,6 +1620,7 @@ def build_spot_candidate(item: dict):
         trigger_timeframe=tf, mandatory_gates={"zone": True},
         created_at=str(item.get("detected_at") or ""),
         confirmed_at=str(item.get("detected_at") or ""),
+        market=dict(item.get("market") or {}),
         metadata=meta,
     )
     return cand
@@ -1216,6 +1650,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
     # were DUE). The pattern frame is due only at its own bucket boundary, so
     # a view without it must borrow it from the full bundle instead of skipping.
     _full = getattr(frames, "_b", None) or frames
+    _market_facts = dict(getattr(_full, "ticker", None) or {})
 
     def _get(tf):
         try:
@@ -1237,7 +1672,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
         if not _confirm_fresh(cf):
             continue
         try:
-            d = _sane_ohlcv(d.reset_index(drop=True)).tail(_spot_count(tf)).reset_index(drop=True)
+            d = _spot_analysis_frame(d, tf)
             atr = _atr(d)
             if atr <= 0:
                 continue
@@ -1302,6 +1737,7 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
                     "long_frame_confirm": True,
                     "pattern_commands": [pat],
                     "spot_pattern_id": spot_pattern_fingerprint(pat),
+                    "market": dict(_market_facts),
                     "atr": float(atr),
                     "mtf_fa": _mtf_bias_fa(frames),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1314,9 +1750,20 @@ def scan_spot_long_frame_confirms(symbol: str, frames: Dict[str, pd.DataFrame]) 
 
 
 def spot_signals_for(symbol: str, bundle) -> List:
-    """Convenience: frames → confirmed spot candidates (LONG, bullish only)."""
+    """Convenience: frames → confirmed spot candidates (LONG, bullish only).
+
+    The universe seat already carries an independently verified Ourbit-native
+    market contract.  Preserve it through detection instead of rebuilding a
+    candidate with an empty ``market`` mapping that fails the final publication
+    boundary for every newly listed (non-static-whitelist) coin.
+    """
     frames = {tf: bundle.get(tf) for tf in SPOT_TRIGGERS}
-    return [build_spot_candidate(_it) for _it in scan_spot_symbol(symbol, frames)]
+    market = dict(getattr(bundle, "ticker", None) or {})
+    items = list(scan_spot_symbol(symbol, frames))
+    for item in items:
+        item["market"] = dict(market)
+    candidates = [build_spot_candidate(item) for item in items]
+    return [candidate for candidate in candidates if candidate is not None]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1334,14 +1781,39 @@ def spot_signals_for(symbol: str, bundle) -> List:
 # R99q22: RETEST (his conditions 3/4 — price back at the broken edge for the
 # break-even pullback) sits between «نزدیک شدن به شکست» and the break itself:
 # it is a real entry the lanes may take, ranked above a plain near-break.
-STAGE_RANK = {"TOUCH": 1, "NEAR_BREAK": 2, "RETEST": 3, "BREAK_DOWN": 3,
-              "BREAK_UP": 4, "CONFIRM": 5}
+SPOT_PUBLIC_CHART_STATES = {
+    "INSIDE", "FIRST_TOUCH", "BREAKING", "CLOSED_BREAK",
+}
+
+
+def spot_public_chart_state(item: dict, *, source: str = "") -> str:
+    """Canonical public state for the geometry's one physical chart."""
+    raw = str((item or {}).get("stage") or "INSIDE").strip().upper()
+    origin = str(source or (item or {}).get("_event_source") or "closed").lower()
+    if raw in {"INSIDE", "INITIAL", "MACRO_INSIDE"}:
+        return "INSIDE"
+    if raw in {"TOUCH", "FIRST_TOUCH"}:
+        return "FIRST_TOUCH"
+    if raw in {"NEAR_BREAK", "BREAKING", "RETEST"}:
+        return "BREAKING"
+    if raw in {"BREAK_UP", "BREAK_DOWN"}:
+        return ("BREAKING" if origin in {"ticker", "live", "intrabar"}
+                else "CLOSED_BREAK")
+    if raw in {"CONFIRM", "CONFIRMATION", "CLOSED_BREAK"}:
+        return "CLOSED_BREAK"
+    return ""
+
+
+STAGE_RANK = {"INSIDE": 0, "INITIAL": 0, "MACRO_INSIDE": 0,
+              "TOUCH": 1, "NEAR_BREAK": 2, "RETEST": 2,
+              "BREAK_DOWN": 3, "BREAK_UP": 4, "CONFIRM": 5}
 _ALERT_TTL_H = 24 * 10                      # ladder state lives ten days
 # 10-10: DOWN refires max 1/day per sig (genuine re-breaks warn again — DOWN
 # has no confirm lane). UP stays never-refire: the confirm lane owns every UP
 # event, the ladder must not echo it.
-_STAGE_COOLDOWN_H = {"TOUCH": 24.0, "NEAR_BREAK": 12.0, "RETEST": 6.0,
-                      "BREAK_DOWN": 24.0, "BREAK_UP": 0.0}
+_STAGE_COOLDOWN_H = {"MACRO_INSIDE": 24.0 * 7, "TOUCH": 24.0,
+                     "NEAR_BREAK": 12.0, "RETEST": 6.0,
+                     "BREAK_DOWN": 24.0, "BREAK_UP": 0.0}
 
 
 def _edges_at(pat: dict, n: int) -> tuple:
@@ -1429,7 +1901,148 @@ def _stage_for_pattern(pat: dict, d: pd.DataFrame, atr: float, n: int) -> Option
     if lower is not None and abs(l - lower) <= eps_wick and (c - lower) > near:
         return {"stage": "TOUCH", "side": "LOW", "edge": float(lower),
                 "gap": float(c - lower)}
+    # A complete local geometry may speak truthfully while still INSIDE.  This
+    # is never a MACRO backfill and never pretends to be a touch.
+    inside_upper = upper is None or c <= upper
+    inside_lower = lower is None or c >= lower
+    if inside_upper and inside_lower:
+        choices = []
+        if upper is not None:
+            choices.append((abs(upper - c), "HIGH", upper))
+        if lower is not None:
+            choices.append((abs(c - lower), "LOW", lower))
+        if choices:
+            gap, side, edge = min(choices, key=lambda row: row[0])
+            return {"stage": "INSIDE", "side": side,
+                    "edge": float(edge), "gap": float(gap)}
     return None
+
+
+def _spot_pattern_formation_index(pattern: dict, last_index: int) -> Optional[int]:
+    """Return the last detector evidence contact that completed the geometry.
+
+    Foundational pivots define a pattern; they are not lifecycle TOUCH alerts.
+    Only market interaction *after* the latest defining contact can invalidate a
+    later INITIAL or TOUCH.  Legacy commands without x1/touch evidence are
+    unprovable and therefore left to the durable publication ledger.
+    """
+    evidence = []
+    lines = list((pattern or {}).get("lines") or [])
+    has_contact_evidence = False
+    for line in lines:
+        touches = []
+        live_contacts = set()
+        for raw in list(line.get("touch_indices") or []):
+            try:
+                touches.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+        for raw in list(line.get("live_contact_indices") or []):
+            try:
+                live_contacts.add(int(raw))
+            except (TypeError, ValueError):
+                continue
+        if touches:
+            has_contact_evidence = True
+            # Detector-declared live contacts are lifecycle evidence, not
+            # foundational pivots.  Excluding them keeps the formation clock at
+            # the last confirmed pivot so a later real touch remains visible.
+            evidence.extend(index for index in touches
+                            if index not in live_contacts)
+        else:
+            try:
+                if line.get("x1") is not None:
+                    evidence.append(int(line.get("x1")))
+            except (TypeError, ValueError):
+                pass
+    if not has_contact_evidence:
+        try:
+            if (pattern or {}).get("x1") is not None:
+                evidence.append(int((pattern or {}).get("x1")))
+        except (TypeError, ValueError):
+            pass
+    evidence = [index for index in evidence
+                if 0 <= int(index) < int(last_index)]
+    return max(evidence) if evidence else None
+
+
+def spot_stage_history_eligibility(pattern: dict, frame: pd.DataFrame,
+                                   atr: float, current_stage: str) -> dict:
+    """Prove that INITIAL/TOUCH/NEAR is not a retrospective backfill.
+
+    The equations are the detector's immutable rails.  We inspect only closed
+    candles after the geometry's last defining contact and before the current
+    candle.  A previous stronger market fact is never converted into a weaker
+    alert merely because that older alert was not published at the time.
+    """
+    result = {
+        "allowed": True, "reason": "OK", "history_proven": False,
+        "formation_index": None, "prior_touch": False,
+        "prior_near_break": False, "prior_break": False,
+    }
+    try:
+        if frame is None or len(frame) < 3 or float(atr) <= 0:
+            return result
+        d = frame.reset_index(drop=True)
+        current_index = len(d) - 1
+        formed = _spot_pattern_formation_index(pattern or {}, current_index)
+        result["formation_index"] = formed
+        if formed is None:
+            return result
+        result["history_proven"] = True
+        eps_break = 0.10 * float(atr)
+        eps_wick = 0.25 * float(atr)
+        near = 0.60 * float(atr)
+        for index in range(int(formed) + 1, current_index):
+            upper, lower = _edges_at(pattern or {}, index)
+            if upper is None and lower is None:
+                continue
+            row = d.iloc[index]
+            close = float(row["close"])
+            high = float(row["high"])
+            low = float(row["low"])
+            broke = bool(
+                (upper is not None and close > float(upper) + eps_break)
+                or (lower is not None and close < float(lower) - eps_break))
+            if broke:
+                result["prior_break"] = True
+                result["prior_near_break"] = True
+                result["prior_touch"] = True
+                continue
+            near_edge = bool(
+                (upper is not None and abs(close - float(upper)) <= near)
+                or (lower is not None and abs(close - float(lower)) <= near))
+            if near_edge:
+                result["prior_near_break"] = True
+                result["prior_touch"] = True
+                continue
+            touched = bool(
+                (upper is not None and high >= float(upper) - eps_wick)
+                or (lower is not None and low <= float(lower) + eps_wick))
+            if touched:
+                result["prior_touch"] = True
+
+        stage = str(current_stage or "").upper()
+        if stage in {"INSIDE", "INITIAL", "MACRO_INSIDE"} and result["prior_touch"]:
+            result.update({"allowed": False,
+                           "reason": "INITIAL_AFTER_REAL_TOUCH"})
+        elif stage == "TOUCH":
+            if result["prior_break"] or result["prior_near_break"]:
+                result.update({"allowed": False,
+                               "reason": "TOUCH_AFTER_NEAR_OR_BREAK"})
+            elif result["prior_touch"]:
+                result.update({"allowed": False,
+                               "reason": "TOUCH_NOT_FIRST_REAL_TOUCH"})
+        elif stage == "NEAR_BREAK" and result["prior_break"]:
+            result.update({"allowed": False,
+                           "reason": "NEAR_AFTER_REAL_BREAK"})
+        return result
+    except Exception as exc:
+        # Uncertain history must never fabricate a veto.  The atomic chain and
+        # day ledger remain the final fail-closed publication boundaries.
+        result["reason"] = f"HISTORY_UNPROVEN:{type(exc).__name__}"
+        result["history_proven"] = False
+        return result
 
 
 def _structural_high_above(d: pd.DataFrame, close: float,
@@ -1481,7 +2094,7 @@ def _structural_low_below(d: pd.DataFrame, close: float,
 
 
 def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]:
-    """Pre-confirmation ladder items for one symbol across 4h/8h/12h/1d/3d/1w.
+    """Pre-confirmation ladder items for one symbol across 4h/1d/3d/1w.
 
     Returns plain dicts (stage TOUCH / NEAR_BREAK / BREAK_DOWN); publication
     gating lives in the caller (spot_alert_check → send → spot_alert_commit).
@@ -1498,8 +2111,7 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
         if df is None or len(df) < 45:
             continue
         try:
-            d = _sane_ohlcv(df.reset_index(drop=True))
-            d = d.tail(_spot_count(tf)).reset_index(drop=True)   # R64: chart ≡ scan window
+            d = _spot_analysis_frame(df, tf)
             atr = _atr(d)
             if atr <= 0 or not _fresh(d, tf):
                 continue
@@ -1522,15 +2134,29 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                 # is HISTORY: it may paint as context on a chart, but it may
                 # never become a spot alert. The state comes from the one
                 # reference law (pattern_law.near_break), not from a name list.
-                try:
-                    from analysis.pattern_law import near_break_gate_on as _nbgo21
-                    _gate21 = _nbgo21()
-                except Exception:
-                    _gate21 = True
-                if _gate21 and pat.get("near_break") is False:
-                    continue
+                # Locality is already a hard detector/adapter contract.  A
+                # nearby complete geometry may publish truthfully while INSIDE.
                 hit = _stage_for_pattern(pat, d, atr, n)
                 if not hit:
+                    continue
+                _history = spot_stage_history_eligibility(
+                    pat, d, atr, str(hit.get("stage") or ""))
+                if not _history.get("allowed"):
+                    try:
+                        from analysis.decision_trace import trace_gate as _trace_history
+                        _trace_history(
+                            "spot_stage_history", decision="REJECT",
+                            reason_code=str(_history.get("reason") or
+                                            "SPOT_HISTORY_REJECTED"),
+                            setup_code="SPOT", symbol=str(symbol or "").upper(),
+                            trigger_tf=str(tf or ""), input_values={
+                                "formation_index": _history.get("formation_index"),
+                                "prior_touch": _history.get("prior_touch"),
+                                "prior_near_break": _history.get("prior_near_break"),
+                                "prior_break": _history.get("prior_break"),
+                            })
+                    except Exception:
+                        pass
                     continue
                 kind = str(pat.get("type") or "NONE").upper()
                 # 10-12: the ceiling lives in the pattern's own window —
@@ -1574,6 +2200,10 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
                     "box_bottom": (float(box_target) if box_target and box_target < close else 0.0),
                     "pattern_commands": [pat], "sig": sig,
                     "spot_pattern_id": _spot_pid,
+                    "spot_macro": False,
+                    "spot_lane": "LIVE",
+                    "spot_macro_window": 0,
+                    "stage_history": dict(_history),
                     "bar_ts": str(d["timestamp"].iloc[-1]),
                     "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 })
@@ -1587,14 +2217,14 @@ def scan_spot_alerts(symbol: str, frames: Dict[str, pd.DataFrame]) -> List[dict]
         if cur is None or STAGE_RANK[item["stage"]] > STAGE_RANK[cur["stage"]]:
             best[item["sig"]] = item
     items = list(best.values())
-    # 10-10 (his ENA «20 chart repeats»): one BREAK per tf per pass — the
-    # most VALID structure wins (r58 superiority, the same law as confirms).
-    # TOUCH/NEAR stay unfiltered (cheap analysis texts); BREAKs carry charts.
-    return _best_break_per_tf(items)
+    # Every detector-owned Symbol+TF+fingerprint is an independent public
+    # journey. Duplicate observations of that exact shape still collapse to
+    # their strongest currently observed stage.
+    return select_best_spot_timeframe(items)
 
 
 def _best_break_per_tf(items: List[dict]) -> List[dict]:
-    """Keep every non-BREAK item; per tf keep only the strongest BREAK."""
+    """Keep the strongest BREAK observation for each TF+geometry chain."""
     breaks: Dict[str, dict] = {}
     rest: List[dict] = []
     for it in items or []:
@@ -1602,11 +2232,12 @@ def _best_break_per_tf(items: List[dict]) -> List[dict]:
             rest.append(it)
             continue
         tf = str(it.get("tf") or "")
+        owner = f"{tf}|{_item_geometry_id(it) or 'legacy'}"
         _w = _structural_weight((it.get("pattern_commands") or [{}])[0])
         _r = STAGE_RANK.get(str(it.get("stage") or ""), 0)
-        cur = breaks.get(tf)
+        cur = breaks.get(owner)
         if cur is None or (_w, _r) > (cur["_w73"], cur["_r73"]):
-            breaks[tf] = {"it": it, "_w73": _w, "_r73": _r}
+            breaks[owner] = {"it": it, "_w73": _w, "_r73": _r}
     return rest + [v["it"] for v in breaks.values()]
 
 
@@ -1705,12 +2336,18 @@ def spot_alert_check(item: dict) -> bool:
         prev = state.get(str(item.get("sig") or "")) or {}
         rank = STAGE_RANK.get(str(item.get("stage") or ""), 0)
         prev_rank = STAGE_RANK.get(str(prev.get("stage") or ""), 0)
+        event_day = _spot_event_day(
+            item.get("detected_at") or item.get("bar_ts"), now)
         if not prev:
             return True
         if rank > prev_rank:
             return True
         if rank < prev_rank:
             return False                       # the ladder never walks backward
+        previous_day = str(prev.get("day") or
+                           _spot_event_day(None, float(prev.get("ts") or now)))
+        if previous_day == event_day:
+            return False                       # same-day repeat is not progression
         cd = float(_STAGE_COOLDOWN_H.get(str(item.get("stage") or ""), 24.0)) * 3600.0
         return (cd > 0.0
                 and (now - float(prev.get("ts", 0))) >= cd
@@ -1736,7 +2373,10 @@ def spot_alert_commit(item: dict) -> None:
         state[str(item.get("sig") or "")] = {
             "stage": str(item.get("stage") or ""),
             "rank": STAGE_RANK.get(str(item.get("stage") or ""), 0),
-            "ts": now, "bar": str(item.get("bar_ts") or "")}
+            "ts": now,
+            "day": _spot_event_day(
+                item.get("detected_at") or item.get("bar_ts"), now),
+            "bar": str(item.get("bar_ts") or "")}
         _s("spot_alerts", state)
     except Exception:
         pass
@@ -1761,21 +2401,26 @@ def spot_alert_mark_confirmed(sig: str) -> None:
         pass
 
 
-_SPOT_BREAK_LOCK_H = {"4h": 4.0, "8h": 8.0, "12h": 12.0,
-                      "1d": 24.0, "3d": 72.0, "1w": 168.0}
+_SPOT_BREAK_LOCK_H = {"4h": 4.0, "1d": 24.0,
+                      "3d": 72.0, "1w": 168.0}
 
 
 def _spot_break_lock_key(item: dict) -> str:
     sym = str(item.get("symbol") or "").upper()
     tf = str(item.get("tf") or "")
     side = "UP" if str(item.get("stage") or "") == "BREAK_UP" else "DOWN"
-    return f"spot_break_lock|{sym}|{tf}|{side}"
+    lane = "|MACRO" if (item.get("spot_macro")
+                              or str(item.get("spot_lane") or "").upper() == "MACRO") else ""
+    geometry = str(item.get("spot_pattern_id") or "").strip().lower()
+    return (f"spot_break_lock|{sym}|{tf}|{side}"
+            + (f"|{geometry}" if geometry else "") + lane)
 
 
 def spot_break_lock_check(item: dict) -> bool:
-    """10-10 KINDLESS BREAK gate (his ENA 20x/day): one BREAK warning per
-    (symbol, tf, side) per 1xTF (min 4h) — no matter which KIND name or
-    anchor bucket the detector prints this pass. Non-BREAK stages pass
+    """KINDLESS BREAK gate inside one exact geometry chain.
+
+    One BREAK warning per (symbol, tf, fingerprint, side) per 1xTF (min 4h),
+    without suppressing a distinct valid geometry. Non-BREAK stages pass
     through untouched. Fail-open (a KV outage must not mute warnings)."""
     try:
         if str(item.get("stage") or "") not in ("BREAK_UP", "BREAK_DOWN"):
@@ -1813,46 +2458,631 @@ def spot_break_lock_commit(item: dict) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# R99q15 SEVEN-CHART JOURNEY (Viva 10-16, verbatim): «قبل از تایید ۳ چارت داریم
-# شناسایی پترن میشه هشدار ابتدایی .. برخورد به هر سمت پترن یا ترندلاین میشه
-# دومین .. بریک میشه سومین .. دیگه آپدیت‌ها بدون چارت فقط متن شماره‌گذاری میشن به
-# آخرین چارت اون شناسه یکتا .. و چارت چهارم همراه پیام تایید ورود به پوزیشن میاد و
-# بعد ۳ تا هیت شدن یعنی هر شناسه از لحظه شناسایی تا پایان مسیر ۷ چارت نهایتا
-# بیشتر نشه»
-#   s1 = pattern recognised      → the initial alert
-#   s2 = touch to either side    → second chart
-#   s3 = the break               → third chart
-#   s4 = CONFIRMATION with entry → fourth chart (the confirm lane claims it)
-#   h1/h2/h3 = TP1/TP2/TP3 hits  → charts five, six, seven
-# Every other update is a numbered TEXT-ONLY reply to the chain's newest chart.
+# SPOT STRONGEST-ONLY V3.  A later observed state supersedes weaker UNSENT
+# states; it never backfills them as multiple charts in one scan.  Already sent
+# stages remain immutable receipts and a later stage may reply to the strongest
+# available earlier receipt.  This preserves one public id without forcing an
+# artificial initial→touch→watch burst when the first observation is already a
+# break.  Legacy V2/s1…s4 rows remain readable during rolling deployment.
 # ═══════════════════════════════════════════════════════════════════════════
-SPOT_JOURNEY_SLOTS = ("s1", "s2", "s3", "s4", "h1", "h2", "h3")
+SPOT_DOMINO_SCHEMA = "SPOT_STRONGEST_ONLY_V3"
+SPOT_JOURNEY_SLOTS = (
+    "initial", "touch", "break_watch", "break_close", "confirm",
+    "h1", "h2", "h3",
+)
+_SPOT_STAGE_ALIASES = {
+    "initial": ("initial", "s1"),
+    "touch": ("touch", "s2"),
+    "break_watch": ("break_watch",),
+    "break_close": ("break_close", "s3"),
+    "confirm": ("confirm", "s4"),
+    "h1": ("h1",), "h2": ("h2",), "h3": ("h3",),
+}
+_SPOT_STAGE_LEGACY = {
+    "initial": "s1", "touch": "s2", "break_close": "s3",
+    "confirm": "s4", "h1": "h1", "h2": "h2", "h3": "h3",
+}
+_SPOT_WARNING_STAGES = (
+    "initial", "touch", "break_watch", "break_close", "confirm",
+)
+_SPOT_STAGE_STRENGTH = {
+    stage: index for index, stage in enumerate(_SPOT_WARNING_STAGES)
+}
+_SPOT_PUBLIC_STAGE_ORDER = {
+    stage: index for index, stage in enumerate(SPOT_JOURNEY_SLOTS)
+}
+_SPOT_STAGE_PARENTS = {
+    "initial": (),
+    "touch": ("initial",),
+    "break_watch": ("touch", "initial"),
+    "break_close": ("break_watch", "touch", "initial"),
+    "confirm": ("break_close", "break_watch", "touch", "initial"),
+    "h1": ("confirm", "break_close", "break_watch", "touch", "initial"),
+    "h2": ("h1",), "h3": ("h2",),
+}
+_SPOT_GEOMETRY_VISUAL_STAGES = {
+    "initial", "touch", "break_watch", "break_close", "confirm",
+}
+_SPOT_CHART_REUSE_STAGES = set(SPOT_JOURNEY_SLOTS)
+# TP1/TP2/TP3 are sequential ledger replies only.  Their claim may reuse the
+# existing geometry photo as thread ownership, but can never request new bytes.
+_SPOT_TEXT_ONLY_STAGES = {"h1", "h2", "h3"}
+_SPOT_VISUAL_STATE_BY_STAGE = {
+    "initial": "INSIDE", "touch": "FIRST_TOUCH",
+    "break_watch": "BREAKING", "break_close": "CLOSED_BREAK",
+    "confirm": "CLOSED_BREAK",
+}
+
+
+def _spot_chain_visual(chain_meta: dict) -> dict:
+    """First immutable physical chart owned by one geometry, if any."""
+    meta = chain_meta or {}
+    visual = dict(meta.get("visual") or {})
+    if int(visual.get("photo") or 0) > 0:
+        return visual
+    nodes = dict(meta.get("nodes") or {})
+    for stage in ("initial", "touch", "break_watch", "break_close", "confirm"):
+        node = dict(nodes.get(stage) or {})
+        photo = int(node.get("photo") or 0)
+        if photo:
+            return {"photo": photo, "text": int(node.get("text") or 0),
+                    "stage": stage, "state": _SPOT_VISUAL_STATE_BY_STAGE[stage],
+                    "at": float(node.get("at") or 0.0)}
+    return {}
 
 
 def spot_chain_chart_cap() -> int:
-    """Hard cap of CHARTS per unique spot chain (7 unless Railway says otherwise)."""
+    """One geometry may own exactly one immutable physical chart."""
+    return 1
+
+
+def _spot_chain_kv_key(symbol: str, tf: str, lane: str = "LIVE",
+                       geometry_id: str = "") -> str:
+    """Durable chain key; current chains may be isolated by geometry.
+
+    The three-argument form remains the legacy owner key for read compatibility.
+    New production claims append the stable detector fingerprint so two valid
+    geometries on one Symbol+TF can each own an Initial and continue only their
+    own Touch/Break/Confirm journey.
+    """
+    base = (f"spot_chain|{str(symbol or '').upper()}|{str(tf or '').upper()}"
+            + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
+    geometry = str(geometry_id or "").strip().lower()
+    return f"{base}|G|{geometry}" if geometry else base
+
+
+def _spot_chain_index_key(symbol: str, tf: str, lane: str = "LIVE") -> str:
+    return (f"spot_chain_index|{str(symbol or '').upper()}|"
+            f"{str(tf or '').upper()}"
+            + ("|MACRO" if str(lane or "").upper() == "MACRO" else ""))
+
+
+def _spot_chain_set_index(symbol: str, tf: str, lane: str,
+                          geometry_id: str, key: str, code: str = "") -> None:
+    geometry = str(geometry_id or "").strip().lower()
+    if not geometry:
+        return
     try:
-        import os as _os
-        return max(4, int(str(_os.getenv("VIVA_SPOT_CHAIN_CHARTS", "") or 7)))
+        from database.bot_kv import mutate_json
+        value = {
+            "geometry_id": geometry, "key": str(key or ""),
+            "code": _ascii_public_code(code or ""),
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        mutate_json(_spot_chain_index_key(symbol, tf, lane),
+                    lambda _current: value, {})
     except Exception:
-        return 7
+        pass
+
+
+def _ascii_public_code(value: str) -> str:
+    """Normalize every Unicode decimal digit in a public id to ASCII."""
+    import unicodedata as _ud
+    out = []
+    for char in str(value or ""):
+        try:
+            out.append(str(_ud.decimal(char)))
+        except (TypeError, ValueError):
+            out.append(char)
+    return "".join(out)
+
+
+def spot_domino_stage(item: dict, *, source: str = "") -> str:
+    """Map one detector/ticker event to its semantic domino stage."""
+    raw = str((item or {}).get("stage") or "INITIAL").strip().upper()
+    origin = str(source or (item or {}).get("_event_source") or "closed").lower()
+    if raw in {"INSIDE", "INITIAL", "MACRO_INSIDE"}:
+        return "initial"
+    if raw == "TOUCH":
+        return "touch"
+    # RETEST is proof that a break already happened.  Publishing it through the
+    # TOUCH slot would violate the no-touch-after-break contract, so it owns the
+    # stronger in-progress-break slot while retaining its truthful public label.
+    if raw in {"NEAR_BREAK", "RETEST"}:
+        return "break_watch"
+    if raw in {"BREAK_UP", "BREAK_DOWN"}:
+        return "break_watch" if origin in {"ticker", "live", "intrabar"} else "break_close"
+    if raw in {"CONFIRM", "CONFIRMATION"}:
+        return "confirm"
+    if raw in {"TP1", "H1"}:
+        return "h1"
+    if raw in {"TP2", "H2"}:
+        return "h2"
+    if raw in {"TP3", "H3"}:
+        return "h3"
+    return "initial"
+
+
+def spot_chain_stage_mid(chain_meta: dict, stage: str) -> int:
+    """Read one committed stage text id from V2 or its legacy alias."""
+    try:
+        meta = chain_meta or {}
+        node = (meta.get("nodes") or {}).get(str(stage)) or {}
+        mid = int((node or {}).get("text") or 0)
+        if mid:
+            return mid
+        for key in _SPOT_STAGE_ALIASES.get(str(stage), (str(stage),)):
+            mid = int(meta.get(key) or 0)
+            if mid:
+                return mid
+        if stage == "initial" and not (meta.get("nodes") or {}):
+            # Legacy rows used ``head`` as their implicit first alert.  In the
+            # strongest-only schema a chain may legitimately begin at TOUCH or
+            # BREAK_WATCH, so its head must never fabricate an INITIAL receipt.
+            return int(meta.get("first") or meta.get("head") or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def spot_chain_predecessor(chain_meta: dict, stage: str) -> int:
+    """Return the strongest real earlier receipt; never invent a missing node."""
+    for parent in _SPOT_STAGE_PARENTS.get(str(stage), ()):
+        mid = spot_chain_stage_mid(chain_meta, parent)
+        if mid:
+            return mid
+    return 0
+
+
+def spot_chain_snapshot(symbol: str, tf: str, lane: str = "LIVE",
+                        geometry_id: str = "") -> dict:
+    """Read one exact geometry chain; no-geometry calls return the latest.
+
+    Legacy owner-level rows remain readable. They seed the new key only when
+    their stored fingerprint matches, so migration cannot lend one geometry's
+    public code/chart to another.
+    """
+    try:
+        from database.bot_kv import get_json_fresh
+        geometry = str(geometry_id or "").strip().lower()
+        if geometry:
+            exact = dict(get_json_fresh(
+                _spot_chain_kv_key(symbol, tf, lane, geometry), {}) or {})
+            if exact:
+                return exact
+            legacy = dict(get_json_fresh(
+                _spot_chain_kv_key(symbol, tf, lane), {}) or {})
+            return legacy if str(legacy.get("geometry_id") or "").lower() == geometry else {}
+        index = dict(get_json_fresh(
+            _spot_chain_index_key(symbol, tf, lane), {}) or {})
+        indexed_geometry = str(index.get("geometry_id") or "").lower()
+        if indexed_geometry:
+            exact = dict(get_json_fresh(
+                _spot_chain_kv_key(symbol, tf, lane, indexed_geometry), {}) or {})
+            if exact:
+                return exact
+        return dict(get_json_fresh(_spot_chain_kv_key(symbol, tf, lane), {}) or {})
+    except Exception:
+        return {}
+
+
+def _spot_event_day(value=None, stamp: float = None) -> str:
+    """Canonical Tehran calendar day for one observed lifecycle event."""
+    try:
+        from zoneinfo import ZoneInfo
+        if value not in (None, ""):
+            moment = pd.Timestamp(value)
+            if moment.tzinfo is None:
+                moment = moment.tz_localize("UTC")
+            else:
+                moment = moment.tz_convert("UTC")
+            return moment.tz_convert("Asia/Tehran").date().isoformat()
+        moment = datetime.fromtimestamp(
+            float(stamp if stamp is not None else datetime.now().timestamp()),
+            tz=timezone.utc)
+        return moment.astimezone(ZoneInfo("Asia/Tehran")).date().isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).date().isoformat()
+
+
+def _spot_day_high_water(meta: dict, day: str) -> int:
+    """Highest committed or pending public stage for one owner/day."""
+    rank = -1
+    try:
+        receipt = dict(((meta or {}).get("publication_days") or {}).get(day) or {})
+        rank = max(rank, int(receipt.get("rank", -1)))
+    except Exception:
+        pass
+    for name, claim in dict((meta or {}).get("pending") or {}).items():
+        try:
+            if str((claim or {}).get("day") or "") != str(day):
+                continue
+            rank = max(rank, int((claim or {}).get(
+                "rank", _SPOT_PUBLIC_STAGE_ORDER.get(str(name), -1))))
+        except Exception:
+            continue
+    return rank
+
+
+def spot_chain_claim_stage(symbol: str, tf: str, lane: str,
+                           geometry_id: str, stage: str, *,
+                           public_code: str = "", now: float = None,
+                           event_at=None,
+                           independent_geometry: bool = False) -> dict:
+    """Atomically reserve the strongest observed Spot stage.
+
+    A stronger warning supersedes weaker unsent reservations; weaker stages can
+    never walk backward over it.  The unique token is rechecked immediately
+    before Telegram.  Only sequential hit stages retain a mandatory parent.
+    """
+    import time as _time
+    import uuid as _uuid
+    from database.bot_kv import mutate_json
+
+    stage = str(stage or "").lower()
+    if stage not in SPOT_JOURNEY_SLOTS:
+        return {"acquired": False, "reason": "INVALID_STAGE", "stage": stage}
+    if str(lane or "").upper() == "MACRO":
+        return {"acquired": False, "committed": False,
+                "reason": "SPOT_MACRO_RETIRED", "stage": stage,
+                "chart_required": False, "reuse_photo_mid": 0,
+                "reuse_text_mid": 0}
+    stamp = float(now if now is not None else _time.time())
+    event_day = _spot_event_day(event_at, stamp)
+    event_rank = int(_SPOT_PUBLIC_STAGE_ORDER.get(stage, -1))
+    token = _uuid.uuid4().hex
+    geometry = str(geometry_id or "").strip().lower()
+    if independent_geometry and not geometry:
+        return {"acquired": False, "committed": False,
+                "reason": "MISSING_GEOMETRY", "stage": stage,
+                "chart_required": False, "reuse_photo_mid": 0,
+                "reuse_text_mid": 0}
+    proposed = _ascii_public_code(public_code or _next_spot_public_code())
+    key = _spot_chain_kv_key(
+        symbol, tf, lane, geometry if independent_geometry else "")
+    seed = {}
+    if independent_geometry and geometry:
+        try:
+            from database.bot_kv import get_json
+            legacy = dict(get_json(_spot_chain_kv_key(symbol, tf, lane), {}) or {})
+            if str(legacy.get("geometry_id") or "").lower() == geometry:
+                seed = legacy
+        except Exception:
+            seed = {}
+
+    def _claim(raw):
+        before = dict(raw or {})
+        day_high_water = _spot_day_high_water(before, event_day)
+        meta, _rotated = spot_chain_bind_geometry(before, geometry, stage)
+        existing_code = _ascii_public_code(meta.get("code") or "")
+        if existing_code and public_code and existing_code != _ascii_public_code(public_code):
+            meta["claim_conflict"] = "PUBLIC_CODE_MISMATCH"
+            return meta
+        if not existing_code:
+            existing_code = proposed
+        meta["code"] = existing_code
+        # A later-stage item can be rebound to the current journey when its
+        # rolling detector fingerprint drifted.  Never overwrite the geometry
+        # that owns the already-published predecessor nodes.
+        if not meta.get("geometry_id"):
+            meta["geometry_id"] = geometry
+        meta["domino_schema"] = SPOT_DOMINO_SCHEMA
+        if spot_chain_stage_mid(meta, stage):
+            return meta
+        pending = dict(meta.get("pending") or {})
+
+        if stage in _SPOT_STAGE_STRENGTH:
+            strength = _SPOT_STAGE_STRENGTH[stage]
+            # A weaker observation can never speak after a stronger warning or
+            # confirmation has already committed or is currently being sent.
+            for stronger, stronger_rank in _SPOT_STAGE_STRENGTH.items():
+                if stronger_rank <= strength:
+                    continue
+                if (spot_chain_stage_mid(meta, stronger)
+                        or (pending.get(stronger) or {}).get("token")):
+                    meta["claim_conflict"] = "SUPERSEDED_BY_STRONGER_STAGE"
+                    return meta
+            # Conversely, the stronger state atomically invalidates every
+            # weaker UNSENT reservation.  The sender rechecks its token just
+            # before Telegram, so a stale renderer cannot leak an old alert.
+            superseded = dict(meta.get("superseded") or {})
+            for weaker, weaker_rank in _SPOT_STAGE_STRENGTH.items():
+                if weaker_rank >= strength or weaker not in pending:
+                    continue
+                pending.pop(weaker, None)
+                superseded[weaker] = {"by": stage, "at": stamp}
+            if superseded:
+                meta["superseded"] = superseded
+
+        # One owner/day may speak again only for real forward progression.
+        # Stronger-stage conflicts above retain their more precise reason.  On
+        # a same-rank refit rejection, return the pre-rotation chain so its
+        # public receipt cannot be erased.
+        if day_high_water >= event_rank:
+            blocked = dict(before)
+            blocked["claim_conflict"] = "NO_DAILY_PROGRESSION"
+            return blocked
+
+        prior = dict(pending.get(stage) or {})
+        if prior and stamp - float(prior.get("at") or 0.0) <= 600.0:
+            return meta
+        visual = (_spot_chain_visual(meta)
+                  if stage in _SPOT_CHART_REUSE_STAGES else {})
+        chart_required = (False if stage in _SPOT_TEXT_ONLY_STAGES
+                          else not bool(int(visual.get("photo") or 0)))
+        if chart_required and int(meta.get("charts") or 0) >= spot_chain_chart_cap():
+            meta["claim_conflict"] = "CHART_CAP_REACHED"
+            return meta
+        parent = spot_chain_predecessor(meta, stage)
+        # Warning/confirmation stages may be the first real observation and do
+        # not require fabricated predecessors.  Sequential hit stages remain
+        # fail-closed because TP2/TP3 cannot exist without their actual hit.
+        if stage in {"h1", "h2", "h3"} and not parent:
+            meta["claim_conflict"] = "HIT_PREDECESSOR_MISSING"
+            return meta
+        if stage in {"h1", "h2", "h3"} and not visual:
+            meta["claim_conflict"] = "GEOMETRY_VISUAL_MISSING"
+            return meta
+        pending[stage] = {
+            "token": token, "at": stamp, "day": event_day,
+            "rank": event_rank, "event_at": str(event_at or ""),
+            "chart_required": bool(chart_required),
+            "visual_reused": not bool(chart_required),
+            "reuse_photo_mid": int(visual.get("photo") or 0),
+            "reuse_text_mid": int(visual.get("text") or 0),
+        }
+        meta["pending"] = pending
+        meta.pop("claim_conflict", None)
+        return meta
+
+    stored = mutate_json(key, _claim, seed) or {}
+    code = _ascii_public_code(stored.get("code") or "")
+    # The compatibility latest-index is advanced only by a durable Telegram
+    # commit, never by a pending/blocked claim (one fewer KV write per attempt).
+    committed_mid = spot_chain_stage_mid(stored, stage)
+    pending = (stored.get("pending") or {}).get(stage) or {}
+    acquired = bool(str(pending.get("token") or "") == token and not committed_mid)
+    conflict = str(stored.get("claim_conflict") or "")
+    conflict_blocks_receipt = conflict in {
+        "NO_DAILY_PROGRESSION", "PUBLIC_CODE_MISMATCH",
+        "SUPERSEDED_BY_STRONGER_STAGE", "CHART_CAP_REACHED",
+    }
+    effective_committed = bool(committed_mid and not conflict_blocks_receipt)
+    return {
+        "acquired": acquired,
+        "committed": effective_committed,
+        "message_id": int(committed_mid or 0) if effective_committed else 0,
+        "reason": ("ACQUIRED" if acquired else
+                   "COMMITTED" if effective_committed else
+                   conflict or "BUSY"),
+        "key": key, "stage": stage, "token": token if acquired else "",
+        "code": code, "geometry_id": str(stored.get("geometry_id") or ""),
+        "reply_to": int(spot_chain_predecessor(stored, stage) or 0),
+        "chart_required": bool(pending.get("chart_required", True)),
+        "reuse_photo_mid": int(pending.get("reuse_photo_mid") or 0),
+        "reuse_text_mid": int(pending.get("reuse_text_mid") or 0),
+        "visual_state": str((_spot_chain_visual(stored) or {}).get("state") or ""),
+        "meta": dict(stored),
+    }
+
+
+def _spot_chain_storage_key(symbol: str, tf: str, lane: str,
+                            geometry_id: str) -> str:
+    """Choose an existing geometry key, else the rolling-deploy legacy key."""
+    geometry = str(geometry_id or "").strip().lower()
+    if geometry:
+        exact = _spot_chain_kv_key(symbol, tf, lane, geometry)
+        try:
+            from database.bot_kv import get_json_fresh
+            if dict(get_json_fresh(exact, {}) or {}):
+                return exact
+        except Exception:
+            pass
+    return _spot_chain_kv_key(symbol, tf, lane)
+
+
+def spot_chain_claim_is_active(symbol: str, tf: str, lane: str,
+                               geometry_id: str, stage: str,
+                               token: str) -> bool:
+    """Final pre-Telegram ownership check for a reserved stage token."""
+    try:
+        stage = str(stage or "").lower()
+        if stage not in SPOT_JOURNEY_SLOTS or not str(token or ""):
+            return False
+        meta = spot_chain_snapshot(symbol, tf, lane, geometry_id)
+        stored_geometry = str(meta.get("geometry_id") or "").lower()
+        geometry = str(geometry_id or "").lower()
+        if geometry and stored_geometry and geometry != stored_geometry:
+            return False
+        if spot_chain_stage_mid(meta, stage):
+            return False
+        pending = dict(meta.get("pending") or {})
+        claim = dict(pending.get(stage) or {})
+        if str(claim.get("token") or "") != str(token):
+            return False
+        if stage in _SPOT_STAGE_STRENGTH:
+            strength = _SPOT_STAGE_STRENGTH[stage]
+            for stronger, stronger_rank in _SPOT_STAGE_STRENGTH.items():
+                if stronger_rank <= strength:
+                    continue
+                if (spot_chain_stage_mid(meta, stronger)
+                        or (pending.get(stronger) or {}).get("token")):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def spot_chain_commit_stage(symbol: str, tf: str, lane: str,
+                            geometry_id: str, stage: str, public_code: str,
+                            *, token: str = "", photo_mid: int = 0,
+                            text_mid: int = 0) -> dict:
+    """Commit one delivered chart/text pair without clobbering sibling stages."""
+    import time as _time
+    from database.bot_kv import mutate_json
+
+    stage = str(stage or "").lower()
+    if (stage not in SPOT_JOURNEY_SLOTS
+            or str(lane or "").upper() == "MACRO"
+            or int(photo_mid or 0) <= 0 or int(text_mid or 0) <= 0):
+        return {}
+    geometry = str(geometry_id or "").strip().lower()
+    code = _ascii_public_code(public_code)
+    key = _spot_chain_storage_key(symbol, tf, lane, geometry)
+
+    def _commit(raw):
+        committed_photo_mid = int(photo_mid)
+        meta, rotated = spot_chain_bind_geometry(
+            dict(raw or {}), geometry, stage)
+        if rotated or _ascii_public_code(meta.get("code") or "") != code:
+            meta["commit_conflict"] = "CHAIN_IDENTITY_CHANGED"
+            return meta
+        pending = dict(meta.get("pending") or {})
+        claim = dict(pending.get(stage) or {})
+        existing = spot_chain_stage_mid(meta, stage)
+        if existing:
+            return meta
+        if token and str(claim.get("token") or "") != str(token):
+            meta["commit_conflict"] = "CLAIM_TOKEN_CHANGED"
+            return meta
+        if stage in _SPOT_STAGE_STRENGTH:
+            strength = _SPOT_STAGE_STRENGTH[stage]
+            for stronger, stronger_rank in _SPOT_STAGE_STRENGTH.items():
+                if stronger_rank > strength and spot_chain_stage_mid(meta, stronger):
+                    meta["commit_conflict"] = "SUPERSEDED_BY_STRONGER_STAGE"
+                    return meta
+            for weaker, weaker_rank in _SPOT_STAGE_STRENGTH.items():
+                if weaker_rank < strength:
+                    pending.pop(weaker, None)
+        old_charts = int(meta.get("charts") or 0)
+        committed_at = _time.time()
+        committed_day = str(claim.get("day") or
+                            _spot_event_day(None, committed_at))
+        committed_rank = int(claim.get(
+            "rank", _SPOT_PUBLIC_STAGE_ORDER.get(stage, -1)))
+        visual = (_spot_chain_visual(meta)
+                  if stage in _SPOT_CHART_REUSE_STAGES else {})
+        visual_reused = bool(claim.get("visual_reused"))
+        if visual_reused:
+            owner_photo = int(visual.get("photo") or 0)
+            if not owner_photo:
+                meta["commit_conflict"] = "GEOMETRY_VISUAL_MISSING"
+                return meta
+            committed_photo_mid = owner_photo
+        nodes = dict(meta.get("nodes") or {})
+        nodes[stage] = {"photo": int(committed_photo_mid), "text": int(text_mid),
+                        "at": committed_at, "day": committed_day,
+                        "rank": committed_rank,
+                        "visual_reused": bool(visual_reused)}
+        meta["nodes"] = nodes
+        if stage in _SPOT_GEOMETRY_VISUAL_STAGES and not visual:
+            meta["visual"] = {
+                "photo": int(committed_photo_mid), "text": int(text_mid),
+                "stage": stage, "state": _SPOT_VISUAL_STATE_BY_STAGE[stage],
+                "at": committed_at,
+            }
+        publication_days = dict(meta.get("publication_days") or {})
+        prior_day = dict(publication_days.get(committed_day) or {})
+        if committed_rank > int(prior_day.get("rank", -1)):
+            publication_days[committed_day] = {
+                "rank": committed_rank, "stage": stage,
+                "at": committed_at, "message_id": int(text_mid),
+            }
+        # ISO date keys sort chronologically; retain two weeks of proof.
+        publication_days = dict(sorted(publication_days.items())[-14:])
+        meta["publication_days"] = publication_days
+        meta[stage] = int(text_mid)
+        legacy = _SPOT_STAGE_LEGACY.get(stage)
+        if legacy:
+            meta[legacy] = int(text_mid)
+        pending.pop(stage, None)
+        meta["pending"] = pending
+        sequence = [str(x) for x in (meta.get("stage_sequence") or [])]
+        if stage not in sequence:
+            sequence.append(stage)
+        meta["stage_sequence"] = sequence
+        physical_photos = {
+            int((nodes.get(name) or {}).get("photo") or 0)
+            for name in SPOT_JOURNEY_SLOTS
+            if int((nodes.get(name) or {}).get("photo") or 0) > 0
+        }
+        added_physical_chart = not bool(visual_reused)
+        meta["charts"] = min(
+            spot_chain_chart_cap(),
+            max(len(physical_photos),
+                old_charts + (1 if added_physical_chart else 0)))
+        meta["code"] = code
+        meta["geometry_id"] = geometry or str(meta.get("geometry_id") or "")
+        meta["domino_schema"] = SPOT_DOMINO_SCHEMA
+        meta["mid"] = int(text_mid)
+        meta["last"] = int(text_mid)
+        meta["head"] = int(meta.get("head") or 0) or int(text_mid)
+        meta["first"] = (spot_chain_stage_mid(meta, "initial")
+                         or int(meta.get("first") or 0))
+        meta["n"] = int(meta.get("n") or 0) + 1
+        meta["ts"] = _time.time()
+        if stage == "confirm":
+            meta["confirm"] = int(text_mid)
+        if stage == "initial":
+            meta["alert"] = int(text_mid)
+        meta.pop("commit_conflict", None)
+        return meta
+
+    stored = mutate_json(key, _commit, {}) or {}
+    if (geometry and stored
+            and spot_chain_stage_mid(stored, stage) == int(text_mid)):
+        _spot_chain_set_index(symbol, tf, lane, geometry, key, code)
+    return dict(stored) if spot_chain_stage_mid(stored, stage) == int(text_mid) else {}
+
+
+def spot_chain_abort_stage(symbol: str, tf: str, lane: str,
+                           geometry_id: str, stage: str, token: str) -> bool:
+    """Release a reservation only when no Telegram request was attempted."""
+    from database.bot_kv import mutate_json
+    geometry = str(geometry_id or "").strip().lower()
+    key = _spot_chain_storage_key(symbol, tf, lane, geometry)
+
+    def _abort(raw):
+        meta = dict(raw or {})
+        if geometry and str(meta.get("geometry_id") or "").lower() != geometry:
+            return meta
+        pending = dict(meta.get("pending") or {})
+        claim = dict(pending.get(str(stage)) or {})
+        if str(claim.get("token") or "") == str(token or ""):
+            pending.pop(str(stage), None)
+            meta["pending"] = pending
+        return meta
+
+    stored = mutate_json(key, _abort, {}) or {}
+    return str((((stored.get("pending") or {}).get(str(stage)) or {}).get("token") or "")) != str(token or "")
 
 
 def _spot_journey_slot(chain_meta: dict, slot: str, now: float):
-    """The chain-side slot ledger: may this chain claim slot s1…s4/h1…h3?
-
-    Pending claims older than 10 min are stale (crashed claimer) and reusable.
-    The TOTAL number of charts of one unique id never exceeds
-    `spot_chain_chart_cap()` (7) — his 10-16 law. Pure (unit-tested)."""
+    """Pure compatibility claim check for V2 stages and legacy s1…s4 names."""
+    legacy_to_v2 = {"s1": "initial", "s2": "touch", "s3": "break_close",
+                    "s4": "confirm"}
+    stage = legacy_to_v2.get(str(slot), str(slot))
     try:
-        if slot not in SPOT_JOURNEY_SLOTS:
+        if stage not in SPOT_JOURNEY_SLOTS:
             return None
-        m = chain_meta or {}
-        if int(m.get(slot) or 0):
+        meta = chain_meta or {}
+        if spot_chain_stage_mid(meta, stage):
             return None
-        if float(m.get(f"{slot}p") or 0.0) and now - float(m.get(f"{slot}p")) <= 600.0:
+        pending = (meta.get("pending") or {}).get(stage) or {}
+        pending_at = float(pending.get("at") or meta.get(f"{slot}p") or 0.0)
+        if pending_at and float(now) - pending_at <= 600.0:
             return None
-        if int(m.get("charts") or 0) >= spot_chain_chart_cap():
+        if int(meta.get("charts") or 0) >= spot_chain_chart_cap():
             return None
         return slot
     except Exception:
@@ -1877,6 +3107,9 @@ def build_spot_alert_candidate(item: dict):
     # non-trade display semantics for protection/exit guidance.
     trade_direction="LONG"
     kind = str(item.get("pattern") or "")
+    _alert_pattern = (item.get("pattern_commands") or [{}])[0]
+    _alert_macro = False
+    public_state = spot_public_chart_state(item)
     meta = {
         "market": "SPOT", "engine": "SPOT", "log_scale": True,
         "spot_trade_direction": trade_direction,
@@ -1885,8 +3118,16 @@ def build_spot_alert_candidate(item: dict):
         "spot_box_top": target if target > close else 0.0,
         "spot_box_bottom": target if 0 < target < close else 0.0,
         "spot_alert_stage": stage,
+        "spot_public_chart_state": public_state,
         "spot_alert_side": str(item.get("side") or ""),
+        "spot_local_geometry_contract": "SPOT_LOCAL_TECHCLASSIC_V1",
+        "spot_macro": _alert_macro,
+        "spot_lane": "LIVE",
+        "spot_macro_window": 0,
         "atr": atr, "pattern_type": kind,
+        "observed_break_edge": str(item.get("side") or ""),
+        "break_edge": str(item.get("side") or ""),
+        "spot_watch_only": True,
         "spot_pattern_id": str(item.get("spot_pattern_id") or spot_pattern_fingerprint(
             (item.get("pattern_commands") or [{}])[0])),
         "pattern_state_label": str(item.get("pattern_fa") or ""),
@@ -1931,8 +3172,8 @@ def build_spot_alert_candidate(item: dict):
         # SHORT here is presentation semantics on a render-only WATCH card.
         # spot_trade_direction remains LONG and no trade signal is emitted.
         # A public WATCH is a qualified publication object, not an unscored
-        # bookkeeping row.  The global boundary rejects anything below 8.
-        direction=("SHORT" if bearish else "LONG"), score=8, status="WATCH",
+        # bookkeeping row.  The global boundary rejects anything below 9.
+        direction=("SHORT" if bearish else "LONG"), score=9, status="WATCH",
         entry_zone_bottom=min(close, edge) - 0.25 * atr,
         entry_zone_top=max(close, edge) + 0.25 * atr,
         planned_entry=close,
@@ -1941,27 +3182,27 @@ def build_spot_alert_candidate(item: dict):
         rr_tp1=0.0, rr_tp2=0.0, bias=("BEAR" if bearish else "BULL"),
         trigger_timeframe=tf, mandatory_gates={},
         created_at=str(item.get("detected_at") or ""), confirmed_at="",
+        market=dict(item.get("market") or {}),
         metadata=meta,
     )
 
 
 def spot_chain_chart_commit(chain_meta: dict) -> dict:
-    """Increment the chain's chart counter (call ONLY after a chart posted)."""
+    """Compatibility counter for the geometry's one immutable physical chart."""
     m = dict(chain_meta or {})
     try:
-        m["charts"] = int(m.get("charts") or 0) + 1
+        m["charts"] = min(spot_chain_chart_cap(),
+                          int(m.get("charts") or 0) + 1)
     except Exception:
         m["charts"] = 1
     return m
 
 # ═══════════════════════════════════════════════════════════════════════════
-# R99q15 SPOT HIT LANE (his 10-16 law, verbatim: «و چارت چهارم همراه پیام تایید
-# ورود به پوزیشن میاد و بعد ۳ تا هیت شدن یعنی هر شناسه از لحظه شناسایی تا پایان
-# مسیر ۷ چارت نهایتاً بیشتر نشه»). The confirmation OPENS a spot position; the
-# three ladder hits (TP1…TP3, h1…h3) are the next — and last — three charts of
-# the SAME unique id. Nothing here touches the detection engines: it only
-# records what chart #4 published, judges the live price against the ladder, and
-# lets the sender claim h1/h2/h3 through the same 7-chart ledger.
+# SPOT HIT LANE. Confirmation opens a Spot position; TP1…TP3 then claim the
+# required h1→h2→h3 text-only nodes of the same immutable public id. Nothing
+# here changes detection: it records the confirmed ladder and evaluates live
+# prices; the sender enforces the explicit sequential reply branch without
+# allocating target charts.
 # ═══════════════════════════════════════════════════════════════════════════
 SPOT_POSITIONS_KEY = "spot_positions"
 
@@ -2005,6 +3246,11 @@ def spot_position_open(candidate, targets, confirm_mid: int = 0) -> dict:
             "alert": int(md.get("spot_alert_mid") or 0),
             "pattern": str(md.get("pattern_type") or ""),
             "spot_pattern_id": str(md.get("spot_pattern_id") or ""),
+            "spot_macro": bool(md.get("spot_macro")),
+            "spot_lane": ("MACRO" if md.get("spot_macro")
+                          or str(md.get("spot_lane") or "").upper() == "MACRO"
+                          else "LIVE"),
+            "spot_macro_window": int(md.get("spot_macro_window") or 0),
             "render_patterns": list(md.get("render_patterns") or []),
             "render_zones": list(md.get("render_zones") or []),
             "tool_entry_ts": str(md.get("tool_entry_ts") or
@@ -2103,6 +3349,9 @@ def spot_hit_candidate(pos: dict):
         md = {"market": "SPOT", "engine": "SPOT", "log_scale": True,
               "spot_measured_box": True, "public_code": str(pos.get("code") or ""),
               "pattern_type": str(pos.get("pattern") or ""),
+              "spot_macro": bool(pos.get("spot_macro")),
+              "spot_lane": str(pos.get("spot_lane") or "LIVE").upper(),
+              "spot_macro_window": int(pos.get("spot_macro_window") or 0),
               "render_patterns": list(pos.get("render_patterns") or []),
               "render_zones": list(pos.get("render_zones") or []),
               "tool_entry_ts": str(pos.get("tool_entry_ts") or "")}

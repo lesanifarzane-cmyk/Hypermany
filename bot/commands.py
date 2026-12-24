@@ -938,6 +938,41 @@ def handle_setup_toggle(chat_id, message_id, enabled, env_key="VIVA_TLBREAK_ENAB
     handle_setup_management(chat_id,message_id)
 
 
+def handle_sm_direction_flip(trade_id, callback_id):
+    """«تغییر جهت» button on the smart-money entry card (admin only). Records
+    a flip REQUEST; the sm-runtime applies it in place on its next cycle
+    (mirrors the ladder's SL/TP around the weighted entry) — silent in-channel.
+    """
+    try:
+        from smart_money.store import SqlRadarStore
+        store = SqlRadarStore()
+        tid = str(trade_id or "").strip()
+        trade = store.get_aggregate_trade(tid) if tid else None
+        if not trade:
+            answer_callback(callback_id, "معامله پیدا نشد ❌")
+            return
+        status = str(trade.get("status") or "").upper()
+        if status not in {"OPEN", "EXITED_WAITING_COHORT_FLAT"}:
+            answer_callback(callback_id, "این معامله بسته شده ⛔")
+            return
+        cur = str(trade.get("direction") or "").upper()
+        new_dir = "SHORT" if cur == "LONG" else "LONG"
+        ladder = dict(trade.get("ladder") or {})
+        ladder["flip_requested_ts_ms"] = int(time.time() * 1000)
+        ladder["flip_requested_direction"] = new_dir
+        real_id = str(trade.get("trade_id") or tid)
+        ok = store.update_aggregate_trade(real_id, ladder=ladder)
+        label = "شورت" if new_dir == "SHORT" else "لانگ"
+        if ok:
+            answer_callback(
+                callback_id,
+                f"✅ جهت معامله به {label} تغییر می‌کند (بی‌صدا اعمال می‌شود)")
+        else:
+            answer_callback(callback_id, "خطا در ثبت درخواست ❌")
+    except Exception:
+        answer_callback(callback_id, "خطا در ثبت درخواست ❌")
+
+
 def handle_callback(callback_query):
     data = callback_query.get("data", "")
     chat_id = str(callback_query["message"]["chat"]["id"])
@@ -949,7 +984,12 @@ def handle_callback(callback_query):
 
     answer_callback(callback_id)
 
-    if data == "main_menu":
+    if data.startswith("sm_flip:"):
+        if _is_admin(uid):
+            handle_sm_direction_flip(data[8:], callback_id)
+        else:
+            answer_callback(callback_id, "فقط ادمین 🔒")
+    elif data == "main_menu":
         edit_message(chat_id, message_id,
                      "🏠 <b>منوی اصلی</b> — یکی رو انتخاب کن:",
                      main_menu_keyboard(uid))

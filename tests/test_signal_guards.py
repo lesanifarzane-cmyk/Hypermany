@@ -113,9 +113,13 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         monkeypatch.setattr(M, "edit_text_message", _edit_text)
 
         ev = {"symbol": "GTTSTUSDT", "pattern_tf": "4h", "state": "EDGE_NEAR",
+              "market": {"asset_class": "CRYPTO", "universe_role": "CRYPTO",
+                         "native_crypto": True,
+                         "eligibility_schema": "OURBIT_NATIVE_ROLE_V1",
+                         "eligibility_proof": "INDEPENDENT_CRYPTO_WHITELIST"},
               "pattern": "CHANNEL_DESCENDING", "pattern_fa": "کانال نزولی",
               "side": "lower", "direction": "SHORT", "line_price": 65.0, "live": 65.1,
-              "distance_atr": 0.15, "touches": 3, "structure_score": 8,
+              "distance_atr": 0.15, "touches": 3, "structure_score": 9,
               "reactions": {"touches": 3, "rejects": 3, "breaks": 0, "reject_rate": 1.0},
               "scenarios": {"hold": "پایداریِ کانال", "break": "شکست معتبر",
                             "prob": "هیچ‌کدام ۱۰٪ نیست"},
@@ -160,7 +164,7 @@ def test_tc_preview_anchor_update_lifecycle(monkeypatch):
         # the preview body is the FINAL-WARNING skeleton, registry-unique
         # T-code kept at the tail.
         import re as _re
-        assert _re.fullmatch(r"VIVA-TECHCLASSIC-T\d{6}", code), code
+        assert _re.fullmatch(r"VIVA-TECE-T\d{6}", code), code
         _hdr = cap.split("\n")
         assert _hdr[0] == "🏷 <b>VIVA __ TecnoClasic</b>"
         assert _hdr[1] == M.VIVA_SEP and "<code>" in cap
@@ -295,11 +299,11 @@ def test_setup_chain_final_doctrine(monkeypatch):
         import data.fetcher as F
         base_frame = pd.DataFrame(
             {"timestamp": pd.date_range(pd.Timestamp.now(tz="UTC").floor("15min")
-                                            - pd.Timedelta(minutes=15 * 59),
-                                            periods=60, freq="15min"),
-             "open": [99.0] * 60, "high": [100.0] * 60,
-             "low": [98.8] * 60, "close": [99.6] * 60,
-             "volume": [10.0] * 60})
+                                            - pd.Timedelta(minutes=15 * 99),
+                                            periods=100, freq="15min"),
+             "open": [99.0] * 100, "high": [100.0] * 100,
+             "low": [98.8] * 100, "close": [99.6] * 100,
+             "volume": [10.0] * 100})
         monkeypatch.setattr(F, "get_klines", lambda *a, **k: base_frame)
 
         def _aged():
@@ -347,13 +351,14 @@ def test_setup_chain_final_doctrine(monkeypatch):
         assert chain.get("approach") == fin[0]
 
         # confirmed: a NEW message replying to the final alert
-        frame = pd.DataFrame({"open": [99.0], "high": [100.0], "low": [98.8],
-                              "close": [99.6], "volume": [10.0]},
-                             index=pd.date_range("2026-09-11", periods=1, freq="15min"))
+        # Confirmation uses a production-grade native tape; this test owns the
+        # reply-chain doctrine, not the sparse-chart rejection boundary.
+        frame = base_frame.copy()
         cand.metadata.pop("confirmation_chart_sent", None)
         cand.metadata.pop("confirmation_chart_message_id", None)
         cand.metadata["target_ladder"] = {
-            "targets": [102.0, 103.5, 105.0], "weights": [60, 20, 20]}
+            "targets": [100.75, 102.0, 103.25], "weights": [60, 20, 20],
+            "trigger_tf": "15m"}
         assert M.send_confirmed(cand, frame) is True
         conf = [x for x in posts if "✅ <b>سیگنال تأییدشده</b>" in x[1]][0]
         conf_photo = posts[posts.index(conf) - 1]
@@ -387,7 +392,7 @@ def test_rotating_licences_one_chain_per_setup(monkeypatch):
         fresh.signal_id = "viva-fresh-2"
         fresh.entry_zone_bottom, fresh.entry_zone_top = 105.0, 105.6   # moved ~6 ATR
         fresh.planned_entry, fresh.sl, fresh.tp1, fresh.tp2 = 105.3, 103.0, 115.0, 122.0
-        fresh.score = 8
+        fresh.score = 9
         live = [c for c in open_chains_for(fresh.symbol, fresh.setup_code) if c.signal_id != fresh.signal_id]
         assert len(live) == 1 and live[0].signal_id == "viva-holder-1"   # the gate fires
         note = absorb_update_into_chain(live[0], fresh)
@@ -447,11 +452,11 @@ def test_viva_exact_format_detailed_and_compact():
                   for i, (k, t) in enumerate(zip(_keys, _titles))]
     msg = M.build_educational_message(c)
     lines = [ln for ln in msg.split("\n")]
-    assert lines[0].startswith("🏷 <b>VIVA-TLBREAK</b>")
+    assert lines[0].startswith("🏷 <b>VIVA-Alborox-TLB</b>")
     nonempty = [ln for ln in lines if ln.strip()]
     assert nonempty[1].startswith("🆔 <code>")          # id right under the badge
     assert lines[1].startswith("🆔 <code>") and lines[2].startswith("━")  # id directly under badge, separator next
-    assert "🎯 ستاپ: <b>VIVA-TLBREAK</b> |" in msg
+    assert "🎯 ستاپ: <b>VIVA-Alborox-TLB</b> |" in msg
     assert "📚 <b>تحلیل آموزشی | ستاپ در حال بررسی</b>" in msg
     assert "⛔ <b>این پیام تأیید ورود نیست</b>" in msg
     _sym_ln = msg.split("🪙")[1].split("\n")[0]
@@ -466,7 +471,8 @@ def test_viva_exact_format_detailed_and_compact():
         assert f"<b>{title}</b>" in msg, title
 
     cap = M._compact_alert_caption(c)
-    assert cap.split("\n")[0].startswith("🏷 <b>VIVA ✦ TLBREAK</b>")
+    assert cap.split("\n")[0].startswith(
+        "🏷 <b>VIVA ✦ Alborox-TLB · TLBREAK</b>")
     assert "🪙 <b>BTCUSDT</b>  •  SWING  •  15M" in cap
     assert "⭐ امتیاز فعلی: 6/10\n🆔 <code>" in cap or "🆔" in cap.split("⭐ امتیاز فعلی")[1][:60]
     assert "اولین کلوزِ معتبر" in cap and "۱۵ دقیقه" in cap  # 09-13 confirmation law, Persian TF
@@ -479,16 +485,15 @@ def test_viva_exact_format_detailed_and_compact():
 
 
 def test_teclassic_public_code_family():
-    """«VIVA-TECHCLASSIC-T000000» — the zeros become unique digits; own letter for
-    TechnoClassic, K stays for the rest."""
+    """Requested public names change; stable internal setup codes do not."""
     import re
     from analysis.models import generate_viva_public_code
     tc = generate_viva_public_code("TECHCLASSIC", "SWING")
-    assert re.fullmatch(r"VIVA-TECHCLASSIC-T\d{6}", tc), tc
+    assert re.fullmatch(r"VIVA-TECE-T\d{6}", tc), tc
     digits = tc.rsplit("T", 1)[1]
     assert len(set(digits)) >= 2          # never a uniform block
     tlb = generate_viva_public_code("TLBREAK", "SWING")
-    assert re.fullmatch(r"VIVA-TLBREAK-K\d{6}", tlb), tlb
+    assert re.fullmatch(r"VIVA-ALBOROX-TLB-K\d{6}", tlb), tlb
 
 
 def test_s6_fast_confirm_survives_later_ticks():
@@ -936,39 +941,44 @@ def test_two_percent_licence_distance_law():
             pass
 
 
-def test_paper_capacity_mirrors_the_licence_key():
-    """Viva 2026-09-13 «باید امکان‌اش وجود داشته باشد»: the persistence
-    boundary may not be stricter than the licence law — 3 open pre-TP1 per
-    (symbol, trigger, SETUP), never 3 across all setups of one trigger."""
+def test_confirmed_capacity_mirrors_key_without_consuming_watch_seats():
+    """The cap is two CONFIRMED positions per (symbol, trigger, setup).
+
+    Discovery/public WATCH/READY chains are deliberately absent from this
+    boundary and may continue while both execution seats are occupied.
+    """
     import io as _io
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
     src = _io.open(root / "database" / "repository_v7.py", encoding="utf-8").read()
     i = src.index("def save_confirmed_signal(")
-    seg = src[i:i + 2600]
+    seg = src[i:i + 3600]
     assert "has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,\n" in seg or \
            "candidate.setup_code)" in seg.split("has_open_pre_tp1_signal")[1][:200]
     assert src.count("has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe):") == 0
+    main = _io.open(root / "main.py", encoding="utf-8").read()
+    assert "if has_open_pre_tp1_signal(candidate.symbol" not in main
+    assert "_score10_private_hold" not in main
+    assert "CONFIRMED_POSITION_CAP = 2" in _io.open(
+        root / "config.py", encoding="utf-8").read()
 
 
-def test_four_stream_ladder():
-    """Viva 2026-09-13 «۴ تایم تریگر»: 1D grand swing, 4H mid, 1H mid, 15m
-    short — every stream is a full alert/license tier, confirmed by ONE closed
-    candle of the timeframe one step below its pattern TF."""
+def test_legacy_grand_profile_is_kept_but_daily_engine_is_retired():
+    """Daily metadata remains for existing chains; no new daily Setup is emitted."""
     from analysis.setups_v7 import TIMEFRAME_PROFILES, expiry_hours_for
     from analysis.setups_v7 import confirm_timeframe_for_pattern as cf
-    # Viva 2026-09-16 night-2: four-TF world — 15m short swing (DAYTRADE),
-    # 1h+4h mid swing (SWING, dual trigger), 1d long swing (GRAND).
-    assert TIMEFRAME_PROFILES["GRAND"] == ("1d", "4h", "1d")
-    assert TIMEFRAME_PROFILES["SWING"] == ("1d", "4h", "1h")
+    assert TIMEFRAME_PROFILES["GRAND"] == ("1d", "4h", "1d")  # read-old-chain only
+    assert TIMEFRAME_PROFILES["SWING"] == ("1d", "4h", "1h")  # 1d context
     assert TIMEFRAME_PROFILES["DAYTRADE"] == ("4h", "1h", "15m")
-    assert cf("1d", "GRAND", "1d") == "4h"
+    assert cf("1d", "GRAND", "1d") == "4h"  # preserve old-chain confirmation
     assert cf("4h", "SWING", "4h") == "1h"
     assert cf("1h", "SWING", "1h") == "15m"
     assert cf("15m", "DAYTRADE", "15m") == "5m"
     from analysis.quality_engine import ENGINES, _live_styles
     assert {"GRAND", "SWING", "DAYTRADE", "SCALP"} <= set(ENGINES)
-    # SCALP engine stays built but is NOT live (scalp + 5m retired)
+    assert ENGINES["GRAND"].scan(object()) == []
+    # The style key remains for persisted rows; its engine cannot mint a new
+    # daily alert. SCALP remains built but is not live.
     assert set(_live_styles()) == {"DAYTRADE", "SWING", "GRAND"}
     assert expiry_hours_for("GRAND") >= 48
     assert expiry_hours_for("DAYTRADE") >= 12
@@ -994,7 +1004,7 @@ def test_no_same_minute_updates_and_alerts_need_db_rows():
     from config import get_settings
     assert int(get_settings().update_min_gap_seconds) >= 240
 
-def test_break_close_scans_all_bars_not_only_latest():
+def test_break_close_scans_all_bars_not_only_latest(monkeypatch):
     """Viva 2026-09-13 «شکست میاد ولی تأیید نمیده و موقعیت نابود میشه»: the
     confirming close may have settled TWO bars ago — the edge scan must walk
     EVERY closed bar since the alert, in the confirm TF or the pattern TF."""
@@ -1002,6 +1012,16 @@ def test_break_close_scans_all_bars_not_only_latest():
     from datetime import datetime, timedelta, timezone
     from test_v7 import make_candidate
     from analysis.quality_engine import evaluate_confirmation
+    import analysis.execution_integrity_r29 as integrity
+
+    def _near_local_base(candidate, _frame, *, source_tf, entry):
+        packet = {"valid": True, "boundary": float(entry) - 1.4,
+                  "stop": float(entry) - 1.5, "source_tf": source_tf}
+        candidate.sl = packet["stop"]
+        candidate.metadata["local_base_stop"] = packet
+        return packet
+
+    monkeypatch.setattr(integrity, "apply_local_base_stop", _near_local_base)
     t0 = datetime(2026, 9, 13, 0, 0, tzinfo=timezone.utc)
     rows = []
     for i in range(30):
@@ -1422,7 +1442,7 @@ def test_chart_pills_match_ladder_exits(monkeypatch):
     c = SignalCandidate(
         signal_id="PILL-REGRESSION-1", symbol="BTCUSDT", style="DAYTRADE",
         setup_code="TLBREAK", setup_name="VIVA-TLBREAK", strategy_fa="x",
-        direction="LONG", score=8, status="CONFIRMED",
+        direction="LONG", score=9, status="CONFIRMED",
         entry_zone_bottom=99.4, entry_zone_top=99.6, planned_entry=99.5, sl=97.5,
         tp1=103.5, tp2=107.5, rr_tp1=2.0, rr_tp2=4.0, bias="BULLISH",
         trigger_timeframe="15m",
@@ -1445,17 +1465,13 @@ def test_chart_pills_match_ladder_exits(monkeypatch):
         assert m7.generate_chart(frame, c, confirmed=True)
     finally:
         m7._level_tag = orig
-    # Round-22 law: ONE pill per level (the old 3%-merge produced mega-chips).
-    # r40 (Viva 09-26): TP4/TP5 removed — the tool tags are the bare numbers
-    # 1..3 (one each, no big TP labels over the candles).
+    # One explicit TP1/TP2/TP3 pill per level at the fixed tool edge; TP4/TP5
+    # and the old anonymous numeric ranks are both gone.
     joined = " | ".join(tags)
-    # r32 (Viva 09-26): the tool column carries ONLY the bare numbers —
-    # ENTRY/FIRST STOP words moved to the price axis + bottom-right ledger.
     assert "ENTRY" not in joined and "FIRST STOP" not in joined
     for i in range(1, 4):
-        assert str(i) in tags, (i, joined)
-    assert tags.count("1") == 1
-    assert not any(t.startswith("TP") for t in tags), joined  # no big TP labels
+        assert f"TP{i}" in tags, (i, joined)
+        assert tags.count(f"TP{i}") == 1
 
 
 def _s6_frame_and_candidate(direction="LONG"):

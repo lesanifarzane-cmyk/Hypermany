@@ -72,12 +72,22 @@ def test_tc_candidate_carries_stable_lineage():
     """TC candidates now carry alert_lineage_key → the store supersedes a
     re-detected same-pattern row instead of minting a twin (his ARB case)."""
     import analysis.setups_experimental  # noqa: F401 — registers SETUP_NAMES
-    from test_pattern_engine import _wedge_frames, _Bundle
+    from test_pattern_engine import _wedge_frames, _Bundle, _pattern_line
     import analysis.pattern_engine as pe
     from analysis.setups_v7 import timeframe_profile
     pattern, trigger = _wedge_frames()
     stf, _ref, ttf = timeframe_profile("DAYTRADE")
     p2 = pattern.tail(pe._FIT_WINDOW.get(stf, 140)).reset_index(drop=True)
+    # The fixture classifies as a descending triangle, whose only legal break
+    # is LOWER/SHORT. Build lineage from that doctrinal edge, not the retired
+    # upper counter-break.
+    line = float(_pattern_line(p2, "LOWER").price_at(len(p2) - 1))
+    atr = float((p2["high"] - p2["low"]).tail(14).mean())
+    trigger = trigger.copy()
+    trigger.loc[trigger.index[-1], "open"] = line + 0.2 * atr
+    trigger.loc[trigger.index[-1], "close"] = line - 1.1 * atr
+    trigger.loc[trigger.index[-1], "high"] = line + 0.25 * atr
+    trigger.loc[trigger.index[-1], "low"] = line - 1.15 * atr
     events = [e for e in pe.scan_edges(p2, trigger, stf)
               if e["state"] in (pe.STATE_BREAK, pe.STATE_FADE)]
     ev = next(e for e in events if e["state"] == pe.STATE_BREAK)

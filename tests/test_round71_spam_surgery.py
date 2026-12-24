@@ -66,26 +66,27 @@ def test_chain_key_tf_wide_kind_flip_shares_it():
 
 # ── R2 ────────────────────────────────────────────────────────────────
 def test_kind_flip_warnings_share_one_journey_meta():
-    import bot.messages_v7 as M
-    calls = {"msgs": [], "photos": [], "dels": []}
-    orig = _mock_tg(M, calls)
-    try:
-        sym = _uniq("J71")
-        m1 = M.send_spot_alert(_item(sym, "TOUCH", "TRIANGLE"), chart=b"p1")
-        m2 = M.send_spot_alert(_item(sym, "NEAR_BREAK", "CHANNEL"), chart=None)
-        assert m1 and m2
-        meta = KV.get_json(f"spot_chain|{sym}|4H", {})
-        assert meta.get("n") == 2            # one journey, two numbered posts
-        assert meta.get("head") == m1        # second quotes the first chart text
-        assert calls["photos"][0]["reply"] is None  # photo is standalone
-        assert calls["msgs"][-1]["reply"] == m1
-        code = meta.get("code")
-        assert code
-        # no per-pattern side chains were minted
-        assert KV.get_json(f"spot_chain|{sym}|4H|TRIANGLE", {}) == {}
-        assert KV.get_json(f"spot_chain|{sym}|4H|CHANNEL", {}) == {}
-    finally:
-        _restore_tg(M, orig)
+    from analysis.spot_engine import (
+        spot_chain_claim_stage, spot_chain_commit_stage, spot_chain_snapshot,
+    )
+    sym = _uniq("J71")
+    first = spot_chain_claim_stage(sym, "4h", "LIVE", "geo-j71", "initial")
+    assert first["acquired"]
+    spot_chain_commit_stage(
+        sym, "4h", "LIVE", "geo-j71", "initial", first["code"],
+        token=first["token"], photo_mid=901, text_mid=902)
+    # Pattern-name flip does not enter the key; the next exact semantic stage
+    # keeps the same code and replies to the initial node.
+    touch = spot_chain_claim_stage(
+        sym, "4h", "LIVE", "geo-j71", "touch",
+        public_code=first["code"])
+    assert touch["acquired"] and touch["reply_to"] == 902
+    spot_chain_commit_stage(
+        sym, "4h", "LIVE", "geo-j71", "touch", first["code"],
+        token=touch["token"], photo_mid=903, text_mid=904)
+    meta = spot_chain_snapshot(sym, "4h", "LIVE")
+    assert meta["code"] == first["code"]
+    assert meta["initial"] == 902 and meta["touch"] == 904
 
 
 # ── R3 ────────────────────────────────────────────────────────────────

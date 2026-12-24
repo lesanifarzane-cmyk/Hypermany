@@ -10,8 +10,8 @@ Two faults, both fixed here:
      educate branch (R99q15) had always queued it — so a budget block was a
      ghost, not a deferral.
 
-Volume law is untouched: the sweep posts exactly as before, and the hourly cap
-(10 per setup per clock hour) plus the weekly wallet still sit above it.
+The process-local fair-share smoother remains, but durable volume is now owned
+by the atomic five-slot per-setup/hour/kind cadence. Score 10 bypasses both.
 """
 import re
 
@@ -41,32 +41,29 @@ def test_the_retry_pass_is_the_relaxed_one():
     assert "_educate(_dc, _dfr, relaxed=True)" in SRC
 
 
-def test_the_hourly_cap_still_sits_above_the_budget():
-    """The relaxed pass may draw more of the pool, never more than the cadence."""
-    assert "_tier99j.hourly_pace_ok(" in SRC
-    i_hour = SRC.index("_tier99j.hourly_pace_ok(")
-    i_relax = SRC.index("_educate(_dc, _dfr, relaxed=True)")
-    assert i_hour < i_relax, "the hourly gate runs before the retry pass"
+def test_the_atomic_hourly_boundary_is_inside_educate_for_every_pass():
+    """Strict and relaxed passes call one sender, so neither can bypass quota."""
+    educate = SRC[SRC.index("def _educate(cand"):SRC.index("# Observability only")]
+    assert "reserve_publication(cand, \"alert\")" in educate
+    assert "commit_publication" not in educate  # shared settlement helper owns it
+    assert "_settle_publication_cadence(" in educate
+    assert "_educate(_dc, _dfr, relaxed=True)" in SRC
 
 
-def test_the_fairness_never_touches_the_weekly_wallet():
-    tier = open("analysis/tiered_scan.py", encoding="utf-8").read()
-    assert "weekly_licence_incr" in tier
+def test_score_ten_bypasses_the_process_local_smoother_too():
+    budget = SRC[SRC.index("def _budget_ok(cand"):SRC.index("def _educate(cand")]
+    assert "_score10_cadence_bypass(cand)" in budget
+    assert "return True" in budget
 
 
-def test_a_retry_post_spends_the_quota_it_used_to_skip():
+def test_a_retry_never_spends_the_retired_legacy_books():
     i = SRC.index('stats["edu_retry_posted"]')
-    seg = SRC[i:i + 1400]
-    assert "spend_publish_licence(" in seg, "a retry post must spend its quota"
-    # and the helper really spends all five counters
-    tier = open("analysis/tiered_scan.py", encoding="utf-8").read()
-    h = tier[tier.index("def spend_publish_licence"):]
-    for fn in ("weekly_licence_incr", "daily_setup_incr", "hourly_pace_incr",
-               "session_licence_incr", "daily_count_incr"):
-        assert fn in h, f"{fn} missing from the shared spender"
+    seg = SRC[i:i + 900]
+    assert "spend_publish_licence(" not in seg
+    assert "_educate owns the same atomic reservation/commit boundary" in seg
 
 
-def test_main_keeps_exactly_two_wallet_spend_sites():
-    """The pre-existing pin (futures + spot) must survive the fairness fix."""
-    assert SRC.count("weekly_licence_incr(") == 2
-    assert SRC.count("weekly_licence_ok(") == 2
+def test_only_the_unchanged_spot_lane_keeps_the_weekly_wallet():
+    assert SRC.count("weekly_licence_incr(") == 1
+    assert SRC.count("weekly_licence_ok(") == 1
+    assert "_tier99j.weekly_licence_ok(" not in SRC

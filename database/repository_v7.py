@@ -15,11 +15,13 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
 from analysis.models import SignalCandidate, generate_viva_public_code
+from analysis.setup_identity import (canonicalize_candidate_identity,
+                                     identity_contract)
 from analysis.risk import build_money_management
 from analysis.trade_management import (build_ladder, advance_ladder, entry_touched,
                                        band_trailing, smart_exit_scan, reentry_setup)
 from analysis.execution_integrity_r29 import trailing_from_ladder
-from config import get_settings
+from config import CONFIRMED_POSITION_CAP, get_settings
 from data.fetcher import get_klines
 from database import db as legacy_db
 
@@ -62,6 +64,16 @@ def vol_atr_n_for(trade_tf: str, monitor_tf: str) -> float:
     return VOL_STOP_ATR_N * math.sqrt(tm / mm)
 
 SETTINGS = get_settings()
+
+# Never let a stale environment/default widen the execution law.  A lower
+# emergency override remains conservative; the hard product maximum is two.
+def _confirmed_position_cap() -> int:
+    try:
+        configured = int(SETTINGS.max_signals_per_symbol_trigger)
+    except Exception:
+        configured = CONFIRMED_POSITION_CAP
+    return max(1, min(configured, CONFIRMED_POSITION_CAP))
+
 
 SIGNAL_COLUMNS = {
     "setup_code": "TEXT DEFAULT ''",
@@ -389,7 +401,7 @@ def has_unresolved_symbol(symbol: str, exclude_signal_id: str = "", trigger_tf: 
             tuple(params),
         )
         count = int((cursor.fetchone() or [0])[0] or 0)
-        return count >= max(1, int(getattr(SETTINGS, "max_signals_per_symbol_trigger", 3)))
+        return count >= _confirmed_position_cap()
 
 
 def hold_staged_confirmation(signal_id: str, reason: str = "") -> None:
@@ -548,10 +560,13 @@ def portfolio_guard(candidate: SignalCandidate) -> Tuple[bool, str]:
 
 def has_open_pre_tp1_signal(symbol: str, trigger_timeframe: str,
                             setup_code: str | None = None) -> bool:
-    """Paper-test capacity: allow up to N concurrent signals per
-    (symbol, trigger, SETUP) — Viva 2026-09-13: an open ALBROX position may
-    never freeze PINVAL's licences on the same symbol/trigger. Without an
-    explicit setup the old symbol+trigger counting stays available."""
+    """Execution capacity: at most two confirmed pre-TP1 positions per key.
+
+    The key is (symbol, trigger, SETUP): an open ALBROX position never consumes
+    PINVAL's seats. Public watches, approaching/ready chains and staged but
+    unpublished confirmations do not count because this query requires both a
+    confirmed row and its committed confirmation receipt.
+    """
     p = legacy_db._ph()
     truth = "TRUE" if legacy_db.USE_POSTGRES else "1"
     _setup = str(setup_code or "").upper()
@@ -572,7 +587,7 @@ def has_open_pre_tp1_signal(symbol: str, trigger_timeframe: str,
                 (str(symbol).upper(), str(trigger_timeframe).lower(), SETTINGS.strategy_version),
             )
         count = int((cursor.fetchone() or [0])[0] or 0)
-    return count >= max(1, int(getattr(SETTINGS, "max_signals_per_symbol_trigger", 3)))
+    return count >= _confirmed_position_cap()
 
 
 def last_confirmed_entry(symbol: str, trigger_timeframe: str, setup_code: str,
@@ -608,7 +623,7 @@ def recent_geometry_duplicate(symbol: str, direction: str, entry, sl, tp1,
     symbol+direction re-firing with (almost) identical entry/stop/target is the
     SAME trigger re-announced — whatever timeframe or scan cycle produced it.
     Only price moving to a genuinely new zone yields different geometry and is
-    allowed even while an earlier signal is still open (max-3 capacity aside).
+    allowed even while an earlier signal is still open (two-confirmed capacity aside).
     History counts: the check spans open AND closed signals in the window."""
     try:
         entry, sl = float(entry), float(sl)
@@ -657,16 +672,34 @@ def recent_geometry_duplicate(symbol: str, direction: str, entry, sl, tp1,
 
 
 def save_confirmed_signal(candidate: SignalCandidate) -> bool:
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        raise ValueError(f"Setup identity contract failed: {identity_reason}")
     # Canonical-market boundary: aliases of the three selected macro contracts
     # are never independent positions.  Discovery normally cannot see them, but
     # this second defense also blocks pre-deploy READY rows and direct/manual
     # confirmation paths without touching any setup detector.
-    from data.universe import excluded_macro_alias
+    from data.universe import (excluded_macro_alias,
+                               universe_market_eligibility)
     canonical_symbol = excluded_macro_alias(candidate.symbol)
     if canonical_symbol:
         raise ValueError(
             f"Excluded macro alias {candidate.symbol}; selected contract is "
             f"{canonical_symbol}"
+        )
+    universe_ok, universe_reason = universe_market_eligibility(
+        candidate.symbol, getattr(candidate, "market", {}) or {})
+    if not universe_ok:
+        raise ValueError(
+            f"Universe eligibility failed for {candidate.symbol}: "
+            f"{universe_reason}"
+        )
+    from analysis.pattern_engine import candidate_pattern_doctrine_eligibility
+    doctrine_ok, doctrine_reason = candidate_pattern_doctrine_eligibility(candidate)
+    if not doctrine_ok:
+        raise ValueError(
+            f"Pattern doctrine failed for {candidate.symbol}: {doctrine_reason}"
         )
     # One plan must feed the immutable snapshot, SQL scalars and target_state.
     # Do this before any eligibility/duplicate checks so those checks inspect
@@ -687,15 +720,14 @@ def save_confirmed_signal(candidate: SignalCandidate) -> bool:
     if confirmed_exists(candidate.signal_id):
         return False
     # The discovery check is not sufficient under retries/races. Enforce the
-    # three-position paper capacity again at the persistence boundary — but on
-    # the SAME key as the licence law: (symbol, trigger, setup). Viva
-    # 2026-09-13: five setups × three licences must remain POSSIBLE to hold
-    # confirmed concurrently; a setup-blind cap here made it impossible.
+    # two-confirmed-position capacity again at the persistence boundary on the
+    # SAME key: (symbol, trigger, setup). A setup-blind cap here would make one
+    # setup incorrectly consume another setup's execution seats.
     if has_open_pre_tp1_signal(candidate.symbol, candidate.trigger_timeframe,
                                candidate.setup_code):
         raise RuntimeError(
-            f"Paper capacity reached for {candidate.symbol}/{candidate.trigger_timeframe}/"
-            f"{candidate.setup_code}: max={SETTINGS.max_signals_per_symbol_trigger}"
+            f"Confirmed position capacity reached for {candidate.symbol}/{candidate.trigger_timeframe}/"
+            f"{candidate.setup_code}: max={_confirmed_position_cap()}"
         )
     # Second line of defense (discovery already filters this): identical
     # points re-confirmed via a manual/alternate path are refused here too.
@@ -953,6 +985,10 @@ def reserve_public_code(candidate: SignalCandidate) -> str:
     message is published. The signal id has a UNIQUE constraint too, making
     retries/restarts return its original code.
     """
+    canonicalize_candidate_identity(candidate)
+    identity_ok, identity_reason = identity_contract(candidate)
+    if not identity_ok:
+        raise ValueError(f"Setup identity contract failed: {identity_reason}")
     p = legacy_db._ph()
     signal_id = str(candidate.signal_id)
     with legacy_db.db_cursor() as cursor:
@@ -1375,13 +1411,22 @@ def monitor_confirmed_trades() -> List[Dict]:
         timeframe = monitor_tf_for(trade_tf)
         key = (symbol, timeframe)
         if key not in by_symbol_tf:
-            by_symbol_tf[key] = get_klines(symbol, timeframe, 300, closed_only=True, use_cache=False)
+            # The lifecycle lane consumes CLOSED candles only.  ``use_cache=False``
+            # forced one venue sync per symbol/TF on every three-minute scheduler
+            # tick even though 5m/15m candles had not changed (156 pending trades
+            # produced hundreds of redundant calls per guard window).  The
+            # canonical tape's closed-candle deadline expires at the real candle
+            # boundary, so this still reads the first newly closed bar on the
+            # next scheduler tick while reusing immutable bars between closes.
+            by_symbol_tf[key] = get_klines(
+                symbol, timeframe, 300, closed_only=True, use_cache=True)
         frame = by_symbol_tf[key]
         if (frame is None or frame.empty) and timeframe != trade_tf:
             timeframe = trade_tf
             key = (symbol, timeframe)
             if key not in by_symbol_tf:
-                by_symbol_tf[key] = get_klines(symbol, timeframe, 300, closed_only=True, use_cache=False)
+                by_symbol_tf[key] = get_klines(
+                    symbol, timeframe, 300, closed_only=True, use_cache=True)
             frame = by_symbol_tf[key]
         if frame is None or frame.empty:
             continue
@@ -1630,7 +1675,9 @@ def monitor_confirmed_trades() -> List[Dict]:
                         "confirmation_sent": True, "pro_message_id": int(pro_message_id or 0), "public_code": public_code,
                         "entry": float(entry), "sl": float(ladder["current_sl"]), "original_sl": float(original_sl),
                         "leverage": int(leverage or 1), "margin": float(margin or 0), "live_price": float(candle["close"]),
-                        "event_at": str(candle["close_time"] if "close_time" in candle else candle["timestamp"]), "trigger_timeframe": str(trigger_timeframe or ""), "monitor_tf": str(timeframe), "targets": list(ladder["targets"]), "hit_index": int(ladder["hit_index"]), "last_tp_message_id": int(ladder.get("last_tp_message_id") or 0),
+                        "event_at": str(candle["close_time"] if "close_time" in candle else candle["timestamp"]),
+                        "price_source": "MONITOR_CLOSED_CANDLE",
+                        "trigger_timeframe": str(trigger_timeframe or ""), "monitor_tf": str(timeframe), "targets": list(ladder["targets"]), "hit_index": int(ladder["hit_index"]), "last_tp_message_id": int(ladder.get("last_tp_message_id") or 0),
                     })
                     notional = float(margin or 0) * int(leverage or 1)
                     risk_pct_move = abs(float(entry) - float(original_sl)) / float(entry) * 100
@@ -1691,6 +1738,7 @@ def monitor_confirmed_trades() -> List[Dict]:
                         "targets":list(ladder["targets"]),"hit_index":int(ladder["hit_index"]),
                         "event_at":str(latest_checked or confirmed_at),"trigger_timeframe":str(trigger_timeframe or ""),
                         "live_price":float(candle["close"]),
+                        "price_source": "MONITOR_CLOSED_CANDLE",
                         "trailing_used": bool(int(ladder.get("hit_index") or 0) > 0
                                               and abs(float(ladder.get("current_sl") or 0) - float(original_sl)) > 1e-9),
                         "close_reason": str(ladder.get("close_reason") or ""),
@@ -1809,6 +1857,7 @@ def monitor_confirmed_trades() -> List[Dict]:
                     "trigger_timeframe": str(trigger_timeframe or ""), "original_sl": float(original_sl),
                     "entry": float(entry), "leverage": int(leverage or 1), "margin": float(margin or 0),
                     "live_price": float(candle.close) if "candle" in locals() else float(entry),
+                    "price_source": "MONITOR_CLOSED_CANDLE",
                     # HOT-1 (Viva audit 09-15): `resolved_at` never existed — the
                     # NameError here committed the CLOSED row but killed the
                     # event, so the result message never reached any channel.
