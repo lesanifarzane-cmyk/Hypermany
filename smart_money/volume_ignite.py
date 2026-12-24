@@ -43,10 +43,16 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
-# ── tuning (owner spec 2026-12-21, owner 2026-12-22 burst dedup + tiers) ──
-LABEL_RATIO = 3.0            # 5m completed volume vs quiet baseline → label
-CONFIRM_RATIO = 3.0          # burst minute vs 5m baseline OR vs 1m baseline → confirm
-CONFIRM_RATIO_1M = 5.0       # the 1m-minute twin of CONFIRM_RATIO (owner 2026-12-22)
+# ── tuning (owner 2026-12-24 answers — supersedes the 2026-12-21/22
+# ratios; attached to this session's rules) ──────────────────────────────
+LABEL_RATIO = 1.5            # prev CLOSED 5m completed > 1.5× quiet → label
+BYPASS_RATIO = 3.0           # 5m ≥ 3× quiet → DIRECT confirm (volume-only,
+                             # no 1m scans, no net-side/depth condition)
+CONFIRM_RATIO = 1.5          # any 1m ≥ 1.5× the STARTER (مبدا) 5m candle →
+                             # confirm (measured against the starter's own
+                             # volume, never against the rolling average)
+CONFIRM_RATIO_1M = 5.0       # legacy 2026-12-22 twin — kept for API
+                             # compatibility, no longer a confirm path
 GOLDEN_TIER_MIN_RATIO = 7.0  # 1m bar ≥ this × 5m baseline → GOLDEN SIGNAL badge
 HIGH_TIER_MIN_RATIO = 10.0   # 1m bar ≥ this × 5m baseline → GOLDEN+ (60% target)
 WINDOW_BARS = 96             # 8h of 5m candles for the quiet baseline
@@ -180,6 +186,9 @@ class BurstState:
     quiet_5m_rate: float      # tokens per minute (from 5m quiet history)
     quiet_1m: float           # tokens per minute (1m snapshot at entry)
     quiet_usd_rate: float     # USD per minute (5m quiet history)
+    starter_5m_vol: float = 0.0  # owner 2026-12-24: the STARTER (مبدا) 5m
+                                 # candle volume the 1m confirm measures
+                                 # against (any 1m ≥1.5× THIS)
     scans: int = 0
     confirmed: bool = False
     confirm_ms: int = 0
@@ -234,6 +243,7 @@ class VolumeIgnitionRegistry:
     def __init__(self, *,
                  label_ratio: float = LABEL_RATIO,
                  confirm_ratio: float = CONFIRM_RATIO,
+                 bypass_ratio: float = BYPASS_RATIO,
                  window_bars: int = WINDOW_BARS,
                  burst_minutes: int = BURST_MINUTES,
                  min_window_usd: float = MIN_WINDOW_USD,
@@ -248,6 +258,7 @@ class VolumeIgnitionRegistry:
         self._states: dict[str, _SymbolState] = {}
         self.label_ratio = float(label_ratio)
         self.confirm_ratio = float(confirm_ratio)
+        self.bypass_ratio = float(bypass_ratio)
         self.window_bars = int(window_bars)
         self.burst_minutes = int(burst_minutes)
         self.min_window_usd = float(min_window_usd)
@@ -272,11 +283,13 @@ class VolumeIgnitionRegistry:
         fresh label.  The engine decides what to do with that payload
         (5m-level confirm vs no-op) — the registry never double-labels.
 
-        Owner 2026-12-24 — 60-scan bypass: when ``bypass_ok`` is True the
-        growth is notable AND volume/net-buy/depth aligned, so the card is
-        confirmed DIRECTLY — a fresh code is minted, no 60-minute burst
-        starts, and the same payload marks the symbol as confirmed so it
-        does not re-fire within the burst window.
+        Owner 2026-12-24 (clarified answers): the label fires above 1.5×
+        the quiet baseline; a closed 5m candle ≥3× quiet confirms the card
+        DIRECTLY — volume-only, no net-side/depth condition, no 1-minute
+        scans — and the symbol stays confirmed (no re-label) for the rest
+        of the hour.  Any confirm returns the symbol to normal 5m
+        monitoring (owner: «پس از تایید، برگرد به حالت عادی مانیتورینگ
+        کندل ۵ دقیقه»).
         """
         sym = _norm_sym(symbol)
         if not sym or base_vol <= 0:
@@ -319,8 +332,20 @@ class VolumeIgnitionRegistry:
                 # Already confirmed directly in this window — never a label,
                 # never a 60-scan burst, never a duplicate card.
                 return None
+            confirm_fresh = bool(
+                st.confirmed_ms
+                and (now_ms - st.confirmed_ms)
+                    <= self.burst_minutes * 60_000)
+            if not burst_active and confirm_fresh:
+                # Owner 2026-12-24: after any confirm (1m starter-confirm or
+                # 3× direct-confirm) the symbol is back on normal 5m
+                # monitoring — no re-label for the rest of the hour.
+                return None
             if not burst_active:
-                if bypass_ok:
+                if ratio >= self.bypass_ratio:
+                    # Owner 2026-12-24 (clarified): closed 5m candle ≥3× the
+                    # quiet baseline → DIRECT confirm, volume-only — no
+                    # 1-minute scans, no net-side/depth condition.
                     st.burst_seq = int(st.burst_seq or 0) + 1
                     base = sym[:-4] if sym.endswith("USDT") else sym
                     st.label_code = f"VIVA-HYMY-I{base[:3]}{st.burst_seq:03d}"
@@ -367,6 +392,9 @@ class VolumeIgnitionRegistry:
                 quiet_5m_rate=quiet / 5.0,
                 quiet_1m=quiet / 5.0,          # refined by snapshot_burst_baselines
                 quiet_usd_rate=quiet_usd / 5.0,
+                # Owner 2026-12-24: the STARTER (مبدا) 5m candle — any 1m
+                # ≥1.5× THIS volume confirms the burst.
+                starter_5m_vol=float(base_vol),
             )
         payload = {
             "symbol": sym,
@@ -398,13 +426,14 @@ class VolumeIgnitionRegistry:
                    ts_ms: int, buy_tokens: float = 0.0,
                    sell_tokens: float = 0.0,
                    price_usd: float = 0.0) -> dict[str, Any] | None:
-        """One closed 1m bar during burst mode; >3× either per-minute
-        baseline (owner: «بیش از ۳ برابر میانگین‌های ۱ یا ۵ دقیقه‌ای») →
-        the immediate entry confirmation payload.
+        """One closed 1m bar during burst mode.
 
-        Tier thresholds (owner 2026-12-22): base confirm at 3× the 5m
-        baseline OR 5× the 1m baseline; golden badge above 7× the 5m
-        baseline; 60%-target golden above 10×.
+        Owner 2026-12-24 confirm law: ANY 1m completed volume ≥1.5× the
+        STARTER (مبدا) 5m candle's completed volume → immediate entry
+        confirmation (the legacy 3×/5× baseline twins no longer confirm).
+        On confirm the burst is cleared — the symbol returns to normal 5m
+        monitoring.  Tier badges keep their ratio axes (owner 2026-12-22):
+        golden ≥7×, 60%-target high tier ≥10×.
         """
         sym = _norm_sym(symbol)
         with self._lock:
@@ -415,32 +444,39 @@ class VolumeIgnitionRegistry:
             burst.scans += 1
             st.last_buy = float(buy_tokens or 0.0)
             st.last_sell = float(sell_tokens or 0.0)
-            primary = base_1m >= self.confirm_ratio * max(burst.quiet_5m_rate, 1e-9)
-            secondary = (burst.quiet_1m > 0
-                         and base_1m >= self.confirm_ratio_1m * burst.quiet_1m)
+            starter = float(getattr(burst, "starter_5m_vol", 0.0) or 0.0)
+            if starter <= 0:
+                # Legacy bursts (pre-2026-12-24) carry no starter — fall
+                # back to the per-minute quiet rate ×5.
+                starter = float(burst.quiet_5m_rate or 0.0) * 5.0
+            primary = bool(starter > 0
+                           and base_1m >= self.confirm_ratio * starter)
             usd_ok = usd_1m >= self.min_minute_usd or usd_1m >= max(
                 burst.quiet_usd_rate * self.confirm_ratio, 1.0)
-            if not ((primary or secondary) and usd_ok and base_1m > 0):
+            if not (primary and usd_ok and base_1m > 0):
                 return None
             burst.confirmed = True
             burst.confirm_ms = int(ts_ms or 0)
             st.confirmed_ms = int(ts_ms or 0)
+            # Owner 2026-12-24: confirm → back to normal 5m monitoring; the
+            # burst must not linger (and the 60-minute review must not
+            # re-post a confirmed burst).
+            st.burst = None
+            label_ratio_5m = float(
+                (burst.label_payload or {}).get("ratio") or 0.0)
+            ratio_1m = float(base_1m) / starter if starter > 0 else 0.0
             return {
                 "symbol": sym,
                 "label_code": st.label_code,
                 "confirm_ms": int(ts_ms or 0),
                 "base_1m": float(base_1m),
                 "usd_1m": float(usd_1m),
+                "starter_5m_vol": starter,
                 "quiet_5m_rate": float(burst.quiet_5m_rate),
                 "quiet_1m": float(burst.quiet_1m),
-                "ratio_5m": (float(base_1m) / burst.quiet_5m_rate
-                             if burst.quiet_5m_rate > 0 else 0.0),
-                "ratio_1m": (float(base_1m) / burst.quiet_1m
-                             if burst.quiet_1m > 0 else 0.0),
-                "ratio": max(
-                    (float(base_1m) / burst.quiet_5m_rate if burst.quiet_5m_rate > 0 else 0.0),
-                    (float(base_1m) / burst.quiet_1m if burst.quiet_1m > 0 else 0.0),
-                ),
+                "ratio_5m": label_ratio_5m,
+                "ratio_1m": ratio_1m,
+                "ratio": max(label_ratio_5m, ratio_1m),
                 "buy_tokens": float(buy_tokens or 0.0),
                 "sell_tokens": float(sell_tokens or 0.0),
                 "price": float(price_usd or 0.0),
@@ -465,6 +501,8 @@ class VolumeIgnitionRegistry:
             st.burst.confirmed = True
             st.burst.confirm_ms = int(ts_ms or 0)
             st.confirmed_ms = int(ts_ms or 0)
+            # Owner 2026-12-24: confirm → back to normal 5m monitoring.
+            st.burst = None
             return True
 
     def _tier_for(self, ratio: float) -> tuple[str, float, bool]:
@@ -587,9 +625,11 @@ class IgnitionEngine(threading.Thread):
     the new live candle) it snapshots bulk 24h tickers per venue and derives
     each symbol's just-closed 5m volume from the 24h-amount DELTA between
     snapshots (no per-symbol klines needed: 1-3 bulk calls per cycle).
-    A symbol whose delta meaningfully beats its quiet baseline is LABELed
-    and enters burst mode: 60 one-minute scans of its 1m closed candle,
-    firing the «تایید ورود فوری» confirmation on any >3× minute.
+    A symbol whose delta meaningfully beats its quiet baseline (>1.5×,
+    owner 2026-12-24) is LABELed and enters burst mode: 60 one-minute
+    scans of its 1m closed candle, firing the «تایید ورود فوری»
+    confirmation when any 1m bar ≥1.5× the starter 5m candle — or
+    directly, volume-only, when a closed 5m candle ≥3× quiet.
     """
 
     daemon = True
@@ -625,8 +665,13 @@ class IgnitionEngine(threading.Thread):
         self._now = now_fn or time.time
         self._sleep = sleep_fn or time.sleep
         self._stop = threading.Event()
-        # symbol -> {"vol24": last bulk amount, "usd24": last turnover, "lane": str}
+        # "LANE|SYMBOL" -> {"vol24": last bulk amount, "usd24": last
+        # turnover, "lane": str} — the delta chain is per-lane so an
+        # overlapping SPOT/VSM symbol never mixes spot and futures volumes.
         self._prev: dict[str, dict[str, float | str]] = {}
+        # symbol -> lane whose ticker row was seen last (chart/deals
+        # dispatch before a label exists)
+        self._prev_lane: dict[str, str] = {}
         # symbol -> lane that labelled it (drives per-lane klines/deals)
         self._burst_lane: dict[str, str] = {}
         # 5m floor already scanned (avoids double-counting two ticks in one window)
@@ -637,8 +682,7 @@ class IgnitionEngine(threading.Thread):
         burst = self._burst_lane.get(sym)
         if burst:
             return burst
-        prev = self._prev.get(sym) or {}
-        return str(prev.get("lane") or "SPOT")
+        return str(self._prev_lane.get(sym) or "SPOT")
 
     def _klines_fn_for(self, sym: str):
         lane = self._lane_of(sym)
@@ -763,40 +807,49 @@ class IgnitionEngine(threading.Thread):
                             concept_plate=plates,
                             etf=bool(row.get("etf")),
                             buy_fee_rate=float(row.get("buy_fee_rate") or 0.0),
-                            exclude_megacaps=True):
+                            # Owner 2026-12-24: the VSM lane scans the whole
+                            # 24h-volume-ranked universe — BTC/ETH majors are
+                            # NOT excluded there (spot/inno keep the legacy
+                            # megacap carve-out).
+                            exclude_megacaps=(lane != "VSM")):
                         continue
                     vol24 = _row_token_24h(row)
                     usd24 = _row_usd_24h(row, float(vol24))
                     if vol24 <= 0:
                         continue
                     price = self._row_price(row)
-                    prev = self._prev.get(sym)
-                    self._prev[sym] = {"vol24": vol24, "usd24": usd24, "lane": lane}
+                    prev_key = f"{lane}|{sym}"
+                    prev = self._prev.get(prev_key)
+                    self._prev[prev_key] = {
+                        "vol24": vol24, "usd24": usd24, "lane": lane}
+                    self._prev_lane[sym] = lane
                     if prev is None:
                         continue
                     d_vol = vol24 - float(prev["vol24"])
                     d_usd = usd24 - float(prev["usd24"])
                     if d_vol <= 0 or d_usd < 0:
                         continue
-                    net_side, depth_ok = self._alignment_of(sym, now_ms)
-                    bypass_ok = (net_side >= 0.05) and (depth_ok is not False)
                     payload = self.registry.observe_5m(
                         sym, base_vol=d_vol, usd_vol=d_usd, ts_ms=now_ms,
-                        price_usd=price, bypass_ok=bypass_ok)
+                        price_usd=price)
                     if not payload:
                         continue
                     if payload.get("burst_active"):
                         # One unique code per symbol per window: the burst
-                        # already carries the label.  The 5m-level confirm
-                        # path only — no re-label, no new id, no duplicate
-                        # messages (owner 2026-12-22).
-                        self._confirm_at_5m(sym, payload, lane=lane)
+                        # already carries the label.  An open burst only
+                        # confirms at the 5m level when the refresh candle
+                        # is itself ≥3× quiet (owner 2026-12-24 direct-
+                        # confirm law); anything else keeps the 1-minute
+                        # scans running — no re-label, no new id.
+                        if (float(payload.get("ratio") or 0.0)
+                                >= self.registry.bypass_ratio):
+                            self._confirm_at_5m(sym, payload, lane=lane)
                         continue
                     if payload.get("bypass"):
-                        # Owner 2026-12-24: notable 5m completed-volume growth
-                        # + volume/net-buy/depth aligned → confirm the card
-                        # DIRECTLY, without the 60 one-minute scans or the
-                        # label card.
+                        # Owner 2026-12-24 (clarified): closed 5m candle ≥3×
+                        # quiet completed volume → confirm the card DIRECTLY,
+                        # volume-only — no 60 one-minute scans, no label
+                        # card, no net-side/depth condition.
                         confirm = dict(payload)
                         confirm["kind"] = "5m"
                         confirm["base_1m"] = 0.0

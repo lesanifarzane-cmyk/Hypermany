@@ -1009,14 +1009,16 @@ def _format_activity_block(index: int, row: Mapping, *,
     return bold_line_labels("\n".join(lines))
 
 
-def format_activity_quiet_fa(window_label: str) -> str:
+def format_activity_quiet_fa(window_label: str, *,
+                             period: str = "در ۲ ساعت اخیر") -> str:
     """Owner rule (2026-12-24): a quiet 2h window gets ONE short card —
-    "no significant long/short volume" — instead of a dust report."""
+    "no significant long/short volume" — instead of a dust report.
+    The UTC general report (Q4 answer) passes its own daily period."""
     return (
         "📉 <b>VIVA-HYPERMONEY-SIGNALS · 2H REPORT</b>\n"
         "__________________________\n"
         f"🕒 {_esc(str(window_label or ''))}\n"
-        "در ۲ ساعت اخیر حجم بالایی در جهت لانگ و شورت نمادها وارد نشده است.\n"
+        f"{_esc(str(period or 'در ۲ ساعت اخیر'))} حجم بالایی در جهت لانگ و شورت نمادها وارد نشده است.\n"
         "__________________________\n"
         "⚡ <b>VIVA-MON-SIGNALS</b>"
     )

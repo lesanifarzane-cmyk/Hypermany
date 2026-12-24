@@ -5,10 +5,13 @@ Locks in the audit fixes:
   • cohort bar: ≥3 wallets & > $1M cumulative, or ≥2 wallets & cumulative
     ≥ the asset floor — dust ($4/$16) is never an alert;
   • 2h report rows need > $200k same-direction window volume; quiet windows
-    get ONE "no significant volume" card; one general report per Tehran day;
-  • discovery screen: ≥ $100k average daily volume from official fills;
+    get ONE "no significant volume" card; one general report per STANDARD
+    UTC day boundary (Q4 answer — Tehran +3:30 dropped);
+  • discovery screen: ≥ $100k traded within at most 3 trading days,
+    official fills only (Q3 answer — win rate has precedence);
   • completed-volume baseline: trimmed mean (sharp moves >2× median out);
-  • spot selection: Ourbit 24h volume > $1M; spot channel brand = VSMS.
+  • spot selection: Ourbit 24h volume ≥ $500k, NO upper cap (Q answer);
+    spot channel brand = VSMS.
 """
 from __future__ import annotations
 
@@ -164,13 +167,17 @@ def test_global_activity_reports_symbols_over_200k(tmp_path):
     assert "حجم بالایی" not in row["payload_text"]
 
 
-def test_global_activity_first_window_after_tehran_midnight_is_general(tmp_path):
+def test_global_activity_first_window_after_utc_midnight_is_general(tmp_path):
     store = SqlRadarStore(tmp_path / "gen.sqlite", use_postgres=False)
     coord = _coordinator(store)
-    # current_start = 00:00 UTC → prev_start = 22:00 UTC = 01:30 Tehran
-    # (first window after Tehran midnight) → the daily general report.
-    now = int(pd.Timestamp("2026-12-13 00:00:00", tz="UTC").timestamp() * 1000) + 60_000
+    # Q4 answer (owner 2026-12-24): the general report follows the
+    # STANDARD/GLOBAL UTC day — the first window after the UTC boundary
+    # closes at 02:00 UTC (prev_start = 00:00 UTC), regardless of the
+    # Tehran hour.  Its recap covers the previous full UTC day.
+    now = int(pd.Timestamp("2026-12-13 02:00:00", tz="UTC").timestamp() * 1000) + 60_000
     prev_start, _ = _window_bounds(now)
+    assert prev_start == int(
+        pd.Timestamp("2026-12-13 00:00:00", tz="UTC").timestamp() * 1000)
     store.events_between = lambda **kw: [
         _ev(event_id="day", wallet="0xa",
             event_time_ms=int(kw.get("start_ms", prev_start)) + 60_000,
@@ -193,9 +200,10 @@ class _FillClient:
         return list(self.rows)
 
 
-def test_screen_rejects_wallet_below_100k_daily_volume():
+def test_screen_rejects_wallet_below_100k_3d_volume():
     now = 2_000_000_000_000
-    # Two tiny closes: $100/day → far below the owner's $100k/day floor.
+    # Two tiny closes: $200 total → far below the owner's ≥$100k-within-
+    # -3-trading-days floor (Q3 answer, 2026-12-24).
     rows = [
         {"coin": "SOL", "side": "B", "sz": "1", "px": "100",
          "startPosition": "0", "time": now - 3_000, "tid": 1},
@@ -207,13 +215,15 @@ def test_screen_rejects_wallet_below_100k_daily_volume():
         minimum_closed_trades=1, minimum_altcoin_ratio=0.0,
         minimum_unique_altcoins=0)
     assert result["passed"] is False
-    assert any(r.startswith("SCREEN_LOW_DAILY_VOLUME")
+    assert any(r.startswith("SCREEN_LOW_3D_VOLUME")
                for r in result["evidence"]["reasons"])
-    assert result["evidence"]["avg_daily_volume_30d_usd"] < 100_000.0
+    assert result["evidence"]["volume_3d_usd"] < 100_000.0
 
 
-def test_screen_accepts_wallet_at_100k_daily_volume():
+def test_screen_accepts_wallet_at_100k_within_3_days():
     now = 2_000_000_000_000
+    # $400k traded within the 3-day window (even in a single day — the
+    # screen is a window sum, not a per-day average; Q3 answer).
     rows = [
         {"coin": "SOL", "side": "B", "sz": "2", "px": "100000",
          "startPosition": "0", "time": now - 3_000, "tid": 1},
@@ -225,7 +235,27 @@ def test_screen_accepts_wallet_at_100k_daily_volume():
         minimum_closed_trades=1, minimum_altcoin_ratio=0.0,
         minimum_unique_altcoins=0)
     assert result["passed"] is True, result["evidence"]["reasons"]
-    assert result["evidence"]["avg_daily_volume_30d_usd"] >= 100_000.0
+    assert result["evidence"]["volume_3d_usd"] >= 100_000.0
+
+
+def test_screen_rejects_wallet_whose_volume_sits_outside_3d_window():
+    now = 2_000_000_000_000
+    # $400k traded 4 days ago — outside the 3-day window → rejected.
+    rows = [
+        {"coin": "SOL", "side": "B", "sz": "2", "px": "100000",
+         "startPosition": "0", "time": now - 4 * 86_400_000 - 3_000,
+         "tid": 1},
+        {"coin": "SOL", "side": "A", "sz": "2", "px": "100000",
+         "startPosition": "2", "time": now - 4 * 86_400_000 - 1_000,
+         "tid": 2},
+    ]
+    result = _screen_candidate(
+        CandidateHint("0xdead", 1.0), _FillClient(rows), now_ms=now,
+        minimum_closed_trades=1, minimum_altcoin_ratio=0.0,
+        minimum_unique_altcoins=0)
+    assert result["passed"] is False
+    assert any(r.startswith("SCREEN_LOW_3D_VOLUME")
+               for r in result["evidence"]["reasons"])
 
 
 # ── 4. completed-volume baseline (same-exchange, pump-proof) ──────────────
@@ -244,10 +274,12 @@ def test_trimmed_baseline_mean_excludes_sharp_moves():
 
 # ── 5. spot selection floor + VSMS brand ───────────────────────────────────
 
-def test_spot_selection_requires_over_1m_ourbit_volume():
+def test_spot_selection_requires_500k_ourbit_volume_no_cap():
+    # Owner 2026-12-24 answers: ≥$500k 24h volume, NO upper cap —
+    # replaces the $1M floors (floor-only selection).
     cfg = SpotHunterConfig()
-    assert cfg.ourbit_min_24h_usd == 1_000_000.0
-    assert cfg.min_global_vol_usd == 1_000_000.0
+    assert cfg.ourbit_min_24h_usd == 500_000.0
+    assert cfg.min_global_vol_usd == 500_000.0
 
 
 def test_spot_card_footer_uses_vsms_brand():

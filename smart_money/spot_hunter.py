@@ -100,17 +100,16 @@ class SpotHunterConfig:
     # Tier 2 (HIGH-GROWTH): rank <= 1200 & mcap >= $8M (display only).
     max_mcap_rank: int = 1200
     min_mcap_usd: float = 8_000_000.0
-    # Global funnel gate: 24h USD volume must be strictly greater than $2M
-    # so the universe stays reviewable.
-    # Owner rule (2026-12-24): selection needs Ourbit 24h volume > $1M
-    # (was $2M global / $250k Ourbit — the new law is ">۱ میلیون دلار").
-    min_global_vol_usd: float = 1_000_000.0
+    # Global funnel gate (owner 2026-12-24 answers): selection needs Ourbit
+    # 24h volume ≥ $500k with NO upper cap — replaces the earlier $1M
+    # floors and the closed $1M–$150M band theory (floor-only now).
+    min_global_vol_usd: float = 500_000.0
     enable_high_growth_tier: bool = True
     use_default_watchlist: bool = False
     max_watchlist_size: int = 40
     require_credibility: bool = True
-    ourbit_min_24h_usd: float = 1_000_000.0
-    ourbit_max_24h_usd: float = 150_000_000.0
+    ourbit_min_24h_usd: float = 500_000.0
+    ourbit_max_24h_usd: float = 150_000_000.0  # legacy field, no longer enforced
     ourbit_min_2h_vol_usd: float = 60_000.0
     watchlist_min_24h_usd: float = 50_000.0
     watchlist_min_2h_vol_usd: float = 15_000.0
@@ -1010,7 +1009,8 @@ class SpotHunterWorker:
                 if not (is_run_px and px <= float(self.cfg.explosive_max_price_usd)):
                     continue
             min_vq = float(self.cfg.watchlist_min_24h_usd) if in_wl else float(self.cfg.ourbit_min_24h_usd)
-            if vq < min_vq or vq > self.cfg.ourbit_max_24h_usd:
+            # Owner 2026-12-24 answers: ≥$500k 24h volume, NO upper cap.
+            if vq < min_vq:
                 continue
             if not in_wl and (rate < -0.14 or rate > float(self.cfg.explosive_max_rate_24h)):
                 continue

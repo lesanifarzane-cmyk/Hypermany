@@ -2101,29 +2101,32 @@ class AggregateCoordinator:
             ref_prices=ref_map,
         )
         self._checked_activity_windows.add(key)
-        # Owner rules (2026-12-24, «قوانین جدید»):
-        #   • ONE general report per Tehran day — the first window after
-        #     Tehran midnight summarizes the day so far and is titled as the
-        #     daily report;
+        # Owner rules (2026-12-24, «قوانین جدید» + Q4 answer):
+        #   • ONE general report per STANDARD/GLOBAL (UTC) day — the first
+        #     window after the UTC day boundary is titled as the daily
+        #     report and recaps the previous full UTC day (owner: «بهصورت
+        #     استاندارد و جهانی — فرقی نمی‌کنه کدوم ساعت در تهران باشه»;
+        #     the Tehran +3:30 boundary is dropped);
         #   • every other window may only list symbols whose same-direction
         #     window volume exceeds $200,000;
         #   • a window with nothing meaningful gets ONE short "no significant
         #     long/short volume" card instead of an empty/dust report.
-        tehran_s = int(prev_start // 1000) + 12_600  # Tehran = UTC+3:30
-        day_offset = tehran_s % 86_400
-        is_general = day_offset < 2 * 3600
+        day_offset = int(prev_start) % 86_400_000
+        is_general = day_offset < 2 * 3_600_000
         if is_general:
-            day_start_ms = (tehran_s - day_offset - 12_600) * 1000
-            # Day-scoped recap: re-read events since Tehran midnight (the
-            # window-scoped ``events`` list above only covers [prev, current)).
-            events = [
+            # Previous FULL UTC day recap: re-read events since the
+            # previous UTC midnight.  The window-scoped ``events`` list
+            # above stays untouched so the active-2h counters remain
+            # window-true.
+            day_start_ms = int(prev_start) - day_offset - 86_400_000
+            day_events = [
                 ev for ev in self.store.events_between(
-                    start_ms=day_start_ms, end_ms=current_start)
+                    start_ms=day_start_ms, end_ms=int(prev_start))
                 if str(getattr(ev, "market", "PERP") or "PERP").upper()
                 == target_market
             ]
             rows = activity_summary(
-                events, start_ms=day_start_ms, end_ms=current_start,
+                day_events, start_ms=day_start_ms, end_ms=int(prev_start),
                 open_positions=open_list, wallet_tiers=wallet_tiers,
                 allowed_wallets=allowed, market=target_market,
                 max_position_age_ms=self.max_position_age_ms,
@@ -2141,7 +2144,9 @@ class AggregateCoordinator:
                 kind="ACTIVITY", trade_id="", asset="", market="",
                 direction="", window_start_ms=prev_start,
                 payload_text=format_activity_quiet_fa(
-                    _window_label(prev_start, current_start)),
+                    _window_label(prev_start, current_start),
+                    period=("در ۲۴ ساعت گذشته" if is_general
+                            else "در ۲ ساعت اخیر")),
                 destination="DETAILS", initial_status="PENDING",
                 now_ms=now_ms)
             return

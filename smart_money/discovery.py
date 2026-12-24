@@ -290,9 +290,7 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
     chain_mismatches = 0
     alt_assets: set[str] = set()
     newest = 0
-    vol30_usd = 0.0
-    vol30_first_ms = 0
-    vol30_last_ms = 0
+    vol3d_usd = 0.0
     expected_by_asset: dict[str, Decimal] = {}
     for row in order_fill_rows(fills):
         try:
@@ -325,18 +323,15 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
                              or abs(end) < abs(start)):
                 exit_samples += 1
             newest = max(newest, int(row.get("time") or 0))
-            # Owner rule (2026-12-24): trailing-30d traded notional — the
-            # $100k/day wallet floor is computed from these same official
-            # fills (px × sz), never from leaderboard hints.
+            # Owner rule (2026-12-24 answers, Q3): the volume screen is
+            # ≥$100k traded within AT MOST 3 trading days — a direct window
+            # sum over these same official fills (px × sz), never from
+            # leaderboard hints and never a per-day average.
             px = Decimal(str(row.get("px") or 0))
             fill_ms = int(row.get("time") or 0)
-            if (fill_ms >= int(now_ms) - 30 * 86_400_000
+            if (fill_ms >= int(now_ms) - 3 * 86_400_000
                     and px.is_finite() and px > 0):
-                vol30_usd += float(px * size)
-                if not vol30_first_ms or fill_ms < vol30_first_ms:
-                    vol30_first_ms = fill_ms
-                if fill_ms > vol30_last_ms:
-                    vol30_last_ms = fill_ms
+                vol3d_usd += float(px * size)
         except Exception:
             parse_errors += 1
     alt_ratio = alt_fills / len(fills) if fills else 0.0
@@ -367,19 +362,14 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
         reasons.append("SCREEN_UNSAFE_OR_OPAQUE_EXPOSURE")
     if freshness_days > 21.0:
         reasons.append("SCREEN_STALE_ACTIVITY")
-    # Owner rule (2026-12-24): a tracked wallet must trade ≥ $100k per day
-    # on average (trailing-30d official-fill notional ÷ days actually covered)
-    # — screens out high-win-rate but tiny accounts before 95-day
-    # verification.  The rate uses the SPAN the fills cover: a capped
-    # 2,000-row sample may span far less than 30 days, and dividing by a
-    # fixed 30 would undercount an active wallet's real daily rate.
-    span_days = 30.0
-    if vol30_usd > 0 and vol30_last_ms > vol30_first_ms:
-        span_days = (vol30_last_ms - vol30_first_ms) / 86_400_000.0
-    avg_daily_vol_usd = vol30_usd / min(max(span_days, 1.0), 30.0)
-    if avg_daily_vol_usd < 100_000.0:
+    # Owner rule (2026-12-24 answers, Q3 — supersedes the per-day average):
+    # a tracked wallet must trade ≥ $100k within AT MOST 3 trading days.
+    # Direct window sum of official-fill notional; win rate has precedence
+    # over volume elsewhere — this only screens out tiny accounts before
+    # 95-day verification.
+    if vol3d_usd < 100_000.0:
         reasons.append(
-            f"SCREEN_LOW_DAILY_VOLUME (${avg_daily_vol_usd:,.0f}/day)")
+            f"SCREEN_LOW_3D_VOLUME (${vol3d_usd:,.0f}/3d)")
     if chain_mismatches:
         if capped:
             # Ordering inside the right-censored 2,000-row aggregate can be
@@ -412,7 +402,7 @@ def _screen_candidate(hint: CandidateHint, client: HyperliquidPublicClient, *,
         "discovery_lane_hint": (
             TIER_A_ALT_CORE if alt_focus_hint else TIER_B_PROVEN_CRYPTO),
         "newest_fill_ms": newest,
-        "avg_daily_volume_30d_usd": round(avg_daily_vol_usd, 2),
+        "volume_3d_usd": round(vol3d_usd, 2),
         "position_chain_mismatches": chain_mismatches,
         "parse_errors": parse_errors,
         "passed": not reasons,
