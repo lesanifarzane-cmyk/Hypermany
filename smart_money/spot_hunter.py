@@ -93,6 +93,8 @@ class SpotHunterConfig:
     # (>= $500k 24h volume, no upper cap) and silently excluded every
     # mid-cap above $15 from the hunter.  Price tier only ranks/scores.
     max_price_usd: float = 1_000_000_000.0
+    # Owner 2026-12-25: the 65-point score gate is REMOVED from the
+    # decision path (shadow-counted only, see score_ourbit_candidate).
     min_score: int = 65
     cooldown_hours: float = 8.0
     max_alerts_per_2h: int = 4
@@ -122,6 +124,8 @@ class SpotHunterConfig:
     watchlist_min_24h_usd: float = 50_000.0
     watchlist_min_2h_vol_usd: float = 15_000.0
     ourbit_min_age_hours: float = 168.0
+    # Owner 2026-12-25: the 2.6x 2h-volume hard gate is REMOVED (the
+    # field still drives run-detection + shadow counting).
     min_vol_ratio_ourbit: float = 2.6
     min_ourbit_deal_buy_share: float = 0.56
     # Explosive-run lane (owner rule: hunt real price explosions instead of
@@ -394,6 +398,52 @@ def evaluate_ourbit_wash_trade(
     }
 
 
+def _fill_wash_metrics(wash: dict, deals, depth) -> None:
+    """Fill MEASURED metrics when the wash check declined (owner
+    2026-12-25: guard removed -- the data still feeds score/card)."""
+    try:
+        if wash.get("buy_share") is None:
+            b = sum(float(d.get("quote_usd") or 0.0) for d in (deals or ())
+                    if d.get("is_buy"))
+            s = sum(float(d.get("quote_usd") or 0.0) for d in (deals or ())
+                    if not d.get("is_buy"))
+            wash["buy_share"] = (b / (b + s)) if (b + s) > 0 else 0.0
+        bids = list((depth or {}).get("bids") or ())
+        asks = list((depth or {}).get("asks") or ())
+        if bids and asks and (wash.get("spread_pct") is None
+                              or wash.get("bid_depth_2pct") is None):
+            bb = max(p for p, _ in bids)
+            ba = min(p for p, _ in asks)
+            mid = (bb + ba) / 2.0
+            if wash.get("spread_pct") is None:
+                wash["spread_pct"] = ((ba - bb) / mid * 100.0) if mid > 0 else 0.0
+            if wash.get("bid_depth_2pct") is None:
+                wash["bid_depth_2pct"] = sum(
+                    p * q for p, q in bids if p >= mid * 0.98) if mid > 0 else 0.0
+        wash.setdefault("spread_pct", 0.0)
+        wash.setdefault("bid_depth_2pct", 0.0)
+    except Exception:
+        pass
+
+
+def spot_depth_ourbit_first(pair: str, *, fallback_fn=None):
+    """Spot order book from Ourbit first (owner 2026-12-25: the card's
+    depth must be THIS market's book); Binance only when Ourbit is empty."""
+    try:
+        from data.ourbit_spot import get_ourbit_spot_depth
+        book = get_ourbit_spot_depth(pair) or {}
+        if book.get("bids") and book.get("asks"):
+            return book
+    except Exception:
+        pass
+    if fallback_fn is not None:
+        try:
+            return fallback_fn(pair) or {"bids": [], "asks": []}
+        except Exception:
+            pass
+    return {"bids": [], "asks": []}
+
+
 def score_ourbit_candidate(
     base: str,
     hourly_bars: Sequence[Mapping[str, float]],
@@ -409,16 +459,27 @@ def score_ourbit_candidate(
     min_2h_vol_usd: float | None = None,
     pair_override: str = "",
     rate_24h: float = 0.0,
+    rejects: dict[str, int] | None = None,
 ) -> SpotHunterSignal | None:
+    def _rej(name: str) -> None:
+        if rejects is not None:
+            try:
+                rejects[name] = int(rejects.get(name) or 0) + 1
+            except Exception:
+                pass
+
     bars_2h = aggregate_bars_to_2h(hourly_bars)
     if len(bars_2h) < 12:
+        _rej("few_2h_bars")
         return None
     idx, is_live = _select_eval_bar(bars_2h, now_ms)
     if idx < 10:
+        _rej("few_2h_bars")
         return None
     cur = bars_2h[idx]
     close_ms = int(cur.get("close_time_ms") or (int(cur.get("open_time_ms") or 0) + 7_200_000 - 1))
     if close_ms > 0 and (now_ms - close_ms) > 6 * 3_600_000:
+        _rej("stale_bar")
         return None
     prior = bars_2h[max(0, idx - 20):idx]
     o_px = float(cur.get("open") or 0.0)
@@ -427,6 +488,7 @@ def score_ourbit_candidate(
     c_px = float(cur.get("close") or 0.0)
     vol_2h = float(cur.get("volume_quote") or 0.0)
     if c_px <= 0 or o_px <= 0:
+        _rej("bad_price")
         return None
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
     # Explosive-run lane: do not hide parabolic moves behind the anti-chase band.
@@ -450,12 +512,15 @@ def score_ourbit_candidate(
             _vol_run = True
     if c_px > cfg.max_price_usd:
         if not (is_run and c_px <= float(cfg.explosive_max_price_usd)):
+            _rej("price_cap")
             return None
     vol_floor = float(cfg.ourbit_min_2h_vol_usd if min_2h_vol_usd is None else min_2h_vol_usd)
     if vol_2h < vol_floor:
+        _rej("vol_floor_2h")
         return None
     prior_vols = [float(b.get("volume_quote") or 0.0) for b in prior if float(b.get("volume_quote") or 0.0) > 0]
     if len(prior_vols) < 8:
+        _rej("few_prior_vols")
         return None
     base_vol = max(1_000.0, statistics.median(prior_vols))
     vol_ratio = vol_2h / base_vol
@@ -490,27 +555,35 @@ def score_ourbit_candidate(
         and progressive_range_pct <= float(cfg.accum_compression_range_pct)
     )
     if vol_ratio < cfg.min_vol_ratio_ourbit and not (progressive_pre and not is_run):
-        return None
+        # Owner 2026-12-25: the 2.6x 2h-volume gate is REMOVED -- the
+        # completed-volume 1.5x law + structure + depth decide.  Counted
+        # shadow-wise so calibration sees what the removal lets through.
+        _rej("shadow_vol_ratio_below_2_6")
 
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
     if is_run:
         if bar_ret_pct < 1.5 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
+            _rej("bar_ret_out_of_band")
             return None
     elif bar_ret_pct < 0.3 or bar_ret_pct > 25.0:
+        _rej("bar_ret_out_of_band")
         return None
     bar_span = max(h_px - l_px, c_px * 1e-6)
     upper_wick = max(0.0, h_px - max(o_px, c_px)) / bar_span
     if upper_wick > (0.50 if is_run else 0.40):
+        _rej("upper_wick")
         return None
 
     lows = [float(b.get("low") or 0.0) for b in prior if float(b.get("low") or 0.0) > 0]
     highs_10 = [float(b.get("high") or 0.0) for b in prior[-10:] if float(b.get("high") or 0.0) > 0]
     lows_10 = [float(b.get("low") or 0.0) for b in prior[-10:] if float(b.get("low") or 0.0) > 0]
     if not lows or not highs_10 or not lows_10:
+        _rej("no_range")
         return None
     win_low = min(lows)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
     if not is_run and not _vol_run and dist_low_pct > 36.0:
+        _rej("dist_from_low")
         return None
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
 
@@ -521,15 +594,20 @@ def score_ourbit_candidate(
         deals = deals_loader(pair)
         depth = depth_loader(pair)
     except Exception:
+        _rej("deals_depth_fetch_failed")
         return None
     ok, wash = evaluate_ourbit_wash_trade(
         deals, depth, vol_2h_usd=vol_2h, price=c_px,
         bar_return_pct=bar_ret_pct, min_buy_share=cfg.min_ourbit_deal_buy_share,
     )
     if not ok:
-        return None
+        # Owner 2026-12-25: the wash-trade GUARD is REMOVED -- deals/depth
+        # data still feeds score and reasons, but never rejects.  The
+        # owner laws (completed volume, 15m flow, depth, net side) judge.
+        _rej(f"shadow_wash_{wash.get('reason') or 'reject'}")
+        _fill_wash_metrics(wash, deals, depth)
 
-    buy_share = float(wash["buy_share"])
+    buy_share = float(wash.get("buy_share") or 0.0)
     est_buy_2h = vol_2h * buy_share
     est_base_buy = base_vol * 0.50
     tb_ratio = est_buy_2h / max(500.0, est_base_buy)
@@ -556,6 +634,7 @@ def score_ourbit_candidate(
             vol_ratio >= float(cfg.explosive_min_vol_ratio)
             and buy_share >= float(cfg.explosive_min_buy_share)
         ):
+            _rej("run_requirements")
             return None
         accum_mode = "EXPLOSIVE"
     elif forming_early:
@@ -608,13 +687,15 @@ def score_ourbit_candidate(
     # Slight conservative haircut because Ourbit taker-buy is sampled from deals.
     score = max(0, min(95, score - 2))
     if score < cfg.min_score:
-        return None
+        # Owner 2026-12-25: the 65-point score gate is REMOVED -- score
+        # now only grades/ranks.  Shadow-counted for calibration.
+        _rej("shadow_score_below_min")
 
     grade = "A+" if score >= 82 else ("A" if score >= 68 else "B")
     e_lo, e_hi, inv, targets = _compute_spot_levels(c_px, win_low, l_px)
     reasons = [
         f"جهش حجم کل ۲ ساعته {vol_ratio:.1f} برابر میانگین",
-        f"سهم خرید معاملات اخیر {buy_share * 100:.1f}٪ (تایید فیلتر واش‌ترید)",
+        f"سهم خرید معاملات اخیر {buy_share * 100:.1f}٪ (دیل‌های اخیر اوربیت)",
     ]
     if accum_mode == "EXPLOSIVE":
         if forming_early and not is_run:
@@ -641,9 +722,11 @@ def score_ourbit_candidate(
     except Exception:
         _cv_ratios = None
     if not _cv_ratios:
+        _rej("completed_volume_missing")
         return None
     if max(float(_cv_ratios.get("ratio_5m") or 0.0),
            float(_cv_ratios.get("ratio_1m") or 0.0)) < 1.5:
+        _rej("completed_volume_below_1_5")
         return None
 
     # Accumulation/distribution zones (owner 2026-12-24).
@@ -682,11 +765,12 @@ def score_ourbit_candidate(
         score=score,
         grade=grade,
         wash_guard_note=(
-            f"تایید شده (عمق ۲٪: {_fmt_usd(float(wash['bid_depth_2pct']))} · "
-            f"اسپرد: {float(wash['spread_pct']):.2f}٪)"
+            f"عمق خرید ۲٪: {_fmt_usd(float(wash.get('bid_depth_2pct') or 0.0))} · "
+            f"اسپرد: {float(wash.get('spread_pct') or 0.0):.2f}٪ · "
+            f"سهم خریدیل: {buy_share * 100:.1f}٪"
         ),
-        bid_depth_2pct_usd=float(wash["bid_depth_2pct"]),
-        spread_pct=float(wash["spread_pct"]),
+        bid_depth_2pct_usd=float(wash.get("bid_depth_2pct") or 0.0),
+        spread_pct=float(wash.get("spread_pct") or 0.0),
         is_live_bar=is_live,
         detected_at_ms=now_ms,
         mcap_rank=int(mcap_rank or 0),
@@ -911,7 +995,7 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         f"سهم خریداران تهاجمی: <b>{float(sig.buy_share or 0.0) * 100.0:.1f}٪</b>")
     lines.append(f"• تداوم فشار خرید: <b>{int(sig.persistent_bars or 0)} کندل ۲ ساعته</b>")
     if sig.wash_guard_note:
-        lines.append(f"• اصالت حجم: <b>{_esc(sig.wash_guard_note)}</b>")
+        lines.append(f"• کیفیت بازار (عمق/اسپرد اوربیت): <b>{_esc(sig.wash_guard_note)}</b>")
     if sig.is_watchlist:
         lines.append("• ⭐ <b>WATCHLIST · واچ‌لیست اختصاصی شما</b>")
     if sig.market_tier == "HIGH_GROWTH":
@@ -969,6 +1053,9 @@ class SpotHunterWorker:
         self._ourbit_depth = ourbit_depth_fn
         self._credibility = credibility_fn
         self._state = self._load_state()
+        self._reject_counts: dict[str, int] = dict(
+            self._state.get("reject_counts") or {})
+        self._state["reject_counts"] = self._reject_counts
         self._wl_cache: tuple[int, set[str]] = (0, set())
         self.last_error = ""
         self.last_diag: dict[str, Any] = {}
@@ -1005,6 +1092,13 @@ class SpotHunterWorker:
             return "HIGH_GROWTH"
         return "WATCHLIST" if is_watchlist else "HIGH_GROWTH"
 
+    def _bump_reject(self, name: str) -> None:
+        try:
+            self._reject_counts[name] = int(
+                self._reject_counts.get(name) or 0) + 1
+        except Exception:
+            pass
+
     def _load_state(self) -> dict[str, Any]:
         if self._kv_get is not None:
             try:
@@ -1013,6 +1107,10 @@ class SpotHunterWorker:
                     return {
                         "cooldowns": dict(raw.get("cooldowns") or {}),
                         "recent_ms": list(raw.get("recent_ms") or []),
+                        # pair_ms was silently dropped on restart (owner
+                        # audit 2026-12-25) -- persist it with the counters.
+                        "pair_ms": dict(raw.get("pair_ms") or {}),
+                        "reject_counts": dict(raw.get("reject_counts") or {}),
                     }
             except Exception:
                 pass
@@ -1094,14 +1192,18 @@ class SpotHunterWorker:
         for r in ourbit_rows:
             base = str(r.get("base") or "").upper()
             if not base:
+                self._bump_reject("pool_no_base")
                 continue
             if int(r.get("status") or 0) not in {1, 2}:
+                self._bump_reject("pool_status")
                 continue
             if r.get("maintain_reason") or r.get("market_order_enabled") is False:
+                self._bump_reject("pool_maintain")
                 continue
             in_wl = base in watchlist
             assess_end = int(r.get("assess_end_time_ms") or 0)
             if assess_end > now and not in_wl:
+                self._bump_reject("pool_assess")
                 continue
             if not is_pure_crypto_spot_asset(
                 base,
@@ -1111,6 +1213,7 @@ class SpotHunterWorker:
                 buy_fee_rate=float(r.get("buy_fee_rate") or 0.0),
                 exclude_megacaps=True,
             ):
+                self._bump_reject("pool_not_pure_crypto")
                 continue
             cinfo = cred_map.get(base)
             rank = int(cinfo.get("rank") or 0) if cinfo else 0
@@ -1123,6 +1226,7 @@ class SpotHunterWorker:
             # BREAK (delisted) still skips.
             if self.cfg.require_credibility and not in_wl and cinfo is not None:
                 if str(cinfo.get("trading_status") or "").upper() == "BREAK":
+                    self._bump_reject("pool_break")
                     continue
             if not in_wl and not is_credible_spot_asset(
                 base,
@@ -1133,19 +1237,23 @@ class SpotHunterWorker:
                 mcap_rank=rank or 100,
                 max_seed_rank=seed_cap,
             ):
+                self._bump_reject("pool_credible")
                 continue
             px = float(r.get("price") or 0.0)
             vq = float(r.get("volume_quote") or 0.0)
             rate = float(r.get("rate_24h") or 0.0)
             is_run_px = rate > float(self.cfg.explosive_min_rate_24h)
             if px <= 0:
+                self._bump_reject("pool_bad_price")
                 continue
             if px > self.cfg.max_price_usd and not in_wl:
                 if not (is_run_px and px <= float(self.cfg.explosive_max_price_usd)):
+                    self._bump_reject("pool_price_cap")
                     continue
             min_vq = float(self.cfg.watchlist_min_24h_usd) if in_wl else float(self.cfg.ourbit_min_24h_usd)
             # Owner 2026-12-24 answers: ≥$500k 24h volume, NO upper cap.
             if vq < min_vq:
+                self._bump_reject("pool_vol24h_low")
                 continue
             # Owner 2026-12-25 (spot-silence audit): the old [-14%, +300%]
             # 24h-rate band was an extra selection gate beyond the >=$500k
@@ -1156,6 +1264,7 @@ class SpotHunterWorker:
             # Skip new listings (<7d) — covered by the Ourbit Innovation Zone.
             first_ms = int(r.get("first_open_time_ms") or r.get("open_time_ms") or 0)
             if first_ms > 0 and (now - first_ms) < min_age_ms:
+                self._bump_reject("pool_too_new")
                 continue
             vchg_pct = max(0.0, float(r.get("vol_change_24h_pct") or 0.0))
             p_bonus, _ = _price_tier_bonus(px)
@@ -1191,6 +1300,7 @@ class SpotHunterWorker:
             try:
                 hourly = self._ourbit_klines(pair, interval="Min60", limit=48, now_ms=now)
             except Exception:
+                self._bump_reject("klines_fetch_failed")
                 continue
             ob_checked += 1
             if in_wl:
@@ -1208,6 +1318,7 @@ class SpotHunterWorker:
                 min_2h_vol_usd=min_2h,
                 pair_override=pair,
                 rate_24h=rate,
+                rejects=self._reject_counts,
             )
             if sig is not None:
                 sig.is_watchlist = in_wl
@@ -1225,6 +1336,7 @@ class SpotHunterWorker:
             "watchlist_checked": wl_checked,
             "hg_found": sum(1 for s in found if s.market_tier == "HIGH_GROWTH"),
             "found": len(found),
+            "reject_counts": dict(self._reject_counts),
         }
         found.sort(key=lambda s: (
             -(1 if s.is_watchlist else 0),
@@ -1355,12 +1467,24 @@ class SpotHunterWorker:
                 pair_ms[sig.base] = hits
                 self._state.setdefault("recent_ms", []).append(now)
                 sent += 1
+                try:
+                    from smart_money.outcome_log import record_outcome
+                    record_outcome(
+                        lane="spot_hunter", symbol=str(sig.symbol or ""),
+                        direction="LONG", event="OPEN",
+                        entry=float(sig.price or 0.0),
+                        code=str(sig.public_code or ""), ts_ms=int(now),
+                        extra={"score": int(sig.score or 0),
+                               "repeat": bool(sig.is_repeat)})
+                except Exception:
+                    pass
             except Exception as exc:
                 self.last_error = f"send:{sig.base}:{exc}"[:300]
                 logger.warning("spot_hunter_send_failed symbol=%s error=%s", sig.base, str(exc)[:180])
                 break
-        if sent > 0:
-            self._save_state()
+        # Persist every scan: reject/shadow counters must accumulate even
+        # on silent cycles (calibration data, owner 2026-12-25).
+        self._save_state()
         self.last_diag["sent"] = sent
         self.last_diag["suppressed_repeats"] = suppressed_repeats
         logger.info(

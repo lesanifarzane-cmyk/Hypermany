@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "ade1374acef774e097b331f6b4f82bc436d55721",
-  "nonce": 57,
-  "note": "Deploy owner 2026-12-25 late laws: chart candles exchange-exact (real Ourbit forming candle, no synthetic/shifted bars); net buy/sell 5m/1m/1h filled from Ourbit deals -> Binance (incl. vision mirror) -> executed trades, honest dash only."
+  "base_sha": "94c6c99c0d13a8f4373a4c6c714e617650c9f48d",
+  "nonce": 58,
+  "note": "Deploy owner 2026-12-25 late laws round 2: spot gates removed (2.6x 2h-volume, wash-trade guard, 65-pt score) with shadow + per-gate reject counters; spot depth Ourbit-first; per-signal outcome log (lane x direction) + weekly calibration; VSM hourly-cap suppression counter. Includes nonce-57 candle/net fix."
 }
