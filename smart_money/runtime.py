@@ -1271,6 +1271,11 @@ class SmartMoneyRuntime:
                 logger.warning("volume_ignite_track_failed error=%s",
                                str(exc)[:160])
 
+        # Owner 2026-12-26: ignite depth must be REAL -- Ourbit spot book
+        # first (Binance spot fallback) for the spot lane/context reads.
+        # The VSM confirm fetches the futures book via fetch_flow_depth.
+        from smart_money.spot_hunter import spot_depth_ourbit_first as _sdf
+        from data.venue_fallback import fallback_depth_book as _fdb
         engine = IgnitionEngine(
             ticker_fns=ticker_fns,
             lane_klines=lane_klines,
@@ -1282,6 +1287,8 @@ class SmartMoneyRuntime:
             log=lambda m: logger.info("volume_ignite %s", str(m)[:200]),
             active_fn=_position_active,
             track_fn=_track_ignite_confirm,
+            depth_fn=lambda pair: _sdf(
+                pair, fallback_fn=lambda p: _fdb(p, futures=False, limit=100)),
         )
 
         def _loop() -> None:
@@ -1357,6 +1364,7 @@ class SmartMoneyRuntime:
         from smart_money.flow_engine import (
             FlowEngineConfig,
             FlowEngineWorker,
+            fetch_flow_depth,
             fetch_ourbit_futures_metadata,
         )
         cfg = FlowEngineConfig(
@@ -1372,6 +1380,10 @@ class SmartMoneyRuntime:
             kv_set=set_json,
             metadata_fn=fetch_ourbit_futures_metadata,
             exclude_assets_fn=lambda: set(),
+            # Owner 2026-12-26: REAL futures depth from the credible-
+            # exchange fallback (Binance USD-M -> Bitget); Ourbit futures
+            # carries no book.
+            depth_fn=lambda s: fetch_flow_depth(str(s or "").upper()),
         )
 
         def _loop() -> None:

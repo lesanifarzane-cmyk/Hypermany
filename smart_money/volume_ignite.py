@@ -69,6 +69,13 @@ TARGET_GOLDEN_PCT = 0.30
 TARGET_HIGH_PCT = 0.60
 
 
+class _VolumeWithheld(Exception):
+    """Owner 2026-12-26: a confirmation whose REAL volume evidence (net
+    split / CVD / readable depth) is missing must be WITHHELD entirely --
+    no full card and NO legacy compact fallback.  Raised by the full-card
+    builders, caught in ``_confirm``."""
+
+
 def _norm_sym(raw: Any) -> str:
     """Normalise a symbol to the canonical ``AAAAUSDT`` form (no underscore).
 
@@ -932,10 +939,12 @@ class IgnitionEngine(threading.Thread):
         # Owner 2026-12-18: meme/tap-to-earn/collapsed/leveraged tokens must
         # never reach the SPOT channel.  The shared purity gate only knows the
         # explicit lists — it misses most meme tokens.  Add the low-credibility
-        # set + meme/fan/assess plates outright (the innovation zone keeps its
+        # set + meme/fan plates outright (the innovation zone keeps its
         # own unified gate and does NOT inherit this stricter check).
+        # Owner 2026-12-26: "assess" plate token REMOVED -- the assessment
+        # plate was silently choking spot (and VSM) ignition candidates.
         _junk_plates = ("meme", "fan_token", "fan-token", "fantoken",
-                      "assess", "tap_to_earn", "tappable", "airdrop")
+                      "tap_to_earn", "tappable", "airdrop")
 
         for lane, fn in self._ticker_fns.items():
             try:
@@ -1238,6 +1247,12 @@ class IgnitionEngine(threading.Thread):
                 full = self._confirm_full_vsm(sym, payload)
             elif lane_u == "SPOT":
                 full = self._confirm_full_spot(sym, payload)
+        except _VolumeWithheld as exc:
+            # Owner 2026-12-26: missing REAL volume evidence withholds
+            # the confirmation COMPLETELY (no legacy fallback card).
+            self._log(f"volume-ignite confirm[{sym}] lane={lane_u} "
+                      f"WITHHELD missing-volume-data: {exc}")
+            return
         except Exception as exc:
             self._log(f"volume-ignite full-card[{sym}] failed: "
                       f"{type(exc).__name__}: {str(exc)[:120]}")
@@ -1346,6 +1361,11 @@ class IgnitionEngine(threading.Thread):
                                          or r.get("vol_usd")
                                          or r.get("turnover")
                                          or r.get("quote_volume") or 0.0),
+                    # Owner 2026-12-26: PRESERVE the taker split when the
+                    # source rows carry it -- dropping it forced every
+                    # ignite card onto the network supplement (blank net
+                    # whenever the fallback venue was unreachable).
+                    "taker_buy_quote": float(r.get("taker_buy_quote") or 0.0),
                 })
             except Exception:
                 continue
@@ -1414,10 +1434,26 @@ class IgnitionEngine(threading.Thread):
         direction = None
         if buy_tok > 0 or sell_tok > 0:
             direction = "LONG" if buy_tok >= sell_tok else "SHORT"
+        # Real futures depth from the credible-exchange fallback chain
+        # (Ourbit futures carries no book).
+        _depth_book: dict[str, Any] = {}
+        try:
+            _depth_book = fe.fetch_flow_depth(sym) or {}
+        except Exception:
+            _depth_book = {}
         sig = fe.build_ignite_flow_signal(
             base, bars, direction=direction, price=price,
             now_ms=int(self._now() * 1000),
-            ticker_row=self._cached_futures_ticker(sym), payload=payload)
+            ticker_row=self._cached_futures_ticker(sym), payload=payload,
+            depth=_depth_book)
+        # Owner 2026-12-26 REAL volume-trading confirmation law: the
+        # split/CVD/depth evidence must exist and side with the
+        # direction, else the confirmation is WITHHELD (no card at all).
+        if direction is not None:
+            _ok, _why = fe.volume_confirmation_evidence(
+                sig, direction=direction)
+            if not _ok:
+                raise _VolumeWithheld(_why)
         plan = bundle = None
         try:
             from smart_money.vsm_albrox import build_albrox_plan, plan_mm
@@ -1574,6 +1610,24 @@ class IgnitionEngine(threading.Thread):
                     spread = (_ba - _bb) / _mid * 100.0
         except Exception:
             bid2, spread = 0.0, 0.0
+        if bid2 <= 0 and self._depth_fn is not None:
+            try:
+                _fb = self._depth_fn(sym) or {}
+                _fb_bids = _fb.get("bids") or []
+                if _fb_bids:
+                    bid2 = sum(float(p) * float(q) for p, q in _fb_bids
+                               if float(p) >= price * 0.98)
+            except Exception:
+                pass
+        # Owner 2026-12-26 REAL volume confirmation (spot leg): a real
+        # net split siding with the long context AND a readable book
+        # must exist, else WITHHOLD (never an Albrox-only card).
+        _gross = (float(net.get("buy_usd") or 0.0)
+                  + float(net.get("sell_usd") or 0.0)) if net else 0.0
+        _gross = max(_gross, buy_tok + sell_tok)
+        if _gross <= 0 or buy_share < 0.5 or bid2 <= 0:
+            raise _VolumeWithheld(
+                "spot: real net split / book missing or opposing")
         reasons: list[str] = []
         r5 = float(payload.get("ratio_5m") or payload.get("ratio") or 0.0)
         vb = self._unit_safe_tokens(float(payload.get("vol_base") or 0.0),

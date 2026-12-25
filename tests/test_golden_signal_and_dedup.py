@@ -282,7 +282,11 @@ def test_vsm_publish_never_uses_legacy_chart(monkeypatch):
     eng._sent_at = []
     eng.last_diag = {}
     sig = {"symbol": "ABCUSDT", "base": "ABC", "direction": "LONG",
-           "price": 1.0, "mm": {}}
+           "price": 1.0, "mm": {},
+           # Owner 2026-12-26: real-volume evidence legs for _publish.
+           "buy_usd_5m": 700.0, "sell_usd_5m": 300.0, "cvd_1h_usd": 100.0,
+           "depth_unknown": False, "bid_5pct_usd": 5_000.0,
+           "ask_5pct_usd": 4_000.0}
     assert eng._publish(sig, [], 1_797_000_000_000) in (True, False, None)
     assert calls["legacy"] == 0
     assert calls["sent"] == 1
