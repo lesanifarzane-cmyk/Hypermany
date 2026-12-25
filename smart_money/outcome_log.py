@@ -58,9 +58,32 @@ def record_outcome(*, lane: str, symbol: str, direction: str, event: str,
             os.makedirs(parent, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _trim_if_oversized(path)
         return True
     except Exception:
         return False
+
+
+_MAX_LOG_BYTES = 8 * 1024 * 1024
+_KEEP_TAIL_LINES = 4000
+
+
+def _trim_if_oversized(path: str) -> None:
+    """Railway hygiene (owner 2026-12-26 audit): the append-only log must
+    never grow without bound inside the container (disk + full-file reads
+    in ``load_outcomes``).  Past 8MB keep only the newest 4000 lines."""
+    try:
+        if os.path.getsize(path) <= _MAX_LOG_BYTES:
+            return
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        tail = lines[-_KEEP_TAIL_LINES:]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(tail)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 _WIN_REASONS = {"CLOSED_TP3", "CLOSED_WIN_TRAIL", "CLOSED_WIN_TRAIL_TP2",
