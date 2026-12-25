@@ -365,10 +365,11 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
         for b in bars
     ]
     assert worker.step(now_ms=now_ms + shift) == 1
-    # Owner 2026-12-21 domino law: a repeat of the same symbol keeps the
-    # FIRST unique code and becomes an UPDATE reply — never a new card.
-    assert "VIVA-HYMY-S0000001" in sent[1]
-    assert "UPDATE #2" in sent[1]
+    # Owner 2026-12-25 one-active-signal law: the previous signal's
+    # window has expired, so this is a FRESH standalone card with a NEW
+    # code -- repeats never publish while the previous one is active.
+    assert "VIVA-HYMY-S0000002" in sent[1]
+    assert "UPDATE" not in sent[1]
 
 
 def test_ourbit_iso_timestamp_normalization():
