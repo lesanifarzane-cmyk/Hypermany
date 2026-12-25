@@ -1,0 +1,154 @@
+"""Per-signal outcome log + weekly calibration summary (owner 2026-12-25).
+
+Every published signal records an OPEN event; every position close
+(TP3 / trailing win / emergency / zone exit / stop) records a CLOSE
+event tagged with lane + direction.  ``weekly_summary`` aggregates the
+last N days per lane x direction -- counts by close reason, win rate
+and mean PnL% -- so thresholds are calibrated from REAL results and
+the scorer-vs-ignite quality comparison is data, not opinion.
+
+Storage is an append-only JSONL file (``HYPERMANY_OUTCOME_LOG`` env or
+``data/outcomes.jsonl``).  Recording never raises: logging must never
+break a signal path.
+"""
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import time
+from typing import Any, Mapping, Optional
+
+
+def outcome_log_path() -> str:
+    return os.environ.get("HYPERMANY_OUTCOME_LOG") or os.path.join(
+        "data", "outcomes.jsonl")
+
+
+def record_outcome(*, lane: str, symbol: str, direction: str, event: str,
+                   entry: float = 0.0, exit_price: float = 0.0,
+                   reason: str = "", code: str = "",
+                   ts_ms: Optional[int] = None,
+                   extra: Optional[Mapping[str, Any]] = None) -> bool:
+    """Append one OPEN/CLOSE event.  Returns True when written."""
+    try:
+        entry_f = float(entry or 0.0)
+        exit_f = float(exit_price or 0.0)
+        rec: dict[str, Any] = {
+            "ts_ms": int(ts_ms or int(time.time() * 1000)),
+            "lane": str(lane or "?"),
+            "symbol": str(symbol or "").upper(),
+            "direction": str(direction or "").upper(),
+            "event": str(event or "").upper(),
+            "entry": entry_f,
+            "exit_price": exit_f,
+            "reason": str(reason or ""),
+            "code": str(code or ""),
+        }
+        if entry_f > 0 and exit_f > 0 and rec["direction"] in {"LONG", "SHORT"}:
+            move = (exit_f - entry_f) / entry_f * 100.0
+            if rec["direction"] == "SHORT":
+                move = -move
+            rec["pnl_pct"] = round(move, 4)
+        if extra:
+            rec["extra"] = {str(k): v for k, v in dict(extra).items()}
+        path = outcome_log_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+_WIN_REASONS = {"CLOSED_TP3", "CLOSED_WIN_TRAIL", "CLOSED_WIN_TRAIL_TP2",
+                "CLOSED_WIN_EMERGENCY"}
+
+
+def _bucket(reason: str, pnl_pct: Optional[float]) -> str:
+    r = str(reason or "").upper()
+    if r in _WIN_REASONS:
+        return "WIN"
+    if r == "CLOSED_SL":
+        return "SL"
+    if r == "CLOSED_ZONE_EXIT":
+        return "ZONE_EXIT"
+    if "EMERGENCY" in r:
+        return "EMERGENCY"
+    return "OTHER"
+
+
+def _is_win(bucket: str, pnl_pct: Optional[float]) -> bool:
+    if bucket == "WIN":
+        return True
+    if bucket in {"ZONE_EXIT", "EMERGENCY", "OTHER"}:
+        return pnl_pct is not None and pnl_pct > 0
+    return False
+
+
+def load_outcomes(*, since_ms: int = 0,
+                  path: Optional[str] = None) -> list[dict[str, Any]]:
+    """Read outcome events at/after ``since_ms`` (best effort)."""
+    out: list[dict[str, Any]] = []
+    try:
+        with open(path or outcome_log_path(), encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(rec, Mapping) and int(rec.get("ts_ms") or 0) >= int(since_ms or 0):
+                    out.append(dict(rec))
+    except Exception:
+        return []
+    return out
+
+
+def weekly_summary(*, days: int = 7, now_ms: Optional[int] = None,
+                   path: Optional[str] = None) -> str:
+    """Per-lane/direction close statistics for the last ``days`` days."""
+    now = int(now_ms or int(time.time() * 1000))
+    since = now - int(days) * 86_400_000
+    rows = load_outcomes(since_ms=since, path=path)
+    opens: dict[str, int] = {}
+    closes: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in rows:
+        lane = str(rec.get("lane") or "?")
+        direction = str(rec.get("direction") or "?")
+        if str(rec.get("event") or "").upper() == "OPEN":
+            opens[lane] = opens.get(lane, 0) + 1
+            continue
+        if str(rec.get("event") or "").upper() != "CLOSE":
+            continue
+        pnl = rec.get("pnl_pct")
+        pnl_f = float(pnl) if isinstance(pnl, (int, float)) else None
+        bucket = _bucket(str(rec.get("reason") or ""), pnl_f)
+        slot = closes.setdefault((lane, direction), {
+            "buckets": {}, "wins": 0, "n": 0, "pnls": []})
+        slot["buckets"][bucket] = slot["buckets"].get(bucket, 0) + 1
+        slot["n"] += 1
+        if _is_win(bucket, pnl_f):
+            slot["wins"] += 1
+        if pnl_f is not None:
+            slot["pnls"].append(pnl_f)
+    lines = [f"📊 <b>گزارش کالیبراسیون هفتگی ({int(days)} روز اخیر)</b>"]
+    if not closes and not opens:
+        lines.append("• هنوز دادهٔ نتیجه‌ای ثبت نشده است.")
+        return "\n".join(lines)
+    for lane in sorted(opens):
+        lines.append(f"• بازشده‌ها ({lane}): <b>{opens[lane]}</b>")
+    for (lane, direction), slot in sorted(closes.items()):
+        n = int(slot["n"] or 0)
+        win_pct = (slot["wins"] / n * 100.0) if n else 0.0
+        avg_pnl = (statistics.fmean(slot["pnls"]) if slot["pnls"] else 0.0)
+        parts = " · ".join(f"{k} {v}" for k, v in sorted(slot["buckets"].items()))
+        lines.append(
+            f"• {lane} {direction}: بسته‌شده <b>{n}</b> · برد "
+            f"<b>{win_pct:.0f}٪</b> · میانگین سود/زیان "
+            f"<b>{avg_pnl:+.2f}٪</b> ({parts})")
+    return "\n".join(lines)

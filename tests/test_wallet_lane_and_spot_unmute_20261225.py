@@ -136,17 +136,35 @@ def test_price_cap_still_binds_despite_volume_explosion(monkeypatch):
     bars, now_ms = _pumped_bars()
     bars = [dict(b, open=b["open"] * 600, high=b["high"] * 600,
                  low=b["low"] * 600, close=b["close"] * 600) for b in bars]
-    # ~$47-51: above the $15 spot cap, below the $60 explosive cap, but the
-    # 24h rate is only +10% so the price-cap bypass must NOT engage.
+    # ~$47-51 with 24h rate only +10% (not an explosive run): an explicit
+    # $15 price cap still binds and the bypass must NOT engage.  (The
+    # production default cap is 1e9 since the 2026-12-25 silence audit;
+    # this scenario previously passed via the now-removed 65-pt score
+    # gate -- score here is 62, shadow-counted below.)
+    rj: dict[str, int] = {}
     sig = score_ourbit_candidate(
+        "PUMP", bars,
+        deals_loader=lambda _p: _deals(),
+        depth_loader=lambda _p: _depth(),
+        cfg=SpotHunterConfig(max_price_usd=15.0),
+        now_ms=now_ms,
+        rate_24h=0.10,
+        rejects=rj,
+    )
+    assert sig is None and rj.get("price_cap", 0) >= 1
+    # Same bars under the production (uncapped) config emit, with the
+    # below-65 score shadow-counted (owner 2026-12-25 gate removal).
+    rj2: dict[str, int] = {}
+    sig2 = score_ourbit_candidate(
         "PUMP", bars,
         deals_loader=lambda _p: _deals(),
         depth_loader=lambda _p: _depth(),
         cfg=SpotHunterConfig(),
         now_ms=now_ms,
         rate_24h=0.10,
+        rejects=rj2,
     )
-    assert sig is None
+    assert sig2 is not None and rj2.get("shadow_score_below_min", 0) >= 1
 
 
 # ── ignition SPOT lane selection floor (>= $500k 24h, no cap) ─────────────

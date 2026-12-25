@@ -193,9 +193,15 @@ def test_ourbit_scoring_accepts_clean_surge_and_rejects_sell_or_wick():
     assert sig.primary_venue == "OURBIT"
     assert sig.is_watchlist is False
 
-    # Sell-dominated flow -> wash guard rejects (no real buy support).
+    # Owner 2026-12-25: wash guard + score gate REMOVED -- sell-dominated
+    # flow no longer rejects; it shadow-counts and emits (the remaining
+    # laws -- completed volume, structure, lane requirements -- decide).
+    rj_sell: dict[str, int] = {}
     bars_sell, now_ms = _bars()
-    assert _score("AKE", bars_sell, now_ms=now_ms, buy_share=0.45) is None
+    sig_sell = _score("AKE", bars_sell, now_ms=now_ms, buy_share=0.45,
+                      rejects=rj_sell)
+    assert rj_sell.get("shadow_wash_weak_buy_share", 0) >= 1
+    assert sig_sell is not None and sig_sell.accum_mode == "SURGE"
 
     # Huge upper wick rejection -> rejected.
     bars_wick, now_ms = _bars(surge_close=0.0505, surge_high=0.065)
@@ -771,13 +777,18 @@ def test_explosive_forming_fast_path_alerts_on_live_bar():
     assert sig.is_live_bar is True
     assert any("شکل‌گیری" in r for r in sig.reasons)
 
-    # Same bar with weak buy share must NOT trip the fast path.
+    # Same bar with weak buy share must NOT trip the forming fast path
+    # (the lane's own buy-share requirement stays), but the removed
+    # wash/score gates no longer reject outright -- shadow-counted emit.
     bars_weak, _ = _bars(
         surge_vol=400_000.0, surge_close=0.055, surge_high=0.0558,
         prior_vol=150_000.0)
-    assert _score(
+    rj_w: dict[str, int] = {}
+    sig_w = _score(
         "FORMW", bars_weak, now_ms=now_ms, rate_24h=0.10,
-        buy_share=0.45, cfg=SpotHunterConfig(min_score=55)) is None
+        buy_share=0.45, cfg=SpotHunterConfig(min_score=55), rejects=rj_w)
+    assert sig_w is None or "شکل‌گیری" not in " ".join(sig_w.reasons)
+    assert rj_w.get("shadow_score_below_min", 0) >= 1
 
 
 def test_pair_alert_budget_caps_escalation_escape_at_4_per_8h():

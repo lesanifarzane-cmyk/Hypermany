@@ -1553,6 +1553,9 @@ class FlowEngineWorker:
     last_diag: dict[str, Any] = field(default_factory=dict)
     _deep_seen: dict[str, int] = field(default_factory=dict)
     _sent_at: list[int] = field(default_factory=list)
+    # Owner 2026-12-25: hourly-cap suppression counter (calibration data
+    # for a future cap number -- the cap itself is unchanged).
+    _cap_suppressed_ts: list[int] = field(default_factory=list)
 
     KV_PREFIX = "sm_flow:"
 
@@ -1583,7 +1586,15 @@ class FlowEngineWorker:
     def _hourly_cap_ok(self, now_ms: int) -> bool:
         window = [t for t in self._sent_at if now_ms - t < 3_600_000]
         self._sent_at = window
-        return len(window) < int(self.cfg.max_cards_per_hour)
+        ok = len(window) < int(self.cfg.max_cards_per_hour)
+        if not ok:
+            try:
+                self._cap_suppressed_ts.append(int(now_ms))
+                if len(self._cap_suppressed_ts) > 5000:
+                    self._cap_suppressed_ts = self._cap_suppressed_ts[-5000:]
+            except Exception:
+                pass
+        return ok
 
     # ── universe ──
     def _eligible_universe(self, rows: Sequence[Mapping[str, Any]],
@@ -1835,6 +1846,15 @@ class FlowEngineWorker:
         self._sent_at.append(int(now_ms))
         self._track_position(sig_out, code=code, root_id=root_id,
                              chart_id=chart_id, now_ms=now_ms)
+        try:
+            from smart_money.outcome_log import record_outcome
+            record_outcome(
+                lane="scorer", symbol=str(sig.get("symbol") or ""),
+                direction=str(sig.get("direction") or ""), event="OPEN",
+                entry=float(sig.get("price") or 0.0), code=code,
+                ts_ms=int(now_ms))
+        except Exception:
+            pass
         return True
 
     # ── dedup: one unique code per symbol (owner 2026-12-24) ──────────
@@ -2464,6 +2484,21 @@ class FlowEngineWorker:
                     close_reason = close_detail.get("reason_code") or "CLOSED_EMERGENCY"
             if close_reason:
                 new_state["status"] = close_reason
+                if not new_state.get("outcome_logged"):
+                    new_state["outcome_logged"] = True
+                    try:
+                        from smart_money.outcome_log import record_outcome
+                        record_outcome(
+                            lane=str(new_state.get("lane") or "scorer"),
+                            symbol=str(new_state.get("symbol") or ""),
+                            direction=str(new_state.get("direction") or ""),
+                            event="CLOSE",
+                            entry=float(new_state.get("entry") or 0.0),
+                            exit_price=float(close_price or 0.0),
+                            reason=str(close_reason), code=str(code),
+                            ts_ms=int(now_ms))
+                    except Exception:
+                        pass
                 if close_reason == "CLOSED_TP3":
                     close_label = "🏁 بستن معامله با هدف سوم"
                 elif close_reason == "CLOSED_SL":
@@ -2658,5 +2693,11 @@ class FlowEngineWorker:
             "excluded": len(excluded),
             "albrox_ok": int(getattr(self, "_albrox_ok_n", 0)),
             "albrox_fallback": int(getattr(self, "_albrox_fallback_n", 0)),
+            "cap_suppressed_24h": sum(
+                1 for _t in self._cap_suppressed_ts
+                if now_ms - _t < 86_400_000),
+            "cap_suppressed_7d": sum(
+                1 for _t in self._cap_suppressed_ts
+                if now_ms - _t < 7 * 86_400_000),
         }
         return sent + hit_sent
