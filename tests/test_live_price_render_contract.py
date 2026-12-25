@@ -179,11 +179,16 @@ def test_spot_card_shows_live_price_under_symbol(monkeypatch):
         market_tier="CORE", is_watchlist=False,
     )
     card = format_spot_hunter_card_fa(sig)
-    assert "💰 <b>قیمت لایو:</b> <code>46,242</code>" in card
+    # Owner 2026-12-25: spot card mirrors the VSM format (VSMS brand) --
+    # live price sits right after the completed-volume section, under the
+    # 🌍 symbol line; the old directly-under-symbol spot contract is retired.
+    assert "قیمت لایو" in card and "46242" in card
     lines = card.splitlines()
-    sym_idx = next(i for i, l in enumerate(lines) if "🪙" in l and "BTCUSDT" in l)
-    assert "قیمت لایو" in lines[sym_idx + 1]              # directly under symbol
+    sym_idx = next(i for i, l in enumerate(lines) if "🌍" in l and "BTCUSDT" in l)
+    px_idx = next(i for i, l in enumerate(lines) if "قیمت لایو" in l)
+    assert px_idx > sym_idx
     assert card.startswith("🟢")                          # bullish circle
+    assert "VSMS · جریان سفارشات اسپات" in card
 
 
 def test_gold_report_and_activity_rows_show_live_price(monkeypatch):

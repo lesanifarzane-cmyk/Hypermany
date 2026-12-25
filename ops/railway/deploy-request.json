@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6780d3541300d8b88053c69043ab2861e390174b",
-  "nonce": 50,
-  "note": "Deploy owner 2026-12-25 batch: 3-fix set on PR #45, S9 post-TP sell warning, S10 VSM calibration, wallets OFF + top-50 structure, ALBROX-only charts, spot unmute fixes."
+  "base_sha": "4aed7bc525fdec1ccd6edec424258e4619ee039c",
+  "nonce": 51,
+  "note": "Deploy owner 2026-12-25 card-data audit fix: unit-safe token counts (Ourbit lots), real closed-candle card verification, pure-subset executed buy share/CVD (all-SHORT bias), Binance/Bitget executed trades wired to the VSM ignite lane."
 }

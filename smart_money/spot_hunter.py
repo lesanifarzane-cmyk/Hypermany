@@ -712,24 +712,43 @@ def _zone_kind_fa(kind: Any) -> str:
 
 
 def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
-    """Format a text-only Spot Hunter card matching ``VIVA-HYPERMONEY-SIGNALS``."""
+    """VSMS spot card -- mirrors the agreed VSM card format (owner 2026-12-25).
+
+    Same structure/sections as the VSM flow card (completed volume →
+    executed flow → depth → market quality → ALBROX structure → entry
+    tools → reasons → money management), branded VSMS, with the spot
+    channel and the VIVA-HYMY-S code unchanged (existing code contract).
+    Every number is exact data under the new laws: real closed 5m/1m
+    completed candles, real executed net from the Binance spot → Bitget
+    pure subset, real scan-time depth.  Text-only publication unchanged.
+    """
     badge = "🔥 ACCUMULATION A+" if sig.grade == "A+" else "⚡ ACCUMULATION A"
-    _, price_tag = _price_tier_bonus(sig.price)
-    venue_txt = "Ourbit Spot (ارز معتبر)"
-    bar_mode = "در حال تشکیل (بالای ۴۵ دقیقه)" if sig.is_live_bar else "بسته‌شده"
-    tb_label = "برآورد خرید"
     mode_label = {
         "PERSISTENT": "انباشت تدریجی پیوسته",
         "EXPLOSIVE": "حرکت انفجاری قیمت",
         "BOTTOM_ACCUM": "انباشت واقعی در کف",
     }.get(sig.accum_mode, "جهش خرید ۲ ساعته")
     inv_pct = (sig.invalidation - sig.price) / sig.price * 100.0 if sig.price > 0 else 0.0
+    # ── exact data sections (honest-empty on any venue failure) ──
     try:
         from smart_money.completed_volume import completed_volume_section
-        vol_ignite_line = completed_volume_section(sig.symbol, futures=False)
+        vol_section = completed_volume_section(sig.symbol, futures=False)
     except Exception:
-        vol_ignite_line = ""
+        vol_section = ""
+    exec_summary = None
+    try:
+        from smart_money.completed_volume import executed_flow_summary
+        exec_summary = executed_flow_summary(sig.symbol, futures=False)
+    except Exception:
+        exec_summary = None
     code = sig.public_code or "VIVA-HYMY-S0000000"
+    try:
+        from smart_money.card_text import fetch_live_price
+        live_px = float(fetch_live_price(
+            sig.symbol, fallback=float(sig.price or 0.0)) or 0.0)
+    except Exception:
+        live_px = float(sig.price or 0.0)
+    # repeat/update context (existing spot law, kept verbatim)
     growth_line = ""
     first_line = ""
     if sig.is_repeat and sig.first_alert_price > 0:
@@ -743,8 +762,8 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         )
         if sig.prev_alert_price > 0 and abs(
                 sig.prev_alert_price - sig.first_alert_price) > 1e-12:
-            d_prev = sig.price - sig.prev_alert_price
-            p_prev = d_prev / sig.prev_alert_price * 100.0
+            d_prev = sig.price - sig.first_alert_price
+            p_prev = d_prev / sig.first_alert_price * 100.0
             growth_line += (
                 f"  |  نسبت به هشدار قبلی: <b>{p_prev:+.1f}٪</b>"
             )
@@ -753,107 +772,141 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
                 f"🕓 هشدار اول: <b>{_tehran_clock(sig.first_alert_ms)}</b> · "
                 f"قیمت اول: <code>{_fmt_price(sig.first_alert_price)}</code>"
             )
-    mcap_line = ""
-    if sig.mcap_rank > 0 and sig.market_cap_usd > 0:
-        mcap_line = f"🏷 رتبه بازار: <b>#{sig.mcap_rank}</b>  ·  مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
-    elif sig.mcap_rank > 0:
-        mcap_line = f"🏷 رتبه بازار: <b>#{sig.mcap_rank}</b>"
-    elif sig.market_cap_usd > 0:
-        mcap_line = f"🏷 مارکت‌کپ: <b>{_fmt_usd(sig.market_cap_usd)}</b>"
-
-    head = ("➕ <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER · UPDATE "
-            f"#{max(1, int(sig.repeat_seq))}</b>"
-            if sig.is_repeat else "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>")
-    lines = [head]
-    # Net buy/sell (5m & 1h) — honest dash when the venue has no real number.
-    _net_lines: list[str] = []
-    try:
-        from smart_money.completed_volume import buy_sell_net
-        for _iv in ("5m", "1h"):
-            _n = buy_sell_net(sig.symbol, interval=_iv, futures=False)
-            if _n:
-                _net_lines.append(
-                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
-                    f"خرید <b>{_fmt_usd(_n['buy_usd'])}</b> / فروش <b>{_fmt_usd(_n['sell_usd'])}</b> "
-                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else '-'}{_fmt_usd(_n['net_usd'])}</b> · "
-                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · {str(_n['source'] or '—')})")
-            else:
-                _net_lines.append(
-                    f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
-    except Exception:
-        _net_lines = []
-    # Completed-volume section at the top of the card (owner 2026-12-24) —
-    # directly under the header and ABOVE the symbol/live-price pair, so the
-    # live price still sits directly under the symbol (the spot card's law).
-    if vol_ignite_line:
-        lines.append(vol_ignite_line)
-    if _net_lines:
-        lines.append(_net_lines[0])
-        if len(_net_lines) > 1:
-            lines.append(_net_lines[1])
-    if vol_ignite_line or _net_lines:
-        lines.append(_CARD_SEP)
-    lines += [
-        f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",
-        _CARD_SEP,
-        f"🪙 <b>{_esc(sig.symbol)}</b>",
-        _live_line(sig.symbol, sig.price),
-        "📈 <b>DIRECTION: BUY (SPOT)</b>",
-        f"🕒 زمان تهران: <b>{_tehran_clock(sig.detected_at_ms)}</b>",
-        _CARD_SEP,
-        f"🏛 صرافی: <b>{_esc(venue_txt)}</b>",
+    style_tf = f" · <b>{_esc(sig.grade or 'A')} · 2H</b>"
+    head = ("🟢 <b>VSMS · جریان سفارشات اسپات</b>"
+            + (f" · <b>UPDATE #{max(1, int(sig.repeat_seq))}</b>"
+               if sig.is_repeat else ""))
+    lines = [
+        head,
+        f"🌍 <b>{_esc(sig.symbol)}</b> · <b>لانگ</b>{style_tf} (<b>{mode_label}</b>)",
     ]
-    extra_head: list[str] = []
-    if sig.golden:
-        extra_head.append("🥇 <b>GOLDEN SIGNAL</b>  ·  امضای حجم/گردش/شتاب SKYAI-STRK")
     if growth_line:
-        extra_head.append(growth_line)
+        lines.append(growth_line)
     if first_line:
-        extra_head.append(first_line)
-    for _idx, _line in enumerate(extra_head):
-        lines.insert(2 + _idx, _line)
-    if mcap_line:
-        lines.append(mcap_line)
+        lines.append(first_line)
+    if vol_section:
+        lines.append(vol_section)
+    if sig.golden:
+        lines.append("🥇 <b>GOLDEN SIGNAL</b>")
+    lines.append(
+        f"⚡️ <b>قیمت لایو:</b> <b><code>{live_px:.6g}</code></b>")
+    lines.append("━" * 20)
+    lines.append("")
+    # ── executed flow (Binance spot → Bitget, pure subset) ──
+    lines.append("📊 <b>جریان اجرایی (انجام‌شده)</b>")
+    if exec_summary and (float(exec_summary.get("buy_15m_usd") or 0.0)
+                         + float(exec_summary.get("sell_15m_usd") or 0.0)) > 0:
+        lines.append(
+            f"• <b>خرید/فروش ۱۵ دقیقه:</b> خرید "
+            f"<b>{_fmt_usd(float(exec_summary.get('buy_15m_usd') or 0.0))}</b> / فروش "
+            f"<b>{_fmt_usd(float(exec_summary.get('sell_15m_usd') or 0.0))}</b> "
+            f"(<b>{float(exec_summary.get('buy_share_15m') or 0.5) * 100.0:.1f}٪ خریدار</b>)")
+        lines.append(
+            f"• <b>دلتای حجم ۱ ساعته:</b> "
+            f"<b>{_fmt_usd(float(exec_summary.get('cvd_1h_usd') or 0.0))}</b>")
+    else:
+        lines.append("• <b>خرید/فروش ۱۵ دقیقه:</b> — تفکیک اجرایی در دسترس نیست")
+        lines.append("• <b>دلتای حجم ۱ ساعته:</b> —")
+    _vr = (float(exec_summary.get("vol_ratio") or 0.0) if exec_summary
+           else float(sig.vol_ratio or 0.0))
+    lines.append(f"• <b>نسبت حجم آخرین کندل به میانه:</b> <b>{_vr:.1f}×</b>")
+    lines.append("")
+    # ── order-book depth (scan-time, real Ourbit spot book) ──
+    lines.append("📖 <b>دفتر سفارشات</b>")
+    if float(sig.bid_depth_2pct_usd or 0.0) > 0:
+        _depth_line = (f"• <b>عمق خرید ۲٪:</b> "
+                       f"<b>{_fmt_usd(float(sig.bid_depth_2pct_usd))}</b>")
+        if float(sig.spread_pct or 0.0) > 0:
+            _depth_line += f" · <b>اسپرد:</b> <b>{float(sig.spread_pct):.3f}٪</b>"
+        lines.append(_depth_line)
+    else:
+        lines.append("• <b>عمق دفتر سفارشات:</b> در دسترس نیست — بدون سویه‌ی "
+                     "عمق منتشر شد")
+    lines.append("")
+    # ── market quality (spot adaptation: real 2h volume + cap/rank) ──
+    _, price_tag = _price_tier_bonus(sig.price)
+    lines.append("📈 <b>کیفیت بازار</b>")
+    _q_line = (f"• <b>حجم ۲ ساعته:</b> <b>{_fmt_usd(float(sig.vol_2h_usd or 0.0))}</b>"
+               f" · <b>رده قیمتی:</b> <b>{_esc(price_tag)}</b>")
+    lines.append(_q_line)
+    _venue_txt = ("Ourbit Spot (ارز معتبر)" if str(sig.primary_venue or "").upper()
+                  == "OURBIT" else "Binance → Ourbit Spot")
+    lines.append(f"• <b>صرافی:</b> <b>{_esc(_venue_txt)}</b>")
+    if sig.mcap_rank > 0 and sig.market_cap_usd > 0:
+        lines.append(f"• <b>رتبه بازار:</b> <b>#{sig.mcap_rank}</b> · "
+                     f"<b>مارکت‌کپ:</b> <b>{_fmt_usd(sig.market_cap_usd)}</b>")
+    elif sig.mcap_rank > 0:
+        lines.append(f"• <b>رتبه بازار:</b> <b>#{sig.mcap_rank}</b>")
+    elif sig.market_cap_usd > 0:
+        lines.append(f"• <b>مارکت‌کپ:</b> <b>{_fmt_usd(sig.market_cap_usd)}</b>")
+    lines.append("")
+    # ── ALBROX structure ──
+    lines.append("🧩 <b>ساختار البروکس</b>")
+    _ztop = float(sig.zone_resistance or 0.0) or float(sig.entry_high or 0.0)
+    _zbot = float(sig.zone_support or 0.0) or float(sig.entry_low or 0.0)
+    lines.append(f"• <b>ناحیه:</b> سقف <code>{_fmt_price(_ztop)}</code> / "
+                 f"کف <code>{_fmt_price(_zbot)}</code>")
+    lines.append(f"• <b>انباشت/توزیع:</b> <code>{_zone_kind_fa(sig.zone_kind)}</code> · "
+                 f"اطمینان <code>{float(sig.zone_confidence or 0.0) * 100.0:.0f}٪</code>")
+    _sr = f"• <b>حمایت/مقاومت:</b> <code>{_fmt_price(sig.zone_support)}</code>"
+    if sig.zone_resistance > 0:
+        _sr += f" / <code>{_fmt_price(sig.zone_resistance)}</code>"
+    lines.append(_sr)
+    lines.append(f"• <b>نوسان قبلی:</b> <b>{float(sig.prior_range_pct or 0.0):.1f}٪</b> · "
+                 f"<b>فاصله از کف اخیر:</b> <b>+{float(sig.dist_from_low_pct or 0.0):.1f}٪</b>")
+    lines.append("")
+    # ── entry / exit tools ──
+    lines.append("🎯 <b>ابزار ورود و خروج (قوانین فعلی مدیریت سرمایه)</b>")
+    lines.append(f"• <b>ورود:</b> <b><code>{_fmt_price(sig.entry_low)} – "
+                 f"{_fmt_price(sig.entry_high)}</code></b>")
+    lines.append(f"• <b>حد ضرر:</b> <b><code>{_fmt_price(sig.invalidation)}</code></b> "
+                 f"(<b>{inv_pct:.1f}٪</b>)")
+    _tgts = list(sig.targets or ())
+    if len(_tgts) >= 3:
+        lines.append(f"• <b>اهداف:</b> <b><code>{_fmt_price(_tgts[0])}</code></b> / "
+                     f"<b><code>{_fmt_price(_tgts[1])}</code></b> / "
+                     f"<b><code>{_fmt_price(_tgts[2])}</code></b>")
+    lines.append("• <b>حد ضرر شناور:</b> غیرفعال (اسپات)")
+    lines.append("")
+    # ── reasons ──
+    lines.append("📋 <b>دلایل</b>")
+    _reasons = list(sig.reasons or ())
+    for _r in _reasons:
+        lines.append(f"• {_r}")
+    lines.append(f"• <b>{badge}</b> · امتیاز انباشت: <b>{sig.score}/100</b>")
+    lines.append(
+        f"• خرید تهاجمی ۲ ساعته: <b>{_fmt_usd(float(sig.taker_buy_2h_usd or 0.0))}</b> "
+        f"(<b>{float(sig.taker_buy_ratio or 0.0):.1f}×</b> میانگین) · "
+        f"سهم خریداران تهاجمی: <b>{float(sig.buy_share or 0.0) * 100.0:.1f}٪</b>")
+    lines.append(f"• تداوم فشار خرید: <b>{int(sig.persistent_bars or 0)} کندل ۲ ساعته</b>")
+    if sig.wash_guard_note:
+        lines.append(f"• اصالت حجم: <b>{_esc(sig.wash_guard_note)}</b>")
     if sig.is_watchlist:
-        lines.append("⭐ <b>WATCHLIST · واچ‌لیست اختصاصی شما</b>")
+        lines.append("• ⭐ <b>WATCHLIST · واچ‌لیست اختصاصی شما</b>")
     if sig.market_tier == "HIGH_GROWTH":
-        lines.append("⚡ رده پروژه: <b>HIGH-GROWTH (اسمال‌کپ · ریسک بالاتر)</b>")
-    lines.extend([
-        f"💵 رده قیمتی: <b>{_esc(price_tag)}</b>",
-        f"🧭 الگو: <b>{mode_label}</b>",
-    ])
-    lines.extend([
-        _CARD_SEP,
-        "⚡ <b>ENTRY ZONE</b>",
-        f"• قیمت فعلی: <code>{_fmt_price(sig.price)}</code>  (<b>{sig.bar_return_pct:+.1f}٪</b> در ۲ ساعت)",
-        f"• محدوده ورود: <code>{_fmt_price(sig.entry_low)}</code> – <code>{_fmt_price(sig.entry_high)}</code>",
-        f"• تایم‌فریم بررسی: <b>2H</b> ({bar_mode})",
-        f"• <b>انباشت/توزیع:</b> <code>{_zone_kind_fa(sig.zone_kind)}</code> · "
-        f"اطمینان <code>{sig.zone_confidence * 100.0:.0f}٪</code> · "
-        f"حمایت <code>{_fmt_price(sig.zone_support)}</code>"
-        + (f" / مقاومت <code>{_fmt_price(sig.zone_resistance)}</code>" if sig.zone_resistance > 0 else ""),
-        _CARD_SEP,
-        "📊 <b>داده‌های انباشت و خرید ۲ ساعته</b>",
-        f"• {tb_label} ۲ ساعته: <b>{_fmt_usd(sig.taker_buy_2h_usd)}</b> (<b>{sig.taker_buy_ratio:.1f}×</b> میانگین)",
-        f"• سهم خریداران تهاجمی: <b>{sig.buy_share * 100:.1f}٪</b>",
-        f"• فاصله از کف اخیر: <b>+{sig.dist_from_low_pct:.1f}٪</b>  ·  نوسان قبلی: <b>{sig.prior_range_pct:.1f}٪</b>",
-        f"• تداوم فشار خرید: <b>{sig.persistent_bars} کندل ۲ ساعته</b>",
-        f"• اصالت حجم: <b>{_esc(sig.wash_guard_note)}</b>",
-        _CARD_SEP,
-        "🛑 <b>سطح بی‌اعتباری (اسپات)</b>",
-        f"• حد بی‌اعتباری ساختاری: <code>{_fmt_price(sig.invalidation)}</code> (<b>{inv_pct:.1f}٪</b>)",
-        _CARD_SEP,
-        "🎯 <b>اهداف مرجع اسپات</b>",
-        f"• 🥇 <b>TP1:</b> <code>{_fmt_price(sig.targets[0])}</code> (<b>+15٪</b>)",
-        f"• 🥈 <b>TP2:</b> <code>{_fmt_price(sig.targets[1])}</code> (<b>+35٪</b>)",
-        f"• 🥉 <b>TP3:</b> <code>{_fmt_price(sig.targets[2])}</code> (<b>+65٪</b>)",
-        _CARD_SEP,
-        "ℹ️ صرفاً فرصت خرید اسپات مبتنی بر جریان واقعی خرید است (بدون اهرم).",
+        lines.append("• ⚡ رده پروژه: <b>HIGH-GROWTH (اسمال‌کپ · ریسک بالاتر)</b>")
+    # ── money management (shared law, no leverage on spot) ──
+    try:
+        from smart_money import position_money
+        _entry_mid = ((float(sig.entry_low or 0.0) + float(sig.entry_high or 0.0)) / 2.0
+                      if float(sig.entry_low or 0.0) > 0
+                      and float(sig.entry_high or 0.0) > 0
+                      else float(sig.price or 0.0))
+        _money = position_money.money_block_lines(
+            entry=_entry_mid, stop=float(sig.invalidation or 0.0),
+            targets=[float(x) for x in _tgts if float(x) > 0],
+            direction="LONG", e2=None, leverage=None,
+            header="مدیریت سرمایه (اسپات)")
+        lines.extend([""] + _money)
+    except Exception:
+        pass
+    lines += [
+        "",
+        f"⏱ <b>زمان تهران:</b> <b>{_tehran_clock(sig.detected_at_ms)}</b>",
         f"🆔 <code>{_esc(code)}</code>",
         "⚡ <b>VSMS</b> · Viva Smart Money Spot · شکار اسمارت مانی",
-    ])
+    ]
     return bold_line_labels("\n".join(lines))
-
 
 class SpotHunterWorker:
     """Stateful 2-stage Spot Hunter scanner with cooldown & rate-cap guards."""

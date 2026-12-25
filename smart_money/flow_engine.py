@@ -899,6 +899,31 @@ def _zone_kind_fa(kind: Any) -> str:
             "NEUTRAL": "خنثی"}.get(k, k)
 
 
+def _executed_lines(sig: Mapping[str, Any]) -> list[str]:
+    """Executed-flow bullets -- real pure-subset numbers or honest dashes.
+
+    Owner 2026-12-25: a missing taker split must never print as
+    'buy $0' (the live bug that minted fake SHORTs).  When the scored
+    bars carry no pure executed USD the line says so plainly.
+    """
+    buy15 = float(sig.get('executed_buy_15m_usd') or 0.0)
+    sell15 = float(sig.get('executed_sell_15m_usd') or 0.0)
+    cvd = float(sig.get('cvd_1h_usd') or 0.0)
+    out: list[str] = []
+    if buy15 + sell15 > 0:
+        out.append(
+            f"• <b>خرید/فروش ۱۵ دقیقه:</b> خرید <b>{_usd(buy15)}</b> / "
+            f"فروش <b>{_usd(sell15)}</b> "
+            f"(<b>{float(sig.get('buy_share_15m') or 0.5) * 100.0:.1f}٪ خریدار</b>)")
+    else:
+        out.append(f"• <b>خرید/فروش ۱۵ دقیقه:</b> — تفکیک اجرایی در دسترس نیست")
+    if buy15 + sell15 > 0 or cvd != 0.0:
+        out.append(f"• <b>دلتای حجم ۱ ساعته:</b> <b>{_usd(cvd)}</b>")
+    else:
+        out.append(f"• <b>دلتای حجم ۱ ساعته:</b> —")
+    return out
+
+
 def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     direction_fa = "لانگ" if str(sig.get("direction")) == "LONG" else "شورت"
     direction_en = str(sig.get("direction") or "LONG")
@@ -931,46 +956,24 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         _vi = completed_volume_section(str(sig.get("symbol") or ""), futures=True)
     except Exception:
         _vi = ""
-    # Net buy/sell (5m & 1h) from the Binance → Bitget fallback chain — honest
-    # dash when the venue has no real number (never fabricated).
-    _net_lines: list[str] = []
-    try:
-        from smart_money.completed_volume import buy_sell_net
-        for _iv in ("5m", "1h"):
-            _n = buy_sell_net(str(sig.get("symbol") or ""), interval=_iv, futures=True)
-            if _n:
-                _net_lines.append(
-                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
-                    f"خرید <b>{_usd(_n['buy_usd'])}</b> / فروش <b>{_usd(_n['sell_usd'])}</b> "
-                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else ''}{_usd(_n['net_usd'])}</b> · "
-                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · {str(_n['source'] or '—')})")
-            else:
-                _net_lines.append(
-                    f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
-    except Exception:
-        _net_lines = []
+    # Owner 2026-12-25 card-format law: the agreed card is EXACTLY this
+    # structure -- completed-volume section first, then the executed-flow
+    # section carries the real net buy/sell.  No extra header lines.
     lines = [
         f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
-        f"🏷 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b>{style_tf} (<b>{lane_fa}</b>)",
+        f"🌍 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b>{style_tf} (<b>{lane_fa}</b>)",
     ]
     if _vi:
         lines.append(_vi)
-    if _net_lines:
-        lines.append(_net_lines[0])
-        if len(_net_lines) > 1:
-            lines.append(_net_lines[1])
     if golden_line:
         lines.append(golden_line)
     lines.append(
-        f"⚡️ <b>قیمت لایو:</b> <code>{_fresh_price(str(sig.get('symbol') or ''), float(sig.get('price') or 0.0)):.6g}</code>")
+        f"⚡️ <b>قیمت لایو:</b> <b><code>{_fresh_price(str(sig.get('symbol') or ''), float(sig.get('price') or 0.0)):.6g}</code></b>")
     lines.extend([
         "━" * 20,
         "",
         "📊 <b>جریان اجرایی (انجام‌شده)</b>",
-        f"• <b>خرید/فروش ۱۵ دقیقه:</b> خرید {_usd(float(sig.get('executed_buy_15m_usd') or 0.0))} / "
-        f"فروش {_usd(float(sig.get('executed_sell_15m_usd') or 0.0))} "
-        f"({float(sig.get('buy_share_15m') or 0.5) * 100.0:.1f}٪ خریدار)",
-        f"• <b>دلتای حجم ۱ ساعته:</b> {_usd(float(sig.get('cvd_1h_usd') or 0.0))}",
+        *(_executed_lines(sig)),
         f"• <b>نسبت حجم آخرین کندل به میانه:</b> {float(sig.get('vol_ratio') or 0.0):.1f}×",
         "",
         "📖 <b>دفتر سفارشات</b>",
@@ -1001,11 +1004,11 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         f"{((float(sig.get('price') or 0.0) - float(sig.get('low_10h') or 1.0)) / max(float(sig.get('low_10h') or 1.0), 1e-9)) * 100.0:.1f}٪",
         "",
         "🎯 <b>ابزار ورود و خروج (قوانین فعلی مدیریت سرمایه)</b>",
-        f"• <b>ورود:</b> <code>{float(mm.get('entry') or 0.0):.6g}</code>",
-        f"• <b>حد ضرر:</b> <code>{float(mm.get('sl') or 0.0):.6g}</code>",
-        f"• <b>اهداف:</b> <code>{float(mm.get('tp1') or 0.0):.6g}</code> / "
-        f"<code>{float(mm.get('tp2') or 0.0):.6g}</code> / "
-        f"<code>{float(mm.get('tp3') or 0.0):.6g}</code>",
+        f"• <b>ورود:</b> <b><code>{float(mm.get('entry') or 0.0):.6g}</code></b>",
+        f"• <b>حد ضرر:</b> <b><code>{float(mm.get('sl') or 0.0):.6g}</code></b>",
+        f"• <b>اهداف:</b> <b><code>{float(mm.get('tp1') or 0.0):.6g}</code></b> / "
+        f"<b><code>{float(mm.get('tp2') or 0.0):.6g}</code></b> / "
+        f"<b><code>{float(mm.get('tp3') or 0.0):.6g}</code></b>",
         f"• <b>حد ضرر شناور:</b> {mm.get('trailing') or '—'}",
         "",
         "📋 <b>دلایل</b>",
