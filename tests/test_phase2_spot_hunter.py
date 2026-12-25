@@ -210,9 +210,12 @@ def test_ourbit_scoring_accepts_clean_surge_and_rejects_sell_or_wick():
     bars_chase_sell, now_ms = _bars(surge_close=0.073, surge_high=0.074)
     assert _score("AKE", bars_chase_sell, now_ms=now_ms, rate_24h=0.6, buy_share=0.45) is None
 
-    # Above max price ($15) -> rejected.
+    # Owner 2026-12-25 (silence audit): NO hard price cap any more -- the
+    # old $15 ceiling excluded every mid-cap above $15 (an extra gate
+    # beyond the >= $500k selection law).  A clean $25 surge now scores.
     bars_hi, now_ms = _bars(base_px=25.0, surge_close=26.5, surge_high=26.8)
-    assert _score("HIGH", bars_hi, now_ms=now_ms) is None
+    sig_hi = _score("HIGH", bars_hi, now_ms=now_ms)
+    assert sig_hi is not None and sig_hi.price > 15.0
 
     # Stale candle (>6h old) -> rejected.
     bars_old, now_ms = _bars()
@@ -629,10 +632,14 @@ def test_explosive_run_lane_hunts_parabolic_moves():
     assert sig.price == pytest.approx(26.5)
     assert any("انفجاری" in r for r in sig.reasons)
 
-    # Above the explosive ceiling ($60) -> still rejected.
+    # Owner 2026-12-25 (silence audit): the old $60 explosive ceiling is
+    # retired with the $15 cap -- selection is volume-law based, so a
+    # $65 explosive run with real buy flow is hunted too.
     bars_hot, now_ms = _bars(
         base_px=65.0, surge_close=68.0, surge_high=69.0, prior_vol=150_000.0)
-    assert _score("HOTX", bars_hot, now_ms=now_ms, rate_24h=1.5) is None
+    sig_hot = _score("HOTX", bars_hot, now_ms=now_ms, rate_24h=1.5)
+    assert sig_hot is not None and sig_hot.accum_mode == "EXPLOSIVE"
+    assert sig_hot.price == pytest.approx(68.0)
 
     # An explosive-looking bar on sell-dominated flow -> rejected.
     bars_dump, now_ms = _bars(
@@ -658,7 +665,8 @@ def test_bottom_accumulation_lane_tracks_real_accum_at_lows():
 
 
 def test_global_funnel_gates_mcap_8m_and_volume_500k():
-    """Owner 2026-12-24 answers: mcap floor $8M, 24h volume ≥ $500k (no cap)."""
+    """Owner laws: 24h volume >= $500k (no cap); mcap $8M = tiering only
+    since the 2026-12-25 silence audit (credibility no longer intersects)."""
     cfg = SpotHunterConfig()
     assert cfg.core_min_mcap_usd == 8_000_000.0
     assert cfg.min_mcap_usd == 8_000_000.0
@@ -705,11 +713,14 @@ def test_global_funnel_gates_mcap_8m_and_volume_500k():
         ourbit_depth_fn=lambda _p: _depth(),
     )
     worker.step(now_ms=now_ms)
-        # Only GOOD clears both funnel gates; LOWVOL fails the $500k
-        # volume floor (owner answers 2026-12-24) and LOWCAP fails the
-        # $8M market-cap floor.
-    assert worker.last_diag["ob_eligible"] == 1
-    assert kline_calls == ["GOOD_USDT"]
+    # Owner 2026-12-25 (silence audit): the funnel law is Ourbit-side
+    # >= $500k 24h volume (all three rows carry $5M here) -- credibility
+    # mcap/volume metadata is informational (tiering/display) and no
+    # longer intersects the universe.  The $500k floor itself is
+    # asserted below via min_global_vol_usd and the DDD-style sub-floor
+    # exclusion covered in test_silence_audit_20261225.
+    assert worker.last_diag["ob_eligible"] == 3
+    assert kline_calls == ["GOOD_USDT", "LOWVOL_USDT", "LOWCAP_USDT"]
 
 
 def test_bottom_accum_v2_progressive_compression_squeeze():

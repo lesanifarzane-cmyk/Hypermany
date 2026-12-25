@@ -43,8 +43,16 @@ def _vsm_sig(**over):
     return sig
 
 
+def _net_real(monkeypatch):
+    monkeypatch.setattr(cv, "buy_sell_net", lambda sym, interval="5m",
+                        futures=True, **kw: {
+        "buy_usd": 300_000.0, "sell_usd": 200_000.0, "net_usd": 100_000.0,
+        "buy_share": 0.6, "source": "binance_futures"})
+
+
 def test_vsm_card_matches_agreed_format(monkeypatch):
     _no_section(monkeypatch)
+    _net_real(monkeypatch)
     monkeypatch.setattr(cv, "completed_volume_section",
                         lambda *a, **k: "🔥 <b>حجم تکمیل‌شده (۵m / ۱m)</b>")
     card = format_flow_signal_card_fa(_vsm_sig(), code="VIVA-HYMY-V0000181")
@@ -60,9 +68,9 @@ def test_vsm_card_matches_agreed_format(monkeypatch):
              "دلایل", "💰 <b>مدیریت سرمایه", "زمان تهران"]
     pos = [next(i for i, l in enumerate(lines) if s in l) for s in order]
     assert pos == sorted(pos)
-    # off-format top net lines are gone
-    assert "خالص خرید/فروش 5m" not in card
-    assert "خالص خرید/فروش 1h" not in card
+    # owner 2026-12-25 clarification: net lines STAY with real numbers
+    assert "خالص خرید/فروش 5m" in card and "خالص خرید/فروش 1h" in card
+    assert "$300.0K" in card and "$200.0K" in card
     # important numbers bold
     assert "<b>$214.24K</b>" in card or "<b>$214.2K</b>" in card
     assert "<b><code>0.2041</code></b>" in card        # entry
@@ -161,6 +169,7 @@ def _spot_sig(**over):
 
 def test_spot_card_vsms_mirror_format(monkeypatch):
     _no_section(monkeypatch)
+    _net_real(monkeypatch)
     monkeypatch.setattr(cv, "completed_volume_section",
                         lambda *a, **k: "🔥 <b>حجم تکمیل‌شده (۵m / ۱m)</b>")
     monkeypatch.setattr(cv, "executed_flow_summary", lambda *a, **k: {
@@ -185,3 +194,5 @@ def test_spot_card_vsms_mirror_format(monkeypatch):
     assert "انباشت تدریجی خریداران" in card                 # worker reasons kept
     # money block without leverage (spot is unleveraged)
     assert "اهرم پیشنهادی" not in card
+    # real net lines present on spot too
+    assert "خالص خرید/فروش 5m" in card and "خالص خرید/فروش 1h" in card
