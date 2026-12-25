@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "e2373759fcae5b7572c9eeb8838b3f4aad3a6ffb",
+  "base_sha": "e8ea898cfcabf6c62336707e2408b74e46d08b7d",
   "nonce": 59,
   "note": "Deploy owner 2026-12-26 strict-laws round: spot choke removed (assessment plate/tag/window no longer block spot anywhere); venue fallback fetchers on requests (TLS); futures depth wired from Binance/Bitget fallback for scorer + ignite; REAL volume confirmation law (missing/opposing net split, CVD or depth withholds VSM + ignite cards instead of Albrox-only); STRICT exits (zone extreme + structure change + >=70% opposing real flow with adequate depth; no single-candle or marginal-fade exits); hourly cap 5; ignite lane bars preserve taker split."
 }
