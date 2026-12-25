@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "2e382839040f8512356f2ec8d8de94b4f76d0039",
-  "nonce": 53,
-  "note": "Deploy owner 2026-12-25 silence audit: spot extra gates removed (top-100 truncation, credibility intersection, $15 price cap), VSM purity chain Binance->Bitget fallback, real net lines restored."
+  "base_sha": "9ec9829eaa6c59d81a50cb7809002d988bfbbbea",
+  "nonce": 54,
+  "note": "Deploy owner 2026-12-25 VSM silence root cause: universe widened hot-100 -> all Ourbit futures contracts; purity chain gains Binance-spot middle fallback."
 }

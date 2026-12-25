@@ -951,6 +951,195 @@ def score_flow_candidate(
     }
 
 
+def build_ignite_flow_signal(
+    base: str,
+    bars: Sequence[Mapping[str, float]],
+    *,
+    direction: str | None = None,
+    price: float = 0.0,
+    now_ms: int = 0,
+    ticker_row: Mapping[str, Any] | None = None,
+    payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Signal dict for a VOLUME-IGNITE confirmation (owner 2026-12-25).
+
+    The ignite lane confirms on completed-volume law alone (closed 5m
+    >= 3x direct, or a 1m burst >= 1.5x the starter 5m candle) -- the
+    flow scorer's gates (side threshold, CVD floor, min score) must NOT
+    veto it, and the label/watch state is never published.  This builder
+    computes the SAME metrics the scorer puts on the card (executed 15m
+    split + 1h CVD over the pure subset, swing zones, zone-module
+    structure, 12-bar range, 10h pivots, MM fallback) with NO gate, so
+    the confirmation card is the owner's full VSM card carrying real
+    numbers -- honest dashes where a venue has no split, never a
+    fabricated side.
+    """
+    payload = dict(payload or {})
+    row = dict(ticker_row or {})
+    seq = [dict(b) for b in (bars or ())]
+    px = float(price or 0.0)
+    if px <= 0 and seq:
+        px = float(seq[-1].get("close") or 0.0)
+    symbol = f"{str(base).upper()}USDT"
+    if seq and not any(float(b.get("taker_buy_quote") or 0.0) > 0 for b in seq):
+        try:
+            _supplement_bars_with_purity(symbol, seq)  # type: ignore[arg-type]
+        except Exception:
+            pass
+    buy_5m, buy_usd_5m, sell_usd_5m = _executed_share(seq, 1)
+    buy_15m, buy_usd_15m, sell_usd_15m = _executed_share(seq, 3)
+    buy_1h, buy_usd_1h, sell_usd_1h = _executed_share(seq, 12)
+    cvd_1h = _cvd_usd(seq, 12)
+    pure = (buy_usd_15m + sell_usd_15m) > 0
+    dirn = str(direction or "").upper()
+    if dirn not in {"LONG", "SHORT"}:
+        if pure:
+            dirn = "LONG" if buy_15m >= 0.5 else "SHORT"
+        elif seq:
+            dirn = ("LONG" if float(seq[-1].get("close") or 0.0)
+                    >= float(seq[-1].get("open") or 0.0) else "SHORT")
+        else:
+            dirn = "LONG"
+    bands = _depth_bands({}, px)
+    low_10h, high_10h = _pivot_extremes(seq[-120:]) if seq else (0.0, 0.0)
+    range_12_pct = 0.0
+    recent = list(seq[-12:])
+    if recent:
+        hi12 = max(float(b.get("high") or 0.0) for b in recent)
+        lo12 = min(float(b.get("low") or 0.0) for b in recent)
+        if lo12 > 0:
+            range_12_pct = (hi12 - lo12) / lo12 * 100.0
+    # Volume ratio: the ignite payload (completed candle vs quiet
+    # baseline) wins; fall back to the scorer's last-bar-vs-median.
+    vol_ratio = float(payload.get("ratio_5m") or payload.get("ratio") or 0.0)
+    if vol_ratio <= 0 and len(seq) >= 2:
+        prior = [float(b.get("volume_quote") or 0.0) for b in seq[:-1][-24:]
+                 if float(b.get("volume_quote") or 0.0) > 0]
+        if prior:
+            vol_ratio = (float(seq[-1].get("volume_quote") or 0.0)
+                         / max(1.0, statistics.median(prior)))
+    bar_ret_pct = 0.0
+    if seq and px > 0:
+        last_open = float(seq[-1].get("open") or 0.0)
+        if last_open > 0:
+            bar_ret_pct = (px - last_open) / last_open * 100.0
+    highs, lows = _swing_points(seq[-60:])
+    zone_top = max((h for _, h in highs), default=high_10h)
+    zone_bottom = min((l for _, l in lows), default=low_10h)
+    if px > 0:
+        if dirn == "LONG":
+            zone_top = px * 1.01
+            if low_10h > 0:
+                zone_bottom = min(zone_bottom, low_10h)
+        else:
+            if high_10h > 0:
+                zone_top = max(zone_top, high_10h)
+            zone_bottom = px * 0.99
+    try:
+        from smart_money.zone_module import detect_zones as _detect_zones
+        zones = _detect_zones(seq, price=px, direction=dirn)
+    except Exception:
+        zones = {"kind": "NEUTRAL", "zone_top": 0.0, "zone_bottom": 0.0,
+                 "confidence": 0.0, "support": 0.0, "resistance": 0.0,
+                 "accumulation_zone": 0.0, "distribution_zone": 0.0,
+                 "volume_share": 0.0}
+    try:
+        mm = compute_flow_mm(price=px, direction=dirn, low_10h=low_10h,
+                             high_10h=high_10h, cfg=FlowEngineConfig())
+    except Exception:
+        mm = {}
+
+    def _unit_tokens(tok: float, usd: float) -> float:
+        if px > 0 and usd > 0:
+            implied = usd / px
+            if tok <= 0 or abs(tok - implied) > 0.5 * implied:
+                return implied
+        return tok
+
+    reasons: list[str] = []
+    r5 = float(payload.get("ratio_5m") or payload.get("ratio") or 0.0)
+    vb = _unit_tokens(float(payload.get("vol_base") or 0.0),
+                     float(payload.get("vol_usd") or 0.0))
+    vu = float(payload.get("vol_usd") or 0.0)
+    if r5 > 0:
+        line = f"حجم تکمیل‌شده ۵ دقیقه: ×{r5:.1f} برابر میانهٔ آرام"
+        if vb > 0 and vu > 0:
+            line += f" — {vb:,.0f} توکن (${vu:,.0f})"
+        reasons.append(line)
+    r1 = float(payload.get("ratio_1m") or 0.0)
+    if r1 > 0 and str(payload.get("kind") or "") == "1m":
+        b1 = _unit_tokens(float(payload.get("base_1m") or 0.0),
+                          float(payload.get("usd_1m") or 0.0))
+        u1 = float(payload.get("usd_1m") or 0.0)
+        line = f"حجم تکمیل‌شده ۱ دقیقه: ×{r1:.1f} برابر کندل استارتر ۵ دقیقه‌ای"
+        if b1 > 0 and u1 > 0:
+            line += f" — {b1:,.0f} توکن (${u1:,.0f})"
+        reasons.append(line)
+    if pure:
+        side_word = "خریدار" if dirn == "LONG" else "فروشنده"
+        dom = buy_15m if dirn == "LONG" else 1.0 - buy_15m
+        reasons.append(
+            f"فشار غالب {side_word} در ۱۵ دقیقه: سهم {dom * 100:.0f}٪ "
+            f"(خرید ${buy_usd_15m:,.0f} / فروش ${sell_usd_15m:,.0f})")
+        reasons.append(f"دلتای حجم اجرایی ۱ ساعته: ${cvd_1h:,.0f}")
+    else:
+        reasons.append(
+            "تفکیک اجرایی خرید/فروش در venue در دسترس نیست — جهت روی "
+            "حجم تکمیل‌شده و حرکت کندل تعیین شد")
+    reasons.append(
+        "عمق دفتر سفارشات در اوربیت فیوچرز در دسترس نیست — بدون سویه‌ی عمق تأیید شد")
+    if max(r5, r1) >= 7.0:
+        reasons.append(
+            f"رشد انفجاری حجم تکمیل‌شده ×{max(r5, r1):.1f} — سطح GOLDEN")
+    if 0 < range_12_pct <= 12.0:
+        reasons.append(f"فشردگی محدوده ۱۲ کندله ({range_12_pct:.1f}٪)")
+
+    return {
+        "base": str(base).upper(),
+        "symbol": symbol,
+        "direction": dirn,
+        "lane": "ACCUM_FLOW" if dirn == "LONG" else "DISTRIB_FLOW",
+        "price": px,
+        "rate_24h": float(row.get("rate_24h") or 0.0),
+        "funding_rate": float(row.get("funding_rate")
+                              or row.get("funding_rate_24h") or 0.0),
+        "open_interest_usd": float(row.get("open_interest_usd") or 0.0),
+        "vol_24h_usd": float(row.get("quote_volume") or 0.0),
+        "buy_share_5m": buy_5m,
+        "buy_share_15m": buy_15m,
+        "buy_share_1h": buy_1h,
+        "executed_buy_15m_usd": buy_usd_15m,
+        "executed_sell_15m_usd": sell_usd_15m,
+        "cvd_1h_usd": cvd_1h,
+        "depth_ratio_5pct": float(bands.get("ratio_5pct") or 0.0),
+        "depth_ratio_10pct": float(bands.get("ratio_10pct") or 0.0),
+        "depth_ratio_20pct": float(bands.get("ratio_20pct") or 0.0),
+        "depth_unknown": True,
+        "bid_5pct_usd": float(bands.get("bid_5pct") or 0.0),
+        "ask_5pct_usd": float(bands.get("ask_5pct") or 0.0),
+        "vol_ratio": vol_ratio,
+        "bar_ret_pct": bar_ret_pct,
+        "range_12_pct": range_12_pct,
+        "low_10h": low_10h,
+        "high_10h": high_10h,
+        "zone_top": zone_top,
+        "zone_bottom": zone_bottom,
+        "zone_kind": str(zones.get("kind") or "NEUTRAL"),
+        "zone_confidence": float(zones.get("confidence") or 0.0),
+        "zone_support": float(zones.get("support") or 0.0),
+        "zone_resistance": float(zones.get("resistance") or 0.0),
+        "zone_volume_share": float(zones.get("volume_share") or 0.0),
+        "accumulation_zone": float(zones.get("accumulation_zone") or 0.0),
+        "distribution_zone": float(zones.get("distribution_zone") or 0.0),
+        "mm": mm,
+        "score": 0,
+        "grade": "",
+        "reasons": reasons,
+        "detected_at_ms": int(now_ms or time.time() * 1000),
+        "ignite": True,
+    }
+
+
 # ─────────────────────────── card ───────────────────────────
 
 def _tehran(ms: int) -> str:
