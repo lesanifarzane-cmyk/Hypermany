@@ -378,17 +378,17 @@ def _supplement_bars_with_purity(symbol: str, bars: list[dict[str, float]],
     fallback fails — the engine treats zeros as neutral, never as zero.
     """
     try:
-        from data.venue_fallback import fetch_binance_futures_klines
+        from data import venue_fallback as _vf
     except Exception:
         return
     try:
-        from data import venue_fallback as _vf
-        raw = _vf._binance_futures_klines(symbol, "5m", 120, opener=opener)
-        if not raw:
-            return
-        # index the fallback bars by open time (per venue)
+        # Owner 2026-12-25 (silence audit): the chain MUST actually fall
+        # back -- Binance futures is geo-blocked from many datacenters
+        # (HTTP 451), and a Binance-only supplement left the VSM lane
+        # with zero pure bars forever (no signal can fire without purity).
         by_ts: dict[int, dict[str, float]] = {}
-        for row in raw:
+        raw = _vf._binance_futures_klines(symbol, "5m", 120, opener=opener)
+        for row in raw or ():
             try:
                 ts = int(float(row[0]))
                 taker_buy_quote = float(row[10] if len(row) > 10 else 0.0) or 0.0
@@ -398,6 +398,26 @@ def _supplement_bars_with_purity(symbol: str, bars: list[dict[str, float]],
                              "close": px}
             except (TypeError, ValueError, IndexError):
                 continue
+        if not any(float(v.get("taker_buy_quote") or 0.0) > 0
+                   for v in by_ts.values()):
+            brows = _vf._bitget_spot_klines(symbol, "5m", 120, opener=opener) or []
+            for row in brows:
+                try:
+                    if not isinstance(row, dict):
+                        continue
+                    ts = int(float(row.get("open_time_ms") or 0))
+                    if ts <= 0:
+                        continue
+                    px = float(row.get("close") or 0.0)
+                    by_ts[ts] = {
+                        "taker_buy_quote": float(row.get("buy_vol_base") or 0.0) * px,
+                        "volume_quote": float(row.get("volume_base") or 0.0) * px,
+                        "close": px,
+                    }
+                except (TypeError, ValueError):
+                    continue
+        if not by_ts:
+            return
         for bar in bars:
             try:
                 ts = int(bar.get("open_time_ms") or 0)
@@ -956,15 +976,32 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         _vi = completed_volume_section(str(sig.get("symbol") or ""), futures=True)
     except Exception:
         _vi = ""
-    # Owner 2026-12-25 card-format law: the agreed card is EXACTLY this
-    # structure -- completed-volume section first, then the executed-flow
-    # section carries the real net buy/sell.  No extra header lines.
+    # Owner 2026-12-25 clarification: net buy/sell lines STAY -- with REAL
+    # numbers only (Binance futures → Bitget purity via buy_sell_net;
+    # honest dash when the venue has no real split, never fabricated).
+    _net_lines: list[str] = []
+    try:
+        from smart_money.completed_volume import buy_sell_net
+        for _iv in ("5m", "1h"):
+            _n = buy_sell_net(str(sig.get("symbol") or ""), interval=_iv,
+                              futures=True)
+            if _n:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
+                    f"خرید <b>{_usd(_n['buy_usd'])}</b> / فروش <b>{_usd(_n['sell_usd'])}</b> "
+                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else ''}{_usd(_n['net_usd'])}</b> · "
+                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · {str(_n['source'] or '—')})")
+            else:
+                _net_lines.append(f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
+    except Exception:
+        _net_lines = []
     lines = [
         f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
         f"🌍 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b>{style_tf} (<b>{lane_fa}</b>)",
     ]
     if _vi:
         lines.append(_vi)
+    lines.extend(_net_lines)
     if golden_line:
         lines.append(golden_line)
     lines.append(

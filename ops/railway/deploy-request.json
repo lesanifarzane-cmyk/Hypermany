@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "36e66312e3527a303778d381085c0802df92a0e4",
-  "nonce": 52,
-  "note": "Deploy owner 2026-12-25 agreed card format: VSM card restored to the exact agreed structure with exact closed-candle 5m/1m data (unit-safe tokens, same-candle turnover USD), VSMS spot mirror card. Charts/rules untouched."
+  "base_sha": "2e382839040f8512356f2ec8d8de94b4f76d0039",
+  "nonce": 53,
+  "note": "Deploy owner 2026-12-25 silence audit: spot extra gates removed (top-100 truncation, credibility intersection, $15 price cap), VSM purity chain Binance->Bitget fallback, real net lines restored."
 }
