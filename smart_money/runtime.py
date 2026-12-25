@@ -977,8 +977,12 @@ class SmartMoneyRuntime:
                 limit=int(limit))
 
         def _vsm_klines(sym: str, interval: str, limit: int):
+            # Raw tape INCLUDING the forming bar (owner 2026-12-25):
+            # ignite consumers filter closed bars themselves by
+            # close_time; the chart frame builder needs the real forming
+            # candle for an exchange-exact render.
             frame = get_ourbit_klines(sym, str(interval).lower(), int(limit),
-                                      closed_only=True)
+                                      closed_only=False)
             if frame is None or getattr(frame, "empty", True):
                 return []
             step_ms = 60_000 if str(interval).lower() == "1m" else 300_000

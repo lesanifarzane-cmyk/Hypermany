@@ -159,6 +159,11 @@ def _fallback_purity(symbol: str, *, interval: str, futures: bool,
             rows = vf._binance_spot_klines(f"{sym}USDT", interval, 2, opener=opener)
             source = "binance_spot"
         if not rows:
+            # Geo-proof mirror: api.binance.com/fapi return 451 from many
+            # datacenter IPs, which left every net line a dash in prod.
+            rows = vf._binance_spot_klines_vision(f"{sym}USDT", interval, 2, opener=opener)
+            source = "binance_spot_vision"
+        if not rows:
             rows = vf._bitget_spot_klines(f"{sym}USDT", interval, 2, opener=opener)
             source = "bitget_spot"
         if not rows:
@@ -167,6 +172,8 @@ def _fallback_purity(symbol: str, *, interval: str, futures: bool,
         for row in rows:
             try:
                 if isinstance(row, Mapping):
+                    if row.get("split_known") is False:
+                        continue  # no taker split on this row -- never guess
                     ts = int(row.get("open_time_ms") or 0)
                     vb = float(row.get("volume_base") or 0.0)
                     buy = float(row.get("buy_vol_base") or 0.0)
@@ -350,13 +357,113 @@ def completed_volume_ratios(symbol: str, *, futures: bool = True,
         return None
 
 
+_DEALS_CACHE: dict[str, tuple[float, list]] = {}
+_DEALS_TTL_S = 10.0
+
+
+def _fetch_ourbit_spot_deals(symbol: str):
+    """Recent Ourbit spot deals (real executed trades). Test indirection."""
+    key = str(symbol or "").upper()
+    now = time.monotonic()
+    hit = _DEALS_CACHE.get(key)
+    if hit and hit[0] > now:
+        return list(hit[1])
+    from data.ourbit_spot import get_ourbit_spot_deals
+    rows = get_ourbit_spot_deals(symbol) or []
+    _DEALS_CACHE[key] = (now + _DEALS_TTL_S, list(rows))
+    if len(_DEALS_CACHE) > 256:
+        for stale in [k for k, (exp, _r) in _DEALS_CACHE.items() if exp <= now]:
+            _DEALS_CACHE.pop(stale, None)
+    return list(rows)
+
+
+def _window_net_from_trades(rows, *, interval: str, source: str) -> Optional[dict]:
+    """Buy/sell USD of the last CLOSED ``interval`` window from real trades.
+
+    Coverage law: the tape must reach (near) the window start -- a short
+    recent-trades page would silently undercount the candle, so it is
+    rejected (honest ``None``) instead of printed as the full net.
+    """
+    try:
+        step = _step_ms(interval)
+        now_ms = _now_ms()
+        end_ms = now_ms - (now_ms % step)
+        start_ms = end_ms - step
+        buy = sell = 0.0
+        earliest = None
+        seen = 0
+        for r in rows or ():
+            try:
+                ts = int(r.get("ts_ms") or r.get("time_ms") or 0)
+                if ts <= 0:
+                    continue
+                if earliest is None or ts < earliest:
+                    earliest = ts
+                if ts < start_ms or ts >= end_ms:
+                    continue
+                q = float(r.get("quote_usd") or 0.0)
+                if q <= 0:
+                    continue
+                seen += 1
+                if r.get("is_buy"):
+                    buy += q
+                else:
+                    sell += q
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if seen == 0 or earliest is None:
+            return None
+        if earliest > start_ms + max(30_000, step // 10):
+            return None  # window start not covered -- never undercount
+        total = buy + sell
+        if total <= 0:
+            return None
+        return {
+            "interval": str(interval),
+            "buy_usd": buy,
+            "sell_usd": sell,
+            "net_usd": buy - sell,
+            "buy_share": (buy / total) if total > 0 else 0.0,
+            "source": source,
+        }
+    except Exception:
+        return None
+
+
+def _ourbit_deals_net(base: str, interval: str) -> Optional[dict]:
+    """Ourbit spot-deals window net -- venue-exact (owner 2026-12-25)."""
+    try:
+        rows = _fetch_ourbit_spot_deals(f"{base}USDT")
+    except Exception:
+        return None
+    return _window_net_from_trades(rows, interval=interval,
+                                   source="ourbit_spot_deals")
+
+
+def _recent_trades_net(base: str, interval: str, *, futures: bool,
+                       opener=None) -> Optional[dict]:
+    """Executed-trades window net (Binance aggTrades -> Bitget trades)."""
+    try:
+        from data import venue_fallback as vf
+        rows = vf.fetch_recent_trades(f"{base}USDT", futures=futures,
+                                      limit=1000, opener=opener)
+    except Exception:
+        return None
+    return _window_net_from_trades(rows, interval=interval,
+                                   source="recent_trades")
+
+
 def buy_sell_net(symbol: str, *, interval: str = "5m",
                  futures: bool = True, opener=None) -> Optional[dict]:
-    """Net buy/sell of the just-closed bar(s) for ``interval`` (5m/1h) from the
-    Binance → Bitget fallback chain.
+    """Net buy/sell USD of the just-closed ``interval`` candle.
 
-    Returns ``None`` when the venue can supply no real number — callers show
-    an honest dash, never a fabricated net.
+    Source chain (owner 2026-12-25: real numbers, filled whenever any
+    venue can supply them; honest ``None`` only at the very end):
+    1. Ourbit spot deals aggregated over the closed window (venue-exact;
+       live mode only -- an explicit test opener drives rungs 2-3 itself);
+    2. Binance/Bitget kline taker split (``_fallback_purity``);
+    3. recent executed trades aggregated over the closed window
+       (coverage-guarded so a short page never prints as the full net).
     """
     sym = str(symbol or "").upper().strip()
     if not sym:
@@ -365,22 +472,26 @@ def buy_sell_net(symbol: str, *, interval: str = "5m",
         base = _base_symbol(sym)
         if not base:
             return None
+        if opener is None:
+            _d = _ourbit_deals_net(base, str(interval))
+            if _d:
+                return _d
         purity = _fallback_purity(f"{base}USDT", interval=interval, futures=futures, opener=opener)
-        if not purity:
-            return None
-        buy = float(purity.get("taker_buy_quote") or 0.0)
-        sell = float(purity.get("taker_sell_quote") or 0.0)
-        if buy <= 0 and sell <= 0:
-            return None
-        total = buy + sell
-        return {
-            "interval": str(interval),
-            "buy_usd": buy,
-            "sell_usd": sell,
-            "net_usd": buy - sell,
-            "buy_share": (buy / total) if total > 0 else 0.0,
-            "source": str(purity.get("source") or ""),
-        }
+        if purity:
+            buy = float(purity.get("taker_buy_quote") or 0.0)
+            sell = float(purity.get("taker_sell_quote") or 0.0)
+            if buy > 0 or sell > 0:
+                total = buy + sell
+                return {
+                    "interval": str(interval),
+                    "buy_usd": buy,
+                    "sell_usd": sell,
+                    "net_usd": buy - sell,
+                    "buy_share": (buy / total) if total > 0 else 0.0,
+                    "source": str(purity.get("source") or ""),
+                }
+        return _recent_trades_net(base, str(interval), futures=futures,
+                                  opener=opener)
     except Exception:
         return None
 
@@ -421,6 +532,8 @@ def executed_flow_summary(symbol: str, *, futures: bool = False,
         for row in rows:
             try:
                 if isinstance(row, Mapping):
+                    if row.get("split_known") is False:
+                        continue  # no taker split -- not a pure bar
                     ts = int(row.get("open_time_ms") or 0)
                     if ts >= slot:
                         continue

@@ -42,13 +42,26 @@ _BAR_HOURS = {"30m": 0.5, "1h": 1.0, "4h": 4.0, "1d": 24.0}
 
 
 # ── frames ──────────────────────────────────────────────────────────────
-def _bars_to_frame(bars: Sequence[Mapping[str, Any]]):
-    """Closed-candle DataFrame in the exact wallet-frame schema.
+_TF_STEP_MS = {"30m": 1_800_000, "1h": 3_600_000,
+               "4h": 14_400_000, "1d": 86_400_000}
 
-    The last Binance row is the FORMING bar and is dropped — the canonical
-    renderer appends the real live candle itself at send time
-    (LIVE-CANDLE-TOOL-ANCHOR law).
+
+def _bars_to_frame_and_forming(bars: Sequence[Mapping[str, Any]], tf: str = "1h"):
+    """(closed frame, real forming row | None) from a RAW Ourbit tape.
+
+    Owner 2026-12-25 candle-exactness law: every candle on the card --
+    including the live one -- must be the exchange's own candle.
+    Loaders now return the tape INCLUDING the forming bar; the forming
+    bar is the last row whose [open, open+step) window still contains
+    now.  It is split out so geometry/plans stay on closed data while
+    the renderer draws the REAL forming candle (never a fabricated
+    open=prev-close bar: the old always-drop-the-last-row + synthetic
+    append shifted every chart one candle vs Ourbit -- green candles
+    rendered red and entries anchored at untraded prices).  A tape
+    that ends on a closed bar simply yields forming=None.
     """
+    import time as _time
+
     import pandas as pd
 
     rows: list[dict[str, Any]] = []
@@ -69,11 +82,28 @@ def _bars_to_frame(bars: Sequence[Mapping[str, Any]]):
         except (TypeError, ValueError):
             continue
     if len(rows) < 2:
-        return None
+        return None, None
     df = pd.DataFrame(rows)
     df = df.drop_duplicates("timestamp").sort_values("timestamp")
-    df = df.iloc[:-1].reset_index(drop=True)  # closed-only
-    return df if len(df) >= 40 else None
+    forming = None
+    try:
+        step = int(_TF_STEP_MS.get(str(tf or "1h").lower(), 3_600_000))
+        now_ms = int(_time.time() * 1000)
+        last_ts = df["timestamp"].iloc[-1]
+        last_ms = int(last_ts.value // 1_000_000)
+        if last_ms <= now_ms < last_ms + step:
+            forming = df.iloc[-1].to_dict()
+            df = df.iloc[:-1]
+    except Exception:
+        forming = None
+    df = df.reset_index(drop=True)
+    return (df if len(df) >= 40 else None), forming
+
+
+def _bars_to_frame(bars: Sequence[Mapping[str, Any]], tf: str = "1h"):
+    """Closed-candle DataFrame in the exact wallet-frame schema."""
+    frame, _forming = _bars_to_frame_and_forming(bars, tf)
+    return frame
 
 
 def load_albrox_frames(symbol: str, *,
@@ -90,14 +120,27 @@ def load_albrox_frames(symbol: str, *,
             logger.warning("vsm_albrox_klines_failed symbol=%s tf=%s",
                            symbol, tf, exc_info=True)
             continue
-        frame = _bars_to_frame(bars)
+        frame, forming = _bars_to_frame_and_forming(bars, tf)
         if frame is None:
             continue
         bundle[tf] = frame
+        if forming is not None:
+            # The exchange's REAL forming candle for this timeframe --
+            # render_viva_chart appends it verbatim (owner 2026-12-25
+            # candle-exactness law; the synthetic append is wallet-only).
+            bundle[f"forming_{tf}"] = forming
     if not any(tf in bundle for tf in PICK_TFS):
         return None
     live = 0.0
     for _tf in ("1h", "30m", "4h"):
+        _frow = bundle.get(f"forming_{_tf}")
+        if _frow:
+            try:
+                live = float(_frow.get("close") or 0.0)
+            except Exception:
+                live = 0.0
+            if live > 0:
+                break
         if _tf in bundle:
             try:
                 live = float((bundle[_tf]["close"].iloc[-1]))
@@ -105,7 +148,7 @@ def load_albrox_frames(symbol: str, *,
                 live = 0.0
             if live > 0:
                 break
-    bundle["ticker"] = {"live_price": live, "source": "BINANCE"}
+    bundle["ticker"] = {"live_price": live, "source": "OURBIT"}
     return bundle
 
 
@@ -378,7 +421,7 @@ def render_albrox_chart(plan: Mapping[str, Any], bundle: Mapping[str, Any], *,
         except Exception:
             live = 0.0
     bundle2 = dict(bundle)
-    bundle2["ticker"] = {"live_price": live, "source": "BINANCE"}
+    bundle2["ticker"] = {"live_price": live, "source": "OURBIT"}
     agg = AggregateCandidate(
         candidate=candidate, bundle=bundle2, trigger_timeframe=str(plan["tf"]),
         pattern_name="", stop_price=float(plan["stop"]),

@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6153d11d148376967785c31ade55a9fc1b8e1b6c",
-  "nonce": 55,
-  "note": "Deploy owner 2026-12-25 ignite card fix: label/watch and review re-posts channel-silent; ignite confirmations publish the full owner card (VSM reference format / VSMS mirror)."
+  "base_sha": "ade1374acef774e097b331f6b4f82bc436d55721",
+  "nonce": 57,
+  "note": "Deploy owner 2026-12-25 late laws: chart candles exchange-exact (real Ourbit forming candle, no synthetic/shifted bars); net buy/sell 5m/1m/1h filled from Ourbit deals -> Binance (incl. vision mirror) -> executed trades, honest dash only."
 }
