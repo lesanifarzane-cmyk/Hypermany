@@ -340,10 +340,19 @@ def fetch_flow_market(symbol: str, *, now_ms: int | None = None,
     return bars, depth
 
 
-def data_ourbit_klines(symbol, interval, limit):
-    """Indirection so tests can monkeypatch the venue loader."""
+def data_ourbit_klines(symbol, interval, limit, closed_only=False):
+    """Indirection so tests can monkeypatch the venue loader.
+
+    closed_only=False (owner 2026-12-25 chart-exactness law): the raw
+    venue tape INCLUDING the forming bar.  The chart frame builder drops
+    the forming row itself and the renderer draws the REAL forming
+    candle -- a closed-only loader plus the builder's drop deleted one
+    real closed candle from every VSM chart (adjacent-candle colour
+    swaps vs the exchange).
+    """
     from data.ourbit import get_ourbit_klines
-    return get_ourbit_klines(symbol, interval, limit)
+    return get_ourbit_klines(symbol, interval, limit,
+                             closed_only=closed_only)
 
 
 def data_ourbit_tickers():
@@ -361,9 +370,16 @@ def fetch_flow_klines(symbol: str, *, interval: str = "5m", limit: int = 120,
     """
     from data.ourbit import TF_SECONDS
     try:
-        frame = data_ourbit_klines(str(symbol or "").upper(),
-                                  str(interval or "5m"),
-                                  int(limit or 120))
+        try:
+            frame = data_ourbit_klines(str(symbol or "").upper(),
+                                       str(interval or "5m"),
+                                       int(limit or 120),
+                                       closed_only=False)
+        except TypeError:
+            # Test doubles implement the legacy 3-arg loader.
+            frame = data_ourbit_klines(str(symbol or "").upper(),
+                                       str(interval or "5m"),
+                                       int(limit or 120))
     except Exception:
         return []
     if frame is None or frame.empty:
@@ -453,6 +469,22 @@ def _supplement_bars_with_purity(symbol: str, bars: list[dict[str, float]],
             # futures endpoint is geo-blocked.
             sraw = _vf._binance_spot_klines(symbol, "5m", 120, opener=opener)
             for row in sraw or ():
+                try:
+                    ts = int(float(row[0]))
+                    taker_buy_quote = float(row[10] if len(row) > 10 else 0.0) or 0.0
+                    px = float(row[4] if len(row) > 4 else 0.0)
+                    by_ts[ts] = {"taker_buy_quote": taker_buy_quote,
+                                 "volume_quote": float(row[7] if len(row) > 7 else 0.0),
+                                 "close": px}
+                except (TypeError, ValueError, IndexError):
+                    continue
+        if not any(float(v.get("taker_buy_quote") or 0.0) > 0
+                   for v in by_ts.values()):
+            # Geo-proof mirror rung (owner 2026-12-25): api.binance.com
+            # 451s from many datacenters; data-api.binance.vision serves
+            # the identical spot tape with its taker split.
+            vraw = _vf._binance_spot_klines_vision(symbol, "5m", 120, opener=opener)
+            for row in vraw or ():
                 try:
                     ts = int(float(row[0]))
                     taker_buy_quote = float(row[10] if len(row) > 10 else 0.0) or 0.0
@@ -1251,7 +1283,7 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
     _net_lines: list[str] = []
     try:
         from smart_money.completed_volume import buy_sell_net
-        for _iv in ("5m", "1h"):
+        for _iv in ("5m", "1m", "1h"):
             _n = buy_sell_net(str(sig.get("symbol") or ""), interval=_iv,
                               futures=True)
             if _n:

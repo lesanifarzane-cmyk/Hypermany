@@ -25,6 +25,10 @@ logger = logging.getLogger("smart_money.venue_fallback")
 
 # ── constants ──
 BINANCE_SPOT = "https://api.binance.com"
+# Public-data mirror of the spot API: same klines (taker split included)
+# but NOT geo-blocked -- the api hosts return 451 from many datacenter
+# IPs, which silently emptied every purity rung in production.
+BINANCE_SPOT_VISION = "https://data-api.binance.vision"
 BINANCE_FUTURES = "https://fapi.binance.com"
 BITGET_SPOT = "https://api.bitget.com"
 _TIMEOUT = 12.0
@@ -86,15 +90,22 @@ def _is_usdt_symbol(symbol: str) -> str:
 # ── Binance ──────────────────────────────────────────────────────────────
 
 def _binance_spot_klines(symbol: str, interval: str, limit: int,
-                         opener=None) -> list[list[Any]] | None:
+                         opener=None, base: str | None = None) -> list[list[Any]] | None:
     sym = _is_usdt_symbol(symbol)
     iv = _INTERVAL_BINANCE.get(str(interval or "").lower(), "5m")
-    url = (f"{BINANCE_SPOT}/api/v3/klines?symbol={sym}&interval={iv}"
+    url = (f"{base or BINANCE_SPOT}/api/v3/klines?symbol={sym}&interval={iv}"
            f"&limit={int(limit)}")
     data = _hc_get(url, opener=opener)
     if not isinstance(data, list):
         return None
     return [row for row in data if isinstance(row, list) and len(row) >= 8]
+
+
+def _binance_spot_klines_vision(symbol: str, interval: str, limit: int,
+                                opener=None) -> list[list[Any]] | None:
+    """Binance spot klines via data-api.binance.vision (geo-proof mirror)."""
+    return _binance_spot_klines(symbol, interval, limit, opener=opener,
+                                base=BINANCE_SPOT_VISION)
 
 
 def _binance_futures_klines(symbol: str, interval: str, limit: int,
@@ -124,13 +135,20 @@ def _bitget_spot_klines(symbol: str, interval: str, limit: int,
     rows: list[dict[str, Any]] = []
     for row in inner:
         try:
-            if isinstance(row, (list, tuple)) and len(row) >= 7:
-                # [ts, open, high, low, close, volume, buy_vol, sell_vol]
+            if isinstance(row, (list, tuple)) and len(row) >= 6:
+                # [ts, open, high, low, close, baseVolume, ...].  A taker
+                # split exists ONLY on the 8-field spelling ([..., buy_vol,
+                # sell_vol]); the common shorter rows end in quoteVolume --
+                # reading that field as buy volume fabricated a net.
+                # split_known=False rows are skipped by purity consumers.
+                _split = len(row) >= 8
                 rows.append({
                     "open_time_ms": _f(row[0]) if _f(row[0]) > 1e15 else _f(row[0]) * 1000,
                     "open": _f(row[1]), "high": _f(row[2]), "low": _f(row[3]),
                     "close": _f(row[4]), "volume_base": _f(row[5]),
-                    "buy_vol_base": _f(row[6]), "sell_vol_base": _f(row[7] if len(row) > 7 else 0.0),
+                    "buy_vol_base": _f(row[6]) if _split else None,
+                    "sell_vol_base": _f(row[7]) if _split else None,
+                    "split_known": _split,
                 })
             elif isinstance(row, dict):
                 rows.append({
@@ -140,6 +158,7 @@ def _bitget_spot_klines(symbol: str, interval: str, limit: int,
                     "volume_base": _f(row.get("volume") or row.get("vol") or 0.0),
                     "buy_vol_base": _f(row.get("buyVol") or row.get("buy_vol_base") or 0.0),
                     "sell_vol_base": _f(row.get("sellVol") or row.get("sell_vol_base") or 0.0),
+                    "split_known": ("buyVol" in row or "buy_vol_base" in row),
                 })
         except (TypeError, ValueError):
             continue

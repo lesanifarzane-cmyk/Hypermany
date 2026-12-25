@@ -2224,6 +2224,61 @@ def _append_live_candle(frame, live_price: float, timeframe: str):
         return frame
 
 
+def _ts_to_ms(value) -> int:
+    """Epoch-ms for a frame timestamp (int-ms or pd.Timestamp spellings)."""
+    try:
+        import pandas as pd
+
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, (int, float)):
+            return int(value)
+        return int(pd.Timestamp(value).value // 1_000_000)
+    except Exception:
+        return 0
+
+
+def _append_real_forming(frame, row):
+    """Append the venue's REAL forming candle (owner 2026-12-25 law).
+
+    VSM/spot bundles carry ``forming_<tf>`` -- the exchange's own live
+    candle -- and the chart must draw it verbatim so every candle,
+    colour included, matches the exchange exactly.  The synthetic
+    ``_append_live_candle`` remains the wallet-path fallback only.
+    """
+    try:
+        import pandas as pd
+
+        if frame is None or getattr(frame, "empty", True) or not row:
+            return frame
+        if float(row.get("close") or 0.0) <= 0:
+            return frame
+        row_ms = _ts_to_ms(row.get("timestamp"))
+        last_ms = _ts_to_ms(frame["timestamp"].iloc[-1])
+        if row_ms <= 0 or row_ms <= last_ms:
+            return frame
+        new = pd.DataFrame([dict(row)]).reindex(
+            columns=list(frame.columns), fill_value=0.0)
+        return pd.concat([frame, new], ignore_index=True)
+    except Exception:
+        return frame
+
+
+def _render_append_candle(frame_in, live_px, timeframe, bundle):
+    """Real forming candle when the bundle has one, else the legacy
+    synthetic live candle (wallet path -- unchanged behaviour)."""
+    forming = None
+    try:
+        forming = (bundle or {}).get(f"forming_{timeframe}")
+    except Exception:
+        forming = None
+    if forming:
+        out = _append_real_forming(frame_in, forming)
+        if out is not frame_in and len(out) > len(frame_in):
+            return out
+    return _append_live_candle(frame_in, live_px, timeframe)
+
+
 def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
     """Use the canonical VIVA renderer with the chosen timeframe's closed tape."""
     frame = (aggregate.bundle.get(aggregate.trigger_timeframe)
@@ -2253,8 +2308,9 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
         # LIVE-CANDLE-TOOL-ANCHOR-1H: append the forming bar AFTER geometry so
         # patterns stay on closed data while the drawn chart anchors tools to
         # the candle that is forming at send time.
-        render_frame = _append_live_candle(
-            frame_copy, live_px, aggregate.trigger_timeframe)
+        render_frame = _render_append_candle(
+            frame_copy, live_px, aggregate.trigger_timeframe,
+            aggregate.bundle)
         chart = generate_chart(render_frame, cand_copy,
                                confirmed=True, immutable_frame=True)
         if not chart and _has_paintable_pattern(md):
@@ -2269,8 +2325,9 @@ def render_viva_chart(aggregate: AggregateCandidate) -> bytes | None:
                 plain_md.pop(key, None)
             plain_md["pattern_type"] = "SMART_MONEY_STRUCTURAL"
             chart = generate_chart(
-                _append_live_candle(frame.copy(deep=True), live_px,
-                                    aggregate.trigger_timeframe),
+                _render_append_candle(frame.copy(deep=True), live_px,
+                                      aggregate.trigger_timeframe,
+                                      aggregate.bundle),
                 plain_cand, confirmed=True, immutable_frame=True)
         return bytes(chart) if chart else None
     except Exception:

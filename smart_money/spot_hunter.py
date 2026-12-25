@@ -798,7 +798,7 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     # chain: Binance spot → Bitget; honest dash, never fabricated).
     try:
         from smart_money.completed_volume import buy_sell_net
-        for _iv in ("5m", "1h"):
+        for _iv in ("5m", "1m", "1h"):
             _n = buy_sell_net(sig.symbol, interval=_iv, futures=False)
             if _n:
                 lines.append(

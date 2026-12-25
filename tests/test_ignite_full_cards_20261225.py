@@ -24,6 +24,7 @@ def _hermetic(monkeypatch):
 
     monkeypatch.setattr(vf, "_binance_futures_klines", lambda *a, **k: None)
     monkeypatch.setattr(vf, "_binance_spot_klines", lambda *a, **k: None)
+    monkeypatch.setattr(vf, "_binance_spot_klines_vision", lambda *a, **k: None)
     monkeypatch.setattr(vf, "_bitget_spot_klines", lambda *a, **k: None)
     monkeypatch.setattr(ob, "get_ourbit_tickers", lambda use_cache=True: [])
     monkeypatch.setattr(ob_spot, "get_ourbit_spot_depth",

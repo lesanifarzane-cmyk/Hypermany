@@ -13,6 +13,14 @@ import pytest
 import smart_money.completed_volume as cv
 
 
+@pytest.fixture(autouse=True)
+def _no_live_net_rungs(monkeypatch):
+    # The deals/trades rungs are live-only (opener=None) -- keep these
+    # hermetic purity tests off the network.
+    monkeypatch.setattr(cv, "_ourbit_deals_net", lambda *a, **k: None)
+    monkeypatch.setattr(cv, "_recent_trades_net", lambda *a, **k: None)
+
+
 def _bars(now: int, n: int, vol: float, interval_ms: int):
     # End the series exactly at `now` so every bar is a closed bar.
     base_ts = now - (n - 1) * interval_ms
