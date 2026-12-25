@@ -1147,21 +1147,22 @@ class IgnitionEngine(threading.Thread):
         return int(self._publish(text, lane) or 0) if self._publish else 0
 
     def _on_label(self, sym: str, payload: dict[str, Any], *, lane: str) -> None:
+        """Arm the 60-minute 1m watch SILENTLY (owner 2026-12-25).
+
+        The label/watch warning must NEVER reach the channel -- only a
+        confirmation publishes, and then only the full owner card.  The
+        burst baselines are still snapshotted so the 1m scans run exactly
+        as before; the unique code is still minted in the registry and
+        carried by the eventual confirmation card.
+        """
         self._burst_lane[sym] = lane
         if self._klines_fn_for(sym) is not None:
             quiet_1m = self._snapshot_1m(sym)
             if quiet_1m > 0:
                 self.registry.snapshot_burst_baselines(sym, quiet_1m=quiet_1m)
-        if self._publish is not None:
-            msg_id = self._publish_card(
-                sym, self._format_label(sym, payload, lane=lane), lane,
-                live_price=float(payload.get("price") or 0.0),
-                caption=f"📈 <b>هشدار حجم تکمیل‌شده</b> · {sym}")
-            try:
-                if int(msg_id or 0) > 0:
-                    self.registry.set_label_msg_id(sym, int(msg_id))
-            except Exception:
-                pass
+        self._log(f"volume-ignite label[{sym}] lane={lane} "
+                  f"ratio={float(payload.get('ratio') or 0.0):.1f} "
+                  f"burst armed (channel-silent)")
 
     def _confirm_at_5m(self, sym: str, payload: dict[str, Any], *, lane: str) -> None:
         """5m-level confirmation for an ALREADY-labeled symbol — no new
@@ -1174,9 +1175,18 @@ class IgnitionEngine(threading.Thread):
             self._confirm(sym, confirm_payload, lane=lane)
 
     def _confirm(self, sym: str, payload: dict[str, Any], *, lane: str) -> None:
-        """Delete the label message (same code) and publish the confirm card."""
-        # Delete the live label message — the confirm takes its place in the
-        # channel exactly where the label sat.
+        """Publish the confirmation -- the ONLY ignite card the channel
+        ever sees (owner 2026-12-25: no label/watch card, no review card).
+
+        VSM/SPOT confirmations render the owner's FULL card (the exact
+        format reference: completed volume -> executed flow -> depth ->
+        market quality -> ALBROX structure -> entry tools -> reasons ->
+        money block) built from real lane data.  The legacy compact
+        confirm text remains only as a last-resort fallback (INNOV lane
+        and any builder failure) so a confirmation is never lost.
+        """
+        # Delete any stale live label message -- labels are channel-silent
+        # now, so this is normally a no-op kept for migrated state.
         try:
             st = self.registry._states.get(_norm_sym(sym))  # noqa: SLF001
             old_id = int(st.label_msg_id) if st is not None else 0
@@ -1193,6 +1203,29 @@ class IgnitionEngine(threading.Thread):
                         self._log(f"volume-ignite delete[{sym}] failed: {exc}")
         if self._publish is None:
             return
+        lane_u = str(lane or "").upper()
+        full = None
+        try:
+            if lane_u == "VSM":
+                full = self._confirm_full_vsm(sym, payload)
+            elif lane_u == "SPOT":
+                full = self._confirm_full_spot(sym, payload)
+        except Exception as exc:
+            self._log(f"volume-ignite full-card[{sym}] failed: "
+                      f"{type(exc).__name__}: {str(exc)[:120]}")
+            full = None
+        if full is not None:
+            text, png = full
+            msg_id = self._publish_full(
+                sym, text, lane, png,
+                title=f"📈 <b>{sym}</b> · تایید حجم تکمیل‌شده")
+            try:
+                if int(msg_id or 0) > 0:
+                    self.registry.set_label_msg_id(sym, int(msg_id))
+            except Exception:
+                pass
+            return
+        # Legacy fallback -- a confirmation must never be lost.
         text = self._format_confirm(sym, payload, lane=lane,
                                     registry=self.registry)
         msg_id = self._publish_card(
@@ -1204,6 +1237,308 @@ class IgnitionEngine(threading.Thread):
                 self.registry.set_label_msg_id(sym, int(msg_id))
         except Exception:
             pass
+
+    # ── full owner-card confirmations (owner 2026-12-25) ──────────────────
+    def _lane_bars(self, sym: str, *, interval: str = "5m",
+                   limit: int = 120) -> list[dict[str, Any]]:
+        """Normalized lane bars for card building (real venue rows only)."""
+        fn = self._klines_fn_for(sym)
+        if fn is None:
+            return []
+        try:
+            self._fetch_limiter()
+            rows = fn(sym, interval, limit) or ()
+        except Exception as exc:
+            self._log(f"volume-ignite lane-bars[{sym}] failed: {exc}")
+            return []
+        step = 60_000 if str(interval) == "1m" else 300_000
+        bars: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                o = float(r.get("open") or 0.0)
+                h = float(r.get("high") or 0.0)
+                low = float(r.get("low") or 0.0)
+                c = float(r.get("close") or 0.0)
+                if min(o, h, low, c) <= 0:
+                    continue
+                ts = int(r.get("open_time_ms") or r.get("ts_ms")
+                         or r.get("ts") or r.get("time_ms") or 0)
+                bars.append({
+                    "open_time_ms": ts,
+                    "close_time_ms": int(r.get("close_time_ms")
+                                        or (ts + step - 1)),
+                    "open": o, "high": h, "low": low, "close": c,
+                    "volume_base": float(r.get("volume_base")
+                                        or r.get("vol_base")
+                                        or r.get("volume") or 0.0),
+                    "volume_quote": float(r.get("volume_quote")
+                                         or r.get("vol_usd")
+                                         or r.get("turnover")
+                                         or r.get("quote_volume") or 0.0),
+                })
+            except Exception:
+                continue
+        return bars
+
+    def _klines_loader(self, sym: str):
+        fn = self._klines_fn_for(sym)
+        if fn is None:
+            return None
+
+        def _loader(symbol, interval="5m", limit=60, **_kw):
+            try:
+                return fn(symbol, interval, limit)
+            except TypeError:
+                return fn(str(symbol), str(interval), int(limit))
+
+        return _loader
+
+    def _cached_futures_ticker(self, sym: str) -> dict[str, Any]:
+        """Best-effort cached Ourbit futures ticker row (funding/OI/24h)."""
+        try:
+            from data.ourbit import get_ourbit_tickers
+            for r in get_ourbit_tickers(use_cache=True) or ():
+                if str(r.get("symbol") or "").upper() == str(sym).upper():
+                    return {
+                        "price": float(r.get("last_price") or 0.0),
+                        "quote_volume": float(r.get("turnover24h") or 0.0),
+                        "rate_24h": float(r.get("price_change_24h") or 0.0) / 100.0,
+                        "funding_rate": float(r.get("funding_rate") or 0.0),
+                        "open_interest_usd": float(r.get("open_interest") or 0.0),
+                        "spread_pct": float(r.get("spread_pct") or 0.0),
+                    }
+        except Exception:
+            pass
+        return {}
+
+    def _publish_full(self, sym: str, text: str, lane: str,
+                      png: bytes | None, *, title: str) -> int:
+        """Chart ROOT + full text card reply; text-only on any failure."""
+        if png and self._chart_publish is not None:
+            try:
+                published = self._chart_publish(png, title, text, lane)
+                chart_id, text_id = (
+                    (int(published[0] or 0), int(published[1] or 0))
+                    if isinstance(published, (list, tuple)) else (0, 0))
+                if chart_id > 0 or text_id > 0:
+                    self.registry.set_label_chart_id(sym, int(chart_id))
+                    self.registry.set_label_msg_id(sym, int(text_id or chart_id))
+                    return int(text_id or chart_id)
+            except Exception as exc:
+                self._log(f"volume-ignite chart publish[{sym}] failed: {exc}")
+        return int(self._publish(text, lane) or 0) if self._publish else 0
+
+    def _confirm_full_vsm(self, sym: str, payload: dict[str, Any]):
+        """Full VSM owner card for an ignite confirmation (real metrics)."""
+        from smart_money import flow_engine as fe
+        base = sym[:-4] if sym.endswith("USDT") else sym
+        price = self._resolve_live_price(sym, float(payload.get("price") or 0.0))
+        bars = self._lane_bars(sym, interval="5m", limit=120)
+        if len(bars) < 12 or price <= 0:
+            return None
+        buy_tok = float(payload.get("buy_tokens") or 0.0)
+        sell_tok = float(payload.get("sell_tokens") or 0.0)
+        buy_tok, sell_tok = self._unit_safe_split(
+            buy_tok, sell_tok, float(payload.get("usd_1m") or 0.0), price)
+        direction = None
+        if buy_tok > 0 or sell_tok > 0:
+            direction = "LONG" if buy_tok >= sell_tok else "SHORT"
+        sig = fe.build_ignite_flow_signal(
+            base, bars, direction=direction, price=price,
+            now_ms=int(self._now() * 1000),
+            ticker_row=self._cached_futures_ticker(sym), payload=payload)
+        plan = bundle = None
+        try:
+            from smart_money.vsm_albrox import build_albrox_plan, plan_mm
+            loader = self._klines_loader(sym)
+            if loader is not None:
+                built = build_albrox_plan(sig, klines_loader=loader)
+                if built is not None:
+                    plan, bundle = built
+                    sig["mm"] = plan_mm(plan)
+                    sig["albrox"] = {
+                        k: plan[k] for k in (
+                            "base", "symbol", "direction", "entry", "e2",
+                            "stop", "sl_info", "ladder", "tp_sources",
+                            "render_zones", "tf", "style", "risk")
+                        if k in plan}
+        except Exception as exc:
+            self._log(f"volume-ignite albrox plan[{sym}] failed: {exc}")
+            plan = None
+        try:
+            from smart_money.golden import golden_from_flow_metrics
+            gsig = golden_from_flow_metrics(
+                vol_ratio=float(sig.get("vol_ratio") or 0.0),
+                buy_share=float(sig.get("buy_share_15m") or 0.0),
+                cvd_1h_usd=float(sig.get("cvd_1h_usd") or 0.0),
+                vol_24h_usd=float(sig.get("vol_24h_usd") or 1.0),
+                price_impulse_pct=float(sig.get("bar_ret_pct") or 0.0))
+            sig["golden"] = bool(gsig.get("is_golden"))
+            sig["golden_score"] = float(gsig.get("score") or 0.0)
+        except Exception:
+            sig["golden"] = False
+        code = str(payload.get("label_code") or "")
+        text = fe.format_flow_signal_card_fa(sig, code=code)
+        png = None
+        if plan is not None:
+            try:
+                from smart_money.vsm_albrox import render_albrox_chart
+                png = render_albrox_chart(plan, bundle, code=code,
+                                          live_price=price)
+            except Exception:
+                png = None
+        return text, png
+
+    def _confirm_full_spot(self, sym: str, payload: dict[str, Any]):
+        """Full VSMS owner card for a spot ignite confirmation (real metrics)."""
+        from smart_money.spot_hunter import (
+            SpotHunterSignal, format_spot_hunter_card_fa,
+            _compute_spot_levels)
+        base = sym[:-4] if sym.endswith("USDT") else sym
+        price = self._resolve_live_price(sym, float(payload.get("price") or 0.0))
+        bars = self._lane_bars(sym, interval="5m", limit=120)
+        if len(bars) < 12 or price <= 0:
+            return None
+        recent = bars[-24:]
+        recent_low = min(float(b["low"]) for b in recent)
+        e_lo, e_hi, inv, targets = _compute_spot_levels(
+            price, recent_low, float(bars[-1]["low"]))
+        vol_2h = sum(float(b.get("volume_quote") or 0.0) for b in recent)
+        base_vol_2h = sum(float(b.get("volume_base") or 0.0) for b in recent)
+        zone_kind, zconf, zsup, zres = "ACCUMULATION", 0.0, 0.0, 0.0
+        accz = distz = 0.0
+        try:
+            from smart_money.zone_module import detect_zones
+            z = detect_zones(bars, price=price, direction="LONG")
+            zone_kind = str(z.get("kind") or zone_kind)
+            zconf = float(z.get("confidence") or 0.0)
+            zsup = float(z.get("support") or 0.0)
+            zres = float(z.get("resistance") or 0.0)
+            accz = float(z.get("accumulation_zone") or 0.0)
+            distz = float(z.get("distribution_zone") or 0.0)
+        except Exception:
+            pass
+        hi24 = max(float(b["high"]) for b in recent)
+        prior_range = ((hi24 - recent_low) / recent_low * 100.0
+                       if recent_low > 0 else 0.0)
+        dist_low = ((price - recent_low) / recent_low * 100.0
+                    if recent_low > 0 else 0.0)
+        last = bars[-1]
+        _rng = float(last["high"]) - float(last["low"])
+        upper_wick = (float(last["high"])
+                      - max(float(last["open"]), float(last["close"]))) / _rng \
+            if _rng > 0 else 0.0
+        bar_ret = ((float(last["close"]) - float(last["open"]))
+                   / float(last["open"]) * 100.0
+                   if float(last["open"]) > 0 else 0.0)
+        persistent = 0
+        _priors = [float(b.get("volume_quote") or 0.0) for b in bars[:-1][-24:]
+                   if float(b.get("volume_quote") or 0.0) > 0]
+        if _priors:
+            _med = sorted(_priors)[len(_priors) // 2]
+            for b in reversed(bars):
+                if float(b.get("volume_quote") or 0.0) > 1.5 * _med:
+                    persistent += 1
+                else:
+                    break
+        # Buy side: real 1h pure net (spot chain) else the payload split.
+        buy_tok, sell_tok = self._unit_safe_split(
+            float(payload.get("buy_tokens") or 0.0),
+            float(payload.get("sell_tokens") or 0.0),
+            float(payload.get("usd_1m") or 0.0), price)
+        buy_share, taker_2h = 0.5, 0.0
+        net = None
+        try:
+            from smart_money.completed_volume import buy_sell_net
+            net = buy_sell_net(sym, interval="1h", futures=False)
+        except Exception:
+            net = None
+        if net and (float(net.get("buy_usd") or 0.0)
+                    + float(net.get("sell_usd") or 0.0)) > 0:
+            buy_share = float(net.get("buy_share") or 0.5)
+            taker_2h = float(net.get("buy_usd") or 0.0)
+        elif buy_tok > 0 or sell_tok > 0:
+            buy_share = buy_tok / max(buy_tok + sell_tok, 1e-12)
+            taker_2h = buy_tok * price
+        if taker_2h <= 0 and vol_2h > 0 and 0 < buy_share < 1:
+            taker_2h = vol_2h * buy_share
+        ratio = max(float(payload.get("ratio_5m") or 0.0),
+                    float(payload.get("ratio") or 0.0),
+                    float(payload.get("ratio_1m") or 0.0))
+        try:
+            _tier, _total, golden = self.registry._tier_for(ratio)
+        except Exception:
+            golden = ratio >= 7.0
+        score = 82 if golden else (68 if ratio >= 3.0 else 60)
+        grade = "A+" if score >= 82 else ("A" if score >= 68 else "B")
+        # Real spot book depth (best effort -- honest zero otherwise).
+        bid2, spread = 0.0, 0.0
+        try:
+            from data.ourbit_spot import get_ourbit_spot_depth
+            book = get_ourbit_spot_depth(sym) or {}
+            _bids = book.get("bids") or []
+            _asks = book.get("asks") or []
+            if _bids and _asks:
+                bid2 = sum(float(p) * float(q) for p, q in _bids
+                           if float(p) >= price * 0.98)
+                _bb = max(float(p) for p, _q in _bids)
+                _ba = min(float(p) for p, _q in _asks)
+                _mid = (_bb + _ba) / 2.0
+                if _mid > 0:
+                    spread = (_ba - _bb) / _mid * 100.0
+        except Exception:
+            bid2, spread = 0.0, 0.0
+        reasons: list[str] = []
+        r5 = float(payload.get("ratio_5m") or payload.get("ratio") or 0.0)
+        vb = self._unit_safe_tokens(float(payload.get("vol_base") or 0.0),
+                                    float(payload.get("vol_usd") or 0.0), price)
+        vu = float(payload.get("vol_usd") or 0.0)
+        if r5 > 0:
+            _line = f"حجم تکمیل‌شده ۵ دقیقه: ×{r5:.1f} برابر میانهٔ آرام"
+            if vb > 0 and vu > 0:
+                _line += f" — {vb:,.0f} توکن (${vu:,.0f})"
+            reasons.append(_line)
+        r1 = float(payload.get("ratio_1m") or 0.0)
+        if r1 > 0 and str(payload.get("kind") or "") == "1m":
+            b1 = self._unit_safe_tokens(float(payload.get("base_1m") or 0.0),
+                                        float(payload.get("usd_1m") or 0.0), price)
+            u1 = float(payload.get("usd_1m") or 0.0)
+            _line = f"حجم تکمیل‌شده ۱ دقیقه: ×{r1:.1f} برابر کندل استارتر ۵ دقیقه‌ای"
+            if b1 > 0 and u1 > 0:
+                _line += f" — {b1:,.0f} توکن (${u1:,.0f})"
+            reasons.append(_line)
+        if str(payload.get("kind") or "") == "5m":
+            reasons.append("تایید مستقیم ۵ دقیقه‌ای — حجم تکمیل‌شده بدون انتظار بررسی دقیقه‌ای")
+        else:
+            reasons.append("تایید ورود فوری — رشد تکمیل‌شده در بررسی دقیقه‌ای")
+        sig = SpotHunterSignal(
+            base=base.upper(), symbol=sym.upper(),
+            primary_venue="OURBIT", also_on_ourbit=True,
+            also_on_binance=False, price=float(price),
+            entry_low=float(e_lo), entry_high=float(e_hi),
+            invalidation=float(inv), targets=tuple(float(x) for x in targets),
+            vol_2h_usd=float(vol_2h), base_vol_2h_usd=float(base_vol_2h),
+            vol_ratio=float(ratio), taker_buy_2h_usd=float(taker_2h),
+            base_taker_buy_2h_usd=float(taker_2h / price) if price > 0 else 0.0,
+            taker_buy_ratio=float(ratio), buy_share=float(buy_share),
+            buy_share_lift=float(buy_share) - 0.5,
+            bar_return_pct=float(bar_ret),
+            dist_from_low_pct=float(dist_low),
+            prior_range_pct=float(prior_range),
+            upper_wick_ratio=float(upper_wick),
+            persistent_bars=int(persistent), score=int(score), grade=grade,
+            bid_depth_2pct_usd=float(bid2), spread_pct=float(spread),
+            detected_at_ms=int(payload.get("bar_ms")
+                               or int(self._now() * 1000)),
+            public_code=str(payload.get("label_code") or ""),
+            zone_kind=zone_kind, zone_confidence=float(zconf),
+            zone_support=float(zsup), zone_resistance=float(zres),
+            accumulation_zone=float(accz), distribution_zone=float(distz),
+            reasons=reasons, golden=bool(golden),
+            golden_score=float(ratio) if golden else 0.0)
+        text = format_spot_hunter_card_fa(sig)
+        png = self._make_chart(sym, live_price=float(price), direction="LONG")
+        return text, png
 
     def _snapshot_1m(self, sym: str) -> float:
         """Quiet 1m baseline from the last ~90 CLOSED 1m bars (taken at
@@ -1389,39 +1724,17 @@ class IgnitionEngine(threading.Thread):
     # ── 60-minute review card (owner 2026-12-23) ──────────────────────
     def _post_review_card(self, sym: str, burst: "BurstState", *,
                           lane: str) -> None:
-        """Re-post the normal cards as the 60-minute review card.
+        """60-minute review -- CHANNEL-SILENT (owner 2026-12-25).
 
-        Called when the 60-minute burst window expires and at least one of
-        the 60 one-minute scans showed completed-volume growth.  The review
-        card carries the same completed-count section and live price as the
-        normal cards; the confirmation card is re-posted only when the burst
-        was actually confirmed (never fabricated).
+        The review re-post (label + confirmation again at window expiry)
+        is retired: the channel sees exactly one card per confirmation
+        and nothing else.  The burst bookkeeping (growth tracking in
+        ``_scan_bursts``) is unchanged; expiry simply closes the watch.
         """
-        if self._publish is None:
-            return
-        label_payload = dict(burst.label_payload or {})
-        if not label_payload:
-            return
-        label_payload["price"] = float(burst.last_scan_payload.get("price") or 0.0) if burst.last_scan_payload else float(label_payload.get("price") or 0.0)
-        label_text = self._format_label(sym, label_payload, lane=lane, review=True)
-        try:
-            self._publish_card(
-                sym, label_text, lane,
-                live_price=float(label_payload.get("price") or 0.0),
-                caption=f"📈 <b>مرور ۶۰ دقیقه</b> · {sym}")
-        except Exception as exc:
-            self._log(f"volume-ignite review label[{sym}] failed: {exc}")
-        if burst.confirmed and burst.last_scan_payload:
-            confirm_text = self._format_confirm(
-                sym, burst.last_scan_payload, lane=lane,
-                registry=self.registry, review=True)
-            try:
-                self._publish_card(
-                    sym, confirm_text, lane,
-                    live_price=float(burst.last_scan_payload.get("price") or 0.0),
-                    caption=f"📈 <b>مرور ۶۰ دقیقه — تایید</b> · {sym}")
-            except Exception as exc:
-                self._log(f"volume-ignite review confirm[{sym}] failed: {exc}")
+        self._log(f"volume-ignite review[{sym}] lane={lane} "
+                  f"growth_scans={int(getattr(burst, 'growth_scans', 0) or 0)} "
+                  f"confirmed={bool(getattr(burst, 'confirmed', False))} "
+                  f"(channel-silent)")
 
     # ── card texts (owner 2026-12-21 contract + 2026-12-22 tier targets) ──
     @staticmethod

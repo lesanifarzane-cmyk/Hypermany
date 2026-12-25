@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "9ec9829eaa6c59d81a50cb7809002d988bfbbbea",
-  "nonce": 54,
-  "note": "Deploy owner 2026-12-25 VSM silence root cause: universe widened hot-100 -> all Ourbit futures contracts; purity chain gains Binance-spot middle fallback."
+  "base_sha": "6153d11d148376967785c31ade55a9fc1b8e1b6c",
+  "nonce": 55,
+  "note": "Deploy owner 2026-12-25 ignite card fix: label/watch and review re-posts channel-silent; ignite confirmations publish the full owner card (VSM reference format / VSMS mirror)."
 }

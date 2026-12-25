@@ -176,12 +176,12 @@ def test_engine_prescreen_uses_bulk_deltas_and_labels():
     ts = 1_000_000
     for i in range(13):
         eng._scan_5m(ts + i * 300_000)
-    assert len(published) == 1
-    text, lane = published[0]
-    assert "هشدار حجم تکمیل‌شده" in text and "HOTUSDT" in text
-    assert lane == "SPOT"
-    # CALM's +100 tokens delta must not label.
-    assert "CALMUSDT" not in text
+    # Owner 2026-12-25: the label/watch state is CHANNEL-SILENT -- the
+    # burst arms internally (code minted, 1m scans running) but nothing
+    # is posted until/unless a confirmation fires the full card.
+    assert published == []
+    st = reg._states["HOTUSDT"]  # noqa: SLF001
+    assert st.burst is not None and st.label_code.startswith("VIVA-HYMY-IHOT")
 
 
 def test_last_closed_1m_rejects_forming_bar():
@@ -365,21 +365,24 @@ def test_confirm_5m_path_deletes_label_and_reuses_code():
     # warm-up 12 calls with 100.0-ish deltas → baseline registers
     for i in range(12):
         eng._scan_5m(ts + i * 300_000)
-    # Fresh label: delta +120k → label published (new code, msg 101)
+    # Fresh label: burst arms SILENTLY (owner 2026-12-25) -- code minted
+    # in the registry, nothing posted to the channel yet.
     arm["n"] = 13
     eng._scan_5m(ts + 12 * 300_000)
-    assert published and published[0][1] == "SPOT"
-    label_msg = 101
-    assert published[0][0].startswith("━━━")
-    # New 5m bar in the same window — activity confirms at the 5m level
+    assert published == []
+    label_code = reg._states["AAAUSDT"].label_code  # noqa: SLF001
+    assert label_code.startswith("VIVA-HYMY-IAAA")
+    # New 5m bar in the same window — activity confirms at the 5m level.
+    # No label message exists to delete; the confirmation is the first
+    # and only card, carrying the SAME minted code.
     arm["n"] = 14
     eng._scan_5m(ts + 13 * 300_000)
-    assert deleted == [label_msg]
+    assert deleted == []
+    assert len(published) == 1 and published[0][1] == "SPOT"
     confirm_text = published[-1][0]
-    assert "تایید ورود فوری" in confirm_text
-    code_label = published[0][0].split("🆔 ")[-1].strip()
-    code_confirm = confirm_text.split("🆔 ")[-1].strip()
-    assert code_label == code_confirm  # SAME code on confirm
+    assert "تایید ورود فوری" in confirm_text or "VSMS" in confirm_text
+    code_confirm = confirm_text.split("🆔 ")[-1].strip().strip("<>/i ")
+    assert label_code in confirm_text and code_confirm.startswith("VIVA-HYMY-I")
 
 
 def test_1m_confirm_deletes_label_and_publishes_targets():
@@ -438,15 +441,16 @@ def test_1m_confirm_deletes_label_and_publishes_targets():
     # 12 quiet warm-up cycles → label, then the pump delta
     for i in range(12):
         eng._scan_5m(ts + i * 300_000)
-    # 13th cycle registers the fresh 5m delta → label
+    # 13th cycle registers the fresh 5m delta → label arms silently
+    # (owner 2026-12-25: no watch card reaches the channel).
     eng._scan_5m(now_ms)
-    assert published, "expected fresh label"
-    assert published[0][1] == "SPOT"
-    # 1m confirm flow: deletes the label and publishes the confirm with targets
+    assert published == []
+    # 1m confirm flow: publishes the confirmation directly (with targets);
+    # there is no label message to delete.
     eng._scan_bursts(now_ms)
-    confirms = [p for p in published if "تایید" in p[0]]
+    confirms = [p for p in published if "تایید" in p[0] or "VSMS" in p[0]]
     assert confirms, "expected 1m confirm"
-    assert deleted == [101]
+    assert deleted == []
     last = confirms[-1][0]
     assert "TP1" in last and "TP2" in last and "TP3" in last
 
@@ -588,12 +592,9 @@ def test_review_card_reposted_when_growth_observed_at_window_end():
     )
     eng._burst_lane["AAAUSDT"] = "SPOT"
     eng._post_review_card("AAAUSDT", burst, lane="SPOT")
-    texts = [t for t, _ in published]
-    assert len(texts) == 2  # label + confirm re-posted as the review card
-    assert any("مرور ۶۰ دقیقه" in t and "هشدار" in t for t in texts)
-    assert any("مرور ۶۰ دقیقه" in t and "تایید" in t for t in texts)
-    assert all("حجم تکمیل‌شده" in t for t in texts)
-    assert any("قیمت لایو" in t for t in texts)
+    # Owner 2026-12-25: the 60-minute review re-post is retired -- the
+    # channel sees exactly one card per confirmation and nothing else.
+    assert published == []
 
 
 def test_review_card_never_confirms_when_burst_unconfirmed():
@@ -618,9 +619,7 @@ def test_review_card_never_confirms_when_burst_unconfirmed():
         registry=reg,
     )
     eng._post_review_card("AAAUSDT", burst, lane="SPOT")
-    texts = [t for t, _ in published]
-    assert len(texts) == 1
-    assert "هشدار" in texts[0]
+    assert published == []  # channel-silent review (owner 2026-12-25)
 
 
 def test_no_review_card_when_no_growth_at_window_end():
@@ -676,16 +675,11 @@ def test_review_card_posted_on_expiry_after_growth_scan():
     assert burst.latest_growth_ratio > 1.0
     # the scan stayed below 1.5× the starter → no confirm card
     assert not any("تایید" in t for t, _ in published)
-    # window expiry → the review card re-posts the warning + marks مرور ۶۰ دقیقه
+    # window expiry -> the review is channel-silent (owner 2026-12-25):
+    # no warning re-post, no fabricated confirmation, nothing at all.
     published.clear()
     eng._scan_bursts(ts + 12 * 300_000 + 61 * 60_000)
-    texts = [t for t, _ in published]
-    assert len(texts) == 1  # label re-posted as the review card (unconfirmed)
-    assert all("مرور ۶۰ دقیقه" in t for t in texts)
-    assert any("هشدار" in t for t in texts)
-    assert not any("تایید" in t for t in texts)  # never fabricated
-    assert all("حجم تکمیل‌شده" in t for t in texts)
-    assert all("قیمت لایو" in t for t in texts)
+    assert published == []
     assert reg.burst_active("AAAUSDT", now_ms=ts + 12 * 300_000 + 61 * 60_000) is False
 
 
@@ -896,7 +890,7 @@ def test_law_confirm_returns_to_normal_5m_monitoring():
 
 # ── 2026-12-24: charts at the START of every card ──
 
-def test_label_card_publishes_chart_first_with_text_reply():
+def test_label_is_channel_silent_no_chart_no_text():
     from smart_money.volume_ignite import IgnitionEngine
     reg = _reg()
     now = 10_000_000_000
@@ -944,10 +938,13 @@ def test_label_card_publishes_chart_first_with_text_reply():
                         ts_ms=now, price_usd=1.5)
     assert out is not None
     eng._on_label("AAAUSDT", out, lane="SPOT")
-    assert charts, "a chart must be sent"
-    assert charts[0][0][:8] == b"\x89PNG\r\n\x1a\n"
-    assert reg._states["AAAUSDT"].label_chart_id == 900
-    assert reg._states["AAAUSDT"].label_msg_id == 901
+    # Owner 2026-12-25: the label publishes NOTHING -- no chart, no text.
+    # The ALBROX chart rides the confirmation card only.
+    assert charts == [] and sent == []
+    assert reg._states["AAAUSDT"].label_chart_id == 0
+    assert reg._states["AAAUSDT"].label_msg_id == 0
+    # ratio 4.0 >= 3x bypass band: code minted, no burst window needed.
+    assert reg._states["AAAUSDT"].label_code.startswith("VIVA-HYMY-IAAA")
 
 
 def test_confirm_deletes_chart_and_text_label_messages():
