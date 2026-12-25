@@ -32,12 +32,21 @@ def _hermetic(monkeypatch):
     monkeypatch.setattr(vf, "_binance_spot_klines_vision", lambda *a, **k: None)
     monkeypatch.setattr(vf, "_bitget_spot_klines", lambda *a, **k: None)
     monkeypatch.setattr(ob, "get_ourbit_tickers", lambda use_cache=True: [])
+    # Owner 2026-12-26: ignite confirms now REQUIRE real volume evidence
+    # (siding split + readable depth) -- supply both in fixtures.  Spot
+    # book around the 4.48 test price; futures book around ~103.
     monkeypatch.setattr(ob_spot, "get_ourbit_spot_depth",
-                        lambda sym, **k: {"bids": [], "asks": []})
+                        lambda sym, **k: {
+                            "bids": [(4.45, 1000.0), (4.42, 1000.0)],
+                            "asks": [(4.52, 1000.0), (4.55, 1000.0)]})
     monkeypatch.setattr(ct, "fetch_live_price",
                         lambda sym, fallback=0.0: float(fallback or 0.0))
     monkeypatch.setattr(cv, "completed_volume_section", lambda *a, **k: "")
     monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: None)
+    import smart_money.flow_engine as _fe
+    monkeypatch.setattr(_fe, "fetch_flow_depth", lambda s, **k: {
+        "bids": [(102.0, 5000.0), (101.0, 5000.0)],
+        "asks": [(104.0, 5000.0), (105.0, 5000.0)]})
     monkeypatch.setattr(cv, "executed_flow_summary", lambda *a, **k: None)
 
 
@@ -100,11 +109,20 @@ def test_flow_publish_blocked_while_position_open_any_direction():
     assert getattr(worker, "_repeat_blocked_n", 0) == 2
 
 
+def _fat_book():
+    return {"bids": [(109.0, 100.0), (108.0, 100.0)],
+            "asks": [(110.0, 100.0), (111.0, 100.0)]}
+
+
 def test_zone_exit_closes_long_at_supply_with_sell_dominance(monkeypatch):
     import smart_money.completed_volume as cv
+    import data.venue_fallback as vf
     monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: {
         "buy_usd": 300.0, "sell_usd": 700.0,
         "net_usd": -400.0, "buy_share": 0.30, "source": "binance_futures"})
+    # Owner 2026-12-26 strict law: adequate REAL depth must back the exit.
+    monkeypatch.setattr(vf, "fallback_depth_book",
+                        lambda *a, **k: _fat_book())
     kv = {}
     worker = _flow_worker(kv)
     _seed_open(kv, _open_state())

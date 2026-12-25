@@ -191,9 +191,12 @@ _LOW_CREDIBILITY_SPOT_BASES = frozenset({
     "ASR", "ATM", "OG", "INTER", "NAP", "ARG", "POR", "AFC", "TRA", "GAL",
 })
 
+# Owner 2026-12-26: "assessment" REMOVED -- the Ourbit assessment-zone
+# plate/tag was silently choking the spot universe (most newly listed
+# pure-crypto pairs carry it).  Assessment status never blocks spot.
 _DISALLOWED_SPOT_TAGS = frozenset({
     "monitoring", "meme", "memes", "fan_token", "fan-token", "fantoken",
-    "fan_tokens", "innovation_zone", "assessment",
+    "fan_tokens", "innovation_zone",
 })
 
 
@@ -362,7 +365,8 @@ def is_credible_spot_asset(
         return False
     for plate in (concept_plate or ()):
         pl = str(plate or "").strip().lower()
-        if any(tok in pl for tok in ("meme", "fan_token", "fan-token", "fantoken", "assess")):
+        # Owner 2026-12-26: "assess" plate token removed (spot choke).
+        if any(tok in pl for tok in ("meme", "fan_token", "fan-token", "fantoken")):
             return False
     for tag in (tags or ()):
         tl = str(tag or "").strip().lower()

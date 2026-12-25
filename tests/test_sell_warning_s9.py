@@ -149,14 +149,47 @@ def test_no_warning_without_real_taker_split():
     assert not st.get("sell_warn_tp1_ms")
 
 
-def test_pre_tp1_moderate_fade_still_emergency_exits():
-    # No TP hit yet: the S9 warning stage does not apply; the 2026-12-22
-    # emergency exit (buy share < 50%) owns the decision.
+def test_pre_tp1_moderate_fade_no_longer_exits():
+    # Owner 2026-12-26 STRICT exit law: a moderate fade (buy share 45%)
+    # NEVER closes -- the old "<50% auto-exit" is abolished.  Only a
+    # confirmed structure change at an important zone extreme with
+    # ~70% opposing flow + adequate depth exits (next test).
     state = _state(hits=[], sl=95.0)
     w, store = _worker(state, _bars(45_000.0))
     sent = w._check_open_signals({"AAA": 101.0}, now_ms=30_000)
+    assert sent == 0
+    assert store[f"sm_flow:pos:{CODE}"]["status"] == "OPEN"
+
+
+def test_strict_emergency_at_zone_with_opposing70_and_depth(monkeypatch):
+    import data.venue_fallback as vf
+    import smart_money.completed_volume as cv
+    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: None)
+    monkeypatch.setattr(vf, "fallback_depth_book", lambda *a, **k: {
+        "bids": [(100.5, 100.0), (100.0, 100.0)],
+        "asks": [(101.5, 100.0), (102.0, 100.0)]})
+    # Price 101 sits within 1% of the supply edge (101.5); tape is 85%
+    # sell-sided (buy 15k / 100k) -- all three strict legs hold.
+    state = _state(hits=[], sl=95.0, zone_top=101.5, zone_bottom=90.0)
+    w, store = _worker(state, _bars(15_000.0))
+    sent = w._check_open_signals({"AAA": 101.0}, now_ms=30_000)
     assert sent == 1
     assert store[f"sm_flow:pos:{CODE}"]["status"] == "CLOSED_EMERGENCY"
+
+
+def test_strict_emergency_blocked_without_zone_extreme(monkeypatch):
+    import data.venue_fallback as vf
+    import smart_money.completed_volume as cv
+    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: None)
+    monkeypatch.setattr(vf, "fallback_depth_book", lambda *a, **k: {
+        "bids": [(100.5, 100.0), (100.0, 100.0)],
+        "asks": [(101.5, 100.0), (102.0, 100.0)]})
+    # Same 85% sell tape but price far below supply: NO exit.
+    state = _state(hits=[], sl=95.0, zone_top=120.0, zone_bottom=90.0)
+    w, store = _worker(state, _bars(15_000.0))
+    sent = w._check_open_signals({"AAA": 101.0}, now_ms=30_000)
+    assert sent == 0
+    assert store[f"sm_flow:pos:{CODE}"]["status"] == "OPEN"
 
 
 def test_short_post_tp1_buy_dominance_warns():

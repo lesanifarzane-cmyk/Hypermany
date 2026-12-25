@@ -27,12 +27,23 @@ def _hermetic(monkeypatch):
     monkeypatch.setattr(vf, "_binance_spot_klines_vision", lambda *a, **k: None)
     monkeypatch.setattr(vf, "_bitget_spot_klines", lambda *a, **k: None)
     monkeypatch.setattr(ob, "get_ourbit_tickers", lambda use_cache=True: [])
+    # Owner 2026-12-26: REAL volume evidence must exist for a confirm to
+    # publish -- fixtures now supply a siding net split + readable books
+    # (spot book around the 4.48 test price; futures book around 0.0455).
     monkeypatch.setattr(ob_spot, "get_ourbit_spot_depth",
-                        lambda sym, **k: {"bids": [], "asks": []})
+                        lambda sym, **k: {
+                            "bids": [(4.45, 1000.0), (4.42, 1000.0)],
+                            "asks": [(4.52, 1000.0), (4.55, 1000.0)]})
     monkeypatch.setattr(ct, "fetch_live_price",
                         lambda sym, fallback=0.0: float(fallback or 0.0))
     monkeypatch.setattr(cv, "completed_volume_section", lambda *a, **k: "")
-    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: None)
+    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: {
+        "buy_usd": 70_000.0, "sell_usd": 30_000.0, "net_usd": 40_000.0,
+        "buy_share": 0.7, "source": "binance_spot_vision"})
+    import smart_money.flow_engine as _fe
+    monkeypatch.setattr(_fe, "fetch_flow_depth", lambda s, **k: {
+        "bids": [(0.045, 1_000_000.0), (0.044, 1_000_000.0)],
+        "asks": [(0.046, 1_000_000.0), (0.047, 1_000_000.0)]})
     monkeypatch.setattr(cv, "executed_flow_summary", lambda *a, **k: None)
 
 

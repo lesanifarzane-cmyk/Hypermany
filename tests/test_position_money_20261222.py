@@ -150,10 +150,24 @@ def test_tp3_touch_is_a_win_with_money_lines():
     assert "بخش اول — قیمت زنده" in text  # 60% leg line
 
 
-def test_emergency_exit_flow_fade_no_tp1_is_not_win():
+def _strict_patches(monkeypatch):
+    # Owner 2026-12-26 strict law: emergency exits need the zone
+    # extreme + ~70% opposing flow + adequate REAL depth.
+    import data.venue_fallback as vf
+    import smart_money.completed_volume as cv
+    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: None)
+    monkeypatch.setattr(vf, "fallback_depth_book", lambda *a, **k: {
+        "bids": [(100.5, 100.0), (100.0, 100.0)],
+        "asks": [(101.5, 100.0), (102.0, 100.0)]})
+
+
+def test_emergency_exit_flow_fade_no_tp1_is_not_win(monkeypatch):
+    _strict_patches(monkeypatch)
     state = _base_state()
     state["hits"] = []
     state["sl"] = 95.0
+    state["zone_top"] = 101.5
+    state["zone_bottom"] = 90.0
 
     def klines(symbol, **kw):
         rows = []
@@ -175,10 +189,13 @@ def test_emergency_exit_flow_fade_no_tp1_is_not_win():
     assert "🚨 خروج اضطراری" in text
 
 
-def test_emergency_exit_with_tp1_is_win():
+def test_emergency_exit_with_tp1_is_win(monkeypatch):
+    _strict_patches(monkeypatch)
     state = _base_state()
     state["hits"] = [("TP1", 103.2)]
     state["sl"] = position_money.be_gap_sl(100.0, "LONG")  # 100.2
+    state["zone_top"] = 101.5
+    state["zone_bottom"] = 90.0
 
     def klines(symbol, **kw):
         rows = []

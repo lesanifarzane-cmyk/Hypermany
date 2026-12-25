@@ -1201,10 +1201,13 @@ class SpotHunterWorker:
                 self._bump_reject("pool_maintain")
                 continue
             in_wl = base in watchlist
+            # Owner 2026-12-26: the assessment-zone window NO LONGER
+            # blocks the spot pool (it was the silent spot choke -- most
+            # fresh pure-crypto pairs sit in assessment).  Shadow-counted
+            # for diagnostics only.
             assess_end = int(r.get("assess_end_time_ms") or 0)
             if assess_end > now and not in_wl:
-                self._bump_reject("pool_assess")
-                continue
+                self._bump_reject("shadow_pool_assess")
             if not is_pure_crypto_spot_asset(
                 base,
                 full_name=str(r.get("full_name") or ""),
