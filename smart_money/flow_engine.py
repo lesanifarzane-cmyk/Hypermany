@@ -419,12 +419,22 @@ def _supplement_bars_with_purity(symbol: str, bars: list[dict[str, float]],
 # ─────────────────────────── metrics ───────────────────────────
 
 def _executed_share(bars: Sequence[Mapping[str, float]], lookback: int) -> tuple[float, float, float]:
-    """(buy_share, executed_buy_usd, executed_sell_usd) over the last N bars."""
+    """(buy_share, executed_buy_usd, executed_sell_usd) over the last N bars.
+
+    Owner 2026-12-25 audit: the share is computed ONLY over bars that
+    carry a real taker split (taker_buy_quote > 0).  Mixing impure
+    (Ourbit-only) bars into the denominator read missing purity as
+    100% sell -> the all-SHORT bias the owner reported.  Impure bars are
+    EXCLUDED entirely; when NO bar in the window is pure the side is
+    UNKNOWN -- the neutral 0.5 (never-signed) guard, never a sell read.
+    """
     buy = 0.0
     total = 0.0
     for b in list(bars)[-lookback:]:
         vol = float(b.get("volume_quote") or 0.0)
         tb = float(b.get("taker_buy_quote") or 0.0)
+        if tb <= 0.0 or vol <= 0.0:
+            continue
         buy += tb
         total += vol
     if total <= 0:
@@ -433,11 +443,17 @@ def _executed_share(bars: Sequence[Mapping[str, float]], lookback: int) -> tuple
 
 
 def _cvd_usd(bars: Sequence[Mapping[str, float]], lookback: int) -> float:
-    """Cumulative volume delta (executed buy − sell) over N bars."""
+    """Cumulative volume delta (executed buy - sell) over PURE bars only.
+
+    Impure bars (no taker split) are skipped: counting them as pure
+    sell fabricated a fake negative CVD (owner 2026-12-25 audit).
+    """
     delta = 0.0
     for b in list(bars)[-lookback:]:
         vol = float(b.get("volume_quote") or 0.0)
         tb = float(b.get("taker_buy_quote") or 0.0)
+        if tb <= 0.0 or vol <= 0.0:
+            continue
         delta += (2.0 * tb) - vol
     return delta
 
@@ -1655,9 +1671,27 @@ class FlowEngineWorker:
         for b in list(bars)[-4:]:
             vol = float(b.get("volume_quote") or 0.0)
             tb = float(b.get("taker_buy_quote") or 0.0)
+            if tb <= 0.0 or vol <= 0.0:
+                continue
             buy += tb
             total += vol
-            any_taker = any_taker or tb > 0.0
+            any_taker = True
+        if total <= 0 or not any_taker:
+            # Owner 2026-12-25: production bars come via the raw Ourbit
+            # path (no supplement) -- attach Binance/Bitget taker purity
+            # before declaring the side unknown.
+            try:
+                _supplement_bars_with_purity(symbol, bars)
+            except Exception:
+                return None
+            for b in list(bars)[-4:]:
+                vol = float(b.get("volume_quote") or 0.0)
+                tb = float(b.get("taker_buy_quote") or 0.0)
+                if tb <= 0.0 or vol <= 0.0:
+                    continue
+                buy += tb
+                total += vol
+                any_taker = True
         if total <= 0 or not any_taker:
             # No real taker split on any bar: side is UNKNOWN -- never read
             # missing purity as 100% sell (honest-empty law).

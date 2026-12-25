@@ -388,3 +388,102 @@ def fallback_depth_book(symbol: str, *, futures: bool = False,
     except Exception:
         pass
     return {"bids": [], "asks": []}
+
+
+# ── recent executed trades (net buy/sell source for the VSM lane) ──────
+
+def _binance_futures_trades(symbol: str, limit: int, *,
+                            opener=None) -> list[dict[str, Any]] | None:
+    """Binance USD-M futures aggregated trades, newest first window.
+
+    Row shape consumed by ``buy_sell_split``: ts_ms / price / qty / is_buy
+    (aggTrade ``m`` = buyer is maker, so the taker bought iff not m).
+    """
+    sym = _is_usdt_symbol(symbol)
+    url = (f"{BINANCE_FUTURES}/fapi/v1/aggTrades?symbol={sym}"
+           f"&limit={max(1, min(int(limit), 1000))}")
+    data = _hc_get(url, opener=opener)
+    if not isinstance(data, list):
+        return None
+    out: list[dict[str, Any]] = []
+    for row in data:
+        try:
+            if not isinstance(row, dict):
+                continue
+            px = _f(row.get("p"))
+            qty = _f(row.get("q"))
+            if px <= 0 or qty <= 0:
+                continue
+            out.append({
+                "ts_ms": int(_f(row.get("T"))),
+                "price": px, "qty": qty,
+                "quote_usd": px * qty,
+                "is_buy": not bool(row.get("m")),
+            })
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def _bitget_futures_trades(symbol: str, limit: int, *,
+                           opener=None) -> list[dict[str, Any]] | None:
+    """Bitget USDT-futures recent trades (fallback when Binance fails)."""
+    sym = _is_usdt_symbol(symbol)
+    url = (f"{BITGET_SPOT}/api/v2/mix/market/trades?symbol={sym}"
+           f"&productType=USDT-FUTURES&limit={max(1, min(int(limit), 100))}")
+    data = _hc_get(url, opener=opener)
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("data")
+    if not isinstance(rows, list):
+        return None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            if not isinstance(row, dict):
+                continue
+            px = _f(row.get("price"))
+            qty = _f(row.get("sizeBase") or row.get("size") or row.get("qty"))
+            if px <= 0 or qty <= 0:
+                continue
+            side = str(row.get("side") or "").strip().lower()
+            out.append({
+                "ts_ms": int(_f(row.get("ts") or row.get("timestamp") or row.get("tsMerge"))),
+                "price": px, "qty": qty,
+                "quote_usd": px * qty,
+                "is_buy": side == "buy",
+            })
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def fetch_recent_trades(symbol: str, *, futures: bool = True,
+                        limit: int = 1000, opener=None) -> list[dict[str, Any]]:
+    """Recent EXECUTED trades from Binance → Bitget (owner 2026-12-25).
+
+    Ourbit exposes no public trade tape, so the executed buy/sell split
+    on futures cards must come from a venue that prints trades.  Honest
+    empty list on any failure — callers treat [] as 'side unknown',
+    never as zero net buy.
+    """
+    key = ("trades", "binance_futures" if futures else "binance_spot",
+           _is_usdt_symbol(symbol), int(limit))
+    cached = _cached(repr(key))
+    if cached is not None:
+        return [dict(r) for r in cached]
+    if futures:
+        rows = _binance_futures_trades(symbol, limit, opener=opener)
+        if rows:
+            _cache_put(repr(key), rows)
+            return [dict(r) for r in rows]
+        rows = _bitget_futures_trades(symbol, limit, opener=opener)
+        if rows:
+            _cache_put(repr(key), rows)
+            return [dict(r) for r in rows]
+        return []
+    rows = _binance_futures_trades(symbol, limit, opener=opener)
+    if rows:
+        _cache_put(repr(key), rows)
+        return [dict(r) for r in rows]
+    return []
