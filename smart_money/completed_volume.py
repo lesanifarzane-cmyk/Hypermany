@@ -45,6 +45,27 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _unit_safe_base(base: float, quote: float, px: float) -> float:
+    """Token base consistent with the candle's own USD turnover.
+
+    Owner 2026-12-25 audit: Ourbit futures ``volume`` is in scaled
+    contract lots (e.g. BTC 1e-4 coin), so reading it as coins printed
+    '2,404,408 BTC' next to an $11.9M candle.  The candle's real USD
+    turnover is authoritative -- when the raw base contradicts
+    quote/close by >50% it is a lot-scaled reading and the coin base is
+    derived from the turnover itself.  Ratios are scale-invariant, so
+    correcting every bar the same way keeps baselines honest too.
+    """
+    base = float(base or 0.0)
+    quote = float(quote or 0.0)
+    px = float(px or 0.0)
+    if px > 0 and quote > 0:
+        implied = quote / px
+        if implied > 0 and (base <= 0 or abs(base - implied) > 0.5 * implied):
+            return implied
+    return base
+
+
 def _ourbit_closed_bars(symbol: str, *, futures: bool, interval: str,
                         limit: int) -> list[dict[str, float]]:
     """Closed Ourbit rows (base + quote) for ``interval`` — empty when dead."""
@@ -63,11 +84,15 @@ def _ourbit_closed_bars(symbol: str, *, futures: bool, interval: str,
                     ts_ms = _row_ts_ms(row.get("timestamp"))
                     if ts_ms <= 0:
                         continue
+                    _px = float(row.get("close") or 0.0)
+                    _tov = float(row.get("turnover") or 0.0)
                     out.append({
                         "open_time_ms": ts_ms,
                         "close_time_ms": ts_ms + step - 1,
-                        "volume_base": float(row.get("volume") or 0.0),
-                        "volume_quote": float(row.get("turnover") or 0.0),
+                        "close": _px,
+                        "volume_base": _unit_safe_base(
+                            float(row.get("volume") or 0.0), _tov, _px),
+                        "volume_quote": _tov,
                     })
         else:
             from data.ourbit_spot import get_ourbit_spot_klines
@@ -78,12 +103,16 @@ def _ourbit_closed_bars(symbol: str, *, futures: bool, interval: str,
                 limit=max(int(limit or 30) + 1, 2), now_ms=_now_ms())
             for bar in (bars or ()):
                 try:
+                    _px = float(bar.get("close") or 0.0)
+                    _vq = float(bar.get("volume_quote") or 0.0)
                     out.append({
                         "open_time_ms": int(bar.get("open_time_ms") or 0),
                         "close_time_ms": int(bar.get("close_time_ms")
                                                or (int(bar.get("open_time_ms") or 0) + step - 1)),
-                        "volume_base": float(bar.get("volume_base") or 0.0),
-                        "volume_quote": float(bar.get("volume_quote") or 0.0),
+                        "close": _px,
+                        "volume_base": _unit_safe_base(
+                            float(bar.get("volume_base") or 0.0), _vq, _px),
+                        "volume_quote": _vq,
                     })
                 except Exception:
                     continue
@@ -223,13 +252,18 @@ def completed_volume_section(symbol: str, *, futures: bool = True,
         rows5m = _ourbit_closed_bars(sym, futures=futures, interval="5m", limit=96)
         rows5m = [r for r in rows5m if r["close_time_ms"] <= now_ms]
         purity5m = _fallback_purity(sym, interval="5m", futures=futures, opener=opener)
-        vol5m_base = float(rows5m[-1].get("volume_base") or 0.0) if rows5m else 0.0
+        def _safe_row(r):
+            return _unit_safe_base(float(r.get("volume_base") or 0.0),
+                                   float(r.get("volume_quote") or 0.0),
+                                   float(r.get("close") or 0.0))
+        vol5m_base = _safe_row(rows5m[-1]) if rows5m else 0.0
         vol5m_quote = float(rows5m[-1].get("volume_quote") or 0.0) if rows5m else 0.0
-        prior5m = [float(r["volume_base"]) for r in rows5m[:-1] if r["volume_base"] > 0]
+        prior5m = [_safe_row(r) for r in rows5m[:-1] if r["volume_base"] > 0]
         baseline5m = _trimmed_baseline_mean(prior5m)
-        usd5m = float((purity5m or {}).get("volume_quote") or 0.0) or vol5m_quote
-        buy5m = float((purity5m or {}).get("taker_buy_quote") or 0.0)
-        sell5m = float((purity5m or {}).get("taker_sell_quote") or 0.0)
+        # Owner 2026-12-25: the USD of a completed candle is that same
+        # candle's real Ourbit turnover (exact, same venue/candle); the
+        # Binance purity quote is only a fallback when turnover is absent.
+        usd5m = vol5m_quote or float((purity5m or {}).get("volume_quote") or 0.0)
         has5m = vol5m_base > 0 or usd5m > 0
         if has5m:
             ratio5m = float(vol5m_base / baseline5m) if baseline5m > 0 and vol5m_base > 0 else 0.0
@@ -241,11 +275,11 @@ def completed_volume_section(symbol: str, *, futures: bool = True,
         rows1m = _ourbit_closed_bars(sym, futures=futures, interval="1m", limit=60)
         rows1m = [r for r in rows1m if r["close_time_ms"] <= now_ms]
         purity1m = _fallback_purity(sym, interval="1m", futures=futures, opener=opener)
-        vol1m_base = float(rows1m[-1].get("volume_base") or 0.0) if rows1m else 0.0
+        vol1m_base = _safe_row(rows1m[-1]) if rows1m else 0.0
         vol1m_quote = float(rows1m[-1].get("volume_quote") or 0.0) if rows1m else 0.0
-        prior1m = [float(r["volume_base"]) for r in rows1m[:-1] if r["volume_base"] > 0]
+        prior1m = [_safe_row(r) for r in rows1m[:-1] if r["volume_base"] > 0]
         baseline1m = _trimmed_baseline_mean(prior1m)
-        usd1m = float((purity1m or {}).get("volume_quote") or 0.0) or vol1m_quote
+        usd1m = vol1m_quote or float((purity1m or {}).get("volume_quote") or 0.0)
         has1m = vol1m_base > 0 or usd1m > 0
         if has1m:
             ratio1m = float(vol1m_base / baseline1m) if baseline1m > 0 and vol1m_base > 0 else 0.0
@@ -255,8 +289,6 @@ def completed_volume_section(symbol: str, *, futures: bool = True,
 
         if not has5m and not has1m:
             return ""
-        if buy5m > 0 or sell5m > 0:
-            lines.append(f"خرید/فروش (USD): <b>{_fmt_usd(buy5m)} / {_fmt_usd(sell5m)}</b>")
         return "\n".join(lines)
     except Exception as exc:
         logger.debug("completed_volume_section_failed symbol=%s error=%s", sym_in, str(exc)[:140])
@@ -348,6 +380,85 @@ def buy_sell_net(symbol: str, *, interval: str = "5m",
             "net_usd": buy - sell,
             "buy_share": (buy / total) if total > 0 else 0.0,
             "source": str(purity.get("source") or ""),
+        }
+    except Exception:
+        return None
+
+
+def executed_flow_summary(symbol: str, *, futures: bool = False,
+                          opener=None) -> Optional[dict]:
+    """Executed 15m buy/sell + 1h CVD + last-bar/median from the real tape.
+
+    Source chain (owner 2026-12-25): Binance (futures or spot) 5m klines
+    with their taker split, Bitget fallback.  Only CLOSED bars with a
+    real taker split count (pure subset -- missing purity is never read
+    as sell).  Returns ``None`` when no pure bar exists in the last hour
+    so the card prints an honest unavailable line instead of $0.
+    """
+    sym = _base_symbol(symbol)
+    if not sym:
+        return None
+    step = _step_ms("5m")
+    slot = _now_ms() - (_now_ms() % step)
+    try:
+        from data import venue_fallback as vf
+        import statistics as _stats
+
+        rows = None
+        source = ""
+        if futures:
+            rows = vf._binance_futures_klines(f"{sym}USDT", "5m", 25, opener=opener)
+            source = "binance_futures"
+        else:
+            rows = vf._binance_spot_klines(f"{sym}USDT", "5m", 25, opener=opener)
+            source = "binance_spot"
+        if not rows:
+            rows = vf._bitget_spot_klines(f"{sym}USDT", "5m", 25, opener=opener)
+            source = "bitget_spot"
+        if not rows:
+            return None
+        bars: list[dict[str, float]] = []
+        for row in rows:
+            try:
+                if isinstance(row, Mapping):
+                    ts = int(row.get("open_time_ms") or 0)
+                    if ts >= slot:
+                        continue
+                    vb = float(row.get("volume_base") or 0.0)
+                    buy_b = float(row.get("buy_vol_base") or 0.0)
+                    px = float(row.get("close") or 0.0)
+                    bars.append({"vol_quote": vb * px,
+                                 "taker_buy": buy_b * px})
+                    continue
+                ts = int(float(row[0]))
+                if ts >= slot:
+                    continue
+                vb = float(row[5]) if len(row) > 5 else 0.0
+                vq = float(row[7]) if len(row) > 7 else vb * float(row[4] or 0.0)
+                tb = float(row[10]) if len(row) > 10 else 0.0
+                bars.append({"vol_quote": vq, "taker_buy": tb})
+            except (TypeError, ValueError, IndexError):
+                continue
+        if len(bars) < 3:
+            return None
+        pure = [b for b in bars if b["taker_buy"] > 0 and b["vol_quote"] > 0]
+        if not pure:
+            return None
+        last3 = pure[-3:]
+        buy15 = sum(b["taker_buy"] for b in last3)
+        tot15 = sum(b["vol_quote"] for b in last3)
+        last12 = pure[-12:]
+        cvd1h = sum(2.0 * b["taker_buy"] - b["vol_quote"] for b in last12)
+        prior_vols = [b["vol_quote"] for b in bars[:-1][-24:] if b["vol_quote"] > 0]
+        med = _stats.median(prior_vols) if prior_vols else 0.0
+        vol_ratio = (bars[-1]["vol_quote"] / med) if med > 0 else 0.0
+        return {
+            "buy_15m_usd": float(buy15),
+            "sell_15m_usd": float(max(0.0, tot15 - buy15)),
+            "buy_share_15m": float(buy15 / tot15) if tot15 > 0 else 0.5,
+            "cvd_1h_usd": float(cvd1h),
+            "vol_ratio": float(vol_ratio),
+            "source": source,
         }
     except Exception:
         return None

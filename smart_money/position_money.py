@@ -226,7 +226,8 @@ def money_block_lines(*, entry: float, stop: float,
                       targets: Sequence[float] = (),
                       direction: str, e2: float | None = None,
                       leverage: int | None = None,
-                      position: float | None = None) -> list[str]:
+                      position: float | None = None,
+                      header: str | None = None) -> list[str]:
     """The «مدیریت سرمایه» section of the initial VSM card — Persian-only.
 
     Shows the two-zone BUY plan (60% live zone + 40% safe zone) and the
@@ -238,7 +239,7 @@ def money_block_lines(*, entry: float, stop: float,
     safe_amt = pos * SAFE_LEG_PCT / 100.0
     risk_pct = sl_distance_pct(direction, e, float(stop or 0.0))
     lines = [
-        "💰 <b>مدیریت سرمایه (کراس)</b>",
+        f"💰 <b>{header or 'مدیریت سرمایه (کراس)'}</b>",
         f"💵 <b>سرمایه کل:</b> <code>{int(ACCOUNT_USD):,}</code> دلار · "
         f"<b>ورود به هر معامله:</b> ۱۰٪ (<code>{fmt_usd(pos)}</code>)",
         "",

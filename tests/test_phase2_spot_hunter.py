@@ -340,7 +340,10 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
     assert "VIVA-HYMY-S0000001" in sent[0]
     assert "ARBUSDT" in sent[0]
     assert "#74" in sent[0] and "$724.00M" in sent[0]
-    assert "DIRECTION: BUY (SPOT)" in sent[0]
+    # Owner 2026-12-25: VSMS mirror format -- direction rides the symbol
+    # line (لانگ), venue lives in the market-quality section.
+    assert "VSMS · جریان سفارشات اسپات" in sent[0]
+    assert "لانگ" in sent[0]
     assert "Ourbit Spot" in sent[0]
     assert worker.last_diag["cred_source"] == "mock"
     # Verify KV prefix is sm_spot_hunter:, NEVER spot_!
