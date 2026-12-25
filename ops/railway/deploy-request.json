@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "d313a7c0356fa1885d1f83d5068de79f39ac491c",
-  "nonce": 56,
-  "note": "Deploy owner 2026-12-25 laws: innovation channel Zone-worker only (ignite INNOV removed); spot rate-band pool gate removed; one-active-signal law across lanes; zone exit; 20x leverage."
+  "base_sha": "ade1374acef774e097b331f6b4f82bc436d55721",
+  "nonce": 57,
+  "note": "Deploy owner 2026-12-25 late laws: chart candles exchange-exact (real Ourbit forming candle, no synthetic/shifted bars); net buy/sell 5m/1m/1h filled from Ourbit deals -> Binance (incl. vision mirror) -> executed trades, honest dash only."
 }
