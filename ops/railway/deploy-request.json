@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "4aed7bc525fdec1ccd6edec424258e4619ee039c",
-  "nonce": 51,
-  "note": "Deploy owner 2026-12-25 card-data audit fix: unit-safe token counts (Ourbit lots), real closed-candle card verification, pure-subset executed buy share/CVD (all-SHORT bias), Binance/Bitget executed trades wired to the VSM ignite lane."
+  "base_sha": "36e66312e3527a303778d381085c0802df92a0e4",
+  "nonce": 52,
+  "note": "Deploy owner 2026-12-25 agreed card format: VSM card restored to the exact agreed structure with exact closed-candle 5m/1m data (unit-safe tokens, same-candle turnover USD), VSMS spot mirror card. Charts/rules untouched."
 }
