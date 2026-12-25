@@ -270,7 +270,8 @@ def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
         "risk_abs": risk,
         "rr_tp2": abs(targets[1] - entry) / risk,
         "trailing": "فعال پس از TP1 (حد ضرر روی ورود)" if trailing_on else "—",
-        "leverage": int(mm_plan.get("leverage") or 10),
+        # Owner 2026-12-25: 20x in every card calculation.
+        "leverage": 20,
         "entry2": float(plan["e2"]),
         "albrox": True, "albrox_tf": str(plan["tf"]),
     }

@@ -631,7 +631,9 @@ def compute_flow_mm(*, price: float, direction: str, low_10h: float,
         "entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
         "risk_abs": risk, "rr_tp2": rr,
         "trailing": "فعال پس از TP1 (حد ضرر روی ورود)",
-        "leverage": min(int(cfg.max_leverage), 10),
+        # Owner 2026-12-25: every position is sized $60 live + $40 safe at
+        # 20x leverage in the card calculations.
+        "leverage": 20,
     }
 
 
@@ -1093,6 +1095,20 @@ def build_ignite_flow_signal(
             f"رشد انفجاری حجم تکمیل‌شده ×{max(r5, r1):.1f} — سطح GOLDEN")
     if 0 < range_12_pct <= 12.0:
         reasons.append(f"فشردگی محدوده ۱۲ کندله ({range_12_pct:.1f}٪)")
+    _zsup = float(zones.get("support") or 0.0)
+    _zres = float(zones.get("resistance") or 0.0)
+    if px > 0 and dirn == "LONG" and _zsup > 0:
+        _d_sup = (px - _zsup) / px * 100.0
+        if _d_sup >= 0:
+            reasons.append(
+                f"فاصله از حمایت ناحیه: {_d_sup:.1f}٪"
+                + (" — ورود روی لبه پایینی ناحیه" if _d_sup <= 2.0 else ""))
+    if px > 0 and dirn == "SHORT" and _zres > 0:
+        _d_res = (_zres - px) / px * 100.0
+        if _d_res >= 0:
+            reasons.append(
+                f"فاصله تا مقاومت ناحیه: {_d_res:.1f}٪"
+                + (" — ورود زیر سقف ناحیه" if _d_res <= 2.0 else ""))
 
     return {
         "base": str(base).upper(),
@@ -1632,9 +1648,20 @@ class FlowEngineWorker:
         base = str(sig.get("base") or "").upper()
         open_pos = self._position_open(base)
         if open_pos is not None:
+            # Owner 2026-12-25 one-active-signal law: while a position is
+            # OPEN on this symbol, NO second signal may publish -- neither
+            # a same-direction repeat nor an opposite-direction flip.
+            # The flip path is: zone/flow exit closes the open leg first
+            # (hit engine), then a FRESH confirmation may open the other
+            # side.  Never LONG+SHORT open at once on one symbol.
             code, state = open_pos
-            return self._publish_update(sig, bars, now_ms,
-                                        code=code, state=state)
+            logger.warning(
+                "flow_repeat_blocked_active_position base=%s open_dir=%s "
+                "new_dir=%s code=%s",
+                base, state.get("direction"), sig.get("direction"), code)
+            self._repeat_blocked_n = int(
+                getattr(self, "_repeat_blocked_n", 0) or 0) + 1
+            return False
         code = str(self.next_code_fn() or "")
         # remember the FIRST card of this symbol so repeats reply under it
         try:
@@ -1873,6 +1900,10 @@ class FlowEngineWorker:
             "capital": float(position_money.ACCOUNT_USD),
             "position_usd": float(position_money.POSITION_USD),
             "e2": float(mm.get("entry2") or 0.0),
+            "zone_resistance": float(sig.get("zone_resistance") or 0.0),
+            "zone_support": float(sig.get("zone_support") or 0.0),
+            "zone_top": float(sig.get("zone_top") or 0.0),
+            "zone_bottom": float(sig.get("zone_bottom") or 0.0),
             "root_id": int(root_id or 0),
             "chart_id": int(chart_id or 0),
             "last_msg_id": int(root_id or 0),
@@ -2091,6 +2122,61 @@ class FlowEngineWorker:
                 "monitor_tf": str(rev.get("monitor_tf") or mon_tf),
                 "detail_fa": f"پاترن ریورسال {mon_tf}"}
 
+    def _zone_exit_check(self, state, px: float):
+        """Owner 2026-12-25 zone exit: a LONG that reaches the major supply
+        zone while the just-closed 5m net is sell-dominant exits THERE
+        (mirror: SHORT into demand with buy dominance).  After the close
+        the flip/product side needs a FRESH confirmation -- the hit
+        engine removes the position from the open index, so the scorer
+        and ignite lanes may only open again on a new signal.  Returns a
+        close-detail dict or None.  Real net only (buy_sell_net pure
+        chain); no data -> no exit, never a guessed dominance.
+        """
+        direction = str(state.get("direction") or "LONG").upper()
+        entry = float(state.get("entry") or 0.0)
+        px = float(px or 0.0)
+        if entry <= 0 or px <= 0:
+            return None
+        symbol = str(state.get("symbol") or "")
+        try:
+            from smart_money.completed_volume import buy_sell_net
+            net = buy_sell_net(symbol, interval="5m", futures=True)
+        except Exception:
+            net = None
+        if not net or (float(net.get("buy_usd") or 0.0)
+                       + float(net.get("sell_usd") or 0.0)) <= 0:
+            return None
+        buy_share = float(net.get("buy_share") or 0.5)
+        if direction == "LONG":
+            if px <= entry:
+                return None
+            supply = (float(state.get("zone_resistance") or 0.0)
+                      or float(state.get("zone_top") or 0.0))
+            if supply <= 0 or px < supply * 0.99:
+                return None
+            if buy_share > 0.40:
+                return None
+            return {
+                "reason_code": "CLOSED_ZONE_EXIT",
+                "detail_fa": (f"نزدیک زون عرضه {supply:.6g} + خالص فروش "
+                              f"غالب ۵ دقیقه (سهم خرید {buy_share * 100:.0f}٪)"),
+            }
+        if direction == "SHORT":
+            if px >= entry:
+                return None
+            demand = (float(state.get("zone_support") or 0.0)
+                      or float(state.get("zone_bottom") or 0.0))
+            if demand <= 0 or px > demand * 1.01:
+                return None
+            if buy_share < 0.60:
+                return None
+            return {
+                "reason_code": "CLOSED_ZONE_EXIT",
+                "detail_fa": (f"نزدیک زون تقاضا {demand:.6g} + خالص خرید "
+                              f"غالب ۵ دقیقه (سهم خرید {buy_share * 100:.0f}٪)"),
+            }
+        return None
+
     def _emergency_exit_check(self, state, px: float, now_ms: int, *,
                              tp1_hit: bool, severe_flow: bool = False):
         """Whole evaluation — returns a dict or None."""
@@ -2132,6 +2218,7 @@ class FlowEngineWorker:
                 "CLOSED_WIN_TRAIL_TP2": "🏁",
                 "CLOSED_WIN_EMERGENCY": "🚨",
                 "CLOSED_EMERGENCY": "🚨",
+                "CLOSED_ZONE_EXIT": "🧱",
                 "CLOSED_SL": "🛑",
             }.get(status, "🏁")
         lines = [
@@ -2324,13 +2411,22 @@ class FlowEngineWorker:
                 # immediate exit (same engines as the wallet pipeline).
                 # Post-TP1/TP2 (S9 two-stage law) the flow-fade leg only
                 # auto-exits on a SEVERE fade; reversal stays immediate.
+                # Zone exit first (owner 2026-12-25): reaching the major
+                # supply/demand zone with opposing net dominance closes
+                # the leg right there; the flip needs a fresh signal.
                 try:
-                    close_detail = self._emergency_exit_check(
-                        new_state, px=float(px), now_ms=int(now_ms),
-                        tp1_hit=("TP1" in known),
-                        severe_flow=bool(_warn_level))
+                    close_detail = self._zone_exit_check(new_state,
+                                                         float(px))
                 except Exception:
                     close_detail = None
+                if close_detail is None:
+                    try:
+                        close_detail = self._emergency_exit_check(
+                            new_state, px=float(px), now_ms=int(now_ms),
+                            tp1_hit=("TP1" in known),
+                            severe_flow=bool(_warn_level))
+                    except Exception:
+                        close_detail = None
                 if close_detail is not None:
                     close_price = float(px)
                     close_reason = close_detail.get("reason_code") or "CLOSED_EMERGENCY"
@@ -2350,6 +2446,9 @@ class FlowEngineWorker:
                 elif close_reason == "CLOSED_EMERGENCY":
                     detail = str(close_detail.get("detail_fa") or "") if close_detail else ""
                     close_label = f"🚨 خروج اضطراری" + (f" — {detail}" if detail else "")
+                elif close_reason == "CLOSED_ZONE_EXIT":
+                    detail = str(close_detail.get("detail_fa") or "") if close_detail else ""
+                    close_label = f"🧱 خروج در زون عرضه/تقاضا" + (f" — {detail}" if detail else "")
                 else:
                     close_label = "🏁 بستن پوزیشن"
                 card = self._hit_card_fa(

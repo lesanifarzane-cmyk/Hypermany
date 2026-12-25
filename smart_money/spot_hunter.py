@@ -894,6 +894,10 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
                      f"<b><code>{_fmt_price(_tgts[1])}</code></b> / "
                      f"<b><code>{_fmt_price(_tgts[2])}</code></b>")
     lines.append("• <b>حد ضرر شناور:</b> غیرفعال (اسپات)")
+    if float(sig.invalidation or 0.0) > 0:
+        lines.append(
+            f"• <b>شرط ورود:</b> حفظ قیمت بالای <code>{_fmt_price(sig.invalidation)}</code> "
+            f"و ادامه فشار خرید در کندل بعدی — ورود صرفاً پیشنهاد تحلیلی است")
     lines.append("")
     # ── reasons ──
     lines.append("📋 <b>دلایل</b>")
@@ -1143,8 +1147,12 @@ class SpotHunterWorker:
             # Owner 2026-12-24 answers: ≥$500k 24h volume, NO upper cap.
             if vq < min_vq:
                 continue
-            if not in_wl and (rate < -0.14 or rate > float(self.cfg.explosive_max_rate_24h)):
-                continue
+            # Owner 2026-12-25 (spot-silence audit): the old [-14%, +300%]
+            # 24h-rate band was an extra selection gate beyond the >=$500k
+            # law -- it excluded exactly the beaten-down bottom
+            # accumulators this hunter exists to catch.  Selection is
+            # liquidity + purity only; the scorer's own rate logic
+            # (explosive/accum lanes) still judges each candidate.
             # Skip new listings (<7d) — covered by the Ourbit Innovation Zone.
             first_ms = int(r.get("first_open_time_ms") or r.get("open_time_ms") or 0)
             if first_ms > 0 and (now - first_ms) < min_age_ms:
@@ -1236,6 +1244,7 @@ class SpotHunterWorker:
         for k in [k for k, v in cds.items() if now - int((v or {}).get("ts") or 0) > 72 * 3_600_000]:
             cds.pop(k, None)
         pair_ms = self._state.setdefault("pair_ms", {})
+        suppressed_repeats = 0
         for k in [k for k, v in pair_ms.items()
                   if not [t for t in (v or ())
                           if now - int(t) <= 72 * 3_600_000]]:
@@ -1263,10 +1272,21 @@ class SpotHunterWorker:
                 continue
             if not publish or self.publisher is None:
                 continue
-            # Domino threading (owner 2026-12-21): a repeat of the same base
-            # keeps the FIRST unique code and replies to the previous message
-            # of the same thread — never a new standalone card.
+            # Owner 2026-12-25 one-active-signal law (spot): while the
+            # previous signal on this base is still ACTIVE (inside its
+            # cooldown window -- spot has no TP/SL close engine, so the
+            # window is the lifecycle), NO repeat publishes -- no UPDATE
+            # reply, no score-escalation exception.  After the window
+            # expires the previous signal is done and the next one is a
+            # FRESH standalone card with a new code.
             first_rec = cds.get(sig.base) if isinstance(cds.get(sig.base), Mapping) else {}
+            if first_rec.get("code"):
+                _age = now - int(first_rec.get("ts") or 0)
+                _cd_ms = int(self.cfg.cooldown_hours * 3_600_000)
+                if _age < _cd_ms:
+                    suppressed_repeats += 1
+                    continue
+                first_rec = {}
             reply_to = 0
             if first_rec.get("code"):
                 sig.is_repeat = True
@@ -1342,6 +1362,7 @@ class SpotHunterWorker:
         if sent > 0:
             self._save_state()
         self.last_diag["sent"] = sent
+        self.last_diag["suppressed_repeats"] = suppressed_repeats
         logger.info(
             "spot_hunter_scan cred=%s(%d) ob=%d/%d/%d wl=%d/%d hg=%d found=%d sent=%d",
             self.last_diag.get("cred_source", ""),
