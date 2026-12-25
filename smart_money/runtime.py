@@ -988,11 +988,27 @@ class SmartMoneyRuntime:
                     o, h = float(r["open"]), float(r["high"])
                     low, c = float(r["low"]), float(r["close"])
                     v = float(r["volume"])
+                    # Owner 2026-12-25 audit: Ourbit futures ``volume`` is
+                    # in scaled contract units (BTC lots), NOT coins --
+                    # reading it raw printed '2,404,408 BTC' on cards.
+                    # The real USD turnover is authoritative; the token
+                    # base is derived from it whenever the raw figure
+                    # contradicts turnover/close by >50%.
+                    try:
+                        turnover = float(r.get("turnover") or 0.0)
+                    except Exception:
+                        turnover = 0.0
+                    usd = turnover if turnover > 0 else v * c
+                    base_qty = v
+                    if c > 0 and usd > 0:
+                        implied = usd / c
+                        if base_qty <= 0 or abs(base_qty - implied) > 0.5 * implied:
+                            base_qty = implied
                     rows.append({
                         "open_time_ms": ts_ms,
                         "close_time_ms": ts_ms + step_ms - 1,
                         "open": o, "high": h, "low": low, "close": c,
-                        "volume_base": v, "volume_quote": v * c,
+                        "volume_base": base_qty, "volume_quote": usd,
                     })
                 except Exception:
                     continue
@@ -1066,6 +1082,17 @@ class SmartMoneyRuntime:
         if "VSM" in lanes:
             ticker_fns["VSM"] = _vsm_tickers
             lane_klines["VSM"] = _vsm_klines
+            # Owner 2026-12-25 audit: the VSM lane had NO deals source, so
+            # every buy/sell split read 0/0 ('net buy always zero').  Ourbit
+            # prints no trade tape -- executed trades come from Binance
+            # futures aggTrades (Bitget fallback), honestly empty on failure.
+            def _vsm_deals(sym: str):
+                try:
+                    from data.venue_fallback import fetch_recent_trades
+                    return fetch_recent_trades(sym, futures=True, limit=1000)
+                except Exception:
+                    return []
+            lane_deals["VSM"] = _vsm_deals
 
         def _publish(text: str, lane: str):
             if self.config.publication_paused:
