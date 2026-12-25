@@ -543,14 +543,14 @@ def test_label_card_carries_live_price_warning_status_and_completed_count():
 def test_confirm_card_carries_live_price_confirmed_status_and_completed_count():
     from smart_money.volume_ignite import IgnitionEngine
     text = IgnitionEngine._format_confirm("AAAUSDT", {
-        "kind": "1m", "base_1m": 400.0, "usd_1m": 120_000.0,
-        "buy_tokens": 320.0, "sell_tokens": 80.0, "label_code": "VIVA-HYMY-I0000123",
+        "kind": "1m", "base_1m": 48_000.0, "usd_1m": 120_000.0,
+        "buy_tokens": 38_400.0, "sell_tokens": 9_600.0, "label_code": "VIVA-HYMY-I0000123",
         "price": 2.5, "ratio": 6.6, "ratio_5m": 6.6, "ratio_1m": 7.2,
     }, lane="SPOT")
     assert "قیمت لایو" in text and "2.5" in text
     assert "تایید" in text and "وضعیت:" in text and "هشدار" not in text
     assert "حجم تکمیل‌شده" in text and "6.6" in text
-    assert "320" in text and "80" in text
+    assert "38,400" in text and "9,600" in text
 
 
 def _label_and_growth(reg, ts=1_000_000):

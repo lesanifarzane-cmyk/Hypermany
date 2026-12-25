@@ -487,6 +487,15 @@ def get_ourbit_spot_klines(
         c_px = _f(cs_[i])
         q_vol = _f(qs_[i]) if i < len(qs_) else 0.0
         v_quote = _f(vs_[i]) if i < len(vs_) else (q_vol * c_px)
+        # Owner 2026-12-25 audit: the q/v orientation of this feed cannot
+        # be trusted blindly.  Decide by price arithmetic -- base x close
+        # must reproduce the quote volume.  Swap labels ONLY when the
+        # current reading is impossible and the swapped one is consistent.
+        if c_px > 0 and q_vol > 0 and v_quote > 0:
+            _cur = abs(q_vol * c_px - v_quote) <= 0.5 * max(q_vol * c_px, v_quote)
+            _swp = abs(v_quote * c_px - q_vol) <= 0.5 * max(v_quote * c_px, q_vol)
+            if not _cur and _swp:
+                q_vol, v_quote = v_quote, q_vol
         bars.append({
             "open_time_ms": t_ms,
             "close_time_ms": t_ms + step_sec * 1000 - 1,

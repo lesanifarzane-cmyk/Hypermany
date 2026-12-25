@@ -533,11 +533,37 @@ class VolumeIgnitionRegistry:
             lines.append(f"🎯 TP{i} (+{pct_level * 100:.0f}%): <b>{_price(px)}$</b>")
         return lines
 
+    def suppress_label(self, symbol: str) -> None:
+        """Clear a just-fired label the real-candle verification rejected
+        (owner 2026-12-25)."""
+        sym = _norm_sym(symbol)
+        with self._lock:
+            st = self._states.get(sym)
+            if st is not None:
+                st.burst = None
+                st.label_code = ""
+                st.label_ms = 0
+
     def set_label_msg_id(self, symbol: str, msg_id: int) -> None:
         with self._lock:
             st = self._states.get(_norm_sym(symbol))
             if st is not None:
                 st.label_msg_id = int(msg_id or 0)
+
+    def update_label_payload(self, symbol: str, fields: Mapping[str, Any],
+                             *, starter_vol: float | None = None) -> bool:
+        """Rewrite the stored burst label payload with REAL-candle values
+        (owner 2026-12-25: cards must never show delta-estimate numbers)."""
+        sym = _norm_sym(symbol)
+        with self._lock:
+            st = self._states.get(sym)
+            if st is None or st.burst is None:
+                return False
+            if isinstance(st.burst.label_payload, dict):
+                st.burst.label_payload.update(fields)
+            if starter_vol is not None:
+                st.burst.starter_5m_vol = float(starter_vol)
+            return True
 
     def set_label_chart_id(self, symbol: str, chart_id: int) -> None:
         with self._lock:
@@ -676,6 +702,8 @@ class IgnitionEngine(threading.Thread):
         self._burst_lane: dict[str, str] = {}
         # 5m floor already scanned (avoids double-counting two ticks in one window)
         self._last_floor: int = -1
+        # symbol -> last ALBROX plan built for its card chart (VSM MM lines)
+        self._chart_plans: dict[str, Any] = {}
 
     # ── per-lane venue dispatch ─────────────────────────────────────────
     def _lane_of(self, sym: str) -> str:
@@ -722,6 +750,125 @@ class IgnitionEngine(threading.Thread):
             if int(now) % 300 < 65:
                 self._scan_5m(now_ms)
         self._scan_bursts(now_ms)
+
+    @staticmethod
+    def _unit_safe_tokens(tok: float, usd: float, px: float) -> float:
+        """Token volume that satisfies tok x px ~= usd.
+
+        Ourbit futures ``volume`` is in contract units that are scaled
+        per-contract (e.g. BTC lots of 1e-4 coin): reading it as coins
+        printed '2,404,408 BTC' for an $11.9M candle (owner 2026-12-25
+        audit).  When the raw token figure contradicts the USD figure at
+        the candle price by >50%, the USD figure is authoritative and
+        tokens are derived as usd/px -- always internally consistent.
+        """
+        tok = float(tok or 0.0)
+        usd = float(usd or 0.0)
+        px = float(px or 0.0)
+        if px > 0 and usd > 0:
+            implied = usd / px
+            if tok <= 0 or abs(tok - implied) > 0.5 * implied:
+                return implied
+        return tok
+
+    @staticmethod
+    def _unit_safe_split(buy: float, sell: float, usd: float,
+                         px: float) -> tuple[float, float]:
+        """Buy/sell token pair consistent with the bar's USD total.
+
+        The pair is rescaled PROPORTIONALLY (ratio preserved) only when
+        its total contradicts usd/px by >2x either way (scaled contract
+        units, or a recent-trades subset covering <50% of the bar); a
+        plausible subset keeps its real ratio and magnitude.
+        """
+        buy = float(buy or 0.0)
+        sell = float(sell or 0.0)
+        usd = float(usd or 0.0)
+        px = float(px or 0.0)
+        total = buy + sell
+        if px > 0 and usd > 0 and total > 0:
+            implied = usd / px
+            if implied > 0 and (total < 0.5 * implied or total > 2.0 * implied):
+                k = implied / total
+                buy *= k
+                sell *= k
+        return buy, sell
+
+    def _real_closed_5m(self, sym: str, now_ms: int) -> dict[str, Any] | None:
+        """REAL previous-closed 5m candle + quiet baseline from real
+        prior closed candles (owner law: at the first minute of the live
+        candle, read the completed candle before it -- never a rolling
+        24h-ticker delta estimate on the card)."""
+        fn = self._klines_fn_for(sym)
+        if fn is None:
+            return None
+        try:
+            self._fetch_limiter()
+            rows = list(fn(sym, "5m", 120) or ())
+        except Exception:
+            return None
+
+        def _tu(r):
+            tok = float(r.get("volume_base") or r.get("vol_base")
+                        or r.get("volume") or 0.0)
+            usd = float(r.get("volume_quote") or r.get("turnover")
+                        or r.get("vol_usd") or r.get("quote_volume") or 0.0)
+            px = float(r.get("close") or r.get("close_price") or 0.0)
+            return self._unit_safe_tokens(tok, usd, px), usd, px
+
+        closed: list[tuple[int, Mapping[str, Any]]] = []
+        seen: dict[int, Mapping[str, Any]] = {}
+        for r in rows:
+            try:
+                bar_ms = int(r.get("open_time_ms") or r.get("ts_ms")
+                             or r.get("ts") or 0)
+                close_ms = int(r.get("close_time_ms") or 0) or (bar_ms + 300_000)
+                if bar_ms and close_ms <= int(now_ms):
+                    seen[bar_ms] = r
+            except (TypeError, ValueError):
+                continue
+        closed = sorted(seen.items())
+        if len(closed) < 24:
+            return None
+        last_ms, last_row = closed[-1]
+        prior = [r for _ms, r in closed[:-1][-96:]]
+        last_tok, last_usd, last_px = _tu(last_row)
+        if last_tok <= 0 or last_usd <= 0:
+            return None
+        p_toks = [_tu(r)[0] for r in prior]
+        p_usds = [_tu(r)[1] for r in prior]
+        quiet_tok, _ = quiet_baseline(p_toks)
+        quiet_usd, _ = quiet_baseline(p_usds)
+        if quiet_tok <= 0:
+            return None
+        return {"vol_base": last_tok, "vol_usd": last_usd,
+                "quiet_base": quiet_tok, "quiet_usd": quiet_usd,
+                "ratio": last_tok / quiet_tok, "close": last_px,
+                "bar_ms": int(last_ms)}
+
+    def _verify_real_candle(self, sym: str, payload: dict[str, Any],
+                            now_ms: int, *, need_ratio: float) -> dict[str, Any] | None:
+        """Rewrite a delta-detected payload with REAL closed-candle
+        numbers, or suppress it (None) when the real candle does not pass.
+        No real candle source at all -> unit-safe rewrite of the delta
+        numbers only (never a >50%-inconsistent token count)."""
+        real = self._real_closed_5m(sym, now_ms)
+        if real is None:
+            out = dict(payload)
+            out["vol_base"] = self._unit_safe_tokens(
+                float(payload.get("vol_base") or 0.0),
+                float(payload.get("vol_usd") or 0.0),
+                float(payload.get("price") or 0.0))
+            return out
+        if float(real["ratio"]) < float(need_ratio):
+            return None
+        out = dict(payload)
+        out.update({"vol_base": real["vol_base"], "vol_usd": real["vol_usd"],
+                    "quiet_base": real["quiet_base"],
+                    "quiet_usd": real["quiet_usd"],
+                    "ratio": real["ratio"], "ratio_5m": real["ratio"],
+                    "bar_ms": real["bar_ms"]})
+        return out
 
     # ── 5m arm: bulk deltas → observe_5m → labels + bursts ─────────────
     def _buy_sell_split_for(self, sym: str, now_ms: int) -> tuple[float, float]:
@@ -838,6 +985,30 @@ class IgnitionEngine(threading.Thread):
                         price_usd=price)
                     if not payload:
                         continue
+                    # Owner 2026-12-25 audit: the rolling-24h DELTA is only
+                    # the trigger -- the card must print the previous
+                    # COMPLETED candle's real numbers, and only if that
+                    # candle still passes (token counts kline-true).
+                    need = (self.registry.bypass_ratio
+                            if payload.get("bypass") else self.registry.label_ratio)
+                    verified = self._verify_real_candle(
+                        sym, payload, now_ms, need_ratio=float(need))
+                    if verified is None:
+                        # A rejected FRESH label never reaches a card; an
+                        # already-running burst keeps its 1m scans (a later
+                        # quiet candle does not cancel monitoring).
+                        if not payload.get("burst_active"):
+                            self.registry.suppress_label(sym)
+                        continue
+                    payload = verified
+                    self.registry.update_label_payload(
+                        sym, {k: payload[k] for k in
+                              ("vol_base", "vol_usd", "quiet_base",
+                               "quiet_usd", "ratio", "bar_ms")
+                              if k in payload},
+                        starter_vol=(float(payload.get("vol_base") or 0.0)
+                                     or None)
+                        if not payload.get("burst_active") else None)
                     if payload.get("burst_active"):
                         # One unique code per symbol per window: the burst
                         # already carries the label.  An open burst only
@@ -863,6 +1034,9 @@ class IgnitionEngine(threading.Thread):
                         confirm["sell_tokens"] = float(sell_t or 0.0)
                         self._confirm(sym, confirm, lane=lane)
                         continue
+                    _st = self.registry._states.get(_norm_sym(sym))
+                    if _st is not None and payload.get("ratio") is not None:
+                        _st.last_ratio = float(payload["ratio"])
                     self._on_label(sym, payload, lane=lane)
                 except (TypeError, ValueError):
                     continue
@@ -1116,9 +1290,12 @@ class IgnitionEngine(threading.Thread):
                     "price": float(close_px or 0.0),
                     "bar_ms": int(bar_ms or 0),
                 }
+            _buy_u, _sell_u = self._unit_safe_split(
+                float(buy or 0.0), float(sell or 0.0),
+                float(usd_1m or 0.0), float(close_px or 0.0))
             payload = self.registry.burst_tick(
                 sym, base_1m=base_1m, usd_1m=usd_1m, ts_ms=bar_ms,
-                buy_tokens=buy, sell_tokens=sell, price_usd=close_px)
+                buy_tokens=_buy_u, sell_tokens=_sell_u, price_usd=close_px)
             if payload and self._publish is not None:
                 self._confirm(sym, payload, lane=self._lane_of(sym))
 
@@ -1179,6 +1356,13 @@ class IgnitionEngine(threading.Thread):
         quiet_usd = float(p.get("quiet_usd") or 0.0)
         buy = float(p.get("buy_tokens") or 0.0)
         sell = float(p.get("sell_tokens") or 0.0)
+        _px = float(p.get("price") or 0.0)
+        # Final display guard (owner 2026-12-25 audit): tokens x price must
+        # agree with USD -- a scaled contract-unit reading can never reach
+        # the card as a token count.
+        vol_base = IgnitionEngine._unit_safe_tokens(vol_base, vol_usd, _px)
+        base_1m = IgnitionEngine._unit_safe_tokens(base_1m, usd_1m, _px)
+        buy, sell = IgnitionEngine._unit_safe_split(buy, sell, usd_1m, _px)
         lines: list[str] = []
         has_5m = vol_base > 0 or ratio > 0.0
         has_1m = base_1m > 0 or usd_1m > 0 or ratio_1m > 0.0
@@ -1286,6 +1470,14 @@ class IgnitionEngine(threading.Thread):
                       or max(p.get("ratio_5m") or 0.0, p.get("ratio_1m") or 0.0)
                       or 0.0)
         px = IgnitionEngine._resolve_live_price(sym, float(p.get("price") or 0.0))
+        if kind == "5m":
+            # Never print a confirmed card for a candle the real baseline
+            # does not back up (owner 2026-12-25 audit).
+            real_r = float(p.get("ratio_5m") or 0.0)
+            if real_r and real_r < 1.5:
+                return (f"✅ <b>تایید حجم تکمیل‌شده</b>  ·  {_emoji(sym)} <b>{sym}</b>  [{lane}]\n"
+                        f"وضعیت: ⏳ رشد ۵ دقیقه‌ای زیر آستانهٔ تایید است (×{real_r:.1f})\n"
+                        f"<i>🆔 {p['label_code']}</i>")
         if registry is not None:
             _tier, _total, golden = registry._tier_for(ratio)
             badge = "  🥇 GOLDEN SIGNAL\n" if golden else ""
@@ -1299,7 +1491,10 @@ class IgnitionEngine(threading.Thread):
         split = ""
         buy = float(p.get("buy_tokens") or 0.0)
         sell = float(p.get("sell_tokens") or 0.0)
+        usd_split = float(p.get("usd_1m") or 0.0)
         if buy or sell:
+            buy, sell = IgnitionEngine._unit_safe_split(
+                buy, sell, usd_split, px)
             split = (f"خرید/فروش دقیقه: <b>{buy:,.0f}/{sell:,.0f}</b> توکن\n")
         target_block = "\n".join(target_lines)
         vol_label = ("۵ دقیقه" if kind == "5m" else "۱ دقیقه")
