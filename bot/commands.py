@@ -43,6 +43,14 @@ _setup_tokens: dict[str, dict[str, int]] = {}
 _result_tokens: dict[str, dict[str, dict]] = {}
 
 
+def _remember_tokens(store: dict, chat_id, value) -> None:
+    """Bounded per-chat token maps (owner 2026-12-26 Railway audit): chats
+    accumulate forever otherwise; keep the newest 512 entries."""
+    store[str(chat_id)] = value
+    while len(store) > 512:
+        store.pop(next(iter(store)), None)
+
+
 # ─── ابزارهای API ───
 
 def api_call(method, params=None, files=None):
@@ -109,6 +117,8 @@ def reply_menu_keyboard(user_id=None):
         [{"text": "🔎 تحلیل فوری"}, {"text": "📡 ستاپ‌های فعال"}],
         [{"text": "🕘 موارد اخیر"}, {"text": "📊 نتایج ستاپ‌ها"}],
         [{"text": "🩺 وضعیت سامانه"}, {"text": "📚 مسیر یادگیری"}],
+        # Owner 2026-12-26: current-project lanes (VSM/VSMS) made explicit.
+        [{"text": "📜 قوانین ستاپ‌ها"}, {"text": "📈 عملکرد لاین‌ها"}],
         [{"text": "🚪 ورود به کانال"}, {"text": "💎 حساب و دسترسی"}],
         [{"text": "🛡 اصول ایمنی"}, {"text": "🪪 شناسه من"}],
         [{"text": "🔄 بروزرسانی ربات"}],
@@ -131,6 +141,10 @@ def main_menu_keyboard(user_id=None):
         [
             {"text": "🖥 وضعیت ربات", "callback_data": "status"},
             {"text": "❓ راهنما", "callback_data": "help"},
+        ],
+        [
+            {"text": "📜 قوانین ستاپ‌ها", "callback_data": "laws"},
+            {"text": "📈 عملکرد لاین‌ها", "callback_data": "lanes_perf"},
         ],
     ]
     if user_id is not None and _is_admin(user_id):
@@ -275,6 +289,11 @@ def handle_status(chat_id, user_id=None):
         "📊 MTF: 1D→4H→1H→15M | 1H→15M→5M\n"
         "🛡 Lifecycle: Entry Fill Gate • حداکثر ۳ پوزیشن مستقل / Symbol+Trigger • لینک یکتای -K######"
     )
+    # Owner 2026-12-26: append the REAL smart-money lane state.
+    try:
+        text += "\n" + "\n".join(_smart_status_lines())
+    except Exception:
+        pass
     send_message(text, chat_id, main_menu_keyboard(user_id))
 
 
@@ -308,6 +327,135 @@ def handle_stats(chat_id, user_id=None):
         send_message("\n".join(lines), chat_id, main_menu_keyboard(user_id))
     except Exception as e:
         send_message(f"❌ خطا در دریافت آمار: {e}", chat_id, main_menu_keyboard(user_id))
+
+
+# ─── Smart Money lanes (current project: VSM / VSMS / Innovation) ───
+
+def _smart_open_lines(limit: int = 10) -> list[str]:
+    """Open smart-money positions from KV (real current-project state)."""
+    lines: list[str] = []
+    try:
+        from database.bot_kv import get_json
+    except Exception:
+        return lines
+    try:
+        codes = get_json("sm_flow:pos_index", []) or []
+        shown = 0
+        for code in list(codes):
+            if shown >= limit:
+                break
+            st = get_json(f"sm_flow:pos:{code}", {}) or {}
+            if not isinstance(st, dict) or st.get("status") != "OPEN":
+                continue
+            shown += 1
+            lane = str(st.get("lane") or "scorer")
+            lane_fa = {"scorer": "VSM", "ignite_vsm": "VSM · Ignite",
+                       "ignite_spot": "VSMS · Ignite",
+                       "spot_hunter": "VSMS"}.get(lane, lane)
+            dir_e = "🟢" if str(st.get("direction") or "") == "LONG" else "🔴"
+            lines.append(
+                f"{dir_e} <b>{_e(st.get('symbol') or '')}</b> · {_e(lane_fa)}"
+                f" · ورود {_fmt(float(st.get('entry') or 0.0))}")
+    except Exception:
+        pass
+    try:
+        state = get_json("sm_spot_hunter:state_v1", {}) or {}
+        cds = state.get("cooldowns") or {}
+        if isinstance(cds, dict):
+            items = sorted(
+                cds.items(),
+                key=lambda kv: -int((kv[1] or {}).get("ts") or 0))[:5]
+            for base, c in items:
+                c = c or {}
+                lines.append(
+                    f"⚪ اسپات <b>{_e(base)}</b> · اخیر · کد "
+                    f"<code>{_e(c.get('code') or '')}</code>")
+    except Exception:
+        pass
+    try:
+        inn = get_json("sm_ourbit_innovation:state_v1", {}) or {}
+        if isinstance(inn, dict):
+            pos = (inn.get("open_positions") or inn.get("positions")
+                   or inn.get("active"))
+            n = len(pos) if isinstance(pos, (list, dict)) else 0
+            if n:
+                lines.append(f"🔒 اینوویشن اوربیت: <b>{n}</b> پوزیشن باز")
+    except Exception:
+        pass
+    return lines
+
+
+def _smart_status_lines() -> list[str]:
+    """Compact smart-money block appended to the legacy status card."""
+    out = ["━━━━━━━━━━━━━━━━━━", "⚡ <b>لاین‌های Smart Money</b>"]
+    opens = _smart_open_lines(limit=5)
+    if opens:
+        out.append(f"پوزیشن‌های باز: <b>{len(opens)}</b>")
+        out.extend(opens)
+    else:
+        out.append("پوزیشن باز فعالی ثبت نشده است.")
+    try:
+        from database.bot_kv import get_json
+        state = get_json("sm_spot_hunter:state_v1", {}) or {}
+        rejects = ((state.get("last_diag") or {}).get("rejects") or {})
+        tops = []
+        for k, v in (rejects.items() if isinstance(rejects, dict) else ()):
+            try:
+                tops.append((int(v), str(k)))
+            except Exception:
+                continue
+        tops.sort(reverse=True)
+        if tops:
+            out.append("🧹 شایع‌ترین رد اسپات: " + "، ".join(
+                f"{_e(k)} ×{n}" for n, k in tops[:3]))
+    except Exception:
+        pass
+    return out
+
+
+def handle_laws(chat_id, user_id=None):
+    """Owner 2026-12-26: the current-project setup laws, in-bot summary.
+    Full law book: LAWS_AND_REQUIREMENTS.md in the repo."""
+    text = (
+        "📜 <b>قوانین ستاپ‌های فعلی پروژه</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "<b>۱) VSM — فیوچرز (اسکورر + Ignite)</b>\n"
+        "• تأیید فقط با <b>دادهٔ واقعی حجم معامله‌شده</b>: خالص خرید/فروش، "
+        "CVD و دفتر سفارش (عمق) باید موجود و هم‌جهت باشند؛ دادهٔ خالی یعنی "
+        "بدون سیگنال — البروکس به‌تنهایی تأیید نمی‌کند.\n"
+        "• حجم تکمیل‌شدهٔ ۵دقیقه/۱دقیقه واقعی؛ عمق از صرافی معتبر "
+        "(Binance/Bitget) چون اوربیت فیوچرز دفتر ندارد.\n"
+        "• فقط <b>یک سیگنال فعال برای هر نماد</b>؛ فلیپ فقط بعد از بستن + تأیید تازه.\n"
+        "• سقف تحویل: <b>۵ کارت در ساعت</b>.\n"
+        "\n"
+        "<b>۲) VSMS — اسپات</b>\n"
+        "• کریپتوی خالص، نقدشوندگی روزانه ≥ $500K در اوربیت، عمر &gt; ۷ روز.\n"
+        "• حجم تکمیل‌شده ≥ ۱.۵×؛ گیت‌های قدیمی ۲.۶×/واش/اسکور ۶۵ حذف شده‌اند.\n"
+        "• وضعیت Assessment اوربیت دیگر مانع اسپات نیست.\n"
+        "\n"
+        "<b>۳) خروج سخت‌گیرانه (همهٔ لاین‌ها)</b>\n"
+        "• خروج اضطراری/زونی فقط با هر سه شرط: قیمت در اکستریم مهم "
+        "عرضه/تقاضا + تغییر ساختار تأییدشده + حداقل <b>۷۰٪ جریان مخالف واقعی</b> "
+        "با عمق کافی.\n"
+        "• یک کندل قرمز یا افت جزئی جریان، خروج نیست.\n"
+        "\n"
+        "<b>۴) Innovation اوربیت</b> — کارت‌های انحصاری ULTRA HIGH RISK دست‌نخورده‌اند.\n"
+        "<b>لاین کیف‌پول</b> — فعلاً خاموش تا کالیبراسیون کامل.\n"
+        "\n"
+        "💰 مدیریت سرمایه: $1,000 · $100 · $60 زنده + $40 امن · لوریج 20×\n"
+        "📄 نسخهٔ کامل قوانین در ریپو: <code>LAWS_AND_REQUIREMENTS.md</code>"
+    )
+    send_message(text, chat_id, main_menu_keyboard(user_id))
+
+
+def handle_lanes_perf(chat_id, user_id=None):
+    """Weekly per-lane outcome calibration (lane × direction)."""
+    try:
+        from smart_money.outcome_log import weekly_summary
+        text = weekly_summary(days=7)
+    except Exception:
+        text = "📊 دادهٔ عملکرد لاین‌ها فعلاً در دسترس نیست."
+    send_message(text, chat_id, main_menu_keyboard(user_id))
 
 
 # ─── تحلیل فوری ───
@@ -454,6 +602,15 @@ def handle_setups(chat_id, message_id=None):
         return
     cands = cands[-10:][::-1]
     if not cands:
+        # Owner 2026-12-26: legacy candidates empty != nothing open --
+        # the smart-money lanes (VSM/VSMS) keep their own position store.
+        smart = _smart_open_lines()
+        if smart:
+            send_message(
+                "🔔 <b>ستاپ‌های فعال</b>\n━━━━━━━━━━━━━━━━━━\n"
+                "⚡ <b>پوزیشن‌های باز لاین‌ها</b>\n" + "\n".join(smart),
+                chat_id, main_menu_keyboard())
+            return
         send_message(
             "🔔 <b>ستاپ‌های فعال</b>\n━━━━━━━━━━━━━━━━━━\n"
             "الان ستاپ فعالی نداریم — موتور در حال اسکنه؛ اولین آلارم توی کانال میاد.",
@@ -469,9 +626,13 @@ def handle_setups(chat_id, message_id=None):
         rows.append([{"text": f"{dir_e} {c.symbol.replace('USDT','')} · {c.setup_code} · ⭐{c.score} · {c.style[:1]}",
                       "callback_data": tok}])
     rows.append([{"text": "◀️ بازگشت", "callback_data": "main_menu"}])
-    _setup_tokens[str(chat_id)] = tokens
+    _remember_tokens(_setup_tokens, chat_id, tokens)
     text = ("🔔 <b>ستاپ‌های فعال</b> (۱۰ مورد آخر)\n━━━━━━━━━━━━━━━━━━\n"
             "روی هر کدوم بزن تا کارت کامل + چارت زنده رو ببینی 👇")
+    _smart = _smart_open_lines()
+    if _smart:
+        text += ("\n━━━━━━━━━━━━━━━━━━\n⚡ <b>پوزیشن‌های باز لاین‌ها</b>\n"
+                 + "\n".join(_smart))
     if message_id:
         edit_message(chat_id, message_id, text, {"inline_keyboard": rows})
     else:
@@ -642,6 +803,12 @@ def handle_strategies(chat_id):
                     rows.append(row); row=[]
         if row: rows.append(row)
         rows.append([{"text": "📋 آخرین Confirmها", "callback_data": "recent_results"}, {"text": "◀️ منو", "callback_data": "main_menu"}])
+        # Owner 2026-12-26: append the current lanes' weekly calibration.
+        try:
+            from smart_money.outcome_log import weekly_summary
+            lines.append(weekly_summary(days=7))
+        except Exception:
+            pass
         send_message("\n━━━━━━━━━━━━━━━━━━\n".join(lines), chat_id, {"inline_keyboard": rows})
     except Exception as e:
         send_message(f"❌ خطا در ژورنال نتایج: {e}", chat_id, main_menu_keyboard())
@@ -667,7 +834,7 @@ def handle_setup_results(chat_id, setup_code):
         token = f"jr_{code_token}" if code_token else f"jr{i}"
         token_map[token] = item
         rows.append([{"text": f"{result} {item.get('symbol')} • جزئیات و چارت", "callback_data": token}])
-    _result_tokens[str(chat_id)] = token_map
+    _remember_tokens(_result_tokens, chat_id, token_map)
     rows += [[{"text":"◀️ ژورنال ستاپ‌ها","callback_data":"strategies"}], [{"text":"🏠 منو","callback_data":"main_menu"}]]
     send_message("\n".join(lines), chat_id, {"inline_keyboard": rows})
 
@@ -1023,6 +1190,10 @@ def handle_callback(callback_query):
         else: answer_callback(callback_id, "فقط ادمین")
     elif data == "education":
         handle_education(chat_id)
+    elif data == "laws":
+        handle_laws(chat_id, uid)
+    elif data == "lanes_perf":
+        handle_lanes_perf(chat_id, uid)
     elif data == "recent_results":
         handle_recent_signals(chat_id)
     elif data.startswith("res_"):
@@ -1141,6 +1312,8 @@ def handle_message(message):
             "📡 ستاپ‌های فعال": lambda: handle_setups(chat_id),
             "🕘 موارد اخیر": lambda: handle_recent_signals(chat_id),
             "📊 نتایج ستاپ‌ها": lambda: handle_strategies(chat_id),
+            "📜 قوانین ستاپ‌ها": lambda: handle_laws(chat_id, uid),
+            "📈 عملکرد لاین‌ها": lambda: handle_lanes_perf(chat_id, uid),
             "🩺 وضعیت سامانه": lambda: handle_status(chat_id, uid),
             "📚 مسیر یادگیری": lambda: handle_education(chat_id),
             "💎 حساب و دسترسی": lambda: handle_membership(chat_id, user),
@@ -1178,6 +1351,10 @@ def handle_message(message):
         handle_recent_signals(chat_id)
     elif cmd == "/guide":
         handle_education(chat_id)
+    elif cmd == "/laws":
+        handle_laws(chat_id, uid)
+    elif cmd == "/perf":
+        handle_lanes_perf(chat_id, uid)
     elif cmd == "/join":
         send_message(mem.CHANNEL_INVITE_URL or "لینک کانال تنظیم نشده.", chat_id)
     elif cmd == "/account":
@@ -1227,12 +1404,14 @@ def handle_message(message):
 def register_bot_menu():
     """Telegram bottom-left Menu command catalog; avoids a permanent keyboard."""
     commands = [
-        {"command": "start", "description": "منوی اصلی VivaMon"},
+        {"command": "start", "description": "منوی اصلی"},
         {"command": "analysis", "description": "تحلیل فوری دارایی"},
-        {"command": "setups", "description": "ستاپ‌های فعال"},
+        {"command": "setups", "description": "ستاپ‌ها و پوزیشن‌های باز"},
         {"command": "recent", "description": "موارد اخیر"},
-        {"command": "results", "description": "ژورنال و نتایج"},
-        {"command": "status", "description": "وضعیت سامانه"},
+        {"command": "results", "description": "ژورنال و نتایج لاین‌ها"},
+        {"command": "status", "description": "وضعیت سامانه و لاین‌ها"},
+        {"command": "laws", "description": "قوانین ستاپ‌های VSM و اسپات"},
+        {"command": "perf", "description": "عملکرد هفتگی لاین‌ها"},
         {"command": "guide", "description": "مسیر یادگیری و اصطلاحات"},
         {"command": "join", "description": "ورود به کانال"},
         {"command": "account", "description": "حساب و دسترسی"},
@@ -1261,7 +1440,9 @@ def get_updates(offset=None):
             return r.json().get("result", [])
     except Exception as e:
         print(f"Get updates error: {e}")
-    return []
+    # None (not []) marks a TRANSPORT failure so the listener can back
+    # off instead of spinning; a clean long-poll timeout returns [].
+    return None
 
 
 def command_listener():
@@ -1271,19 +1452,28 @@ def command_listener():
     except Exception as e:
         print(f"membership schema init: {e}")
     offset = None
+    _backoff = 0.2
     while True:
         try:
             updates = get_updates(offset)
+            if updates is None:
+                time.sleep(_backoff)
+                _backoff = min(max(_backoff * 2.0, 1.0), 60.0)
+                continue
             for update in updates:
                 offset = update["update_id"] + 1
                 if "callback_query" in update:
                     handle_callback(update["callback_query"])
                 elif "message" in update:
                     handle_message(update["message"])
+            _backoff = 0.2  # healthy again: reset the error backoff
             time.sleep(0.2)
         except Exception as e:
+            # Owner 2026-12-26 Railway audit: exponential backoff (cap 60s)
+            # so an unreachable Telegram API cannot spin this loop forever.
             print(f"Listener error: {e}")
-            time.sleep(3)
+            time.sleep(_backoff)
+            _backoff = min(max(_backoff * 2.0, 1.0), 60.0)
 
 
 def start_command_listener():
