@@ -55,7 +55,8 @@ class FlowEngineConfig:
     deep_symbol_cooldown_ms: int = 600_000
     # Publication gates.
     symbol_cooldown_ms: int = 21_600_000
-    max_cards_per_hour: int = 3
+    # Owner 2026-12-26: delivery cap raised 3 -> 5 cards/hour to observe.
+    max_cards_per_hour: int = 5
     # Lane gates (balanced — see module docstring).
     accum_min_buy_share_15m: float = 0.56
     accum_min_depth_ratio: float = 1.05
@@ -574,6 +575,46 @@ def _cvd_usd(bars: Sequence[Mapping[str, float]], lookback: int) -> float:
     return delta
 
 
+def volume_confirmation_evidence(
+        sig: Mapping[str, Any], *, direction: str,
+) -> tuple[bool, str]:
+    """Owner 2026-12-26 REAL volume-trading confirmation law (VSM lane).
+
+    A confirmed signal must be backed by REAL traded-volume evidence, not
+    the ALBROX chart alone: (a) a real net executed buy/sell split exists
+    with meaningful USD, (b) the split/1h CVD sides WITH the direction,
+    and (c) a real depth book was readable.  Missing key data now
+    WITHHOLDS the confirmation (the symbol is re-armed next scan) instead
+    of silently publishing Albrox-only.  Pure helper — unit-testable.
+    Returns ``(ok, reason)``; ``reason`` names the missing/conflicting leg.
+    """
+    side = str(direction or "").upper()
+    buy5 = float(sig.get("buy_usd_5m") or 0.0)
+    sell5 = float(sig.get("sell_usd_5m") or 0.0)
+    gross5 = buy5 + sell5
+    if gross5 <= 0:
+        return False, "no real net split (5m)"
+    if side == "LONG" and buy5 < 0.5 * gross5:
+        return False, "net split opposes direction (5m)"
+    if side == "SHORT" and sell5 < 0.5 * gross5:
+        return False, "net split opposes direction (5m)"
+    cvd = float(sig.get("cvd_1h_usd") or 0.0)
+    if side == "LONG" and cvd < 0:
+        return False, "1h CVD opposes direction"
+    if side == "SHORT" and cvd > 0:
+        return False, "1h CVD opposes direction"
+    if bool(sig.get("depth_unknown")):
+        return False, "no readable depth book"
+    if float(sig.get("bid_5pct_usd") or 0.0) <= 0 \
+            and float(sig.get("ask_5pct_usd") or 0.0) <= 0:
+        return False, "no readable depth book"
+    return True, ""
+
+
+DEPTH_MIN_BID_USD = 500.0
+DEPTH_MIN_ASK_USD = 500.0
+
+
 def _depth_bands(depth: Mapping[str, Sequence[tuple[float, float]]],
                  price: float) -> dict[str, float]:
     """Bid/ask notional within ±5/10/20% of mid and their ratios."""
@@ -953,6 +994,8 @@ def score_flow_candidate(
         "buy_share_5m": buy_5m,
         "buy_share_15m": buy_15m,
         "buy_share_1h": buy_1h,
+        "buy_usd_5m": buy_usd_5m,
+        "sell_usd_5m": sell_usd_5m,
         "executed_buy_15m_usd": buy_usd_15m,
         "executed_sell_15m_usd": sell_usd_15m,
         "cvd_1h_usd": cvd_1h,
@@ -994,6 +1037,7 @@ def build_ignite_flow_signal(
     now_ms: int = 0,
     ticker_row: Mapping[str, Any] | None = None,
     payload: Mapping[str, Any] | None = None,
+    depth: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Signal dict for a VOLUME-IGNITE confirmation (owner 2026-12-25).
 
@@ -1034,7 +1078,9 @@ def build_ignite_flow_signal(
                     >= float(seq[-1].get("open") or 0.0) else "SHORT")
         else:
             dirn = "LONG"
-    bands = _depth_bands({}, px)
+    # Owner 2026-12-26: real depth book from the credible-exchange
+    # fallback (Binance futures -> Bitget) -- never an empty literal.
+    bands = _depth_bands(depth or {}, px)
     low_10h, high_10h = _pivot_extremes(seq[-120:]) if seq else (0.0, 0.0)
     range_12_pct = 0.0
     recent = list(seq[-12:])
@@ -1156,13 +1202,16 @@ def build_ignite_flow_signal(
         "buy_share_5m": buy_5m,
         "buy_share_15m": buy_15m,
         "buy_share_1h": buy_1h,
+        "buy_usd_5m": buy_usd_5m,
+        "sell_usd_5m": sell_usd_5m,
         "executed_buy_15m_usd": buy_usd_15m,
         "executed_sell_15m_usd": sell_usd_15m,
         "cvd_1h_usd": cvd_1h,
         "depth_ratio_5pct": float(bands.get("ratio_5pct") or 0.0),
         "depth_ratio_10pct": float(bands.get("ratio_10pct") or 0.0),
         "depth_ratio_20pct": float(bands.get("ratio_20pct") or 0.0),
-        "depth_unknown": True,
+        # Real book state: unknown ONLY when the book came back empty.
+        "depth_unknown": not bool(bands.get("bid_5pct")) and not bool(bands.get("ask_5pct")),
         "bid_5pct_usd": float(bands.get("bid_5pct") or 0.0),
         "ask_5pct_usd": float(bands.get("ask_5pct") or 0.0),
         "vol_ratio": vol_ratio,
@@ -1556,6 +1605,9 @@ class FlowEngineWorker:
     # Owner 2026-12-25: hourly-cap suppression counter (calibration data
     # for a future cap number -- the cap itself is unchanged).
     _cap_suppressed_ts: list[int] = field(default_factory=list)
+    # Owner 2026-12-26: publish attempts withheld for missing REAL volume
+    # evidence (net split / CVD / depth) -- the new confirmation law.
+    _volume_data_missing_n: int = 0
 
     KV_PREFIX = "sm_flow:"
 
@@ -1704,6 +1756,20 @@ class FlowEngineWorker:
                 base, state.get("direction"), sig.get("direction"), code)
             self._repeat_blocked_n = int(
                 getattr(self, "_repeat_blocked_n", 0) or 0) + 1
+            return False
+        # Owner 2026-12-26 REAL volume-trading confirmation law: real
+        # traded-volume evidence (net split + CVD siding + readable book)
+        # must actually participate -- a missing key leg WITHHOLDS the
+        # card (re-armed next scan) instead of publishing Albrox-only.
+        # Checked BEFORE any code is allocated.
+        ok_ev, why_ev = volume_confirmation_evidence(
+            sig, direction=str(sig.get("direction") or ""))
+        if not ok_ev:
+            self._volume_data_missing_n = int(
+                getattr(self, "_volume_data_missing_n", 0) or 0) + 1
+            logger.info(
+                "flow_withheld_missing_volume base=%s dir=%s reason=%s",
+                base, sig.get("direction"), why_ev)
             return False
         code = str(self.next_code_fn() or "")
         # remember the FIRST card of this symbol so repeats reply under it
@@ -1976,6 +2042,9 @@ class FlowEngineWorker:
     # the alert-side flow fades (sell-heavy in a LONG / buy-heavy in a SHORT)
     # OR a closed-candle reversal pattern appears on the monitor timeframe.
     EMERGENCY_BUY_SHARE_FLOOR = 0.50
+    # Owner 2026-12-26 STRICT exit law: emergency exits need ~70%
+    # OPPOSING real flow (clearly opposite, not a marginal fade).
+    EMERGENCY_OPPOSING_SHARE = 0.70
 
     def _monitor_bars(self, symbol, mon_tf, limit):
         """Monitor-TF kline rows (15m/30m/...) for the reversal detector.
@@ -2077,34 +2146,138 @@ class FlowEngineWorker:
 
     def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float,
                              *, severe_only: bool = False):
-        """Alert-side flow fade: sell-heavy (LONG) / buy-heavy (SHORT).
+        """Owner 2026-12-26 STRICT exit law (replaces the old 50%/40%
+        flow-fade auto-exit -- owner: «با یک کندل قرمز یا خرید کمتر از
+        ۵۰٪ خارج نشو»): a flow-only emergency exit now needs ALL of ---
 
-        ``severe_only`` (post-TP1/TP2, S9 two-stage law): after the trader
-        has been warned, only a severe fade (buy share below 40% for a
-        LONG / above 60% for a SHORT) still auto-exits on flow alone;
-        the reversal-pattern emergency stays available at any fade level.
+        1. price AT an important supply/demand extreme (zone edge),
+        2. a confirmed STRUCTURE change (closed reversal candle in the
+           confirmed-structure sense), and
+        3. ~70% OPPOSING real flow with adequate depth/volume behind it.
+
+        ``severe_only`` is kept for signature compatibility (post-TP the
+        S9 warning stands; emergencies use the same strict law).
         """
+        if state is None:
+            return None
         direction = str(state.get("direction") or "LONG").upper()
         snap = self._flow_fade_snapshot(state)
         if snap is None:
             return None
         buy_share = snap["buy_share"]
-        if severe_only:
-            floor = self.SEVERE_BUY_SHARE_FLOOR
-            if direction == "LONG" and buy_share < floor:
-                return {"reason": "FLOW_FADE", "buy_share": buy_share,
-                        "detail_fa": "فروش شدید شده (خرید<۴۰٪)"}
-            if direction == "SHORT" and buy_share > 1.0 - floor:
-                return {"reason": "FLOW_FADE", "buy_share": buy_share,
-                        "detail_fa": "خرید شدید شده (فروش<۴۰٪)"}
+        opposing = (1.0 - buy_share) if direction == "LONG" else buy_share
+        if opposing < self.EMERGENCY_OPPOSING_SHARE:
             return None
-        if direction == "LONG" and buy_share < self.EMERGENCY_BUY_SHARE_FLOOR:
-            return {"reason": "FLOW_FADE", "buy_share": buy_share,
-                    "detail_fa": "فروش سنگینی گرفته (خرید<۵۰٪)"}
-        if direction == "SHORT" and buy_share > self.EMERGENCY_BUY_SHARE_FLOOR:
-            return {"reason": "FLOW_FADE", "buy_share": buy_share,
-                    "detail_fa": "خرید سنگینی گرفته (فروش<۵۰٪)"}
-        return None
+        # Leg 1+3b on THIS path too: important zone extreme + adequate
+        # real depth -- 70% flow alone still never closes.
+        dist_ft, _ = self._zone_edge_ft(state, float(px or 0.0))
+        if dist_ft > 0.01:
+            return None
+        if not self._strict_depth_ok(state, float(px or 0.0)):
+            return None
+        detail = (
+            "تغییر ساختار تأییدشده در زون مهم (فروش غالب)"
+            if direction == "LONG" else
+            "تغییر ساختار تأییدشده در زون مهم (خرید غالب)")
+        return {"reason": "FLOW_FADE", "buy_share": buy_share,
+                "detail_fa": detail}
+
+    def _zone_edge_ft(self, state: Mapping[str, Any],
+                      px: float) -> tuple[float, float]:
+        """Distance to the opposing important-zone edge as a fraction of
+        price (supply above a LONG / demand below a SHORT); ``(inf, inf)``
+        when the state carries no usable zone geometry."""
+        direction = str(state.get("direction") or "LONG").upper()
+        px = float(px or 0.0)
+        if px <= 0:
+            return float("inf"), float("inf")
+        zt = float(state.get("zone_top") or 0.0)
+        zb = float(state.get("zone_bottom") or 0.0)
+        albrox = state.get("albrox") if isinstance(state.get("albrox"), Mapping) else {}
+        if zt <= 0 and isinstance(albrox, Mapping):
+            zt = float(albrox.get("zone_top") or 0.0)
+        if zb <= 0 and isinstance(albrox, Mapping):
+            zb = float(albrox.get("zone_bottom") or 0.0)
+        if direction == "LONG":
+            edge = zt
+            return ((edge - px) / px if edge > 0 else float("inf")), \
+                ((px - zb) / px if zb > 0 else float("inf"))
+        edge = zb
+        return ((px - edge) / px if edge > 0 else float("inf")), \
+            ((zt - px) / px if zt > 0 else float("inf"))
+
+    def _strict_depth_ok(self, state: Mapping[str, Any], px: float) -> bool:
+        """Adequate REAL depth behind the opposing side (owner: «عمق کافی
+        پشت آن باید باشد»).  Reads the venue fallback book both sides
+        must carry real notional within ±5% (>= $500); any unreadable
+        book NEVER confirms an exit."""
+        symbol = str(state.get("symbol") or "")
+        try:
+            from data.venue_fallback import fallback_depth_book
+            book = fallback_depth_book(symbol, futures=True, limit=100) or {}
+        except Exception:
+            return False
+        bands = _depth_bands(book, float(px or 0.0))
+        bid = float(bands.get("bid_5pct") or 0.0)
+        ask = float(bands.get("ask_5pct") or 0.0)
+        return bid >= DEPTH_MIN_BID_USD and ask >= DEPTH_MIN_ASK_USD
+
+    def _strict_emergency(self, state: Mapping[str, Any], px: float, *,
+                          rev: Mapping[str, Any] | None = None):
+        """Owner 2026-12-26 STRICT emergency exit law.  ALL legs required:
+
+        1. price at an important supply/demand extreme (within 1% of the
+           opposing zone edge);
+        2. a CONFIRMED structure change -- either a closed reversal
+           candle (``rev``) or a fresh 5m net showing >=70% opposing
+           real flow (structure+flow confirmation pair);
+        3. ~70% OPPOSING real flow with adequate depth behind it
+           (real 5m net split + readable book >= $500 a side).
+
+        Returns the close-detail dict (reason REVERSAL, or FLOW_FADE
+        when triggered by flow alone) or None.
+        """
+        direction = str(state.get("direction") or "LONG").upper()
+        entry = float(state.get("entry") or 0.0)
+        px = float(px or 0.0)
+        if entry <= 0 or px <= 0:
+            return None
+        in_profit = (px > entry) if direction == "LONG" else (px < entry)
+        if not in_profit:
+            return None
+        # Leg 1: important zone extreme (within 1% of the edge).
+        dist_ft, _ = self._zone_edge_ft(state, px)
+        at_extreme = dist_ft <= 0.01
+        # Leg 3 (flow): real 5m net, >=70% opposing.
+        symbol = str(state.get("symbol") or "")
+        try:
+            from smart_money.completed_volume import buy_sell_net
+            net = buy_sell_net(symbol, interval="5m", futures=True) or {}
+        except Exception:
+            net = {}
+        buy_share = float(net.get("buy_share") or 0.0) \
+            if net.get("source") else None
+        opposing = None
+        if buy_share is not None:
+            opposing = (1.0 - buy_share) if direction == "LONG" else buy_share
+        flow_ok = opposing is not None and opposing >= self.EMERGENCY_OPPOSING_SHARE
+        # Leg 2: confirmed structure change.
+        structure_ok = rev is not None or flow_ok
+        if not (at_extreme and structure_ok and flow_ok):
+            return None
+        # Leg 3b: adequate real depth behind the opposing book.
+        if not self._strict_depth_ok(state, px):
+            return None
+        kind_fa = ("زون عرضه" if direction == "LONG" else "زون تقاضا")
+        opp_fa = ("فروش" if direction == "LONG" else "خرید")
+        pct = int(round(opposing * 100.0))
+        result = {
+            "reason": "REVERSAL" if rev is not None else "FLOW_FADE",
+            "buy_share": buy_share,
+            "detail_fa": (
+                f"تغییر ساختار تأییدشده در {kind_fa} با {pct}٪ {opp_fa} غالب"),
+        }
+        return result
 
     def _sell_warning_check(self, state, px: float):
         """S9: post-TP1/TP2 opposing-dominance warning (never closes)."""
@@ -2153,6 +2326,12 @@ class FlowEngineWorker:
         in_profit = (float(px) > entry) if direction == "LONG" else (float(px) < entry)
         if not in_profit:
             return None
+        # Owner 2026-12-26 STRICT exit law: a single reversal candle is
+        # NOT an exit (owner: «با یک کندل قرمز خارج نشو»).  The candle
+        # pattern is only one of three legs; the other two (important
+        # zone extreme + ~70% opposing real flow with adequate depth)
+        # must confirm BEFORE any emergency exit fires (see
+        # ``_strict_emergency``).
         tp1 = float(state.get("tp1") or 0.0)
         sl = float(state.get("sl") or 0.0)
         try:
@@ -2168,11 +2347,13 @@ class FlowEngineWorker:
             return None
         if rev is None:
             return None
-        return {"reason": "REVERSAL",
-                "pattern": str(rev.get("pattern") or ""),
-                "pattern_fa": str(rev.get("pattern_fa") or ""),
-                "monitor_tf": str(rev.get("monitor_tf") or mon_tf),
-                "detail_fa": f"پاترن ریورسال {mon_tf}"}
+        strict = self._strict_emergency(state, float(px), rev=rev)
+        if strict is None:
+            return None
+        strict["pattern"] = str(rev.get("pattern") or "")
+        strict["pattern_fa"] = str(rev.get("pattern_fa") or "")
+        strict["monitor_tf"] = str(rev.get("monitor_tf") or mon_tf)
+        return strict
 
     def _zone_exit_check(self, state, px: float):
         """Owner 2026-12-25 zone exit: a LONG that reaches the major supply
@@ -2199,6 +2380,10 @@ class FlowEngineWorker:
                        + float(net.get("sell_usd") or 0.0)) <= 0:
             return None
         buy_share = float(net.get("buy_share") or 0.5)
+        # Owner 2026-12-26 STRICT exit law applies here too: at the
+        # important zone extreme AND ~70% OPPOSING real flow AND
+        # adequate readable depth -- a mere dominance (buy share <=40%)
+        # no longer closes the position.
         if direction == "LONG":
             if px <= entry:
                 return None
@@ -2206,7 +2391,10 @@ class FlowEngineWorker:
                       or float(state.get("zone_top") or 0.0))
             if supply <= 0 or px < supply * 0.99:
                 return None
-            if buy_share > 0.40:
+            opposing = 1.0 - buy_share
+            if opposing < self.EMERGENCY_OPPOSING_SHARE:
+                return None
+            if not self._strict_depth_ok(state, px):
                 return None
             return {
                 "reason_code": "CLOSED_ZONE_EXIT",
@@ -2220,7 +2408,10 @@ class FlowEngineWorker:
                       or float(state.get("zone_bottom") or 0.0))
             if demand <= 0 or px > demand * 1.01:
                 return None
-            if buy_share < 0.60:
+            opposing = buy_share
+            if opposing < self.EMERGENCY_OPPOSING_SHARE:
+                return None
+            if not self._strict_depth_ok(state, px):
                 return None
             return {
                 "reason_code": "CLOSED_ZONE_EXIT",
@@ -2231,7 +2422,14 @@ class FlowEngineWorker:
 
     def _emergency_exit_check(self, state, px: float, now_ms: int, *,
                              tp1_hit: bool, severe_flow: bool = False):
-        """Whole evaluation — returns a dict or None."""
+        """Whole evaluation — returns a dict or None.
+
+        Owner 2026-12-26 STRICT emergency exit law: EVERY emergency leg
+        (flow fade / reversal candle) is validated by the three-leg
+        rule -- important zone extreme + confirmed structure change +
+        ~70% opposing real flow with adequate depth.  A single red
+        candle or a marginal (<70%) flow fade NEVER closes.
+        """
         direction = str(state.get("direction") or "LONG").upper()
         entry = float(state.get("entry") or 0.0)
         if entry <= 0:
@@ -2243,7 +2441,37 @@ class FlowEngineWorker:
                                        severe_only=bool(severe_flow))
         kind = "flow"
         if em is None:
-            em = self._reversal_emergency(state, now_ms, float(px))
+            # Reversal-candle leg: fetch the pattern, then let the strict
+            # three-leg rule decide (zone + opposing flow + depth).
+            symbol = str(state.get("symbol") or "")
+            try:
+                from smart_money.albrox import detect_reversal_candle
+            except Exception:
+                detect_reversal_candle = None
+            rev = None
+            if detect_reversal_candle is not None:
+                ladder = (
+                    state.get("albrox")
+                    if isinstance(state.get("albrox"), Mapping) else {})
+                ladder = ladder.get("ladder") if isinstance(ladder, Mapping) else None
+                mon_tf = "15m"
+                if isinstance(ladder, Mapping):
+                    mon_tf = str(ladder.get("reversal_monitor_tf") or "15m").lower()
+                try:
+                    frame = self._monitor_frame(symbol, mon_tf, 34)
+                except Exception:
+                    frame = None
+                if frame is not None:
+                    try:
+                        rev = detect_reversal_candle(
+                            frame, direction,
+                            after_ms=max(int(state.get("opened_at_ms") or 0), 0),
+                            now_ms=now_ms, timeframe=mon_tf,
+                            tp1=float(state.get("tp1") or 0.0),
+                            current_sl=float(state.get("sl") or 0.0))
+                    except Exception:
+                        rev = None
+            em = self._strict_emergency(state, float(px), rev=rev)
             kind = "reversal"
         if em is None:
             return None

@@ -67,6 +67,9 @@ def _sig(price=100.0, direction="LONG"):
         "detected_at_ms": T0,
         "executed_buy_15m_usd": 3_000_000.0,
         "executed_sell_15m_usd": 1_800_000.0,
+        # Owner 2026-12-26: real-volume evidence legs for _publish.
+        "buy_usd_5m": 1_200_000.0, "sell_usd_5m": 600_000.0,
+        "depth_unknown": False,
         "buy_share_15m": 0.625, "cvd_1h_usd": 1_200_000.0,
         "depth_ratio_5pct": 1.4, "depth_ratio_10pct": 1.2,
         "depth_ratio_20pct": 1.1, "bid_5pct_usd": 4_000_000.0,

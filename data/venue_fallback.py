@@ -49,6 +49,20 @@ def _f(v, default=0.0) -> float:
 
 
 def _hc_get(url: str, *, opener: Callable | None = None) -> Any:
+    # Owner 2026-12-26: production fetches go through ``requests`` first
+    # (full CA bundle + sane TLS); an injected ``opener`` (tests) still
+    # wins.  requests is a hard dependency (requirements).  urllib stays
+    # as a last-resort fallback only.
+    if opener is None:
+        try:
+            import requests as _rq
+            resp = _rq.get(url, timeout=_TIMEOUT,
+                           headers={"User-Agent": "viva-smart-money-radar/1"})
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as exc:
+            logger.debug("venue_fallback_requests_failed url=%s error=%s",
+                         url, str(exc)[:140])
     try:
         req = urllib.request.Request(
             url, headers={"User-Agent": "viva-smart-money-radar/1"})
