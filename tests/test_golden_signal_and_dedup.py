@@ -3,8 +3,8 @@
 1. Golden-signal formula (from the real SKYAI/STRK/VIRTUAL audit) — the
    volume/turnover/impulse signature must score the three runners golden and
    a quiet market NOT golden;
-2. spot domino: repeats of a symbol keep the FIRST unique code, reply-chain
-   to the previous message, and announce growth vs the FIRST alert;
+2. spot one-active-signal law (2026-12-25): repeats inside the active
+   window publish nothing; after expiry a fresh standalone card is sent;
 3. universe purity: tokenized stocks (incl. ``1000NVDA``-style venue
    prefixes), fan tokens and stables never reach a card;
 4. VSM: analysis TFs are exactly 30m/1h/4h, SCALP/SWING comes from the
@@ -128,7 +128,7 @@ def _worker(monkeypatch, signals):
     return worker, pub
 
 
-def test_spot_repeat_keeps_first_code_and_replies_in_thread(monkeypatch):
+def test_spot_repeat_suppressed_while_active_then_fresh_card(monkeypatch):
     import smart_money.card_text as card_text
     monkeypatch.setattr(card_text, "fetch_live_price", lambda sym, **kw: 0.0)
     monkeypatch.setenv("HYPERMANY_LIVE_PRICE_NET", "0")
@@ -136,29 +136,27 @@ def test_spot_repeat_keeps_first_code_and_replies_in_thread(monkeypatch):
     t0 = 1_797_000_000_000
     worker, pub = _worker(monkeypatch, [
         _spot_sig("VIRTUAL", 0.30),
-        _spot_sig("VIRTUAL", 0.335),
+        _spot_sig("VIRTUAL", 0.335, score=96),
         _spot_sig("VIRTUAL", 0.320),
     ])
     assert worker.step(now_ms=t0, publish=True) == 1
+    # Owner 2026-12-25 one-active-signal law: even a score-escalated
+    # repeat inside the active window publishes NOTHING (no UPDATE
+    # reply, no new standalone card) -- the old 4h/+15 escape is closed.
+    assert worker.step(now_ms=t0 + 5 * 3_600_000, publish=True) == 0
+    assert worker.last_diag.get("suppressed_repeats", 0) >= 1
+    # After the window expires the previous signal is done: the next
+    # signal is a FRESH standalone card with a NEW code, never a reply.
     assert worker.step(now_ms=t0 + 9 * 3_600_000, publish=True) == 1
-    assert worker.step(now_ms=t0 + 18 * 3_600_000, publish=True) == 1
 
-    assert len(pub.sent) == 3
-    first, second, third = pub.sent
-    # one unique code for the whole thread
+    assert len(pub.sent) == 2
+    first, second = pub.sent
     assert "VIVA-HYMY-S0000001" in first["text"]
-    assert "VIVA-HYMY-S0000001" in second["text"]
-    assert "VIVA-HYMY-S0000001" in third["text"]
-    assert "VIVA-HYMY-S0000002" not in second["text"]
-    # domino threading: each repeat replies to the previous message
+    assert "VIVA-HYMY-S0000002" in second["text"]
+    assert "VIVA-HYMY-S0000001" not in second["text"]
     assert first["reply_to"] == 0
-    assert second["reply_to"] == first["id"]
-    assert third["reply_to"] == second["id"]
-    # growth vs the FIRST alert (0.30) is announced and refreshed
-    assert "+11.7٪" in second["text"]          # 0.335 vs 0.300
-    assert "+6.7٪" in third["text"]            # 0.320 vs 0.300 (updated!)
-    assert "UPDATE #2" in second["text"]
-    assert "UPDATE #3" in third["text"]
+    assert second["reply_to"] == 0
+    assert "UPDATE" not in second["text"]
 
 
 def test_golden_boost_and_label_on_spot_card(monkeypatch):

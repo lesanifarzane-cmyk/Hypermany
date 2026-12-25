@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "6153d11d148376967785c31ade55a9fc1b8e1b6c",
-  "nonce": 55,
-  "note": "Deploy owner 2026-12-25 ignite card fix: label/watch and review re-posts channel-silent; ignite confirmations publish the full owner card (VSM reference format / VSMS mirror)."
+  "base_sha": "d313a7c0356fa1885d1f83d5068de79f39ac491c",
+  "nonce": 56,
+  "note": "Deploy owner 2026-12-25 laws: innovation channel Zone-worker only (ignite INNOV removed); spot rate-band pool gate removed; one-active-signal law across lanes; zone exit; 20x leverage."
 }

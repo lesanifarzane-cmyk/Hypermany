@@ -915,17 +915,20 @@ class SmartMoneyRuntime:
           immediately, volume-only (no net-side/depth condition, no 1m
           scans); after any confirm the symbol returns to normal 5m
           monitoring for the rest of the hour.
-        The same law runs on all three lanes: SPOT, INNOVATION, VSM.
+        The same law runs on the SPOT and VSM lanes (owner 2026-12-25:
+        the Innovation channel is the Zone worker's alone).
         """
         if not self.config.volume_ignite_enabled or self.config.publication_paused:
             return
         from smart_money.volume_ignite import IgnitionEngine
 
+        # Owner 2026-12-25: the ignite engine serves ONLY SPOT + VSM.
+        # The Innovation channel belongs solely to the Ourbit Innovation
+        # Zone worker and its ULTRA HIGH RISK card format -- ignite
+        # compact cards there were never authorized and are removed.
         lane_specs = (
             ("SPOT", self.config.spot_hunter_chat_id,
              self.config.spot_hunter_bot_token, "spot-hunter"),
-            ("INNOV", self.config.ourbit_innovation_chat_id,
-             self.config.ourbit_innovation_bot_token, "ourbit-innovation"),
             ("VSM", self.config.futures_flow_chat_id,
              self.config.futures_flow_bot_token, "futures-flow"),
         )
@@ -1152,6 +1155,89 @@ class SmartMoneyRuntime:
                 _time.sleep(0.2 - held)
             _last_fetch["t"] = _time.monotonic()
 
+        # ── one-active-signal law (owner 2026-12-25) ──────────────────
+        # active_fn: is a position already OPEN on this base/lane?  (VSM:
+        # the flow hit-engine index; SPOT: the hunter cooldown state.)
+        # track_fn: register a fresh ignite confirmation into the same
+        # stores so EVERY lane (scorer, ignite, spot hunter) sees the
+        # open position and stays silent on that symbol until it closes.
+        def _position_active(base: str, lane: str) -> bool:
+            try:
+                from database.bot_kv import get_json
+                if str(lane).upper() == "VSM":
+                    idx = get_json("sm_flow:pos_index", []) or []
+                    for _code in idx:
+                        _st = get_json(f"sm_flow:pos:{_code}", None)
+                        if (isinstance(_st, Mapping)
+                                and str(_st.get("base") or "").upper() == base
+                                and str(_st.get("status") or "") == "OPEN"):
+                            return True
+                    return False
+                if str(lane).upper() == "SPOT":
+                    _state = get_json("sm_spot_hunter:state_v1", {}) or {}
+                    _cd = (_state.get("cooldowns") or {}).get(base) or {}
+                    _ts = int(_cd.get("ts") or 0)
+                    return bool(_ts and (int(_time.time() * 1000) - _ts)
+                                < 8 * 3_600_000)
+            except Exception:
+                return False
+            return False
+
+        def _track_ignite_confirm(meta: dict) -> None:
+            try:
+                from database.bot_kv import get_json, set_json
+                _lane = str(meta.get("lane") or "").upper()
+                _base = str(meta.get("base") or "").upper()
+                _code = str(meta.get("code") or "")
+                _now = int(meta.get("now_ms") or int(_time.time() * 1000))
+                if _lane == "VSM" and _code:
+                    from smart_money import position_money as _pm
+                    _state = {
+                        "code": _code, "base": _base,
+                        "symbol": str(meta.get("symbol") or f"{_base}USDT"),
+                        "direction": str(meta.get("direction") or "LONG"),
+                        "entry": float(meta.get("entry") or 0.0),
+                        "sl": float(meta.get("sl") or 0.0),
+                        "tp1": float(meta.get("tp1") or 0.0),
+                        "tp2": float(meta.get("tp2") or 0.0),
+                        "tp3": float(meta.get("tp3") or 0.0),
+                        "capital": float(_pm.ACCOUNT_USD),
+                        "position_usd": float(_pm.POSITION_USD),
+                        "e2": float(meta.get("e2") or 0.0),
+                        "zone_resistance": float(meta.get("zone_resistance") or 0.0),
+                        "zone_support": float(meta.get("zone_support") or 0.0),
+                        "zone_top": float(meta.get("zone_top") or 0.0),
+                        "zone_bottom": float(meta.get("zone_bottom") or 0.0),
+                        "root_id": int(meta.get("msg_id") or 0),
+                        "chart_id": 0,
+                        "last_msg_id": int(meta.get("msg_id") or 0),
+                        "hits": [], "opened_at_ms": _now, "status": "OPEN",
+                        "albrox": dict(meta.get("albrox") or {}),
+                    }
+                    _idx = [c for c in (get_json("sm_flow:pos_index", []) or []) if c]
+                    if _code not in _idx:
+                        _idx.append(_code)
+                    set_json("sm_flow:pos_index", _idx)
+                    set_json(f"sm_flow:pos:{_code}", _state)
+                elif _lane == "SPOT" and _base:
+                    _state = get_json("sm_spot_hunter:state_v1", {}) or {}
+                    _cds = dict(_state.get("cooldowns") or {})
+                    _px = float(meta.get("price") or meta.get("entry") or 0.0)
+                    _cds[_base] = {
+                        "ts": _now, "first_ts": _now, "score": 0,
+                        "code": _code, "price": _px, "first_price": _px,
+                        "seq": 1, "msg_id": int(meta.get("msg_id") or 0),
+                        "last_msg_id": int(meta.get("msg_id") or 0),
+                    }
+                    _state["cooldowns"] = _cds
+                    _recent = [int(x) for x in (_state.get("recent_ms") or [])]
+                    _recent.append(_now)
+                    _state["recent_ms"] = _recent
+                    set_json("sm_spot_hunter:state_v1", _state)
+            except Exception as exc:
+                logger.warning("volume_ignite_track_failed error=%s",
+                               str(exc)[:160])
+
         engine = IgnitionEngine(
             ticker_fns=ticker_fns,
             lane_klines=lane_klines,
@@ -1161,6 +1247,8 @@ class SmartMoneyRuntime:
             chart_publish=_chart_publish,
             fetch_limiter=_fetch_limiter,
             log=lambda m: logger.info("volume_ignite %s", str(m)[:200]),
+            active_fn=_position_active,
+            track_fn=_track_ignite_confirm,
         )
 
         def _loop() -> None:

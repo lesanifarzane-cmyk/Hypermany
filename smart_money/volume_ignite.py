@@ -674,7 +674,9 @@ class IgnitionEngine(threading.Thread):
                  lane_klines: Mapping[str, Callable[[str, str, int], Sequence[Mapping[str, Any]]]] | None = None,
                  lane_deals: Mapping[str, Callable[[str], Sequence[Mapping[str, Any]]]] | None = None,
                  delete: Callable[[int, str], Any] | None = None,
-                 chart_publish: Callable[[bytes, str, str, str], Any] | None = None):
+                 chart_publish: Callable[[bytes, str, str, str], Any] | None = None,
+                 active_fn: Callable[[str, str], bool] | None = None,
+                 track_fn: Callable[[dict[str, Any]], Any] | None = None):
         super().__init__(name="volume-ignite-engine", daemon=True)
         self._ticker_fns = dict(ticker_fns or {})
         self._klines_fn = klines_fn
@@ -685,6 +687,13 @@ class IgnitionEngine(threading.Thread):
         self._publish = publish
         self._delete = delete
         self._chart_publish = chart_publish
+        # Owner 2026-12-25 one-active-signal law: active_fn(base, lane)
+        # reports an already-open position on that lane; track_fn(meta)
+        # registers a fresh confirmation into the lane's position store
+        # (VSM hit engine / spot cooldown state) so no second signal --
+        # from ANY lane -- can publish on the symbol until it closes.
+        self._active_fn = active_fn
+        self._track_fn = track_fn
         self.registry = registry or REGISTRY
         self._log = log or (lambda _m: None)
         self._fetch_limiter = fetch_limiter or (lambda: None)
@@ -1204,6 +1213,25 @@ class IgnitionEngine(threading.Thread):
         if self._publish is None:
             return
         lane_u = str(lane or "").upper()
+        if lane_u == "INNOV":
+            # Owner 2026-12-25: the Innovation channel belongs SOLELY to
+            # the Ourbit Innovation Zone worker and its ULTRA HIGH RISK
+            # card.  The ignite engine must never publish there (its
+            # compact confirm card was never authorized for that channel).
+            self._log(f"volume-ignite confirm[{sym}] lane=INNOV suppressed "
+                      f"(innovation channel = Zone worker only)")
+            return
+        _base = _norm_sym(sym)
+        _base = _base[:-4] if _base.endswith("USDT") else _base
+        if lane_u in ("VSM", "SPOT") and self._active_fn is not None:
+            try:
+                _is_active = bool(self._active_fn(_base, lane_u))
+            except Exception:
+                _is_active = False
+            if _is_active:
+                self._log(f"volume-ignite confirm[{sym}] lane={lane_u} "
+                          f"suppressed (position already active)")
+                return
         full = None
         try:
             if lane_u == "VSM":
@@ -1215,7 +1243,7 @@ class IgnitionEngine(threading.Thread):
                       f"{type(exc).__name__}: {str(exc)[:120]}")
             full = None
         if full is not None:
-            text, png = full
+            text, png, meta = full
             msg_id = self._publish_full(
                 sym, text, lane, png,
                 title=f"📈 <b>{sym}</b> · تایید حجم تکمیل‌شده")
@@ -1224,6 +1252,19 @@ class IgnitionEngine(threading.Thread):
                     self.registry.set_label_msg_id(sym, int(msg_id))
             except Exception:
                 pass
+            if self._track_fn is not None and int(msg_id or 0) > 0:
+                try:
+                    _m = dict(meta or {})
+                    _m.update({
+                        "lane": lane_u, "base": _base, "symbol": sym,
+                        "code": str(payload.get("label_code") or ""),
+                        "msg_id": int(msg_id),
+                        "now_ms": int(payload.get("bar_ms")
+                                      or int(self._now() * 1000)),
+                    })
+                    self._track_fn(_m)
+                except Exception as exc:
+                    self._log(f"volume-ignite track[{sym}] failed: {exc}")
             return
         # Legacy fallback -- a confirmation must never be lost.
         text = self._format_confirm(sym, payload, lane=lane,
@@ -1237,6 +1278,36 @@ class IgnitionEngine(threading.Thread):
                 self.registry.set_label_msg_id(sym, int(msg_id))
         except Exception:
             pass
+        if self._track_fn is not None and int(msg_id or 0) > 0:
+            try:
+                _px = float(payload.get("price") or 0.0)
+                _ratio = max(float(payload.get("ratio_5m") or 0.0),
+                             float(payload.get("ratio") or 0.0),
+                             float(payload.get("ratio_1m") or 0.0))
+                _dir = "LONG"
+                if lane_u == "VSM":
+                    _b = float(payload.get("buy_tokens") or 0.0)
+                    _s = float(payload.get("sell_tokens") or 0.0)
+                    _dir = "SHORT" if _s > _b else "LONG"
+                _tps = [0.0, 0.0, 0.0]
+                try:
+                    for _i, (_pct, _w) in enumerate(
+                            self.registry.targets(_ratio)[:3]):
+                        _tps[_i] = self.registry.target_price(_px, _pct)
+                except Exception:
+                    _tps = [0.0, 0.0, 0.0]
+                self._track_fn({
+                    "lane": lane_u, "base": _base, "symbol": sym,
+                    "code": str(payload.get("label_code") or ""),
+                    "msg_id": int(msg_id), "direction": _dir,
+                    "entry": _px,
+                    "sl": (_px * 0.97 if _dir == "LONG" else _px * 1.03),
+                    "tp1": _tps[0], "tp2": _tps[1], "tp3": _tps[2],
+                    "now_ms": int(payload.get("bar_ms")
+                                  or int(self._now() * 1000)),
+                })
+            except Exception as exc:
+                self._log(f"volume-ignite track[{sym}] failed: {exc}")
 
     # ── full owner-card confirmations (owner 2026-12-25) ──────────────────
     def _lane_bars(self, sym: str, *, interval: str = "5m",
@@ -1387,7 +1458,22 @@ class IgnitionEngine(threading.Thread):
                                           live_price=price)
             except Exception:
                 png = None
-        return text, png
+        _mm = dict(sig.get("mm") or {})
+        meta = {
+            "direction": str(sig.get("direction") or "LONG"),
+            "entry": float(_mm.get("entry") or price),
+            "sl": float(_mm.get("sl") or 0.0),
+            "tp1": float(_mm.get("tp1") or 0.0),
+            "tp2": float(_mm.get("tp2") or 0.0),
+            "tp3": float(_mm.get("tp3") or 0.0),
+            "e2": float(_mm.get("entry2") or 0.0),
+            "zone_resistance": float(sig.get("zone_resistance") or 0.0),
+            "zone_support": float(sig.get("zone_support") or 0.0),
+            "zone_top": float(sig.get("zone_top") or 0.0),
+            "zone_bottom": float(sig.get("zone_bottom") or 0.0),
+            "albrox": dict(sig.get("albrox") or {}),
+        }
+        return text, png, meta
 
     def _confirm_full_spot(self, sym: str, payload: dict[str, Any]):
         """Full VSMS owner card for a spot ignite confirmation (real metrics)."""
@@ -1511,6 +1597,31 @@ class IgnitionEngine(threading.Thread):
             reasons.append("تایید مستقیم ۵ دقیقه‌ای — حجم تکمیل‌شده بدون انتظار بررسی دقیقه‌ای")
         else:
             reasons.append("تایید ورود فوری — رشد تکمیل‌شده در بررسی دقیقه‌ای")
+        # Owner 2026-12-25 spot-reading law: where is price inside its
+        # range, and which side carries the net?  Bottom + buy dominance
+        # -> accumulation, rise likely; top + buy dominance -> trend may
+        # continue; top + sell dominance -> correction risk, be careful.
+        _from_high = (((hi24 - price) / hi24 * 100.0) if hi24 > 0 else 999.0)
+        if dist_low <= 3.0 and buy_share >= 0.55:
+            reasons.append("موقعیت: کف ناحیه + خرید غالب — انباشت در کف، رشد قیمت محتمل است")
+        elif _from_high <= 3.0 and buy_share >= 0.55:
+            reasons.append("موقعیت: سقف ناحیه با خرید غالب — ادامه رشد همچنان محتمل است")
+        elif _from_high <= 3.0 and buy_share < 0.45:
+            reasons.append("موقعیت: سقف ناحیه با فروش غالب — احتمال اصلاح؛ ورود جدید با احتیاط")
+        elif dist_low <= 3.0:
+            reasons.append("موقعیت: کف ناحیه — تداوم خرید در کندل بعدی را ملاک قرار دهید")
+        if net and (float(net.get("buy_usd") or 0.0)
+                    + float(net.get("sell_usd") or 0.0)) > 0:
+            reasons.append(
+                f"خالص خرید/فروش ۱ ساعته (خالص خالص): سهم خرید "
+                f"{buy_share * 100:.0f}٪ · خرید ${float(net.get('buy_usd') or 0.0):,.0f} / "
+                f"فروش ${float(net.get('sell_usd') or 0.0):,.0f}")
+        elif buy_tok > 0 or sell_tok > 0:
+            reasons.append(
+                f"تفکیک معاملات دقیقه تأیید: خرید "
+                f"{buy_tok:,.0f} / فروش {sell_tok:,.0f} توکن")
+        if bid2 > 0:
+            reasons.append(f"عمق خرید ۲٪ دفتر سفارشات: ${bid2:,.0f}")
         sig = SpotHunterSignal(
             base=base.upper(), symbol=sym.upper(),
             primary_venue="OURBIT", also_on_ourbit=True,
@@ -1538,7 +1649,9 @@ class IgnitionEngine(threading.Thread):
             golden_score=float(ratio) if golden else 0.0)
         text = format_spot_hunter_card_fa(sig)
         png = self._make_chart(sym, live_price=float(price), direction="LONG")
-        return text, png
+        meta = {"direction": "LONG", "entry": float(price),
+                "price": float(price)}
+        return text, png, meta
 
     def _snapshot_1m(self, sym: str) -> float:
         """Quiet 1m baseline from the last ~90 CLOSED 1m bars (taken at
