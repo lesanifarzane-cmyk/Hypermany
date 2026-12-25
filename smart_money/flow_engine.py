@@ -202,9 +202,57 @@ def fetch_ourbit_futures_metadata() -> dict[str, dict[str, Any]]:
 
 
 def fetch_universe_tickers(*, opener=None) -> list[dict[str, Any]]:
-    """Universe: Ourbit's own hot-contracts trending order — top 100
-    USDT-M + Meme (owner 2026-12-24: no rank, no top-1200)."""
-    return fetch_ourbit_hot_tickers(limit=100)
+    """Universe: ALL Ourbit futures contracts, normalized (owner
+    2026-12-25 silence audit).
+
+    The old hot-100 cap starved the funnel twice over: the hot endpoint
+    is a single point of failure (empty response -> empty universe ->
+    zero signals), and 100 trending rows intersected with the >= $500k
+    liquidity floor left a handful of candidates.  Selection law is
+    applied in ``_eligible_universe`` (>= $500k 24h, no upper cap); the
+    hot rank survives only as a priority hint.
+    """
+    from data.ourbit import get_ourbit_hot_contracts, get_ourbit_tickers
+    try:
+        meta = fetch_ourbit_futures_metadata() or {}
+    except Exception:
+        meta = {}
+    hot_rank: dict[str, int] = {}
+    try:
+        for i, item in enumerate(get_ourbit_hot_contracts(limit=100) or ()):
+            sym = str(item.get("symbol") or "").upper()
+            if sym:
+                hot_rank[sym] = i + 1
+    except Exception:
+        hot_rank = {}
+    rows: list[dict[str, Any]] = []
+    for item in get_ourbit_tickers(use_cache=True) or ():
+        try:
+            sym = str(item.get("symbol") or "").upper()
+            if not sym.endswith("USDT"):
+                continue
+            base = sym[:-4]
+            price = float(item.get("last_price") or 0.0)
+            if price <= 0:
+                continue
+            m = meta.get(base) or {}
+            rows.append({
+                "symbol": sym,
+                "base": base,
+                "price": price,
+                "quote_volume": float(item.get("turnover24h") or 0.0),
+                "taker_buy_quote": 0.0,
+                "rate_24h": float(item.get("price_change_24h") or 0.0) / 100.0,
+                "funding_rate": float(item.get("funding_rate") or 0.0),
+                "open_interest_usd": float(item.get("open_interest") or 0.0),
+                "hot_rank": hot_rank.get(sym, 0),
+                "section": str(m.get("section")
+                               or contract_section(m.get("tags") or ())).upper(),
+                "source": "ourbit_tickers_all",
+            })
+        except (TypeError, ValueError):
+            continue
+    return rows
 
 
 def fetch_ourbit_hot_tickers(*, limit: int = 100,
@@ -398,6 +446,22 @@ def _supplement_bars_with_purity(symbol: str, bars: list[dict[str, float]],
                              "close": px}
             except (TypeError, ValueError, IndexError):
                 continue
+        if not any(float(v.get("taker_buy_quote") or 0.0) > 0
+                   for v in by_ts.values()):
+            # Middle fallback: Binance SPOT tape (same taker-split shape) --
+            # many futures-only symbols trade spot there even when the
+            # futures endpoint is geo-blocked.
+            sraw = _vf._binance_spot_klines(symbol, "5m", 120, opener=opener)
+            for row in sraw or ():
+                try:
+                    ts = int(float(row[0]))
+                    taker_buy_quote = float(row[10] if len(row) > 10 else 0.0) or 0.0
+                    px = float(row[4] if len(row) > 4 else 0.0)
+                    by_ts[ts] = {"taker_buy_quote": taker_buy_quote,
+                                 "volume_quote": float(row[7] if len(row) > 7 else 0.0),
+                                 "close": px}
+                except (TypeError, ValueError, IndexError):
+                    continue
         if not any(float(v.get("taker_buy_quote") or 0.0) > 0
                    for v in by_ts.values()):
             brows = _vf._bitget_spot_klines(symbol, "5m", 120, opener=opener) or []

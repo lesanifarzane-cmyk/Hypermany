@@ -217,24 +217,37 @@ def test_vsm_code_series_and_dual_source_fallback(tmp_path):
     assert store.next_public_code("PERP").startswith("VIVA-HYMY-P")
     assert store.next_public_code("SPOT").startswith("VIVA-HYMY-S")
 
-    # Ourbit-Only: fetch_universe_tickers is the single venue path
-    # (hot-contracts trends, owner 2026-12-24).
+    # Owner 2026-12-25 (silence audit): the universe is ALL Ourbit
+    # futures tickers normalized (eligibility applies the >= $500k law);
+    # the old hot-100 cap starved the funnel and was a single point of
+    # failure.  Raw ticker keys (last_price/turnover24h) map onto the
+    # engine contract (price/quote_volume).
     import smart_money.flow_engine as fe
+    import data.ourbit as _ob
 
-    def _fake_ourbit(*args, **kwargs):
-        return [{"symbol": "SOLUSDT", "base": "SOL", "price": 120.0,
-                 "quote_volume": 90_000_000.0, "taker_buy_quote": 0.0,
-                 "rate_24h": 0.01, "funding_rate": 0.0001,
-                 "open_interest_usd": 250_000_000.0, "source": "ourbit"}]
-    orig = fe.fetch_ourbit_hot_tickers
-    fe.fetch_ourbit_hot_tickers = _fake_ourbit
+    orig_t = _ob.get_ourbit_tickers
+    orig_h = _ob.get_ourbit_hot_contracts
+    orig_m = fe.fetch_ourbit_futures_metadata
+    _ob.get_ourbit_tickers = lambda use_cache=True: [
+        {"symbol": "SOLUSDT", "last_price": 120.0, "turnover24h": 90_000_000.0,
+         "volume24h": 750_000.0, "funding_rate": 0.0001,
+         "open_interest": 2_083_333.0, "price_change_24h": 1.0},
+        {"symbol": "DEADUSDT", "last_price": 0.0, "turnover24h": 5_000_000.0},
+    ]
+    _ob.get_ourbit_hot_contracts = lambda limit=100, use_cache=True: []
+    fe.fetch_ourbit_futures_metadata = lambda: {}
     try:
         rows = fe.fetch_universe_tickers()
     finally:
-        fe.fetch_ourbit_hot_tickers = orig
+        _ob.get_ourbit_tickers = orig_t
+        _ob.get_ourbit_hot_contracts = orig_h
+        fe.fetch_ourbit_futures_metadata = orig_m
     assert rows and rows[0]["base"] == "SOL"
+    assert rows[0]["price"] == 120.0
+    assert rows[0]["quote_volume"] == 90_000_000.0
     assert rows[0]["funding_rate"] == 0.0001
-    assert rows[0]["source"] == "ourbit"
+    assert rows[0]["source"] == "ourbit_tickers_all"
+    assert len(rows) == 1  # zero-price row dropped
 
 
 def test_hit_engine_domino_replies_and_result_chart():
