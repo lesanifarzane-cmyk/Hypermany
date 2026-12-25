@@ -1,6 +1,28 @@
 """Futures order-flow engine tests (owner rule 2026-12-19)."""
 from __future__ import annotations
 
+import pytest
+
+import smart_money.completed_volume as _cv
+
+
+@pytest.fixture(autouse=True)
+def _stub_completed_volume_gate(monkeypatch):
+    """The 2026-12-24 confirmation law (5m/1m >= 1.5x baseline) and net buy/sell
+    lines are real-data laws — synthetic tapes in this file must not be
+    silently disabled by the gate.  Inject a passing real-like ratio and a
+    synthetic net so the flow lane stays testable; the real logic is covered
+    by tests/test_completed_volume_gate.py."""
+    monkeypatch.setattr(_cv, "completed_volume_ratios",
+                        lambda *a, **k: {"ratio_5m": 2.0, "ratio_1m": 1.8,
+                                         "vol_base_5m": 1.0, "vol_base_1m": 1.0,
+                                         "baseline_5m": 0.5, "baseline_1m": 0.5})
+    monkeypatch.setattr(_cv, "buy_sell_net",
+                        lambda *a, **k: {"buy_usd": 1000.0, "sell_usd": 500.0,
+                                         "net_usd": 500.0, "buy_share": 0.667,
+                                         "source": "binance_futures"})
+
+
 from smart_money.flow_engine import (
     FlowEngineConfig,
     FlowEngineWorker,
@@ -255,20 +277,20 @@ def test_hit_engine_domino_replies_and_result_chart():
     assert w.publisher.sent[-1][1] == 601
     # The trailing stop (breakeven 100.2) is hit after TP1+TP2 -> the position
     # is a WIN ("خروج در نقطه ورود بعد از تاچ تی پی یک"), never a loss.
-    import smart_money.flow_engine as fe
     charts = []
     w.publisher.send_chart = lambda png, caption, **kw: (
         charts.append((png, caption, kw.get("reply_to_message_id"))) or 900)
-    orig_render = fe.render_flow_chart
-    fe.render_flow_chart = lambda sig, bars: b"RESULT-PNG"
     sent = w._check_open_signals({"AAA": 99.0}, now_ms=30_000)
-    assert sent == 1  # one close card (+ result chart attached to it)
-    fe.render_flow_chart = orig_render
+    assert sent == 1  # one close card; NO chart without an ALBROX plan
     st = store_state["sm_flow:pos:VIVA-HYMY-V0000007"]
     # TP1+TP2 both hit -> trailing stop started at TP1 (sl=103.0).
     assert st["status"] == "CLOSED_WIN_TRAIL_TP2"
     assert w.publisher.sent[-1][1] == 602  # close card domino to hit-2
-    assert charts and charts[0][2] == st["last_msg_id"] == 603
+    # Owner 2026-12-25: ALBROX charts only -- the legacy non-ALBROX result
+    # chart fallback is retired, so a plan-less close sends no chart at all
+    # (the close text card above is still delivered).
+    assert charts == []
+    assert st["last_msg_id"] == 603
     assert store_state["sm_flow:pos_index"] == []
 
 

@@ -192,7 +192,18 @@ def test_emergency_exit_with_tp1_is_win():
 
     w, store = _worker(state, klines=klines)
     # px=101.0 > be-gap sl (100.2) and px > entry → in profit, flow fades.
+    # S9 two-stage law (2026-12-24): post-TP1 sell dominance first issues a
+    # trader-decision WARNING (position stays open); the severe fade on the
+    # next cycle then auto-exits as a WIN emergency.
     sent = w._check_open_signals({"AAA": 101.0}, now_ms=30_000)
+    assert sent == 1
+    st = store["sm_flow:pos:VIVA-HYMY-V0000007"]
+    assert st["status"] == "OPEN"
+    assert float(st.get("sell_warn_tp1_ms") or 0) > 0
+    text = w.publisher.sent[-1]
+    assert "هشدار فروش بالاتر از خرید" in text
+    assert "تصمیم نگه‌داری یا خروج با تریدر است" in text
+    sent = w._check_open_signals({"AAA": 101.0}, now_ms=90_000)
     assert sent == 1
     st = store["sm_flow:pos:VIVA-HYMY-V0000007"]
     assert st["status"] == "CLOSED_WIN_EMERGENCY"

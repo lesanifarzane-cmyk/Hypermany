@@ -661,8 +661,24 @@ def score_flow_candidate(
     breakout_up = hi40 > 0 and price > hi40
     breakout_down = lo40 > 0 and price < lo40
 
-    side_long = buy_15m >= float(cfg.accum_min_buy_share_15m)
-    side_short = (1.0 - buy_15m) >= float(cfg.accum_min_buy_share_15m)
+    purity_available = any(
+        float(b.get("taker_buy_quote") or 0.0) > 0.0
+        for b in list(bars)[-12:])
+    if purity_available:
+        # S10 calibration (2026-12-24 law): the required buy share scales
+        # with the executed 15m window -- thin/noisy windows must show a
+        # stronger imbalance, deep windows may run closer to 50/50.
+        from smart_money.vsm_calibration import side_threshold
+        _side_thr = side_threshold(
+            float(buy_usd_15m or 0.0) + float(sell_usd_15m or 0.0),
+            float(cfg.accum_min_buy_share_15m))
+        side_long = buy_15m >= _side_thr
+        side_short = (1.0 - buy_15m) >= _side_thr
+    else:
+        # Binance/Bitget could not supply a buy/sell split: side is UNKNOWN —
+        # the engine must NOT invent 100% sell and fire an automatic SHORT.
+        side_long = False
+        side_short = False
 
     lane = ""
     direction = ""
@@ -774,6 +790,22 @@ def score_flow_candidate(
         price=price, direction=direction,
         low_10h=low_10h, high_10h=high_10h, cfg=cfg)
 
+    # Owner law (2026-12-24): a position is only CONFIRMED when its
+    # 5-minute OR 1-minute completed volume is at least 1.5x the average of
+    # that same timeframe (pump-proof trimmed baseline, Ourbit-only).
+    # A missing real ratio means the position is NOT confirmed — never
+    # invent one.
+    try:
+        from smart_money.completed_volume import completed_volume_ratios
+        _ratios = completed_volume_ratios(f"{base.upper()}USDT", futures=True)
+    except Exception:
+        _ratios = None
+    if not _ratios:
+        return None
+    if max(float(_ratios.get("ratio_5m") or 0.0),
+           float(_ratios.get("ratio_1m") or 0.0)) < 1.5:
+        return None
+
     return {
         "base": base.upper(),
         "symbol": f"{base.upper()}USDT",
@@ -883,12 +915,34 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         _vi = completed_volume_section(str(sig.get("symbol") or ""), futures=True)
     except Exception:
         _vi = ""
+    # Net buy/sell (5m & 1h) from the Binance → Bitget fallback chain — honest
+    # dash when the venue has no real number (never fabricated).
+    _net_lines: list[str] = []
+    try:
+        from smart_money.completed_volume import buy_sell_net
+        for _iv in ("5m", "1h"):
+            _n = buy_sell_net(str(sig.get("symbol") or ""), interval=_iv, futures=True)
+            if _n:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
+                    f"خرید <b>{_usd(_n['buy_usd'])}</b> / فروش <b>{_usd(_n['sell_usd'])}</b> "
+                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else ''}{_usd(_n['net_usd'])}</b> · "
+                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · {str(_n['source'] or '—')})")
+            else:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
+    except Exception:
+        _net_lines = []
     lines = [
         f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
         f"🏷 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b>{style_tf} (<b>{lane_fa}</b>)",
     ]
     if _vi:
         lines.append(_vi)
+    if _net_lines:
+        lines.append(_net_lines[0])
+        if len(_net_lines) > 1:
+            lines.append(_net_lines[1])
     if golden_line:
         lines.append(golden_line)
     lines.append(
@@ -1581,10 +1635,11 @@ class FlowEngineWorker:
         except Exception:
             return None
 
-    def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float):
-        """Alert-side flow fade: sell-heavy (LONG) / buy-heavy (SHORT)."""
-        symbol = str(state.get("symbol") or "")
-        direction = str(state.get("direction") or "LONG").upper()
+    SEVERE_BUY_SHARE_FLOOR = 0.40
+
+    def _flow_fade_snapshot(self, state: Mapping[str, Any] | None):
+        """Real executed buy/sell over the last 4 bars (honest None)."""
+        symbol = str((state or {}).get("symbol") or "")
         try:
             if self.klines_fn is not None:
                 bars = list(self.klines_fn(symbol) or [])
@@ -1596,14 +1651,43 @@ class FlowEngineWorker:
             return None
         buy = 0.0
         total = 0.0
+        any_taker = False
         for b in list(bars)[-4:]:
             vol = float(b.get("volume_quote") or 0.0)
             tb = float(b.get("taker_buy_quote") or 0.0)
             buy += tb
             total += vol
-        if total <= 0:
+            any_taker = any_taker or tb > 0.0
+        if total <= 0 or not any_taker:
+            # No real taker split on any bar: side is UNKNOWN -- never read
+            # missing purity as 100% sell (honest-empty law).
             return None
-        buy_share = buy / total
+        return {"buy_usd": buy, "sell_usd": total - buy,
+                "total_usd": total, "buy_share": buy / total}
+
+    def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float,
+                             *, severe_only: bool = False):
+        """Alert-side flow fade: sell-heavy (LONG) / buy-heavy (SHORT).
+
+        ``severe_only`` (post-TP1/TP2, S9 two-stage law): after the trader
+        has been warned, only a severe fade (buy share below 40% for a
+        LONG / above 60% for a SHORT) still auto-exits on flow alone;
+        the reversal-pattern emergency stays available at any fade level.
+        """
+        direction = str(state.get("direction") or "LONG").upper()
+        snap = self._flow_fade_snapshot(state)
+        if snap is None:
+            return None
+        buy_share = snap["buy_share"]
+        if severe_only:
+            floor = self.SEVERE_BUY_SHARE_FLOOR
+            if direction == "LONG" and buy_share < floor:
+                return {"reason": "FLOW_FADE", "buy_share": buy_share,
+                        "detail_fa": "فروش شدید شده (خرید<۴۰٪)"}
+            if direction == "SHORT" and buy_share > 1.0 - floor:
+                return {"reason": "FLOW_FADE", "buy_share": buy_share,
+                        "detail_fa": "خرید شدید شده (فروش<۴۰٪)"}
+            return None
         if direction == "LONG" and buy_share < self.EMERGENCY_BUY_SHARE_FLOOR:
             return {"reason": "FLOW_FADE", "buy_share": buy_share,
                     "detail_fa": "فروش سنگینی گرفته (خرید<۵۰٪)"}
@@ -1611,6 +1695,26 @@ class FlowEngineWorker:
             return {"reason": "FLOW_FADE", "buy_share": buy_share,
                     "detail_fa": "خرید سنگینی گرفته (فروش<۵۰٪)"}
         return None
+
+    def _sell_warning_check(self, state, px: float):
+        """S9: post-TP1/TP2 opposing-dominance warning (never closes)."""
+        try:
+            from smart_money.sell_warning import evaluate_sell_warning
+        except Exception:
+            return None
+        snap = self._flow_fade_snapshot(state)
+        if snap is None:
+            return None
+        direction = str(state.get("direction") or "LONG").upper()
+        entry = float(state.get("entry") or 0.0)
+        if entry <= 0:
+            return None
+        in_profit = (float(px) > entry) if direction == "LONG" else (float(px) < entry)
+        if not in_profit:
+            return None
+        return evaluate_sell_warning(
+            direction, state.get("hits") or (),
+            buy_usd=snap["buy_usd"], sell_usd=snap["sell_usd"])
 
     def _reversal_emergency(self, state, now_ms: int, px: float):
         """Closed-candle reversal pattern on the monitor timeframe.
@@ -1661,7 +1765,7 @@ class FlowEngineWorker:
                 "detail_fa": f"پاترن ریورسال {mon_tf}"}
 
     def _emergency_exit_check(self, state, px: float, now_ms: int, *,
-                             tp1_hit: bool):
+                             tp1_hit: bool, severe_flow: bool = False):
         """Whole evaluation — returns a dict or None."""
         direction = str(state.get("direction") or "LONG").upper()
         entry = float(state.get("entry") or 0.0)
@@ -1670,7 +1774,8 @@ class FlowEngineWorker:
         in_profit = (float(px) > entry) if direction == "LONG" else (float(px) < entry)
         if not in_profit:
             return None
-        em = self._flow_fade_emergency(state, float(px))
+        em = self._flow_fade_emergency(state, float(px),
+                                       severe_only=bool(severe_flow))
         kind = "flow"
         if em is None:
             em = self._reversal_emergency(state, now_ms, float(px))
@@ -1843,14 +1948,60 @@ class FlowEngineWorker:
             close_detail = None
             position_hits = len(new_state["hits"]) - len(state.get("hits") or ())
             if not close_reason and position_hits == 0:
+                # ── S9 sell warning (owner 2026-12-24) ──
+                # After TP1/TP2, real opposing dominance issues a WARNING
+                # and leaves hold-or-exit to the trader; once per TP level.
+                _warn_level = ("TP2" if "TP2" in known
+                               else "TP1" if "TP1" in known else "")
+                _warn_key = f"sell_warn_{_warn_level.lower()}_ms" if _warn_level else ""
+                _already_warned = bool(
+                    _warn_key and float(new_state.get(_warn_key) or 0.0) > 0.0)
+                if _warn_level and not _already_warned:
+                    try:
+                        _warn_ev = self._sell_warning_check(new_state, float(px))
+                    except Exception:
+                        _warn_ev = None
+                    if _warn_ev:
+                        try:
+                            from smart_money.sell_warning import (
+                                format_sell_warning_card_fa)
+                            _warn_card = format_sell_warning_card_fa(
+                                new_state, _warn_ev, price=float(px))
+                        except Exception:
+                            _warn_card = ""
+                        _warn_msg = 0
+                        if _warn_card:
+                            try:
+                                _reply = int(new_state.get("last_msg_id") or 0)
+                                if _reply > 0:
+                                    _warn_msg = int(self.publisher.send(
+                                        _warn_card,
+                                        reply_to_message_id=_reply) or 0)
+                                if _warn_msg <= 0:
+                                    _warn_msg = int(self.publisher.send(
+                                        _warn_card) or 0)
+                            except Exception:
+                                _warn_msg = 0
+                        if _warn_msg > 0:
+                            new_state[_warn_key] = int(now_ms)
+                            new_state["last_msg_id"] = _warn_msg
+                            self._kv_set(f"pos:{code}", new_state)
+                            sent += 1
+                        # Trader decides this cycle either way: never fall
+                        # through to an automatic flow-fade exit right after
+                        # a (successful or retry-pending) warning.
+                        continue
                 # ── emergency exit (owner 2026-12-22) ──
                 # While in profit, an alert-side flow fade or a closed-candle
                 # reversal pattern on the monitor timeframe triggers an
                 # immediate exit (same engines as the wallet pipeline).
+                # Post-TP1/TP2 (S9 two-stage law) the flow-fade leg only
+                # auto-exits on a SEVERE fade; reversal stays immediate.
                 try:
                     close_detail = self._emergency_exit_check(
                         new_state, px=float(px), now_ms=int(now_ms),
-                        tp1_hit=("TP1" in known))
+                        tp1_hit=("TP1" in known),
+                        severe_flow=bool(_warn_level))
                 except Exception:
                     close_detail = None
                 if close_detail is not None:
@@ -1887,14 +2038,7 @@ class FlowEngineWorker:
                     if msg_id > 0:
                         new_state["last_msg_id"] = msg_id
                     # Final result chart replies to the last hit before it.
-                    try:
-                        symbol_name = str(state.get("symbol") or "")
-                        if self.klines_fn is not None:
-                            close_bars = self.klines_fn(symbol_name) or []
-                        else:
-                            close_bars = fetch_flow_klines(symbol_name) or []
-                    except Exception:
-                        close_bars = []
+                    symbol_name = str(state.get("symbol") or "")
                     png = None
                     albrox_plan = state.get("albrox")
                     if isinstance(albrox_plan, Mapping) and albrox_plan.get("ladder"):
@@ -1915,19 +2059,10 @@ class FlowEngineWorker:
                                 "vsm_albrox_close_chart_failed code=%s",
                                 code, exc_info=True)
                     if not png:
-                        png = render_flow_chart({"price": close_price,
-                                             "mm": {"entry": entry, "sl": sl,
-                                                    "tp1": state.get("tp1"),
-                                                    "tp2": state.get("tp2"),
-                                                    "tp3": state.get("tp3"),
-                                                    "trailing": "—",
-                                                    "leverage": 10},
-                                             "direction": direction,
-                                             "zone_top": max(float(state.get("tp1") or px), close_price) * 1.02,
-                                             "zone_bottom": min(float(state.get("tp3") or px), close_price) * 0.98,
-                                             "low_10h": min(float(state.get("tp3") or px), close_price) * 0.95,
-                                             "high_10h": max(float(state.get("tp1") or px), close_price) * 1.05,
-                                             "base": base}, close_bars)
+                        # Owner 2026-12-25: ALBROX charts only -- the legacy
+                        # non-ALBROX result chart is retired.  No ALBROX
+                        # render -> chartless close card (text already sent).
+                        png = None
                     if png:
                         caption = (f"📉 <b>چارت نتیجه</b> · <code>{code}</code> · "
                                    f"{close_reason}")
