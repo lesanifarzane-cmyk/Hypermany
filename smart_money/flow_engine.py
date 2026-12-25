@@ -2038,14 +2038,7 @@ class FlowEngineWorker:
                     if msg_id > 0:
                         new_state["last_msg_id"] = msg_id
                     # Final result chart replies to the last hit before it.
-                    try:
-                        symbol_name = str(state.get("symbol") or "")
-                        if self.klines_fn is not None:
-                            close_bars = self.klines_fn(symbol_name) or []
-                        else:
-                            close_bars = fetch_flow_klines(symbol_name) or []
-                    except Exception:
-                        close_bars = []
+                    symbol_name = str(state.get("symbol") or "")
                     png = None
                     albrox_plan = state.get("albrox")
                     if isinstance(albrox_plan, Mapping) and albrox_plan.get("ladder"):
@@ -2066,19 +2059,10 @@ class FlowEngineWorker:
                                 "vsm_albrox_close_chart_failed code=%s",
                                 code, exc_info=True)
                     if not png:
-                        png = render_flow_chart({"price": close_price,
-                                             "mm": {"entry": entry, "sl": sl,
-                                                    "tp1": state.get("tp1"),
-                                                    "tp2": state.get("tp2"),
-                                                    "tp3": state.get("tp3"),
-                                                    "trailing": "—",
-                                                    "leverage": 10},
-                                             "direction": direction,
-                                             "zone_top": max(float(state.get("tp1") or px), close_price) * 1.02,
-                                             "zone_bottom": min(float(state.get("tp3") or px), close_price) * 0.98,
-                                             "low_10h": min(float(state.get("tp3") or px), close_price) * 0.95,
-                                             "high_10h": max(float(state.get("tp1") or px), close_price) * 1.05,
-                                             "base": base}, close_bars)
+                        # Owner 2026-12-25: ALBROX charts only -- the legacy
+                        # non-ALBROX result chart is retired.  No ALBROX
+                        # render -> chartless close card (text already sent).
+                        png = None
                     if png:
                         caption = (f"📉 <b>چارت نتیجه</b> · <code>{code}</code> · "
                                    f"{close_reason}")

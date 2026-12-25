@@ -904,11 +904,17 @@ def test_label_card_publishes_chart_first_with_text_reply():
     charts = []
 
     def klines(sym, interval, limit):
+        # Owner 2026-12-25: cards carry ALBROX charts only.  The ALBROX
+        # frame builder needs >=40 closed bars per timeframe, spaced by
+        # the requested interval -- serve a clean uptrend for every TF.
+        step = {"5m": 300_000, "1m": 60_000, "30m": 1_800_000,
+                "1h": 3_600_000, "4h": 14_400_000,
+                "1d": 86_400_000}.get(str(interval), 300_000)
         rows = []
-        for i in range(30):
-            ts = now - (30 - i) * 300_000
+        for i in range(60):
+            ts = now - (60 - i) * step
             rows.append({
-                "open_time_ms": ts, "close_time_ms": ts + 299_999,
+                "open_time_ms": ts, "close_time_ms": ts + step - 1,
                 "open": 1.0 + i * 0.02, "high": 1.05 + i * 0.02,
                 "low": 0.95 + i * 0.02,
                 "close": 1.0 + i * 0.02 + 0.01,

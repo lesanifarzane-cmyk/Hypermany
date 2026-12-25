@@ -426,6 +426,20 @@ def score_ourbit_candidate(
         float(rate_24h or 0.0) > float(cfg.explosive_min_rate_24h)
         or bar_ret_pct > 25.0
     )
+    # Owner 2026-12-25 (spot silence audit): a symbol that already pumped
+    # over the last TWO days can have rate_24h back under +35% while its
+    # current 2h bar expands volume violently.  That expansion is itself
+    # run evidence -- without it the dist-from-low anti-chase gate rejects
+    # exactly the movers the hunter exists to catch.  vol_ratio needs the
+    # prior median, computed here (the same median reused below).
+    _vol_run = False
+    _prior_vols_early = [float(b.get("volume_quote") or 0.0) for b in prior
+                         if float(b.get("volume_quote") or 0.0) > 0]
+    if len(_prior_vols_early) >= 8:
+        _early_base = max(1_000.0, statistics.median(_prior_vols_early))
+        if _early_base > 0 and (vol_2h / _early_base) >= \
+                2.0 * float(cfg.min_vol_ratio_ourbit):
+            _vol_run = True
     if c_px > cfg.max_price_usd:
         if not (is_run and c_px <= float(cfg.explosive_max_price_usd)):
             return None
@@ -488,7 +502,7 @@ def score_ourbit_candidate(
         return None
     win_low = min(lows)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if not is_run and dist_low_pct > 36.0:
+    if not is_run and not _vol_run and dist_low_pct > 36.0:
         return None
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
 

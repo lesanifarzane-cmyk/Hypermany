@@ -269,6 +269,18 @@ class SmartMoneyRuntime:
             # immediately in an isolated worker before any remote history work
             # so a second replica cannot activate a duplicate publisher.
             self._start_worker("smart-money-lease", self._lease_worker)
+            # Owner 2026-12-25: the WALLET lane (websocket + scans) is OFF
+            # until futures/spot/Ourbit-innovation are calibrated.  The
+            # spot/flow/innovation lanes below are unaffected.  The top-50
+            # hybrid structure (elite live + REST cohorts) is ready in
+            # config/selection for the follow-up wallet build.
+            wallets_on = bool(self.config.wallets_enabled)
+            if not wallets_on:
+                logger.info(
+                    "smart_money_wallets_disabled reason=owner_calibration_hold "
+                    "top_n=%s elite_live=%s",
+                    int(getattr(self.config, "wallet_top_n", 50) or 50),
+                    int(getattr(self.config, "live_wallet_limit", 10) or 10))
             if self.config.telegram_enabled:
                 def _verify_with_retry(fn, label: str) -> None:
                     delays = (2.0, 4.0, 0.0)
@@ -309,8 +321,8 @@ class SmartMoneyRuntime:
                     self._aggregate_coordinator.details_enabled = True
             for wallet in self.config.wallets:
                 self.store.upsert_wallet(wallet, selected=True)
-            if self.config.discovery_enabled and not self.store.list_wallets(
-                    selected_only=True):
+            if (wallets_on and self.config.discovery_enabled
+                    and not self.store.list_wallets(selected_only=True)):
                 self.status.phase = "DISCOVERING_INITIAL_REGISTRY"
                 try:
                     self._run_discovery_once(activate=False)
@@ -328,6 +340,8 @@ class SmartMoneyRuntime:
                 if (not dict(row.get("analytics_state") or {})
                     or int(dict(row.get("analytics_state") or {}).get(
                         "version") or 0) != ANALYTICS_STATE_VERSION)]
+            if not wallets_on:
+                bootstrap_targets = []
             if bootstrap_targets:
                 self.status.phase = "BOOTSTRAPPING"
                 self._bootstrap_registry(bootstrap_targets)
@@ -346,7 +360,7 @@ class SmartMoneyRuntime:
             baselined = {str(row.get("wallet") or "") for row in registry_rows
                          if bool(row.get("baseline_complete"))}
             self.status.phase = "BASELINING_REGISTRY"
-            for wallet in self._registry_wallets():
+            for wallet in (self._registry_wallets() if wallets_on else ()):
                 if self.stop_event.is_set():
                     break
                 if wallet in baselined:
@@ -364,52 +378,55 @@ class SmartMoneyRuntime:
             # with the current decisions, which keeps the publication gate
             # disarmed until the 24h ranking worker runs (observed 2026-12-15).
             # Recompute once from the same stored analytics; the worker is unchanged.
-            try:
-                with self._maintenance_lock:
-                    self._recompute_rankings(_now_ms())
-                self._inc("boot_ranking_refreshed")
-            except Exception as exc:
-                self.status.last_error = f"boot-ranking:{exc}"[:500]
-                logger.exception("smart_money_boot_ranking_failed")
+            if wallets_on:
+                try:
+                    with self._maintenance_lock:
+                        self._recompute_rankings(_now_ms())
+                    self._inc("boot_ranking_refreshed")
+                except Exception as exc:
+                    self.status.last_error = f"boot-ranking:{exc}"[:500]
+                    logger.exception("smart_money_boot_ranking_failed")
             registry_rows = self._refresh_registry_status()
             live_wallets = self._select_live_wallets()
             self.status.live_wallets = tuple(live_wallets)
             self.store.set_live_wallets(live_wallets)
             self.status.phase = (
                 "RUNNING" if registry_rows else "RUNNING_NO_VERIFIED_REGISTRY")
-            self._start_worker("smart-money-fill-worker", self._fill_worker)
-            self._start_worker("smart-money-reconcile", self._reconcile_worker)
-            self._start_worker("smart-money-rest-registry", self._rest_registry_worker)
-            self._start_worker("smart-money-ranking", self._ranking_worker)
-            if self.config.discovery_enabled:
-                self._start_worker("smart-money-discovery", self._discovery_worker)
-            self._start_worker("smart-money-report", self._report_worker)
-            if self._aggregate_coordinator is not None:
-                self._start_worker(
-                    "smart-money-aggregate", self._aggregate_worker)
+            if wallets_on:
+                self._start_worker("smart-money-fill-worker", self._fill_worker)
+                self._start_worker("smart-money-reconcile", self._reconcile_worker)
+                self._start_worker("smart-money-rest-registry", self._rest_registry_worker)
+                self._start_worker("smart-money-ranking", self._ranking_worker)
+                if self.config.discovery_enabled:
+                    self._start_worker("smart-money-discovery", self._discovery_worker)
+                self._start_worker("smart-money-report", self._report_worker)
+                if self._aggregate_coordinator is not None:
+                    self._start_worker(
+                        "smart-money-aggregate", self._aggregate_worker)
             if self.config.telegram_enabled:
                 if telegram_publisher is None:
                     raise RuntimeError("Telegram destination proof was not completed")
-                self._start_worker(
-                    "smart-money-publication-gate",
-                    self._publication_gate_worker)
-                outbox = OutboxWorker(
-                    self.store, telegram_publisher,
-                    max_attempts=self.config.delivery_max_attempts,
-                    details=details_publisher,
-                    symbol_resolver=_ourbit_resolver(),
-                    signal_gate=make_signal_gate(self.store),
-                    aggregate_only=bool(self.config.aggregate_enabled),
-                    per_wallet_charts=bool(self.config.aggregate_per_wallet_charts))
-                self._start_worker(
-                    "smart-money-outbox",
-                    lambda: self._outbox_worker(outbox))
+                if wallets_on:
+                    self._start_worker(
+                        "smart-money-publication-gate",
+                        self._publication_gate_worker)
+                    outbox = OutboxWorker(
+                        self.store, telegram_publisher,
+                        max_attempts=self.config.delivery_max_attempts,
+                        details=details_publisher,
+                        symbol_resolver=_ourbit_resolver(),
+                        signal_gate=make_signal_gate(self.store),
+                        aggregate_only=bool(self.config.aggregate_enabled),
+                        per_wallet_charts=bool(self.config.aggregate_per_wallet_charts))
+                    self._start_worker(
+                        "smart-money-outbox",
+                        lambda: self._outbox_worker(outbox))
                 shared_separator = (
                     ChannelSeparatorHelper()
                     if self.config.channel_separators_enabled else None
                 )
                 activity_reports_publisher = self._build_activity_reports_publisher()
-                if self.config.aggregate_enabled:
+                if wallets_on and self.config.aggregate_enabled:
                     aggregate_outbox = AggregateOutboxWorker(
                         self.store, telegram_publisher,
                         details=details_publisher,
@@ -421,7 +438,7 @@ class SmartMoneyRuntime:
                         lambda: aggregate_outbox.run(
                             self.stop_event, ready=self._can_publish_aggregate,
                             poll_seconds=10.0))
-                elif (activity_reports_publisher or details_publisher) is not None:
+                elif wallets_on and (activity_reports_publisher or details_publisher) is not None:
                     # When aggregate mode is disabled, deliver 2-hour GOLD summary
                     # to the dedicated reports board (falling back to VIVASMC-Chanel).
                     gold_target = activity_reports_publisher or details_publisher
@@ -448,8 +465,9 @@ class SmartMoneyRuntime:
                         _starter()
                     except Exception:
                         logger.exception("smart_money_starter_failed")
-            self._start_worker(
-                "smart-money-websocket", self._websocket_worker)
+            if wallets_on:
+                self._start_worker(
+                    "smart-money-websocket", self._websocket_worker)
             while not self.stop_event.wait(1.0):
                 self.status.queue_depth = self._queue.qsize()
         except Exception as exc:
@@ -945,7 +963,9 @@ class SmartMoneyRuntime:
         from data.ourbit_spot import (
             get_ourbit_spot_deals, get_ourbit_spot_klines, get_ourbit_spot_symbols)
 
-        _SPOT_IV = {"5m": "Min5", "1m": "Min1"}
+        _SPOT_IV = {"5m": "Min5", "1m": "Min1", "15m": "Min15",
+                    "30m": "Min30", "1h": "Min60", "4h": "Hour4",
+                    "1d": "Day1"}
 
         def _spot_klines(sym: str, interval: str, limit: int):
             return get_ourbit_spot_klines(
@@ -996,14 +1016,18 @@ class SmartMoneyRuntime:
             bases = _innov_bases()
             if not bases:
                 return []
-            return [r for r in (get_ourbit_spot_symbols() or ())
+            return [r for r in (get_ourbit_spot_symbols(ttl_seconds=60) or ())
                     if str(r.get("base") or "").strip().upper() in bases]
 
         def _spot_tickers():
             # SPOT and INNOV must stay disjoint: an innovation token labels
             # into the INNOVATION channel, never the SPOT channel.
             excluded = _innov_bases()
-            rows = get_ourbit_spot_symbols() or ()
+            # Fresh snapshots per scan: the ignition delta method divides
+            # 24h-amount deltas between 5m scans; the shared 1200s catalogue
+            # cache lumps 20 minutes of volume into one "5m candle" and the
+            # SPOT lane goes silent while futures (60s cache) keeps firing.
+            rows = get_ourbit_spot_symbols(ttl_seconds=60) or ()
             if not excluded:
                 return list(rows)
             return [r for r in rows
@@ -1437,7 +1461,7 @@ class SmartMoneyRuntime:
             self.store.update_funding_cursor(wallet, latest)
         return state
 
-    def _select_live_wallets(self) -> list[str]:
+    def _ranked_eligible_wallets(self) -> list[str]:
         wallet_rows = self.store.list_wallets(selected_only=True)
         eligible = sorted(
             (row for row in wallet_rows
@@ -1450,7 +1474,26 @@ class SmartMoneyRuntime:
         for wallet in self.config.wallets:
             if wallet in ready and wallet not in selected:
                 selected.append(wallet)
-        return selected[:self.config.live_wallet_limit]
+        return selected
+
+    def _select_live_wallets(self) -> list[str]:
+        # Tier A (elite): at most 10 unique websocket users per IP.
+        return self._ranked_eligible_wallets()[:self.config.live_wallet_limit]
+
+    def _select_polled_wallets(self) -> list[str]:
+        """Tier B (proposal C): ranked wallets beyond the elite live set,
+        up to ``wallet_top_n`` -- observed via staggered REST polling so
+        cohort confirmation stays simultaneous at poll resolution."""
+        elite = max(0, int(self.config.live_wallet_limit or 0))
+        top_n = max(elite, int(getattr(self.config, "wallet_top_n", 50) or 50))
+        return self._ranked_eligible_wallets()[elite:top_n]
+
+    def _wallet_poll_cohorts(self) -> list[tuple[str, ...]]:
+        """Tier-B wallets chunked into staggered poll cohorts."""
+        polled = self._select_polled_wallets()
+        size = max(1, int(getattr(self.config, "wallet_poll_cohort_size", 10) or 10))
+        return [tuple(polled[i:i + size])
+                for i in range(0, len(polled), size)]
 
     def _websocket_worker(self) -> None:
         while not self.stop_event.is_set():
