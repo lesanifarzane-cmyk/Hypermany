@@ -1,6 +1,28 @@
 """Futures order-flow engine tests (owner rule 2026-12-19)."""
 from __future__ import annotations
 
+import pytest
+
+import smart_money.completed_volume as _cv
+
+
+@pytest.fixture(autouse=True)
+def _stub_completed_volume_gate(monkeypatch):
+    """The 2026-12-24 confirmation law (5m/1m >= 1.5x baseline) and net buy/sell
+    lines are real-data laws — synthetic tapes in this file must not be
+    silently disabled by the gate.  Inject a passing real-like ratio and a
+    synthetic net so the flow lane stays testable; the real logic is covered
+    by tests/test_completed_volume_gate.py."""
+    monkeypatch.setattr(_cv, "completed_volume_ratios",
+                        lambda *a, **k: {"ratio_5m": 2.0, "ratio_1m": 1.8,
+                                         "vol_base_5m": 1.0, "vol_base_1m": 1.0,
+                                         "baseline_5m": 0.5, "baseline_1m": 0.5})
+    monkeypatch.setattr(_cv, "buy_sell_net",
+                        lambda *a, **k: {"buy_usd": 1000.0, "sell_usd": 500.0,
+                                         "net_usd": 500.0, "buy_share": 0.667,
+                                         "source": "binance_futures"})
+
+
 from smart_money.flow_engine import (
     FlowEngineConfig,
     FlowEngineWorker,

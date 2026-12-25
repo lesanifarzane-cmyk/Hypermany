@@ -608,6 +608,22 @@ def score_ourbit_candidate(
     if prior_range_pct <= 20.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
 
+    # Owner law (2026-12-24): a SPOT position is only CONFIRMED when its
+    # 5-minute OR 1-minute completed volume is at least 1.5x the average of
+    # that same timeframe (pump-proof trimmed baseline, Ourbit-only) — the
+    # check needs real candle data, never a synthetic ratio.
+    try:
+        from smart_money.completed_volume import completed_volume_ratios
+        _cv_ratios = completed_volume_ratios(f"{base.upper()}USDT",
+                                             futures=False)
+    except Exception:
+        _cv_ratios = None
+    if not _cv_ratios:
+        return None
+    if max(float(_cv_ratios.get("ratio_5m") or 0.0),
+           float(_cv_ratios.get("ratio_1m") or 0.0)) < 1.5:
+        return None
+
     # Accumulation/distribution zones (owner 2026-12-24).
     try:
         from smart_money.zone_module import detect_zones as _detect_zones
@@ -735,11 +751,33 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
             f"#{max(1, int(sig.repeat_seq))}</b>"
             if sig.is_repeat else "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>")
     lines = [head]
+    # Net buy/sell (5m & 1h) — honest dash when the venue has no real number.
+    _net_lines: list[str] = []
+    try:
+        from smart_money.completed_volume import buy_sell_net
+        for _iv in ("5m", "1h"):
+            _n = buy_sell_net(sig.symbol, interval=_iv, futures=False)
+            if _n:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
+                    f"خرید <b>{_fmt_usd(_n['buy_usd'])}</b> / فروش <b>{_fmt_usd(_n['sell_usd'])}</b> "
+                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else '-'}{_fmt_usd(_n['net_usd'])}</b> · "
+                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · {str(_n['source'] or '—')})")
+            else:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
+    except Exception:
+        _net_lines = []
     # Completed-volume section at the top of the card (owner 2026-12-24) —
     # directly under the header and ABOVE the symbol/live-price pair, so the
     # live price still sits directly under the symbol (the spot card's law).
     if vol_ignite_line:
         lines.append(vol_ignite_line)
+    if _net_lines:
+        lines.append(_net_lines[0])
+        if len(_net_lines) > 1:
+            lines.append(_net_lines[1])
+    if vol_ignite_line or _net_lines:
         lines.append(_CARD_SEP)
     lines += [
         f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",

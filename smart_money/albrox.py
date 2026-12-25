@@ -335,6 +335,7 @@ _BEARISH_PATTERN_TOKENS = (
 # Exit weights (50% TP1 / 25% TP2 / 25% TP3) and anti-hunt TF-scoped stops.
 SM_EXIT_WEIGHTS = (50.0, 25.0, 25.0)
 SM_STOP_BANDS_BY_TF: dict[str, tuple[float, float, float, float]] = {
+    "30m": (0.022, 0.032, 0.018, 0.040),
     # timeframe -> (core_min, core_max, hard_min, hard_max) as fraction of entry
     "1h": (0.030, 0.045, 0.025, 0.050),
     "4h": (0.045, 0.065, 0.040, 0.075),
@@ -348,7 +349,7 @@ SM_STOP_TOL_MAX_PCT = 0.050
 SM_STOP_BUFFER_ATR_MULT = 0.25
 SM_STOP_BUFFER_MIN_PCT = 0.0015
 SM_STOP_BUFFER_MAX_PCT = 0.006
-SM_STOP_BUFFER_MAX_PCT_BY_TF = {"1h": 0.006, "4h": 0.009, "1d": 0.012}
+SM_STOP_BUFFER_MAX_PCT_BY_TF = {"30m": 0.005, "1h": 0.006, "4h": 0.009, "1d": 0.012}
 SM_STOP_MIN_ATR_MULT = 1.5
 # Trailing-stop breakeven buffer (+0.20% LONG / -0.20% SHORT) covers ~0.18% RT cost.
 SM_BE_BUFFER_PCT = 0.0020
@@ -360,14 +361,15 @@ SM_MIN_ENTRY_SPLIT_PCT = 0.0025
 # Targets snap to opposing Supply/Demand zones inside each band instead of
 # stretching blindly with ``R × SL``.
 SM_TP_PCT_BANDS_BY_TF: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "30m": ((0.020, 0.028, 0.024), (0.038, 0.050, 0.045), (0.060, 0.080, 0.070)),
     "1h": ((0.020, 0.025, 0.0225), (0.035, 0.045, 0.040), (0.055, 0.070, 0.062)),
     "4h": ((0.025, 0.035, 0.030), (0.050, 0.060, 0.055), (0.075, 0.100, 0.088)),
     "1d": ((0.045, 0.060, 0.052), (0.080, 0.110, 0.095), (0.120, 0.160, 0.140)),
 }
-SM_TP_MIN_GAP_PCT_BY_TF = {"1h": 0.008, "4h": 0.012, "1d": 0.020}
+SM_TP_MIN_GAP_PCT_BY_TF = {"30m": 0.006, "1h": 0.008, "4h": 0.012, "1d": 0.020}
 SM_TP_BANDS_BY_TF = SM_TP_PCT_BANDS_BY_TF
-SM_TP_CAP_PCT_BY_TF = {"1h": 0.070, "4h": 0.100, "1d": 0.160}
-SM_TP_FLOOR_PCT_BY_TF = {"1h": 0.055, "4h": 0.075, "1d": 0.120}
+SM_TP_CAP_PCT_BY_TF = {"30m": 0.080, "1h": 0.070, "4h": 0.100, "1d": 0.160}
+SM_TP_FLOOR_PCT_BY_TF = {"30m": 0.060, "1h": 0.055, "4h": 0.075, "1d": 0.120}
 SM_TOOL_WIDTH_BARS_BY_TF = {"1h": 14.0, "4h": 12.0, "1d": 10.0}
 SM_REVERSAL_MONITOR_TF = {"1h": "15m", "4h": "30m", "1d": "1h"}
 _MONITOR_TF_MS = {
