@@ -744,7 +744,9 @@ class SmartMoneyRuntime:
             return
         chat_title = str((chat_info or {}).get("title") or "") if isinstance(chat_info, dict) else ""
         from database.bot_kv import get_json, set_json
-        from smart_money.spot_hunter import SpotHunterConfig, SpotHunterWorker
+        from smart_money.spot_hunter import (SpotHunterConfig,
+                                             SpotHunterWorker,
+                                             spot_depth_ourbit_first)
         self._send_one_shot_channel_ping(
             label="spot_hunter",
             tag="20261217-pr19",
@@ -780,7 +782,11 @@ class SmartMoneyRuntime:
             kv_get=get_json,
             kv_set=set_json,
             ourbit_symbols_fn=get_ourbit_spot_symbols,
-            ourbit_depth_fn=lambda pair: fallback_depth_book(pair, futures=False, limit=100),
+            # Owner 2026-12-25: spot book straight from Ourbit (the card's
+            # depth must be THIS market's book); Binance only as fallback.
+            ourbit_depth_fn=lambda pair: spot_depth_ourbit_first(
+                pair, fallback_fn=lambda p: fallback_depth_book(
+                    p, futures=False, limit=100)),
             credibility_fn=get_ourbit_spot_credibility,
         )
 
@@ -1216,6 +1222,7 @@ class SmartMoneyRuntime:
                         "chart_id": 0,
                         "last_msg_id": int(meta.get("msg_id") or 0),
                         "hits": [], "opened_at_ms": _now, "status": "OPEN",
+                        "lane": "ignite_vsm",
                         "albrox": dict(meta.get("albrox") or {}),
                     }
                     _idx = [c for c in (get_json("sm_flow:pos_index", []) or []) if c]
@@ -1223,6 +1230,17 @@ class SmartMoneyRuntime:
                         _idx.append(_code)
                     set_json("sm_flow:pos_index", _idx)
                     set_json(f"sm_flow:pos:{_code}", _state)
+                    try:
+                        from smart_money.outcome_log import record_outcome
+                        record_outcome(
+                            lane="ignite_vsm",
+                            symbol=str(meta.get("symbol") or f"{_base}USDT"),
+                            direction=str(meta.get("direction") or ""),
+                            event="OPEN",
+                            entry=float(meta.get("entry") or 0.0),
+                            code=_code, ts_ms=int(_now))
+                    except Exception:
+                        pass
                 elif _lane == "SPOT" and _base:
                     _state = get_json("sm_spot_hunter:state_v1", {}) or {}
                     _cds = dict(_state.get("cooldowns") or {})
@@ -1238,6 +1256,17 @@ class SmartMoneyRuntime:
                     _recent.append(_now)
                     _state["recent_ms"] = _recent
                     set_json("sm_spot_hunter:state_v1", _state)
+                    try:
+                        from smart_money.outcome_log import record_outcome
+                        record_outcome(
+                            lane="ignite_spot",
+                            symbol=str(meta.get("symbol") or f"{_base}USDT"),
+                            direction=str(meta.get("direction") or "LONG"),
+                            event="OPEN",
+                            entry=float(_px or 0.0),
+                            code=_code, ts_ms=int(_now))
+                    except Exception:
+                        pass
             except Exception as exc:
                 logger.warning("volume_ignite_track_failed error=%s",
                                str(exc)[:160])
