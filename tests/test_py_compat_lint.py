@@ -18,6 +18,9 @@ def _py_files():
         parts = set(p.relative_to(REPO).parts)
         if ".git" in parts or "__pycache__" in parts:
             continue
+        if ".venv_r" in parts or ".venv" in parts:
+            continue
+            continue
         yield p
 
 

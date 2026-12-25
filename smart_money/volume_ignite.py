@@ -817,6 +817,10 @@ class IgnitionEngine(threading.Thread):
                     usd24 = _row_usd_24h(row, float(vol24))
                     if vol24 <= 0:
                         continue
+                    # Owner 2026-12-24 selection law (SPOT lane): symbols
+                    # enter with >= $500k 24h traded USD, NO upper cap.
+                    if lane == "SPOT" and usd24 < 500_000.0:
+                        continue
                     price = self._row_price(row)
                     prev_key = f"{lane}|{sym}"
                     prev = self._prev.get(prev_key)
@@ -864,8 +868,16 @@ class IgnitionEngine(threading.Thread):
                     continue
 
     # ── chart-first publishing (owner 2026-12-23) ──────────────────────
-    def _make_chart(self, sym: str, *, live_price: float = 0.0) -> bytes | None:
-        """5m candlestick for the card (the review/label/confirm cards)."""
+    def _make_chart(self, sym: str, *, live_price: float = 0.0,
+                    direction: str = "LONG") -> bytes | None:
+        """ALBROX chart for the card (review/label/confirm).
+
+        Owner 2026-12-25: the agreed chart is the ALBROX pipeline
+        (patterns / trendlines / zones via ``vsm_albrox`` + the canonical
+        VIVA renderer) -- the plain-candle logger chart the parallel
+        session shipped is RETIRED here.  Any ALBROX failure returns
+        ``None`` (text-only card) -- never a non-ALBROX chart.
+        """
         fn = self._klines_fn_for(sym)
         if fn is None:
             return None
@@ -896,11 +908,31 @@ class IgnitionEngine(threading.Thread):
                 continue
         if len(bars) < 12:
             return None
+        entry = float(live_price or 0.0) or float(bars[-1]["close"] or 0.0)
+        if entry <= 0:
+            return None
+        sym_n = str(sym or "").upper()
+        base = sym_n[:-4] if sym_n.endswith("USDT") else sym_n
+
+        def _loader(symbol, interval="5m", limit=60, **_kw):
+            try:
+                return fn(symbol, interval, limit)
+            except TypeError:
+                return fn(str(symbol), str(interval), int(limit))
+
         try:
-            from smart_money.simple_chart import render_candlestick_png
-            return render_candlestick_png(
-                bars, symbol=str(sym or ""), tf_label="5M",
-                live_price=float(live_price or 0.0))
+            from smart_money.vsm_albrox import (
+                build_albrox_plan, render_albrox_chart)
+            built = build_albrox_plan(
+                {"base": base, "symbol": sym_n,
+                 "direction": str(direction or "LONG").upper(),
+                 "price": entry},
+                klines_loader=_loader)
+            if not built:
+                return None
+            plan, bundle = built
+            return render_albrox_chart(plan, bundle, code=sym_n,
+                                       live_price=entry)
         except Exception:
             return None
 
@@ -916,7 +948,14 @@ class IgnitionEngine(threading.Thread):
         png = None
         if self._chart_publish is not None:
             try:
-                png = self._make_chart(sym, live_price=live_price)
+                direction = "LONG"
+                if str(lane or "").upper() == "VSM":
+                    _b, _s = self._buy_sell_split_for(
+                        sym, int(self._now() * 1000))
+                    if float(_s or 0.0) > float(_b or 0.0):
+                        direction = "SHORT"
+                png = self._make_chart(sym, live_price=live_price,
+                                       direction=direction)
             except Exception:
                 png = None
         if png:

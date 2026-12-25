@@ -9,6 +9,22 @@ from __future__ import annotations
 
 import pytest
 
+import smart_money.completed_volume as _cv
+
+
+@pytest.fixture(autouse=True)
+def _stub_completed_volume_gate(monkeypatch):
+    """The 2026-12-24 confirmation law (5m/1m >= 1.5x baseline) is a real-data
+    law — synthetic tapes in this file are not real candle data.  Inject a
+    passing real-like ratio so the gate does not silently disable the whole
+    spot lane in CI; the real gate logic is covered by the dedicated tests in
+    tests/test_completed_volume_gate.py."""
+    monkeypatch.setattr(_cv, "completed_volume_ratios",
+                        lambda *a, **k: {"ratio_5m": 2.0, "ratio_1m": 1.8,
+                                         "vol_base_5m": 1.0, "vol_base_1m": 1.0,
+                                         "baseline_5m": 0.5, "baseline_1m": 0.5})
+
+
 from data.ourbit_spot import (
     aggregate_bars_to_2h,
     clear_spot_cache,

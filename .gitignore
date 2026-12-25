@@ -50,3 +50,4 @@ ops/railway/env_*.json
 
 # Local real-market diagnostic cache (the pinned public fixture lives in ops/diag/fixtures).
 visual_scan.pkl
+.venv_r/

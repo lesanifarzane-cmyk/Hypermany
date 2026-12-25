@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "ba129aec403ed67460ea1b4b0d61c01ca542f96a",
-  "nonce": 49,
-  "note": "Deploy merged PR #44 (Task A + Task B): position-tool laws, Binance->Bitget fallback wiring, CI layout fix."
+  "base_sha": "6780d3541300d8b88053c69043ab2861e390174b",
+  "nonce": 50,
+  "note": "Deploy owner 2026-12-25 batch: 3-fix set on PR #45, S9 post-TP sell warning, S10 VSM calibration, wallets OFF + top-50 structure, ALBROX-only charts, spot unmute fixes."
 }

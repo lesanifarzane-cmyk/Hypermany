@@ -53,6 +53,18 @@ class SmartMoneyConfig:
     registry_limit: int = 100
     core_wallet_limit: int = 30
     live_wallet_limit: int = 10
+    # Owner 2026-12-25: the WALLET lane is OFF (websocket + scans stopped)
+    # until futures/spot/Ourbit-innovation are calibrated; it returns as a
+    # separately built setup.  The top-50 hybrid structure (proposal C) is
+    # already wired in config/selection: elite <=10 live over websocket
+    # (Hyperliquid allows at most 10 unique users per IP), the next
+    # (top_n - elite) wallets REST-polled in staggered cohorts so cohort
+    # confirmation (<=3 wallets) stays simultaneous at poll resolution.
+    wallets_enabled: bool = False
+    wallet_top_n: int = 50
+    wallet_poll_cohort_size: int = 10
+    wallet_poll_interval_seconds: int = 120
+    wallet_poll_stagger_seconds: int = 30
     discovery_enabled: bool = True
     discovery_candidate_limit: int = 60
     # Weekly top-100 discovery once the registry reaches discovery_target_registry;
@@ -161,6 +173,14 @@ class SmartMoneyConfig:
             # Official Hyperliquid documentation limits one IP to ten unique
             # users across user-specific websocket subscriptions.
             live_wallet_limit=_int("SMART_MONEY_LIVE_WALLET_LIMIT", 10, 1, 10),
+            wallets_enabled=_bool("SMART_MONEY_WALLETS_ENABLED", False),
+            wallet_top_n=_int("SMART_MONEY_WALLET_TOP_N", 50, 10, 300),
+            wallet_poll_cohort_size=_int(
+                "SMART_MONEY_WALLET_POLL_COHORT_SIZE", 10, 1, 50),
+            wallet_poll_interval_seconds=_int(
+                "SMART_MONEY_WALLET_POLL_INTERVAL_SECONDS", 120, 30, 3600),
+            wallet_poll_stagger_seconds=_int(
+                "SMART_MONEY_WALLET_POLL_STAGGER_SECONDS", 30, 0, 600),
             discovery_enabled=_bool("SMART_MONEY_DISCOVERY_ENABLED", True),
             discovery_candidate_limit=_int(
                 "SMART_MONEY_DISCOVERY_CANDIDATE_LIMIT", 60, 10, 120),
@@ -322,6 +342,10 @@ class SmartMoneyConfig:
             errors.append("discovery target exceeds registry limit")
         if self.live_wallet_limit > 10:
             errors.append("Hyperliquid permits at most 10 unique websocket users per IP")
+        if self.wallet_top_n < self.live_wallet_limit:
+            errors.append("wallet_top_n must cover the elite live limit")
+        if self.wallet_poll_cohort_size < 1:
+            errors.append("wallet poll cohort size must be positive")
         if self.websocket_url != "wss://api.hyperliquid.xyz/ws":
             errors.append("only the official Hyperliquid mainnet WebSocket is allowed")
         if self.info_url != "https://api.hyperliquid.xyz/info":

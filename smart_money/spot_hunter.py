@@ -426,6 +426,20 @@ def score_ourbit_candidate(
         float(rate_24h or 0.0) > float(cfg.explosive_min_rate_24h)
         or bar_ret_pct > 25.0
     )
+    # Owner 2026-12-25 (spot silence audit): a symbol that already pumped
+    # over the last TWO days can have rate_24h back under +35% while its
+    # current 2h bar expands volume violently.  That expansion is itself
+    # run evidence -- without it the dist-from-low anti-chase gate rejects
+    # exactly the movers the hunter exists to catch.  vol_ratio needs the
+    # prior median, computed here (the same median reused below).
+    _vol_run = False
+    _prior_vols_early = [float(b.get("volume_quote") or 0.0) for b in prior
+                         if float(b.get("volume_quote") or 0.0) > 0]
+    if len(_prior_vols_early) >= 8:
+        _early_base = max(1_000.0, statistics.median(_prior_vols_early))
+        if _early_base > 0 and (vol_2h / _early_base) >= \
+                2.0 * float(cfg.min_vol_ratio_ourbit):
+            _vol_run = True
     if c_px > cfg.max_price_usd:
         if not (is_run and c_px <= float(cfg.explosive_max_price_usd)):
             return None
@@ -488,7 +502,7 @@ def score_ourbit_candidate(
         return None
     win_low = min(lows)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if not is_run and dist_low_pct > 36.0:
+    if not is_run and not _vol_run and dist_low_pct > 36.0:
         return None
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
 
@@ -607,6 +621,22 @@ def score_ourbit_candidate(
             reasons.append("فشردگی سقف‌های نزولی (squeeze پیش از حرکت)")
     if prior_range_pct <= 20.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
+
+    # Owner law (2026-12-24): a SPOT position is only CONFIRMED when its
+    # 5-minute OR 1-minute completed volume is at least 1.5x the average of
+    # that same timeframe (pump-proof trimmed baseline, Ourbit-only) — the
+    # check needs real candle data, never a synthetic ratio.
+    try:
+        from smart_money.completed_volume import completed_volume_ratios
+        _cv_ratios = completed_volume_ratios(f"{base.upper()}USDT",
+                                             futures=False)
+    except Exception:
+        _cv_ratios = None
+    if not _cv_ratios:
+        return None
+    if max(float(_cv_ratios.get("ratio_5m") or 0.0),
+           float(_cv_ratios.get("ratio_1m") or 0.0)) < 1.5:
+        return None
 
     # Accumulation/distribution zones (owner 2026-12-24).
     try:
@@ -735,11 +765,33 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
             f"#{max(1, int(sig.repeat_seq))}</b>"
             if sig.is_repeat else "🟢 <b>VIVA-HYPERMONEY-SIGNALS · SPOT HUNTER</b>")
     lines = [head]
+    # Net buy/sell (5m & 1h) — honest dash when the venue has no real number.
+    _net_lines: list[str] = []
+    try:
+        from smart_money.completed_volume import buy_sell_net
+        for _iv in ("5m", "1h"):
+            _n = buy_sell_net(sig.symbol, interval=_iv, futures=False)
+            if _n:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
+                    f"خرید <b>{_fmt_usd(_n['buy_usd'])}</b> / فروش <b>{_fmt_usd(_n['sell_usd'])}</b> "
+                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else '-'}{_fmt_usd(_n['net_usd'])}</b> · "
+                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · {str(_n['source'] or '—')})")
+            else:
+                _net_lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
+    except Exception:
+        _net_lines = []
     # Completed-volume section at the top of the card (owner 2026-12-24) —
     # directly under the header and ABOVE the symbol/live-price pair, so the
     # live price still sits directly under the symbol (the spot card's law).
     if vol_ignite_line:
         lines.append(vol_ignite_line)
+    if _net_lines:
+        lines.append(_net_lines[0])
+        if len(_net_lines) > 1:
+            lines.append(_net_lines[1])
+    if vol_ignite_line or _net_lines:
         lines.append(_CARD_SEP)
     lines += [
         f"<b>{badge}</b>  ·  امتیاز انباشت: <b>{sig.score}/100</b>",

@@ -270,3 +270,84 @@ def latest_completed_purity(symbol: str, *, futures: bool = True,
     Honest-empty on any failure: ``None``. Callers never invent a number.
     """
     return _fallback_purity(symbol, interval=interval, futures=futures, opener=opener)
+
+
+def completed_volume_ratios(symbol: str, *, futures: bool = True,
+                            now_ms: Optional[int] = None, opener=None) -> Optional[dict]:
+    """Base-token volume ratios for 5m and 1m vs the same timeframe baseline.
+
+    Only Ourbit is used for the BASE volume (5m/1m closed bars) — no source
+    ever fabricates.  Returns ``None`` when neither 5m nor 1m base is real.
+    The confirmation gate consumes this: a position is only CONFIRMED when the
+    5m or the 1m volume is at least ``THRESHOLD``x its own baseline.
+
+    Baseline (owner 2026-12-24): trimmed mean of the prior closed bars on the
+    SAME venue as the candle (Ourbit), pump/spike bars (>2× median) excluded —
+    never a cross-exchange average.
+    """
+    sym_in = str(symbol or "").upper().strip()
+    if not sym_in:
+        return None
+    try:
+        base = _base_symbol(sym_in)
+        sym = f"{base}USDT"
+        now = int(now_ms or _now_ms())
+        out: dict[str, Any] = {}
+        for label, interval, bar_limit in (
+                ("ratio_5m", "5m", 96), ("ratio_1m", "1m", 60)):
+            rows = _ourbit_closed_bars(sym, futures=futures,
+                                       interval=interval, limit=bar_limit)
+            rows = [r for r in rows if r["close_time_ms"] <= now]
+            if not rows:
+                out[label] = 0.0
+                continue
+            last = float(rows[-1].get("volume_base") or 0.0)
+            prior = [float(r["volume_base"]) for r in rows[:-1]
+                     if r["volume_base"] > 0]
+            baseline = _trimmed_baseline_mean(prior)
+            out[label] = (last / baseline) if baseline > 0 and last > 0 else 0.0
+            suffix = "5m" if interval == "5m" else "1m"
+            out["vol_base_" + suffix] = last
+            out["baseline_" + suffix] = baseline
+        real = max(float(out.get("ratio_5m") or 0.0),
+                   float(out.get("ratio_1m") or 0.0))
+        if real <= 0.0:
+            return None
+        return out
+    except Exception:
+        return None
+
+
+def buy_sell_net(symbol: str, *, interval: str = "5m",
+                 futures: bool = True, opener=None) -> Optional[dict]:
+    """Net buy/sell of the just-closed bar(s) for ``interval`` (5m/1h) from the
+    Binance → Bitget fallback chain.
+
+    Returns ``None`` when the venue can supply no real number — callers show
+    an honest dash, never a fabricated net.
+    """
+    sym = str(symbol or "").upper().strip()
+    if not sym:
+        return None
+    try:
+        base = _base_symbol(sym)
+        if not base:
+            return None
+        purity = _fallback_purity(f"{base}USDT", interval=interval, futures=futures, opener=opener)
+        if not purity:
+            return None
+        buy = float(purity.get("taker_buy_quote") or 0.0)
+        sell = float(purity.get("taker_sell_quote") or 0.0)
+        if buy <= 0 and sell <= 0:
+            return None
+        total = buy + sell
+        return {
+            "interval": str(interval),
+            "buy_usd": buy,
+            "sell_usd": sell,
+            "net_usd": buy - sell,
+            "buy_share": (buy / total) if total > 0 else 0.0,
+            "source": str(purity.get("source") or ""),
+        }
+    except Exception:
+        return None
