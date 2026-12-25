@@ -88,11 +88,19 @@ class SpotHunterConfig:
     enabled: bool = True
     interval_seconds: int = 900
     initial_delay_seconds: int = 120
-    max_price_usd: float = 15.0
+    # Owner 2026-12-25 (spot-silence audit): NO hard price cap -- the old
+    # $15 ceiling was an extra gate beyond the owner's selection law
+    # (>= $500k 24h volume, no upper cap) and silently excluded every
+    # mid-cap above $15 from the hunter.  Price tier only ranks/scores.
+    max_price_usd: float = 1_000_000_000.0
     min_score: int = 65
     cooldown_hours: float = 8.0
     max_alerts_per_2h: int = 4
-    ourbit_top_k: int = 100
+    # Owner 2026-12-25 (spot-silence audit): scan EVERY eligible symbol
+    # (the pool is already filtered by the owner's >= $500k law).  The old
+    # top-100 truncation missed exactly the quiet accumulators whose 24h
+    # rank key had not moved yet.
+    ourbit_top_k: int = 10**9
     # Tier 1 (CORE): rank <= 300 & mcap >= $8M (owner rule 2026-12-19: the old
     # $50M floor hid good projects whose caps fell below $10M in the market crash).
     core_max_mcap_rank: int = 300
@@ -786,6 +794,25 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         lines.append(first_line)
     if vol_section:
         lines.append(vol_section)
+    # Owner 2026-12-25 clarification: real net buy/sell lines stay (spot
+    # chain: Binance spot → Bitget; honest dash, never fabricated).
+    try:
+        from smart_money.completed_volume import buy_sell_net
+        for _iv in ("5m", "1h"):
+            _n = buy_sell_net(sig.symbol, interval=_iv, futures=False)
+            if _n:
+                lines.append(
+                    f"💰 <b>خالص خرید/فروش {_iv}:</b> "
+                    f"خرید <b>{_fmt_usd(_n['buy_usd'])}</b> / فروش "
+                    f"<b>{_fmt_usd(_n['sell_usd'])}</b> "
+                    f"(خالص <b>{'+' if _n['net_usd'] >= 0 else '-'}"
+                    f"{_fmt_usd(abs(_n['net_usd']))}</b> · "
+                    f"{_n['buy_share'] * 100.0:.0f}٪ خریدار · "
+                    f"{str(_n['source'] or '—')})")
+            else:
+                lines.append(f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
+    except Exception:
+        pass
     if sig.golden:
         lines.append("🥇 <b>GOLDEN SIGNAL</b>")
     lines.append(
@@ -1083,16 +1110,15 @@ class SpotHunterWorker:
                 continue
             cinfo = cred_map.get(base)
             rank = int(cinfo.get("rank") or 0) if cinfo else 0
-            if self.cfg.require_credibility and not in_wl and cred_map:
-                if cinfo is None:
-                    continue
+            # Owner 2026-12-25 (spot-silence audit): credibility metadata
+            # is INFORMATIONAL only (rank/mcap/tier display).  The old
+            # hard intersection (must appear in the top-1200 / >= $8M
+            # credibility map) starved the universe far below the
+            # owner's law (>= $500k Ourbit 24h volume, pure crypto).
+            # A missing entry NEVER excludes; only a cred-declared
+            # BREAK (delisted) still skips.
+            if self.cfg.require_credibility and not in_wl and cinfo is not None:
                 if str(cinfo.get("trading_status") or "").upper() == "BREAK":
-                    continue
-                mcap = float(cinfo.get("market_cap") or 0.0)
-                if mcap > 0 and mcap < eff_min_mcap:
-                    continue
-                vol24 = float(cinfo.get("volume_24h") or 0.0)
-                if vol24 > 0 and vol24 <= float(self.cfg.min_global_vol_usd):
                     continue
             if not in_wl and not is_credible_spot_asset(
                 base,
