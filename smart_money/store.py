@@ -1905,7 +1905,9 @@ class SqlRadarStore:
         """
         self.init_schema()
         market_u = str(market or "PERP").strip().upper()
-        prefix = "S" if market_u == "SPOT" else ("V" if market_u == "VSM" else "P")
+        prefix = "S" if market_u == "SPOT" else (
+            "V" if market_u == "VSM" else (
+                "I" if market_u == "IGNITE" else "P"))
         key = f"__SEQ_PUBLIC_CODE_{prefix}__"
         now = _now_ms()
         with self._connection() as db:

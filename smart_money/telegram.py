@@ -77,6 +77,8 @@ def telegram_message_link(chat_id: str, message_id: int, *,
     raw = str(chat_id or "").strip()
     if raw.startswith("-100") and raw[4:].isdigit():
         return f"https://t.me/c/{raw[4:]}/{mid}"
+    if raw.startswith("@") and raw[1:].replace("_", "").isalnum():
+        return f"https://t.me/{raw[1:]}/{mid}"
     return ""
 
 
