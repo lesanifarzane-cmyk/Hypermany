@@ -438,15 +438,31 @@ def get_ourbit_spot_symbols(*, ttl_seconds: float = 1200.0,
 
 
 def get_ourbit_spot_symbol(symbol: str, *, getter: Callable | None = None) -> dict[str, Any]:
-    pair = str(symbol or "").strip().upper()
-    if "_" not in pair:
-        pair = f"{pair}_USDT"
+    pair = _spot_pair(symbol)
     payload = _http_get_json(
         f"{OURBIT_WEB_BASE}/api/platform/spot/market/symbol",
         params={"symbol": pair}, ourbit=True, getter=getter,
     )
     data = payload.get("data") if isinstance(payload, Mapping) else {}
     return normalize_ourbit_symbol_row(data) if isinstance(data, Mapping) and data else {}
+
+
+def _spot_pair(symbol: Any) -> str:
+    """Canonical Ourbit spot pair ``BASE_USDT`` from any caller shape.
+
+    Owner 2026-12-26 bug: ignite/runtime pass ``TRXUSDT``; the getters
+    blindly appended ``_USDT`` → ``TRXUSDT_USDT`` (venue returns empty)
+    → spot lane bars/deals/depth all empty → full VSMS card builder got
+    no bars and the legacy compact fallback leaked onto the channel.
+    Accept ``TRX``, ``TRXUSDT`` and ``TRX_USDT`` alike.
+    """
+    pair = str(symbol or "").strip().upper()
+    if "_" not in pair:
+        if pair.endswith("USDT") and len(pair) > 4:
+            pair = f"{pair[:-4]}_USDT"
+        elif pair:
+            pair = f"{pair}_USDT"
+    return pair
 
 
 def get_ourbit_spot_klines(
@@ -458,9 +474,7 @@ def get_ourbit_spot_klines(
     getter: Callable | None = None,
 ) -> list[dict[str, float]]:
     """Fetch Ourbit spot klines (``start``/``end`` in ms; returned ``t`` in sec)."""
-    pair = str(symbol or "").strip().upper()
-    if "_" not in pair:
-        pair = f"{pair}_USDT"
+    pair = _spot_pair(symbol)
     step_sec = {
         "Min1": 60, "Min5": 300,
         "Min15": 900, "Min30": 1800, "Min60": 3600,
@@ -547,9 +561,7 @@ def aggregate_bars_to_2h(hourly_bars: Iterable[Mapping[str, float]]) -> list[dic
 
 
 def get_ourbit_spot_deals(symbol: str, *, getter: Callable | None = None) -> list[dict[str, Any]]:
-    pair = str(symbol or "").strip().upper()
-    if "_" not in pair:
-        pair = f"{pair}_USDT"
+    pair = _spot_pair(symbol)
     payload = _http_get_json(
         f"{OURBIT_WEB_BASE}/api/platform/spot/market/deals",
         params={"symbol": pair}, ourbit=True, getter=getter,
@@ -577,9 +589,7 @@ def get_ourbit_spot_deals(symbol: str, *, getter: Callable | None = None) -> lis
 def get_ourbit_spot_depth(
     symbol: str, *, limit: int = 0, getter: Callable | None = None,
 ) -> dict[str, list[tuple[float, float]]]:
-    pair = str(symbol or "").strip().upper()
-    if "_" not in pair:
-        pair = f"{pair}_USDT"
+    pair = _spot_pair(symbol)
     payload = _http_get_json(
         f"{OURBIT_WEB_BASE}/api/platform/spot/market/depth",
         params={"symbol": pair}, ourbit=True, getter=getter,

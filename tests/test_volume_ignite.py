@@ -1,6 +1,8 @@
 """Volume-ignition engine contract tests (owner spec 2026-12-21)."""
 from __future__ import annotations
 
+import pytest
+
 from smart_money.volume_ignite import (
     BurstState, IgnitionEngine, VolumeIgnitionRegistry,
     buy_sell_split, quiet_baseline,
@@ -11,6 +13,52 @@ def _reg(**kw) -> VolumeIgnitionRegistry:
     kw.setdefault("min_window_usd", 0.0)
     kw.setdefault("min_minute_usd", 0.0)
     return VolumeIgnitionRegistry(**kw)
+
+
+def _bars12(px=1.0):
+    """Normalized closed 5m bars with a real taker split (full-card input)."""
+    out = []
+    for i in range(20):
+        o = px + i * 0.001
+        out.append({
+            "open_time_ms": 1_700_000_000_000 + i * 300_000,
+            "close_time_ms": 1_700_000_000_000 + i * 300_000 + 299_999,
+            "open": o, "high": o * 1.002, "low": o * 0.998,
+            "close": o * 1.001,
+            "volume_base": 1000.0, "volume_quote": 10_000.0,
+            "taker_buy_quote": 7_000.0,
+        })
+    return out
+
+
+@pytest.fixture(autouse=True)
+def _full_card_evidence(monkeypatch):
+    # Owner 2026-12-26: confirmations publish ONLY the full card with REAL
+    # volume evidence (net split + readable depth); the legacy compact
+    # fallback is dead for VSM/SPOT.  Supply that evidence hermetically.
+    import data.ourbit_spot as ob_spot
+    import smart_money.card_text as ct
+    import smart_money.completed_volume as cv
+    import smart_money.flow_engine as fe
+
+    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: {
+        "buy_usd": 40_000.0, "sell_usd": 20_000.0, "net_usd": 20_000.0,
+        "buy_share": 0.667, "source": "binance_spot_vision"})
+    monkeypatch.setattr(cv, "completed_volume_section", lambda *a, **k: "")
+    monkeypatch.setattr(cv, "executed_flow_summary", lambda *a, **k: None)
+    monkeypatch.setattr(ct, "fetch_live_price",
+                        lambda sym, fallback=0.0: float(fallback or 0.0))
+    monkeypatch.setattr(ob_spot, "get_ourbit_spot_depth",
+                        lambda sym, **k: {
+                            "bids": [(2.6, 100_000.0), (2.0, 100_000.0),
+                                     (1.23, 100_000.0), (1.0, 100_000.0)],
+                            "asks": [(2.7, 100_000.0), (2.1, 100_000.0),
+                                     (1.3, 100_000.0), (1.05, 100_000.0)]})
+    monkeypatch.setattr(fe, "_depth_bands", lambda depth, price: {
+        "bid_5pct": 1_000_000.0, "ask_5pct": 900_000.0, "ratio_5pct": 1.11,
+        "bid_10pct": 1_200_000.0, "ask_10pct": 1_000_000.0,
+        "ratio_10pct": 1.2, "bid_20pct": 1_500_000.0,
+        "ask_20pct": 1_200_000.0, "ratio_20pct": 1.25})
 
 
 def test_quiet_baseline_immune_to_pump_pollution():
@@ -257,12 +305,15 @@ def test_burst_scans_use_per_lane_klines_and_deals():
     published = []
 
     def spot_klines(sym, interval, limit):
-        return [{
-            "open_time_ms": now_ms - 60_000,
-            "close_time_ms": now_ms - 1,
-            "volume_base": 5_000.0,
-            "volume_quote": 40_000.0,
-        }]
+        if str(interval) == "1m":
+            return [{
+                "open_time_ms": now_ms - 60_000,
+                "close_time_ms": now_ms - 1,
+                "volume_base": 5_000.0,
+                "volume_quote": 40_000.0,
+                "close": 2.5,
+            }]
+        return _bars12(2.5)  # full-card bars (owner 2026-12-26 law)
 
     def spot_deals(sym):
         return []  # this burst's lane carries no spot buy/sell split
@@ -280,8 +331,10 @@ def test_burst_scans_use_per_lane_klines_and_deals():
     eng._scan_bursts(now_ms)
     assert published, "SPOT burst confirm must publish on the SPOT lane"
     text, lane = published[0]
-    assert lane == "SPOT" and "تایید ورود فوری" in text
-    assert "خرید/فروش" not in text  # no fabricated spot split on the SPOT path
+    assert lane == "SPOT" and "VSMS · جریان سفارشات اسپات" in text
+    # Real net split from the chain (fixture) -- never fabricated, and the
+    # compact legacy card (which lacked it) is banned for SPOT.
+    assert "خالص خرید/فروش" in text
 
 
 # ── 2026-12-22: 15×→60-min dedup + tiers + purity gate ──────────────────
@@ -359,6 +412,7 @@ def test_confirm_5m_path_deletes_label_and_reuses_code():
         publish=publish,
         delete=delete,
         registry=reg,
+        lane_klines={"SPOT": lambda sym, interval, limit: _bars12(1.23)},
         now_fn=lambda: (ts + 23 * 300_000) / 1000,
         sleep_fn=lambda s: None,
     )
@@ -380,9 +434,12 @@ def test_confirm_5m_path_deletes_label_and_reuses_code():
     assert deleted == []
     assert len(published) == 1 and published[0][1] == "SPOT"
     confirm_text = published[-1][0]
-    assert "تایید ورود فوری" in confirm_text or "VSMS" in confirm_text
-    code_confirm = confirm_text.split("🆔 ")[-1].strip().strip("<>/i ")
-    assert label_code in confirm_text and code_confirm.startswith("VIVA-HYMY-I")
+    assert "VSMS" in confirm_text
+    assert "تایید ورود فوری" not in confirm_text  # compact legacy banned
+    import re
+    m = re.search(r"VIVA-HYMY-[A-Z0-9]+", confirm_text)
+    assert m and m.group(0).startswith("VIVA-HYMY-I")
+    assert label_code in confirm_text
 
 
 def test_1m_confirm_deletes_label_and_publishes_targets():
@@ -421,19 +478,20 @@ def test_1m_confirm_deletes_label_and_publishes_targets():
         publish=publish,
         delete=delete,
         registry=reg,
-        lane_klines={"SPOT": lambda sym, interval, limit: [{
-            "open_time_ms": now_ms - 120_000,
-            "close_time_ms": now_ms - 61_000,
-            "volume_base": 20.0,
-            "volume_quote": 100.0,
-            "close": 2.5,
-        }, {"open_time_ms": now_ms - 60_000,
-             "close_time_ms": now_ms - 1,
-             # ≥1.5× the starter 5m candle (10_000) → owner 2026-12-24
-             # 1m confirm law.
-             "volume_base": 20_000.0,
-             "volume_quote": 80_000.0,
-             "close": 2.5}]},
+        lane_klines={"SPOT": lambda sym, interval, limit: (
+            _bars12(1.23) if str(interval) != "1m" else [{
+                "open_time_ms": now_ms - 120_000,
+                "close_time_ms": now_ms - 61_000,
+                "volume_base": 20.0,
+                "volume_quote": 100.0,
+                "close": 2.5,
+            }, {"open_time_ms": now_ms - 60_000,
+                 "close_time_ms": now_ms - 1,
+                 # ≥1.5× the starter 5m candle (10_000) → owner 2026-12-24
+                 # 1m confirm law.
+                 "volume_base": 20_000.0,
+                 "volume_quote": 80_000.0,
+                 "close": 2.5}])},
         lane_deals={"SPOT": lambda sym: []},
         now_fn=lambda: now_ms / 1000,
         sleep_fn=lambda s: None,
@@ -452,7 +510,8 @@ def test_1m_confirm_deletes_label_and_publishes_targets():
     assert confirms, "expected 1m confirm"
     assert deleted == []
     last = confirms[-1][0]
-    assert "TP1" in last and "TP2" in last and "TP3" in last
+    # Full VSMS card: targets ladder (اهداف) instead of compact TP% lines.
+    assert "VSMS" in last and "اهداف" in last
 
 
 def test_golden_badge_and_high_tier():
@@ -520,6 +579,7 @@ def test_purity_gate_rejects_non_crypto_rows():
         ticker_fns={"SPOT": ticker_fn},
         publish=lambda text, lane: published.append((text, lane)),
         registry=reg,
+        lane_klines={"SPOT": lambda sym, interval, limit: _bars12(1.0)},
         now_fn=lambda: 1_700_000 / 1000,
         sleep_fn=lambda s: None,
     )
@@ -747,7 +807,7 @@ def test_engine_bypass_publishes_confirm_without_label_or_burst():
 
     eng = IgnitionEngine(
         ticker_fns={"SPOT": lambda: next(seq)},
-        klines_fn=lambda _s, _i, _n: [],
+        klines_fn=lambda _s, _i, _n: _bars12(2.0),
         publish=lambda text, lane: published.append((text, lane)),
         registry=reg,
     )
@@ -782,7 +842,7 @@ def test_engine_bypass_suppresses_follow_up_ticks():
     seq = iter(snaps)
     eng = IgnitionEngine(
         ticker_fns={"SPOT": lambda: next(seq)},
-        klines_fn=lambda _s, _i, _n: [],
+        klines_fn=lambda _s, _i, _n: _bars12(2.0),
         publish=lambda text, lane: published.append((text, lane)),
         registry=reg,
     )
@@ -818,7 +878,7 @@ def test_engine_bypass_is_volume_only_ignores_sell_side():
 
     eng = IgnitionEngine(
         ticker_fns={"SPOT": lambda: next(seq)},
-        klines_fn=lambda _s, _i, _n: [],
+        klines_fn=lambda _s, _i, _n: _bars12(2.0),
         publish=lambda text, lane: published.append((text, lane)),
         registry=reg,
     )
