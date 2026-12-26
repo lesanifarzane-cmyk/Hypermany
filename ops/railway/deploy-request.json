@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "daf4ea2e54173edfc7462a7cf52300384cfe3d9f",
-  "nonce": 67,
-  "note": "Nonce 66 also failed at destination validation: live Railway variable names still do not equal the 97-key manifest (names likely mistyped or only partially applied). This request only improves the guard diagnostics: on mismatch the workflow now prints live-only vs manifest-only variable NAMES (never values) so the drift is visible in the run annotation. No application changes."
+  "base_sha": "180e61fcaabf93ab4b703a5d9d529daaffa4f92f",
+  "nonce": 68,
+  "note": "Nonce 67 guard prints went to stdout only (log blob not retrievable from the agent sandbox). This request re-emits the same name-only drift (live-only / manifest-only / live-vs-legacy variable NAMES, never values) as a ::error:: annotation so the exact mismatch is visible in the run summary. No application or validation-logic changes."
 }
