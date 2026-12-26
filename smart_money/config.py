@@ -142,6 +142,13 @@ class SmartMoneyConfig:
     futures_flow_chat_id: str = ""
     futures_flow_bot_token: str = ""
     futures_flow_interval_seconds: int = 120
+    # Owner 2026-12-26: win-rate (results) channel — TP-hit/final result
+    # cards in the ORIGINAL ALBROX format; fired TP numbers on the main
+    # confirmation cards link to the exact result messages.  Reuses the
+    # long-standing CHAT_ID_RESULTS env (no new Railway key needed).
+    winrate_enabled: bool = True
+    winrate_chat_id: str = ""
+    winrate_bot_token: str = "" 
     # Owner 2026-12-25: no hard price cap (selection law is
     # volume-based: >= $500k 24h, no upper cap).
     spot_hunter_max_price_usd: float = 1_000_000_000.0
@@ -302,6 +309,16 @@ class SmartMoneyConfig:
             ),
             futures_flow_interval_seconds=_int(
                 "FUTURES_FLOW_INTERVAL_SECONDS", 120, 60, 3600),
+            winrate_enabled=_bool("WINRATE_ENABLED", True),
+            winrate_chat_id=(
+                os.getenv("WINRATE_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_RESULTS", "").strip()
+            ),
+            winrate_bot_token=(
+                os.getenv("WINRATE_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN", "").strip()
+                or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
             ourbit_innovation_enabled=_bool(
                 "OURBIT_INNOVATION_ENABLED", True),
             ourbit_innovation_chat_id=(
