@@ -306,7 +306,7 @@ jobs:
               "TECHCLASSIC_PATTERN_TFS": "30m,1h,2h,4h",
               "SMART_MONEY_PUBLICATION_PAUSED": "0",
           }
-          if (expected_count != 95 or len(expected_keys) != expected_count
+          if (expected_count != 97 or len(expected_keys) != expected_count
                   or runtime_controls != reviewed_runtime_controls
                   or not set(runtime_controls).issubset(expected_keys)):
               raise SystemExit("repository runtime-control manifest is inconsistent")
@@ -322,7 +322,7 @@ jobs:
               controls_status = "not-applied"
           else:
               raise SystemExit(
-                  "destination variables do not match either the exact legacy or 95-key manifest")
+                  "destination variables do not match either the exact legacy or 97-key manifest")
           for key in manifest.get("protected_value_keys") or []:
               if not str(values.get(key) or ""):
                   raise SystemExit("a protected destination variable is empty")
@@ -374,7 +374,7 @@ jobs:
           rm -f /tmp/sm_preflight.out /tmp/sm_preflight.err
           exit "$rc"
 
-      - name: apply exact 95-key release runtime controls without deploying
+      - name: apply exact 97-key release runtime controls without deploying
         id: runtime_controls
         if: steps.request.outputs.confirm == 'DEPLOY'
         env:
@@ -670,7 +670,7 @@ jobs:
             && [ "$RESULTS_PANEL" = "removed" ] \
             && [ "$DATABASE_READ" = "ok" ] && [ "$DATABASE_DURABLE" = "true" ] \
             && [ "$RADAR_ACTIVATION" = "ready" ] \
-            && [ "$RUNTIME_CONTROL_COUNT" = "95" ] \
+            && [ "$RUNTIME_CONTROL_COUNT" = "97" ] \
             && [ "$RUNTIME_CONTROL_DEPLOYMENT_ID" = "$PREFLIGHT_DEPLOYMENT_ID" ] \
             && { [ "$RUNTIME_CONTROL_MODE" = "updated" ] \
                  || [ "$RUNTIME_CONTROL_MODE" = "already-exact" ]; } || {
