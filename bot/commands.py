@@ -575,6 +575,11 @@ def _lane_open_lines(lane: str, limit: int = 15) -> list[str]:
                 continue
             dir_fa = "لانگ 🟢" if st.get("direction") == "LONG" else "شورت 🔴"
             opened = int(st.get("opened_at_ms") or 0)
+            # Owner 2026-12-27: the open list follows the same
+            # 2026-12-26 04:30 Tehran anchor as the stats -- older
+            # (pre-law) positions must not appear here.
+            if opened and opened < _stats_since_ms():
+                continue
             age = duration_fa(now - opened) if opened else "—"
             link = _link(st.get("chat_id") or chat_env,
                          int(st.get("text_msg_id") or st.get("root_id") or 0))
@@ -603,7 +608,9 @@ def _lane_open_lines(lane: str, limit: int = 15) -> list[str]:
             if str(c.get("status") or "") == "CLOSED":
                 continue
             ts = int(c.get("ts") or 0)
-            if ts and now - ts > 72 * 3_600_000:
+            # Owner 2026-12-27: same 2026-12-26 04:30 Tehran anchor
+            # as stats (replaces the old 72h recency guess).
+            if ts and ts < _stats_since_ms():
                 continue
             age = duration_fa(now - ts) if ts else "—"
             link = _link(c.get("chat_id") or chat_env,
