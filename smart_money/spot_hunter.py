@@ -1728,6 +1728,9 @@ class SpotHunterWorker:
                     "seq": max(1, int(sig.repeat_seq or 1)),
                     "msg_id": int(first_rec.get("msg_id") or msg_id or 0) or msg_id,
                     "last_msg_id": msg_id,
+                    # Owner 2026-12-27: exact chat of the confirmation
+                    # card (bot open-position links).
+                    "chat_id": str(getattr(self.publisher, "chat_id", "") or ""),
                     "entry": float(first_rec.get("entry") or sig.price or 0.0),
                     "sl": float(first_rec.get("sl") or sig.invalidation or 0.0),
                     "tp1": float(first_rec.get("tp1") or (sig.targets[0] if len(sig.targets or ()) > 0 else 0.0)),

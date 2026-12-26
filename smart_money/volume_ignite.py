@@ -38,6 +38,7 @@ re-posted as the 60-minute review card at window end.
 """
 from __future__ import annotations
 
+import secrets
 import threading
 import time
 from dataclasses import dataclass, field
@@ -260,7 +261,8 @@ class VolumeIgnitionRegistry:
                  high_tier_min_ratio: float = HIGH_TIER_MIN_RATIO,
                  target_base_pct: float = TARGET_BASE_PCT,
                  target_golden_pct: float = TARGET_GOLDEN_PCT,
-                 target_high_pct: float = TARGET_HIGH_PCT):
+                 target_high_pct: float = TARGET_HIGH_PCT,
+                 code_fn: Callable[[], str] | None = None):
         self._lock = threading.Lock()
         self._states: dict[str, _SymbolState] = {}
         self.label_ratio = float(label_ratio)
@@ -276,6 +278,32 @@ class VolumeIgnitionRegistry:
         self.target_base_pct = float(target_base_pct)
         self.target_golden_pct = float(target_golden_pct)
         self.target_high_pct = float(target_high_pct)
+        # Owner 2026-12-27: injected unique-ID allocator (runtime
+        # wires the store sequence); None -> suffixed fallback.
+        self.code_fn = code_fn
+
+    def _alloc_label_code(self, base: str, burst_seq: int) -> str:
+        """Owner 2026-12-27: ONE globally-unique public ID per
+        burst/label (law: every symbol takes a unique public code).
+
+        Production allocates from the store's monotonic IGNITE
+        sequence (``VIVA-HYMY-I0000001``).  The legacy per-symbol
+        burst counter collided across restarts and same-prefix
+        symbols -- collapsing bot-stats pairs and cross-linking
+        win-rate cards to other symbols' confirmations.  Unwired
+        contexts fall back to the legacy shape plus a random
+        suffix so IDs can never collide either.
+        """
+        fn = getattr(self, "code_fn", None)
+        if callable(fn):
+            try:
+                c = str(fn() or "").strip()
+                if c:
+                    return c
+            except Exception:
+                pass
+        return (f"VIVA-HYMY-I{base[:3]}{int(burst_seq or 0):03d}-"
+                f"{secrets.token_hex(3).upper()}")
 
     # ── 5m cycle (first minute of the live candle reads the CLOSED one) ──
     def observe_5m(self, symbol: str, *, base_vol: float, usd_vol: float,
@@ -355,7 +383,7 @@ class VolumeIgnitionRegistry:
                     # 1-minute scans, no net-side/depth condition.
                     st.burst_seq = int(st.burst_seq or 0) + 1
                     base = sym[:-4] if sym.endswith("USDT") else sym
-                    st.label_code = f"VIVA-HYMY-I{base[:3]}{st.burst_seq:03d}"
+                    st.label_code = self._alloc_label_code(base, st.burst_seq)
                     st.label_ms = now_ms
                     st.confirmed_ms = now_ms
                     st.bypass_confirmed_ms = now_ms
@@ -392,7 +420,7 @@ class VolumeIgnitionRegistry:
         if not burst_active:
             st.burst_seq = int(st.burst_seq or 0) + 1
             base = sym[:-4] if sym.endswith("USDT") else sym
-            st.label_code = f"VIVA-HYMY-I{base[:3]}{st.burst_seq:03d}"
+            st.label_code = self._alloc_label_code(base, st.burst_seq)
             st.label_ms = now_ms
             st.burst = BurstState(
                 started_ms=now_ms,
@@ -683,7 +711,8 @@ class IgnitionEngine(threading.Thread):
                  delete: Callable[[int, str], Any] | None = None,
                  chart_publish: Callable[[bytes, str, str, str], Any] | None = None,
                  active_fn: Callable[[str, str], bool] | None = None,
-                 track_fn: Callable[[dict[str, Any]], Any] | None = None):
+                 track_fn: Callable[[dict[str, Any]], Any] | None = None,
+                 code_fn: Callable[[], str] | None = None):
         super().__init__(name="volume-ignite-engine", daemon=True)
         self._ticker_fns = dict(ticker_fns or {})
         self._klines_fn = klines_fn
@@ -702,6 +731,8 @@ class IgnitionEngine(threading.Thread):
         self._active_fn = active_fn
         self._track_fn = track_fn
         self.registry = registry or REGISTRY
+        if code_fn is not None:
+            self.registry.code_fn = code_fn
         self._log = log or (lambda _m: None)
         self._fetch_limiter = fetch_limiter or (lambda: None)
         self._now = now_fn or time.time

@@ -493,18 +493,19 @@ def handle_lane_menu(chat_id, lane, edit_mid=None):
 
 
 def _stats_since_ms() -> int:
-    """Today 04:30 Asia/Tehran (owner 2026-12-26 stats window; setups
-    before this were incomplete and must not pollute the numbers)."""
+    """Owner 2026-12-27: stats window anchored at 2026-12-26 04:30
+    Asia/Tehran -- the dawn the strict laws went live (setups before it
+    were incomplete and must not pollute the numbers).  BOTH lanes
+    (VSM futures + VSMS spot) read this same anchored window; the
+    pairing/counting lives in ``cohort_stats``."""
     try:
         from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo("Asia/Tehran"))
-        cut = now.replace(hour=4, minute=30, second=0, microsecond=0)
-        if now < cut:
-            cut = cut - timedelta(days=1)
-        return int(cut.timestamp() * 1000)
+        anchor = datetime(2026, 12, 26, 4, 30,
+                          tzinfo=ZoneInfo("Asia/Tehran"))
+        return int(anchor.timestamp() * 1000)
     except Exception:
-        return int(time.time() * 1000) - 86_400_000
-
+        return int(datetime(2026, 12, 26, 1, 0,
+                            tzinfo=timezone.utc).timestamp() * 1000)
 
 def _handle_lane_stats(chat_id, lane):
     from smart_money.outcome_log import (VSMS_LANES, VSM_LANES, cohort_stats,
@@ -519,7 +520,7 @@ def _handle_lane_stats(chat_id, lane):
         icon = "💎"
     text = (
         f"{icon} <b>آمار لحظه‌ای {lane_u}</b>\n"
-        "از امروز ساعت ۰۴:۳۰ (تهران)\n"
+        "از ۲۶ دسامبر ۲۰۲۶ · ساعت ۰۴:۳۰ (تهران)\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"📂 کل پوزیشن‌ها: <b>{st['total']}</b>\n"
         f"🔒 بسته‌شده: <b>{st['closed']}</b>\n"
@@ -605,7 +606,7 @@ def _lane_open_lines(lane: str, limit: int = 15) -> list[str]:
             if ts and now - ts > 72 * 3_600_000:
                 continue
             age = duration_fa(now - ts) if ts else "—"
-            link = _link(chat_env,
+            link = _link(c.get("chat_id") or chat_env,
                          int(c.get("msg_id") or c.get("last_msg_id") or 0))
             code = str(c.get("code") or "")
             code_txt = (f'<a href="{link}"><code>{_e(code)}</code></a>' if link

@@ -1820,6 +1820,13 @@ class FlowEngineWorker:
                 base, sig.get("direction"), why_ev)
             return False
         code = str(self.next_code_fn() or "")
+        if not code:
+            # Owner 2026-12-27: a position must NEVER carry an empty
+            # or reused public ID -- stats pairing and every card
+            # link key on it.  Emergency fallback only (the store
+            # sequence is wired in production).
+            code = (f"VIVA-HYMY-V{int(now_ms) % 100_000_000:08d}"
+                    f"-{time.time_ns() % 100_000:05d}")
         # remember the FIRST card of this symbol so repeats reply under it
         try:
             self._kv_set(f"symcard:{base}", {
@@ -2626,7 +2633,11 @@ class FlowEngineWorker:
     def _main_code_line(self, state: Mapping[str, Any]) -> str:
         code = str(state.get("code") or "")
         main_mid = int(state.get("text_msg_id") or state.get("root_id") or 0)
-        main_chat = str(getattr(self.publisher, "chat_id", "") or "")
+        # Owner 2026-12-27: the confirmation card lives in the chat
+        # stored AT TRACK TIME for THIS position -- never assume the
+        # current publisher chat (ignite lanes publish elsewhere).
+        main_chat = str(state.get("chat_id")
+                        or getattr(self.publisher, "chat_id", "") or "")
         link = _result_link(main_chat, main_mid) if main_mid > 0 else ""
         if link:
             return f'<a href="{link}">🆔 <code>{code}</code></a>'
