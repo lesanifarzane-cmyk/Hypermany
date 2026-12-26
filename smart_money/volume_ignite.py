@@ -1714,7 +1714,10 @@ class IgnitionEngine(threading.Thread):
         text = format_spot_hunter_card_fa(sig)
         png = self._make_chart(sym, live_price=float(price), direction="LONG")
         meta = {"direction": "LONG", "entry": float(price),
-                "price": float(price)}
+                "price": float(price), "sl": float(inv or 0.0),
+                "tp1": float(targets[0]) if len(targets) > 0 else 0.0,
+                "tp2": float(targets[1]) if len(targets) > 1 else 0.0,
+                "tp3": float(targets[2]) if len(targets) > 2 else 0.0}
         return text, png, meta
 
     def _snapshot_1m(self, sym: str) -> float:

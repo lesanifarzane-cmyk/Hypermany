@@ -136,6 +136,10 @@ class SmartMoneyConfig:
     spot_hunter_chat_id: str = ""
     spot_hunter_bot_token: str = ""
     spot_hunter_interval_seconds: int = 900
+    # Owner 2026-12-26: owner bot-DM chat for SPOT result cards (spot
+    # results never touch the channel).  Falls back to the bot ADMIN env.
+    bot_owner_chat_id: str = ""
+    bot_owner_bot_token: str = "" 
     # Futures order-flow engine (owner rule 2026-12-19): reuses the confirmed
     # setups channel CHAT_ID_TF_1D — no new Railway keys in the manifest.
     futures_flow_enabled: bool = True
@@ -291,6 +295,17 @@ class SmartMoneyConfig:
             ),
             spot_hunter_interval_seconds=_int(
                 "SPOT_HUNTER_INTERVAL_SECONDS", 900, 120, 7200),
+            bot_owner_chat_id=(
+                os.getenv("SMART_OWNER_CHAT_ID", "").strip()
+                or os.getenv("TELEGRAM_OWNER_ID", "").strip()
+                or os.getenv("BOT_OWNER_CHAT_ID", "").strip()
+                or os.getenv("OWNER_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID", "").strip()
+            ),
+            bot_owner_bot_token=(
+                os.getenv("TELEGRAM_TOKEN", "").strip()
+                or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
             spot_hunter_max_price_usd=_float(
                 "SPOT_HUNTER_MAX_PRICE_USD", 1_000_000_000.0, 0.01,
                 1_000_000_000.0),

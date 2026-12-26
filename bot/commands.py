@@ -7,7 +7,7 @@ import html
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -119,6 +119,7 @@ def reply_menu_keyboard(user_id=None):
         [{"text": "🩺 وضعیت سامانه"}, {"text": "📚 مسیر یادگیری"}],
         # Owner 2026-12-26: current-project lanes (VSM/VSMS) made explicit.
         [{"text": "📜 قوانین ستاپ‌ها"}, {"text": "📈 عملکرد لاین‌ها"}],
+        [{"text": "⚡ VSM فیوچرز"}, {"text": "💎 VSMS اسپات"}],
         [{"text": "🚪 ورود به کانال"}, {"text": "💎 حساب و دسترسی"}],
         [{"text": "🛡 اصول ایمنی"}, {"text": "🪪 شناسه من"}],
         [{"text": "🔄 بروزرسانی ربات"}],
@@ -145,6 +146,10 @@ def main_menu_keyboard(user_id=None):
         [
             {"text": "📜 قوانین ستاپ‌ها", "callback_data": "laws"},
             {"text": "📈 عملکرد لاین‌ها", "callback_data": "lanes_perf"},
+        ],
+        [
+            {"text": "⚡ VSM فیوچرز", "callback_data": "vsm_menu"},
+            {"text": "💎 VSMS اسپات", "callback_data": "vsms_menu"},
         ],
     ]
     if user_id is not None and _is_admin(user_id):
@@ -456,6 +461,179 @@ def handle_lanes_perf(chat_id, user_id=None):
     except Exception:
         text = "📊 دادهٔ عملکرد لاین‌ها فعلاً در دسترس نیست."
     send_message(text, chat_id, main_menu_keyboard(user_id))
+
+
+
+# ─── VSM / VSMS live lanes (owner 2026-12-26) ─────────────────────────
+# On-demand only: every press reads the local KV / outcome log — no
+# background jobs, no extra Railway consumption.
+
+def lane_menu_keyboard(lane: str):
+    p = str(lane or "VSM").lower()
+    return {"inline_keyboard": [
+        [{"text": "🔓 پوزیشن‌های باز", "callback_data": f"{p}_open"}],
+        [{"text": "📊 آمار لحظه‌ای", "callback_data": f"{p}_stats"}],
+        [{"text": "◀️ بازگشت", "callback_data": "main_menu"}],
+    ]}
+
+
+def handle_lane_menu(chat_id, lane, edit_mid=None):
+    lane_u = str(lane or "VSM").upper()
+    title = ("⚡ <b>VSM — فیوچرز</b>" if lane_u == "VSM"
+             else "💎 <b>VSMS — اسپات</b>")
+    text = (f"{title}\n\n"
+            "🔓 پوزیشن‌های باز و فعال (با لینک به کانال خودش)\n"
+            "📊 آمار لحظه‌ای از امروز ساعت ۰۴:۳۰ تهران\n\n"
+            "کدوم بخش رو می‌خوای؟")
+    kb = lane_menu_keyboard(lane_u)
+    if edit_mid:
+        edit_message(chat_id, edit_mid, text, kb)
+    else:
+        send_message(text, chat_id, kb)
+
+
+def _stats_since_ms() -> int:
+    """Today 04:30 Asia/Tehran (owner 2026-12-26 stats window; setups
+    before this were incomplete and must not pollute the numbers)."""
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("Asia/Tehran"))
+        cut = now.replace(hour=4, minute=30, second=0, microsecond=0)
+        if now < cut:
+            cut = cut - timedelta(days=1)
+        return int(cut.timestamp() * 1000)
+    except Exception:
+        return int(time.time() * 1000) - 86_400_000
+
+
+def _handle_lane_stats(chat_id, lane):
+    from smart_money.outcome_log import (VSMS_LANES, VSM_LANES, cohort_stats,
+                                         load_outcomes)
+    lane_u = str(lane or "VSM").upper()
+    rows = load_outcomes(since_ms=_stats_since_ms())
+    if lane_u == "VSM":
+        st = cohort_stats(rows, lanes=VSM_LANES, margin=100.0, leverage=20)
+        icon = "⚡"
+    else:
+        st = cohort_stats(rows, lanes=VSMS_LANES, margin=100.0, leverage=1)
+        icon = "💎"
+    text = (
+        f"{icon} <b>آمار لحظه‌ای {lane_u}</b>\n"
+        "از امروز ساعت ۰۴:۳۰ (تهران)\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📂 کل پوزیشن‌ها: <b>{st['total']}</b>\n"
+        f"🔒 بسته‌شده: <b>{st['closed']}</b>\n"
+        f"🔓 باز: <b>{st['open']}</b>\n"
+        f"🎯 وین‌ریت: <b>{st['winrate']:.1f}%</b> "
+        f"({st['wins']} برد / {st['losses']} باخت)\n"
+        f"💰 مجموع سود: <b>${st['gross_profit']:,.2f}</b>\n"
+        f"🔴 مجموع ضرر: <b>${st['gross_loss']:,.2f}</b>\n"
+        f"🧮 خالص سود/ضرر: <b>${st['net']:+,.2f}</b>"
+    )
+    p = lane_u.lower()
+    kb = {"inline_keyboard": [
+        [{"text": "🔄 بروزرسانی آمار", "callback_data": f"{p}_stats"}],
+        [{"text": "◀️ بازگشت", "callback_data": f"{p}_menu"}],
+    ]}
+    send_message(text, chat_id, kb)
+
+
+def _lane_open_lines(lane: str, limit: int = 15) -> list[str]:
+    from smart_money.card_text import duration_fa
+    try:
+        from smart_money.telegram import telegram_message_link
+    except Exception:
+        telegram_message_link = None
+
+    def _link(chat, mid):
+        if not telegram_message_link or not mid:
+            return ""
+        return telegram_message_link(str(chat or ""), int(mid))
+
+    lines: list[str] = []
+    try:
+        from database.bot_kv import get_json
+    except Exception:
+        return lines
+    now = int(time.time() * 1000)
+    if str(lane).upper() == "VSM":
+        chat_env = (os.getenv("FUTURES_FLOW_CHAT_ID", "").strip()
+                    or os.getenv("CHAT_ID_TF_1D", "").strip())
+        try:
+            codes = get_json("sm_flow:pos_index", []) or []
+        except Exception:
+            codes = []
+        for code in list(codes):
+            try:
+                st = get_json(f"sm_flow:pos:{code}", {}) or {}
+            except Exception:
+                continue
+            if not isinstance(st, dict) or st.get("status") != "OPEN":
+                continue
+            if str(st.get("lane") or "scorer") not in ("scorer", "ignite_vsm"):
+                continue
+            dir_fa = "لانگ 🟢" if st.get("direction") == "LONG" else "شورت 🔴"
+            opened = int(st.get("opened_at_ms") or 0)
+            age = duration_fa(now - opened) if opened else "—"
+            link = _link(st.get("chat_id") or chat_env,
+                         int(st.get("text_msg_id") or st.get("root_id") or 0))
+            code_txt = (f'<a href="{link}"><code>{_e(code)}</code></a>' if link
+                        else f"<code>{_e(code)}</code>")
+            lines.append(
+                f"• <b>{_e(st.get('symbol') or '')}</b> · {dir_fa} · "
+                f"ورود <code>{_fmt(float(st.get('entry') or 0.0))}</code> · "
+                f"⏱ {age}\n  {code_txt}")
+            if len(lines) >= limit:
+                break
+    else:
+        chat_env = (os.getenv("SPOT_HUNTER_CHAT_ID", "").strip()
+                    or os.getenv("CHAT_ID_SPOT", "").strip())
+        try:
+            state = get_json("sm_spot_hunter:state_v1", {}) or {}
+        except Exception:
+            state = {}
+        cds = (state.get("cooldowns") or {}) if isinstance(state, dict) else {}
+        items = []
+        if isinstance(cds, dict):
+            items = sorted(cds.items(),
+                           key=lambda kv: -int((kv[1] or {}).get("ts") or 0))
+        for base, c in items:
+            c = c or {}
+            if str(c.get("status") or "") == "CLOSED":
+                continue
+            ts = int(c.get("ts") or 0)
+            if ts and now - ts > 72 * 3_600_000:
+                continue
+            age = duration_fa(now - ts) if ts else "—"
+            link = _link(chat_env,
+                         int(c.get("msg_id") or c.get("last_msg_id") or 0))
+            code = str(c.get("code") or "")
+            code_txt = (f'<a href="{link}"><code>{_e(code)}</code></a>' if link
+                        else f"<code>{_e(code)}</code>")
+            lines.append(
+                f"• <b>{_e(str(base) + 'USDT')}</b> · لانگ 🟢 · "
+                f"ورود <code>{_fmt(float(c.get('entry') or c.get('price') or 0.0))}</code> · "
+                f"⏱ {age}\n  {code_txt}")
+            if len(lines) >= limit:
+                break
+    return lines
+
+
+def _handle_lane_open(chat_id, lane):
+    lane_u = str(lane or "VSM").upper()
+    lines = _lane_open_lines(lane_u)
+    title = ("⚡ <b>پوزیشن‌های باز VSM</b>" if lane_u == "VSM"
+             else "💎 <b>پوزیشن‌های باز VSMS</b>")
+    if lines:
+        text = title + f" ({len(lines)})\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+    else:
+        text = title + "\n━━━━━━━━━━━━━━━━━━\nپوزیشن باز فعالی ثبت نشده است."
+    p = lane_u.lower()
+    kb = {"inline_keyboard": [
+        [{"text": "🔄 بروزرسانی", "callback_data": f"{p}_open"}],
+        [{"text": "◀️ بازگشت", "callback_data": f"{p}_menu"}],
+    ]}
+    send_message(text, chat_id, kb)
 
 
 # ─── تحلیل فوری ───
@@ -1160,6 +1338,18 @@ def handle_callback(callback_query):
         edit_message(chat_id, message_id,
                      "🏠 <b>منوی اصلی</b> — یکی رو انتخاب کن:",
                      main_menu_keyboard(uid))
+    elif data == "vsm_menu":
+        handle_lane_menu(chat_id, "VSM", edit_mid=message_id)
+    elif data == "vsms_menu":
+        handle_lane_menu(chat_id, "VSMS", edit_mid=message_id)
+    elif data == "vsm_open":
+        _handle_lane_open(chat_id, "VSM")
+    elif data == "vsms_open":
+        _handle_lane_open(chat_id, "VSMS")
+    elif data == "vsm_stats":
+        _handle_lane_stats(chat_id, "VSM")
+    elif data == "vsms_stats":
+        _handle_lane_stats(chat_id, "VSMS")
     elif data == "stats":
         handle_stats(chat_id, uid)
     elif data == "strategies":
@@ -1314,6 +1504,8 @@ def handle_message(message):
             "📊 نتایج ستاپ‌ها": lambda: handle_strategies(chat_id),
             "📜 قوانین ستاپ‌ها": lambda: handle_laws(chat_id, uid),
             "📈 عملکرد لاین‌ها": lambda: handle_lanes_perf(chat_id, uid),
+            "⚡ VSM فیوچرز": lambda: handle_lane_menu(chat_id, "VSM"),
+            "💎 VSMS اسپات": lambda: handle_lane_menu(chat_id, "VSMS"),
             "🩺 وضعیت سامانه": lambda: handle_status(chat_id, uid),
             "📚 مسیر یادگیری": lambda: handle_education(chat_id),
             "💎 حساب و دسترسی": lambda: handle_membership(chat_id, user),
