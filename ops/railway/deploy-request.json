@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "3bf91fe32ea3f6bf580b84babbb4d3a69ff532d7",
-  "nonce": 65,
-  "note": "Owner 2026-12-27: opening the bare service domain returned Flask 404 (no root route), so the VIVA dashboard looked absent/unreachable. When the dashboard is enabled (VIVA_WEB_ENABLED=1 + VIVA_WEB_TOKEN), GET / now 302-redirects to /viva and /viva/ is an explicit route. When disabled, nothing is registered (production surface unchanged). No analysis/signal changes."
+  "base_sha": "c7c9fe16ecbc6876e94f0437b841520b83e8c419",
+  "nonce": 66,
+  "note": "Nonce 65 deploy failed at destination validation (code already on release c7c9fe, never deployed): the owner added VIVA_WEB_ENABLED + VIVA_WEB_TOKEN on Railway for the staged dashboard, so the live variable set (97) no longer matched the reviewed 95-key manifest. This request extends the manifest to those two operator-managed keys (names only, no values in repo): env_mon_setup.manifest.json 95->97 (+reference_nonsecret_count 88->90), workflow/script literals 95->97, contract tests updated. Also carries the nonce-65 root redirect (/ -> /viva when dashboard enabled). No analysis/signal changes."
 }

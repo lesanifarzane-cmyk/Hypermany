@@ -4,7 +4,7 @@
   "service": "Setup 4",
   "repository": "lesanifarzane-cmyk/Setup-4",
   "branch": "release",
-  "user_managed_variable_count": 95,
+  "user_managed_variable_count": 97,
   "protected_value_keys": [
     "DATABASE_URL",
     "GEMINI_API_KEY",
@@ -12,7 +12,7 @@
     "TELEGRAM_TOKEN",
     "VIVA_APP_PASSWORD"
   ],
-  "reference_nonsecret_count": 88,
+  "reference_nonsecret_count": 90,
   "post_reference_calibrations": {
     "EXPERIMENTAL_TLBREAK_ENABLED": "false",
     "P1234_MIN_ADX": "20",
@@ -123,6 +123,8 @@
     "VIVA_SPOT_CHAIN_CHARTS",
     "VIVA_TLBREAK_ENABLED",
     "VIVA_WATCH_PER_SCAN",
+    "VIVA_WEB_ENABLED",
+    "VIVA_WEB_TOKEN",
     "WATCHLIST_ALLOWED_ASSET_CLASSES",
     "WATCHLIST_MAX_FOREX_SYMBOLS",
     "WATCHLIST_MAX_SYMBOLS",
