@@ -418,7 +418,16 @@ def install_viva_live(app) -> bool:
     def _login_page():
         return make_response(_PAGE)
 
+    @app.route("/", methods=["GET"])
+    def _viva_root():
+        # Opening the bare domain lands on the dashboard instead of a
+        # bare Flask 404 (owner 2026-12-27 first-run confusion).
+        from flask import redirect
+
+        return redirect("/viva", code=302)
+
     @app.route("/viva", methods=["GET"])
+    @app.route("/viva/", methods=["GET"])
     def _viva_page():
         if _authorized():
             if request.args.get("key"):
