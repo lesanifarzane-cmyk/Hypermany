@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "180e61fcaabf93ab4b703a5d9d529daaffa4f92f",
-  "nonce": 68,
-  "note": "Nonce 67 guard prints went to stdout only (log blob not retrievable from the agent sandbox). This request re-emits the same name-only drift (live-only / manifest-only / live-vs-legacy variable NAMES, never values) as a ::error:: annotation so the exact mismatch is visible in the run summary. No application or validation-logic changes."
+  "base_sha": "bf77b9b165b1a1503cf31f34fab1d7220301c273",
+  "nonce": 69,
+  "note": "Nonce 68 VAR-DRIFT annotation proved the only drift: live-only=[] manifest-only=[VIVA_WEB_TOKEN] -- VIVA_WEB_TOKEN is missing on the Railway service (VIVA_WEB_ENABLED=1 is present). Owner adds the token variable on Railway, then this guarded deploy passes validation (97-key manifest) and ships the root redirect (/ -> /viva) plus the already-on-release dashboard code. No application changes in this request itself."
 }
