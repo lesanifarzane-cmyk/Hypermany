@@ -68,8 +68,28 @@ def _ensure_outcome_table(conn) -> None:
             raise
 
 
+def _db_mirror_enabled() -> bool:
+    """Mirror gate (owner 2026-12-27 CI isolation): durable mirroring
+    runs on the Postgres backend (production) or when explicitly opted
+    in via ``HYPERMANY_OUTCOME_DB=1``.  The local SQLite fallback file
+    is shared across the whole test suite, so mirroring there would
+    leak rows between unrelated tests; production is Postgres, where
+    this is unconditionally on."""
+    if str(os.getenv("HYPERMANY_OUTCOME_DB") or "").strip().lower() in {
+            "1", "true", "yes", "on"}:
+        return True
+    try:
+        from database.candidate_store import _use_pg
+
+        return bool(_use_pg())
+    except Exception:
+        return False
+
+
 def _db_append(rec: Mapping[str, Any]) -> None:
     """Best-effort durable mirror of one record.  Never raises."""
+    if not _db_mirror_enabled():
+        return
     try:
         from database.candidate_store import _connection
 
@@ -93,6 +113,8 @@ def _db_append(rec: Mapping[str, Any]) -> None:
 
 
 def _db_load(since_ms: int) -> list[dict[str, Any]]:
+    if not _db_mirror_enabled():
+        return []
     from database.candidate_store import _connection
 
     with _connection() as conn:

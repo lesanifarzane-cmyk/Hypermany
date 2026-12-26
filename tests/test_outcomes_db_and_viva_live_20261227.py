@@ -22,6 +22,7 @@ import pytest
 def _outcome_env(tmp_path, monkeypatch):
     from smart_money import outcome_log
 
+    monkeypatch.setenv("HYPERMANY_OUTCOME_DB", "1")
     monkeypatch.setenv("CANDIDATE_DB_BACKEND", "sqlite")
     monkeypatch.setenv("CANDIDATE_DB_PATH", str(tmp_path / "cand.sqlite"))
     jsonl = tmp_path / "outcomes.jsonl"
