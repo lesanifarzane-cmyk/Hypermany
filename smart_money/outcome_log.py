@@ -132,6 +132,72 @@ def load_outcomes(*, since_ms: int = 0,
     return out
 
 
+VSM_LANES = frozenset({"scorer", "ignite_vsm"})
+VSMS_LANES = frozenset({"spot_hunter", "ignite_spot"})
+
+
+def _row_pnl_usd(rec: Mapping[str, Any], margin: float,
+                 leverage: float) -> float:
+    """$ PnL of a CLOSE row: exact ``extra.pnl_usd`` when recorded (owner
+    2026-12-26 onward), else margin x leverage x full-move % (legacy rows;
+    partial-leg closes approximate)."""
+    extra = rec.get("extra") if isinstance(rec.get("extra"), Mapping) else {}
+    v = (extra or {}).get("pnl_usd")
+    if v is not None:
+        try:
+            return float(v)
+        except Exception:
+            pass
+    pct = rec.get("pnl_pct")
+    if pct is None:
+        return 0.0
+    try:
+        return float(margin) * float(leverage) * float(pct) / 100.0
+    except Exception:
+        return 0.0
+
+
+def cohort_stats(rows: Any, *, lanes: Any, margin: float = 100.0,
+                 leverage: float = 20) -> dict[str, Any]:
+    """Owner 2026-12-26 bot stats: cohort = positions OPENED within the
+    loaded rows (caller passes rows since the cutoff).  Win/loss by the
+    house rule (TP1-touch or positive money wins)."""
+    lane_set = {str(x) for x in (lanes or ())}
+    opens: dict[str, Any] = {}
+    closes: dict[str, Any] = {}
+    for r in rows or ():
+        if not isinstance(r, Mapping) or str(r.get("lane") or "") not in lane_set:
+            continue
+        code = str(r.get("code") or "")
+        if not code:
+            continue
+        ev = str(r.get("event") or "").upper()
+        if ev == "OPEN" and code not in opens:
+            opens[code] = r
+        elif ev == "CLOSE" and code not in closes:
+            closes[code] = r
+    closed_rows = [closes[c] for c in opens if c in closes]
+    pnls = [_row_pnl_usd(r, margin, leverage) for r in closed_rows]
+    wins = 0
+    for r, p in zip(closed_rows, pnls):
+        if _is_win(_bucket(r.get("reason"), r.get("pnl_pct")),
+                   r.get("pnl_pct")) or p > 0:
+            wins += 1
+    gross_profit = sum(p for p in pnls if p > 0)
+    gross_loss = sum(p for p in pnls if p < 0)
+    return {
+        "total": len(opens),
+        "closed": len(closed_rows),
+        "open": len(opens) - len(closed_rows),
+        "wins": wins,
+        "losses": len(closed_rows) - wins,
+        "winrate": (wins / len(closed_rows) * 100.0) if closed_rows else 0.0,
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "net": gross_profit + gross_loss,
+    }
+
+
 def weekly_summary(*, days: int = 7, now_ms: Optional[int] = None,
                    path: Optional[str] = None) -> str:
     """Per-lane/direction close statistics for the last ``days`` days."""

@@ -37,7 +37,8 @@ from data.ourbit_spot import (
     is_credible_spot_asset,
     is_pure_crypto_spot_asset,
 )
-from smart_money.card_text import bold_line_labels
+from smart_money.card_text import bold_line_labels, duration_fa, fetch_live_price
+from smart_money import position_money
 
 logger = logging.getLogger("smart_money.spot_hunter")
 _CARD_SEP = "━━━━━━━━━━━━━━━━━━"
@@ -1023,6 +1024,118 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     ]
     return bold_line_labels("\n".join(lines))
 
+def _pfmt_spot(value: float) -> str:
+    return f"{float(value or 0.0):.6g}"
+
+
+def format_spot_result_card_fa(*, code_line: str, symbol: str, entry: float,
+                               sl: float, tps: Sequence[float],
+                               hits: Sequence[Any], price: float,
+                               opened_ms: int, now_ms: int, final: bool,
+                               reason: str = "") -> str:
+    """Spot TP-hit / final result card — ORIGINAL ALBROX win-rate format
+    adapted for spot (owner 2026-12-26: results ONLY in the bot DM, never
+    the spot channel).  $100 position, no leverage."""
+    tps = [float(x or 0.0) for x in (tps or ())]
+    hit_labels = [str(h[0]).upper() for h in (hits or ()) if h]
+    margin = 100.0
+    timing = [
+        "⏰️ <b>زمان‌ها — ایران</b>",
+        (f"• تایید سیگنال: <b>{_tehran_clock(int(opened_ms))}</b>"
+         if opened_ms else "• تایید سیگنال: —"),
+        (f"• مدت پوزیشن: <b>{duration_fa(int(now_ms) - int(opened_ms))}</b>"
+         if opened_ms else "• مدت پوزیشن: —"),
+        f"• این رویداد: <b>{_tehran_clock(int(now_ms))}</b>",
+    ]
+    if not final:
+        lbl = hit_labels[-1] if hit_labels else "TP1"
+        idx = {"TP1": 0, "TP2": 1, "TP3": 2}.get(lbl, 0)
+        plan = position_money.exit_plan("LONG", entry, tps, position=margin)
+        row = plan[idx] if idx < len(plan) else {}
+        leg_pct = float(row.get("leg_pct") or position_money.exit_leg_pct(idx))
+        leg_pnl = float(row.get("pnl_usd") or 0.0)
+        leg_px = tps[idx] if idx < len(tps) and tps[idx] > 0 else float(price or 0.0)
+        move_pct = (leg_px - entry) / entry * 100.0 if entry > 0 else 0.0
+        lines = [
+            f"🎯 <b>{lbl} HIT</b>   {code_line}",
+            "",
+            "🏷 <b>VSMS · شکار اسمارت مانی اسپات</b>",
+            "",
+            f"🏦 <b>{symbol}</b> • LONG",
+            "",
+            _CARD_SEP,
+            *timing,
+            _CARD_SEP,
+            f"🔰 Entry: <b>{_pfmt_spot(entry)}</b>",
+            f"⭕️ Stop: <b>{_pfmt_spot(sl)}</b>",
+            f"📈 Live Price: <b>{_pfmt_spot(price)}</b>",
+            _CARD_SEP,
+            "📊 <b>جزئیات این پله</b>",
+            "",
+            f"• حجم بسته‌شده: <b>{leg_pct:.0f}%</b>",
+            "",
+            f"• حرکت قیمت: <b>{move_pct:+.2f}%</b>",
+            "",
+            f"• سود پله: <b>${leg_pnl:+.2f}</b>",
+            "",
+            f"• اثر بر کل سرمایه: <b>{(leg_pnl / margin * 100.0 if margin else 0.0):+.2f}%</b>",
+            _CARD_SEP,
+            f"💼 سرمایه هر پوزیشن: <b>${margin:,.2f}</b> · بدون لوریج (اسپات)",
+            _CARD_SEP,
+            "📌 <b>VIVAMON-Labs-Pro</b>",
+        ]
+        return bold_line_labels("\n".join(lines))
+    tp_pxs = {lbl: tps[i] for i, lbl in enumerate(("TP1", "TP2", "TP3"))
+              if lbl in hit_labels and i < len(tps) and tps[i] > 0}
+    exit_px = float(price or 0.0)
+    if "TP3" in hit_labels and len(tps) > 2 and tps[2] > 0:
+        exit_px = tps[2]
+    total = position_money.total_pnl(
+        "LONG", entry,
+        tp1_px=tp_pxs.get("TP1"), tp2_px=tp_pxs.get("TP2"),
+        tp3_px=tp_pxs.get("TP3"), exit_px=exit_px, position=margin)
+    win = bool(float(total.get("total_usd") or 0.0) > 0 or "TP1" in hit_labels)
+    emoji = "✅" if win else "❌"
+    parts = [f"TP{int(lg['index']) + 1} <b>${float(lg['pnl']):+.2f}</b>"
+             for lg in total.get("legs") or ()]
+    if float(total.get("safe_usd") or 0.0) > 0 and total.get("legs"):
+        parts.append(
+            f"باقی‌مانده <b>${float(total.get('safe_leg_pnl') or 0.0):+.2f}</b>")
+    price_ret = (exit_px - entry) / entry * 100.0 if entry > 0 else 0.0
+    lines = [
+        f"{emoji} <b>نتیجه نهایی پوزیشن (اسپات)</b>   {code_line}",
+        "",
+        "🏷 <b>VSMS · شکار اسمارت مانی اسپات</b>",
+        "",
+        f"🏦 <b>{symbol}</b> • LONG",
+        "",
+        _CARD_SEP,
+        *timing,
+        _CARD_SEP,
+        f"🔰 ورود: <b>{_pfmt_spot(entry)}</b>",
+        f"⭕️ استاپ: <b>{_pfmt_spot(sl)}</b>",
+        f"📈 قیمت خروج: <b>{_pfmt_spot(exit_px)}</b>",
+        f"🏁 TPهای زده‌شده: <b>{len(hit_labels)}/3</b>",
+        _CARD_SEP,
+        f"📌 نوع خروج: <b>{position_money.reason_fa(str(reason or ''))}</b>",
+        "",
+        f"• سود/ضرر نهایی: <b>${float(total.get('total_usd') or 0.0):+.2f}</b>",
+        "",
+        f"• بازده قیمت: <b>{price_ret:+.2f}%</b>",
+        "",
+        f"• بازده روی سرمایه: <b>{float(total.get('total_pct') or 0.0):+.2f}%</b>",
+    ]
+    if parts:
+        lines += ["", "▪️ " + " · ".join(parts)]
+    lines += [
+        _CARD_SEP,
+        f"📍 نتیجه: <b>{'برد ✅' if win else 'باخت ❌'}</b>",
+        _CARD_SEP,
+        "📌 <b>VIVAMON-Labs-Pro</b>",
+    ]
+    return bold_line_labels("\n".join(lines))
+
+
 class SpotHunterWorker:
     """Stateful 2-stage Spot Hunter scanner with cooldown & rate-cap guards."""
 
@@ -1040,6 +1153,8 @@ class SpotHunterWorker:
         ourbit_deals_fn=get_ourbit_spot_deals,
         ourbit_depth_fn=get_ourbit_spot_depth,
         credibility_fn=get_ourbit_spot_credibility,
+        results_publisher: Any = None,
+        price_fn: Callable[[str], float] | None = None,
     ):
         self.cfg = cfg
         self.publisher = publisher
@@ -1052,6 +1167,8 @@ class SpotHunterWorker:
         self._ourbit_deals = ourbit_deals_fn
         self._ourbit_depth = ourbit_depth_fn
         self._credibility = credibility_fn
+        self.results_publisher = results_publisher
+        self._price_fn = price_fn
         self._state = self._load_state()
         self._reject_counts: dict[str, int] = dict(
             self._state.get("reject_counts") or {})
@@ -1137,7 +1254,7 @@ class SpotHunterWorker:
         if len(pair_hits) >= 4:
             return False
         prev = self._state.get("cooldowns", {}).get(base)
-        if isinstance(prev, Mapping):
+        if isinstance(prev, Mapping) and str(prev.get("status") or "") != "CLOSED":
             age_ms = now_ms - int(prev.get("ts") or 0)
             prev_score = int(prev.get("score") or 0)
             cd_ms = int(self.cfg.cooldown_hours * 3_600_000)
@@ -1350,6 +1467,147 @@ class SpotHunterWorker:
         ))
         return found
 
+    def _live_price(self, base: str) -> float:
+        sym = f"{str(base or '').upper()}USDT"
+        try:
+            if self._price_fn is not None:
+                return float(self._price_fn(sym) or 0.0)
+            return float(fetch_live_price(sym, fallback=0.0) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _send_spot_result(self, text: str) -> int:
+        pub = self.results_publisher
+        if pub is None:
+            logger.info("spot_result_suppressed_no_dm_publisher")
+            return 0
+        try:
+            return int(pub.send(text) or 0)
+        except Exception as exc:
+            logger.warning("spot_result_dm_send_failed error=%s",
+                           str(exc)[:180])
+            return 0
+
+    def _spot_code_line(self, rec: Mapping[str, Any]) -> str:
+        code = str(rec.get("code") or "")
+        esc = html.escape(code, quote=False)
+        chat = str(getattr(self.publisher, "chat_id", "") or "")
+        mid = int(rec.get("msg_id") or rec.get("last_msg_id") or 0)
+        link = ""
+        if chat and mid:
+            try:
+                from smart_money.telegram import telegram_message_link
+                link = telegram_message_link(chat, mid)
+            except Exception:
+                link = ""
+        if link:
+            return f'<a href="{link}">🆔 <code>{esc}</code></a>'
+        return f"🆔 <code>{esc}</code>"
+
+    def _check_positions(self, now_ms: int, *, publish: bool = True) -> int:
+        """Spot TP/SL monitoring (owner 2026-12-26): hit/final cards go ONLY
+        to the bot DM publisher; closes record outcome_log CLOSE with exact
+        leg-weighted $ PnL (house $100 spot law, no leverage)."""
+        sent = 0
+        cds = self._state.setdefault("cooldowns", {})
+        for base, rec in list(cds.items()):
+            if not isinstance(rec, Mapping):
+                continue
+            if str(rec.get("status") or "OPEN") == "CLOSED":
+                continue
+            entry = float(rec.get("entry") or rec.get("first_price")
+                          or rec.get("price") or 0.0)
+            sl = float(rec.get("sl") or 0.0)
+            tps = [float(rec.get(f"tp{i}") or 0.0) for i in (1, 2, 3)]
+            if entry <= 0 or sl <= 0 or not any(t > 0 for t in tps):
+                continue
+            px = self._live_price(str(base))
+            if px <= 0:
+                continue
+            hits = [tuple(h) for h in (rec.get("hits") or ()) if h]
+            known = {str(h[0]).upper() for h in hits}
+            hit_now: list[str] = []
+            for i, tp in enumerate(tps, 1):
+                lbl = f"TP{i}"
+                if tp > 0 and lbl not in known and px >= tp:
+                    hit_now.append(lbl)
+                    known.add(lbl)
+                    hits.append((lbl, float(px)))
+            stopped = px <= sl
+            final = bool(stopped or "TP3" in known)
+            if not hit_now and not final:
+                continue
+            code = str(rec.get("code") or "")
+            code_line = self._spot_code_line(rec)
+            opened = int(rec.get("first_ts") or rec.get("ts") or 0)
+            symbol = f"{str(base).upper()}USDT"
+            if final:
+                reason = "CLOSED_TP3" if "TP3" in known else "CLOSED_SL"
+                exit_px = tps[2] if reason == "CLOSED_TP3" and tps[2] > 0 else px
+                text = format_spot_result_card_fa(
+                    code_line=code_line, symbol=symbol, entry=entry, sl=sl,
+                    tps=tps, hits=hits, price=float(px), opened_ms=opened,
+                    now_ms=int(now_ms), final=True, reason=reason)
+                mid = self._send_spot_result(text) if publish else 0
+                if publish and self.results_publisher is not None and mid <= 0:
+                    continue  # retry next step; nothing remembered
+                rec["hits"] = list(hits)
+                rec["status"] = "CLOSED"
+                rec["closed_ts"] = int(now_ms)
+                rec["close_reason"] = reason
+                try:
+                    _tpd = {str(h[0]).upper() for h in hits}
+                    _tot = position_money.total_pnl(
+                        "LONG", entry,
+                        tp1_px=tps[0] if "TP1" in _tpd else None,
+                        tp2_px=tps[1] if "TP2" in _tpd else None,
+                        tp3_px=tps[2] if "TP3" in _tpd else None,
+                        exit_px=float(exit_px), position=100.0)
+                    _extra = {
+                        "pnl_usd": round(float(_tot.get("total_usd") or 0.0), 2),
+                        "pnl_pct": round(float(_tot.get("total_pct") or 0.0), 2),
+                        "hits": sorted(_tpd),
+                    }
+                except Exception:
+                    _extra = {}
+                try:
+                    from smart_money.outcome_log import record_outcome
+                    record_outcome(
+                        lane="spot_hunter", symbol=symbol, direction="LONG",
+                        event="CLOSE", entry=float(entry),
+                        exit_price=float(exit_px), reason=reason, code=code,
+                        ts_ms=int(now_ms), extra=_extra)
+                except Exception:
+                    pass
+                sent += 1
+                continue
+            for lbl in hit_now:
+                _idx = {"TP1": 0, "TP2": 1, "TP3": 2}.get(lbl, 0)
+                _sub = [h for h in hits
+                        if {"TP1": 0, "TP2": 1, "TP3": 2}.get(
+                            str(h[0]).upper(), 0) <= _idx]
+                text = format_spot_result_card_fa(
+                    code_line=code_line, symbol=symbol, entry=entry, sl=sl,
+                    tps=tps, hits=_sub, price=float(px), opened_ms=opened,
+                    now_ms=int(now_ms), final=False)
+                mid = self._send_spot_result(text) if publish else 0
+                if publish and self.results_publisher is not None and mid <= 0:
+                    hits = [h for h in hits if str(h[0]).upper() != lbl]
+                    known.discard(lbl)
+                    continue
+                rec["hits"] = list(hits)
+                try:
+                    from smart_money.outcome_log import record_outcome
+                    record_outcome(
+                        lane="spot_hunter", symbol=symbol, direction="LONG",
+                        event="HIT", entry=float(entry),
+                        exit_price=float(px), reason=lbl, code=code,
+                        ts_ms=int(now_ms))
+                except Exception:
+                    pass
+                sent += 1
+        return sent
+
     def step(self, *, now_ms: int | None = None, publish: bool = True) -> int:
         now = int(now_ms or time.time() * 1000)
         signals = self.scan_once(now_ms=now)
@@ -1358,6 +1616,14 @@ class SpotHunterWorker:
         cds = self._state.setdefault("cooldowns", {})
         for k in [k for k, v in cds.items() if now - int((v or {}).get("ts") or 0) > 72 * 3_600_000]:
             cds.pop(k, None)
+        # Owner 2026-12-26: spot TP/SL monitoring — results go ONLY to the
+        # bot DM publisher (never the spot channel); no-op when flat.
+        # Runs inside the existing step loop: zero extra Railway load.
+        try:
+            self._check_positions(now, publish=bool(publish))
+        except Exception as exc:
+            logger.warning("spot_hunter_position_check_failed error=%s",
+                           str(exc)[:180])
         pair_ms = self._state.setdefault("pair_ms", {})
         suppressed_repeats = 0
         for k in [k for k, v in pair_ms.items()
@@ -1395,7 +1661,7 @@ class SpotHunterWorker:
             # expires the previous signal is done and the next one is a
             # FRESH standalone card with a new code.
             first_rec = cds.get(sig.base) if isinstance(cds.get(sig.base), Mapping) else {}
-            if first_rec.get("code"):
+            if first_rec.get("code") and str(first_rec.get("status") or "") != "CLOSED":
                 _age = now - int(first_rec.get("ts") or 0)
                 _cd_ms = int(self.cfg.cooldown_hours * 3_600_000)
                 if _age < _cd_ms:
@@ -1403,7 +1669,7 @@ class SpotHunterWorker:
                     continue
                 first_rec = {}
             reply_to = 0
-            if first_rec.get("code"):
+            if first_rec.get("code") and str(first_rec.get("status") or "") != "CLOSED":
                 sig.is_repeat = True
                 sig.first_code = str(first_rec.get("code") or "")
                 sig.first_alert_price = float(first_rec.get("first_price")
@@ -1462,6 +1728,13 @@ class SpotHunterWorker:
                     "seq": max(1, int(sig.repeat_seq or 1)),
                     "msg_id": int(first_rec.get("msg_id") or msg_id or 0) or msg_id,
                     "last_msg_id": msg_id,
+                    "entry": float(first_rec.get("entry") or sig.price or 0.0),
+                    "sl": float(first_rec.get("sl") or sig.invalidation or 0.0),
+                    "tp1": float(first_rec.get("tp1") or (sig.targets[0] if len(sig.targets or ()) > 0 else 0.0)),
+                    "tp2": float(first_rec.get("tp2") or (sig.targets[1] if len(sig.targets or ()) > 1 else 0.0)),
+                    "tp3": float(first_rec.get("tp3") or (sig.targets[2] if len(sig.targets or ()) > 2 else 0.0)),
+                    "status": "OPEN",
+                    "hits": list(first_rec.get("hits") or []),
                 }
                 pair_ms = self._state.setdefault("pair_ms", {})
                 hits = [int(t) for t in (pair_ms.get(sig.base) or ())

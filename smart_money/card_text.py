@@ -14,6 +14,21 @@ _LINE_LABEL_RE = re.compile(
     r"^([•]\s*|[^\w\s]{1,4}\s+)(?!<b>)([^:<\n]{1,48}:)", re.M)
 
 
+def duration_fa(ms: float) -> str:
+    """Human Persian position age (owner 2026-12-26: duration on every
+    hit/final card)."""
+    total_min = int(max(0.0, float(ms or 0.0)) // 60_000)
+    if total_min < 1:
+        return "کمتر از یک دقیقه"
+    if total_min < 60:
+        return f"{total_min} دقیقه"
+    hours, mins = divmod(total_min, 60)
+    if hours < 24:
+        return f"{hours} ساعت" + (f" و {mins} دقیقه" if mins else "")
+    days, hours = divmod(hours, 24)
+    return f"{days} روز" + (f" و {hours} ساعت" if hours else "")
+
+
 def bold_line_labels(text: str) -> str:
     """Bold every un-bolded line-header label (``• حد ضرر اولیه:`` etc.)."""
     return _LINE_LABEL_RE.sub(
