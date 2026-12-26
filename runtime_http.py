@@ -259,6 +259,16 @@ def health():
     return response
 
 
+# Owner 2026-12-27: optional VIVA live dashboard.  Same process/service
+# (zero marginal Railway cost), registered ONLY when VIVA_WEB_ENABLED=1
+# and VIVA_WEB_TOKEN is set; any wiring failure must never affect /health.
+try:
+    from viva_live import install_viva_live
+
+    install_viva_live(app)
+except Exception:
+    pass
+
 if __name__ == "__main__":
     port = _safe_minutes("PORT", _safe_minutes("DASHBOARD_PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)

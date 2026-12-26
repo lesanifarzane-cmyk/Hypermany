@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import statistics
+import threading
 import time
 from typing import Any, Mapping, Optional
 
@@ -23,6 +24,121 @@ from typing import Any, Mapping, Optional
 def outcome_log_path() -> str:
     return os.environ.get("HYPERMANY_OUTCOME_LOG") or os.path.join(
         "data", "outcomes.jsonl")
+
+
+
+# ── Owner 2026-12-27: durable Postgres mirror ─────────────────────────
+# Root cause of the "closed = 1" bot stats: the JSONL file lives inside
+# the Railway container filesystem and DIES on every redeploy, while
+# position states (bot_kv) live in Postgres and survive.  Stats read
+# the file, so after each deploy only post-boot events existed:
+# opens since boot counted, closes from before the boot were lost.
+# Every record now ALSO lands in ``sm_outcome_events`` (same durable
+# Postgres/SQLite backend as the candidate store); ``load_outcomes``
+# reads DB + JSONL merged/deduplicated.  Recording never raises.
+_OUTCOME_DB_LOCK = threading.Lock()
+_OUTCOME_DB_STATE = {"ready": False, "failed_at": 0.0}
+
+
+def _ensure_outcome_table(conn) -> None:
+    if _OUTCOME_DB_STATE["ready"]:
+        return
+    with _OUTCOME_DB_LOCK:
+        if _OUTCOME_DB_STATE["ready"]:
+            return
+        failed_at = float(_OUTCOME_DB_STATE.get("failed_at") or 0.0)
+        if failed_at and time.monotonic() - failed_at < 300.0:
+            raise RuntimeError("outcome db ddl recently failed")
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS sm_outcome_events ("
+                " ts_ms BIGINT NOT NULL, lane TEXT, symbol TEXT,"
+                " direction TEXT, event TEXT, entry DOUBLE PRECISION,"
+                " exit_price DOUBLE PRECISION, reason TEXT, code TEXT,"
+                " pnl_pct DOUBLE PRECISION, extra TEXT)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sm_outcome_ts"
+                " ON sm_outcome_events(ts_ms)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sm_outcome_lane_ts"
+                " ON sm_outcome_events(lane, ts_ms)")
+            _OUTCOME_DB_STATE["ready"] = True
+        except Exception:
+            _OUTCOME_DB_STATE["failed_at"] = time.monotonic()
+            raise
+
+
+def _db_mirror_enabled() -> bool:
+    """Mirror gate (owner 2026-12-27 CI isolation): durable mirroring
+    runs on the Postgres backend (production) or when explicitly opted
+    in via ``HYPERMANY_OUTCOME_DB=1``.  The local SQLite fallback file
+    is shared across the whole test suite, so mirroring there would
+    leak rows between unrelated tests; production is Postgres, where
+    this is unconditionally on."""
+    if str(os.getenv("HYPERMANY_OUTCOME_DB") or "").strip().lower() in {
+            "1", "true", "yes", "on"}:
+        return True
+    try:
+        from database.candidate_store import _use_pg
+
+        return bool(_use_pg())
+    except Exception:
+        return False
+
+
+def _db_append(rec: Mapping[str, Any]) -> None:
+    """Best-effort durable mirror of one record.  Never raises."""
+    if not _db_mirror_enabled():
+        return
+    try:
+        from database.candidate_store import _connection
+
+        extra = rec.get("extra")
+        with _connection() as conn:
+            _ensure_outcome_table(conn)
+            conn.execute(
+                "INSERT INTO sm_outcome_events"
+                " (ts_ms, lane, symbol, direction, event, entry,"
+                "  exit_price, reason, code, pnl_pct, extra)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(rec.get("ts_ms") or 0), str(rec.get("lane") or ""),
+                 str(rec.get("symbol") or ""), str(rec.get("direction") or ""),
+                 str(rec.get("event") or ""), float(rec.get("entry") or 0.0),
+                 float(rec.get("exit_price") or 0.0),
+                 str(rec.get("reason") or ""), str(rec.get("code") or ""),
+                 rec.get("pnl_pct"),
+                 json.dumps(extra, ensure_ascii=False) if extra else None))
+    except Exception:
+        pass
+
+
+def _db_load(since_ms: int) -> list[dict[str, Any]]:
+    if not _db_mirror_enabled():
+        return []
+    from database.candidate_store import _connection
+
+    with _connection() as conn:
+        _ensure_outcome_table(conn)
+        cur = conn.execute(
+            "SELECT ts_ms, lane, symbol, direction, event, entry,"
+            " exit_price, reason, code, pnl_pct, extra"
+            " FROM sm_outcome_events WHERE ts_ms >= ?"
+            " ORDER BY ts_ms ASC",
+            (int(since_ms or 0),))
+        rows = cur.fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        d = dict(row)
+        ex = d.pop("extra", None)
+        if ex:
+            try:
+                d["extra"] = json.loads(ex)
+            except Exception:
+                pass
+        if d.get("pnl_pct") is None:
+            d.pop("pnl_pct", None)
+        out.append(d)
+    return out
 
 
 def record_outcome(*, lane: str, symbol: str, direction: str, event: str,
@@ -59,6 +175,7 @@ def record_outcome(*, lane: str, symbol: str, direction: str, event: str,
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         _trim_if_oversized(path)
+        _db_append(rec)  # durable mirror (owner 2026-12-27)
         return True
     except Exception:
         return False
@@ -113,8 +230,35 @@ def _is_win(bucket: str, pnl_pct: Optional[float]) -> bool:
 
 def load_outcomes(*, since_ms: int = 0,
                   path: Optional[str] = None) -> list[dict[str, Any]]:
-    """Read outcome events at/after ``since_ms`` (best effort)."""
+    """Read outcome events at/after ``since_ms``, oldest first.
+
+    Durable-first (owner 2026-12-27): ``sm_outcome_events`` in Postgres
+    survives redeploys; the JSONL file does not.  Both sources are
+    merged and deduplicated on (ts, lane, code, event, symbol) so
+    pre-mirror legacy rows keep counting without double-counting rows
+    written to both.  An explicit ``path`` keeps JSONL-only semantics.
+    """
     out: list[dict[str, Any]] = []
+    seen: set[tuple] = set()
+
+    def _key(r: Mapping[str, Any]) -> tuple:
+        return (int(r.get("ts_ms") or 0), str(r.get("lane") or ""),
+                str(r.get("code") or ""), str(r.get("event") or ""),
+                str(r.get("symbol") or ""))
+
+    def _add(r: dict[str, Any]) -> None:
+        k = _key(r)
+        if k in seen:
+            return
+        seen.add(k)
+        out.append(r)
+
+    if path is None:
+        try:
+            for r in _db_load(int(since_ms or 0)):
+                _add(r)
+        except Exception:
+            pass
     try:
         with open(path or outcome_log_path(), encoding="utf-8") as fh:
             for line in fh:
@@ -126,11 +270,11 @@ def load_outcomes(*, since_ms: int = 0,
                 except Exception:
                     continue
                 if isinstance(rec, Mapping) and int(rec.get("ts_ms") or 0) >= int(since_ms or 0):
-                    out.append(dict(rec))
+                    _add(dict(rec))
     except Exception:
-        return []
+        pass
+    out.sort(key=lambda r: int(r.get("ts_ms") or 0))
     return out
-
 
 VSM_LANES = frozenset({"scorer", "ignite_vsm"})
 VSMS_LANES = frozenset({"spot_hunter", "ignite_spot"})
