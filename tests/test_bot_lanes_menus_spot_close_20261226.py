@@ -165,7 +165,10 @@ def test_spot_hits_and_final_go_to_dm_only(tmp_path, monkeypatch):
     from smart_money.outcome_log import VSMS_LANES, cohort_stats, load_outcomes
     st = cohort_stats(load_outcomes(), lanes=VSMS_LANES,
                       margin=100.0, leverage=1)
-    assert st["total"] == 0  # OPEN came from the hunter path, not this seed
+    # Owner 2026-12-27: a CLOSE inside the window counts even when its
+    # OPEN predates the window/was not seeded here (orphan close).
+    assert st["total"] == 1 and st["closed"] == 1 and st["open"] == 0
+    assert st["net"] == 11.0
     rows = load_outcomes()
     closes = [r for r in rows if r.get("event") == "CLOSE"]
     assert closes and closes[-1]["extra"]["pnl_usd"] == 11.0

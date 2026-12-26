@@ -159,36 +159,53 @@ def _row_pnl_usd(rec: Mapping[str, Any], margin: float,
 
 def cohort_stats(rows: Any, *, lanes: Any, margin: float = 100.0,
                  leverage: float = 20) -> dict[str, Any]:
-    """Owner 2026-12-26 bot stats: cohort = positions OPENED within the
-    loaded rows (caller passes rows since the cutoff).  Win/loss by the
-    house rule (TP1-touch or positive money wins)."""
+    """Owner 2026-12-26/27 bot stats: positions of ``lanes`` in the loaded
+    window (caller passes rows since the cutoff).
+
+    Pairing is FIFO per public code (owner 2026-12-27 fix): every OPEN
+    is one position instance and each CLOSE settles the earliest
+    unmatched OPEN of the same code -- legacy duplicate codes (pre-fix
+    ignite labels) therefore still pair in order instead of collapsing
+    to a single position.  A CLOSE whose OPEN predates the window (or
+    was trimmed from the log) still counts as a closed position with
+    its recorded PnL.  Spot repeat OPEN rows (``extra.repeat``) are
+    continuations of the same position, never new ones.  Win/loss by
+    the house rule (TP1-touch or positive money wins)."""
     lane_set = {str(x) for x in (lanes or ())}
-    opens: dict[str, Any] = {}
-    closes: dict[str, Any] = {}
-    for r in rows or ():
-        if not isinstance(r, Mapping) or str(r.get("lane") or "") not in lane_set:
-            continue
-        code = str(r.get("code") or "")
-        if not code:
-            continue
+    window = [r for r in (rows or ()) if isinstance(r, Mapping)
+              and str(r.get("lane") or "") in lane_set
+              and str(r.get("code") or "")]
+    window.sort(key=lambda r: int(r.get("ts_ms") or 0))
+    pending: dict[str, list[Any]] = {}
+    closed_rows: list[Any] = []
+    total = 0
+    for r in window:
         ev = str(r.get("event") or "").upper()
-        if ev == "OPEN" and code not in opens:
-            opens[code] = r
-        elif ev == "CLOSE" and code not in closes:
-            closes[code] = r
-    closed_rows = [closes[c] for c in opens if c in closes]
+        code = str(r.get("code") or "")
+        if ev == "OPEN":
+            extra = r.get("extra") if isinstance(r.get("extra"), Mapping) else {}
+            if (extra or {}).get("repeat"):
+                continue
+            total += 1
+            pending.setdefault(code, []).append(r)
+        elif ev == "CLOSE":
+            closed_rows.append(r)
+            if pending.get(code):
+                pending[code].pop(0)
+            else:
+                total += 1  # orphan close: opened before the window
     pnls = [_row_pnl_usd(r, margin, leverage) for r in closed_rows]
     wins = 0
-    for r, p in zip(closed_rows, pnls):
+    for r, p_ in zip(closed_rows, pnls):
         if _is_win(_bucket(r.get("reason"), r.get("pnl_pct")),
-                   r.get("pnl_pct")) or p > 0:
+                   r.get("pnl_pct")) or p_ > 0:
             wins += 1
-    gross_profit = sum(p for p in pnls if p > 0)
-    gross_loss = sum(p for p in pnls if p < 0)
+    gross_profit = sum(p_ for p_ in pnls if p_ > 0)
+    gross_loss = sum(p_ for p_ in pnls if p_ < 0)
     return {
-        "total": len(opens),
+        "total": total,
         "closed": len(closed_rows),
-        "open": len(opens) - len(closed_rows),
+        "open": total - len(closed_rows),
         "wins": wins,
         "losses": len(closed_rows) - wins,
         "winrate": (wins / len(closed_rows) * 100.0) if closed_rows else 0.0,
@@ -196,7 +213,6 @@ def cohort_stats(rows: Any, *, lanes: Any, margin: float = 100.0,
         "gross_loss": gross_loss,
         "net": gross_profit + gross_loss,
     }
-
 
 def weekly_summary(*, days: int = 7, now_ms: Optional[int] = None,
                    path: Optional[str] = None) -> str:

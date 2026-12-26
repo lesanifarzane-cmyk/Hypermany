@@ -1215,6 +1215,14 @@ class SmartMoneyRuntime:
                 _lane = str(meta.get("lane") or "").upper()
                 _base = str(meta.get("base") or "").upper()
                 _code = str(meta.get("code") or "")
+                if not _code:
+                    # Owner 2026-12-27: never track or record a
+                    # position without its globally-unique public ID.
+                    try:
+                        _code = str(self.store.next_public_code(
+                            "VSM" if _lane == "VSM" else "SPOT") or "")
+                    except Exception:
+                        _code = ""
                 _now = int(meta.get("now_ms") or int(_time.time() * 1000))
                 if _lane == "VSM" and _code:
                     from smart_money import position_money as _pm
@@ -1236,6 +1244,11 @@ class SmartMoneyRuntime:
                         "text_msg_id": int(meta.get("msg_id") or 0),
                         "confirm_text": str(meta.get("text") or ""),
                         "results_last_mid": 0,
+                        # Owner 2026-12-27: exact chat of THIS
+                        # position's confirmation card (win-rate +
+                        # bot open-position links).
+                        "chat_id": str(getattr(lanes.get("VSM"), "chat_id", "")
+                                     or self.config.futures_flow_chat_id or ""),
                         "e2": float(meta.get("e2") or 0.0),
                         "zone_resistance": float(meta.get("zone_resistance") or 0.0),
                         "zone_support": float(meta.get("zone_support") or 0.0),
@@ -1273,6 +1286,10 @@ class SmartMoneyRuntime:
                         "code": _code, "price": _px, "first_price": _px,
                         "seq": 1, "msg_id": int(meta.get("msg_id") or 0),
                         "last_msg_id": int(meta.get("msg_id") or 0),
+                        # Owner 2026-12-27: exact confirmation chat
+                        # for bot open-position links.
+                        "chat_id": str(getattr(lanes.get("SPOT"), "chat_id", "")
+                                     or self.config.spot_hunter_chat_id or ""),
                         # Owner 2026-12-26: levels for bot-DM result cards.
                         "entry": _px,
                         "sl": float(meta.get("sl") or 0.0),
@@ -1317,6 +1334,9 @@ class SmartMoneyRuntime:
             log=lambda m: logger.info("volume_ignite %s", str(m)[:200]),
             active_fn=_position_active,
             track_fn=_track_ignite_confirm,
+            # Owner 2026-12-27: ignite label codes come from the
+            # store's global IGNITE sequence (unique per burst).
+            code_fn=lambda: self.store.next_public_code("IGNITE"),
             depth_fn=lambda pair: _sdf(
                 pair, fallback_fn=lambda p: _fdb(p, futures=False, limit=100)),
         )
