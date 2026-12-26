@@ -1213,6 +1213,13 @@ class SmartMoneyRuntime:
                         "tp3": float(meta.get("tp3") or 0.0),
                         "capital": float(_pm.ACCOUNT_USD),
                         "position_usd": float(_pm.POSITION_USD),
+                        # Owner 2026-12-26: leverage money math + win-rate
+                        # TP-link editing of the confirmation card.
+                        "leverage": 20,
+                        "initial_sl": float(meta.get("sl") or 0.0),
+                        "text_msg_id": int(meta.get("msg_id") or 0),
+                        "confirm_text": str(meta.get("text") or ""),
+                        "results_last_mid": 0,
                         "e2": float(meta.get("e2") or 0.0),
                         "zone_resistance": float(meta.get("zone_resistance") or 0.0),
                         "zone_support": float(meta.get("zone_support") or 0.0),
@@ -1371,9 +1378,29 @@ class SmartMoneyRuntime:
             enabled=True,
             interval_seconds=int(self.config.futures_flow_interval_seconds),
         )
+        # Owner 2026-12-26: dedicated win-rate (results) publisher —
+        # TP-hit/final result cards land in the ORIGINAL ALBROX format
+        # there instead of crowding the main VSM channel.
+        wr_pub = None
+        wr_chat = ""
+        if getattr(self.config, "winrate_enabled", True):
+            wr_chat = str(getattr(self.config, "winrate_chat_id", "") or "").strip()
+            wr_token = str(getattr(self.config, "winrate_bot_token", "") or "").strip()
+            if wr_chat and wr_token and wr_chat != str(chat_id or "").strip():
+                try:
+                    wr_pub = SimpleChannelPublisher(
+                        wr_token, wr_chat, label="winrate-results")
+                    wr_pub.verify_can_post()
+                except Exception as exc:
+                    logger.warning(
+                        "smart_money_winrate_verify_failed error=%s",
+                        str(exc)[:180])
+                    wr_pub = None
         worker = FlowEngineWorker(
             cfg=cfg,
             publisher=pub,
+            results_publisher=wr_pub,
+            results_chat_id=wr_chat if wr_pub is not None else "",
             next_code_fn=lambda: self.store.next_public_code("VSM"),
             separator=separator,
             kv_get=get_json,
