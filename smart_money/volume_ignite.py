@@ -1271,6 +1271,7 @@ class IgnitionEngine(threading.Thread):
                 try:
                     _m = dict(meta or {})
                     _m.update({
+                        "text": text,
                         "lane": lane_u, "base": _base, "symbol": sym,
                         "code": str(payload.get("label_code") or ""),
                         "msg_id": int(msg_id),

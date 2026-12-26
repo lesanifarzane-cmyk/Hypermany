@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "af8fd0e16c00f1da6ffaaef37881ccab9903a41e",
-  "nonce": 60,
-  "note": "Deploy owner 2026-12-26 compact-card ban: Ourbit spot getters canonicalize the pair (TRXUSDT -> TRX_USDT) instead of appending _USDT blindly (TRXUSDT_USDT returned empty, starving the full VSMS builder); ignite VSM/SPOT confirmations are WITHHELD when the full card cannot be built -- the legacy compact fallback can never publish for VSM/SPOT again."
+  "base_sha": "af2f5588503175271b5ad00951069776c15759ce",
+  "nonce": 61,
+  "note": "Deploy owner 2026-12-26 win-rate channel + leverage math fix: (1) position_money now multiplies margin by leverage (20x) in all PnL/risk math -- the $100 position is MARGIN (notional $2,000; first leg $60 -> $1,200), matching the original ALBROX cards (MOVE card showed $11 for a $220 leveraged outcome). (2) TP-hit/final RESULT cards publish to the win-rate results channel (CHAT_ID_RESULTS) in the ORIGINAL ALBROX format with per-leg calculations; fired TP numbers on the main-channel confirmation cards are edited into links to the exact result messages. Falls back to legacy main-channel dominoes when the results channel is not configured."
 }

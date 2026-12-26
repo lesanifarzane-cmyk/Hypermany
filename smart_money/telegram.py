@@ -254,6 +254,38 @@ class DedicatedTelegramPublisher:
         returned_id = str(sticker_obj.get("file_id") or file_id or "")
         return message_id, returned_id
 
+    def edit_text(self, message_id: int, text: str) -> bool:
+        """Replace a sent message text (owner 2026-12-26: fired TP numbers on
+        the main confirmation card link to win-rate channel receipts)."""
+        mid = int(message_id or 0)
+        if mid <= 0 or not str(text or "").strip():
+            return False
+        payload = {
+            "chat_id": self.chat_id,
+            "message_id": mid,
+            "text": sanitize_telegram_html(text),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        try:
+            self._call("editMessageText", payload)
+            return True
+        except TelegramDeliveryError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            if "parse entities" in str(exc).lower():
+                fallback = dict(payload)
+                fallback["text"] = strip_telegram_html(text)
+                fallback.pop("parse_mode", None)
+                try:
+                    self._call("editMessageText", fallback)
+                    return True
+                except Exception:
+                    return False
+            logger.warning("dedicated_edit_text_failed mid=%s error=%s",
+                           mid, str(exc)[:160])
+            return False
+
     def edit_reply_markup(self, message_id: int, reply_markup: dict) -> bool:
         """Attach or replace an inline keyboard on a previously sent post."""
         if int(message_id or 0) <= 0 or not isinstance(reply_markup, dict):
@@ -804,6 +836,38 @@ class SimpleChannelPublisher:
                                          "message_id": mid})
             return True
         except Exception:
+            return False
+
+    def edit_text(self, message_id: int, text: str) -> bool:
+        """Replace a sent message text (owner 2026-12-26: fired TP numbers on
+        the main confirmation card link to win-rate channel receipts)."""
+        mid = int(message_id or 0)
+        if mid <= 0 or not str(text or "").strip():
+            return False
+        payload = {
+            "chat_id": self.chat_id,
+            "message_id": mid,
+            "text": sanitize_telegram_html(text),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        try:
+            self._call("editMessageText", payload)
+            return True
+        except TelegramDeliveryError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            if "parse entities" in str(exc).lower():
+                fallback = dict(payload)
+                fallback["text"] = strip_telegram_html(text)
+                fallback.pop("parse_mode", None)
+                try:
+                    self._call("editMessageText", fallback)
+                    return True
+                except Exception:
+                    return False
+            logger.warning("smart_money_%s_edit_text_failed mid=%s error=%s",
+                           self.label, mid, str(exc)[:160])
             return False
 
     def send_photo(self, png: bytes, caption: str, *,

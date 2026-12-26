@@ -1586,6 +1586,47 @@ def render_flow_chart(sig: Mapping[str, Any],
     return buf.read()
 
 
+def _result_link(chat_id: str, message_id: int) -> str:
+    """Member-visible permalink (t.me/c/… internal form) — same builder the
+    original messages_v7 win-rate cards used (``_telegram_message_link``)."""
+    try:
+        from smart_money.telegram import telegram_message_link
+        return telegram_message_link(str(chat_id or ""), int(message_id or 0))
+    except Exception:
+        return ""
+
+
+def _pfmt(value: float) -> str:
+    return f"{float(value or 0.0):.6g}"
+
+
+def _apply_tp_link(text: str, tp_value: float, url: str) -> str:
+    """Wrap every ``<code>{tp}</code>`` in a confirmation card with a link to
+    its win-rate receipt (owner 2026-12-26; messages_v7 _tf_channel_apply_mark
+    pattern).  Idempotent: an already-linked number is never re-wrapped."""
+    txt = str(text or "")
+    v = f"{float(tp_value or 0.0):.6g}"
+    if not txt or not url or v in ("0", "0.0"):
+        return txt
+    needle = f"<code>{v}</code>"
+    linked = f'<a href="{url}"><code>{v}</code></a>'
+    if needle not in txt or linked in txt:
+        return txt
+    return txt.replace(needle, linked)
+
+
+def _apply_result_line(text: str, line: str) -> str:
+    """Insert/replace the «🔗 آخرین نتیجه» line (before the VIVA-MON footer)."""
+    txt = str(text or "")
+    for marker in ("🔗 نتیجه نهایی:", "🔗 آخرین نتیجه:"):
+        if marker in txt:
+            return txt.split(marker)[0].rstrip() + "\n" + line
+    footer = "\n⚡ <b>VIVA-MON-1D</b>"
+    if footer in txt:
+        return txt.replace(footer, "\n" + line + footer, 1)
+    return txt.rstrip() + "\n" + line
+
+
 @dataclass
 class FlowEngineWorker:
     cfg: FlowEngineConfig
@@ -1599,6 +1640,13 @@ class FlowEngineWorker:
     kv_get: Callable[[str, Any], Any] | None = None
     kv_set: Callable[[str, Any], None] | None = None
     separator: Any = None
+    # Owner 2026-12-26: TP-hit / final RESULT cards go to the win-rate
+    # (results) channel in the ORIGINAL ALBROX format, and the fired TP
+    # numbers on the main-channel confirmation card are edited into links
+    # to those exact result messages (messages_v7 tf_channel_mark_hit
+    # pattern).  None -> legacy main-channel domino replies.
+    results_publisher: Any = None
+    results_chat_id: str = ""
     last_diag: dict[str, Any] = field(default_factory=dict)
     _deep_seen: dict[str, int] = field(default_factory=dict)
     _sent_at: list[int] = field(default_factory=list)
@@ -1911,7 +1959,8 @@ class FlowEngineWorker:
         self._mark_sent(str(sig.get("base") or ""), now_ms)
         self._sent_at.append(int(now_ms))
         self._track_position(sig_out, code=code, root_id=root_id,
-                             chart_id=chart_id, now_ms=now_ms)
+                             chart_id=chart_id, now_ms=now_ms,
+                             text_id=text_id, confirm_text=text)
         try:
             from smart_money.outcome_log import record_outcome
             record_outcome(
@@ -2001,7 +2050,8 @@ class FlowEngineWorker:
 
     # ── position tracking (TP/SL domino hits) ──
     def _track_position(self, sig: Mapping[str, Any], *, code: str,
-                        root_id: int, chart_id: int, now_ms: int) -> None:
+                        root_id: int, chart_id: int, now_ms: int,
+                        text_id: int = 0, confirm_text: str = "") -> None:
         mm = dict(sig.get("mm") or {})
         state = {
             "code": code,
@@ -2017,6 +2067,13 @@ class FlowEngineWorker:
             # $100 entry (10%) · 60% live / 40% safe-entry (e2) split.
             "capital": float(position_money.ACCOUNT_USD),
             "position_usd": float(position_money.POSITION_USD),
+            # Owner 2026-12-26: leverage-aware money math + win-rate card
+            # linking (exact text/id of the confirmation card to edit).
+            "leverage": int(mm.get("leverage") or 20),
+            "initial_sl": float(mm.get("sl") or 0.0),
+            "text_msg_id": int(text_id or root_id or 0),
+            "confirm_text": str(confirm_text or ""),
+            "results_last_mid": 0,
             "e2": float(mm.get("entry2") or 0.0),
             "zone_resistance": float(sig.get("zone_resistance") or 0.0),
             "zone_support": float(sig.get("zone_support") or 0.0),
@@ -2521,7 +2578,8 @@ class FlowEngineWorker:
                     tp_idx = int(m.group(1))
                 lines.append(position_money.hit_money_line(
                     direction=direction, entry=entry,
-                    price=float(price or 0.0), tp_index=tp_idx))
+                    price=float(price or 0.0), tp_index=tp_idx,
+                    leverage=int(state.get("leverage") or 20)))
             else:
                 tp1_px = tp2_px = tp3_px = 0.0
                 for lbl, px_ in hits:
@@ -2538,11 +2596,230 @@ class FlowEngineWorker:
                     tp2_px=tp2_px if tp2_px > 0 else None,
                     tp3_px=tp3_px if tp3_px > 0 else None,
                     tp1_hit=tp1_px > 0,
-                    exit_px=float(price or 0.0), reason=status))
+                    exit_px=float(price or 0.0), reason=status,
+                    leverage=int(state.get("leverage") or 20)))
         except Exception:
             pass
         lines.append(f"🆔 <code>{state.get('code')}</code>")
         return bold_line_labels("\n".join(lines))
+
+    # ── win-rate (results) channel cards (owner 2026-12-26) ──────────
+    # Original ALBROX format (bot/messages_v7 send_tp1_event / final card):
+    # 🎯 TP HIT / نتیجه نهایی with per-leg calculations, margin × leverage.
+    def _results_chat(self) -> str:
+        return str(self.results_chat_id
+                   or getattr(self.results_publisher, "chat_id", "") or "")
+
+    def _setup_label_fa(self, state: Mapping[str, Any]) -> str:
+        if str(state.get("lane") or "") == "ignite_vsm":
+            return "Ignite VSM · تایید حجم تکمیل‌شده"
+        return "VSM · جریان سفارشات فیوچرز"
+
+    def _main_code_line(self, state: Mapping[str, Any]) -> str:
+        code = str(state.get("code") or "")
+        main_mid = int(state.get("text_msg_id") or state.get("root_id") or 0)
+        main_chat = str(getattr(self.publisher, "chat_id", "") or "")
+        link = _result_link(main_chat, main_mid) if main_mid > 0 else ""
+        if link:
+            return f'<a href="{link}">🆔 <code>{code}</code></a>'
+        return f"🆔 <code>{code}</code>"
+
+    def _winrate_timing_lines(self, state: Mapping[str, Any],
+                              now_ms: int) -> list[str]:
+        rows = ["⏰️ <b>زمان‌ها — ایران</b>"]
+        opened = int(state.get("opened_at_ms") or 0)
+        if opened > 0:
+            rows.append(f"• تایید سیگنال: <b>{_tehran(opened)}</b>")
+        rows.append(f"• این رویداد: <b>{_tehran(int(now_ms))}</b>")
+        return rows
+
+    def _winrate_hit_card_fa(self, state: Mapping[str, Any], tp_label: str,
+                             price: float, now_ms: int) -> str:
+        direction = str(state.get("direction") or "")
+        sign = 1.0 if direction == "LONG" else -1.0
+        entry = float(state.get("entry") or 0.0)
+        lev = int(state.get("leverage") or 20)
+        pos = float(state.get("position_usd")
+                    or position_money.POSITION_USD)
+        idx = {"TP1": 0, "TP2": 1, "TP3": 2}.get(
+            str(tp_label or "").upper(), 0)
+        targets = [float(state.get(k) or 0.0)
+                   for k in ("tp1", "tp2", "tp3")]
+        plan = position_money.exit_plan(
+            direction, entry, targets, position=pos, leverage=lev)
+        row = plan[idx] if idx < len(plan) else {}
+        leg_pct = float(row.get("leg_pct")
+                        or position_money.exit_leg_pct(idx))
+        leg_pnl = float(row.get("pnl_usd") or 0.0)
+        _leg_px = targets[idx] if idx < len(targets) and targets[idx] > 0 \
+            else float(price or 0.0)
+        move_pct = (sign * (_leg_px - entry) / entry * 100.0
+                    if entry > 0 else 0.0)
+        lines = [
+            f"🎯 <b>{tp_label} HIT</b>   {self._main_code_line(state)}",
+            "",
+            f"🏷 <b>{self._setup_label_fa(state)}</b>",
+            "",
+            f"🏦 <b>{state.get('symbol')}</b> • {direction}",
+            "",
+            "━━━━━━━━━━━━━━━━━━",
+            *self._winrate_timing_lines(state, now_ms),
+            "━━━━━━━━━━━━━━━━━━",
+            f"🔰 Entry: <b>{_pfmt(entry)}</b>",
+            f"⭕️ First Stop: <b>{_pfmt(state.get('initial_sl') or state.get('sl'))}</b>",
+            f"📈 Live Price: <b>{_pfmt(price)}</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            "📊 <b>جزئیات این پله</b>",
+            "",
+            f"• حجم بسته‌شده: <b>{leg_pct:.0f}%</b>",
+            "",
+            f"• حرکت قیمت: <b>{move_pct:+.2f}%</b>",
+            "",
+            f"• سود پله: <b>${leg_pnl:+.2f}</b>",
+            "",
+            f"• بازده پله با اهرم: <b>{move_pct * lev:+.2f}%</b>",
+            "",
+            f"• اثر بر کل مارجین: <b>{(leg_pnl / pos * 100.0 if pos > 0 else 0.0):+.2f}%</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"💼 مارجین: <b>${pos:,.2f}</b>    ⚙️ اهرم: <b>{lev}x</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"🔒 Trailing SL جدید: <b>{_pfmt(state.get('sl'))}</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            "📌 <b>VIVAMON-Labs-Pro</b>",
+        ]
+        return bold_line_labels("\n".join(lines))
+
+    def _winrate_final_card_fa(self, state: Mapping[str, Any], reason: str,
+                               price: float, now_ms: int) -> str:
+        direction = str(state.get("direction") or "")
+        sign = 1.0 if direction == "LONG" else -1.0
+        entry = float(state.get("entry") or 0.0)
+        lev = int(state.get("leverage") or 20)
+        pos = float(state.get("position_usd")
+                    or position_money.POSITION_USD)
+        price = float(price or 0.0)
+        hits = [str(h[0]) for h in (state.get("hits") or ()) if h]
+        # Legs realize AT their TP levels (original win-rate semantics),
+        # not at the live price of the detection cycle.
+        tp_pxs: dict[str, float] = {}
+        for _lbl, _px in (state.get("hits") or ()):
+            _k = str(_lbl).upper()
+            _tv = float(state.get(_k.lower()) or 0.0)
+            tp_pxs[_k] = _tv if _tv > 0 else float(_px or 0.0)
+        total = position_money.total_pnl(
+            direction, entry,
+            tp1_px=tp_pxs.get("TP1") or None,
+            tp2_px=tp_pxs.get("TP2") or None,
+            tp3_px=tp_pxs.get("TP3") or None,
+            exit_px=price, position=pos, leverage=lev)
+        _win_reasons = {"CLOSED_TP3", "CLOSED_WIN_TRAIL",
+                        "CLOSED_WIN_TRAIL_TP2", "CLOSED_WIN_EMERGENCY"}
+        win = bool(float(total.get("total_usd") or 0.0) > 0
+                   or "TP1" in hits
+                   or str(reason or "").upper() in _win_reasons)
+        emoji = "✅" if win else "❌"
+        result_fa = "برد ✅" if win else "باخت ❌"
+        if "TP1" in hits:
+            stop_line = f"🔒 استاپ تریلینگ: <b>{_pfmt(state.get('sl'))}</b>"
+        else:
+            stop_line = (f"⭕️ استاپ ابتدایی: "
+                         f"<b>{_pfmt(state.get('initial_sl') or state.get('sl'))}</b>")
+        price_ret = (sign * (price - entry) / entry * 100.0
+                     if entry > 0 else 0.0)
+        parts: list[str] = []
+        for _leg in total.get("legs") or ():
+            parts.append(
+                f"TP{int(_leg['index']) + 1} <b>${float(_leg['pnl']):+.2f}</b>")
+        if float(total.get("safe_usd") or 0.0) > 0 and total.get("legs"):
+            parts.append(
+                f"باقی‌مانده <b>${float(total.get('safe_leg_pnl') or 0.0):+.2f}</b>")
+        lines = [
+            f"{emoji} <b>نتیجه نهایی پوزیشن</b>   {self._main_code_line(state)}",
+            "",
+            f"🏷 <b>{self._setup_label_fa(state)}</b>",
+            "",
+            f"🏦 <b>{state.get('symbol')}</b> • {direction}",
+            "",
+            "━━━━━━━━━━━━━━━━━━",
+            *self._winrate_timing_lines(state, now_ms),
+            "━━━━━━━━━━━━━━━━━━",
+            f"🔰 ورود: <b>{_pfmt(entry)}</b>",
+            stop_line,
+            f"📈 قیمت زنده/خروج: <b>{_pfmt(price)}</b>",
+            f"🏁 TPهای زده‌شده: <b>{len(hits)}/3</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"📌 نوع خروج: <b>{position_money.reason_fa(str(reason or ''))}</b>",
+            "",
+            f"• سود/ضرر نهایی: <b>${float(total.get('total_usd') or 0.0):+.2f}</b>",
+            "",
+            f"• بازده قیمت: <b>{price_ret:+.2f}%</b>",
+            "",
+            f"• اثر نهایی بر کل مارجین: <b>{float(total.get('total_pct') or 0.0):+.2f}%</b>",
+        ]
+        if parts:
+            lines += ["", "▪️ " + " · ".join(parts)]
+        lines += [
+            "━━━━━━━━━━━━━━━━━━",
+            f"📍 نتیجه: <b>{result_fa}</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            "📌 <b>VIVAMON-Labs-Pro</b>",
+        ]
+        return bold_line_labels("\n".join(lines))
+
+    def _send_photo_to(self, publisher: Any, png: bytes, caption: str,
+                       *, reply_to: int = 0) -> int:
+        try:
+            send_chart = getattr(publisher, "send_chart", None)
+            if callable(send_chart) and int(reply_to or 0) > 0:
+                return int(send_chart(
+                    png, caption, reply_to_message_id=int(reply_to)) or 0)
+            if hasattr(publisher, "send_photo"):
+                return int(publisher.send_photo(
+                    png, caption,
+                    reply_to_message_id=int(reply_to or 0)) or 0)
+        except Exception:
+            logger.warning("flow_photo_send_failed", exc_info=True)
+        return 0
+
+    def _mark_main_confirm(self, state: dict[str, Any], tp_label: str,
+                           results_mid: int, *, final: bool = False,
+                           photo_mid: int = 0) -> None:
+        """Edit the main-channel confirmation card: fired TP numbers become
+        links to their win-rate receipts (+ 🔗 result line).  Best-effort —
+        a purge/age failure simply leaves the card untouched."""
+        try:
+            text = str(state.get("confirm_text") or "")
+            mid = int(state.get("text_msg_id") or 0)
+            if not text or mid <= 0:
+                return
+            edit = getattr(self.publisher, "edit_text", None)
+            if not callable(edit):
+                return
+            chat = self._results_chat()
+            url = _result_link(chat, int(results_mid or 0))
+            code = str(state.get("code") or "")
+            new_text = text
+            if final:
+                dests: list[str] = []
+                plink = _result_link(chat, int(photo_mid or 0)) if photo_mid else ""
+                if plink:
+                    dests.append(f'<a href="{plink}">چارت نهایی {code}</a>')
+                if url:
+                    dests.append(f'<a href="{url}">پیام نتیجه {code}</a>')
+                line = ("🔗 نتیجه نهایی: " + " • ".join(dests) if dests
+                        else f"🔗 نتیجه نهایی: {code}")
+                new_text = _apply_result_line(new_text, line)
+            else:
+                tpv = float(state.get(str(tp_label or "").lower()) or 0.0)
+                new_text = _apply_tp_link(new_text, tpv, url)
+                line = (f'🔗 آخرین نتیجه: <a href="{url}">{tp_label} HIT</a>'
+                        if url else f"🔗 آخرین نتیجه: {tp_label} HIT")
+                new_text = _apply_result_line(new_text, line)
+            if new_text != text and edit(mid, new_text):
+                state["confirm_text"] = new_text
+        except Exception:
+            logger.warning("flow_main_card_mark_failed code=%s",
+                           state.get("code"), exc_info=True)
 
     def _check_open_signals(self, prices: Mapping[str, float],
                             now_ms: int) -> int:
@@ -2601,22 +2878,48 @@ class FlowEngineWorker:
                 card = self._hit_card_fa(
                     attempt, f"🎯 هدف {label}", float(px), final=final,
                     just_hit_count=len(attempt["hits"]) + 1)
-                try:
-                    reply_to = int(attempt.get("last_msg_id") or 0)
-                    msg_id = 0
-                    if reply_to > 0:
-                        msg_id = int(self.publisher.send(
-                            card, reply_to_message_id=reply_to) or 0)
-                    if msg_id <= 0:
-                        msg_id = int(self.publisher.send(card) or 0)
-                except Exception:
-                    logger.warning("flow_hit_send_failed code=%s label=%s",
-                                   code, label, exc_info=True)
-                    break  # nothing remembered — retry next cycle
+                # Owner 2026-12-26: TP receipts go to the win-rate channel
+                # (original ALBROX format); the main confirmation card gets
+                # its fired TP number linked.  TP3 is delivered by the final
+                # block below (no duplicate hit card in the new path).
+                skip_hit_send = bool(
+                    final and self.results_publisher is not None)
+                msg_id = 0
+                delivered_main = False
+                if skip_hit_send:
+                    msg_id = 1
+                elif self.results_publisher is not None:
+                    try:
+                        _res_card = self._winrate_hit_card_fa(
+                            attempt, label, float(px), int(now_ms))
+                        msg_id = int(self.results_publisher.send(_res_card) or 0)
+                    except Exception:
+                        logger.warning(
+                            "flow_winrate_hit_send_failed code=%s label=%s",
+                            code, label, exc_info=True)
+                        msg_id = 0
+                    if msg_id > 0:
+                        attempt["results_last_mid"] = msg_id
+                if msg_id <= 0 and not skip_hit_send:
+                    try:
+                        reply_to = int(attempt.get("last_msg_id") or 0)
+                        if reply_to > 0:
+                            msg_id = int(self.publisher.send(
+                                card, reply_to_message_id=reply_to) or 0)
+                        if msg_id <= 0:
+                            msg_id = int(self.publisher.send(card) or 0)
+                        delivered_main = msg_id > 0
+                    except Exception:
+                        logger.warning("flow_hit_send_failed code=%s label=%s",
+                                       code, label, exc_info=True)
+                        break  # nothing remembered — retry next cycle
                 if msg_id <= 0:
                     break
                 attempt["hits"].append((label, float(px)))
-                attempt["last_msg_id"] = msg_id
+                if delivered_main:
+                    attempt["last_msg_id"] = msg_id
+                elif not skip_hit_send:
+                    self._mark_main_confirm(attempt, label, int(msg_id))
                 new_state = attempt
                 known.add(label)
                 sent += 1
@@ -2748,57 +3051,73 @@ class FlowEngineWorker:
                     close_label = "🏁 بستن پوزیشن"
                 card = self._hit_card_fa(
                     new_state, close_label, close_price, final=True)
-                try:
-                    reply_to = int(new_state.get("last_msg_id") or 0)
-                    msg_id = 0
-                    if reply_to > 0:
-                        msg_id = int(self.publisher.send(
-                            card, reply_to_message_id=reply_to) or 0)
-                    if msg_id <= 0:
-                        msg_id = int(self.publisher.send(card) or 0)
-                    if msg_id > 0:
-                        new_state["last_msg_id"] = msg_id
-                    # Final result chart replies to the last hit before it.
-                    symbol_name = str(state.get("symbol") or "")
-                    png = None
-                    albrox_plan = state.get("albrox")
-                    if isinstance(albrox_plan, Mapping) and albrox_plan.get("ladder"):
-                        # Result chart = the ORIGINAL ALBROX tools redrawn on
-                        # fresh bars with the real live candle at send time.
-                        try:
-                            from smart_money.vsm_albrox import (
-                                load_albrox_frames, render_albrox_chart)
-                            bundle = load_albrox_frames(
-                                symbol_name,
-                                klines_loader=(self.klines_fn or fetch_flow_klines))
-                            if bundle is not None:
-                                png = render_albrox_chart(
-                                    albrox_plan, bundle, code=code,
-                                    live_price=float(close_price or 0.0))
-                        except Exception:
-                            logger.warning(
-                                "vsm_albrox_close_chart_failed code=%s",
-                                code, exc_info=True)
-                    if not png:
-                        # Owner 2026-12-25: ALBROX charts only -- the legacy
-                        # non-ALBROX result chart is retired.  No ALBROX
-                        # render -> chartless close card (text already sent).
-                        png = None
-                    if png:
-                        caption = (f"📉 <b>چارت نتیجه</b> · <code>{code}</code> · "
-                                   f"{close_reason}")
-                        send_chart = getattr(self.publisher, "send_chart", None)
-                        reply_to_msg = int(new_state.get("last_msg_id") or 0)
-                        if callable(send_chart) and reply_to_msg:
-                            send_chart(png, caption,
-                                       reply_to_message_id=reply_to_msg)
-                        elif hasattr(self.publisher, "send_photo"):
-                            self.publisher.send_photo(
-                                png, caption,
-                                reply_to_message_id=reply_to_msg)
-                except Exception:
-                    logger.warning("flow_close_send_failed code=%s", code,
-                                   exc_info=True)
+                # Final result chart = the ORIGINAL ALBROX tools redrawn on
+                # fresh bars with the real live candle at send time.
+                symbol_name = str(state.get("symbol") or "")
+                png = None
+                albrox_plan = state.get("albrox")
+                if isinstance(albrox_plan, Mapping) and albrox_plan.get("ladder"):
+                    try:
+                        from smart_money.vsm_albrox import (
+                            load_albrox_frames, render_albrox_chart)
+                        bundle = load_albrox_frames(
+                            symbol_name,
+                            klines_loader=(self.klines_fn or fetch_flow_klines))
+                        if bundle is not None:
+                            png = render_albrox_chart(
+                                albrox_plan, bundle, code=code,
+                                live_price=float(close_price or 0.0))
+                    except Exception:
+                        logger.warning(
+                            "vsm_albrox_close_chart_failed code=%s",
+                            code, exc_info=True)
+                # Owner 2026-12-25: ALBROX charts only -- the legacy
+                # non-ALBROX result chart is retired; chartless is fine.
+                caption = (f"📉 <b>چارت نتیجه</b> · <code>{code}</code> · "
+                           f"{close_reason}")
+                # Owner 2026-12-26: the FINAL result (original ALBROX
+                # win-rate format + chart) goes to the win-rate channel;
+                # the main confirmation card is edited with 🔗 links.
+                res_mid = 0
+                if self.results_publisher is not None:
+                    try:
+                        _res_card = self._winrate_final_card_fa(
+                            new_state, str(close_reason),
+                            float(close_price or 0.0), int(now_ms))
+                        res_mid = int(self.results_publisher.send(_res_card) or 0)
+                    except Exception:
+                        logger.warning(
+                            "flow_winrate_final_send_failed code=%s", code,
+                            exc_info=True)
+                        res_mid = 0
+                    if res_mid > 0:
+                        new_state["results_last_mid"] = res_mid
+                        _photo_mid = 0
+                        if png:
+                            _photo_mid = self._send_photo_to(
+                                self.results_publisher, png, caption,
+                                reply_to=res_mid)
+                        self._mark_main_confirm(
+                            new_state, "", res_mid, final=True,
+                            photo_mid=_photo_mid)
+                if res_mid <= 0:
+                    try:
+                        reply_to = int(new_state.get("last_msg_id") or 0)
+                        msg_id = 0
+                        if reply_to > 0:
+                            msg_id = int(self.publisher.send(
+                                card, reply_to_message_id=reply_to) or 0)
+                        if msg_id <= 0:
+                            msg_id = int(self.publisher.send(card) or 0)
+                        if msg_id > 0:
+                            new_state["last_msg_id"] = msg_id
+                        if png:
+                            self._send_photo_to(
+                                self.publisher, png, caption,
+                                reply_to=int(new_state.get("last_msg_id") or 0))
+                    except Exception:
+                        logger.warning("flow_close_send_failed code=%s", code,
+                                       exc_info=True)
                 sent += 1
                 index.remove(code)
                 self._kv_set("pos_index", index)

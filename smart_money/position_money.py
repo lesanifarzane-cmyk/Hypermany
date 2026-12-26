@@ -7,6 +7,10 @@
   در ناحیه‌ی امن/ورود دوم (e2).
 - خروج (بخش خروج، سه هدف): ۶۰٪ از سطح معامله ($60) در هدف اول (TP1)، ۲۰٪ ($20)
   در هدف دوم (TP2) و ۲۰٪ ($20) در هدف سوم (TP3) — فرمت ۲۰۲۶-۱۲-۲۴.
+- اهرم ۲۰× روی مارجین اعمال می‌شود (قانون مالک ۲۰۲۶-۱۲-۲۶؛ کد اصلی
+  البروکس هم همین بود: `margin × leverage × pnl%`): سایز پوزیشن $100
+  «مارجین» است، ناتشنال $2,000 (پله اول $60 ← $1,200). همه اعداد سود/
+  ریسک روی کارت‌ها روی ناتشنال حساب می‌شوند؛ درصدها بازده روی مارجین‌اند.
 - نتیجه: هر معامله‌ای که به هدف اول رسید (یا به‌طور کلی در سود بسته شود)
   «وین» است — از جمله خروج در نقطه ورود بعد از تاچ تی پی یک.
 - خروج اضطراری: در سود، اگر جریان جانب سفارشی قوی بخوابد (فروش سنگین در
@@ -99,15 +103,31 @@ def realized_leg_pnl(direction: str, entry: float, exit_px: float,
     return usd * _sign(direction) * (px - e) / e
 
 
+def _notional(position: float | None = None,
+              leverage: int | None = None) -> tuple[float, float, float]:
+    """(margin, leverage, notional) — owner 2026-12-26: the $100 position
+    is MARGIN; at 20x the traded notional is $2,000 (first leg $60 -> $1,200).
+    The original ALBROX result cards computed ``margin x leverage x pnl%``
+    the same way; ``money_block_lines`` once only *displayed* the leverage,
+    understating every $ figure on VSM cards 20x (MOVE card: $11 shown for
+    what is really $220)."""
+    margin = float(position or position_usd())
+    lev = float(leverage or 1)
+    return margin, lev, margin * lev
+
+
 def exit_plan(direction: str, entry: float, targets: Sequence[float],
-              *, position: float | None = None) -> list[dict[str, Any]]:
+              *, position: float | None = None,
+              leverage: int | None = None) -> list[dict[str, Any]]:
     """The exit plan: 60% at TP1, 20% at TP2, 20% at TP3 (owner 2026-12-24).
 
     Returns per-target rows: ``{target, leg_pct, leg_usd, pnl_usd, pnl_pct,
     cum_usd, cum_pct}`` — the cumulative PnL after that leg, for the card's
-    «سود/زیان تقریبی هر هدف» line.
+    «سود/زیان تقریبی هر هدف» line.  ``leg_usd`` is the NOTIONAL leg (margin
+    x leverage); ``pnl_pct``/``cum_pct`` are returns ON MARGIN (price move
+    x leverage), matching the original win-rate card semantics.
     """
-    pos = float(position or position_usd())
+    margin, lev, notional = _notional(position, leverage)
     e = float(entry or 0.0)
     rows: list[dict[str, Any]] = []
     cum_usd = 0.0
@@ -116,17 +136,19 @@ def exit_plan(direction: str, entry: float, targets: Sequence[float],
         if t <= 0 or i >= len(EXIT_LEG_PCTS):
             continue
         leg_pct = exit_leg_pct(i)
-        leg_usd = pos * leg_pct / 100.0
+        leg_margin = margin * leg_pct / 100.0
+        leg_usd = notional * leg_pct / 100.0
         pnl = realized_leg_pnl(direction, e, t, leg_usd)
         cum_usd += pnl
         rows.append({
             "target": t,
             "leg_pct": leg_pct,
             "leg_usd": leg_usd,
+            "leg_margin_usd": leg_margin,
             "pnl_usd": pnl,
-            "pnl_pct": (pnl / leg_usd * 100.0) if leg_usd > 0 else 0.0,
+            "pnl_pct": (pnl / leg_margin * 100.0) if leg_margin > 0 else 0.0,
             "cum_usd": cum_usd,
-            "cum_pct": (cum_usd / pos * 100.0) if pos > 0 else 0.0,
+            "cum_pct": (cum_usd / margin * 100.0) if margin > 0 else 0.0,
         })
     return rows
 
@@ -134,15 +156,19 @@ def exit_plan(direction: str, entry: float, targets: Sequence[float],
 def total_pnl(direction: str, entry: float, *,
               tp1_px: float | None = None, tp2_px: float | None = None,
               tp3_px: float | None = None, exit_px: float = 0.0,
-              position: float | None = None, **_compat) -> dict[str, Any]:
+              position: float | None = None,
+              leverage: int | None = None, **_compat) -> dict[str, Any]:
     """Total-position PnL with the 60/20/20 exit split.
 
     Each TP that was hit realizes its own leg (60% / 20% / 20% of the
-    position) at the TP price; the remainder of the position realizes at the
-    final exit price.  Backward-compatible with the pre-2026-12-24 call
+    notional) at the TP price; the remainder of the position realizes at the
+    final exit price.  ``position`` is the MARGIN; with ``leverage`` the
+    legs trade margin × leverage (owner 2026-12-26) and ``total_pct`` is the
+    return ON MARGIN.  Backward-compatible with the pre-2026-12-24 call
     signature (``tp1_hit=True`` was implied by ``tp1_px`` being given).
     """
-    pos = float(position or position_usd())
+    margin, _lev, notional = _notional(position, leverage)
+    pos = notional
     e = float(entry or 0.0)
     exit_px = float(exit_px or 0.0)
     legs_hit: list[dict[str, Any]] = []
@@ -168,30 +194,34 @@ def total_pnl(direction: str, entry: float, *,
         "tp1_hit": bool(tp1_px and float(tp1_px) > 0),
         "legs": legs_hit,
         # Backward-compatible keys (pre-2026-12-24 close cards): the 60% live
-        # leg + the remainder.
+        # leg + the remainder (notional amounts when leverage is given).
         "live_usd": legs_hit[0]["usd"] if legs_hit else (pos if not legs_hit else 0.0),
         "safe_usd": remainder_usd,
         "live_leg_pnl": legs_hit[0]["pnl"] if legs_hit else (total if exit_px > 0 else 0.0),
         "safe_leg_pnl": remainder_pnl,
         "total_usd": total,
-        "total_pct": (total / pos * 100.0) if pos > 0 else 0.0,
+        "total_pct": (total / margin * 100.0) if margin > 0 else 0.0,
     }
 
 
 def expected_pnl_at(direction: str, entry: float, targets: Sequence[float],
-                    *, position: float | None = None) -> list[dict[str, Any]]:
-    """Gross $/% PnL of the FULL position (60%+40% notional) at each target."""
-    pos = float(position or position_usd())
+                    *, position: float | None = None,
+                    leverage: int | None = None) -> list[dict[str, Any]]:
+    """Gross $/% PnL of the FULL position (60%+40% notional) at each target.
+
+    ``position`` is margin; with ``leverage`` the full notional trades and
+    ``pnl_pct`` is the return on margin."""
+    margin, _lev, notional = _notional(position, leverage)
     out: list[dict[str, Any]] = []
     for tgt in targets or ():
         t = float(tgt or 0.0)
         if t <= 0:
             continue
-        pnl = realized_leg_pnl(direction, entry, t, pos)
+        pnl = realized_leg_pnl(direction, entry, t, notional)
         out.append({
             "target": t,
             "pnl_usd": pnl,
-            "pnl_pct": (pnl / pos * 100.0) if pos > 0 else 0.0,
+            "pnl_pct": (pnl / margin * 100.0) if margin > 0 else 0.0,
         })
     return out
 
@@ -233,27 +263,34 @@ def money_block_lines(*, entry: float, stop: float,
     Shows the two-zone BUY plan (60% live zone + 40% safe zone) and the
     three-target EXIT plan (60% at TP1 + 20% at TP2 + 20% at TP3).
     """
-    pos = float(position or position_usd())
+    pos, lev, notional = _notional(position, leverage)
     e = float(entry or 0.0)
     live_amt = pos * LIVE_LEG_PCT / 100.0
     safe_amt = pos * SAFE_LEG_PCT / 100.0
+    has_lev = lev > 1.0
+    live_notional = (f" · <b>{fmt_usd(live_amt * lev)}</b> با اهرم {int(lev)}×"
+                     if has_lev else "")
+    safe_notional = (f" · <b>{fmt_usd(safe_amt * lev)}</b> با اهرم {int(lev)}×"
+                     if has_lev else "")
     risk_pct = sl_distance_pct(direction, e, float(stop or 0.0))
     lines = [
         f"💰 <b>{header or 'مدیریت سرمایه (کراس)'}</b>",
         f"💵 <b>سرمایه کل:</b> <code>{int(ACCOUNT_USD):,}</code> دلار · "
-        f"<b>ورود به هر معامله:</b> ۱۰٪ (<code>{fmt_usd(pos)}</code>)",
+        f"<b>ورود به هر معامله:</b> ۱۰٪ (<code>{fmt_usd(pos)}</code> مارجین)"
+        + (f" · <b>پوزیشن با اهرم {int(lev)}×:</b> <code>{fmt_usd(notional)}</code>"
+             if has_lev else ""),
         "",
         "🟢 <b>ورود — دو ناحیه (۶۰٪ / ۴۰٪):</b>",
         f"• <b>بخش اول — ناحیه‌ی زنده (۶۰٪ · {fmt_usd(live_amt)}):</b> "
-        f"<b><code>{fmt_usd(live_amt)}</code></b>",
+        f"<b><code>{fmt_usd(live_amt)}</code></b>{live_notional}",
         f"• <b>بخش دوم — ناحیه‌ی امن / ورود دوم (۴۰٪ · {fmt_usd(safe_amt)}):</b> "
-        f"<b><code>{fmt_usd(safe_amt)}</code></b>{_fmt_e2(e2)}",
+        f"<b><code>{fmt_usd(safe_amt)}</code></b>{safe_notional}{_fmt_e2(e2)}",
         "",
         f"🧮 <b>ریسک ورود تا استاپ:</b> <code>{risk_pct * 100.0:.2f}٪</code>"
-        f" ≈ <code>{fmt_usd(pos * risk_pct)}</code>"
-        + (f" · <b>اهرم پیشنهادی:</b> {int(leverage)}×" if leverage else ""),
+        f" ≈ <code>{fmt_usd(notional * risk_pct)}</code>"
+        + (f" · <b>اهرم:</b> {int(lev)}×" if has_lev else ""),
     ]
-    plan = exit_plan(direction, e, targets, position=pos)
+    plan = exit_plan(direction, e, targets, position=pos, leverage=leverage)
     if plan:
         lines.append("")
         lines.append("🎯 <b>خروج — سه هدف (۶۰٪ / ۲۰٪ / ۲۰٪):</b>")
@@ -268,18 +305,24 @@ def money_block_lines(*, entry: float, stop: float,
 
 
 def hit_money_line(*, direction: str, entry: float, price: float,
-                   tp_index: int = 1, position: float | None = None) -> str:
-    """One line on TP-hit cards: the leg that closes at that TP (60% / 20% / 20%)."""
-    pos = float(position or position_usd())
+                   tp_index: int = 1, position: float | None = None,
+                   leverage: int | None = None) -> str:
+    """One line on TP-hit cards: the leg that closes at that TP (60% / 20% / 20%).
+
+    With ``leverage`` the leg trades margin x leverage and the % is the
+    return on the margin leg (price move x leverage)."""
+    pos, lev, notional = _notional(position, leverage)
     e = float(entry or 0.0)
     px = float(price or 0.0)
     idx = max(0, min(int(tp_index or 1) - 1, 2))
-    leg_usd = pos * exit_leg_pct(idx) / 100.0
+    leg_margin = pos * exit_leg_pct(idx) / 100.0
+    leg_usd = notional * exit_leg_pct(idx) / 100.0
     pnl = realized_leg_pnl(direction, e, px, leg_usd)
-    pct = (pnl / leg_usd * 100.0) if leg_usd > 0 else 0.0
+    pct = (pnl / leg_margin * 100.0) if leg_margin > 0 else 0.0
     leg_fa = f"۶۰٪" if exit_leg_pct(idx) >= 60.0 else "۲۰٪"
+    lev_txt = f" · اهرم {int(lev)}×" if lev > 1.0 else ""
     return (
-        f"💸 <b>سود/زیان معامله (۱۰٪ · {fmt_usd(pos)} · بخش {leg_fa}):</b> "
+        f"💸 <b>سود/زیان معامله (۱۰٪ · {fmt_usd(pos)} · بخش {leg_fa}{lev_txt}):</b> "
         f"<b>{fmt_signed_usd(pnl)}</b> ({fmt_pct(pct)})"
     )
 
@@ -288,15 +331,19 @@ def close_money_lines(direction: str, entry: float, *,
                       tp1_px: float | None = None, tp2_px: float | None = None,
                       tp3_px: float | None = None, tp1_hit: bool = False,
                       exit_px: float, reason: str,
-                      position: float | None = None) -> list[str]:
+                      position: float | None = None,
+                      leverage: int | None = None) -> list[str]:
     """The money-management lines of the final close card — Persian-only.
 
     The 60/20/20 exit structure: the 60% leg realizes at TP1, the 20% legs
-    at TP2/TP3, and the remainder at the final exit price.
+    at TP2/TP3, and the remainder at the final exit price.  With
+    ``leverage`` all $ figures are on the leveraged notional and the total
+    % is the return on the $100 margin.
     """
-    pos = float(position or position_usd())
+    pos, _lev, _notional_v = _notional(position, leverage)
     total = total_pnl(direction, entry, tp1_px=tp1_px, tp2_px=tp2_px,
-                      tp3_px=tp3_px, exit_px=exit_px, position=pos)
+                      tp3_px=tp3_px, exit_px=exit_px, position=pos,
+                      leverage=leverage)
     tp1_px_v = float(tp1_px or 0.0)
     tp1_hit_eff = bool(tp1_hit or tp1_px_v > 0)
     # Owner 2026-12-22: a position that touched TP1 (or was in profit when it
