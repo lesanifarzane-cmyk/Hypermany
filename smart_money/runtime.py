@@ -774,9 +774,25 @@ class SmartMoneyRuntime:
             use_default_watchlist=True,
         )
         from data.venue_fallback import fallback_depth_book
+        # Owner 2026-12-26: spot RESULT cards go ONLY to the owner bot DM
+        # (never the spot channel).  Unconfigured -> suppressed (logged),
+        # stats remain available in the bot menus.
+        dm_pub = None
+        _owner_chat = str(getattr(self.config, "bot_owner_chat_id", "") or "").strip()
+        _owner_token = str(getattr(self.config, "bot_owner_bot_token", "") or "").strip()
+        if _owner_chat and _owner_token and _owner_chat != str(chat_id or "").strip():
+            try:
+                dm_pub = SimpleChannelPublisher(
+                    _owner_token, _owner_chat, label="bot-dm-results")
+                dm_pub.verify_can_post()
+            except Exception as exc:
+                logger.warning("smart_money_bot_dm_verify_failed error=%s",
+                               str(exc)[:180])
+                dm_pub = None
         worker = SpotHunterWorker(
             cfg=cfg,
             publisher=pub,
+            results_publisher=dm_pub,
             next_code_fn=lambda: self.store.next_public_code("SPOT"),
             separator=separator,
             kv_get=get_json,
@@ -1257,6 +1273,13 @@ class SmartMoneyRuntime:
                         "code": _code, "price": _px, "first_price": _px,
                         "seq": 1, "msg_id": int(meta.get("msg_id") or 0),
                         "last_msg_id": int(meta.get("msg_id") or 0),
+                        # Owner 2026-12-26: levels for bot-DM result cards.
+                        "entry": _px,
+                        "sl": float(meta.get("sl") or 0.0),
+                        "tp1": float(meta.get("tp1") or 0.0),
+                        "tp2": float(meta.get("tp2") or 0.0),
+                        "tp3": float(meta.get("tp3") or 0.0),
+                        "status": "OPEN", "hits": [],
                     }
                     _state["cooldowns"] = _cds
                     _recent = [int(x) for x in (_state.get("recent_ms") or [])]

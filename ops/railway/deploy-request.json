@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "af2f5588503175271b5ad00951069776c15759ce",
-  "nonce": 61,
-  "note": "Deploy owner 2026-12-26 win-rate channel + leverage math fix: (1) position_money now multiplies margin by leverage (20x) in all PnL/risk math -- the $100 position is MARGIN (notional $2,000; first leg $60 -> $1,200), matching the original ALBROX cards (MOVE card showed $11 for a $220 leveraged outcome). (2) TP-hit/final RESULT cards publish to the win-rate results channel (CHAT_ID_RESULTS) in the ORIGINAL ALBROX format with per-leg calculations; fired TP numbers on the main-channel confirmation cards are edited into links to the exact result messages. Falls back to legacy main-channel dominoes when the results channel is not configured."
+  "base_sha": "ff36008bd456709da816671065f9c097840b0575",
+  "nonce": 62,
+  "note": "Deploy owner 2026-12-26 bot lanes + spot results: (1) Telegram bot gains VSM / VSMS menu keys (reply + inline) with open-positions lists linked to the position channel cards and LIVE stats since today 04:30 Tehran (total / closed / open / winrate / gross profit / gross loss / net) computed on-demand from the local KV + outcome log at button press -- no background jobs, no added Railway load. (2) Position duration (⏱ مدت پوزیشن) on every hit/final card (VSM main + win-rate, spot). (3) Spot TP/SL monitoring added: spot hit/final result cards go ONLY to the owner bot DM (never the spot channel), closes record exact leg-weighted $ PnL; $100/position money block verified on all spot confirmation cards. (4) VSM CLOSE outcome rows now carry exact pnl_usd/pnl_pct/hits."
 }

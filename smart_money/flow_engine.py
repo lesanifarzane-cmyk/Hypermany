@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
-from smart_money.card_text import bold_line_labels
+from smart_money.card_text import bold_line_labels, duration_fa
 from smart_money import position_money
 
 logger = logging.getLogger(__name__)
@@ -2074,6 +2074,7 @@ class FlowEngineWorker:
             "text_msg_id": int(text_id or root_id or 0),
             "confirm_text": str(confirm_text or ""),
             "results_last_mid": 0,
+            "chat_id": str(getattr(self.publisher, "chat_id", "") or ""),
             "e2": float(mm.get("entry2") or 0.0),
             "zone_resistance": float(sig.get("zone_resistance") or 0.0),
             "zone_support": float(sig.get("zone_support") or 0.0),
@@ -2540,7 +2541,8 @@ class FlowEngineWorker:
 
     def _hit_card_fa(self, state: Mapping[str, Any], label: str, price: float,
                      *, final: bool = False,
-                     just_hit_count: int | None = None) -> str:
+                     just_hit_count: int | None = None,
+                     now_ms: int = 0) -> str:
         direction_fa = "لانگ" if state.get("direction") == "LONG" else "شورت"
         direction = str(state.get("direction") or "LONG")
         hits = list(state.get("hits") or ())
@@ -2564,6 +2566,12 @@ class FlowEngineWorker:
             f"🎯 <b>وضعیت:</b> {count} هدف خورده · "
             f"حد ضرر فعلی <code>{float(state.get('sl') or 0.0):.6g}</code>",
         ]
+        # Owner 2026-12-26: position age on EVERY hit/final card.
+        _opened_ms = int(state.get("opened_at_ms") or 0)
+        if _opened_ms > 0:
+            lines.append(
+                f"⏱ <b>مدت پوزیشن:</b> "
+                f"{duration_fa(int(now_ms or time.time() * 1000) - _opened_ms)}")
         # Money-management lines (owner 2026-12-22 + 2026-12-24): $1,000
         # cross · $100 entry (10%) · buy 60% live / 40% safe · exit
         # 60/20/20 across TP1/TP2/TP3 · $/% PnL.
@@ -2630,6 +2638,8 @@ class FlowEngineWorker:
         opened = int(state.get("opened_at_ms") or 0)
         if opened > 0:
             rows.append(f"• تایید سیگنال: <b>{_tehran(opened)}</b>")
+            rows.append(
+                f"• مدت پوزیشن: <b>{duration_fa(int(now_ms) - opened)}</b>")
         rows.append(f"• این رویداد: <b>{_tehran(int(now_ms))}</b>")
         return rows
 
@@ -2877,7 +2887,8 @@ class FlowEngineWorker:
                 final = (label == "TP3")
                 card = self._hit_card_fa(
                     attempt, f"🎯 هدف {label}", float(px), final=final,
-                    just_hit_count=len(attempt["hits"]) + 1)
+                    just_hit_count=len(attempt["hits"]) + 1,
+                    now_ms=int(now_ms))
                 # Owner 2026-12-26: TP receipts go to the win-rate channel
                 # (original ALBROX format); the main confirmation card gets
                 # its fired TP number linked.  TP3 is delivered by the final
@@ -3019,6 +3030,31 @@ class FlowEngineWorker:
                     new_state["outcome_logged"] = True
                     try:
                         from smart_money.outcome_log import record_outcome
+                        # Owner 2026-12-26: exact leg-weighted $ PnL in the
+                        # log so bot stats never approximate partial closes.
+                        _extra: dict = {}
+                        try:
+                            _tpd = {str(_l).upper(): float(_px or 0.0)
+                                    for _l, _px in (new_state.get("hits") or ())}
+                            _tot = position_money.total_pnl(
+                                str(new_state.get("direction") or "LONG"),
+                                float(new_state.get("entry") or 0.0),
+                                tp1_px=(float(new_state.get("tp1") or 0.0)
+                                        if "TP1" in _tpd else None),
+                                tp2_px=(float(new_state.get("tp2") or 0.0)
+                                        if "TP2" in _tpd else None),
+                                tp3_px=(float(new_state.get("tp3") or 0.0)
+                                        if "TP3" in _tpd else None),
+                                exit_px=float(close_price or 0.0),
+                                position=float(new_state.get("position_usd") or 100.0),
+                                leverage=int(new_state.get("leverage") or 20))
+                            _extra = {
+                                "pnl_usd": round(float(_tot.get("total_usd") or 0.0), 2),
+                                "pnl_pct": round(float(_tot.get("total_pct") or 0.0), 2),
+                                "hits": sorted(_tpd),
+                            }
+                        except Exception:
+                            _extra = {}
                         record_outcome(
                             lane=str(new_state.get("lane") or "scorer"),
                             symbol=str(new_state.get("symbol") or ""),
@@ -3027,7 +3063,7 @@ class FlowEngineWorker:
                             entry=float(new_state.get("entry") or 0.0),
                             exit_price=float(close_price or 0.0),
                             reason=str(close_reason), code=str(code),
-                            ts_ms=int(now_ms))
+                            ts_ms=int(now_ms), extra=_extra)
                     except Exception:
                         pass
                 if close_reason == "CLOSED_TP3":
@@ -3050,7 +3086,8 @@ class FlowEngineWorker:
                 else:
                     close_label = "🏁 بستن پوزیشن"
                 card = self._hit_card_fa(
-                    new_state, close_label, close_price, final=True)
+                    new_state, close_label, close_price, final=True,
+                    now_ms=int(now_ms))
                 # Final result chart = the ORIGINAL ALBROX tools redrawn on
                 # fresh bars with the real live candle at send time.
                 symbol_name = str(state.get("symbol") or "")
