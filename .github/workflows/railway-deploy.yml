@@ -321,13 +321,13 @@ jobs:
           elif set(values) == legacy_keys:
               controls_status = "not-applied"
           else:
-              # Names only (never values): make the drift self-diagnosing.
-              print("live-only variable names:",
-                    sorted(set(values) - expected_keys))
-              print("manifest-only variable names:",
-                    sorted(expected_keys - set(values)))
-              print("legacy-only variable names:",
-                    sorted(set(values) - legacy_keys))
+              # Names only (never values): make the drift self-diagnosing
+              # in the run annotations (stdout logs may be unavailable).
+              _drift = (f"live-only={sorted(set(values) - expected_keys)}"
+                        f" manifest-only={sorted(expected_keys - set(values))}"
+                        f" live-vs-legacy-only={sorted(set(values) - legacy_keys)}")
+              print("VAR-DRIFT", _drift)
+              print(f"::error::VAR-DRIFT {_drift}")
               raise SystemExit(
                   "destination variables do not match either the exact legacy or 97-key manifest")
           for key in manifest.get("protected_value_keys") or []:
