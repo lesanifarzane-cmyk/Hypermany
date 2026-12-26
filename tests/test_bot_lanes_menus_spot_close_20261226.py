@@ -92,7 +92,10 @@ def test_bot_vsm_open_positions_linked(monkeypatch):
     pos = {
         "code": "VIVA-HYMY-V1", "base": "MOVE", "symbol": "MOVEUSDT",
         "direction": "LONG", "entry": 0.0421, "status": "OPEN",
-        "lane": "ignite_vsm", "opened_at_ms": 1_700_000_000_000,
+        "lane": "ignite_vsm",
+        # Owner 2026-12-27: open lists follow the 2026-12-26 04:30
+        # anchor -- seed inside the window.
+        "opened_at_ms": C._stats_since_ms() + 3_600_000,
         "text_msg_id": 777, "root_id": 776, "chat_id": "-100999",
     }
     store = {"sm_flow:pos_index": ["VIVA-HYMY-V1"],
@@ -123,6 +126,12 @@ class _FakePub:
 def _spot_worker(tmp_path, monkeypatch, prices):
     from smart_money.spot_hunter import SpotHunterConfig, SpotHunterWorker
     monkeypatch.setenv("HYPERMANY_OUTCOME_LOG", str(tmp_path / "outcomes.jsonl"))
+    # Owner 2026-12-27: outcomes also mirror into the durable DB -- keep
+    # this test's ledger isolated from the shared default sqlite file.
+    monkeypatch.setenv("CANDIDATE_DB_BACKEND", "sqlite")
+    monkeypatch.setenv("CANDIDATE_DB_PATH", str(tmp_path / "cand.sqlite"))
+    from smart_money import outcome_log as _ol
+    _ol._OUTCOME_DB_STATE.update({"ready": False, "failed_at": 0.0})
     channel = _FakePub("-100999")
     dm = _FakePub("424242")
     w = SpotHunterWorker(
