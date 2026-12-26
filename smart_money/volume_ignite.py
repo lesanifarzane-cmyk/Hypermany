@@ -1199,9 +1199,9 @@ class IgnitionEngine(threading.Thread):
         VSM/SPOT confirmations render the owner's FULL card (the exact
         format reference: completed volume -> executed flow -> depth ->
         market quality -> ALBROX structure -> entry tools -> reasons ->
-        money block) built from real lane data.  The legacy compact
-        confirm text remains only as a last-resort fallback (INNOV lane
-        and any builder failure) so a confirmation is never lost.
+        money block) built from real lane data.  There is NO legacy
+        compact fallback for VSM/SPOT (owner 2026-12-26): an unbuilt
+        full card withholds the confirmation entirely.
         """
         # Delete any stale live label message -- labels are channel-silent
         # now, so this is normally a no-op kept for migrated state.
@@ -1280,6 +1280,15 @@ class IgnitionEngine(threading.Thread):
                     self._track_fn(_m)
                 except Exception as exc:
                     self._log(f"volume-ignite track[{sym}] failed: {exc}")
+            return
+        if lane_u in ("VSM", "SPOT"):
+            # Owner 2026-12-26 (TRXUSDT/AAVEUSDT compact-card leak): the
+            # legacy compact confirm ("✅ تایید ورود فوری" + registry-%
+            # targets, no net/depth/money/ALBROX) VIOLATES the full-card
+            # law.  An unbuilt full card WITHHOLDS the confirmation --
+            # the legacy fallback must never publish for VSM/SPOT.
+            self._log(f"volume-ignite confirm[{sym}] lane={lane_u} "
+                      f"WITHHELD full-card-unbuilt (no legacy fallback)")
             return
         # Legacy fallback -- a confirmation must never be lost.
         text = self._format_confirm(sym, payload, lane=lane,

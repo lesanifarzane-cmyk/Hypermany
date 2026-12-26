@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "887be7b71199103013c724f3403dae48b1e6dcdc",
-  "nonce": 59,
-  "note": "Deploy owner 2026-12-26 strict-laws round: spot choke removed (assessment plate/tag/window no longer block spot anywhere); venue fallback fetchers on requests (TLS); futures depth wired from Binance/Bitget fallback for scorer + ignite; REAL volume confirmation law (missing/opposing net split, CVD or depth withholds VSM + ignite cards instead of Albrox-only); STRICT exits (zone extreme + structure change + >=70% opposing real flow with adequate depth; no single-candle or marginal-fade exits); hourly cap 5; ignite lane bars preserve taker split."
+  "base_sha": "af8fd0e16c00f1da6ffaaef37881ccab9903a41e",
+  "nonce": 60,
+  "note": "Deploy owner 2026-12-26 compact-card ban: Ourbit spot getters canonicalize the pair (TRXUSDT -> TRX_USDT) instead of appending _USDT blindly (TRXUSDT_USDT returned empty, starving the full VSMS builder); ignite VSM/SPOT confirmations are WITHHELD when the full card cannot be built -- the legacy compact fallback can never publish for VSM/SPOT again."
 }
