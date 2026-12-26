@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "c7c9fe16ecbc6876e94f0437b841520b83e8c419",
-  "nonce": 66,
-  "note": "Nonce 65 deploy failed at destination validation (code already on release c7c9fe, never deployed): the owner added VIVA_WEB_ENABLED + VIVA_WEB_TOKEN on Railway for the staged dashboard, so the live variable set (97) no longer matched the reviewed 95-key manifest. This request extends the manifest to those two operator-managed keys (names only, no values in repo): env_mon_setup.manifest.json 95->97 (+reference_nonsecret_count 88->90), workflow/script literals 95->97, contract tests updated. Also carries the nonce-65 root redirect (/ -> /viva when dashboard enabled). No analysis/signal changes."
+  "base_sha": "daf4ea2e54173edfc7462a7cf52300384cfe3d9f",
+  "nonce": 67,
+  "note": "Nonce 66 also failed at destination validation: live Railway variable names still do not equal the 97-key manifest (names likely mistyped or only partially applied). This request only improves the guard diagnostics: on mismatch the workflow now prints live-only vs manifest-only variable NAMES (never values) so the drift is visible in the run annotation. No application changes."
 }
