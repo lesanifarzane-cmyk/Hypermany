@@ -132,6 +132,7 @@ def test_viva_live_disabled_by_default(monkeypatch):
     app, installed = _viva_app(monkeypatch, enabled=False)
     assert installed is False
     assert app.test_client().get("/viva/api/state").status_code == 404
+    assert app.test_client().get("/").status_code == 404
 
 
 def test_viva_live_auth_and_state(monkeypatch, _outcome_env):
@@ -169,6 +170,9 @@ def test_viva_live_auth_and_state(monkeypatch, _outcome_env):
     app, installed = _viva_app(monkeypatch, enabled=True)
     assert installed is True
     client = app.test_client()
+    root = client.get("/")
+    assert root.status_code == 302 and "/viva" in root.headers.get("Location", "")
+    assert client.get("/viva/").status_code == 200
     assert client.get("/viva/api/state").status_code == 401
     assert client.get("/viva").status_code == 200  # login page
     bad = client.post("/viva/login", data={"key": "wrong"})
