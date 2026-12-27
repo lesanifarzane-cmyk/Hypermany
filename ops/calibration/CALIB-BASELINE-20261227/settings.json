@@ -1,0 +1,61 @@
+{
+  "snapshot_name": "CALIB-BASELINE-20261227",
+  "captured": "2026-12-27",
+  "production_sha_at_capture": "555cb18b7c7301a48baea65fe2586a76fed6f52c",
+  "production_nonce_at_capture": 70,
+  "purpose": "Full settings baseline BEFORE the 2026-12-27 calibration round (owner request). Restore = revert the calibration commit(s) or copy these values back; the production SHA above is the exact code baseline.",
+  "money_management": {
+    "account_usd": 1000.0,
+    "position_margin_usd": 100.0,
+    "position_pct_of_account": 0.1,
+    "leverage": 20,
+    "entry_split": {
+      "live_zone_pct": 60.0,
+      "safe_zone_e2_pct": 40.0,
+      "e2_formula": "entry -/+ 0.55 * |entry-stop| (vsm_albrox._evaluate_tf)"
+    },
+    "exit_leg_pcts_tp1_tp2_tp3": [
+      60.0,
+      20.0,
+      20.0
+    ],
+    "breakeven_buffer_pct_after_tp1": 0.002,
+    "aggregate_mm_entry_weights": [
+      50.0,
+      50.0
+    ],
+    "aggregate_mm_has_entry_2": true,
+    "spot_margin_usd": 100.0,
+    "spot_leverage": 1
+  },
+  "emergency_exits": {
+    "opposing_flow_share_required": 0.7,
+    "severe_buy_share_floor_post_tp": 0.4,
+    "law": "strict three-leg (zone extreme + structure change + ~70% opposing flow + depth); stop-hunt guard: NONE (added in calibration round)"
+  },
+  "flow_scorer": {
+    "min_24h_quote_volume_usd": 500000.0,
+    "max_cards_per_hour": 5
+  },
+  "volume_ignite": {
+    "label_ratio": 1.5,
+    "bypass_ratio": 3.0,
+    "confirm_ratio_1m_vs_starter": 1.5,
+    "window_bars": 96,
+    "burst_minutes": 60,
+    "min_window_usd": 30000.0,
+    "min_minute_usd": 3000.0,
+    "spot_lane_min_24h_usd": 500000.0
+  },
+  "albrox_plan": {
+    "pick_tfs": [
+      "30m",
+      "1h",
+      "4h"
+    ],
+    "target_zones_scope": "trigger TF + HTF (collect_target_zones scans both; HTF quality bonus)",
+    "stop_source": "find_structural_stop on trigger frame (swing + ATR buffer)",
+    "chart_render_bundle": "full frames bundle passed to render_viva_chart"
+  },
+  "tiers": "NONE (flat $100 margin @20x for every VSM symbol)"
+}

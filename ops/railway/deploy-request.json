@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "1a95b93e5433fc80ca6eae11a4e9a9ca2be1ed65",
-  "nonce": 70,
-  "note": "Nonce 69 deployed the code successfully (validation, upload and deployment all green; dashboard live) but the proof step failed: the removed-results-surface probe expected GET / to be 404, while the owner-authorized root redirect / -> /viva returns 302->200 login. This request removes '/' from that probe (with an explanatory comment) -- /api/summary, /api/signals, /api/strategies, /api/backtest and /app must still 404 unauthenticated, and /viva/api/state still requires the token (401). No application changes."
+  "base_sha": "555cb18b7c7301a48baea65fe2586a76fed6f52c",
+  "nonce": 71,
+  "note": "Calibration round 2026-12-27 (owner-approved), baseline backup CALIB-BASELINE-20261227 in ops/calibration/. (1) Second entry (e2) removed -> single structural entry; TF plans with >10% stop distance rejected. (2) Money: flat $100@20x -> 24h-volume tiers ($20@10x / $40@12x / $50@15x / $70@20x) shrunk by a fixed $10 risk budget over stop distance. (3) ALBROX targets TF-pure (HTF zones/swings dropped from the ladder). (4) New pre-TP1 triple-confirmed 1m flow exit (book + executed trades + volume surge) and SCALP 6h time-stop. Spot unchanged ($100 flat). Tests: tests/test_calibration_20261227.py + updated law expectations."
 }

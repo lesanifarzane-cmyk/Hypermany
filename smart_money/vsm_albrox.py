@@ -170,11 +170,20 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
     risk = abs(entry - stop_val)
     if risk <= 0 or stop_val <= 0:
         return None
-    e2_est = (entry - 0.55 * risk) if direction == "LONG" \
-        else (entry + 0.55 * risk)
+    # Calibration 2026-12-27 (owner: remove second entry, refine entry
+    # location): an extremely wide structural stop means the entry sits far
+    # from invalidation — a risky location.  Reject this timeframe's plan
+    # (another TF may still qualify; risk-based margin sizing handles the
+    # merely-wide ones by shrinking size instead of moving the stop).
+    if entry > 0 and (risk / entry) > 0.10:
+        return None
     target_cands, all_trig_rz = collect_target_zones(
         bundle, tf, entry, direction, atr=atr,
-        entry_low=min(entry, e2_est), entry_high=max(entry, e2_est))
+        entry_low=entry, entry_high=entry)
+    # TF purity (owner 2026-12-27): NOTHING from another timeframe may enter
+    # the trigger-timeframe plan — HTF zones/swings are dropped from the
+    # target ladder (render zones were already trigger-only).
+    target_cands = [c for c in (target_cands or ()) if not c.get("is_htf")]
     ladder, tp_sources, matched_rz = build_smart_money_ladder(
         entry, stop_val, direction, tf,
         target_candidates=target_cands, atr=atr,
@@ -189,7 +198,7 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
         "tf": tf, "frame": frame, "atr": atr, "stop": stop_val,
         "sl_info": sl_info, "ladder": ladder, "tp_sources": tp_sources,
         "matched_rz": matched_rz, "all_trig_rz": all_trig_rz,
-        "base_score": base_score, "e2": e2_est, "risk": risk,
+        "base_score": base_score, "e2": entry, "risk": risk,
     }
 
 
@@ -229,6 +238,32 @@ def classify_style(best: Mapping[str, Any], entry: float) -> str:
     if vel >= 1.2 or (vol_slope >= 2.5 and span_pct <= 8.0):
         return "SCALP"
     return "SWING"
+
+
+def _plan_usd24(sig: Mapping[str, Any], bundle: Mapping[str, Any]) -> float:
+    """24h USD turnover for the volume-tier sizing (calibration 2026-12-27).
+
+    Sources in order: the signal row (flow scorer ``vol_24h_usd`` / ignite
+    ``quote_volume``), then the bundle's closed 1h turnovers (last 24 bars).
+    Zero when honestly unknown — the safest tier then applies.
+    """
+    for key in ("vol_24h_usd", "quote_volume", "usd24", "vol24_usd",
+                "turnover24h", "quote_volume_24h"):
+        try:
+            v = float(sig.get(key) or 0.0)
+        except Exception:
+            v = 0.0
+        if v > 0:
+            return v
+    try:
+        fr = bundle.get("1h") if bundle else None
+        if fr is not None and "turnover" in getattr(fr, "columns", ()):
+            v = float(fr["turnover"].iloc[-24:].sum() or 0.0)
+            if v > 0:
+                return v
+    except Exception:
+        pass
+    return 0.0
 
 
 def build_albrox_plan(sig: Mapping[str, Any], *,
@@ -283,17 +318,33 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
     style = classify_style(best, entry)
     plan = {
         "base": base, "symbol": symbol, "direction": direction,
-        "entry": entry, "e2": float(best["e2"]), "stop": stop_val,
+        "entry": entry, "e2": entry, "stop": stop_val,
         "sl_info": best["sl_info"], "ladder": best["ladder"],
         "tp_sources": best["tp_sources"], "render_zones": render_zones,
         "tf": tf, "style": style, "risk": float(best["risk"]),
         "base_score": float(best["base_score"]), "atr": float(best["atr"]),
+        # Calibration 2026-12-27: 24h turnover drives margin/leverage tier.
+        "usd24": _plan_usd24(sig, bundle),
     }
     return plan, bundle
 
 
+def _plan_sizing(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Volume-tier + risk-distance margin for the plan (2026-12-27)."""
+    from smart_money.position_money import margin_for_trade
+
+    return margin_for_trade(
+        float(plan.get("usd24") or 0.0), float(plan["entry"]),
+        float(plan["stop"]), str(plan["direction"]))
+
+
 def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
-    """Flow-shaped ``mm`` dict whose numbers are the ALBROX plan's."""
+    """Flow-shaped ``mm`` dict whose numbers are the ALBROX plan's.
+
+    Calibration 2026-12-27: SINGLE entry (owner removed the second entry
+    point); margin/leverage from the 24h-volume tier shrunk by the $10
+    risk budget over the structural stop distance.
+    """
     from smart_money.aggregate import compute_smart_money_mm
 
     entry = float(plan["entry"])
@@ -301,11 +352,13 @@ def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
     direction = str(plan["direction"])
     targets = [float(t) for t in (plan["ladder"].get("targets") or ())]
     risk = abs(entry - stop) or 1e-9
+    sizing = _plan_sizing(plan)
     mm_plan = compute_smart_money_mm(
         entry=entry, stop=stop, direction=direction,
         targets=targets, exit_weights=plan["ladder"].get("weights"),
-        entry_weights=(50.0, 50.0), has_entry_2=True,
-        entry_2=float(plan["e2"]), timeframe=str(plan["tf"]))
+        entry_weights=(), has_entry_2=False, entry_2=None,
+        timeframe=str(plan["tf"]),
+        position_margin=float(sizing["margin_usd"]))
     trailing_on = bool(plan["ladder"].get("trail_stops"))
     return {
         "entry": entry, "sl": stop,
@@ -313,9 +366,16 @@ def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
         "risk_abs": risk,
         "rr_tp2": abs(targets[1] - entry) / risk,
         "trailing": "فعال پس از TP1 (حد ضرر روی ورود)" if trailing_on else "—",
-        # Owner 2026-12-25: 20x in every card calculation.
-        "leverage": 20,
-        "entry2": float(plan["e2"]),
+        # Calibration 2026-12-27: tier leverage (was flat 20x for every coin).
+        "leverage": int(sizing["leverage"]),
+        "margin_usd": float(sizing["margin_usd"]),
+        "tier_cap_usd": float(sizing["tier_cap_usd"]),
+        "tier_label": str(sizing["tier_label"]),
+        "vol24_usd": float(plan.get("usd24") or 0.0),
+        "risk_usd": float(sizing["risk_usd"]),
+        "stop_frac": float(sizing["stop_frac"]),
+        "entry2": 0.0,
+        "style": str(plan.get("style") or ""),
         "albrox": True, "albrox_tf": str(plan["tf"]),
     }
 
@@ -330,7 +390,7 @@ def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
     targets = [float(t) for t in (plan["ladder"].get("targets") or ())]
     direction = str(plan["direction"])
     risk = abs(entry - stop) or 1e-9
-    e2 = float(plan["e2"])
+    e2 = entry  # calibration 2026-12-27: single entry point, no e2
     tf = str(plan["tf"])
     style = str(plan["style"])
     candidate = SignalCandidate(
@@ -358,11 +418,12 @@ def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
         metadata={},
     )
     from smart_money.aggregate import compute_smart_money_mm
+    _sizing = _plan_sizing(plan)
     mm_plan = compute_smart_money_mm(
         entry=entry, stop=stop, direction=direction,
         targets=targets, exit_weights=plan["ladder"].get("weights"),
-        entry_weights=(50.0, 50.0), has_entry_2=True,
-        entry_2=e2, timeframe=tf)
+        entry_weights=(), has_entry_2=False, entry_2=None,
+        timeframe=tf, position_margin=float(_sizing["margin_usd"]))
     sl_info = dict(plan.get("sl_info") or {})
     ladder = copy.deepcopy(plan["ladder"])
     metadata = {
@@ -379,9 +440,13 @@ def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
         "aggregate_planned_entry": entry,
         "aggregate_entry_1": entry,
         "aggregate_entry_2": e2,
-        "aggregate_entry_2_source": "VSM_ALBROX_E2",
-        "aggregate_entry_weights": [50.0, 50.0],
-        "aggregate_entry_blended": (entry + e2) / 2.0,
+        "aggregate_entry_2_source": "SINGLE_ENTRY_20261227",
+        "aggregate_entry_weights": [100.0],
+        "aggregate_entry_blended": entry,
+        "calibration_margin_usd": float(_sizing["margin_usd"]),
+        "calibration_leverage": int(_sizing["leverage"]),
+        "calibration_tier_label": str(_sizing["tier_label"]),
+        "calibration_vol24_usd": float(plan.get("usd24") or 0.0),
         "aggregate_live_price": entry,
         "aggregate_trailing_stop_enabled": True,
         "aggregate_stop_meta": sl_info,
