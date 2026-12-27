@@ -1571,6 +1571,25 @@ class IgnitionEngine(threading.Thread):
             "zone_top": float(sig.get("zone_top") or 0.0),
             "zone_bottom": float(sig.get("zone_bottom") or 0.0),
             "albrox": dict(sig.get("albrox") or {}),
+            # Quality-round instrumentation (owner 2026-12-27): entry-time
+            # features ride along into the OPEN outcome row.
+            "vol_24h_usd": float(sig.get("vol_24h_usd") or 0.0),
+            "executed_buy_15m_usd": float(
+                sig.get("executed_buy_15m_usd") or 0.0),
+            "executed_sell_15m_usd": float(
+                sig.get("executed_sell_15m_usd") or 0.0),
+            "buy_usd_5m": float(sig.get("buy_usd_5m") or 0.0),
+            "sell_usd_5m": float(sig.get("sell_usd_5m") or 0.0),
+            "cvd_1h_usd": float(sig.get("cvd_1h_usd") or 0.0),
+            "vol_ratio": float(sig.get("vol_ratio") or 0.0),
+            "bid_5pct_usd": float(sig.get("bid_5pct_usd") or 0.0),
+            "ask_5pct_usd": float(sig.get("ask_5pct_usd") or 0.0),
+            "rr_tp1": float(_mm.get("rr_tp1") or 0.0),
+            "ev_r": float(_mm.get("ev_r") or 0.0),
+            "tf": str((sig.get("albrox") or {}).get("tf")
+                      or _mm.get("albrox_tf") or ""),
+            "leverage": int(_mm.get("leverage") or 0),
+            "margin_usd": float(_mm.get("margin_usd") or 0.0),
         }
         return text, png, meta
 
