@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "04f1639ed669d828bbc05ce0d43945224e4c061e",
-  "nonce": 74,
-  "note": "Webapp round 2 (owner 2026-12-27): (1) dashboard stats anchor -> 2026-12-27 05:00 Tehran (calibration go-live; bot anchor unchanged) so pre-calibration positions leave the app stats; (2) equal-size 2-column position chips -> dedicated position detail page with back key; (3) session hours also shown in Tehran time; (4) bottom nav: home/VSM/VSMS/VIP VSM/macro (sessions+settings move to hamburger only); header pills in their own row (overlap fix); (5) VIP VSM page wired to owner symbol list (smart_money/vip_symbols.py, empty until owner sends ~30 symbols; separate stats, zero added cost); (6) macro page: static FOMC calendar (smart_money/macro_calendar.py; next Jan 27 2027 + countdown, Dec 9 2026 hike to 4.00-4.25% + SEP summary + asset impact cards) - zero live fetching, zero Railway cost increase."
+  "base_sha": "1d48696fc208263e472dd39b94ac7ee2118e9499",
+  "nonce": 75,
+  "note": "Webapp round 3 + analytical quality gate (owner 2026-12-27): (1) position chips show ONLY symbol + LONG/SHORT (live price + % move live on the full position card) in a strict equal 2-column grid with ellipsis -- fixes the horizontal overflow/clipping on narrow phones; (2) Macro page gains key US indicators (NFP, CPI, PPI, PCE/core PCE, Michigan sentiment, JOLTS): next release in Tehran time (real US DST rule), latest published reading vs previous with analysis, upcoming-releases strip, and an Archive key holding earlier readings (static curated data in smart_money/macro_calendar.py, zero live fetching); (3) quality gate diagnosing the ~40%-losers/net-negative trading: (a) payout-structure gate in vsm_albrox (rr_tp1 < 0.75 or leg-weighted EV < 1.10R withholds the signal entirely at flow_engine._publish and ignite VSM -- no legacy fallback publish), (b) 12h per-symbol pause after 2 consecutive $ losses fed by the central record_outcome CLOSE hook (smart_money/quality_gate.py). Full suite: 2884 passed / 1 fixed fixture / 6 skipped."
 }
