@@ -46,19 +46,22 @@ _COOKIE = "viva_key"
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 
-_ANCHOR_LABEL = "۲۶ دسامبر ۲۰۲۶ · ۰۴:۳۰ تهران"
+_ANCHOR_LABEL = "۲۷ دسامبر ۲۰۲۶ · ۰۵:۰۰ تهران"
 
 
 def _anchor_ms() -> int:
-    """Same fixed stats anchor as the Telegram bot (2026-12-26 04:30
-    Asia/Tehran = 01:00 UTC, Iran has no DST)."""
+    """Webapp stats anchor (owner 2026-12-27): the calibration go-live
+    morning — 2026-12-27 05:00 Asia/Tehran = 01:30 UTC.  Only positions
+    opened from this moment count in the dashboard statistics, so
+    pre-calibration history never mixes into the calibrated numbers.
+    (The Telegram bot keeps its own 2026-12-26 04:30 anchor.)"""
     try:
         from zoneinfo import ZoneInfo
 
-        return int(datetime(2026, 12, 26, 4, 30,
+        return int(datetime(2026, 12, 27, 5, 0,
                             tzinfo=ZoneInfo("Asia/Tehran")).timestamp() * 1000)
     except Exception:
-        return int(datetime(2026, 12, 26, 1, 0,
+        return int(datetime(2026, 12, 27, 1, 30,
                             tzinfo=timezone.utc).timestamp() * 1000)
 
 
@@ -89,6 +92,27 @@ def _hit_labels(raw: Any) -> list[str]:
             if lbl:
                 out.append(str(lbl).upper())
     return out
+
+
+def _base_of(symbol: str) -> str:
+    """BTCUSDT -> BTC (VIP symbol matching)."""
+    sym = str(symbol or "").strip().upper()
+    return sym[:-4] if sym.endswith("USDT") else sym
+
+
+def _recent_card(r: Mapping[str, Any]) -> dict[str, Any]:
+    extra = r.get("extra") if isinstance(r.get("extra"), Mapping) else {}
+    return {
+        "code": str(r.get("code") or ""),
+        "lane": str(r.get("lane") or ""),
+        "symbol": str(r.get("symbol") or ""),
+        "direction": str(r.get("direction") or ""),
+        "reason": str(r.get("reason") or ""),
+        "pnl_usd": _num((extra or {}).get("pnl_usd")),
+        "pnl_pct": _num(r.get("pnl_pct")),
+        "hits": [str(h).upper() for h in ((extra or {}).get("hits") or ())],
+        "ts_ms": int(r.get("ts_ms") or 0),
+    }
 
 
 def _num(v: Any) -> float:
@@ -221,20 +245,23 @@ def _build_state(*, live: bool = True) -> dict[str, Any]:
     closes = [r for r in rows_anchor
               if str(r.get("event") or "").upper() == "CLOSE"]
     closes.sort(key=lambda r: -int(r.get("ts_ms") or 0))
-    recent = []
-    for r in closes[:40]:
-        extra = r.get("extra") if isinstance(r.get("extra"), Mapping) else {}
-        recent.append({
-            "code": str(r.get("code") or ""),
-            "lane": str(r.get("lane") or ""),
-            "symbol": str(r.get("symbol") or ""),
-            "direction": str(r.get("direction") or ""),
-            "reason": str(r.get("reason") or ""),
-            "pnl_usd": _num((extra or {}).get("pnl_usd")),
-            "pnl_pct": _num(r.get("pnl_pct")),
-            "hits": [str(h).upper() for h in ((extra or {}).get("hits") or ())],
-            "ts_ms": int(r.get("ts_ms") or 0),
-        })
+    recent = [_recent_card(r) for r in closes[:40]]
+    # VIP lane (owner 2026-12-27): identical VSM rules, owner's symbol
+    # list only, statistics fully separate from VSM.  Empty until the
+    # owner supplies the list (smart_money/vip_symbols.py).
+    try:
+        from smart_money.vip_symbols import vip_set as _vip_set
+
+        _vip = _vip_set()
+    except Exception:
+        _vip = set()
+
+    def _is_vip_row(r: Mapping[str, Any]) -> bool:
+        return _base_of(str(r.get("symbol") or "")) in _vip
+
+    rows_anchor_vip = [r for r in rows_anchor if _is_vip_row(r)] if _vip else []
+    rows_24h_vip = [r for r in rows_24h if _is_vip_row(r)] if _vip else []
+    closes_vip = [r for r in closes if _is_vip_row(r)] if _vip else []
     fut_cards = _open_futures(get_json)
     spo_cards = _open_spot(get_json)
     if live:
@@ -262,6 +289,17 @@ def _build_state(*, live: bool = True) -> dict[str, Any]:
             "vsms": cohort_stats(rows_24h, lanes=VSMS_LANES,
                                  margin=100.0, leverage=1),
         },
+        # ── VIP VSM (separate universe + separate stats) ──
+        "vip_symbols": sorted(_vip),
+        "open_vip": ([c for c in fut_cards
+                      if _base_of(c["symbol"]) in _vip] if _vip else []),
+        "recent_vip_closed": [_recent_card(r) for r in closes_vip[:20]],
+        "stats_anchor_vip": (
+            cohort_stats(rows_anchor_vip, lanes=VSM_LANES,
+                         margin=100.0, leverage=20) if _vip else None),
+        "stats_24h_vip": (
+            cohort_stats(rows_24h_vip, lanes=VSM_LANES,
+                         margin=100.0, leverage=20) if _vip else None),
     }
 
 
@@ -304,9 +342,10 @@ html[data-theme="light"]{--bg:#eef2f8;--panel:#ffffff;--panel2:#f2f6fc;--line:#c
 body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,#16233d 0%,var(--bg) 55%);
 color:var(--txt);font-family:Tahoma,'Segoe UI',sans-serif;padding-bottom:78px}
 html[data-theme="light"] body{background:radial-gradient(1200px 600px at 80% -10%,#dbe7fa 0%,var(--bg) 60%)}
-header#appbar{position:sticky;top:0;z-index:40;display:flex;align-items:center;gap:12px;
+header#appbar{position:sticky;top:0;z-index:40;display:flex;flex-direction:column;gap:8px;
 padding:10px 16px;background:color-mix(in srgb,var(--bg) 82%,transparent);
 backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.hrow{display:flex;align-items:center;gap:12px}
 .brand{display:flex;align-items:center;gap:11px;min-width:0}
 .brand img{height:46px;width:46px;object-fit:contain;filter:drop-shadow(0 2px 8px rgba(212,175,55,.35))}
 .brand-name{font-size:19px;font-weight:900;letter-spacing:.5px;line-height:1.1;white-space:nowrap}
@@ -314,7 +353,7 @@ backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
 .brand-by{font-size:10.5px;letter-spacing:2.5px;color:var(--gold);font-weight:700;direction:ltr;text-align:left}
 #burger{width:42px;height:42px;border-radius:12px;border:1px solid var(--line);background:var(--panel);
 color:var(--txt);font-size:20px;cursor:pointer;flex:none}
-.pills{margin-inline-start:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.pills{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .pill{display:inline-flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line);
 border-radius:999px;padding:6px 12px;font-size:12px;color:var(--mut);white-space:nowrap}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--grn);animation:blink 1.1s infinite;flex:none}
@@ -364,8 +403,8 @@ td.num,th.num{direction:ltr;text-align:right;font-family:Consolas,monospace}
 html[data-theme="light"] .b-win{background:#e3f7ea}html[data-theme="light"] .b-lose{background:#fde8e8}
 .empty{color:var(--mut);border:1px dashed var(--line);border-radius:14px;padding:22px;text-align:center}
 /* position chips (two-sided keys) */
-.chips{display:flex;flex-wrap:wrap;gap:9px;margin:12px 0}
-.pchip{display:inline-flex;align-items:center;gap:8px;padding:10px 14px;border-radius:14px;cursor:pointer;
+.chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:9px;margin:12px 0}
+.pchip{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:14px;cursor:pointer;min-height:64px;
 border:1px solid var(--line);background:linear-gradient(180deg,var(--panel),var(--panel2));
 color:var(--txt);font-family:inherit;font-size:14px;box-shadow:var(--shadow)}
 .pchip.on{outline:2px solid var(--gold);outline-offset:1px}
@@ -458,17 +497,20 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
 
 <div id="dash" hidden>
 <header id="appbar">
-  <button id="burger" aria-label="منو">☰</button>
-  <div class="brand">
-    <img src="/viva/logo.png" alt="VIVA-MON.labs">
-    <div>
-      <div class="brand-name">VIVA-MON<span class="labs">.labs</span></div>
-      <div class="brand-by">By: VAHID LESANI</div>
+  <div class="hrow">
+    <button id="burger" aria-label="منو">☰</button>
+    <div class="brand">
+      <img src="/viva/logo.png" alt="VIVA-MON.labs">
+      <div>
+        <div class="brand-name">VIVA-MON<span class="labs">.labs</span></div>
+        <div class="brand-by">By: VAHID LESANI</div>
+      </div>
     </div>
   </div>
   <div class="pills">
     <span class="pill"><span class="dot"></span> LIVE</span>
     <span class="pill" id="clock">—</span>
+    <span class="pill" id="anchor">—</span>
   </div>
 </header>
 
@@ -485,6 +527,8 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
   <button class="mitem" data-go="home" data-anchor="results"><span class="ic">📊</span> نتایج کلی</button>
   <button class="mitem" data-go="futures"><span class="ic">⚡</span> فیوچرز VSM</button>
   <button class="mitem" data-go="spot"><span class="ic">💎</span> اسپات VSMS</button>
+  <button class="mitem" data-go="vip"><span class="ic">👑</span> VIP VSM</button>
+  <button class="mitem" data-go="macro"><span class="ic">🌍</span> اقتصاد کلان</button>
   <button class="mitem" data-go="sessions"><span class="ic">🕐</span> سشن‌ها</button>
   <button class="mitem" data-go="settings"><span class="ic">⚙️</span> تنظیمات</button>
   <button class="mitem" data-go="bio"><span class="ic">👤</span> بیوگرافی سازنده</button>
@@ -540,6 +584,39 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
       <thead><tr><th>نماد</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th>جهت</th></tr></thead>
       <tbody id="spo-closed"></tbody>
     </table></div>
+  </section>
+
+  <!-- VIP -->
+  <section data-view="vip" hidden>
+    <h2>👑 VIP VSM <span class="n" id="nv"></span></h2>
+    <div id="vip-empty" class="empty">👑 لیست نمادهای VIP هنوز تعیین نشده است.<br>به‌محض ارسال لیست ~۳۰ نماد توسط مالک، پوزیشن‌ها و آمار این بخش کاملاً جدا از VSM این‌جا نمایش داده می‌شود (قوانین تحلیل دقیقاً مثل VSM).</div>
+    <div id="vip-body" hidden>
+      <div class="kpis" id="vip-stats"></div>
+      <div class="chips" id="vip-chips"></div>
+      <h3>🏁 بسته‌شده‌های اخیر VIP</h3>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>نماد</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th>جهت</th></tr></thead>
+        <tbody id="vip-closed"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <!-- POSITION DETAIL -->
+  <section data-view="position" hidden>
+    <button class="btn ghost" id="pos-back">← برگشت</button>
+    <h2 id="pos-title">—</h2>
+    <div id="pos-detail"></div>
+  </section>
+
+  <!-- MACRO -->
+  <section data-view="macro" hidden>
+    <h2>🌍 اقتصاد کلان <span class="n">تقویم و تصمیمات فدرال رزرو (FOMC)</span></h2>
+    <div class="sesschips" style="justify-content:flex-start;margin-top:4px">
+      <button data-mgo="m-next">📅 جلسه بعدی فدرال رزرو</button>
+      <button data-mgo="m-last">🏛️ جلسه قبلی: تصمیم و خلاصه</button>
+      <button data-mgo="m-analysis">📊 تحلیل تاثیر بر بازارها</button>
+    </div>
+    <div id="macro-body"><div class="empty">در حال بارگذاری تقویم اقتصادی…</div></div>
   </section>
 
   <!-- SESSIONS -->
@@ -623,8 +700,8 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
   <button data-go="home"><span class="ic">🏠</span>خانه</button>
   <button data-go="futures"><span class="ic">⚡</span>فیوچرز VSM</button>
   <button data-go="spot"><span class="ic">💎</span>اسپات VSMS</button>
-  <button data-go="sessions"><span class="ic">🕐</span>سشن‌ها</button>
-  <button data-go="settings"><span class="ic">⚙️</span>تنظیمات</button>
+  <button data-go="vip"><span class="ic">👑</span>VIP VSM</button>
+  <button data-go="macro"><span class="ic">🌍</span>اقتصاد کلان</button>
 </nav>
 
 <footer>
@@ -687,15 +764,24 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('/viva/sw.js',
 
 /* ── navigation: views + hash routing ── */
 let CUR='home';
+let POS_LANE='futures';
 function showView(v,anchor){
   CUR=v;
   document.querySelectorAll('[data-view]').forEach(s=>{s.hidden=(s.dataset.view!==v);});
-  document.querySelectorAll('#bottomnav button').forEach(b=>b.classList.toggle('on',b.dataset.go===v));
-  document.querySelectorAll('#drawer .mitem[data-go]').forEach(b=>b.classList.toggle('on',b.dataset.go===v&&!b.dataset.anchor));
+  const navKey=(v==='position')?POS_LANE:v;
+  document.querySelectorAll('#bottomnav button').forEach(b=>b.classList.toggle('on',b.dataset.go===navKey));
+  document.querySelectorAll('#drawer .mitem[data-go]').forEach(b=>b.classList.toggle('on',b.dataset.go===navKey&&!b.dataset.anchor));
   try{history.replaceState(null,'','#/'+v);}catch(e){}
   window.scrollTo({top:0,behavior:'smooth'});
   if(anchor==='results'){const el=$('results');if(el)el.scrollIntoView({behavior:'smooth'});}
-  if(v==='futures'||v==='spot')poll();
+  if(v==='futures'||v==='spot'||v==='vip'||v==='position')poll();
+  if(v==='macro')loadMacro();
+  if(v==='position')renderPos();
+}
+function openPosition(lane,code){
+  POS_LANE=lane;
+  if(lane==='spot')selS=code; else if(lane==='vip')selV=code; else selF=code;
+  showView('position');
 }
 document.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=>{
   closeDrawer();showView(b.dataset.go,b.dataset.anchor);}));
@@ -704,7 +790,7 @@ function closeDrawer(){$('drawer').classList.remove('on');$('scrim').classList.r
 $('burger').addEventListener('click',openDrawer);
 $('scrim').addEventListener('click',closeDrawer);
 (function(){const h=(location.hash||'').replace('#/','').split('/')[0];
-  if(['home','futures','spot','sessions','settings','bio'].includes(h))CUR=h;})();
+  if(['home','futures','spot','vip','macro','position','sessions','settings','bio'].includes(h))CUR=h;})();
 
 /* ── KPI + card renderers (same visuals as before, split by lane) ── */
 function kpiCard(s,title){
@@ -777,7 +863,7 @@ function closedRows(rows,full){
 }
 
 /* ── state + render ── */
-let S=null, selF='', selS='', prevHits={}, prevClosedTs=0;
+let S=null, selF='', selS='', selV='', prevHits={}, prevClosedTs=0;
 function render(d){
   S=d;
   $('dash').hidden=false; $('login-view').style.display='none';
@@ -793,8 +879,8 @@ function render(d){
     +kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM');
   $('spo-stats').innerHTML=kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS')
     +kpiCard(d.stats_anchor.vsms,'از لنگر · 💎 VSMS');
-  chips($('fut-chips'),fut,selF,code=>{selF=code;render(S);});
-  chips($('spo-chips'),spo,selS,code=>{selS=code;render(S);});
+  chips($('fut-chips'),fut,selF,code=>openPosition('futures',code));
+  chips($('spo-chips'),spo,selS,code=>openPosition('spot',code));
   const cf=fut.find(c=>c.code===selF), cs=spo.find(c=>c.code===selS);
   $('fut-detail').innerHTML=cf?card(cf,now):'<div class="empty">برای دیدن کارت، یک پوزیشن فیوچرز را انتخاب کنید</div>';
   $('spo-detail').innerHTML=cs?card(cs,now):'<div class="empty">برای دیدن کارت، یک پوزیشن اسپات را انتخاب کنید</div>';
@@ -805,8 +891,36 @@ function render(d){
   $('spo-closed').innerHTML=closedRows(rc.filter(r=>r.lane==='spot'||r.lane==='spot_hunter'||r.lane==='ignite_spot'),false)
     ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
   $('clock').textContent=tstr(now)+' تهران';
+  if($('anchor'))$('anchor').textContent='لنگر آمار: '+d.anchor_label;
+  renderVip(d);
+  if(CUR==='position')renderPos();
   notifyDiff(d,fut,spo);
 }
+function renderVip(d){
+  const vip=d.open_vip||[], syms=d.vip_symbols||[];
+  const configured=syms.length>0;
+  $('vip-empty').hidden=configured;
+  $('vip-body').hidden=!configured;
+  $('nv').textContent=configured?('('+syms.length+' نماد VIP · '+vip.length+' باز)'):'';
+  if(!configured)return;
+  $('vip-stats').innerHTML=(d.stats_anchor_vip?kpiCard(d.stats_anchor_vip,'از لنگر · 👑 VIP VSM'):'')
+    +(d.stats_24h_vip?kpiCard(d.stats_24h_vip,'۲۴ ساعت اخیر · 👑 VIP VSM'):'');
+  if(!vip.some(c=>c.code===selV))selV=vip.length?vip[0].code:'';
+  chips($('vip-chips'),vip,selV,code=>openPosition('vip',code));
+  $('vip-closed').innerHTML=closedRows(d.recent_vip_closed||[],false)
+    ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
+}
+function renderPos(){
+  if(!S)return;
+  const all=(S.open_futures||[]).concat(S.open_spot||[]);
+  const code=POS_LANE==='spot'?selS:POS_LANE==='vip'?selV:selF;
+  const c=all.find(x=>x.code===code);
+  $('pos-title').innerHTML=c?esc(c.symbol)+' · '+(c.direction==='SHORT'?'شورت 🔴':'لانگ 🟢')
+    +(POS_LANE==='vip'?' · 👑 VIP':''):'پوزیشن';
+  $('pos-detail').innerHTML=c?card(c,+S.now_ms||Date.now())
+    :'<div class="empty">این پوزیشن دیگر باز نیست؛ به لیست برگردید</div>';
+}
+$('pos-back').addEventListener('click',()=>showView(POS_LANE));
 function kpisHome(d){
   $('home-vsm').innerHTML=kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM فیوچرز')
     +kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM فیوچرز');
@@ -840,22 +954,84 @@ function restartPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterv
 restartPoll();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
 
+/* ── macro page (FOMC static calendar, fetched once on open) ── */
+let MACRO=null, macroLoading=false;
+async function loadMacro(){
+  if(MACRO||macroLoading)return; macroLoading=true;
+  try{
+    const r=await fetch('/viva/api/macro',{headers:{'Accept':'application/json'}});
+    if(r.ok){MACRO=await r.json();renderMacro();}
+    else{$('macro-body').innerHTML='<div class="empty">تقویم اقتصادی موقتاً در دسترس نیست</div>';}
+  }catch(e){$('macro-body').innerHTML='<div class="empty">تقویم اقتصادی موقتاً در دسترس نیست</div>';}
+}
+function fmtCd(ms){
+  if(!(ms>0))return 'در حال اعلام…';
+  const s=Math.floor(ms/1000),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),
+        m=Math.floor(s%3600/60),ss=s%60;
+  return d+' روز و '+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0');
+}
+setInterval(()=>{const el=$('macro-cd');
+  if(el&&MACRO&&MACRO.next_meeting)el.textContent=fmtCd(new Date(MACRO.next_meeting.decision_iso_utc)-Date.now());},1000);
+function renderMacro(){
+  if(!MACRO)return;const m=MACRO,nx=m.next_meeting||{},lm=m.last_meeting||{};
+  const rows=m.meetings.map(x=>`<tr>
+    <td style="font-weight:700">${esc(x.label_fa)}</td>
+    <td>${x.is_strategy?'<span class="badge" style="background:#3b2f05;color:var(--amb)">جلسه استراتژی (بدون تصمیم نرخ)</span>':'تصمیم نرخ'+(x.sep?' <span class="badge b-win">+ نمودار نقطه‌ای</span>':'')}</td>
+    <td class="num">${x.is_strategy?'—':esc(x.tehran)}</td></tr>`).join('');
+  $('macro-body').innerHTML=`
+   <div class="sessinfo" id="m-next" style="margin:14px 0 0;max-width:none">
+     <h3>📅 جلسه‌ی بعدی فدرال رزرو (FOMC)</h3>
+     <div style="font-size:20px;font-weight:900">${esc(nx.label_fa||'—')}</div>
+     <div style="color:var(--mut);font-size:13px;line-height:2.1;margin-top:6px">
+       اعلام تصمیم نرخ: ساعت ۱۴:۰۰ به وقت آمریکا = <b style="color:var(--gold);font-size:15px">${esc(nx.tehran||'—')} به وقت تهران</b><br>
+       کنفرانس خبری رئیس فدرال: ۳۰ دقیقه بعد از اعلام<br>
+       ⏳ شمارش معکوس تا اعلام تصمیم: <b id="macro-cd" style="color:var(--gold);direction:ltr;display:inline-block">${fmtCd(new Date(nx.decision_iso_utc||0)-Date.now())}</b>
+     </div>
+   </div>
+   <h3 style="margin-top:24px">🏛️ جلسه‌ی قبلی: تصمیم و خلاصه</h3>
+   <div class="sessinfo" id="m-last" style="margin:0;max-width:none">
+     <h3 style="color:var(--txt)">${esc(lm.date_fa||'—')} · ${esc(lm.decision_fa||'')}</div>
+     <div style="color:var(--mut);font-size:12.5px;line-height:2">
+       <span class="badge b-win">${esc(lm.range||'')}</span>
+       <span class="badge" style="background:var(--panel2);color:var(--amb)">${esc(lm.tone_fa||'')}</span>
+       <span class="badge" style="background:var(--panel2);color:var(--mut)">${esc(lm.vote||'')}</span></div>
+     <p style="font-size:13px;line-height:2.1;margin:12px 0 0">${esc(lm.summary_fa||'')}</p>
+     <div class="tip" style="margin-top:12px">📍 <b>نمودار نقطه‌ای (SEP):</b> ${esc(lm.sep_fa||'')}</div>
+     <div class="tip" style="margin-top:10px">🗂️ <b>دقایق جلسه:</b> ${esc(lm.minutes_fa||'')} <span style="color:var(--gold)">(${esc(lm.minutes_date_fa||'')})</span></div>
+   </div>
+   <h3 style="margin-top:24px" id="m-analysis-anchor">📊 تحلیل تاثیر بر بازارها</h3>
+   <div class="grid" id="m-analysis" style="margin-top:0">${(m.analysis||[]).map(a=>`
+     <div class="card">
+       <div class="top"><span style="font-size:15px;font-weight:800">${esc(a.icon||'')} ${esc(a.asset)}</span>
+       <span class="badge ${a.stance_class==='neg'?'b-lose':a.stance_class==='pos'?'b-win':''}"${a.stance_class==='amb'?' style="background:#3b2f05;color:var(--amb)"':''}>${esc(a.stance||'')}</span></div>
+       <p style="color:var(--mut);font-size:13px;line-height:2;margin:10px 0 0">${esc(a.text_fa||'')}</p>
+     </div>`).join('')}</div>
+   <h3 style="margin-top:24px">🗓️ تقویم جلسات آینده</h3>
+   <div style="overflow-x:auto"><table>
+     <thead><tr><th>جلسه (روز اعلام تصمیم)</th><th>نوع</th><th class="num">ساعت تهران</th></tr></thead>
+     <tbody>${rows}</tbody></table></div>
+   <div class="tip" style="margin-top:14px">ℹ️ ${esc(m.note_fa||'')}</div>`;
+}
+document.querySelectorAll('[data-mgo]').forEach(b=>b.addEventListener('click',async()=>{
+  await loadMacro();
+  const el=$(b.dataset.mgo);if(el)el.scrollIntoView({behavior:'smooth'});
+}));
 /* ── sessions: analog clock + current-session advisor ── */
 const SESSIONS=[
  {id:'sydney',fa:'سیدنی',en:'Sydney',tz:'Australia/Sydney',open:21,close:6,color:'#38bdf8',
-  hours:'۲۱:۰۰ تا ۰۶:۰۰ UTC',
+  hours:'۲۱:۰۰ تا ۰۶:۰۰ UTC', tehran:'۰۰:۳۰ تا ۰۹:۳۰',
   feats:['شروع معاملات هفتگی؛ نقدینگی در ساعات اول کم و نوسان ملایم است.','جفت‌های AUD و NZD فعال‌ترند؛ دلار استرالیا به داده‌های چین و کالاها واکنش نشان می‌دهد.'],
   tips:'برای اسکالپ آرام و رنج‌خوانی مناسب است؛ در این سشن از ورودهای هیجانیِ شکست جعلی دوری کنید و حجم را کوچک نگه دارید.'},
  {id:'tokyo',fa:'توکیو',en:'Tokyo',tz:'Asia/Tokyo',open:0,close:9,color:'#a78bfa',
-  hours:'۰۰:۰۰ تا ۰۹:۰۰ UTC',
+  hours:'۰۰:۰۰ تا ۰۹:۰۰ UTC', tehran:'۰۳:۳۰ تا ۱۲:۳۰',
   feats:['سشن آسیا با محوریت ین ژاپن (USD/JPY) و بازارهای سهام ژاپن و چین.','نقدینگی متوسط؛ گاهی حرکت‌های تند در اخبار بانک مرکزی ژاپن دیده می‌شود.'],
   tips:'اگر دلار/ین در حال حرکت شارپی است، جهت آسیا اغلب ادامه‌ی روز را تعیین می‌کند؛ سطوح کلیدی آسیا معمولاً در لندن تست می‌شوند.'},
  {id:'london',fa:'لندن',en:'London',tz:'Europe/London',open:8,close:17,color:'#f59e0b',
-  hours:'۰۸:۰۰ تا ۱۷:۰۰ UTC',
+  hours:'۰۸:۰۰ تا ۱۷:۰۰ UTC', tehran:'۱۱:۳۰ تا ۲۰:۳۰',
   feats:['یکی از دو سشن برتر نقدینگی جهان؛ GBP و EUR پرتحرک‌ترین جفت‌ها.','ساعت ۸ تا ۱۱ UTC شروع قوی لندن است و جابه‌جایی سرمایه‌ی اروپایی بازار را تکان می‌دهد.'],
   tips:'بهترین زمان برای شکست‌های تأییدشده و روندهای روزانه؛ فیک‌اوت‌های دقایق اول لندن را با تأیید کندل بسته معامله کنید.'},
  {id:'newyork',fa:'نیویورک',en:'New York',tz:'America/New_York',open:13,close:21,color:'#22c55e',
-  hours:'۱۳:۰۰ تا ۲۱:۰۰ UTC',
+  hours:'۱۳:۰۰ تا ۲۱:۰۰ UTC', tehran:'۱۶:۳۰ تا ۰۰:۳۰ بامداد',
   feats:['بزرگ‌ترین سشن دنیا؛ داده‌های آمریکا (۱۳:۳۰ تا ۱۵:۰۰ UTC) جهت بازارهای جهانی را تعیین می‌کند.','هم‌پوشانی لندن–نیویورک (۱۳ تا ۱۷ UTC) پرنقدینگی‌ترین بازه‌ی روز است.'],
   tips:'در هم‌پوشانی، بیشترین حجم و بهترین اسپرد را دارید؛ اخبار مهم آمریکا را قبل از ورود چک کنید و در دقایق خبر از حجم بالا پرهیز کنید.'}];
 function inSession(s,h){return s.open<=s.close?(h>=s.open&&h<s.close):(h>=s.open||h<s.close);}
@@ -879,7 +1055,7 @@ function renderSessInfo(){
   const cur=currentSession(),s=selObj();
   const isCur=s.id===cur.id;
   $('sessinfo').innerHTML=`<h3>${isCur?'🟢 الان در سشن معاملاتی «'+s.fa+'» ('+s.en+') هستیم':(s.fa+' · '+s.en)+' — سشن فعلی: '+cur.fa+' ('+cur.en+')'}</h3>
-  <div style="color:var(--mut);font-size:12px">⌚ ساعت سشن: ${s.hours} · <span style="direction:ltr;font-family:Consolas,monospace">${s.tz.replace('_',' ')}</span></div>
+  <div style="color:var(--mut);font-size:12px;line-height:2">⌚ ساعت سشن: ${s.hours} · <span style="direction:ltr;font-family:Consolas,monospace">${s.tz.replace('_',' ')}</span><br>🕐 به وقت تهران: <b style="color:var(--gold)">${s.tehran}</b></div>
   <ul>${s.feats.map(f=>'<li>'+f+'</li>').join('')}</ul>
   <div class="tip">💡 <b>پیشنهاد:</b> ${s.tips}</div>
   ${cur.id==='london'&&new Date().getUTCHours()>=13?'<div class="tip" style="margin-top:10px;border-color:var(--gold)">🔥 هم‌پوشانی لندن–نیویورک در جریان است؛ پرنقدینگی‌ترین ساعات روز.</div>':''}`;
@@ -1003,6 +1179,18 @@ def install_viva_live(app) -> bool:
             return jsonify(_state_cached(live=live))
         except Exception as exc:  # never leak internals to the page
             return jsonify({"error": "state_unavailable",
+                            "detail": str(exc)[:120]}), 503
+
+    @app.route("/viva/api/macro", methods=["GET"])
+    def _viva_macro():
+        if not _authorized():
+            return jsonify({"error": "unauthorized"}), 401
+        try:
+            from smart_money.macro_calendar import macro_payload
+
+            return jsonify(macro_payload())
+        except Exception as exc:  # never leak internals to the page
+            return jsonify({"error": "macro_unavailable",
                             "detail": str(exc)[:120]}), 503
 
     @app.route("/viva/logout", methods=["POST"])
