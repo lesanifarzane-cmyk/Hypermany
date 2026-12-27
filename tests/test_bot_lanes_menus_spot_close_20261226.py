@@ -208,4 +208,6 @@ def test_spot_confirm_card_has_money_block_100usd():
     text = format_spot_hunter_card_fa(sig)
     assert "مدیریت سرمایه (اسپات)" in text
     assert "$100.00" in text        # every confirmed spot position: $100 entry
-    assert "$60.00" in text and "$40.00" in text
+    # Calibration 2026-12-27: money block is single-entry (no $60/$40
+    # two-zone split anymore); spot stays flat $100, no leverage.
+    assert "تک‌نقطه‌ای" in text
