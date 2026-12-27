@@ -15,9 +15,19 @@ behavior is byte-identical to before).
 Surfaces:
   GET  /viva            dashboard page (login form when unauthenticated)
   POST /viva/login      key -> httponly cookie
+  POST /viva/logout     clear the cookie
   GET  /viva/api/state  JSON snapshot: open futures/spot cards with
-                        per-TP ticks, recent closes, anchored + 24h
-                        lane stats (same cohort numbers as the bot).
+                        per-TP ticks, live price + move %, recent
+                        closes, anchored + 24h lane stats (same cohort
+                        numbers as the bot).  ?price=0 skips the live
+                        price enrichment.
+  GET  /viva/manifest.webmanifest, /viva/sw.js, /viva/logo.png,
+       /viva/icon-192.png, /viva/icon-512.png, /viva/apple-touch-icon.png,
+       /viva/favicon.png
+                        PWA shell assets (owner 2026-12-27): installable
+                        app with the VIVA-MON.labs brand; the service
+                        worker caches ONLY these static files, every
+                        API/page request stays network-live.
 """
 from __future__ import annotations
 
@@ -26,11 +36,14 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 _ENABLED_VALUES = {"1", "true", "yes", "on"}
 _COOKIE = "viva_key"
-_CACHE_LOCK = threading.Lock()
+# RLock: _state_cached builds under the lock and _price_map re-enters it
+# on the same thread (a plain Lock deadlocked the state endpoint).
+_CACHE_LOCK = threading.RLock()
 _CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 
 _ANCHOR_LABEL = "۲۶ دسامبر ۲۰۲۶ · ۰۴:۳۰ تهران"
@@ -145,7 +158,58 @@ def _open_spot(get_json) -> list[dict[str, Any]]:
     return cards
 
 
-def _build_state() -> dict[str, Any]:
+_PRICE_CACHE: dict[str, Any] = {"at": 0.0, "map": {}}
+
+
+def _price_map(symbols: list[str]) -> dict[str, float]:
+    """Latest venue price per symbol (owner 2026-12-27 live-price chips).
+
+    Bound by the same 5s cache window as the state itself and by
+    card_text's own venue caches (8s positive / negative), so viewing
+    the dashboard costs at most one cached lookup per open symbol per
+    window -- no new loops, no venue hammering.  Unknown symbols are
+    simply absent (the page shows '—').
+    """
+    wanted = [str(x or "") for x in symbols if str(x or "")]
+    if not wanted:
+        return {}
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = dict(_PRICE_CACHE.get("map") or {})
+        fresh = now - float(_PRICE_CACHE.get("at") or 0.0) < _cache_seconds()
+    if fresh and all(sym in cached for sym in wanted):
+        return cached
+    try:
+        from smart_money.card_text import fetch_live_price
+    except Exception:
+        return cached
+    out = dict(cached)
+    for sym in wanted:
+        try:
+            px = float(fetch_live_price(sym) or 0.0)
+        except Exception:
+            px = 0.0
+        if px > 0:
+            out[sym] = px
+    with _CACHE_LOCK:
+        _PRICE_CACHE.update({"at": now, "map": out})
+    return out
+
+
+def _attach_live_prices(cards: list[dict[str, Any]],
+                        prices: Mapping[str, float]) -> None:
+    for c in cards:
+        px = float(prices.get(str(c.get("symbol") or ""), 0.0) or 0.0)
+        c["price"] = px
+        entry = _num(c.get("entry"))
+        if px > 0 and entry > 0:
+            sgn = 1.0 if str(c.get("direction") or "LONG").upper() == "LONG" else -1.0
+            c["move_pct"] = round(sgn * (px - entry) / entry * 100.0, 3)
+        else:
+            c["move_pct"] = None
+
+
+def _build_state(*, live: bool = True) -> dict[str, Any]:
     from database.bot_kv import get_json
     from smart_money.outcome_log import (VSMS_LANES, VSM_LANES, cohort_stats,
                                          load_outcomes)
@@ -171,12 +235,20 @@ def _build_state() -> dict[str, Any]:
             "hits": [str(h).upper() for h in ((extra or {}).get("hits") or ())],
             "ts_ms": int(r.get("ts_ms") or 0),
         })
+    fut_cards = _open_futures(get_json)
+    spo_cards = _open_spot(get_json)
+    if live:
+        _prices = _price_map([c["symbol"] for c in fut_cards + spo_cards])
+    else:
+        _prices = {}
+    _attach_live_prices(fut_cards, _prices)
+    _attach_live_prices(spo_cards, _prices)
     return {
         "now_ms": now,
         "anchor_ms": anchor,
         "anchor_label": _ANCHOR_LABEL,
-        "open_futures": _open_futures(get_json),
-        "open_spot": _open_spot(get_json),
+        "open_futures": fut_cards,
+        "open_spot": spo_cards,
         "recent_closed": recent,
         "stats_anchor": {
             "vsm": cohort_stats(rows_anchor, lanes=VSM_LANES,
@@ -193,48 +265,76 @@ def _build_state() -> dict[str, Any]:
     }
 
 
-def _state_cached() -> dict[str, Any]:
+def _state_cached(*, live: bool = True) -> dict[str, Any]:
+    """Two cache slots: priced builds and price-less builds never mix
+    (a ?price=0 poll must not receive priced cards and vice versa)."""
     now = time.monotonic()
+    prefix = "live" if live else "static"
     with _CACHE_LOCK:
-        if _CACHE.get("data") is not None and \
-                now - float(_CACHE.get("at") or 0.0) < _cache_seconds():
-            return _CACHE["data"]
-        fresh = _build_state()
-        _CACHE.update({"at": now, "data": fresh})
+        data = _CACHE.get(f"{prefix}_data")
+        if data is not None and \
+                now - float(_CACHE.get(f"{prefix}_at") or 0.0) < _cache_seconds():
+            return data
+        fresh = _build_state(live=live)
+        _CACHE.update({f"{prefix}_at": now, f"{prefix}_data": fresh})
         return fresh
 
 
 _PAGE = r"""<!doctype html>
-<html lang="fa" dir="rtl">
+<html lang="fa" dir="rtl" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VIVA · داشبورد لایو معاملات</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f17">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="VIVA-MON">
+<link rel="manifest" href="/viva/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/viva/favicon.png">
+<link rel="apple-touch-icon" href="/viva/apple-touch-icon.png">
+<title>VIVA-MON.labs · داشبورد لایو معاملات</title>
 <style>
 :root{--bg:#0b0f17;--panel:#131a29;--panel2:#0f1626;--line:#22304d;--txt:#e8eefc;
---mut:#8ea3c8;--grn:#22c55e;--red:#ef4444;--amb:#f59e0b;--blu:#38bdf8;--pur:#a78bfa}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,#16233d 0%,var(--bg) 55%);
-color:var(--txt);font-family:Tahoma,'Segoe UI',sans-serif}
-header{padding:18px 20px 6px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
-h1{font-size:20px;margin:0}h1 .v{color:var(--blu)}
-.sub{color:var(--mut);font-size:12px;margin-top:4px}
+--mut:#8ea3c8;--grn:#22c55e;--red:#ef4444;--amb:#f59e0b;--blu:#38bdf8;--pur:#a78bfa;
+--gold:#d4af37;--gold2:#f3d27a;--cardin:#0a1220;--shadow:0 10px 30px rgba(0,0,0,.35)}
+html[data-theme="light"]{--bg:#eef2f8;--panel:#ffffff;--panel2:#f2f6fc;--line:#ccd9ee;
+--txt:#13203a;--mut:#5c6f92;--cardin:#f7faff;--shadow:0 10px 30px rgba(30,50,90,.12)}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,#16233d 0%,var(--bg) 55%);
+color:var(--txt);font-family:Tahoma,'Segoe UI',sans-serif;padding-bottom:78px}
+html[data-theme="light"] body{background:radial-gradient(1200px 600px at 80% -10%,#dbe7fa 0%,var(--bg) 60%)}
+header#appbar{position:sticky;top:0;z-index:40;display:flex;align-items:center;gap:12px;
+padding:10px 16px;background:color-mix(in srgb,var(--bg) 82%,transparent);
+backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:11px;min-width:0}
+.brand img{height:46px;width:46px;object-fit:contain;filter:drop-shadow(0 2px 8px rgba(212,175,55,.35))}
+.brand-name{font-size:19px;font-weight:900;letter-spacing:.5px;line-height:1.1;white-space:nowrap}
+.brand-name .labs{color:var(--blu)}
+.brand-by{font-size:10.5px;letter-spacing:2.5px;color:var(--gold);font-weight:700;direction:ltr;text-align:left}
+#burger{width:42px;height:42px;border-radius:12px;border:1px solid var(--line);background:var(--panel);
+color:var(--txt);font-size:20px;cursor:pointer;flex:none}
+.pills{margin-inline-start:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .pill{display:inline-flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line);
-border-radius:999px;padding:6px 12px;font-size:12px;color:var(--mut)}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--grn);animation:blink 1.1s infinite}
+border-radius:999px;padding:6px 12px;font-size:12px;color:var(--mut);white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--grn);animation:blink 1.1s infinite;flex:none}
+.dot.red{background:var(--red);animation-name:blinkr}
 @keyframes blink{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(34,197,94,.5)}50%{opacity:.25;box-shadow:0 0 0 6px rgba(34,197,94,0)}}
-main{padding:10px 20px 40px;max-width:1280px;margin:0 auto}
-h2{font-size:15px;margin:22px 0 10px;color:var(--txt)}h2 .n{color:var(--mut);font-size:12px}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+@keyframes blinkr{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(239,68,68,.5)}50%{opacity:.25;box-shadow:0 0 0 6px rgba(239,68,68,0)}}
+main{padding:14px 16px 34px;max-width:1100px;margin:0 auto}
+h2{font-size:16px;margin:20px 0 10px}h2 .n{color:var(--mut);font-size:12px;font-weight:400}
+h3{font-size:14px;margin:20px 0 10px;color:var(--mut)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
 .kpi{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);
 border-radius:14px;padding:12px 14px}
 .kpi .t{color:var(--mut);font-size:12px;margin-bottom:6px}
 .kpi .v{font-size:20px;font-weight:700;direction:ltr;text-align:right;font-family:Consolas,monospace}
 .pos{color:var(--grn)}.neg{color:var(--red)}
-.bar{height:8px;background:#0a101d;border:1px solid var(--line);border-radius:99px;overflow:hidden;margin-top:8px}
+.bar{height:8px;background:var(--cardin);border:1px solid var(--line);border-radius:99px;overflow:hidden;margin-top:8px}
 .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--grn),#4ade80)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
 .card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);
-border-radius:16px;padding:14px}
+border-radius:16px;padding:14px;box-shadow:var(--shadow)}
 .card .top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .sym{font-size:17px;font-weight:800;direction:ltr}
 .chip{font-size:11px;padding:2px 9px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
@@ -244,14 +344,16 @@ border-radius:16px;padding:14px}
 .live{display:inline-flex;align-items:center;gap:6px;color:var(--grn);font-size:11px;font-weight:700}
 .code{color:var(--mut);font-size:11px;font-family:Consolas,monospace;direction:ltr;text-align:right;margin:6px 0 10px}
 .lv{display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border:1px solid var(--line);
-border-radius:10px;margin-top:6px;background:#0a1220;font-family:Consolas,monospace;direction:ltr}
+border-radius:10px;margin-top:6px;background:var(--cardin);font-family:Consolas,monospace;direction:ltr}
 .lv .lb{font-size:12px;color:var(--mut);font-family:Tahoma,sans-serif}
 .lv .pr{font-weight:700}
 .lv.hit{border-color:#14532d;background:#052e16}
+html[data-theme="light"] .lv.hit{background:#e3f7ea}
 .lv.hit .pr{color:var(--grn)}
 .lv .tk{color:var(--grn);font-weight:900;margin-left:6px}
 .lv.sl-hit{border-color:#7f1d1d;background:#2a0a0a}.lv.sl-hit .pr{color:var(--red)}
-.meta{display:flex;justify-content:space-between;color:var(--mut);font-size:11px;margin-top:10px}
+.lv.livepx{border-color:var(--gold)}
+.meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;color:var(--mut);font-size:11px;margin-top:10px}
 table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);
 border-radius:14px;overflow:hidden;font-size:13px}
 th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right}
@@ -259,59 +361,281 @@ th{color:var(--mut);font-size:12px;background:var(--panel2)}
 td.num,th.num{direction:ltr;text-align:right;font-family:Consolas,monospace}
 .badge{font-size:11px;padding:2px 8px;border-radius:99px;font-weight:700}
 .b-win{background:#052e16;color:var(--grn)}.b-lose{background:#2a0a0a;color:var(--red)}
+html[data-theme="light"] .b-win{background:#e3f7ea}html[data-theme="light"] .b-lose{background:#fde8e8}
 .empty{color:var(--mut);border:1px dashed var(--line);border-radius:14px;padding:22px;text-align:center}
-.login{max-width:360px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);
-border-radius:18px;padding:26px;text-align:center}
-.login input{width:100%;padding:11px;border-radius:10px;border:1px solid var(--line);
-background:#0a1220;color:var(--txt);margin:14px 0 10px;text-align:center}
-.login button{width:100%;padding:11px;border:0;border-radius:10px;background:var(--grn);
-color:#052e16;font-weight:800;cursor:pointer;font-size:15px}
-footer{color:var(--mut);font-size:11px;text-align:center;padding:8px}
+/* position chips (two-sided keys) */
+.chips{display:flex;flex-wrap:wrap;gap:9px;margin:12px 0}
+.pchip{display:inline-flex;align-items:center;gap:8px;padding:10px 14px;border-radius:14px;cursor:pointer;
+border:1px solid var(--line);background:linear-gradient(180deg,var(--panel),var(--panel2));
+color:var(--txt);font-family:inherit;font-size:14px;box-shadow:var(--shadow)}
+.pchip.on{outline:2px solid var(--gold);outline-offset:1px}
+.pchip .s{font-weight:800;direction:ltr}
+.pchip .d{font-size:11px;font-weight:800}
+.pchip .d.long{color:var(--grn)}.pchip .d.short{color:var(--red)}
+.pchip .px{font-family:Consolas,monospace;font-size:12px;color:var(--mut);direction:ltr}
+.pchip .mv{font-family:Consolas,monospace;font-size:12px;font-weight:700;direction:ltr}
+/* bottom navigation */
+nav#bottomnav{position:fixed;bottom:0;left:0;right:0;z-index:50;display:flex;
+background:color-mix(in srgb,var(--panel) 92%,transparent);backdrop-filter:blur(12px);
+border-top:1px solid var(--line);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
+nav#bottomnav button{flex:1;background:none;border:0;color:var(--mut);cursor:pointer;font-family:inherit;
+font-size:11px;padding:6px 2px;border-radius:12px;display:flex;flex-direction:column;align-items:center;gap:2px}
+nav#bottomnav button .ic{font-size:20px;line-height:1}
+nav#bottomnav button.on{color:var(--gold);background:var(--panel2);font-weight:700}
+/* drawer */
+#scrim{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:60;opacity:0;pointer-events:none;transition:opacity .25s}
+#scrim.on{opacity:1;pointer-events:auto}
+#drawer{position:fixed;top:0;bottom:0;inset-inline-start:0;width:min(300px,84vw);z-index:61;
+background:var(--panel);border-inline-end:1px solid var(--line);box-shadow:var(--shadow);
+transform:translateX(105%);transition:transform .28s ease;padding:18px 16px;overflow:auto}
+html[dir="rtl"] #drawer{transform:translateX(105%)}
+#drawer.on{transform:translateX(0)}
+#drawer .dbrand{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+#drawer .dbrand img{height:52px;width:52px;object-fit:contain}
+#drawer button.mitem{display:flex;align-items:center;gap:11px;width:100%;text-align:right;background:none;
+border:0;border-bottom:1px solid var(--line);color:var(--txt);font-family:inherit;font-size:15px;
+padding:13px 4px;cursor:pointer}
+#drawer button.mitem .ic{font-size:19px;width:26px;text-align:center}
+#drawer button.mitem.on{color:var(--gold);font-weight:700}
+/* sessions */
+.clockwrap{display:flex;flex-direction:column;align-items:center;gap:6px;margin-top:8px}
+#clocksvg{width:min(300px,78vw);height:auto;filter:drop-shadow(0 14px 34px rgba(0,0,0,.4))}
+.sesschips{display:flex;justify-content:center;flex-wrap:wrap;gap:9px;margin:16px 0 4px}
+.sesschips button{padding:9px 16px;border-radius:999px;border:1px solid var(--line);cursor:pointer;
+background:var(--panel);color:var(--txt);font-family:inherit;font-size:13px}
+.sesschips button.on{background:linear-gradient(135deg,var(--gold),#9a7b24);color:#141003;font-weight:800;border-color:transparent}
+.sessinfo{max-width:680px;margin:16px auto 0;background:linear-gradient(180deg,var(--panel),var(--panel2));
+border:1px solid var(--gold);border-radius:18px;padding:18px;box-shadow:var(--shadow)}
+.sessinfo h3{margin:0 0 8px;color:var(--gold);font-size:15px}
+.sessinfo ul{margin:8px 0;padding-inline-start:20px;color:var(--mut);font-size:13px;line-height:2}
+.sessinfo .tip{background:var(--cardin);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.9}
+/* settings */
+.setrow{display:flex;align-items:center;justify-content:space-between;gap:14px;background:linear-gradient(180deg,var(--panel),var(--panel2));
+border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-top:10px}
+.setrow .tt{font-weight:700;font-size:14px}
+.setrow .ds{color:var(--mut);font-size:12px;margin-top:4px;line-height:1.8}
+.switch{position:relative;width:52px;height:30px;flex:none;cursor:pointer}
+.switch input{display:none}
+.switch .tr{position:absolute;inset:0;border-radius:99px;background:var(--line);transition:.2s}
+.switch .tr:after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:.2s}
+.switch input:checked + .tr{background:var(--grn)}
+.switch input:checked + .tr:after{transform:translateX(-22px)}
+select{background:var(--cardin);color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-family:inherit}
+.btn{display:inline-block;padding:11px 20px;border:0;border-radius:12px;background:linear-gradient(135deg,var(--gold),#9a7b24);
+color:#141003;font-weight:800;cursor:pointer;font-family:inherit;font-size:14px}
+.btn.ghost{background:var(--panel2);color:var(--txt);border:1px solid var(--line)}
+/* bio */
+.biocard{max-width:520px;margin:26px auto 0;text-align:center;background:linear-gradient(180deg,var(--panel),var(--panel2));
+border:1px solid var(--gold);border-radius:22px;padding:34px 24px;box-shadow:var(--shadow)}
+.biocard img{height:118px;width:118px;object-fit:contain}
+.biocard .bname{font-size:24px;font-weight:900;margin-top:14px;letter-spacing:.5px}
+.biocard .bname .labs{color:var(--blu)}
+.biocard .bby{letter-spacing:3px;color:var(--gold);font-weight:700;margin-top:6px;direction:ltr}
+.biocard .bsoon{color:var(--mut);font-size:13px;line-height:2;margin-top:14px}
+.login{max-width:380px;margin:10vh auto;background:var(--panel);border:1px solid var(--line);
+border-radius:20px;padding:30px 26px;text-align:center;box-shadow:var(--shadow)}
+.login img{height:92px;width:92px;object-fit:contain}
+.login input{width:100%;padding:12px;border-radius:11px;border:1px solid var(--line);
+background:var(--cardin);color:var(--txt);margin:16px 0 10px;text-align:center;font-size:15px}
+.login button{width:100%;padding:12px;border:0;border-radius:11px;background:var(--grn);
+color:#052e16;font-weight:800;cursor:pointer;font-size:15px;font-family:inherit}
+footer{color:var(--mut);font-size:11px;text-align:center;padding:6px 12px 14px;line-height:1.9}
+footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
+[hidden]{display:none !important}
 </style>
 </head>
 <body>
 <div id="login-view">
   <form class="login" method="post" action="/viva/login">
-    <div style="font-size:22px;font-weight:900">VIVA <span style="color:var(--blu)">LIVE</span></div>
-    <div style="color:var(--mut);font-size:12px;margin-top:6px">کلید ورود داشبورد معاملات</div>
+    <img src="/viva/logo.png" alt="VIVA-MON">
+    <div style="font-size:22px;font-weight:900;letter-spacing:.5px">VIVA-MON<span style="color:var(--blu)">.labs</span></div>
+    <div style="letter-spacing:3px;color:var(--gold);font-size:11px;font-weight:700;margin-top:3px">By: VAHID LESANI</div>
+    <div style="color:var(--mut);font-size:12px;margin-top:10px">کلید ورود داشبورد معاملات</div>
     <input type="password" name="key" placeholder="VIVA_WEB_TOKEN" autocomplete="current-password">
     <button type="submit">ورود</button>
   </form>
 </div>
-<div id="dash" style="display:none">
-<header>
-  <div>
-    <h1><span class="v">VIVA</span> · داشبورد لایو معاملات</h1>
-    <div class="sub">کارت‌ها لحظه‌ای از استیت واقعی پوزیشن‌ها خوانده می‌شوند · تیک سبز یعنی آن TP زده شده است</div>
+
+<div id="dash" hidden>
+<header id="appbar">
+  <button id="burger" aria-label="منو">☰</button>
+  <div class="brand">
+    <img src="/viva/logo.png" alt="VIVA-MON.labs">
+    <div>
+      <div class="brand-name">VIVA-MON<span class="labs">.labs</span></div>
+      <div class="brand-by">By: VAHID LESANI</div>
+    </div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap">
+  <div class="pills">
     <span class="pill"><span class="dot"></span> LIVE</span>
     <span class="pill" id="clock">—</span>
-    <span class="pill" id="anchor">—</span>
   </div>
 </header>
+
+<div id="scrim"></div>
+<aside id="drawer">
+  <div class="dbrand">
+    <img src="/viva/logo.png" alt="VIVA-MON">
+    <div>
+      <div class="brand-name">VIVA-MON<span class="labs">.labs</span></div>
+      <div class="brand-by">By: VAHID LESANI</div>
+    </div>
+  </div>
+  <button class="mitem" data-go="home"><span class="ic">🏠</span> صفحه اصلی</button>
+  <button class="mitem" data-go="home" data-anchor="results"><span class="ic">📊</span> نتایج کلی</button>
+  <button class="mitem" data-go="futures"><span class="ic">⚡</span> فیوچرز VSM</button>
+  <button class="mitem" data-go="spot"><span class="ic">💎</span> اسپات VSMS</button>
+  <button class="mitem" data-go="sessions"><span class="ic">🕐</span> سشن‌ها</button>
+  <button class="mitem" data-go="settings"><span class="ic">⚙️</span> تنظیمات</button>
+  <button class="mitem" data-go="bio"><span class="ic">👤</span> بیوگرافی سازنده</button>
+  <button class="mitem" id="drawer-install"><span class="ic">📲</span> نصب اپلیکیشن</button>
+  <form method="post" action="/viva/logout" style="margin:0">
+    <button class="mitem" type="submit"><span class="ic">🚪</span> خروج از حساب</button>
+  </form>
+  <div style="color:var(--mut);font-size:11px;line-height:2;margin-top:16px">
+    داشبورد لایو روی دیتای واقعی سیستم است؛ بدون نویز اضافی روی سرور.<br>
+    <span style="color:var(--gold);letter-spacing:1.5px;font-weight:700">VIVA-MON.labs · VAHID LESANI</span>
+  </div>
+</aside>
+
 <main>
-  <h2>📊 آمار از <span id="anchor2">—</span> <span class="n">(همان اعداد بات، زنده)</span></h2>
-  <div class="kpis" id="kpis-anchor"></div>
-  <h2>🕐 گزارش ۲۴ ساعت اخیر <span class="n">(بدون نیاز به تلگرام)</span></h2>
-  <div class="kpis" id="kpis-24h"></div>
+  <!-- HOME: overall results -->
+  <section data-view="home">
+    <div id="results">
+      <h2>⚡ نتایج کلی فیوچرز VSM <span class="n">از <span class="anchorlab">—</span></span></h2>
+      <div class="kpis" id="home-vsm"></div>
+      <h2>💎 نتایج کلی اسپات VSMS <span class="n">از <span class="anchorlab">—</span></span></h2>
+      <div class="kpis" id="home-vsms"></div>
+      <h2>🕐 ۲۴ ساعت اخیر <span class="n">(بدون نیاز به تلگرام)</span></h2>
+      <div class="kpis" id="home-24h"></div>
+    </div>
+    <h2>🏁 بسته‌شده‌های اخیر <span class="n">(از پنجره‌ی لنگر)</span></h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>نماد</th><th>لاین</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th class="num">PnL %</th><th>زمان بسته‌شدن</th></tr></thead>
+      <tbody id="closed"></tbody>
+    </table></div>
+  </section>
 
-  <h2>⚡ پوزیشن‌های باز فیوچرز <span class="n" id="nf"></span></h2>
-  <div class="grid" id="open-futures"></div>
-  <h2>💎 پوزیشن‌های باز اسپات <span class="n" id="ns"></span></h2>
-  <div class="grid" id="open-spot"></div>
+  <!-- FUTURES -->
+  <section data-view="futures" hidden>
+    <h2>⚡ فیوچرز VSM <span class="n" id="nf"></span></h2>
+    <div class="kpis" id="fut-stats"></div>
+    <div class="chips" id="fut-chips"></div>
+    <div id="fut-detail"></div>
+    <h3>🏁 بسته‌شده‌های اخیر فیوچرز</h3>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>نماد</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th>جهت</th></tr></thead>
+      <tbody id="fut-closed"></tbody>
+    </table></div>
+  </section>
 
-  <h2>🏁 بسته‌شده‌های اخیر <span class="n">(از پنجره‌ی لنگر)</span></h2>
-  <div style="overflow-x:auto"><table>
-    <thead><tr><th>نماد</th><th>لاین</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th class="num">PnL %</th><th>زمان بسته‌شدن</th></tr></thead>
-    <tbody id="closed"></tbody>
-  </table></div>
+  <!-- SPOT -->
+  <section data-view="spot" hidden>
+    <h2>💎 اسپات VSMS <span class="n" id="ns"></span></h2>
+    <div class="kpis" id="spo-stats"></div>
+    <div class="chips" id="spo-chips"></div>
+    <div id="spo-detail"></div>
+    <h3>🏁 بسته‌شده‌های اخیر اسپات</h3>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>نماد</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th>جهت</th></tr></thead>
+      <tbody id="spo-closed"></tbody>
+    </table></div>
+  </section>
+
+  <!-- SESSIONS -->
+  <section data-view="sessions" hidden>
+    <h2>🕐 سشن‌های معاملاتی <span class="n">ساعت هر سشن به وقت خودش</span></h2>
+    <div class="clockwrap">
+      <svg id="clocksvg" viewBox="0 0 300 300" role="img" aria-label="ساعت سشن">
+        <defs>
+          <radialGradient id="face" cx="50%" cy="42%" r="65%">
+            <stop offset="0%" stop-color="#1b2740"/><stop offset="70%" stop-color="#101828"/><stop offset="100%" stop-color="#0a0f1c"/>
+          </radialGradient>
+          <linearGradient id="goldg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#f3d27a"/><stop offset="55%" stop-color="#d4af37"/><stop offset="100%" stop-color="#8a6d1d"/>
+          </linearGradient>
+        </defs>
+        <circle cx="150" cy="150" r="146" fill="url(#face)" stroke="url(#goldg)" stroke-width="5"/>
+        <circle cx="150" cy="150" r="126" fill="none" stroke="#2a3a5c" stroke-width="1.5"/>
+        <g id="ticks"></g>
+        <g id="handH"><line x1="150" y1="150" x2="150" y2="88" stroke="#e8eefc" stroke-width="8" stroke-linecap="round"/></g>
+        <g id="handM"><line x1="150" y1="150" x2="150" y2="58" stroke="#e8eefc" stroke-width="5" stroke-linecap="round"/></g>
+        <g id="handS"><line x1="150" y1="172" x2="150" y2="50" stroke="#d4af37" stroke-width="2.5" stroke-linecap="round"/></g>
+        <circle cx="150" cy="150" r="9" fill="url(#goldg)" stroke="#0a0f1c" stroke-width="2"/>
+        <text id="clockcity" x="150" y="205" text-anchor="middle" fill="#f3d27a" font-size="17" font-weight="bold" font-family="Tahoma,sans-serif">—</text>
+        <text id="clockdigi" x="150" y="230" text-anchor="middle" fill="#8ea3c8" font-size="16" font-family="Consolas,monospace">--:--:--</text>
+      </svg>
+    </div>
+    <div class="sesschips" id="sesschips"></div>
+    <div class="sessinfo" id="sessinfo"></div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section data-view="settings" hidden>
+    <h2>⚙️ تنظیمات</h2>
+    <div class="setrow">
+      <div><div class="tt">🌗 تم روشن / تیره</div>
+      <div class="ds">ظاهر داشبورد (انتخاب شما روی همین گوشی ذخیره می‌شود)</div></div>
+      <label class="switch"><input type="checkbox" id="set-theme"><span class="tr"></span></label>
+    </div>
+    <div class="setrow">
+      <div><div class="tt">🔔 نوتیفیکیشن</div>
+      <div class="ds">با روشن کردن، هنگام تاچ TP یا بسته‌شدن پوزیشن (تا وقتی اپ باز است) هشدار روی گوشی می‌آید</div></div>
+      <label class="switch"><input type="checkbox" id="set-notify"><span class="tr"></span></label>
+    </div>
+    <div class="setrow">
+      <div><div class="tt">💲 قیمت لحظه‌ای</div>
+      <div class="ds">نمایش قیمت زنده کنار هر پوزیشن (فقط هنگام باز بودن این صفحه؛ هزینه‌ی اضافه روی سرور ندارد)</div></div>
+      <label class="switch"><input type="checkbox" id="set-livepx" checked><span class="tr"></span></label>
+    </div>
+    <div class="setrow">
+      <div><div class="tt">⏱ نرخ تازه‌سازی</div>
+      <div class="ds">هر چند ثانیه داده‌ی جدید از سرور خوانده شود</div></div>
+      <select id="set-poll">
+        <option value="5000">۵ ثانیه</option>
+        <option value="15000">۱۵ ثانیه</option>
+        <option value="30000">۳۰ ثانیه</option>
+      </select>
+    </div>
+    <div class="setrow">
+      <div><div class="tt">📲 نصب اپلیکیشن</div>
+      <div class="ds">VIVA-MON با لوگوی شما روی صفحه‌ی اصلی گوشی نصب می‌شود (از منوی مرورگر هم: Add to Home screen)</div></div>
+      <button class="btn" id="set-install">نصب</button>
+    </div>
+    <div class="setrow">
+      <div><div class="tt">ℹ️ درباره</div>
+      <div class="ds">VIVA-MON.labs · By VAHID LESANI — داشبورد فقط‌خواندنی روی دیتای واقعی پوزیشن‌ها، بدون مصرف اضافه روی Railway.</div></div>
+    </div>
+  </section>
+
+  <!-- BIO -->
+  <section data-view="bio" hidden>
+    <div class="biocard">
+      <img src="/viva/logo.png" alt="VIVA-MON.labs">
+      <div class="bname">VIVA-MON<span class="labs">.labs</span></div>
+      <div class="bby">By: VAHID LESANI</div>
+      <div class="bsoon">👤 بیوگرافی طراح و سازنده<br>مشخصات کامل به‌زودی در همین صفحه منتشر می‌شود.<br>طراحی و توسعه: <b style="color:var(--gold)">VAHID LESANI</b></div>
+    </div>
+  </section>
 </main>
-<footer>VIVA live · read-only از دیتابیس واقعی (KV + sm_outcome_events) · بدون چارت، بدون مصرف اضافه</footer>
+
+<nav id="bottomnav">
+  <button data-go="home"><span class="ic">🏠</span>خانه</button>
+  <button data-go="futures"><span class="ic">⚡</span>فیوچرز VSM</button>
+  <button data-go="spot"><span class="ic">💎</span>اسپات VSMS</button>
+  <button data-go="sessions"><span class="ic">🕐</span>سشن‌ها</button>
+  <button data-go="settings"><span class="ic">⚙️</span>تنظیمات</button>
+</nav>
+
+<footer>
+  VIVA-MON.labs · read-only از دیتای واقعی (KV + sm_outcome_events)<br>
+  <span class="fb">By: VAHID LESANI</span>
+</footer>
 </div>
+
 <script>
 const $=id=>document.getElementById(id);
-const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtP=v=>{v=+v||0; if(!v) return '—'; const a=Math.abs(v);
   return a>=1000? v.toLocaleString('en-US',{maximumFractionDigits:2})
        : a>=1? v.toLocaleString('en-US',{maximumFractionDigits:4})
@@ -322,23 +646,83 @@ const dur=ms=>{ms=Math.max(0,ms); const s=Math.floor(ms/1000),m=Math.floor(s/60)
   if(m>0) return m+' دقیقه'; return 'کمتر از یک دقیقه';};
 const tstr=ms=>{try{return new Date(+ms).toLocaleString('fa-IR',{hour12:false});}catch(e){return '—';}};
 const cls=v=>v>0?'pos':v<0?'neg':'';
-function kpis(el,lanes,title){
-  el.innerHTML=lanes.map(L=>{const s=L.st||{};
-    const wr=(+s.winrate||0).toFixed(1);
-    return `<div class="kpi"><div class="t">${title} · ${L.name}</div>
-    <div class="v">${s.total||0} <span style="font-size:12px;color:var(--mut)">پوزیشن</span></div>
-    <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--mut)">
-      <span>بسته: <b style="color:var(--txt)">${s.closed||0}</b></span>
-      <span>باز: <b style="color:var(--txt)">${s.open||0}</b></span>
-      <span>برد/باخت: <b style="color:var(--txt)">${s.wins||0}/${s.losses||0}</b></span></div>
-    <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:13px">
-      <span>وین‌ریت <b class="pos" style="direction:ltr">${wr}%</b></span>
-      <span class="${cls(s.net)}" style="font-weight:800;direction:ltr">${fmt$(s.net)}</span></div>
-    <div class="bar"><i style="width:${Math.min(100,Math.max(0,+s.winrate||0))}%"></i></div>
-    <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--mut)">
-      <span>سود ناخالص <span class="pos" style="direction:ltr">${fmt$(s.gross_profit)}</span></span>
-      <span>ضرر ناخالص <span class="neg" style="direction:ltr">${fmt$(s.gross_loss)}</span></span></div>
-    </div>`;}).join('');
+
+/* ── settings (localStorage) ── */
+const SET={theme:localStorage.getItem('viva_theme')||'dark',
+  notify:localStorage.getItem('viva_notify')==='1',
+  livepx:localStorage.getItem('viva_livepx')!=='0',
+  poll:+localStorage.getItem('viva_poll')||5000};
+function applyTheme(){document.documentElement.dataset.theme=SET.theme;
+  $('set-theme').checked=(SET.theme==='light');
+  document.querySelector('meta[name="theme-color"]').setAttribute('content',SET.theme==='light'?'#eef2f8':'#0b0f17');}
+$('set-theme').addEventListener('change',e=>{SET.theme=e.target.checked?'light':'dark';
+  localStorage.setItem('viva_theme',SET.theme);applyTheme();});
+$('set-notify').checked=SET.notify;
+$('set-notify').addEventListener('change',async e=>{
+  if(e.target.checked){
+    if(!('Notification' in window)){e.target.checked=false;return;}
+    const p=await Notification.requestPermission().catch(()=> 'denied');
+    if(p!=='granted'){e.target.checked=false;SET.notify=false;return;}
+  }
+  SET.notify=e.target.checked; localStorage.setItem('viva_notify',SET.notify?'1':'0');});
+$('set-livepx').checked=SET.livepx;
+$('set-livepx').addEventListener('change',e=>{SET.livepx=e.target.checked;
+  localStorage.setItem('viva_livepx',SET.livepx?'1':'0');poll();});
+$('set-poll').value=String(SET.poll);
+$('set-poll').addEventListener('change',e=>{SET.poll=+e.target.value;
+  localStorage.setItem('viva_poll',String(SET.poll));restartPoll();poll();});
+applyTheme();
+
+/* ── PWA install ── */
+let deferredPrompt=null;
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;});
+async function doInstall(){
+  if(deferredPrompt){deferredPrompt.prompt();await deferredPrompt.userChoice.catch(()=>{});
+    deferredPrompt=null;return;}
+  alert('برای نصب: در مرورگر کروم روی ⋮ بزنید و «Add to Home screen / نصب برنامه» را انتخاب کنید.');
+}
+$('set-install').addEventListener('click',doInstall);
+$('drawer-install').addEventListener('click',()=>{closeDrawer();doInstall();});
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/viva/sw.js',{scope:'/viva/'}).catch(()=>{});}
+
+/* ── navigation: views + hash routing ── */
+let CUR='home';
+function showView(v,anchor){
+  CUR=v;
+  document.querySelectorAll('[data-view]').forEach(s=>{s.hidden=(s.dataset.view!==v);});
+  document.querySelectorAll('#bottomnav button').forEach(b=>b.classList.toggle('on',b.dataset.go===v));
+  document.querySelectorAll('#drawer .mitem[data-go]').forEach(b=>b.classList.toggle('on',b.dataset.go===v&&!b.dataset.anchor));
+  try{history.replaceState(null,'','#/'+v);}catch(e){}
+  window.scrollTo({top:0,behavior:'smooth'});
+  if(anchor==='results'){const el=$('results');if(el)el.scrollIntoView({behavior:'smooth'});}
+  if(v==='futures'||v==='spot')poll();
+}
+document.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=>{
+  closeDrawer();showView(b.dataset.go,b.dataset.anchor);}));
+function openDrawer(){$('drawer').classList.add('on');$('scrim').classList.add('on');}
+function closeDrawer(){$('drawer').classList.remove('on');$('scrim').classList.remove('on');}
+$('burger').addEventListener('click',openDrawer);
+$('scrim').addEventListener('click',closeDrawer);
+(function(){const h=(location.hash||'').replace('#/','').split('/')[0];
+  if(['home','futures','spot','sessions','settings','bio'].includes(h))CUR=h;})();
+
+/* ── KPI + card renderers (same visuals as before, split by lane) ── */
+function kpiCard(s,title){
+  const wr=(+s.winrate||0).toFixed(1);
+  return `<div class="kpi"><div class="t">${title}</div>
+  <div class="v">${s.total||0} <span style="font-size:12px;color:var(--mut)">پوزیشن</span></div>
+  <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--mut)">
+    <span>بسته: <b style="color:var(--txt)">${s.closed||0}</b></span>
+    <span>باز: <b style="color:var(--txt)">${s.open||0}</b></span>
+    <span>برد/باخت: <b style="color:var(--txt)">${s.wins||0}/${s.losses||0}</b></span></div>
+  <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:13px">
+    <span>وین‌ریت <b class="pos" style="direction:ltr">${wr}%</b></span>
+    <span class="${cls(s.net)}" style="font-weight:800;direction:ltr">${fmt$(s.net)}</span></div>
+  <div class="bar"><i style="width:${Math.min(100,Math.max(0,+s.winrate||0))}%"></i></div>
+  <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--mut)">
+    <span>سود ناخالص <span class="pos" style="direction:ltr">${fmt$(s.gross_profit)}</span></span>
+    <span>ضرر ناخالص <span class="neg" style="direction:ltr">${fmt$(s.gross_loss)}</span></span></div>
+  </div>`;
 }
 function card(c,now){
   const hits=new Set((c.hits||[]).map(x=>String(x).toUpperCase()));
@@ -348,56 +732,218 @@ function card(c,now){
     ? '<span class="chip short">SHORT 🔴</span>' : '<span class="chip long">LONG 🟢</span>';
   const laneChip=c.lane==='spot' ? '<span class="chip vsms">VSMS اسپات</span>'
     : (c.lane==='ignite_vsm' ? '<span class="chip vsm">VSM · Ignite</span>' : '<span class="chip vsm">VSM</span>');
+  const px=(+c.price>0&&SET.livepx)?`<div class="lv livepx"><span class="lb">💲 قیمت لحظه‌ای</span><span class="pr">${fmtP(c.price)}${c.move_pct!=null?` <span class="${cls(c.move_pct)}">(${c.move_pct>0?'+':''}${(+c.move_pct).toFixed(2)}%)</span>`:''}</span></div>`:'';
   return `<div class="card">
     <div class="top"><span class="sym">${esc(c.symbol)}</span>
       <span style="display:flex;gap:6px;align-items:center">${laneChip}${dir}</span></div>
     <div class="code">${esc(c.code||'—')}</div>
+    ${px}
     <div class="lv"><span class="lb">🎯 Entry</span><span class="pr">${fmtP(c.entry)}</span></div>
     <div class="lv"><span class="lb">⭕ SL</span><span class="pr" style="color:var(--red)">${fmtP(c.sl)}</span></div>
     ${lv('TP1',c.tp1,'TP1')}${lv('TP2',c.tp2,'TP2')}${lv('TP3',c.tp3,'TP3')}
-    <div class="meta"><span class="live"><span class="dot"></span> LIVE · در حال مانیتور</span>
+    <div class="meta"><span class="live"><span class="dot${c.direction==='SHORT'?' red':''}"></span> LIVE · در حال مانیتور</span>
     <span>⏱ ${dur(now-(+c.opened_ms||now))} · از ${tstr(c.opened_ms)}</span></div>
   </div>`;
 }
-function render(d){
-  $('dash').style.display=''; $('login-view').style.display='none';
-  $('anchor').textContent='لنگر آمار: '+d.anchor_label;
-  $('anchor2').textContent=d.anchor_label;
-  kpis($('kpis-anchor'),[{name:'⚡ VSM فیوچرز',st:d.stats_anchor.vsm},{name:'💎 VSMS اسپات',st:d.stats_anchor.vsms}],'از لنگر');
-  kpis($('kpis-24h'),[{name:'⚡ VSM فیوچرز',st:d.stats_24h.vsm},{name:'💎 VSMS اسپات',st:d.stats_24h.vsms}],'۲۴ ساعت اخیر');
-  const now=+d.now_ms||Date.now();
-  $('nf').textContent='('+ (d.open_futures||[]).length +' باز)';
-  $('ns').textContent='('+ (d.open_spot||[]).length +' باز)';
-  $('open-futures').innerHTML=(d.open_futures||[]).map(c=>card(c,now)).join('')
-    || '<div class="empty">پوزیشن باز فیوچرز ثبت نشده است</div>';
-  $('open-spot').innerHTML=(d.open_spot||[]).map(c=>card(c,now)).join('')
-    || '<div class="empty">پوزیشن باز اسپات ثبت نشده است</div>';
-  $('closed').innerHTML=(d.recent_closed||[]).map(r=>{
+function chips(el,cards,sel,onclick){
+  el.innerHTML=(cards||[]).map(c=>{
+    const isL=c.direction!=='SHORT';
+    const mv=(+c.price>0&&SET.livepx&&c.move_pct!=null)
+      ? `<span class="mv ${cls(c.move_pct)}" style="direction:ltr">${c.move_pct>0?'+':''}${(+c.move_pct).toFixed(2)}%</span>`:'';
+    const px=(+c.price>0&&SET.livepx)?`<span class="px">${fmtP(c.price)}</span>`:'';
+    return `<button class="pchip${c.code===sel?' on':''}" data-code="${esc(c.code)}">
+      <span class="dot${isL?'':' red'}"></span><span class="s">${esc(c.symbol)}</span>
+      <span class="d ${isL?'long':'short'}">${isL?'LONG':'SHORT'}</span>${px}${mv}</button>`;
+  }).join('')||'<div class="empty">پوزیشن بازی در این لاین نیست</div>';
+  el.querySelectorAll('.pchip').forEach(b=>b.addEventListener('click',()=>onclick(b.dataset.code)));
+}
+function closedRows(rows,full){
+  return (rows||[]).map(r=>{
     const win=(+r.pnl_usd)>0 || /TP3|TRAIL|WIN/.test(r.reason||'');
     const htxt=(r.hits&&r.hits.length)? ' · '+r.hits.join('،') : '';
+    const dir=r.direction==='SHORT'?'<span class="neg">SHORT</span>':'<span class="pos">LONG</span>';
+    if(full)return `<tr><td style="direction:ltr;text-align:right;font-weight:700">${esc(r.symbol)}</td>
+      <td>${esc(r.lane)}</td><td style="direction:ltr;text-align:right;font-family:Consolas,monospace;font-size:11px">${esc(r.code)}</td>
+      <td><span class="badge ${win?'b-win':'b-lose'}">${win?'برد ✓':'باخت'}${htxt}</span></td>
+      <td class="num ${cls(r.pnl_usd)}" style="font-weight:800">${fmt$(r.pnl_usd)}</td>
+      <td class="num ${cls(r.pnl_pct)}">${(+(r.pnl_pct||0)).toFixed(2)}%</td>
+      <td>${tstr(r.ts_ms)}</td></tr>`;
     return `<tr><td style="direction:ltr;text-align:right;font-weight:700">${esc(r.symbol)}</td>
-    <td>${esc(r.lane)}</td><td style="direction:ltr;text-align:right;font-family:Consolas,monospace;font-size:11px">${esc(r.code)}</td>
-    <td><span class="badge ${win?'b-win':'b-lose'}">${win?'برد ✓':'باخت'}${htxt}</span></td>
-    <td class="num ${cls(r.pnl_usd)}" style="font-weight:800">${fmt$(r.pnl_usd)}</td>
-    <td class="num ${cls(r.pnl_pct)}">${(+(r.pnl_pct||0)).toFixed(2)}%</td>
-    <td>${tstr(r.ts_ms)}</td></tr>`;}).join('')
-    || '<tr><td colspan="7" style="text-align:center;color:var(--mut)">بسته‌شده‌ای در پنجره‌ی لنگر ثبت نشده است</td></tr>';
+      <td style="direction:ltr;text-align:right;font-family:Consolas,monospace;font-size:11px">${esc(r.code)}</td>
+      <td><span class="badge ${win?'b-win':'b-lose'}">${win?'برد ✓':'باخت'}${htxt}</span></td>
+      <td class="num ${cls(r.pnl_usd)}" style="font-weight:800">${fmt$(r.pnl_usd)}</td>
+      <td>${dir}</td></tr>`;
+  }).join('');
+}
+
+/* ── state + render ── */
+let S=null, selF='', selS='', prevHits={}, prevClosedTs=0;
+function render(d){
+  S=d;
+  $('dash').hidden=false; $('login-view').style.display='none';
+  document.querySelectorAll('.anchorlab').forEach(e=>e.textContent=d.anchor_label);
+  const now=+d.now_ms||Date.now();
+  const fut=d.open_futures||[], spo=d.open_spot||[];
+  kpisHome(d);
+  if(!fut.some(c=>c.code===selF))selF=fut.length?fut[0].code:'';
+  if(!spo.some(c=>c.code===selS))selS=spo.length?spo[0].code:'';
+  $('nf').textContent='('+fut.length+' باز)';
+  $('ns').textContent='('+spo.length+' باز)';
+  $('fut-stats').innerHTML=kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM')
+    +kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM');
+  $('spo-stats').innerHTML=kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS')
+    +kpiCard(d.stats_anchor.vsms,'از لنگر · 💎 VSMS');
+  chips($('fut-chips'),fut,selF,code=>{selF=code;render(S);});
+  chips($('spo-chips'),spo,selS,code=>{selS=code;render(S);});
+  const cf=fut.find(c=>c.code===selF), cs=spo.find(c=>c.code===selS);
+  $('fut-detail').innerHTML=cf?card(cf,now):'<div class="empty">برای دیدن کارت، یک پوزیشن فیوچرز را انتخاب کنید</div>';
+  $('spo-detail').innerHTML=cs?card(cs,now):'<div class="empty">برای دیدن کارت، یک پوزیشن اسپات را انتخاب کنید</div>';
+  const rc=d.recent_closed||[];
+  $('closed').innerHTML=closedRows(rc,true)||'<tr><td colspan="7" style="text-align:center;color:var(--mut)">بسته‌شده‌ای در پنجره‌ی لنگر ثبت نشده است</td></tr>';
+  $('fut-closed').innerHTML=closedRows(rc.filter(r=>r.lane!=='spot'&&r.lane!=='spot_hunter'&&r.lane!=='ignite_spot'),false)
+    ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
+  $('spo-closed').innerHTML=closedRows(rc.filter(r=>r.lane==='spot'||r.lane==='spot_hunter'||r.lane==='ignite_spot'),false)
+    ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
   $('clock').textContent=tstr(now)+' تهران';
+  notifyDiff(d,fut,spo);
+}
+function kpisHome(d){
+  $('home-vsm').innerHTML=kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM فیوچرز')
+    +kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM فیوچرز');
+  $('home-vsms').innerHTML=kpiCard(d.stats_anchor.vsms,'از لنگر · 💎 VSMS اسپات')
+    +kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS اسپات');
+  $('home-24h').innerHTML=kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM')
+    +kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS');
+}
+function notifyDiff(d,fut,spo){
+  if(!SET.notify||!('Notification' in window)||Notification.permission!=='granted')return;
+  const seen={};
+  [...fut,...spo].forEach(c=>{seen[c.code]=(c.hits||[]).length;});
+  Object.keys(prevHits).forEach(code=>{
+    if(!(code in seen)){new Notification('VIVA-MON · بسته‌شدن پوزیشن',{body:code+' بسته شد',tag:'close-'+code});}
+    else if(seen[code]>prevHits[code]){new Notification('VIVA-MON · تیپی خورد',{body:code+' · تاچ هدف جدید',tag:'hit-'+code+'-'+seen[code]});}
+  });
+  prevHits=seen;
 }
 async function poll(){
-  if(document.hidden) return;
+  if(document.hidden)return;
   try{
-    const r=await fetch('/viva/api/state',{headers:{'Accept':'application/json'}});
-    if(r.status===401){$('login-view').style.display='';$('dash').style.display='none';return;}
-    if(!r.ok) return;
+    const q=SET.livepx?'':'?price=0';
+    const r=await fetch('/viva/api/state'+q,{headers:{'Accept':'application/json'}});
+    if(r.status===401){$('login-view').style.display='';$('dash').hidden=true;return;}
+    if(!r.ok)return;
     render(await r.json());
   }catch(e){}
 }
-poll(); setInterval(poll,5000);
+let pollTimer=null;
+function restartPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(poll,SET.poll);}
+restartPoll();
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
+
+/* ── sessions: analog clock + current-session advisor ── */
+const SESSIONS=[
+ {id:'sydney',fa:'سیدنی',en:'Sydney',tz:'Australia/Sydney',open:21,close:6,color:'#38bdf8',
+  hours:'۲۱:۰۰ تا ۰۶:۰۰ UTC',
+  feats:['شروع معاملات هفتگی؛ نقدینگی در ساعات اول کم و نوسان ملایم است.','جفت‌های AUD و NZD فعال‌ترند؛ دلار استرالیا به داده‌های چین و کالاها واکنش نشان می‌دهد.'],
+  tips:'برای اسکالپ آرام و رنج‌خوانی مناسب است؛ در این سشن از ورودهای هیجانیِ شکست جعلی دوری کنید و حجم را کوچک نگه دارید.'},
+ {id:'tokyo',fa:'توکیو',en:'Tokyo',tz:'Asia/Tokyo',open:0,close:9,color:'#a78bfa',
+  hours:'۰۰:۰۰ تا ۰۹:۰۰ UTC',
+  feats:['سشن آسیا با محوریت ین ژاپن (USD/JPY) و بازارهای سهام ژاپن و چین.','نقدینگی متوسط؛ گاهی حرکت‌های تند در اخبار بانک مرکزی ژاپن دیده می‌شود.'],
+  tips:'اگر دلار/ین در حال حرکت شارپی است، جهت آسیا اغلب ادامه‌ی روز را تعیین می‌کند؛ سطوح کلیدی آسیا معمولاً در لندن تست می‌شوند.'},
+ {id:'london',fa:'لندن',en:'London',tz:'Europe/London',open:8,close:17,color:'#f59e0b',
+  hours:'۰۸:۰۰ تا ۱۷:۰۰ UTC',
+  feats:['یکی از دو سشن برتر نقدینگی جهان؛ GBP و EUR پرتحرک‌ترین جفت‌ها.','ساعت ۸ تا ۱۱ UTC شروع قوی لندن است و جابه‌جایی سرمایه‌ی اروپایی بازار را تکان می‌دهد.'],
+  tips:'بهترین زمان برای شکست‌های تأییدشده و روندهای روزانه؛ فیک‌اوت‌های دقایق اول لندن را با تأیید کندل بسته معامله کنید.'},
+ {id:'newyork',fa:'نیویورک',en:'New York',tz:'America/New_York',open:13,close:21,color:'#22c55e',
+  hours:'۱۳:۰۰ تا ۲۱:۰۰ UTC',
+  feats:['بزرگ‌ترین سشن دنیا؛ داده‌های آمریکا (۱۳:۳۰ تا ۱۵:۰۰ UTC) جهت بازارهای جهانی را تعیین می‌کند.','هم‌پوشانی لندن–نیویورک (۱۳ تا ۱۷ UTC) پرنقدینگی‌ترین بازه‌ی روز است.'],
+  tips:'در هم‌پوشانی، بیشترین حجم و بهترین اسپرد را دارید؛ اخبار مهم آمریکا را قبل از ورود چک کنید و در دقایق خبر از حجم بالا پرهیز کنید.'}];
+function inSession(s,h){return s.open<=s.close?(h>=s.open&&h<s.close):(h>=s.open||h<s.close);}
+function currentSession(){const h=new Date().getUTCHours();
+  return SESSIONS.find(s=>inSession(s,h))||SESSIONS[3];}
+let selSess=currentSession().id;
+(function buildTicks(){
+  const g=$('ticks');let out='';
+  for(let i=0;i<60;i++){const a=i*6*Math.PI/180;const big=i%5===0;
+    const r1=big?104:112,r2=120;
+    out+=`<line x1="${150+r1*Math.sin(a)}" y1="${150-r1*Math.cos(a)}" x2="${150+r2*Math.sin(a)}" y2="${150-r2*Math.cos(a)}" stroke="${big?'#d4af37':'#3b4c73'}" stroke-width="${big?3:1.4}"/>`;
+    if(big){const rn=i/5; out+=`<text x="${150+88*Math.sin(a)}" y="${155-88*Math.cos(a)}" text-anchor="middle" fill="#e8eefc" font-size="15" font-weight="bold" font-family="Consolas,monospace">${ [12,1,2,3,4,5,6,7,8,9,10,11][rn] }</text>`;}}
+  g.innerHTML=out;
+})();
+function selObj(){return SESSIONS.find(s=>s.id===selSess)||SESSIONS[0];}
+function renderSessChips(){
+  $('sesschips').innerHTML=SESSIONS.map(s=>`<button data-s="${s.id}" class="${s.id===selSess?'on':''}">${s.fa} · ${s.en}</button>`).join('');
+  $('sesschips').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{selSess=b.dataset.s;renderSessChips();renderSessInfo();}));
+}
+function renderSessInfo(){
+  const cur=currentSession(),s=selObj();
+  const isCur=s.id===cur.id;
+  $('sessinfo').innerHTML=`<h3>${isCur?'🟢 الان در سشن معاملاتی «'+s.fa+'» ('+s.en+') هستیم':(s.fa+' · '+s.en)+' — سشن فعلی: '+cur.fa+' ('+cur.en+')'}</h3>
+  <div style="color:var(--mut);font-size:12px">⌚ ساعت سشن: ${s.hours} · <span style="direction:ltr;font-family:Consolas,monospace">${s.tz.replace('_',' ')}</span></div>
+  <ul>${s.feats.map(f=>'<li>'+f+'</li>').join('')}</ul>
+  <div class="tip">💡 <b>پیشنهاد:</b> ${s.tips}</div>
+  ${cur.id==='london'&&new Date().getUTCHours()>=13?'<div class="tip" style="margin-top:10px;border-color:var(--gold)">🔥 هم‌پوشانی لندن–نیویورک در جریان است؛ پرنقدینگی‌ترین ساعات روز.</div>':''}`;
+}
+function tickClock(){
+  const s=selObj();const now=new Date();
+  let hh=0,mm=0,ss=0;
+  try{
+    const parts=new Intl.DateTimeFormat('en-GB',{timeZone:s.tz,hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'}).formatToParts(now);
+    const get=t=>+(parts.find(p=>p.type===t)||{}).value||0;
+    hh=get('hour')%24;mm=get('minute');ss=get('second');
+  }catch(e){hh=now.getUTCHours();mm=now.getUTCMinutes();ss=now.getUTCSeconds();}
+  const sa=(ss/60)*360, ma=((mm/60)+(ss/3600))*360, ha=(((hh%12)/12)+(mm/720))*360;
+  $('handS').setAttribute('transform',`rotate(${sa} 150 150)`);
+  $('handM').setAttribute('transform',`rotate(${ma} 150 150)`);
+  $('handH').setAttribute('transform',`rotate(${ha} 150 150)`);
+  $('clockcity').textContent=s.fa+' · '+s.en;
+  $('clockdigi').textContent=String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0')+':'+String(ss).padStart(2,'0');
+  if(!tickClock._lastInfo||tickClock._lastInfo!==curCache()){tickClock._lastInfo=curCache();renderSessInfo();}
+}
+function curCache(){const c=currentSession();return c.id+'-'+selSess;}
+renderSessChips();renderSessInfo();tickClock();setInterval(tickClock,250);
+
+/* boot */
+showView(CUR);
+poll();
 </script>
 </body>
 </html>
+
 """
+
+
+_MANIFEST_JSON = (
+    '{"name":"VIVA-MON.labs \u00b7 \u062f\u0627\u0634\u0628\u0648\u0631\u062f \u0644\u0627\u06cc\u0648 \u0645\u0639\u0627\u0645\u0644\u0627\u062a",'
+    '"short_name":"VIVA-MON",'
+    '"description":"VIVA-MON.labs live trading dashboard \u00b7 By VAHID LESANI",'
+    '"id":"/viva/","start_url":"/viva/","scope":"/viva/",'
+    '"display":"standalone","orientation":"portrait",'
+    '"theme_color":"#0b0f17","background_color":"#0b0f17","lang":"fa","dir":"rtl",'
+    '"icons":['
+    '{"src":"icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},'
+    '{"src":"icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"}]}'
+)
+
+_SW_JS = (
+    "const C='viva-static-v1';"
+    "const A=['/viva/icon-192.png','/viva/icon-512.png',"
+    "'/viva/apple-touch-icon.png','/viva/logo.png','/viva/favicon.png',"
+    "'/viva/manifest.webmanifest'];"
+    "self.addEventListener('install',e=>{e.waitUntil("
+    "caches.open(C).then(c=>c.addAll(A)).then(()=>self.skipWaiting())"
+    ".catch(()=>{}));});"
+    "self.addEventListener('activate',e=>{e.waitUntil("
+    "caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==C)"
+    ".map(k=>caches.delete(k)))).then(()=>clients.claim()));});"
+    "self.addEventListener('fetch',e=>{"
+    "try{const u=new URL(e.request.url);"
+    "if(u.origin===location.origin&&A.indexOf(u.pathname)>=0){"
+    "e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)"
+    ".then(res=>{const cl=res.clone();caches.open(C)"
+    ".then(c=>c.put(e.request,cl));return res;}).catch(()=>r)));}}"
+    "catch(err){}});"
+)
 
 
 def install_viva_live(app) -> bool:
@@ -453,9 +999,66 @@ def install_viva_live(app) -> bool:
         if not _authorized():
             return jsonify({"error": "unauthorized"}), 401
         try:
-            return jsonify(_state_cached())
+            live = str(request.args.get("price") or "") != "0"
+            return jsonify(_state_cached(live=live))
         except Exception as exc:  # never leak internals to the page
             return jsonify({"error": "state_unavailable",
                             "detail": str(exc)[:120]}), 503
+
+    @app.route("/viva/logout", methods=["POST"])
+    def _viva_logout():
+        from flask import redirect
+
+        resp = redirect("/viva", code=303)
+        resp.set_cookie(_COOKIE, "", expires=0, path="/")
+        return resp
+
+    # ── PWA shell (static brand assets only; no data, no auth needed) ──
+    _assets_dir = Path(__file__).resolve().parent / "assets"
+    _icons_dir = _assets_dir / "app_icons"
+
+    def _asset(directory: Path, filename: str, mimetype: str,
+               max_age: int = 86400):
+        from flask import send_from_directory
+
+        resp = send_from_directory(str(directory), filename,
+                                   mimetype=mimetype)
+        resp.headers["Cache-Control"] = f"public, max-age={max_age}"
+        return resp
+
+    @app.route("/viva/manifest.webmanifest", methods=["GET"])
+    def _viva_manifest():
+        resp = make_response(_MANIFEST_JSON)
+        resp.headers["Content-Type"] = "application/manifest+json"
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+
+    @app.route("/viva/sw.js", methods=["GET"])
+    def _viva_sw():
+        resp = make_response(_SW_JS)
+        resp.headers["Content-Type"] = "application/javascript"
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Service-Worker-Allowed"] = "/viva/"
+        return resp
+
+    @app.route("/viva/logo.png", methods=["GET"])
+    def _viva_logo():
+        return _asset(_assets_dir, "vivasignals-logo.png", "image/png")
+
+    @app.route("/viva/icon-192.png", methods=["GET"])
+    def _viva_icon_192():
+        return _asset(_icons_dir, "icon-192.png", "image/png")
+
+    @app.route("/viva/icon-512.png", methods=["GET"])
+    def _viva_icon_512():
+        return _asset(_icons_dir, "icon-512.png", "image/png")
+
+    @app.route("/viva/apple-touch-icon.png", methods=["GET"])
+    def _viva_apple_icon():
+        return _asset(_icons_dir, "apple-touch-icon.png", "image/png")
+
+    @app.route("/viva/favicon.png", methods=["GET"])
+    def _viva_favicon():
+        return _asset(_icons_dir, "favicon.png", "image/png")
 
     return True
