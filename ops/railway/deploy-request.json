@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "555cb18b7c7301a48baea65fe2586a76fed6f52c",
-  "nonce": 71,
-  "note": "Calibration round 2026-12-27 (owner-approved), baseline backup CALIB-BASELINE-20261227 in ops/calibration/. (1) Second entry (e2) removed -> single structural entry; TF plans with >10% stop distance rejected. (2) Money: flat $100@20x -> 24h-volume tiers ($20@10x / $40@12x / $50@15x / $70@20x) shrunk by a fixed $10 risk budget over stop distance. (3) ALBROX targets TF-pure (HTF zones/swings dropped from the ladder). (4) New pre-TP1 triple-confirmed 1m flow exit (book + executed trades + volume surge) and SCALP 6h time-stop. Spot unchanged ($100 flat). Tests: tests/test_calibration_20261227.py + updated law expectations."
+  "base_sha": "a66c32e44363d033c005f554bc3f2a05031de264",
+  "nonce": 72,
+  "note": "Nonce 71 (calibration, base 555cb18) never uploaded: the CI gate correctly refused because unit-tests failed on one spot-card expectation (old $60/$40 two-zone split). Calibration code itself was green except that assert. This request: same calibration (baseline CALIB-BASELINE-20261227) + spot money-block test updated to the single-entry rendering (spot stays flat $100). Full local suite: 2864 passed, 1 failed (that assert, now fixed). base_sha = current release tip a66c32e (nonce-71 merge, undeployed)."
 }
