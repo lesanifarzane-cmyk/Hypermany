@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "ec1cb2ecaa6cb69f98e893a4a7d2f48a0f038a37",
-  "nonce": 73,
-  "note": "VIVA webapp upgrade (owner 2026-12-27): SPA with bottom nav (home / VSM futures / VSMS spot / sessions / settings) + hamburger drawer; home = overall lane results (VSM top, VSMS bottom); lane pages have two-sided active-position chips (blinking green/red, symbol, LONG/SHORT, live price + move %) opening the exact position card; sessions page with brand analog clock per city (Sydney/Tokyo/London/New York) + current-session advisor; settings (light/dark theme, client notifications on TP/close, live-price toggle, poll interval); builder bio page (placeholder until owner sends details); PWA install (manifest + service worker + existing brand icons; SW caches static assets only, API always network). Live price via card_text cached venue maps inside the existing 5s state cache - no new loops. Fixed an RLock deadlock + two-slot state cache found by tests."
+  "base_sha": "04f1639ed669d828bbc05ce0d43945224e4c061e",
+  "nonce": 74,
+  "note": "Webapp round 2 (owner 2026-12-27): (1) dashboard stats anchor -> 2026-12-27 05:00 Tehran (calibration go-live; bot anchor unchanged) so pre-calibration positions leave the app stats; (2) equal-size 2-column position chips -> dedicated position detail page with back key; (3) session hours also shown in Tehran time; (4) bottom nav: home/VSM/VSMS/VIP VSM/macro (sessions+settings move to hamburger only); header pills in their own row (overlap fix); (5) VIP VSM page wired to owner symbol list (smart_money/vip_symbols.py, empty until owner sends ~30 symbols; separate stats, zero added cost); (6) macro page: static FOMC calendar (smart_money/macro_calendar.py; next Jan 27 2027 + countdown, Dec 9 2026 hike to 4.00-4.25% + SEP summary + asset impact cards) - zero live fetching, zero Railway cost increase."
 }
