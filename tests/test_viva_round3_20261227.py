@@ -126,6 +126,16 @@ def test_indicators_next_and_latest_dec27():
     pce_m = {x["label"]: x for x in inds["pce"]["latest"]["metrics"]}
     assert pce_m["PCE هسته (سالانه)"]["actual"] == "3.4%"
     assert pce_m["PCE هسته (سالانه)"]["prev"] == "3.3%"
+    # every metric carries prev/forecast/actual (forecast "—" when the
+    # consensus was not verified); verified forecasts are present
+    for i in inds.values():
+        for x in i["latest"]["metrics"]:
+            assert {"label", "actual", "prev", "forecast"} <= set(x), (i["id"], x)
+    assert m["تغییر اشتغال غیرکشاورزی"]["forecast"] == "+86K"
+    ppi_m = {x["label"]: x for x in inds["ppi"]["latest"]["metrics"]}
+    assert ppi_m["تورم تولیدکننده (سالانه)"]["forecast"] == "5.9%"
+    # archive readings default forecast to "—"
+    assert all(x["forecast"] == "—" for x in inds["nfp"]["archive"][0]["metrics"])
     assert inds["sentiment"]["latest"]["metrics"][0]["actual"] == "56.4"
     # every indicator carries at least one archived (older) reading
     for i in inds.values():
@@ -190,8 +200,12 @@ def test_page_round3_markers(monkeypatch):
     assert "${px}${mv}" not in page
     # live price + % move stay on the full position card
     assert "قیمت لحظه‌ای" in page
-    # macro indicators section + archive key
-    for needle in ('data-mgo="m-indicators"', "شاخص‌های کلیدی اقتصاد آمریکا",
-                   "آرشیو خوانش‌های قبلی", "انتشارهای پیش‌رو",
-                   "آخرین خوانش منتشرشده"):
+    # macro main page = calendar + data keys; each data opens its own
+    # dedicated page (analysis/archive/forecast table live there)
+    for needle in ('data-view="macro-item"', 'macro-back',
+                   "برگشت به تقویم", "روی هر کلید بزنید",
+                   "شاخص‌های کلیدی اقتصاد آمریکا", "renderMacroItem",
+                   "پیش‌بینی", "آرشیو خوانش‌های قبلی",
+                   "آخرین خوانش منتشرشده", "data-cd"):
         assert needle in page, needle
+    assert 'data-mgo=' not in page

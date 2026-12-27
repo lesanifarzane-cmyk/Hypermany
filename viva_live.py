@@ -413,6 +413,13 @@ color:var(--txt);font-family:inherit;font-size:14px;box-shadow:var(--shadow)}
 .pchip .d.long{color:var(--grn)}.pchip .d.short{color:var(--red)}
 .pchip .px{font-family:Consolas,monospace;font-size:12px;color:var(--mut);direction:ltr}
 .pchip .mv{font-family:Consolas,monospace;font-size:12px;font-weight:700;direction:ltr}
+/* macro data keys (main page = calendar + keys only) */
+.mkeys{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.mkey{text-align:right;padding:14px;border-radius:16px;cursor:pointer;border:1px solid var(--line);
+background:linear-gradient(180deg,var(--panel),var(--panel2));color:var(--txt);font-family:inherit;
+box-shadow:var(--shadow);min-width:0}
+.mkey .nm{font-size:15px;font-weight:800;line-height:1.7}
+.mkey .nx{font-size:11.5px;color:var(--mut);margin-top:5px;line-height:1.9}
 /* bottom navigation */
 nav#bottomnav{position:fixed;bottom:0;left:0;right:0;z-index:50;display:flex;
 background:color-mix(in srgb,var(--panel) 92%,transparent);backdrop-filter:blur(12px);
@@ -608,16 +615,17 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
     <div id="pos-detail"></div>
   </section>
 
-  <!-- MACRO -->
+  <!-- MACRO (main: calendar + data keys only) -->
   <section data-view="macro" hidden>
     <h2>🌍 اقتصاد کلان <span class="n">تقویم فدرال رزرو و شاخص‌های کلیدی اقتصاد آمریکا</span></h2>
-    <div class="sesschips" style="justify-content:flex-start;margin-top:4px">
-      <button data-mgo="m-next">📅 جلسه بعدی فدرال رزرو</button>
-      <button data-mgo="m-indicators">📊 شاخص‌های کلیدی آمریکا</button>
-      <button data-mgo="m-last">🏛️ جلسه قبلی: تصمیم و خلاصه</button>
-      <button data-mgo="m-analysis">📊 تحلیل تاثیر بر بازارها</button>
-    </div>
     <div id="macro-body"><div class="empty">در حال بارگذاری تقویم اقتصادی…</div></div>
+  </section>
+
+  <!-- MACRO ITEM DETAIL (one dedicated page per data item) -->
+  <section data-view="macro-item" hidden>
+    <button class="btn ghost" id="macro-back">← برگشت به تقویم</button>
+    <h2 id="macro-item-title">—</h2>
+    <div id="macro-item-body"><div class="empty">در حال بارگذاری…</div></div>
   </section>
 
   <!-- SESSIONS -->
@@ -769,7 +777,7 @@ let POS_LANE='futures';
 function showView(v,anchor){
   CUR=v;
   document.querySelectorAll('[data-view]').forEach(s=>{s.hidden=(s.dataset.view!==v);});
-  const navKey=(v==='position')?POS_LANE:v;
+  const navKey=(v==='position')?POS_LANE:(v==='macro-item'?'macro':v);
   document.querySelectorAll('#bottomnav button').forEach(b=>b.classList.toggle('on',b.dataset.go===navKey));
   document.querySelectorAll('#drawer .mitem[data-go]').forEach(b=>b.classList.toggle('on',b.dataset.go===navKey&&!b.dataset.anchor));
   try{history.replaceState(null,'','#/'+v);}catch(e){}
@@ -777,6 +785,7 @@ function showView(v,anchor){
   if(anchor==='results'){const el=$('results');if(el)el.scrollIntoView({behavior:'smooth'});}
   if(v==='futures'||v==='spot'||v==='vip'||v==='position')poll();
   if(v==='macro')loadMacro();
+  if(v==='macro-item'){loadMacro();renderMacroItem();}
   if(v==='position')renderPos();
 }
 function openPosition(lane,code){
@@ -791,7 +800,7 @@ function closeDrawer(){$('drawer').classList.remove('on');$('scrim').classList.r
 $('burger').addEventListener('click',openDrawer);
 $('scrim').addEventListener('click',closeDrawer);
 (function(){const h=(location.hash||'').replace('#/','').split('/')[0];
-  if(['home','futures','spot','vip','macro','position','sessions','settings','bio'].includes(h))CUR=h;})();
+  if(['home','futures','spot','vip','macro','macro-item','position','sessions','settings','bio'].includes(h))CUR=h;})();
 
 /* ── KPI + card renderers (same visuals as before, split by lane) ── */
 function kpiCard(s,title){
@@ -922,6 +931,7 @@ function renderPos(){
     :'<div class="empty">این پوزیشن دیگر باز نیست؛ به لیست برگردید</div>';
 }
 $('pos-back').addEventListener('click',()=>showView(POS_LANE));
+$('macro-back').addEventListener('click',()=>showView('macro'));
 function kpisHome(d){
   $('home-vsm').innerHTML=kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM فیوچرز')
     +kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM فیوچرز');
@@ -961,7 +971,7 @@ async function loadMacro(){
   if(MACRO||macroLoading)return; macroLoading=true;
   try{
     const r=await fetch('/viva/api/macro',{headers:{'Accept':'application/json'}});
-    if(r.ok){MACRO=await r.json();renderMacro();}
+    if(r.ok){MACRO=await r.json();renderMacro();if(CUR==='macro-item')renderMacroItem();}
     else{$('macro-body').innerHTML='<div class="empty">تقویم اقتصادی موقتاً در دسترس نیست</div>';}
   }catch(e){$('macro-body').innerHTML='<div class="empty">تقویم اقتصادی موقتاً در دسترس نیست</div>';}
 }
@@ -971,53 +981,76 @@ function fmtCd(ms){
         m=Math.floor(s%3600/60),ss=s%60;
   return d+' روز و '+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0');
 }
-setInterval(()=>{const el=$('macro-cd');
-  if(el&&MACRO&&MACRO.next_meeting)el.textContent=fmtCd(new Date(MACRO.next_meeting.decision_iso_utc)-Date.now());},1000);
+let _macroRefreshed=false;
+setInterval(()=>{
+  document.querySelectorAll('[data-cd]').forEach(el=>{
+    el.textContent=fmtCd(new Date(el.dataset.cd)-Date.now());
+  });
+  /* Live at release time: the moment a countdown expires while the page
+     is open, refetch our own static payload ONCE so views flip to their
+     post-release state (numbers themselves land with the curated update). */
+  if(!_macroRefreshed&&MACRO){
+    const due=[...(MACRO.indicators||[])].map(i=>i.next).filter(Boolean)
+      .concat(MACRO.next_meeting?[MACRO.next_meeting]:[]);
+    if(due.some(n=>new Date(n.iso_utc||n.decision_iso_utc||0)-Date.now()<=0)){
+      _macroRefreshed=true;MACRO=null;loadMacro();
+    }
+  }
+},1000);
 function renderMacro(){
-  if(!MACRO)return;const m=MACRO,nx=m.next_meeting||{},lm=m.last_meeting||{};
-  const readingHtml=(r)=>{
-    const rows=(r.metrics||[]).map(x=>`<tr><td>${esc(x.label)}</td><td class="num" style="font-weight:800">${esc(x.actual)}</td><td class="num">${esc(x.prev||'—')}</td></tr>`).join('');
-    return `<div style="margin-top:10px">
-      <div style="font-size:12px;color:var(--mut)">${esc(r.period_fa)} · انتشار: ${esc(r.release_label_fa)}</div>
-      <div style="overflow-x:auto;margin-top:6px"><table>
-        <thead><tr><th>شاخص</th><th class="num">واقعی</th><th class="num">قبلی</th></tr></thead>
-        <tbody>${rows}</tbody></table></div>
-      <p style="color:var(--mut);font-size:13px;line-height:2;margin:8px 0 0">${esc(r.analysis_fa)}</p></div>`;
-  };
-  const inds=m.indicators||[];
-  const upcoming=inds.filter(i=>i.next).slice().sort((a,b)=>a.next.in_days-b.next.in_days);
-  const archHtml=(i)=>(i.archive&&i.archive.length)
-    ? `<details style="margin-top:12px"><summary style="cursor:pointer;color:var(--gold);font-weight:700;font-size:13px">🗂️ آرشیو خوانش‌های قبلی (${i.archive.length})</summary>${i.archive.map(readingHtml).join('')}</details>`:'';
-  const indCards=inds.map(i=>`
-     <div class="card">
-       <div class="top"><span style="font-size:15px;font-weight:800">${esc(i.icon||'')} ${esc(i.name_fa)}</span>
-       <span style="font-size:11px;color:var(--mut);direction:ltr">${esc(i.name_en||'')}</span></div>
-       <div style="font-size:11.5px;color:var(--mut);margin-top:2px">${esc(i.agency_fa||'')}</div>
-       ${i.next?`<div class="tip" style="margin-top:10px">📅 انتشار بعدی: <b>${esc(i.next.label_fa)}</b> · ساعت <b>${esc(i.next.tehran)}</b> تهران <span style="color:var(--mut)">(${esc(i.next.et_time)} به وقت آمریکا · تا انتشار: ${i.next.in_days} روز)</span></div>`:'<div class="tip" style="margin-top:10px">📅 زمان‌بندی بعدی به‌زودی منتشر می‌شود</div>'}
-       <p style="color:var(--mut);font-size:12.5px;line-height:1.9;margin:10px 0 0">${esc(i.why_fa||'')}</p>
-       ${i.latest?`<h4 style="margin:12px 0 0;font-size:14px">📌 آخرین خوانش منتشرشده</h4>${readingHtml(i.latest)}`:'<p style="color:var(--mut)">خوانشی منتشر نشده است</p>'}
-       ${archHtml(i)}
-     </div>`).join('');
+  if(!MACRO)return;const m=MACRO,nx=m.next_meeting||{};
   const rows=m.meetings.map(x=>`<tr>
     <td style="font-weight:700">${esc(x.label_fa)}</td>
     <td>${x.is_strategy?'<span class="badge" style="background:#3b2f05;color:var(--amb)">جلسه استراتژی (بدون تصمیم نرخ)</span>':'تصمیم نرخ'+(x.sep?' <span class="badge b-win">+ نمودار نقطه‌ای</span>':'')}</td>
     <td class="num">${x.is_strategy?'—':esc(x.tehran)}</td></tr>`).join('');
+  const keyBtn=(id,icon,name,sub)=>`<button class="mkey" data-mi="${esc(id)}">
+      <div class="nm">${esc(icon)} ${esc(name)}</div>
+      <div class="nx">${sub}</div></button>`;
+  const fomcKey=keyBtn('fomc','🏛️','فدرال رزرو (FOMC)',
+    nx.label_fa?`جلسه بعدی: <b>${esc(nx.label_fa)}</b><br>ساعت ${esc(nx.tehran||'—')} تهران`:'تقویم و تحلیل فدرال رزرو');
+  const indKeys=(m.indicators||[]).slice()
+    .sort((a,b)=>((a.next?a.next.in_days:1e9))-((b.next?b.next.in_days:1e9)))
+    .map(i=>keyBtn(i.id,i.icon||'',i.name_fa,
+      i.next?`انتشار بعدی: <b>${esc(i.next.label_fa)}</b><br>ساعت ${esc(i.next.tehran)} تهران`:'زمان‌بندی بعدی به‌زودی'))
+    .join('');
   $('macro-body').innerHTML=`
-   <div class="sessinfo" id="m-next" style="margin:14px 0 0;max-width:none">
-     <h3>📅 جلسه‌ی بعدی فدرال رزرو (FOMC)</h3>
+   <div class="sessinfo" style="margin:14px 0 0;max-width:none">
+     <h3>📅 جلسه بعدی فدرال رزرو (FOMC)</h3>
      <div style="font-size:20px;font-weight:900">${esc(nx.label_fa||'—')}</div>
      <div style="color:var(--mut);font-size:13px;line-height:2.1;margin-top:6px">
        اعلام تصمیم نرخ: ساعت ۱۴:۰۰ به وقت آمریکا = <b style="color:var(--gold);font-size:15px">${esc(nx.tehran||'—')} به وقت تهران</b><br>
        کنفرانس خبری رئیس فدرال: ۳۰ دقیقه بعد از اعلام<br>
-       ⏳ شمارش معکوس تا اعلام تصمیم: <b id="macro-cd" style="color:var(--gold);direction:ltr;display:inline-block">${fmtCd(new Date(nx.decision_iso_utc||0)-Date.now())}</b>
+       ⏳ شمارش معکوس تا اعلام تصمیم: <b id="macro-cd" data-cd="${esc(nx.decision_iso_utc||'')}" style="color:var(--gold);direction:ltr;display:inline-block">${fmtCd(new Date(nx.decision_iso_utc||0)-Date.now())}</b>
      </div>
    </div>
-   <h3 style="margin-top:24px" id="m-indicators">📊 شاخص‌های کلیدی اقتصاد آمریکا</h3>
-   <div class="tip" style="margin-top:10px">⏭️ <b>انتشارهای پیش‌رو:</b> ${upcoming.map(i=>`${esc(i.icon)} ${esc(i.name_fa)}: <b>${esc(i.next.label_fa)}</b> ساعت ${esc(i.next.tehran)} تهران (تا انتشار: ${i.next.in_days} روز)`).join(' · ')||'—'}</div>
-   <div class="grid" style="margin-top:12px">${indCards}</div>
-   <div class="tip" style="margin-top:14px">ℹ️ ${esc(m.indicators_note_fa||'')}</div>
-   <h3 style="margin-top:24px">🏛️ جلسه‌ی قبلی: تصمیم و خلاصه</h3>
-   <div class="sessinfo" id="m-last" style="margin:0;max-width:none">
+   <h3 style="margin-top:24px">📊 داده‌های اقتصادی — برای جزئیات، روی هر کلید بزنید</h3>
+   <div class="mkeys">${fomcKey}${indKeys}</div>
+   <h3 style="margin-top:24px">🗓️ تقویم جلسات فدرال رزرو</h3>
+   <div style="overflow-x:auto"><table>
+     <thead><tr><th>جلسه (روز اعلام تصمیم)</th><th>نوع</th><th class="num">ساعت تهران</th></tr></thead>
+     <tbody>${rows}</tbody></table></div>
+   <div class="tip" style="margin-top:14px">ℹ️ ${esc(m.note_fa||'')}</div>`;
+  document.querySelectorAll('.mkey').forEach(b=>b.addEventListener('click',()=>openMacroItem(b.dataset.mi)));
+}
+let MACRO_ITEM=null;
+function openMacroItem(id){MACRO_ITEM=id;showView('macro-item');}
+function readingHtml(r){
+  const rows=(r.metrics||[]).map(x=>`<tr><td>${esc(x.label)}</td><td class="num">${esc(x.prev||'—')}</td><td class="num">${esc(x.forecast||'—')}</td><td class="num" style="font-weight:800">${esc(x.actual)}</td></tr>`).join('');
+  return `<div style="margin-top:10px">
+    <div style="font-size:12px;color:var(--mut)">${esc(r.period_fa)} · انتشار: ${esc(r.release_label_fa)}</div>
+    <div style="overflow-x:auto;margin-top:6px"><table>
+      <thead><tr><th>شاخص</th><th class="num">قبلی</th><th class="num">پیش‌بینی</th><th class="num">واقعی</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+    <p style="color:var(--mut);font-size:13px;line-height:2;margin:8px 0 0">${esc(r.analysis_fa)}</p></div>`;
+}
+function renderMacroItem(){
+  if(!MACRO){$('macro-item-body').innerHTML='<div class="empty">در حال بارگذاری…</div>';return;}
+  const m=MACRO,id=MACRO_ITEM||'fomc';
+  if(id==='fomc'){
+    const lm=m.last_meeting||{};
+    $('macro-item-title').innerHTML='🏛️ فدرال رزرو (FOMC)';
+    $('macro-item-body').innerHTML=`
+   <div class="sessinfo" style="margin:14px 0 0;max-width:none">
      <h3 style="color:var(--txt)">${esc(lm.date_fa||'—')} · ${esc(lm.decision_fa||'')}</div>
      <div style="color:var(--mut);font-size:12.5px;line-height:2">
        <span class="badge b-win">${esc(lm.range||'')}</span>
@@ -1027,23 +1060,39 @@ function renderMacro(){
      <div class="tip" style="margin-top:12px">📍 <b>نمودار نقطه‌ای (SEP):</b> ${esc(lm.sep_fa||'')}</div>
      <div class="tip" style="margin-top:10px">🗂️ <b>دقایق جلسه:</b> ${esc(lm.minutes_fa||'')} <span style="color:var(--gold)">(${esc(lm.minutes_date_fa||'')})</span></div>
    </div>
-   <h3 style="margin-top:24px" id="m-analysis-anchor">📊 تحلیل تاثیر بر بازارها</h3>
-   <div class="grid" id="m-analysis" style="margin-top:0">${(m.analysis||[]).map(a=>`
+   <h3 style="margin-top:24px">📊 تحلیل تاثیر بر بازارها</h3>
+   <div class="grid" style="margin-top:0">${(m.analysis||[]).map(a=>`
      <div class="card">
        <div class="top"><span style="font-size:15px;font-weight:800">${esc(a.icon||'')} ${esc(a.asset)}</span>
        <span class="badge ${a.stance_class==='neg'?'b-lose':a.stance_class==='pos'?'b-win':''}"${a.stance_class==='amb'?' style="background:#3b2f05;color:var(--amb)"':''}>${esc(a.stance||'')}</span></div>
        <p style="color:var(--mut);font-size:13px;line-height:2;margin:10px 0 0">${esc(a.text_fa||'')}</p>
-     </div>`).join('')}</div>
-   <h3 style="margin-top:24px">🗓️ تقویم جلسات آینده</h3>
-   <div style="overflow-x:auto"><table>
-     <thead><tr><th>جلسه (روز اعلام تصمیم)</th><th>نوع</th><th class="num">ساعت تهران</th></tr></thead>
-     <tbody>${rows}</tbody></table></div>
-   <div class="tip" style="margin-top:14px">ℹ️ ${esc(m.note_fa||'')}</div>`;
+     </div>`).join('')}</div>`;
+    return;
+  }
+  const i=(m.indicators||[]).find(x=>x.id===id);
+  if(!i){$('macro-item-title').textContent='—';$('macro-item-body').innerHTML='<div class="empty">این داده پیدا نشد</div>';return;}
+  $('macro-item-title').innerHTML=`${esc(i.icon||'')} ${esc(i.name_fa)} <span class="n" style="direction:ltr">${esc(i.name_en||'')}</span>`;
+  const nx=i.next;
+  const passed=!!(nx&&new Date(nx.iso_utc)-Date.now()<=0);
+  const archHtml=(i.archive&&i.archive.length)
+    ? `<details style="margin-top:14px"><summary style="cursor:pointer;color:var(--gold);font-weight:700;font-size:13px">🗂️ آرشیو خوانش‌های قبلی (${i.archive.length})</summary>${i.archive.map(readingHtml).join('')}</details>`:'';
+  $('macro-item-body').innerHTML=`
+   <div style="font-size:12px;color:var(--mut)">${esc(i.agency_fa||'')}</div>
+   <p style="color:var(--mut);font-size:13px;line-height:2;margin:8px 0 0">${esc(i.why_fa||'')}</p>
+   ${nx?`<div class="sessinfo" style="margin:14px 0 0;max-width:none">
+     <h3>📅 انتشار بعدی</h3>
+     <div style="font-size:19px;font-weight:900">${esc(nx.label_fa)}</div>
+     <div style="color:var(--mut);font-size:13px;line-height:2.1;margin-top:6px">
+       ساعت <b style="color:var(--gold)">${esc(nx.tehran)} به وقت تهران</b> <span style="color:var(--mut)">(${esc(nx.et_time)} به وقت آمریکا)</span><br>
+       ⏳ شمارش معکوس تا انتشار: <b data-cd="${esc(nx.iso_utc||'')}" style="color:var(--gold);direction:ltr;display:inline-block">${fmtCd(new Date(nx.iso_utc||0)-Date.now())}</b>
+       ${passed?'<div class="tip" style="margin-top:10px">🔔 انتشار انجام شده است — عدد واقعی پس از اعلام رسمی، همین‌جا به‌روز می‌شود.</div>':''}
+     </div>
+   </div>`:'<div class="tip" style="margin-top:12px">📅 زمان‌بندی انتشار بعدی به‌زودی اعلام می‌شود.</div>'}
+   <h3 style="margin-top:24px">📌 آخرین خوانش منتشرشده</h3>
+   ${i.latest?readingHtml(i.latest):'<div class="empty">خوانشی منتشر نشده است</div>'}
+   ${archHtml}
+   <div class="tip" style="margin-top:14px">ℹ️ ${esc(m.indicators_note_fa||'')}</div>`;
 }
-document.querySelectorAll('[data-mgo]').forEach(b=>b.addEventListener('click',async()=>{
-  await loadMacro();
-  const el=$(b.dataset.mgo);if(el)el.scrollIntoView({behavior:'smooth'});
-}));
 /* ── sessions: analog clock + current-session advisor ── */
 const SESSIONS=[
  {id:'sydney',fa:'سیدنی',en:'Sydney',tz:'Australia/Sydney',open:21,close:6,color:'#38bdf8',
