@@ -129,7 +129,7 @@ def test_page_round2_markers(monkeypatch):
     for needle in ("VIP VSM", "اقتصاد کلان", "pos-back", "openPosition",
                    "به وقت تهران", "۱۱:۳۰ تا ۲۰:۳۰", "۱۶:۳۰ تا ۰۰:۳۰",
                    "macro-cd", "جلسه بعدی فدرال رزرو",
-                   "grid-template-columns:repeat(auto-fill,minmax(158px,1fr))",
+                   "grid-template-columns:1fr 1fr",
                    'data-go="vip"', 'data-go="macro"'):
         assert needle in page, needle
     # bottom nav must NOT carry sessions/settings anymore

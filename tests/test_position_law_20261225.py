@@ -184,10 +184,10 @@ def _bars(px0=100.0, step_px=0.1, vol_q=10_000.0):
     return bars
 
 
-def _ignite_engine(**kw):
+def _ignite_engine(bars=None, **kw):
     from smart_money.volume_ignite import IgnitionEngine, VolumeIgnitionRegistry
     sent, charts = [], []
-    bars = _bars()
+    bars = bars if bars is not None else _bars()
 
     def kl(sym, interval, limit):
         return list(bars[-int(limit):])
@@ -230,7 +230,11 @@ def test_ignite_confirm_never_publishes_to_innovation():
 
 def test_ignite_confirm_tracks_position():
     tracked = []
-    eng, sent, charts = _ignite_engine(track_fn=tracked.append)
+    # Quality gate 2026-12-27: the default gentle tape builds a plan whose
+    # TP1 cannot pay for its stop (RR_TP1_LOW -> withheld by design); use
+    # a stronger tape whose ladder passes rr_tp1 >= 0.75 / EV >= 1.10R.
+    eng, sent, charts = _ignite_engine(bars=_bars(step_px=0.5),
+                                       track_fn=tracked.append)
     eng._confirm("AAAUSDT", dict(_PAYLOAD), lane="VSM")
     assert sent or charts
     assert tracked and tracked[0]["lane"] == "VSM"

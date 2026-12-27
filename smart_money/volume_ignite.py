@@ -1272,6 +1272,19 @@ class IgnitionEngine(threading.Thread):
                 self._log(f"volume-ignite confirm[{sym}] lane={lane_u} "
                           f"suppressed (position already active)")
                 return
+        # Quality gate (owner 2026-12-27): loss-streak pause per symbol
+        # (both lanes; closes from both lanes feed the streak).  The
+        # payout-structure check lives at plan construction in
+        # _confirm_full_vsm / flow_engine._publish.  Fail-open.
+        try:
+            from smart_money.quality_gate import pause_active as _q_pause
+
+            if _q_pause(str(sym)):
+                self._log(f"volume-ignite confirm[{sym}] lane={lane_u} "
+                          f"WITHHELD quality-gate loss-streak-pause")
+                return
+        except Exception:
+            pass
         full = None
         try:
             if lane_u == "VSM":
@@ -1496,6 +1509,7 @@ class IgnitionEngine(threading.Thread):
             if not _ok:
                 raise _VolumeWithheld(_why)
         plan = bundle = None
+        _q_reason = ""
         try:
             from smart_money.vsm_albrox import build_albrox_plan, plan_mm
             loader = self._klines_loader(sym)
@@ -1504,6 +1518,7 @@ class IgnitionEngine(threading.Thread):
                 if built is not None:
                     plan, bundle = built
                     sig["mm"] = plan_mm(plan)
+                    _q_reason = str(sig["mm"].get("quality_reject") or "")
                     sig["albrox"] = {
                         k: plan[k] for k in (
                             "base", "symbol", "direction", "entry", "e2",
@@ -1513,6 +1528,13 @@ class IgnitionEngine(threading.Thread):
         except Exception as exc:
             self._log(f"volume-ignite albrox plan[{sym}] failed: {exc}")
             plan = None
+        # Quality gate (owner 2026-12-27): payout structure cannot pay
+        # for the stop (rr_tp1 < 0.75 or leg-weighted EV < 1.10R) ->
+        # withhold the confirmation COMPLETELY (same semantics as the
+        # missing-volume withhold above; raised OUTSIDE the plan try so
+        # it is not swallowed as a plan failure).
+        if _q_reason:
+            raise _VolumeWithheld(f"quality-gate {_q_reason}")
         try:
             from smart_money.golden import golden_from_flow_metrics
             gsig = golden_from_flow_metrics(
