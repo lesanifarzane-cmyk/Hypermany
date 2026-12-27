@@ -154,12 +154,16 @@ def test_leverage_20_in_flow_and_plan_mm():
                          high_10h=110.0, cfg=FlowEngineConfig())
     assert mm["leverage"] == 20
     from smart_money.vsm_albrox import plan_mm
-    plan = {"entry": 100.0, "stop": 97.0, "direction": "LONG", "e2": 99.0,
+    plan = {"entry": 100.0, "stop": 97.0, "direction": "LONG", "e2": 100.0,
             "tf": "30m",
             "ladder": {"targets": [103.0, 106.0, 110.0],
                        "weights": [50.0, 25.0, 25.0],
                        "trail_stops": [True, True]}}
-    assert plan_mm(plan)["leverage"] == 20
+    # Calibration 2026-12-27: leverage is tiered by 24h turnover — unknown
+    # turnover takes the safest tier (10x); a >$7M coin keeps 20x.
+    assert plan_mm(plan)["leverage"] == 10
+    assert plan_mm({**plan, "usd24": 8_000_000.0})["leverage"] == 20
+    assert plan_mm({**plan, "usd24": 8_000_000.0})["entry2"] == 0.0
 
 
 # ── ignite guards ────────────────────────────────────────────────────────

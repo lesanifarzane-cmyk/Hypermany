@@ -2073,7 +2073,15 @@ class FlowEngineWorker:
             # Money management (owner 2026-12-22): $1,000 cross capital ·
             # $100 entry (10%) · 60% live / 40% safe-entry (e2) split.
             "capital": float(position_money.ACCOUNT_USD),
-            "position_usd": float(position_money.POSITION_USD),
+            # Calibration 2026-12-27: tier margin shrunk by the $10 risk
+            # budget (mm carries it; legacy plans keep the flat $100).
+            "position_usd": float(mm.get("margin_usd")
+                                  or position_money.POSITION_USD),
+            "vol24_usd": float(mm.get("vol24_usd") or 0.0),
+            "tier_label": str(mm.get("tier_label") or ""),
+            "stop_frac": float(mm.get("stop_frac") or 0.0),
+            "strat": str((sig.get("albrox") or {}).get("style")
+                         or mm.get("style") or sig.get("style") or ""),
             # Owner 2026-12-26: leverage-aware money math + win-rate card
             # linking (exact text/id of the confirmation card to edit).
             "leverage": int(mm.get("leverage") or 20),
@@ -2208,6 +2216,122 @@ class FlowEngineWorker:
             return None
         return {"buy_usd": buy, "sell_usd": total - buy,
                 "total_usd": total, "buy_share": buy / total}
+
+    # Calibration 2026-12-27 (owner proposal, professionalised): full close
+    # at any positive profit BEFORE TP1 when the completed 1m candle shows
+    # the book, the executed taker flow AND the volume all strongly against
+    # the position (stop-hunt ahead).  All three legs must agree on the
+    # last COMPLETED 1m bar — a single-leg spike never closes (fake-out
+    # guard); an empty book keeps the trade open (honest unknown).
+    FLOW_EXIT_BOOK_SHARE = 0.60     # opposing share of visible book USD
+    FLOW_EXIT_TRADE_SHARE = 0.55    # opposing share of executed 1m volume
+    FLOW_EXIT_VOL_RATIO = 1.5       # last 1m volume vs mean of prior 10
+
+    def _flow_exit_check(self, state: Mapping[str, Any] | None, px: float):
+        """Triple-confirmed 1m flow exit — dict or None (see constants)."""
+        if state is None:
+            return None
+        direction = str(state.get("direction") or "LONG").upper()
+        entry = float(state.get("entry") or 0.0)
+        if entry <= 0 or float(px or 0.0) <= 0:
+            return None
+        in_profit = (float(px) > entry) if direction == "LONG" \
+            else (float(px) < entry)
+        if not in_profit:
+            return None
+        symbol = str(state.get("symbol") or "")
+        if not symbol:
+            return None
+        try:
+            if self.klines_fn is not None:
+                bars = list(self.klines_fn(symbol, interval="1m", limit=30)
+                            or [])
+            else:
+                bars = fetch_flow_klines(symbol, interval="1m", limit=30) or []
+        except Exception:
+            return None
+        if len(bars) < 13:
+            return None
+        completed = list(bars)[:-1]  # drop the forming candle
+        try:
+            _supplement_bars_with_purity(symbol, completed)
+        except Exception:
+            pass
+        last = completed[-1]
+        vol_last = float(last.get("volume_quote") or 0.0)
+        tb_last = float(last.get("taker_buy_quote") or 0.0)
+        if vol_last <= 0 or tb_last <= 0:
+            return None
+        prior_vols = [float(b.get("volume_quote") or 0.0)
+                      for b in completed[-11:-1]]
+        prior_vols = [v for v in prior_vols if v > 0]
+        if len(prior_vols) < 8:
+            return None
+        mean_prior = sum(prior_vols) / len(prior_vols)
+        if mean_prior <= 0 or vol_last < self.FLOW_EXIT_VOL_RATIO * mean_prior:
+            return None
+        buy_share = tb_last / vol_last
+        opposing_trades = (1.0 - buy_share) if direction == "LONG" else buy_share
+        if opposing_trades < self.FLOW_EXIT_TRADE_SHARE:
+            return None
+        try:
+            book = fetch_flow_depth(symbol)
+        except Exception:
+            return None
+        def _usd(levels) -> float:
+            tot = 0.0
+            for row in (levels or ())[:100]:
+                try:
+                    tot += float(row[0]) * float(row[1])
+                except Exception:
+                    continue
+            return tot
+        bid_usd = _usd((book or {}).get("bids"))
+        ask_usd = _usd((book or {}).get("asks"))
+        if bid_usd <= 0 or ask_usd <= 0:
+            return None
+        book_opp = (ask_usd / (ask_usd + bid_usd)) if direction == "LONG" \
+            else (bid_usd / (ask_usd + bid_usd))
+        if book_opp < self.FLOW_EXIT_BOOK_SHARE:
+            return None
+        detail = ("خروج کامل فلوئی: سفارش‌ها و معاملات ۱دقیقه‌ای علیه پوزیشن "
+                  "با حجم غیرعادی (شکار استاپ محتمل)"
+                  if direction == "LONG" else
+                  "خروج کامل فلوئی: سفارش‌ها و معاملات ۱دقیقه‌ای علیه پوزیشن "
+                  "با حجم غیرعادی (شکار استاپ محتمل)")
+        return {"reason": "FLOW_EXIT", "buy_share": buy_share,
+                "detail_fa": detail}
+
+    # Calibration 2026-12-27: SCALP time-stop — a scalp that after 6 hours
+    # has hit no target and moved <0.5% in favour is a dead trade; capital
+    # returns instead of bleeding to the initial stop over 15–23h.
+    SCALP_TIME_STOP_MS = 6 * 3600 * 1000
+    SCALP_TIME_STOP_MIN_MOVE = 0.005   # favourable move fraction required
+
+    def _scalp_time_stop_check(self, state: Mapping[str, Any] | None,
+                               px: float, now_ms: int):
+        """SCALP aged past the time-stop with no progress — dict or None."""
+        if state is None:
+            return None
+        if str(state.get("strat") or "").upper() != "SCALP":
+            return None
+        if state.get("hits"):
+            return None
+        opened = int(state.get("opened_at_ms") or 0)
+        if opened <= 0 or int(now_ms or 0) - opened < self.SCALP_TIME_STOP_MS:
+            return None
+        entry = float(state.get("entry") or 0.0)
+        px_v = float(px or 0.0)
+        if entry <= 0 or px_v <= 0:
+            return None
+        direction = str(state.get("direction") or "LONG").upper()
+        move = ((px_v - entry) / entry) if direction == "LONG" \
+            else ((entry - px_v) / entry)
+        if move >= self.SCALP_TIME_STOP_MIN_MOVE:
+            return None
+        return {"reason": "TIME_STOP",
+                "detail_fa": "بستن زمانی معامله‌ی اسکلپ بدون پیشرفت کافی",
+                "reason_code": "CLOSED_TIME_STOP"}
 
     def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float,
                              *, severe_only: bool = False):
@@ -2502,9 +2626,23 @@ class FlowEngineWorker:
         in_profit = (float(px) > entry) if direction == "LONG" else (float(px) < entry)
         if not in_profit:
             return None
-        em = self._flow_fade_emergency(state, float(px),
-                                       severe_only=bool(severe_flow))
+        # Calibration 2026-12-27: before TP1, the triple-confirmed 1m flow
+        # exit (book + executed trades + volume surge, all against us on
+        # the last completed candle) closes the FULL position at whatever
+        # positive profit exists — ahead of a likely stop-hunt.
+        em = None
         kind = "flow"
+        if not tp1_hit:
+            try:
+                em = self._flow_exit_check(state, float(px))
+            except Exception:
+                em = None
+            if em is not None:
+                kind = "flowexit"
+        if em is None:
+            em = self._flow_fade_emergency(state, float(px),
+                                           severe_only=bool(severe_flow))
+            kind = "flow"
         if em is None:
             # Reversal-candle leg: fetch the pattern, then let the strict
             # three-leg rule decide (zone + opposing flow + depth).
@@ -3019,11 +3157,21 @@ class FlowEngineWorker:
                 # Zone exit first (owner 2026-12-25): reaching the major
                 # supply/demand zone with opposing net dominance closes
                 # the leg right there; the flip needs a fresh signal.
+                # SCALP time-stop first (calibration 2026-12-27): a scalp
+                # older than 6h with no TP hit and <0.5% progress closes
+                # here instead of bleeding into the initial stop.
+                close_detail = None
                 try:
-                    close_detail = self._zone_exit_check(new_state,
-                                                         float(px))
+                    close_detail = self._scalp_time_stop_check(
+                        new_state, float(px), int(now_ms))
                 except Exception:
                     close_detail = None
+                if close_detail is None:
+                    try:
+                        close_detail = self._zone_exit_check(new_state,
+                                                             float(px))
+                    except Exception:
+                        close_detail = None
                 if close_detail is None:
                     try:
                         close_detail = self._emergency_exit_check(
