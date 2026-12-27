@@ -37,6 +37,34 @@ logger = logging.getLogger(__name__)
 CHART_TFS: tuple[str, ...] = ("30m", "1h", "4h", "1d")
 PICK_TFS: tuple[str, ...] = ("30m", "1h", "4h")
 
+# ── payout-structure quality gate (owner 2026-12-27) ─────────────────────
+# Diagnosis: ~64% win rate yet net-negative $ because the average loss was
+# ~2.1x the average win.  Risk-budget sizing caps the loss side; this gate
+# rejects plans whose TARGET structure cannot pay for the stop:
+#   rr_tp1 < 0.75  -> TP1 too close: needs a ~69% TP1-hit rate to break even
+#   ev_r   < 1.10  -> leg-weighted (60/20/20) reward multiple too thin
+QUALITY_RR1_MIN = 0.75
+QUALITY_EV_MIN = 1.10
+
+
+def quality_reject_for(entry: float, targets, risk: float) -> tuple[str, float, float]:
+    """(reason, rr_tp1, ev_r) for a candidate plan's payout structure.
+
+    ``reason`` is empty when the plan passes; callers WITHHOLD the signal
+    on a non-empty reason (the plan is never published chartless instead).
+    """
+    risk_v = abs(float(risk or 0.0)) or 1e-9
+    entry_v = float(entry or 0.0)
+    rrs = [abs(float(t or 0.0) - entry_v) / risk_v for t in (targets or ())]
+    rr_tp1 = rrs[0] if rrs else 0.0
+    padded = (rrs + [0.0, 0.0, 0.0])[:3]
+    ev_r = 0.6 * padded[0] + 0.2 * padded[1] + 0.2 * padded[2]
+    if rr_tp1 < QUALITY_RR1_MIN:
+        return "RR_TP1_LOW", rr_tp1, ev_r
+    if ev_r < QUALITY_EV_MIN:
+        return "EV_LOW", rr_tp1, ev_r
+    return "", rr_tp1, ev_r
+
 _TF_LIMIT = {"30m": 240, "1h": 240, "4h": 240, "1d": 180}
 _BAR_HOURS = {"30m": 0.5, "1h": 1.0, "4h": 4.0, "1d": 24.0}
 
@@ -312,6 +340,8 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
     targets = [float(t) for t in (best["ladder"].get("targets") or ())]
     if not targets:
         return None
+    _q_reason, _rr_tp1, _ev_r = quality_reject_for(
+        entry, targets, float(best["risk"]))
     render_zones = _select_chart_render_zones(
         best["matched_rz"], best["all_trig_rz"], direction=direction,
         entry=entry, stop=stop_val, tp1=float(targets[0]))
@@ -325,6 +355,9 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
         "base_score": float(best["base_score"]), "atr": float(best["atr"]),
         # Calibration 2026-12-27: 24h turnover drives margin/leverage tier.
         "usd24": _plan_usd24(sig, bundle),
+        # Quality gate 2026-12-27: payout structure ("" = pass).
+        "rr_tp1": float(_rr_tp1), "ev_r": float(_ev_r),
+        "quality_reject": _q_reason,
     }
     return plan, bundle
 
@@ -336,6 +369,19 @@ def _plan_sizing(plan: Mapping[str, Any]) -> dict[str, Any]:
     return margin_for_trade(
         float(plan.get("usd24") or 0.0), float(plan["entry"]),
         float(plan["stop"]), str(plan["direction"]))
+
+
+def quality_reject(sig) -> str:
+    """The plan-level quality verdict ("" when the plan passed the gate)."""
+    s = sig or {}
+    for src in (s, s.get("mm") or {}):
+        if not isinstance(src, Mapping):
+            continue
+        for k in ("quality_reject", "quality_reject_vsm", "quality_reject_mm"):
+            v = str(src.get(k) or "")
+            if v:
+                return v
+    return ""
 
 
 def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -375,6 +421,9 @@ def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
         "risk_usd": float(sizing["risk_usd"]),
         "stop_frac": float(sizing["stop_frac"]),
         "entry2": 0.0,
+        "rr_tp1": float(plan.get("rr_tp1") or 0.0),
+        "ev_r": float(plan.get("ev_r") or 0.0),
+        "quality_reject": str(plan.get("quality_reject") or ""),
         "style": str(plan.get("style") or ""),
         "albrox": True, "albrox_tf": str(plan["tf"]),
     }

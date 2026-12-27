@@ -1789,6 +1789,16 @@ class FlowEngineWorker:
         # updates (never a new standalone card / new code).  After the
         # position closes the code is freed and the NEXT signal uses a new ID.
         base = str(sig.get("base") or "").upper()
+        # Quality gate (owner 2026-12-27): a symbol on a 2-loss streak
+        # is paused for fresh signals for 12h.  Fail-open on any error.
+        try:
+            from smart_money.quality_gate import pause_active as _q_pause
+
+            if _q_pause(base):
+                logger.info("flow_withheld_quality_pause base=%s", base)
+                return False
+        except Exception:
+            pass
         open_pos = self._position_open(base)
         if open_pos is not None:
             # Owner 2026-12-25 one-active-signal law: while a position is
@@ -1827,6 +1837,47 @@ class FlowEngineWorker:
             # sequence is wired in production).
             code = (f"VIVA-HYMY-V{int(now_ms) % 100_000_000:08d}"
                     f"-{time.time_ns() % 100_000:05d}")
+        # (symcard:first-card write happens AFTER the quality gate below,
+        # so a withheld signal leaves no stranded repeat-reply state.)
+        # ALBROX setup handoff (owner 2026-12-20): VSM chose symbol+entry only;
+        # the analytical chart, TP ladder, stop, trailing and money management
+        # now come from the ALBROX setup engines — the very wallet-chart
+        # pipeline (find_structural_stop / target zones / ladder / smart-money
+        # MM / attach_chart_geometry / render_viva_chart).  On ANY failure the
+        # legacy flow plan + chart keep the signal alive.
+        sig_out: dict[str, Any] = dict(sig)
+        plan = None
+        bundle = None
+        _q_reason = ""
+        try:
+            from smart_money.vsm_albrox import build_albrox_plan, plan_mm
+            built = build_albrox_plan(
+                sig_out, klines_loader=(self.klines_fn or fetch_flow_klines))
+            if built is not None:
+                plan, bundle = built
+                sig_out["mm"] = plan_mm(plan)
+                _q_reason = str(sig_out["mm"].get("quality_reject") or "")
+                sig_out["albrox"] = {
+                    k: plan[k] for k in (
+                        "base", "symbol", "direction", "entry", "e2", "stop",
+                        "sl_info", "ladder", "tp_sources", "render_zones",
+                        "tf", "style", "risk")}
+        except Exception:
+            logger.warning("vsm_albrox_plan_failed symbol=%s",
+                           sig.get("symbol"), exc_info=True)
+            plan = None
+        # Quality gate (owner 2026-12-27): a plan whose payout structure
+        # cannot pay for its stop (rr_tp1 < 0.75 or leg-weighted EV < 1.10R)
+        # is WITHHELD entirely -- never published on the legacy fallback.
+        # Checked BEFORE the symcard:first-card write so a withheld signal
+        # leaves no stranded repeat-reply state.
+        if _q_reason:
+            logger.info("flow_withheld_quality base=%s dir=%s reason=%s "
+                        "rr_tp1=%.3f ev_r=%.3f", base, sig.get("direction"),
+                        _q_reason,
+                        float(sig_out["mm"].get("rr_tp1") or 0.0),
+                        float(sig_out["mm"].get("ev_r") or 0.0))
+            return False
         # remember the FIRST card of this symbol so repeats reply under it
         try:
             self._kv_set(f"symcard:{base}", {
@@ -1837,31 +1888,6 @@ class FlowEngineWorker:
             })
         except Exception:
             pass
-        # ALBROX setup handoff (owner 2026-12-20): VSM chose symbol+entry only;
-        # the analytical chart, TP ladder, stop, trailing and money management
-        # now come from the ALBROX setup engines — the very wallet-chart
-        # pipeline (find_structural_stop / target zones / ladder / smart-money
-        # MM / attach_chart_geometry / render_viva_chart).  On ANY failure the
-        # legacy flow plan + chart keep the signal alive.
-        sig_out: dict[str, Any] = dict(sig)
-        plan = None
-        bundle = None
-        try:
-            from smart_money.vsm_albrox import build_albrox_plan, plan_mm
-            built = build_albrox_plan(
-                sig_out, klines_loader=(self.klines_fn or fetch_flow_klines))
-            if built is not None:
-                plan, bundle = built
-                sig_out["mm"] = plan_mm(plan)
-                sig_out["albrox"] = {
-                    k: plan[k] for k in (
-                        "base", "symbol", "direction", "entry", "e2", "stop",
-                        "sl_info", "ladder", "tp_sources", "render_zones",
-                        "tf", "style", "risk")}
-        except Exception:
-            logger.warning("vsm_albrox_plan_failed symbol=%s",
-                           sig.get("symbol"), exc_info=True)
-            plan = None
         if plan is not None:
             self._albrox_ok_n = int(getattr(self, "_albrox_ok_n", 0)) + 1
         else:

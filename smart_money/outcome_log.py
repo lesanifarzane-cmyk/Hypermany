@@ -176,6 +176,20 @@ def record_outcome(*, lane: str, symbol: str, direction: str, event: str,
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         _trim_if_oversized(path)
         _db_append(rec)  # durable mirror (owner 2026-12-27)
+        if rec["event"] == "CLOSE" and (
+                "pnl_pct" in rec
+                or (isinstance(rec.get("extra"), dict)
+                    and "pnl_usd" in rec["extra"])):
+            # Quality gate feed (owner 2026-12-27): every close updates
+            # the per-symbol loss streak that can pause new signals.
+            try:
+                from smart_money.quality_gate import record_close as _q_record
+
+                _q_record(rec["symbol"],
+                          win=(_row_pnl_usd(rec, 100.0, 20.0) > 0),
+                          ts_ms=rec["ts_ms"])
+            except Exception:
+                pass
         return True
     except Exception:
         return False
