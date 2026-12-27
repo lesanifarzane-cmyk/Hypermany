@@ -4,10 +4,11 @@ Diagnosis behind the gate (owner report: ~100 positions/day, ~40% of
 closes losing, net $ negative despite ~64% win rate): average loss was
 ~2.1x the average win under the old flat $100@20x sizing.  The $10
 risk-budget sizing (calibration round) caps that asymmetry; this gate
-adds the second professional layer — after two consecutive losing
+adds the second professional layer — after three consecutive losing
 closes on a symbol, that symbol is paused for new signals for 12h so a
 single broken setup cannot bleed repeatedly while the market regime
-that breaks it is still in force.
+that breaks it is still in force.  (Softened from 2 strikes the same
+day: it starved VSM together with the payout gate.)
 
 State lives in bot_kv (``sm_quality:streak:<BASE>``) and is written
 from the central ``record_outcome`` CLOSE hook, so futures and spot
@@ -19,7 +20,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
-STRIKE_LIMIT = 2                 # consecutive $ losses before a pause
+STRIKE_LIMIT = 3                 # consecutive $ losses before a pause
 PAUSE_MS = 12 * 3600 * 1000      # 12 hours
 _KEY_PREFIX = "sm_quality:streak:"
 

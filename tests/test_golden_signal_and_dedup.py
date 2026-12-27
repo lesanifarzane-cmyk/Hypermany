@@ -284,7 +284,11 @@ def test_vsm_publish_never_uses_legacy_chart(monkeypatch):
     sig = {"symbol": "ABCUSDT", "base": "ABC", "direction": "LONG",
            "price": 1.0, "mm": {},
            # Owner 2026-12-26: real-volume evidence legs for _publish.
-           "buy_usd_5m": 700.0, "sell_usd_5m": 300.0, "cvd_1h_usd": 100.0,
+           # Quality round 2026-12-27: magnitudes above the new floors
+           # (55% split, gross5 >= $5k, CVD magnitude, 15m alignment).
+           "vol_24h_usd": 1_000_000.0,
+           "buy_usd_5m": 9_000.0, "sell_usd_5m": 1_000.0, "cvd_1h_usd": 20_000.0,
+           "executed_buy_15m_usd": 8_000.0, "executed_sell_15m_usd": 2_000.0,
            "depth_unknown": False, "bid_5pct_usd": 5_000.0,
            "ask_5pct_usd": 4_000.0}
     assert eng._publish(sig, [], 1_797_000_000_000) in (True, False, None)
