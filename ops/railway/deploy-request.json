@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "1d48696fc208263e472dd39b94ac7ee2118e9499",
-  "nonce": 75,
-  "note": "Webapp round 3 + analytical quality gate (owner 2026-12-27): (1) position chips show ONLY symbol + LONG/SHORT (live price + % move live on the full position card) in a strict equal 2-column grid with ellipsis -- fixes the horizontal overflow/clipping on narrow phones; (2) Macro page gains key US indicators (NFP, CPI, PPI, PCE/core PCE, Michigan sentiment, JOLTS): next release in Tehran time (real US DST rule), latest published reading vs previous with analysis, upcoming-releases strip, and an Archive key holding earlier readings (static curated data in smart_money/macro_calendar.py, zero live fetching); (3) quality gate diagnosing the ~40%-losers/net-negative trading: (a) payout-structure gate in vsm_albrox (rr_tp1 < 0.75 or leg-weighted EV < 1.10R withholds the signal entirely at flow_engine._publish and ignite VSM -- no legacy fallback publish), (b) 12h per-symbol pause after 2 consecutive $ losses fed by the central record_outcome CLOSE hook (smart_money/quality_gate.py). Full suite: 2884 passed / 1 fixed fixture / 6 skipped."
+  "base_sha": "59b08a7d5f64529ba5bda9cdb68fafeafd9daf65",
+  "nonce": 76,
+  "note": "Macro page declutter (owner 2026-12-27): main macro view is now ONLY the compact next-FOMC countdown card + one key per data item (FOMC + NFP/CPI/PPI/PCE/Michigan/JOLTS, name + next release) + the FOMC meetings calendar. Tapping a key opens a dedicated per-data page (data-view=macro-item with back key): previous/forecast/actual table (forecast only where consensus was verified, else dash), analysis and market impact, and the Archive of earlier readings with the same table. FOMC detail page holds last decision, SEP, minutes and asset-impact analysis. Live behavior at release time: client-side per-second countdowns (data-cd); at expiry the open page refetches our own static payload once and flips to a released state banner. Actual numbers still land via the small curated update after the official release (no external live fetching; zero-cost design preserved)."
 }
