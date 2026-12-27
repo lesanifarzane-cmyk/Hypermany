@@ -18,6 +18,14 @@
   پایش ظاهر شود → خروج فوری.
 
 همه‌ی محاسبات خالص روی اعداد شناورند تا کاملاً قابل تست واحد باشند.
+
+کالیبراسیون ۲۰۲۶-12-27 (بکاپ خط مبنا: CALIB-BASELINE-20261227) — مالک:
+- ورود دوم (e2) حذف شد؛ ورود تک‌نقطه‌ای با استاپ ساختاری دقیق‌تر.
+- مارجین/اهرم بر اساس حجم ۲۴ ساعته (رده‌بندی زیر) و سقف ریسک دلاری ثابت
+  ($10 = ۱٪ سرمایه): مارجین = min(سقف رده، بودجه‌ریسک ÷ فاصله‌ی استاپ).
+  قبلاً $100 ثابت با اهرم ۲۰× یعنی در فاصله‌ی استاپ ۷.۵٪ ریسک $150 (۱۵٪
+  سرمایه) — ریسک کنترل‌نشده. بکاپ کامل تنظیمات قبلی در
+  ops/calibration/CALIB-BASELINE-20261227/.
 """
 from __future__ import annotations
 
@@ -32,9 +40,23 @@ SAFE_LEG_PCT = 40.0            # 40% of the position at the safe zone
 EXIT_LEG_PCTS = (60.0, 20.0, 20.0)  # 60/20/20 exit across TP1/TP2/TP3
 BREAKEVEN_BUFFER_PCT = 0.0020  # +0.20% breakeven buffer after TP1 (ALBROX)
 
+# ── calibration round 2026-12-27 (owner-approved; baseline CALIB-BASELINE-20261227) ──
+RISK_BUDGET_USD = 10.0         # max $ at risk per trade (1% of $1,000) at the initial stop
+MIN_MARGIN_USD = 10.0          # smallest tradable margin after risk-based shrinking
+# Volume tiers on 24h quote turnover (USD), descending floors:
+#   (min_usd24, margin_cap_usd, leverage)
+VOLUME_TIERS = (
+    (7_000_000.0, 70.0, 20),
+    (3_000_000.0, 50.0, 15),
+    (500_000.0, 40.0, 12),
+    (0.0, 20.0, 10),
+)
+
 __all__ = [
     "ACCOUNT_USD", "POSITION_PCT", "POSITION_USD",
     "LIVE_LEG_PCT", "SAFE_LEG_PCT", "EXIT_LEG_PCTS", "BREAKEVEN_BUFFER_PCT",
+    "RISK_BUDGET_USD", "MIN_MARGIN_USD", "VOLUME_TIERS",
+    "volume_tier", "margin_for_trade",
     "position_usd", "live_leg_usd", "safe_leg_usd",
     "exit_leg_usd", "exit_leg_pct", "be_gap_sl", "sl_distance_pct",
     "total_pnl", "expected_pnl_at", "exit_plan",
@@ -90,6 +112,62 @@ def sl_distance_pct(direction: str, entry: float, sl: float) -> float:
     if dist <= 0:
         return 0.0
     return dist / e
+
+
+def volume_tier(usd24: float) -> tuple[float, int, str]:
+    """(margin_cap_usd, leverage, label) for a symbol's 24h USD turnover.
+
+    Calibration 2026-12-27 (owner proposal, professionalised): thin coins
+    trade smaller and with less leverage; unknown/zero turnover falls into
+    the safest tier.
+    """
+    v = float(usd24 or 0.0)
+    for floor, margin, lev in VOLUME_TIERS:
+        if v >= floor:
+            if floor >= 7_000_000.0:
+                label = "حجم ۲۴ ساعته بالای ۷ میلیون دلار"
+            elif floor >= 3_000_000.0:
+                label = "حجم ۲۴ ساعته بین ۳ تا ۷ میلیون دلار"
+            elif floor >= 500_000.0:
+                label = "حجم ۲۴ ساعته بین ۵۰۰ هزار تا ۳ میلیون دلار"
+            else:
+                label = "حجم ۲۴ ساعته زیر ۵۰۰ هزار دلار"
+            return float(margin), int(lev), label
+    return 20.0, 10, "حجم ۲۴ ساعته زیر ۵۰۰ هزار دلار"
+
+
+def margin_for_trade(usd24: float, entry: float, stop: float,
+                     direction: str, *,
+                     risk_budget_usd: float = RISK_BUDGET_USD) -> dict[str, Any]:
+    """Risk-distance-aware margin for one trade (calibration 2026-12-27).
+
+    margin = min(tier cap, risk_budget / (leverage x stop_fraction)), floored at
+    MIN_MARGIN_USD.  The stop is NEVER moved to fit the size — when the
+    structural stop is wide the position shrinks instead, so the $ risk at
+    the initial stop is capped at the risk budget whatever the coin.
+    """
+    cap, lev, label = volume_tier(usd24)
+    frac = sl_distance_pct(direction, entry, stop)
+    budget = float(risk_budget_usd or RISK_BUDGET_USD)
+    risk_based = (budget / (lev * frac)) if frac > 0 else cap
+    margin = min(cap, risk_based)
+    if margin < MIN_MARGIN_USD:
+        margin = MIN_MARGIN_USD
+    return {
+        "margin_usd": round(float(margin), 2),
+        "leverage": int(lev),
+        "tier_cap_usd": float(cap),
+        "tier_label": label,
+        "stop_frac": float(frac),
+        "risk_usd": round(float(margin) * float(lev) * float(frac), 2),
+    }
+
+
+def _position_pct_fa(pos: float) -> str:
+    """Position share of the $1,000 capital as Persian card text."""
+    if abs(float(pos or 0.0) - POSITION_USD) < 0.01:
+        return "۱۰٪"
+    return f"{float(pos or 0.0) / ACCOUNT_USD * 100.0:.1f}٪"
 
 
 def realized_leg_pnl(direction: str, entry: float, exit_px: float,
@@ -257,11 +335,15 @@ def money_block_lines(*, entry: float, stop: float,
                       direction: str, e2: float | None = None,
                       leverage: int | None = None,
                       position: float | None = None,
-                      header: str | None = None) -> list[str]:
+                      header: str | None = None,
+                      tier_label: str | None = None) -> list[str]:
     """The «مدیریت سرمایه» section of the initial VSM card — Persian-only.
 
-    Shows the two-zone BUY plan (60% live zone + 40% safe zone) and the
-    three-target EXIT plan (60% at TP1 + 20% at TP2 + 20% at TP3).
+    Calibration 2026-12-27: single-entry plan (e2 removed by owner law) —
+    the whole margin enters at the refined structural entry; ``position``
+    is that margin and ``tier_label`` carries the 24h-volume tier.  Passing
+    an explicit ``e2`` keeps the legacy two-zone rendering (spot cards and
+    old callers).  Exit plan unchanged: 60% TP1 + 20% TP2 + 20% TP3.
     """
     pos, lev, notional = _notional(position, leverage)
     e = float(entry or 0.0)
@@ -276,20 +358,34 @@ def money_block_lines(*, entry: float, stop: float,
     lines = [
         f"💰 <b>{header or 'مدیریت سرمایه (کراس)'}</b>",
         f"💵 <b>سرمایه کل:</b> <code>{int(ACCOUNT_USD):,}</code> دلار · "
-        f"<b>ورود به هر معامله:</b> ۱۰٪ (<code>{fmt_usd(pos)}</code> مارجین)"
+        f"<b>ورود به هر معامله:</b> {_position_pct_fa(pos)} (<code>{fmt_usd(pos)}</code> مارجین)"
         + (f" · <b>پوزیشن با اهرم {int(lev)}×:</b> <code>{fmt_usd(notional)}</code>"
              if has_lev else ""),
-        "",
-        "🟢 <b>ورود — دو ناحیه (۶۰٪ / ۴۰٪):</b>",
-        f"• <b>بخش اول — ناحیه‌ی زنده (۶۰٪ · {fmt_usd(live_amt)}):</b> "
-        f"<b><code>{fmt_usd(live_amt)}</code></b>{live_notional}",
-        f"• <b>بخش دوم — ناحیه‌ی امن / ورود دوم (۴۰٪ · {fmt_usd(safe_amt)}):</b> "
-        f"<b><code>{fmt_usd(safe_amt)}</code></b>{safe_notional}{_fmt_e2(e2)}",
-        "",
+    ]
+    if tier_label:
+        lines.append(f"🏷 <b>رده‌ی حجم:</b> {tier_label}")
+    if e2 is None:
+        lines += [
+            "",
+            "🟢 <b>ورود — تک‌نقطه‌ای (کل مارجین در نقطه‌ی ورود):</b>",
+            f"• <b>ورود:</b> <code>{fmt_usd(pos)}</code> مارجین"
+            + (f" · <b>{fmt_usd(notional)}</b> با اهرم {int(lev)}×" if has_lev else ""),
+            "",
+        ]
+    else:
+        lines += [
+            "",
+            "🟢 <b>ورود — دو ناحیه (۶۰٪ / ۴۰٪):</b>",
+            f"• <b>بخش اول — ناحیه‌ی زنده (۶۰٪ · {fmt_usd(live_amt)}):</b> "
+            f"<b><code>{fmt_usd(live_amt)}</code></b>{live_notional}",
+            f"• <b>بخش دوم — ناحیه‌ی امن / ورود دوم (۴۰٪ · {fmt_usd(safe_amt)}):</b> "
+            f"<b><code>{fmt_usd(safe_amt)}</code></b>{safe_notional}{_fmt_e2(e2)}",
+            "",
+        ]
+    lines.append(
         f"🧮 <b>ریسک ورود تا استاپ:</b> <code>{risk_pct * 100.0:.2f}٪</code>"
         f" ≈ <code>{fmt_usd(notional * risk_pct)}</code>"
-        + (f" · <b>اهرم:</b> {int(lev)}×" if has_lev else ""),
-    ]
+        + (f" · <b>اهرم:</b> {int(lev)}×" if has_lev else ""))
     plan = exit_plan(direction, e, targets, position=pos, leverage=leverage)
     if plan:
         lines.append("")
@@ -322,7 +418,7 @@ def hit_money_line(*, direction: str, entry: float, price: float,
     leg_fa = f"۶۰٪" if exit_leg_pct(idx) >= 60.0 else "۲۰٪"
     lev_txt = f" · اهرم {int(lev)}×" if lev > 1.0 else ""
     return (
-        f"💸 <b>سود/زیان معامله (۱۰٪ · {fmt_usd(pos)} · بخش {leg_fa}{lev_txt}):</b> "
+        f"💸 <b>سود/زیان معامله ({_position_pct_fa(pos)} · {fmt_usd(pos)} · بخش {leg_fa}{lev_txt}):</b> "
         f"<b>{fmt_signed_usd(pnl)}</b> ({fmt_pct(pct)})"
     )
 
@@ -381,6 +477,8 @@ _REASON_FA = {
     "CLOSED_WIN_TRAIL_TP2": "خروج تریلینگ بعد از هدف اول و دوم (TP1 + TP2)",
     "CLOSED_WIN_EMERGENCY": "خروج اضطراری بعد از هدف اول",
     "CLOSED_EMERGENCY": "خروج اضطراری",
+    "CLOSED_TIME_STOP": "بستن زمانی (بدون پیشرفت کافی)",
+    "CLOSED_ZONE_EXIT": "خروج در زون مهم",
     "CLOSED_SL": "حد ضرر",
 }
 

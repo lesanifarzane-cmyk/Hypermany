@@ -94,7 +94,9 @@ def test_albrox_plan_stop_ladder_and_mm_shape():
         bundle[plan["tf"]], entry, "LONG", timeframe=plan["tf"])
     assert abs(plan["stop"] - atr_stop) < 1e-9
     assert plan["stop"] < entry
-    assert plan["tf"] in ("1h", "4h")
+    # Calibration 2026-12-27 TF purity: HTF target bonuses removed, so the
+    # 30m plan may now win the structural score on this synthetic tape.
+    assert plan["tf"] in ("30m", "1h", "4h")
     targets = plan["ladder"]["targets"]
     assert len(targets) == 3
     assert targets[0] < targets[1] < targets[2]
@@ -106,7 +108,8 @@ def test_albrox_plan_stop_ladder_and_mm_shape():
     assert mm["sl"] == plan["stop"]
     assert mm["tp1"] == targets[0] and mm["tp3"] == targets[2]
     assert mm["risk_abs"] == abs(entry - plan["stop"])
-    assert mm["entry2"] < entry  # inside the entry↔stop corridor
+    # Calibration 2026-12-27: single entry point — no second entry (e2).
+    assert mm["entry2"] == 0.0
     assert int(mm["leverage"]) >= 1
 
 
