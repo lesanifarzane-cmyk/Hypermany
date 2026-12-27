@@ -290,7 +290,7 @@ def test_push_triggered_ops_and_deploys_keep_exact_guards_and_publish_proofs():
     assert "source=local-cli" in deploy_workflow
     assert "github_provider_authorizations=0" in deploy_workflow
     assert "results_panel=removed" in deploy_workflow
-    assert 'for path in ("/", "/api/summary", "/api/signals"' in deploy_workflow
+    assert 'for path in ("/api/summary", "/api/signals"' in deploy_workflow
     assert "deploy/production-${GITHUB_SHA}" in deploy_workflow
     assert "ci/release-${GITHUB_SHA}" in tests_workflow
 

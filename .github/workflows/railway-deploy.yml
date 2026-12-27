@@ -543,7 +543,12 @@ jobs:
                   if core_ok:
                       origin = url.rsplit("/healthz", 1)[0]
                       removed = {}
-                      for path in ("/", "/api/summary", "/api/signals",
+                      # Owner-authorized surface exception (2026-12-27):
+                      # "/" 302-redirects to the token-gated /viva
+                      # dashboard, so it is no longer part of the
+                      # removed-surface probe.  Every unauthenticated
+                      # data surface below must still be absent (404).
+                      for path in ("/api/summary", "/api/signals",
                                    "/api/strategies", "/api/backtest", "/app"):
                           try:
                               with urllib.request.urlopen(origin + path, timeout=15) as page:

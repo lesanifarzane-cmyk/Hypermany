@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "bf77b9b165b1a1503cf31f34fab1d7220301c273",
-  "nonce": 69,
-  "note": "Nonce 68 VAR-DRIFT annotation proved the only drift: live-only=[] manifest-only=[VIVA_WEB_TOKEN] -- VIVA_WEB_TOKEN is missing on the Railway service (VIVA_WEB_ENABLED=1 is present). Owner adds the token variable on Railway, then this guarded deploy passes validation (97-key manifest) and ships the root redirect (/ -> /viva) plus the already-on-release dashboard code. No application changes in this request itself."
+  "base_sha": "1a95b93e5433fc80ca6eae11a4e9a9ca2be1ed65",
+  "nonce": 70,
+  "note": "Nonce 69 deployed the code successfully (validation, upload and deployment all green; dashboard live) but the proof step failed: the removed-results-surface probe expected GET / to be 404, while the owner-authorized root redirect / -> /viva returns 302->200 login. This request removes '/' from that probe (with an explanatory comment) -- /api/summary, /api/signals, /api/strategies, /api/backtest and /app must still 404 unauthenticated, and /viva/api/state still requires the token (401). No application changes."
 }
