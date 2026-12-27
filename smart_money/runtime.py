@@ -1094,6 +1094,16 @@ class SmartMoneyRuntime:
                 cls = str((meta.get(base) or {}).get("class") or "CRYPTO").upper()
                 if cls != "CRYPTO":
                     continue
+                # Owner 2026-12-27 quality round: ignite gets the same
+                # 24h-turnover floor as the flow scorer ($750k) — a thin
+                # coin's burst is exactly the blow-off this lane must skip.
+                try:
+                    _t24 = float(r.get("turnover24h")
+                                 or r.get("quote_volume") or 0.0)
+                except Exception:
+                    _t24 = 0.0
+                if _t24 < 750_000.0:
+                    continue
                 out.append(r)
             return out
 
@@ -1267,14 +1277,16 @@ class SmartMoneyRuntime:
                     set_json("sm_flow:pos_index", _idx)
                     set_json(f"sm_flow:pos:{_code}", _state)
                     try:
-                        from smart_money.outcome_log import record_outcome
+                        from smart_money.outcome_log import (
+                            entry_feature_extra, record_outcome)
                         record_outcome(
                             lane="ignite_vsm",
                             symbol=str(meta.get("symbol") or f"{_base}USDT"),
                             direction=str(meta.get("direction") or ""),
                             event="OPEN",
                             entry=float(meta.get("entry") or 0.0),
-                            code=_code, ts_ms=int(_now))
+                            code=_code, ts_ms=int(_now),
+                            extra=entry_feature_extra(meta))
                     except Exception:
                         pass
                 elif _lane == "SPOT" and _base:

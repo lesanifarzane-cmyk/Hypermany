@@ -52,8 +52,14 @@ def test_hourly_cap_is_five():
 # ── real-volume confirmation evidence (pure) ─────────────────────────────
 
 def _sig(**over):
+    # Quality round 2026-12-27: the agreement law now requires real
+    # magnitude (55% split, gross5 >= max($5k, 0.3% of vol24), CVD >=
+    # max($2k, 0.5% of vol24), depth >= $500 both sides) — fixture sits
+    # comfortably above every floor so each test isolates its own leg.
     sig = {
-        "buy_usd_5m": 700.0, "sell_usd_5m": 300.0, "cvd_1h_usd": 500.0,
+        "vol_24h_usd": 1_000_000.0,
+        "buy_usd_5m": 9_000.0, "sell_usd_5m": 1_000.0, "cvd_1h_usd": 20_000.0,
+        "executed_buy_15m_usd": 8_000.0, "executed_sell_15m_usd": 2_000.0,
         "depth_unknown": False, "bid_5pct_usd": 50_000.0,
         "ask_5pct_usd": 40_000.0,
     }
@@ -64,7 +70,8 @@ def _sig(**over):
 def test_evidence_ok_when_all_legs_side_and_exist():
     from smart_money.flow_engine import volume_confirmation_evidence
     assert volume_confirmation_evidence(_sig(), direction="LONG") == (True, "")
-    short = _sig(buy_usd_5m=300.0, sell_usd_5m=700.0, cvd_1h_usd=-500.0)
+    short = _sig(buy_usd_5m=1_000.0, sell_usd_5m=9_000.0, cvd_1h_usd=-20_000.0,
+                 executed_buy_15m_usd=2_000.0, executed_sell_15m_usd=8_000.0)
     assert volume_confirmation_evidence(short, direction="SHORT") == (True, "")
 
 

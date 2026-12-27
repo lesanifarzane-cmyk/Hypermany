@@ -41,9 +41,10 @@ class FlowEngineConfig:
     # wallet pipeline.
     max_rank: int = 10**9  # no rank cap — Ourbit trends only (owner 2026-12-24)
     max_price_usd: float = 5_000.0
-    # Owner 2026-12-24 answers: futures/VSM selection ≥$500k 24h volume,
-    # NO upper cap (replaces the $3M floor).
-    min_24h_quote_volume_usd: float = 500_000.0
+    # Owner 2026-12-24: futures/VSM selection ≥$500k 24h volume, NO upper
+    # cap.  Owner 2026-12-27 (quality round): floor raised to $750k — thin
+    # books make the executed-split/CVD evidence structurally noisy.
+    min_24h_quote_volume_usd: float = 750_000.0
     exclude_assets: tuple[str, ...] = ("BTC", "ETH")
     # Ourbit futures sections the engine subscribes to (owner 2026-12-24).
     # The venue exposes no explicit "section" field — sections are split by
@@ -578,36 +579,59 @@ def _cvd_usd(bars: Sequence[Mapping[str, float]], lookback: int) -> float:
 def volume_confirmation_evidence(
         sig: Mapping[str, Any], *, direction: str,
 ) -> tuple[bool, str]:
-    """Owner 2026-12-26 REAL volume-trading confirmation law (VSM lane).
+    """Owner 2026-12-26 REAL volume-trading confirmation law (VSM lane),
+    strengthened 2026-12-27 (owner quality round): the Albrox setup
+    direction must be CONFIRMED by traded-volume evidence with real
+    magnitude, not a bare majority / sign-only CVD:
 
-    A confirmed signal must be backed by REAL traded-volume evidence, not
-    the ALBROX chart alone: (a) a real net executed buy/sell split exists
-    with meaningful USD, (b) the split/1h CVD sides WITH the direction,
-    and (c) a real depth book was readable.  Missing key data now
-    WITHHOLDS the confirmation (the symbol is re-armed next scan) instead
-    of silently publishing Albrox-only.  Pure helper — unit-testable.
-    Returns ``(ok, reason)``; ``reason`` names the missing/conflicting leg.
+    (a) 5m executed net split sides with the direction at >=55% AND the
+        gross executed 5m volume is meaningful (``>= max($5k, 0.3% of the
+        24h turnover)``) — thin bursts on illiquid names are noise;
+    (b) the 15m executed split, when readable, also sides (>=52%) so a
+        single burst candle against the hour's flow cannot confirm;
+    (c) 1h CVD sides with MAGNITUDE ``|cvd| >= max($2k, 0.5% of 24h
+        turnover)`` — a $1 sign-only CVD no longer passes;
+    (d) the depth book carries >= $500 within ±5% on BOTH sides (same
+        minimum as the strict emergency-exit law).
+
+    Missing or weak evidence WITHHOLDS the confirmation (the symbol is
+    re-armed next scan).  Pure helper — unit-testable.  Returns
+    ``(ok, reason)``; ``reason`` names the missing/conflicting leg.
     """
     side = str(direction or "").upper()
+    vol24 = float(sig.get("vol_24h_usd") or sig.get("vol24_usd") or 0.0)
     buy5 = float(sig.get("buy_usd_5m") or 0.0)
     sell5 = float(sig.get("sell_usd_5m") or 0.0)
     gross5 = buy5 + sell5
     if gross5 <= 0:
         return False, "no real net split (5m)"
-    if side == "LONG" and buy5 < 0.5 * gross5:
-        return False, "net split opposes direction (5m)"
-    if side == "SHORT" and sell5 < 0.5 * gross5:
-        return False, "net split opposes direction (5m)"
+    if side == "LONG" and buy5 < 0.55 * gross5:
+        return False, "net split weak/opposes direction (5m)"
+    if side == "SHORT" and sell5 < 0.55 * gross5:
+        return False, "net split weak/opposes direction (5m)"
+    if gross5 < max(5_000.0, 0.003 * vol24):
+        return False, "executed 5m volume too thin"
+    buy15 = float(sig.get("executed_buy_15m_usd")
+                  or sig.get("buy_usd_15m") or 0.0)
+    sell15 = float(sig.get("executed_sell_15m_usd")
+                   or sig.get("sell_usd_15m") or 0.0)
+    gross15 = buy15 + sell15
+    if gross15 > 0:
+        if side == "LONG" and buy15 < 0.52 * gross15:
+            return False, "net split opposes direction (15m)"
+        if side == "SHORT" and sell15 < 0.52 * gross15:
+            return False, "net split opposes direction (15m)"
     cvd = float(sig.get("cvd_1h_usd") or 0.0)
-    if side == "LONG" and cvd < 0:
-        return False, "1h CVD opposes direction"
-    if side == "SHORT" and cvd > 0:
-        return False, "1h CVD opposes direction"
+    cvd_floor = max(2_000.0, 0.005 * vol24)
+    if side == "LONG" and cvd < cvd_floor:
+        return False, "1h CVD weak/opposes direction"
+    if side == "SHORT" and cvd > -cvd_floor:
+        return False, "1h CVD weak/opposes direction"
     if bool(sig.get("depth_unknown")):
         return False, "no readable depth book"
-    if float(sig.get("bid_5pct_usd") or 0.0) <= 0 \
-            and float(sig.get("ask_5pct_usd") or 0.0) <= 0:
-        return False, "no readable depth book"
+    if float(sig.get("bid_5pct_usd") or 0.0) < DEPTH_MIN_BID_USD \
+            or float(sig.get("ask_5pct_usd") or 0.0) < DEPTH_MIN_ASK_USD:
+        return False, "depth book too thin (both sides >= $500 within 5%)"
     return True, ""
 
 
@@ -1758,8 +1782,8 @@ class FlowEngineWorker:
                 _deny("u_price")
                 continue
             vol_24h = float(row.get("quote_volume") or 0.0)
-            # Owner 2026-12-24 answers: uniform ≥$500k 24h floor, no cap —
-            # the legacy ourbit-specific $3M branch is retired.
+            # Owner 2026-12-24: uniform 24h floor, no cap.  Owner
+            # 2026-12-27 quality round: $750k (cfg.min_24h_quote_volume_usd).
             vol_floor = float(self.cfg.min_24h_quote_volume_usd)
             if vol_24h < vol_floor:
                 _deny("u_vol")
@@ -1789,7 +1813,7 @@ class FlowEngineWorker:
         # updates (never a new standalone card / new code).  After the
         # position closes the code is freed and the NEXT signal uses a new ID.
         base = str(sig.get("base") or "").upper()
-        # Quality gate (owner 2026-12-27): a symbol on a 2-loss streak
+        # Quality gate (owner 2026-12-27): a symbol on a 3-loss streak
         # is paused for fresh signals for 12h.  Fail-open on any error.
         try:
             from smart_money.quality_gate import pause_active as _q_pause
@@ -1872,6 +1896,8 @@ class FlowEngineWorker:
         # Checked BEFORE the symcard:first-card write so a withheld signal
         # leaves no stranded repeat-reply state.
         if _q_reason:
+            self._quality_withheld_n = int(
+                getattr(self, "_quality_withheld_n", 0)) + 1
             logger.info("flow_withheld_quality base=%s dir=%s reason=%s "
                         "rr_tp1=%.3f ev_r=%.3f", base, sig.get("direction"),
                         _q_reason,
@@ -1995,12 +2021,15 @@ class FlowEngineWorker:
                              chart_id=chart_id, now_ms=now_ms,
                              text_id=text_id, confirm_text=text)
         try:
-            from smart_money.outcome_log import record_outcome
+            from smart_money.outcome_log import (entry_feature_extra,
+                                                 record_outcome)
+            _feat_src = {**sig_out, **(sig_out.get("mm") or {}),
+                         **(sig_out.get("albrox") or {})}
             record_outcome(
                 lane="scorer", symbol=str(sig.get("symbol") or ""),
                 direction=str(sig.get("direction") or ""), event="OPEN",
                 entry=float(sig.get("price") or 0.0), code=code,
-                ts_ms=int(now_ms))
+                ts_ms=int(now_ms), extra=entry_feature_extra(_feat_src))
         except Exception:
             pass
         return True

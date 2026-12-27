@@ -21,15 +21,20 @@ from datetime import date
 def test_quality_reject_for_rr_and_ev():
     from smart_money.vsm_albrox import quality_reject_for
 
-    # TP1 too close to entry vs the stop: rr 0.5 < 0.75 -> withheld
-    reason, rr1, ev = quality_reject_for(100.0, [101.0, 106.0, 110.0], 2.0)
-    assert reason == "RR_TP1_LOW" and rr1 == 0.5
+    # Thresholds softened 2026-12-27 (owner: 0.75/1.10 suffocated VSM):
+    # rr_tp1 < 0.55 or ev_r < 0.85 now withholds.
+    # TP1 far too close vs the stop: rr 0.4 < 0.55 -> withheld
+    reason, rr1, ev = quality_reject_for(100.0, [100.8, 106.0, 110.0], 2.0)
+    assert reason == "RR_TP1_LOW" and abs(rr1 - 0.4) < 1e-9
     # healthy ladder: rr1 1.0, ev = .6*1 + .2*3 + .2*5 = 2.2 -> passes
     reason, rr1, ev = quality_reject_for(100.0, [102.0, 106.0, 110.0], 2.0)
     assert reason == "" and rr1 == 1.0 and abs(ev - 2.2) < 1e-9
-    # rr1 passes (0.8) but the weighted ladder is too thin -> EV_LOW
-    reason, rr1, ev = quality_reject_for(100.0, [101.6, 102.0, 102.4], 2.0)
-    assert reason == "EV_LOW" and abs(ev - 0.92) < 1e-9
+    # rr1 passes (0.6) but the weighted ladder is too thin -> EV_LOW
+    reason, rr1, ev = quality_reject_for(100.0, [101.2, 102.0, 102.4], 2.0)
+    assert reason == "EV_LOW" and abs(ev - 0.80) < 1e-9
+    # the old borderline ladder (rr 0.8 / ev 0.92) passes after softening
+    reason, _, _ = quality_reject_for(100.0, [101.6, 102.0, 102.4], 2.0)
+    assert reason == ""
     # SHORT side works off absolute distances
     reason, _, _ = quality_reject_for(100.0, [98.0, 94.0, 90.0], -2.0)
     assert reason == ""
@@ -57,12 +62,15 @@ def test_loss_streak_pause_lifecycle():
         return True
 
     kw = {"get_json": gj, "set_json": sj}
+    # softened 2026-12-27: three consecutive $ losses pause (was two)
     qg.record_close("BTCUSDT", win=False, ts_ms=1_000, **kw)
     assert qg.pause_active("BTC", now_ms=2_000, get_json=gj) is False
     qg.record_close("BTCUSDT", win=False, ts_ms=2_000, **kw)
-    assert qg.pause_active("BTC", now_ms=3_000, get_json=gj) is True
+    assert qg.pause_active("BTC", now_ms=3_000, get_json=gj) is False
+    qg.record_close("BTCUSDT", win=False, ts_ms=3_000, **kw)
+    assert qg.pause_active("BTC", now_ms=4_000, get_json=gj) is True
     # expires after the 12h window
-    assert qg.pause_active("BTC", now_ms=2_000 + qg.PAUSE_MS + 1,
+    assert qg.pause_active("BTC", now_ms=3_000 + qg.PAUSE_MS + 1,
                            get_json=gj) is False
     # a win resets the streak immediately
     qg.record_close("BTC", win=True, ts_ms=4_000, **kw)
@@ -198,6 +206,10 @@ def test_page_round3_markers(monkeypatch):
     # chips: equal 2-column grid, symbol + direction ONLY (no price/move)
     assert ".chips{display:grid;grid-template-columns:1fr 1fr" in page
     assert "${px}${mv}" not in page
+    # hamburger drawer: the rtl off-canvas rule must not outrank .on
+    # (specificity bug: html[dir=rtl] #drawer beat #drawer.on forever)
+    assert 'html[dir="rtl"] #drawer{transform:translateX(105%)}' not in page
+    assert "#drawer.on{transform:translateX(0)}" in page
     # live price + % move stay on the full position card
     assert "قیمت لحظه‌ای" in page
     # macro main page = calendar + data keys; each data opens its own
@@ -209,3 +221,70 @@ def test_page_round3_markers(monkeypatch):
                    "آخرین خوانش منتشرشده", "data-cd"):
         assert needle in page, needle
     assert 'data-mgo=' not in page
+
+
+# ── quality round 2026-12-27: floor $750k + volume-agreement law ─────────
+
+def _strong_sig(**over):
+    sig = {
+        "vol_24h_usd": 1_000_000.0,
+        "buy_usd_5m": 9_000.0, "sell_usd_5m": 1_000.0,      # 90% buy, gross $10k
+        "executed_buy_15m_usd": 8_000.0, "executed_sell_15m_usd": 2_000.0,
+        "cvd_1h_usd": 20_000.0,                              # >> $5k floor at $1M
+        "bid_5pct_usd": 5_000.0, "ask_5pct_usd": 4_000.0,
+    }
+    sig.update(over)
+    return sig
+
+
+def test_volume_agreement_law_strengthened():
+    from smart_money.flow_engine import volume_confirmation_evidence as ev
+
+    assert ev(_strong_sig(), direction="LONG") == (True, "")
+    # bare majority (52%) no longer confirms — needs >= 55%
+    ok, why = ev(_strong_sig(buy_usd_5m=5_200.0, sell_usd_5m=4_800.0),
+                 direction="LONG")
+    assert not ok and "(5m)" in why
+    # sign-only CVD (+$100) no longer passes — magnitude floor applies
+    ok, why = ev(_strong_sig(cvd_1h_usd=100.0), direction="LONG")
+    assert not ok and "CVD" in why
+    # thin gross executed volume is noise even at 90%
+    ok, why = ev(_strong_sig(buy_usd_5m=900.0, sell_usd_5m=100.0),
+                 direction="LONG")
+    assert not ok and "thin" in why
+    # 15m flow opposing the burst blocks confirmation
+    ok, why = ev(_strong_sig(executed_buy_15m_usd=2_000.0,
+                             executed_sell_15m_usd=8_000.0), direction="LONG")
+    assert not ok and "(15m)" in why
+    # depth must carry >= $500 on BOTH sides within 5%
+    ok, why = ev(_strong_sig(ask_5pct_usd=100.0), direction="LONG")
+    assert not ok and "depth" in why
+    # SHORT mirror passes with sell-side evidence
+    assert ev(_strong_sig(buy_usd_5m=1_000.0, sell_usd_5m=9_000.0,
+                          executed_buy_15m_usd=2_000.0,
+                          executed_sell_15m_usd=8_000.0,
+                          cvd_1h_usd=-20_000.0), direction="SHORT") == (True, "")
+
+
+def test_universe_floor_is_750k():
+    from smart_money.flow_engine import FlowEngineConfig
+
+    assert FlowEngineConfig().min_24h_quote_volume_usd == 750_000.0
+
+
+def test_entry_feature_extra_snapshot():
+    from smart_money.outcome_log import entry_feature_extra
+
+    src = {"vol_24h_usd": 1_234_567.0, "executed_buy_15m_usd": 750.0,
+           "executed_sell_15m_usd": 250.0, "buy_usd_5m": 900.0,
+           "sell_usd_5m": 100.0, "cvd_1h_usd": 12_345.0, "vol_ratio": 3.5,
+           "bid_5pct_usd": 5_000.0, "ask_5pct_usd": 4_000.0,
+           "rr_tp1": 1.25, "ev_r": 2.2, "leverage": 15,
+           "margin_usd": 32.14, "tf": "1h"}
+    out = entry_feature_extra(src)
+    assert out["vol_24h_usd"] == 1_234_567.0
+    assert out["buy_share_15m"] == 0.75
+    assert out["rr_tp1"] == 1.25 and out["leverage"] == 15
+    assert out["tf"] == "1h"
+    assert entry_feature_extra(None) == {}
+    assert entry_feature_extra({}) == {}

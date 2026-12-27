@@ -195,6 +195,47 @@ def record_outcome(*, lane: str, symbol: str, direction: str, event: str,
         return False
 
 
+def entry_feature_extra(src: Any) -> dict[str, Any]:
+    """Entry-time feature snapshot stored on OPEN rows (owner 2026-12-27
+    quality round) so loser profiling can correlate outcomes with the
+    conditions at entry: 24h turnover, executed splits, CVD, depth,
+    plan payout structure and sizing.  Only present fields are kept."""
+    if not isinstance(src, Mapping):
+        return {}
+
+    def _f(*keys: str) -> float | None:
+        for k in keys:
+            v = src.get(k)
+            if v is not None:
+                try:
+                    return float(v)
+                except Exception:
+                    continue
+        return None
+
+    out: dict[str, Any] = {}
+    vol24 = _f("vol_24h_usd", "vol24_usd")
+    if vol24 is not None:
+        out["vol_24h_usd"] = round(vol24, 2)
+    buy15 = _f("executed_buy_15m_usd", "buy_usd_15m")
+    sell15 = _f("executed_sell_15m_usd", "sell_usd_15m")
+    if buy15 is not None and sell15 is not None and (buy15 + sell15) > 0:
+        out["buy_share_15m"] = round(buy15 / (buy15 + sell15), 4)
+    for key in ("buy_usd_5m", "sell_usd_5m", "cvd_1h_usd", "vol_ratio",
+                "bid_5pct_usd", "ask_5pct_usd", "rr_tp1", "ev_r",
+                "margin_usd"):
+        v = _f(key)
+        if v is not None:
+            out[key] = round(v, 4) if key == "ev_r" else round(v, 2)
+    lev = _f("leverage")
+    if lev is not None:
+        out["leverage"] = int(lev)
+    tf = str(src.get("albrox_tf") or src.get("tf") or "")
+    if tf:
+        out["tf"] = tf
+    return out
+
+
 _MAX_LOG_BYTES = 8 * 1024 * 1024
 _KEEP_TAIL_LINES = 4000
 

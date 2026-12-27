@@ -41,10 +41,13 @@ PICK_TFS: tuple[str, ...] = ("30m", "1h", "4h")
 # Diagnosis: ~64% win rate yet net-negative $ because the average loss was
 # ~2.1x the average win.  Risk-budget sizing caps the loss side; this gate
 # rejects plans whose TARGET structure cannot pay for the stop:
-#   rr_tp1 < 0.75  -> TP1 too close: needs a ~69% TP1-hit rate to break even
-#   ev_r   < 1.10  -> leg-weighted (60/20/20) reward multiple too thin
-QUALITY_RR1_MIN = 0.75
-QUALITY_EV_MIN = 1.10
+#   rr_tp1 < 0.55  -> TP1 too close to ever pay for the stop
+#   ev_r   < 0.85  -> leg-weighted (60/20/20) reward multiple too thin
+# Softened same-day (owner: the first 0.75/1.10 cut suffocated VSM to
+# 1-2 signals in 3h) — the volume-agreement law now carries the quality
+# filtering, this gate only removes mathematically broken payouts.
+QUALITY_RR1_MIN = 0.55
+QUALITY_EV_MIN = 0.85
 
 
 def quality_reject_for(entry: float, targets, risk: float) -> tuple[str, float, float]:

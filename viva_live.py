@@ -434,7 +434,6 @@ nav#bottomnav button.on{color:var(--gold);background:var(--panel2);font-weight:7
 #drawer{position:fixed;top:0;bottom:0;inset-inline-start:0;width:min(300px,84vw);z-index:61;
 background:var(--panel);border-inline-end:1px solid var(--line);box-shadow:var(--shadow);
 transform:translateX(105%);transition:transform .28s ease;padding:18px 16px;overflow:auto}
-html[dir="rtl"] #drawer{transform:translateX(105%)}
 #drawer.on{transform:translateX(0)}
 #drawer .dbrand{display:flex;align-items:center;gap:10px;margin-bottom:16px}
 #drawer .dbrand img{height:52px;width:52px;object-fit:contain}
