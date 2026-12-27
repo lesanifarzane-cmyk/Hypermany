@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "a66c32e44363d033c005f554bc3f2a05031de264",
-  "nonce": 72,
-  "note": "Nonce 71 (calibration, base 555cb18) never uploaded: the CI gate correctly refused because unit-tests failed on one spot-card expectation (old $60/$40 two-zone split). Calibration code itself was green except that assert. This request: same calibration (baseline CALIB-BASELINE-20261227) + spot money-block test updated to the single-entry rendering (spot stays flat $100). Full local suite: 2864 passed, 1 failed (that assert, now fixed). base_sha = current release tip a66c32e (nonce-71 merge, undeployed)."
+  "base_sha": "ec1cb2ecaa6cb69f98e893a4a7d2f48a0f038a37",
+  "nonce": 73,
+  "note": "VIVA webapp upgrade (owner 2026-12-27): SPA with bottom nav (home / VSM futures / VSMS spot / sessions / settings) + hamburger drawer; home = overall lane results (VSM top, VSMS bottom); lane pages have two-sided active-position chips (blinking green/red, symbol, LONG/SHORT, live price + move %) opening the exact position card; sessions page with brand analog clock per city (Sydney/Tokyo/London/New York) + current-session advisor; settings (light/dark theme, client notifications on TP/close, live-price toggle, poll interval); builder bio page (placeholder until owner sends details); PWA install (manifest + service worker + existing brand icons; SW caches static assets only, API always network). Live price via card_text cached venue maps inside the existing 5s state cache - no new loops. Fixed an RLock deadlock + two-slot state cache found by tests."
 }
