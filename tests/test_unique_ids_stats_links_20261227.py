@@ -38,15 +38,22 @@ def _row(lane, code, event, ts, pnl_usd=None, reason="", repeat=False):
 # ── 1. unique IDs ───────────────────────────────────────────────────────
 
 def test_store_ignite_series_is_unique_and_monotonic(tmp_path):
+    # Owner unique-ID engine (2026-12-29): futures lanes (IGNITE/VSM/
+    # PERP) share the F series; spot is the P series.  Every mint is
+    # distinct forever (atomic DB sequence -> bijective digits).
+    import re as _re
+
     from smart_money.store import SqlRadarStore
     store = SqlRadarStore(tmp_path / "ids.sqlite", use_postgres=False)
     a = store.next_public_code("IGNITE")
     b = store.next_public_code("IGNITE")
-    assert a.startswith("VIVA-HYMY-I") and a[11:].isdigit()
+    assert _re.fullmatch(r"VIVA-VSM-F[1-9]{6}", a), a
+    assert _re.fullmatch(r"VIVA-VSM-F[1-9]{6}", b), b
     assert b != a
-    # IGNITE is its own series -- never collides with V/S/P allocations.
     others = {store.next_public_code(m) for m in ("VSM", "SPOT", "PERP")}
     assert a not in others and b not in others
+    assert all(_re.fullmatch(r"VIVA-VSMS-P[1-9]{6}", c) or
+               _re.fullmatch(r"VIVA-VSM-F[1-9]{6}", c) for c in others)
 
 
 def test_ignite_label_codes_never_collide_same_prefix_or_restart():
@@ -63,14 +70,21 @@ def test_ignite_label_codes_never_collide_same_prefix_or_restart():
     assert bonk_after_restart not in {bonk, bone}
 
 
-def test_ignite_label_code_fallback_never_collides():
+def test_ignite_label_code_without_allocator_never_invents():
+    # Owner unique-ID law (2026-12-29): the legacy random/time fallback
+    # minting is REMOVED -- without a wired allocator the registry
+    # returns "" and the confirmation is withheld upstream.  An ID is
+    # never invented locally (that was the cross-link source).
     from smart_money.volume_ignite import VolumeIgnitionRegistry
     a = VolumeIgnitionRegistry()._alloc_label_code("BONK", 1)  # noqa: SLF001
-    b = VolumeIgnitionRegistry()._alloc_label_code("BONK", 1)  # noqa: SLF001
     empty_fn = VolumeIgnitionRegistry(code_fn=lambda: "")
     c = empty_fn._alloc_label_code("BONK", 1)  # noqa: SLF001
-    assert len({a, b, c}) == 3
-    assert a.startswith("VIVA-HYMY-IBON001-")
+
+    def _boom():
+        raise RuntimeError("db down")
+
+    d = VolumeIgnitionRegistry(code_fn=_boom)._alloc_label_code("BONK", 1)  # noqa: SLF001
+    assert a == c == d == ""
 
 
 def test_ignite_burst_keeps_one_stable_code_within_window():

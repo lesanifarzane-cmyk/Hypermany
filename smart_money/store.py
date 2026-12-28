@@ -1895,20 +1895,24 @@ class SqlRadarStore:
             )
 
     def next_public_code(self, market: str = "PERP") -> str:
-        """Atomically allocate the next monotonic 7-digit Smart Money public ID.
+        """Atomically allocate the next unique Smart Money public ID.
 
-        Uses a dedicated sentinel row inside ``smart_money_chart_budgets`` (which
-        already carries PostgreSQL RLS grants for ``viva_app`` and is excluded from
-        ``prune()``) so no extra schema migration is required.
-        Format: ``VIVA-HYMY-P0000001`` (perp), ``VIVA-HYMY-S0000001`` (spot),
-        ``VIVA-HYMY-V0000001`` (VSM futures-flow series, owner rule 2026-12-19).
+        Owner unique-ID law (2026-12-29): dedicated ID engine
+        (``smart_money.public_ids``) over a monotonic DB sequence --
+        futures ``VIVA-VSM-F######``, spot ``VIVA-VSMS-P######`` (six
+        digits 1-9, no adjacent repeats, bijective in the sequence so
+        a code can NEVER be minted twice).  Uses a dedicated sentinel
+        row inside ``smart_money_chart_budgets`` (which already carries
+        PostgreSQL RLS grants for ``viva_app`` and is excluded from
+        ``prune()`` via the ``__SEQ_%`` pattern) so no extra schema
+        migration is required.  Legacy ``VIVA-HYMY-...`` sequences are
+        dormant; already-open positions keep their old codes.
         """
+        from smart_money.public_ids import format_public_id, series_for_market
+
         self.init_schema()
-        market_u = str(market or "PERP").strip().upper()
-        prefix = "S" if market_u == "SPOT" else (
-            "V" if market_u == "VSM" else (
-                "I" if market_u == "IGNITE" else "P"))
-        key = f"__SEQ_PUBLIC_CODE_{prefix}__"
+        series = series_for_market(market)
+        key = f"__SEQ_PID_{series}__"
         now = _now_ms()
         with self._connection() as db:
             row = db.execute(
@@ -1922,7 +1926,9 @@ class SqlRadarStore:
                 (key, now),
             ).fetchone()
         seq = int(row["chart_count"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0])
-        return f"VIVA-HYMY-{prefix}{seq:07d}"
+        # format_public_id raises past the series capacity -- a loud
+        # failure (card withheld) instead of ever reusing an ID.
+        return format_public_id(seq, series)
 
     def prune(self, *, event_days: int, fill_days: int,
               now_ms: int | None = None) -> dict[str, int]:

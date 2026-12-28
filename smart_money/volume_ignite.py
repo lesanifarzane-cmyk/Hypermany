@@ -283,27 +283,26 @@ class VolumeIgnitionRegistry:
         self.code_fn = code_fn
 
     def _alloc_label_code(self, base: str, burst_seq: int) -> str:
-        """Owner 2026-12-27: ONE globally-unique public ID per
-        burst/label (law: every symbol takes a unique public code).
+        """Owner unique-ID law (2026-12-29): ONE globally-unique public
+        ID per burst/label, minted ONLY by the injected allocator
+        (production: the store's atomic sequence behind the
+        ``smart_money.public_ids`` engine -- ``VIVA-VSM-F######`` /
+        ``VIVA-VSMS-P######``).
 
-        Production allocates from the store's monotonic IGNITE
-        sequence (``VIVA-HYMY-I0000001``).  The legacy per-symbol
-        burst counter collided across restarts and same-prefix
-        symbols -- collapsing bot-stats pairs and cross-linking
-        win-rate cards to other symbols' confirmations.  Unwired
-        contexts fall back to the legacy shape plus a random
-        suffix so IDs can never collide either.
+        The legacy fallbacks (per-symbol burst counter, time-based and
+        random-suffix shapes) are REMOVED: they reissued/collided IDs
+        across restarts and cross-linked final cards to other symbols'
+        confirmations.  When no allocator is wired (or it fails), this
+        returns "" and the confirmation is WITHHELD upstream -- a
+        missing card is acceptable, a duplicate/wrong ID never is.
         """
         fn = getattr(self, "code_fn", None)
         if callable(fn):
             try:
-                c = str(fn() or "").strip()
-                if c:
-                    return c
+                return str(fn() or "").strip()
             except Exception:
-                pass
-        return (f"VIVA-HYMY-I{base[:3]}{int(burst_seq or 0):03d}-"
-                f"{secrets.token_hex(3).upper()}")
+                return ""
+        return ""
 
     # ── 5m cycle (first minute of the live candle reads the CLOSED one) ──
     def observe_5m(self, symbol: str, *, base_vol: float, usd_vol: float,
@@ -710,9 +709,10 @@ class IgnitionEngine(threading.Thread):
                  lane_deals: Mapping[str, Callable[[str], Sequence[Mapping[str, Any]]]] | None = None,
                  delete: Callable[[int, str], Any] | None = None,
                  chart_publish: Callable[[bytes, str, str, str], Any] | None = None,
-                 active_fn: Callable[[str, str], bool] | None = None,
-                 track_fn: Callable[[dict[str, Any]], Any] | None = None,
-                 code_fn: Callable[[], str] | None = None):
+                active_fn: Callable[[str, str], bool] | None = None,
+                track_fn: Callable[[dict[str, Any]], Any] | None = None,
+                code_fn: Callable[[], str] | None = None,
+                spot_code_fn: Callable[[], str] | None = None):
         super().__init__(name="volume-ignite-engine", daemon=True)
         self._ticker_fns = dict(ticker_fns or {})
         self._klines_fn = klines_fn
@@ -733,6 +733,12 @@ class IgnitionEngine(threading.Thread):
         self.registry = registry or REGISTRY
         if code_fn is not None:
             self.registry.code_fn = code_fn
+        # Owner format law (2026-12-29): SPOT-lane confirmations minted
+        # through the lane-blind registry would carry the futures
+        # series -- spot_code_fn (runtime: store SPOT sequence) mints
+        # the P-series code at confirm time instead.  Burst labels are
+        # channel-silent, so this costs no visible dedup surface.
+        self._spot_code_fn = spot_code_fn
         self._log = log or (lambda _m: None)
         self._fetch_limiter = fetch_limiter or (lambda: None)
         self._now = now_fn or time.time
@@ -1266,6 +1272,23 @@ class IgnitionEngine(threading.Thread):
             return
         _base = _norm_sym(sym)
         _base = _base[:-4] if _base.endswith("USDT") else _base
+        if not str(payload.get("label_code") or "").strip():
+            # Unique-ID law (2026-12-29): never publish or track a
+            # confirmation without its minted public ID -- no invented
+            # fallback IDs (the cross-link source).
+            self._log(f"volume-ignite confirm[{sym}] lane={lane_u} "
+                      f"WITHHELD missing-public-id")
+            return
+        if lane_u == "SPOT" and self._spot_code_fn is not None:
+            # Spot confirmations carry the P-series code (owner format
+            # law); the registry-minted burst code is futures-series.
+            try:
+                _sc = str(self._spot_code_fn() or "").strip()
+                if _sc:
+                    payload = dict(payload)
+                    payload["label_code"] = _sc
+            except Exception:
+                pass
         if lane_u in ("VSM", "SPOT") and self._active_fn is not None:
             try:
                 _is_active = bool(self._active_fn(_base, lane_u))
@@ -1306,7 +1329,7 @@ class IgnitionEngine(threading.Thread):
             full = None
         if full is not None:
             text, png, meta = full
-            msg_id = self._publish_full(
+            msg_id, chart_id = self._publish_full(
                 sym, text, lane, png,
                 title=f"📈 <b>{sym}</b> · تایید حجم تکمیل‌شده")
             try:
@@ -1322,6 +1345,7 @@ class IgnitionEngine(threading.Thread):
                         "lane": lane_u, "base": _base, "symbol": sym,
                         "code": str(payload.get("label_code") or ""),
                         "msg_id": int(msg_id),
+                        "chart_id": int(chart_id or 0),
                         "now_ms": int(payload.get("bar_ms")
                                       or int(self._now() * 1000)),
                     })
@@ -1460,8 +1484,14 @@ class IgnitionEngine(threading.Thread):
         return {}
 
     def _publish_full(self, sym: str, text: str, lane: str,
-                      png: bytes | None, *, title: str) -> int:
-        """Chart ROOT + full text card reply; text-only on any failure."""
+                      png: bytes | None, *, title: str) -> tuple[int, int]:
+        """Chart ROOT + full text card reply; text-only on any failure.
+
+        Returns ``(text_msg_id, chart_msg_id)`` -- BOTH real ids from
+        THIS publish call, so the track binding (code <-> messages)
+        can never drift to another symbol's card (owner unique-ID
+        law 2026-12-29).  Text-only fallback reports chart_id 0.
+        """
         if png and self._chart_publish is not None:
             try:
                 published = self._chart_publish(png, title, text, lane)
@@ -1471,10 +1501,11 @@ class IgnitionEngine(threading.Thread):
                 if chart_id > 0 or text_id > 0:
                     self.registry.set_label_chart_id(sym, int(chart_id))
                     self.registry.set_label_msg_id(sym, int(text_id or chart_id))
-                    return int(text_id or chart_id)
+                    return int(text_id or chart_id), int(chart_id)
             except Exception as exc:
                 self._log(f"volume-ignite chart publish[{sym}] failed: {exc}")
-        return int(self._publish(text, lane) or 0) if self._publish else 0
+        text_id = int(self._publish(text, lane) or 0) if self._publish else 0
+        return text_id, 0
 
     def _confirm_full_vsm(self, sym: str, payload: dict[str, Any]):
         """Full VSM owner card for an ignite confirmation (real metrics)."""
@@ -1530,7 +1561,7 @@ class IgnitionEngine(threading.Thread):
                             "render_zones", "tf", "style", "risk",
                             # Owner 2026-12-28: frozen tool anchors +
                             # legality evidence ride into the snapshot.
-                            "tool", "trend", "candle", "veto")
+                            "tool", "trend", "candle", "veto", "zone")
                         if k in plan}
         except AlbroxWithheld:
             # Frames loaded but no legal structure (owner 2026-12-28):

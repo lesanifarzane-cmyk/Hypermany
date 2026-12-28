@@ -620,8 +620,22 @@ def _artifact_signal_id(candidate: SignalCandidate) -> str:
     Telegram reply chains continue to speak the short public code.  The footer
     is provenance, so it prefers the real registry ``signal_id`` whenever the
     render object still carries it (or an explicit replay snapshot records it).
+
+    Owner unique-ID law (2026-12-29): when the candidate carries a
+    NEW-engine public ID, the chart's bottom-left footer stamps THAT
+    ID -- the exact minted code of this position -- so the artifact
+    itself can never bear another card's identity.
     """
     md = dict(getattr(candidate, "metadata", None) or {})
+    pub = str(md.get("public_code") or "").strip()
+    if pub:
+        try:
+            from smart_money.public_ids import is_new_public_id
+
+            if is_new_public_id(pub):
+                return _ascii_digits(pub)
+        except Exception:
+            pass
     value = str(md.get("artifact_signal_id")
                 or getattr(candidate, "signal_id", "") or "").strip()
     return _ascii_digits(value or _public_code(candidate))

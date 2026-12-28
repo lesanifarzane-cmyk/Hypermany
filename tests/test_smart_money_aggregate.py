@@ -250,7 +250,9 @@ def test_symbol_continuation_summary_aggregates_notional_and_weighted_avg():
     assert "2" in msg and "$4,000" in msg and "115" in msg and "VIVA-HYMY-P0000007" in msg
     assert "VIVA-HYPERMONEY-SIGNALS · 2H UPDATE" in msg
     legacy_msg = format_symbol_activity_fa(summary, window_label="10:00–12:00 IRST", trade_id="t-1")
-    assert "VIVA-HYMY-P9" in legacy_msg and "t-1" not in legacy_msg
+    # Owner unique-ID law: internal ids never hash-mint a synthetic
+    # code -- the card simply carries no ID line for legacy replays.
+    assert "VIVA-HYMY-P9" not in legacy_msg and "t-1" not in legacy_msg
     assert symbol_continuation_summary(
         [], asset="BTC", market="PERP", direction="LONG", start_ms=0, end_ms=1000) is None
 
@@ -282,12 +284,13 @@ def test_formatters_escape_html_include_trade_id_and_cap_caption():
     assert "اطمینان" not in entry_msg
     assert "VIVA-MON-SIGNALS" in entry_msg
 
-    # Legacy trade without public_code maps deterministically to VIVA-HYMY-P9xxxxxx.
-    import re as _re
+    # Legacy trade without stored public_code: NO hashed synthetic ID
+    # is minted any more (owner unique-ID law) -- and the internal
+    # trade id never leaks onto the card either.
     legacy = dict(trade)
     legacy.pop("public_code")
     legacy_msg = format_aggregate_trade_fa(legacy)
-    assert _re.search(r"VIVA-HYMY-P9\d{6}", legacy_msg)
+    assert "VIVA-HYMY-P9" not in legacy_msg
     assert "smagg-1" not in legacy_msg
 
     tp_msg = format_tp_hit_fa(trade, tp_label="TP1", price="104", trailing_stop_enabled=False,
