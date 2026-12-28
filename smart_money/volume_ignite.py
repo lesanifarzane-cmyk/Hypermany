@@ -1579,6 +1579,22 @@ class IgnitionEngine(threading.Thread):
                                           live_price=price)
             except Exception:
                 png = None
+            if not png:
+                # Owner 2026-12-28: retry once on a freshly loaded
+                # bundle before sending chartless (same lane law as
+                # flow_engine._publish).
+                try:
+                    from smart_money.vsm_albrox import (
+                        load_albrox_frames, render_albrox_chart)
+                    bundle2 = load_albrox_frames(
+                        sym, klines_loader=loader)
+                    if bundle2 is not None:
+                        png = render_albrox_chart(
+                            plan, bundle2, code=code, live_price=price)
+                except Exception:
+                    png = None
+            if not png:
+                self._log(f"ignite_chart_missing[{sym}] tf={plan.get('tf')}")
         _mm = dict(sig.get("mm") or {})
         meta = {
             "direction": str(sig.get("direction") or "LONG"),

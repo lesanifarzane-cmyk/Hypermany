@@ -807,50 +807,86 @@ def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
 
 def render_albrox_chart(plan: Mapping[str, Any], bundle: Mapping[str, Any], *,
                         code: str, live_price: float = 0.0) -> bytes | None:
-    """Render through the canonical VIVA renderer (the wallet-chart path)."""
+    """Render through the canonical VIVA renderer (the wallet-chart path).
+
+    Retry ladder (owner 2026-12-28: many confirmations arrived WITHOUT
+    a chart): a None from the canonical renderer is usually recoverable
+    inside ALBROX -- attempt 1 full render, attempt 2 without the
+    forming-candle append (a malformed forming row must not kill the
+    chart), attempt 3 with pattern citations stripped (the honesty
+    veto drops clipped geometry; the plain structural chart remains).
+    All attempts stay on the canonical ALBROX pipeline -- the legacy
+    flow chart remains banned.
+    """
     from smart_money.albrox import AggregateCandidate, render_viva_chart
 
-    candidate = build_chart_candidate(plan, code=code)
-    try:
-        from smart_money.albrox import _stamp_tool_anchors
-        frame = bundle.get(str(plan["tf"]))
-        md = getattr(candidate, "metadata", None)
-        if not isinstance(md, dict) or not md.get("tool_confirmation_ts"):
-            # Legacy plan without frozen anchors (opened before the
-            # 2026-12-28 freeze): anchor to the LIVE forming candle when
-            # the tape carries one, else the last closed bar.
-            forming = bundle.get(f"forming_{plan['tf']}")
-            stamp_frame = frame
-            if forming is not None and forming.get("timestamp") is not None:
-                try:
-                    import pandas as _pd
-
-                    stamp_frame = _pd.DataFrame(
-                        {"timestamp": [forming["timestamp"]]})
-                except Exception:
-                    stamp_frame = frame
-            if stamp_frame is not None:
-                _stamp_tool_anchors(candidate, stamp_frame, str(plan["tf"]))
-        elif frame is not None:
-            # Frozen anchors already stamped from the plan; this call is a
-            # setdefault no-op for timestamps (width backfill only).
-            _stamp_tool_anchors(candidate, frame, str(plan["tf"]))
-    except Exception:
-        pass
+    tf = str(plan["tf"])
     live = float(live_price or 0.0)
     if live <= 0:
         try:
             live = float((bundle.get("ticker") or {}).get("live_price") or 0.0)
         except Exception:
             live = 0.0
-    bundle2 = dict(bundle)
-    bundle2["ticker"] = {"live_price": live, "source": "OURBIT"}
-    agg = AggregateCandidate(
-        candidate=candidate, bundle=bundle2, trigger_timeframe=str(plan["tf"]),
-        pattern_name="", stop_price=float(plan["stop"]),
-        targets=(float(plan["ladder"]["targets"][0]),
-                 float(plan["ladder"]["targets"][1]),
-                 float(plan["ladder"]["targets"][2])),
-        ladder=copy.deepcopy(plan["ladder"]),
-        score_key=())
-    return render_viva_chart(agg)
+
+    def _stamp(candidate) -> None:
+        try:
+            from smart_money.albrox import _stamp_tool_anchors
+            frame = bundle.get(tf)
+            md = getattr(candidate, "metadata", None)
+            if not isinstance(md, dict) or not md.get("tool_confirmation_ts"):
+                # Legacy plan without frozen anchors (opened before the
+                # 2026-12-28 freeze): anchor to the LIVE forming candle
+                # when the tape carries one, else the last closed bar.
+                forming = bundle.get(f"forming_{tf}")
+                stamp_frame = frame
+                if forming is not None and forming.get("timestamp") is not None:
+                    try:
+                        import pandas as _pd
+
+                        stamp_frame = _pd.DataFrame(
+                            {"timestamp": [forming["timestamp"]]})
+                    except Exception:
+                        stamp_frame = frame
+                if stamp_frame is not None:
+                    _stamp_tool_anchors(candidate, stamp_frame, tf)
+            elif frame is not None:
+                # Frozen anchors already stamped from the plan; this
+                # call is a setdefault no-op for timestamps.
+                _stamp_tool_anchors(candidate, frame, tf)
+        except Exception:
+            pass
+
+    for attempt in range(3):
+        candidate = build_chart_candidate(plan, code=code)
+        _stamp(candidate)
+        bundle2 = dict(bundle)
+        bundle2["ticker"] = {"live_price": live, "source": "OURBIT"}
+        if attempt >= 1:
+            bundle2.pop(f"forming_{tf}", None)
+        if attempt >= 2:
+            try:
+                from smart_money.albrox import _PATTERN_META_KEYS
+
+                md = getattr(candidate, "metadata", None)
+                if isinstance(md, dict):
+                    for _k in _PATTERN_META_KEYS:
+                        md.pop(_k, None)
+                    md["pattern_type"] = "SMART_MONEY_STRUCTURAL"
+            except Exception:
+                pass
+        agg = AggregateCandidate(
+            candidate=candidate, bundle=bundle2, trigger_timeframe=tf,
+            pattern_name="", stop_price=float(plan["stop"]),
+            targets=(float(plan["ladder"]["targets"][0]),
+                     float(plan["ladder"]["targets"][1]),
+                     float(plan["ladder"]["targets"][2])),
+            ladder=copy.deepcopy(plan["ladder"]),
+            score_key=())
+        try:
+            png = render_viva_chart(agg)
+        except Exception:
+            png = None
+        if png:
+            return png
+    logger.warning("vsm_albrox_chart_render_none code=%s tf=%s", code, tf)
+    return None
