@@ -1733,6 +1733,92 @@ def profit_lock_decision(*, direction: str, entry: float,
             "detail_fa": detail, "hard": bool(hard), **info}, info
 
 
+# ── Protective floor (owner 2026-12-28: «کف حفاظتی») ──────────────────
+# The professional successor of the old illusion engine: once a level
+# is banked, the floor trails the peak so the REMAINING volume exits
+# on reversal evidence well BEFORE price returns to the last banked
+# level (TP1, then TP2) -- profits are never handed back to the
+# breakeven line.  Stage 0 (pre-TP1) keeps the nonce-84 profit lock;
+# stages 1/2 arm the moment TP1/TP2 is hit.
+FLOOR_PARAMS = {  # (strat, stage) -> (hard_giveback, soft_giveback)
+    ("SCALP", 1): (0.55, 0.40), ("SCALP", 2): (0.50, 0.35),
+    ("SWING", 1): (0.60, 0.45), ("SWING", 2): (0.55, 0.40),
+}
+FLOOR_APPROACH_FRACTION = 0.50   # retraced this share peak -> last TP
+PROTECTIVE_REASONS = frozenset({
+    "CLOSED_PROFIT_LOCK", "CLOSED_FLOOR_TP1", "CLOSED_FLOOR_TP2"})
+FLOOR_REENTRY_LOCK_MS = 3_600_000  # 60m fresh-confirmation pause/symbol
+_RECONCILE_SINCE_MS = 1798246800000  # 2026-12-26 04:30 Tehran stats anchor
+_RECONCILE_INTERVAL_MS = 3_600_000
+
+
+def protective_floor_decision(*, direction: str, entry: float,
+                              initial_sl: float, peak_px: float, px: float,
+                              stage: int, stage_target: float,
+                              strat: str = "",
+                              confirmed_against: bool = False,
+                              strong_confirmed: bool = False):
+    """Pure protective-floor math for stages 1/2 (post-TP1 / post-TP2).
+
+    Armed once the peak reached the banked level.  Fires when:
+    * hard    -- giveback from peak >= hard share (unconditional), or
+    * soft    -- giveback >= soft share + one deterioration signal, or
+    * approach-- price retraced >=50% of peak->level with a STRONG
+                 reversal signal (exit BEFORE reaching the level).
+    Still-profit floor: current R vs entry >= PROFIT_LOCK_MIN_R.
+    Returns (decision | None, info).
+    """
+    info: dict[str, Any] = {"peak_r": 0.0, "cur_r": 0.0, "giveback": 0.0,
+                            "target_r": 0.0, "approach": 0.0, "stage": stage,
+                            "hard": False}
+    try:
+        entry_v = float(entry or 0.0)
+        risk = abs(entry_v - float(initial_sl or 0.0))
+        peak_v = float(peak_px or 0.0)
+        px_v = float(px or 0.0)
+        target_v = float(stage_target or 0.0)
+    except Exception:
+        return None, info
+    if entry_v <= 0 or risk <= 0 or peak_v <= 0 or px_v <= 0 or target_v <= 0:
+        return None, info
+    long_side = str(direction or "LONG").upper() == "LONG"
+
+    def _fav(price: float) -> float:
+        return ((price - entry_v) if long_side else (entry_v - price)) / risk
+
+    peak_r = _fav(peak_v)
+    cur_r = _fav(px_v)
+    target_r = _fav(target_v)
+    giveback = (1.0 - (cur_r / peak_r)) if peak_r > 0 else 0.0
+    approach = 0.0
+    if peak_r > target_r > 0:
+        approach = (peak_r - cur_r) / (peak_r - target_r)
+    info.update({"peak_r": round(peak_r, 4), "cur_r": round(cur_r, 4),
+                 "giveback": round(max(giveback, 0.0), 4),
+                 "target_r": round(target_r, 4),
+                 "approach": round(max(approach, 0.0), 4)})
+    if peak_r < target_r or cur_r < PROFIT_LOCK_MIN_R:
+        return None, info
+    hard_gb, soft_gb = FLOOR_PARAMS.get(
+        (str(strat or "").upper(), int(stage)),
+        FLOOR_PARAMS[("SWING", int(stage)) if int(stage) in (1, 2)
+                     else ("SWING", 1)])
+    hard = giveback >= hard_gb
+    soft = (not hard and confirmed_against and giveback >= soft_gb)
+    appr = (not hard and not soft and strong_confirmed
+            and approach >= FLOOR_APPROACH_FRACTION)
+    if not (hard or soft or appr):
+        return None, info
+    info["hard"] = bool(hard)
+    info["approach_exit"] = bool(appr)
+    reason_code = ("CLOSED_FLOOR_TP2" if int(stage) >= 2
+                   else "CLOSED_FLOOR_TP1")
+    detail = ("کف حفاظتی: پس از تاچ تی‌پی، نشانه‌های برگشت دیده شد — "
+              "خروج حجم مانده با سود، پیش از برگشت کامل به تی‌پی قبلی")
+    return {"reason": "PROTECTIVE_FLOOR", "reason_code": reason_code,
+            "detail_fa": detail, "hard": bool(hard), **info}, info
+
+
 @dataclass
 class FlowEngineWorker:
     cfg: FlowEngineConfig
@@ -1895,6 +1981,13 @@ class FlowEngineWorker:
         # updates (never a new standalone card / new code).  After the
         # position closes the code is freed and the NEXT signal uses a new ID.
         base = str(sig.get("base") or "").upper()
+        # Protective-exit fresh-confirmation lock (owner 2026-12-28):
+        # after a profit-lock / protective-floor exit this symbol may
+        # not re-publish (either direction) until the pause passes and
+        # a genuinely fresh signal confirms again.
+        if base and self._floor_lock_active(base, int(now_ms)):
+            logger.info("flow_withheld_floor_lock base=%s", base)
+            return False
         # Quality gate (owner 2026-12-27): a symbol on a 3-loss streak
         # is paused for fresh signals for 12h.  Fail-open on any error.
         try:
@@ -2519,39 +2612,45 @@ class FlowEngineWorker:
                 "detail_fa": "بستن زمانی معامله‌ی اسکلپ بدون پیشرفت کافی",
                 "reason_code": "CLOSED_TIME_STOP"}
 
-    def _lock_confirmation(self, state: Mapping[str, Any] | None) -> bool:
-        """One deterioration confirmation for the SOFT profit-lock path
-        (owner 2026-12-28): the monitor-TF candle is against the
-        position, or executed flow turned opposing (>=55%).  Failures
-        simply mean 'not confirmed' -- the hard-giveback path needs
-        no confirmation at all."""
+    def _lock_confirmation(self, state: Mapping[str, Any] | None,
+                           strong: bool = False) -> bool:
+        """One deterioration confirmation for the SOFT profit-lock /
+        protective-floor paths (owner 2026-12-28): a lower-TF candle
+        (15m monitor or 5m) is against the position, or executed flow
+        turned opposing.  Normal level: candle body >=40% of range or
+        opposing >=55%.  STRONG level (floor approach trigger):
+        body >=55% or opposing >=60%.  Failures simply mean 'not
+        confirmed' -- the hard-giveback paths need no confirmation."""
         if state is None:
             return False
         direction = str(state.get("direction") or "LONG").upper()
         long_side = direction == "LONG"
         symbol = str(state.get("symbol") or "")
+        body_min = 0.55 if strong else 0.40
+        opp_min = 0.60 if strong else 0.55
         if symbol:
-            try:
-                frame = self._monitor_frame(symbol, "15m", 40)
-                if frame is not None and len(frame) >= 2:
-                    row = frame.iloc[-1]
-                    o = float(row.get("open") or 0.0)
-                    c = float(row.get("close") or 0.0)
-                    h = float(row.get("high") or 0.0)
-                    l = float(row.get("low") or 0.0)
-                    rng = h - l
-                    body = c - o
-                    against = (body < 0) if long_side else (body > 0)
-                    if against and rng > 0 and abs(body) >= 0.4 * rng:
-                        return True
-            except Exception:
-                pass
+            for _tf in ("15m", "5m"):
+                try:
+                    frame = self._monitor_frame(symbol, _tf, 40)
+                    if frame is not None and len(frame) >= 2:
+                        row = frame.iloc[-1]
+                        o = float(row.get("open") or 0.0)
+                        c = float(row.get("close") or 0.0)
+                        h = float(row.get("high") or 0.0)
+                        l = float(row.get("low") or 0.0)
+                        rng = h - l
+                        body = c - o
+                        against = (body < 0) if long_side else (body > 0)
+                        if against and rng > 0 and abs(body) >= body_min * rng:
+                            return True
+                except Exception:
+                    pass
         try:
             snap = self._flow_fade_snapshot(state)
             if snap:
                 buy_share = float(snap.get("buy_share") or 0.0)
                 opposing = (1.0 - buy_share) if long_side else buy_share
-                if opposing >= 0.55:
+                if opposing >= opp_min:
                     return True
         except Exception:
             pass
@@ -2598,6 +2697,93 @@ class FlowEngineWorker:
             except Exception:
                 return None
         return None
+
+    def _protective_floor_check(self, state: Mapping[str, Any] | None,
+                                px: float):
+        """Protective floor (owner 2026-12-28 «کف حفاظتی»): stage 0 =
+        the pre-TP1 profit lock; stage 1/2 = after TP1/TP2 the floor
+        trails the peak so the remaining volume exits on reversal
+        evidence BEFORE price returns to the last banked level.
+        _dict/None.  Re-entry after any protective exit needs a fresh
+        confirmation (see _set_floor_lock / _publish gate)."""
+        if state is None:
+            return None
+        hits = {str(h[0]).upper() for h in (state.get("hits") or ())
+                if isinstance(h, (list, tuple)) and h}
+        stage = 2 if "TP2" in hits else 1 if "TP1" in hits else 0
+        if stage == 0:
+            return self._profit_lock_check(state, px)
+        entry = float(state.get("entry") or 0.0)
+        if entry <= 0 or float(px or 0.0) <= 0:
+            return None
+        initial_sl = float(state.get("initial_sl")
+                           or state.get("sl") or 0.0)
+        if initial_sl <= 0:
+            return None
+        target = float(state.get("tp2") or 0.0) if stage == 2 \
+            else float(state.get("tp1") or 0.0)
+        if target <= 0:
+            return None
+        kwargs = {
+            "direction": str(state.get("direction") or "LONG"),
+            "entry": entry, "initial_sl": initial_sl,
+            "peak_px": float(state.get("peak_px") or entry),
+            "px": float(px), "stage": stage, "stage_target": target,
+            "strat": str(state.get("strat") or ""),
+        }
+        decision, info = protective_floor_decision(**kwargs)
+        if decision is not None:
+            return decision
+        if info.get("peak_r", 0.0) < info.get("target_r", 0.0):
+            return None  # peak never reached the banked level: not armed
+        hard_gb, soft_gb = FLOOR_PARAMS.get(
+            (str(state.get("strat") or "").upper(), stage),
+            FLOOR_PARAMS[("SWING", stage)])
+        near_soft = info.get("giveback", 0.0) >= soft_gb
+        near_approach = info.get("approach", 0.0) >= FLOOR_APPROACH_FRACTION
+        if not (near_soft or near_approach):
+            return None
+        if info.get("cur_r", 0.0) < PROFIT_LOCK_MIN_R:
+            return None
+        try:
+            if near_soft and self._lock_confirmation(state):
+                decision, _info = protective_floor_decision(
+                    **kwargs, confirmed_against=True)
+                if decision is not None:
+                    return decision
+            if near_approach and self._lock_confirmation(state, True):
+                decision, _info = protective_floor_decision(
+                    **kwargs, strong_confirmed=True)
+                if decision is not None:
+                    return decision
+        except Exception:
+            return None
+        return None
+
+    # ── fresh-confirmation lockout after protective exits ────────────
+    def _floor_lock_active(self, base: str, now_ms: int):
+        """Active protective-exit lock for ``base`` or None (durable kv,
+        survives redeploys).  While active, neither lane may publish a
+        new confirmation on the symbol -- same direction or flipped --
+        until a FRESH signal arrives after the pause."""
+        try:
+            rec = self._kv(f"floorlock:{str(base or '').upper()}")
+            if isinstance(rec, Mapping) and int(now_ms or 0) < int(
+                    rec.get("until_ms") or 0):
+                return rec
+        except Exception:
+            pass
+        return None
+
+    def _set_floor_lock(self, base: str, code: str, reason: str,
+                        now_ms: int) -> None:
+        try:
+            self._kv_set(f"floorlock:{str(base or '').upper()}", {
+                "until_ms": int(now_ms or 0) + FLOOR_REENTRY_LOCK_MS,
+                "code": str(code or ""), "reason": str(reason or ""),
+                "set_at_ms": int(now_ms or 0)})
+        except Exception:
+            pass
 
     def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float,
                              *, severe_only: bool = False):
@@ -3458,13 +3644,14 @@ class FlowEngineWorker:
                         new_state, float(px), int(now_ms))
                 except Exception:
                     close_detail = None
-                # Profit lock (owner 2026-12-28): pre-TP1 only -- was in
-                # profit, now giving it back; exit WITH the remaining
-                # profit instead of round-tripping to the initial stop.
-                # (Post-TP1 the breakeven-gap trail already governs.)
-                if close_detail is None and "TP1" not in known:
+                # Protective floor (owner 2026-12-28 «کف حفاظتی»):
+                # pre-TP1 profit lock + post-TP1/TP2 floor trailing the
+                # peak -- exit the remaining volume WITH profit on
+                # reversal evidence before price returns even to the
+                # last banked level (never back to entry / TP1 / TP2).
+                if close_detail is None:
                     try:
-                        close_detail = self._profit_lock_check(
+                        close_detail = self._protective_floor_check(
                             new_state, float(px))
                     except Exception:
                         close_detail = None
@@ -3487,8 +3674,9 @@ class FlowEngineWorker:
                     close_reason = close_detail.get("reason_code") or "CLOSED_EMERGENCY"
             if close_reason:
                 new_state["status"] = close_reason
+                new_state["closed_exit_px"] = float(close_price or 0.0)
+                new_state["closed_at_ms"] = int(now_ms)
                 if not new_state.get("outcome_logged"):
-                    new_state["outcome_logged"] = True
                     try:
                         from smart_money.outcome_log import record_outcome
                         # Owner 2026-12-26: exact leg-weighted $ PnL in the
@@ -3516,7 +3704,7 @@ class FlowEngineWorker:
                             }
                         except Exception:
                             _extra = {}
-                        record_outcome(
+                        _logged = bool(record_outcome(
                             lane=str(new_state.get("lane") or "scorer"),
                             symbol=str(new_state.get("symbol") or ""),
                             direction=str(new_state.get("direction") or ""),
@@ -3524,9 +3712,29 @@ class FlowEngineWorker:
                             entry=float(new_state.get("entry") or 0.0),
                             exit_price=float(close_price or 0.0),
                             reason=str(close_reason), code=str(code),
-                            ts_ms=int(now_ms), extra=_extra)
+                            ts_ms=int(now_ms), extra=_extra))
                     except Exception:
-                        pass
+                        _logged = False
+                    # Only a CONFIRMED write earns the flag -- a failed
+                    # record stays repairable by hourly reconciliation
+                    # instead of being marked done forever.
+                    if _logged:
+                        new_state["outcome_logged"] = True
+                # Durable close index (owner 2026-12-28): reconciliation
+                # finds every closed position from closed_recent even
+                # if the process dies between outcome and persist.
+                try:
+                    _recent = [c for c in (self._kv("closed_recent", []) or [])
+                               if c]
+                    if code not in _recent:
+                        _recent.append(code)
+                        self._kv_set("closed_recent", _recent[-800:])
+                except Exception:
+                    pass
+                if close_reason in PROTECTIVE_REASONS:
+                    self._set_floor_lock(
+                        str(new_state.get("base") or ""), str(code),
+                        str(close_reason), int(now_ms))
                 if close_reason == "CLOSED_TP3":
                     close_label = "🏁 بستن معامله با هدف سوم"
                 elif close_reason == "CLOSED_SL":
@@ -3577,6 +3785,7 @@ class FlowEngineWorker:
                 # win-rate format + chart) goes to the win-rate channel;
                 # the main confirmation card is edited with 🔗 links.
                 res_mid = 0
+                _final_delivered = False
                 if self.results_publisher is not None:
                     try:
                         _res_card = self._winrate_final_card_fa(
@@ -3608,6 +3817,7 @@ class FlowEngineWorker:
                         if msg_id <= 0:
                             msg_id = int(self.publisher.send(card) or 0)
                         if msg_id > 0:
+                            _final_delivered = True
                             new_state["last_msg_id"] = msg_id
                         if png:
                             self._send_photo_to(
@@ -3616,6 +3826,22 @@ class FlowEngineWorker:
                     except Exception:
                         logger.warning("flow_close_send_failed code=%s", code,
                                        exc_info=True)
+                if not _final_delivered:
+                    # Final card never reached Telegram (outage / deploy
+                    # kill): queue it durably -- reconciliation resends
+                    # from the stored position state so results are
+                    # never lost mid-deploy (owner 2026-12-28).
+                    try:
+                        _pend = [p for p in (self._kv("pending_finals", [])
+                                             or [])
+                                 if isinstance(p, Mapping)
+                                 and p.get("code") != code]
+                        _pend.append({"code": str(code),
+                                      "reason": str(close_reason),
+                                      "ts_ms": int(now_ms)})
+                        self._kv_set("pending_finals", _pend[-200:])
+                    except Exception:
+                        pass
                 sent += 1
                 index.remove(code)
                 self._kv_set("pos_index", index)
@@ -3629,6 +3855,188 @@ class FlowEngineWorker:
             # only-delivered hits survive a Telegram outage.
             self._kv_set(f"pos:{code}", new_state)
         return sent
+
+    # ── outcome reconciliation / stats repair (owner 2026-12-28) ────
+    def _estimate_close_px(self, state: Mapping[str, Any], reason: str) -> float:
+        """Exit price for a legacy closed state that never stored one
+        (closes before the 2026-12-28 closed_exit_px field): the level
+        the engine exited AT by construction of each reason, taken
+        conservatively (lowest banked level) so repaired stats never
+        overstate a win."""
+        r = str(reason or "").upper()
+        entry = float(state.get("entry") or 0.0)
+        if r == "CLOSED_TP3":
+            return float(state.get("tp3") or entry)
+        if r in ("CLOSED_WIN_TRAIL_TP2", "CLOSED_FLOOR_TP2"):
+            return float(state.get("tp2") or state.get("sl") or entry)
+        if r == "CLOSED_FLOOR_TP1":
+            return float(state.get("tp1") or entry)
+        if r == "CLOSED_WIN_TRAIL":
+            return float(state.get("sl") or entry)
+        if r == "CLOSED_SL":
+            return float(state.get("initial_sl") or state.get("sl")
+                         or entry)
+        if r == "CLOSED_PROFIT_LOCK":
+            peak = float(state.get("peak_px") or 0.0)
+            if peak > 0 and entry > 0:
+                return entry + 0.5 * (peak - entry)
+            return entry
+        return entry
+
+    def _reconcile_outcomes(self, now_ms: int) -> dict:
+        """Repair outcome-log gaps from durable position states and
+        resend undelivered final cards (owner 2026-12-28: TP-hit
+        positions missing from the channel biased the 24h win-rate
+        down; deploys must never lose results/confirmations).
+
+        Idempotent: a code already holding an OPEN/CLOSE outcome is
+        never re-emitted.  Runs at most hourly from step()."""
+        stats: dict[str, Any] = {"codes": 0, "open_emitted": 0,
+                                 "close_emitted": 0, "finals_resent": 0,
+                                 "finals_pending": 0}
+        if self.kv_get is None:
+            return stats
+        try:
+            from smart_money.outcome_log import (
+                entry_feature_extra, load_outcomes, record_outcome)
+        except Exception:
+            return stats
+        try:
+            rows = load_outcomes(since_ms=_RECONCILE_SINCE_MS)
+        except Exception:
+            rows = []
+        open_codes: set[str] = set()
+        close_codes: set[str] = set()
+        for rec in rows or ():
+            code = str(rec.get("code") or "")
+            ev = str(rec.get("event") or "").upper()
+            if not code:
+                continue
+            if ev == "OPEN":
+                open_codes.add(code)
+            elif ev == "CLOSE":
+                close_codes.add(code)
+        index = [c for c in (self._kv("pos_index", []) or []) if c]
+        recent = [c for c in (self._kv("closed_recent", []) or []) if c]
+        codes: list[str] = []
+        for c in index + recent + sorted(open_codes):
+            if c not in codes:
+                codes.append(c)
+        stats["codes"] = len(codes)
+        for code in codes:
+            state = self._kv(f"pos:{code}")
+            if not isinstance(state, Mapping):
+                continue
+            status = str(state.get("status") or "")
+            opened = int(state.get("opened_at_ms") or 0)
+            lane = str(state.get("lane") or "scorer")
+            if code not in open_codes and opened > 0:
+                try:
+                    _src = {**dict(state),
+                            **dict(state.get("albrox") or {})}
+                    if bool(record_outcome(
+                            lane=lane,
+                            symbol=str(state.get("symbol") or ""),
+                            direction=str(state.get("direction") or ""),
+                            event="OPEN",
+                            entry=float(state.get("entry") or 0.0),
+                            code=code, ts_ms=opened,
+                            extra=entry_feature_extra(_src))):
+                        open_codes.add(code)
+                        stats["open_emitted"] += 1
+                except Exception:
+                    pass
+            if status.startswith("CLOSED") and code not in close_codes:
+                exit_px = float(state.get("closed_exit_px") or 0.0) \
+                    or self._estimate_close_px(state, status)
+                ts_ms = int(state.get("closed_at_ms") or now_ms)
+                extra: dict[str, Any] = {"backfilled": True}
+                try:
+                    _tpd = {str(_l).upper(): float(_px or 0.0)
+                            for _l, _px in (state.get("hits") or ())}
+                    _tot = position_money.total_pnl(
+                        str(state.get("direction") or "LONG"),
+                        float(state.get("entry") or 0.0),
+                        tp1_px=(float(state.get("tp1") or 0.0)
+                                if "TP1" in _tpd else None),
+                        tp2_px=(float(state.get("tp2") or 0.0)
+                                if "TP2" in _tpd else None),
+                        tp3_px=(float(state.get("tp3") or 0.0)
+                                if "TP3" in _tpd else None),
+                        exit_px=float(exit_px or 0.0),
+                        position=float(state.get("position_usd") or 100.0),
+                        leverage=int(state.get("leverage") or 20))
+                    extra.update({
+                        "pnl_usd": round(float(_tot.get("total_usd") or 0.0), 2),
+                        "pnl_pct": round(float(_tot.get("total_pct") or 0.0), 2),
+                        "hits": sorted(_tpd)})
+                except Exception:
+                    pass
+                try:
+                    if bool(record_outcome(
+                            lane=lane,
+                            symbol=str(state.get("symbol") or ""),
+                            direction=str(state.get("direction") or ""),
+                            event="CLOSE",
+                            entry=float(state.get("entry") or 0.0),
+                            exit_price=float(exit_px or 0.0),
+                            reason=status, code=code, ts_ms=ts_ms,
+                            extra=extra)):
+                        close_codes.add(code)
+                        stats["close_emitted"] += 1
+                except Exception:
+                    pass
+        # Undelivered final cards: resend from the stored state.
+        pend = [p for p in (self._kv("pending_finals", []) or [])
+                if isinstance(p, Mapping) and p.get("code")]
+        remaining = []
+        for item in pend:
+            code = str(item.get("code"))
+            state = self._kv(f"pos:{code}")
+            if not isinstance(state, Mapping):
+                continue  # state gone: drop the stale queue entry
+            reason = str(state.get("status") or item.get("reason") or "")
+            exit_px = float(state.get("closed_exit_px") or 0.0) \
+                or self._estimate_close_px(state, reason)
+            sent_ok = False
+            try:
+                card = self._winrate_final_card_fa(
+                    state, reason, float(exit_px or 0.0), int(now_ms))
+            except Exception:
+                card = ""
+            if card:
+                if self.results_publisher is not None:
+                    try:
+                        sent_ok = int(
+                            self.results_publisher.send(card) or 0) > 0
+                    except Exception:
+                        sent_ok = False
+                if not sent_ok:
+                    try:
+                        _reply = int(state.get("last_msg_id") or 0)
+                        _mid = 0
+                        if _reply > 0:
+                            _mid = int(self.publisher.send(
+                                card, reply_to_message_id=_reply) or 0)
+                        if _mid <= 0:
+                            _mid = int(self.publisher.send(card) or 0)
+                        sent_ok = _mid > 0
+                    except Exception:
+                        sent_ok = False
+            if sent_ok:
+                stats["finals_resent"] += 1
+            else:
+                remaining.append(item)
+        stats["finals_pending"] = len(remaining)
+        try:
+            if len(remaining) != len(pend):
+                self._kv_set("pending_finals", remaining)
+        except Exception:
+            pass
+        if (stats["open_emitted"] or stats["close_emitted"]
+                or stats["finals_resent"]):
+            logger.info("flow_reconcile_outcomes %s", stats)
+        return stats
 
     # ── main step ──
     def step(self, *, publish: bool = True) -> int:
@@ -3649,6 +4057,16 @@ class FlowEngineWorker:
                     "⚡ <b>VIVA-MON-1D</b>")
         except Exception:
             logger.warning("flow_channel_ping_failed", exc_info=True)
+        # Hourly outcome reconciliation (owner 2026-12-28): repairs any
+        # OPEN/CLOSE outcome the deploy chaos dropped and resends
+        # undelivered final cards -- stats stay whole across deploys.
+        try:
+            _last_rec = int(self._kv("reconcile_ms", 0) or 0)
+            if now_ms - _last_rec >= _RECONCILE_INTERVAL_MS:
+                self._kv_set("reconcile_ms", now_ms)
+                self._reconcile_outcomes(now_ms)
+        except Exception:
+            logger.warning("flow_reconcile_failed", exc_info=True)
         try:
             rows = self.tickers_fn()
         except Exception as exc:

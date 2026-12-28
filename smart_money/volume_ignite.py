@@ -1167,6 +1167,9 @@ class IgnitionEngine(threading.Thread):
         Falls back to text-only on any failure — a chart must never lose a
         card.  Returns the text card id (the engine's normal contract).
         """
+        if self._floor_locked(sym):
+            self._log(f"volume-ignite floor-lock withheld[{sym}]")
+            return 0
         title = caption or f"📈 <b>حجم تکمیل‌شده</b> · {sym}"
         png = None
         if self._chart_publish is not None:
