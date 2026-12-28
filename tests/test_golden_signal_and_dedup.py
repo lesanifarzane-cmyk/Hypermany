@@ -138,6 +138,7 @@ def test_spot_repeat_suppressed_while_active_then_fresh_card(monkeypatch):
         _spot_sig("VIRTUAL", 0.30),
         _spot_sig("VIRTUAL", 0.335, score=96),
         _spot_sig("VIRTUAL", 0.320),
+        _spot_sig("VIRTUAL", 0.325),
     ])
     assert worker.step(now_ms=t0, publish=True) == 1
     # Owner 2026-12-25 one-active-signal law: even a score-escalated
@@ -145,9 +146,16 @@ def test_spot_repeat_suppressed_while_active_then_fresh_card(monkeypatch):
     # reply, no new standalone card) -- the old 4h/+15 escape is closed.
     assert worker.step(now_ms=t0 + 5 * 3_600_000, publish=True) == 0
     assert worker.last_diag.get("suppressed_repeats", 0) >= 1
-    # After the window expires the previous signal is done: the next
-    # signal is a FRESH standalone card with a NEW code, never a reply.
-    assert worker.step(now_ms=t0 + 9 * 3_600_000, publish=True) == 1
+    # Owner 2026-12-29 one-OPEN-position law: window expiry ALONE does
+    # not free the symbol -- while the position is OPEN (no TP3/SL
+    # close yet) still nothing publishes.  Only the close frees it.
+    assert worker.step(now_ms=t0 + 9 * 3_600_000, publish=True) == 0
+    assert len(pub.sent) == 1
+    worker._state["cooldowns"]["VIRTUAL"]["status"] = "CLOSED"
+    worker._save_state()
+    # After the close the next signal is a FRESH standalone card with
+    # a NEW code, never a reply.
+    assert worker.step(now_ms=t0 + 9 * 3_600_000 + 60_000, publish=True) == 1
 
     assert len(pub.sent) == 2
     first, second = pub.sent

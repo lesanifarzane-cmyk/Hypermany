@@ -362,7 +362,10 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
     # Immediate re-scan respects 8h cooldown.
     assert worker.step(now_ms=now_ms + 60_000) == 0
 
-    # After 9h cooldown expires (with fresh candles), can publish again.
+    # Owner 2026-12-29 one-OPEN-position law: even after the 8h
+    # cooldown expires, while the previous spot position is still
+    # OPEN (no TP3/SL close yet) NO new standalone may publish --
+    # severe moves ride domino updates under the original code.
     shift = 9 * 3_600_000
     state_now["t"] = now_ms + shift
     state_now["bars"] = [
@@ -370,10 +373,13 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
          "close_time_ms": b["close_time_ms"] + shift}
         for b in bars
     ]
-    assert worker.step(now_ms=now_ms + shift) == 1
-    # Owner 2026-12-25 one-active-signal law: the previous signal's
-    # window has expired, so this is a FRESH standalone card with a NEW
-    # code -- repeats never publish while the previous one is active.
+    assert worker.step(now_ms=now_ms + shift) == 0
+    assert len(sent) == 1
+    # Once the position CLOSES, the next signal is a FRESH standalone
+    # card with a NEW unique code.
+    worker._state["cooldowns"]["ARB"]["status"] = "CLOSED"
+    worker._save_state()
+    assert worker.step(now_ms=now_ms + shift + 60_000) == 1
     assert "VIVA-HYMY-S0000002" in sent[1]
     assert "UPDATE" not in sent[1]
 
