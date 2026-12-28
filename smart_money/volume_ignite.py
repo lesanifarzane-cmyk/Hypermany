@@ -1511,7 +1511,8 @@ class IgnitionEngine(threading.Thread):
         plan = bundle = None
         _q_reason = ""
         try:
-            from smart_money.vsm_albrox import build_albrox_plan, plan_mm
+            from smart_money.vsm_albrox import (
+                AlbroxWithheld, build_albrox_plan, plan_mm)
             loader = self._klines_loader(sym)
             if loader is not None:
                 built = build_albrox_plan(sig, klines_loader=loader)
@@ -1528,16 +1529,34 @@ class IgnitionEngine(threading.Thread):
                             # legality evidence ride into the snapshot.
                             "tool", "trend", "candle", "veto")
                         if k in plan}
+        except AlbroxWithheld:
+            # Frames loaded but no legal structure (owner 2026-12-28):
+            # withhold via the quality gate below -- never the ungated
+            # legacy mm (the stop-out surge path).
+            _q_reason = "NO_STRUCTURE"
+            plan = None
         except Exception as exc:
             self._log(f"volume-ignite albrox plan[{sym}] failed: {exc}")
             plan = None
-        # Quality gate (owner 2026-12-27): payout structure cannot pay
-        # for the stop (rr_tp1 < 0.75 or leg-weighted EV < 1.10R) ->
-        # withhold the confirmation COMPLETELY (same semantics as the
-        # missing-volume withhold above; raised OUTSIDE the plan try so
-        # it is not swallowed as a plan failure).
+        # Quality gate (owner 2026-12-27, softened same-day): payout
+        # structure cannot pay for the stop (rr_tp1 < 0.55 or
+        # leg-weighted EV < 0.85R) -> withhold the confirmation
+        # COMPLETELY (same semantics as the missing-volume withhold
+        # above; raised OUTSIDE the plan try so it is not swallowed
+        # as a plan failure).
         if _q_reason:
             raise _VolumeWithheld(f"quality-gate {_q_reason}")
+        # Direct payout recheck on the final mm (owner 2026-12-28):
+        # RR~0.4 ignite cards reached the channel -- make the gate
+        # independent of quality_reject plumbing on this lane too.
+        try:
+            from smart_money.vsm_albrox import mm_payout_reject
+
+            _extra_q = mm_payout_reject(sig.get("mm") or {})
+        except Exception:
+            _extra_q = ""
+        if _extra_q:
+            raise _VolumeWithheld(f"quality-gate {_extra_q}")
         try:
             from smart_money.golden import golden_from_flow_metrics
             gsig = golden_from_flow_metrics(

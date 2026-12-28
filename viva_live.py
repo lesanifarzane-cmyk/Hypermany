@@ -32,12 +32,15 @@ Surfaces:
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+_logger = logging.getLogger(__name__)
 
 _ENABLED_VALUES = {"1", "true", "yes", "on"}
 _COOKIE = "viva_key"
@@ -122,8 +125,10 @@ def _daily_window(day_key: str | None = None, *,
 def _daily_rows(rows, start_ms: int, end_ms: int):
     """Rows belonging to positions OPENED inside [start_ms, end_ms):
     the OPEN row plus its FIFO-matched CLOSE (whenever it closed).
-    Orphan CLOSEs (open before the loaded window) belong to the day
-    they closed on.  Repeat-OPEN continuations never re-attribute."""
+    STRICT attribution (owner 2026-12-28): a CLOSE whose OPEN is not
+    in this window NEVER appears here -- the daily page shows only
+    positions confirmed inside its own 06:00→05:59 Tehran day.
+    Repeat-OPEN continuations never re-attribute."""
     ordered = sorted((r for r in (rows or ()) if isinstance(r, Mapping)),
                      key=lambda r: int(r.get("ts_ms") or 0))
     pending: dict[str, list[bool]] = {}
@@ -144,11 +149,10 @@ def _daily_rows(rows, start_ms: int, end_ms: int):
                 out.append(r)
         elif ev == "CLOSE":
             queue = pending.get(code)
-            if queue:
-                if queue.pop(0):
-                    out.append(r)
-            elif start_ms <= ts < end_ms:
+            if queue and queue.pop(0):
                 out.append(r)
+            # orphan CLOSE (its OPEN sits in an earlier day): excluded --
+            # it belongs to that earlier day, never to this window.
     return out
 
 
@@ -367,15 +371,31 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
     # against the overall curve (position count + win rate per day).
     _today_key, _cur_start, _cur_end = _daily_window(None, now_ms=now)
     _day_key, _day_start, _day_end = _daily_window(day, now_ms=now)
-    _daily_all = _daily_rows(rows_anchor, _day_start, _day_end)
-    _dv = cohort_stats(_daily_all, lanes=VSM_LANES,
-                       margin=100.0, leverage=20)
-    _ds = cohort_stats(_daily_all, lanes=VSMS_LANES,
-                       margin=100.0, leverage=1)
-    _daily_closes = sorted(
-        (r for r in _daily_all
-         if str(r.get("event") or "").upper() == "CLOSE"),
-        key=lambda r: -int(r.get("ts_ms") or 0))[:100]
+    # Isolated (owner 2026-12-28 freeze audit): a daily-block failure
+    # must degrade to an empty day, never freeze the whole dashboard.
+    _empty_stats = {"total": 0, "closed": 0, "open": 0, "wins": 0,
+                    "losses": 0, "winrate": 0.0, "gross_profit": 0.0,
+                    "gross_loss": 0.0, "net": 0.0}
+    _dv = _ds = dict(_empty_stats)
+    _dvip = dict(_empty_stats)
+    _daily_closes = []
+    try:
+        _daily_all = _daily_rows(rows_anchor, _day_start, _day_end)
+        _dv = cohort_stats(_daily_all, lanes=VSM_LANES,
+                           margin=100.0, leverage=20)
+        _ds = cohort_stats(_daily_all, lanes=VSMS_LANES,
+                           margin=100.0, leverage=1)
+        if _vip:
+            _dvip = cohort_stats(
+                _daily_rows(rows_anchor_vip, _day_start, _day_end),
+                lanes=VSM_LANES, margin=100.0, leverage=20)
+        _daily_closes = sorted(
+            (r for r in _daily_all
+             if str(r.get("event") or "").upper() == "CLOSE"),
+            key=lambda r: -int(r.get("ts_ms") or 0))[:100]
+    except Exception:
+        _logger.warning("viva_daily_block_failed day=%s", _day_key,
+                        exc_info=True)
     fut_cards = _open_futures(get_json)
     spo_cards = _open_spot(get_json)
     if live:
@@ -414,6 +434,7 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
         "stats_24h_vip": (
             cohort_stats(rows_24h_vip, lanes=VSM_LANES,
                          margin=100.0, leverage=20) if _vip else None),
+        "stats_daily_vip": (_dvip if _vip else None),
         # ── daily 06:00-Tehran calendar window (owner 2026-12-28) ──
         "daily": {
             "day": _day_key,
@@ -443,9 +464,27 @@ def _state_cached(*, live: bool = True, day: str | None = None) -> dict[str, Any
         if data is not None and \
                 now - float(_CACHE.get(f"{slot}_at") or 0.0) < _cache_seconds():
             return data
+    # Build OUTSIDE the lock (owner 2026-12-28 freeze at 11:47, then a
+    # jump at 14:54): a slow/hung build (price fetch, DB) must not block
+    # every other slot/request behind it.  Concurrent duplicate builds
+    # are harmless here (idempotent reads); last write wins.
+    try:
         fresh = _build_state(live=live, day=day_key)
-        _CACHE.update({f"{slot}_at": now, f"{slot}_data": fresh})
-        return fresh
+    except Exception:
+        # Stale-while-error: serve the last good payload for this slot
+        # instead of failing the poll (the SPA then keeps showing data
+        # and recovers on the next successful build).
+        with _CACHE_LOCK:
+            stale = _CACHE.get(f"{slot}_data")
+        if stale is not None:
+            _logger.warning("viva_state_build_failed_serving_stale slot=%s",
+                            slot, exc_info=True)
+            return stale
+        raise
+    with _CACHE_LOCK:
+        _CACHE.update({f"{slot}_at": time.monotonic(),
+                       f"{slot}_data": fresh})
+    return fresh
 
 
 _PAGE = r"""<!doctype html>
@@ -494,6 +533,13 @@ main{padding:14px 16px 34px;max-width:1100px;margin:0 auto}
 h2{font-size:16px;margin:20px 0 10px}h2 .n{color:var(--mut);font-size:12px;font-weight:400}
 h3{font-size:14px;margin:20px 0 10px;color:var(--mut)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.daykeys{display:flex;gap:6px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:thin}
+.daykeys button{flex:0 0 auto;width:52px;padding:7px 0 5px;border:1px solid var(--line);border-radius:10px;
+ background:linear-gradient(180deg,var(--panel),var(--panel2));color:var(--txt);cursor:pointer;text-align:center}
+.daykeys button .dn{display:block;font-size:16px;font-weight:800;line-height:1.15}
+.daykeys button .dm{display:block;font-size:9px;color:var(--mut)}
+.daykeys button.on{border-color:var(--gold);color:var(--gold)}
+.daykeys button:disabled{opacity:.35;cursor:default}
 .kpi{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);
 border-radius:14px;padding:12px 14px}
 .kpi .t{color:var(--mut);font-size:12px;margin-bottom:6px}
@@ -661,6 +707,7 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
   </div>
   <button class="mitem" data-go="home"><span class="ic">🏠</span> صفحه اصلی</button>
   <button class="mitem" data-go="home" data-anchor="results"><span class="ic">📊</span> نتایج کلی</button>
+  <button class="mitem" data-go="daily"><span class="ic">📅</span> نتایج روزانه (۲۴ ساعته)</button>
   <button class="mitem" data-go="futures"><span class="ic">⚡</span> فیوچرز VSM</button>
   <button class="mitem" data-go="spot"><span class="ic">💎</span> اسپات VSMS</button>
   <button class="mitem" data-go="vip"><span class="ic">👑</span> VIP VSM</button>
@@ -754,6 +801,7 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
       <button class="btn ghost" id="daily-today">امروز</button>
       <button class="btn ghost" id="daily-next">روز بعد ›</button>
     </div>
+    <div class="daykeys" id="daily-keys"></div>
     <div class="kpis" id="daily-stats"></div>
     <h3>🏁 بسته‌شده‌های این روز <span class="n">(بر اساس روزِ بازشدن پوزیشن)</span></h3>
     <div style="overflow-x:auto"><table>
@@ -1033,10 +1081,10 @@ function render(d){
   if(!spo.some(c=>c.code===selS))selS=spo.length?spo[0].code:'';
   $('nf').textContent='('+fut.length+' باز)';
   $('ns').textContent='('+spo.length+' باز)';
-  $('fut-stats').innerHTML=kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM')
-    +kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM');
-  $('spo-stats').innerHTML=kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS')
-    +kpiCard(d.stats_anchor.vsms,'از لنگر · 💎 VSMS');
+  $('fut-stats').innerHTML=kpiCard(d.daily.vsm,'امروز از ۶ صبح تهران · ⚡ VSM')
+    +kpiCard(d.stats_anchor.vsm,'از ۲۶ دسامبر ۰۴:۳۰ · ⚡ VSM کلی');
+  $('spo-stats').innerHTML=kpiCard(d.daily.vsms,'امروز از ۶ صبح تهران · 💎 VSMS')
+    +kpiCard(d.stats_anchor.vsms,'از ۲۶ دسامبر ۰۴:۳۰ · 💎 VSMS کلی');
   chips($('fut-chips'),fut,selF,code=>openPosition('futures',code));
   chips($('spo-chips'),spo,selS,code=>openPosition('spot',code));
   const cf=fut.find(c=>c.code===selF), cs=spo.find(c=>c.code===selS);
@@ -1062,8 +1110,8 @@ function renderVip(d){
   $('vip-body').hidden=!configured;
   $('nv').textContent=configured?('('+syms.length+' نماد VIP · '+vip.length+' باز)'):'';
   if(!configured)return;
-  $('vip-stats').innerHTML=(d.stats_anchor_vip?kpiCard(d.stats_anchor_vip,'از لنگر · 👑 VIP VSM'):'')
-    +(d.stats_24h_vip?kpiCard(d.stats_24h_vip,'۲۴ ساعت اخیر · 👑 VIP VSM'):'');
+  $('vip-stats').innerHTML=(d.stats_anchor_vip?kpiCard(d.stats_anchor_vip,'از ۲۶ دسامبر ۰۴:۳۰ · 👑 VIP کلی'):'')
+    +(d.stats_daily_vip?kpiCard(d.stats_daily_vip,'امروز از ۶ صبح · 👑 VIP'):'');
   if(!vip.some(c=>c.code===selV))selV=vip.length?vip[0].code:'';
   chips($('vip-chips'),vip,selV,code=>openPosition('vip',code));
   $('vip-closed').innerHTML=closedRows(d.recent_vip_closed||[],false)
@@ -1119,6 +1167,24 @@ function renderDaily(d){
   $('daily-prev').disabled=(dy.day<=dy.min_day);
   $('daily-next').disabled=(dy.day>=dy.today);
   $('daily-today').disabled=!!dy.is_today;
+  /* 30-day key strip (owner 2026-12-28): one numbered key per
+     06:00-Tehran results day, today first, newest at the right. */
+  const strip=$('daily-keys');
+  if(strip){
+    const parts=[];
+    for(let i=29;i>=0;i--){
+      const k=dayShift(dy.today,-i);
+      const locked=k<dy.min_day;
+      const dn=new Date(Date.UTC(...k.split('-').map(Number)))
+        .toLocaleDateString('fa-IR',{day:'numeric'});
+      parts.push(`<button data-day="${k}" ${locked?'disabled':''} class="${k===dy.day?'on':''}" title="${k}"><span class="dn">${dn}</span><span class="dm">${k.slice(5)}</span></button>`);
+    }
+    strip.innerHTML=parts.join('');
+    strip.querySelectorAll('button[data-day]').forEach(b=>{
+      b.addEventListener('click',()=>loadDaily(b.dataset.day));});
+    const act=strip.querySelector('button.on');
+    if(act)act.scrollIntoView({block:'nearest',inline:'center'});
+  }
 }
 $('daily-open').addEventListener('click',()=>{DAILY_DAY='';showView('daily');});
 $('daily-back').addEventListener('click',()=>showView('home'));
@@ -1141,9 +1207,9 @@ async function poll(){
     const q=SET.livepx?'':'?price=0';
     const r=await fetch('/viva/api/state'+q,{headers:{'Accept':'application/json'}});
     if(r.status===401){$('login-view').style.display='';$('dash').hidden=true;return;}
-    if(!r.ok)return;
+    if(!r.ok){const c=$('clock');if(c)c.textContent='⚠ خطا در به‌روزرسانی داشبورد';return;}
     render(await r.json());
-  }catch(e){}
+  }catch(e){const c=$('clock');if(c)c.textContent='⚠ خطا در به‌روزرسانی داشبورد';}
 }
 let pollTimer=null;
 function restartPoll(){if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(poll,SET.poll);}
