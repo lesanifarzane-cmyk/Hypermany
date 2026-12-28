@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "32269cc0d84eeb317028335932ea54c13ee42e75",
-  "nonce": 82,
-  "note": "Supersedes nonce 81 (deploy binding failure: base_sha must equal the exact parent release SHA 32269cc, not the last successful production ed3e48d; nonce 80 itself failed the CI test gate on stale viva fixture cache resets, production stayed on nonce 79). Same dashboard change: OVERALL stats from 2026-12-26 04:30 Tehran; rolling 06:00-Tehran daily windows with a dedicated per-day page (combined/per-lane count, win rate, net, closed list; attribution by OPEN day; ?day= on /viva/api/state). Fixtures clear the whole _CACHE dict. CI tests green on this tree (52208510133)."
+  "base_sha": "b7cd5c6c998f3cb83c845b6004d45c8c177ba1b8",
+  "nonce": 83,
+  "note": "Owner 2026-12-28 triple complaint (stop-out surge, dashboard freeze 11:47->14:54, innovation silence). Fixes: (1) legacy-fallback hole closed -- build_albrox_plan raises AlbroxWithheld(NO_STRUCTURE) when frames load but no timeframe qualifies; both lanes withhold instead of publishing the ungated legacy mm. Direct mm_payout_reject RR/EV recheck on the final mm in both lanes. (2) Dashboard: strict OPEN-day attribution for the 06:00-Tehran daily page (orphan closes excluded), 30 numbered day-keys strip + drawer entry, lane pages use calendar-day cards instead of rolling-24h; _state_cached builds outside the lock with stale-while-error fallback, daily block isolated, poll error indicator in SPA. (3) Innovation worker: catalog layer tracks PENDING_VERIFY and announces fresh (<=48h) listings -- previously one unreachable ListedOn source silenced every discovery layer (LIANGZIMAO/INKU/SENTRY/HKT/ZFI exclusive listings got no card). Full suite: 2927 passed, 6 skipped."
 }

@@ -1849,13 +1849,20 @@ class OurbitInnovationWorker:
                     rejected[b] = now
                     dirty = True
                     continue
-                if ex["status"] != "EXCLUSIVE":
+                # Owner 2026-12-28 (days of channel silence despite 5+
+                # exclusive listings): the catalog path used to require
+                # a CONFIRMED EXCLUSIVE verdict, which needs a successful
+                # ListedOn ticker fetch -- when ListedOn is unreachable
+                # from the venue, EVERY discovery layer went silent at
+                # once.  Track PENDING_VERIFY too (same as the ListedOn
+                # layer); MULTI_EXCHANGE above already rejects.
+                if ex["status"] not in ("EXCLUSIVE", "PENDING_VERIFY"):
                     continue
                 open_ms = int(row.get("open_time_ms") or 0)
-                tokens[b] = {
+                tok = {
                     "base": b,
                     "status": "ACTIVE",
-                    "exclusivity": "EXCLUSIVE",
+                    "exclusivity": ex["status"],
                     "prior_exchanges": ex["prior_exchanges"],
                     "source": "catalog_probe",
                     "discovered_ms": now,
@@ -1868,13 +1875,26 @@ class OurbitInnovationWorker:
                     "is_initial_listing": False,
                     "notice_url": f"{_LISTEDON_BASE}/en/ticker/{b.lower()}",
                     "price": float(row.get("price") or 0.0),
-                    "sent_stages": ["EXISTING_NEW"],
+                    "sent_stages": [],
                     "last_spike_ms": {},
                     "last_hour_stats_ms": 0,
                     "hour_stats": {},
                 }
+                tokens[b] = tok
                 catalog_added += 1
                 dirty = True
+                # A FRESH listing found via the catalog gets its listing
+                # card exactly like the ListedOn layer (owner 2026-12-28:
+                # LIANGZIMAO listed Dec 27, no card ever arrived because
+                # catalog discoveries silently pre-marked EXISTING_NEW).
+                # Older wakeup discoveries stay silent (anti-spam).
+                if open_ms > 0 and (now - open_ms) <= 48 * 3_600_000:
+                    card = format_innovation_listing_card(
+                        tok, stage="EXISTING_NEW", now_ms=now)
+                    if self._send(card, f"INNOV:EXISTING_NEW:{b}",
+                                  publish=publish):
+                        sent += 1
+                tok["sent_stages"].append("EXISTING_NEW")
 
         # 2. Enforce cap on actively tracked tokens (keep newest by open_time/discovered).
         active_items = [
