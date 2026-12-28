@@ -16,7 +16,7 @@ def _app(monkeypatch, enabled=True):
     monkeypatch.setenv("VIVA_WEB_ENABLED", "1" if enabled else "0")
     monkeypatch.setenv("VIVA_WEB_TOKEN", "sekret-token")
     monkeypatch.setenv("HYPERMANY_LIVE_PRICE_NET", "0")
-    viva_live._CACHE.update({"live_at": 0.0, "live_data": None,
+    viva_live._CACHE.clear(); viva_live._CACHE.update({"live_at": 0.0, "live_data": None,
                              "static_at": 0.0, "static_data": None})
     viva_live._PRICE_CACHE.update({"at": 0.0, "map": {}})
     app = Flask(__name__)

@@ -2,6 +2,6 @@
   "action": "deploy-production",
   "confirmation": "DEPLOY",
   "base_sha": "ed3e48d10342eca0491fb31bf18e7dbb619a5688",
-  "nonce": 80,
-  "note": "Owner 2026-12-28: separate OVERALL dashboard results from per-day results. Overall anchor moved to the system start 2026-12-26 04:30 Tehran (same as the bot). New rolling 06:00-Tehran calendar windows: home shows today's window card (combined + per lane) and a button opening the dedicated daily page (combined/per-lane position count, win rate, net + that day's closed list) with prev/next/today navigation back to 2026-12-26. Attribution by OPEN day (FIFO-matched close follows the open). GET /viva/api/state?day=YYYY-MM-DD, per-day cache slots. Both dashboards read the one append-only log. Targeted viva tests pass locally; full suite gated in CI before deploy."
+  "nonce": 81,
+  "note": "Supersedes nonce 80 (CI red: viva test fixtures reset only legacy state-cache keys after the per-day slot change; deploy correctly gated, production stayed on nonce 79). Same dashboard change: OVERALL stats from 2026-12-26 04:30 Tehran; rolling 06:00-Tehran daily windows with a dedicated per-day page (combined/per-lane count, win rate, net, closed list; attribution by OPEN day; ?day= on /viva/api/state). Fixtures now clear the whole _CACHE dict. Local viva subset: 31 passed."
 }
