@@ -1665,6 +1665,74 @@ def _apply_result_line(text: str, line: str) -> str:
     return txt.rstrip() + "\n" + line
 
 
+# ── profit lock (owner 2026-12-28) ─────────────────────────────────────
+# Diagnosis of the 2026-12-28 stop surge (~80% stopped): positions that
+# had been in profit round-tripped all the way back to the initial stop
+# because BEFORE TP1 there was no peak-based protection -- breakeven
+# trailing only arms after TP1, the triple-confirmed 1m flow exit needs
+# a rare alignment, and the emergency law is deliberately strict.
+# Owner law: if price WAS in profit but TP1 was never reached, exit
+# WITH the profit instead of letting price return even to entry.
+# The analysis is calibrated per style: SCALP locks earlier/tighter,
+# SWING gives the trade more room; a shallow giveback needs one
+# deterioration confirmation (against-candle on the monitor TF or
+# opposing executed flow), a deep giveback (most of the peak given
+# back while still in profit) exits unconditionally.
+PROFIT_LOCK_MIN_R = 0.05        # current profit floor to still lock
+PROFIT_LOCK_PARAMS = {          # strat -> (arm_base_R, arm_tp1_frac,
+    "SCALP": (0.55, 0.65, 0.40),   #          hard_giveback, soft_giveback)
+    "SWING": (0.65, 0.75, 0.50),
+}
+
+
+def profit_lock_decision(*, direction: str, entry: float,
+                         initial_sl: float, tp1: float, peak_px: float,
+                         px: float, strat: str = "",
+                         confirmed_against: bool = False):
+    """Pure profit-lock math: (decision_dict | None, info_dict).
+
+    R is measured against the INITIAL risk distance.  Fires when the
+    peak favorable excursion reached the arm level and price has since
+    given back a deep share of it while still in profit.
+    """
+    info: dict[str, Any] = {"peak_r": 0.0, "cur_r": 0.0, "arm_r": 0.0,
+                            "giveback": 0.0, "tp1_r": 0.0, "hard": False}
+    try:
+        entry_v = float(entry or 0.0)
+        risk = abs(entry_v - float(initial_sl or 0.0))
+        peak_v = float(peak_px or 0.0)
+        px_v = float(px or 0.0)
+    except Exception:
+        return None, info
+    if entry_v <= 0 or risk <= 0 or peak_v <= 0 or px_v <= 0:
+        return None, info
+    long_side = str(direction or "LONG").upper() == "LONG"
+
+    def _fav(price: float) -> float:
+        return ((price - entry_v) if long_side else (entry_v - price)) / risk
+
+    peak_r = _fav(peak_v)
+    cur_r = _fav(px_v)
+    tp1_r = (abs(float(tp1 or 0.0) - entry_v) / risk) if tp1 else 0.0
+    arm_base, hard_gb, soft_gb = PROFIT_LOCK_PARAMS.get(
+        str(strat or "").upper(), PROFIT_LOCK_PARAMS["SWING"])
+    arm_r = min(arm_base, max(0.30, 0.55 * tp1_r)) if tp1_r > 0 else arm_base
+    giveback = (1.0 - (cur_r / peak_r)) if peak_r > 0 else 0.0
+    info.update({"peak_r": round(peak_r, 4), "cur_r": round(cur_r, 4),
+                 "arm_r": round(arm_r, 4), "giveback": round(giveback, 4),
+                 "tp1_r": round(tp1_r, 4)})
+    if peak_r < arm_r or cur_r < PROFIT_LOCK_MIN_R:
+        return None, info
+    hard = giveback >= hard_gb
+    if not hard and not (confirmed_against and giveback >= soft_gb):
+        return None, info
+    info["hard"] = bool(hard)
+    detail = ("قفل سود: قیمت پس از اوج سود در حال برگشت است — خروج با "
+              "سود باقی‌مانده، قبل از بازگشت به نقطه ورود")
+    return {"reason": "PROFIT_LOCK", "reason_code": "CLOSED_PROFIT_LOCK",
+            "detail_fa": detail, "hard": bool(hard), **info}, info
+
+
 @dataclass
 class FlowEngineWorker:
     cfg: FlowEngineConfig
@@ -1982,14 +2050,26 @@ class FlowEngineWorker:
                 logger.warning("vsm_albrox_render_failed symbol=%s",
                                sig.get("symbol"), exc_info=True)
         if not png and plan is not None:
-            # ONE retry with the stored price; the legacy flow chart is BANNED
-            # (owner 2026-12-21: «چارتهای غیر از استاندارد آلبروکس» — never).
+            # Owner 2026-12-28 (many confirmations arrived chartless):
+            # retry once on a FRESHLY loaded bundle -- a stale/malformed
+            # frame set from plan time must not sink the chart.  The
+            # legacy flow chart remains BANNED (owner 2026-12-21).
             try:
-                from smart_money.vsm_albrox import render_albrox_chart
-                png = render_albrox_chart(plan, bundle, code=code)
+                from smart_money.vsm_albrox import (
+                    load_albrox_frames, render_albrox_chart)
+                bundle2 = load_albrox_frames(
+                    str(sig.get("symbol") or ""),
+                    klines_loader=(self.klines_fn or fetch_flow_klines))
+                if bundle2 is not None:
+                    png = render_albrox_chart(
+                        plan, bundle2, code=code,
+                        live_price=float(sig.get("price") or 0.0))
             except Exception:
-                logger.warning("vsm_albrox_render_retry_failed symbol=%s",
+                logger.warning("vsm_albrox_render_reload_failed symbol=%s",
                                sig.get("symbol"), exc_info=True)
+        if not png and plan is not None:
+            logger.warning("flow_chart_missing symbol=%s tf=%s code=%s",
+                           sig.get("symbol"), plan.get("tf"), code)
         if not png and plan is None:
             self._albrox_plan_miss_n = int(
                 getattr(self, "_albrox_plan_miss_n", 0)) + 1
@@ -2438,6 +2518,86 @@ class FlowEngineWorker:
         return {"reason": "TIME_STOP",
                 "detail_fa": "بستن زمانی معامله‌ی اسکلپ بدون پیشرفت کافی",
                 "reason_code": "CLOSED_TIME_STOP"}
+
+    def _lock_confirmation(self, state: Mapping[str, Any] | None) -> bool:
+        """One deterioration confirmation for the SOFT profit-lock path
+        (owner 2026-12-28): the monitor-TF candle is against the
+        position, or executed flow turned opposing (>=55%).  Failures
+        simply mean 'not confirmed' -- the hard-giveback path needs
+        no confirmation at all."""
+        if state is None:
+            return False
+        direction = str(state.get("direction") or "LONG").upper()
+        long_side = direction == "LONG"
+        symbol = str(state.get("symbol") or "")
+        if symbol:
+            try:
+                frame = self._monitor_frame(symbol, "15m", 40)
+                if frame is not None and len(frame) >= 2:
+                    row = frame.iloc[-1]
+                    o = float(row.get("open") or 0.0)
+                    c = float(row.get("close") or 0.0)
+                    h = float(row.get("high") or 0.0)
+                    l = float(row.get("low") or 0.0)
+                    rng = h - l
+                    body = c - o
+                    against = (body < 0) if long_side else (body > 0)
+                    if against and rng > 0 and abs(body) >= 0.4 * rng:
+                        return True
+            except Exception:
+                pass
+        try:
+            snap = self._flow_fade_snapshot(state)
+            if snap:
+                buy_share = float(snap.get("buy_share") or 0.0)
+                opposing = (1.0 - buy_share) if long_side else buy_share
+                if opposing >= 0.55:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _profit_lock_check(self, state: Mapping[str, Any] | None,
+                           px: float):
+        """Pre-TP1 profit lock (owner 2026-12-28): peak tracked per tick
+        in ``state['peak_px']``; exit WITH profit when the giveback from
+        the armed peak is deep (hard) or confirmed (soft). _dict/None."""
+        if state is None:
+            return None
+        entry = float(state.get("entry") or 0.0)
+        if entry <= 0 or float(px or 0.0) <= 0:
+            return None
+        initial_sl = float(state.get("initial_sl")
+                           or state.get("sl") or 0.0)
+        if initial_sl <= 0:
+            return None
+        kwargs = {
+            "direction": str(state.get("direction") or "LONG"),
+            "entry": entry, "initial_sl": initial_sl,
+            "tp1": float(state.get("tp1") or 0.0),
+            "peak_px": float(state.get("peak_px") or entry),
+            "px": float(px), "strat": str(state.get("strat") or ""),
+        }
+        decision, info = profit_lock_decision(**kwargs,
+                                              confirmed_against=False)
+        if decision is not None:
+            return decision
+        # Soft path only when armed + soft giveback reached: ask for one
+        # deterioration confirmation (monitor candle / opposing flow).
+        _arm_base, _hard_gb, soft_gb = PROFIT_LOCK_PARAMS.get(
+            str(state.get("strat") or "").upper(),
+            PROFIT_LOCK_PARAMS["SWING"])
+        if (info.get("peak_r", 0.0) >= info.get("arm_r", 0.0) > 0
+                and info.get("giveback", 0.0) >= soft_gb
+                and info.get("cur_r", 0.0) >= PROFIT_LOCK_MIN_R):
+            try:
+                if self._lock_confirmation(state):
+                    decision, _info = profit_lock_decision(
+                        **kwargs, confirmed_against=True)
+                    return decision
+            except Exception:
+                return None
+        return None
 
     def _flow_fade_emergency(self, state: Mapping[str, Any] | None, px: float,
                              *, severe_only: bool = False):
@@ -3136,6 +3296,15 @@ class FlowEngineWorker:
             new_state = dict(state)
             new_state["hits"] = list(state.get("hits") or ())
             known = {h[0] for h in new_state["hits"]}
+            # Peak favorable excursion (owner 2026-12-28 profit lock):
+            # persisted every cycle so the lock knows the best price the
+            # trade ever reached, even across restarts.
+            _peak = float(new_state.get("peak_px") or 0.0)
+            if _peak <= 0:
+                _peak = entry
+            if (long_side and px > _peak) or (not long_side and px < _peak):
+                _peak = float(px)
+            new_state["peak_px"] = _peak
             close_price = 0.0
             close_reason = ""
             for label, level in levels:
@@ -3289,6 +3458,16 @@ class FlowEngineWorker:
                         new_state, float(px), int(now_ms))
                 except Exception:
                     close_detail = None
+                # Profit lock (owner 2026-12-28): pre-TP1 only -- was in
+                # profit, now giving it back; exit WITH the remaining
+                # profit instead of round-tripping to the initial stop.
+                # (Post-TP1 the breakeven-gap trail already governs.)
+                if close_detail is None and "TP1" not in known:
+                    try:
+                        close_detail = self._profit_lock_check(
+                            new_state, float(px))
+                    except Exception:
+                        close_detail = None
                 if close_detail is None:
                     try:
                         close_detail = self._zone_exit_check(new_state,
