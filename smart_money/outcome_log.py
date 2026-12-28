@@ -270,7 +270,12 @@ def _trim_if_oversized(path: str) -> None:
 
 
 _WIN_REASONS = {"CLOSED_TP3", "CLOSED_WIN_TRAIL", "CLOSED_WIN_TRAIL_TP2",
-                "CLOSED_WIN_EMERGENCY"}
+                "CLOSED_WIN_EMERGENCY",
+                # Protective floor (owner 2026-12-28): profit-locked /
+                # floor exits are wins by construction (still-profit
+                # floor) even when the price-only pnl_pct is ~0.
+                "CLOSED_PROFIT_LOCK", "CLOSED_FLOOR_TP1",
+                "CLOSED_FLOOR_TP2"}
 
 
 def _bucket(reason: str, pnl_pct: Optional[float]) -> str:
