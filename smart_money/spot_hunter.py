@@ -156,6 +156,11 @@ class SpotHunterConfig:
     explosive_forming_bar_ret_pct: float = 8.0
     explosive_forming_vol_ratio: float = 2.5
     explosive_forming_buy_share: float = 0.55
+    # Domino severe-move updates while a spot position is OPEN
+    # (owner 2026-12-29): short numbered UPDATE cards under the
+    # original unique code/thread, at most one per 30m per symbol.
+    spot_update_move_pct: float = 7.0
+    spot_update_min_interval_ms: int = 1_800_000
 
 
 @dataclass
@@ -217,6 +222,15 @@ class SpotHunterSignal:
     # Golden-signal label (owner 2026-12-21): SKYAI/STRK/VIRTUAL signature.
     golden: bool = False
     golden_score: float = 0.0
+    # Professional volume-microstructure features (owner 2026-12-29):
+    # RVOL percentile in the symbol's own 2h history, eval-bar close
+    # strength, ±2% book bid share, deal-delta momentum (newer vs
+    # older executed tape), and the effort-vs-result absorption flag.
+    vol_percentile: float = 0.0
+    close_strength: float = 0.0
+    depth_bid_share: float = 0.0
+    delta_momentum: float = 0.0
+    absorption: bool = False
 
 
 def _esc(val: Any) -> str:
@@ -612,6 +626,66 @@ def score_ourbit_candidate(
     est_buy_2h = vol_2h * buy_share
     est_base_buy = base_vol * 0.50
     tb_ratio = est_buy_2h / max(500.0, est_base_buy)
+
+    # ── professional volume microstructure (owner 2026-12-29) ──────
+    # RVOL percentile inside the symbol's own 2h history, eval-bar
+    # close strength, ±2% book bid share, deal-delta momentum (newer
+    # vs older executed tape) and the effort-vs-result absorption
+    # flag.  Confluence features: they grade the signal (score +
+    # reasons), never veto it beyond the existing laws.
+    _prior_vol_list = [float(b.get("volume_quote") or 0.0) for b in prior
+                       if float(b.get("volume_quote") or 0.0) > 0]
+    vol_percentile = (100.0 * sum(1 for v in _prior_vol_list if v < vol_2h)
+                      / len(_prior_vol_list)) if _prior_vol_list else 0.0
+    _span = max(h_px - l_px, 0.0)
+    close_strength = ((c_px - l_px) / _span) if _span > 0 else 0.5
+    depth_bid_share = 0.0
+    try:
+        _bids = list((depth or {}).get("bids") or ())
+        _asks = list((depth or {}).get("asks") or ())
+        if _bids and _asks:
+            _bb = max(p for p, _ in _bids)
+            _ba = min(p for p, _ in _asks)
+            _mid = (_bb + _ba) / 2.0
+            _bid2 = sum(p * q for p, q in _bids if p >= _mid * 0.98)
+            _ask2 = sum(p * q for p, q in _asks if p <= _mid * 1.02)
+            depth_bid_share = (_bid2 / (_bid2 + _ask2)) \
+                if (_bid2 + _ask2) > 0 else 0.0
+    except Exception:
+        depth_bid_share = 0.0
+    delta_momentum = 0.0
+    try:
+        _ordered = sorted(deals or (),
+                          key=lambda d: float(d.get("time_ms") or 0))
+        _tot_q = sum(float(d.get("quote_usd") or 0.0) for d in _ordered)
+        if len(_ordered) >= 12 and _tot_q > 0:
+            _acc = 0.0
+            _split = len(_ordered)
+            for _i, _d in enumerate(_ordered):
+                _acc += float(_d.get("quote_usd") or 0.0)
+                if _acc >= 0.5 * _tot_q:
+                    _split = _i + 1
+                    break
+
+            def _half_share(_ds) -> float:
+                _b = sum(float(d.get("quote_usd") or 0.0) for d in _ds
+                         if d.get("is_buy"))
+                _s = sum(float(d.get("quote_usd") or 0.0) for d in _ds
+                         if not d.get("is_buy"))
+                return (_b / (_b + _s)) if (_b + _s) > 0 else 0.5
+
+            delta_momentum = (_half_share(_ordered[_split:])
+                              - _half_share(_ordered[:_split]))
+    except Exception:
+        delta_momentum = 0.0
+    # Absorption (effort without result): buyers pushed the bar at
+    # least +2% intraday yet it closed back at <= +1% on heavy
+    # volume -- aggressive buying met passive supply.  Flagged and
+    # score-penalised; the upper-wick law stays the hard gate.
+    absorption = bool(
+        buy_share >= 0.60 and vol_ratio >= 2.0
+        and ((h_px - o_px) / o_px * 100.0 if o_px > 0 else 0.0) >= 2.0
+        and bar_ret_pct <= 1.0)
     # EXPLOSIVE forming fast-path (v2): alert while the 2h bar is forming.
     forming_early = (
         is_live
@@ -683,6 +757,17 @@ def score_ourbit_candidate(
         score += 4
     if persistent >= 2:
         score += 6
+    # Microstructure confluence (owner 2026-12-29).
+    if vol_percentile >= 90.0:
+        score += 4
+    if depth_bid_share >= 0.58:
+        score += 4
+    if delta_momentum >= 0.10:
+        score += 4
+    if close_strength >= 0.75:
+        score += 3
+    if absorption:
+        score -= 6
     if float(wash["spread_pct"]) <= 0.5:
         score += 4
     # Slight conservative haircut because Ourbit taker-buy is sampled from deals.
@@ -711,6 +796,28 @@ def score_ourbit_candidate(
             reasons.append("فشردگی سقف‌های نزولی (squeeze پیش از حرکت)")
     if prior_range_pct <= 20.0:
         reasons.append(f"فشردگی قیمتی پیش از حرکت ({prior_range_pct:.1f}٪)")
+    if vol_percentile >= 80.0:
+        reasons.append(
+            f"📊 رتبه درصدی حجم ۲ساعته: {vol_percentile:.0f}٪ از "
+            f"تاریخچه‌ی خود نماد (RVOL percentile)")
+    if depth_bid_share >= 0.58:
+        reasons.append(
+            f"📖 برتری عمق خرید دفتر سفارشات: {depth_bid_share * 100.0:.0f}٪ "
+            f"از عمق ±۲٪")
+    if delta_momentum >= 0.10:
+        reasons.append(
+            f"🌊 شتاب دلتای معاملات: سهم خرید نیمه جدید tape "
+            f"{delta_momentum * 100.0:+.0f} واحد بالاتر از نیمه قدیمی")
+    elif delta_momentum <= -0.15:
+        reasons.append(
+            f"🌊 ⚠ واگرایی دلتا: سهم خرید معاملات اخیر "
+            f"{abs(delta_momentum) * 100.0:.0f} واحد افت کرده")
+    if close_strength >= 0.75:
+        reasons.append("🕯️ بسته‌شدن قوی کندل نزدیک سقف (تلاش = نتیجه)")
+    if absorption:
+        reasons.append(
+            "⚠ جذب تلاش خریداران (absorption): پوش intraday برگشت — "
+            "امتیاز کسر شد")
 
     # Owner law (2026-12-24): a SPOT position is only CONFIRMED when its
     # 5-minute OR 1-minute completed volume is at least 1.5x the average of
@@ -777,6 +884,11 @@ def score_ourbit_candidate(
         mcap_rank=int(mcap_rank or 0),
         market_cap_usd=float(market_cap_usd or 0.0),
         accum_mode=accum_mode,
+        vol_percentile=float(vol_percentile),
+        close_strength=float(close_strength),
+        depth_bid_share=float(depth_bid_share),
+        delta_momentum=float(delta_momentum),
+        absorption=bool(absorption),
         zone_kind=str(_zone_detect.get("kind") or "ACCUMULATION"),
         zone_confidence=float(_zone_detect.get("confidence") or 0.0),
         zone_support=float(_zone_detect.get("support") or 0.0),
@@ -802,6 +914,136 @@ def _zone_kind_fa(kind: Any) -> str:
     k = str(kind or "ACCUMULATION").upper()
     return {"ACCUMULATION": "انباشت", "DISTRIBUTION": "توزیع",
             "NEUTRAL": "خنثی"}.get(k, k)
+
+
+def render_spot_chart(bars: Sequence[Mapping[str, float]], *, symbol: str,
+                      entry: float, sl: float, tps: Sequence[float],
+                      live_price: float = 0.0, hits: Sequence[Any] = (),
+                      final: bool = False) -> bytes | None:
+    """Spot confirmation/final chart (owner 2026-12-29: EVERY spot
+    signal gets a chart at confirmation AND at the final result).
+
+    Candles + volume panel with entry / stop / TP levels on the dark
+    house theme.  Pure data-in/data-out: returns None when the tape
+    is too thin to draw honestly (<8 valid bars) so callers fall back
+    to text with a warning, never a fabricated chart.
+    """
+    try:
+        import io
+
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception:
+        return None
+    rows: list[tuple[float, float, float, float, float]] = []
+    for b in bars or ():
+        try:
+            o = float(b.get("open") or 0.0)
+            h = float(b.get("high") or 0.0)
+            l = float(b.get("low") or 0.0)
+            c = float(b.get("close") or 0.0)
+            v = float(b.get("volume_quote") or b.get("volume") or 0.0)
+        except Exception:
+            continue
+        if min(o, h, l, c) <= 0:
+            continue
+        rows.append((o, h, l, c, v))
+    if len(rows) < 8:
+        return None
+    rows = rows[-48:]
+    bg = "#0e1116"
+    fig, (ax, axv) = plt.subplots(
+        2, 1, figsize=(10, 6), sharex=True,
+        gridspec_kw={"height_ratios": [3, 1], "hspace": 0.08})
+    fig.patch.set_facecolor(bg)
+    for _a in (ax, axv):
+        _a.set_facecolor(bg)
+        for _sp in _a.spines.values():
+            _sp.set_visible(False)
+        _a.tick_params(colors="#90a4ae", labelsize=8)
+        _a.grid(True, color="#263238", lw=0.5, alpha=0.7)
+    for i, (o, h, l, c, v) in enumerate(rows):
+        col = "#26a69a" if c >= o else "#ef5350"
+        ax.plot([i, i], [l, h], color=col, lw=0.9)
+        body_h = abs(c - o) or max((h - l) * 0.02, 1e-12)
+        ax.add_patch(Rectangle((i - 0.35, min(o, c)), 0.7, body_h,
+                               facecolor=col, edgecolor=col))
+        axv.bar(i, v, color=col, width=0.7)
+    levels = []
+    if entry > 0:
+        levels.append((entry, "#2196f3", "ورود", "-"))
+    if sl > 0:
+        levels.append((sl, "#ef5350", "حد ضرر", "-"))
+    for _i, _tp in enumerate([float(x or 0.0) for x in (tps or ())][:3], 1):
+        if _tp > 0:
+            levels.append((_tp, "#26a69a", f"TP{_i}", "--"))
+    if live_price and float(live_price) > 0:
+        levels.append((float(live_price), "#ffca28", "لایو", ":"))
+    for _px, _col, _lbl, _ls in levels:
+        ax.axhline(_px, color=_col, lw=1.1, ls=_ls, alpha=0.9)
+        ax.text(len(rows) - 0.5, _px, f" {_lbl} ", color=_col, fontsize=8,
+                ha="right", va="bottom",
+                bbox={"facecolor": bg, "edgecolor": "none", "alpha": 0.75,
+                      "pad": 1})
+    _hit_set = {str(h[0]).upper() for h in (hits or ()) if h}
+    _hit_txt = (" · ".join(sorted(_hit_set))) if _hit_set else ""
+    ax.set_title(
+        f"{str(symbol or '').upper()} · "
+        f"{'نتیجه اسپات' if final else 'تأیید اسپات'}"
+        + (f" · {_hit_txt}" if _hit_txt else ""),
+        color="#eceff1", fontsize=11, loc="left")
+    ax.set_xlim(-1, len(rows))
+    try:
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=110, facecolor=bg,
+                    bbox_inches="tight")
+        plt.close(fig)
+        return buf.getvalue() or None
+    except Exception:
+        try:
+            plt.close(fig)
+        except Exception:
+            pass
+        return None
+
+
+def format_spot_update_card_fa(*, code_line: str, symbol: str, seq: int,
+                               entry: float, price: float, prev_price: float,
+                               sl: float, tps: Sequence[float],
+                               hits: Sequence[Any], now_ms: int) -> str:
+    """Short numbered domino UPDATE for an OPEN spot position (owner
+    2026-12-29): severe moves only, live price + change vs the
+    confirmation card and vs the previous update, TP/SL distances,
+    always under the ORIGINAL unique code/thread."""
+    entry = float(entry or 0.0)
+    price = float(price or 0.0)
+    prev = float(prev_price or entry or 0.0)
+    up = price >= prev
+    arrow = "📈" if up else "📉"
+    vs_entry = ((price - entry) / entry * 100.0) if entry > 0 else 0.0
+    vs_prev = ((price - prev) / prev * 100.0) if prev > 0 else 0.0
+    hit_labels = [str(h[0]).upper() for h in (hits or ()) if h]
+    tp_txt = " · ".join(
+        f"{f'TP{i}'} {'✅' if f'TP{i}' in hit_labels else '—'}"
+        for i in (1, 2, 3)) or "—"
+    sl_txt = "—"
+    if sl > 0 and price > 0:
+        sl_txt = f"{(price - sl) / price * 100.0:+.1f}٪"
+    lines = [
+        f"🟢 <b>VSMS · آپدیت #{int(seq or 1)}</b>",
+        f"🌍 <b>{_esc(symbol)}</b> · <b>لانگ</b> · حرکت شدید قیمت",
+        f"{code_line}",
+        f"⚡️ <b>قیمت لایو:</b> <b><code>{_fmt_price(price)}</code></b>",
+        f"{arrow} نسبت به کارت تأیید: <b>{vs_entry:+.1f}٪</b>"
+        f" · نسبت به آپدیت قبلی: <b>{vs_prev:+.1f}٪</b>",
+        f"🎯 <b>تارگت‌ها:</b> {_esc(tp_txt)}"
+        f" · 🛑 فاصله تا حد ضرر: <b>{_esc(sl_txt)}</b>",
+        f"⏱ <b>زمان تهران:</b> <b>{_tehran_clock(int(now_ms or 0))}</b>",
+        "⚡ <b>VSMS</b> · آپدیت دومینویی زیر پیام قبلی همین شناسه",
+    ]
+    return bold_line_labels("\n".join(lines))
 
 
 def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
@@ -930,6 +1172,10 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
                        f"<b>{_fmt_usd(float(sig.bid_depth_2pct_usd))}</b>")
         if float(sig.spread_pct or 0.0) > 0:
             _depth_line += f" · <b>اسپرد:</b> <b>{float(sig.spread_pct):.3f}٪</b>"
+        if float(sig.depth_bid_share or 0.0) > 0:
+            _depth_line += (
+                f" · <b>سهم عمق خرید:</b> "
+                f"<b>{float(sig.depth_bid_share) * 100.0:.0f}٪</b>")
         lines.append(_depth_line)
     else:
         lines.append("• <b>عمق دفتر سفارشات:</b> در دسترس نیست — بدون سویه‌ی "
@@ -1174,6 +1420,10 @@ class SpotHunterWorker:
             self._state.get("reject_counts") or {})
         self._state["reject_counts"] = self._reject_counts
         self._wl_cache: tuple[int, set[str]] = (0, set())
+        # Last scanned tape per base (RAM only): the confirmation
+        # chart reuses the scan's own klines instead of a second
+        # venue fetch per signal.
+        self._bars_by_base: dict[str, Any] = {}
         self.last_error = ""
         self.last_diag: dict[str, Any] = {}
 
@@ -1422,6 +1672,13 @@ class SpotHunterWorker:
             except Exception:
                 self._bump_reject("klines_fetch_failed")
                 continue
+            if hourly:
+                _cache = getattr(self, "_bars_by_base", None)
+                if _cache is None:
+                    _cache = self._bars_by_base = {}
+                if len(_cache) > 512:
+                    _cache.clear()
+                _cache[base] = hourly
             ob_checked += 1
             if in_wl:
                 wl_checked += 1
@@ -1466,6 +1723,64 @@ class SpotHunterWorker:
             -s.vol_ratio,
         ))
         return found
+
+    def _spot_chart_png(self, base: str, *, entry: float, sl: float,
+                        tps: Sequence[float], live_price: float = 0.0,
+                        hits: Sequence[Any] = (),
+                        final: bool = False) -> bytes | None:
+        """Fetch the venue tape and render the spot chart; None when
+        the tape is unavailable/thin (caller logs + falls back)."""
+        pair = f"{str(base or '').upper()}_USDT"
+        now_ms = int(time.time() * 1000)
+        bars = getattr(self, "_bars_by_base", {}).get(
+            str(base or "").upper())
+        if not bars or len(bars) < 8:
+            bars = None
+        for _lim in (48, 96) if not bars else ():
+            try:
+                cand = self._ourbit_klines(pair, interval="Min60",
+                                           limit=_lim, now_ms=now_ms)
+            except Exception:
+                cand = None
+            if cand and len(cand) >= 8:
+                bars = cand
+                break
+        if not bars:
+            try:
+                from data.ourbit_spot import aggregate_bars_to_2h
+
+                raw = self._ourbit_klines(pair, interval="Min60", limit=96,
+                                          now_ms=now_ms)
+                bars = aggregate_bars_to_2h(raw or ())
+            except Exception:
+                bars = None
+        if not bars:
+            return None
+        return render_spot_chart(
+            bars, symbol=pair.replace("_", ""), entry=float(entry or 0.0),
+            sl=float(sl or 0.0), tps=tps, live_price=float(live_price or 0.0),
+            hits=hits, final=final)
+
+    @staticmethod
+    def _send_photo_safe(pub: Any, png: bytes | None, caption: str,
+                         reply_to: int = 0) -> int:
+        """Best-effort photo send on publishers exposing send_photo;
+        returns the message id or 0.  Never raises."""
+        if not png or pub is None:
+            return 0
+        fn = getattr(pub, "send_photo", None)
+        if not callable(fn):
+            return 0
+        try:
+            return int(fn(png, caption,
+                          reply_to_message_id=int(reply_to or 0)) or 0)
+        except TypeError:
+            try:
+                return int(fn(png, caption) or 0)
+            except Exception:
+                return 0
+        except Exception:
+            return 0
 
     def _live_price(self, base: str) -> float:
         sym = f"{str(base or '').upper()}USDT"
@@ -1536,6 +1851,43 @@ class SpotHunterWorker:
             stopped = px <= sl
             final = bool(stopped or "TP3" in known)
             if not hit_now and not final:
+                # Severe-move domino UPDATE (owner 2026-12-29): while
+                # the spot position is OPEN no new confirmation may
+                # publish on this base; violent moves surface ONLY as
+                # short numbered updates under the ORIGINAL code,
+                # replied to the previous message of the same thread.
+                try:
+                    _ref = float(rec.get("last_update_price") or entry)
+                    _last_up = int(rec.get("last_update_ms") or 0)
+                    _move = ((px - _ref) / _ref * 100.0) if _ref > 0 else 0.0
+                    if (abs(_move) >= float(self.cfg.spot_update_move_pct)
+                            and now_ms - _last_up
+                            >= int(self.cfg.spot_update_min_interval_ms)):
+                        _seq = int(rec.get("seq") or 1) + 1
+                        _utext = format_spot_update_card_fa(
+                            code_line=self._spot_code_line(rec),
+                            symbol=f"{str(base).upper()}USDT", seq=_seq,
+                            entry=entry,
+                            price=float(px), prev_price=_ref, sl=sl,
+                            tps=tps, hits=hits, now_ms=int(now_ms))
+                        _umid = 0
+                        if publish:
+                            _umid = int(self.publisher.send(
+                                _utext,
+                                reply_to_message_id=int(
+                                    rec.get("last_msg_id")
+                                    or rec.get("msg_id") or 0)) or 0)
+                        if _umid > 0 or not publish:
+                            rec["seq"] = _seq
+                            if _umid > 0:
+                                rec["last_msg_id"] = _umid
+                            rec["last_update_price"] = float(px)
+                            rec["last_update_ms"] = int(now_ms)
+                            sent += 1 if _umid > 0 else 0
+                except Exception as exc:
+                    logger.warning(
+                        "spot_update_failed base=%s error=%s", base,
+                        str(exc)[:160])
                 continue
             code = str(rec.get("code") or "")
             code_line = self._spot_code_line(rec)
@@ -1551,6 +1903,24 @@ class SpotHunterWorker:
                 mid = self._send_spot_result(text) if publish else 0
                 if publish and self.results_publisher is not None and mid <= 0:
                     continue  # retry next step; nothing remembered
+                # Final-result chart (owner 2026-12-29: chart at the
+                # final result for EVERY spot symbol, replied under
+                # the result card in the DM).
+                try:
+                    _png = self._spot_chart_png(
+                        str(base), entry=entry, sl=sl, tps=tps,
+                        live_price=float(px), hits=hits, final=True)
+                    if _png:
+                        self._send_photo_safe(
+                            self.results_publisher, _png,
+                            f"📊 <b>{symbol}</b> · چارت نتیجه اسپات · {code}",
+                            reply_to=int(mid or 0))
+                    elif publish:
+                        logger.warning(
+                            "spot_final_chart_missing base=%s code=%s",
+                            base, code)
+                except Exception:
+                    pass
                 rec["hits"] = list(hits)
                 rec["status"] = "CLOSED"
                 rec["closed_ts"] = int(now_ms)
@@ -1595,6 +1965,17 @@ class SpotHunterWorker:
                     hits = [h for h in hits if str(h[0]).upper() != lbl]
                     known.discard(lbl)
                     continue
+                try:
+                    _png = self._spot_chart_png(
+                        str(base), entry=entry, sl=sl, tps=tps,
+                        live_price=float(px), hits=_sub, final=False)
+                    if _png:
+                        self._send_photo_safe(
+                            self.results_publisher, _png,
+                            f"📊 <b>{symbol}</b> · چارت {lbl} اسپات · {code}",
+                            reply_to=int(mid or 0))
+                except Exception:
+                    pass
                 rec["hits"] = list(hits)
                 try:
                     from smart_money.outcome_log import record_outcome
@@ -1612,9 +1993,16 @@ class SpotHunterWorker:
         now = int(now_ms or time.time() * 1000)
         signals = self.scan_once(now_ms=now)
         sent = 0
-        # Prune stale cooldown entries (>72h) so KV stays tiny.
+        # Prune stale CLOSED entries (>72h) so KV stays tiny.  OPEN
+        # records are NEVER pruned (owner 2026-12-29): an open spot
+        # position keeps its unique code/thread until TP3/SL closes
+        # it -- severe moves ride domino updates under that code.
         cds = self._state.setdefault("cooldowns", {})
-        for k in [k for k, v in cds.items() if now - int((v or {}).get("ts") or 0) > 72 * 3_600_000]:
+        for k in [k for k, v in cds.items()
+                  if str((v or {}).get("status") or "") == "CLOSED"
+                  and now - int((v or {}).get("closed_ts")
+                                or (v or {}).get("ts") or 0)
+                  > 72 * 3_600_000]:
             cds.pop(k, None)
         # Owner 2026-12-26: spot TP/SL monitoring — results go ONLY to the
         # bot DM publisher (never the spot channel); no-op when flat.
@@ -1653,21 +2041,19 @@ class SpotHunterWorker:
                 continue
             if not publish or self.publisher is None:
                 continue
-            # Owner 2026-12-25 one-active-signal law (spot): while the
-            # previous signal on this base is still ACTIVE (inside its
-            # cooldown window -- spot has no TP/SL close engine, so the
-            # window is the lifecycle), NO repeat publishes -- no UPDATE
-            # reply, no score-escalation exception.  After the window
-            # expires the previous signal is done and the next one is a
-            # FRESH standalone card with a new code.
+            # Owner 2026-12-29 one-OPEN-position law (spot): while a
+            # position on this base is OPEN (until TP3/SL closes it in
+            # _check_positions) NO new standalone confirmation may
+            # publish -- no new code, no record overwrite, whatever
+            # the cooldown clock says.  Severe moves surface only as
+            # domino UPDATE cards under the original code/thread.
             first_rec = cds.get(sig.base) if isinstance(cds.get(sig.base), Mapping) else {}
             if first_rec.get("code") and str(first_rec.get("status") or "") != "CLOSED":
-                _age = now - int(first_rec.get("ts") or 0)
-                _cd_ms = int(self.cfg.cooldown_hours * 3_600_000)
-                if _age < _cd_ms:
-                    suppressed_repeats += 1
-                    continue
-                first_rec = {}
+                suppressed_repeats += 1
+                continue
+            # A CLOSED record starts a genuinely fresh signal: drop
+            # its context so the new card gets a new unique code.
+            first_rec = {}
             reply_to = 0
             if first_rec.get("code") and str(first_rec.get("status") or "") != "CLOSED":
                 sig.is_repeat = True
@@ -1708,8 +2094,33 @@ class SpotHunterWorker:
                         chat_id=str(getattr(self.publisher, "chat_id", "") or ""),
                         group_key=f"SPOT:{sig.public_code}",
                     )
-                msg_id = self.publisher.send(text,
-                                             reply_to_message_id=reply_to)
+                # Chart ROOT at confirmation (owner 2026-12-29: a
+                # chart for EVERY spot symbol at confirmation AND at
+                # the final result).  The text card replies under the
+                # chart; chart failure falls back to text-only with a
+                # warning -- a confirmation is never lost for a chart.
+                chart_id = 0
+                _png = None
+                try:
+                    _png = self._spot_chart_png(
+                        sig.base, entry=float(sig.price or 0.0),
+                        sl=float(sig.invalidation or 0.0),
+                        tps=[float(x or 0.0) for x in (sig.targets or ())],
+                        live_price=float(sig.price or 0.0))
+                except Exception:
+                    _png = None
+                if _png:
+                    chart_id = self._send_photo_safe(
+                        self.publisher, _png,
+                        f"📊 <b>{sig.symbol}</b> · چارت تأیید اسپات · "
+                        f"{sig.public_code}")
+                else:
+                    logger.warning(
+                        "spot_confirm_chart_missing base=%s code=%s",
+                        sig.base, sig.public_code)
+                msg_id = self.publisher.send(
+                    text,
+                    reply_to_message_id=int(chart_id or reply_to or 0))
                 if self.separator is not None and not sig.is_repeat:
                     self.separator.mark_posted(
                         str(getattr(self.publisher, "chat_id", "") or ""),
@@ -1728,6 +2139,9 @@ class SpotHunterWorker:
                     "seq": max(1, int(sig.repeat_seq or 1)),
                     "msg_id": int(first_rec.get("msg_id") or msg_id or 0) or msg_id,
                     "last_msg_id": msg_id,
+                    "chart_msg_id": int(chart_id or 0),
+                    "last_update_price": float(sig.price or 0.0),
+                    "last_update_ms": int(now),
                     # Owner 2026-12-27: exact chat of the confirmation
                     # card (bot open-position links).
                     "chat_id": str(getattr(self.publisher, "chat_id", "") or ""),
@@ -1754,7 +2168,16 @@ class SpotHunterWorker:
                         entry=float(sig.price or 0.0),
                         code=str(sig.public_code or ""), ts_ms=int(now),
                         extra={"score": int(sig.score or 0),
-                               "repeat": bool(sig.is_repeat)})
+                               "repeat": bool(sig.is_repeat),
+                               "vol_percentile": round(
+                                   float(sig.vol_percentile or 0.0), 1),
+                               "close_strength": round(
+                                   float(sig.close_strength or 0.0), 3),
+                               "depth_bid_share": round(
+                                   float(sig.depth_bid_share or 0.0), 3),
+                               "delta_momentum": round(
+                                   float(sig.delta_momentum or 0.0), 3),
+                               "absorption": bool(sig.absorption)})
                 except Exception:
                     pass
             except Exception as exc:

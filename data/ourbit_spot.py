@@ -76,7 +76,53 @@ _STABLECOINS = frozenset({
     "AUD", "CAD", "TRY", "BRL", "ARS", "UAH", "PLN", "RON", "ZAR", "NGN", "MXN",
     "USDF", "AVUSD", "APYUSD", "JPYSC", "USDQ", "USDAT", "USDS", "FRXUSD",
     "USD3", "YIELDUSD", "SAVUSD", "USR", "RLP",
+    # Owner 2026-12-29: stables kept reappearing -- new tickers (USDT0,
+    # USDH, USD₼-style variants) slip any fixed list.  The pattern law
+    # in is_stable_base() below is the real gate; this list stays as
+    # the explicit fast path.
+    "USDT0", "USDH", "USDF0", "USDGO", "USDV0", "EUSD0",
 })
+
+_STABLE_LEGIT_BASES = frozenset({
+    # Non-stable tokens whose tickers merely resemble stable patterns
+    # (USD-prefixed protocols / unrelated names) -- never pattern-block.
+    "USUAL", "USDN1", "USDAI",
+})
+
+
+def is_stable_base(base: str) -> bool:
+    """Pattern law for stablecoins / fiat pegs (owner 2026-12-29).
+
+    A fixed ticker list always lags new listings (USDT0, USDH, wrapped
+    wUSDC, yield variants...), so stability is judged by SHAPE too:
+    * explicit list (incl. numeric-prefix variants like 1000USDX),
+    * ``USD`` + up to 2 alphanumerics (USD, USD0, USD1, USDH, USDT0 by
+      suffix rule below, USDZ...) -- minus the legit whitelist,
+    * ``<something>USD`` short tickers (CRVUSD-shape) -- minus bases
+      that are known non-stables,
+    * wrapped/staked forms (``w``/``s`` prefix over a stable base).
+    """
+    sym = str(base or "").strip().upper()
+    if not sym or sym in _STABLE_LEGIT_BASES:
+        return False
+    variants = {sym}
+    for _pfx in ("10000", "1000", "100", "1M", "10M"):
+        if sym.startswith(_pfx) and len(sym) > len(_pfx):
+            variants.add(sym[len(_pfx):])
+    if any(v in _STABLECOINS for v in variants):
+        return True
+    for v in tuple(variants):
+        # wrapped / staked: wUSDC, sUSDE, xUSD-style prefixes
+        if len(v) > 4 and v[0] in "WSX" and v[1:] in _STABLECOINS:
+            return True
+        # USD + up to two alphanumerics (USD, USD0, USD1, USDH, USDQ...)
+        if re.fullmatch(r"USD[0-9A-Z]{0,2}", v):
+            return True
+        # <head>USD short pegged tickers (CRVUSD, FRAXUSD, XYZUSD...)
+        if v.endswith("USD") and 4 <= len(v) <= 9 and v[:-3] not in (
+                "KAS", "BCH"):
+            return True
+    return False
 
 _NON_CRYPTO_TICKERS = frozenset({
     # Metals, oil, commodities
@@ -313,8 +359,9 @@ def is_pure_crypto_spot_asset(
     for _pfx in ("10000", "1000", "100", "1M", "10M"):
         if sym.startswith(_pfx) and len(sym) > len(_pfx):
             sym_variants.add(sym[len(_pfx):])
-    if any(v in _STABLECOINS or v in _NON_CRYPTO_TICKERS or v in _FAN_TOKENS
-           for v in sym_variants):
+    if is_stable_base(sym) or any(
+            v in _STABLECOINS or v in _NON_CRYPTO_TICKERS
+            or v in _FAN_TOKENS for v in sym_variants):
         return False
     if sym in _FAN_TOKENS:
         return False
