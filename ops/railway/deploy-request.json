@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "b7cd5c6c998f3cb83c845b6004d45c8c177ba1b8",
-  "nonce": 83,
-  "note": "Owner 2026-12-28 triple complaint (stop-out surge, dashboard freeze 11:47->14:54, innovation silence). Fixes: (1) legacy-fallback hole closed -- build_albrox_plan raises AlbroxWithheld(NO_STRUCTURE) when frames load but no timeframe qualifies; both lanes withhold instead of publishing the ungated legacy mm. Direct mm_payout_reject RR/EV recheck on the final mm in both lanes. (2) Dashboard: strict OPEN-day attribution for the 06:00-Tehran daily page (orphan closes excluded), 30 numbered day-keys strip + drawer entry, lane pages use calendar-day cards instead of rolling-24h; _state_cached builds outside the lock with stale-while-error fallback, daily block isolated, poll error indicator in SPA. (3) Innovation worker: catalog layer tracks PENDING_VERIFY and announces fresh (<=48h) listings -- previously one unreachable ListedOn source silenced every discovery layer (LIANGZIMAO/INKU/SENTRY/HKT/ZFI exclusive listings got no card). Full suite: 2927 passed, 6 skipped."
+  "base_sha": "ca494e6cd52da3b27fea7046128e316f5aba67e1",
+  "nonce": 84,
+  "note": "Owner 2026-12-28: ~80% stop-outs today (sudden bearish flip; engines must exit WITH profit before TP1 instead of round-tripping to the initial stop) + many confirmations arriving without a chart. (1) Profit lock pre-TP1: per-position peak favorable excursion persisted every tick (state.peak_px); arm at 0.55R SCALP / 0.65R SWING scaled by TP1 distance; hard exit on >=65%/75% giveback while still >=0.05R in profit, soft exit on >=40%/50% giveback with one deterioration confirmation (15m monitor candle against or opposing executed share >=55%); reason CLOSED_PROFIT_LOCK with exact positive PnL. Post-TP1 breakeven-gap trail unchanged. (2) Chartless confirmations: render_albrox_chart retry ladder (full -> no forming append -> plain metadata), flow/ignite publish retry once on a freshly loaded bundle, flow_chart_missing/ignite_chart_missing/vsm_albrox_chart_render_none warning logs. Full suite: 2944 passed, 6 skipped."
 }
