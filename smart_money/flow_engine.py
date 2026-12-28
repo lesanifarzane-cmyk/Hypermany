@@ -1624,19 +1624,33 @@ def _pfmt(value: float) -> str:
     return f"{float(value or 0.0):.6g}"
 
 
-def _apply_tp_link(text: str, tp_value: float, url: str) -> str:
-    """Wrap every ``<code>{tp}</code>`` in a confirmation card with a link to
-    its win-rate receipt (owner 2026-12-26; messages_v7 _tf_channel_apply_mark
-    pattern).  Idempotent: an already-linked number is never re-wrapped."""
+def _apply_tp_link(text: str, tp_value: float, url: str, *,
+                   avoid: Any = ()) -> str:
+    """Wrap the FIRST ``<code>{tp}</code>`` in a confirmation card with a
+    link to its win-rate receipt (owner 2026-12-26; messages_v7
+    _tf_channel_apply_mark pattern).  Idempotent: an already-linked
+    number is never re-wrapped.
+
+    Owner 2026-12-28 link audit: a bare replace() also wrapped the same
+    formatted number wherever else it appeared on the card (entry, stop,
+    another target) -- members landed on the wrong receipt.  Wrap only
+    the first occurrence, and never when the value collides with an
+    ``avoid`` number (entry/stop/other targets)."""
     txt = str(text or "")
     v = f"{float(tp_value or 0.0):.6g}"
     if not txt or not url or v in ("0", "0.0"):
         return txt
+    for other in avoid or ():
+        try:
+            if f"{float(other or 0.0):.6g}" == v:
+                return txt
+        except Exception:
+            continue
     needle = f"<code>{v}</code>"
     linked = f'<a href="{url}"><code>{v}</code></a>'
     if needle not in txt or linked in txt:
         return txt
-    return txt.replace(needle, linked)
+    return txt.replace(needle, linked, 1)
 
 
 def _apply_result_line(text: str, line: str) -> str:
@@ -1885,7 +1899,11 @@ class FlowEngineWorker:
                     k: plan[k] for k in (
                         "base", "symbol", "direction", "entry", "e2", "stop",
                         "sl_info", "ladder", "tp_sources", "render_zones",
-                        "tf", "style", "risk")}
+                        "tf", "style", "risk",
+                        # Owner 2026-12-28: frozen tool anchors + legality
+                        # evidence must survive into the position snapshot
+                        # (result-chart redraw + OPEN feature profiling).
+                        "tool", "trend", "candle", "veto") if k in plan}
         except Exception:
             logger.warning("vsm_albrox_plan_failed symbol=%s",
                            sig.get("symbol"), exc_info=True)
@@ -2160,8 +2178,23 @@ class FlowEngineWorker:
             # tools (entry/stop/TP ladder) even days later.
             "albrox": dict(sig.get("albrox") or {}),
         }
+        # Owner 2026-12-28 link audit: a reused public code must never
+        # silently overwrite a still-open position's stored message ids
+        # (every win-rate card link keys on text_msg_id/chat_id here).
+        try:
+            _prev = self._kv(f"pos:{code}")
+            if (isinstance(_prev, Mapping)
+                    and str(_prev.get("status") or "") == "OPEN"):
+                logger.warning(
+                    "flow_code_collision code=%s prev_symbol=%s "
+                    "new_symbol=%s prev_opened_ms=%s",
+                    code, _prev.get("symbol"), state.get("symbol"),
+                    _prev.get("opened_at_ms"))
+        except Exception:
+            pass
         index = [c for c in (self._kv("pos_index", []) or []) if c]
-        index.append(code)
+        if code not in index:
+            index.append(code)
         self._kv_set("pos_index", index)
         self._kv_set(f"pos:{code}", state)
 
@@ -3006,6 +3039,18 @@ class FlowEngineWorker:
             mid = int(state.get("text_msg_id") or 0)
             if not text or mid <= 0:
                 return
+            # Owner 2026-12-28 link audit: Telegram message ids are
+            # per-chat -- editing through a publisher bound to ANOTHER
+            # chat could rewrite an unrelated message that happens to
+            # share the id.  Only edit when the publisher provably
+            # serves this position's own confirmation chat.
+            _state_chat = str(state.get("chat_id") or "")
+            _pub_chat = str(getattr(self.publisher, "chat_id", "") or "")
+            if _state_chat and _pub_chat and _state_chat != _pub_chat:
+                logger.warning(
+                    "flow_main_card_mark_skipped_wrong_chat code=%s",
+                    state.get("code"))
+                return
             edit = getattr(self.publisher, "edit_text", None)
             if not callable(edit):
                 return
@@ -3025,7 +3070,12 @@ class FlowEngineWorker:
                 new_text = _apply_result_line(new_text, line)
             else:
                 tpv = float(state.get(str(tp_label or "").lower()) or 0.0)
-                new_text = _apply_tp_link(new_text, tpv, url)
+                _label_l = str(tp_label or "").lower()
+                _avoid = [state.get("entry"), state.get("sl")]
+                for _other_lbl in ("tp1", "tp2", "tp3"):
+                    if _other_lbl != _label_l:
+                        _avoid.append(state.get(_other_lbl))
+                new_text = _apply_tp_link(new_text, tpv, url, avoid=_avoid)
                 line = (f'🔗 آخرین نتیجه: <a href="{url}">{tp_label} HIT</a>'
                         if url else f"🔗 آخرین نتیجه: {tp_label} HIT")
                 new_text = _apply_result_line(new_text, line)

@@ -223,7 +223,12 @@ def entry_feature_extra(src: Any) -> dict[str, Any]:
         out["buy_share_15m"] = round(buy15 / (buy15 + sell15), 4)
     for key in ("buy_usd_5m", "sell_usd_5m", "cvd_1h_usd", "vol_ratio",
                 "bid_5pct_usd", "ask_5pct_usd", "rr_tp1", "ev_r",
-                "margin_usd", "stop_frac", "risk_usd"):
+                "margin_usd", "stop_frac", "risk_usd",
+                # Legality evidence (owner 2026-12-28): candle pattern
+                # flags + last-bar strength at entry.
+                "candle_engulfing", "candle_opp_engulfing",
+                "candle_pin_bar", "candle_doji", "candle_compressed",
+                "candle_body_atr"):
         v = _f(key)
         if v is not None:
             out[key] = round(v, 4) if key == "ev_r" else round(v, 2)
@@ -233,6 +238,12 @@ def entry_feature_extra(src: Any) -> dict[str, Any]:
     tf = str(src.get("albrox_tf") or src.get("tf") or "")
     if tf:
         out["tf"] = tf
+    # Legality strings (owner 2026-12-28): trend state + last-candle
+    # direction at entry, for the loser profiler's by_trend/by_candle cuts.
+    for key in ("trend_state", "candle_last_dir"):
+        v = str(src.get(key) or "")
+        if v:
+            out[key] = v
     return out
 
 

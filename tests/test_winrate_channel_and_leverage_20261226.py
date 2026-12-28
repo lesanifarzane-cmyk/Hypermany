@@ -181,7 +181,9 @@ def test_apply_tp_link_idempotent_and_empty_url_noop():
     from smart_money.flow_engine import _apply_tp_link
     text = "• <b><code>107.5</code></b> و <code>107.5</code>"
     once = _apply_tp_link(text, 107.5, "https://t.me/c/222/9")
-    assert once.count('<a href="https://t.me/c/222/9">') == 2
+    # Owner 2026-12-28 link audit: only the FIRST occurrence is wrapped
+    # (the same formatted number elsewhere on the card is not the TP).
+    assert once.count('<a href="https://t.me/c/222/9">') == 1
     twice = _apply_tp_link(once, 107.5, "https://t.me/c/222/9")
     assert twice == once
     assert _apply_tp_link(text, 107.5, "") == text
