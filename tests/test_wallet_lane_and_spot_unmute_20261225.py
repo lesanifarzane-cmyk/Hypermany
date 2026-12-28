@@ -152,8 +152,10 @@ def test_price_cap_still_binds_despite_volume_explosion(monkeypatch):
         rejects=rj,
     )
     assert sig is None and rj.get("price_cap", 0) >= 1
-    # Same bars under the production (uncapped) config emit, with the
-    # below-65 score shadow-counted (owner 2026-12-25 gate removal).
+    # Same bars under the production (uncapped) config emit.
+    # Owner 2026-12-29: the microstructure confluence bonuses (RVOL
+    # percentile / delta momentum / close strength) now lift this
+    # fixture from 62 to >=65, so the below-65 shadow no longer fires.
     rj2: dict[str, int] = {}
     sig2 = score_ourbit_candidate(
         "PUMP", bars,
@@ -164,7 +166,8 @@ def test_price_cap_still_binds_despite_volume_explosion(monkeypatch):
         rate_24h=0.10,
         rejects=rj2,
     )
-    assert sig2 is not None and rj2.get("shadow_score_below_min", 0) >= 1
+    assert sig2 is not None and sig2.score >= 65
+    assert rj2.get("shadow_score_below_min", 0) == 0
 
 
 # ── ignition SPOT lane selection floor (>= $500k 24h, no cap) ─────────────
