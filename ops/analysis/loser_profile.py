@@ -141,6 +141,13 @@ def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         "by_buy_share_15m_aligned": _group(_share),
         "by_stop_frac": _group(
             lambda p: _stop_bucket(_f(_extra(p["open"]), "stop_frac"))),
+        # Legality evidence (owner 2026-12-28): trend state and
+        # last-closed-candle direction recorded at entry (OPEN extra).
+        "by_trend_state": _group(
+            lambda p: str(_extra(p["open"]).get("trend_state") or "no-data")),
+        "by_candle_last_dir": _group(
+            lambda p: str(_extra(p["open"]).get("candle_last_dir")
+                          or "no-data")),
         "top_loser_symbols": loser_symbols.most_common(10),
     }
 
@@ -181,7 +188,10 @@ def main(argv: list[str] | None = None) -> int:
             + _fmt_group("by lane", rep["by_lane"])
             + _fmt_group("by aligned 15m buy share",
                          rep["by_buy_share_15m_aligned"])
-            + _fmt_group("by stop distance at entry", rep["by_stop_frac"])):
+            + _fmt_group("by stop distance at entry", rep["by_stop_frac"])
+            + _fmt_group("by trend state at entry", rep["by_trend_state"])
+            + _fmt_group("by last-candle direction at entry",
+                         rep["by_candle_last_dir"])):
         print(line)
     print("\n== top loser symbols ==")
     for sym, n in rep["top_loser_symbols"]:

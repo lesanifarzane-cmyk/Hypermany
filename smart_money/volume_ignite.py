@@ -1523,7 +1523,10 @@ class IgnitionEngine(threading.Thread):
                         k: plan[k] for k in (
                             "base", "symbol", "direction", "entry", "e2",
                             "stop", "sl_info", "ladder", "tp_sources",
-                            "render_zones", "tf", "style", "risk")
+                            "render_zones", "tf", "style", "risk",
+                            # Owner 2026-12-28: frozen tool anchors +
+                            # legality evidence ride into the snapshot.
+                            "tool", "trend", "candle", "veto")
                         if k in plan}
         except Exception as exc:
             self._log(f"volume-ignite albrox plan[{sym}] failed: {exc}")
@@ -1588,6 +1591,16 @@ class IgnitionEngine(threading.Thread):
             "ev_r": float(_mm.get("ev_r") or 0.0),
             "tf": str((sig.get("albrox") or {}).get("tf")
                       or _mm.get("albrox_tf") or ""),
+            # Legality evidence (owner 2026-12-28) from plan_mm flat keys.
+            "trend_state": str(_mm.get("trend_state") or ""),
+            "candle_last_dir": str(_mm.get("candle_last_dir") or ""),
+            "candle_engulfing": float(_mm.get("candle_engulfing") or 0.0),
+            "candle_opp_engulfing": float(
+                _mm.get("candle_opp_engulfing") or 0.0),
+            "candle_pin_bar": float(_mm.get("candle_pin_bar") or 0.0),
+            "candle_doji": float(_mm.get("candle_doji") or 0.0),
+            "candle_compressed": float(_mm.get("candle_compressed") or 0.0),
+            "candle_body_atr": float(_mm.get("candle_body_atr") or 0.0),
             "leverage": int(_mm.get("leverage") or 0),
             "margin_usd": float(_mm.get("margin_usd") or 0.0),
         }
