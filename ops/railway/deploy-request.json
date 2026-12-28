@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "7f410130246a67a6409e31b5a2e51a73402e8a85",
-  "nonce": 77,
-  "note": "Quality round (owner 2026-12-27, all 3 approved phases + softer gates + hamburger fix): (1) 24h turnover floor $750k in the flow scorer AND on ignite VSM tickers (ignite previously had no 24h floor); tiers unchanged. (2) Volume-agreement law strengthened in volume_confirmation_evidence: 5m executed split >=55% siding, gross5 >= max($5k, 0.3% of vol24), 15m split siding >=52% when readable, 1h CVD magnitude >= max($2k, 0.5% of vol24), depth >= $500 both sides within 5%. (3) Nonce-75 gates softened per owner (VSM was starved to 1-2 signals/3h): QUALITY_RR1_MIN 0.75->0.55, QUALITY_EV_MIN 1.10->0.85, loss-streak pause 2->3 consecutive $ losses (12h unchanged). (4) Instrumentation: OPEN outcome rows (scorer + ignite_vsm) now store an entry-feature snapshot via entry_feature_extra; ops/analysis/loser_profile.py profiles losers vs winners by volume bucket/direction/reason/lane/aligned buy share. (5) Hamburger drawer fix: removed the html[dir=rtl] #drawer off-canvas rule whose specificity permanently beat #drawer.on. Full suite: 2888 passed + 1 fixture updated, 6 skipped."
+  "base_sha": "9dbad2104e6cb189b62ad9af2ba9faf8ff2f5a3d",
+  "nonce": 78,
+  "note": "Stop-out cluster fix (owner 2026-12-28 audit): Albrox stop bands are fixed percents and the >=1.5xATR rule was only a preference, so on volatile names the chosen stop sat inside one average bar range (0.6-1.0xATR) and was swept by normal noise. vsm_albrox._evaluate_tf now rejects any timeframe whose best structural stop is closer than SM_STOP_MIN_ATR_MULT (1.5) x ATR of that timeframe; other TFs may still qualify, else the >=2.5%-banded legacy fallback applies. stop_frac/risk_usd added to the OPEN feature snapshot and a by_stop_frac breakdown to ops/analysis/loser_profile.py. Full suite: 2890 passed, 6 skipped."
 }

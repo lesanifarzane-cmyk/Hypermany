@@ -71,6 +71,18 @@ def _vol_bucket(v: float | None) -> str:
     return ">7M"
 
 
+def _stop_bucket(frac: float | None) -> str:
+    if frac is None:
+        return "no-data"
+    if frac < 0.02:
+        return "<2%"
+    if frac < 0.035:
+        return "2-3.5%"
+    if frac < 0.05:
+        return "3.5-5%"
+    return ">5%"
+
+
 def _share_bucket(share: float | None) -> str:
     if share is None:
         return "no-data"
@@ -127,6 +139,8 @@ def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
             lambda p: _reason_bucket(str(p["close"].get("reason") or ""))),
         "by_lane": _group(lambda p: str(p["close"].get("lane") or "?")),
         "by_buy_share_15m_aligned": _group(_share),
+        "by_stop_frac": _group(
+            lambda p: _stop_bucket(_f(_extra(p["open"]), "stop_frac"))),
         "top_loser_symbols": loser_symbols.most_common(10),
     }
 
@@ -166,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
             + _fmt_group("by close reason", rep["by_reason"])
             + _fmt_group("by lane", rep["by_lane"])
             + _fmt_group("by aligned 15m buy share",
-                         rep["by_buy_share_15m_aligned"])):
+                         rep["by_buy_share_15m_aligned"])
+            + _fmt_group("by stop distance at entry", rep["by_stop_frac"])):
         print(line)
     print("\n== top loser symbols ==")
     for sym, n in rep["top_loser_symbols"]:

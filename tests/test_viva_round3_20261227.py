@@ -272,6 +272,31 @@ def test_universe_floor_is_750k():
     assert FlowEngineConfig().min_24h_quote_volume_usd == 750_000.0
 
 
+def test_evaluate_tf_rejects_stop_inside_atr_floor(monkeypatch):
+    """Owner 2026-12-28 stop-out audit: a structural stop closer than
+    1.5xATR is inside one average bar range on volatile names — the TF
+    must not qualify on the VSM path."""
+    import smart_money.albrox as ax
+    import smart_money.vsm_albrox as vx
+
+    monkeypatch.setattr(ax, "_frame_atr", lambda frame: 2.0)
+    monkeypatch.setattr(ax, "collect_target_zones",
+                        lambda *a, **k: ([], []))
+    monkeypatch.setattr(ax, "build_smart_money_ladder",
+                        lambda *a, **k: ({"targets": [110.0]}, [], []))
+    monkeypatch.setattr(ax, "_timeframe_structural_score",
+                        lambda *a, **k: 1.0)
+    # tight stop: risk 2.5 < 1.5 * ATR(2.0) = 3.0 -> TF rejected
+    monkeypatch.setattr(ax, "find_structural_stop",
+                        lambda *a, **k: (97.5, {"source": "X"}))
+    assert vx._evaluate_tf({}, "1h", object(), 100.0, "LONG") is None
+    # safe stop: risk 4.0 >= 3.0 -> TF qualifies
+    monkeypatch.setattr(ax, "find_structural_stop",
+                        lambda *a, **k: (96.0, {"source": "X"}))
+    got = vx._evaluate_tf({}, "1h", object(), 100.0, "LONG")
+    assert got is not None and got["stop"] == 96.0
+
+
 def test_entry_feature_extra_snapshot():
     from smart_money.outcome_log import entry_feature_extra
 
