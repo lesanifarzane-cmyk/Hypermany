@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "ed3e48d10342eca0491fb31bf18e7dbb619a5688",
-  "nonce": 81,
-  "note": "Supersedes nonce 80 (CI red: viva test fixtures reset only legacy state-cache keys after the per-day slot change; deploy correctly gated, production stayed on nonce 79). Same dashboard change: OVERALL stats from 2026-12-26 04:30 Tehran; rolling 06:00-Tehran daily windows with a dedicated per-day page (combined/per-lane count, win rate, net, closed list; attribution by OPEN day; ?day= on /viva/api/state). Fixtures now clear the whole _CACHE dict. Local viva subset: 31 passed."
+  "base_sha": "32269cc0d84eeb317028335932ea54c13ee42e75",
+  "nonce": 82,
+  "note": "Supersedes nonce 81 (deploy binding failure: base_sha must equal the exact parent release SHA 32269cc, not the last successful production ed3e48d; nonce 80 itself failed the CI test gate on stale viva fixture cache resets, production stayed on nonce 79). Same dashboard change: OVERALL stats from 2026-12-26 04:30 Tehran; rolling 06:00-Tehran daily windows with a dedicated per-day page (combined/per-lane count, win rate, net, closed list; attribution by OPEN day; ?day= on /viva/api/state). Fixtures clear the whole _CACHE dict. CI tests green on this tree (52208510133)."
 }
