@@ -972,15 +972,17 @@ def test_v3_e2_fill_blended_breakeven_tp2_trail_and_reconstruct_venue(tmp_path):
 
 
 def test_public_code_sequence_survives_prune_and_resource_optimizations(tmp_path):
-    """Monotonic VIVA-HYMY-P0000001 IDs survive prune; skipped events & discovery
+    """Monotonic new-engine IDs (VIVA-VSM-F######) survive prune; skipped events & discovery
     candidates are pruned; terminal outbox retry drops chart_bytes; monitor skips
     redundant bundle loads between closed candles."""
     import pandas as pd
+
+    from smart_money.public_ids import format_public_id
     store = SqlRadarStore(tmp_path / "opt.sqlite", use_postgres=False)
     store.init_schema()
-    assert store.next_public_code("PERP") == "VIVA-HYMY-P0000001"
-    assert store.next_public_code("PERP") == "VIVA-HYMY-P0000002"
-    assert store.next_public_code("SPOT") == "VIVA-HYMY-S0000001"
+    assert store.next_public_code("PERP") == format_public_id(1, "F")
+    assert store.next_public_code("PERP") == format_public_id(2, "F")
+    assert store.next_public_code("SPOT") == format_public_id(1, "P")
 
     # Insert old SKIPPED_PAUSED / SKIPPED_LOW_CONFIDENCE events + discovery candidate + terminal outbox PNG.
     old_ms = 1_000_000_000_000
@@ -1004,9 +1006,9 @@ def test_public_code_sequence_survives_prune_and_resource_optimizations(tmp_path
     pruned = store.prune(event_days=14, fill_days=7, now_ms=now_ms)
     assert pruned["events"] == 2
     assert pruned["discovery_candidates"] == 1
-    assert pruned["chart_budgets"] == 1  # __SEQ_PUBLIC_CODE_* rows NOT deleted!
-    assert store.next_public_code("PERP") == "VIVA-HYMY-P0000003"
-    assert store.next_public_code("SPOT") == "VIVA-HYMY-S0000002"
+    assert pruned["chart_budgets"] == 1  # __SEQ_PID_* sentinel rows NOT deleted!
+    assert store.next_public_code("PERP") == format_public_id(3, "F")
+    assert store.next_public_code("SPOT") == format_public_id(2, "P")
 
     # Terminal retry clears chart_bytes.
     _, oid = store.create_aggregate_outbox(

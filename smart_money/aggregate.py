@@ -781,21 +781,27 @@ def _symbol_icon(symbol: str) -> str:
 
 
 def format_public_code_from_id(trade_id: str, market: str = "PERP") -> str:
-    """Return a clean ``VIVA-HYMY-P0000000`` / ``VIVA-HYMY-S0000000`` public ID.
+    """Return the stored public ID for a trade, or "" when none exists.
 
-    Already-formatted ``VIVA-HYMY-`` codes are returned verbatim (callers still
-    HTML-escape before sending).  Legacy internal ids (e.g. ``smagg-...``) are
-    mapped deterministically into the ``9000000–9999998`` range so they never
-    collide with sequential ``0000001+`` codes allocated by ``next_public_code``.
+    Already-formatted codes are returned verbatim: legacy
+    ``VIVA-HYMY-...`` and new-engine ``VIVA-VSM-F######`` /
+    ``VIVA-VSMS-P######`` (callers still HTML-escape before sending).
+
+    Owner unique-ID law (2026-12-29): legacy internal ids (e.g.
+    ``smagg-...``) are NO LONGER hash-mapped into a synthetic
+    ``9000000+`` range -- a ~1e6 space guarantees collisions (birthday
+    bound) and was a cross-link source.  Live trades always carry a
+    store-minted code (aggregate runtime); "" here means a legacy
+    replay with no stored code, and callers render honestly without
+    inventing an ID.
     """
     raw = str(trade_id or "").strip()
     if not raw:
         return ""
-    if raw.upper().startswith("VIVA-HYMY-"):
+    up = raw.upper()
+    if up.startswith(("VIVA-HYMY-", "VIVA-VSM-F", "VIVA-VSMS-P")):
         return raw
-    prefix = "S" if str(market or "PERP").strip().upper() == "SPOT" else "P"
-    digest = int(hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8], 16)
-    return f"VIVA-HYMY-{prefix}{9_000_000 + (digest % 999_999):07d}"
+    return ""
 
 
 def trade_public_code(trade: Mapping) -> str:
@@ -1812,7 +1818,8 @@ def format_chart_caption(text: str, *, limit: int = 1024) -> str:
     raw_lines = plain.splitlines()
     if len(raw_lines) >= 2 and raw_lines[-1].strip().startswith("⚡ VIVA-MON-SIGNALS"):
         footer_lines.insert(0, raw_lines.pop().strip())
-        if raw_lines and raw_lines[-1].strip().startswith("🆔 VIVA-HYMY-"):
+        if raw_lines and raw_lines[-1].strip().startswith(
+                ("🆔 VIVA-HYMY-", "🆔 VIVA-VSM-F", "🆔 VIVA-VSMS-P", "🆔 <code>VIVA-")):
             footer_lines.insert(0, raw_lines.pop().strip())
         if raw_lines and set(raw_lines[-1].strip()) == {"━"}:
             raw_lines.pop()

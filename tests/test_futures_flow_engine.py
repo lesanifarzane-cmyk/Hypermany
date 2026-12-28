@@ -211,11 +211,14 @@ def test_vsm_code_series_and_dual_source_fallback(tmp_path):
     from smart_money.store import SqlRadarStore
     store = SqlRadarStore(tmp_path / "codes.sqlite", use_postgres=False)
     code = store.next_public_code("VSM")
-    assert code.startswith("VIVA-HYMY-V") and code[11:].isdigit()
+    # Owner unique-ID engine (2026-12-29): futures VIVA-VSM-F######,
+    # spot VIVA-VSMS-P###### -- six digits 1-9, minted once ever.
+    import re as _re
+
+    assert _re.fullmatch(r"VIVA-VSM-F[1-9]{6}", code), code
     assert store.next_public_code("VSM") != code
-    # Perp/spot series keep their letters.
-    assert store.next_public_code("PERP").startswith("VIVA-HYMY-P")
-    assert store.next_public_code("SPOT").startswith("VIVA-HYMY-S")
+    assert _re.fullmatch(r"VIVA-VSM-F[1-9]{6}", store.next_public_code("PERP"))
+    assert _re.fullmatch(r"VIVA-VSMS-P[1-9]{6}", store.next_public_code("SPOT"))
 
     # Owner 2026-12-25 (silence audit): the universe is ALL Ourbit
     # futures tickers normalized (eligibility applies the >= $500k law);

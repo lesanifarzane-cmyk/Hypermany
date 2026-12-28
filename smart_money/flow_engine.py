@@ -1436,9 +1436,12 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
         targets = [float(mm.get(k) or 0.0) for k in ("tp1", "tp2", "tp3")]
         targets = [t for t in targets if t > 0]
         e2 = float(mm.get("entry2") or 0.0)
-        if e2 <= 0 and risk_abs > 0 and entry > 0:
-            # Legacy/fallback plan: safe pullback inside the entry↔stop corridor.
-            e2 = entry - (1.0 if direction_en == "LONG" else -1.0) * 0.55 * risk_abs
+        # Owner single-entry law (2026-12-29): NO synthesized second
+        # entry.  The old fallback invented a pullback leg at 55% of
+        # the entry<->stop corridor whenever mm carried no entry2 --
+        # that ghost leg is what printed the obsolete 60%/40% two-step
+        # entry on ignite/flow confirmations.  e2 stays 0 -> None ->
+        # the money block renders the single-entry plan.
         money = position_money.money_block_lines(
             entry=entry, stop=stop, targets=targets,
             direction=direction_en,
@@ -2030,12 +2033,13 @@ class FlowEngineWorker:
             return False
         code = str(self.next_code_fn() or "")
         if not code:
-            # Owner 2026-12-27: a position must NEVER carry an empty
-            # or reused public ID -- stats pairing and every card
-            # link key on it.  Emergency fallback only (the store
-            # sequence is wired in production).
-            code = (f"VIVA-HYMY-V{int(now_ms) % 100_000_000:08d}"
-                    f"-{time.time_ns() % 100_000:05d}")
+            # Owner unique-ID law (2026-12-29): a position must NEVER
+            # carry an empty, invented or reused public ID -- stats
+            # pairing and every card link key on it.  The time-based
+            # emergency fallback is REMOVED (it minted colliding IDs
+            # that cross-linked finals): withhold the confirmation.
+            logger.warning("flow_withheld_missing_public_id base=%s", base)
+            return False
         # (symcard:first-card write happens AFTER the quality gate below,
         # so a withheld signal leaves no stranded repeat-reply state.)
         # ALBROX setup handoff (owner 2026-12-20): VSM chose symbol+entry only;
@@ -2065,7 +2069,7 @@ class FlowEngineWorker:
                         # Owner 2026-12-28: frozen tool anchors + legality
                         # evidence must survive into the position snapshot
                         # (result-chart redraw + OPEN feature profiling).
-                        "tool", "trend", "candle", "veto") if k in plan}
+                        "tool", "trend", "candle", "veto", "zone") if k in plan}
         except AlbroxWithheld:
             # Frames loaded but no legal structure on any timeframe
             # (owner 2026-12-28): WITHHOLD -- the ungated legacy fallback
@@ -2369,20 +2373,30 @@ class FlowEngineWorker:
             # tools (entry/stop/TP ladder) even days later.
             "albrox": dict(sig.get("albrox") or {}),
         }
-        # Owner 2026-12-28 link audit: a reused public code must never
-        # silently overwrite a still-open position's stored message ids
-        # (every win-rate card link keys on text_msg_id/chat_id here).
+        # Owner unique-ID law (2026-12-29): NEVER overwrite a
+        # still-open position stored under this code -- every
+        # win-rate/final card link and domino reply keys on its
+        # text_msg_id/chat_id here, so an overwrite cross-links
+        # finals to another symbol's confirmation (the TRUST->FF
+        # incident).  The allocator must never reissue; if it somehow
+        # does, keep the ORIGINAL binding and refuse this track
+        # loudly instead of poisoning every future link under the code.
+        if not code:
+            logger.error("flow_track_refused_empty_code symbol=%s",
+                         state.get("symbol"))
+            return
         try:
             _prev = self._kv(f"pos:{code}")
-            if (isinstance(_prev, Mapping)
-                    and str(_prev.get("status") or "") == "OPEN"):
-                logger.warning(
-                    "flow_code_collision code=%s prev_symbol=%s "
-                    "new_symbol=%s prev_opened_ms=%s",
-                    code, _prev.get("symbol"), state.get("symbol"),
-                    _prev.get("opened_at_ms"))
         except Exception:
-            pass
+            _prev = None
+        if (isinstance(_prev, Mapping)
+                and str(_prev.get("status") or "") == "OPEN"):
+            logger.error(
+                "flow_code_collision_refused code=%s prev_symbol=%s "
+                "new_symbol=%s prev_opened_ms=%s",
+                code, _prev.get("symbol"), state.get("symbol"),
+                _prev.get("opened_at_ms"))
+            return
         index = [c for c in (self._kv("pos_index", []) or []) if c]
         if code not in index:
             index.append(code)
@@ -3450,7 +3464,7 @@ class FlowEngineWorker:
                            state.get("code"), exc_info=True)
 
     def _check_open_signals(self, prices: Mapping[str, float],
-                            now_ms: int) -> int:
+                            now_ms: int, *, hard_only: bool = False) -> int:
         """Evaluate tracked signals against live prices; emit TP/SL hits as
         domino replies (each hit replies to the previous message) and the
         final result chart replies to the last hit before it.
@@ -3459,6 +3473,12 @@ class FlowEngineWorker:
         only after Telegram accepted its domino card. A failed send retries
         next cycle instead of silently losing the alert; every crossed TP in
         a cycle posts its own card (no one-hit-per-cycle stall).
+
+        ``hard_only`` (owner stop law 2026-12-29): the fast monitor pass
+        runs TP/SL hard levels ONLY on fresh prices -- the soft evidence
+        block (sell-warning / scalp time-stop / protective floor / zone
+        exit / flow-fade emergency, all of which fetch klines+depth)
+        stays on the 120s scan cadence so the 5s slice stays cheap.
         """
         sent = 0
         index = [c for c in (self._kv("pos_index", []) or []) if c]
@@ -3467,6 +3487,25 @@ class FlowEngineWorker:
             if not isinstance(state, Mapping):
                 continue
             if str(state.get("status") or "") != "OPEN":
+                continue
+            # Unique-ID quarantine (owner 2026-12-29): the stored
+            # state MUST be the position this code was minted for.
+            # Any mismatch (a legacy overwritten/poisoned binding)
+            # stops ALL sends under this code -- finals and domino
+            # replies may never fire into another symbol's thread.
+            _scode = str(state.get("code") or "")
+            if _scode and _scode != str(code):
+                logger.error(
+                    "flow_pos_code_mismatch code=%s state_code=%s symbol=%s",
+                    code, _scode, state.get("symbol"))
+                continue
+            _ssym = str(state.get("symbol") or "").upper()
+            _sbase = _ssym[:-4] if _ssym.endswith("USDT") else _ssym
+            _base_u = str(state.get("base") or "").upper()
+            if _sbase and _base_u and _sbase != _base_u:
+                logger.error(
+                    "flow_pos_symbol_mismatch code=%s symbol=%s base=%s",
+                    code, state.get("symbol"), state.get("base"))
                 continue
             base = str(state.get("base") or "")
             px = float(prices.get(base) or 0.0)
@@ -3579,10 +3618,11 @@ class FlowEngineWorker:
                         close_reason = "CLOSED_SL"
             # Emergency exit only fires on a clean cycle (no TP hit this
             # cycle) — the TP hit card carries its own money line and the
-            # domino chain must not double up.
+            # domino chain must not double up.  The fast hard-level
+            # monitor pass (hard_only) skips this whole soft block.
             close_detail = None
             position_hits = len(new_state["hits"]) - len(state.get("hits") or ())
-            if not close_reason and position_hits == 0:
+            if not close_reason and position_hits == 0 and not hard_only:
                 # ── S9 sell warning (owner 2026-12-24) ──
                 # After TP1/TP2, real opposing dominance issues a WARNING
                 # and leaves hold-or-exit to the trader; once per TP level.
@@ -3852,9 +3892,89 @@ class FlowEngineWorker:
                 except Exception:
                     pass
             # Persist AFTER delivery so the domino tail (last_msg_id) and
-            # only-delivered hits survive a Telegram outage.
+            # only-delivered hits survive a Telegram outage.  The 5s
+            # hard-level pass skips the write when nothing changed
+            # (peak/hits/stop/status/tail identical) -- no KV churn on
+            # quiet cycles.
+            if hard_only:
+                _changed = (
+                    float(new_state.get("peak_px") or 0.0)
+                    != float(state.get("peak_px") or 0.0)
+                    or len(new_state.get("hits") or ())
+                    != len(state.get("hits") or ())
+                    or float(new_state.get("sl") or 0.0)
+                    != float(state.get("sl") or 0.0)
+                    or str(new_state.get("status") or "")
+                    != str(state.get("status") or "")
+                    or int(new_state.get("last_msg_id") or 0)
+                    != int(state.get("last_msg_id") or 0))
+                if not _changed:
+                    continue
             self._kv_set(f"pos:{code}", new_state)
         return sent
+
+    def monitor_step(self, *, now_ms: int | None = None,
+                     publish: bool = True) -> int:
+        """Fast hard-level pass (owner stop law 2026-12-29).
+
+        Fresh (UNCACHED) prices for OPEN positions only; TP/SL execute
+        the moment the card's level is broken -- instead of waiting
+        for the 120s scan cycle over a 60s-cached ticker tape, which
+        was the stop-overshoot source (exits recorded minutes and
+        percent past the stated stop).  Soft evidence checks stay on
+        the scan cadence (``hard_only``).  Returns 0 immediately when
+        nothing is open, so the runtime can slice it every 5s cheaply.
+        """
+        if not publish or self.kv_get is None:
+            return 0
+        index = [c for c in (self._kv("pos_index", []) or []) if c]
+        if not index:
+            return 0
+        bases: list[str] = []
+        any_open = False
+        for code in index:
+            st = self._kv(f"pos:{code}")
+            if not isinstance(st, Mapping):
+                continue
+            if str(st.get("status") or "") != "OPEN":
+                continue
+            any_open = True
+            b = str(st.get("base") or "").upper()
+            if b and b not in bases:
+                bases.append(b)
+        if not any_open:
+            return 0
+        now = int(now_ms or int(time.time() * 1000))
+        prices: dict[str, float] = {}
+        # One FRESH full-tape fetch (no 60s cache) covers every base.
+        try:
+            from data.ourbit import get_ourbit_tickers
+
+            for row in get_ourbit_tickers(use_cache=False) or ():
+                sym = str(row.get("symbol") or "").upper()
+                if not sym.endswith("USDT"):
+                    continue
+                b = sym[:-4]
+                if b in bases:
+                    px = float(row.get("last_price") or 0.0)
+                    if px > 0:
+                        prices[b] = px
+        except Exception:
+            logger.warning("flow_monitor_fresh_tape_failed", exc_info=True)
+        # Per-symbol fresh fallback for bases missing from the tape.
+        for b in bases:
+            if prices.get(b, 0.0) <= 0:
+                px = _fresh_price(f"{b}USDT", 0.0)
+                if px > 0:
+                    prices[b] = float(px)
+        if not prices:
+            return 0
+        try:
+            return int(self._check_open_signals(
+                prices, now, hard_only=True) or 0)
+        except Exception:
+            logger.exception("flow_monitor_step_failed")
+            return 0
 
     # ── outcome reconciliation / stats repair (owner 2026-12-28) ────
     def _estimate_close_px(self, state: Mapping[str, Any], reason: str) -> float:
