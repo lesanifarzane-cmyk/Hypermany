@@ -1,0 +1,151 @@
+"""Owner 2026-12-28: dashboard must separate the OVERALL results (from
+2026-12-26 04:30 Tehran) from each rolling 24h calendar day
+(06:00 Tehran → next 06:00), so per-day position count + win rate can
+be audited against the overall curve without hunting day by day.
+
+Positions belong to the day they OPENED (their close follows them).
+"""
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import viva_live
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+
+
+def _ms(y, mo, d, h=0, mi=0):
+    return int(datetime(y, mo, d, h, mi, tzinfo=TEHRAN).timestamp() * 1000)
+
+
+# ── anchors / windows ──────────────────────────────────────────────────
+
+def test_overall_anchor_is_system_start():
+    assert viva_live._anchor_ms() == _ms(2026, 12, 26, 4, 30)
+    assert "۲۶ دسامبر ۲۰۲۶" in viva_live._ANCHOR_LABEL
+    assert "۰۴:۳۰" in viva_live._ANCHOR_LABEL
+
+
+def test_daily_window_rolls_at_0600_tehran():
+    # 05:59 Tehran still belongs to the previous day's window
+    key, start, end = viva_live._daily_window(
+        None, now_ms=_ms(2026, 12, 28, 5, 59))
+    assert key == "2026-12-27"
+    assert start == _ms(2026, 12, 27, 6, 0)
+    assert end == _ms(2026, 12, 28, 6, 0)
+    # 06:00 sharp opens the new day
+    key, start, end = viva_live._daily_window(
+        None, now_ms=_ms(2026, 12, 28, 6, 0))
+    assert key == "2026-12-28"
+    assert start == _ms(2026, 12, 28, 6, 0)
+    assert end - start == 24 * 3_600_000
+
+
+def test_daily_window_explicit_day_and_clamps():
+    _k, start, end = viva_live._daily_window(
+        "2026-12-27", now_ms=_ms(2026, 12, 30, 12, 0))
+    assert start == _ms(2026, 12, 27, 6, 0)
+    assert end == _ms(2026, 12, 28, 6, 0)
+    # before the system start -> clamped to the first day
+    key, _s, _e = viva_live._daily_window(
+        "2026-12-01", now_ms=_ms(2026, 12, 30, 12, 0))
+    assert key == "2026-12-26"
+    # future -> clamped to the current window day
+    key, _s, _e = viva_live._daily_window(
+        "2027-01-15", now_ms=_ms(2026, 12, 30, 12, 0))
+    assert key == "2026-12-30"
+    # garbage -> current window
+    key, _s, _e = viva_live._daily_window(
+        "not-a-day", now_ms=_ms(2026, 12, 30, 5, 0))
+    assert key == "2026-12-29"
+
+
+# ── attribution by OPEN day ────────────────────────────────────────────
+
+def _row(code, event, ts, **kw):
+    r = {"code": code, "event": event, "ts_ms": ts, "lane": "scorer",
+         "symbol": "TESTUSDT", "direction": "LONG"}
+    r.update(kw)
+    return r
+
+
+def test_daily_rows_attribute_by_open_day():
+    start, end = _ms(2026, 12, 28, 6, 0), _ms(2026, 12, 29, 6, 0)
+    rows = [
+        _row("A", "OPEN", start - 3_600_000),          # prev day open
+        _row("A", "CLOSE", start + 7_200_000),         # closes in window
+        _row("B", "OPEN", start + 3_600_000),          # this day open
+        _row("B", "CLOSE", end + 18_000_000),          # closes next day
+        _row("C", "CLOSE", start + 10_800_000),        # orphan close here
+    ]
+    got = viva_live._daily_rows(rows, start, end)
+    pairs = [(r["code"], r["event"]) for r in got]
+    assert pairs == [("B", "OPEN"), ("C", "CLOSE"), ("B", "CLOSE")]
+
+
+def test_combined_stats_merges():
+    a = {"total": 3, "closed": 2, "open": 1, "wins": 1, "losses": 1,
+         "gross_profit": 10.0, "gross_loss": -4.0, "net": 6.0}
+    b = {"total": 1, "closed": 1, "open": 0, "wins": 1, "losses": 0,
+         "gross_profit": 5.0, "gross_loss": 0.0, "net": 5.0}
+    m = viva_live._combined_stats(a, b)
+    assert m["total"] == 4 and m["closed"] == 3 and m["wins"] == 2
+    assert abs(m["winrate"] - 200.0 / 3) < 1e-9
+    assert m["net"] == 11.0
+
+
+# ── payload integration ────────────────────────────────────────────────
+
+def _fake_rows():
+    start = _ms(2026, 12, 28, 6, 0)
+    return [
+        _row("V1", "OPEN", start - 86_400_000),
+        _row("V1", "CLOSE", start - 80_000_000,
+             reason="CLOSED_TP3", extra={"pnl_usd": 12.0}),
+        _row("V2", "OPEN", start + 3_600_000),
+        _row("V2", "CLOSE", start + 7_200_000,
+             reason="CLOSED_TP3", extra={"pnl_usd": 20.0}),
+        _row("V3", "OPEN", start + 5_000_000),
+        _row("V3", "CLOSE", start + 9_000_000,
+             reason="CLOSED_SL", extra={"pnl_usd": -10.0}),
+    ]
+
+
+def test_build_state_daily_block(monkeypatch):
+    import smart_money.outcome_log as ol
+
+    all_rows = _fake_rows()
+
+    def fake_load(since_ms=0):
+        return [r for r in all_rows if r["ts_ms"] >= (since_ms or 0)]
+
+    monkeypatch.setattr(ol, "load_outcomes", fake_load)
+    monkeypatch.setattr("database.bot_kv.get_json", lambda *a, **k: {})
+    # freeze the clock at noon Tehran on the 28th (window day = 28th)
+    noon_s = _ms(2026, 12, 28, 12, 0) / 1000.0
+    monkeypatch.setattr(viva_live.time, "time", lambda: noon_s)
+    state = viva_live._build_state(live=False, day="2026-12-28")
+    daily = state["daily"]
+    assert daily["day"] == "2026-12-28"
+    assert daily["start_ms"] == _ms(2026, 12, 28, 6, 0)
+    assert daily["end_ms"] == _ms(2026, 12, 29, 6, 0)
+    assert daily["min_day"] == "2026-12-26"
+    comb = daily["combined"]
+    assert comb["total"] == 2 and comb["closed"] == 2
+    assert comb["wins"] == 1 and comb["winrate"] == 50.0
+    assert comb["net"] == 10.0
+    assert [c["code"] for c in daily["closes"]] == ["V3", "V2"]
+    # overall anchor stats still count ALL THREE positions (both
+    # dashboards read the same log; daily is a slice, not a copy).
+    assert state["stats_anchor"]["vsm"]["total"] == 3
+
+
+def test_spa_has_daily_page_and_home_card():
+    page = viva_live._PAGE
+    assert 'data-view="daily"' in page
+    assert 'id="daily-open"' in page
+    assert 'id="home-daily"' in page
+    assert "function renderDaily" in page
+    assert "function loadDaily" in page
+    assert "روز قبل" in page and "روز بعد" in page
+    assert "از ۲۶ دسامبر ۰۴:۳۰" in page

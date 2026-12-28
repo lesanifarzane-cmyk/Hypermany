@@ -27,8 +27,11 @@ def test_anchor_is_calibration_morning():
     import viva_live
 
     # 2026-12-27 05:00 Asia/Tehran = 01:30 UTC
-    assert viva_live._anchor_ms() == 1798335000000
-    assert "۲۷ دسامبر ۲۰۲۶" in viva_live._ANCHOR_LABEL
+    # Owner 2026-12-28: overall anchor moved to the system start
+    # (2026-12-26 04:30 Tehran = 01:00 UTC); per-day quality now lives in
+    # the rolling 06:00-Tehran windows (test_viva_daily_windows_20261228).
+    assert viva_live._anchor_ms() == 1798246800000
+    assert "۲۶ دسامبر ۲۰۲۶" in viva_live._ANCHOR_LABEL
 
 
 def test_macro_endpoint_shape_and_auth(monkeypatch):
