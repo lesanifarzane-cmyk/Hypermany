@@ -46,23 +46,121 @@ _COOKIE = "viva_key"
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 
-_ANCHOR_LABEL = "۲۷ دسامبر ۲۰۲۶ · ۰۵:۰۰ تهران"
+_ANCHOR_LABEL = "۲۶ دسامبر ۲۰۲۶ · ۰۴:۳۰ تهران"
 
 
-def _anchor_ms() -> int:
-    """Webapp stats anchor (owner 2026-12-27): the calibration go-live
-    morning — 2026-12-27 05:00 Asia/Tehran = 01:30 UTC.  Only positions
-    opened from this moment count in the dashboard statistics, so
-    pre-calibration history never mixes into the calibrated numbers.
-    (The Telegram bot keeps its own 2026-12-26 04:30 anchor.)"""
+def _tehran_tz():
     try:
         from zoneinfo import ZoneInfo
 
-        return int(datetime(2026, 12, 27, 5, 0,
-                            tzinfo=ZoneInfo("Asia/Tehran")).timestamp() * 1000)
+        return ZoneInfo("Asia/Tehran")
     except Exception:
-        return int(datetime(2026, 12, 27, 1, 30,
+        from datetime import timedelta
+
+        return timezone(timedelta(hours=3, minutes=30))
+
+
+def _anchor_ms() -> int:
+    """Overall stats anchor (owner 2026-12-28): the system start —
+    2026-12-26 04:30 Asia/Tehran = 01:00 UTC, the same anchor the
+    Telegram bot uses.  The dashboard's OVERALL numbers count every
+    position from here; per-day quality is reviewed through the
+    rolling 06:00-Tehran calendar windows below."""
+    try:
+        return int(datetime(2026, 12, 26, 4, 30,
+                            tzinfo=_tehran_tz()).timestamp() * 1000)
+    except Exception:
+        return int(datetime(2026, 12, 26, 1, 0,
                             tzinfo=timezone.utc).timestamp() * 1000)
+
+
+_DAILY_MIN_DAY = "2026-12-26"
+
+
+def _daily_window(day_key: str | None = None, *,
+                  now_ms: int | None = None) -> tuple[str, int, int]:
+    """(day_key, start_ms, end_ms) of a 06:00-Tehran calendar day window
+    (owner 2026-12-28): each results day runs 06:00 Tehran → next 06:00.
+    ``day_key`` is the Tehran date the window STARTS on; without it, the
+    window containing ``now_ms``.  Clamped to [_DAILY_MIN_DAY, today]."""
+    from datetime import timedelta
+
+    tz = _tehran_tz()
+    now = int(now_ms or time.time() * 1000)
+    today_dt = datetime.fromtimestamp(now / 1000.0, tz=tz)
+    today_key = today_dt.date().isoformat()
+    if day_key:
+        try:
+            y, m, d = (int(x) for x in str(day_key)[:10].split("-"))
+            start_date = datetime(y, m, d).date()
+        except Exception:
+            start_date = today_dt.date()
+        if (today_dt.hour, today_dt.minute, today_dt.second) < (6, 0, 0):
+            today_key = (today_dt.date() - timedelta(days=1)).isoformat()
+        key = start_date.isoformat()
+        if key < _DAILY_MIN_DAY:
+            key = _DAILY_MIN_DAY
+        elif key > today_key:
+            key = today_key
+        y, m, d = (int(x) for x in key.split("-"))
+    else:
+        d0 = today_dt.date()
+        if (today_dt.hour, today_dt.minute, today_dt.second) < (6, 0, 0):
+            d0 = d0 - timedelta(days=1)
+        y, m, d = d0.year, d0.month, d0.day
+        key = d0.isoformat()
+        today_key = key if (today_dt.hour, today_dt.minute,
+                            today_dt.second) >= (6, 0, 0) else today_key
+        # current window == the day containing now; "today" for navigation
+        # is that same day key.
+        today_key = key
+    start_dt = datetime(y, m, d, 6, 0, tzinfo=tz)
+    end_dt = start_dt + timedelta(days=1)
+    return key, int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+
+
+def _daily_rows(rows, start_ms: int, end_ms: int):
+    """Rows belonging to positions OPENED inside [start_ms, end_ms):
+    the OPEN row plus its FIFO-matched CLOSE (whenever it closed).
+    Orphan CLOSEs (open before the loaded window) belong to the day
+    they closed on.  Repeat-OPEN continuations never re-attribute."""
+    ordered = sorted((r for r in (rows or ()) if isinstance(r, Mapping)),
+                     key=lambda r: int(r.get("ts_ms") or 0))
+    pending: dict[str, list[bool]] = {}
+    out = []
+    for r in ordered:
+        code = str(r.get("code") or "")
+        if not code:
+            continue
+        ev = str(r.get("event") or "").upper()
+        ts = int(r.get("ts_ms") or 0)
+        if ev == "OPEN":
+            extra = r.get("extra") if isinstance(r.get("extra"), Mapping) else {}
+            if (extra or {}).get("repeat"):
+                continue
+            inside = start_ms <= ts < end_ms
+            pending.setdefault(code, []).append(inside)
+            if inside:
+                out.append(r)
+        elif ev == "CLOSE":
+            queue = pending.get(code)
+            if queue:
+                if queue.pop(0):
+                    out.append(r)
+            elif start_ms <= ts < end_ms:
+                out.append(r)
+    return out
+
+
+def _combined_stats(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, Any]:
+    """Additive merge of two cohort_stats dicts (combined daily card)."""
+    keys = ("total", "closed", "open", "wins", "losses",
+            "gross_profit", "gross_loss", "net")
+    merged = {k: float((a or {}).get(k) or 0.0) + float((b or {}).get(k) or 0.0)
+              for k in keys}
+    closed = merged["closed"]
+    merged["winrate"] = (merged["wins"] / closed * 100.0) if closed else 0.0
+    return merged
 
 
 def _enabled() -> bool:
@@ -233,7 +331,7 @@ def _attach_live_prices(cards: list[dict[str, Any]],
             c["move_pct"] = None
 
 
-def _build_state(*, live: bool = True) -> dict[str, Any]:
+def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]:
     from database.bot_kv import get_json
     from smart_money.outcome_log import (VSMS_LANES, VSM_LANES, cohort_stats,
                                          load_outcomes)
@@ -262,6 +360,22 @@ def _build_state(*, live: bool = True) -> dict[str, Any]:
     rows_anchor_vip = [r for r in rows_anchor if _is_vip_row(r)] if _vip else []
     rows_24h_vip = [r for r in rows_24h if _is_vip_row(r)] if _vip else []
     closes_vip = [r for r in closes if _is_vip_row(r)] if _vip else []
+    # Daily calendar window (owner 2026-12-28): 06:00 Tehran → next 06:00,
+    # positions attributed to the day they OPENED.  The same rows also
+    # remain inside the overall (anchor) stats above -- both dashboards
+    # read the one durable log, so each day's numbers can be audited
+    # against the overall curve (position count + win rate per day).
+    _today_key, _cur_start, _cur_end = _daily_window(None, now_ms=now)
+    _day_key, _day_start, _day_end = _daily_window(day, now_ms=now)
+    _daily_all = _daily_rows(rows_anchor, _day_start, _day_end)
+    _dv = cohort_stats(_daily_all, lanes=VSM_LANES,
+                       margin=100.0, leverage=20)
+    _ds = cohort_stats(_daily_all, lanes=VSMS_LANES,
+                       margin=100.0, leverage=1)
+    _daily_closes = sorted(
+        (r for r in _daily_all
+         if str(r.get("event") or "").upper() == "CLOSE"),
+        key=lambda r: -int(r.get("ts_ms") or 0))[:100]
     fut_cards = _open_futures(get_json)
     spo_cards = _open_spot(get_json)
     if live:
@@ -300,21 +414,37 @@ def _build_state(*, live: bool = True) -> dict[str, Any]:
         "stats_24h_vip": (
             cohort_stats(rows_24h_vip, lanes=VSM_LANES,
                          margin=100.0, leverage=20) if _vip else None),
+        # ── daily 06:00-Tehran calendar window (owner 2026-12-28) ──
+        "daily": {
+            "day": _day_key,
+            "today": _today_key,
+            "min_day": _DAILY_MIN_DAY,
+            "start_ms": _day_start,
+            "end_ms": _day_end,
+            "is_today": _day_key == _today_key,
+            "vsm": _dv,
+            "vsms": _ds,
+            "combined": _combined_stats(_dv, _ds),
+            "closes": [_recent_card(r) for r in _daily_closes],
+        },
     }
 
 
-def _state_cached(*, live: bool = True) -> dict[str, Any]:
-    """Two cache slots: priced builds and price-less builds never mix
-    (a ?price=0 poll must not receive priced cards and vice versa)."""
+def _state_cached(*, live: bool = True, day: str | None = None) -> dict[str, Any]:
+    """Cache slots per (priced/static × daily-window): priced builds and
+    price-less builds never mix (a ?price=0 poll must not receive priced
+    cards and vice versa), and each requested day caches separately.
+    The current-day slot key rolls at the 06:00 Tehran boundary."""
     now = time.monotonic()
-    prefix = "live" if live else "static"
+    day_key, _, _ = _daily_window(day)
+    slot = f"{'live' if live else 'static'}:{day_key}"
     with _CACHE_LOCK:
-        data = _CACHE.get(f"{prefix}_data")
+        data = _CACHE.get(f"{slot}_data")
         if data is not None and \
-                now - float(_CACHE.get(f"{prefix}_at") or 0.0) < _cache_seconds():
+                now - float(_CACHE.get(f"{slot}_at") or 0.0) < _cache_seconds():
             return data
-        fresh = _build_state(live=live)
-        _CACHE.update({f"{prefix}_at": now, f"{prefix}_data": fresh})
+        fresh = _build_state(live=live, day=day_key)
+        _CACHE.update({f"{slot}_at": now, f"{slot}_data": fresh})
         return fresh
 
 
@@ -556,8 +686,9 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
       <div class="kpis" id="home-vsm"></div>
       <h2>💎 نتایج کلی اسپات VSMS <span class="n">از <span class="anchorlab">—</span></span></h2>
       <div class="kpis" id="home-vsms"></div>
-      <h2>🕐 ۲۴ ساعت اخیر <span class="n">(بدون نیاز به تلگرام)</span></h2>
-      <div class="kpis" id="home-24h"></div>
+      <h2>📅 نتایج امروز <span class="n" id="daily-range">هر ۲۴ ساعت از ۶ صبح تهران</span></h2>
+      <div class="kpis" id="home-daily"></div>
+      <button class="btn" id="daily-open" style="margin:4px 0 14px">📊 نتایج کامل این ۲۴ ساعت ←</button>
     </div>
     <h2>🏁 بسته‌شده‌های اخیر <span class="n">(از پنجره‌ی لنگر)</span></h2>
     <div style="overflow-x:auto"><table>
@@ -612,6 +743,23 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
     <button class="btn ghost" id="pos-back">← برگشت</button>
     <h2 id="pos-title">—</h2>
     <div id="pos-detail"></div>
+  </section>
+
+  <!-- DAILY 24H RESULTS (06:00 Tehran calendar windows) -->
+  <section data-view="daily" hidden>
+    <button class="btn ghost" id="daily-back">← برگشت به صفحه اصلی</button>
+    <h2>📅 نتایج ۲۴ ساعت <span class="n" id="daily-title">—</span></h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <button class="btn ghost" id="daily-prev">‹ روز قبل</button>
+      <button class="btn ghost" id="daily-today">امروز</button>
+      <button class="btn ghost" id="daily-next">روز بعد ›</button>
+    </div>
+    <div class="kpis" id="daily-stats"></div>
+    <h3>🏁 بسته‌شده‌های این روز <span class="n">(بر اساس روزِ بازشدن پوزیشن)</span></h3>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>نماد</th><th>لاین</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th class="num">PnL %</th><th>زمان بسته‌شدن</th></tr></thead>
+      <tbody id="daily-closed"></tbody>
+    </table></div>
   </section>
 
   <!-- MACRO (main: calendar + data keys only) -->
@@ -776,7 +924,7 @@ let POS_LANE='futures';
 function showView(v,anchor){
   CUR=v;
   document.querySelectorAll('[data-view]').forEach(s=>{s.hidden=(s.dataset.view!==v);});
-  const navKey=(v==='position')?POS_LANE:(v==='macro-item'?'macro':v);
+  const navKey=(v==='position')?POS_LANE:(v==='macro-item'?'macro':(v==='daily'?'home':v));
   document.querySelectorAll('#bottomnav button').forEach(b=>b.classList.toggle('on',b.dataset.go===navKey));
   document.querySelectorAll('#drawer .mitem[data-go]').forEach(b=>b.classList.toggle('on',b.dataset.go===navKey&&!b.dataset.anchor));
   try{history.replaceState(null,'','#/'+v);}catch(e){}
@@ -786,6 +934,7 @@ function showView(v,anchor){
   if(v==='macro')loadMacro();
   if(v==='macro-item'){loadMacro();renderMacroItem();}
   if(v==='position')renderPos();
+  if(v==='daily')loadDaily(DAILY_DAY||null);
 }
 function openPosition(lane,code){
   POS_LANE=lane;
@@ -799,7 +948,7 @@ function closeDrawer(){$('drawer').classList.remove('on');$('scrim').classList.r
 $('burger').addEventListener('click',openDrawer);
 $('scrim').addEventListener('click',closeDrawer);
 (function(){const h=(location.hash||'').replace('#/','').split('/')[0];
-  if(['home','futures','spot','vip','macro','macro-item','position','sessions','settings','bio'].includes(h))CUR=h;})();
+  if(['home','futures','spot','vip','macro','macro-item','position','sessions','settings','bio','daily'].includes(h))CUR=h;})();
 
 /* ── KPI + card renderers (same visuals as before, split by lane) ── */
 function kpiCard(s,title){
@@ -902,6 +1051,7 @@ function render(d){
   $('clock').textContent=tstr(now)+' تهران';
   if($('anchor'))$('anchor').textContent='لنگر آمار: '+d.anchor_label;
   renderVip(d);
+  if(CUR==='daily'&&d.daily&&DAILY_DAY&&d.daily.day===DAILY_DAY)renderDaily(d);
   if(CUR==='position')renderPos();
   notifyDiff(d,fut,spo);
 }
@@ -932,13 +1082,49 @@ function renderPos(){
 $('pos-back').addEventListener('click',()=>showView(POS_LANE));
 $('macro-back').addEventListener('click',()=>showView('macro'));
 function kpisHome(d){
-  $('home-vsm').innerHTML=kpiCard(d.stats_anchor.vsm,'از لنگر · ⚡ VSM فیوچرز')
-    +kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM فیوچرز');
-  $('home-vsms').innerHTML=kpiCard(d.stats_anchor.vsms,'از لنگر · 💎 VSMS اسپات')
-    +kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS اسپات');
-  $('home-24h').innerHTML=kpiCard(d.stats_24h.vsm,'۲۴ ساعت اخیر · ⚡ VSM')
-    +kpiCard(d.stats_24h.vsms,'۲۴ ساعت اخیر · 💎 VSMS');
+  $('home-vsm').innerHTML=kpiCard(d.stats_anchor.vsm,'از ۲۶ دسامبر ۰۴:۳۰ · ⚡ VSM کلی')
+    +kpiCard(d.daily.vsm,'امروز از ۶ صبح تهران · ⚡ VSM');
+  $('home-vsms').innerHTML=kpiCard(d.stats_anchor.vsms,'از ۲۶ دسامبر ۰۴:۳۰ · 💎 VSMS کلی')
+    +kpiCard(d.daily.vsms,'امروز از ۶ صبح تهران · 💎 VSMS');
+  $('home-daily').innerHTML=kpiCard(d.daily.combined,'امروز · مجموع دو لاین');
+  $('daily-range').textContent=tstr(d.daily.start_ms)+' تا '+tstr(d.daily.end_ms);
 }
+/* ── daily 24h page (owner 2026-12-28): one 06:00-Tehran window at a time ── */
+let DAILY_DAY='';
+function dayShift(day,n){
+  const d2=new Date(Date.UTC(...day.split('-').map(Number))+n*86400000);
+  return d2.toISOString().slice(0,10);
+}
+async function loadDaily(day){
+  DAILY_DAY=day||'';
+  try{
+    const q=SET.livepx?'':'?price=0';
+    const sep=q?'&':'?';
+    const r=await fetch('/viva/api/state'+q+sep+'day='+(day||''),{headers:{'Accept':'application/json'}});
+    if(r.status===401){$('login-view').style.display='';$('dash').hidden=true;return;}
+    if(!r.ok)return;
+    const d=await r.json();
+    renderDaily(d);
+  }catch(e){}
+}
+function renderDaily(d){
+  if(!d||!d.daily)return;
+  const dy=d.daily;
+  DAILY_DAY=dy.day;
+  $('daily-title').textContent=tstr(dy.start_ms)+' تا '+tstr(dy.end_ms)+(dy.is_today?' · امروز':'');
+  $('daily-stats').innerHTML=kpiCard(dy.combined,'مجموع دو لاین')
+    +kpiCard(dy.vsm,'⚡ VSM فیوچرز')+kpiCard(dy.vsms,'💎 VSMS اسپات');
+  $('daily-closed').innerHTML=closedRows(dy.closes||[],true)
+    ||'<tr><td colspan="7" style="text-align:center;color:var(--mut)">در این ۲۴ ساعت هیچ بسته‌شده‌ای ثبت نشده است</td></tr>';
+  $('daily-prev').disabled=(dy.day<=dy.min_day);
+  $('daily-next').disabled=(dy.day>=dy.today);
+  $('daily-today').disabled=!!dy.is_today;
+}
+$('daily-open').addEventListener('click',()=>{DAILY_DAY='';showView('daily');});
+$('daily-back').addEventListener('click',()=>showView('home'));
+$('daily-prev').addEventListener('click',()=>loadDaily(dayShift(DAILY_DAY,-1)));
+$('daily-next').addEventListener('click',()=>loadDaily(dayShift(DAILY_DAY,1)));
+$('daily-today').addEventListener('click',()=>loadDaily(''));
 function notifyDiff(d,fut,spo){
   if(!SET.notify||!('Notification' in window)||Notification.permission!=='granted')return;
   const seen={};
@@ -1252,7 +1438,8 @@ def install_viva_live(app) -> bool:
             return jsonify({"error": "unauthorized"}), 401
         try:
             live = str(request.args.get("price") or "") != "0"
-            return jsonify(_state_cached(live=live))
+            return jsonify(_state_cached(
+                live=live, day=request.args.get("day") or None))
         except Exception as exc:  # never leak internals to the page
             return jsonify({"error": "state_unavailable",
                             "detail": str(exc)[:120]}), 503
