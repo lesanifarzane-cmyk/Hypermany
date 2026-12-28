@@ -68,6 +68,162 @@ def quality_reject_for(entry: float, targets, risk: float) -> tuple[str, float, 
         return "EV_LOW", rr_tp1, ev_r
     return "", rr_tp1, ev_r
 
+
+# ── trend / break / candle legality gate (owner 2026-12-28) ───────────
+# Chart audit of 18 live signals: the dominant defect was DIRECTION, not
+# stop placement — LONGs inside descending channels / pre-break ranges, a
+# SHORT against an uptrend, entries taken while the card itself said
+# "wait for a valid break", and strong opposing candles right at entry.
+# Owner law: never enter AGAINST the trend, without a valid break in a
+# range, or against the preceding candle.  Candlestick evidence
+# (engulfing / pin bars / doji / compression) confirms or refuses.
+# Computed on CLOSED bars only (the bundle frames exclude the forming
+# bar).  Vetoes are per-timeframe; when every timeframe vetoes, the best
+# vetoed plan is returned WITH the veto as quality_reject so both publish
+# lanes withhold it -- the legacy fallback must never publish it.
+
+TREND_VETO_AGAINST = "AGAINST_TREND"
+TREND_VETO_NO_BREAK = "NO_BREAK"
+CANDLE_VETO = "AGAINST_CANDLE"
+
+
+def _swing_scan(frame, *, lookback: int = 120, left: int = 3, right: int = 3):
+    """Confirmed swing highs/lows as ``(index, price)`` lists (recent tape)."""
+    try:
+        highs = [float(v) for v in frame["high"].tolist()]
+        lows = [float(v) for v in frame["low"].tolist()]
+    except Exception:
+        return [], []
+    n = len(highs)
+    start = max(0, n - int(lookback))
+    sw_h: list[tuple[int, float]] = []
+    sw_l: list[tuple[int, float]] = []
+    for i in range(max(start, left), n - right):
+        if highs[i] >= max(highs[i - left:i + right + 1]) and highs[i] > highs[i - 1]:
+            sw_h.append((i, highs[i]))
+        if lows[i] <= min(lows[i - left:i + right + 1]) and lows[i] < lows[i - 1]:
+            sw_l.append((i, lows[i]))
+    return sw_h, sw_l
+
+
+def _trend_and_break(frame, atr: float) -> dict[str, Any]:
+    """Swing-trend state + range box + whether price has broken it."""
+    info: dict[str, Any] = {"state": "UNKNOWN", "range_high": 0.0,
+                            "range_low": 0.0, "broken_long": False,
+                            "broken_short": False, "slope_z": 0.0}
+    try:
+        closes = [float(v) for v in frame["close"].tolist()]
+        highs = [float(v) for v in frame["high"].tolist()]
+        lows = [float(v) for v in frame["low"].tolist()]
+    except Exception:
+        return info
+    if len(closes) < 25:
+        return info
+    sw_h, sw_l = _swing_scan(frame)
+    tail = closes[-40:]
+    if atr and atr > 0 and len(tail) >= 10:
+        info["slope_z"] = round(
+            (tail[-1] - tail[0]) / (atr * (len(tail) ** 0.5)), 3)
+    if len(sw_h) >= 2 and len(sw_l) >= 2:
+        h_prev, h_last = sw_h[-2][1], sw_h[-1][1]
+        l_prev, l_last = sw_l[-2][1], sw_l[-1][1]
+        if h_last > h_prev and l_last > l_prev:
+            info["state"] = "UP"
+        elif h_last < h_prev and l_last < l_prev:
+            info["state"] = "DOWN"
+        else:
+            info["state"] = "RANGE"
+        info["range_high"] = max(p for _, p in sw_h[-3:])
+        info["range_low"] = min(p for _, p in sw_l[-3:])
+    else:
+        z = float(info["slope_z"])
+        info["state"] = "UP" if z > 0.8 else ("DOWN" if z < -0.8 else "RANGE")
+        info["range_high"] = max(highs[-20:])
+        info["range_low"] = min(lows[-20:])
+    last_close = closes[-1]
+    prev10_high = max(highs[-11:-1]) if len(highs) >= 11 else info["range_high"]
+    prev10_low = min(lows[-11:-1]) if len(lows) >= 11 else info["range_low"]
+    info["broken_long"] = bool(
+        last_close > info["range_high"] or last_close > prev10_high)
+    info["broken_short"] = bool(
+        last_close < info["range_low"] or last_close < prev10_low)
+    return info
+
+
+def _candle_legality(frame, atr: float, direction: str) -> dict[str, Any]:
+    """Last-closed-bar confirmation evidence (engulfing/pin/doji/compression)."""
+    info: dict[str, Any] = {
+        "last_dir": "flat", "engulfing": False, "opp_engulfing": False,
+        "pin_bar": False, "opp_pin": False, "doji": False,
+        "compressed": False, "body_atr": 0.0, "strong_against": False,
+    }
+    try:
+        o = [float(v) for v in frame["open"].tolist()]
+        h = [float(v) for v in frame["high"].tolist()]
+        l = [float(v) for v in frame["low"].tolist()]
+        c = [float(v) for v in frame["close"].tolist()]
+    except Exception:
+        return info
+    if len(c) < 4 or not atr or atr <= 0:
+        return info
+    long_side = str(direction or "").upper() == "LONG"
+    co, ch, cl, cc = o[-1], h[-1], l[-1], c[-1]
+    po, pc = o[-2], c[-2]
+    body = cc - co
+    rng = ch - cl
+    info["body_atr"] = round(abs(body) / atr, 3)
+    body_frac = (abs(body) / rng) if rng > 0 else 0.0
+    if body_frac >= 0.30:
+        with_trade = (body > 0) if long_side else (body < 0)
+        info["last_dir"] = "with" if with_trade else "against"
+    bull_engulf = (pc < po) and (cc > co) and co <= pc and cc >= po
+    bear_engulf = (pc > po) and (cc < co) and co >= pc and cc <= po
+    if long_side:
+        info["engulfing"] = bool(bull_engulf)
+        info["opp_engulfing"] = bool(bear_engulf)
+    else:
+        info["engulfing"] = bool(bear_engulf)
+        info["opp_engulfing"] = bool(bull_engulf)
+    lower_wick = min(co, cc) - cl
+    upper_wick = ch - max(co, cc)
+    pin_reject_low = rng > 0 and lower_wick >= 2.0 * abs(body) and lower_wick >= 0.6 * rng
+    pin_reject_high = rng > 0 and upper_wick >= 2.0 * abs(body) and upper_wick >= 0.6 * rng
+    if long_side:
+        info["pin_bar"] = bool(pin_reject_low)
+        info["opp_pin"] = bool(pin_reject_high)
+    else:
+        info["pin_bar"] = bool(pin_reject_high)
+        info["opp_pin"] = bool(pin_reject_low)
+    info["doji"] = bool(body_frac <= 0.10)
+    recent_ranges = [h[i] - l[i] for i in range(max(0, len(c) - 3), len(c))]
+    if recent_ranges:
+        info["compressed"] = bool(
+            (sum(recent_ranges) / len(recent_ranges)) < 0.7 * atr)
+    info["strong_against"] = bool(
+        info["last_dir"] == "against" and abs(body) >= 0.7 * atr)
+    return info
+
+
+def _legality(frame, atr: float, direction: str) -> tuple[str, dict[str, Any]]:
+    """(veto_reason, info) -- empty veto means the direction is legal here."""
+    trend = _trend_and_break(frame, atr)
+    candle = _candle_legality(frame, atr, direction)
+    info = {"trend": trend, "candle": candle}
+    long_side = str(direction or "").upper() == "LONG"
+    state = trend["state"]
+    if long_side and state == "DOWN":
+        return TREND_VETO_AGAINST, info
+    if not long_side and state == "UP":
+        return TREND_VETO_AGAINST, info
+    if state == "RANGE":
+        broken = trend["broken_long"] if long_side else trend["broken_short"]
+        if not broken:
+            return TREND_VETO_NO_BREAK, info
+    if candle["strong_against"] or candle["opp_engulfing"] or candle["opp_pin"]:
+        return CANDLE_VETO, info
+    return "", info
+
+
 _TF_LIMIT = {"30m": 240, "1h": 240, "4h": 240, "1d": 180}
 _BAR_HOURS = {"30m": 0.5, "1h": 1.0, "4h": 4.0, "1d": 24.0}
 
@@ -183,6 +339,57 @@ def load_albrox_frames(symbol: str, *,
     return bundle
 
 
+def _plan_tool_anchors(tf: str, bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Frozen tool geometry stamped ONCE at plan time (owner 2026-12-28).
+
+    The confirmation candle is the timeframe's LIVE forming bar when the
+    tape carries one (the live candle must sit INSIDE the tool), else the
+    last closed bar.  Persisted in the plan snapshot so every later render
+    (TP hits, final result, higher-timeframe views) redraws the tool at
+    the exact same place -- it must never drift along the time axis or
+    stretch/widen after anchoring.
+    """
+    import pandas as pd
+
+    from smart_money.albrox import SM_TOOL_WIDTH_BARS_BY_TF
+
+    tf_l = str(tf or "1h").lower()
+    width = float(SM_TOOL_WIDTH_BARS_BY_TF.get(tf_l, 12.0))
+    confirmed = None
+    try:
+        forming = (bundle or {}).get(f"forming_{tf_l}")
+        if forming is not None and forming.get("timestamp") is not None:
+            confirmed = pd.Timestamp(forming["timestamp"])
+        else:
+            frame = (bundle or {}).get(tf_l)
+            if frame is not None and len(frame) > 0:
+                confirmed = pd.Timestamp(frame["timestamp"].iloc[-1])
+    except Exception:
+        confirmed = None
+    if confirmed is None:
+        return {"tool_width_bars": width, "tf": tf_l}
+    left = confirmed
+    try:
+        from analysis.position_tool import timeframe_bucket
+
+        bucketed = timeframe_bucket(confirmed, tf_l)
+        if bucketed is not None:
+            left = bucketed
+    except Exception:
+        pass
+    step_ms = int(_TF_STEP_MS.get(tf_l, 3_600_000))
+    right = left + pd.Timedelta(milliseconds=int(round(width * step_ms)))
+    return {
+        "confirmed_at": confirmed.isoformat(),
+        "tool_confirmation_ts": confirmed.isoformat(),
+        "tool_entry_ts": left.isoformat(),
+        "tool_right_ts": right.isoformat(),
+        "tool_width_bars": width,
+        "tool_geometry_schema": "CONFIRMATION_BUCKET_CANDLE_COUNT_V2",
+        "tf": tf_l,
+    }
+
+
 # ── plan (ALBROX engines) ───────────────────────────────────────────────
 def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
                  direction: str) -> dict[str, Any] | None:
@@ -238,11 +445,15 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
     base_score = _timeframe_structural_score(
         str(sl_info.get("source") or ""), stop_atr, zone_hits, tf,
         cohort_style="", is_long_swing=False, nearest_swing_pct=near_pct)
+    # Trend/break/candle legality (owner 2026-12-28): evaluated per TF on
+    # the closed tape; a vetoed TF never wins while a legal TF exists.
+    veto, legality = _legality(frame, atr, direction)
     return {
         "tf": tf, "frame": frame, "atr": atr, "stop": stop_val,
         "sl_info": sl_info, "ladder": ladder, "tp_sources": tp_sources,
         "matched_rz": matched_rz, "all_trig_rz": all_trig_rz,
         "base_score": base_score, "e2": entry, "risk": risk,
+        "veto": veto, "legality": legality,
     }
 
 
@@ -346,9 +557,14 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
     evaluated = [e for e in evaluated if e]
     if not evaluated:
         return None
-    evaluated.sort(key=lambda r: (r["base_score"], r["tf"] == "4h",
-                                  r["tf"] == "1h"), reverse=True)
-    best = evaluated[0]
+    # Legality partition (owner 2026-12-28): a legal timeframe always wins;
+    # only when EVERY timeframe vetoes do we take the best vetoed plan --
+    # it is then withheld via quality_reject below (never legacy-published).
+    legal = [e for e in evaluated if not e.get("veto")]
+    pool = legal or evaluated
+    pool.sort(key=lambda r: (r["base_score"], r["tf"] == "4h",
+                             r["tf"] == "1h"), reverse=True)
+    best = pool[0]
     tf = best["tf"]
 
 
@@ -358,6 +574,11 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
         return None
     _q_reason, _rr_tp1, _ev_r = quality_reject_for(
         entry, targets, float(best["risk"]))
+    # Trend/break/candle veto outranks the payout gate in reporting (the
+    # rr/ev numbers stay recorded for the loser profiler).
+    _veto = str(best.get("veto") or "")
+    if _veto:
+        _q_reason = _veto
     render_zones = _select_chart_render_zones(
         best["matched_rz"], best["all_trig_rz"], direction=direction,
         entry=entry, stop=stop_val, tp1=float(targets[0]))
@@ -374,6 +595,11 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
         # Quality gate 2026-12-27: payout structure ("" = pass).
         "rr_tp1": float(_rr_tp1), "ev_r": float(_ev_r),
         "quality_reject": _q_reason,
+        # Legality evidence (owner 2026-12-28) + frozen tool anchors.
+        "veto": _veto,
+        "trend": ((best.get("legality") or {}).get("trend") or {}),
+        "candle": ((best.get("legality") or {}).get("candle") or {}),
+        "tool": _plan_tool_anchors(tf, bundle),
     }
     return plan, bundle
 
@@ -440,6 +666,17 @@ def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
         "rr_tp1": float(plan.get("rr_tp1") or 0.0),
         "ev_r": float(plan.get("ev_r") or 0.0),
         "quality_reject": str(plan.get("quality_reject") or ""),
+        # Legality evidence (owner 2026-12-28): flat keys so the OPEN
+        # outcome snapshot (entry_feature_extra) records them.
+        "veto": str(plan.get("veto") or ""),
+        "trend_state": str(((plan.get("trend") or {}).get("state")) or ""),
+        "candle_last_dir": str(((plan.get("candle") or {}).get("last_dir")) or ""),
+        "candle_engulfing": 1.0 if (plan.get("candle") or {}).get("engulfing") else 0.0,
+        "candle_opp_engulfing": 1.0 if (plan.get("candle") or {}).get("opp_engulfing") else 0.0,
+        "candle_pin_bar": 1.0 if (plan.get("candle") or {}).get("pin_bar") else 0.0,
+        "candle_doji": 1.0 if (plan.get("candle") or {}).get("doji") else 0.0,
+        "candle_compressed": 1.0 if (plan.get("candle") or {}).get("compressed") else 0.0,
+        "candle_body_atr": float(((plan.get("candle") or {}).get("body_atr")) or 0.0),
         "style": str(plan.get("style") or ""),
         "albrox": True, "albrox_tf": str(plan["tf"]),
     }
@@ -527,6 +764,15 @@ def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
     }
     metadata["render_zones"] = copy.deepcopy(plan.get("render_zones") or [])
     metadata["smart_money_zones_locked"] = True
+    # Frozen tool anchors (owner 2026-12-28): stamped at plan time; the
+    # renderer's _stamp_tool_anchors uses setdefault, so these always win
+    # and the tool can never drift between the entry and result renders.
+    _tool = plan.get("tool") if isinstance(plan, Mapping) else None
+    if isinstance(_tool, Mapping):
+        for _k in ("tool_confirmation_ts", "confirmed_at", "tool_entry_ts",
+                   "tool_right_ts", "tool_width_bars", "tool_geometry_schema"):
+            if _tool.get(_k) is not None:
+                metadata[_k] = _tool[_k]
     candidate.metadata = metadata
     return candidate
 
@@ -540,7 +786,26 @@ def render_albrox_chart(plan: Mapping[str, Any], bundle: Mapping[str, Any], *,
     try:
         from smart_money.albrox import _stamp_tool_anchors
         frame = bundle.get(str(plan["tf"]))
-        if frame is not None:
+        md = getattr(candidate, "metadata", None)
+        if not isinstance(md, dict) or not md.get("tool_confirmation_ts"):
+            # Legacy plan without frozen anchors (opened before the
+            # 2026-12-28 freeze): anchor to the LIVE forming candle when
+            # the tape carries one, else the last closed bar.
+            forming = bundle.get(f"forming_{plan['tf']}")
+            stamp_frame = frame
+            if forming is not None and forming.get("timestamp") is not None:
+                try:
+                    import pandas as _pd
+
+                    stamp_frame = _pd.DataFrame(
+                        {"timestamp": [forming["timestamp"]]})
+                except Exception:
+                    stamp_frame = frame
+            if stamp_frame is not None:
+                _stamp_tool_anchors(candidate, stamp_frame, str(plan["tf"]))
+        elif frame is not None:
+            # Frozen anchors already stamped from the plan; this call is a
+            # setdefault no-op for timestamps (width backfill only).
             _stamp_tool_anchors(candidate, frame, str(plan["tf"]))
     except Exception:
         pass
