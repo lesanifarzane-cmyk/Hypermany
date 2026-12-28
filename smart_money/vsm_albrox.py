@@ -201,6 +201,19 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
     risk = abs(entry - stop_val)
     if risk <= 0 or stop_val <= 0:
         return None
+    # Owner 2026-12-28 (stop-out cluster audit): the stop bands in
+    # albrox are FIXED percents, and >=1.5xATR is only a preference
+    # inside find_structural_stop — on high-volatility names the chosen
+    # stop ends up INSIDE one average bar range (0.6-1.0xATR) and gets
+    # swept by normal noise.  Enforce the engine's own SM_STOP_MIN_ATR_MULT
+    # as a hard floor on the VSM path: a timeframe whose best structural
+    # stop sits closer than 1.5xATR does not qualify (another TF may;
+    # otherwise the >=2.5%-banded legacy fallback applies).
+    if atr > 0:
+        from smart_money.albrox import SM_STOP_MIN_ATR_MULT
+
+        if risk < SM_STOP_MIN_ATR_MULT * atr:
+            return None
     # Calibration 2026-12-27 (owner: remove second entry, refine entry
     # location): an extremely wide structural stop means the entry sits far
     # from invalidation — a risky location.  Reject this timeframe's plan
