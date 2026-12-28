@@ -50,6 +50,30 @@ QUALITY_RR1_MIN = 0.55
 QUALITY_EV_MIN = 0.85
 
 
+class AlbroxWithheld(Exception):
+    """Frames loaded fine but NO timeframe produced a legal structure
+    (owner 2026-12-28 stop surge audit): the signal must be WITHHELD,
+    never quietly published on the ungated legacy fallback (no RR/EV
+    gate, stop clamped to a fixed band).  Raised only when the tape
+    itself loaded -- a fetch failure still returns None (legacy path)."""
+
+
+def mm_payout_reject(mm: Mapping[str, Any]) -> str:
+    """Direct RR/EV recheck on ANY mm-shaped dict (owner 2026-12-28):
+    independent of which builder produced it or how its
+    ``quality_reject`` string was plumbed.  "" = pass / not decidable."""
+    try:
+        entry = float((mm or {}).get("entry") or 0.0)
+        stop = float((mm or {}).get("sl") or 0.0)
+        targets = [float((mm or {}).get(k) or 0.0) for k in ("tp1", "tp2", "tp3")]
+    except Exception:
+        return ""
+    if entry <= 0 or stop <= 0 or not targets or targets[0] <= 0:
+        return ""
+    reason, _rr, _ev = quality_reject_for(entry, targets, abs(entry - stop))
+    return reason
+
+
 def quality_reject_for(entry: float, targets, risk: float) -> tuple[str, float, float]:
     """(reason, rr_tp1, ev_r) for a candidate plan's payout structure.
 
@@ -556,7 +580,11 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
             continue
     evaluated = [e for e in evaluated if e]
     if not evaluated:
-        return None
+        # Frames loaded but every timeframe rejected the structure
+        # (stop ATR floor / width cap): withhold -- never the legacy
+        # fallback, whose fixed-band stop has no RR/EV gate at all
+        # (owner 2026-12-28: stop-out surge on ungated publishes).
+        raise AlbroxWithheld("NO_STRUCTURE")
     # Legality partition (owner 2026-12-28): a legal timeframe always wins;
     # only when EVERY timeframe vetoes do we take the best vetoed plan --
     # it is then withheld via quality_reject below (never legacy-published).
@@ -571,7 +599,7 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
     stop_val = best["stop"]
     targets = [float(t) for t in (best["ladder"].get("targets") or ())]
     if not targets:
-        return None
+        raise AlbroxWithheld("NO_STRUCTURE")
     _q_reason, _rr_tp1, _ev_r = quality_reject_for(
         entry, targets, float(best["risk"]))
     # Trend/break/candle veto outranks the payout gate in reporting (the

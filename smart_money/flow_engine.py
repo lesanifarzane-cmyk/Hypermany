@@ -1888,7 +1888,8 @@ class FlowEngineWorker:
         bundle = None
         _q_reason = ""
         try:
-            from smart_money.vsm_albrox import build_albrox_plan, plan_mm
+            from smart_money.vsm_albrox import (
+                AlbroxWithheld, build_albrox_plan, plan_mm)
             built = build_albrox_plan(
                 sig_out, klines_loader=(self.klines_fn or fetch_flow_klines))
             if built is not None:
@@ -1904,15 +1905,32 @@ class FlowEngineWorker:
                         # evidence must survive into the position snapshot
                         # (result-chart redraw + OPEN feature profiling).
                         "tool", "trend", "candle", "veto") if k in plan}
+        except AlbroxWithheld:
+            # Frames loaded but no legal structure on any timeframe
+            # (owner 2026-12-28): WITHHOLD -- the ungated legacy fallback
+            # (fixed-band stop, no RR gate) caused the stop-out surge.
+            _q_reason = "NO_STRUCTURE"
+            plan = None
         except Exception:
             logger.warning("vsm_albrox_plan_failed symbol=%s",
                            sig.get("symbol"), exc_info=True)
             plan = None
-        # Quality gate (owner 2026-12-27): a plan whose payout structure
-        # cannot pay for its stop (rr_tp1 < 0.75 or leg-weighted EV < 1.10R)
-        # is WITHHELD entirely -- never published on the legacy fallback.
-        # Checked BEFORE the symcard:first-card write so a withheld signal
-        # leaves no stranded repeat-reply state.
+        # Direct payout recheck on WHATEVER mm we ended up with (plan or
+        # legacy): independent of quality_reject plumbing (owner
+        # 2026-12-28 -- RR~0.4 cards reached the channel on the ignite
+        # lane; this makes the gate un-bypassable on this lane).
+        if not _q_reason:
+            try:
+                from smart_money.vsm_albrox import mm_payout_reject
+
+                _q_reason = mm_payout_reject(sig_out.get("mm") or {})
+            except Exception:
+                _q_reason = ""
+        # Quality gate (owner 2026-12-27, softened same-day): a plan whose
+        # payout structure cannot pay for its stop (rr_tp1 < 0.55 or
+        # leg-weighted EV < 0.85R) is WITHHELD entirely -- never published
+        # on the legacy fallback.  Checked BEFORE the symcard:first-card
+        # write so a withheld signal leaves no stranded repeat-reply state.
         if _q_reason:
             self._quality_withheld_n = int(
                 getattr(self, "_quality_withheld_n", 0)) + 1

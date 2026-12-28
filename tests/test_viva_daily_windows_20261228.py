@@ -80,7 +80,10 @@ def test_daily_rows_attribute_by_open_day():
     ]
     got = viva_live._daily_rows(rows, start, end)
     pairs = [(r["code"], r["event"]) for r in got]
-    assert pairs == [("B", "OPEN"), ("C", "CLOSE"), ("B", "CLOSE")]
+    # STRICT (owner 2026-12-28): only positions OPENED in the window --
+    # A's close inside the window does NOT leak in, and the orphan
+    # close C (no open in the loaded rows) belongs to an earlier day.
+    assert pairs == [("B", "OPEN"), ("B", "CLOSE")]
 
 
 def test_combined_stats_merges():
@@ -149,3 +152,10 @@ def test_spa_has_daily_page_and_home_card():
     assert "function loadDaily" in page
     assert "روز قبل" in page and "روز بعد" in page
     assert "از ۲۶ دسامبر ۰۴:۳۰" in page
+    # Owner 2026-12-28: 30 numbered day-keys + drawer entry; lane pages
+    # show the calendar-day card, not the rolling 24h one.
+    assert 'id="daily-keys"' in page
+    assert "نتایج روزانه (۲۴ ساعته)" in page
+    assert "امروز از ۶ صبح تهران" in page
+    assert "۲۴ ساعت اخیر · ⚡ VSM" not in page
+    assert "خطا در به‌روزرسانی داشبورد" in page
