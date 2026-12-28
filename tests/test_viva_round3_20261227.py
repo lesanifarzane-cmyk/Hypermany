@@ -174,7 +174,7 @@ def test_macro_endpoint_carries_indicators(monkeypatch):
     monkeypatch.setenv("VIVA_WEB_ENABLED", "1")
     monkeypatch.setenv("VIVA_WEB_TOKEN", "sekret-token")
     monkeypatch.setenv("HYPERMANY_LIVE_PRICE_NET", "0")
-    viva_live._CACHE.update({"live_at": 0.0, "live_data": None,
+    viva_live._CACHE.clear(); viva_live._CACHE.update({"live_at": 0.0, "live_data": None,
                              "static_at": 0.0, "static_data": None})
     app = Flask(__name__)
     assert viva_live.install_viva_live(app) is True
@@ -196,7 +196,7 @@ def test_page_round3_markers(monkeypatch):
     monkeypatch.setenv("VIVA_WEB_ENABLED", "1")
     monkeypatch.setenv("VIVA_WEB_TOKEN", "sekret-token")
     monkeypatch.setenv("HYPERMANY_LIVE_PRICE_NET", "0")
-    viva_live._CACHE.update({"live_at": 0.0, "live_data": None,
+    viva_live._CACHE.clear(); viva_live._CACHE.update({"live_at": 0.0, "live_data": None,
                              "static_at": 0.0, "static_data": None})
     app = Flask(__name__)
     viva_live.install_viva_live(app)
