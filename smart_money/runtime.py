@@ -810,26 +810,46 @@ class SmartMoneyRuntime:
             if self.stop_event.wait(max(15, int(cfg.initial_delay_seconds))):
                 return
             interval = max(120, int(cfg.interval_seconds))
+            _next_full = 0.0
+            # Owner stop law (2026-12-29): the 15-minute scan cadence
+            # checked spot stops only every ~15 min -- guaranteed
+            # overshoot.  Slice at 15s: the fresh-price monitor pass
+            # (no-op when flat) runs every slice; the full scan keeps
+            # its configured interval.  Same thread -- no KV races.
+            _SPOT_MONITOR_SLICE_S = 15.0
             while not self.stop_event.is_set():
+                _t0 = time.monotonic()
                 try:
-                    sent = worker.step(publish=not self.config.publication_paused)
-                    self._inc("spot_hunter_scans")
-                    diag = worker.last_diag or {}
-                    src = str(diag.get("cred_source") or "unknown").replace("+", "_")
-                    self._inc(f"spot_hunter_cred_{src}")
-                    if int(diag.get("watchlist_checked") or 0) > 0:
-                        self._inc("spot_hunter_watchlist_ok")
-                    for _ in range(int(diag.get("found") or 0)):
-                        self._inc("spot_hunter_found")
-                    if int(diag.get("ob_checked") or 0) == 0:
-                        self._inc("spot_hunter_empty_scans")
-                    for _ in range(int(sent or 0)):
-                        self._inc("spot_hunter_sent")
+                    _mhits = worker.monitor_step(
+                        publish=not self.config.publication_paused)
+                    if _mhits:
+                        self._inc("spot_hunter_monitor_hits", int(_mhits))
                 except Exception as exc:
-                    self._inc("spot_hunter_errors")
-                    self.status.last_error = f"spot_hunter:{type(exc).__name__}:{exc}"[:500]
-                    logger.exception("smart_money_spot_hunter_step_failed")
-                if self.stop_event.wait(interval):
+                    self._inc("spot_hunter_monitor_errors")
+                    logger.warning(
+                        "smart_money_spot_hunter_monitor_failed error=%s",
+                        str(exc)[:180])
+                if _t0 >= _next_full:
+                    _next_full = _t0 + interval
+                    try:
+                        sent = worker.step(publish=not self.config.publication_paused)
+                        self._inc("spot_hunter_scans")
+                        diag = worker.last_diag or {}
+                        src = str(diag.get("cred_source") or "unknown").replace("+", "_")
+                        self._inc(f"spot_hunter_cred_{src}")
+                        if int(diag.get("watchlist_checked") or 0) > 0:
+                            self._inc("spot_hunter_watchlist_ok")
+                        for _ in range(int(diag.get("found") or 0)):
+                            self._inc("spot_hunter_found")
+                        if int(diag.get("ob_checked") or 0) == 0:
+                            self._inc("spot_hunter_empty_scans")
+                        for _ in range(int(sent or 0)):
+                            self._inc("spot_hunter_sent")
+                    except Exception as exc:
+                        self._inc("spot_hunter_errors")
+                        self.status.last_error = f"spot_hunter:{type(exc).__name__}:{exc}"[:500]
+                        logger.exception("smart_money_spot_hunter_step_failed")
+                if self.stop_event.wait(_SPOT_MONITOR_SLICE_S):
                     return
 
         self._start_worker("smart-money-spot-hunter", _loop)
@@ -1226,13 +1246,18 @@ class SmartMoneyRuntime:
                 _base = str(meta.get("base") or "").upper()
                 _code = str(meta.get("code") or "")
                 if not _code:
-                    # Owner 2026-12-27: never track or record a
-                    # position without its globally-unique public ID.
-                    try:
-                        _code = str(self.store.next_public_code(
-                            "VSM" if _lane == "VSM" else "SPOT") or "")
-                    except Exception:
-                        _code = ""
+                    # Owner unique-ID law (2026-12-29): never track a
+                    # position under an ID the published card did not
+                    # print, and never invent one here -- the old
+                    # re-allocation made the stored binding diverge
+                    # from the card (finals linking elsewhere).
+                    # Ignite confirmations without a minted ID are
+                    # withheld upstream; reaching this means a wiring
+                    # bug: drop the track loudly.
+                    logger.error(
+                        "volume_ignite_track_refused_codeless lane=%s base=%s",
+                        _lane, _base)
+                    return
                 _now = int(meta.get("now_ms") or int(_time.time() * 1000))
                 if _lane == "VSM" and _code:
                     from smart_money import position_money as _pm
@@ -1265,12 +1290,26 @@ class SmartMoneyRuntime:
                         "zone_top": float(meta.get("zone_top") or 0.0),
                         "zone_bottom": float(meta.get("zone_bottom") or 0.0),
                         "root_id": int(meta.get("msg_id") or 0),
-                        "chart_id": 0,
+                        "chart_id": int(meta.get("chart_id") or 0),
                         "last_msg_id": int(meta.get("msg_id") or 0),
                         "hits": [], "opened_at_ms": _now, "status": "OPEN",
                         "lane": "ignite_vsm",
                         "albrox": dict(meta.get("albrox") or {}),
                     }
+                    # Unique-ID law: never overwrite a still-OPEN
+                    # binding stored under this code (final links +
+                    # domino replies key on it).  A collision means
+                    # the allocator was bypassed somewhere -- keep
+                    # the ORIGINAL binding, refuse loudly.
+                    _prev_state = get_json(f"sm_flow:pos:{_code}", None)
+                    if (isinstance(_prev_state, Mapping)
+                            and str(_prev_state.get("status") or "") == "OPEN"):
+                        logger.error(
+                            "volume_ignite_track_collision_refused code=%s "
+                            "prev_symbol=%s new_symbol=%s",
+                            _code, _prev_state.get("symbol"),
+                            _state.get("symbol"))
+                        return
                     _idx = [c for c in (get_json("sm_flow:pos_index", []) or []) if c]
                     if _code not in _idx:
                         _idx.append(_code)
@@ -1292,6 +1331,16 @@ class SmartMoneyRuntime:
                 elif _lane == "SPOT" and _base:
                     _state = get_json("sm_spot_hunter:state_v1", {}) or {}
                     _cds = dict(_state.get("cooldowns") or {})
+                    # One-open + unique-ID law: never overwrite a live
+                    # spot binding -- its domino thread and final
+                    # links key on the stored code + message ids.
+                    _prev_rec = _cds.get(_base) or {}
+                    if str((_prev_rec or {}).get("status") or "") == "OPEN":
+                        logger.error(
+                            "volume_ignite_spot_track_collision_refused "
+                            "base=%s prev_code=%s new_code=%s",
+                            _base, _prev_rec.get("code"), _code)
+                        return
                     _px = float(meta.get("price") or meta.get("entry") or 0.0)
                     _cds[_base] = {
                         "ts": _now, "first_ts": _now, "score": 0,
@@ -1349,6 +1398,9 @@ class SmartMoneyRuntime:
             # Owner 2026-12-27: ignite label codes come from the
             # store's global IGNITE sequence (unique per burst).
             code_fn=lambda: self.store.next_public_code("IGNITE"),
+            # Owner format law: ignite SPOT-lane confirmations mint
+            # the P-series (VIVA-VSMS-P######) at confirm time.
+            spot_code_fn=lambda: self.store.next_public_code("SPOT"),
             depth_fn=lambda pair: _sdf(
                 pair, fallback_fn=lambda p: _fdb(p, futures=False, limit=100)),
         )
@@ -1472,20 +1524,42 @@ class SmartMoneyRuntime:
             if self.stop_event.wait(max(15, int(cfg.initial_delay_seconds))):
                 return
             interval = max(60, int(cfg.interval_seconds))
+            _next_full = 0.0
+            # Owner stop law (2026-12-29): the 120s scan cycle over a
+            # 60s-cached ticker tape recorded stop exits percent/
+            # minutes PAST the stated stop.  Slice the loop at 5s:
+            # every slice runs the fresh-price hard-level monitor
+            # (immediate no-op when flat); the full scan still runs
+            # on the configured interval.  Same thread -- monitor and
+            # scan can never race the shared position KV state.
+            _MONITOR_SLICE_S = 5.0
             while not self.stop_event.is_set():
+                _t0 = time.monotonic()
                 try:
-                    sent = worker.step(publish=not self.config.publication_paused)
-                    self._inc("futures_flow_scans")
-                    diag = worker.last_diag or {}
-                    self._inc("futures_flow_sent", int(diag.get("sent") or 0))
-                    self._inc("futures_flow_hits", int(diag.get("hits") or 0))
-                    self._inc("futures_flow_albrox_ok", int(diag.get("albrox_ok") or 0))
-                    self._inc("futures_flow_albrox_fallback", int(diag.get("albrox_fallback") or 0))
+                    _mhits = worker.monitor_step(
+                        publish=not self.config.publication_paused)
+                    if _mhits:
+                        self._inc("futures_flow_monitor_hits", int(_mhits))
                 except Exception as exc:
-                    self._inc("futures_flow_errors")
-                    self.status.last_error = f"futures_flow:{type(exc).__name__}:{exc}"[:500]
-                    logger.exception("smart_money_futures_flow_step_failed")
-                if self.stop_event.wait(interval):
+                    self._inc("futures_flow_monitor_errors")
+                    logger.warning(
+                        "smart_money_futures_flow_monitor_failed error=%s",
+                        str(exc)[:180])
+                if _t0 >= _next_full:
+                    _next_full = _t0 + interval
+                    try:
+                        sent = worker.step(publish=not self.config.publication_paused)
+                        self._inc("futures_flow_scans")
+                        diag = worker.last_diag or {}
+                        self._inc("futures_flow_sent", int(diag.get("sent") or 0))
+                        self._inc("futures_flow_hits", int(diag.get("hits") or 0))
+                        self._inc("futures_flow_albrox_ok", int(diag.get("albrox_ok") or 0))
+                        self._inc("futures_flow_albrox_fallback", int(diag.get("albrox_fallback") or 0))
+                    except Exception as exc:
+                        self._inc("futures_flow_errors")
+                        self.status.last_error = f"futures_flow:{type(exc).__name__}:{exc}"[:500]
+                        logger.exception("smart_money_futures_flow_step_failed")
+                if self.stop_event.wait(_MONITOR_SLICE_S):
                     return
 
         self._start_worker("smart-money-futures-flow", _loop)

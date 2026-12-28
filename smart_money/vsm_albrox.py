@@ -109,6 +109,13 @@ def quality_reject_for(entry: float, targets, risk: float) -> tuple[str, float, 
 TREND_VETO_AGAINST = "AGAINST_TREND"
 TREND_VETO_NO_BREAK = "NO_BREAK"
 CANDLE_VETO = "AGAINST_CANDLE"
+# Zone-location vetoes (owner 2026-12-29): the entry point itself must
+# respect the FVG/IFVG/OB/FLIP/supply-demand map -- entering inside or
+# immediately against an opposing zone, or floating with no supporting
+# zone anywhere near, is an illegal location even if volume confirms.
+ZONE_VETO_INTO_OPPOSITION = "ZONE_INTO_OPPOSITION"
+ZONE_VETO_CLOSE_OPPOSITION = "ZONE_TOO_CLOSE_OPPOSITION"
+ZONE_VETO_NO_SUPPORT = "ZONE_NO_SUPPORT"
 
 
 def _swing_scan(frame, *, lookback: int = 120, left: int = 3, right: int = 3):
@@ -245,6 +252,102 @@ def _legality(frame, atr: float, direction: str) -> tuple[str, dict[str, Any]]:
             return TREND_VETO_NO_BREAK, info
     if candle["strong_against"] or candle["opp_engulfing"] or candle["opp_pin"]:
         return CANDLE_VETO, info
+    return "", info
+
+
+def _zone_verdict(frame, direction: str, entry: float,
+                  risk: float,
+                  trend_state: str = "") -> tuple[str, dict[str, Any]]:
+    """Zone-location verdict for the entry point (owner 2026-12-29).
+
+    Uses the SAME doctrine detector the charts/targets use
+    (``analysis.render_kit.detect_zones``: FVG, IFVG, OB, FLIP, BOS,
+    SUPPLY, DEMAND) on this timeframe's closed tape:
+
+    - ``ZONE_INTO_OPPOSITION``: entry sits INSIDE an opposing zone
+      (supply-side for LONG / demand-side for SHORT) -- entering
+      straight into the wall it would have to break.
+    - ``ZONE_TOO_CLOSE_OPPOSITION``: the nearest opposing zone edge
+      in the profit direction is closer than 0.35R -- TP1 would have
+      to punch through fresh opposing inventory immediately.
+    - ``ZONE_NO_SUPPORT``: zones were detected but NONE supports the
+      entry within 2R on the loss side -- the stop hangs in air with
+      no demand/supply base under it (fail-open when the detector
+      finds nothing at all on a thin tape).  Only applies in RANGE
+      context: a confirmed trend/break entry (the volume-momentum
+      lanes) legitimately sits far above its base zone, and blocking
+      those would silence the lane -- pattern/stable law taught the
+      same lesson on spot (absorption needs LOCATION; breakouts are
+      location by break).
+
+    Returns ``("", info)`` when the location is legal.  Detector
+    failures fail open (the structural/volume gates still apply).
+    """
+    info: dict[str, Any] = {"zones": 0, "verdict": ""}
+    try:
+        if frame is None or entry <= 0 or risk <= 0:
+            return "", info
+        if len(frame) < 30 or not {"open", "high", "low", "close"}.issubset(
+                set(getattr(frame, "columns", ()))):
+            return "", info
+        work = frame.tail(260).reset_index(drop=True)
+        if "timestamp" not in work.columns:
+            work = work.assign(timestamp=work.index)
+        from analysis.render_kit import detect_zones
+
+        zones = detect_zones(
+            work, str(direction or ""),
+            entry_bottom=float(entry), entry_top=float(entry), cap=18)
+    except Exception:
+        return "", info
+    long_side = str(direction or "").upper() == "LONG"
+    opp_bias = "SUPPLY" if long_side else "DEMAND"
+    sup_bias = "DEMAND" if long_side else "SUPPLY"
+    parsed: list[tuple[str, float, float]] = []
+    for z in zones or ():
+        if not isinstance(z, Mapping):
+            continue
+        zb = float(z.get("bottom") or 0.0)
+        zt = float(z.get("top") or 0.0)
+        if zb <= 0 or zt <= zb:
+            continue
+        parsed.append((str(z.get("bias") or "").upper(), zb, zt))
+    info["zones"] = len(parsed)
+    if not parsed:
+        return "", info
+    e = float(entry)
+    r = float(risk)
+    nearest_opp: float | None = None
+    nearest_sup: float | None = None
+    for bias, zb, zt in parsed:
+        if bias == opp_bias:
+            if zb <= e <= zt:
+                info["verdict"] = ZONE_VETO_INTO_OPPOSITION
+                info["nearest_opp_dist_r"] = 0.0
+                return ZONE_VETO_INTO_OPPOSITION, info
+            dist = (zb - e) if long_side else (e - zt)
+            if dist > 0 and (nearest_opp is None or dist < nearest_opp):
+                nearest_opp = dist
+        elif bias == sup_bias:
+            if zb <= e <= zt:
+                nearest_sup = 0.0
+            else:
+                dist = (e - zt) if long_side else (zb - e)
+                if dist > 0 and (nearest_sup is None or dist < nearest_sup):
+                    nearest_sup = dist
+    info["nearest_opp_dist_r"] = (round(float(nearest_opp) / r, 3)
+                                  if nearest_opp is not None else None)
+    info["nearest_sup_dist_r"] = (round(float(nearest_sup) / r, 3)
+                                  if nearest_sup is not None else None)
+    if nearest_opp is not None and nearest_opp < 0.35 * r:
+        info["verdict"] = ZONE_VETO_CLOSE_OPPOSITION
+        return ZONE_VETO_CLOSE_OPPOSITION, info
+    _aligned_trend = (
+        (long_side and str(trend_state or "").upper() == "UP")
+        or (not long_side and str(trend_state or "").upper() == "DOWN"))
+    if not _aligned_trend and (nearest_sup is None or nearest_sup > 2.0 * r):
+        info["verdict"] = ZONE_VETO_NO_SUPPORT
+        return ZONE_VETO_NO_SUPPORT, info
     return "", info
 
 
@@ -472,6 +575,17 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
     # Trend/break/candle legality (owner 2026-12-28): evaluated per TF on
     # the closed tape; a vetoed TF never wins while a legal TF exists.
     veto, legality = _legality(frame, atr, direction)
+    # Zone-location law (owner 2026-12-29): same per-TF partition -- an
+    # entry inside/against opposing FVG/IFVG/OB/supply-demand inventory
+    # (or with no supporting zone within 2R) vetoes this timeframe; the
+    # trend/candle veto keeps precedence in reporting.
+    _zveto, _zinfo = _zone_verdict(
+        frame, direction, entry, risk,
+        trend_state=str(((legality.get("trend") or {}).get("state")) or ""))
+    legality = dict(legality)
+    legality["zone"] = _zinfo
+    if _zveto and not veto:
+        veto = _zveto
     return {
         "tf": tf, "frame": frame, "atr": atr, "stop": stop_val,
         "sl_info": sl_info, "ladder": ladder, "tp_sources": tp_sources,
@@ -627,6 +741,8 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
         "veto": _veto,
         "trend": ((best.get("legality") or {}).get("trend") or {}),
         "candle": ((best.get("legality") or {}).get("candle") or {}),
+        # Zone-location evidence (owner 2026-12-29).
+        "zone": ((best.get("legality") or {}).get("zone") or {}),
         "tool": _plan_tool_anchors(tf, bundle),
     }
     return plan, bundle
@@ -697,6 +813,7 @@ def plan_mm(plan: Mapping[str, Any]) -> dict[str, Any]:
         # Legality evidence (owner 2026-12-28): flat keys so the OPEN
         # outcome snapshot (entry_feature_extra) records them.
         "veto": str(plan.get("veto") or ""),
+        "zone_verdict": str(((plan.get("zone") or {}).get("verdict")) or ""),
         "trend_state": str(((plan.get("trend") or {}).get("state")) or ""),
         "candle_last_dir": str(((plan.get("candle") or {}).get("last_dir")) or ""),
         "candle_engulfing": 1.0 if (plan.get("candle") or {}).get("engulfing") else 0.0,
@@ -792,6 +909,11 @@ def build_chart_candidate(plan: Mapping[str, Any], *, code: str):
     }
     metadata["render_zones"] = copy.deepcopy(plan.get("render_zones") or [])
     metadata["smart_money_zones_locked"] = True
+    # Owner unique-ID law (2026-12-29): the minted public ID rides the
+    # chart candidate so the renderer's bottom-left footer stamps THIS
+    # position's ID inside the canvas (never another card's).
+    metadata["public_code"] = str(code or "")
+    metadata["artifact_signal_id"] = str(code or "")
     # Frozen tool anchors (owner 2026-12-28): stamped at plan time; the
     # renderer's _stamp_tool_anchors uses setdefault, so these always win
     # and the tool can never drift between the entry and result renders.

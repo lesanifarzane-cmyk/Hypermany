@@ -919,7 +919,7 @@ def _zone_kind_fa(kind: Any) -> str:
 def render_spot_chart(bars: Sequence[Mapping[str, float]], *, symbol: str,
                       entry: float, sl: float, tps: Sequence[float],
                       live_price: float = 0.0, hits: Sequence[Any] = (),
-                      final: bool = False) -> bytes | None:
+                      final: bool = False, code: str = "") -> bytes | None:
     """Spot confirmation/final chart (owner 2026-12-29: EVERY spot
     signal gets a chart at confirmation AND at the final result).
 
@@ -995,6 +995,15 @@ def render_spot_chart(bars: Sequence[Mapping[str, float]], *, symbol: str,
         + (f" · {_hit_txt}" if _hit_txt else ""),
         color="#eceff1", fontsize=11, loc="left")
     ax.set_xlim(-1, len(rows))
+    # Owner unique-ID law (2026-12-29): the position's public ID is
+    # stamped bottom-left INSIDE the chart canvas on every spot chart
+    # (confirmation, hits, final) so the artifact itself carries it.
+    _code_txt = str(code or "").strip()
+    if _code_txt:
+        fig.text(0.012, 0.012, _code_txt, color="#eceff1", fontsize=10,
+                 fontweight="bold", ha="left", va="bottom", zorder=30,
+                 bbox={"facecolor": "#263238", "edgecolor": "none",
+                       "alpha": 0.85, "pad": 3})
     try:
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=110, facecolor=bg,
@@ -1076,7 +1085,10 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
         exec_summary = executed_flow_summary(sig.symbol, futures=False)
     except Exception:
         exec_summary = None
-    code = sig.public_code or "VIVA-HYMY-S0000000"
+    # Unique-ID law: never substitute a constant placeholder code --
+    # codeless signals are withheld at emit time (step()); here the
+    # code simply renders empty rather than a duplicate fake ID.
+    code = sig.public_code or ""
     try:
         from smart_money.card_text import fetch_live_price
         live_px = float(fetch_live_price(
@@ -1727,7 +1739,7 @@ class SpotHunterWorker:
     def _spot_chart_png(self, base: str, *, entry: float, sl: float,
                         tps: Sequence[float], live_price: float = 0.0,
                         hits: Sequence[Any] = (),
-                        final: bool = False) -> bytes | None:
+                        final: bool = False, code: str = "") -> bytes | None:
         """Fetch the venue tape and render the spot chart; None when
         the tape is unavailable/thin (caller logs + falls back)."""
         pair = f"{str(base or '').upper()}_USDT"
@@ -1759,7 +1771,7 @@ class SpotHunterWorker:
         return render_spot_chart(
             bars, symbol=pair.replace("_", ""), entry=float(entry or 0.0),
             sl=float(sl or 0.0), tps=tps, live_price=float(live_price or 0.0),
-            hits=hits, final=final)
+            hits=hits, final=final, code=str(code or ""))
 
     @staticmethod
     def _send_photo_safe(pub: Any, png: bytes | None, caption: str,
@@ -1819,10 +1831,17 @@ class SpotHunterWorker:
             return f'<a href="{link}">🆔 <code>{esc}</code></a>'
         return f"🆔 <code>{esc}</code>"
 
-    def _check_positions(self, now_ms: int, *, publish: bool = True) -> int:
+    def _check_positions(self, now_ms: int, *, publish: bool = True,
+                         prices: Mapping[str, float] | None = None) -> int:
         """Spot TP/SL monitoring (owner 2026-12-26): hit/final cards go ONLY
         to the bot DM publisher; closes record outcome_log CLOSE with exact
-        leg-weighted $ PnL (house $100 spot law, no leverage)."""
+        leg-weighted $ PnL (house $100 spot law, no leverage).
+
+        ``prices`` (owner stop law 2026-12-29): optional FRESH price map
+        from the fast monitor pass -- bases present in the map use it
+        verbatim (no cached tape); missing bases fall back to the
+        per-symbol live fetch exactly as before.
+        """
         sent = 0
         cds = self._state.setdefault("cooldowns", {})
         for base, rec in list(cds.items()):
@@ -1836,7 +1855,9 @@ class SpotHunterWorker:
             tps = [float(rec.get(f"tp{i}") or 0.0) for i in (1, 2, 3)]
             if entry <= 0 or sl <= 0 or not any(t > 0 for t in tps):
                 continue
-            px = self._live_price(str(base))
+            px = float((prices or {}).get(str(base).upper()) or 0.0)
+            if px <= 0:
+                px = self._live_price(str(base))
             if px <= 0:
                 continue
             hits = [tuple(h) for h in (rec.get("hits") or ()) if h]
@@ -1909,7 +1930,8 @@ class SpotHunterWorker:
                 try:
                     _png = self._spot_chart_png(
                         str(base), entry=entry, sl=sl, tps=tps,
-                        live_price=float(px), hits=hits, final=True)
+                        live_price=float(px), hits=hits, final=True,
+                        code=str(code or ""))
                     if _png:
                         self._send_photo_safe(
                             self.results_publisher, _png,
@@ -1968,7 +1990,8 @@ class SpotHunterWorker:
                 try:
                     _png = self._spot_chart_png(
                         str(base), entry=entry, sl=sl, tps=tps,
-                        live_price=float(px), hits=_sub, final=False)
+                        live_price=float(px), hits=_sub, final=False,
+                        code=str(code or ""))
                     if _png:
                         self._send_photo_safe(
                             self.results_publisher, _png,
@@ -1988,6 +2011,58 @@ class SpotHunterWorker:
                     pass
                 sent += 1
         return sent
+
+    def monitor_step(self, *, now_ms: int | None = None,
+                     publish: bool = True) -> int:
+        """Fast spot hard-level pass (owner stop law 2026-12-29).
+
+        The full scan cadence is 15 minutes -- far too slow for a
+        stated stop.  This slice runs every ~15s from the runtime
+        loop: FRESH (uncached) prices for OPEN spot positions only,
+        then the same TP/SL/domino-update checks.  Returns 0 at once
+        when nothing is open.  The severe-move update spacing inside
+        ``_check_positions`` (cfg min-interval) still throttles
+        UPDATE cards; TP/SL/final cards fire immediately.
+        """
+        if not publish:
+            return 0
+        cds = self._state.get("cooldowns") or {}
+        open_bases = [
+            str(b).upper() for b, rec in cds.items()
+            if isinstance(rec, Mapping)
+            and str(rec.get("status") or "OPEN") != "CLOSED"
+        ]
+        if not open_bases:
+            return 0
+        now = int(now_ms or time.time() * 1000)
+        prices: dict[str, float] = {}
+        try:
+            from data.ourbit import get_ourbit_tickers
+
+            for row in get_ourbit_tickers(use_cache=False) or ():
+                sym = str(row.get("symbol") or "").upper()
+                if sym.endswith("USDT") and sym[:-4] in open_bases:
+                    px = float(row.get("last_price") or 0.0)
+                    if px > 0:
+                        prices[sym[:-4]] = px
+        except Exception:
+            prices = {}
+        for b in open_bases:
+            if prices.get(b, 0.0) <= 0:
+                px = self._live_price(b)
+                if px > 0:
+                    prices[b] = float(px)
+        try:
+            sent = self._check_positions(now, publish=True, prices=prices)
+        except Exception as exc:
+            logger.warning("spot_hunter_monitor_check_failed error=%s",
+                           str(exc)[:180])
+            return 0
+        try:
+            self._save_state()
+        except Exception:
+            pass
+        return int(sent or 0)
 
     def step(self, *, now_ms: int | None = None, publish: bool = True) -> int:
         now = int(now_ms or time.time() * 1000)
@@ -2086,6 +2161,14 @@ class SpotHunterWorker:
                         pass
             else:
                 sig.public_code = self.next_code_fn()
+            if not str(sig.public_code or "").strip():
+                # Unique-ID law (2026-12-29): no minted ID -> no card.
+                # (The old constant placeholder printed the SAME fake
+                # code on every codeless card -- a duplicate-ID source.)
+                logger.warning(
+                    "spot_hunter_withheld_missing_public_id base=%s",
+                    sig.base)
+                break
             text = format_spot_hunter_card_fa(sig)
             try:
                 if self.separator is not None and not sig.is_repeat:
@@ -2106,7 +2189,8 @@ class SpotHunterWorker:
                         sig.base, entry=float(sig.price or 0.0),
                         sl=float(sig.invalidation or 0.0),
                         tps=[float(x or 0.0) for x in (sig.targets or ())],
-                        live_price=float(sig.price or 0.0))
+                        live_price=float(sig.price or 0.0),
+                        code=str(sig.public_code or ""))
                 except Exception:
                     _png = None
                 if _png:

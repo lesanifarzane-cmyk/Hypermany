@@ -15,6 +15,27 @@ def _reg(**kw) -> VolumeIgnitionRegistry:
     return VolumeIgnitionRegistry(**kw)
 
 
+@pytest.fixture(autouse=True)
+def _default_unique_id_allocator(monkeypatch):
+    # Owner unique-ID law (2026-12-29): registries NEVER invent codes
+    # locally -- production wires the store sequence via the engine.
+    # Hermetic tests inject the same shape: one shared monotonic
+    # new-engine allocator per test (distinct codes across registries,
+    # like the DB sequence).  Tests passing an explicit code_fn keep it.
+    import itertools
+
+    from smart_money.public_ids import format_public_id
+    counter = itertools.count(1)
+    orig_init = VolumeIgnitionRegistry.__init__
+
+    def _init(self, *args, **kwargs):
+        if kwargs.get("code_fn") is None:
+            kwargs["code_fn"] = lambda: format_public_id(next(counter), "F")
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(VolumeIgnitionRegistry, "__init__", _init)
+
+
 def _bars12(px=1.0):
     """Normalized closed 5m bars with a real taker split (full-card input)."""
     out = []
@@ -85,7 +106,7 @@ def test_label_fires_above_1_5x_and_starts_burst():
                          ts_ms=ts + 12 * 300_000)
     assert out is not None
     assert out["ratio"] >= 1.5
-    assert out["label_code"].startswith("VIVA-HYMY-I")
+    assert out["label_code"].startswith("VIVA-VSM-F")
     assert reg.burst_active("AAAUSDT", now_ms=ts + 13 * 300_000)
 
 
@@ -229,7 +250,7 @@ def test_engine_prescreen_uses_bulk_deltas_and_labels():
     # is posted until/unless a confirmation fires the full card.
     assert published == []
     st = reg._states["HOTUSDT"]  # noqa: SLF001
-    assert st.burst is not None and st.label_code.startswith("VIVA-HYMY-IHOT")
+    assert st.burst is not None and st.label_code.startswith("VIVA-VSM-F")
 
 
 def test_last_closed_1m_rejects_forming_bar():
@@ -425,7 +446,7 @@ def test_confirm_5m_path_deletes_label_and_reuses_code():
     eng._scan_5m(ts + 12 * 300_000)
     assert published == []
     label_code = reg._states["AAAUSDT"].label_code  # noqa: SLF001
-    assert label_code.startswith("VIVA-HYMY-IAAA")
+    assert label_code.startswith("VIVA-VSM-F")
     # New 5m bar in the same window — activity confirms at the 5m level.
     # No label message exists to delete; the confirmation is the first
     # and only card, carrying the SAME minted code.
@@ -437,8 +458,8 @@ def test_confirm_5m_path_deletes_label_and_reuses_code():
     assert "VSMS" in confirm_text
     assert "تایید ورود فوری" not in confirm_text  # compact legacy banned
     import re
-    m = re.search(r"VIVA-HYMY-[A-Z0-9]+", confirm_text)
-    assert m and m.group(0).startswith("VIVA-HYMY-I")
+    m = re.search(r"VIVA-(?:VSM-F|VSMS-P)[1-9]{6}", confirm_text)
+    assert m and m.group(0).startswith(("VIVA-VSM-F", "VIVA-VSMS-P"))
     assert label_code in confirm_text
 
 
@@ -535,7 +556,7 @@ def test_label_codes_prefix_kept():
         reg.observe_5m("AAAUSDT", base_vol=100.0, usd_vol=50_000.0, ts_ms=ts + i * 300_000)
     out = reg.observe_5m("AAAUSDT", base_vol=400.0, usd_vol=200_000.0,
                         ts_ms=ts + 12 * 300_000)
-    assert out["label_code"].startswith("VIVA-HYMY-I")
+    assert out["label_code"].startswith("VIVA-VSM-F")
 
 
 def test_purity_gate_rejects_non_crypto_rows():
@@ -755,7 +776,7 @@ def test_registry_bypass_mints_code_without_starting_burst():
                          ts_ms=ts + 12 * 300_000, price_usd=1.5, bypass_ok=True)
     assert out is not None and out.get("bypass") is True
     assert out["burst_active"] is False
-    assert out["label_code"].startswith("VIVA-HYMY-I")
+    assert out["label_code"].startswith("VIVA-VSM-F")
     assert reg._states["AAAUSDT"].burst is None  # NO 60-minute burst started
     assert reg._states["AAAUSDT"].bypass_confirmed_ms == ts + 12 * 300_000
     # Suppression: a second 5m observation inside the window must not re-fire.
@@ -1004,7 +1025,7 @@ def test_label_is_channel_silent_no_chart_no_text():
     assert reg._states["AAAUSDT"].label_chart_id == 0
     assert reg._states["AAAUSDT"].label_msg_id == 0
     # ratio 4.0 >= 3x bypass band: code minted, no burst window needed.
-    assert reg._states["AAAUSDT"].label_code.startswith("VIVA-HYMY-IAAA")
+    assert reg._states["AAAUSDT"].label_code.startswith("VIVA-VSM-F")
 
 
 def test_confirm_deletes_chart_and_text_label_messages():
