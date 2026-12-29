@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 import smart_money.completed_volume as _cv
+from smart_money.owner_laws import tehran_day_key as olaw_tehran_day_key
 
 
 @pytest.fixture(autouse=True)
@@ -356,7 +357,9 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
     assert "Ourbit Spot" in sent[0]
     assert worker.last_diag["cred_source"] == "mock"
     # Verify KV prefix is sm_spot_hunter:, NEVER spot_!
-    assert all(k.startswith("sm_spot_hunter:") for k in kv)
+    # (Owner 2026-12-29: the cross-lane ``sm_dayopen:`` marker is the
+    # only other namespace the hunter writes.)
+    assert all(k.startswith(("sm_spot_hunter:", "sm_dayopen:")) for k in kv)
     assert not any(k.startswith("spot_") for k in kv)
 
     # Immediate re-scan respects 8h cooldown.
@@ -376,10 +379,21 @@ def test_spot_hunter_worker_publishes_with_cooldown_kv_prefix_and_rtl_card():
     assert worker.step(now_ms=now_ms + shift) == 0
     assert len(sent) == 1
     # Once the position CLOSES, the next signal is a FRESH standalone
-    # card with a NEW unique code.
+    # card with a NEW unique code.  Owner 2026-12-29: the daily law
+    # still bars a same-day re-open (06:00 Tehran window), so the
+    # fresh signal must land in the NEXT trading day.
     worker._state["cooldowns"]["ARB"]["status"] = "CLOSED"
     worker._save_state()
-    assert worker.step(now_ms=now_ms + shift + 60_000) == 1
+    _day_shift = 21 * 3_600_000
+    assert olaw_tehran_day_key(now_ms) != olaw_tehran_day_key(
+        now_ms + shift + _day_shift + 60_000)
+    state_now["t"] = now_ms + shift + _day_shift
+    state_now["bars"] = [
+        {**b, "open_time_ms": b["open_time_ms"] + _day_shift,
+         "close_time_ms": b["close_time_ms"] + _day_shift}
+        for b in state_now["bars"]
+    ]
+    assert worker.step(now_ms=now_ms + shift + _day_shift + 60_000) == 1
     assert "VIVA-HYMY-S0000002" in sent[1]
     assert "UPDATE" not in sent[1]
 
@@ -626,7 +640,11 @@ def test_two_tier_high_growth_watchlist_and_single_best_alt_venue():
     )
     assert w.step(now_ms=now_ms) == 2
     # Both rows go through the single Ourbit stage (no other venue).
-    assert set(calls) == {"EVAA_USDT", "JCT_USDT"}
+    # Owner 2026-12-29: publish-time ALBROX plan fetches also call the
+    # klines fn (futures-style pair shape) -- every call must still be
+    # one of the two pool symbols, and both pool scans must happen.
+    assert {"EVAA_USDT", "JCT_USDT"} <= set(calls)
+    assert set(calls) <= {"EVAA_USDT", "JCT_USDT", "EVAAUSDT", "JCTUSDT"}
     # Watchlist leads the card order; the non-watchlist high-growth row follows.
     assert "WATCHLIST" in sent[0] and "JCTUSDT" in sent[0]
     assert "HIGH-GROWTH" in sent[1] and "EVAAUSDT" in sent[1]
@@ -733,7 +751,11 @@ def test_global_funnel_gates_mcap_8m_and_volume_500k():
     # asserted below via min_global_vol_usd and the DDD-style sub-floor
     # exclusion covered in test_silence_audit_20261225.
     assert worker.last_diag["ob_eligible"] == 3
-    assert kline_calls == ["GOOD_USDT", "LOWVOL_USDT", "LOWCAP_USDT"]
+    # Owner 2026-12-29: publish-time ALBROX fetches append further
+    # calls for the published symbol(s) after the scan calls.
+    assert kline_calls[:3] == ["GOOD_USDT", "LOWVOL_USDT", "LOWCAP_USDT"]
+    assert set(kline_calls) <= {"GOOD_USDT", "LOWVOL_USDT", "LOWCAP_USDT",
+                                "GOODUSDT", "LOWVOLUSDT", "LOWCAPUSDT"}
 
 
 def test_bottom_accum_v2_progressive_compression_squeeze():

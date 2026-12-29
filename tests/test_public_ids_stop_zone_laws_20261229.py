@@ -195,10 +195,18 @@ def test_monitor_hard_only_executes_sl_and_skips_soft_block(monkeypatch):
                  "_sell_warning_check"):
         monkeypatch.setattr(
             worker, name,
-            (lambda n: (lambda *a, **k: calls.append(n) or None))(name))
-    # in-profit drift: hard pass must not touch soft evidence checks
+            (lambda n: (lambda *a, **k: calls.append((n, dict(k))) or None))(name))
+    # Owner 2026-12-29 fast-monitor fix: the hard pass DOES run the
+    # pure-math exits (scalp time-stop + hard profit-lock/floor via
+    # hard_math_only=True -- no fetches), but must NEVER touch the
+    # evidence-fetching checks (emergency/zone/sell-warning).
     worker._check_open_signals({"AAA": 101.0}, NOW_MS, hard_only=True)
-    assert calls == []
+    names = [n for n, _k in calls]
+    assert "_emergency_exit_check" not in names
+    assert "_zone_exit_check" not in names
+    assert "_sell_warning_check" not in names
+    floor_kwargs = [k for n, k in calls if n == "_protective_floor_check"]
+    assert floor_kwargs and all(k.get("hard_math_only") for k in floor_kwargs)
     assert kv["sm_flow:pos:VIVA-VSM-F121212"]["status"] == "OPEN"
     # full pass DOES run the soft block on the same picture
     calls.clear()

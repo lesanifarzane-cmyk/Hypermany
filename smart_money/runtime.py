@@ -1077,6 +1077,24 @@ class SmartMoneyRuntime:
                 return set()
             return {str(b).strip().upper() for b in tokens if str(b).strip()}
 
+        def _vip_bases_cached() -> set[str]:
+            # Owner VIP universe (2026-12-29): bot_kv ``sm_vip_symbols``
+            # restricts ignite universes (spot + futures) when set;
+            # cached 10m in RAM, fail-open to the full universe.
+            _now = int(time.time() * 1000)
+            _cat, _cset = getattr(_vip_bases_cached, "_cache", (0, set()))
+            if _cat and _now - int(_cat) < 600_000:
+                return set(_cset)
+            _res: set[str] = set()
+            try:
+                from database.bot_kv import get_json as _gj
+                from smart_money.owner_laws import load_vip_bases as _lvb
+                _res = _lvb(_gj)
+            except Exception:
+                _res = set()
+            _vip_bases_cached._cache = (_now, set(_res))  # type: ignore[attr-defined]
+            return set(_res)
+
         def _innov_tickers():
             bases = _innov_bases()
             if not bases:
@@ -1093,6 +1111,10 @@ class SmartMoneyRuntime:
             # cache lumps 20 minutes of volume into one "5m candle" and the
             # SPOT lane goes silent while futures (60s cache) keeps firing.
             rows = get_ourbit_spot_symbols(ttl_seconds=60) or ()
+            _vip = _vip_bases_cached()
+            if _vip:
+                rows = [r for r in rows
+                        if str(r.get("base") or "").strip().upper() in _vip]
             if not excluded:
                 return list(rows)
             return [r for r in rows
@@ -1113,6 +1135,10 @@ class SmartMoneyRuntime:
                     sym[:-4] if sym.endswith("USDT") else sym)
                 cls = str((meta.get(base) or {}).get("class") or "CRYPTO").upper()
                 if cls != "CRYPTO":
+                    continue
+                # Owner VIP universe (2026-12-29): exclusive list when set.
+                _vip = _vip_bases_cached()
+                if _vip and base not in _vip:
                     continue
                 # Owner 2026-12-27 quality round: ignite gets the same
                 # 24h-turnover floor as the flow scorer ($750k) — a thin
@@ -1220,6 +1246,15 @@ class SmartMoneyRuntime:
         def _position_active(base: str, lane: str) -> bool:
             try:
                 from database.bot_kv import get_json
+                # One-per-symbol-per-Tehran-day law (owner 2026-12-29):
+                # opened today (06:00 window, any lane) -> inactive for
+                # new confirms until the next window, win or lose.
+                try:
+                    from smart_money.owner_laws import symbol_opened_today
+                    if symbol_opened_today(base, kv_get=get_json):
+                        return True
+                except Exception:
+                    pass
                 if str(lane).upper() == "VSM":
                     idx = get_json("sm_flow:pos_index", []) or []
                     for _code in idx:
@@ -1315,6 +1350,13 @@ class SmartMoneyRuntime:
                         _idx.append(_code)
                     set_json("sm_flow:pos_index", _idx)
                     set_json(f"sm_flow:pos:{_code}", _state)
+                    # Daily symbol law stamp (owner 2026-12-29).
+                    try:
+                        from smart_money.owner_laws import mark_symbol_opened
+                        mark_symbol_opened(_base, int(_now),
+                                           kv_set=set_json, code=_code)
+                    except Exception:
+                        pass
                     try:
                         from smart_money.outcome_log import (
                             entry_feature_extra, record_outcome)
@@ -1358,12 +1400,22 @@ class SmartMoneyRuntime:
                         "tp2": float(meta.get("tp2") or 0.0),
                         "tp3": float(meta.get("tp3") or 0.0),
                         "status": "OPEN", "hits": [],
+                        # ALBROX snapshot for the spot final-chart redraw
+                        # (owner 2026-12-29 spot-ALBROX law).
+                        "albrox_plan": dict(meta.get("albrox") or {}),
                     }
                     _state["cooldowns"] = _cds
                     _recent = [int(x) for x in (_state.get("recent_ms") or [])]
                     _recent.append(_now)
                     _state["recent_ms"] = _recent
                     set_json("sm_spot_hunter:state_v1", _state)
+                    # Daily symbol law stamp (owner 2026-12-29).
+                    try:
+                        from smart_money.owner_laws import mark_symbol_opened
+                        mark_symbol_opened(_base, int(_now),
+                                           kv_set=set_json, code=_code)
+                    except Exception:
+                        pass
                     try:
                         from smart_money.outcome_log import record_outcome
                         record_outcome(
