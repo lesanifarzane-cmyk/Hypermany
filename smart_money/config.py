@@ -152,7 +152,15 @@ class SmartMoneyConfig:
     # long-standing CHAT_ID_RESULTS env (no new Railway key needed).
     winrate_enabled: bool = True
     winrate_chat_id: str = ""
-    winrate_bot_token: str = "" 
+    winrate_bot_token: str = ""
+    # Owner 2026-12-29: dedicated VIP channels — futures VIP (VSM) and
+    # spot VIP (VSMS).  Empty until the owner announces the two channel
+    # ids; while empty, VIP confirmations publish in the normal
+    # channels carrying the VIP header label (and never mix once set).
+    vip_futures_chat_id: str = ""
+    vip_futures_bot_token: str = ""
+    vip_spot_chat_id: str = ""
+    vip_spot_bot_token: str = ""
     # Owner 2026-12-25: no hard price cap (selection law is
     # volume-based: >= $500k 24h, no upper cap).
     spot_hunter_max_price_usd: float = 1_000_000_000.0
@@ -333,6 +341,22 @@ class SmartMoneyConfig:
                 os.getenv("WINRATE_TELEGRAM_TOKEN", "").strip()
                 or os.getenv("TELEGRAM_TOKEN", "").strip()
                 or os.getenv("SMART_MONEY_TELEGRAM_BOT_TOKEN", "").strip()
+            ),
+            vip_futures_chat_id=(
+                os.getenv("VIP_FUTURES_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_VIP_FUTURES", "").strip()
+            ),
+            vip_futures_bot_token=(
+                os.getenv("VIP_FUTURES_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN_VIP_FUTURES", "").strip()
+            ),
+            vip_spot_chat_id=(
+                os.getenv("VIP_SPOT_CHAT_ID", "").strip()
+                or os.getenv("CHAT_ID_VIP_SPOT", "").strip()
+            ),
+            vip_spot_bot_token=(
+                os.getenv("VIP_SPOT_TELEGRAM_TOKEN", "").strip()
+                or os.getenv("TELEGRAM_TOKEN_VIP_SPOT", "").strip()
             ),
             ourbit_innovation_enabled=_bool(
                 "OURBIT_INNOVATION_ENABLED", True),

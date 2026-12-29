@@ -712,7 +712,8 @@ class IgnitionEngine(threading.Thread):
                 active_fn: Callable[[str, str], bool] | None = None,
                 track_fn: Callable[[dict[str, Any]], Any] | None = None,
                 code_fn: Callable[[], str] | None = None,
-                spot_code_fn: Callable[[], str] | None = None):
+                spot_code_fn: Callable[[], str] | None = None,
+                vip_fn: Callable[[str], bool] | None = None):
         super().__init__(name="volume-ignite-engine", daemon=True)
         self._ticker_fns = dict(ticker_fns or {})
         self._klines_fn = klines_fn
@@ -730,6 +731,10 @@ class IgnitionEngine(threading.Thread):
         # from ANY lane -- can publish on the symbol until it closes.
         self._active_fn = active_fn
         self._track_fn = track_fn
+        # Owner VIP lane (2026-12-29): vip_fn(base) -> bool routes the
+        # confirmation to the VIP publish lane (VIP_VSM / VIP_SPOT) and
+        # tags the tracked position; None falls back to the code list.
+        self._vip_fn = vip_fn
         self.registry = registry or REGISTRY
         if code_fn is not None:
             self.registry.code_fn = code_fn
@@ -764,6 +769,19 @@ class IgnitionEngine(threading.Thread):
         if burst:
             return burst
         return str(self._prev_lane.get(sym) or "SPOT")
+
+    def _is_vip_sym(self, sym: str) -> bool:
+        """Owner VIP lane (2026-12-29): True when ``sym`` is on the
+        owner's VIP list (injected predicate, else the code list)."""
+        try:
+            base = str(sym or "").upper()
+            base = base[:-4] if base.endswith("USDT") else base
+            if self._vip_fn is not None:
+                return bool(self._vip_fn(base))
+            from smart_money.vip_symbols import is_vip
+            return bool(is_vip(base))
+        except Exception:
+            return False
 
     def _klines_fn_for(self, sym: str):
         lane = self._lane_of(sym)
@@ -1152,11 +1170,15 @@ class IgnitionEngine(threading.Thread):
         try:
             from smart_money.vsm_albrox import (
                 build_albrox_plan, render_albrox_chart)
+            # Owner spot horizon law (2026-12-29): spot (regular + VIP)
+            # plans pick ONLY mid/long timeframes -- no short-term TFs.
+            _lane_u = str(self._lane_of(sym_n) or "").upper()
+            _pick = ("4h", "1d") if _lane_u == "SPOT" else None
             built = build_albrox_plan(
                 {"base": base, "symbol": sym_n,
                  "direction": str(direction or "LONG").upper(),
                  "price": entry},
-                klines_loader=_loader)
+                klines_loader=_loader, pick_tfs=_pick)
             if not built:
                 return None
             plan, bundle = built
@@ -1272,6 +1294,14 @@ class IgnitionEngine(threading.Thread):
             return
         _base = _norm_sym(sym)
         _base = _base[:-4] if _base.endswith("USDT") else _base
+        # Owner VIP lane (2026-12-29): VIP symbols publish on the VIP
+        # lane (dedicated channel when configured, else the normal
+        # channel with the VIP header label) and tag the position.
+        _is_vip = bool(lane_u in ("VSM", "SPOT") and self._is_vip_sym(sym))
+        _pub_lane = f"VIP_{lane_u}" if _is_vip else lane
+        if _is_vip:
+            payload = dict(payload)
+            payload["vip"] = True
         if not str(payload.get("label_code") or "").strip():
             # Unique-ID law (2026-12-29): never publish or track a
             # confirmation without its minted public ID -- no invented
@@ -1330,7 +1360,7 @@ class IgnitionEngine(threading.Thread):
         if full is not None:
             text, png, meta = full
             msg_id, chart_id = self._publish_full(
-                sym, text, lane, png,
+                sym, text, _pub_lane, png,
                 title=f"📈 <b>{sym}</b> · تایید حجم تکمیل‌شده")
             try:
                 if int(msg_id or 0) > 0:
@@ -1342,6 +1372,7 @@ class IgnitionEngine(threading.Thread):
                     _m = dict(meta or {})
                     _m.update({
                         "text": text,
+                        "vip": _is_vip,
                         "lane": lane_u, "base": _base, "symbol": sym,
                         "code": str(payload.get("label_code") or ""),
                         "msg_id": int(msg_id),
@@ -1604,6 +1635,8 @@ class IgnitionEngine(threading.Thread):
         except Exception:
             sig["golden"] = False
         code = str(payload.get("label_code") or "")
+        if payload.get("vip"):
+            sig["vip"] = True
         text = fe.format_flow_signal_card_fa(sig, code=code)
         png = None
         if plan is not None:
@@ -1864,6 +1897,7 @@ class IgnitionEngine(threading.Thread):
             zone_support=float(zsup), zone_resistance=float(zres),
             accumulation_zone=float(accz), distribution_zone=float(distz),
             reasons=reasons, golden=bool(golden),
+            vip=bool(payload.get("vip")),
             golden_score=float(ratio) if golden else 0.0)
         text = format_spot_hunter_card_fa(sig)
         png = self._make_chart(sym, live_price=float(price), direction="LONG")

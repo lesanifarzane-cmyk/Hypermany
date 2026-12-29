@@ -525,7 +525,7 @@ def get_ourbit_spot_klines(
     step_sec = {
         "Min1": 60, "Min5": 300,
         "Min15": 900, "Min30": 1800, "Min60": 3600,
-        "Hour4": 14400, "Day1": 86400,
+        "Hour4": 14400, "Day1": 86400, "Week1": 604800,
     }.get(interval, 3600)
     end_ms = int(now_ms or time.time() * 1000)
     start_ms = max(0, end_ms - int(max(2, limit) + 2) * step_sec * 1000)

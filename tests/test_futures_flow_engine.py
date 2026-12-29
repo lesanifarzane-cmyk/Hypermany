@@ -154,7 +154,7 @@ def test_worker_universe_gates_cooldown_and_hourly_cap():
     tickers = [
         _ticker("GOOD", rate=0.03),
         _ticker("HELD", rate=0.05),      # wallet-held -> excluded
-        _ticker("BTC", vol24=9e9),       # BTC -> excluded
+        _ticker("BTC", vol24=9e9),       # BTC: megacap-excluded normally, VIP-bypassed (2026-12-29)
         _ticker("USDC", rate=0.01),      # stable -> excluded
         _ticker("THIN", vol24=400_000.0),  # below the $500k floor -> excluded
         _ticker("LOWRANK", rate=0.9),    # rank 1500 -> out of the top-1200 universe
@@ -185,9 +185,12 @@ def test_worker_universe_gates_cooldown_and_hourly_cap():
     )
     # No rank cap (owner 2026-12-24: Ourbit hot-contracts trends replace rank/
     # top-1200).  GOOD + LOWRANK both stay eligible; only GOOD has bars.
+    # Owner VIP law (2026-12-29): BTC is on the owner's VIP list, so
+    # the megacap exclude + price cap no longer drop it from the
+    # universe (eligible=3); it still has no bars -> deep stays 1.
     assert worker.step(publish=True) == 1
     diag = worker.last_diag
-    assert diag["eligible"] == 2 and diag["deep"] == 1 and diag["sent"] == 1
+    assert diag["eligible"] == 3 and diag["deep"] == 1 and diag["sent"] == 1
     assert any("GOODUSDT" in s for s in sent)
     # Cooldown: a second step must not re-alert GOOD within 6h.
     assert worker.step(publish=True) == 0

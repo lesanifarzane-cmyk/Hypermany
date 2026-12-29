@@ -1,30 +1,46 @@
-"""VIP VSM universe (owner 2026-12-27).
+"""VIP universes (owner 2026-12-27 list, supplied 2026-12-29).
 
-The VIP lane runs the EXACT VSM rules (ALBROX chart, entries, money,
-exits) but only for the owner's symbol list (~30 coins) and its
-statistics are kept completely separate from VSM in the webapp.
+The VIP lane runs the EXACT VSM/VSMS rules (ALBROX chart, entries,
+money, exits) but only for the owner's symbol list, and its
+statistics are kept completely separate from the normal lanes in the
+webapp.  Telegram routing: VIP confirmations go to the dedicated
+VIP channels when configured (VIP_FUTURES_* / VIP_SPOT_* envs);
+until the owner announces those channels they publish in the normal
+VSM/VSMS channels carrying the «پوزیشن VIP VSM / VIP VSMS» header
+label, and they NEVER mix into the normal spot channel once a VIP
+spot channel is configured.
 
-The owner supplies the list; until then ``VIP_SYMBOLS`` stays empty and
-the VIP page honestly shows "not configured yet" (no phantom symbols).
-
-To activate: put the base symbols here (with or without the USDT
-suffix, any case), e.g. ``("BTC", "ETH", "SOLUSDT")``, and deploy.
+The owner's list (2026-12-29, duplicates removed; alias pairs such as
+ASTER/ASTR and RENDER/RNDR both kept so either Ourbit symbol works).
+To adjust: edit VIP_SYMBOLS (kv key ``sm_vip_symbols`` overrides this
+list at runtime for the flow/spot tagging paths -- see
+smart_money.owner_laws.load_vip_bases).
 """
 from __future__ import annotations
 
-# Owner VIP symbol list — filled by the owner (2026-12-27: "نمادها رو من میگم").
-VIP_SYMBOLS: tuple[str, ...] = ()
+# Owner VIP symbol list (supplied 2026-12-29).
+VIP_SYMBOLS: tuple[str, ...] = (
+    "STRKUSDT", "BLESSUSDT", "BTCUSDT", "XRPUSDT", "SOLUSDT", "ENAUSDT",
+    "DOGEUSDT", "ETHUSDT", "ASTERUSDT", "ASTRUSDT", "FOLKSUSDT",
+    "HOMEUSDT", "IRYSUSDT", "MNTUSDT", "NEARUSDT", "ARBUSDT", "CHZUSDT",
+    "1INCHUSDT", "GRAMUSDT", "FILUSDT", "ICPUSDT", "HBARUSDT",
+    "RENDERUSDT", "RNDRUSDT", "ENSUSDT", "SUSDT", "ONDOUSDT", "LDOUSDT",
+    "ZKUSDT", "ZENUSDT", "SUIUSDT", "MONUSDT", "PLUMEUSDT", "PYTHUSDT",
+    "LINKUSDT", "SHIBUSDT", "PEPEUSDT", "WLDUSDT", "KITEUSDT", "TIAUSDT",
+)
 
 
 def base_of(symbol: str) -> str:
     """BTCUSDT -> BTC (tolerant of bare bases and lowercase)."""
     s = str(symbol or "").strip().upper()
-    return s[:-4] if s.endswith("USDT") else s
+    if "/" in s or "_" in s or "-" in s:
+        s = s.replace("/", "").replace("_", "").replace("-", "")
+    return s[:-4] if s.endswith("USDT") and len(s) > 4 else s
 
 
 def vip_set() -> set[str]:
     """Normalised VIP base-symbol set."""
-    return {base_of(s) for s in VIP_SYMBOLS if base_of(s)}
+    return {base_of(s) for s in VIP_SYMBOLS if base_of(s) and base_of(s) != "USDT"}
 
 
 def is_vip(symbol: str) -> bool:
