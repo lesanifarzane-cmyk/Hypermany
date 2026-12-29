@@ -789,9 +789,26 @@ class SmartMoneyRuntime:
                 logger.warning("smart_money_bot_dm_verify_failed error=%s",
                                str(exc)[:180])
                 dm_pub = None
+        # Owner VIP lane (2026-12-29): dedicated VIP spot channel
+        # publisher when configured; None -> transitional routing in
+        # the normal spot channel with the VIP header label.
+        vip_pub = None
+        _vip_chat = str(getattr(self.config, "vip_spot_chat_id", "") or "").strip()
+        _vip_token = str(getattr(self.config, "vip_spot_bot_token", "") or "").strip()
+        if _vip_chat and _vip_token and _vip_chat != str(chat_id or "").strip():
+            try:
+                vip_pub = SimpleChannelPublisher(
+                    _vip_token, _vip_chat, label="spot-hunter-vip")
+                vip_pub.verify_can_post()
+            except Exception as exc:
+                logger.warning(
+                    "smart_money_vip_spot_verify_failed error=%s",
+                    str(exc)[:180])
+                vip_pub = None
         worker = SpotHunterWorker(
             cfg=cfg,
             publisher=pub,
+            vip_publisher=vip_pub,
             results_publisher=dm_pub,
             next_code_fn=lambda: self.store.next_public_code("SPOT"),
             separator=separator,
@@ -973,6 +990,16 @@ class SmartMoneyRuntime:
              self.config.spot_hunter_bot_token, "spot-hunter"),
             ("VSM", self.config.futures_flow_chat_id,
              self.config.futures_flow_bot_token, "futures-flow"),
+            # Owner VIP lanes (2026-12-29): dedicated VIP channels when
+            # configured; while unconfigured they resolve to the parent
+            # lanes in the publish closures (transitional law -- VIP
+            # cards carry the header label in the normal channels).
+            ("VIP_SPOT", str(getattr(self.config, "vip_spot_chat_id", "") or ""),
+             str(getattr(self.config, "vip_spot_bot_token", "") or ""),
+             "spot-hunter-vip"),
+            ("VIP_VSM", str(getattr(self.config, "vip_futures_chat_id", "") or ""),
+             str(getattr(self.config, "vip_futures_bot_token", "") or ""),
+             "futures-flow-vip"),
         )
         lanes: dict[str, SimpleChannelPublisher] = {}
         seen_chats: set[str] = set()
@@ -1077,24 +1104,6 @@ class SmartMoneyRuntime:
                 return set()
             return {str(b).strip().upper() for b in tokens if str(b).strip()}
 
-        def _vip_bases_cached() -> set[str]:
-            # Owner VIP universe (2026-12-29): bot_kv ``sm_vip_symbols``
-            # restricts ignite universes (spot + futures) when set;
-            # cached 10m in RAM, fail-open to the full universe.
-            _now = int(time.time() * 1000)
-            _cat, _cset = getattr(_vip_bases_cached, "_cache", (0, set()))
-            if _cat and _now - int(_cat) < 600_000:
-                return set(_cset)
-            _res: set[str] = set()
-            try:
-                from database.bot_kv import get_json as _gj
-                from smart_money.owner_laws import load_vip_bases as _lvb
-                _res = _lvb(_gj)
-            except Exception:
-                _res = set()
-            _vip_bases_cached._cache = (_now, set(_res))  # type: ignore[attr-defined]
-            return set(_res)
-
         def _innov_tickers():
             bases = _innov_bases()
             if not bases:
@@ -1111,10 +1120,9 @@ class SmartMoneyRuntime:
             # cache lumps 20 minutes of volume into one "5m candle" and the
             # SPOT lane goes silent while futures (60s cache) keeps firing.
             rows = get_ourbit_spot_symbols(ttl_seconds=60) or ()
-            _vip = _vip_bases_cached()
-            if _vip:
-                rows = [r for r in rows
-                        if str(r.get("base") or "").strip().upper() in _vip]
+            # Owner VIP law (2026-12-29 evening): VIP is a routing
+            # separation at publish time, NOT a universe restriction
+            # (the nonce-90 ignite-universe restriction is removed).
             if not excluded:
                 return list(rows)
             return [r for r in rows
@@ -1136,10 +1144,8 @@ class SmartMoneyRuntime:
                 cls = str((meta.get(base) or {}).get("class") or "CRYPTO").upper()
                 if cls != "CRYPTO":
                     continue
-                # Owner VIP universe (2026-12-29): exclusive list when set.
-                _vip = _vip_bases_cached()
-                if _vip and base not in _vip:
-                    continue
+                # Owner VIP law (2026-12-29 evening): full universe
+                # scans; VIP separation happens at publish/routing.
                 # Owner 2026-12-27 quality round: ignite gets the same
                 # 24h-turnover floor as the flow scorer ($750k) — a thin
                 # coin's burst is exactly the blow-off this lane must skip.
@@ -1179,10 +1185,19 @@ class SmartMoneyRuntime:
                     return []
             lane_deals["VSM"] = _vsm_deals
 
+        def _lane_pub(lane: str):
+            """Lane publisher with the owner VIP transitional fallback:
+            an unconfigured VIP lane resolves to its parent lane (the
+            confirmation card still carries the VIP header label)."""
+            pub = lanes.get(lane)
+            if pub is None and str(lane or "").upper().startswith("VIP_"):
+                pub = lanes.get(str(lane)[4:])
+            return pub
+
         def _publish(text: str, lane: str):
             if self.config.publication_paused:
                 return 0
-            pub = lanes.get(lane)
+            pub = _lane_pub(lane)
             if pub is None:
                 return 0
             try:
@@ -1196,7 +1211,7 @@ class SmartMoneyRuntime:
         def _delete(msg_id: int, lane: str):
             if self.config.publication_paused:
                 return False
-            pub = lanes.get(lane)
+            pub = _lane_pub(lane)
             if pub is None:
                 return False
             try:
@@ -1210,7 +1225,7 @@ class SmartMoneyRuntime:
             # a chart must never lose a card.
             if self.config.publication_paused or not png:
                 return None
-            pub = lanes.get(lane)
+            pub = _lane_pub(lane)
             if pub is None:
                 return None
             try:
@@ -1314,11 +1329,18 @@ class SmartMoneyRuntime:
                         "text_msg_id": int(meta.get("msg_id") or 0),
                         "confirm_text": str(meta.get("text") or ""),
                         "results_last_mid": 0,
+                        # Owner VIP lane (2026-12-29): tagged so
+                        # domino/final replies + app stats separate it.
+                        "vip": bool(meta.get("vip")),
                         # Owner 2026-12-27: exact chat of THIS
                         # position's confirmation card (win-rate +
-                        # bot open-position links).
-                        "chat_id": str(getattr(lanes.get("VSM"), "chat_id", "")
-                                     or self.config.futures_flow_chat_id or ""),
+                        # bot open-position links).  VIP positions bind
+                        # the VIP lane chat when configured.
+                        "chat_id": str(getattr(
+                            _lane_pub("VIP_VSM" if meta.get("vip") else "VSM"),
+                            "chat_id", "")
+                            or getattr(lanes.get("VSM"), "chat_id", "")
+                            or self.config.futures_flow_chat_id or ""),
                         "e2": float(meta.get("e2") or 0.0),
                         "zone_resistance": float(meta.get("zone_resistance") or 0.0),
                         "zone_support": float(meta.get("zone_support") or 0.0),
@@ -1389,10 +1411,16 @@ class SmartMoneyRuntime:
                         "code": _code, "price": _px, "first_price": _px,
                         "seq": 1, "msg_id": int(meta.get("msg_id") or 0),
                         "last_msg_id": int(meta.get("msg_id") or 0),
+                        # Owner VIP lane (2026-12-29): tagged + bound
+                        # to the VIP spot chat when configured.
+                        "vip": bool(meta.get("vip")),
                         # Owner 2026-12-27: exact confirmation chat
                         # for bot open-position links.
-                        "chat_id": str(getattr(lanes.get("SPOT"), "chat_id", "")
-                                     or self.config.spot_hunter_chat_id or ""),
+                        "chat_id": str(getattr(
+                            _lane_pub("VIP_SPOT" if meta.get("vip") else "SPOT"),
+                            "chat_id", "")
+                            or getattr(lanes.get("SPOT"), "chat_id", "")
+                            or self.config.spot_hunter_chat_id or ""),
                         # Owner 2026-12-26: levels for bot-DM result cards.
                         "entry": _px,
                         "sl": float(meta.get("sl") or 0.0),
@@ -1436,6 +1464,23 @@ class SmartMoneyRuntime:
         # The VSM confirm fetches the futures book via fetch_flow_depth.
         from smart_money.spot_hunter import spot_depth_ourbit_first as _sdf
         from data.venue_fallback import fallback_depth_book as _fdb
+
+        # Owner VIP lane (2026-12-29): VIP predicate for ignite routing
+        # (10m RAM cache over the shared owner list).
+        _vip_ig_cache: dict[str, Any] = {"at": 0, "set": set()}
+
+        def _ignite_is_vip(base: str) -> bool:
+            try:
+                _now_ms = int(_time.time() * 1000)
+                if _now_ms - int(_vip_ig_cache["at"]) > 600_000:
+                    from smart_money.owner_laws import load_vip_bases
+                    from database.bot_kv import get_json as _gj
+                    _vip_ig_cache["set"] = load_vip_bases(_gj)
+                    _vip_ig_cache["at"] = _now_ms
+                return str(base or "").upper() in _vip_ig_cache["set"]
+            except Exception:
+                return False
+
         engine = IgnitionEngine(
             ticker_fns=ticker_fns,
             lane_klines=lane_klines,
@@ -1455,6 +1500,7 @@ class SmartMoneyRuntime:
             spot_code_fn=lambda: self.store.next_public_code("SPOT"),
             depth_fn=lambda pair: _sdf(
                 pair, fallback_fn=lambda p: _fdb(p, futures=False, limit=100)),
+            vip_fn=_ignite_is_vip,
         )
 
         def _loop() -> None:
@@ -1555,9 +1601,26 @@ class SmartMoneyRuntime:
                         "smart_money_winrate_verify_failed error=%s",
                         str(exc)[:180])
                     wr_pub = None
+        # Owner VIP lane (2026-12-29): dedicated VIP futures channel
+        # publisher when configured; None -> transitional routing in
+        # the normal VSM channel with the VIP header label.
+        vip_pub = None
+        _vip_chat = str(getattr(self.config, "vip_futures_chat_id", "") or "").strip()
+        _vip_token = str(getattr(self.config, "vip_futures_bot_token", "") or "").strip()
+        if _vip_chat and _vip_token and _vip_chat != str(chat_id or "").strip():
+            try:
+                vip_pub = SimpleChannelPublisher(
+                    _vip_token, _vip_chat, label="futures-flow-vip")
+                vip_pub.verify_can_post()
+            except Exception as exc:
+                logger.warning(
+                    "smart_money_vip_futures_verify_failed error=%s",
+                    str(exc)[:180])
+                vip_pub = None
         worker = FlowEngineWorker(
             cfg=cfg,
             publisher=pub,
+            vip_publisher=vip_pub,
             results_publisher=wr_pub,
             results_chat_id=wr_chat if wr_pub is not None else "",
             next_code_fn=lambda: self.store.next_public_code("VSM"),

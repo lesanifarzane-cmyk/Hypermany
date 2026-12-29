@@ -191,7 +191,12 @@ def test_viva_live_auth_and_state(monkeypatch, _outcome_env):
     assert d["anchor_ms"] == anchor
     assert d["open_futures"][0]["code"] == "VIVA-HYMY-V0000011"
     assert d["open_futures"][0]["hits"] == ["TP1"]
-    assert d["open_spot"][0]["symbol"] == "ETHUSDT"
+    # Owner VIP law (2026-12-29): ETH is on the owner's VIP list, so
+    # its spot position leaves the regular spot list and surfaces
+    # ONLY in the VIP spot block.
+    assert all(c["symbol"] != "ETHUSDT" for c in d["open_spot"])
+    assert d["open_spot_vip"][0]["symbol"] == "ETHUSDT"
+    assert d["open_spot_vip"][0]["code"] == "VIVA-HYMY-S0000021"
     assert d["recent_closed"][0]["pnl_usd"] == 21.5
     assert d["stats_anchor"]["vsm"]["closed"] == 1
     assert d["stats_anchor"]["vsm"]["total"] == 1

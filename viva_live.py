@@ -246,6 +246,7 @@ def _open_futures(get_json) -> list[dict[str, Any]]:
             "tp1": _num(st.get("tp1")), "tp2": _num(st.get("tp2")),
             "tp3": _num(st.get("tp3")),
             "hits": _hit_labels(st.get("hits")),
+            "vip": bool(st.get("vip")),
             "opened_ms": int(st.get("opened_at_ms") or 0),
             "chat_id": str(st.get("chat_id") or ""),
             "msg_id": int(st.get("text_msg_id") or st.get("root_id") or 0),
@@ -276,6 +277,7 @@ def _open_spot(get_json) -> list[dict[str, Any]]:
                 "tp1": _num(c.get("tp1")), "tp2": _num(c.get("tp2")),
                 "tp3": _num(c.get("tp3")),
                 "hits": _hit_labels(c.get("hits")),
+                "vip": bool(c.get("vip")),
                 "opened_ms": int(c.get("ts") or c.get("first_ts") or 0),
                 "chat_id": str(c.get("chat_id") or ""),
                 "msg_id": int(c.get("msg_id") or c.get("last_msg_id") or 0),
@@ -378,6 +380,7 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
                     "gross_loss": 0.0, "net": 0.0}
     _dv = _ds = dict(_empty_stats)
     _dvip = dict(_empty_stats)
+    _dsvip = dict(_empty_stats)
     _daily_closes = []
     try:
         _daily_all = _daily_rows(rows_anchor, _day_start, _day_end)
@@ -389,6 +392,9 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
             _dvip = cohort_stats(
                 _daily_rows(rows_anchor_vip, _day_start, _day_end),
                 lanes=VSM_LANES, margin=100.0, leverage=20)
+            _dsvip = cohort_stats(
+                _daily_rows(rows_anchor_vip, _day_start, _day_end),
+                lanes=VSMS_LANES, margin=100.0, leverage=1)
         _daily_closes = sorted(
             (r for r in _daily_all
              if str(r.get("event") or "").upper() == "CLOSE"),
@@ -404,6 +410,21 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
         _prices = {}
     _attach_live_prices(fut_cards, _prices)
     _attach_live_prices(spo_cards, _prices)
+    # Owner VIP separation (2026-12-29): VIP-list spot symbols leave
+    # the regular spot list entirely -- they surface ONLY in the VIP
+    # spot block (``open_spot_vip``).  Futures keeps the nonce-90
+    # shape (open_futures inclusive + ``open_vip`` subset view).
+    def _card_is_vip(c: Mapping[str, Any]) -> bool:
+        return bool(c.get("vip")) or _base_of(str(c.get("symbol") or "")) in _vip
+
+    spo_cards_all = spo_cards
+    spo_vip_cards = ([c for c in spo_cards_all if _card_is_vip(c)]
+                     if _vip else [])
+    if _vip:
+        spo_cards = [c for c in spo_cards_all if not _card_is_vip(c)]
+    closes_spot_vip = ([r for r in closes_vip
+                        if str(r.get("lane") or "") in VSMS_LANES]
+                       if _vip else [])
     return {
         "now_ms": now,
         "anchor_ms": anchor,
@@ -425,8 +446,8 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
         },
         # ── VIP VSM (separate universe + separate stats) ──
         "vip_symbols": sorted(_vip),
-        "open_vip": ([c for c in fut_cards
-                      if _base_of(c["symbol"]) in _vip] if _vip else []),
+        "open_vip": ([c for c in fut_cards if _card_is_vip(c)]
+                     if _vip else []),
         "recent_vip_closed": [_recent_card(r) for r in closes_vip[:20]],
         "stats_anchor_vip": (
             cohort_stats(rows_anchor_vip, lanes=VSM_LANES,
@@ -435,6 +456,18 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
             cohort_stats(rows_24h_vip, lanes=VSM_LANES,
                          margin=100.0, leverage=20) if _vip else None),
         "stats_daily_vip": (_dvip if _vip else None),
+        # ── VIP spot (owner 2026-12-29): VIP symbols OUT of the
+        # regular spot list; own cards + stats here. ──
+        "open_spot_vip": spo_vip_cards,
+        "recent_spot_vip_closed": [_recent_card(r)
+                                   for r in closes_spot_vip[:20]],
+        "stats_anchor_spot_vip": (
+            cohort_stats(rows_anchor_vip, lanes=VSMS_LANES,
+                         margin=100.0, leverage=1) if _vip else None),
+        "stats_24h_spot_vip": (
+            cohort_stats(rows_24h_vip, lanes=VSMS_LANES,
+                         margin=100.0, leverage=1) if _vip else None),
+        "stats_daily_spot_vip": (_dsvip if _vip else None),
         # ── daily 06:00-Tehran calendar window (owner 2026-12-28) ──
         "daily": {
             "day": _day_key,
@@ -710,7 +743,7 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
   <button class="mitem" data-go="daily"><span class="ic">📅</span> نتایج روزانه (۲۴ ساعته)</button>
   <button class="mitem" data-go="futures"><span class="ic">⚡</span> فیوچرز VSM</button>
   <button class="mitem" data-go="spot"><span class="ic">💎</span> اسپات VSMS</button>
-  <button class="mitem" data-go="vip"><span class="ic">👑</span> VIP VSM</button>
+  <button class="mitem" data-go="vip"><span class="ic">👑</span> VIP · VSM+VSMS</button>
   <button class="mitem" data-go="macro"><span class="ic">🌍</span> اقتصاد کلان</button>
   <button class="mitem" data-go="sessions"><span class="ic">🕐</span> سشن‌ها</button>
   <button class="mitem" data-go="settings"><span class="ic">⚙️</span> تنظیمات</button>
@@ -773,14 +806,22 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
   <!-- VIP -->
   <section data-view="vip" hidden>
     <h2>👑 VIP VSM <span class="n" id="nv"></span></h2>
-    <div id="vip-empty" class="empty">👑 لیست نمادهای VIP هنوز تعیین نشده است.<br>به‌محض ارسال لیست ~۳۰ نماد توسط مالک، پوزیشن‌ها و آمار این بخش کاملاً جدا از VSM این‌جا نمایش داده می‌شود (قوانین تحلیل دقیقاً مثل VSM).</div>
+    <div id="vip-empty" class="empty">👑 لیست نمادهای VIP هنوز تعیین نشده است.<br>به‌محض ارسال لیست توسط مالک، پوزیشن‌ها و آمار این بخش کاملاً جدا از VSM این‌جا نمایش داده می‌شود (قوانین تحلیل دقیقاً مثل VSM).</div>
     <div id="vip-body" hidden>
       <div class="kpis" id="vip-stats"></div>
       <div class="chips" id="vip-chips"></div>
-      <h3>🏁 بسته‌شده‌های اخیر VIP</h3>
+      <h3>🏁 بسته‌شده‌های اخیر VIP فیوچرز</h3>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>نماد</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th>جهت</th></tr></thead>
         <tbody id="vip-closed"></tbody>
+      </table></div>
+      <h2 style="margin-top:26px">👑 اسپات VIP VSMS <span class="n" id="nv-spot"></span></h2>
+      <div class="kpis" id="vip-spot-stats"></div>
+      <div class="chips" id="vip-spot-chips"></div>
+      <h3>🏁 بسته‌شده‌های اخیر اسپات VIP</h3>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>نماد</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th>جهت</th></tr></thead>
+        <tbody id="vip-spot-closed"></tbody>
       </table></div>
     </div>
   </section>
@@ -904,7 +945,7 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
   <button data-go="home"><span class="ic">🏠</span>خانه</button>
   <button data-go="futures"><span class="ic">⚡</span>فیوچرز VSM</button>
   <button data-go="spot"><span class="ic">💎</span>اسپات VSMS</button>
-  <button data-go="vip"><span class="ic">👑</span>VIP VSM</button>
+  <button data-go="vip"><span class="ic">👑</span>VIP</button>
   <button data-go="macro"><span class="ic">🌍</span>اقتصاد کلان</button>
 </nav>
 
@@ -986,7 +1027,7 @@ function showView(v,anchor){
 }
 function openPosition(lane,code){
   POS_LANE=lane;
-  if(lane==='spot')selS=code; else if(lane==='vip')selV=code; else selF=code;
+  if(lane==='spot')selS=code; else if(lane==='vip')selV=code; else if(lane==='vipspot')selVS=code; else selF=code;
   showView('position');
 }
 document.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=>{
@@ -1069,7 +1110,7 @@ function closedRows(rows,full){
 }
 
 /* ── state + render ── */
-let S=null, selF='', selS='', selV='', prevHits={}, prevClosedTs=0;
+let S=null, selF='', selS='', selV='', selVS='', prevHits={}, prevClosedTs=0;
 function render(d){
   S=d;
   $('dash').hidden=false; $('login-view').style.display='none';
@@ -1108,7 +1149,7 @@ function renderVip(d){
   const configured=syms.length>0;
   $('vip-empty').hidden=configured;
   $('vip-body').hidden=!configured;
-  $('nv').textContent=configured?('('+syms.length+' نماد VIP · '+vip.length+' باز)'):'';
+  $('nv').textContent=configured?('('+syms.length+' نماد VIP · '+vip.length+' باز)'):'';  
   if(!configured)return;
   $('vip-stats').innerHTML=(d.stats_anchor_vip?kpiCard(d.stats_anchor_vip,'از ۲۶ دسامبر ۰۴:۳۰ · 👑 VIP کلی'):'')
     +(d.stats_daily_vip?kpiCard(d.stats_daily_vip,'امروز از ۶ صبح · 👑 VIP'):'');
@@ -1116,18 +1157,27 @@ function renderVip(d){
   chips($('vip-chips'),vip,selV,code=>openPosition('vip',code));
   $('vip-closed').innerHTML=closedRows(d.recent_vip_closed||[],false)
     ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
+  // ── VIP spot block (owner 2026-12-29) ──
+  const vspot=d.open_spot_vip||[];
+  $('nv-spot').textContent='('+vspot.length+' باز)';
+  $('vip-spot-stats').innerHTML=(d.stats_anchor_spot_vip?kpiCard(d.stats_anchor_spot_vip,'از ۲۶ دسامبر ۰۴:۳۰ · 👑 اسپات VIP کلی'):'')
+    +(d.stats_daily_spot_vip?kpiCard(d.stats_daily_spot_vip,'امروز از ۶ صبح · 👑 اسپات VIP'):'');
+  if(!vspot.some(c=>c.code===selVS))selVS=vspot.length?vspot[0].code:'';
+  chips($('vip-spot-chips'),vspot,selVS,code=>openPosition('vipspot',code));
+  $('vip-spot-closed').innerHTML=closedRows(d.recent_spot_vip_closed||[],false)
+    ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
 }
 function renderPos(){
   if(!S)return;
-  const all=(S.open_futures||[]).concat(S.open_spot||[]);
-  const code=POS_LANE==='spot'?selS:POS_LANE==='vip'?selV:selF;
+  const all=(S.open_futures||[]).concat(S.open_spot||[]).concat(S.open_spot_vip||[]);
+  const code=POS_LANE==='spot'?selS:POS_LANE==='vip'?selV:POS_LANE==='vipspot'?selVS:selF;
   const c=all.find(x=>x.code===code);
   $('pos-title').innerHTML=c?esc(c.symbol)+' · '+(c.direction==='SHORT'?'شورت 🔴':'لانگ 🟢')
-    +(POS_LANE==='vip'?' · 👑 VIP':''):'پوزیشن';
+    +(POS_LANE==='vip'?' · 👑 VIP':POS_LANE==='vipspot'?' · 👑 اسپات VIP':''):'پوزیشن';
   $('pos-detail').innerHTML=c?card(c,+S.now_ms||Date.now())
     :'<div class="empty">این پوزیشن دیگر باز نیست؛ به لیست برگردید</div>';
 }
-$('pos-back').addEventListener('click',()=>showView(POS_LANE));
+$('pos-back').addEventListener('click',()=>showView(POS_LANE==='vipspot'?'vip':POS_LANE));
 $('macro-back').addEventListener('click',()=>showView('macro'));
 function kpisHome(d){
   $('home-vsm').innerHTML=kpiCard(d.stats_anchor.vsm,'از ۲۶ دسامبر ۰۴:۳۰ · ⚡ VSM کلی')

@@ -15,12 +15,17 @@ scorer, volume ignite futures/spot, spot hunter):
    check/mark is fail-open on storage errors (a broken KV must never
    silence the system; lanes keep their own cooldown/open guards).
 
-2. VIP UNIVERSE (owner 2026-12-29): when the owner supplies his own
-   symbol list in bot_kv under ``sm_vip_symbols`` (list / dict /
-   comma string of bases or USDT pairs, ~30 names), the scan
-   universes of futures AND spot restrict to that list exclusively.
-   An empty/missing key disables the restriction (full universe, the
-   pre-existing behaviour).  Pure helpers, unit-testable.
+2. VIP UNIVERSE (owner 2026-12-29, list supplied same day): the
+   owner's symbols (canonical list in ``smart_money.vip_symbols``,
+   overridable at runtime via bot_kv ``sm_vip_symbols``) form a
+   SEPARATE lane: VIP signals publish to the dedicated VIP channels
+   when configured (else in the normal channels with the VIP header
+   label), and VIP symbols are filtered OUT of the normal spot
+   channel.  The scan universes themselves stay full -- VIP is a
+   routing/tagging separation, not a universe restriction (the
+   nonce-89 exclusive restriction was replaced by this bifurcation
+   on 2026-12-29 evening per owner's clarified law).  Pure helpers,
+   unit-testable.
 """
 from __future__ import annotations
 
@@ -120,13 +125,25 @@ def normalize_vip_symbols(raw: Any, *, max_items: int = 200) -> list[str]:
 
 
 def load_vip_bases(kv_get: KvGet | None = None) -> set[str]:
-    """Owner VIP universe from bot_kv (empty set = restriction off).
+    """Effective owner VIP universe.
 
-    Fail-open: any storage/shape error means "no restriction".
+    A non-empty bot_kv ``sm_vip_symbols`` list overrides the code
+    list (``smart_money.vip_symbols.VIP_SYMBOLS``, owner-supplied
+    2026-12-29); missing/empty/error falls back to the code list.
     """
-    if kv_get is None:
-        return set()
+    if kv_get is not None:
+        try:
+            from_kv = set(normalize_vip_symbols(kv_get(VIP_KV_KEY, None)))
+            if from_kv:
+                return from_kv
+        except Exception:
+            pass
     try:
-        return set(normalize_vip_symbols(kv_get(VIP_KV_KEY, None)))
+        from smart_money.vip_symbols import vip_set
+        return vip_set()
     except Exception:
         return set()
+
+
+def is_vip_symbol(symbol: Any, vip_bases: set[str]) -> bool:
+    return _base_of(symbol) in (vip_bases or set())
