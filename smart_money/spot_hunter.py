@@ -2248,19 +2248,6 @@ class SpotHunterWorker:
                 sig.golden = False
             if not self._can_emit(sig.base, sig.score, now):
                 continue
-            # One-per-symbol-per-Tehran-day law (owner 2026-12-29):
-            # this base already opened a position today (06:00 Tehran
-            # window, any lane) -> no second open until tomorrow.
-            if self._kv_get is not None:
-                try:
-                    from smart_money.owner_laws import symbol_opened_today
-                    if symbol_opened_today(sig.base, now,
-                                           kv_get=self._kv_get):
-                        logger.info("spot_withheld_daily_symbol_law base=%s",
-                                    sig.base)
-                        continue
-                except Exception:
-                    pass
             if not publish or self.publisher is None:
                 continue
             # Owner 2026-12-29 one-OPEN-position law (spot): while a
@@ -2273,6 +2260,21 @@ class SpotHunterWorker:
             if first_rec.get("code") and str(first_rec.get("status") or "") != "CLOSED":
                 suppressed_repeats += 1
                 continue
+            # One-per-symbol-per-Tehran-day law (owner 2026-12-29):
+            # this base already opened a position today (06:00 Tehran
+            # window, any lane) -> no second open until tomorrow.
+            # (After the one-OPEN suppression above so repeat counting
+            # in last_diag keeps its meaning.)
+            if self._kv_get is not None:
+                try:
+                    from smart_money.owner_laws import symbol_opened_today
+                    if symbol_opened_today(sig.base, now,
+                                           kv_get=self._kv_get):
+                        logger.info("spot_withheld_daily_symbol_law base=%s",
+                                    sig.base)
+                        continue
+                except Exception:
+                    pass
             # A CLOSED record starts a genuinely fresh signal: drop
             # its context so the new card gets a new unique code.
             first_rec = {}
