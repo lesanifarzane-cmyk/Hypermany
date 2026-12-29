@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "114b8954636af8384a61af03a337bb50fe70bfde",
-  "nonce": 90,
-  "note": "Nonce 90 = nonce 89 content + CI fix: spot daily-law check moved AFTER the one-OPEN suppression counter (last_diag suppressed_repeats semantics preserved; test_golden_signal_and_dedup updated to the next Tehran trading day for the fresh-after-close card). Nonce 89 deploy failed closed (CI tests red -> no proof tag -> deploy aborted; production stayed on nonce 88 220ec188). Content: selective 70%-vintage restore (HTF targets, no 10% stop fiat, RR-pass TF partition), hard-math profit exits on the 5s pass, one-open-per-symbol-per-Tehran-day, spot ALBROX levels+charts, owner VIP universe (sm_vip_symbols, empty=off)."
+  "base_sha": "970af47a46d3bd62bce34ea09a2390d8cc6bdb8a",
+  "nonce": 91,
+  "note": "Nonce 91: owner VIP separation (owner list supplied 2026-12-29, 40 symbols incl ASTER/ASTR + RENDER/RNDR aliases) + spot mid/long horizon revision. VIP becomes a routing separation superseding the nonce-90 universe restriction: full universes scan; VIP signals tagged vip=true and routed to dedicated VIP futures/spot channels when VIP_FUTURES_*/VIP_SPOT_* envs are configured, else published in the normal channels with the پوزیشن VIP VSM / VIP VSMS header labels (transitional law). VIP bases bypass megacap exclude + price cap (BTC/ETH). Domino/final replies follow the confirmation channel. Dashboard: VIP spot symbols filtered out of the regular spot list into the VIP spot block with separate stats. Spot (regular+VIP): ALBROX picks/chart frames restricted to 4h/1d/1w (mid/long targets, no short-term TFs), horizon label + completed-daily-volume trend + depth diagnostics on the card."
 }
