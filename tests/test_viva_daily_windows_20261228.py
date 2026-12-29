@@ -159,3 +159,91 @@ def test_spa_has_daily_page_and_home_card():
     assert "امروز از ۶ صبح تهران" in page
     assert "۲۴ ساعت اخیر · ⚡ VSM" not in page
     assert "خطا در به‌روزرسانی داشبورد" in page
+
+
+def test_daily_payload_late_close_stays_on_open_day(monkeypatch):
+    # Owner 2026-12-29 (05:55 Tehran, minutes before the 06:00 roll):
+    # positions belonging to a day keep their results ON THAT DAY no
+    # matter when they close -- a position opened on the 28th, closed
+    # on the 29th, must show in the 28th's dedicated dashboard (and
+    # the NEXT day must not inherit it), while the overall dashboard
+    # always includes every close.
+    import smart_money.outcome_log as ol
+
+    all_rows = [
+        _row("LATE", "OPEN", _ms(2026, 12, 28, 7, 0)),
+        _row("LATE", "CLOSE", _ms(2026, 12, 29, 9, 0),
+             reason="CLOSED_TP3", extra={"pnl_usd": 15.0}),
+        _row("NEXT", "OPEN", _ms(2026, 12, 29, 7, 0)),
+        _row("NEXT", "CLOSE", _ms(2026, 12, 29, 10, 0),
+             reason="CLOSED_SL", extra={"pnl_usd": -5.0}),
+        # still open, opened on the 28th: counts in the 28th's total
+        _row("STILL", "OPEN", _ms(2026, 12, 28, 20, 0)),
+    ]
+
+    def fake_load(since_ms=0):
+        return [r for r in all_rows if r["ts_ms"] >= (since_ms or 0)]
+
+    monkeypatch.setattr(ol, "load_outcomes", fake_load)
+    monkeypatch.setattr("database.bot_kv.get_json", lambda *a, **k: {})
+    noon29 = _ms(2026, 12, 29, 12, 0) / 1000.0
+    monkeypatch.setattr(viva_live.time, "time", lambda: noon29)
+
+    s28 = viva_live._build_state(live=False, day="2026-12-28")
+    comb28 = s28["daily"]["combined"]
+    assert comb28["total"] == 2          # LATE + STILL opened on the 28th
+    assert comb28["closed"] == 1         # LATE closed on the 29th -> here
+    assert [c["code"] for c in s28["daily"]["closes"]] == ["LATE"]
+
+    s29 = viva_live._build_state(live=False, day="2026-12-29")
+    comb29 = s29["daily"]["combined"]
+    assert comb29["total"] == 1
+    assert [c["code"] for c in s29["daily"]["closes"]] == ["NEXT"]
+
+    # overall dashboard counts every close regardless of day slicing
+    assert s29["stats_anchor"]["vsm"]["closed"] == 2
+
+
+def test_spa_day_navigation_month_off_by_one_fixed():
+    # Owner 2026-12-29: day keys + prev/next "don't work".  Root cause
+    # was JS Date.UTC month indexing: Date.UTC(...'2026-12-28'.split('-'))
+    # treats 12 as January-2027, so every key landed a month ahead and
+    # the backend clamped them all to today -- clicks redrew today.
+    page = viva_live._PAGE
+    assert "Date.UTC(p[0],p[1]-1,p[2])" in page
+    assert "Date.UTC(...day.split" not in page
+    assert "Date.UTC(...k.split" not in page
+
+
+def test_spa_dayshift_behavioral_via_node():
+    # Execute the page's own utcDay/dayShift in node (when available)
+    # and pin the calendar math the keys + prev/next rely on.
+    import re
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    page = viva_live._PAGE
+    fns = []
+    for name in ("utcDay", "dayShift"):
+        m = re.search(rf"function {name}\([^)]*\)\{{.*?\}}", page, re.S)
+        assert m, name
+        fns.append(m.group(0))
+    script = "\n".join(fns) + """
+const cases=[
+  ['2026-12-28',-1,'2026-12-27'],['2026-12-28',1,'2026-12-29'],
+  ['2026-12-28',-29,'2026-11-29'],['2026-12-31',1,'2027-01-01'],
+  ['2027-01-01',-1,'2026-12-31'],['2026-03-01',-1,'2026-02-28'],
+  ['2026-01-31',1,'2026-02-01']];
+let ok=true;
+for(const [d,n,exp] of cases){
+  const got=dayShift(d,n);
+  if(got!==exp){ok=false;console.log('FAIL',d,n,'->',got,'expected',exp);}
+}
+console.log(ok?'ALL_OK':'FAILED');
+"""
+    out = subprocess.run([node, "-e", script], capture_output=True,
+                         text=True, timeout=30)
+    assert "ALL_OK" in out.stdout, out.stdout + out.stderr

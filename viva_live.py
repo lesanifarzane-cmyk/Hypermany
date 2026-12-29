@@ -1139,8 +1139,16 @@ function kpisHome(d){
 }
 /* ── daily 24h page (owner 2026-12-28): one 06:00-Tehran window at a time ── */
 let DAILY_DAY='';
+// 'YYYY-MM-DD' -> UTC ms.  JS months are 0-based: Date.UTC needs
+// month-1 -- spreading split('-') raw put every key a month ahead
+// (2027-01-27 for prev-of-2026-12-28), the backend clamped them all
+// to today, and the day keys + prev/next looked completely dead.
+function utcDay(s){
+  const p=s.split('-').map(Number);
+  return Date.UTC(p[0],p[1]-1,p[2]);
+}
 function dayShift(day,n){
-  const d2=new Date(Date.UTC(...day.split('-').map(Number))+n*86400000);
+  const d2=new Date(utcDay(day)+n*86400000);
   return d2.toISOString().slice(0,10);
 }
 async function loadDaily(day){
@@ -1175,7 +1183,7 @@ function renderDaily(d){
     for(let i=29;i>=0;i--){
       const k=dayShift(dy.today,-i);
       const locked=k<dy.min_day;
-      const dn=new Date(Date.UTC(...k.split('-').map(Number)))
+      const dn=new Date(utcDay(k))
         .toLocaleDateString('fa-IR',{day:'numeric'});
       parts.push(`<button data-day="${k}" ${locked?'disabled':''} class="${k===dy.day?'on':''}" title="${k}"><span class="dn">${dn}</span><span class="dm">${k.slice(5)}</span></button>`);
     }
