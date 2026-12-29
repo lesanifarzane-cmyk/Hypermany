@@ -132,7 +132,13 @@ def _handoff_helpers():
     return mod
 
 
-def test_evaluate_tf_targets_are_trigger_tf_only():
+def test_evaluate_tf_targets_include_htf_only():
+    # Owner 2026-12-29 (selective restore of the 2026-12-26 vintage):
+    # HTF zone/swing candidates are BACK in the ladder pool -- the
+    # calibration-era TF-purity filter is removed.  Sources may still
+    # only come from the trigger TF or its HTF (never a random
+    # timeframe), and render zones stay trigger-only by construction.
+    from smart_money.albrox import _HTF_MAP
     from smart_money.vsm_albrox import _evaluate_tf, load_albrox_frames
     th = _handoff_helpers()
     bundle = load_albrox_frames("AAAUSDT", klines_loader=th._loader)
@@ -142,16 +148,19 @@ def test_evaluate_tf_targets_are_trigger_tf_only():
             continue
         ev = _evaluate_tf(bundle, tf, frame, 130.0, "LONG")
         assert ev is not None, tf
-        # Re-collect raw candidates: every ladder target source that came
-        # from a zone/swing must be trigger-TF (ladder may still add ATR
-        # fallbacks, which carry no foreign timeframe by construction).
+        allowed = {tf.lower(), str(_HTF_MAP.get(tf) or "").lower()}
         for src in ev["tp_sources"]:
             src_tf = str(src.get("timeframe") or "").lower()
             if src_tf:
-                assert src_tf == tf.lower(), (tf, src)
+                assert src_tf in allowed, (tf, src)
 
 
 def test_wide_stop_gate_rejects_tf(monkeypatch):
+    # Owner 2026-12-29: the calibration-era ">10% stop" TF rejection is
+    # REMOVED -- a wide-stop TF now evaluates normally, and the RR/EV
+    # payout gate (rr_pass) is the decider: a 15% stop against a ~2%
+    # TP1 band cannot pay for its risk, so rr_pass must be False (the
+    # plan is then withheld by the payout gate, not by TF fiat).
     from smart_money import albrox as ax
     from smart_money.vsm_albrox import _evaluate_tf, load_albrox_frames
     th = _handoff_helpers()
@@ -160,10 +169,13 @@ def test_wide_stop_gate_rejects_tf(monkeypatch):
     assert frame is not None
 
     def far_stop(fr, entry, direction, **kw):
-        return entry * 0.85, {}   # 15% stop distance -> risky location
+        return entry * 0.85, {}   # 15% stop distance
 
     monkeypatch.setattr(ax, "find_structural_stop", far_stop)
-    assert _evaluate_tf(bundle, "1h", frame, 130.0, "LONG") is None
+    ev = _evaluate_tf(bundle, "1h", frame, 130.0, "LONG")
+    assert ev is not None
+    assert ev["rr_pass"] is False
+    assert ev["rr_tp1"] < 0.55
 
 
 # ── flow exit + scalp time-stop ──────────────────────────────────────────

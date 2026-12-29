@@ -1871,6 +1871,24 @@ class FlowEngineWorker:
         except Exception:
             pass
 
+    def _vip_bases(self) -> set[str]:
+        """Owner VIP universe (2026-12-29), bot_kv-cached 10m in RAM.
+
+        Empty set = restriction off (full universe).  Fail-open."""
+        now = int(time.time() * 1000)
+        cached_at, cached = getattr(self, "_vip_cache", (0, set()))
+        if cached_at and now - int(cached_at) < 600_000:
+            return set(cached)
+        result: set[str] = set()
+        if self.kv_get is not None:
+            try:
+                from smart_money.owner_laws import load_vip_bases
+                result = load_vip_bases(self.kv_get)
+            except Exception:
+                result = set()
+        self._vip_cache = (now, set(result))
+        return set(result)
+
     def _cooldown_ok(self, base: str, now_ms: int) -> bool:
         last = int(self._kv(f"cd:{base}", 0) or 0)
         return (now_ms - last) >= int(self.cfg.symbol_cooldown_ms)
@@ -1920,6 +1938,13 @@ class FlowEngineWorker:
                 continue
             if base in {str(x).upper() for x in self.cfg.exclude_assets}:
                 _deny("u_excl")
+                continue
+            # Owner VIP universe (2026-12-29): when the owner's own
+            # symbol list is set in bot_kv (``sm_vip_symbols``), the
+            # futures scan restricts to it exclusively.  Empty = off.
+            _vip = self._vip_bases()
+            if _vip and base not in _vip:
+                _deny("u_vip")
                 continue
             info = meta.get(base) or {}
             rank = int(info.get("rank") or 0)
@@ -1991,6 +2016,20 @@ class FlowEngineWorker:
         if base and self._floor_lock_active(base, int(now_ms)):
             logger.info("flow_withheld_floor_lock base=%s", base)
             return False
+        # One-per-symbol-per-Tehran-day law (owner 2026-12-29): a symbol
+        # that already opened today (06:00 Tehran window, any futures
+        # lane, win or lose) may not open again until the next window.
+        # Durable cross-lane bot_kv marker; fail-open on storage errors.
+        if base and self.kv_get is not None:
+            try:
+                from smart_money.owner_laws import symbol_opened_today
+                if symbol_opened_today(base, int(now_ms),
+                                       kv_get=self.kv_get):
+                    logger.info("flow_withheld_daily_symbol_law base=%s",
+                                base)
+                    return False
+            except Exception:
+                pass
         # Quality gate (owner 2026-12-27): a symbol on a 3-loss streak
         # is paused for fresh signals for 12h.  Fail-open on any error.
         try:
@@ -2402,6 +2441,14 @@ class FlowEngineWorker:
             index.append(code)
         self._kv_set("pos_index", index)
         self._kv_set(f"pos:{code}", state)
+        # One-per-symbol-per-Tehran-day law (owner 2026-12-29): stamp
+        # today's open so no lane re-opens this symbol until 06:00.
+        try:
+            from smart_money.owner_laws import mark_symbol_opened
+            mark_symbol_opened(str(state.get("base") or ""), int(now_ms),
+                               kv_set=self.kv_set, code=str(code))
+        except Exception:
+            pass
 
     # ── emergency-exit helpers (owner 2026-12-22) ─────────────────────
     # While a position is in profit, an immediate emergency exit fires when
@@ -2671,10 +2718,17 @@ class FlowEngineWorker:
         return False
 
     def _profit_lock_check(self, state: Mapping[str, Any] | None,
-                           px: float):
+                           px: float, *, hard_math_only: bool = False):
         """Pre-TP1 profit lock (owner 2026-12-28): peak tracked per tick
         in ``state['peak_px']``; exit WITH profit when the giveback from
-        the armed peak is deep (hard) or confirmed (soft). _dict/None."""
+        the armed peak is deep (hard) or confirmed (soft). _dict/None.
+
+        ``hard_math_only`` (owner 2026-12-29 fast-monitor fix): evaluate
+        ONLY the pure-math hard-giveback path -- no kline/depth fetches --
+        so the 5s hard pass can bank a deep giveback the moment it
+        happens instead of waiting for the 120s scan cadence (by when
+        price was often already back below entry and the lock could
+        never fire: the round-trip-to-stop leak)."""
         if state is None:
             return None
         entry = float(state.get("entry") or 0.0)
@@ -2695,6 +2749,8 @@ class FlowEngineWorker:
                                               confirmed_against=False)
         if decision is not None:
             return decision
+        if hard_math_only:
+            return None  # fast pass: never fetch confirmation evidence
         # Soft path only when armed + soft giveback reached: ask for one
         # deterioration confirmation (monitor candle / opposing flow).
         _arm_base, _hard_gb, soft_gb = PROFIT_LOCK_PARAMS.get(
@@ -2713,20 +2769,24 @@ class FlowEngineWorker:
         return None
 
     def _protective_floor_check(self, state: Mapping[str, Any] | None,
-                                px: float):
+                                px: float, *, hard_math_only: bool = False):
         """Protective floor (owner 2026-12-28 «کف حفاظتی»): stage 0 =
         the pre-TP1 profit lock; stage 1/2 = after TP1/TP2 the floor
         trails the peak so the remaining volume exits on reversal
         evidence BEFORE price returns to the last banked level.
         _dict/None.  Re-entry after any protective exit needs a fresh
-        confirmation (see _set_floor_lock / _publish gate)."""
+        confirmation (see _set_floor_lock / _publish gate).
+
+        ``hard_math_only`` (owner 2026-12-29): pure-math hard-giveback
+        path only, for the 5s fast monitor pass (see _profit_lock_check)."""
         if state is None:
             return None
         hits = {str(h[0]).upper() for h in (state.get("hits") or ())
                 if isinstance(h, (list, tuple)) and h}
         stage = 2 if "TP2" in hits else 1 if "TP1" in hits else 0
         if stage == 0:
-            return self._profit_lock_check(state, px)
+            return self._profit_lock_check(state, px,
+                                           hard_math_only=hard_math_only)
         entry = float(state.get("entry") or 0.0)
         if entry <= 0 or float(px or 0.0) <= 0:
             return None
@@ -2748,6 +2808,8 @@ class FlowEngineWorker:
         decision, info = protective_floor_decision(**kwargs)
         if decision is not None:
             return decision
+        if hard_math_only:
+            return None  # fast pass: never fetch confirmation evidence
         if info.get("peak_r", 0.0) < info.get("target_r", 0.0):
             return None  # peak never reached the banked level: not armed
         hard_gb, soft_gb = FLOOR_PARAMS.get(
@@ -3619,9 +3681,31 @@ class FlowEngineWorker:
             # Emergency exit only fires on a clean cycle (no TP hit this
             # cycle) — the TP hit card carries its own money line and the
             # domino chain must not double up.  The fast hard-level
-            # monitor pass (hard_only) skips this whole soft block.
+            # monitor pass (hard_only) skips the FETCHING soft block
+            # below, but (owner 2026-12-29 audit) the pure-math exits --
+            # scalp time-stop + hard profit-lock/floor giveback -- now
+            # run there too: they need no klines/depth, and waiting up
+            # to 120s for the scan meant deep givebacks completed back
+            # below entry before the lock ever saw them (round-trip
+            # losses despite a profitable peak).
             close_detail = None
             position_hits = len(new_state["hits"]) - len(state.get("hits") or ())
+            if not close_reason and position_hits == 0 and hard_only:
+                try:
+                    close_detail = self._scalp_time_stop_check(
+                        new_state, float(px), int(now_ms))
+                except Exception:
+                    close_detail = None
+                if close_detail is None:
+                    try:
+                        close_detail = self._protective_floor_check(
+                            new_state, float(px), hard_math_only=True)
+                    except Exception:
+                        close_detail = None
+                if close_detail is not None:
+                    close_price = float(px)
+                    close_reason = close_detail.get("reason_code") \
+                        or "CLOSED_EMERGENCY"
             if not close_reason and position_hits == 0 and not hard_only:
                 # ── S9 sell warning (owner 2026-12-24) ──
                 # After TP1/TP2, real opposing dominance issues a WARNING
