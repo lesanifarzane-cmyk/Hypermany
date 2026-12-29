@@ -421,10 +421,12 @@ def _bars_to_frame(bars: Sequence[Mapping[str, Any]], tf: str = "1h"):
 
 
 def load_albrox_frames(symbol: str, *,
-                       klines_loader: Callable[..., Any]) -> dict[str, Any] | None:
+                       klines_loader: Callable[..., Any],
+                       chart_tfs: tuple[str, ...] | None = None,
+                       ) -> dict[str, Any] | None:
     """Fetch 1h/4h/1d closed tapes via the flow klines loader."""
     bundle: dict[str, Any] = {}
-    for tf in CHART_TFS:
+    for tf in (tuple(chart_tfs) if chart_tfs else CHART_TFS):
         try:
             bars = klines_loader(symbol, interval=tf,
                                  limit=_TF_LIMIT.get(tf, 200))
@@ -672,6 +674,8 @@ def _plan_usd24(sig: Mapping[str, Any], bundle: Mapping[str, Any]) -> float:
 
 def build_albrox_plan(sig: Mapping[str, Any], *,
                       klines_loader: Callable[..., Any],
+                      pick_tfs: tuple[str, ...] | None = None,
+                      chart_tfs: tuple[str, ...] | None = None,
                       ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Symbol+entry from VSM, everything else from the ALBROX plan engines.
 
@@ -687,12 +691,20 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
     entry = float(sig.get("price") or 0.0)
     if not base or direction not in {"LONG", "SHORT"} or entry <= 0:
         return None
-    bundle = load_albrox_frames(symbol, klines_loader=klines_loader)
+    if chart_tfs:
+        bundle = load_albrox_frames(symbol, klines_loader=klines_loader,
+                                    chart_tfs=chart_tfs)
+    else:
+        bundle = load_albrox_frames(symbol, klines_loader=klines_loader)
     if bundle is None:
         return None
 
+    # Owner 2026-12-29: spot plans pick ONLY mid/long timeframes
+    # (4h/1d -- no short-term TFs for spot, VIP or normal); futures
+    # keeps the default PICK_TFS.
+    _pick_tfs = tuple(pick_tfs) if pick_tfs else PICK_TFS
     evaluated: list[dict[str, Any]] = []
-    for tf in PICK_TFS:
+    for tf in _pick_tfs:
         frame = bundle.get(tf)
         if frame is None:
             continue

@@ -1369,8 +1369,12 @@ def format_flow_signal_card_fa(sig: Mapping[str, Any], *, code: str) -> str:
                 _net_lines.append(f"💰 <b>خالص خرید/فروش {_iv}:</b> —")
     except Exception:
         _net_lines = []
+    # Owner VIP lane (2026-12-29): the header carries the confirming
+    # label while VIP publishes in the normal channel (and stays even
+    # in the dedicated VIP channel for instant recognition).
+    _hdr_vip = " · <b>پوزیشن VIP VSM</b>" if sig.get("vip") else ""
     lines = [
-        f"{side} <b>VSM · جریان سفارشات فیوچرز</b>",
+        f"{side} <b>VSM · جریان سفارشات فیوچرز</b>{_hdr_vip}",
         f"🌍 <b>{sig.get('symbol')}</b> · <b>{direction_fa}</b>{style_tf} (<b>{lane_fa}</b>)",
     ]
     if _vi:
@@ -1842,6 +1846,10 @@ class FlowEngineWorker:
     # pattern).  None -> legacy main-channel domino replies.
     results_publisher: Any = None
     results_chat_id: str = ""
+    # Owner 2026-12-29: dedicated VIP futures channel publisher.  None
+    # (owner has not announced the channel yet) -> VIP confirmations
+    # publish in the normal VSM channel with the VIP header label.
+    vip_publisher: Any = None
     last_diag: dict[str, Any] = field(default_factory=dict)
     _deep_seen: dict[str, int] = field(default_factory=dict)
     _sent_at: list[int] = field(default_factory=list)
@@ -1872,9 +1880,10 @@ class FlowEngineWorker:
             pass
 
     def _vip_bases(self) -> set[str]:
-        """Owner VIP universe (2026-12-29), bot_kv-cached 10m in RAM.
+        """Owner VIP bases (2026-12-29), bot_kv-cached 10m in RAM.
 
-        Empty set = restriction off (full universe).  Fail-open."""
+        KV ``sm_vip_symbols`` overrides the owner's code list when
+        set (see owner_laws.load_vip_bases).  Fail-open."""
         now = int(time.time() * 1000)
         cached_at, cached = getattr(self, "_vip_cache", (0, set()))
         if cached_at and now - int(cached_at) < 600_000:
@@ -1888,6 +1897,18 @@ class FlowEngineWorker:
                 result = set()
         self._vip_cache = (now, set(result))
         return set(result)
+
+    def _pub_for_state(self, state: Mapping[str, Any] | None):
+        """Channel publisher for a tracked position (owner 2026-12-29
+        VIP separation): VIP positions reply in the VIP futures
+        channel when configured, else in the normal VSM channel."""
+        try:
+            if (state or {}).get("vip") and \
+                    getattr(self, "vip_publisher", None) is not None:
+                return self.vip_publisher
+        except Exception:
+            pass
+        return self.publisher
 
     def _cooldown_ok(self, base: str, now_ms: int) -> bool:
         last = int(self._kv(f"cd:{base}", 0) or 0)
@@ -1933,18 +1954,21 @@ class FlowEngineWorker:
 
         for row in rows:
             base = str(row.get("base") or "").upper()
-            if not base or base in excluded:
+            if not base:
                 _deny("u_excl")
                 continue
-            if base in {str(x).upper() for x in self.cfg.exclude_assets}:
+            # Owner VIP universe (2026-12-29, list supplied): VIP is a
+            # SEPARATE routing lane, not a universe restriction -- the
+            # full universe still scans.  VIP bases bypass the megacap
+            # exclude list and the price cap (the owner's list includes
+            # BTC/ETH explicitly); every other hard gate still applies.
+            _is_vip_row = base in self._vip_bases()
+            if base in excluded and not _is_vip_row:
                 _deny("u_excl")
                 continue
-            # Owner VIP universe (2026-12-29): when the owner's own
-            # symbol list is set in bot_kv (``sm_vip_symbols``), the
-            # futures scan restricts to it exclusively.  Empty = off.
-            _vip = self._vip_bases()
-            if _vip and base not in _vip:
-                _deny("u_vip")
+            if base in {str(x).upper() for x in self.cfg.exclude_assets} \
+                    and not _is_vip_row:
+                _deny("u_excl")
                 continue
             info = meta.get(base) or {}
             rank = int(info.get("rank") or 0)
@@ -1974,7 +1998,8 @@ class FlowEngineWorker:
                 _deny("u_purity")
                 continue
             price = float(row.get("price") or 0.0)
-            if price <= 0 or price > float(self.cfg.max_price_usd):
+            if price <= 0 or (price > float(self.cfg.max_price_usd)
+                              and not _is_vip_row):
                 _deny("u_price")
                 continue
             vol_24h = float(row.get("quote_volume") or 0.0)
@@ -2009,6 +2034,16 @@ class FlowEngineWorker:
         # updates (never a new standalone card / new code).  After the
         # position closes the code is freed and the NEXT signal uses a new ID.
         base = str(sig.get("base") or "").upper()
+        # Owner VIP lane (2026-12-29): VIP symbols publish on the VIP
+        # routing (dedicated channel once configured, else the normal
+        # channel with the VIP header label) and tag the position so
+        # every domino/final reply follows the same channel.
+        _is_vip = False
+        try:
+            _is_vip = base in self._vip_bases()
+        except Exception:
+            _is_vip = False
+        _pub = self._pub_for_state({"vip": _is_vip} if _is_vip else {})
         # Protective-exit fresh-confirmation lock (owner 2026-12-28):
         # after a profit-lock / protective-floor exit this symbol may
         # not re-publish (either direction) until the pause passes and
@@ -2088,6 +2123,8 @@ class FlowEngineWorker:
         # MM / attach_chart_geometry / render_viva_chart).  On ANY failure the
         # legacy flow plan + chart keep the signal alive.
         sig_out: dict[str, Any] = dict(sig)
+        if _is_vip:
+            sig_out["vip"] = True
         plan = None
         bundle = None
         _q_reason = ""
@@ -2211,11 +2248,11 @@ class FlowEngineWorker:
                 getattr(self, "_albrox_plan_miss_n", 0)) + 1
             logger.warning("vsm_albrox_plan_none_chartless symbol=%s",
                            sig.get("symbol"))
-        chat_id = str(getattr(self.publisher, "chat_id", "") or "")
+        chat_id = str(getattr(_pub, "chat_id", "") or "")
         try:
             if self.separator is not None:
                 self.separator.maybe_send_before(
-                    self.publisher, chat_id=chat_id,
+                    _pub, chat_id=chat_id,
                     group_key=f"VSM:{code}")
             # Threading design (owner 2026-12-23: chart at the TOP of the
             # card — the chart is the root message, the text card replies
@@ -2230,28 +2267,28 @@ class FlowEngineWorker:
                     f"{'لانگ' if str(sig.get('direction')) == 'LONG' else 'شورت'}"
                 )
                 try:
-                    send_chart = getattr(self.publisher, "send_chart", None)
+                    send_chart = getattr(_pub, "send_chart", None)
                     if callable(send_chart):
                         root_id = int(send_chart(png, caption,
                                                  reply_to_message_id=0) or 0)
-                    elif hasattr(self.publisher, "send_photo"):
-                        root_id = int(self.publisher.send_photo(
+                    elif hasattr(_pub, "send_photo"):
+                        root_id = int(_pub.send_photo(
                             png, caption, reply_to_message_id=0) or 0)
                 except Exception:
                     logger.warning("flow_engine_chart_failed symbol=%s",
                                    sig.get("symbol"), exc_info=True)
             if root_id <= 0:
                 # Chart unavailable (or failed to send): fall back to text-first.
-                text_id = int(self.publisher.send(text) or 0)
+                text_id = int(_pub.send(text) or 0)
                 root_id = text_id
                 if png:
                     try:
-                        send_chart = getattr(self.publisher, "send_chart", None)
+                        send_chart = getattr(_pub, "send_chart", None)
                         if callable(send_chart):
                             chart_id = int(send_chart(
                                 png, caption, reply_to_message_id=root_id) or 0)
-                        elif hasattr(self.publisher, "send_photo"):
-                            chart_id = int(self.publisher.send_photo(
+                        elif hasattr(_pub, "send_photo"):
+                            chart_id = int(_pub.send_photo(
                                 png, caption,
                                 reply_to_message_id=root_id) or 0)
                     except Exception:
@@ -2259,7 +2296,7 @@ class FlowEngineWorker:
                                       sig.get("symbol"), exc_info=True)
             else:
                 # Chart is the root; the text card replies under it.
-                text_id = int(self.publisher.send(
+                text_id = int(_pub.send(
                     text, reply_to_message_id=root_id) or 0)
             if self.separator is not None:
                 self.separator.mark_posted(chat_id, group_key=f"VSM:{code}")
@@ -2271,7 +2308,8 @@ class FlowEngineWorker:
         self._sent_at.append(int(now_ms))
         self._track_position(sig_out, code=code, root_id=root_id,
                              chart_id=chart_id, now_ms=now_ms,
-                             text_id=text_id, confirm_text=text)
+                             text_id=text_id, confirm_text=text,
+                             publisher_chat_id=chat_id)
         try:
             from smart_money.outcome_log import (entry_feature_extra,
                                                  record_outcome)
@@ -2335,8 +2373,9 @@ class FlowEngineWorker:
                 "first_ts": int(seq_rec.get("first_ts") or now_ms),
                 "seq": seq,
             })
+            _hdr_vip = " · <b>پوزیشن VIP VSM</b>" if state.get("vip") else ""
             body = [
-                f"➕ <b>VSM · جریان سفارشات فیوچرز — UPDATE #{seq}</b>",
+                f"➕ <b>VSM · جریان سفارشات فیوچرز — UPDATE #{seq}</b>{_hdr_vip}",
                 f"🏷 <b>{base}</b> ({direction_fa})",
                 f"💰 <b>قیمت لایو:</b> <code>{price:.6g}</code>",
                 f"🆔 <code>{state.get('code')}</code>",
@@ -2345,11 +2384,12 @@ class FlowEngineWorker:
                 body.append(growth_line)
             text = "\n".join(body)
             reply_to = int(state.get("root_id") or 0)
+            _pub_u = self._pub_for_state(state)
             try:
                 if reply_to > 0:
-                    self.publisher.send(text, reply_to_message_id=reply_to)
+                    _pub_u.send(text, reply_to_message_id=reply_to)
                 else:
-                    self.publisher.send(text)
+                    _pub_u.send(text)
             except Exception:
                 logger.warning("flow_update_send_failed base=%s", base,
                                exc_info=True)
@@ -2365,7 +2405,8 @@ class FlowEngineWorker:
     # ── position tracking (TP/SL domino hits) ──
     def _track_position(self, sig: Mapping[str, Any], *, code: str,
                         root_id: int, chart_id: int, now_ms: int,
-                        text_id: int = 0, confirm_text: str = "") -> None:
+                        text_id: int = 0, confirm_text: str = "",
+                        publisher_chat_id: str = "") -> None:
         mm = dict(sig.get("mm") or {})
         state = {
             "code": code,
@@ -2396,7 +2437,11 @@ class FlowEngineWorker:
             "text_msg_id": int(text_id or root_id or 0),
             "confirm_text": str(confirm_text or ""),
             "results_last_mid": 0,
-            "chat_id": str(getattr(self.publisher, "chat_id", "") or ""),
+            # Owner VIP lane (2026-12-29): tagged so domino/final
+            # replies route to the same channel as the confirmation.
+            "vip": bool(sig.get("vip")),
+            "chat_id": str(publisher_chat_id
+                           or getattr(self.publisher, "chat_id", "") or ""),
             "e2": float(mm.get("entry2") or 0.0),
             "zone_resistance": float(sig.get("zone_resistance") or 0.0),
             "zone_support": float(sig.get("zone_support") or 0.0),
@@ -3293,8 +3338,12 @@ class FlowEngineWorker:
 
     def _setup_label_fa(self, state: Mapping[str, Any]) -> str:
         if str(state.get("lane") or "") == "ignite_vsm":
-            return "Ignite VSM · تایید حجم تکمیل‌شده"
-        return "VSM · جریان سفارشات فیوچرز"
+            _lbl = "Ignite VSM · تایید حجم تکمیل‌شده"
+        else:
+            _lbl = "VSM · جریان سفارشات فیوچرز"
+        if state.get("vip"):
+            _lbl += " · پوزیشن VIP VSM"
+        return _lbl
 
     def _main_code_line(self, state: Mapping[str, Any]) -> str:
         code = str(state.get("code") or "")
@@ -3642,11 +3691,12 @@ class FlowEngineWorker:
                 if msg_id <= 0 and not skip_hit_send:
                     try:
                         reply_to = int(attempt.get("last_msg_id") or 0)
+                        _pub_st = self._pub_for_state(attempt)
                         if reply_to > 0:
-                            msg_id = int(self.publisher.send(
+                            msg_id = int(_pub_st.send(
                                 card, reply_to_message_id=reply_to) or 0)
                         if msg_id <= 0:
-                            msg_id = int(self.publisher.send(card) or 0)
+                            msg_id = int(_pub_st.send(card) or 0)
                         delivered_main = msg_id > 0
                     except Exception:
                         logger.warning("flow_hit_send_failed code=%s label=%s",
@@ -3732,12 +3782,13 @@ class FlowEngineWorker:
                         if _warn_card:
                             try:
                                 _reply = int(new_state.get("last_msg_id") or 0)
+                                _pub_w = self._pub_for_state(new_state)
                                 if _reply > 0:
-                                    _warn_msg = int(self.publisher.send(
+                                    _warn_msg = int(_pub_w.send(
                                         _warn_card,
                                         reply_to_message_id=_reply) or 0)
                                 if _warn_msg <= 0:
-                                    _warn_msg = int(self.publisher.send(
+                                    _warn_msg = int(_pub_w.send(
                                         _warn_card) or 0)
                             except Exception:
                                 _warn_msg = 0
@@ -3935,17 +3986,18 @@ class FlowEngineWorker:
                     try:
                         reply_to = int(new_state.get("last_msg_id") or 0)
                         msg_id = 0
+                        _pub_st = self._pub_for_state(new_state)
                         if reply_to > 0:
-                            msg_id = int(self.publisher.send(
+                            msg_id = int(_pub_st.send(
                                 card, reply_to_message_id=reply_to) or 0)
                         if msg_id <= 0:
-                            msg_id = int(self.publisher.send(card) or 0)
+                            msg_id = int(_pub_st.send(card) or 0)
                         if msg_id > 0:
                             _final_delivered = True
                             new_state["last_msg_id"] = msg_id
                         if png:
                             self._send_photo_to(
-                                self.publisher, png, caption,
+                                _pub_st, png, caption,
                                 reply_to=int(new_state.get("last_msg_id") or 0))
                     except Exception:
                         logger.warning("flow_close_send_failed code=%s", code,
@@ -4219,11 +4271,12 @@ class FlowEngineWorker:
                     try:
                         _reply = int(state.get("last_msg_id") or 0)
                         _mid = 0
+                        _pub_st = self._pub_for_state(state)
                         if _reply > 0:
-                            _mid = int(self.publisher.send(
+                            _mid = int(_pub_st.send(
                                 card, reply_to_message_id=_reply) or 0)
                         if _mid <= 0:
-                            _mid = int(self.publisher.send(card) or 0)
+                            _mid = int(_pub_st.send(card) or 0)
                         sent_ok = _mid > 0
                     except Exception:
                         sent_ok = False

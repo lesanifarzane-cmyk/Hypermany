@@ -10,8 +10,13 @@
    back to the initial stop.
 3. One position per symbol per Tehran day (06:00 rollover), durable
    cross-lane bot_kv marker (smart_money.owner_laws).
-4. VIP universe: owner symbol list in bot_kv (``sm_vip_symbols``)
-   exclusively restricts futures + spot scans when set.
+4. VIP separation (owner 2026-12-29 evening, supersedes the nonce-90
+   universe restriction): the owner's code list forms a separate
+   routing lane -- VIP cards publish to dedicated VIP channels when
+   configured (else the normal channels with the VIP header label),
+   VIP spot symbols leave the regular spot list, and VIP positions
+   carry a ``vip`` tag for separate app statistics.  Spot horizon:
+   mid/long-term only (4h/1d/1w ALBROX picks, no short-term TFs).
 5. Spot ALBROX plan: spot stop/targets/chart come from the ALBROX
    engines via an interval-mapping klines adapter; failures fall
    back to the legacy spot levels.
@@ -75,14 +80,26 @@ def test_normalize_vip_symbols():
 
 
 def test_load_vip_bases_empty_means_off():
-    assert ol.load_vip_bases(lambda k, d=None: d) == set()
+    # Owner VIP law (2026-12-29 evening, supersedes nonce-90): the
+    # owner's list lives in code (smart_money.vip_symbols); an empty
+    # KV key falls back to it, a non-empty KV list overrides it.
+    from smart_money.vip_symbols import vip_set
+    assert ol.load_vip_bases(lambda k, d=None: d) == vip_set()
     assert ol.load_vip_bases(lambda k, d=None: ["BTC"]) == {"BTC"}
-    assert ol.load_vip_bases(None) == set()
+    assert ol.load_vip_bases(None) == vip_set()
+    assert {"BTC", "SOL", "XRP", "ASTER", "ASTR", "RENDER", "RNDR"} <= vip_set()
 
 
 def test_flow_eligible_universe_vip_restriction():
+    # Owner VIP law (2026-12-29 evening, supersedes the nonce-90
+    # universe restriction): VIP is a SEPARATE ROUTING lane, not a
+    # universe restriction -- the full universe still scans.  VIP
+    # bases bypass only the megacap exclude list and the price cap
+    # (the owner's list includes BTC/ETH); all other gates apply.
     eng = fe.FlowEngineWorker.__new__(fe.FlowEngineWorker)
     eng.cfg = fe.FlowEngineConfig()
+    eng.cfg.exclude_assets = {"AAA"}
+    eng.cfg.max_price_usd = 0.5
     eng.kv_get = lambda k, d=None: ["AAA"] if k == ol.VIP_KV_KEY else d
     rows = [
         {"base": "AAA", "price": 1.0, "quote_volume": 5_000_000.0,
@@ -94,9 +111,10 @@ def test_flow_eligible_universe_vip_restriction():
                     "tags": [], "section": "USDT-M"}}
     out, rejects = eng._eligible_universe(rows, meta, set())
     bases = [str(r.get("base")) for _s, r, _rk in out]
-    assert "AAA" in bases
-    assert "ZZZZ" not in bases
-    assert rejects.get("u_vip", 0) >= 1
+    assert "AAA" in bases        # VIP: exclude-list + price cap bypassed
+    assert "ZZZZ" not in bases   # non-VIP: price cap still applies
+    assert rejects.get("u_vip", 0) == 0
+    assert rejects.get("u_price", 0) >= 1
 
 
 # ── RR-pass timeframe partition ──────────────────────────────────────────
@@ -277,7 +295,7 @@ def test_spot_albrox_plan_overrides_levels(monkeypatch):
             "tp_sources": [], "render_zones": [], "tf": "1h",
             "style": "SCALP", "risk": 5.0, "quality_reject": "", "veto": ""}
     monkeypatch.setattr(vx, "build_albrox_plan",
-                        lambda sig, klines_loader=None: (plan, {"1h": None}))
+                        lambda sig, klines_loader=None, **_kw: (plan, {"1h": None}))
     eng = _spot_worker(lambda *a, **k: [])
     sig = SimpleNamespace(base="AAA", symbol="AAAUSDT", price=100.0,
                           invalidation=85.0, targets=(115.0, 135.0, 165.0))
@@ -295,10 +313,169 @@ def test_spot_albrox_plan_rejected_falls_back(monkeypatch):
     bad = {"stop": 95.0, "ladder": {"targets": [105.0, 110.0, 115.0]},
            "quality_reject": "EV_LOW", "veto": ""}
     monkeypatch.setattr(vx, "build_albrox_plan",
-                        lambda sig, klines_loader=None: (bad, {}))
+                        lambda sig, klines_loader=None, **_kw: (bad, {}))
     eng = _spot_worker(lambda *a, **k: [])
     sig = SimpleNamespace(base="AAA", symbol="AAAUSDT", price=100.0,
                           invalidation=85.0, targets=(115.0, 135.0, 165.0))
     got_plan, _b = eng._try_spot_albrox_plan(sig)
     assert got_plan is None
     assert sig.targets == (115.0, 135.0, 165.0)  # untouched legacy levels
+
+
+# ── VIP separation package (owner 2026-12-29 evening) ────────────────────
+
+def test_owner_vip_list_supplied_including_aliases():
+    from smart_money.vip_symbols import VIP_SYMBOLS, is_vip, vip_set
+    got = vip_set()
+    for base in ("STRK", "BLESS", "BTC", "XRP", "SOL", "ENA", "DOGE",
+                 "ETH", "ASTER", "ASTR", "FOLKS", "HOME", "IRYS", "MNT",
+                 "NEAR", "ARB", "CHZ", "1INCH", "GRAM", "FIL", "ICP",
+                 "HBAR", "RENDER", "RNDR", "ENS", "S", "ONDO", "LDO",
+                 "ZK", "ZEN", "SUI", "MON", "PLUME", "PYTH", "LINK",
+                 "SHIB", "PEPE", "WLD", "KITE", "TIA"):
+        assert base in got, base
+    assert is_vip("BTCUSDT") and is_vip("sui") and not is_vip("ZZZZUSDT")
+    assert len(VIP_SYMBOLS) >= 38
+
+
+class _StubPub:
+    chat_id = "-1001"
+
+    def __init__(self):
+        self.sent: list = []
+
+    def send(self, text, reply_to_message_id=0):
+        self.sent.append(text)
+        return len(self.sent)
+
+
+def test_flow_pub_for_state_vip_routing():
+    main, vip = _StubPub(), _StubPub()
+    eng = fe.FlowEngineWorker.__new__(fe.FlowEngineWorker)
+    eng.publisher = main
+    eng.vip_publisher = vip
+    assert eng._pub_for_state({"vip": True}) is vip
+    assert eng._pub_for_state({"vip": False}) is main
+    assert eng._pub_for_state({}) is main
+    eng.vip_publisher = None
+    # Transitional law: no VIP channel configured yet -> normal channel.
+    assert eng._pub_for_state({"vip": True}) is main
+
+
+def test_flow_setup_label_vip_suffix():
+    eng = fe.FlowEngineWorker.__new__(fe.FlowEngineWorker)
+    assert "پوزیشن VIP VSM" in eng._setup_label_fa(
+        {"vip": True, "lane": "scorer"})
+    assert "VIP" not in eng._setup_label_fa({"lane": "scorer"})
+
+
+def _flow_card_sig(vip=False):
+    mm = fe.compute_flow_mm(price=100.0, direction="LONG", low_10h=97.0,
+                            high_10h=104.0, cfg=fe.FlowEngineConfig())
+    return {
+        "symbol": "BTCUSDT", "direction": "LONG", "lane": "ACCUM_FLOW",
+        "price": 100.0, "mm": mm, "detected_at_ms": 1_797_200_000_000,
+        "executed_buy_15m_usd": 3_000_000.0,
+        "executed_sell_15m_usd": 1_800_000.0, "buy_share_15m": 0.625,
+        "cvd_1h_usd": 1_200_000.0, "depth_ratio_5pct": 1.4,
+        "depth_ratio_10pct": 1.2, "depth_ratio_20pct": 1.1,
+        "bid_5pct_usd": 4_000_000.0, "ask_5pct_usd": 2_800_000.0,
+        "vol_ratio": 3.2, "zone_top": 101.0, "zone_bottom": 97.5,
+        "range_12_pct": 4.2, "low_10h": 97.0,
+        "reasons": ["انباشت خریدهای اجرایی"], "vip": bool(vip),
+    }
+
+
+def test_flow_card_vip_header_label(monkeypatch):
+    import smart_money.card_text as ct
+    import smart_money.completed_volume as cv
+    monkeypatch.setattr(ct, "fetch_live_price", lambda *a, **k: 100.0,
+                        raising=False)
+    monkeypatch.setattr(cv, "buy_sell_net", lambda *a, **k: None,
+                        raising=False)
+    vip_card = fe.format_flow_signal_card_fa(_flow_card_sig(vip=True),
+                                             code="VIVA-VSM-F000001")
+    assert "پوزیشن VIP VSM" in vip_card.splitlines()[0]
+    plain = fe.format_flow_signal_card_fa(_flow_card_sig(vip=False),
+                                          code="VIVA-VSM-F000002")
+    assert "VIP" not in plain.splitlines()[0]
+
+
+def test_spot_card_vip_header_and_horizon(monkeypatch):
+    import smart_money.card_text as ct
+    import smart_money.completed_volume as cv
+    from smart_money.spot_hunter import (SpotHunterSignal,
+                                          format_spot_hunter_card_fa)
+    monkeypatch.setattr(cv, "completed_volume_section",
+                        lambda *a, **k: "", raising=False)
+    monkeypatch.setattr(cv, "executed_flow_summary",
+                        lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(ct, "fetch_live_price", lambda *a, **k: 0.05,
+                        raising=False)
+    kw = dict(
+        base="BTC", symbol="BTCUSDT", primary_venue="OURBIT",
+        also_on_binance=True, also_on_ourbit=True,
+        price=0.05, entry_low=0.048, entry_high=0.052,
+        invalidation=0.044, targets=(0.0575, 0.0675, 0.0825),
+        vol_2h_usd=2_000_000.0, base_vol_2h_usd=40_000_000.0, vol_ratio=2.4,
+        taker_buy_2h_usd=1_400_000.0, base_taker_buy_2h_usd=28_000_000.0,
+        taker_buy_ratio=2.1, buy_share=0.68, buy_share_lift=0.12,
+        bar_return_pct=4.0, dist_from_low_pct=6.0, prior_range_pct=9.0,
+        upper_wick_ratio=0.1, persistent_bars=3, score=82, grade="A+",
+        bid_depth_2pct_usd=850_000.0, spread_pct=0.04,
+        detected_at_ms=1_800_000_000_000, public_code="VIVA-VSMS-P000001",
+        mcap_rank=120, market_cap_usd=900_000_000.0,
+        accum_mode="PERSISTENT", market_tier="CORE",
+        zone_kind="ACCUMULATION", zone_confidence=0.7,
+        zone_support=0.046, zone_resistance=0.055,
+        reasons=["انباشت تدریجی خریداران"],
+    )
+    vip_sig = SpotHunterSignal(**kw, vip=True, daily_vol_trend_pct=25.0)
+    card = format_spot_hunter_card_fa(vip_sig)
+    assert "پوزیشن VIP VSMS" in card.splitlines()[0]
+    # Owner spot horizon law: mid/long-term framing, no short-term TF.
+    assert "4H/1D/1W" in card
+    assert "حجم تکمیل‌شده روزانه" in card
+    assert "+25.0٪" in card
+    plain = format_spot_hunter_card_fa(SpotHunterSignal(**kw))
+    assert "VIP" not in plain.splitlines()[0]
+
+
+def test_spot_worker_vip_routing():
+    from smart_money.spot_hunter import SpotHunterWorker
+    main, vip = _StubPub(), _StubPub()
+    eng = object.__new__(SpotHunterWorker)
+    eng.publisher = main
+    eng.vip_publisher = vip
+    eng._vip_cache = (0, set())
+    eng._kv_get = lambda k, d=None: d
+    assert eng._pub_for_base("BTC") is vip
+    assert eng._pub_for_base("ZZZZ") is main
+    assert eng._pub_for_rec({"vip": True}) is vip
+    assert eng._pub_for_rec({}) is main
+    eng.vip_publisher = None
+    assert eng._pub_for_base("BTC") is main  # transitional law
+
+
+def test_build_albrox_plan_pick_tfs_restricts_candidates(monkeypatch):
+    # Owner spot horizon law: pick_tfs restricts plan selection to
+    # the listed (mid/long) timeframes even when a short TF scores
+    # higher.
+    import smart_money.vsm_albrox as vx
+    bundle = {"30m": object(), "4h": object(), "1d": object()}
+    monkeypatch.setattr(vx, "load_albrox_frames",
+                        lambda symbol, klines_loader=None, **_kw: bundle)
+    evals = {
+        "30m": _fake_eval("30m", 99, [101.0, 102.0, 103.0], 4.0, True),
+        "4h": _fake_eval("4h", 40, [104.0, 108.0, 112.0], 4.0, True),
+        "1d": _fake_eval("1d", 60, [106.0, 110.0, 114.0], 4.0, True),
+    }
+    monkeypatch.setattr(vx, "_evaluate_tf",
+                        lambda b, tf, frame, entry, direction: evals.get(tf))
+    built = vx.build_albrox_plan(
+        {"base": "AAA", "symbol": "AAAUSDT", "direction": "LONG",
+         "price": 100.0},
+        klines_loader=lambda *a, **k: [], pick_tfs=("4h", "1d", "1w"))
+    assert built is not None
+    plan, _bundle = built
+    assert plan["tf"] in ("4h", "1d")

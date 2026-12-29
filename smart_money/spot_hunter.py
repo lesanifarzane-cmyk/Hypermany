@@ -201,6 +201,16 @@ class SpotHunterSignal:
     accum_mode: str = "SURGE"
     market_tier: str = "CORE"       # "CORE", "HIGH_GROWTH", or "WATCHLIST"
     is_watchlist: bool = False
+    # Owner VIP lane (2026-12-29): True when the symbol is on the
+    # owner's VIP list -- the card carries the VIP header label and
+    # the signal routes to the VIP spot channel when configured.
+    vip: bool = False
+    # Owner spot horizon law (2026-12-29): completed DAILY volume
+    # trend (last 3 completed days vs the prior 3, %) measured at
+    # emit time; None = not measured (thin tape).  Diagnostic line
+    # on the card -- rising completed volume + readable depth is
+    # the careful-confirmation evidence for low-volume names.
+    daily_vol_trend_pct: float | None = None
     # Accumulation/distribution zones (owner 2026-12-24) — pure geometry on
     # the 2h tape (spot is long-only, so LONG-biased zones).
     zone_kind: str = "ACCUMULATION"
@@ -1119,8 +1129,11 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
                 f"🕓 هشدار اول: <b>{_tehran_clock(sig.first_alert_ms)}</b> · "
                 f"قیمت اول: <code>{_fmt_price(sig.first_alert_price)}</code>"
             )
-    style_tf = f" · <b>{_esc(sig.grade or 'A')} · 2H</b>"
-    head = ("🟢 <b>VSMS · جریان سفارشات اسپات</b>"
+    # Owner spot horizon law (2026-12-29): spot is mid/long-term only
+    # (4h/daily/weekly) -- no short-term framing on the card.
+    style_tf = f" · <b>{_esc(sig.grade or 'A')} · میان‌مدت/بلندمدت (4H/1D/1W)</b>"
+    _hdr_vip = " · <b>پوزیشن VIP VSMS</b>" if getattr(sig, "vip", False) else ""
+    head = ("🟢 <b>VSMS · جریان سفارشات اسپات</b>" + _hdr_vip
             + (f" · <b>UPDATE #{max(1, int(sig.repeat_seq))}</b>"
                if sig.is_repeat else ""))
     lines = [
@@ -1199,6 +1212,25 @@ def format_spot_hunter_card_fa(sig: SpotHunterSignal) -> str:
     _q_line = (f"• <b>حجم ۲ ساعته:</b> <b>{_fmt_usd(float(sig.vol_2h_usd or 0.0))}</b>"
                f" · <b>رده قیمتی:</b> <b>{_esc(price_tag)}</b>")
     lines.append(_q_line)
+    # Owner spot horizon diagnostics (2026-12-29): completed-volume
+    # trend on the daily frame + order-book depth -- the careful
+    # confirmation evidence, especially for low-volume names.
+    _dvt = getattr(sig, "daily_vol_trend_pct", None)
+    if _dvt is not None:
+        try:
+            _dvt_f = float(_dvt)
+            _dvt_word = ("روند صعودی حجم تکمیل‌شده" if _dvt_f > 2.0
+                         else "روند نزولی حجم تکمیل‌شده" if _dvt_f < -2.0
+                         else "حجم تکمیل‌شده روزانه پایدار")
+            lines.append(
+                f"• <b>روند حجم تکمیل‌شده روزانه (۳ روز اخیر در برابر ۳ روز قبل):</b> "
+                f"<b>{_dvt_f:+.1f}٪</b> · {_dvt_word}")
+        except Exception:
+            pass
+    if float(getattr(sig, "bid_depth_2pct_usd", 0.0) or 0.0) > 0:
+        lines.append(
+            f"• <b>عمق خرید ۲٪ دفتر سفارشات:</b> "
+            f"<b>{_fmt_usd(float(sig.bid_depth_2pct_usd or 0.0))}</b>")
     _venue_txt = ("Ourbit Spot (ارز معتبر)" if str(sig.primary_venue or "").upper()
                   == "OURBIT" else "Binance → Ourbit Spot")
     lines.append(f"• <b>صرافی:</b> <b>{_esc(_venue_txt)}</b>")
@@ -1413,9 +1445,16 @@ class SpotHunterWorker:
         credibility_fn=get_ourbit_spot_credibility,
         results_publisher: Any = None,
         price_fn: Callable[[str], float] | None = None,
+        vip_publisher: Any = None,
     ):
         self.cfg = cfg
         self.publisher = publisher
+        # Owner VIP lane (2026-12-29): dedicated VIP spot channel
+        # publisher; None until the owner announces the channel --
+        # VIP cards then publish in the normal spot channel carrying
+        # the «پوزیشن VIP VSMS» header label.
+        self.vip_publisher = vip_publisher
+        self._vip_cache: tuple[int, set[str]] = (0, set())
         self.next_code_fn = next_code_fn
         self.separator = separator
         self._kv_get = kv_get
@@ -1438,6 +1477,44 @@ class SpotHunterWorker:
         self._bars_by_base: dict[str, Any] = {}
         self.last_error = ""
         self.last_diag: dict[str, Any] = {}
+
+    def _vip_bases_cached(self, now_ms: int) -> set[str]:
+        """Owner VIP bases (2026-12-29), bot_kv-cached 10m in RAM."""
+        cached_at, cached = self._vip_cache
+        if cached_at > 0 and (now_ms - cached_at) < 600_000:
+            return set(cached)
+        result: set[str] = set()
+        try:
+            from smart_money.owner_laws import load_vip_bases
+            result = load_vip_bases(self._kv_get)
+        except Exception:
+            result = set()
+        self._vip_cache = (int(now_ms), set(result))
+        return set(result)
+
+    def _pub_for_base(self, base: str):
+        """Channel publisher for a spot base (owner VIP law): VIP
+        bases go to the VIP spot channel when configured, else --
+        transitionally -- the normal spot channel (card still carries
+        the VIP header label via ``sig.vip``)."""
+        try:
+            if self.vip_publisher is not None and \
+                    str(base or "").upper() in self._vip_bases_cached(
+                        int(time.time() * 1000)):
+                return self.vip_publisher
+        except Exception:
+            pass
+        return self.publisher
+
+    def _pub_for_rec(self, rec: Mapping[str, Any]):
+        """Publisher for a tracked spot record (VIP-tagged records
+        follow their confirmation channel)."""
+        try:
+            if rec and rec.get("vip") and self.vip_publisher is not None:
+                return self.vip_publisher
+        except Exception:
+            pass
+        return self.publisher
 
     def _load_watchlist(self, now_ms: int) -> set[str]:
         """Load manual watchlist from ``bot_kv`` (cached 10m in RAM; read-only)."""
@@ -1529,16 +1606,11 @@ class SpotHunterWorker:
         """Run one scan over the Ourbit Spot catalog and return ranked signals."""
         now = int(now_ms or time.time() * 1000)
         watchlist = self._load_watchlist(now)
-        # Owner VIP universe (2026-12-29): when ``sm_vip_symbols`` is
-        # set in bot_kv, ONLY those symbols scan (spot + futures share
-        # the one list).  Empty = restriction off.
-        vip_bases: set[str] = set()
-        if self._kv_get is not None:
-            try:
-                from smart_money.owner_laws import load_vip_bases
-                vip_bases = load_vip_bases(self._kv_get)
-            except Exception:
-                vip_bases = set()
+        # Owner VIP law (2026-12-29 evening, supersedes the nonce-90
+        # pool restriction): VIP is a ROUTING separation, not a scan
+        # restriction -- the full pool scans; VIP signals are tagged
+        # (``sig.vip``) and routed to the VIP spot channel when
+        # configured (transitionally the normal channel + label).
         eff_max_rank = (
             int(self.cfg.max_mcap_rank)
             if self.cfg.enable_high_growth_tier
@@ -1588,9 +1660,6 @@ class SpotHunterWorker:
                 continue
             if r.get("maintain_reason") or r.get("market_order_enabled") is False:
                 self._bump_reject("pool_maintain")
-                continue
-            if vip_bases and base not in vip_bases:
-                self._bump_reject("pool_vip")
                 continue
             in_wl = base in watchlist
             # Owner 2026-12-26: the assessment-zone window NO LONGER
@@ -1724,6 +1793,13 @@ class SpotHunterWorker:
             )
             if sig is not None:
                 sig.is_watchlist = in_wl
+                # Owner VIP lane (2026-12-29): tag VIP-list signals so
+                # the card carries the VIP header label and routing
+                # sends them to the VIP spot channel when configured.
+                try:
+                    sig.vip = base in self._vip_bases_cached(now)
+                except Exception:
+                    sig.vip = False
                 sig.market_tier = self._classify_tier(rank, mcap, is_watchlist=in_wl)
                 found.append(sig)
 
@@ -1794,7 +1870,8 @@ class SpotHunterWorker:
     # Any ALBROX failure falls back to the legacy spot levels/chart so a
     # chart outage never loses a confirmation.
     _SPOT_TF_MAP = {"5m": "Min5", "15m": "Min15", "30m": "Min30",
-                    "1h": "Min60", "4h": "Hour4", "1d": "Day1"}
+                    "1h": "Min60", "4h": "Hour4", "1d": "Day1",
+                    "1w": "Week1"}
 
     def _spot_albrox_loader(self, symbol: str, *, interval: str = "1h",
                             limit: int = 120):
@@ -1822,12 +1899,18 @@ class SpotHunterWorker:
         own confirmation law; ALBROX must never veto a spot signal)."""
         try:
             from smart_money.vsm_albrox import build_albrox_plan
+            # Owner spot horizon law (2026-12-29): spot (regular + VIP)
+            # is mid/long-term ONLY -- 4h/daily/weekly frames, no
+            # short-term timeframes; ALBROX targets become the
+            # mid/long-term ladder via _apply_spot_albrox_plan.
             built = build_albrox_plan(
                 {"base": str(sig.base or "").upper(),
                  "symbol": str(sig.symbol or f"{sig.base}USDT"),
                  "direction": "LONG",
                  "price": float(sig.price or 0.0)},
-                klines_loader=self._spot_albrox_loader)
+                klines_loader=self._spot_albrox_loader,
+                pick_tfs=("4h", "1d", "1w"),
+                chart_tfs=("4h", "1d", "1w"))
         except Exception:
             return None, None
         if not built:
@@ -1878,7 +1961,8 @@ class SpotHunterWorker:
                 from smart_money.vsm_albrox import (
                     load_albrox_frames, render_albrox_chart)
                 bundle2 = load_albrox_frames(
-                    str(symbol or ""), klines_loader=self._spot_albrox_loader)
+                    str(symbol or ""), klines_loader=self._spot_albrox_loader,
+                    chart_tfs=("4h", "1d", "1w"))
                 if bundle2 is not None:
                     png = render_albrox_chart(
                         plan, bundle2, code=str(code or ""),
@@ -1952,7 +2036,10 @@ class SpotHunterWorker:
     def _spot_code_line(self, rec: Mapping[str, Any]) -> str:
         code = str(rec.get("code") or "")
         esc = html.escape(code, quote=False)
-        chat = str(getattr(self.publisher, "chat_id", "") or "")
+        # The confirmation's own chat wins (VIP records live in the
+        # VIP channel once configured -- owner 2026-12-29).
+        chat = str(rec.get("chat_id") or ""
+                   or getattr(self.publisher, "chat_id", "") or "")
         mid = int(rec.get("msg_id") or rec.get("last_msg_id") or 0)
         link = ""
         if chat and mid:
@@ -2027,7 +2114,7 @@ class SpotHunterWorker:
                             tps=tps, hits=hits, now_ms=int(now_ms))
                         _umid = 0
                         if publish:
-                            _umid = int(self.publisher.send(
+                            _umid = int(self._pub_for_rec(rec).send(
                                 _utext,
                                 reply_to_message_id=int(
                                     rec.get("last_msg_id")
@@ -2331,12 +2418,35 @@ class SpotHunterWorker:
                 except Exception:
                     _albrox_plan, _albrox_bundle = None, None
                     _albrox_snapshot = {}
+            # Owner spot horizon diagnostic (2026-12-29): completed
+            # daily volume trend (last 3 completed days vs prior 3).
+            # Best-effort -- thin tapes simply leave it unmeasured.
+            if getattr(sig, "daily_vol_trend_pct", None) is None:
+                try:
+                    _dbars = self._ourbit_klines(
+                        str(sig.symbol or f"{sig.base}USDT"),
+                        interval="Day1", limit=14) or []
+                    _done = [b for b in _dbars
+                             if int(b.get("close_time_ms") or 0) <= now
+                             and float(b.get("volume_quote") or 0.0) > 0]
+                    if len(_done) >= 6:
+                        _last3 = sum(float(b["volume_quote"]) for b in _done[-3:])
+                        _prior3 = sum(float(b["volume_quote"]) for b in _done[-6:-3])
+                        if _prior3 > 0:
+                            sig.daily_vol_trend_pct = (
+                                (_last3 - _prior3) / _prior3 * 100.0)
+                except Exception:
+                    pass
             text = format_spot_hunter_card_fa(sig)
+            # Owner VIP lane (2026-12-29): VIP bases route to the VIP
+            # spot channel when configured; transitionally they stay
+            # in the normal spot channel with the VIP header label.
+            _pub = self._pub_for_base(sig.base)
             try:
                 if self.separator is not None and not sig.is_repeat:
                     self.separator.maybe_send_before(
-                        self.publisher,
-                        chat_id=str(getattr(self.publisher, "chat_id", "") or ""),
+                        _pub,
+                        chat_id=str(getattr(_pub, "chat_id", "") or ""),
                         group_key=f"SPOT:{sig.public_code}",
                     )
                 # Chart ROOT at confirmation (owner 2026-12-29: a
@@ -2367,19 +2477,19 @@ class SpotHunterWorker:
                         _png = None
                 if _png:
                     chart_id = self._send_photo_safe(
-                        self.publisher, _png,
+                        _pub, _png,
                         f"📊 <b>{sig.symbol}</b> · چارت تأیید اسپات · "
                         f"{sig.public_code}")
                 else:
                     logger.warning(
                         "spot_confirm_chart_missing base=%s code=%s",
                         sig.base, sig.public_code)
-                msg_id = self.publisher.send(
+                msg_id = _pub.send(
                     text,
                     reply_to_message_id=int(chart_id or reply_to or 0))
                 if self.separator is not None and not sig.is_repeat:
                     self.separator.mark_posted(
-                        str(getattr(self.publisher, "chat_id", "") or ""),
+                        str(getattr(_pub, "chat_id", "") or ""),
                         group_key=f"SPOT:{sig.public_code}",
                     )
                 cds[sig.base] = {
@@ -2399,8 +2509,10 @@ class SpotHunterWorker:
                     "last_update_price": float(sig.price or 0.0),
                     "last_update_ms": int(now),
                     # Owner 2026-12-27: exact chat of the confirmation
-                    # card (bot open-position links).
-                    "chat_id": str(getattr(self.publisher, "chat_id", "") or ""),
+                    # card (bot open-position links).  VIP records keep
+                    # their VIP-channel binding (owner 2026-12-29).
+                    "chat_id": str(getattr(_pub, "chat_id", "") or ""),
+                    "vip": bool(getattr(sig, "vip", False)),
                     "entry": float(first_rec.get("entry") or sig.price or 0.0),
                     "sl": float(first_rec.get("sl") or sig.invalidation or 0.0),
                     "tp1": float(first_rec.get("tp1") or (sig.targets[0] if len(sig.targets or ()) > 0 else 0.0)),
