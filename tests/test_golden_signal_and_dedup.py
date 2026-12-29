@@ -154,8 +154,10 @@ def test_spot_repeat_suppressed_while_active_then_fresh_card(monkeypatch):
     worker._state["cooldowns"]["VIRTUAL"]["status"] = "CLOSED"
     worker._save_state()
     # After the close the next signal is a FRESH standalone card with
-    # a NEW code, never a reply.
-    assert worker.step(now_ms=t0 + 9 * 3_600_000 + 60_000, publish=True) == 1
+    # a NEW code, never a reply.  Owner 2026-12-29: the daily law bars
+    # a same-Tehran-day re-open (t0 is 18:10 Tehran; +9h is still the
+    # same 06:00 window) -- the fresh card lands the next trading day.
+    assert worker.step(now_ms=t0 + 30 * 3_600_000 + 60_000, publish=True) == 1
 
     assert len(pub.sent) == 2
     first, second = pub.sent
