@@ -548,20 +548,21 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
 
         if risk < SM_STOP_MIN_ATR_MULT * atr:
             return None
-    # Calibration 2026-12-27 (owner: remove second entry, refine entry
-    # location): an extremely wide structural stop means the entry sits far
-    # from invalidation — a risky location.  Reject this timeframe's plan
-    # (another TF may still qualify; risk-based margin sizing handles the
-    # merely-wide ones by shrinking size instead of moving the stop).
-    if entry > 0 and (risk / entry) > 0.10:
-        return None
+    # Owner 2026-12-29 (selective restore of the 2026-12-26 70% vintage):
+    # the calibration-era ">10% stop distance" TF rejection is REMOVED.
+    # On 2026-12-27 it (with the HTF filter below) pushed plans onto the
+    # ungated legacy fallback; today the RR/EV payout gate is the sole
+    # decider of stop width, and the $10 risk-budget sizing caps the
+    # dollar loss of any wide structural stop.  The >=1.5xATR floor
+    # above still keeps the stop out of one-bar noise.
     target_cands, all_trig_rz = collect_target_zones(
         bundle, tf, entry, direction, atr=atr,
         entry_low=entry, entry_high=entry)
-    # TF purity (owner 2026-12-27): NOTHING from another timeframe may enter
-    # the trigger-timeframe plan — HTF zones/swings are dropped from the
-    # target ladder (render zones were already trigger-only).
-    target_cands = [c for c in (target_cands or ()) if not c.get("is_htf")]
+    # Owner 2026-12-29: HTF zone/swing candidates are BACK in the ladder
+    # pool (the 2026-12-26 vintage law).  They carry the quality bonus in
+    # collect_target_zones and snap TP1..3 to real higher-timeframe
+    # supply/demand instead of blind percentage fallbacks; render zones
+    # stay trigger-TF only (collect_target_zones already does that).
     ladder, tp_sources, matched_rz = build_smart_money_ladder(
         entry, stop_val, direction, tf,
         target_candidates=target_cands, atr=atr,
@@ -586,12 +587,22 @@ def _evaluate_tf(bundle: Mapping[str, Any], tf: str, frame, entry: float,
     legality["zone"] = _zinfo
     if _zveto and not veto:
         veto = _zveto
+    # Payout structure of THIS timeframe's ladder (owner 2026-12-29):
+    # computed per TF so build_albrox_plan can prefer RR-passing
+    # timeframes instead of withholding the whole signal when the
+    # top-scored TF fails the RR/EV gate.
+    _ladder_targets = [float(t) for t in ((ladder or {}).get("targets") or ())] \
+        if isinstance(ladder, Mapping) else []
+    _rr_reason, _rr_tp1, _ev_r = quality_reject_for(
+        entry, _ladder_targets, risk)
     return {
         "tf": tf, "frame": frame, "atr": atr, "stop": stop_val,
         "sl_info": sl_info, "ladder": ladder, "tp_sources": tp_sources,
         "matched_rz": matched_rz, "all_trig_rz": all_trig_rz,
         "base_score": base_score, "e2": entry, "risk": risk,
         "veto": veto, "legality": legality,
+        "rr_tp1": float(_rr_tp1), "ev_r": float(_ev_r),
+        "rr_pass": bool(_ladder_targets) and not _rr_reason,
     }
 
 
@@ -704,6 +715,16 @@ def build_albrox_plan(sig: Mapping[str, Any], *,
     # it is then withheld via quality_reject below (never legacy-published).
     legal = [e for e in evaluated if not e.get("veto")]
     pool = legal or evaluated
+    # RR partition (owner 2026-12-29 selective restore): within the legal
+    # pool, timeframes whose payout structure passes the RR/EV gate win
+    # first -- the top-scored TF failing RR no longer withholds a signal
+    # another TF could have carried (2026-12-26 vintage published the
+    # best structural plan; this keeps that behaviour inside today's
+    # payout protection).  No RR-passing TF -> best overall is taken and
+    # withheld via quality_reject below, exactly as before.
+    rr_pool = [e for e in pool if e.get("rr_pass")]
+    if rr_pool:
+        pool = rr_pool
     pool.sort(key=lambda r: (r["base_score"], r["tf"] == "4h",
                              r["tf"] == "1h"), reverse=True)
     best = pool[0]
