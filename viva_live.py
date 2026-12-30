@@ -230,7 +230,22 @@ def _open_futures(get_json) -> list[dict[str, Any]]:
         codes = get_json("sm_flow:pos_index", []) or []
     except Exception:
         codes = []
+    # Ghost guard (owner 2026-12-30): outcome_log is source of truth;
+    # a code that already has a CLOSE must never show LIVE even if
+    # its KV state is still OPEN (deploy crash between close+index-remove).
+    _closed_codes: set[str] = set()
+    try:
+        from smart_money.outcome_log import load_outcomes
+        for _r in load_outcomes(since_ms=_anchor_ms()) or ():
+            if str((_r or {}).get("event") or "").upper() == "CLOSE":
+                _c = str((_r or {}).get("code") or "")
+                if _c:
+                    _closed_codes.add(_c)
+    except Exception:
+        pass
     for code in list(codes):
+        if str(code) in _closed_codes:
+            continue
         try:
             st = get_json(f"sm_flow:pos:{code}", {}) or {}
         except Exception:
@@ -1217,7 +1232,7 @@ function renderVip(d){
 }
 function renderPos(){
   if(!S)return;
-  const all=(S.open_futures||[]).concat(S.open_spot||[]).concat(S.open_spot_vip||[]);
+  const all=(S.open_futures||[]).concat(S.open_spot||[]).concat(S.open_vip||[]).concat(S.open_spot_vip||[]);
   const code=POS_LANE==='spot'?selS:POS_LANE==='vip'?selV:POS_LANE==='vipspot'?selVS:selF;
   const c=all.find(x=>x.code===code);
   $('pos-title').innerHTML=c?esc(c.symbol)+' · '+(c.direction==='SHORT'?'شورت 🔴':'لانگ 🟢')

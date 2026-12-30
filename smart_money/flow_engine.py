@@ -4333,6 +4333,40 @@ class FlowEngineWorker:
                 self._kv_set("pending_finals", remaining)
         except Exception:
             pass
+        # ── stale index heal (owner 2026-12-30 VIP ghost): a code that
+        # is already CLOSED in the durable log but still sits in
+        # sm_flow:pos_index keeps a LIVE chip forever until a real
+        # price tick trips its close path.  Reconcile it here: drop any
+        # index entry whose durable state is CLOSED or whose code is
+        # in close_codes (deploy killed between close+remove).
+        try:
+            _idx = [c for c in (self._kv("pos_index", []) or []) if c]
+            _cleaned = []
+            _changed = False
+            for _c in _idx:
+                _st = self._kv(f"pos:{_c}")
+                _is_closed = False
+                if isinstance(_st, Mapping) and str(_st.get("status") or "").startswith("CLOSED"):
+                    _is_closed = True
+                if _c in close_codes:
+                    _is_closed = True
+                if _is_closed:
+                    _changed = True
+                    # ensure closed_recent remembers it (daily page needs it)
+                    try:
+                        _rc = [x for x in (self._kv("closed_recent", []) or []) if x]
+                        if _c not in _rc:
+                            _rc.append(_c)
+                            self._kv_set("closed_recent", _rc[-800:])
+                    except Exception:
+                        pass
+                else:
+                    _cleaned.append(_c)
+            if _changed:
+                self._kv_set("pos_index", _cleaned)
+                logger.info("flow_reconcile_index_cleaned removed=%s", len(_idx) - len(_cleaned))
+        except Exception:
+            pass
         if (stats["open_emitted"] or stats["close_emitted"]
                 or stats["finals_resent"]):
             logger.info("flow_reconcile_outcomes %s", stats)
