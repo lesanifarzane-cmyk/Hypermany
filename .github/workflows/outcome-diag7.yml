@@ -1,0 +1,101 @@
+name: outcome-diag7
+
+# Read-only scorer-funnel replication with LIVE network (CI runner):
+# tickers -> score_flow_candidate rejects -> volume evidence verdict ->
+# depth bands.  Identifies which leg zeroed the scorer lane on
+# 2026-12-25 22:09 UTC (last scorer OPEN ever).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests pandas
+      - name: scorer funnel replication
+        run: |
+          python3 - <<'PY'
+          import json, sys, traceback
+          sys.path.insert(0, ".")
+          parts = []
+
+          import smart_money.flow_engine as fe
+
+          # 1. tickers
+          tickers = []
+          try:
+              tickers = fe.fetch_universe_tickers() or []
+              parts.append(f"tickers={len(tickers)}")
+              if tickers:
+                  parts.append("ticker0_keys=" + ",".join(sorted(tickers[0].keys())[:14]))
+          except Exception as e:
+              parts.append(f"TICKERS ERR {type(e).__name__}: {str(e)[:120]}")
+
+          # 2. depth for BTC + a mid symbol
+          for sym in ("BTCUSDT", "SOLUSDT", "NEARUSDT"):
+              try:
+                  book = fe.fetch_flow_depth(sym) or {}
+                  bids = book.get("bids") or book.get("bid") or []
+                  asks = book.get("asks") or book.get("ask") or []
+                  bands = fe._depth_bands(book, 0.0) if book else {}
+                  parts.append(f"depth {sym}: keys={sorted(book.keys())[:8]} nbids={len(bids)} nasks={len(asks)} bands={bands}")
+              except Exception as e:
+                  parts.append(f"depth {sym} ERR {type(e).__name__}: {str(e)[:120]}")
+
+          # 3. funnel over top tickers by quote volume
+          def vol24(t):
+              for k in ("quote_volume", "vol_24h_usd", "quoteVolume", "turnover", "vol24"):
+                  try:
+                      v = float(t.get(k) or 0.0)
+                      if v > 0:
+                          return v
+                  except Exception:
+                      pass
+              return 0.0
+          try:
+              cfg = fe.FlowEngineConfig()
+              top = sorted(tickers, key=vol24, reverse=True)[:25]
+              rejects = {}
+              n_sig = 0; ev_verdicts = {}
+              import time
+              for t in top:
+                  base = str(t.get("base") or str(t.get("symbol") or "").replace("USDT", "")).upper()
+                  sym = str(t.get("symbol") or f"{base}USDT").upper()
+                  try:
+                      bars = fe.fetch_flow_klines(sym) or []
+                  except Exception:
+                      bars = []
+                  try:
+                      depth = fe.fetch_flow_depth(sym) or {}
+                  except Exception:
+                      depth = {}
+                  try:
+                      sig = fe.score_flow_candidate(base, bars, depth, cfg=cfg,
+                                                    now_ms=int(time.time() * 1000),
+                                                    ticker_row=t, rank=0, rejects=rejects)
+                  except Exception as e:
+                      rejects[f"EXC:{type(e).__name__}"] = rejects.get(f"EXC:{type(e).__name__}", 0) + 1
+                      sig = None
+                  if sig:
+                      n_sig += 1
+                      try:
+                          ok, why = fe.volume_confirmation_evidence(sig, direction=str(sig.get("direction") or "LONG"))
+                          ev_verdicts[why if not ok else "OK"] = ev_verdicts.get(why if not ok else "OK", 0) + 1
+                      except Exception as e:
+                          ev_verdicts[f"EXC:{type(e).__name__}"] = ev_verdicts.get(f"EXC:{type(e).__name__}", 0) + 1
+              parts.append(f"funnel_top25 sigs={n_sig}")
+              parts.append("rejects=" + json.dumps(rejects)[:900])
+              parts.append("evidence=" + json.dumps(ev_verdicts)[:500])
+          except Exception as e:
+              traceback.print_exc()
+              parts.append(f"FUNNEL ERR {type(e).__name__}: {str(e)[:150]}")
+
+          msg = " | ".join(parts)
+          print("DIAG7", msg[:9000])
+          print(f"::warning title=outcome-diag7::{msg[:3400]}")
+          PY
