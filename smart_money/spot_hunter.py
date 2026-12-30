@@ -129,33 +129,30 @@ class SpotHunterConfig:
     # field still drives run-detection + shadow counting).
     min_vol_ratio_ourbit: float = 2.6
     min_ourbit_deal_buy_share: float = 0.56
-    # Explosive-run lane (owner rule: hunt real price explosions instead of
-    # hiding from them once the 24h return passes +35%).
+    # Explosive-run lane (owner 2026-12-31 early-catch: شل برای اوایل انفجار)
     explosive_min_rate_24h: float = 0.35
     explosive_max_rate_24h: float = 3.0
     explosive_max_price_usd: float = 60.0
-    explosive_min_vol_ratio: float = 3.0
-    explosive_min_buy_share: float = 0.52
+    explosive_min_vol_ratio: float = 2.2
+    explosive_min_buy_share: float = 0.50
     explosive_max_bar_ret_pct: float = 70.0
-    # Bottom-accumulation lane (real accumulation at bottoms).
-    accum_min_vol_ratio: float = 2.0
-    accum_min_buy_share: float = 0.55
-    accum_min_share_lift: float = 0.03
-    accum_max_dist_low_pct: float = 20.0
-    accum_max_rate_24h: float = 0.18
-    accum_max_bar_ret_pct: float = 6.0
-    # BOTTOM_ACCUM v2 (owner rule 2026-12-19): pre-explosion hunt with
-    # sustained multi-bar buying and compression detection, tier-aware
-    # (HIGH-GROWTH 301-1200 need stronger buy share, looser vol spikes).
+    # Bottom-accumulation lane (real accumulation at bottoms) — شل شده
+    accum_min_vol_ratio: float = 1.5
+    accum_min_buy_share: float = 0.52
+    accum_min_share_lift: float = 0.02
+    accum_max_dist_low_pct: float = 28.0
+    accum_max_rate_24h: float = 0.25
+    accum_max_bar_ret_pct: float = 8.0
+    # BOTTOM_ACCUM v2 — شکار پیش‌انفجار
     accum_progressive_bars: int = 3
-    accum_progressive_buy_share: float = 0.52
-    accum_progressive_vol_ratio: float = 1.3
-    accum_compression_range_pct: float = 12.0
+    accum_progressive_buy_share: float = 0.50
+    accum_progressive_vol_ratio: float = 1.15
+    accum_compression_range_pct: float = 14.0
     # EXPLOSIVE forming fast-path: catch the explosion while the 2h bar is
-    # still forming (max speed), on a lower but still-anomalous bar.
-    explosive_forming_bar_ret_pct: float = 8.0
-    explosive_forming_vol_ratio: float = 2.5
-    explosive_forming_buy_share: float = 0.55
+    # still forming — thresholds lowered for EARLY catch (was 8/2.5/0.55)
+    explosive_forming_bar_ret_pct: float = 3.0
+    explosive_forming_vol_ratio: float = 1.8
+    explosive_forming_buy_share: float = 0.52
     # Domino severe-move updates while a spot position is OPEN
     # (owner 2026-12-29): short numbered UPDATE cards under the
     # original unique code/thread, at most one per 30m per symbol.
@@ -587,10 +584,10 @@ def score_ourbit_candidate(
 
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
     if is_run:
-        if bar_ret_pct < 1.5 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
+        if bar_ret_pct < 1.0 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
             _rej("bar_ret_out_of_band")
             return None
-    elif bar_ret_pct < 0.3 or bar_ret_pct > 25.0:
+    elif bar_ret_pct < 0.20 or bar_ret_pct > 25.0:
         _rej("bar_ret_out_of_band")
         return None
     bar_span = max(h_px - l_px, c_px * 1e-6)
@@ -607,7 +604,9 @@ def score_ourbit_candidate(
         return None
     win_low = min(lows)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if not is_run and not _vol_run and dist_low_pct > 36.0:
+    # Early-catch: allow higher dist_from_low if volume itself screams run (55% was 36%)
+    _dist_cap = 55.0 if (float(vol_ratio or 0) >= 2.2 or _vol_run) else 36.0
+    if not is_run and not _vol_run and dist_low_pct > _dist_cap:
         _rej("dist_from_low")
         return None
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
@@ -842,9 +841,14 @@ def score_ourbit_candidate(
     if not _cv_ratios:
         _rej("completed_volume_missing")
         return None
-    if max(float(_cv_ratios.get("ratio_5m") or 0.0),
-           float(_cv_ratios.get("ratio_1m") or 0.0)) < 1.5:
-        _rej("completed_volume_below_1_5")
+    _cv_max = max(float(_cv_ratios.get("ratio_5m") or 0.0),
+                  float(_cv_ratios.get("ratio_1m") or 0.0))
+    # Early-catch 2026-12-31: 1.5→1.2 hard floor; 1.2-1.5 passes with confluence
+    if _cv_max < 1.2:
+        _rej("completed_volume_below_1_2")
+        return None
+    if _cv_max < 1.5 and not (float(vol_ratio or 0) >= 1.8 or forming_early or bool(progressive_pre)):
+        _rej("completed_volume_below_1_5_no_confluence")
         return None
 
     # Accumulation/distribution zones (owner 2026-12-24).

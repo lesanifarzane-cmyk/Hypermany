@@ -44,14 +44,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
-# ── tuning (owner 2026-12-24 answers — supersedes the 2026-12-21/22
-# ratios; attached to this session's rules) ──────────────────────────────
-LABEL_RATIO = 1.5            # prev CLOSED 5m completed > 1.5× quiet → label
-BYPASS_RATIO = 3.0           # 5m ≥ 3× quiet → DIRECT confirm (volume-only,
-                             # no 1m scans, no net-side/depth condition)
-CONFIRM_RATIO = 1.5          # any 1m ≥ 1.5× the STARTER (مبدا) 5m candle →
-                             # confirm (measured against the starter's own
-                             # volume, never against the rolling average)
+# ── tuning (owner 2026-12-31 early-catch — شل برای شکار اوایل انفجار) ──
+LABEL_RATIO = 1.25           # prev CLOSED 5m completed > 1.25× quiet → label (was 1.5)
+BYPASS_RATIO = 2.2           # 5m ≥ 2.2× quiet → DIRECT confirm (was 3.0)
+CONFIRM_RATIO = 1.25         # any 1m ≥ 1.25× the STARTER (مبدا) 5m candle → confirm (was 1.5)
 CONFIRM_RATIO_1M = 5.0       # legacy 2026-12-22 twin — kept for API
                              # compatibility, no longer a confirm path
 GOLDEN_TIER_MIN_RATIO = 7.0  # 1m bar ≥ this × 5m baseline → GOLDEN SIGNAL badge
