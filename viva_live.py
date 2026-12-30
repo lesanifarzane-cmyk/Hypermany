@@ -282,12 +282,25 @@ def _open_spot(get_json) -> list[dict[str, Any]]:
         state = get_json("sm_spot_hunter:state_v1", {}) or {}
     except Exception:
         state = {}
+    # Guard spot ghosts same as futures: ignore CLOSED in outcome_log
+    _closed_spot: set[str] = set()
+    try:
+        from smart_money.outcome_log import load_outcomes
+        for _r in load_outcomes(since_ms=_anchor_ms()) or ():
+            if str((_r or {}).get("event") or "").upper() == "CLOSE":
+                _c = str((_r or {}).get("code") or "")
+                if _c:
+                    _closed_spot.add(_c)
+    except Exception:
+        pass
     cds = (state.get("cooldowns") or {}) if isinstance(state, Mapping) else {}
     if isinstance(cds, Mapping):
         for base, c in cds.items():
             if not isinstance(c, Mapping):
                 continue
             if str(c.get("status") or "OPEN").upper() == "CLOSED":
+                continue
+            if str(c.get("code") or "") in _closed_spot:
                 continue
             cards.append({
                 "code": str(c.get("code") or ""),

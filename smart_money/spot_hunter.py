@@ -1332,7 +1332,7 @@ def format_spot_result_card_fa(*, code_line: str, symbol: str, entry: float,
     the spot channel).  $100 position, no leverage."""
     tps = [float(x or 0.0) for x in (tps or ())]
     hit_labels = [str(h[0]).upper() for h in (hits or ()) if h]
-    margin = 100.0
+    margin = 200.0
     timing = [
         "⏰️ <b>زمان‌ها — ایران</b>",
         (f"• تایید سیگنال: <b>{_tehran_clock(int(opened_ms))}</b>"
@@ -2087,6 +2087,11 @@ class SpotHunterWorker:
                 px = self._live_price(str(base))
             if px <= 0:
                 continue
+            # Peak tracking for protective exit (spot long-only, like futures floor)
+            _peak = float(rec.get("peak_px") or entry)
+            if px > _peak:
+                _peak = float(px)
+                rec["peak_px"] = _peak
             hits = [tuple(h) for h in (rec.get("hits") or ()) if h]
             known = {str(h[0]).upper() for h in hits}
             hit_now: list[str] = []
@@ -2098,6 +2103,22 @@ class SpotHunterWorker:
                     hits.append((lbl, float(px)))
             stopped = px <= sl
             final = bool(stopped or "TP3" in known)
+            # Protective floor for spot (owner 2026-12-31): after TP1/TP2, if price retraced
+            # 60%+ from peak with reversal evidence, lock profit and exit — don't let 10× TP ride back and forth.
+            if not final and ("TP1" in known or "TP2" in known):
+                try:
+                    from smart_money.flow_engine import protective_floor_decision
+                    _stage = 2 if "TP2" in known else 1
+                    _tgt = tps[1] if _stage == 2 else tps[0]
+                    _dec, _info = protective_floor_decision(direction="LONG", entry=entry, initial_sl=sl, peak_px=_peak, px=px, stage=_stage, stage_target=float(_tgt or 0), strat="SWING")
+                    if _dec:
+                        final = True
+                        # override reason to floor so PnL reflects protected exit
+                        reason = "CLOSED_FLOOR_TP2" if _stage == 2 else "CLOSED_FLOOR_TP1"
+                        # will be used below
+                        rec["_protective_reason"] = reason
+                except Exception:
+                    pass
             if not hit_now and not final:
                 # Severe-move domino UPDATE (owner 2026-12-29): while
                 # the spot position is OPEN no new confirmation may
@@ -2142,7 +2163,8 @@ class SpotHunterWorker:
             opened = int(rec.get("first_ts") or rec.get("ts") or 0)
             symbol = f"{str(base).upper()}USDT"
             if final:
-                reason = "CLOSED_TP3" if "TP3" in known else "CLOSED_SL"
+                # protective reason set above takes precedence
+                reason = str(rec.pop("_protective_reason", "") or ("CLOSED_TP3" if "TP3" in known else "CLOSED_SL"))
                 exit_px = tps[2] if reason == "CLOSED_TP3" and tps[2] > 0 else px
                 text = format_spot_result_card_fa(
                     code_line=code_line, symbol=symbol, entry=entry, sl=sl,
@@ -2181,7 +2203,7 @@ class SpotHunterWorker:
                         tp1_px=tps[0] if "TP1" in _tpd else None,
                         tp2_px=tps[1] if "TP2" in _tpd else None,
                         tp3_px=tps[2] if "TP3" in _tpd else None,
-                        exit_px=float(exit_px), position=100.0)
+                        exit_px=float(exit_px), position=200.0)
                     _extra = {
                         "pnl_usd": round(float(_tot.get("total_usd") or 0.0), 2),
                         "pnl_pct": round(float(_tot.get("total_pct") or 0.0), 2),
@@ -2471,16 +2493,9 @@ class SpotHunterWorker:
                             live_price=float(sig.price or 0.0))
                     except Exception:
                         _png = None
+                # Legacy black chart retired — ALBROX only (owner 2026-12-31 black-chart fix)
                 if not _png:
-                    try:
-                        _png = self._spot_chart_png(
-                            sig.base, entry=float(sig.price or 0.0),
-                            sl=float(sig.invalidation or 0.0),
-                            tps=[float(x or 0.0) for x in (sig.targets or ())],
-                            live_price=float(sig.price or 0.0),
-                            code=str(sig.public_code or ""))
-                    except Exception:
-                        _png = None
+                    logger.warning("spot_confirm_albrox_missing base=%s code=%s", sig.base, sig.public_code)
                 if _png:
                     chart_id = self._send_photo_safe(
                         _pub, _png,
