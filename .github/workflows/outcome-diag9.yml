@@ -1,0 +1,121 @@
+name: outcome-diag9
+
+# Read-only: inspect the 14 VIP-symbol opens that were NOT tagged, plus
+# scorer's volume-evidence verdict for the 2 funnel sigs (BTC/HYPE)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q psycopg2-binary pandas requests
+      - name: vip miss + scorer volume-evidence
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timedelta, timezone
+          try:
+              from zoneinfo import ZoneInfo
+              TEH=ZoneInfo("Asia/Tehran")
+          except:
+              TEH=timezone(timedelta(hours=3, minutes=30))
+          API="https://backboard.railway.com/graphql/v2"
+          def gql(q,v=None):
+              body=json.dumps({"query":q,"variables":v or {}}).encode()
+              req=urllib.request.Request(API,data=body,method="POST",headers={"Authorization":"Bearer "+os.environ["RAILWAY_API_TOKEN"],"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=45) as r:
+                  return json.loads(r.read().decode())
+          PID=os.environ["RAILWAY_PROJECT_ID"];EID=os.environ["RAILWAY_ENVIRONMENT_ID"];SID=os.environ["RAILWAY_SERVICE_ID"]
+          dsn=""
+          try:
+              d=gql("query($p:String!,$e:String!,$s:String!){variables(projectId:$p, environmentId:$e, serviceId:$s)}",{"p":PID,"e":EID,"s":SID})
+              var=(d.get("data") or {}).get("variables") or {}
+              for k in ("DATABASE_URL","VIVA_DB_DSN","POSTGRES_URL"):
+                  if var.get(k):
+                      dsn=var[k];break
+          except Exception as e:
+              print("VARS_ERR",e)
+          if not dsn:
+              print("NO DSN"); sys.exit(1)
+          os.environ["DATABASE_URL"]=dsn
+          sys.path.insert(0,".")
+          parts=[]
+          import psycopg2
+          con=psycopg2.connect(dsn,connect_timeout=15)
+          con.set_session(readonly=True)
+          cur=con.cursor()
+          def q(sql,args=()):
+              cur.execute(sql,args);return cur.fetchall()
+          def teh(ms):
+              try:
+                  return datetime.fromtimestamp(int(ms)/1000,tz=TEH).strftime("%m-%d %H:%M")
+              except: return "-"
+          s29=int(datetime(2026,12,29,6,0,tzinfo=TEH).timestamp()*1000)
+          # detail the 14 VIP-symbol opens
+          from smart_money.vip_symbols import vip_set, base_of
+          vs=vip_set()
+          rows=q("SELECT code,symbol,lane,ts_ms,extra FROM sm_outcome_events WHERE event='OPEN' AND ts_ms>=%s ORDER BY ts_ms",(s29,))
+          vip_miss=[]
+          for code,sym,lane,ts,ex in rows:
+              try: exd=json.loads(ex) if ex else {}
+              except: exd={}
+              if base_of(sym or "") in vs:
+                  vip_miss.append(f"{code[-6:]} {sym} {lane} {teh(ts)} vip_tag={bool(exd.get('vip'))} extra_keys={list(exd.keys())[:6]}")
+          parts.append(f"VIP miss detail {len(vip_miss)}: " + " | ".join(vip_miss[:8]))
+          # also check lane distribution
+          from collections import Counter
+          c=Counter()
+          for code,sym,lane,ts,ex in rows:
+              if base_of(sym or "") in vs:
+                  c[lane]+=1
+          parts.append(f"VIP miss by lane {dict(c)}")
+          # scorer volume evidence for BTC/HYPE sigs
+          try:
+              import smart_money.flow_engine as fe
+              from smart_money.flow_engine import fetch_flow_market, volume_confirmation_evidence
+              for sym in ("BTCUSDT","HYPEUSDT"):
+                  m=fetch_flow_market(sym)
+                  if not m:
+                      parts.append(f"SC {sym}: no market"); continue
+                  bars,depth=m
+                  # build a fake ticker row for score
+                  from data.ourbit import get_ourbit_tickers
+                  tickers=get_ourbit_tickers(use_cache=True) or []
+                  trow=next((r for r in tickers if r.get("symbol")==sym), None)
+                  if not trow:
+                      parts.append(f"SC {sym}: no ticker row"); continue
+                  sig=fe.score_flow_candidate(sym.replace("USDT",""), bars, depth, cfg=fe.FlowEngineConfig(), now_ms=int(datetime.now(timezone.utc).timestamp()*1000), ticker_row=trow, rank=0)
+                  if not sig:
+                      parts.append(f"SC {sym}: score None"); continue
+                  ok,why=volume_confirmation_evidence(sig, direction=str(sig.get("direction") or ""))
+                  parts.append(f"SC {sym} dir={sig.get('direction')} depth_unknown={sig.get('depth_unknown')} bid5={sig.get('bid_5pct_usd')} ask5={sig.get('ask_5pct_usd')} volEv={ok}/{why} buy5={sig.get('buy_usd_5m')} sell5={sig.get('sell_usd_5m')} cvd={sig.get('cvd_1h_usd')} vol24={sig.get('vol_24h_usd')}")
+          except Exception as e:
+              import traceback; traceback.print_exc()
+              parts.append(f"SC ERR {str(e)[:120]}")
+          # also check flow_engine depth fallback directly with vision
+          try:
+              import data.venue_fallback as vf
+              for sym in ("BTCUSDT","SOLUSDT"):
+                  d=vf.fetch_depth(sym, futures=True, limit=100)
+                  parts.append(f"fetch_depth futures {sym} => {d.get('source') if d else None} nbids={len(d.get('bids',[])) if d else 0}")
+                  # try vision directly
+                  import requests as rq
+                  r=rq.get(f"https://data-api.binance.vision/api/v3/depth?symbol={sym}&limit=100", timeout=8)
+                  parts.append(f"vision depth {sym} status={r.status_code} bids={len(r.json().get('bids',[])) if r.status_code==200 else 0}")
+          except Exception as e:
+              parts.append(f"DEPTH ERR {str(e)[:100]}")
+          msg=" | ".join(parts)
+          print("DIAG9",msg[:12000])
+          print(f"::warning title=outcome-diag9::{msg[:3400]}")
+          PY
