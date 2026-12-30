@@ -350,9 +350,7 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
               if str(r.get("event") or "").upper() == "CLOSE"]
     closes.sort(key=lambda r: -int(r.get("ts_ms") or 0))
     recent = [_recent_card(r) for r in closes[:40]]
-    # VIP lane (owner 2026-12-27): identical VSM rules, owner's symbol
-    # list only, statistics fully separate from VSM.  Empty until the
-    # owner supplies the list (smart_money/vip_symbols.py).
+    # VIP lane (owner 2026-12-27 list, supplied 2026-12-29).
     try:
         from smart_money.vip_symbols import vip_set as _vip_set
 
@@ -360,17 +358,46 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
     except Exception:
         _vip = set()
 
-    def _is_vip_row(r: Mapping[str, Any]) -> bool:
-        return _base_of(str(r.get("symbol") or "")) in _vip
+    # Owner VIP separation (2026-12-29 evening clarification):
+    # TAG-based, never symbol-based.  Only positions OPENED as VIP
+    # (outcome OPEN ``extra.vip`` / tracked-state vip flag) belong to
+    # the VIP sections and stats.  Pre-existing normal-lane positions
+    # on VIP symbols stay in the normal sections until they close,
+    # and their results NEVER enter VIP stats; new VIP-tagged
+    # positions never appear in the normal sections.
+    def _row_code(r: Mapping[str, Any]) -> str:
+        return str((r or {}).get("code") or "")
 
-    rows_anchor_vip = [r for r in rows_anchor if _is_vip_row(r)] if _vip else []
-    rows_24h_vip = [r for r in rows_24h if _is_vip_row(r)] if _vip else []
-    closes_vip = [r for r in closes if _is_vip_row(r)] if _vip else []
+    _vip_codes: set[str] = set()
+    for _r in list(rows_anchor) + list(rows_24h):
+        if not isinstance(_r, Mapping):
+            continue
+        if str(_r.get("event") or "").upper() != "OPEN":
+            continue
+        _ex = _r.get("extra")
+        if isinstance(_ex, Mapping) and _ex.get("vip"):
+            _c = _row_code(_r)
+            if _c:
+                _vip_codes.add(_c)
+
+    def _is_vip_row(r: Mapping[str, Any]) -> bool:
+        return _row_code(r) in _vip_codes
+
+    rows_anchor_vip = [r for r in rows_anchor if _is_vip_row(r)]
+    rows_24h_vip = [r for r in rows_24h if _is_vip_row(r)]
+    closes_vip = [r for r in closes if _is_vip_row(r)]
+    rows_anchor_reg = [r for r in rows_anchor if not _is_vip_row(r)]
+    rows_24h_reg = [r for r in rows_24h if not _is_vip_row(r)]
+    # Annotate recent-feed cards so the lane tables can route VIP
+    # closes to the VIP sections (the home combined feed stays mixed).
+    for _rc in recent:
+        if _row_code(_rc) in _vip_codes:
+            _rc["vip"] = True
     # Daily calendar window (owner 2026-12-28): 06:00 Tehran → next 06:00,
-    # positions attributed to the day they OPENED.  The same rows also
-    # remain inside the overall (anchor) stats above -- both dashboards
-    # read the one durable log, so each day's numbers can be audited
-    # against the overall curve (position count + win rate per day).
+    # positions attributed to the day they OPENED (strict: a CLOSE
+    # lands on its OPEN's day page, never the close day's).  Regular
+    # daily/overall stats exclude VIP-tagged positions (separate VIP
+    # stats); both read the one durable log so numbers stay auditable.
     _today_key, _cur_start, _cur_end = _daily_window(None, now_ms=now)
     _day_key, _day_start, _day_end = _daily_window(day, now_ms=now)
     # Isolated (owner 2026-12-28 freeze audit): a daily-block failure
@@ -383,24 +410,29 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
     _dsvip = dict(_empty_stats)
     _daily_closes = []
     try:
-        _daily_all = _daily_rows(rows_anchor, _day_start, _day_end)
+        _daily_all = _daily_rows(rows_anchor_reg, _day_start, _day_end)
         _dv = cohort_stats(_daily_all, lanes=VSM_LANES,
                            margin=100.0, leverage=20)
         _ds = cohort_stats(_daily_all, lanes=VSMS_LANES,
                            margin=100.0, leverage=1)
-        if _vip:
-            _dvip = cohort_stats(
-                _daily_rows(rows_anchor_vip, _day_start, _day_end),
-                lanes=VSM_LANES, margin=100.0, leverage=20)
-            _dsvip = cohort_stats(
-                _daily_rows(rows_anchor_vip, _day_start, _day_end),
-                lanes=VSMS_LANES, margin=100.0, leverage=1)
         _daily_closes = sorted(
             (r for r in _daily_all
              if str(r.get("event") or "").upper() == "CLOSE"),
             key=lambda r: -int(r.get("ts_ms") or 0))[:100]
     except Exception:
         _logger.warning("viva_daily_block_failed day=%s", _day_key,
+                        exc_info=True)
+    # VIP daily in its OWN guard: a VIP-block failure must never
+    # empty the main daily page (owner 2026-12-29 freeze report).
+    try:
+        if _vip_codes:
+            _daily_vip = _daily_rows(rows_anchor_vip, _day_start, _day_end)
+            _dvip = cohort_stats(_daily_vip, lanes=VSM_LANES,
+                                 margin=100.0, leverage=20)
+            _dsvip = cohort_stats(_daily_vip, lanes=VSMS_LANES,
+                                  margin=100.0, leverage=1)
+    except Exception:
+        _logger.warning("viva_daily_vip_block_failed day=%s", _day_key,
                         exc_info=True)
     fut_cards = _open_futures(get_json)
     spo_cards = _open_spot(get_json)
@@ -410,21 +442,27 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
         _prices = {}
     _attach_live_prices(fut_cards, _prices)
     _attach_live_prices(spo_cards, _prices)
-    # Owner VIP separation (2026-12-29): VIP-list spot symbols leave
-    # the regular spot list entirely -- they surface ONLY in the VIP
-    # spot block (``open_spot_vip``).  Futures keeps the nonce-90
-    # shape (open_futures inclusive + ``open_vip`` subset view).
+    # Owner VIP separation (2026-12-29 evening): TAG-based split.
+    # VIP-tagged cards leave BOTH regular lists and surface only in
+    # the VIP blocks; untagged legacy positions on VIP symbols stay
+    # in the regular lists until they close.  Guarded: a split
+    # failure degrades to the unsplit lists, never a failed build.
     def _card_is_vip(c: Mapping[str, Any]) -> bool:
-        return bool(c.get("vip")) or _base_of(str(c.get("symbol") or "")) in _vip
+        return bool(c.get("vip"))
 
-    spo_cards_all = spo_cards
-    spo_vip_cards = ([c for c in spo_cards_all if _card_is_vip(c)]
-                     if _vip else [])
-    if _vip:
-        spo_cards = [c for c in spo_cards_all if not _card_is_vip(c)]
-    closes_spot_vip = ([r for r in closes_vip
-                        if str(r.get("lane") or "") in VSMS_LANES]
-                       if _vip else [])
+    fut_vip_cards: list[dict[str, Any]] = []
+    spo_vip_cards: list[dict[str, Any]] = []
+    try:
+        _fut_v = [c for c in fut_cards if _card_is_vip(c)]
+        _fut_r = [c for c in fut_cards if not _card_is_vip(c)]
+        _spo_v = [c for c in spo_cards if _card_is_vip(c)]
+        _spo_r = [c for c in spo_cards if not _card_is_vip(c)]
+        fut_vip_cards, spo_vip_cards = _fut_v, _spo_v
+        fut_cards, spo_cards = _fut_r, _spo_r
+    except Exception:
+        _logger.warning("viva_vip_card_split_failed", exc_info=True)
+    closes_spot_vip = [r for r in closes_vip
+                       if str(r.get("lane") or "") in VSMS_LANES]
     return {
         "now_ms": now,
         "anchor_ms": anchor,
@@ -433,21 +471,20 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
         "open_spot": spo_cards,
         "recent_closed": recent,
         "stats_anchor": {
-            "vsm": cohort_stats(rows_anchor, lanes=VSM_LANES,
+            "vsm": cohort_stats(rows_anchor_reg, lanes=VSM_LANES,
                                 margin=100.0, leverage=20),
-            "vsms": cohort_stats(rows_anchor, lanes=VSMS_LANES,
+            "vsms": cohort_stats(rows_anchor_reg, lanes=VSMS_LANES,
                                  margin=100.0, leverage=1),
         },
         "stats_24h": {
-            "vsm": cohort_stats(rows_24h, lanes=VSM_LANES,
+            "vsm": cohort_stats(rows_24h_reg, lanes=VSM_LANES,
                                 margin=100.0, leverage=20),
-            "vsms": cohort_stats(rows_24h, lanes=VSMS_LANES,
+            "vsms": cohort_stats(rows_24h_reg, lanes=VSMS_LANES,
                                  margin=100.0, leverage=1),
         },
-        # ── VIP VSM (separate universe + separate stats) ──
+        # ── VIP VSM (tag-based: only positions opened as VIP) ──
         "vip_symbols": sorted(_vip),
-        "open_vip": ([c for c in fut_cards if _card_is_vip(c)]
-                     if _vip else []),
+        "open_vip": fut_vip_cards,
         "recent_vip_closed": [_recent_card(r) for r in closes_vip[:20]],
         "stats_anchor_vip": (
             cohort_stats(rows_anchor_vip, lanes=VSM_LANES,
@@ -456,8 +493,7 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
             cohort_stats(rows_24h_vip, lanes=VSM_LANES,
                          margin=100.0, leverage=20) if _vip else None),
         "stats_daily_vip": (_dvip if _vip else None),
-        # ── VIP spot (owner 2026-12-29): VIP symbols OUT of the
-        # regular spot list; own cards + stats here. ──
+        # ── VIP spot (tag-based; only positions opened as VIP) ──
         "open_spot_vip": spo_vip_cards,
         "recent_spot_vip_closed": [_recent_card(r)
                                    for r in closes_spot_vip[:20]],
@@ -1023,7 +1059,7 @@ function showView(v,anchor){
   if(v==='macro')loadMacro();
   if(v==='macro-item'){loadMacro();renderMacroItem();}
   if(v==='position')renderPos();
-  if(v==='daily')loadDaily(DAILY_DAY||null);
+  if(v==='daily')loadDaily(DAILY_FOLLOW?'':(DAILY_DAY||null));
 }
 function openPosition(lane,code){
   POS_LANE=lane;
@@ -1082,6 +1118,7 @@ function chips(el,cards,sel,onclick){
   /* Owner 2026-12-27: chips show ONLY symbol + direction (live price and
      % move live on the full position card) -- equal 2-column keys that
      can never overflow a narrow phone. */
+  if(!el)return;
   el.innerHTML=(cards||[]).map(c=>{
     const isL=c.direction!=='SHORT';
     return `<button class="pchip${c.code===sel?' on':''}" data-code="${esc(c.code)}">
@@ -1133,16 +1170,21 @@ function render(d){
   $('spo-detail').innerHTML=cs?card(cs,now):'<div class="empty">برای دیدن کارت، یک پوزیشن اسپات را انتخاب کنید</div>';
   const rc=d.recent_closed||[];
   $('closed').innerHTML=closedRows(rc,true)||'<tr><td colspan="7" style="text-align:center;color:var(--mut)">بسته‌شده‌ای در پنجره‌ی لنگر ثبت نشده است</td></tr>';
-  $('fut-closed').innerHTML=closedRows(rc.filter(r=>r.lane!=='spot'&&r.lane!=='spot_hunter'&&r.lane!=='ignite_spot'),false)
+  // VIP-tagged closes route to the VIP tables only (owner 2026-12-29
+  // evening tag separation); legacy untagged closes stay here.
+  $('fut-closed').innerHTML=closedRows(rc.filter(r=>!r.vip&&r.lane!=='spot'&&r.lane!=='spot_hunter'&&r.lane!=='ignite_spot'),false)
     ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
-  $('spo-closed').innerHTML=closedRows(rc.filter(r=>r.lane==='spot'||r.lane==='spot_hunter'||r.lane==='ignite_spot'),false)
+  $('spo-closed').innerHTML=closedRows(rc.filter(r=>!r.vip&&(r.lane==='spot'||r.lane==='spot_hunter'||r.lane==='ignite_spot')),false)
     ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
   $('clock').textContent=tstr(now)+' تهران';
   if($('anchor'))$('anchor').textContent='لنگر آمار: '+d.anchor_label;
-  renderVip(d);
-  if(CUR==='daily'&&d.daily&&DAILY_DAY&&d.daily.day===DAILY_DAY)renderDaily(d);
-  if(CUR==='position')renderPos();
-  notifyDiff(d,fut,spo);
+  // Section isolation (owner 2026-12-29 daily-freeze report): a throw
+  // in one section must NEVER freeze the others -- each tail render
+  // runs in its own guard so the daily page always stays live.
+  try{renderVip(d);}catch(e){}
+  try{if(CUR==='daily'&&d.daily&&(DAILY_FOLLOW||d.daily.day===DAILY_DAY))renderDaily(d);}catch(e){}
+  try{if(CUR==='position')renderPos();}catch(e){}
+  try{notifyDiff(d,fut,spo);}catch(e){}
 }
 function renderVip(d){
   const vip=d.open_vip||[], syms=d.vip_symbols||[];
@@ -1158,6 +1200,9 @@ function renderVip(d){
   $('vip-closed').innerHTML=closedRows(d.recent_vip_closed||[],false)
     ||'<tr><td colspan="5" style="text-align:center;color:var(--mut)">—</td></tr>';
   // ── VIP spot block (owner 2026-12-29) ──
+  // Null-guarded: a stale cached DOM (old app shell) must never throw
+  // here and freeze the daily page (owner 2026-12-29 freeze report).
+  if(!$('nv-spot'))return;
   const vspot=d.open_spot_vip||[];
   $('nv-spot').textContent='('+vspot.length+' باز)';
   $('vip-spot-stats').innerHTML=(d.stats_anchor_spot_vip?kpiCard(d.stats_anchor_spot_vip,'از ۲۶ دسامبر ۰۴:۳۰ · 👑 اسپات VIP کلی'):'')
@@ -1189,6 +1234,10 @@ function kpisHome(d){
 }
 /* ── daily 24h page (owner 2026-12-28): one 06:00-Tehran window at a time ── */
 let DAILY_DAY='';
+// True while the daily view follows "today": across the 06:00 Tehran
+// rollover the backend day key flips, and the equality guard alone
+// froze the page on yesterday's snapshot forever (owner 2026-12-29).
+let DAILY_FOLLOW=false;
 // 'YYYY-MM-DD' -> UTC ms.  JS months are 0-based: Date.UTC needs
 // month-1 -- spreading split('-') raw put every key a month ahead
 // (2027-01-27 for prev-of-2026-12-28), the backend clamped them all
@@ -1217,6 +1266,7 @@ function renderDaily(d){
   if(!d||!d.daily)return;
   const dy=d.daily;
   DAILY_DAY=dy.day;
+  DAILY_FOLLOW=!!dy.is_today;
   $('daily-title').textContent=tstr(dy.start_ms)+' تا '+tstr(dy.end_ms)+(dy.is_today?' · امروز':'');
   $('daily-stats').innerHTML=kpiCard(dy.combined,'مجموع دو لاین')
     +kpiCard(dy.vsm,'⚡ VSM فیوچرز')+kpiCard(dy.vsms,'💎 VSMS اسپات');

@@ -235,6 +235,11 @@ def entry_feature_extra(src: Any) -> dict[str, Any]:
     lev = _f("leverage")
     if lev is not None:
         out["leverage"] = int(lev)
+    # Owner VIP lane (2026-12-29): the tag that separates VIP stats
+    # from the normal lanes in the dashboard -- written ONLY when the
+    # position was opened as VIP (absence = normal lane, forever).
+    if src.get("vip"):
+        out["vip"] = True
     tf = str(src.get("albrox_tf") or src.get("tf") or "")
     if tf:
         out["tf"] = tf
