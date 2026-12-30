@@ -74,9 +74,13 @@ def _seed(monkeypatch, vip_symbols):
     rows = []
     for sym, code in (("BTCUSDT", "VIVA-HYMY-V0001001"),
                       ("SOLUSDT", "VIVA-HYMY-V0001002")):
+        # Owner tag separation (2026-12-29 evening): BTC is opened AS
+        # VIP (OPEN extra.vip + tracked-state flag); SOL stays a plain
+        # normal-lane position -- routing follows the TAG, not symbol.
+        _tag = {"vip": True} if sym == "BTCUSDT" and "BTC" in vip_symbols else {}
         rows.append({"lane": "scorer", "symbol": sym, "direction": "LONG",
                      "event": "OPEN", "code": code, "ts_ms": anchor + 1000,
-                     "extra": {}})
+                     "extra": dict(_tag)})
         rows.append({"lane": "scorer", "symbol": sym, "direction": "LONG",
                      "event": "CLOSE", "code": code, "reason": "CLOSED_TP3",
                      "pnl_pct": 10.0, "ts_ms": anchor + 2000,
@@ -87,6 +91,7 @@ def _seed(monkeypatch, vip_symbols):
         return {"status": "OPEN", "lane": "scorer", "symbol": sym,
                 "direction": "LONG", "entry": 100.0, "sl": 97.0,
                 "tp1": 103.0, "tp2": 106.0, "tp3": 110.0, "hits": [],
+                "vip": sym == "BTCUSDT" and "BTC" in vip_symbols,
                 "opened_at_ms": anchor + 500, "chat_id": "-1001",
                 "text_msg_id": 42, "code": code}
 
@@ -106,9 +111,11 @@ def test_vip_filtering_open_and_stats(monkeypatch):
     d = c.get("/viva/api/state").get_json()
     assert d["vip_symbols"] == ["BTC"]
     assert [x["symbol"] for x in d["open_vip"]] == ["BTCUSDT"]
-    assert len(d["open_futures"]) == 2
+    # Tag-based (2026-12-29 evening): the VIP-tagged BTC leaves the
+    # regular futures list; only untagged SOL remains there.
+    assert [x["symbol"] for x in d["open_futures"]] == ["SOLUSDT"]
     assert d["stats_anchor_vip"]["total"] == 1
-    assert d["stats_anchor"]["vsm"]["total"] == 2
+    assert d["stats_anchor"]["vsm"]["total"] == 1
     assert [r["symbol"] for r in d["recent_vip_closed"]] == ["BTCUSDT"]
 
 
