@@ -38,16 +38,10 @@ CHART_TFS: tuple[str, ...] = ("30m", "1h", "4h", "1d")
 PICK_TFS: tuple[str, ...] = ("30m", "1h", "4h")
 
 # ── payout-structure quality gate (owner 2026-12-27) ─────────────────────
-# Diagnosis: ~64% win rate yet net-negative $ because the average loss was
-# ~2.1x the average win.  Risk-budget sizing caps the loss side; this gate
-# rejects plans whose TARGET structure cannot pay for the stop:
-#   rr_tp1 < 0.55  -> TP1 too close to ever pay for the stop
-#   ev_r   < 0.85  -> leg-weighted (60/20/20) reward multiple too thin
-# Softened same-day (owner: the first 0.75/1.10 cut suffocated VSM to
-# 1-2 signals in 3h) — the volume-agreement law now carries the quality
-# filtering, this gate only removes mathematically broken payouts.
-QUALITY_RR1_MIN = 0.55
-QUALITY_EV_MIN = 0.85
+# Diagnosis 2026-12-31: win 66% but net -$50 because avg loss 60-110 vs win 25-45 (1 loss = 4 wins).
+# Hardened payout gate: demands real RR so each win can actually pay for a stop.
+QUALITY_RR1_MIN = 0.80
+QUALITY_EV_MIN = 1.00
 
 
 class AlbroxWithheld(Exception):

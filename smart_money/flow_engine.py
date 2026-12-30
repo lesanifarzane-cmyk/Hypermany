@@ -1697,10 +1697,10 @@ def _apply_result_line(text: str, line: str) -> str:
 # deterioration confirmation (against-candle on the monitor TF or
 # opposing executed flow), a deep giveback (most of the peak given
 # back while still in profit) exits unconditionally.
-PROFIT_LOCK_MIN_R = 0.05        # current profit floor to still lock
+PROFIT_LOCK_MIN_R = 0.12        # was 0.05 — lock only with meaningful profit (kills tiny 25$ exits)
 PROFIT_LOCK_PARAMS = {          # strat -> (arm_base_R, arm_tp1_frac,
-    "SCALP": (0.55, 0.65, 0.40),   #          hard_giveback, soft_giveback)
-    "SWING": (0.65, 0.75, 0.50),
+    "SCALP": (0.65, 0.70, 0.50),   #          hard_giveback, soft_giveback) — hardened to ~70% reversal
+    "SWING": (0.75, 0.80, 0.55),
 }
 
 
@@ -1759,11 +1759,11 @@ def profit_lock_decision(*, direction: str, entry: float,
 # level (TP1, then TP2) -- profits are never handed back to the
 # breakeven line.  Stage 0 (pre-TP1) keeps the nonce-84 profit lock;
 # stages 1/2 arm the moment TP1/TP2 is hit.
-FLOOR_PARAMS = {  # (strat, stage) -> (hard_giveback, soft_giveback)
-    ("SCALP", 1): (0.55, 0.40), ("SCALP", 2): (0.50, 0.35),
-    ("SWING", 1): (0.60, 0.45), ("SWING", 2): (0.55, 0.40),
+FLOOR_PARAMS = {  # (strat, stage) -> (hard_giveback, soft_giveback) — raised for 70% reversal proof
+    ("SCALP", 1): (0.65, 0.50), ("SCALP", 2): (0.60, 0.45),
+    ("SWING", 1): (0.70, 0.55), ("SWING", 2): (0.65, 0.50),
 }
-FLOOR_APPROACH_FRACTION = 0.50   # retraced this share peak -> last TP
+FLOOR_APPROACH_FRACTION = 0.65   # was 0.50 — need 65% retrace to last TP before approach exit
 PROTECTIVE_REASONS = frozenset({
     "CLOSED_PROFIT_LOCK", "CLOSED_FLOOR_TP1", "CLOSED_FLOOR_TP2"})
 FLOOR_REENTRY_LOCK_MS = 3_600_000  # 60m fresh-confirmation pause/symbol

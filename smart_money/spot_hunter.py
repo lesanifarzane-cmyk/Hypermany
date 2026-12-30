@@ -1673,13 +1673,15 @@ class SpotHunterWorker:
             assess_end = int(r.get("assess_end_time_ms") or 0)
             if assess_end > now and not in_wl:
                 self._bump_reject("shadow_pool_assess")
+            # VIP bypass megacap exclusion (owner 2026-12-31: VIP BTC/ETH etc must still be scanned)
+            _is_vip_base = base in self._vip_bases_cached(now)
             if not is_pure_crypto_spot_asset(
                 base,
                 full_name=str(r.get("full_name") or ""),
                 concept_plate=r.get("concept_plate") or (),
                 etf=bool(r.get("etf")),
                 buy_fee_rate=float(r.get("buy_fee_rate") or 0.0),
-                exclude_megacaps=True,
+                exclude_megacaps=not _is_vip_base,
             ):
                 self._bump_reject("pool_not_pure_crypto")
                 continue

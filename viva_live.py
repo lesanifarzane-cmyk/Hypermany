@@ -244,13 +244,19 @@ def _open_futures(get_json) -> list[dict[str, Any]]:
     except Exception:
         pass
     for code in list(codes):
-        if str(code) in _closed_codes:
+        _sc = str(code or "")
+        if _sc in _closed_codes:
             continue
         try:
             st = get_json(f"sm_flow:pos:{code}", {}) or {}
         except Exception:
             continue
-        if not isinstance(st, Mapping) or str(st.get("status") or "") != "OPEN":
+        _st_status = str((st or {}).get("status") or "")
+        # Extra safety: if outcome says CLOSE but KV still OPEN, hide it (deploy gap)
+        if _st_status != "OPEN":
+            # also clean ghost from display even if still in index — will be healed by reconcile
+            continue
+        if _sc in _closed_codes:
             continue
         cards.append({
             "code": str(st.get("code") or code),
