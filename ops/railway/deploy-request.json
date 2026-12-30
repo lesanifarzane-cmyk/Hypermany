@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "e706ce0660ebbc03c70936a0d5107783eddbb40c",
-  "nonce": 92,
-  "note": "Nonce 92: owner clarifications 2026-12-29 evening. (1) VIP separation is TAG-based, never symbol-based: only positions OPENED as VIP (outcome OPEN extra.vip / tracked vip flag) enter VIP sections+stats; pre-existing normal-lane positions on VIP symbols stay in normal lists until close and never enter VIP stats; new VIP-tagged positions leave both regular lists; regular stats exclude VIP-tagged codes. (2) Daily-page freeze hardening after owner report (only 1 result shown since 23:35): render() tail sections isolated in individual try/catch, 06:00 Tehran rollover today-follow in SPA (DAILY_FOLLOW), null-guards in chips/renderVip, backend VIP-daily in its own guard and guarded VIP card split. Daily attribution unchanged (strict OPEN-day; closes land on their OPEN day page). Includes the round2 viva VIP test updated to the tag law."
+  "base_sha": "f183415876f81bc876de2d2606d46e11c98a13a5",
+  "nonce": 93,
+  "note": "Nonce 93: daily results completeness (owner 2026-12-29/30). Production read-only diags proved 95 CLOSEs in sm_outcome_events have no OPEN anywhere (88 ignite_vsm + 7 scorer, all closed before the closed_recent durable index began 2026-12-28): Telegram posted them but strict OPEN-day daily pages could never pair them; all 95 KV position states survive. (1) flow_engine _reconcile_outcomes code universe now includes DB-derived open/close code sets -> missing OPENs/CLOSEs backfilled from durable state, idempotent. (2) outcome_log _db_append: one retry + rate-limited warning on persistent mirror failure (was silent). (3) viva_live daily closes list cap 100 -> 1000 (stats always counted all; Dec-27 showed 100 of 123). No signal/gate/exit-law change."
 }
