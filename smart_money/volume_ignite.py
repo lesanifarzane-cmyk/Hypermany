@@ -1018,20 +1018,27 @@ class IgnitionEngine(threading.Thread):
                     if not isinstance(plates, (list, tuple)):
                         plates = (plates,)
                     plates = [str(p).strip().lower() for p in plates if str(p).strip()]
-                    if base in _LOW_CREDIBILITY_SPOT_BASES:
+                    # VIP bypass: owner's VIP list is authoritative even for
+                    # low-cred plates/memes (owner 2026-12-31 STRK case)
+                    is_vip_base = False
+                    try:
+                        from smart_money.owner_laws import load_vip_bases as _lvb
+                        is_vip_base = base in _lvb(self._kv_get)  # type: ignore
+                    except Exception:
+                        is_vip_base = False
+                    if not is_vip_base and base in _LOW_CREDIBILITY_SPOT_BASES:
                         continue
-                    if any(any(tok in pl for tok in _junk_plates) for pl in plates):
+                    if not is_vip_base and any(any(tok in pl for tok in _junk_plates) for pl in plates):
                         continue
                     if not is_pure_crypto_spot_asset(
                             base,
                             concept_plate=plates,
                             etf=bool(row.get("etf")),
                             buy_fee_rate=float(row.get("buy_fee_rate") or 0.0),
-                            # Owner 2026-12-24: the VSM lane scans the whole
-                            # 24h-volume-ranked universe — BTC/ETH majors are
-                            # NOT excluded there (spot/inno keep the legacy
-                            # megacap carve-out).
-                            exclude_megacaps=(lane != "VSM")):
+                            # Owner 2026-12-24: VSM scans all; VIP bypasses
+                            # megacap filter on every lane (VIP BTC/ETH must
+                            # still ignite on SPOT lane for VIP-spot).
+                            exclude_megacaps=(lane != "VSM" and not is_vip_base)):
                         continue
                     vol24 = _row_token_24h(row)
                     usd24 = _row_usd_24h(row, float(vol24))

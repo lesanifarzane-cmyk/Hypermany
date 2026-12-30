@@ -833,7 +833,8 @@ class SmartMoneyRuntime:
             # overshoot.  Slice at 15s: the fresh-price monitor pass
             # (no-op when flat) runs every slice; the full scan keeps
             # its configured interval.  Same thread -- no KV races.
-            _SPOT_MONITOR_SLICE_S = 15.0
+            _SPOT_MONITOR_SLICE_S = 2.0
+
             while not self.stop_event.is_set():
                 _t0 = time.monotonic()
                 try:
@@ -1653,7 +1654,7 @@ class SmartMoneyRuntime:
             # (immediate no-op when flat); the full scan still runs
             # on the configured interval.  Same thread -- monitor and
             # scan can never race the shared position KV state.
-            _MONITOR_SLICE_S = 5.0
+            _MONITOR_SLICE_S = 2.0
             while not self.stop_event.is_set():
                 _t0 = time.monotonic()
                 try:

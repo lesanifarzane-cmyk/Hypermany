@@ -137,8 +137,16 @@ def _swing_scan(frame, *, lookback: int = 120, left: int = 3, right: int = 3):
     return sw_h, sw_l
 
 
+TREND_VETO_BREAK_AGAINST = "BREAK_AGAINST"
+
 def _trend_and_break(frame, atr: float) -> dict[str, Any]:
-    """Swing-trend state + range box + whether price has broken it."""
+    """Swing-trend state + range box + whether price has broken it.
+
+    Hardened 2026-12-31: 40-bar slope alone mis-labelled DOWN as UP
+    on choppy tapes (CKB case); swing + slope must now agree.  Break
+    needs *both* range_high/low AND prev10 high/low (was OR) plus a
+    0.10*ATR buffer — a 10-bar micro-break under the channel top no
+    longer counts as a valid breakout (owner: «زیر سقف پترن لانگ نده»)."""
     info: dict[str, Any] = {"state": "UNKNOWN", "range_high": 0.0,
                             "range_low": 0.0, "broken_long": False,
                             "broken_short": False, "slope_z": 0.0}
@@ -155,29 +163,48 @@ def _trend_and_break(frame, atr: float) -> dict[str, Any]:
     if atr and atr > 0 and len(tail) >= 10:
         info["slope_z"] = round(
             (tail[-1] - tail[0]) / (atr * (len(tail) ** 0.5)), 3)
+    # Swing + slope agreement: a DOWN swing is not overridden by a
+    # short 40-bar up wiggle (owner: CKB LONG inside DOWN channel).
+    sw_state = "UNKNOWN"
     if len(sw_h) >= 2 and len(sw_l) >= 2:
         h_prev, h_last = sw_h[-2][1], sw_h[-1][1]
         l_prev, l_last = sw_l[-2][1], sw_l[-1][1]
         if h_last > h_prev and l_last > l_prev:
-            info["state"] = "UP"
+            sw_state = "UP"
         elif h_last < h_prev and l_last < l_prev:
-            info["state"] = "DOWN"
+            sw_state = "DOWN"
         else:
-            info["state"] = "RANGE"
+            sw_state = "RANGE"
         info["range_high"] = max(p for _, p in sw_h[-3:])
         info["range_low"] = min(p for _, p in sw_l[-3:])
     else:
         z = float(info["slope_z"])
-        info["state"] = "UP" if z > 0.8 else ("DOWN" if z < -0.8 else "RANGE")
+        sw_state = "UP" if z > 1.2 else ("DOWN" if z < -1.2 else "RANGE")
         info["range_high"] = max(highs[-20:])
         info["range_low"] = min(lows[-20:])
+    # Slope confirmation: swing DOWN + strong up slope -> keep DOWN
+    # unless slope is decisively >1.5 (real reversal).  Same for UP.
+    z = float(info["slope_z"] or 0.0)
+    if sw_state == "DOWN" and z > 1.5:
+        info["state"] = "RANGE"
+    elif sw_state == "UP" and z < -1.5:
+        info["state"] = "RANGE"
+    else:
+        info["state"] = sw_state
+    # Also keep slope as fallback when swing is RANGE but slope is strong
+    if info["state"] == "RANGE":
+        if z > 1.2:
+            info["state"] = "UP"
+        elif z < -1.2:
+            info["state"] = "DOWN"
     last_close = closes[-1]
     prev10_high = max(highs[-11:-1]) if len(highs) >= 11 else info["range_high"]
     prev10_low = min(lows[-11:-1]) if len(lows) >= 11 else info["range_low"]
+    buf = 0.10 * float(atr or 0.0)
     info["broken_long"] = bool(
-        last_close > info["range_high"] or last_close > prev10_high)
+        last_close > info["range_high"] + buf and last_close > prev10_high + buf)
     info["broken_short"] = bool(
-        last_close < info["range_low"] or last_close < prev10_low)
+        last_close < info["range_low"] - buf and last_close < prev10_low - buf)
     return info
 
 
@@ -236,12 +263,21 @@ def _candle_legality(frame, atr: float, direction: str) -> dict[str, Any]:
 
 
 def _legality(frame, atr: float, direction: str) -> tuple[str, dict[str, Any]]:
-    """(veto_reason, info) -- empty veto means the direction is legal here."""
+    """(veto_reason, info) -- empty veto means the direction is legal here.
+
+    Extended 2026-12-31: BREAK_AGAINST veto — when price has already
+    broken one side, the opposite direction is illegal (owner: «ضلع
+    بالای پترن شکسته چرا شورت می‌گیری؟»)."""
     trend = _trend_and_break(frame, atr)
     candle = _candle_legality(frame, atr, direction)
     info = {"trend": trend, "candle": candle}
     long_side = str(direction or "").upper() == "LONG"
     state = trend["state"]
+    # Break-against veto: broken UP -> SHORT illegal, broken DOWN -> LONG illegal
+    if trend.get("broken_long") and not long_side:
+        return TREND_VETO_BREAK_AGAINST, info
+    if trend.get("broken_short") and long_side:
+        return TREND_VETO_BREAK_AGAINST, info
     if long_side and state == "DOWN":
         return TREND_VETO_AGAINST, info
     if not long_side and state == "UP":
@@ -339,7 +375,13 @@ def _zone_verdict(frame, direction: str, entry: float,
                                   if nearest_opp is not None else None)
     info["nearest_sup_dist_r"] = (round(float(nearest_sup) / r, 3)
                                   if nearest_sup is not None else None)
-    if nearest_opp is not None and nearest_opp < 0.35 * r:
+    # Hardened 2026-12-31: 0.35R was too permissive under a
+    # resistance ceiling (PUMP case 0.89R still opened LONG).  In
+    # RANGE we need room to breathe before the next supply/demand
+    # wall; volume spike near a wall is a mean-reversion hint, not a
+    # breakout guarantee (owner: «احتمالا اصلاح کوتاه داریم نه بریک ۱۰۰٪»).
+    _opp_close_r = 0.75 if str(trend_state or "").upper() == "RANGE" else 0.45
+    if nearest_opp is not None and nearest_opp < _opp_close_r * r:
         info["verdict"] = ZONE_VETO_CLOSE_OPPOSITION
         return ZONE_VETO_CLOSE_OPPOSITION, info
     _aligned_trend = (

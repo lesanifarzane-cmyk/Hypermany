@@ -370,7 +370,7 @@ SM_TP_MIN_GAP_PCT_BY_TF = {"30m": 0.006, "1h": 0.008, "4h": 0.012, "1d": 0.020}
 SM_TP_BANDS_BY_TF = SM_TP_PCT_BANDS_BY_TF
 SM_TP_CAP_PCT_BY_TF = {"30m": 0.080, "1h": 0.070, "4h": 0.100, "1d": 0.160}
 SM_TP_FLOOR_PCT_BY_TF = {"30m": 0.060, "1h": 0.055, "4h": 0.075, "1d": 0.120}
-SM_TOOL_WIDTH_BARS_BY_TF = {"1h": 14.0, "4h": 12.0, "1d": 10.0}
+SM_TOOL_WIDTH_BARS_BY_TF = {"30m": 12.0, "1h": 14.0, "4h": 12.0, "1d": 10.0}
 SM_REVERSAL_MONITOR_TF = {"1h": "15m", "4h": "30m", "1d": "1h"}
 _MONITOR_TF_MS = {
     "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,

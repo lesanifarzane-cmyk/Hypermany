@@ -3730,16 +3730,25 @@ class FlowEngineWorker:
             if not close_reason and sl > 0:
                 stopped = (px <= sl) if long_side else (px >= sl)
                 if stopped:
-                    close_price = float(px)
+                    # Owner 2026-12-31: exit at the *level* (real stop/
+                    # trailing), not the delayed tick beyond it — pnL
+                    # must reflect the stop price, not the slippage bar.
+                    close_price = float(sl)
                     if "TP1" in known:
-                        # The stop now rides from breakeven/TP1 — a WIN, not
-                        # an initial stop-out.  Legacy «استاپ» name is gone.
                         if "TP2" in known:
                             close_reason = "CLOSED_WIN_TRAIL_TP2"
                         else:
                             close_reason = "CLOSED_WIN_TRAIL"
                     else:
                         close_reason = "CLOSED_SL"
+                        # Initial stop-out must use the frozen initial
+                        # level (before trailing overwrote sl)
+                        try:
+                            init_sl = float(state.get("initial_sl") or sl)
+                            if init_sl > 0:
+                                close_price = float(init_sl)
+                        except Exception:
+                            pass
             # Emergency exit only fires on a clean cycle (no TP hit this
             # cycle) — the TP hit card carries its own money line and the
             # domino chain must not double up.  The fast hard-level
@@ -3765,7 +3774,12 @@ class FlowEngineWorker:
                     except Exception:
                         close_detail = None
                 if close_detail is not None:
-                    close_price = float(px)
+                    # For protective-floor / time-stop exits the engine
+                    # already computed the theoretical exit level; keep
+                    # px for now but cap slippage for stop-like closes
+                    # to the actual floor/trigger level when available.
+                    _theo = close_detail.get("exit_px") or close_detail.get("sl") or close_detail.get("floor_px")
+                    close_price = float(_theo) if _theo else float(px)
                     close_reason = close_detail.get("reason_code") \
                         or "CLOSED_EMERGENCY"
             if not close_reason and position_hits == 0 and not hard_only:
@@ -4261,7 +4275,17 @@ class FlowEngineWorker:
                         stats["close_emitted"] += 1
                 except Exception:
                     pass
-        # Undelivered final cards: resend from the stored state.
+        # Undelivered final cards: resend from stored state.
+        # Dedupe 2026-12-31: drop pend items whose code already has
+        # a CLOSE outcome (hourly repair already emitted it) — this
+        # is the 2-3x duplicate result-card source.
+        try:
+            _raw_pend = [p for p in (self._kv("pending_finals", []) or []) if isinstance(p, Mapping) and p.get("code")]
+            _filtered = [p for p in _raw_pend if str(p.get("code")) not in close_codes]
+            if len(_filtered) != len(_raw_pend):
+                self._kv_set("pending_finals", _filtered)
+        except Exception:
+            pass
         pend = [p for p in (self._kv("pending_finals", []) or [])
                 if isinstance(p, Mapping) and p.get("code")]
         remaining = []
