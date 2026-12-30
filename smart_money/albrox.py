@@ -1080,8 +1080,12 @@ def find_structural_stop(frame, entry: float, direction: str, *,
     """Place anti-hunt SL behind the last intact structural swing for ``timeframe``.
 
     Uses ``SM_STOP_BANDS_BY_TF`` (1h: 3.0–4.5% cap 5.0%, 4h: 4.5–6.5% cap 7.5%,
-    1d: 7.0–9.5% cap 10.0%), adds a sweep buffer ``max(0.15%, 0.25×ATR)`` capped
-    per TF, dodges major psychological round numbers, and prefers ``SL >= 1.5×ATR``.
+    1d: 7.0–9.5% cap 10.0%), adds a sweep buffer ``max(0.70%, 0.50×ATR)`` capped
+    per TF (master anti-hunt: Al Brooks swing + Sam Seiden OB/FVG demand behind
+    the last intact swing, ICT liquidity sweep below/above), dodges major
+    psychological round numbers, and prefers ``SL >= 1.5×ATR``.
+    Spot horizon: spot uses only 4h/1d/1w structure (1h/30m confirmation only);
+    volume/depth path still uses 1m ticks separately.
     """
     d = str(direction or "").upper()
     tf = str(timeframe or "1h").lower()
@@ -1160,7 +1164,26 @@ def find_structural_stop(frame, entry: float, direction: str, *,
             raw_pct = abs(e - px) / e
             if nearest_any is None or raw_pct < nearest_any["raw_pct"]:
                 nearest_any = {"price": px, "raw_pct": raw_pct, "index": idx}
-            sb = _safe_buffered(px)
+            # Masters anchor (stop-only): if this swing sits on a demand/supply OB/FVG, use its deeper edge
+            _anchor_px = px
+            try:
+                work_slice = work.iloc[max(0, idx-20): idx+1]
+                if len(work_slice) >= 10:
+                    from analysis.render_kit import detect_zones
+                    _bias = "DEMAND" if d == "LONG" else "SUPPLY"
+                    _zones = detect_zones(work_slice, d, entry_bottom=e*0.98, entry_top=e*1.02, cap=8) or []
+                    for _z in _zones:
+                        if str(_z.get("bias") or "").upper() != _bias:
+                            continue
+                        _zb = float(_z.get("bottom") or 0); _zt = float(_z.get("top") or 0)
+                        _cand = _zb if d == "LONG" else _zt
+                        if _cand > 0 and abs(_cand - px)/e < 0.015:
+                            if (d=="LONG" and _cand < px) or (d=="SHORT" and _cand > px):
+                                _anchor_px = _cand
+                            break
+            except Exception:
+                pass
+            sb = _safe_buffered(_anchor_px)
             if sb is None:
                 continue
             stop_px, dist, dodged = sb
@@ -1169,10 +1192,12 @@ def find_structural_stop(frame, entry: float, direction: str, *,
                 "dist_pct": dist,
                 "pivot_price": px,
                 "pivot_raw_pct": raw_pct,
+                "anchor_px": _anchor_px,
                 "pivot_ts": str(ts_vals[idx]) if idx < len(ts_vals) else "",
                 "bars_ago": int(len(closes) - 1 - idx),
                 "round_dodged": dodged,
                 "timeframe": tf,
+                "masters_anchor": _anchor_px != px,
             })
         return valid_rows, nearest_any
 
