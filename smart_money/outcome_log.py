@@ -14,11 +14,14 @@ break a signal path.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import statistics
 import threading
 import time
 from typing import Any, Mapping, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def outcome_log_path() -> str:
@@ -86,30 +89,63 @@ def _db_mirror_enabled() -> bool:
         return False
 
 
-def _db_append(rec: Mapping[str, Any]) -> None:
-    """Best-effort durable mirror of one record.  Never raises."""
-    if not _db_mirror_enabled():
-        return
+def _log_mirror_failure(exc: BaseException | None) -> None:
+    """Rate-limited warning for a lost mirror write.  The mirror stays
+    best-effort (a DB blip must never break a signal path), but silent
+    loss is what hid 95 orphan closes during the Dec 26-28 deploy
+    churn (owner 2026-12-30 diag) -- failures must be VISIBLE."""
     try:
-        from database.candidate_store import _connection
-
-        extra = rec.get("extra")
-        with _connection() as conn:
-            _ensure_outcome_table(conn)
-            conn.execute(
-                "INSERT INTO sm_outcome_events"
-                " (ts_ms, lane, symbol, direction, event, entry,"
-                "  exit_price, reason, code, pnl_pct, extra)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (int(rec.get("ts_ms") or 0), str(rec.get("lane") or ""),
-                 str(rec.get("symbol") or ""), str(rec.get("direction") or ""),
-                 str(rec.get("event") or ""), float(rec.get("entry") or 0.0),
-                 float(rec.get("exit_price") or 0.0),
-                 str(rec.get("reason") or ""), str(rec.get("code") or ""),
-                 rec.get("pnl_pct"),
-                 json.dumps(extra, ensure_ascii=False) if extra else None))
+        now = time.monotonic()
+        last = float(_OUTCOME_DB_STATE.get("mirror_fail_log_at") or 0.0)
+        if now - last < 60.0:
+            return
+        _OUTCOME_DB_STATE["mirror_fail_log_at"] = now
+        logger.warning(
+            "outcome_db_mirror_failed error=%s",
+            f"{type(exc).__name__}: {exc}"[:200] if exc else "?")
     except Exception:
         pass
+
+
+def _db_append(rec: Mapping[str, Any]) -> None:
+    """Best-effort durable mirror of one record.  Never raises.
+
+    One immediate retry absorbs transient pooler/connection blips;
+    a persistent failure is logged (rate-limited) and left for the
+    hourly outcome reconciliation to repair from durable KV state
+    (owner 2026-12-30 hardening)."""
+    if not _db_mirror_enabled():
+        return
+    extra = rec.get("extra")
+    try:
+        params = (int(rec.get("ts_ms") or 0), str(rec.get("lane") or ""),
+                  str(rec.get("symbol") or ""),
+                  str(rec.get("direction") or ""),
+                  str(rec.get("event") or ""), float(rec.get("entry") or 0.0),
+                  float(rec.get("exit_price") or 0.0),
+                  str(rec.get("reason") or ""), str(rec.get("code") or ""),
+                  rec.get("pnl_pct"),
+                  json.dumps(extra, ensure_ascii=False) if extra else None)
+    except Exception as exc:  # unserializable extra: nothing to mirror
+        _log_mirror_failure(exc)
+        return
+    last_exc: Exception | None = None
+    for _attempt in (1, 2):
+        try:
+            from database.candidate_store import _connection
+
+            with _connection() as conn:
+                _ensure_outcome_table(conn)
+                conn.execute(
+                    "INSERT INTO sm_outcome_events"
+                    " (ts_ms, lane, symbol, direction, event, entry,"
+                    "  exit_price, reason, code, pnl_pct, extra)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params)
+            return
+        except Exception as exc:  # noqa: BLE001 - mirror never raises
+            last_exc = exc
+    _log_mirror_failure(last_exc)
 
 
 def _db_load(since_ms: int) -> list[dict[str, Any]]:

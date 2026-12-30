@@ -4175,7 +4175,14 @@ class FlowEngineWorker:
         index = [c for c in (self._kv("pos_index", []) or []) if c]
         recent = [c for c in (self._kv("closed_recent", []) or []) if c]
         codes: list[str] = []
-        for c in index + recent + sorted(open_codes):
+        # DB-derived universe (owner 2026-12-30 diag): closes recorded
+        # BEFORE the closed_recent index existed (pre-2026-12-28) never
+        # entered it, so 95 orphan CLOSEs (88 ignite_vsm + 7 scorer)
+        # stayed invisible on every daily page -- Telegram posted them,
+        # the app could not pair them.  Their durable pos states
+        # survive in KV, so visiting close_codes too heals the missing
+        # OPENs (and missing CLOSEs) from state, idempotently.
+        for c in index + recent + sorted(open_codes) + sorted(close_codes):
             if c not in codes:
                 codes.append(c)
         stats["codes"] = len(codes)
