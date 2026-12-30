@@ -688,7 +688,8 @@ def _swing_points(bars: Sequence[Mapping[str, float]], *, window: int = 4):
 
 
 def compute_flow_mm(*, price: float, direction: str, low_10h: float,
-                    high_10h: float, cfg: FlowEngineConfig) -> dict[str, Any]:
+                    high_10h: float, cfg: FlowEngineConfig,
+                    vol24_usd: float = 0.0) -> dict[str, Any]:
     """Long/short tool per current MM rules: entry, SL, TP1-3, trailing.
 
     Owner rule 2026-12-22 («استاپها خیلی کوچک هستن گاهی اوقات»): the legacy
@@ -724,13 +725,23 @@ def compute_flow_mm(*, price: float, direction: str, low_10h: float,
     tp2 = price + sign * risk * float(cfg.tp2_r)
     tp3 = price + sign * risk * float(cfg.tp3_r)
     rr = float(cfg.tp2_r)
+    # Calibration 2026-12-27: risk-based margin/leverage (was flat $100/20x)
+    try:
+        from smart_money.position_money import margin_for_trade as _mft
+        _sizing = _mft(float(vol24_usd or 0.0), float(price), float(sl), str(direction))
+    except Exception:
+        _sizing = {"margin_usd": 100.0, "leverage": 20, "tier_cap_usd": 100.0, "tier_label": "", "stop_frac": risk_pct, "risk_usd": 10.0}
     return {
         "entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
         "risk_abs": risk, "rr_tp2": rr,
         "trailing": "فعال پس از TP1 (حد ضرر روی ورود)",
-        # Owner 2026-12-25: every position is sized $60 live + $40 safe at
-        # 20x leverage in the card calculations.
-        "leverage": 20,
+        "leverage": int(_sizing.get("leverage") or 20),
+        "margin_usd": float(_sizing.get("margin_usd") or 100.0),
+        "tier_cap_usd": float(_sizing.get("tier_cap_usd") or 0.0),
+        "tier_label": str(_sizing.get("tier_label") or ""),
+        "vol24_usd": float(vol24_usd or 0.0),
+        "risk_usd": float(_sizing.get("risk_usd") or 0.0),
+        "stop_frac": float(_sizing.get("stop_frac") or risk_pct),
     }
 
 
@@ -987,7 +998,8 @@ def score_flow_candidate(
 
     mm = compute_flow_mm(
         price=price, direction=direction,
-        low_10h=low_10h, high_10h=high_10h, cfg=cfg)
+        low_10h=low_10h, high_10h=high_10h, cfg=cfg,
+        vol24_usd=float(vol_24h or 0.0))
 
     # Owner law (2026-12-24): a position is only CONFIRMED when its
     # 5-minute OR 1-minute completed volume is at least 1.5x the average of

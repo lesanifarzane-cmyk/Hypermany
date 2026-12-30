@@ -187,12 +187,30 @@ def _binance_depth(symbol: str, limit: int, *, futures: bool,
     url = f"{base}{path}?symbol={sym}&limit={int(limit)}"
     data = _hc_get(url, opener=opener)
     if not isinstance(data, dict):
-        return None
-    bids = _parse_book_side(data.get("bids"))
-    asks = _parse_book_side(data.get("asks"))
-    if not bids and not asks:
-        return None
-    return {"bids": bids, "asks": asks, "source": "binance_futures" if futures else "binance_spot"}
+        # Next fallback: vision mirror (geo-proof, same shape)
+        if not futures:
+            # futures depth via spot vision proxy is already in the next rung,
+            # but try futures->spot vision directly as well before giving up
+            pass
+        None
+    else:
+        bids = _parse_book_side(data.get("bids"))
+        asks = _parse_book_side(data.get("asks"))
+        if bids or asks:
+            return {"bids": bids, "asks": asks, "source": "binance_futures" if futures else "binance_spot"}
+    # Geo-proof mirror rung: data-api.binance.vision serves the identical spot
+    # tape and depth but is NOT geo-blocked (451) from datacenters.
+    try:
+        v_url = f"{BINANCE_SPOT_VISION}/api/v3/depth?symbol={sym}&limit={int(limit)}"
+        v_data = _hc_get(v_url, opener=opener)
+        if isinstance(v_data, dict):
+            v_bids = _parse_book_side(v_data.get("bids"))
+            v_asks = _parse_book_side(v_data.get("asks"))
+            if v_bids or v_asks:
+                return {"bids": v_bids, "asks": v_asks, "source": "binance_vision"}
+    except Exception:
+        pass
+    return None
 
 
 def _parse_book_side(rows) -> list[tuple[float, float]]:
