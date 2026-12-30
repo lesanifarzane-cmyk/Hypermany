@@ -479,3 +479,13 @@ def test_build_albrox_plan_pick_tfs_restricts_candidates(monkeypatch):
     assert built is not None
     plan, _bundle = built
     assert plan["tf"] in ("4h", "1d")
+
+
+def test_entry_feature_extra_vip_tag_passthrough():
+    # Owner VIP tag separation (2026-12-29 evening): the OPEN-row tag
+    # is what routes dashboard stats -- written only when VIP.
+    from smart_money.outcome_log import entry_feature_extra
+    assert entry_feature_extra({"vip": True}).get("vip") is True
+    assert "vip" not in entry_feature_extra({"vip": False})
+    assert "vip" not in entry_feature_extra({})
+    assert "vip" not in entry_feature_extra(None)

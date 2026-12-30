@@ -2558,6 +2558,9 @@ class SpotHunterWorker:
                                    float(sig.depth_bid_share or 0.0), 3),
                                "delta_momentum": round(
                                    float(sig.delta_momentum or 0.0), 3),
+                               # Owner VIP lane (2026-12-29): tag so
+                               # dashboard VIP stats separate cleanly.
+                               "vip": bool(getattr(sig, "vip", False)),
                                "absorption": bool(sig.absorption)})
                 except Exception:
                     pass
