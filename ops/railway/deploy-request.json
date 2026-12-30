@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "970af47a46d3bd62bce34ea09a2390d8cc6bdb8a",
-  "nonce": 91,
-  "note": "Nonce 91: owner VIP separation (owner list supplied 2026-12-29, 40 symbols incl ASTER/ASTR + RENDER/RNDR aliases) + spot mid/long horizon revision. VIP becomes a routing separation superseding the nonce-90 universe restriction: full universes scan; VIP signals tagged vip=true and routed to dedicated VIP futures/spot channels when VIP_FUTURES_*/VIP_SPOT_* envs are configured, else published in the normal channels with the پوزیشن VIP VSM / VIP VSMS header labels (transitional law). VIP bases bypass megacap exclude + price cap (BTC/ETH). Domino/final replies follow the confirmation channel. Dashboard: VIP spot symbols filtered out of the regular spot list into the VIP spot block with separate stats. Spot (regular+VIP): ALBROX picks/chart frames restricted to 4h/1d/1w (mid/long targets, no short-term TFs), horizon label + completed-daily-volume trend + depth diagnostics on the card."
+  "base_sha": "b5baeebdc1b0c71e5548412a9ccefd06dd6ad057",
+  "nonce": 92,
+  "note": "Nonce 92: owner clarifications 2026-12-29 evening. (1) VIP separation is TAG-based, never symbol-based: only positions OPENED as VIP (outcome OPEN extra.vip / tracked vip flag) enter VIP sections+stats; pre-existing normal-lane positions on VIP symbols stay in normal lists until close and never enter VIP stats; new VIP-tagged positions leave both regular lists; regular stats exclude VIP-tagged codes. (2) Daily-page freeze hardening after owner report (only 1 result shown since 23:35): render() tail sections isolated in individual try/catch, 06:00 Tehran rollover today-follow in SPA (DAILY_FOLLOW), null-guards in chips/renderVip, backend VIP-daily in its own guard and guarded VIP card split. Daily attribution unchanged (strict OPEN-day; closes land on their OPEN day page)."
 }
