@@ -415,10 +415,13 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
                            margin=100.0, leverage=20)
         _ds = cohort_stats(_daily_all, lanes=VSMS_LANES,
                            margin=100.0, leverage=1)
+        # Owner 2026-12-30: EVERY result of the day must list -- the old
+        # [:100] cap hid 23 of Dec-27's 123 closes while stats counted
+        # them all.  1000 is payload headroom, never a display limit.
         _daily_closes = sorted(
             (r for r in _daily_all
              if str(r.get("event") or "").upper() == "CLOSE"),
-            key=lambda r: -int(r.get("ts_ms") or 0))[:100]
+            key=lambda r: -int(r.get("ts_ms") or 0))[:1000]
     except Exception:
         _logger.warning("viva_daily_block_failed day=%s", _day_key,
                         exc_info=True)

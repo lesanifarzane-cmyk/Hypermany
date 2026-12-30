@@ -1,0 +1,169 @@
+name: outcome-diag3
+
+# Read-only pass #3: for every orphan CLOSE code, does the durable KV
+# position state still exist (backfill source)?  Was reconcile running?
+# Would reconcile's own emit conditions fire today?
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q psycopg2-binary
+      - name: orphan state forensics
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone, timedelta
+          try:
+              from zoneinfo import ZoneInfo
+              TEH = ZoneInfo("Asia/Tehran")
+          except Exception:
+              TEH = timezone(timedelta(hours=3, minutes=30))
+
+          API = "https://backboard.railway.com/graphql/v2"
+          def gql(q, v=None):
+              body = json.dumps({"query": q, "variables": v or {}}).encode()
+              req = urllib.request.Request(
+                  API, data=body, method="POST",
+                  headers={"Authorization": "Bearer " + os.environ["RAILWAY_API_TOKEN"],
+                           "Content-Type": "application/json",
+                           "User-Agent": "outcome-diag/1.0"})
+              with urllib.request.urlopen(req, timeout=90) as r:
+                  return json.loads(r.read().decode())
+
+          PID = os.environ.get("RAILWAY_PROJECT_ID", "")
+          EID = os.environ.get("RAILWAY_ENVIRONMENT_ID", "")
+          SID = os.environ.get("RAILWAY_SERVICE_ID", "")
+          var = {}
+          try:
+              d = gql("""query($p:String!,$e:String!,$s:String!){
+                           variables(projectId:$p, environmentId:$e, serviceId:$s) }""",
+                      {"p": PID, "e": EID, "s": SID})
+              var = (d.get("data") or {}).get("variables") or {}
+          except Exception as e:
+              print("VARS_ERR", str(e)[:160])
+          dsn = ""
+          for k in ("DATABASE_URL", "VIVA_DB_DSN", "POSTGRES_URL", "PG_DSN"):
+              if var.get(k):
+                  dsn = var[k]; print("dsn key:", k); break
+          if not dsn:
+              print("NO DSN"); sys.exit(1)
+          os.environ["DATABASE_URL"] = dsn
+
+          def teh(ms):
+              try:
+                  return datetime.fromtimestamp(int(ms) / 1000.0, tz=TEH).strftime("%m-%d %H:%M")
+              except Exception:
+                  return str(ms)
+
+          parts = []
+          import psycopg2
+          con = psycopg2.connect(dsn, connect_timeout=20)
+          con.set_session(readonly=True)
+          cur = con.cursor()
+          def q(sql, args=()):
+              cur.execute(sql, args)
+              return cur.fetchall()
+
+          def kv(key):
+              rows = q("SELECT value FROM bot_kv WHERE key=%s", (key,))
+              if not rows:
+                  return None, False
+              v = rows[0][0]
+              if isinstance(v, str):
+                  try:
+                      return json.loads(v), True
+                  except Exception:
+                      return v, True
+              return v, True
+
+          orphans = [r[0] for r in q("""SELECT c.code FROM sm_outcome_events c
+                        WHERE c.event='CLOSE' AND NOT EXISTS
+                          (SELECT 1 FROM sm_outcome_events o
+                           WHERE o.code=c.code AND o.event='OPEN')""")]
+          parts.append(f"orphan_codes={len(orphans)}")
+          try:
+              rec_ms, has = kv("sm_flow:reconcile_ms")
+              parts.append(f"reconcile_ms={teh(rec_ms) if has and rec_ms else 'MISSING'}")
+          except Exception as e:
+              con.rollback(); parts.append(f"rec ERR {str(e)[:60]}")
+          try:
+              cr, _ = kv("sm_flow:closed_recent")
+              idx, _ = kv("sm_flow:pos_index")
+              cr = cr if isinstance(cr, list) else []
+              idx = idx if isinstance(idx, list) else []
+              parts.append(f"closed_recent={len(cr)} pos_index={len(idx)}")
+          except Exception as e:
+              con.rollback(); parts.append(f"lists ERR {str(e)[:60]}"); cr, idx = [], []
+          try:
+              bp, _ = kv("sm_flow:boot_ping_ms")
+              parts.append(f"boot_ping={teh(bp) if bp else '-'}")
+          except Exception as e:
+              con.rollback()
+
+          agg = {"exists": 0, "missing": 0, "opened_ok": 0, "in_recent": 0,
+                 "in_index": 0, "closed_status": 0, "would_emit": 0}
+          samples = []
+          crs, idxs = set(cr), set(idx)
+          for code in orphans:
+              try:
+                  st, has = kv(f"sm_flow:pos:{code}")
+              except Exception:
+                  con.rollback(); st, has = None, False
+              if has and isinstance(st, dict):
+                  agg["exists"] += 1
+                  opened = st.get("opened_at_ms") or 0
+                  try:
+                      opened_i = int(opened)
+                  except Exception:
+                      opened_i = 0
+                  if opened_i > 0:
+                      agg["opened_ok"] += 1
+                  if str(st.get("status") or "").startswith("CLOSED"):
+                      agg["closed_status"] += 1
+                  if code in crs:
+                      agg["in_recent"] += 1
+                  if code in idxs:
+                      agg["in_index"] += 1
+                  if opened_i > 0 and (code in crs or code in idxs):
+                      agg["would_emit"] += 1
+                  if len(samples) < 5:
+                      samples.append(
+                          f"{str(code)[-12:]} st={str(st.get('status'))[:14]} "
+                          f"lane={st.get('lane')} opened={teh(opened_i) if opened_i else 0} "
+                          f"entry={st.get('entry')} sym={st.get('symbol')}")
+              else:
+                  agg["missing"] += 1
+                  if len(samples) < 5:
+                      samples.append(f"{str(code)[-12:]} NO_STATE")
+          parts.append("orphan_states=" + ",".join(f"{k}={v}" for k, v in agg.items()))
+          parts.extend("SAMPLE " + s for s in samples)
+          con.close()
+
+          # what _kv would return via candidate_store in this env (namespace sanity)
+          try:
+              sys.path.insert(0, os.getcwd())
+              from database.bot_kv import get_json
+              v = get_json("sm_flow:closed_recent", None)
+              parts.append(f"botkv_closed_recent_type={type(v).__name__} len={len(v) if isinstance(v, list) else '-'}")
+              from smart_money.outcome_log import _db_mirror_enabled
+              parts.append(f"mirror_enabled={_db_mirror_enabled()}")
+          except Exception as e:
+              parts.append(f"APPKV ERR {str(e)[:100]}")
+
+          msg = " | ".join(parts)
+          print("DIAG3", msg[:6000])
+          print(f"::warning title=outcome-diag3::{msg[:3400]}")
+          PY

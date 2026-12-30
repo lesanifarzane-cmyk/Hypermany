@@ -1,0 +1,188 @@
+name: outcome-diag
+
+# Read-only production diagnostic for the dashboard results pipeline
+# (owner 2026-12-29: daily page shows too few results).  Pulls service
+# variables from the Railway API (never printed), reads
+# sm_outcome_events + bot_kv aggregates from Postgres, then runs the
+# app's OWN _build_state against the same database and compares.
+# A compact summary is emitted as a workflow annotation so it can be
+# read via the GitHub API without opening the raw log.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q psycopg2-binary
+      - name: outcome pipeline diagnostic
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone, timedelta
+          try:
+              from zoneinfo import ZoneInfo
+              TEH = ZoneInfo("Asia/Tehran")
+          except Exception:
+              TEH = timezone(timedelta(hours=3, minutes=30))
+
+          API = "https://backboard.railway.com/graphql/v2"
+          def gql(q, v=None):
+              body = json.dumps({"query": q, "variables": v or {}}).encode()
+              req = urllib.request.Request(
+                  API, data=body, method="POST",
+                  headers={"Authorization": "Bearer " + os.environ["RAILWAY_API_TOKEN"],
+                           "Content-Type": "application/json",
+                           "User-Agent": "outcome-diag/1.0"})
+              with urllib.request.urlopen(req, timeout=90) as r:
+                  return json.loads(r.read().decode())
+
+          PID = os.environ.get("RAILWAY_PROJECT_ID", "")
+          EID = os.environ.get("RAILWAY_ENVIRONMENT_ID", "")
+          SID = os.environ.get("RAILWAY_SERVICE_ID", "")
+          var = {}
+          try:
+              d = gql("""query($p:String!,$e:String!,$s:String!){
+                           variables(projectId:$p, environmentId:$e, serviceId:$s) }""",
+                      {"p": PID, "e": EID, "s": SID})
+              var = (d.get("data") or {}).get("variables") or {}
+          except Exception as e:
+              print("VARS_ERR", str(e)[:160])
+          print("variables readable:", len(var), "names")
+          dsn = ""
+          for k in ("DATABASE_URL", "VIVA_DB_DSN", "POSTGRES_URL", "PG_DSN"):
+              if var.get(k):
+                  dsn = var[k]; print("dsn key:", k); break
+          if not dsn:
+              print("NO DSN; names:", sorted(var)[:50]); sys.exit(1)
+          os.environ["DATABASE_URL"] = dsn
+
+          def teh(ms):
+              try:
+                  return datetime.fromtimestamp(int(ms) / 1000.0, tz=TEH).strftime("%m-%d %H:%M")
+              except Exception:
+                  return str(ms)
+
+          summary = {}
+
+          # ── raw SQL ground truth ──
+          try:
+              import psycopg2
+              con = psycopg2.connect(dsn, connect_timeout=20)
+              con.set_session(readonly=True)
+              cur = con.cursor()
+              def q1(sql, args=()):
+                  cur.execute(sql, args)
+                  return cur.fetchall()
+              now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+              try:
+                  rows = q1("SELECT count(*), max(ts_ms), min(ts_ms) FROM sm_outcome_events")
+                  c, mx, mn = rows[0]
+                  print(f"DB outcomes total={c} min={teh(mn) if mn else '-'} max={teh(mx) if mx else '-'}")
+                  summary["db_total"] = c; summary["db_max"] = teh(mx) if mx else "-"
+              except Exception as e:
+                  con.rollback(); print("DB count ERR", str(e)[:160]); summary["db_err"] = str(e)[:80]
+              try:
+                  rows = q1("""SELECT event, count(*) FROM sm_outcome_events
+                               WHERE ts_ms > %s GROUP BY 1 ORDER BY 2 DESC""",
+                            (now_ms - 72 * 3600_000,))
+                  print("DB last72h by event:", rows)
+                  summary["db72"] = {str(a): int(b) for a, b in rows}
+              except Exception as e:
+                  con.rollback(); print("DB 72h ERR", str(e)[:160])
+              try:
+                  rows = q1("""SELECT count(*) FROM sm_outcome_events c
+                               WHERE c.event='CLOSE' AND c.ts_ms > %s AND NOT EXISTS
+                                 (SELECT 1 FROM sm_outcome_events o
+                                  WHERE o.code=c.code AND o.event='OPEN')""",
+                            (now_ms - 72 * 3600_000,))
+                  print("DB closes w/o OPEN (72h):", rows[0][0])
+                  summary["db_close_no_open72"] = int(rows[0][0])
+              except Exception as e:
+                  con.rollback(); print("DB pair ERR", str(e)[:160])
+              try:
+                  rows = q1("""SELECT ts_ms, lane, symbol, event, code FROM sm_outcome_events
+                               ORDER BY ts_ms DESC LIMIT 12""")
+                  print("DB newest outcomes:")
+                  for ts, lane, sym, ev, code in rows:
+                      print(f"   {teh(ts)} {lane} {sym} {ev} {str(code)[-9:]}")
+              except Exception as e:
+                  con.rollback(); print("DB newest ERR", str(e)[:160])
+              try:
+                  rows = q1("SELECT value FROM bot_kv WHERE key='sm_spot_hunter:state_v1'")
+                  if rows:
+                      st = json.loads(rows[0][0])
+                      cds = st.get("cooldowns") or {}
+                      opened = [b for b, c in cds.items()
+                                if str((c or {}).get("status") or "OPEN").upper() != "CLOSED"]
+                      print("KV spot OPEN positions:", len(opened), opened[:12])
+                      summary["kv_spot_open"] = len(opened)
+                  rows = q1("SELECT key FROM bot_kv WHERE key LIKE 'sm_flow:pos:%' AND key NOT LIKE '%index%'")
+                  print("KV flow pos keys:", len(rows))
+                  summary["kv_flow_pos_keys"] = len(rows)
+              except Exception as e:
+                  con.rollback(); print("KV ERR", str(e)[:160])
+              con.close()
+          except Exception as e:
+              print("DB section ERR", str(e)[:200]); summary["db_section_err"] = str(e)[:80]
+
+          # ── app path (same code as production dashboard) ──
+          sys.path.insert(0, os.getcwd())
+          try:
+              import viva_live
+              from smart_money.outcome_log import load_outcomes
+              anchor = viva_live._anchor_ms()
+              rows = load_outcomes(since_ms=anchor)
+              mx = max((int(r.get("ts_ms") or 0) for r in rows), default=0)
+              print(f"APP load_outcomes rows={len(rows)} max={teh(mx) if mx else '-'}")
+              summary["app_rows"] = len(rows); summary["app_max"] = teh(mx) if mx else "-"
+          except Exception as e:
+              import traceback; traceback.print_exc()
+              print("APP load ERR", str(e)[:200]); summary["app_load_err"] = str(e)[:80]
+          try:
+              import viva_live
+              for label, day in (("today", None),):
+                  st = viva_live._build_state(live=False, day=day)
+                  dy = st.get("daily") or {}
+                  print(f"APP state {label}: day={dy.get('day')} today={dy.get('today')} "
+                        f"vsm(total={dy.get('vsm', {}).get('total')},closed={dy.get('vsm', {}).get('closed')}) "
+                        f"vsms(total={dy.get('vsms', {}).get('total')},closed={dy.get('vsms', {}).get('closed')}) "
+                        f"daily_closes={len(dy.get('closes') or [])} "
+                        f"anchor_vsm_total={st.get('stats_anchor', {}).get('vsm', {}).get('total')} "
+                        f"open_fut={len(st.get('open_futures') or [])} open_spot={len(st.get('open_spot') or [])} "
+                        f"recent={len(st.get('recent_closed') or [])}")
+                  summary["app_day"] = dy.get("day")
+                  summary["app_daily_closes"] = len(dy.get("closes") or [])
+                  summary["app_daily_vsm_closed"] = (dy.get("vsm") or {}).get("closed")
+                  summary["app_daily_vsms_closed"] = (dy.get("vsms") or {}).get("closed")
+              # yesterday + day before (by subtracting a day from today's key)
+              from datetime import timedelta as _td
+              tk, _, _ = viva_live._daily_window(None)
+              y, m, d = (int(x) for x in tk.split("-"))
+              for back in (1, 2, 3):
+                  kd = datetime(y, m, d).date() - _td(days=back)
+                  st = viva_live._build_state(live=False, day=kd.isoformat())
+                  dy = st.get("daily") or {}
+                  print(f"APP state -{back}d: day={dy.get('day')} "
+                        f"vsm_closed={(dy.get('vsm') or {}).get('closed')} "
+                        f"vsms_closed={(dy.get('vsms') or {}).get('closed')} "
+                        f"daily_closes={len(dy.get('closes') or [])}")
+                  summary[f"app_m{back}_closes"] = len(dy.get("closes") or [])
+          except Exception as e:
+              import traceback; traceback.print_exc()
+              print("APP build ERR", str(e)[:200]); summary["app_build_err"] = str(e)[:80]
+
+          print("DIAG_SUMMARY", json.dumps(summary, ensure_ascii=False)[:3000])
+          msg = " ".join(f"{k}={v}" for k, v in summary.items())
+          print(f"::warning title=outcome-diag::{msg[:3500]}")
+          PY
