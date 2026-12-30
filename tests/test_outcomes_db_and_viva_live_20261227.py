@@ -153,20 +153,43 @@ def test_viva_live_auth_and_state(monkeypatch, _outcome_env):
                    reason="CLOSED_TP3", code="VIVA-HYMY-I0000007",
                    ts_ms=anchor + 3_600_000,
                    extra={"pnl_usd": 21.5, "hits": ["TP1", "TP2", "TP3"]})
+    # VIP-tagged pair (owner 2026-12-29 evening): stats must route by
+    # the OPEN tag only -- into VIP stats, never the regular lanes.
+    record_outcome(lane="scorer", symbol="SOLUSDT", direction="LONG",
+                   event="OPEN", entry=100.0, code="VIVA-HYMY-V0000999",
+                   ts_ms=anchor + 120_000, extra={"vip": True})
+    record_outcome(lane="scorer", symbol="SOLUSDT", direction="LONG",
+                   event="CLOSE", entry=100.0, exit_price=115.0,
+                   reason="CLOSED_TP3", code="VIVA-HYMY-V0000999",
+                   ts_ms=anchor + 7_200_000,
+                   extra={"pnl_usd": 31.0, "hits": ["TP1", "TP2", "TP3"]})
     now = int(time.time() * 1000)
     kv_data = {
-        "sm_flow:pos_index": ["VIVA-HYMY-V0000011"],
+        "sm_flow:pos_index": ["VIVA-HYMY-V0000011", "VIVA-HYMY-V0000012"],
         "sm_flow:pos:VIVA-HYMY-V0000011": {
             "status": "OPEN", "lane": "scorer", "symbol": "BTCUSDT",
             "direction": "LONG", "entry": 65000.0, "sl": 63000.0,
             "tp1": 67000.0, "tp2": 69000.0, "tp3": 72000.0,
             "hits": [["TP1", 67010.0]], "opened_at_ms": now - 3_600_000,
             "chat_id": "-1001111111111", "text_msg_id": 42},
+        # VIP-tagged futures position (opened as VIP): VIP section only.
+        "sm_flow:pos:VIVA-HYMY-V0000012": {
+            "status": "OPEN", "lane": "scorer", "symbol": "SOLUSDT",
+            "direction": "LONG", "entry": 150.0, "sl": 140.0,
+            "tp1": 165.0, "tp2": 180.0, "tp3": 200.0, "vip": True,
+            "hits": [], "opened_at_ms": now - 7_200_000,
+            "chat_id": "-1001111111111", "text_msg_id": 43},
         "sm_spot_hunter:state_v1": {"cooldowns": {"ETH": {
             "status": "OPEN", "ts": now - 7_200_000,
             "code": "VIVA-HYMY-S0000021", "entry": 3000.0, "sl": 2900.0,
             "tp1": 3100.0, "tp2": 3200.0, "tp3": 3300.0, "hits": [],
-            "msg_id": 9, "chat_id": "-1002222222222"}}},
+            "msg_id": 9, "chat_id": "-1002222222222"},
+            # VIP-tagged spot position: VIP spot section only.
+            "SOL": {
+            "status": "OPEN", "ts": now - 3_600_000, "vip": True,
+            "code": "VIVA-HYMY-S0000031", "entry": 150.0, "sl": 140.0,
+            "tp1": 165.0, "tp2": 180.0, "tp3": 200.0, "hits": [],
+            "msg_id": 10, "chat_id": "-1002222222222"}}},
     }
     monkeypatch.setattr(kv, "get_json", lambda k, d=None: kv_data.get(k, d))
     _outcome_env.unlink(missing_ok=True)  # prove DB-backed state alone
@@ -191,13 +214,21 @@ def test_viva_live_auth_and_state(monkeypatch, _outcome_env):
     assert d["anchor_ms"] == anchor
     assert d["open_futures"][0]["code"] == "VIVA-HYMY-V0000011"
     assert d["open_futures"][0]["hits"] == ["TP1"]
-    # Owner VIP law (2026-12-29): ETH is on the owner's VIP list, so
-    # its spot position leaves the regular spot list and surfaces
-    # ONLY in the VIP spot block.
-    assert all(c["symbol"] != "ETHUSDT" for c in d["open_spot"])
-    assert d["open_spot_vip"][0]["symbol"] == "ETHUSDT"
-    assert d["open_spot_vip"][0]["code"] == "VIVA-HYMY-S0000021"
-    assert d["recent_closed"][0]["pnl_usd"] == 21.5
+    # Owner VIP separation (2026-12-29 evening): TAG-based, both ways.
+    # ETH/BTC positions are untagged legacy (opened in normal lanes
+    # before separation) -> they STAY in the regular lists until they
+    # close, and never enter VIP sections/stats.
+    assert [c["symbol"] for c in d["open_spot"]] == ["ETHUSDT"]
+    assert [c["symbol"] for c in d["open_futures"]] == ["BTCUSDT"]
+    assert d["open_vip"][0]["code"] == "VIVA-HYMY-V0000012"
+    assert d["open_spot_vip"][0]["code"] == "VIVA-HYMY-S0000031"
+    # Newest close is the VIP-tagged SOL pair, annotated for routing.
+    assert d["recent_closed"][0]["pnl_usd"] == 31.0
+    assert d["recent_closed"][0].get("vip") is True
+    assert d["recent_closed"][1]["pnl_usd"] == 21.5
+    # Regular stats exclude the VIP-tagged pair; VIP stats count only it.
     assert d["stats_anchor"]["vsm"]["closed"] == 1
     assert d["stats_anchor"]["vsm"]["total"] == 1
+    assert d["stats_anchor_vip"]["closed"] == 1
+    assert d["stats_anchor_vip"]["total"] == 1
     assert d["stats_24h"]["vsm"]["total"] >= 0

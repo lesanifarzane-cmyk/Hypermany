@@ -1452,7 +1452,9 @@ class SmartMoneyRuntime:
                             direction=str(meta.get("direction") or "LONG"),
                             event="OPEN",
                             entry=float(_px or 0.0),
-                            code=_code, ts_ms=int(_now))
+                            code=_code, ts_ms=int(_now),
+                            # Owner VIP lane tag (dashboard separation).
+                            extra=({"vip": True} if meta.get("vip") else {}))
                     except Exception:
                         pass
             except Exception as exc:

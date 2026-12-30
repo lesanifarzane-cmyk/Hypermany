@@ -159,6 +159,14 @@ def test_spa_has_daily_page_and_home_card():
     assert "امروز از ۶ صبح تهران" in page
     assert "۲۴ ساعت اخیر · ⚡ VSM" not in page
     assert "خطا در به‌روزرسانی داشبورد" in page
+    # Owner 2026-12-29 daily-freeze hardening: section-isolated tail
+    # renders (a VIP-section throw must never freeze the daily page),
+    # 06:00-rollover today-follow, and null-guards for stale DOMs.
+    assert "try{renderVip(d);}catch(e){}" in page
+    assert "DAILY_FOLLOW||d.daily.day===DAILY_DAY" in page
+    assert "DAILY_FOLLOW=!!dy.is_today" in page
+    assert "if(!el)return;" in page
+    assert "if(!$('nv-spot'))return;" in page
 
 
 def test_daily_payload_late_close_stays_on_open_day(monkeypatch):
