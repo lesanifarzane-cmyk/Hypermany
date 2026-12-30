@@ -1,0 +1,172 @@
+name: outcome-diag4
+
+# Read-only pass #4: simulate reconcile's exact emit path against REAL
+# production KV states (CI evaluates the same expressions; writes go
+# nowhere).  Finds poison states (non-int opened_at_ms, unserializable
+# extra) that would abort/silently skip the hourly reconcile loop.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q psycopg2-binary
+      - name: reconcile emit simulation on prod states
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone, timedelta
+          try:
+              from zoneinfo import ZoneInfo
+              TEH = ZoneInfo("Asia/Tehran")
+          except Exception:
+              TEH = timezone(timedelta(hours=3, minutes=30))
+
+          API = "https://backboard.railway.com/graphql/v2"
+          def gql(q, v=None):
+              body = json.dumps({"query": q, "variables": v or {}}).encode()
+              req = urllib.request.Request(
+                  API, data=body, method="POST",
+                  headers={"Authorization": "Bearer " + os.environ["RAILWAY_API_TOKEN"],
+                           "Content-Type": "application/json",
+                           "User-Agent": "outcome-diag/1.0"})
+              with urllib.request.urlopen(req, timeout=90) as r:
+                  return json.loads(r.read().decode())
+
+          PID = os.environ.get("RAILWAY_PROJECT_ID", "")
+          EID = os.environ.get("RAILWAY_ENVIRONMENT_ID", "")
+          SID = os.environ.get("RAILWAY_SERVICE_ID", "")
+          var = {}
+          try:
+              d = gql("""query($p:String!,$e:String!,$s:String!){
+                           variables(projectId:$p, environmentId:$e, serviceId:$s) }""",
+                      {"p": PID, "e": EID, "s": SID})
+              var = (d.get("data") or {}).get("variables") or {}
+          except Exception as e:
+              print("VARS_ERR", str(e)[:160])
+          dsn = ""
+          for k in ("DATABASE_URL", "VIVA_DB_DSN", "POSTGRES_URL", "PG_DSN"):
+              if var.get(k):
+                  dsn = var[k]; break
+          if not dsn:
+              print("NO DSN"); sys.exit(1)
+          os.environ["DATABASE_URL"] = dsn
+
+          def teh(ms):
+              try:
+                  return datetime.fromtimestamp(int(ms) / 1000.0, tz=TEH).strftime("%m-%d %H:%M")
+              except Exception:
+                  return "-"
+
+          anchor = int(datetime(2026, 12, 26, 4, 30, tzinfo=TEH).timestamp() * 1000)
+          parts = []
+          import psycopg2
+          con = psycopg2.connect(dsn, connect_timeout=20)
+          con.set_session(readonly=True)
+          cur = con.cursor()
+          def q(sql, args=()):
+              cur.execute(sql, args)
+              return cur.fetchall()
+          def kv(key):
+              rows = q("SELECT value FROM bot_kv WHERE key=%s", (key,))
+              if not rows:
+                  return None
+              v = rows[0][0]
+              if isinstance(v, str):
+                  try:
+                      return json.loads(v)
+                  except Exception:
+                      return v
+              return v
+
+          rec_ms = kv("sm_flow:reconcile_ms")
+          parts.append(f"reconcile_ms={teh(rec_ms) if rec_ms else 'MISSING'}")
+          try:
+              rows = q("""SELECT event, CASE WHEN ts_ms>=%s THEN 'post' ELSE 'pre' END, count(*)
+                        FROM sm_outcome_events GROUP BY 1,2 ORDER BY 1,2""", (anchor,))
+              parts.append("events=" + ",".join(f"{a}/{b}:{c}" for a, b, c in rows))
+          except Exception as e:
+              con.rollback(); parts.append(f"EV ERR {str(e)[:60]}")
+
+          db_codes = [r[0] for r in q("SELECT DISTINCT code FROM sm_outcome_events WHERE code<>''")]
+          orphans = [r[0] for r in q("""SELECT c.code FROM sm_outcome_events c
+                        WHERE c.event='CLOSE' AND NOT EXISTS
+                          (SELECT 1 FROM sm_outcome_events o WHERE o.code=c.code AND o.event='OPEN')""")]
+          parts.append(f"db_codes={len(db_codes)} orphans={len(orphans)}")
+
+          sys.path.insert(0, os.getcwd())
+          from smart_money.outcome_log import entry_feature_extra
+
+          def sim_open(code, st):
+              # mirrors reconcile OPEN emit arg evaluation exactly
+              opened = int(st.get("opened_at_ms") or 0)
+              lane = str(st.get("lane") or "scorer")
+              _src = {**dict(st), **dict(st.get("albrox") or {})}
+              extra = entry_feature_extra(_src)
+              rec = {"ts_ms": opened, "lane": lane,
+                     "symbol": str(st.get("symbol") or ""),
+                     "direction": str(st.get("direction") or ""),
+                     "event": "OPEN", "entry": float(st.get("entry") or 0.0),
+                     "exit_price": 0.0, "reason": "", "code": code,
+                     "extra": extra}
+              json.dumps(rec, ensure_ascii=False)
+              return "ok"
+
+          bad_head = []   # int(opened_at_ms) raises -> loop abort in prod
+          bad_emit = []   # emit arg eval raises -> swallowed per code
+          n_states = 0
+          for code in db_codes:
+              try:
+                  st = kv(f"sm_flow:pos:{code}")
+              except Exception:
+                  con.rollback(); continue
+              if not isinstance(st, dict):
+                  continue
+              n_states += 1
+              try:
+                  int(st.get("opened_at_ms") or 0)
+              except Exception as e:
+                  bad_head.append(f"{str(code)[-12:]}:{type(e).__name__}={str(st.get('opened_at_ms'))[:30]}")
+                  continue
+              try:
+                  sim_open(code, st)
+              except Exception as e:
+                  bad_emit.append(f"{str(code)[-12:]}:{type(e).__name__}:{str(e)[:40]}")
+          parts.append(f"states_checked={n_states} bad_head={len(bad_head)} bad_emit={len(bad_emit)}")
+          parts.extend("BADHEAD " + b for b in bad_head[:5])
+          parts.extend("BADEMIT " + b for b in bad_emit[:8])
+
+          # orphan-specific simulation result
+          ok_o = fail_o = 0
+          first_fail = ""
+          for code in orphans:
+              try:
+                  st = kv(f"sm_flow:pos:{code}")
+              except Exception:
+                  con.rollback(); st = None
+              if not isinstance(st, dict):
+                  fail_o += 1; continue
+              try:
+                  sim_open(code, st); ok_o += 1
+              except Exception as e:
+                  fail_o += 1
+                  if not first_fail:
+                      first_fail = f"{str(code)[-12:]} {type(e).__name__}: {str(e)[:80]}"
+          parts.append(f"orphan_sim ok={ok_o} fail={fail_o} {first_fail}")
+          con.close()
+
+          msg = " | ".join(parts)
+          print("DIAG4", msg[:6000])
+          print(f"::warning title=outcome-diag4::{msg[:3400]}")
+          PY
