@@ -1,0 +1,194 @@
+name: outcome-diag8
+
+# Read-only: probe raw venue endpoints + scorer supplement path + VIP KV
+# to explain g_trigger=25 and VIP tagged=0
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests psycopg2-binary pandas
+      - name: probe venues + supplement + VIP
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time, traceback, urllib.request
+          sys.path.insert(0, ".")
+          parts = []
+          # --- get production DSN via Railway API (like diag6) ---
+          API = "https://backboard.railway.com/graphql/v2"
+          def gql(q, v=None):
+              body = json.dumps({"query": q, "variables": v or {}}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": "Bearer " + os.environ.get("RAILWAY_API_TOKEN",""),
+                           "Content-Type": "application/json", "User-Agent": "outcome-diag8/1.0"})
+              with urllib.request.urlopen(req, timeout=45) as r:
+                  return json.loads(r.read().decode())
+          PID = os.environ.get("RAILWAY_PROJECT_ID","")
+          EID = os.environ.get("RAILWAY_ENVIRONMENT_ID","")
+          SID = os.environ.get("RAILWAY_SERVICE_ID","")
+          dsn=""
+          try:
+              d=gql("query($p:String!,$e:String!,$s:String!){variables(projectId:$p, environmentId:$e, serviceId:$s)}", {"p":PID,"e":EID,"s":SID})
+              var=(d.get("data") or {}).get("variables") or {}
+              for k in ("DATABASE_URL","VIVA_DB_DSN","POSTGRES_URL","PG_DSN"):
+                  if var.get(k):
+                      dsn=var[k]; break
+          except Exception as e:
+              parts.append(f"VARS_ERR {str(e)[:100]}")
+          if dsn:
+              os.environ["DATABASE_URL"]=dsn
+              parts.append("DSN ok")
+          else:
+              parts.append("NO DSN (no KV VIP check)")
+
+          # --- raw venue endpoint probes (no creds) ---
+          import data.venue_fallback as vf
+          import data.ourbit as ob
+          # helper to probe one HTTP endpoint with timeout
+          def probe(url, label):
+              try:
+                  import requests as rq
+                  r=rq.get(url, timeout=10, headers={"User-Agent":"viva-diag8/1"})
+                  body=""
+                  try:
+                      j=r.json()
+                      body=str(j)[:250]
+                  except Exception:
+                      body=r.text[:250]
+                  parts.append(f"{label}: {r.status_code} {body[:120]}")
+              except Exception as e:
+                  parts.append(f"{label}: ERR {type(e).__name__} {str(e)[:100]}")
+
+          for sym in ("BTCUSDT","SOLUSDT"):
+              probe(f"https://fapi.binance.com/fapi/v1/depth?symbol={sym}&limit=5", f"BF-depth {sym}")
+              probe(f"https://api.binance.com/api/v3/depth?symbol={sym}&limit=5", f"BS-depth {sym}")
+              probe(f"https://data-api.binance.vision/api/v3/depth?symbol={sym}&limit=5", f"BVision-depth {sym}")
+              probe(f"https://api.bitget.com/api/spot/v1/market/depth?symbol={sym}&type=step&limit=5", f"Bitget-depth {sym}")
+              probe(f"https://fapi.binance.com/fapi/v1/klines?symbol={sym}&interval=5m&limit=2", f"BF-klines {sym}")
+              probe(f"https://api.binance.com/api/v3/klines?symbol={sym}&interval=5m&limit=2", f"BS-klines {sym}")
+
+          # Ourbit tickers/klines liveness via python wrappers (with cache)
+          try:
+              tickers = ob.get_ourbit_tickers(use_cache=False) or []
+              parts.append(f"Ourbit tickers rows={len(tickers)}")
+              if tickers:
+                  parts.append(f"Ourbit ticker0 {str(tickers[0])[:180]}")
+          except Exception as e:
+              parts.append(f"Ourbit tickers ERR {str(e)[:120]}")
+          try:
+              df = ob.get_ourbit_klines("BTCUSDT","5m",5, closed_only=False)
+              parts.append(f"Ourbit klines BTC 5m rows={len(df) if df is not None else 'None'} empty={getattr(df,'empty', '?')}")
+          except Exception as e:
+              parts.append(f"Ourbit klines ERR {str(e)[:120]}")
+
+          # --- supplementation path ---
+          import smart_money.flow_engine as fe
+          from smart_money.flow_engine import fetch_flow_market
+          successes=0; fails=[]
+          for sym in ("BTCUSDT","SOLUSDT","NEARUSDT","PEPEUSDT","WLDUSDT"):
+              try:
+                  res = fetch_flow_market(sym)
+                  if res is None:
+                      fails.append(sym+": None")
+                      continue
+                  bars, depth = res
+                  pure = sum(1 for b in bars if float(b.get("taker_buy_quote") or 0)>0)
+                  parts.append(f"FFM {sym}: bars={len(bars)} pure={pure} depth_bids={len(depth.get('bids') or [])} asks={len(depth.get('asks') or [])}")
+                  if pure>0:
+                      successes+=1
+                  # also test inner supplement steps individually
+                  raw_fut = vf._binance_futures_klines(sym,"5m",2)
+                  raw_spot = vf._binance_spot_klines(sym,"5m",2)
+                  raw_vision = vf._binance_spot_klines_vision(sym,"5m",2)
+                  raw_bitget = vf._bitget_spot_klines(sym,"5m",5)
+                  parts.append(f"  raw {sym}: BF={len(raw_fut) if raw_fut else 0} BS={len(raw_spot) if raw_spot else 0} BV={len(raw_vision) if raw_vision else 0} BG={len(raw_bitget) if isinstance(raw_bitget, list) else 0}")
+              except Exception as e:
+                  fails.append(sym+": "+str(e)[:80])
+          parts.append(f"FFM pure_success={successes}/5 fails={fails[:2]}")
+
+          # --- scorer funnel WITH supplement (proper path) ---
+          try:
+              import time as _t
+              cfg=fe.FlowEngineConfig()
+              # use Ourbit tickers as universe
+              uni = fe.fetch_universe_tickers() or []
+              def vol24(t):
+                  for k in ("quote_volume","vol_24h_usd","quoteVolume"):
+                      try:
+                          v=float(t.get(k) or 0)
+                          if v>0: return v
+                      except: pass
+                  return 0
+              top=sorted(uni, key=vol24, reverse=True)[:15]
+              rejects={}; n_sig=0; g_detail=[]
+              for t in top:
+                  base=str(t.get("base") or t.get("symbol","").replace("USDT","")).upper()
+                  sym=str(t.get("symbol") or f"{base}USDT").upper()
+                  res=fetch_flow_market(sym)
+                  if not res: 
+                      rejects["ffm_none"]=rejects.get("ffm_none",0)+1
+                      continue
+                  bars, depth = res
+                  sig=fe.score_flow_candidate(base, bars, depth, cfg=cfg, now_ms=int(_t.time()*1000), ticker_row=t, rank=0, rejects=rejects)
+                  if sig:
+                      n_sig+=1
+                      g_detail.append(sym+":"+str(sig.get("lane")))
+                  else:
+                      # sample first fail reason details for top 3
+                      if len(g_detail)<3 and top.index(t)<3:
+                          # run detailed trigger diagnostics for this symbol
+                          from smart_money.flow_engine import _executed_share, _cvd_usd, _depth_bands
+                          import statistics as st
+                          buy_15, _, _ = _executed_share(bars,3)
+                          prior=[float(b.get("volume_quote") or 0) for b in bars[:-1][-24:]]
+                          base_vol = max(1.0, st.median(prior)) if prior else 1.0
+                          vol_ratio = float(bars[-1].get("volume_quote") or 0)/base_vol if base_vol else 0
+                          cvd=_cvd_usd(bars,12)
+                          g_detail.append(f"{sym} diag buy15={buy_15:.2f} vol_ratio={vol_ratio:.2f} cvd={cvd:.0f} pure_any={any(float(b.get('taker_buy_quote') or 0)>0 for b in bars[-12:])}")
+              parts.append(f"funnel+supplement top15 sigs={n_sig} rejects={json.dumps(rejects)[:600]} detail={g_detail[:4]}")
+          except Exception as e:
+              traceback.print_exc()
+              parts.append(f"FUNNEL2 ERR {type(e).__name__} {str(e)[:120]}")
+
+          # --- VIP KV check (prod DB) ---
+          if dsn:
+              try:
+                  import psycopg2
+                  con=psycopg2.connect(dsn, connect_timeout=15)
+                  con.set_session(readonly=True)
+                  cur=con.cursor()
+                  cur.execute("SELECT value FROM bot_kv WHERE key=%s", ("sm_vip_symbols",))
+                  row=cur.fetchone()
+                  kv_raw = row[0] if row else None
+                  kv_val = json.loads(kv_raw) if isinstance(kv_raw, str) else kv_raw
+                  kv_preview = str(kv_val)[:300] if kv_val is not None else "NULL (no row)"
+                  parts.append(f"KV sm_vip_symbols={kv_preview}")
+                  from smart_money.owner_laws import load_vip_bases, normalize_vip_symbols
+                  from database.bot_kv import get_json as prod_get_json
+                  eff = load_vip_bases(prod_get_json)
+                  parts.append(f"load_vip_bases prod => {len(eff)} bases sample={sorted(list(eff))[:8]}")
+                  # also code-list size
+                  from smart_money.vip_symbols import vip_set
+                  parts.append(f"vip_set code list={len(vip_set())}")
+                  con.close()
+              except Exception as e:
+                  try: con.rollback()
+                  except: pass
+                  parts.append(f"VIP KV ERR {str(e)[:120]}")
+
+          msg=" | ".join(parts)
+          print("DIAG8", msg[:12000])
+          print(f"::warning title=outcome-diag8::{msg[:3400]}")
+          PY
