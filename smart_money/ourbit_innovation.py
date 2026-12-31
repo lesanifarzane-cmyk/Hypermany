@@ -1593,6 +1593,21 @@ class OurbitInnovationWorker:
         sent = 0
         dirty = False
 
+        # Owner 2026-12-31 focus: Innovation exclusives now only AIC/PMM/UBO until next token; drop 0.003 dust & recent low-price listings.
+        _INNOV_ALLOW = {"AIC", "PMM", "UBO"}
+        def _is_innov_allowed(base: str, row: Mapping[str, Any] | None) -> bool:
+            b = str(base or "").upper()
+            if b not in _INNOV_ALLOW:
+                return False
+            # Exclude fresh ultra-low-price dust (0.003-style) listed within last 7d
+            try:
+                px = float((row or {}).get("price") or 0)
+                ot = int((row or {}).get("open_time_ms") or 0)
+                if px > 0 and px < 0.005 and ot > 0 and (now - ot) < 7*86_400_000:
+                    return False
+            except Exception:
+                pass
+            return True
         try:
             bn_bases = set(self._binance_bases() or ())
         except Exception:
@@ -1602,7 +1617,7 @@ class OurbitInnovationWorker:
         except Exception:
             mx_bases = set()
         try:
-            sym_rows = list(self._symbols() or ())
+            sym_rows = [r for r in (self._symbols() or ()) if _is_innov_allowed(r.get("base"), r)]
         except Exception:
             sym_rows = []
         sym_by_base = {str(r.get("base") or "").upper(): r for r in sym_rows if r.get("base")}
