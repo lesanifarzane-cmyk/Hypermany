@@ -688,7 +688,8 @@ def _swing_points(bars: Sequence[Mapping[str, float]], *, window: int = 4):
 
 
 def compute_flow_mm(*, price: float, direction: str, low_10h: float,
-                    high_10h: float, cfg: FlowEngineConfig) -> dict[str, Any]:
+                    high_10h: float, cfg: FlowEngineConfig,
+                    vol24_usd: float = 0.0) -> dict[str, Any]:
     """Long/short tool per current MM rules: entry, SL, TP1-3, trailing.
 
     Owner rule 2026-12-22 («استاپها خیلی کوچک هستن گاهی اوقات»): the legacy
@@ -724,13 +725,23 @@ def compute_flow_mm(*, price: float, direction: str, low_10h: float,
     tp2 = price + sign * risk * float(cfg.tp2_r)
     tp3 = price + sign * risk * float(cfg.tp3_r)
     rr = float(cfg.tp2_r)
+    # Calibration 2026-12-27: risk-based margin/leverage (was flat $100/20x)
+    try:
+        from smart_money.position_money import margin_for_trade as _mft
+        _sizing = _mft(float(vol24_usd or 0.0), float(price), float(sl), str(direction))
+    except Exception:
+        _sizing = {"margin_usd": 100.0, "leverage": 20, "tier_cap_usd": 100.0, "tier_label": "", "stop_frac": risk_pct, "risk_usd": 10.0}
     return {
         "entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
         "risk_abs": risk, "rr_tp2": rr,
         "trailing": "فعال پس از TP1 (حد ضرر روی ورود)",
-        # Owner 2026-12-25: every position is sized $60 live + $40 safe at
-        # 20x leverage in the card calculations.
-        "leverage": 20,
+        "leverage": int(_sizing.get("leverage") or 20),
+        "margin_usd": float(_sizing.get("margin_usd") or 100.0),
+        "tier_cap_usd": float(_sizing.get("tier_cap_usd") or 0.0),
+        "tier_label": str(_sizing.get("tier_label") or ""),
+        "vol24_usd": float(vol24_usd or 0.0),
+        "risk_usd": float(_sizing.get("risk_usd") or 0.0),
+        "stop_frac": float(_sizing.get("stop_frac") or risk_pct),
     }
 
 
@@ -987,7 +998,8 @@ def score_flow_candidate(
 
     mm = compute_flow_mm(
         price=price, direction=direction,
-        low_10h=low_10h, high_10h=high_10h, cfg=cfg)
+        low_10h=low_10h, high_10h=high_10h, cfg=cfg,
+        vol24_usd=float(vol_24h or 0.0))
 
     # Owner law (2026-12-24): a position is only CONFIRMED when its
     # 5-minute OR 1-minute completed volume is at least 1.5x the average of
@@ -1685,10 +1697,10 @@ def _apply_result_line(text: str, line: str) -> str:
 # deterioration confirmation (against-candle on the monitor TF or
 # opposing executed flow), a deep giveback (most of the peak given
 # back while still in profit) exits unconditionally.
-PROFIT_LOCK_MIN_R = 0.05        # current profit floor to still lock
+PROFIT_LOCK_MIN_R = 0.12        # was 0.05 — lock only with meaningful profit (kills tiny 25$ exits)
 PROFIT_LOCK_PARAMS = {          # strat -> (arm_base_R, arm_tp1_frac,
-    "SCALP": (0.55, 0.65, 0.40),   #          hard_giveback, soft_giveback)
-    "SWING": (0.65, 0.75, 0.50),
+    "SCALP": (0.65, 0.70, 0.50),   #          hard_giveback, soft_giveback) — hardened to ~70% reversal
+    "SWING": (0.75, 0.80, 0.55),
 }
 
 
@@ -1747,11 +1759,11 @@ def profit_lock_decision(*, direction: str, entry: float,
 # level (TP1, then TP2) -- profits are never handed back to the
 # breakeven line.  Stage 0 (pre-TP1) keeps the nonce-84 profit lock;
 # stages 1/2 arm the moment TP1/TP2 is hit.
-FLOOR_PARAMS = {  # (strat, stage) -> (hard_giveback, soft_giveback)
-    ("SCALP", 1): (0.55, 0.40), ("SCALP", 2): (0.50, 0.35),
-    ("SWING", 1): (0.60, 0.45), ("SWING", 2): (0.55, 0.40),
+FLOOR_PARAMS = {  # (strat, stage) -> (hard_giveback, soft_giveback) — raised for 70% reversal proof
+    ("SCALP", 1): (0.65, 0.50), ("SCALP", 2): (0.60, 0.45),
+    ("SWING", 1): (0.70, 0.55), ("SWING", 2): (0.65, 0.50),
 }
-FLOOR_APPROACH_FRACTION = 0.50   # retraced this share peak -> last TP
+FLOOR_APPROACH_FRACTION = 0.65   # was 0.50 — need 65% retrace to last TP before approach exit
 PROTECTIVE_REASONS = frozenset({
     "CLOSED_PROFIT_LOCK", "CLOSED_FLOOR_TP1", "CLOSED_FLOOR_TP2"})
 FLOOR_REENTRY_LOCK_MS = 3_600_000  # 60m fresh-confirmation pause/symbol
@@ -3718,16 +3730,25 @@ class FlowEngineWorker:
             if not close_reason and sl > 0:
                 stopped = (px <= sl) if long_side else (px >= sl)
                 if stopped:
-                    close_price = float(px)
+                    # Owner 2026-12-31: exit at the *level* (real stop/
+                    # trailing), not the delayed tick beyond it — pnL
+                    # must reflect the stop price, not the slippage bar.
+                    close_price = float(sl)
                     if "TP1" in known:
-                        # The stop now rides from breakeven/TP1 — a WIN, not
-                        # an initial stop-out.  Legacy «استاپ» name is gone.
                         if "TP2" in known:
                             close_reason = "CLOSED_WIN_TRAIL_TP2"
                         else:
                             close_reason = "CLOSED_WIN_TRAIL"
                     else:
                         close_reason = "CLOSED_SL"
+                        # Initial stop-out must use the frozen initial
+                        # level (before trailing overwrote sl)
+                        try:
+                            init_sl = float(state.get("initial_sl") or sl)
+                            if init_sl > 0:
+                                close_price = float(init_sl)
+                        except Exception:
+                            pass
             # Emergency exit only fires on a clean cycle (no TP hit this
             # cycle) — the TP hit card carries its own money line and the
             # domino chain must not double up.  The fast hard-level
@@ -3753,7 +3774,12 @@ class FlowEngineWorker:
                     except Exception:
                         close_detail = None
                 if close_detail is not None:
-                    close_price = float(px)
+                    # For protective-floor / time-stop exits the engine
+                    # already computed the theoretical exit level; keep
+                    # px for now but cap slippage for stop-like closes
+                    # to the actual floor/trigger level when available.
+                    _theo = close_detail.get("exit_px") or close_detail.get("sl") or close_detail.get("floor_px")
+                    close_price = float(_theo) if _theo else float(px)
                     close_reason = close_detail.get("reason_code") \
                         or "CLOSED_EMERGENCY"
             if not close_reason and position_hits == 0 and not hard_only:
@@ -4249,7 +4275,17 @@ class FlowEngineWorker:
                         stats["close_emitted"] += 1
                 except Exception:
                     pass
-        # Undelivered final cards: resend from the stored state.
+        # Undelivered final cards: resend from stored state.
+        # Dedupe 2026-12-31: drop pend items whose code already has
+        # a CLOSE outcome (hourly repair already emitted it) — this
+        # is the 2-3x duplicate result-card source.
+        try:
+            _raw_pend = [p for p in (self._kv("pending_finals", []) or []) if isinstance(p, Mapping) and p.get("code")]
+            _filtered = [p for p in _raw_pend if str(p.get("code")) not in close_codes]
+            if len(_filtered) != len(_raw_pend):
+                self._kv_set("pending_finals", _filtered)
+        except Exception:
+            pass
         pend = [p for p in (self._kv("pending_finals", []) or [])
                 if isinstance(p, Mapping) and p.get("code")]
         remaining = []
@@ -4295,6 +4331,40 @@ class FlowEngineWorker:
         try:
             if len(remaining) != len(pend):
                 self._kv_set("pending_finals", remaining)
+        except Exception:
+            pass
+        # ── stale index heal (owner 2026-12-30 VIP ghost): a code that
+        # is already CLOSED in the durable log but still sits in
+        # sm_flow:pos_index keeps a LIVE chip forever until a real
+        # price tick trips its close path.  Reconcile it here: drop any
+        # index entry whose durable state is CLOSED or whose code is
+        # in close_codes (deploy killed between close+remove).
+        try:
+            _idx = [c for c in (self._kv("pos_index", []) or []) if c]
+            _cleaned = []
+            _changed = False
+            for _c in _idx:
+                _st = self._kv(f"pos:{_c}")
+                _is_closed = False
+                if isinstance(_st, Mapping) and str(_st.get("status") or "").startswith("CLOSED"):
+                    _is_closed = True
+                if _c in close_codes:
+                    _is_closed = True
+                if _is_closed:
+                    _changed = True
+                    # ensure closed_recent remembers it (daily page needs it)
+                    try:
+                        _rc = [x for x in (self._kv("closed_recent", []) or []) if x]
+                        if _c not in _rc:
+                            _rc.append(_c)
+                            self._kv_set("closed_recent", _rc[-800:])
+                    except Exception:
+                        pass
+                else:
+                    _cleaned.append(_c)
+            if _changed:
+                self._kv_set("pos_index", _cleaned)
+                logger.info("flow_reconcile_index_cleaned removed=%s", len(_idx) - len(_cleaned))
         except Exception:
             pass
         if (stats["open_emitted"] or stats["close_emitted"]

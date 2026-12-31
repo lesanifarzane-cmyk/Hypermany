@@ -167,6 +167,27 @@ def _fallback_purity(symbol: str, *, interval: str, futures: bool,
             rows = vf._bitget_spot_klines(f"{sym}USDT", interval, 2, opener=opener)
             source = "bitget_spot"
         if not rows:
+            # Final fallback: Ourbit spot deals net (owner 2026-12-31 — Ourbit-only symbols)
+            # When Binance+Vision+Bitget all miss (e.g. fresh Ourbit listing), use the
+            # executed spot deals of that same base (if Ourbit lists both spot & futures)
+            # to infer direction. It's still real executed volume, not a formula.
+            try:
+                _ob = _ourbit_deals_net(sym, str(interval))
+                if _ob and float(_ob.get("buy_share") or 0) > 0:
+                    vol_quote = float(_ob.get("buy_usd") or 0) + float(_ob.get("sell_usd") or 0)
+                    taker_buy = float(_ob.get("buy_usd") or 0)
+                    return {
+                        "symbol": f"{sym}USDT",
+                        "interval": str(interval),
+                        "volume_quote": float(vol_quote),
+                        "volume_base": float(vol_quote / max(0.0001, float(_ob.get("price") or 1))),
+                        "taker_buy_quote": float(taker_buy),
+                        "taker_sell_quote": float(max(0.0, vol_quote - taker_buy)),
+                        "buy_share": float(_ob.get("buy_share") or 0.0),
+                        "source": "ourbit_spot_deals",
+                    }
+            except Exception:
+                pass
             return None
         vol_quote = taker_buy = volume_base = 0.0
         for row in rows:
@@ -196,6 +217,25 @@ def _fallback_purity(symbol: str, *, interval: str, futures: bool,
             except (TypeError, ValueError, IndexError):
                 continue
         if vol_quote <= 0 and volume_base <= 0:
+            # No kline purity — try Ourbit spot deals as last resort
+            try:
+                _ob = _ourbit_deals_net(sym, str(interval))
+                if _ob and float(_ob.get("buy_share") or 0) >= 0:
+                    vol_quote = float(_ob.get("buy_usd") or 0) + float(_ob.get("sell_usd") or 0)
+                    taker_buy = float(_ob.get("buy_usd") or 0)
+                    if vol_quote > 0:
+                        return {
+                            "symbol": f"{sym}USDT",
+                            "interval": str(interval),
+                            "volume_quote": float(vol_quote),
+                            "volume_base": float(vol_quote / max(0.0001, float(_ob.get("price") or 1))),
+                            "taker_buy_quote": float(taker_buy),
+                            "taker_sell_quote": float(max(0.0, vol_quote - taker_buy)),
+                            "buy_share": float(_ob.get("buy_share") or 0.0),
+                            "source": "ourbit_spot_deals",
+                        }
+            except Exception:
+                pass
             return None
         return {
             "symbol": f"{sym}USDT",

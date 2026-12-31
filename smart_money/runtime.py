@@ -833,7 +833,8 @@ class SmartMoneyRuntime:
             # overshoot.  Slice at 15s: the fresh-price monitor pass
             # (no-op when flat) runs every slice; the full scan keeps
             # its configured interval.  Same thread -- no KV races.
-            _SPOT_MONITOR_SLICE_S = 15.0
+            _SPOT_MONITOR_SLICE_S = 2.0
+
             while not self.stop_event.is_set():
                 _t0 = time.monotonic()
                 try:
@@ -1311,6 +1312,10 @@ class SmartMoneyRuntime:
                 _now = int(meta.get("now_ms") or int(_time.time() * 1000))
                 if _lane == "VSM" and _code:
                     from smart_money import position_money as _pm
+                    # Calibration 2026-12-27: risk-based margin/leverage from ALBROX plan
+                    # (meta carries margin_usd/leverage); fallback to flat $100/20x only for legacy.
+                    _marg = float(meta.get("margin_usd") or _pm.POSITION_USD)
+                    _lev = int(meta.get("leverage") or 20)
                     _state = {
                         "code": _code, "base": _base,
                         "symbol": str(meta.get("symbol") or f"{_base}USDT"),
@@ -1321,10 +1326,10 @@ class SmartMoneyRuntime:
                         "tp2": float(meta.get("tp2") or 0.0),
                         "tp3": float(meta.get("tp3") or 0.0),
                         "capital": float(_pm.ACCOUNT_USD),
-                        "position_usd": float(_pm.POSITION_USD),
+                        "position_usd": float(_marg),
                         # Owner 2026-12-26: leverage money math + win-rate
                         # TP-link editing of the confirmation card.
-                        "leverage": 20,
+                        "leverage": int(_lev),
                         "initial_sl": float(meta.get("sl") or 0.0),
                         "text_msg_id": int(meta.get("msg_id") or 0),
                         "confirm_text": str(meta.get("text") or ""),
@@ -1649,7 +1654,7 @@ class SmartMoneyRuntime:
             # (immediate no-op when flat); the full scan still runs
             # on the configured interval.  Same thread -- monitor and
             # scan can never race the shared position KV state.
-            _MONITOR_SLICE_S = 5.0
+            _MONITOR_SLICE_S = 2.0
             while not self.stop_event.is_set():
                 _t0 = time.monotonic()
                 try:

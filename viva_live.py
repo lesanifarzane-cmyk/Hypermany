@@ -230,12 +230,33 @@ def _open_futures(get_json) -> list[dict[str, Any]]:
         codes = get_json("sm_flow:pos_index", []) or []
     except Exception:
         codes = []
+    # Ghost guard (owner 2026-12-30): outcome_log is source of truth;
+    # a code that already has a CLOSE must never show LIVE even if
+    # its KV state is still OPEN (deploy crash between close+index-remove).
+    _closed_codes: set[str] = set()
+    try:
+        from smart_money.outcome_log import load_outcomes
+        for _r in load_outcomes(since_ms=_anchor_ms()) or ():
+            if str((_r or {}).get("event") or "").upper() == "CLOSE":
+                _c = str((_r or {}).get("code") or "")
+                if _c:
+                    _closed_codes.add(_c)
+    except Exception:
+        pass
     for code in list(codes):
+        _sc = str(code or "")
+        if _sc in _closed_codes:
+            continue
         try:
             st = get_json(f"sm_flow:pos:{code}", {}) or {}
         except Exception:
             continue
-        if not isinstance(st, Mapping) or str(st.get("status") or "") != "OPEN":
+        _st_status = str((st or {}).get("status") or "")
+        # Extra safety: if outcome says CLOSE but KV still OPEN, hide it (deploy gap)
+        if _st_status != "OPEN":
+            # also clean ghost from display even if still in index — will be healed by reconcile
+            continue
+        if _sc in _closed_codes:
             continue
         cards.append({
             "code": str(st.get("code") or code),
@@ -261,12 +282,25 @@ def _open_spot(get_json) -> list[dict[str, Any]]:
         state = get_json("sm_spot_hunter:state_v1", {}) or {}
     except Exception:
         state = {}
+    # Guard spot ghosts same as futures: ignore CLOSED in outcome_log
+    _closed_spot: set[str] = set()
+    try:
+        from smart_money.outcome_log import load_outcomes
+        for _r in load_outcomes(since_ms=_anchor_ms()) or ():
+            if str((_r or {}).get("event") or "").upper() == "CLOSE":
+                _c = str((_r or {}).get("code") or "")
+                if _c:
+                    _closed_spot.add(_c)
+    except Exception:
+        pass
     cds = (state.get("cooldowns") or {}) if isinstance(state, Mapping) else {}
     if isinstance(cds, Mapping):
         for base, c in cds.items():
             if not isinstance(c, Mapping):
                 continue
             if str(c.get("status") or "OPEN").upper() == "CLOSED":
+                continue
+            if str(c.get("code") or "") in _closed_spot:
                 continue
             cards.append({
                 "code": str(c.get("code") or ""),
@@ -1217,7 +1251,7 @@ function renderVip(d){
 }
 function renderPos(){
   if(!S)return;
-  const all=(S.open_futures||[]).concat(S.open_spot||[]).concat(S.open_spot_vip||[]);
+  const all=(S.open_futures||[]).concat(S.open_spot||[]).concat(S.open_vip||[]).concat(S.open_spot_vip||[]);
   const code=POS_LANE==='spot'?selS:POS_LANE==='vip'?selV:POS_LANE==='vipspot'?selVS:selF;
   const c=all.find(x=>x.code===code);
   $('pos-title').innerHTML=c?esc(c.symbol)+' · '+(c.direction==='SHORT'?'شورت 🔴':'لانگ 🟢')
