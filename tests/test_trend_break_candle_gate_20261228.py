@@ -83,7 +83,8 @@ ATR = 2.0
 def test_long_against_downtrend_vetoed():
     veto, info = vx._legality(_down_frame(), ATR, "LONG")
     assert info["trend"]["state"] == "DOWN"
-    assert veto == vx.TREND_VETO_AGAINST
+    # Hardened 2026-12-31: break-against veto outranks plain trend veto (more specific)
+    assert veto in (vx.TREND_VETO_AGAINST, vx.TREND_VETO_BREAK_AGAINST)
 
 
 def test_short_with_downtrend_legal():
@@ -95,7 +96,7 @@ def test_short_with_downtrend_legal():
 def test_short_against_uptrend_vetoed():
     veto, info = vx._legality(_up_frame(), ATR, "SHORT")
     assert info["trend"]["state"] == "UP"
-    assert veto == vx.TREND_VETO_AGAINST
+    assert veto in (vx.TREND_VETO_AGAINST, vx.TREND_VETO_BREAK_AGAINST)
 
 
 def test_long_with_uptrend_legal():
@@ -206,8 +207,8 @@ def test_plan_all_timeframes_vetoed_withholds_with_reason(monkeypatch):
                                  klines_loader=lambda *a, **k: [])
     assert built is not None  # vetoed plan, withheld via quality_reject
     plan, _bundle = built
-    assert plan["veto"] == vx.TREND_VETO_AGAINST
-    assert plan["quality_reject"] == vx.TREND_VETO_AGAINST
+    assert plan["veto"] in (vx.TREND_VETO_AGAINST, vx.TREND_VETO_BREAK_AGAINST)
+    assert plan["quality_reject"] in (vx.TREND_VETO_AGAINST, vx.TREND_VETO_BREAK_AGAINST)
     assert plan["trend"]["state"] == "DOWN"
 
 

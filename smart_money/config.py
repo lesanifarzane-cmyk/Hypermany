@@ -175,6 +175,9 @@ class SmartMoneyConfig:
     # Volume-ignition engine (owner 2026-12-24 re-authorization, superseding
     # the 2026-12-18 kill): label >1.5× quiet, confirm ≥1.5× starter 5m,
     # direct volume-only confirm at ≥3× quiet; SPOT + INNOV + VSM lanes.
+    # Direction Engine §11 — shadow/diagnostic only; production flag stays OFF
+    direction_engine_enabled: bool = False
+    direction_engine_shadow_mode: bool = True
     volume_ignite_enabled: bool = True
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
@@ -372,6 +375,8 @@ class SmartMoneyConfig:
             ),
             ourbit_innovation_interval_seconds=_int(
                 "OURBIT_INNOVATION_INTERVAL_SECONDS", 120, 60, 3600),
+            direction_engine_enabled=_bool("SMART_MONEY_DIRECTION_ENGINE_ENABLED", False),
+            direction_engine_shadow_mode=_bool("SMART_MONEY_DIRECTION_ENGINE_SHADOW_MODE", True),
             volume_ignite_enabled=_bool(
                 "SMART_MONEY_VOLUME_IGNITE_ENABLED", True),
             websocket_url=os.getenv(
