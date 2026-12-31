@@ -1,0 +1,248 @@
+name: outcome-diag5
+
+# Read-only investigation for owner report 2026-12-30 (charts):
+#  (1) silence check: OPENs per lane last 24h/6h + last-open per lane
+#  (2) VIP-tagged opens since tag law (2026-12-29 06:00 Tehran)
+#  (3) duplicate outcome rows per code (OPEN/CLOSE counts)
+#  (4) money expectancy from durable states (position_money math)
+#  (5) chart tool-anchor break-point on the 4 screenshot positions
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q psycopg2-binary
+      - name: owner-report investigation
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone, timedelta
+          try:
+              from zoneinfo import ZoneInfo
+              TEH = ZoneInfo("Asia/Tehran")
+          except Exception:
+              TEH = timezone(timedelta(hours=3, minutes=30))
+
+          API = "https://backboard.railway.com/graphql/v2"
+          def gql(q, v=None):
+              body = json.dumps({"query": q, "variables": v or {}}).encode()
+              req = urllib.request.Request(
+                  API, data=body, method="POST",
+                  headers={"Authorization": "Bearer " + os.environ["RAILWAY_API_TOKEN"],
+                           "Content-Type": "application/json",
+                           "User-Agent": "outcome-diag/1.0"})
+              with urllib.request.urlopen(req, timeout=90) as r:
+                  return json.loads(r.read().decode())
+
+          PID = os.environ.get("RAILWAY_PROJECT_ID", "")
+          EID = os.environ.get("RAILWAY_ENVIRONMENT_ID", "")
+          SID = os.environ.get("RAILWAY_SERVICE_ID", "")
+          var = {}
+          try:
+              d = gql("""query($p:String!,$e:String!,$s:String!){
+                           variables(projectId:$p, environmentId:$e, serviceId:$s) }""",
+                      {"p": PID, "e": EID, "s": SID})
+              var = (d.get("data") or {}).get("variables") or {}
+          except Exception as e:
+              print("VARS_ERR", str(e)[:160])
+          dsn = ""
+          for k in ("DATABASE_URL", "VIVA_DB_DSN", "POSTGRES_URL", "PG_DSN"):
+              if var.get(k):
+                  dsn = var[k]; break
+          if not dsn:
+              print("NO DSN"); sys.exit(1)
+          os.environ["DATABASE_URL"] = dsn
+
+          def teh(ms):
+              try:
+                  return datetime.fromtimestamp(int(ms) / 1000.0, tz=TEH).strftime("%m-%d %H:%M")
+              except Exception:
+                  return "-"
+          def win(day):
+              s = datetime(int(day[0:4]), int(day[5:7]), int(day[8:10]), 6, 0, tzinfo=TEH)
+              return int(s.timestamp() * 1000), int((s + timedelta(days=1)).timestamp() * 1000)
+
+          anchor = int(datetime(2026, 12, 26, 4, 30, tzinfo=TEH).timestamp() * 1000)
+          parts = []
+          import psycopg2
+          con = psycopg2.connect(dsn, connect_timeout=20)
+          con.set_session(readonly=True)
+          cur = con.cursor()
+          def q(sql, args=()):
+              cur.execute(sql, args)
+              return cur.fetchall()
+          def q1(sql, args=()):
+              r = q(sql, args)
+              return r[0][0] if r else None
+          now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+          parts.append("now=" + teh(now_ms))
+
+          # (1) silence check
+          try:
+              rows = q("""SELECT lane, count(*), max(ts_ms) FROM sm_outcome_events
+                          WHERE event='OPEN' AND ts_ms>=%s GROUP BY 1 ORDER BY 1""",
+                       (now_ms - 24 * 3600_000,))
+              parts.append("open24h=" + ",".join(f"{a}:{b}@{teh(c)}" for a, b, c in rows))
+              rows = q("""SELECT lane, count(*) FROM sm_outcome_events
+                          WHERE event='OPEN' AND ts_ms>=%s GROUP BY 1 ORDER BY 1""",
+                       (now_ms - 6 * 3600_000,))
+              parts.append("open6h=" + ",".join(f"{a}:{b}" for a, b in rows))
+          except Exception as e:
+              con.rollback(); parts.append(f"SIL ERR {str(e)[:70]}")
+
+          # (2) VIP tags
+          try:
+              s29, _ = win("2026-12-29")
+              n_all = q1("SELECT count(*) FROM sm_outcome_events WHERE event='OPEN' AND ts_ms>=%s", (s29,))
+              n_vip = q1("""SELECT count(*) FROM sm_outcome_events WHERE event='OPEN' AND ts_ms>=%s
+                            AND extra IS NOT NULL AND extra LIKE '%"vip": true%'""", (s29,))
+              parts.append(f"opens_since1229={n_all} vip_tagged={n_vip}")
+          except Exception as e:
+              con.rollback(); parts.append(f"VIP ERR {str(e)[:70]}")
+
+          # (3) duplicate rows per code
+          try:
+              rows = q("""SELECT event, count(*) FROM (
+                            SELECT code, event, count(*) c FROM sm_outcome_events
+                            WHERE code<>'' AND ts_ms>=%s GROUP BY 1,2 HAVING count(*)>1) d
+                          GROUP BY 1""", (anchor,))
+              parts.append("dup_codes=" + ",".join(f"{a}:{b}" for a, b in rows))
+          except Exception as e:
+              con.rollback(); parts.append(f"DUP ERR {str(e)[:70]}")
+
+          # (4) expectancy from states (scorer + ignite_vsm)
+          sys.path.insert(0, os.getcwd())
+          try:
+              from smart_money import position_money as pm
+              codes = [r[0] for r in q("""SELECT DISTINCT code FROM sm_outcome_events
+                                           WHERE ts_ms>=%s AND code<>''""", (anchor,))]
+              agg = {}
+              overshoot = []
+              for code in codes:
+                  rows2 = q("SELECT value FROM bot_kv WHERE key=%s", (f"sm_flow:pos:{code}",))
+                  if not rows2:
+                      continue
+                  try:
+                      st = json.loads(rows2[0][0]) if isinstance(rows2[0][0], str) else rows2[0][0]
+                  except Exception:
+                      continue
+                  if not isinstance(st, dict):
+                      continue
+                  status = str(st.get("status") or "")
+                  if not status.startswith("CLOSED"):
+                      continue
+                  lane = str(st.get("lane") or "scorer")
+                  try:
+                      _tpd = {str(h[0]).upper(): float(h[1]) for h in (st.get("hits") or ())}
+                  except Exception:
+                      _tpd = {}
+                  try:
+                      tot = pm.total_pnl(
+                          str(st.get("direction") or "LONG"),
+                          float(st.get("entry") or 0.0),
+                          tp1_px=(float(st.get("tp1") or 0.0) if "TP1" in _tpd else None),
+                          tp2_px=(float(st.get("tp2") or 0.0) if "TP2" in _tpd else None),
+                          tp3_px=(float(st.get("tp3") or 0.0) if "TP3" in _tpd else None),
+                          exit_px=float(st.get("closed_exit_px") or 0.0),
+                          position=float(st.get("position_usd") or 100.0),
+                          leverage=int(st.get("leverage") or 20))
+                      usd = float(tot.get("total_usd") or 0.0)
+                  except Exception:
+                      continue
+                  a = agg.setdefault(lane, {"n": 0, "w": 0, "net": 0.0, "gw": 0.0, "gl": 0.0,
+                                            "risk": 0.0, "pos": 0.0})
+                  a["n"] += 1
+                  a["net"] += usd
+                  if usd > 0:
+                      a["w"] += 1; a["gw"] += usd
+                  else:
+                      a["gl"] += usd
+                  try:
+                      a["risk"] += float(st.get("position_usd") or 100.0) * int(st.get("leverage") or 20) * pm.sl_distance_pct(str(st.get("direction") or "LONG"), float(st.get("entry") or 0.0), float(st.get("initial_sl") or st.get("sl") or 0.0))
+                      a["pos"] += float(st.get("position_usd") or 0.0)
+                  except Exception:
+                      pass
+                  if status == "CLOSED_SL" and not _tpd:
+                      try:
+                          istd = float(st.get("initial_sl") or st.get("sl") or 0.0)
+                          ex = float(st.get("closed_exit_px") or 0.0)
+                          en = float(st.get("entry") or 0.0)
+                          if istd > 0 and ex > 0 and en > 0:
+                              planned = abs(en - istd) / en * 100
+                              actual = abs(en - ex) / en * 100
+                              if planned > 0:
+                                  overshoot.append(actual / planned)
+                      except Exception:
+                          pass
+              for lane in sorted(agg):
+                  a = agg[lane]
+                  wr = (a["w"] / a["n"] * 100) if a["n"] else 0
+                  avgw = a["gw"] / a["w"] if a["w"] else 0
+                  avgl = a["gl"] / (a["n"] - a["w"]) if a["n"] > a["w"] else 0
+                  pf = (a["gw"] / -a["gl"]) if a["gl"] < 0 else 0
+                  parts.append(
+                      f"EXP {lane}: n={a['n']} wr={wr:.1f}% net=${a['net']:.0f} "
+                      f"avgW=${avgw:.1f} avgL=${avgl:.1f} PF={pf:.2f} "
+                      f"avgRiskSL=${a['risk']/max(a['n'],1):.1f} avgMargin=${a['pos']/max(a['n'],1):.0f}")
+              if overshoot:
+                  overshoot.sort()
+                  m = len(overshoot)
+                  parts.append(f"SL overshoot(x planned): med={overshoot[m//2]:.2f} p90={overshoot[min(m-1,int(m*0.9))]:.2f} n={m}")
+          except Exception as e:
+              import traceback; traceback.print_exc()
+              parts.append(f"EXP ERR {str(e)[:120]}")
+
+          # (5) screenshot positions: state + anchor snapshot audit
+          targets = ["VIVA-VSM-F362412", "VIVA-VSM-F763412",
+                     "VIVA-VSM-F385121", "VIVA-VSM-F438212"]
+          try:
+              from smart_money.vsm_albrox import build_chart_candidate
+              from analysis.position_tool import tool_time_anchors
+              for code in targets:
+                  rows2 = q("SELECT value FROM bot_kv WHERE key=%s", (f"sm_flow:pos:{code}",))
+                  if not rows2:
+                      parts.append(f"{code[-6:]} NO_STATE")
+                      continue
+                  st = json.loads(rows2[0][0]) if isinstance(rows2[0][0], str) else rows2[0][0]
+                  alb = st.get("albrox") if isinstance(st, dict) else None
+                  tool = (alb or {}).get("tool") if isinstance(alb, dict) else None
+                  lines = []
+                  lines.append(f"{code[-6:]} st={str(st.get('status'))[:16]} lane={st.get('lane')} "
+                               f"opened={teh(int(st.get('opened_at_ms') or 0))} "
+                               f"posUSD={st.get('position_usd')} lev={st.get('leverage')} "
+                               f"sl={st.get('initial_sl') or st.get('sl')} entry={st.get('entry')}")
+                  if isinstance(alb, dict):
+                      tk = sorted(alb.keys())
+                      lines.append(f"  albrox_keys={','.join(tk[:14])} tool={'YES '+str((tool or {}).get('tool_confirmation_ts')) if tool else 'MISSING'}")
+                  else:
+                      lines.append("  albrox_snapshot=NONE")
+                  try:
+                      if isinstance(alb, dict) and alb.get("ladder"):
+                          cand = build_chart_candidate(alb, code=code)
+                          md = getattr(cand, "metadata", {}) or {}
+                          lt, rt = tool_time_anchors(cand, persist=False)
+                          lines.append(f"  anchors L={lt} R={rt} md_conf={md.get('tool_confirmation_ts')} md_entry={md.get('tool_entry_ts')}")
+                  except Exception as e2:
+                      lines.append(f"  anchor_sim ERR {type(e2).__name__}: {str(e2)[:80]}")
+                  parts.extend(lines)
+          except Exception as e:
+              import traceback; traceback.print_exc()
+              parts.append(f"SHOT ERR {str(e)[:120]}")
+          con.close()
+
+          msg = " | ".join(parts)
+          print("DIAG5", msg[:9000])
+          print(f"::warning title=outcome-diag5::{msg[:3400]}")
+          PY

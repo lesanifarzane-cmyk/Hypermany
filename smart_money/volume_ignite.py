@@ -44,14 +44,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
-# ── tuning (owner 2026-12-24 answers — supersedes the 2026-12-21/22
-# ratios; attached to this session's rules) ──────────────────────────────
-LABEL_RATIO = 1.5            # prev CLOSED 5m completed > 1.5× quiet → label
-BYPASS_RATIO = 3.0           # 5m ≥ 3× quiet → DIRECT confirm (volume-only,
-                             # no 1m scans, no net-side/depth condition)
-CONFIRM_RATIO = 1.5          # any 1m ≥ 1.5× the STARTER (مبدا) 5m candle →
-                             # confirm (measured against the starter's own
-                             # volume, never against the rolling average)
+# ── tuning (owner 2026-12-31 early-catch — شل برای شکار اوایل انفجار) ──
+LABEL_RATIO = 1.25           # prev CLOSED 5m completed > 1.25× quiet → label (was 1.5)
+BYPASS_RATIO = 2.2           # 5m ≥ 2.2× quiet → DIRECT confirm (was 3.0)
+CONFIRM_RATIO = 1.25         # any 1m ≥ 1.25× the STARTER (مبدا) 5m candle → confirm (was 1.5)
 CONFIRM_RATIO_1M = 5.0       # legacy 2026-12-22 twin — kept for API
                              # compatibility, no longer a confirm path
 GOLDEN_TIER_MIN_RATIO = 7.0  # 1m bar ≥ this × 5m baseline → GOLDEN SIGNAL badge
@@ -1018,20 +1014,27 @@ class IgnitionEngine(threading.Thread):
                     if not isinstance(plates, (list, tuple)):
                         plates = (plates,)
                     plates = [str(p).strip().lower() for p in plates if str(p).strip()]
-                    if base in _LOW_CREDIBILITY_SPOT_BASES:
+                    # VIP bypass: owner's VIP list is authoritative even for
+                    # low-cred plates/memes (owner 2026-12-31 STRK case)
+                    is_vip_base = False
+                    try:
+                        from smart_money.owner_laws import load_vip_bases as _lvb
+                        is_vip_base = base in _lvb(self._kv_get)  # type: ignore
+                    except Exception:
+                        is_vip_base = False
+                    if not is_vip_base and base in _LOW_CREDIBILITY_SPOT_BASES:
                         continue
-                    if any(any(tok in pl for tok in _junk_plates) for pl in plates):
+                    if not is_vip_base and any(any(tok in pl for tok in _junk_plates) for pl in plates):
                         continue
                     if not is_pure_crypto_spot_asset(
                             base,
                             concept_plate=plates,
                             etf=bool(row.get("etf")),
                             buy_fee_rate=float(row.get("buy_fee_rate") or 0.0),
-                            # Owner 2026-12-24: the VSM lane scans the whole
-                            # 24h-volume-ranked universe — BTC/ETH majors are
-                            # NOT excluded there (spot/inno keep the legacy
-                            # megacap carve-out).
-                            exclude_megacaps=(lane != "VSM")):
+                            # Owner 2026-12-24: VSM scans all; VIP bypasses
+                            # megacap filter on every lane (VIP BTC/ETH must
+                            # still ignite on SPOT lane for VIP-spot).
+                            exclude_megacaps=(lane != "VSM" and not is_vip_base)):
                         continue
                     vol24 = _row_token_24h(row)
                     usd24 = _row_usd_24h(row, float(vol24))

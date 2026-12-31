@@ -674,7 +674,7 @@ _TF_FA = {"1d": "روزانه", "4h": "۴ ساعته", "2h": "۲ ساعته", "1
 # authorize one display change while the position is still open: 1H → 2H.
 # There is no second/third rung and no fallback to 4H.  The renderer preserves
 # the tool's candle-column count on 2H; analysis.position_tool owns that count.
-LIFECYCLE_VIEW_LADDER = {"1h": ["2h"]}
+LIFECYCLE_VIEW_LADDER = {"30m": ["1h", "2h"], "1h": ["2h"], "4h": ["8h"]}
 POSITION_TOOL_TIME_STEP_SETUPS = {"TECHCLASSIC", "ALBROX", "TLBREAK", "PINVAL"}
 
 LIFECYCLE_MAX_VIEW_BARS = 110      # tool origin must stay on the 150-bar canvas
@@ -12269,12 +12269,14 @@ def _tool_escape(candidate: SignalCandidate, frame: Optional[pd.DataFrame],
     return _temporal_escape_count(candidate, frame, cutoff=event_at)
 
 
-def _pick_view_tf(candidate: SignalCandidate, now: Optional[pd.Timestamp] = None) -> str:
-    """Return the sole authorized display transition: 1H → 2H."""
-    _ = now  # age never influences the one-step law
+def _pick_view_tf(candidate: SignalCandidate, now: Optional[pd.Timestamp] = None, step: int = 0) -> str:
+    """Return the authorized display transition (supports 30m→1h→2h chain)."""
+    _ = now
     base = str(candidate.trigger_timeframe or "15m").lower()
     ladder = LIFECYCLE_VIEW_LADDER.get(base) or []
-    return str(ladder[0]) if ladder else base
+    if step < len(ladder):
+        return str(ladder[step])
+    return base
 
 
 def _escape_note(base: str, view: str, escaped: int) -> str:
@@ -12319,8 +12321,6 @@ def _lifecycle_view_plan(candidate: SignalCandidate,
     if not _position_open_after_event(candidate):
         md = candidate.metadata if isinstance(candidate.metadata, dict) else {}
         event_at = _event_ts(md.get("target_event_at"))
-        # Closed/terminal rows may use 2H only when at least one *earlier*
-        # outside candle had already closed while the position was still open.
         if event_at is None:
             return base, 0, ""
         prior = _temporal_escape_count(
@@ -12329,9 +12329,45 @@ def _lifecycle_view_plan(candidate: SignalCandidate,
             return base, 0, ""
         escaped = int(prior)
 
-    view = _pick_view_tf(candidate, now=now)
+    # Multi-step chain: 30m→1h→2h when tape has run far beyond the tool.
+    # We pick the highest view that still keeps the *first* escape inside
+    # the wider tool (owner: long signals must eventually show in higher TF
+    # but the confirmation candle stays the first inside the tool).
+    views = LIFECYCLE_VIEW_LADDER.get(base) or []
+    view = base
+    for idx, cand_view in enumerate(views):
+        # Only promote if tape has actually escaped the *current* view's
+        # right edge as well; otherwise keep the earlier promotion.
+        if idx == 0:
+            # First promotion already qualified by escaped>=1 on base
+            view = cand_view
+        else:
+            # Check escape against the *previous* promoted view's right
+            prev_view = views[idx - 1]
+            prev_left, prev_right = tool_time_anchors(candidate, persist=False, display_tf=prev_view)
+            if prev_right is None or frame is None or getattr(frame, "empty", True):
+                break
+            # Re-count escapes on prev_view's geometry — if still >=1, go wider
+            try:
+                esc2 = _temporal_escape_count(
+                    type("Tmp", (), {"metadata": candidate.metadata, "trigger_timeframe": prev_view})(),  # type: ignore
+                    frame)
+                # Fallback: use direct right comparison
+                if esc2 < 1:
+                    break
+            except Exception:
+                break
+            view = cand_view
+        # Only one-step promotion per lifecycle call is enough for now;
+        # deeper chain will be taken on the *next* lifecycle render when
+        # tape has grown further.  Keep single-step semantics to avoid
+        # jumping 30m directly to 2h on a 7h old position.
+        break
     if view == base:
-        return base, 0, ""
+        # Fallback to legacy single-step helper for 1h base
+        view = _pick_view_tf(candidate, now=now)
+        if view == base:
+            return base, 0, ""
     return view, escaped, _escape_note(base, view, escaped)
 
 

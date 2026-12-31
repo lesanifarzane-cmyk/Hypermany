@@ -129,33 +129,30 @@ class SpotHunterConfig:
     # field still drives run-detection + shadow counting).
     min_vol_ratio_ourbit: float = 2.6
     min_ourbit_deal_buy_share: float = 0.56
-    # Explosive-run lane (owner rule: hunt real price explosions instead of
-    # hiding from them once the 24h return passes +35%).
+    # Explosive-run lane (owner 2026-12-31 early-catch: شل برای اوایل انفجار)
     explosive_min_rate_24h: float = 0.35
     explosive_max_rate_24h: float = 3.0
     explosive_max_price_usd: float = 60.0
-    explosive_min_vol_ratio: float = 3.0
-    explosive_min_buy_share: float = 0.52
+    explosive_min_vol_ratio: float = 2.2
+    explosive_min_buy_share: float = 0.50
     explosive_max_bar_ret_pct: float = 70.0
-    # Bottom-accumulation lane (real accumulation at bottoms).
-    accum_min_vol_ratio: float = 2.0
-    accum_min_buy_share: float = 0.55
-    accum_min_share_lift: float = 0.03
-    accum_max_dist_low_pct: float = 20.0
-    accum_max_rate_24h: float = 0.18
-    accum_max_bar_ret_pct: float = 6.0
-    # BOTTOM_ACCUM v2 (owner rule 2026-12-19): pre-explosion hunt with
-    # sustained multi-bar buying and compression detection, tier-aware
-    # (HIGH-GROWTH 301-1200 need stronger buy share, looser vol spikes).
+    # Bottom-accumulation lane (real accumulation at bottoms) — شل شده
+    accum_min_vol_ratio: float = 1.5
+    accum_min_buy_share: float = 0.52
+    accum_min_share_lift: float = 0.02
+    accum_max_dist_low_pct: float = 28.0
+    accum_max_rate_24h: float = 0.25
+    accum_max_bar_ret_pct: float = 8.0
+    # BOTTOM_ACCUM v2 — شکار پیش‌انفجار
     accum_progressive_bars: int = 3
-    accum_progressive_buy_share: float = 0.52
-    accum_progressive_vol_ratio: float = 1.3
-    accum_compression_range_pct: float = 12.0
+    accum_progressive_buy_share: float = 0.50
+    accum_progressive_vol_ratio: float = 1.15
+    accum_compression_range_pct: float = 14.0
     # EXPLOSIVE forming fast-path: catch the explosion while the 2h bar is
-    # still forming (max speed), on a lower but still-anomalous bar.
-    explosive_forming_bar_ret_pct: float = 8.0
-    explosive_forming_vol_ratio: float = 2.5
-    explosive_forming_buy_share: float = 0.55
+    # still forming — thresholds lowered for EARLY catch (was 8/2.5/0.55)
+    explosive_forming_bar_ret_pct: float = 3.0
+    explosive_forming_vol_ratio: float = 1.8
+    explosive_forming_buy_share: float = 0.52
     # Domino severe-move updates while a spot position is OPEN
     # (owner 2026-12-29): short numbered UPDATE cards under the
     # original unique code/thread, at most one per 30m per symbol.
@@ -587,10 +584,10 @@ def score_ourbit_candidate(
 
     bar_ret_pct = (c_px - o_px) / o_px * 100.0
     if is_run:
-        if bar_ret_pct < 1.5 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
+        if bar_ret_pct < 1.0 or bar_ret_pct > float(cfg.explosive_max_bar_ret_pct):
             _rej("bar_ret_out_of_band")
             return None
-    elif bar_ret_pct < 0.3 or bar_ret_pct > 25.0:
+    elif bar_ret_pct < 0.20 or bar_ret_pct > 25.0:
         _rej("bar_ret_out_of_band")
         return None
     bar_span = max(h_px - l_px, c_px * 1e-6)
@@ -607,7 +604,9 @@ def score_ourbit_candidate(
         return None
     win_low = min(lows)
     dist_low_pct = (c_px - win_low) / win_low * 100.0
-    if not is_run and not _vol_run and dist_low_pct > 36.0:
+    # Early-catch: allow higher dist_from_low if volume itself screams run (55% was 36%)
+    _dist_cap = 55.0 if (float(vol_ratio or 0) >= 2.2 or _vol_run) else 36.0
+    if not is_run and not _vol_run and dist_low_pct > _dist_cap:
         _rej("dist_from_low")
         return None
     prior_range_pct = (max(highs_10) - min(lows_10)) / min(lows_10) * 100.0
@@ -842,9 +841,14 @@ def score_ourbit_candidate(
     if not _cv_ratios:
         _rej("completed_volume_missing")
         return None
-    if max(float(_cv_ratios.get("ratio_5m") or 0.0),
-           float(_cv_ratios.get("ratio_1m") or 0.0)) < 1.5:
-        _rej("completed_volume_below_1_5")
+    _cv_max = max(float(_cv_ratios.get("ratio_5m") or 0.0),
+                  float(_cv_ratios.get("ratio_1m") or 0.0))
+    # Early-catch 2026-12-31: 1.5→1.2 hard floor; 1.2-1.5 passes with confluence
+    if _cv_max < 1.2:
+        _rej("completed_volume_below_1_2")
+        return None
+    if _cv_max < 1.5 and not (float(vol_ratio or 0) >= 1.8 or forming_early or bool(progressive_pre)):
+        _rej("completed_volume_below_1_5_no_confluence")
         return None
 
     # Accumulation/distribution zones (owner 2026-12-24).
@@ -1328,7 +1332,7 @@ def format_spot_result_card_fa(*, code_line: str, symbol: str, entry: float,
     the spot channel).  $100 position, no leverage."""
     tps = [float(x or 0.0) for x in (tps or ())]
     hit_labels = [str(h[0]).upper() for h in (hits or ()) if h]
-    margin = 100.0
+    margin = 200.0
     timing = [
         "⏰️ <b>زمان‌ها — ایران</b>",
         (f"• تایید سیگنال: <b>{_tehran_clock(int(opened_ms))}</b>"
@@ -1669,13 +1673,15 @@ class SpotHunterWorker:
             assess_end = int(r.get("assess_end_time_ms") or 0)
             if assess_end > now and not in_wl:
                 self._bump_reject("shadow_pool_assess")
+            # VIP bypass megacap exclusion (owner 2026-12-31: VIP BTC/ETH etc must still be scanned)
+            _is_vip_base = base in self._vip_bases_cached(now)
             if not is_pure_crypto_spot_asset(
                 base,
                 full_name=str(r.get("full_name") or ""),
                 concept_plate=r.get("concept_plate") or (),
                 etf=bool(r.get("etf")),
                 buy_fee_rate=float(r.get("buy_fee_rate") or 0.0),
-                exclude_megacaps=True,
+                exclude_megacaps=not _is_vip_base,
             ):
                 self._bump_reject("pool_not_pure_crypto")
                 continue
@@ -2081,6 +2087,11 @@ class SpotHunterWorker:
                 px = self._live_price(str(base))
             if px <= 0:
                 continue
+            # Peak tracking for protective exit (spot long-only, like futures floor)
+            _peak = float(rec.get("peak_px") or entry)
+            if px > _peak:
+                _peak = float(px)
+                rec["peak_px"] = _peak
             hits = [tuple(h) for h in (rec.get("hits") or ()) if h]
             known = {str(h[0]).upper() for h in hits}
             hit_now: list[str] = []
@@ -2092,6 +2103,22 @@ class SpotHunterWorker:
                     hits.append((lbl, float(px)))
             stopped = px <= sl
             final = bool(stopped or "TP3" in known)
+            # Protective floor for spot (owner 2026-12-31): after TP1/TP2, if price retraced
+            # 60%+ from peak with reversal evidence, lock profit and exit — don't let 10× TP ride back and forth.
+            if not final and ("TP1" in known or "TP2" in known):
+                try:
+                    from smart_money.flow_engine import protective_floor_decision
+                    _stage = 2 if "TP2" in known else 1
+                    _tgt = tps[1] if _stage == 2 else tps[0]
+                    _dec, _info = protective_floor_decision(direction="LONG", entry=entry, initial_sl=sl, peak_px=_peak, px=px, stage=_stage, stage_target=float(_tgt or 0), strat="SWING")
+                    if _dec:
+                        final = True
+                        # override reason to floor so PnL reflects protected exit
+                        reason = "CLOSED_FLOOR_TP2" if _stage == 2 else "CLOSED_FLOOR_TP1"
+                        # will be used below
+                        rec["_protective_reason"] = reason
+                except Exception:
+                    pass
             if not hit_now and not final:
                 # Severe-move domino UPDATE (owner 2026-12-29): while
                 # the spot position is OPEN no new confirmation may
@@ -2136,7 +2163,8 @@ class SpotHunterWorker:
             opened = int(rec.get("first_ts") or rec.get("ts") or 0)
             symbol = f"{str(base).upper()}USDT"
             if final:
-                reason = "CLOSED_TP3" if "TP3" in known else "CLOSED_SL"
+                # protective reason set above takes precedence
+                reason = str(rec.pop("_protective_reason", "") or ("CLOSED_TP3" if "TP3" in known else "CLOSED_SL"))
                 exit_px = tps[2] if reason == "CLOSED_TP3" and tps[2] > 0 else px
                 text = format_spot_result_card_fa(
                     code_line=code_line, symbol=symbol, entry=entry, sl=sl,
@@ -2175,7 +2203,7 @@ class SpotHunterWorker:
                         tp1_px=tps[0] if "TP1" in _tpd else None,
                         tp2_px=tps[1] if "TP2" in _tpd else None,
                         tp3_px=tps[2] if "TP3" in _tpd else None,
-                        exit_px=float(exit_px), position=100.0)
+                        exit_px=float(exit_px), position=200.0)
                     _extra = {
                         "pnl_usd": round(float(_tot.get("total_usd") or 0.0), 2),
                         "pnl_pct": round(float(_tot.get("total_pct") or 0.0), 2),
@@ -2465,16 +2493,9 @@ class SpotHunterWorker:
                             live_price=float(sig.price or 0.0))
                     except Exception:
                         _png = None
+                # Legacy black chart retired — ALBROX only (owner 2026-12-31 black-chart fix)
                 if not _png:
-                    try:
-                        _png = self._spot_chart_png(
-                            sig.base, entry=float(sig.price or 0.0),
-                            sl=float(sig.invalidation or 0.0),
-                            tps=[float(x or 0.0) for x in (sig.targets or ())],
-                            live_price=float(sig.price or 0.0),
-                            code=str(sig.public_code or ""))
-                    except Exception:
-                        _png = None
+                    logger.warning("spot_confirm_albrox_missing base=%s code=%s", sig.base, sig.public_code)
                 if _png:
                     chart_id = self._send_photo_safe(
                         _pub, _png,
