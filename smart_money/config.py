@@ -389,8 +389,8 @@ class SmartMoneyConfig:
             ),
             ourbit_innovation_interval_seconds=_int(
                 "OURBIT_INNOVATION_INTERVAL_SECONDS", 120, 60, 3600),
-            direction_engine_enabled=_bool("SMART_MONEY_DIRECTION_ENGINE_ENABLED", False),
-            direction_engine_shadow_mode=_bool("SMART_MONEY_DIRECTION_ENGINE_SHADOW_MODE", True),
+            direction_engine_enabled=_bool("SMART_MONEY_DIRECTION_ENGINE_ENABLED", True),
+            direction_engine_shadow_mode=_bool("SMART_MONEY_DIRECTION_ENGINE_SHADOW_MODE", False),
             volume_ignite_enabled=_bool(
                 "SMART_MONEY_VOLUME_IGNITE_ENABLED", True),
             vip_cap_enabled=_bool("VIP_CAP_ENABLED", True),
