@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "83f443679a938b795e8d69b1e49e5751db34878e",
+  "base_sha": "84befd738bbcb99110ab5c6756eb6129ef380d18",
   "nonce": 94,
   "note": "Deploy 2027-01-01: Technoclassic primary (ALBROX/PINWALL off), DirectionEngine enforced (CVD+depth gates), VIP futures +30/-15 with +15 giveback behind protective floor. Merges main 61164f4 (7 commits: DirectionEngine 1788L, VIP caps, Technoclassic delegation, spot fixes). Only Technoclassic+DirectionEngine run in background to cut Railway usage."
 }
