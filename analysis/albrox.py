@@ -120,16 +120,33 @@ def _foreign_gate_hit(gate_name: str) -> bool:
 
 
 def albrox_detect(bundle, style="DAYTRADE"):
-    from analysis.setups_experimental import detect_albrox as _det
-    cand = _det(bundle, style)
-    if cand is not None:
-        try:
-            if not isinstance(getattr(cand, "metadata", None), dict):
-                cand.metadata = {}
-            cand.metadata["albrox_owned"] = True
-        except Exception:
-            pass
-    return cand
+    # Owner 2027-01-01: ALBROX confirm laws were never calibrated and
+    # produced counter-trend fills. Use Technoclassic's validated laws
+    # verbatim in ALBROX's place (PINWALL+ALBROX off, Technoclassic is
+    # the primary pattern engine). No new symbol/TF is introduced.
+    try:
+        from analysis.pattern_engine import detect_technoclassic
+        cand = detect_technoclassic(bundle, style, setup_code="TECHCLASSIC")
+        if cand is not None:
+            try:
+                if not isinstance(getattr(cand, "metadata", None), dict):
+                    cand.metadata = {}
+                cand.metadata["albrox_owned"] = True
+                cand.metadata["albrox_delegated_to_technoclassic"] = True
+            except Exception:
+                pass
+        return cand
+    except Exception:
+        from analysis.setups_experimental import detect_albrox as _det
+        cand = _det(bundle, style)
+        if cand is not None:
+            try:
+                if not isinstance(getattr(cand, "metadata", None), dict):
+                    cand.metadata = {}
+                cand.metadata["albrox_owned"] = True
+            except Exception:
+                pass
+        return cand
 
 
 def albrox_find_pivots(highs, lows, left=2, right=2):
