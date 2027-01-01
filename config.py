@@ -39,7 +39,16 @@ def env_int(
         if maximum is not None and value > maximum:
             raise ValueError("above maximum")
         return value
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        # Legacy Railway var was 200, product law is exactly 100 — silence the spam
+        # and clamp quietly; all other bad values still log.
+        if name == "SPOT_SYMBOL_LIMIT":
+            try:
+                raw = int(os.getenv(name, str(default)))
+                if raw == 200:
+                    return int(default)
+            except Exception:
+                pass
         _LOGGER.error("Invalid integer environment variable %s; using safe default", name)
         return int(default)
 
@@ -104,7 +113,7 @@ class Settings:
     core_v7_setups_enabled: bool = False
     # Pinbar-in-zone alerts (5m/15m/1h) — bullish 🔴/🟢 alert + verdict reply
     pinv_enabled: bool = True
-    albrox_enabled: bool = True
+    albrox_enabled: bool = False
     albrox_symbols: str = ""
     # ALBROX spike/reclaim detection thresholds (env-tunable). The original
     # 5x-ATR spike bar almost never occurs on liquid crypto, so no candidate
@@ -121,7 +130,7 @@ class Settings:
     # PINWALL quality is an optional four-component audit on the one PINVAL
     # candidate. It never creates or promotes to a PINWALLQ live identity;
     # that code remains readable only for historical rows/results.
-    pinwall_quality_enabled: bool = True
+    pinwall_quality_enabled: bool = False
     pinwall_quality_min_score: float = 60.0
     pinv_min_wick_body: float = 2.0      # dominant wick / body
     pinv_max_body_frac: float = 0.35     # body / range

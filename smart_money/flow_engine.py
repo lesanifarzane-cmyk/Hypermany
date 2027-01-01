@@ -2893,6 +2893,86 @@ class FlowEngineWorker:
             return None
         return None
 
+    # ── VIP futures capital-management overlay (owner 2027-01-01) ─────
+    # Strict per-position $ caps layered BEHIND the protective floor.
+    # Only VIP futures (vip==True && not spot lane).  $15 hard loss
+    # closes even before tool SL; $30 profit arms a trailing peak, and
+    # a $15 giveback from that peak closes.  The floor has priority.
+    def _vip_cap_check(self, state: Mapping[str, Any] | None,
+                       px: float) -> dict[str, Any] | None:
+        try:
+            if state is None or not bool(state.get("vip")):
+                return None
+            # Spot VIP lane has its own money rules — this overlay is
+            # futures-VIP only (owner 2027-01-01).
+            lane = str(state.get("lane") or "").lower()
+            if lane in ("spot", "spot_hunter", "ignite_spot", "vsms"):
+                return None
+            if not getattr(self.config, "vip_cap_enabled", True):
+                return None
+            entry = float(state.get("entry") or 0.0)
+            if entry <= 0 or float(px or 0.0) <= 0:
+                return None
+            # Current unrealized PnL in $ on the full notional.
+            from smart_money.position_money import total_pnl as _total_pnl
+            _tpd = {str(_l).upper(): float(_px or 0.0)
+                    for _l, _px in (state.get("hits") or ())}
+            _tot = _total_pnl(
+                str(state.get("direction") or "LONG"), float(entry),
+                tp1_px=(float(state.get("tp1") or 0.0) if "TP1" in _tpd else None),
+                tp2_px=(float(state.get("tp2") or 0.0) if "TP2" in _tpd else None),
+                tp3_px=(float(state.get("tp3") or 0.0) if "TP3" in _tpd else None),
+                exit_px=float(px),
+                position=float(state.get("position_usd") or 100.0),
+                leverage=int(state.get("leverage") or 12))
+            cur_pnl = float(_tot.get("total_usd") or 0.0)
+            loss_cap = float(getattr(self.config, "vip_cap_loss_usd", 15.0) or 15.0)
+            profit_cap = float(getattr(self.config, "vip_cap_profit_usd", 30.0) or 30.0)
+            giveback = float(getattr(self.config, "vip_cap_giveback_usd", 15.0) or 15.0)
+            # Hard loss — immediate, no extra confirmation.
+            if cur_pnl <= -abs(loss_cap) - 1e-9:
+                return {
+                    "reason": "مدیریت سرمایه VIP — حد ضرر ۱۵ دلاری فعال شد",
+                    "reason_code": "CLOSED_VIP_CAP_LOSS",
+                    "detail_fa": f"ضرر شناور {cur_pnl:+.2f}$ به سقف {loss_cap:.0f}$ رسید — خروج قبل از SL ابزار",
+                    "pnl_usd": cur_pnl, "cap": loss_cap,
+                }
+            # Profit cap — arm at +$30, then trail $15 giveback.
+            # We keep the peak in state (durable KV) so a single dip
+            # does not re-arm from scratch.
+            peak = float(state.get("vip_cap_peak_pnl") or 0.0)
+            armed = bool(state.get("vip_cap_armed"))
+            if cur_pnl >= profit_cap - 1e-9:
+                armed = True
+                if cur_pnl > peak:
+                    peak = cur_pnl
+                    # Persist peak for the next poll tick.
+                    try:
+                        state["vip_cap_peak_pnl"] = peak  # type: ignore[index]
+                        state["vip_cap_armed"] = True  # type: ignore[index]
+                    except Exception:
+                        pass
+                # If already armed, check giveback BEFORE we update peak
+                # on this same tick would not trigger — we want the
+                # *previous* peak's giveback.
+                prev_peak = float(state.get("vip_cap_peak_pnl") or peak)
+                if prev_peak >= profit_cap - 1e-9 and cur_pnl <= prev_peak - giveback - 0.01:
+                    return {
+                        "reason": "مدیریت سرمایه VIP — قفل سود ۳۰ دلاری",
+                        "reason_code": "CLOSED_VIP_CAP_PROFIT",
+                        "detail_fa": f"سود شناور از پیک {prev_peak:+.2f}$ با {giveback:.0f}$ برگشت به {cur_pnl:+.2f}$ رسید — قفل سود",
+                        "pnl_usd": cur_pnl, "peak": prev_peak, "cap": profit_cap,
+                    }
+            # Keep peak tracking even before arm (so first 30$ -> peak correct)
+            if armed and cur_pnl > peak:
+                try:
+                    state["vip_cap_peak_pnl"] = cur_pnl  # type: ignore[index]
+                except Exception:
+                    pass
+            return None
+        except Exception:
+            return None
+
     # ── fresh-confirmation lockout after protective exits ────────────
     def _floor_lock_active(self, base: str, now_ms: int):
         """Active protective-exit lock for ``base`` or None (durable kv,
@@ -3782,6 +3862,18 @@ class FlowEngineWorker:
                     close_price = float(_theo) if _theo else float(px)
                     close_reason = close_detail.get("reason_code") \
                         or "CLOSED_EMERGENCY"
+                # VIP futures $ overlay — behind the floor (owner 2027-01-01).
+                # Floor has priority; only when it did not fire, the $ caps
+                # run (both in hard_only fast pass and normal pass).
+                if close_reason is None:
+                    try:
+                        _vip_det = self._vip_cap_check(new_state, float(px))
+                        if _vip_det is not None:
+                            close_detail = _vip_det
+                            close_price = float(px)
+                            close_reason = str(_vip_det.get("reason_code") or "CLOSED_VIP_CAP_LOSS")
+                    except Exception:
+                        pass
             if not close_reason and position_hits == 0 and not hard_only:
                 # ── S9 sell warning (owner 2026-12-24) ──
                 # After TP1/TP2, real opposing dominance issues a WARNING
@@ -3870,7 +3962,19 @@ class FlowEngineWorker:
                             severe_flow=bool(_warn_level))
                     except Exception:
                         close_detail = None
-                if close_detail is not None:
+                # VIP $ caps — same priority rule: after floor/zone/emergency.
+                if close_detail is None:
+                    try:
+                        _vip_det2 = self._vip_cap_check(new_state, float(px))
+                        if _vip_det2 is not None:
+                            close_detail = _vip_det2
+                            close_price = float(px)
+                            close_reason = str(_vip_det2.get("reason_code") or "CLOSED_VIP_CAP_LOSS")
+                            # Jump to close block above — we already set price/reason.
+                            # Keep a marker so the close block does not re-enter.
+                    except Exception:
+                        pass
+                if close_detail is not None and not close_reason:
                     close_price = float(px)
                     close_reason = close_detail.get("reason_code") or "CLOSED_EMERGENCY"
             if close_reason:

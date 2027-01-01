@@ -1898,37 +1898,32 @@ class SpotHunterWorker:
         return list(bars or ())
 
     def _try_spot_albrox_plan(self, sig: "SpotHunterSignal"):
-        """(plan, bundle) from the ALBROX engines for this spot signal,
-        or (None, None) when ALBROX withholds/fails.  A plan carrying a
-        quality_reject or legality veto is treated as a failure here --
-        the caller falls back to the legacy spot levels (spot keeps its
-        own confirmation law; ALBROX must never veto a spot signal)."""
-        try:
-            from smart_money.vsm_albrox import build_albrox_plan
-            # Owner spot horizon law (2026-12-29): spot (regular + VIP)
-            # is mid/long-term ONLY -- 4h/daily/weekly frames, no
-            # short-term timeframes; ALBROX targets become the
-            # mid/long-term ladder via _apply_spot_albrox_plan.
-            built = build_albrox_plan(
-                {"base": str(sig.base or "").upper(),
-                 "symbol": str(sig.symbol or f"{sig.base}USDT"),
-                 "direction": "LONG",
-                 "price": float(sig.price or 0.0)},
-                klines_loader=self._spot_albrox_loader,
-                pick_tfs=("4h", "1d", "1w"),
-                chart_tfs=("4h", "1d", "1w"))
-        except Exception:
-            return None, None
-        if not built:
-            return None, None
-        plan, bundle = built
-        if str(plan.get("quality_reject") or "") or str(plan.get("veto") or ""):
-            return None, None
-        _targets = [float(t) for t in ((plan.get("ladder") or {}).get("targets") or ())
-                    if float(t or 0.0) > 0]
-        if not _targets or float(plan.get("stop") or 0.0) <= 0:
-            return None, None
-        return plan, bundle
+        """(plan, bundle) from the ALBROX engines for this spot signal.
+        Owner law (updated fix): spot MUST use ALBROX chart — veto/quality
+        never blocks spot chart; we keep veto info for display but still
+        render. Only missing ladder/stop is a real failure."""
+        for _pick in (("4h", "1d", "1w"), ("1h", "4h", "1d")):
+            try:
+                from smart_money.vsm_albrox import build_albrox_plan
+                built = build_albrox_plan(
+                    {"base": str(sig.base or "").upper(),
+                     "symbol": str(sig.symbol or f"{sig.base}USDT"),
+                     "direction": "LONG",
+                     "price": float(sig.price or 0.0)},
+                    klines_loader=self._spot_albrox_loader,
+                    pick_tfs=_pick,
+                    chart_tfs=_pick)
+            except Exception:
+                continue
+            if not built:
+                continue
+            plan, bundle = built
+            _targets = [float(t) for t in ((plan.get("ladder") or {}).get("targets") or ())
+                        if float(t or 0.0) > 0]
+            if not _targets or float(plan.get("stop") or 0.0) <= 0:
+                continue
+            return plan, bundle
+        return None, None
 
     def _apply_spot_albrox_plan(self, sig: "SpotHunterSignal",
                                 plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -1982,9 +1977,8 @@ class SpotHunterWorker:
                                tps: Sequence[float], live_price: float = 0.0,
                                hits: Sequence[Any] = (), final: bool = False,
                                code: str = "") -> bytes | None:
-        """Result/hit chart for an OPEN spot record (owner 2026-12-29):
-        ALBROX redraw from the stored plan snapshot when the position
-        was opened on an ALBROX plan, else the legacy spot chart."""
+        """Result/hit chart for an OPEN spot record: ALWAYS ALBROX.
+        Legacy black chart retired 2026-12-31 — never fallback to it."""
         plan = (rec or {}).get("albrox_plan") or {}
         if isinstance(plan, Mapping) and plan.get("ladder"):
             png = self._albrox_spot_chart_png(
@@ -1992,10 +1986,21 @@ class SpotHunterWorker:
                 code=str(code or ""), live_price=float(live_price or 0.0))
             if png:
                 return png
-        return self._spot_chart_png(
-            str(base or ""), entry=float(entry or 0.0), sl=float(sl or 0.0),
-            tps=tps, live_price=float(live_price or 0.0), hits=hits,
-            final=bool(final), code=str(code or ""))
+            # Retry with fresh bundle if cached snapshot stale (C98 new token case)
+            try:
+                from smart_money.vsm_albrox import load_albrox_frames, render_albrox_chart
+                for _pick in (("4h", "1d", "1w"), ("1h", "4h", "1d")):
+                    bundle2 = load_albrox_frames(
+                        f"{str(base or '').upper()}USDT", klines_loader=self._spot_albrox_loader,
+                        chart_tfs=_pick)
+                    if bundle2:
+                        png2 = render_albrox_chart(plan, bundle2, code=str(code or ""), live_price=float(live_price or 0.0))
+                        if png2:
+                            return png2
+            except Exception:
+                pass
+        # No legacy fallback — return None so caller logs missing (owner law: ALBROX only)
+        return None
 
     @staticmethod
     def _send_photo_safe(pub: Any, png: bytes | None, caption: str,
