@@ -1,7 +1,7 @@
 {
   "action": "deploy-production",
   "confirmation": "DEPLOY",
-  "base_sha": "f183415876f81bc876de2d2606d46e11c98a13a5",
-  "nonce": 93,
-  "note": "Nonce 93: daily results completeness (owner 2026-12-29/30). Production read-only diags proved 95 CLOSEs in sm_outcome_events have no OPEN anywhere (88 ignite_vsm + 7 scorer, all closed before the closed_recent durable index began 2026-12-28): Telegram posted them but strict OPEN-day daily pages could never pair them; all 95 KV position states survive. (1) flow_engine _reconcile_outcomes code universe now includes DB-derived open/close code sets -> missing OPENs/CLOSEs backfilled from durable state, idempotent. (2) outcome_log _db_append: one retry + rate-limited warning on persistent mirror failure (was silent). (3) viva_live daily closes list cap 100 -> 1000 (stats always counted all; Dec-27 showed 100 of 123). No signal/gate/exit-law change."
+  "base_sha": "83f443679a938b795e8d69b1e49e5751db34878e",
+  "nonce": 94,
+  "note": "Deploy 2027-01-01: Technoclassic primary (ALBROX/PINWALL off), DirectionEngine enforced (CVD+depth gates), VIP futures +30/-15 with +15 giveback behind protective floor. Merges main 61164f4 (7 commits: DirectionEngine 1788L, VIP caps, Technoclassic delegation, spot fixes). Only Technoclassic+DirectionEngine run in background to cut Railway usage."
 }
