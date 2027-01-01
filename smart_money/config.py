@@ -175,9 +175,10 @@ class SmartMoneyConfig:
     # Volume-ignition engine (owner 2026-12-24 re-authorization, superseding
     # the 2026-12-18 kill): label >1.5× quiet, confirm ≥1.5× starter 5m,
     # direct volume-only confirm at ≥3× quiet; SPOT + INNOV + VSM lanes.
-    # Direction Engine §11 — shadow/diagnostic only; production flag stays OFF
-    direction_engine_enabled: bool = False
-    direction_engine_shadow_mode: bool = True
+    # Direction Engine §11 — owner 2027-01-01: activated per explicit
+    # authorization; now enforces executed-flow + CVD + depth gates.
+    direction_engine_enabled: bool = True
+    direction_engine_shadow_mode: bool = False
     volume_ignite_enabled: bool = True
     # VIP futures capital management overlay (owner 2027-01-01): strict
     # per-position caps layered BEHIND the protective floor (floor has
