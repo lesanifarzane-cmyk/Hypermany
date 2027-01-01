@@ -39,7 +39,16 @@ def env_int(
         if maximum is not None and value > maximum:
             raise ValueError("above maximum")
         return value
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        # Legacy Railway var was 200, product law is exactly 100 — silence the spam
+        # and clamp quietly; all other bad values still log.
+        if name == "SPOT_SYMBOL_LIMIT":
+            try:
+                raw = int(os.getenv(name, str(default)))
+                if raw == 200:
+                    return int(default)
+            except Exception:
+                pass
         _LOGGER.error("Invalid integer environment variable %s; using safe default", name)
         return int(default)
 
