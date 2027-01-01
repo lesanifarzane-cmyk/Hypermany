@@ -1160,6 +1160,7 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
     price = float(token.get("price") or 0.0)
     url = str(token.get("notice_url") or "")
 
+    _viva_exclusive = str(base or "").upper() in {"EVAA", "ALGIRAND", "FHE"}
     hdr_map = {
         "PRE_LIST": ("🆕", "PRE-LISTING", "لیستینگ جدید انحصاری در راه است"),
         "REMINDER_30M": ("⏰", "30M COUNTDOWN", "یادآوری — کمتر از نیم ساعت تا شروع معاملات"),
@@ -1167,6 +1168,8 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
         "EXISTING_NEW": ("🔎", "EXCLUSIVE LISTING", "توکن انحصاری جدید شناسایی شد"),
     }
     badge, tag, subtitle = hdr_map.get(stage, ("🆕", "LISTING", "اطلاعیه لیستینگ"))
+    if _viva_exclusive:
+        tag = f"✨ اختصاصی ویوا · {tag}"
     ex_fa = (
         "تاییدشده — فعلاً فقط در Ourbit"
         if ex_status == "EXCLUSIVE"
@@ -1179,9 +1182,15 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
         live_px = fetch_live_price(f"{base}USDT", fallback=price)
     except Exception:
         live_price_line_fa = None
+    if _viva_exclusive:
+        hdr_prefix = "✨ <b>اختصاصی ویوا</b>"
+        priv_line = "🔒 <b>PRIVATE · اختصاصی ویوا — ULTRA HIGH RISK</b>"
+    else:
+        hdr_prefix = "Ourbit Innovation Zone"
+        priv_line = "🔒 <b>PRIVATE · ULTRA HIGH RISK</b>"
     lines = [
-        f"{badge} <b>Ourbit Innovation Zone · {tag}</b>",
-        "🔒 <b>PRIVATE · ULTRA HIGH RISK</b>",
+        f"{badge} <b>{hdr_prefix} · {tag}</b>",
+        priv_line,
         "",
         _CARD_SEP,
         f"💎  <b>🪙 {_esc(base)}/USDT</b>  ·  <code>{_esc(base)}_USDT</code>",
@@ -1271,44 +1280,46 @@ def format_innovation_spike_card(
     is_forming = bool(spike.get("is_forming"))
     confirmed_2bar = bool(spike.get("confirmed_2bar"))
 
+    _is_viva = str(base or "").upper() in {"EVAA", "ALGIRAND", "FHE"}
+    _viva_prefix = "✨ اختصاصی ویوا" if _is_viva else "Ourbit Innovation Zone"
     if kind == "EARLY_IGNITION":
         badge = "🚨"
-        hdr = "🚨 <b>Ourbit Innovation Zone · EARLY IGNITION</b>"
+        hdr = f"🚨 <b>{_viva_prefix} · EARLY IGNITION</b>"
         state_lbl = "در حال تشکیل" if is_forming else "بسته شده"
         desc = f"جرقه اولیه حجم تکمیل‌شده در کندل ۵ دقیقه‌ای ({state_lbl})"
         tf_fa = "۵ دقیقه‌ای"
     elif kind == "BOTTOM_ACCUM":
         badge = "🟢"
-        hdr = "🟢 <b>Ourbit Innovation Zone · BOTTOM ACCUMULATION</b>"
+        hdr = f"🟢 <b>{_viva_prefix} · BOTTOM ACCUMULATION</b>"
         desc = "جهش حجم خرید در محدوده کف ۱۵ دقیقه‌ای"
         tf_fa = "۱۵ دقیقه‌ای"
     elif kind == "VOLUME_IGNITION":
         badge = "🔥"
-        hdr = "🔥 <b>Ourbit Innovation Zone · VOLUME IGNITION</b>"
+        hdr = f"🔥 <b>{_viva_prefix} · VOLUME IGNITION</b>"
         desc = "بیدار شدن ناگهانی حجم (جهش انفجاری ۱۵ دقیقه‌ای)"
         tf_fa = "۱۵ دقیقه‌ای"
     elif kind == "STEALTH_ACCUM":
         win = str(spike.get("window") or "2h")
         win_fa = "۲ ساعته" if win == "2h" else "۱ ساعته"
         badge = "🟣"
-        hdr = "🟣 <b>Ourbit Innovation Zone · STEALTH ACCUMULATION</b>"
+        hdr = f"🟣 <b>{_viva_prefix} · STEALTH ACCUMULATION</b>"
         desc = f"ورود حجم تدریجی و زیرپوستی ({win_fa})"
         tf_fa = win_fa
     elif kind == "DORMANCY_WAKEUP":
         badge = "⚡"
-        hdr = "⚡ <b>Ourbit Innovation Zone · DORMANCY WAKE-UP</b>"
+        hdr = f"⚡ <b>{_viva_prefix} · DORMANCY WAKE-UP</b>"
         desc = "بیدار شدن مجدد پس از دوره خواب حجم (موج تازه)"
         tf_fa = "۲ ساعته"
     else:
         badge = "🔴"
-        hdr = "🔴 <b>Ourbit Innovation Zone · TOP DUMP WARNING</b>"
+        hdr = f"🔴 <b>{_viva_prefix} · TOP DUMP WARNING</b>"
         desc = "جهش حجم فروش / ریجکشن در محدوده سقف ۱۵ دقیقه‌ای"
         tf_fa = "۱۵ دقیقه‌ای"
 
-    # Prominent symbol banner so the token jumps out at first glance.
+    priv_line2 = "🔒 <b>PRIVATE · اختصاصی ویوا — ULTRA HIGH RISK</b>" if _is_viva else "🔒 <b>PRIVATE · ULTRA HIGH RISK</b>"
     lines = [
         hdr,
-        "🔒 <b>PRIVATE · ULTRA HIGH RISK</b>",
+        priv_line2,
         "",
         _CARD_SEP,
         f"{badge}  <b>🪙 {_esc(base)}/USDT</b>  ·  <code>{_esc(base)}_USDT</code>",
@@ -1593,20 +1604,22 @@ class OurbitInnovationWorker:
         sent = 0
         dirty = False
 
-        # Owner 2026-12-31 focus: Innovation exclusives now only AIC/PMM/UBO until next token; drop 0.003 dust & recent low-price listings.
-        _INNOV_ALLOW = {"AIC", "PMM", "UBO"}
+        # Owner 2026-12-31 focus: Innovation exclusives AIC/PMM/UBO + VIVA exclusive EVAA/ALGIRAND/FHE (header differs, same channel)
+        _INNOV_ALLOW = {"AIC", "PMM", "UBO", "EVAA", "ALGIRAND", "FHE"}
+        VIVA_EXCLUSIVE = {"EVAA", "ALGIRAND", "FHE"}
         def _is_innov_allowed(base: str, row: Mapping[str, Any] | None) -> bool:
             b = str(base or "").upper()
             if b not in _INNOV_ALLOW:
                 return False
-            # Exclude fresh ultra-low-price dust (0.003-style) listed within last 7d
-            try:
-                px = float((row or {}).get("price") or 0)
-                ot = int((row or {}).get("open_time_ms") or 0)
-                if px > 0 and px < 0.005 and ot > 0 and (now - ot) < 7*86_400_000:
-                    return False
-            except Exception:
-                pass
+            # Dust filter only for pure Innovation, not VIVA exclusive (owner wants them via same path regardless)
+            if b not in VIVA_EXCLUSIVE:
+                try:
+                    px = float((row or {}).get("price") or 0)
+                    ot = int((row or {}).get("open_time_ms") or 0)
+                    if px > 0 and px < 0.005 and ot > 0 and (now - ot) < 7*86_400_000:
+                        return False
+                except Exception:
+                    pass
             return True
         try:
             bn_bases = set(self._binance_bases() or ())
