@@ -1,0 +1,199 @@
+name: Hypermony Railway deploy (CLI upload, release only)
+
+# Hypermony production deploy path. It replaces the Setup-4-pinned
+# railway-deploy.yml for the new Railway project "Hypermony".
+#
+# Triggers:
+#   * push to branch `release` only (the job also re-checks ref_name).
+#     Merging main -> release is the only normal way code reaches production.
+#   * workflow_dispatch with confirm=DEPLOY (explicit manual release).
+# A push to `main` or a feature branch never deploys.
+#
+# Guards:
+#   * Railway IDs, project name, service name and environment name must resolve
+#     to Hypermony before anything is uploaded (no Setup 4 fallback).
+#   * The CI tests workflow must be green for this exact SHA (checked via the
+#     GitHub API) before Railway is called.
+#   * BUILD_INFO is set to the 12-char commit SHA, like the legacy path, so
+#     /health boot_sha proves which commit is running.
+#   * After upload, the deployment must reach SUCCESS and /health must return
+#     status ok with database durable=true.
+#   * This job does NOT write Railway variables. Runtime switches
+#     (SMART_MONEY_*, SPOT_ENGINE_ENABLED, SETUP_DEEP_SCAN_ENABLED, ...) are
+#     owner-controlled in Railway and are never overwritten by a deploy.
+
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type DEPLOY to upload this exact commit to Hypermony production"
+        required: true
+        default: "inspect"
+
+permissions:
+  contents: read
+  statuses: read
+  checks: read
+
+concurrency:
+  group: hypermony-railway-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.confirm == 'DEPLOY')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+      EXPECTED_PROJECT_NAME: Hypermony
+      EXPECTED_ENVIRONMENT_NAME: production
+      EXPECTED_SERVICE_NAME: hypermany
+      PRODUCTION_DOMAIN: ${{ vars.RAILWAY_PRODUCTION_DOMAIN }}
+      COMMIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: verify secrets and variables are present
+        run: |
+          set -eu
+          for name in RAILWAY_TOKEN RAILWAY_API_TOKEN; do
+            eval "v=\${$name:-}"
+            [ -n "$v" ] || { echo "::error::secret $name is not set"; exit 1; }
+          done
+          for name in RAILWAY_PROJECT_ID RAILWAY_ENVIRONMENT_ID RAILWAY_SERVICE_ID PRODUCTION_DOMAIN; do
+            eval "v=\${$name:-}"
+            [ -n "$v" ] || { echo "::error::variable $name is not set"; exit 1; }
+          done
+          case "$PRODUCTION_DOMAIN" in *.up.railway.app) ;; *) echo "::error::PRODUCTION_DOMAIN must be a *.up.railway.app host"; exit 1;; esac
+
+      - name: wait for CI success on this exact SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for i in $(seq 1 60); do
+            state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/check-runs" \
+              --jq '[.check_runs[] | select(.name=="unit-tests" or .name=="tests" or .name=="unit-tests / unit-tests")] | if length==0 then "pending" elif all(.conclusion=="success") then "success" else "failed" end' 2>/dev/null || echo pending)
+            echo "CI state for $COMMIT_SHA: $state"
+            [ "$state" = "success" ] && exit 0
+            [ "$state" = "failed" ] && { echo "::error::CI failed for $COMMIT_SHA"; exit 1; }
+            sleep 30
+          done
+          echo "::error::CI did not finish for $COMMIT_SHA in time"; exit 1
+
+      - name: "preflight - IDs must resolve to Hypermony (read-only)"
+        id: preflight
+        env:
+          OLD_DEPLOYMENT_ID: ""
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          token = os.environ["RAILWAY_API_TOKEN"].strip()
+          P = os.environ["RAILWAY_PROJECT_ID"].strip()
+          E = os.environ["RAILWAY_ENVIRONMENT_ID"].strip()
+          S = os.environ["RAILWAY_SERVICE_ID"].strip()
+          def gql(q, v):
+              req = urllib.request.Request(
+                  "https://backboard.railway.com/graphql/v2",
+                  data=json.dumps({"query": q, "variables": v}).encode(),
+                  headers={"Authorization": "Bearer " + token,
+                           "Content-Type": "application/json",
+                           "User-Agent": "hypermony-deploy"})
+              out = json.load(urllib.request.urlopen(req, timeout=60))
+              if out.get("errors"):
+                  raise SystemExit("Railway query failed: " + str(out["errors"])[:300])
+              return out["data"]
+          data = gql("query($id:String!){project(id:$id){id name environments{edges{node{id name}}} services{edges{node{id name}}}}}", {"id": P})
+          proj = data["project"]
+          if proj["id"] != P or proj["name"] != os.environ["EXPECTED_PROJECT_NAME"]:
+              raise SystemExit("Railway project ID does not resolve to " + os.environ["EXPECTED_PROJECT_NAME"])
+          envs = {e["node"]["id"]: e["node"]["name"] for e in proj["environments"]["edges"]}
+          svcs = {s["node"]["id"]: s["node"]["name"] for s in proj["services"]["edges"]}
+          if envs.get(E) != os.environ["EXPECTED_ENVIRONMENT_NAME"]:
+              raise SystemExit("Railway environment ID does not resolve to production")
+          if svcs.get(S) != os.environ["EXPECTED_SERVICE_NAME"]:
+              raise SystemExit("Railway service ID does not resolve to " + os.environ["EXPECTED_SERVICE_NAME"])
+          dep = gql("query($p:String!,$e:String!,$s:String!){deployments(first:1,input:{projectId:$p,environmentId:$e,serviceId:$s}){edges{node{id status}}}}", {"p": P, "e": E, "s": S})
+          edges = dep["deployments"]["edges"]
+          old = edges[0]["node"]["id"] if edges else ""
+          print("preflight ok: project=%s service=%s last_deployment=%s" % (proj["name"], svcs[S], old[:8]))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("old_deployment_id=%s\n" % old)
+          PY
+
+      - name: stamp BUILD_INFO with this commit
+        run: |
+          set -eu
+          printf '%s\n' "${COMMIT_SHA:0:12}" > BUILD_INFO
+          cat BUILD_INFO
+
+      - name: install Railway CLI
+        run: npm install --global @railway/cli >/dev/null && railway --version
+
+      - name: upload this exact checkout once (no GitHub provider, no variable writes)
+        id: upload
+        run: |
+          set -o pipefail
+          set +e
+          [ "$(git rev-parse HEAD)" = "$COMMIT_SHA" ] || { echo "::error::checkout does not match SHA"; exit 2; }
+          (
+            unset RAILWAY_API_TOKEN
+            railway up --project "$RAILWAY_PROJECT_ID" \
+              --environment "$RAILWAY_ENVIRONMENT_ID" \
+              --service "$RAILWAY_SERVICE_ID" --detach \
+              --message "Hypermony release $COMMIT_SHA"
+          ) 2>&1 | tee /tmp/railway-up.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          exit "$rc"
+
+      - name: wait for the new deployment to reach SUCCESS
+        env:
+          OLD_DEPLOYMENT_ID: ${{ steps.preflight.outputs.old_deployment_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          token = os.environ["RAILWAY_API_TOKEN"].strip()
+          P, E, S = (os.environ[k].strip() for k in ("RAILWAY_PROJECT_ID", "RAILWAY_ENVIRONMENT_ID", "RAILWAY_SERVICE_ID"))
+          old = os.environ.get("OLD_DEPLOYMENT_ID", "")
+          def latest():
+              req = urllib.request.Request("https://backboard.railway.com/graphql/v2",
+                  data=json.dumps({"query": "query($p:String!,$e:String!,$s:String!){deployments(first:3,input:{projectId:$p,environmentId:$e,serviceId:$s}){edges{node{id status}}}}", "variables": {"p": P, "e": E, "s": S}}).encode(),
+                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": "hypermony-deploy"})
+              return [e["node"] for e in json.load(urllib.request.urlopen(req, timeout=60))["data"]["deployments"]["edges"]]
+          for _ in range(120):
+              new = [d for d in latest() if d["id"] != old]
+              if new:
+                  st = new[0]["status"]
+                  print("deployment", new[0]["id"][:8], st)
+                  if st == "SUCCESS":
+                      raise SystemExit(0)
+                  if st in ("FAILED", "CRASHED", "REMOVED"):
+                      raise SystemExit("deployment ended with " + st)
+              time.sleep(15)
+          raise SystemExit("deployment did not finish in time")
+          PY
+
+      - name: verify /health on the production domain
+        run: |
+          set -eu
+          for i in $(seq 1 20); do
+            body=$(curl -s --max-time 20 "https://${PRODUCTION_DOMAIN}/health" || true)
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://${PRODUCTION_DOMAIN}/health" || true)
+            if [ "$code" = "200" ] && echo "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok" and d["diag"]["database"]["durable"] is True; print("boot_sha", d.get("boot_sha"))'; then
+              echo "health ok"; exit 0
+            fi
+            echo "health not ready yet (HTTP $code), retry $i"; sleep 15
+          done
+          echo "::error::/health did not reach status ok with durable database"; exit 1
