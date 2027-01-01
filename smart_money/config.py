@@ -175,7 +175,24 @@ class SmartMoneyConfig:
     # Volume-ignition engine (owner 2026-12-24 re-authorization, superseding
     # the 2026-12-18 kill): label >1.5× quiet, confirm ≥1.5× starter 5m,
     # direct volume-only confirm at ≥3× quiet; SPOT + INNOV + VSM lanes.
+    # Direction Engine §11 — owner 2027-01-01: activated per explicit
+    # authorization; now enforces executed-flow + CVD + depth gates.
+    direction_engine_enabled: bool = True
+    direction_engine_shadow_mode: bool = False
     volume_ignite_enabled: bool = True
+    # VIP futures capital management overlay (owner 2027-01-01): strict
+    # per-position caps layered BEHIND the protective floor (floor has
+    # priority).  $30 profit ceiling may be exceeded if engines signal
+    # continuation, but a $15 giveback from peak closes; $15 hard loss
+    # closes even before tool SL.  VIP futures only.
+    vip_cap_enabled: bool = True
+    vip_cap_profit_usd: float = 30.0
+    vip_cap_loss_usd: float = 15.0
+    vip_cap_giveback_usd: float = 15.0
+    # Daily profit lock (owner 2027-01-01): when realized daily VIP PnL
+    # reaches this % of ACCOUNT_USD, no new VIP positions that Tehran day.
+    # Zero = disabled until calibration is done.
+    vip_daily_profit_lock_pct: float = 0.0
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -372,8 +389,15 @@ class SmartMoneyConfig:
             ),
             ourbit_innovation_interval_seconds=_int(
                 "OURBIT_INNOVATION_INTERVAL_SECONDS", 120, 60, 3600),
+            direction_engine_enabled=_bool("SMART_MONEY_DIRECTION_ENGINE_ENABLED", True),
+            direction_engine_shadow_mode=_bool("SMART_MONEY_DIRECTION_ENGINE_SHADOW_MODE", False),
             volume_ignite_enabled=_bool(
                 "SMART_MONEY_VOLUME_IGNITE_ENABLED", True),
+            vip_cap_enabled=_bool("VIP_CAP_ENABLED", True),
+            vip_cap_profit_usd=_float("VIP_CAP_PROFIT_USD", 30.0, 1.0, 1000.0),
+            vip_cap_loss_usd=_float("VIP_CAP_LOSS_USD", 15.0, 1.0, 1000.0),
+            vip_cap_giveback_usd=_float("VIP_CAP_GIVEBACK_USD", 15.0, 1.0, 1000.0),
+            vip_daily_profit_lock_pct=_float("VIP_DAILY_PROFIT_LOCK_PCT", 0.0, 0.0, 1.0),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

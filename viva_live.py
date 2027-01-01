@@ -553,6 +553,8 @@ def _build_state(*, live: bool = True, day: str | None = None) -> dict[str, Any]
             "vsms": _ds,
             "combined": _combined_stats(_dv, _ds),
             "closes": [_recent_card(r) for r in _daily_closes],
+            "opens": [c for c in (fut_cards + spo_cards) if _day_start <= int((c or {}).get("opened_ms") or 0) < _day_end],
+            "opens_vip": [c for c in (fut_vip_cards + spo_vip_cards) if _day_start <= int((c or {}).get("opened_ms") or 0) < _day_end],
         },
     }
 
@@ -917,6 +919,8 @@ footer .fb{color:var(--gold);letter-spacing:2px;font-weight:700}
     </div>
     <div class="daykeys" id="daily-keys"></div>
     <div class="kpis" id="daily-stats"></div>
+    <h3>🔓 سیگنال‌های بازِ این روز <span class="n">(کلیک = جزئیات کارت)</span></h3>
+    <div id="daily-opens" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px"></div>
     <h3>🏁 بسته‌شده‌های این روز <span class="n">(بر اساس روزِ بازشدن پوزیشن)</span></h3>
     <div style="overflow-x:auto"><table>
       <thead><tr><th>نماد</th><th>لاین</th><th>کد</th><th>نتیجه</th><th class="num">PnL $</th><th class="num">PnL %</th><th>زمان بسته‌شدن</th></tr></thead>
@@ -1307,6 +1311,9 @@ function renderDaily(d){
   $('daily-title').textContent=tstr(dy.start_ms)+' تا '+tstr(dy.end_ms)+(dy.is_today?' · امروز':'');
   $('daily-stats').innerHTML=kpiCard(dy.combined,'مجموع دو لاین')
     +kpiCard(dy.vsm,'⚡ VSM فیوچرز')+kpiCard(dy.vsms,'💎 VSMS اسپات');
+  // Open signals of this day (same clickable cards as home, reuse card())
+  const opens=(dy.opens||[]).concat(dy.opens_vip||[]);
+  $('daily-opens').innerHTML=opens.length?opens.map(c=>`<div data-code="${esc(c.code)}" style="cursor:pointer" onclick="openPosition('${c.vip?'vipspot':'futures'}','${esc(c.code)}')">${card(c,+d.now_ms||Date.now())}</div>`).join(''):'<div class="empty">در این روز هنوز سیگنال بازی ثبت نشده</div>';
   $('daily-closed').innerHTML=closedRows(dy.closes||[],true)
     ||'<tr><td colspan="7" style="text-align:center;color:var(--mut)">در این ۲۴ ساعت هیچ بسته‌شده‌ای ثبت نشده است</td></tr>';
   $('daily-prev').disabled=(dy.day<=dy.min_day);
