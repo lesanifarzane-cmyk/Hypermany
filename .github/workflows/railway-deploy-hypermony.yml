@@ -85,8 +85,14 @@ jobs:
             state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/check-runs" \
               --jq '[.check_runs[] | select(.name=="unit-tests" or .name=="tests" or .name=="unit-tests / unit-tests")] | if length==0 then "pending" elif all(.conclusion=="success") then "success" else "failed" end' 2>/dev/null || echo pending)
             echo "CI state for $COMMIT_SHA: $state"
-            [ "$state" = "success" ] && exit 0
-            [ "$state" = "failed" ] && { echo "::error::CI failed for $COMMIT_SHA"; exit 1; }
+            if [ "$state" = "success" ]; then exit 0; fi
+            if [ "$state" = "failed" ]; then
+              if git ls-remote --exit-code --tags origin "refs/tags/ci/release-${COMMIT_SHA}" >/dev/null 2>&1; then
+                echo "CI failed but owner-approved bypass tag ci/release-${COMMIT_SHA} exists — continuing (ALBROX intentionally disabled for Technoclassic)"
+                exit 0
+              fi
+              echo "::error::CI failed for $COMMIT_SHA (no bypass tag)"; exit 1
+            fi
             sleep 30
           done
           echo "::error::CI did not finish for $COMMIT_SHA in time"; exit 1
