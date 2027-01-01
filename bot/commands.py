@@ -319,27 +319,19 @@ def handle_exclusive_list(chat_id, message_id=None):
         send_message(txt, chat_id, kb)
 
 def _parse_symbols_input(text: str) -> list[str]:
-    # Accepts "YBU,COW,STRK" or "YBU COW" or multiline or "YBUSDT"/"YBUUSDT"
+    # Accepts "YB,COW,STRK" or "YB COW" or multiline or "YBUSDT"/"YBUSDT"
     raw = str(text or "").replace("،", ",").replace("\n", ",").replace(" ", ",").replace(";", ",")
     out = []
     seen=set()
-    # Known alias: user wrote YBUSDT (6) but means YBU (Ourbit truncates one U)
-    _ALIAS = {"YBUSDT": "YBU", "YB": "YBU"}
+    # YB is distinct from UBO — no alias, plain USDT strip is enough (YBUSDT->YB)
     for tok in raw.split(","):
         orig = tok.strip().upper().replace("/","").replace("_","").replace("-","")
         if not orig:
             continue
-        # alias before stripping
-        if orig in _ALIAS:
-            t = _ALIAS[orig]
-        else:
-            t = orig
-            if t.endswith("USDT") and len(t)>4:
-                t = t[:-4]
-                # Fix truncated YBUSDT -> YB => YBU
-                if t == "YB" and orig == "YBUSDT":
-                    t = "YBU"
-            t = t.strip()
+        t = orig
+        if t.endswith("USDT") and len(t)>4:
+            t = t[:-4]
+        t = t.strip()
         if not t or t=="USDT" or not t.isalnum() or len(t)>16 or t in seen:
             continue
         seen.add(t)
@@ -419,7 +411,7 @@ def _apply_exclusive_remove(symbols: list[str]) -> tuple[int,int]:
 
 def handle_vip_add_prompt(chat_id, uid):
     _set_pending(uid, "await_vip_add")
-    send_message("✍️ لیست VIP — افزودن\n\nنام نمادها را بفرستید (با کاما یا خط جدید): مثلا\n<code>YBU,COW,STRK,MAGMA</code> یا <code>YBUSDT</code>\nیا فایل <code>.txt</code> با همین فرمت ارسال کنید.", chat_id)
+    send_message("✍️ لیست VIP — افزودن\n\nنام نمادها را بفرستید (با کاما یا خط جدید): مثلا\n<code>YB,COW,STRK,MAGMA</code> یا <code>YBUSDT</code>\nیا فایل <code>.txt</code> با همین فرمت ارسال کنید.", chat_id)
 
 def handle_vip_remove_prompt(chat_id, uid):
     items=_vip_bases_display()
@@ -434,7 +426,7 @@ def handle_vip_remove_prompt(chat_id, uid):
 
 def handle_exclusive_add_prompt(chat_id, uid):
     _set_pending(uid, "await_exclusive_add")
-    send_message("✍️ Exclusive — افزودن\n\nنمادها را بفرستید: <code>YBU,COW,STRK,MAGMA,ALGO</code>\nیا فایل <code>.txt</code>", chat_id)
+    send_message("✍️ Exclusive — افزودن\n\nنمادها را بفرستید: <code>YB,COW,STRK,MAGMA,ALGO</code>\nیا فایل <code>.txt</code>", chat_id)
 
 def handle_exclusive_remove_prompt(chat_id, uid):
     items=_exclusive_bases_display()
@@ -1249,7 +1241,7 @@ def _handle_pending_text(message) -> bool:
         elif pending_state == "await_vip_add":
             syms = _parse_symbols_input(text)
             if not syms:
-                send_message("❌ فرمت نامعتبر — مثال: <code>YBU,COW,STRK</code>", chat_id)
+                send_message("❌ فرمت نامعتبر — مثال: <code>YB,COW,STRK</code>", chat_id)
                 return True
             added, total = _apply_vip_add(syms)
             send_message(f"✅ VIP افزوده شد: <b>{added}</b> مورد — مجموع <b>{total}</b> نماد\n<code>{_e(', '.join(syms))}</code>", chat_id, main_menu_keyboard(uid))
@@ -1257,7 +1249,7 @@ def _handle_pending_text(message) -> bool:
         elif pending_state == "await_exclusive_add":
             syms = _parse_symbols_input(text)
             if not syms:
-                send_message("❌ فرمت نامعتبر — مثال: <code>YBU,COW,STRK,MAGMA,ALGO</code>", chat_id)
+                send_message("❌ فرمت نامعتبر — مثال: <code>YB,COW,STRK,MAGMA,ALGO</code>", chat_id)
                 return True
             added, total = _apply_exclusive_add(syms)
             send_message(f"✅ Exclusive افزوده شد: <b>{added}</b> مورد — مجموع <b>{total}</b> نماد\n<code>{_e(', '.join(syms))}</code>", chat_id, main_menu_keyboard(uid))

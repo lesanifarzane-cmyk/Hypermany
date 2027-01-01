@@ -70,9 +70,9 @@ _SESSION.mount(
     ),
 )
 
-# Owner 2027-01-01 Innovation Zone lists (ALGIRAND typo fixed → ALGO)
+# Owner 2027-01-01 Innovation Zone lists (ALGIRAND typo fixed → ALGO, YB not YBU)
 _INNOV_BLOCKLIST: frozenset[str] = frozenset({"XENO", "ZFI", "LIANGZIMAO"})
-_INNOV_FORCED_INCLUDE: frozenset[str] = frozenset({"YBU", "COW", "STRK", "MAGMA"})
+_INNOV_FORCED_INCLUDE: frozenset[str] = frozenset({"YB", "COW", "STRK", "MAGMA"})
 _INNOV_CORE_ALLOWED: frozenset[str] = frozenset({"AIC", "PMM", "UBO", "EVAA", "ALGO", "FHE"})
 _INNOV_ALLOW: frozenset[str] = _INNOV_CORE_ALLOWED | _INNOV_FORCED_INCLUDE
 _VIVA_EXCLUSIVE: frozenset[str] = frozenset({"EVAA", "ALGO", "FHE"})
@@ -1661,7 +1661,7 @@ class OurbitInnovationWorker:
         sent = 0
         dirty = False
 
-        # Owner 2027-01-01: blocklist XENO/ZFI/LIANGZIMAO, fix ALGIRAND→ALGO, add YBU/COW/STRK/MAGMA same strategy
+        # Owner 2027-01-01: blocklist XENO/ZFI/LIANGZIMAO, fix ALGIRAND→ALGO, add YB/COW/STRK/MAGMA same strategy
         _effective_allow = _innovation_allowed_bases(self._kv_get)
         VIVA_EXCLUSIVE = set(_VIVA_EXCLUSIVE)
         def _is_innov_allowed(base: str, row: Mapping[str, Any] | None) -> bool:
@@ -1825,7 +1825,7 @@ class OurbitInnovationWorker:
                         rejected[b] = now
                         dirty = True
                         continue
-                    # Forced include (YBU/COW/STRK/MAGMA) bypass exclusivity — same ignition strategy
+                    # Forced include (YB/COW/STRK/MAGMA) bypass exclusivity — same ignition strategy
                     if b in _INNOV_FORCED_INCLUDE:
                         ex = {"status": "FORCED_INCLUDE", "prior_exchanges": [], "other_exchanges": []}
                     else:
@@ -2067,7 +2067,7 @@ class OurbitInnovationWorker:
                         sent += 1
                 tok["sent_stages"].append("EXISTING_NEW")
 
-        # 1d. Forced includes (YBU/COW/STRK/MAGMA): ensure they are always tracked
+        # 1d. Forced includes (YB/COW/STRK/MAGMA): ensure they are always tracked
         # even if none of the 3 discovery layers caught them (same ignition, no threshold change)
         for b in _INNOV_FORCED_INCLUDE:
             if _is_blocklisted(b, self._kv_get):
