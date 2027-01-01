@@ -129,6 +129,15 @@ def reply_menu_keyboard(user_id=None):
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
+def _eco_label(kv_get=None) -> str:
+    try:
+        from smart_money.eco import is_eco_enabled
+        if is_eco_enabled(kv_get):
+            return "☀️ خروج از Eco → عادی"
+        return "🌙 حالت Eco (۳m→۱h)"
+    except Exception:
+        return "🌙 حالت Eco"
+
 def main_menu_keyboard(user_id=None):
     rows = [
         [
@@ -153,19 +162,287 @@ def main_menu_keyboard(user_id=None):
         ],
     ]
     if user_id is not None and _is_admin(user_id):
+        # Main menu: only current strategies — Eco + VIP/Exclusive live controls
+        try:
+            from database.bot_kv import get_json as _kv_get
+            eco_lbl = _eco_label(_kv_get)
+        except Exception:
+            eco_lbl = "🌙 حالت Eco"
         rows.append([
-            {"text": "⚙️ مدیریت ستاپ‌ها", "callback_data": "setup_manage"},
-            {"text": "🧪 بک‌تست (ادمین)", "callback_data": "backtest_menu"},
-            {"text": "🧹 پاکسازی هشدارها", "callback_data": "purge_alerts"},
+            {"text": eco_lbl, "callback_data": "eco_toggle"},
+            {"text": "📦 تنظیمات قدیمی", "callback_data": "old_setup"},
         ])
         rows.append([
-            {"text": "🧾 حسابرسی نتایج", "callback_data": "protected_audit"},
-            {"text": "🧬 حسابرسی منبع بازار", "callback_data": "market_audit"},
+            {"text": "💎 لیست VIP", "callback_data": "vip_list"},
+            {"text": "➕ افزودن VIP", "callback_data": "vip_add"},
+            {"text": "➖ حذف VIP", "callback_data": "vip_remove"},
         ])
         rows.append([
-            {"text": "🌙 قانون امتیاز ۱۰", "callback_data": "score10_manage"},
+            {"text": "🔷 لیست Exclusive", "callback_data": "exclusive_list"},
+            {"text": "➕ افزودن Exclusive", "callback_data": "exclusive_add"},
+            {"text": "➖ حذف Exclusive", "callback_data": "exclusive_remove"},
         ])
     return {"inline_keyboard": rows}
+
+
+def _pending_key(uid: int) -> str:
+    return f"tg_pending:{int(uid)}"
+
+def _set_pending(uid: int, value: str | None):
+    try:
+        from database.bot_kv import get_json, set_json, delete_keys
+        if value is None:
+            delete_keys([_pending_key(uid)])
+        else:
+            set_json(_pending_key(uid), {"state": value, "ts": int(time.time())})
+    except Exception:
+        pass
+
+def _get_pending(uid: int):
+    try:
+        from database.bot_kv import get_json
+        d = get_json(_pending_key(uid), None)
+        return (d or {}).get("state") if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+def _vip_bases_display():
+    try:
+        from smart_money.owner_laws import load_vip_bases
+        from database.bot_kv import get_json
+        bases = load_vip_bases(get_json)
+        return sorted(bases)
+    except Exception:
+        return []
+
+def _exclusive_bases_display():
+    try:
+        from smart_money.ourbit_innovation import _innovation_allowed_bases, _INNOV_ALLOW
+        from database.bot_kv import get_json
+        return sorted(_innovation_allowed_bases(get_json))
+    except Exception:
+        return []
+
+def _format_list(title: str, items: list[str], max_show: int = 60) -> str:
+    if not items:
+        return f"{title}\n━━━━━━━━━━━━━━━━━━\n(خالی)"
+    shown = items[:max_show]
+    extra = len(items) - len(shown)
+    lines = [title, "━━━━━━━━━━━━━━━━━━", f"تعداد: <b>{len(items)}</b>", ""]
+    lines.append(", ".join(f"<code>{_e(s)}</code>" for s in shown))
+    if extra > 0:
+        lines.append(f"\n… و {extra} مورد دیگر")
+    return "\n".join(lines)
+
+# ── Eco handlers ──
+def handle_eco_status(chat_id, message_id=None, user_id=None):
+    try:
+        from smart_money.eco import eco_status_text, is_eco_enabled
+        from database.bot_kv import get_json
+        txt = eco_status_text(get_json) + "\n\n"
+        if is_eco_enabled(get_json):
+            txt += "✅ Eco فعال: اسکن‌های ۳دقیقه‌ای اسپات/فیوچرز → ۱ساعته. هزینه Railway ~۸۰٪ کمتر (kline/deals ۲۰× کمتر).\nOurbit Exclusive همیشه روشن و جدا است."
+        else:
+            txt += "✅ حالت عادی: همه اسکن‌ها با سرعت کامل."
+        kb = {"inline_keyboard": [
+            [{"text": "تغییر وضعیت", "callback_data": "eco_toggle"}],
+            [{"text": "◀️ بازگشت", "callback_data": "main_menu"}]
+        ]}
+        if message_id:
+            edit_message(chat_id, message_id, txt, kb)
+        else:
+            send_message(txt, chat_id, kb)
+    except Exception as e:
+        send_message(f"❌ خطا: {e}", chat_id)
+
+def handle_eco_toggle(chat_id, message_id=None, user_id=None):
+    try:
+        from smart_money.eco import is_eco_enabled, set_eco_mode
+        from database.bot_kv import get_json, set_json
+        cur = is_eco_enabled(get_json)
+        ok = set_eco_mode(not cur, set_json, updated_by=int(user_id or 0))
+        txt = ("🌙 Eco روشن شد — اسکن ۳m خاموش → ۱h (صرفه‌جویی فعال)" if not cur else "☀️ Eco خاموش شد — بازگشت به ۳m عادی") + ("\n✅ ذخیره شد." if ok else "\n❌ خطا در ذخیره")
+        # show status after
+        handle_eco_status(chat_id, message_id, user_id)
+        send_message(txt, chat_id, main_menu_keyboard(user_id))
+    except Exception as e:
+        send_message(f"❌ Eco toggle خطا: {e}", chat_id)
+
+def handle_old_setup(chat_id, message_id=None):
+    kb = {"inline_keyboard": [
+        [{"text": "⚙️ مدیریت ستاپ‌ها", "callback_data": "setup_manage"},
+         {"text": "🧪 بک‌تست", "callback_data": "backtest_menu"}],
+        [{"text": "🧹 پاکسازی هشدارها", "callback_data": "purge_alerts"},
+         {"text": "🌙 قانون امتیاز ۱۰", "callback_data": "score10_manage"}],
+        [{"text": "🧾 حسابرسی نتایج", "callback_data": "protected_audit"},
+         {"text": "🧬 حسابرسی منبع بازار", "callback_data": "market_audit"}],
+        [{"text": "◀️ بازگشت", "callback_data": "main_menu"}],
+    ]}
+    txt = "📦 <b>تنظیمات قدیمی</b>\n━━━━━━━━━━━━━━━━━━\nهمه کلیدهای قبلی اینجا جمع شدند — منوی اصلی فقط ستاپ‌های فعال را نشان می‌دهد."
+    if message_id:
+        edit_message(chat_id, message_id, txt, kb)
+    else:
+        send_message(txt, chat_id, kb)
+
+# ── VIP / Exclusive lists ──
+def handle_vip_list(chat_id, message_id=None):
+    items = _vip_bases_display()
+    txt = _format_list("💎 <b>لیست VIP — نمادهای تحت نظر</b>", items)
+    kb = {"inline_keyboard": [
+        [{"text": "➕ افزودن", "callback_data": "vip_add"}, {"text": "➖ حذف", "callback_data": "vip_remove"}],
+        [{"text": "◀️ بازگشت", "callback_data": "main_menu"}]
+    ]}
+    if message_id:
+        edit_message(chat_id, message_id, txt, kb)
+    else:
+        send_message(txt, chat_id, kb)
+
+def handle_exclusive_list(chat_id, message_id=None):
+    items = _exclusive_bases_display()
+    txt = _format_list("🔷 <b>لیست Exclusive (Ourbit Innovation)</b>", items)
+    try:
+        from database.bot_kv import get_json
+        inn = get_json("sm_ourbit_innovation:state_v1", {}) or {}
+        tracked = inn.get("tokens", {}) or {}
+        if tracked:
+            actives = [k for k,v in tracked.items() if (v or {}).get("status")=="ACTIVE"]
+            txt += f"\n\n📡 <b>حالت زنده:</b> {len(actives)} فعال — " + ", ".join(f"<code>{_e(b)}</code>" for b in sorted(actives)[:20])
+    except Exception:
+        pass
+    kb = {"inline_keyboard": [
+        [{"text": "➕ افزودن", "callback_data": "exclusive_add"}, {"text": "➖ حذف", "callback_data": "exclusive_remove"}],
+        [{"text": "◀️ بازگشت", "callback_data": "main_menu"}]
+    ]}
+    if message_id:
+        edit_message(chat_id, message_id, txt, kb)
+    else:
+        send_message(txt, chat_id, kb)
+
+def _parse_symbols_input(text: str) -> list[str]:
+    # Accepts "YBU,COW,STRK" or "YBU COW" or multiline or "YBUSDT"/"YBUUSDT"
+    raw = str(text or "").replace("،", ",").replace("\n", ",").replace(" ", ",").replace(";", ",")
+    out = []
+    seen=set()
+    # Known alias: user wrote YBUSDT (6) but means YBU (Ourbit truncates one U)
+    _ALIAS = {"YBUSDT": "YBU", "YB": "YBU"}
+    for tok in raw.split(","):
+        orig = tok.strip().upper().replace("/","").replace("_","").replace("-","")
+        if not orig:
+            continue
+        # alias before stripping
+        if orig in _ALIAS:
+            t = _ALIAS[orig]
+        else:
+            t = orig
+            if t.endswith("USDT") and len(t)>4:
+                t = t[:-4]
+                # Fix truncated YBUSDT -> YB => YBU
+                if t == "YB" and orig == "YBUSDT":
+                    t = "YBU"
+            t = t.strip()
+        if not t or t=="USDT" or not t.isalnum() or len(t)>16 or t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
+
+def _apply_vip_add(symbols: list[str]) -> tuple[int,int]:
+    from database.bot_kv import get_json, set_json
+    from smart_money.owner_laws import normalize_vip_symbols, VIP_KV_KEY, load_vip_bases
+    cur = set(load_vip_bases(get_json))
+    added=0
+    for s in symbols:
+        if s not in cur:
+            cur.add(s); added+=1
+    set_json(VIP_KV_KEY, sorted(cur))
+    return added, len(cur)
+
+def _apply_vip_remove(symbols: list[str]) -> tuple[int,int]:
+    from database.bot_kv import get_json, set_json
+    from smart_money.owner_laws import load_vip_bases, VIP_KV_KEY, normalize_vip_symbols
+    cur = set(load_vip_bases(get_json))
+    removed=0
+    for s in symbols:
+        if s in cur:
+            cur.remove(s); removed+=1
+    set_json(VIP_KV_KEY, sorted(cur))
+    return removed, len(cur)
+
+def _apply_exclusive_add(symbols: list[str]) -> tuple[int,int]:
+    from database.bot_kv import get_json, set_json
+    from smart_money.ourbit_innovation import _KV_INNOV_CUSTOM_KEY, _innovation_allowed_bases
+    cur_custom = get_json(_KV_INNOV_CUSTOM_KEY, []) or []
+    cur_set = set()
+    for x in cur_custom:
+        bb = str(x or "").strip().upper().replace("/","").replace("_","").replace("-","")
+        if bb.endswith("USDT") and len(bb)>4: bb=bb[:-4]
+        if bb: cur_set.add(bb)
+    added=0
+    for s in symbols:
+        if s not in cur_set:
+            cur_set.add(s); added+=1
+    set_json(_KV_INNOV_CUSTOM_KEY, sorted(cur_set))
+    return added, len(_innovation_allowed_bases(get_json))
+
+def _apply_exclusive_remove(symbols: list[str]) -> tuple[int,int]:
+    from database.bot_kv import get_json, set_json
+    from smart_money.ourbit_innovation import _KV_INNOV_BLOCKLIST_KEY, _KV_INNOV_CUSTOM_KEY, _innovation_allowed_bases
+    # Prefer to move to blockllist if it's a core allowed one, otherwise remove from custom
+    cur_custom = get_json(_KV_INNOV_CUSTOM_KEY, []) or []
+    cur_set = set(str(x or "").strip().upper().replace("/","").replace("_","").replace("-","").replace("USDT","") if str(x or "").strip().upper().endswith("USDT") else str(x or "").strip().upper() for x in cur_custom)
+    # Normalize correctly
+    norm_custom=set()
+    for x in cur_custom:
+        bb=str(x or "").strip().upper().replace("/","").replace("_","").replace("-","")
+        if bb.endswith("USDT") and len(bb)>4: bb=bb[:-4]
+        if bb: norm_custom.add(bb)
+    cur_set=norm_custom
+    blk = get_json(_KV_INNOV_BLOCKLIST_KEY, []) or []
+    blk_set=set()
+    for x in blk:
+        bb=str(x or "").strip().upper().replace("/","").replace("_","").replace("-","")
+        if bb.endswith("USDT") and len(bb)>4: bb=bb[:-4]
+        if bb: blk_set.add(bb)
+    removed=0
+    for s in symbols:
+        ss=str(s or "").strip().upper()
+        if ss.endswith("USDT") and len(ss)>4: ss=ss[:-4]
+        if ss in cur_set:
+            cur_set.remove(ss); removed+=1
+        else:
+            # block it
+            if ss not in blk_set:
+                blk_set.add(ss); removed+=1
+    set_json(_KV_INNOV_CUSTOM_KEY, sorted(cur_set))
+    set_json(_KV_INNOV_BLOCKLIST_KEY, sorted(blk_set))
+    return removed, len(_innovation_allowed_bases(get_json))
+
+def handle_vip_add_prompt(chat_id, uid):
+    _set_pending(uid, "await_vip_add")
+    send_message("✍️ لیست VIP — افزودن\n\nنام نمادها را بفرستید (با کاما یا خط جدید): مثلا\n<code>YBU,COW,STRK,MAGMA</code> یا <code>YBUSDT</code>\nیا فایل <code>.txt</code> با همین فرمت ارسال کنید.", chat_id)
+
+def handle_vip_remove_prompt(chat_id, uid):
+    items=_vip_bases_display()
+    if not items:
+        send_message("💎 VIP خالی است.", chat_id); return
+    # Show tick-select keyboard (chunked)
+    rows=[]
+    for sym in items[:30]:
+        rows.append([{"text": f"❌ {sym}", "callback_data": f"vip_rm_{sym}"}])
+    rows.append([{"text": "◀️ بازگشت", "callback_data": "main_menu"}])
+    send_message("➖ <b>حذف VIP</b> — روی نماد بزنید:", chat_id, {"inline_keyboard": rows})
+
+def handle_exclusive_add_prompt(chat_id, uid):
+    _set_pending(uid, "await_exclusive_add")
+    send_message("✍️ Exclusive — افزودن\n\nنمادها را بفرستید: <code>YBU,COW,STRK,MAGMA,ALGO</code>\nیا فایل <code>.txt</code>", chat_id)
+
+def handle_exclusive_remove_prompt(chat_id, uid):
+    items=_exclusive_bases_display()
+    rows=[]
+    for sym in items[:30]:
+        rows.append([{"text": f"❌ {sym}", "callback_data": f"exc_rm_{sym}"}])
+    rows.append([{"text": "◀️ بازگشت", "callback_data": "main_menu"}])
+    send_message("➖ <b>حذف Exclusive</b> — روی نماد بزنید:", chat_id, {"inline_keyboard": rows})
 
 
 def _back_row(to="main_menu"):
@@ -299,6 +576,24 @@ def handle_status(chat_id, user_id=None):
         text += "\n" + "\n".join(_smart_status_lines())
     except Exception:
         pass
+    # Eco + VIP/Exclusive summary for admin
+    if user_id is not None and _is_admin(user_id):
+        try:
+            from smart_money.eco import eco_status_text
+            from database.bot_kv import get_json
+            text += "\n━━━━━━━━━━━━━━━━━━\n" + eco_status_text(get_json)
+            # Show current lists counts
+            vip = _vip_bases_display()
+            exc = _exclusive_bases_display()
+            text += f"\n💎 VIP: {len(vip)} نماد • 🔷 Exclusive: {len(exc)} نماد"
+            # live Innovation active count
+            inn = get_json("sm_ourbit_innovation:state_v1", {}) or {}
+            toks = inn.get("tokens", {}) or {}
+            act = [k for k,v in toks.items() if (v or {}).get("status")=="ACTIVE"]
+            if act:
+                text += f"\n📡 Innovation زنده: {len(act)} — " + ", ".join(act[:10])
+        except Exception:
+            pass
     send_message(text, chat_id, main_menu_keyboard(user_id))
 
 
@@ -908,42 +1203,113 @@ def handle_mem_paid(chat_id, user=None):
 
 
 def _handle_pending_text(message) -> bool:
-    """Returns True if the text was consumed as UID/TX capture."""
+    """Returns True if the text was consumed as UID/TX or VIP/Exclusive pending."""
     user = message.get("from", {})
     chat_id = str(message.get("chat", {}).get("id", ""))
     uid, uname = int(user.get("id", 0) or 0), _uname(user)
-    state = mem.get_pending(uid)
+    # Check new tg_pending first, then legacy mem pending
+    pending_state = _get_pending(uid) or mem.get_pending(uid)
     text = message.get("text", "").strip()
-    if not state or not text:
+    if not pending_state or not text:
+        # also check if document caption carries symbols (handled separately)
+        pass
+    else:
+        # Consume whichever store had it
+        _set_pending(uid, None)
+        try: mem.set_pending(uid, None)
+        except Exception: pass
+        if pending_state == "await_uid":
+            mem.mark_uid(uid, text)
+            send_message(
+                "✅ UID ثبت شد!\nکارشناس ما واریز ۵۰$ رو بررسی می‌کنه و "
+                "لینک یک‌بارمصرف کانال برات ارسال می‌شه 🔗\n(معمولاً کمتر از ۲۴ ساعت)",
+                chat_id, main_menu_keyboard(uid))
+            if CHAT_ID_ADMIN:
+                send_message(
+                    f"🆕 درخواست معرفی‌نامه\n👤 @{uname or '—'} (<code>{uid}</code>)\n"
+                    f"🆔 UID: <code>{text}</code>",
+                    CHAT_ID_ADMIN,
+                    {"inline_keyboard": [[
+                        {"text": "✅ تأیید و ارسال لینک", "callback_data": f"appr_{uid}"},
+                        {"text": "❌ رد", "callback_data": f"rej_{uid}"}]]})
+            return True
+        elif pending_state == "await_tx":
+            mem.mark_tx(uid, text)
+            send_message(
+                "✅ TXID ثبت شد!\nپرداختت بررسی می‌شه و عضویت ویژه فعال می‌شه 💎\n"
+                "🧪 این ثبت در دوره تست = پیش‌رزرو محسوب میشه.",
+                chat_id, main_menu_keyboard(uid))
+            if CHAT_ID_ADMIN:
+                send_message(
+                    f"💰 درخواست عضویت ویژه\n👤 @{uname or '—'} (<code>{uid}</code>)\n"
+                    f"🧾 TXID: <code>{text}</code>\n"
+                    f"فعال‌سازی: /activate {uid} MONTHS (1/3/6)",
+                    CHAT_ID_ADMIN)
+            return True
+        elif pending_state == "await_vip_add":
+            syms = _parse_symbols_input(text)
+            if not syms:
+                send_message("❌ فرمت نامعتبر — مثال: <code>YBU,COW,STRK</code>", chat_id)
+                return True
+            added, total = _apply_vip_add(syms)
+            send_message(f"✅ VIP افزوده شد: <b>{added}</b> مورد — مجموع <b>{total}</b> نماد\n<code>{_e(', '.join(syms))}</code>", chat_id, main_menu_keyboard(uid))
+            return True
+        elif pending_state == "await_exclusive_add":
+            syms = _parse_symbols_input(text)
+            if not syms:
+                send_message("❌ فرمت نامعتبر — مثال: <code>YBU,COW,STRK,MAGMA,ALGO</code>", chat_id)
+                return True
+            added, total = _apply_exclusive_add(syms)
+            send_message(f"✅ Exclusive افزوده شد: <b>{added}</b> مورد — مجموع <b>{total}</b> نماد\n<code>{_e(', '.join(syms))}</code>", chat_id, main_menu_keyboard(uid))
+            return True
+    # Also allow direct commands without pending: "/vip_add YBU,COW" etc handled in handle_message below
+    return False
+
+def _handle_document(message) -> bool:
+    """Handle .txt file uploads for VIP/Exclusive bulk add."""
+    user = message.get("from", {})
+    chat_id = str(message.get("chat", {}).get("id", ""))
+    uid = int(user.get("id", 0) or 0)
+    if not _is_admin(uid):
         return False
-    mem.set_pending(uid, None)
-    if state == "await_uid":
-        mem.mark_uid(uid, text)
-        send_message(
-            "✅ UID ثبت شد!\nکارشناس ما واریز ۵۰$ رو بررسی می‌کنه و "
-            "لینک یک‌بارمصرف کانال برات ارسال می‌شه 🔗\n(معمولاً کمتر از ۲۴ ساعت)",
-            chat_id, main_menu_keyboard(uid))
-        if CHAT_ID_ADMIN:
-            send_message(
-                f"🆕 درخواست معرفی‌نامه\n👤 @{uname or '—'} (<code>{uid}</code>)\n"
-                f"🆔 UID: <code>{text}</code>",
-                CHAT_ID_ADMIN,
-                {"inline_keyboard": [[
-                    {"text": "✅ تأیید و ارسال لینک", "callback_data": f"appr_{uid}"},
-                    {"text": "❌ رد", "callback_data": f"rej_{uid}"}]]})
-    elif state == "await_tx":
-        mem.mark_tx(uid, text)
-        send_message(
-            "✅ TXID ثبت شد!\nپرداختت بررسی می‌شه و عضویت ویژه فعال می‌شه 💎\n"
-            "🧪 این ثبت در دوره تست = پیش‌رزرو محسوب میشه.",
-            chat_id, main_menu_keyboard(uid))
-        if CHAT_ID_ADMIN:
-            send_message(
-                f"💰 درخواست عضویت ویژه\n👤 @{uname or '—'} (<code>{uid}</code>)\n"
-                f"🧾 TXID: <code>{text}</code>\n"
-                f"فعال‌سازی: /activate {uid} MONTHS (1/3/6)",
-                CHAT_ID_ADMIN)
-    return True
+    doc = message.get("document") or message.get("photo")
+    if not doc:
+        return False
+    # Try to get pending state to know target list
+    pending = _get_pending(uid)
+    if pending not in {"await_vip_add", "await_exclusive_add"}:
+        return False
+    file_id = doc.get("file_id") if isinstance(doc, dict) else None
+    if not file_id or not TOKEN:
+        return False
+    try:
+        # Get file path
+        r = _TG_SESSION.get(f"https://api.telegram.org/bot{TOKEN}/getFile", params={"file_id": file_id}, timeout=15)
+        if not r.ok:
+            send_message("❌ دریافت فایل ناموفق", chat_id)
+            return True
+        file_path = r.json().get("result", {}).get("file_path", "")
+        if not file_path:
+            send_message("❌ مسیر فایل نامشخص", chat_id)
+            return True
+        dl = _TG_SESSION.get(f"https://api.telegram.org/file/bot{TOKEN}/{file_path}", timeout=15)
+        text = dl.text if dl.ok else ""
+        syms = _parse_symbols_input(text)
+        if not syms:
+            send_message("❌ فایل خالی یا فرمت نامعتبر", chat_id)
+            return True
+        _set_pending(uid, None)
+        if pending == "await_vip_add":
+            added, total = _apply_vip_add(syms)
+            send_message(f"✅ VIP از فایل افزوده شد: <b>{added}</b> — مجموع <b>{total}</b>\n<code>{_e(', '.join(syms[:20]))}</code>", chat_id, main_menu_keyboard(uid))
+        else:
+            added, total = _apply_exclusive_add(syms)
+            send_message(f"✅ Exclusive از فایل افزوده شد: <b>{added}</b> — مجموع <b>{total}</b>\n<code>{_e(', '.join(syms[:20]))}</code>", chat_id, main_menu_keyboard(uid))
+        return True
+    except Exception as e:
+        send_message(f"❌ خطای فایل: {e}", chat_id)
+        return True
+    return False
 
 
 # ─── بک‌تست و جزئیات استراتژی (ادمین) ───
@@ -1386,6 +1752,42 @@ def handle_callback(callback_query):
     elif data == "setup_tc_off":
         if _is_admin(uid): handle_setup_toggle(chat_id, message_id, False, "TECHCLASSIC_ENABLED")
         else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "eco_toggle":
+        if _is_admin(uid): handle_eco_toggle(chat_id, message_id, uid)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "old_setup":
+        if _is_admin(uid): handle_old_setup(chat_id, message_id)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "vip_list":
+        if _is_admin(uid): handle_vip_list(chat_id, message_id)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "vip_add":
+        if _is_admin(uid): handle_vip_add_prompt(chat_id, uid)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "vip_remove":
+        if _is_admin(uid): handle_vip_remove_prompt(chat_id, uid)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "exclusive_list":
+        if _is_admin(uid): handle_exclusive_list(chat_id, message_id)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "exclusive_add":
+        if _is_admin(uid): handle_exclusive_add_prompt(chat_id, uid)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data == "exclusive_remove":
+        if _is_admin(uid): handle_exclusive_remove_prompt(chat_id, uid)
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data.startswith("vip_rm_"):
+        if _is_admin(uid):
+            sym = data[7:]
+            _apply_vip_remove([sym])
+            send_message(f"✅ VIP حذف شد: <code>{_e(sym)}</code>", chat_id, main_menu_keyboard(uid))
+        else: answer_callback(callback_id, "فقط ادمین")
+    elif data.startswith("exc_rm_"):
+        if _is_admin(uid):
+            sym = data[7:]
+            _apply_exclusive_remove([sym])
+            send_message(f"✅ Exclusive حذف شد: <code>{_e(sym)}</code>", chat_id, main_menu_keyboard(uid))
+        else: answer_callback(callback_id, "فقط ادمین")
     elif data == "education":
         handle_education(chat_id)
     elif data == "laws":
@@ -1498,10 +1900,15 @@ def handle_callback(callback_query):
 # ─── پردازش پیام متنی ───
 
 def handle_message(message):
-    text = message.get("text", "").strip()
+    text = (message.get("text") or "").strip() if isinstance(message.get("text"), str) else ""
     chat_id = str(message.get("chat", {}).get("id", ""))
     user = message.get("from", {})
     uid = int(user.get("id", 0) or 0)
+
+    # Document/file upload (before text quick handlers)
+    if message.get("document"):
+        if _handle_document(message):
+            return
 
     if not text.startswith("/"):
         from bot.messages_v7 import purge_resolved_alert_posts
@@ -1529,7 +1936,8 @@ def handle_message(message):
         if text in quick:
             quick[text]()
             return
-        _handle_pending_text(message)
+        if _handle_pending_text(message):
+            return
         return
 
     cmd = text.split()[0].lower().split("@")[0]
@@ -1597,6 +2005,45 @@ def handle_message(message):
         mem.activate_plan(target, months)
         send_message(f"💎 عضویت ویژه‌ت ({months} ماهه) فعال شد!", str(target))
         send_message(f"✅ پلن {months} ماهه برای {target} فعال شد.", chat_id)
+    elif cmd == "/eco" and _is_admin(uid):
+        if args and args[0].lower() in {"on","1","enable"}:
+            from smart_money.eco import set_eco_mode
+            from database.bot_kv import set_json
+            set_eco_mode(True, set_json, updated_by=uid)
+            send_message("🌙 Eco روشن شد (۳m→۱h)", chat_id)
+        elif args and args[0].lower() in {"off","0","disable"}:
+            from smart_money.eco import set_eco_mode
+            from database.bot_kv import set_json
+            set_eco_mode(False, set_json, updated_by=uid)
+            send_message("☀️ Eco خاموش شد", chat_id)
+        else:
+            handle_eco_status(chat_id, None, uid)
+    elif cmd == "/vip_list" and _is_admin(uid):
+        handle_vip_list(chat_id)
+    elif cmd == "/vip_add" and _is_admin(uid):
+        if args:
+            syms = _parse_symbols_input(" ".join(args))
+            added, total = _apply_vip_add(syms)
+            send_message(f"✅ VIP افزوده شد: {added} → مجموع {total}", chat_id)
+        else:
+            handle_vip_add_prompt(chat_id, uid)
+    elif cmd == "/vip_remove" and _is_admin(uid) and args:
+        syms = _parse_symbols_input(" ".join(args))
+        removed, total = _apply_vip_remove(syms)
+        send_message(f"✅ VIP حذف شد: {removed} → مجموع {total}", chat_id)
+    elif cmd == "/exclusive_list" and _is_admin(uid):
+        handle_exclusive_list(chat_id)
+    elif cmd == "/exclusive_add" and _is_admin(uid):
+        if args:
+            syms = _parse_symbols_input(" ".join(args))
+            added, total = _apply_exclusive_add(syms)
+            send_message(f"✅ Exclusive افزوده شد: {added} → مجموع {total}", chat_id)
+        else:
+            handle_exclusive_add_prompt(chat_id, uid)
+    elif cmd == "/exclusive_remove" and _is_admin(uid) and args:
+        syms = _parse_symbols_input(" ".join(args))
+        removed, total = _apply_exclusive_remove(syms)
+        send_message(f"✅ Exclusive حذف/بلاک شد: {removed} → مجموع {total}", chat_id)
     elif cmd == "/users" and _is_admin(uid):
         send_message(f"👥 کاربران ثبت‌شده: <b>{mem.count_users()}</b>", chat_id)
 

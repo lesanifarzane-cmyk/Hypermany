@@ -6992,6 +6992,22 @@ def _next_aligned(now: datetime, interval: int, offset: int) -> datetime:
     return candidate if candidate > now else candidate + timedelta(minutes=interval)
 
 
+def _effective_monitor_minutes() -> int:
+    try:
+        from smart_money.eco import effective_monitor_minutes
+        from database.bot_kv import get_json
+        return effective_monitor_minutes(int(SETTINGS.monitor_minutes), get_json)
+    except Exception:
+        return int(SETTINGS.monitor_minutes)
+
+def _effective_full_scan_minutes() -> int:
+    try:
+        from smart_money.eco import effective_full_scan_minutes
+        from database.bot_kv import get_json
+        return effective_full_scan_minutes(int(SETTINGS.full_scan_minutes), get_json)
+    except Exception:
+        return int(SETTINGS.full_scan_minutes)
+
 def _next_aligned_scan(now: datetime) -> datetime:
     """Next :01/:16/:31/:46 UTC, shortly after a 15m candle closes."""
     try:
@@ -6999,6 +7015,16 @@ def _next_aligned_scan(now: datetime) -> datetime:
         interval = max(1, int(_tier_deep_minutes()))
     except Exception:
         interval = max(1, SETTINGS.full_scan_minutes)
+    # Eco mode overrides to 1h (Telegram toggle) — Ourbit Innovation stays separate
+    try:
+        interval = max(interval, _effective_full_scan_minutes())
+        # If eco active, force 60m regardless of tier (saves 20×)
+        from smart_money.eco import is_eco_enabled
+        from database.bot_kv import get_json
+        if is_eco_enabled(get_json):
+            interval = max(interval, 60)
+    except Exception:
+        pass
     offset = SETTINGS.scan_offset_minute % interval
     base = now.replace(second=0, microsecond=0)
     minute = base.minute
@@ -7011,12 +7037,20 @@ def _next_aligned_scan(now: datetime) -> datetime:
 
 def _realtime_execution_loop() -> None:
     """Independent daemon so lengthy discovery scans cannot delay exits."""
-    interval = max(2, int(SETTINGS.realtime_execution_seconds))
+    # Eco mode (Telegram toggle) stretches 3m → 1h, ~80% Railway saving. Innovation stays ON.
+    def _eco_interval(default: int) -> int:
+        try:
+            from smart_money.eco import effective_realtime_seconds
+            from database.bot_kv import get_json
+            return effective_realtime_seconds(default, get_json)
+        except Exception:
+            return int(default)
     while not _SHUTDOWN:
         started = time.monotonic()
         with cost_span("background_loop", lane="realtime_execution",
                        operation="cycle"):
             run_realtime_execution_cycle()
+        interval = max(2, _eco_interval(int(SETTINGS.realtime_execution_seconds)))
         time.sleep(max(0.2, interval - (time.monotonic() - started)))
 
 
@@ -7027,13 +7061,31 @@ def _candidate_monitor_loop() -> None:
     do nothing — idle ticks stretch to CANDIDATE_MONITOR_IDLE_SECONDS
     (default 20s). The instant any chain exists the cadence snaps back to
     the full 10s; a confirmation waits for CLOSED candles anyway, and
-    discovery (not this loop) mints candidates, so no alert can be delayed."""
+    discovery (not this loop) mints candidates, so no alert can be delayed.
+    Eco mode stretches to 1h (Telegram toggle) — Ourbit Innovation untouched."""
     global _LATEST_CANDIDATE_MONITOR_STATS
-    interval = max(5, int(SETTINGS.candidate_monitor_seconds))
-    idle_interval = max(interval, int(os.getenv("CANDIDATE_MONITOR_IDLE_SECONDS", "20") or 20))
+    def _eco_intervals():
+        try:
+            from smart_money.eco import effective_candidate_monitor_seconds
+            from database.bot_kv import get_json
+            base = max(5, int(SETTINGS.candidate_monitor_seconds))
+            eco = effective_candidate_monitor_seconds(base, get_json)
+            idle = max(eco, int(os.getenv("CANDIDATE_MONITOR_IDLE_SECONDS", "20") or 20))
+            # In eco, idle also goes to 1h
+            try:
+                from smart_money.eco import is_eco_enabled
+                if is_eco_enabled(get_json):
+                    idle = max(idle, 60)
+            except Exception:
+                pass
+            return eco, idle
+        except Exception:
+            base = max(5, int(SETTINGS.candidate_monitor_seconds))
+            return base, max(base, int(os.getenv("CANDIDATE_MONITOR_IDLE_SECONDS", "20") or 20))
     _idle_ticks = 0
     while not _SHUTDOWN:
         started = time.monotonic()
+        interval, idle_interval = _eco_intervals()
         try:
             with cost_span("background_loop", lane="candidate_monitor",
                            operation="cycle"):
@@ -7292,7 +7344,7 @@ def main() -> None:
     next_scan = _next_aligned_scan(datetime.now(timezone.utc))
     next_spot = datetime.now(timezone.utc) + timedelta(minutes=2)
     next_monitor = _next_aligned(
-        datetime.now(timezone.utc), SETTINGS.monitor_minutes, SETTINGS.monitor_offset_minute
+        datetime.now(timezone.utc), _effective_monitor_minutes(), SETTINGS.monitor_offset_minute
     )
     if SETTINGS.run_scan_on_start:
         _launch_discovery("startup")
@@ -7314,11 +7366,20 @@ def main() -> None:
         in {"1", "true", "on", "yes"} else 300.0
     )
     _data_retention_interval = 24.0 * 3600.0
+    try:
+        from smart_money.eco import is_eco_enabled
+        from database.bot_kv import get_json as _eco_kv
+        _eco_on = is_eco_enabled(_eco_kv)
+    except Exception:
+        _eco_on = False
     _spot_schedule_note = ("spot disabled" if not _spot_enabled()
                            else "spot clock in 2m (RAM-serialized)")
+    if _eco_on:
+        _spot_schedule_note += " • 🌙 Eco 1h"
     print(
         f"Scheduler active • next discovery {next_scan.isoformat(timespec='minutes')} • "
-        f"{_spot_schedule_note} • monitor every {SETTINGS.monitor_minutes} minutes"
+        f"{_spot_schedule_note} • monitor every {_effective_monitor_minutes()} minutes"
+        f"{' (Eco 1h)' if _eco_on else ''} • Ourbit Exclusive always ON"
     )
 
     # Heartbeat is durable proof that the scheduler keeps ticking even while
@@ -7331,7 +7392,7 @@ def main() -> None:
                            operation="dispatch"):
                 _launch_scheduled_monitor()
             next_monitor = _next_aligned(
-                datetime.now(timezone.utc), SETTINGS.monitor_minutes, SETTINGS.monitor_offset_minute
+                datetime.now(timezone.utc), _effective_monitor_minutes(), SETTINGS.monitor_offset_minute
             )
         if now >= next_scan:
             _launch_discovery("scheduled")
@@ -7351,6 +7412,14 @@ def main() -> None:
                 _spot_min99 = _tier_spot_deep()
             except Exception:
                 _spot_min99 = max(15, int(os.getenv("SPOT_SCAN_MINUTES", "15") or 15))
+            # Eco mode: spot 3m→1h (always ON for Innovation, but this is VSMS spot)
+            try:
+                from smart_money.eco import is_eco_enabled
+                from database.bot_kv import get_json
+                if is_eco_enabled(get_json):
+                    _spot_min99 = max(int(_spot_min99), 60)
+            except Exception:
+                pass
             next_spot = now + timedelta(minutes=_spot_min99)
         if time.time() >= _hb["next"]:
             _hb["next"] = time.time() + 300

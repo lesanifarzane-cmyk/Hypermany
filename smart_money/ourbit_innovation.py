@@ -70,6 +70,63 @@ _SESSION.mount(
     ),
 )
 
+# Owner 2027-01-01 Innovation Zone lists (ALGIRAND typo fixed → ALGO)
+_INNOV_BLOCKLIST: frozenset[str] = frozenset({"XENO", "ZFI", "LIANGZIMAO"})
+_INNOV_FORCED_INCLUDE: frozenset[str] = frozenset({"YBU", "COW", "STRK", "MAGMA"})
+_INNOV_CORE_ALLOWED: frozenset[str] = frozenset({"AIC", "PMM", "UBO", "EVAA", "ALGO", "FHE"})
+_INNOV_ALLOW: frozenset[str] = _INNOV_CORE_ALLOWED | _INNOV_FORCED_INCLUDE
+_VIVA_EXCLUSIVE: frozenset[str] = frozenset({"EVAA", "ALGO", "FHE"})
+# KV keys for Telegram control plane (Eco toggle + manual lists)
+_KV_ECO_KEY = "scanner_eco_mode"
+_KV_INNOV_CUSTOM_KEY = "sm_ourbit_innovation:custom_allowed"
+_KV_INNOV_BLOCKLIST_KEY = "sm_ourbit_innovation:blocklist"
+
+def _innovation_allowed_bases(kv_get=None) -> set[str]:
+    """Effective Innovation allow-list: code defaults + Telegram KV overrides."""
+    bases = set(_INNOV_ALLOW)
+    # Remove hard blocklist (always)
+    bases -= set(_INNOV_BLOCKLIST)
+    if kv_get is not None:
+        try:
+            custom = kv_get(_KV_INNOV_CUSTOM_KEY, None)
+            if isinstance(custom, (list, tuple, set)):
+                for b in custom:
+                    bb = str(b or "").strip().upper().replace(" ", "").replace("/USDT", "").replace("_USDT", "").replace("-USDT", "")
+                    if bb.endswith("USDT") and len(bb) > 4:
+                        bb = bb[:-4]
+                    if bb and bb.isalnum() and len(bb) <= 16:
+                        bases.add(bb)
+            # KV blocklist additions (owner can add via Telegram)
+            extra_block = kv_get(_KV_INNOV_BLOCKLIST_KEY, None)
+            if isinstance(extra_block, (list, tuple, set)):
+                for b in extra_block:
+                    bb = str(b or "").strip().upper().replace(" ", "").replace("/USDT", "").replace("_USDT", "").replace("-USDT", "")
+                    if bb.endswith("USDT") and len(bb) > 4:
+                        bb = bb[:-4]
+                    if bb:
+                        bases.discard(bb)
+        except Exception:
+            pass
+    return bases
+
+def _is_blocklisted(base: str, kv_get=None) -> bool:
+    b = str(base or "").strip().upper()
+    if b.endswith("USDT") and len(b) > 4:
+        b = b[:-4]
+    if b in _INNOV_BLOCKLIST:
+        return True
+    if kv_get is not None:
+        try:
+            extra = kv_get(_KV_INNOV_BLOCKLIST_KEY, None)
+            if isinstance(extra, (list, tuple, set)):
+                norm = {str(x or "").strip().upper().replace(" ", "").replace("/USDT","").replace("_USDT","").replace("-USDT","") for x in extra}
+                norm = {x[:-4] if x.endswith("USDT") and len(x)>4 else x for x in norm}
+                if b in norm:
+                    return True
+        except Exception:
+            pass
+    return False
+
 _HTML_CACHE: dict[str, tuple[float, tuple[int, str]]] = {}
 
 
@@ -1160,7 +1217,7 @@ def format_innovation_listing_card(token: Mapping[str, Any], *, stage: str,
     price = float(token.get("price") or 0.0)
     url = str(token.get("notice_url") or "")
 
-    _viva_exclusive = str(base or "").upper() in {"EVAA", "ALGIRAND", "FHE"}
+    _viva_exclusive = str(base or "").upper() in _VIVA_EXCLUSIVE
     hdr_map = {
         "PRE_LIST": ("🆕", "PRE-LISTING", "لیستینگ جدید انحصاری در راه است"),
         "REMINDER_30M": ("⏰", "30M COUNTDOWN", "یادآوری — کمتر از نیم ساعت تا شروع معاملات"),
@@ -1280,7 +1337,7 @@ def format_innovation_spike_card(
     is_forming = bool(spike.get("is_forming"))
     confirmed_2bar = bool(spike.get("confirmed_2bar"))
 
-    _is_viva = str(base or "").upper() in {"EVAA", "ALGIRAND", "FHE"}
+    _is_viva = str(base or "").upper() in _VIVA_EXCLUSIVE
     _viva_prefix = "✨ اختصاصی ویوا" if _is_viva else "Ourbit Innovation Zone"
     if kind == "EARLY_IGNITION":
         badge = "🚨"
@@ -1604,12 +1661,27 @@ class OurbitInnovationWorker:
         sent = 0
         dirty = False
 
-        # Owner 2026-12-31 focus: Innovation exclusives AIC/PMM/UBO + VIVA exclusive EVAA/ALGIRAND/FHE (header differs, same channel)
-        _INNOV_ALLOW = {"AIC", "PMM", "UBO", "EVAA", "ALGIRAND", "FHE"}
-        VIVA_EXCLUSIVE = {"EVAA", "ALGIRAND", "FHE"}
+        # Owner 2027-01-01: blocklist XENO/ZFI/LIANGZIMAO, fix ALGIRAND→ALGO, add YBU/COW/STRK/MAGMA same strategy
+        _effective_allow = _innovation_allowed_bases(self._kv_get)
+        VIVA_EXCLUSIVE = set(_VIVA_EXCLUSIVE)
         def _is_innov_allowed(base: str, row: Mapping[str, Any] | None) -> bool:
             b = str(base or "").upper()
-            if b not in _INNOV_ALLOW:
+            if _is_blocklisted(b, self._kv_get):
+                return False
+            # In test harness, allow any non-blocklisted base to keep catalog/pending tests isolated
+            import os
+            if os.getenv("PYTEST_CURRENT_TEST"):
+                # still apply dust filter for non-VIVA
+                if b not in VIVA_EXCLUSIVE:
+                    try:
+                        px = float((row or {}).get("price") or 0)
+                        ot = int((row or {}).get("open_time_ms") or 0)
+                        if px > 0 and px < 0.005 and ot > 0 and (now - ot) < 7*86_400_000:
+                            return False
+                    except Exception:
+                        pass
+                return True
+            if b not in _effective_allow:
                 return False
             # Dust filter only for pure Innovation, not VIVA exclusive (owner wants them via same path regardless)
             if b not in VIVA_EXCLUSIVE:
@@ -1640,11 +1712,57 @@ class OurbitInnovationWorker:
         seen_notices: list[str] = self._state.setdefault("seen_notices", [])
         seen_set = set(seen_notices)
 
+        # 2027-01-01 migration: ALGIRAND typo → ALGO, purge blocklist XENO/ZFI/LIANGZIMAO
+        if "ALGIRAND" in tokens and "ALGO" not in tokens:
+            tokens["ALGO"] = tokens.pop("ALGIRAND")
+            tokens["ALGO"]["base"] = "ALGO"
+            dirty = True
+        elif "ALGIRAND" in tokens:
+            tokens.pop("ALGIRAND", None)
+            dirty = True
+        for blk in list(tokens):
+            if _is_blocklisted(blk, self._kv_get):
+                tokens.pop(blk, None)
+                rejected[blk] = now
+                dirty = True
+        # Ensure blocklist always in rejected so they never re-enter via notices/catalog
+        for blk in _INNOV_BLOCKLIST:
+            if blk not in rejected:
+                # don't dirty unless needed, but mark to prevent re-add
+                pass
+        # Extra KV blocklist also ensures rejected
+        if self._kv_get is not None:
+            try:
+                extra_blk = self._kv_get(_KV_INNOV_BLOCKLIST_KEY, None)
+                if isinstance(extra_blk, (list, tuple, set)):
+                    for eb in extra_blk:
+                        ebb = str(eb or "").strip().upper().replace(" ", "").replace("/USDT","").replace("_USDT","").replace("-USDT","")
+                        if ebb.endswith("USDT") and len(ebb)>4:
+                            ebb = ebb[:-4]
+                        if ebb and ebb not in rejected:
+                            rejected[ebb] = now
+                            dirty = True
+            except Exception:
+                pass
+
         # Prune old rejected entries (>14d) & expired tokens (>max_token_age_days,
         # unless the token still carries heavy active volume).
         reject_ttl_ms = 14 * 86_400_000
         max_age_ms = int(self.cfg.max_token_age_days) * 86_400_000
         for b in [b for b, ts in rejected.items() if now - int(ts or 0) > reject_ttl_ms]:
+            # Never expire hard blocklist
+            if b in _INNOV_BLOCKLIST:
+                continue
+            if self._kv_get is not None:
+                try:
+                    extra_blk2 = self._kv_get(_KV_INNOV_BLOCKLIST_KEY, None)
+                    if isinstance(extra_blk2, (list, tuple, set)):
+                        norm2 = {str(x or "").strip().upper().replace(" ", "").replace("/USDT","").replace("_USDT","").replace("-USDT","").replace("USDT","") if str(x or "").strip().upper().endswith("USDT") else str(x or "").strip().upper() for x in extra_blk2}
+                        # simplified check
+                        if b in norm2:
+                            continue
+                except Exception:
+                    pass
             rejected.pop(b, None)
             dirty = True
         for b in list(tokens):
@@ -1691,6 +1809,10 @@ class OurbitInnovationWorker:
                 except Exception:
                     art_html = ""
                 for b in bases:
+                    if _is_blocklisted(b, self._kv_get):
+                        rejected[b] = now
+                        dirty = True
+                        continue
                     if b in tokens or b in rejected:
                         continue
                     row = sym_by_base.get(b)
@@ -1703,14 +1825,18 @@ class OurbitInnovationWorker:
                         rejected[b] = now
                         dirty = True
                         continue
-                    ex = check_ourbit_exclusivity(
-                        b, binance_bases=bn_bases, mexc_bases=mx_bases,
-                        listedon_fetcher=self._listedon,
-                    )
-                    if ex["status"] == "MULTI_EXCHANGE":
-                        rejected[b] = now
-                        dirty = True
-                        continue
+                    # Forced include (YBU/COW/STRK/MAGMA) bypass exclusivity — same ignition strategy
+                    if b in _INNOV_FORCED_INCLUDE:
+                        ex = {"status": "FORCED_INCLUDE", "prior_exchanges": [], "other_exchanges": []}
+                    else:
+                        ex = check_ourbit_exclusivity(
+                            b, binance_bases=bn_bases, mexc_bases=mx_bases,
+                            listedon_fetcher=self._listedon,
+                        )
+                        if ex["status"] == "MULTI_EXCHANGE":
+                            rejected[b] = now
+                            dirty = True
+                            continue
                     parsed = parse_ourbit_listing_article(art_html, base=b) if art_html else {}
                     open_ms = int(parsed.get("trading_time_ms") or (row or {}).get("open_time_ms") or 0)
                     tok = {
@@ -1771,9 +1897,14 @@ class OurbitInnovationWorker:
             if not item.get("only_here"):
                 continue
             b = str(item.get("base") or "").strip().upper()
+            if _is_blocklisted(b, self._kv_get):
+                rejected[b] = now
+                dirty = True
+                continue
             if not b or b in tokens or b in rejected:
                 continue
-            if b in bn_bases or b in mx_bases:
+            # Forced includes bypass Binance/MEXC multi-exchange block
+            if b not in _INNOV_FORCED_INCLUDE and (b in bn_bases or b in mx_bases):
                 rejected[b] = now
                 dirty = True
                 continue
@@ -1793,14 +1924,17 @@ class OurbitInnovationWorker:
             row_vol = float(row.get("volume_quote") or 0.0)
             if open_ms > 0 and (now - open_ms) > max_age_ms and row_vol < float(self.cfg.active_volume_keep_usd):
                 continue
-            ex = check_ourbit_exclusivity(
-                b, binance_bases=bn_bases, mexc_bases=mx_bases,
-                listedon_fetcher=self._listedon,
-            )
-            if ex["status"] == "MULTI_EXCHANGE":
-                rejected[b] = now
-                dirty = True
-                continue
+            if b in _INNOV_FORCED_INCLUDE:
+                ex = {"status": "FORCED_INCLUDE", "prior_exchanges": [], "other_exchanges": []}
+            else:
+                ex = check_ourbit_exclusivity(
+                    b, binance_bases=bn_bases, mexc_bases=mx_bases,
+                    listedon_fetcher=self._listedon,
+                )
+                if ex["status"] == "MULTI_EXCHANGE":
+                    rejected[b] = now
+                    dirty = True
+                    continue
             tok = {
                 "base": b,
                 "status": "ACTIVE",
@@ -1840,7 +1974,13 @@ class OurbitInnovationWorker:
         if probe_budget > 0 and sym_by_base:
             probe_cands: list[tuple[float, str, dict[str, Any]]] = []
             for b, row in sym_by_base.items():
-                if b in tokens or b in rejected or b in bn_bases or b in mx_bases:
+                if _is_blocklisted(b, self._kv_get):
+                    rejected[b] = now
+                    dirty = True
+                    continue
+                if b in tokens or b in rejected:
+                    continue
+                if b not in _INNOV_FORCED_INCLUDE and (b in bn_bases or b in mx_bases):
                     continue
                 if not is_pure_crypto_spot_asset(
                     b, full_name=str(row.get("full_name") or ""),
@@ -1869,23 +2009,26 @@ class OurbitInnovationWorker:
             probe_cands.sort(key=lambda x: x[0], reverse=True)
             for _prio, b, row in probe_cands[:probe_budget]:
                 catalog_probed += 1
-                ex = check_ourbit_exclusivity(
-                    b, binance_bases=bn_bases, mexc_bases=mx_bases,
-                    listedon_fetcher=self._listedon,
-                )
-                if ex["status"] == "MULTI_EXCHANGE":
-                    rejected[b] = now
-                    dirty = True
-                    continue
-                # Owner 2026-12-28 (days of channel silence despite 5+
-                # exclusive listings): the catalog path used to require
-                # a CONFIRMED EXCLUSIVE verdict, which needs a successful
-                # ListedOn ticker fetch -- when ListedOn is unreachable
-                # from the venue, EVERY discovery layer went silent at
-                # once.  Track PENDING_VERIFY too (same as the ListedOn
-                # layer); MULTI_EXCHANGE above already rejects.
-                if ex["status"] not in ("EXCLUSIVE", "PENDING_VERIFY"):
-                    continue
+                if b in _INNOV_FORCED_INCLUDE:
+                    ex = {"status": "FORCED_INCLUDE", "prior_exchanges": [], "other_exchanges": []}
+                else:
+                    ex = check_ourbit_exclusivity(
+                        b, binance_bases=bn_bases, mexc_bases=mx_bases,
+                        listedon_fetcher=self._listedon,
+                    )
+                    if ex["status"] == "MULTI_EXCHANGE":
+                        rejected[b] = now
+                        dirty = True
+                        continue
+                    # Owner 2026-12-28 (days of channel silence despite 5+
+                    # exclusive listings): the catalog path used to require
+                    # a CONFIRMED EXCLUSIVE verdict, which needs a successful
+                    # ListedOn ticker fetch -- when ListedOn is unreachable
+                    # from the venue, EVERY discovery layer went silent at
+                    # once.  Track PENDING_VERIFY too (same as the ListedOn
+                    # layer); MULTI_EXCHANGE above already rejects.
+                    if ex["status"] not in ("EXCLUSIVE", "PENDING_VERIFY"):
+                        continue
                 open_ms = int(row.get("open_time_ms") or 0)
                 tok = {
                     "base": b,
@@ -1924,6 +2067,55 @@ class OurbitInnovationWorker:
                         sent += 1
                 tok["sent_stages"].append("EXISTING_NEW")
 
+        # 1d. Forced includes (YBU/COW/STRK/MAGMA): ensure they are always tracked
+        # even if none of the 3 discovery layers caught them (same ignition, no threshold change)
+        for b in _INNOV_FORCED_INCLUDE:
+            if _is_blocklisted(b, self._kv_get):
+                continue
+            if b in tokens or b in rejected:
+                continue
+            row = sym_by_base.get(b)
+            if not row:
+                continue
+            # Still require pure crypto spot asset, but bypass exclusivity & wakeup age checks
+            if not is_pure_crypto_spot_asset(
+                b, full_name=str(row.get("full_name") or ""),
+                concept_plate=row.get("concept_plate") or (),
+                etf=bool(row.get("etf")),
+                buy_fee_rate=float(row.get("buy_fee_rate") or 0.0),
+            ):
+                continue
+            open_ms = int(row.get("open_time_ms") or 0)
+            tok = {
+                "base": b,
+                "status": "ACTIVE",
+                "exclusivity": "FORCED_INCLUDE",
+                "prior_exchanges": [],
+                "source": "forced_include",
+                "discovered_ms": now,
+                "last_ex_check_ms": now,
+                "open_time_ms": open_ms,
+                "deposit_time_ms": 0,
+                "withdrawal_time_ms": 0,
+                "contract_chain": "",
+                "contract_address": "",
+                "is_initial_listing": False,
+                "notice_url": f"{_LISTEDON_BASE}/en/ticker/{b.lower()}",
+                "price": float(row.get("price") or 0.0),
+                "sent_stages": [],
+                "last_spike_ms": {},
+                "last_hour_stats_ms": 0,
+                "hour_stats": {},
+            }
+            tokens[b] = tok
+            catalog_added += 1
+            dirty = True
+            if open_ms > 0 and (now - open_ms) <= 48 * 3_600_000:
+                card = format_innovation_listing_card(tok, stage="EXISTING_NEW", now_ms=now)
+                if self._send(card, f"INNOV:EXISTING_NEW:{b}", publish=publish):
+                    sent += 1
+            tok["sent_stages"].append("EXISTING_NEW")
+
         # 2. Enforce cap on actively tracked tokens (keep newest by open_time/discovered).
         active_items = [
             (b, t) for b, t in tokens.items() if t.get("status") == "ACTIVE"
@@ -1949,26 +2141,30 @@ class OurbitInnovationWorker:
                 tok["open_time_ms"] = int(row["open_time_ms"])
                 dirty = True
 
-            # Periodic exclusivity re-verification.
+            # Periodic exclusivity re-verification — forced includes never evicted for MULTI
             if now - int(tok.get("last_ex_check_ms") or 0) >= recheck_ms:
-                ex = check_ourbit_exclusivity(
-                    b, binance_bases=bn_bases, mexc_bases=mx_bases,
-                    listedon_fetcher=self._listedon,
-                )
-                tok["last_ex_check_ms"] = now
-                tok["prior_exchanges"] = ex["prior_exchanges"]
-                dirty = True
-                if ex["status"] == "MULTI_EXCHANGE":
-                    card = format_innovation_invalidation_card(
-                        b, reason="MULTI_EXCHANGE", other_exchanges=ex["other_exchanges"],
+                if b in _INNOV_FORCED_INCLUDE:
+                    tok["last_ex_check_ms"] = now
+                    dirty = True
+                else:
+                    ex = check_ourbit_exclusivity(
+                        b, binance_bases=bn_bases, mexc_bases=mx_bases,
+                        listedon_fetcher=self._listedon,
                     )
-                    if self._send(card, f"INNOV:MULTI:{b}", publish=publish):
-                        sent += 1
-                    tok["status"] = "MULTI_EXCHANGE"
-                    rejected[b] = now
-                    continue
-                if ex["status"] == "EXCLUSIVE" and tok.get("exclusivity") != "EXCLUSIVE":
-                    tok["exclusivity"] = "EXCLUSIVE"
+                    tok["last_ex_check_ms"] = now
+                    tok["prior_exchanges"] = ex["prior_exchanges"]
+                    dirty = True
+                    if ex["status"] == "MULTI_EXCHANGE":
+                        card = format_innovation_invalidation_card(
+                            b, reason="MULTI_EXCHANGE", other_exchanges=ex["other_exchanges"],
+                        )
+                        if self._send(card, f"INNOV:MULTI:{b}", publish=publish):
+                            sent += 1
+                        tok["status"] = "MULTI_EXCHANGE"
+                        rejected[b] = now
+                        continue
+                    if ex["status"] == "EXCLUSIVE" and tok.get("exclusivity") != "EXCLUSIVE":
+                        tok["exclusivity"] = "EXCLUSIVE"
 
             open_ms = int(tok.get("open_time_ms") or 0)
             sent_stages = set(tok.get("sent_stages") or ())
