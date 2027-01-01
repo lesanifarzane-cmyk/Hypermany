@@ -179,6 +179,19 @@ class SmartMoneyConfig:
     direction_engine_enabled: bool = False
     direction_engine_shadow_mode: bool = True
     volume_ignite_enabled: bool = True
+    # VIP futures capital management overlay (owner 2027-01-01): strict
+    # per-position caps layered BEHIND the protective floor (floor has
+    # priority).  $30 profit ceiling may be exceeded if engines signal
+    # continuation, but a $15 giveback from peak closes; $15 hard loss
+    # closes even before tool SL.  VIP futures only.
+    vip_cap_enabled: bool = True
+    vip_cap_profit_usd: float = 30.0
+    vip_cap_loss_usd: float = 15.0
+    vip_cap_giveback_usd: float = 15.0
+    # Daily profit lock (owner 2027-01-01): when realized daily VIP PnL
+    # reaches this % of ACCOUNT_USD, no new VIP positions that Tehran day.
+    # Zero = disabled until calibration is done.
+    vip_daily_profit_lock_pct: float = 0.0
     websocket_url: str = "wss://api.hyperliquid.xyz/ws"
     info_url: str = "https://api.hyperliquid.xyz/info"
 
@@ -379,6 +392,11 @@ class SmartMoneyConfig:
             direction_engine_shadow_mode=_bool("SMART_MONEY_DIRECTION_ENGINE_SHADOW_MODE", True),
             volume_ignite_enabled=_bool(
                 "SMART_MONEY_VOLUME_IGNITE_ENABLED", True),
+            vip_cap_enabled=_bool("VIP_CAP_ENABLED", True),
+            vip_cap_profit_usd=_float("VIP_CAP_PROFIT_USD", 30.0, 1.0, 1000.0),
+            vip_cap_loss_usd=_float("VIP_CAP_LOSS_USD", 15.0, 1.0, 1000.0),
+            vip_cap_giveback_usd=_float("VIP_CAP_GIVEBACK_USD", 15.0, 1.0, 1000.0),
+            vip_daily_profit_lock_pct=_float("VIP_DAILY_PROFIT_LOCK_PCT", 0.0, 0.0, 1.0),
             websocket_url=os.getenv(
                 "SMART_MONEY_HYPERLIQUID_WS_URL",
                 "wss://api.hyperliquid.xyz/ws").strip(),

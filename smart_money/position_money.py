@@ -480,6 +480,8 @@ _REASON_FA = {
     "CLOSED_TIME_STOP": "بستن زمانی (بدون پیشرفت کافی)",
     "CLOSED_ZONE_EXIT": "خروج در زون مهم",
     "CLOSED_SL": "حد ضرر",
+    "CLOSED_VIP_CAP_LOSS": "مدیریت سرمایه VIP — حد ضرر ۱۵ دلاری",
+    "CLOSED_VIP_CAP_PROFIT": "مدیریت سرمایه VIP — قفل سود ۳۰ دلاری / تریل ۱۵ دلاری",
 }
 
 
